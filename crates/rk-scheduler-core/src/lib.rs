@@ -46,12 +46,14 @@
 
 pub mod cycle;
 pub mod diagnosis;
+pub mod dra;
 pub mod error;
 pub mod extension;
 pub mod info;
 pub mod input;
 pub mod intern;
 pub mod plugins;
+pub mod preemption;
 pub mod selector;
 pub mod snapshot;
 
@@ -64,14 +66,33 @@ pub use diagnosis::{
     Diagnosis, ERR_NO_NODES_AVAILABLE, ERR_REASON_NODE_AFFINITY_CONFLICT, FailReason, Plugin,
     PluginSet,
 };
+pub use dra::{
+    AcceptAllSelectors, DELETE_PROTECTION_FINALIZER, DeviceClassInput, DeviceKey,
+    DeviceSelectorEval, DraAllocError, DraAllocatedDevice, DraAllocatedDeviceStatus,
+    DraAllocationMode, DraAttributeValue, DraBindingClock, DraBindingState, DraCapacity,
+    DraClaimAllocation, DraConstraintInput, DraConsumerRef, DraCounterConsumption, DraCounterSet,
+    DraDeviceInput, DraDeviceTaint, DraDeviceToleration, DraDeviceView, DraExtendedAllocation,
+    DraExtendedResourceRequest, DraNodeSelection, DraNodeSolution, DraPodAllocationPlan,
+    DraPodPreFilter, DraRequestInput, DraRequestMode, DraRequestPolicy, DraScratch, DraState,
+    DraSubRequestInput, DraUsage, DraValidRange, EXTENDED_RESOURCE_CLAIM_ANNOTATION,
+    FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE, MAX_ALLOCATION_RESULTS, NANO, PodDraClaimRef, PoolKey,
+    RESOURCE_CLAIM_MAX_RESERVED_FOR, RESOURCE_DEVICE_CLASS_PREFIX, ResourceClaimInput,
+    ResourceSliceInput, claim_binding_state, is_lowercase_uuid, lookup_device_attribute,
+    share_uuid,
+};
 pub use error::{Error, ErrorKind};
 pub use extension::{ExtVerdict, NoExtension, NodeExtension};
-pub use info::{LABEL_TOPOLOGY_ZONE, MAX_AMOUNT, NodeInfo, PodInfo, ResourceVec};
+pub use info::{LABEL_TOPOLOGY_ZONE, MAX_AMOUNT, NodeInfo, PdbInfo, PodInfo, ResourceVec};
 pub use input::{
-    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput,
-    PodAffinityInput, PodAffinityTermInput, PodInput, RequirementInput, ResourceList, TaintInput,
-    TolerationInput, TopologySpreadInput, units,
+    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
+    PodAffinityInput, PodAffinityTermInput, PodInput, PreemptionPolicy, RequirementInput,
+    ResourceList, TaintInput, TolerationInput, TopologySpreadInput, units,
 };
 pub use intern::{Interner, Sym};
 pub use plugins::{MAX_NODE_SCORE, ScorePlugin};
+pub use preemption::{
+    PreemptionCandidate, PreemptionOutcome, VictimPod, cmp_candidate, select_preemption_candidate,
+    select_preemption_candidate_with,
+};
+pub use selector::matches_node_selector_terms;
 pub use snapshot::{ClusterSnapshot, IndexDigest, NodeDigest, NodeId};

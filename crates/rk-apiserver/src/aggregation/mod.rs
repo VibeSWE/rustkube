@@ -1129,6 +1129,27 @@ where
         self
     }
 
+    /// Serves `resource.k8s.io/v1` `deviceclasses`, `resourceclaims`,
+    /// `resourceclaimtemplates` and `resourceslices` (off by default: the
+    /// built-in Phase-1 catalog is unchanged unless enabled), enabling a full
+    /// DRA-configured `Scheduler::run` against the server.
+    #[must_use]
+    pub fn with_dynamic_resources(mut self) -> Self {
+        self.dynamic_resources = true;
+        let v = VersionInfo {
+            version: registry::RESOURCECLAIMS.version.to_owned(),
+            resources: vec![
+                builtin_resource(&registry::DEVICECLASSES),
+                builtin_resource(&registry::RESOURCECLAIMS),
+                builtin_resource(&registry::RESOURCECLAIMTEMPLATES),
+                builtin_resource(&registry::RESOURCESLICES),
+            ],
+        };
+        let group = registry::RESOURCECLAIMS.group;
+        self.catalog.install(group, group_priority(group), &v);
+        self
+    }
+
     /// Whether the aggregation layer is enabled.
     #[must_use]
     pub fn aggregation_enabled(&self) -> bool {

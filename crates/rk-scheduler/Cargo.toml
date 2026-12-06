@@ -12,8 +12,13 @@ publish.workspace = true
 rk-api-apps.workspace = true
 rk-api-core.workspace = true
 rk-api-meta.workspace = true
+rk-api-policy.workspace = true
+rk-api-resource.workspace = true
+rk-api-scheduling.workspace = true
 rk-api-storage.workspace = true
+rk-cel.workspace = true
 rk-client-api.workspace = true
+rk-dyndoc.workspace = true
 rk-informer.workspace = true
 rk-scheduler-core.workspace = true
 rk-volume-binding.workspace = true
@@ -22,7 +27,10 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
 proptest.workspace = true
+rk-apiserver.workspace = true
+rk-authz.workspace = true
 rk-client-api = { workspace = true, features = ["testutil"] }
+rk-mvcc-cacher.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "test-util"] }
 
 [lints]

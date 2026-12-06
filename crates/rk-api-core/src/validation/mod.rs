@@ -53,7 +53,7 @@ pub use self::persistent_volume::validate_inline_persistent_volume_spec;
 pub use self::pod::{
     APPARMOR_BETA_CONTAINER_ANNOTATION_PREFIX, MIRROR_POD_ANNOTATION_KEY, POD_DELETION_COST,
     PodValidationOptions, ValidVolumes, is_valid_sysctl_name, validate_container_ports,
-    validate_containers, validate_env, validate_env_from, validate_pod,
+    validate_containers, validate_env, validate_env_from, validate_node_selector, validate_pod,
     validate_pod_ephemeral_containers_update, validate_pod_spec, validate_pod_spec_with_options,
     validate_pod_specific_annotation_updates, validate_pod_specific_annotations,
     validate_pod_specific_annotations_with_options, validate_pod_template,

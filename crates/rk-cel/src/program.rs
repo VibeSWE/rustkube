@@ -125,6 +125,7 @@ impl CompiledProgram {
             config.max_expr_bytes,
             config.max_ast_depth,
             config.max_ast_nodes,
+            env.allows_cel_bind(),
         )?;
         let tc = typecheck(&arena, env, config.max_ast_depth)?;
         let static_cost = estimate_static_cost(
@@ -156,6 +157,24 @@ impl CompiledProgram {
             key: ProgramKey::compute(source, env),
             flags,
         })
+    }
+
+    /// Worst-case cost of this expression in cel-go's cost units: what
+    /// upstream's `cel.Env.EstimateCost` returns as `Max` with the Kubernetes
+    /// library cost estimator and a size estimator that reads the bounds of
+    /// the variables declared in `env` (the DRA `CompilationResult.MaxCost`).
+    ///
+    /// This is NOT [`Self::estimated_cost`], the engine's own model.
+    /// `env` must be the environment the program was compiled in;
+    /// `any_max_size` bounds the size of a value declared as
+    /// [`CelType::Dyn`] (upstream's `any` attribute value).
+    ///
+    /// # Errors
+    ///
+    /// A comprehension whose range is such a declared value: cel-go's type
+    /// checker rejects it, the engine's (which has no `any` type) does not.
+    pub fn celgo_max_cost(&self, env: &CompileEnv, any_max_size: u64) -> Result<u64, CelError> {
+        crate::celgo_cost::max_cost(&self.arena, &self.node_types, env, any_max_size)
     }
 
     /// Original CEL source string.

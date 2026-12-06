@@ -22,8 +22,8 @@
 use std::sync::Arc;
 
 use crate::error::{Error, ErrorKind, err_cold, err_drift, err_pod};
-use crate::info::{HostPort, NodeInfo, PodInfo, ResourceVec};
-use crate::input::{NodeInput, PodInput};
+use crate::info::{HostPort, NodeInfo, PdbInfo, PodInfo, ResourceVec};
+use crate::input::{NodeInput, PdbInput, PodInput};
 use crate::intern::{FxHashMap, Interner, Sym};
 use crate::selector::Labels;
 
@@ -39,6 +39,14 @@ impl NodeId {
     #[must_use]
     pub const fn index(self) -> u32 {
         self.0
+    }
+
+    /// Handle for a raw slot index (as passed to
+    /// [`crate::NodeExtension::prepare_score`]).
+    #[inline]
+    #[must_use]
+    pub const fn from_index(index: u32) -> Self {
+        Self(index)
     }
 }
 
@@ -97,6 +105,7 @@ pub struct ClusterSnapshot {
     nominated_index: FxHashMap<Box<str>, u32>,
     free_nominated: Vec<u32>,
     nominated_by_node: FxHashMap<Sym, Vec<u32>>,
+    pdbs: FxHashMap<Arc<str>, PdbInfo>,
     pub(crate) empty_labels: Labels,
     generation: u64,
 }
@@ -128,6 +137,7 @@ impl ClusterSnapshot {
             nominated_index: FxHashMap::default(),
             free_nominated: Vec::new(),
             nominated_by_node: FxHashMap::default(),
+            pdbs: FxHashMap::default(),
             empty_labels: Labels::default(),
             generation: 0,
         }
@@ -202,6 +212,43 @@ impl ClusterSnapshot {
     #[must_use]
     pub fn namespace_labels(&self, ns: Sym) -> Option<&Labels> {
         self.namespaces.get(&ns)
+    }
+
+    // ---------------------------------------------------------------------
+    // PodDisruptionBudgets (policy/v1, used by DefaultPreemption)
+    // ---------------------------------------------------------------------
+
+    /// Adds or replaces a `PodDisruptionBudget`.
+    pub fn upsert_pdb(&mut self, pdb: &PdbInput) {
+        let info = PdbInfo::compile(&mut self.interner, pdb);
+        self.pdbs.insert(Arc::clone(&info.key), info);
+        self.generation += 1;
+    }
+
+    /// Removes a `PodDisruptionBudget` by `namespace/name` key.
+    pub fn remove_pdb_key(&mut self, key: &str) -> bool {
+        let removed = self.pdbs.remove(key).is_some();
+        if removed {
+            self.generation += 1;
+        }
+        removed
+    }
+
+    /// Removes a `PodDisruptionBudget`.
+    pub fn remove_pdb(&mut self, namespace: &str, name: &str) -> bool {
+        self.remove_pdb_key(&format!("{namespace}/{name}"))
+    }
+
+    /// Number of tracked `PodDisruptionBudget`s.
+    #[inline]
+    #[must_use]
+    pub fn num_pdbs(&self) -> usize {
+        self.pdbs.len()
+    }
+
+    /// Iterates all compiled `PodDisruptionBudget`s.
+    pub fn pdbs(&self) -> impl Iterator<Item = &PdbInfo> + '_ {
+        self.pdbs.values()
     }
 
     // ---------------------------------------------------------------------

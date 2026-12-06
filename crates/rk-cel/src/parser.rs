@@ -1,8 +1,8 @@
 //! Recursive-descent / precedence-climbing CEL parser with depth bounds and macro expansion.
 
 use crate::ast::{
-    BinaryOp, CompKind, Expr, ExprArena, ExprId, MapEntryExpr, NO_EXPR, SELECT_OPTIONAL,
-    SELECT_TEST_ONLY, UnaryOp,
+    BinaryOp, CompKind, CompKind2, Expr, ExprArena, ExprId, MapEntryExpr, NO_EXPR, SELECT_OPTIONAL,
+    SELECT_TEST_ONLY, TwoVarComp, UnaryOp,
 };
 use crate::error::{CelError, CelErrorKind, err_at, err_at1, err_depth_limit};
 use crate::lexer::{Token, TokenKind, tokenize};
@@ -13,6 +13,7 @@ pub(crate) fn parse_expr(
     max_bytes: usize,
     max_depth: usize,
     max_nodes: usize,
+    cel_bind: bool,
 ) -> Result<ExprArena, CelError> {
     let tokens = tokenize(src, max_bytes)?;
     let mut parser = Parser {
@@ -23,6 +24,7 @@ pub(crate) fn parse_expr(
         depth: 0,
         max_depth,
         max_nodes,
+        cel_bind,
     };
     let root = parser.parse_conditional()?;
     if !matches!(parser.peek_kind(), TokenKind::Eof) {
@@ -44,6 +46,8 @@ struct Parser<'a> {
     depth: usize,
     max_depth: usize,
     max_nodes: usize,
+    /// Whether `cel.bind(...)` is a macro in this environment.
+    cel_bind: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -143,6 +147,14 @@ impl<'a> Parser<'a> {
                 .depth_of(iter_range)
                 .max(self.depth_of(filter))
                 .max(self.depth_of(body)),
+            Expr::Comprehension2(idx) => match self.arena.two_var_comp(idx) {
+                Some(c) => self
+                    .depth_of(c.iter_range)
+                    .max(self.depth_of(c.filter))
+                    .max(self.depth_of(c.body)),
+                None => 0,
+            },
+            Expr::Bind { init, body, .. } => self.depth_of(init).max(self.depth_of(body)),
         };
         let node_depth = child_max.saturating_add(1);
         if node_depth > self.max_depth {
@@ -345,6 +357,12 @@ impl<'a> Parser<'a> {
         if !optional && matches!(self.peek_kind(), TokenKind::LParen) {
             self.advance();
             let args = self.parse_arg_list()?;
+            if self.cel_bind
+                && field_name == "bind"
+                && matches!(self.arena.node(target), Some(Expr::Ident(ns)) if self.arena.str_at(ns) == "cel")
+            {
+                return self.expand_bind(&args, field_off);
+            }
             if let Some(comp) = self.try_expand_macro(target, field_name, &args, field_off)? {
                 return Ok(comp);
             }
@@ -737,6 +755,209 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `cel.bind(<name>, <init>, <expr>)` (cel-go `ext.Bindings`): `<expr>`
+    /// with `<name>` lazily bound to `<init>` (evaluated at most once on first
+    /// reference).
+    fn expand_bind(&mut self, args: &[ExprId], off: usize) -> Result<ExprId, CelError> {
+        let &[var_expr, init, body] = args else {
+            return Err(err_at(
+                CelErrorKind::SyntaxError,
+                off,
+                "cel.bind() macro expects exactly 3 arguments",
+            ));
+        };
+        let Some(Expr::Ident(var)) = self.arena.node(var_expr) else {
+            return Err(err_at(
+                CelErrorKind::SyntaxError,
+                off,
+                "cel.bind() variable name must be a simple identifier",
+            ));
+        };
+        self.push(Expr::Bind { var, init, body })
+    }
+
+    /// `list.sortBy(x, keyExpr)` (cel-go `ext.Lists` version >= 2):
+    /// expanded to `cel.bind(@__sortBy_input__, list,
+    /// @__sortBy_input__.@sortByAssociatedKeys(@__sortBy_input__.map(x, keyExpr)))`.
+    fn expand_sort_by(
+        &mut self,
+        iter_range: ExprId,
+        args: &[ExprId],
+        off: usize,
+    ) -> Result<ExprId, CelError> {
+        let &[var_expr, key_expr] = args else {
+            return Err(err_at1(
+                CelErrorKind::SyntaxError,
+                off,
+                "invalid macro arity for",
+                "sortBy",
+            ));
+        };
+        if matches!(
+            self.arena.node(iter_range),
+            Some(
+                Expr::Null
+                    | Expr::Bool(_)
+                    | Expr::Int(_)
+                    | Expr::Uint(_)
+                    | Expr::Double(_)
+                    | Expr::StringLit(_)
+                    | Expr::BytesLit(_)
+                    | Expr::Map { .. }
+            )
+        ) {
+            return Err(err_at(
+                CelErrorKind::SyntaxError,
+                off,
+                "sortBy can only be applied to a list, identifier, comprehension, call or select expression",
+            ));
+        }
+        let Some(Expr::Ident(iter_var)) = self.arena.node(var_expr) else {
+            return Err(err_at1(
+                CelErrorKind::SyntaxError,
+                off,
+                "first argument to comprehension macro must be an identifier",
+                "sortBy",
+            ));
+        };
+        let bind_var = self.arena.intern_str("@__sortBy_input__")?;
+        let target_ref = self.push(Expr::Ident(bind_var))?;
+        let map_range_ref = self.push(Expr::Ident(bind_var))?;
+        let keys_map = self.push(Expr::Comprehension {
+            iter_range: map_range_ref,
+            iter_var,
+            kind: CompKind::Map,
+            filter: NO_EXPR,
+            body: key_expr,
+        })?;
+        let func = self.arena.intern_str("@sortByAssociatedKeys")?;
+        let (args_start, args_len) = self.arena.push_args(&[keys_map])?;
+        let body = self.push(Expr::Call {
+            target: target_ref,
+            func,
+            args_start,
+            args_len,
+        })?;
+        self.push(Expr::Bind {
+            var: bind_var,
+            init: iter_range,
+            body,
+        })
+    }
+
+    /// Two-variable comprehension macros (`ext.TwoVarComprehensions`):
+    /// `all(k, v, pred)`, `exists(k, v, pred)`, `exists_one(k, v, pred)` /
+    /// `existsOne(k, v, pred)`, `transformList(k, v, [filter,] transform)`,
+    /// `transformMap(k, v, [filter,] transform)`,
+    /// `transformMapEntry(k, v, [filter,] transform)`.
+    fn expand_two_var_macro(
+        &mut self,
+        iter_range: ExprId,
+        name: &str,
+        kind: CompKind2,
+        args: &[ExprId],
+        off: usize,
+    ) -> Result<ExprId, CelError> {
+        let Some(&var1_expr) = args.first() else {
+            return Err(err_at1(
+                CelErrorKind::SyntaxError,
+                off,
+                "invalid macro arity for",
+                name,
+            ));
+        };
+        let Some(&var2_expr) = args.get(1) else {
+            return Err(err_at1(
+                CelErrorKind::SyntaxError,
+                off,
+                "invalid macro arity for",
+                name,
+            ));
+        };
+        let Some(Expr::Ident(iter_var1)) = self.arena.node(var1_expr) else {
+            return Err(err_at1(
+                CelErrorKind::SyntaxError,
+                off,
+                "first argument to comprehension macro must be an identifier",
+                name,
+            ));
+        };
+        let Some(Expr::Ident(iter_var2)) = self.arena.node(var2_expr) else {
+            return Err(err_at1(
+                CelErrorKind::SyntaxError,
+                off,
+                "second argument to comprehension macro must be an identifier",
+                name,
+            ));
+        };
+        if iter_var1 == iter_var2 {
+            return Err(err_at1(
+                CelErrorKind::SyntaxError,
+                off,
+                "duplicate variable name",
+                self.arena.str_at(iter_var2),
+            ));
+        }
+        for idx in [iter_var1, iter_var2] {
+            if matches!(self.arena.str_at(idx), "@result" | "__result__") {
+                return Err(err_at(
+                    CelErrorKind::SyntaxError,
+                    off,
+                    "iteration variable overwrites accumulator variable",
+                ));
+            }
+        }
+        let (filter, body) = match args {
+            [_, _, b] => (NO_EXPR, *b),
+            [_, _, f, b] => (*f, *b),
+            _ => {
+                return Err(err_at1(
+                    CelErrorKind::SyntaxError,
+                    off,
+                    "invalid macro arity for",
+                    name,
+                ));
+            }
+        };
+        let comp_idx = self.arena.push_two_var_comp(TwoVarComp {
+            iter_range,
+            iter_var1,
+            iter_var2,
+            kind,
+            filter,
+            body,
+        })?;
+        self.push(Expr::Comprehension2(comp_idx))
+    }
+
+    fn two_var_macro_kind(
+        name: &str,
+        arity: usize,
+        off: usize,
+    ) -> Result<Option<CompKind2>, CelError> {
+        let kind = match (name, arity) {
+            ("all", 3) => CompKind2::All,
+            ("exists", 3) => CompKind2::Exists,
+            ("exists_one" | "existsOne", 3) => CompKind2::ExistsOne,
+            ("transformList", 3) => CompKind2::TransformList,
+            ("transformList", 4) => CompKind2::TransformListFilter,
+            ("transformMap", 3) => CompKind2::TransformMap,
+            ("transformMap", 4) => CompKind2::TransformMapFilter,
+            ("transformMapEntry", 3) => CompKind2::TransformMapEntry,
+            ("transformMapEntry", 4) => CompKind2::TransformMapEntryFilter,
+            ("transformList" | "transformMap" | "transformMapEntry", _) => {
+                return Err(err_at1(
+                    CelErrorKind::SyntaxError,
+                    off,
+                    "invalid macro arity for",
+                    name,
+                ));
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(kind))
+    }
+
     fn try_expand_macro(
         &mut self,
         iter_range: ExprId,
@@ -744,6 +965,15 @@ impl<'a> Parser<'a> {
         args: &[ExprId],
         off: usize,
     ) -> Result<Option<ExprId>, CelError> {
+        if name == "sortBy" {
+            return self.expand_sort_by(iter_range, args, off).map(Some);
+        }
+        if let Some(kind2) = Self::two_var_macro_kind(name, args.len(), off)? {
+            return self
+                .expand_two_var_macro(iter_range, name, kind2, args, off)
+                .map(Some);
+        }
+
         let kind = match name {
             "all" => CompKind::All,
             "exists" => CompKind::Exists,

@@ -86,6 +86,7 @@ use crate::namespace::{DEFAULT_CONTENT_REQUEUE, NamespaceController};
 use crate::registry::{RegisterHookGuard, ResourceRegistry};
 use crate::replicaset::ReplicaSetController;
 use crate::resource::{ApiKind, Kube};
+use crate::resourceclaim::{ResourceClaimController, ResourceClaimInformers};
 use crate::rootca::RootCaPublisher;
 use crate::serviceaccount::ServiceAccountController;
 use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, TermSlot};
@@ -140,11 +141,15 @@ pub enum ControllerName {
     Disruption,
     /// `node-lifecycle` (node health, condition taints, taint eviction).
     NodeLifecycle,
+    /// `resourceclaim` (DRA `ResourceClaim` template creation, consumer
+    /// cleanup, deallocation, and delete-protection finalizer; opt-in because
+    /// `resource.k8s.io/v1` is opt-in on the API server).
+    ResourceClaim,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -162,6 +167,7 @@ impl ControllerName {
         Self::PvProtection,
         Self::VacProtection,
         Self::AttachDetach,
+        Self::ResourceClaim,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -218,6 +224,7 @@ impl ControllerName {
             Self::Job => "job-controller",
             Self::Disruption => "disruption-controller",
             Self::NodeLifecycle => "node-lifecycle-controller",
+            Self::ResourceClaim => "resourceclaim-controller",
         }
     }
 
@@ -706,6 +713,8 @@ struct Informers {
     storage: StorageInformers,
     /// Workload caches, created only for enabled workload controllers.
     workloads: WorkloadInformers,
+    /// DRA `ResourceClaim` caches, created only when `ResourceClaim` is enabled.
+    resourceclaim: Option<ResourceClaimInformers>,
 }
 
 /// Workload-controller caches (each kind only when a controller needs it,
@@ -834,6 +843,15 @@ impl Informers {
         let nodes = f.informer()?;
         let storage = StorageInformers::new(f, cfg, &pods, &nodes)?;
         let workloads = WorkloadInformers::new(f, cfg)?;
+        let resourceclaim = if cfg.is_enabled(ControllerName::ResourceClaim) {
+            Some(ResourceClaimInformers {
+                pods: pods.clone(),
+                claims: f.informer()?,
+                templates: f.informer()?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             pods,
             rss: f.informer()?,
@@ -847,6 +865,7 @@ impl Informers {
             secrets: f.informer()?,
             storage,
             workloads,
+            resourceclaim,
         })
     }
 }
@@ -1036,6 +1055,14 @@ where
                 | ControllerName::Job
                 | ControllerName::Disruption
                 | ControllerName::NodeLifecycle => build_workload(name, &ctx, config, inf, cfg)?,
+                ControllerName::ResourceClaim => {
+                    let rc_inf = inf
+                        .resourceclaim
+                        .as_ref()
+                        .ok_or_else(|| missing_informer(name))?;
+                    let r = ResourceClaimController::new(ctx.clone(), rc_inf);
+                    entry_arc(name, r.into_controller(config, rc_inf)?)
+                }
                 storage => build_storage(storage, &ctx, config, inf, cfg)?,
             };
             out.push(e);
@@ -1841,7 +1868,7 @@ mod tests {
         assert!(!without.contains(&ControllerName::NodeLifecycle));
         assert!(star.iter().all(|c| !c.is_storage()));
         let with = parse_controllers(
-            "*,persistentvolume-binder,persistentvolumeclaim-protection,persistentvolume-protection,volumeattributesclass-protection,persistentvolume-attach-detach",
+            "*,persistentvolume-binder,persistentvolumeclaim-protection,persistentvolume-protection,volumeattributesclass-protection,persistentvolume-attach-detach,resourceclaim",
         )
         .unwrap_or_default();
         assert_eq!(with, ControllerName::ALL.to_vec());

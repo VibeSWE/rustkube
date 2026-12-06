@@ -621,7 +621,7 @@ async fn r11_3_rejected_stale_replacement_preserves_existing_blocker_on_delete()
     w2_handle.push_event(ClientWatchEvent::Modified(raw_cm(&dep_b25)));
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !(in_graph(&state, "uid-b") && !in_graph(&state, "uid-a")) {
+        while !in_graph(&state, "uid-b") || in_graph(&state, "uid-a") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

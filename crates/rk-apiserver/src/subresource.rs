@@ -88,6 +88,18 @@ fn apply_binding_to_pod(
             &format!("pod {target_name} has non-empty .spec.schedulingGates"),
         ));
     }
+    // Checked on the very Pod version this CAS loop writes against:
+    // a binding (with or without a resourceVersion precondition)
+    // can never commit while a DRA claim cleanup holds its lease.
+    if dra_cleanup_lease_active(old, now) {
+        return Err(bind_conflict(
+            target_name,
+            &format!(
+                "pod {target_name} has a dynamic resource claim cleanup in progress \
+                 ({DRA_CLAIM_CLEANUP_CONDITION})"
+            ),
+        ));
+    }
     let mut new = old.clone();
     b.target.name.clone_into(&mut new.spec.node_name);
     let merged_annotations = b.metadata.annotations.as_ref().filter(|a| !a.is_empty());
@@ -217,6 +229,41 @@ fn check_scale_uid<K: ApiKind>(obj: &K, scale: &Scale, name: &str) -> ApiResult<
 
 fn bind_conflict(name: &str, why: &str) -> ApiError {
     ApiError::conflict(gr("", "pods/binding"), name, why)
+}
+
+/// Pod condition type of a **dynamic resource claim cleanup lease**.
+///
+/// A component that is about to strip a pending Pod's `ResourceClaim`
+/// reservation / allocation (the scheduler's rollback of a failed bind
+/// attempt, or its PostFilter deallocation) first sets this condition to
+/// `True` with a `(uid, resourceVersion)`-conditional `pods/status` write,
+/// stamping `lastTransitionTime`. While the lease is active
+/// (`lastTransitionTime + DRA_CLAIM_CLEANUP_LEASE_SECS` is in the future),
+/// `pods/binding` refuses the Pod with `409 Conflict` — whether or not the
+/// `Binding` carries a `resourceVersion` precondition — so no binding can
+/// commit between the cleanup's Pod fence and its destructive claim writes.
+/// The holder sets the condition back to `False` once those writes are
+/// settled; a crashed holder's lease simply expires.
+pub const DRA_CLAIM_CLEANUP_CONDITION: &str = "resource.rk.io/ClaimCleanup";
+
+/// Lifetime (seconds after `lastTransitionTime`) of a
+/// [`DRA_CLAIM_CLEANUP_CONDITION`] lease.
+pub const DRA_CLAIM_CLEANUP_LEASE_SECS: i64 = 120;
+
+/// `true` while `pod` holds an active [`DRA_CLAIM_CLEANUP_CONDITION`] lease
+/// at `now`. A lease without a timestamp is treated as expired, so a
+/// malformed condition can never block binding forever.
+#[must_use]
+pub fn dra_cleanup_lease_active(pod: &Pod, now: rk_api_meta::Time) -> bool {
+    pod.status.conditions.iter().any(|c| {
+        c.type_ == DRA_CLAIM_CLEANUP_CONDITION
+            && c.status == "True"
+            && !c.last_transition_time.is_zero()
+            && now.unix_seconds()
+                < c.last_transition_time
+                    .unix_seconds()
+                    .saturating_add(DRA_CLAIM_CLEANUP_LEASE_SECS)
+    })
 }
 
 /// `podutil.UpdatePodCondition` for `PodScheduled=True`.
@@ -737,5 +784,37 @@ impl<S: KvStore> ApiPipeline<S> {
             )
             .await?
             .is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_meta::Time;
+
+    fn leased(status: &str, at: i64) -> Pod {
+        let mut p = Pod::default();
+        p.status.conditions.push(PodCondition {
+            type_: DRA_CLAIM_CLEANUP_CONDITION.to_owned(),
+            status: status.to_owned(),
+            last_transition_time: Time::from_unix_seconds(at),
+            ..PodCondition::default()
+        });
+        p
+    }
+
+    /// The DRA claim cleanup lease blocks `pods/binding` only while it is
+    /// `True` and unexpired; a released, expired or timestamp-less lease
+    /// never blocks.
+    #[test]
+    fn dra_cleanup_lease_is_active_only_while_true_and_unexpired() {
+        let t0 = 1_000_000;
+        let now = Time::from_unix_seconds(t0 + 5);
+        assert!(dra_cleanup_lease_active(&leased("True", t0), now));
+        assert!(!dra_cleanup_lease_active(&leased("False", t0), now));
+        let expired = Time::from_unix_seconds(t0 + DRA_CLAIM_CLEANUP_LEASE_SECS);
+        assert!(!dra_cleanup_lease_active(&leased("True", t0), expired));
+        assert!(!dra_cleanup_lease_active(&leased("True", 0), now));
+        assert!(!dra_cleanup_lease_active(&Pod::default(), now));
     }
 }

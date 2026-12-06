@@ -13,6 +13,7 @@ use rk_api_meta::{ListMeta, Table};
 use rk_api_networking::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR};
 use rk_api_node::RuntimeClass;
 use rk_api_policy::PodDisruptionBudget;
+use rk_api_resource::ResourceClaim;
 use rk_api_scheduling::PriorityClass;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_wire::table::{
@@ -1124,6 +1125,53 @@ pub(crate) fn runtime_class(
         row.push_str(&rc.metadata.name);
         row.push_str(&rc.handler);
         row.push_str(&since(&rc.metadata.creation_timestamp, now));
+    })
+}
+
+// ===========================================================================
+// resource.k8s.io/v1 ResourceClaim (opt-in)
+// ===========================================================================
+
+const RESOURCE_CLAIM_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "State",
+        "string",
+        "A summary of the current state (allocated, pending, reserved, etc.).",
+    ),
+    AGE,
+];
+
+/// Upstream `resourceClaimState`: `deleted` / `pending` / `allocated`, plus
+/// `reserved` when consumers are listed.
+fn resource_claim_state(c: &ResourceClaim) -> String {
+    let deleted = c.metadata.deletion_timestamp.is_some();
+    let mut states: Vec<&str> = Vec::with_capacity(3);
+    if deleted {
+        states.push("deleted");
+    }
+    if c.status.allocation.is_some() {
+        states.push("allocated");
+    } else if !deleted {
+        states.push("pending");
+    }
+    if !c.status.reserved_for.is_empty() {
+        states.push("reserved");
+    }
+    states.join(",")
+}
+
+/// Server-side `Table` for `resource.k8s.io/v1` `ResourceClaim` (upstream
+/// `printResourceClaim`: `Name`, `State`, `Age`).
+pub(crate) fn resource_claim(
+    items: &[ResourceClaim],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, RESOURCE_CLAIM_COLUMNS, opts, |c, now, row| {
+        row.push_str(&c.metadata.name);
+        row.push_str(&resource_claim_state(c));
+        row.push_str(&since(&c.metadata.creation_timestamp, now));
     })
 }
 

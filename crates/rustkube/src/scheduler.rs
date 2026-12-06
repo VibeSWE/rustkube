@@ -755,14 +755,30 @@ pub fn event_line(ev: &SchedulerEvent) -> Option<String> {
             .str("pod", pod)
             .str("node", node)
             .finish(),
+        SchedulerEvent::Preempted {
+            pod,
+            nominated_node,
+            victims,
+        } => json::Obj::new()
+            .str("event", "preempted")
+            .str("pod", pod)
+            .str("nominatedNode", nominated_node)
+            .num("victims", victims.len() as u64)
+            .finish(),
+        SchedulerEvent::PreemptionCancelled { pod } => json::Obj::new()
+            .str("event", "preemption-cancelled")
+            .str("pod", pod)
+            .finish(),
         SchedulerEvent::BindFailed { pod, message }
         | SchedulerEvent::BindUnknown { pod, message }
+        | SchedulerEvent::PreemptionFailed { pod, message }
         | SchedulerEvent::Unschedulable { pod, message }
         | SchedulerEvent::SchedulingError { pod, message }
         | SchedulerEvent::ReportFailed { pod, message } => {
             let kind = match ev {
                 SchedulerEvent::BindFailed { .. } => "bind-failed",
                 SchedulerEvent::BindUnknown { .. } => "bind-unknown",
+                SchedulerEvent::PreemptionFailed { .. } => "preemption-failed",
                 SchedulerEvent::Unschedulable { .. } => "unschedulable",
                 SchedulerEvent::SchedulingError { .. } => "scheduling-error",
                 _ => "report-failed",

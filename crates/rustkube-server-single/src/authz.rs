@@ -65,6 +65,14 @@ pub const MARKER_V3_COMPLETE: &[u8] = b"v3-complete";
 /// still plans `UpgradePreMarker` (never `Full`, which would recreate every
 /// admin-deleted default role/binding).
 pub const MARKER_UPGRADE_PENDING: &[u8] = b"v2-upgrade-pending";
+/// Server-private `RaftStore` key recording that the one-shot RBAC migration
+/// for the DRA `ResourceClaim` and `Disruption` controllers has been applied,
+/// so pre-R6 `v2-complete` stores gain those two controller roles once while
+/// later restarts never resurrect admin-deleted RBAC.
+pub const KEY_DRA_PDB_RBAC_MIGRATED: &[u8] =
+    b"/registry/rustkube.internal/single-node-dra-pdb-rbac";
+/// Marker payload written to [`KEY_DRA_PDB_RBAC_MIGRATED`] once applied.
+pub const MARKER_DRA_PDB_RBAC_V1: &[u8] = b"v1";
 /// Key name of the legacy (R3) `bootstrap-version=<v>` marker payload.
 pub const BOOTSTRAP_VERSION_KEY: &str = "bootstrap-version";
 /// Current durable bootstrap version (v2 adds the private marker + narrowed
@@ -296,6 +304,39 @@ pub async fn write_kubelet_client_migration_marker<S: KvStore>(
     }
 }
 
+/// Returns `true` when the one-shot DRA controller RBAC migration marker
+/// ([`KEY_DRA_PDB_RBAC_MIGRATED`]) is already recorded in `store`.
+///
+/// # Errors
+/// [`ServerError`] on storage read failure.
+pub async fn has_dra_pdb_rbac_migrated<S: KvStore>(store: &S) -> Result<bool, ServerError> {
+    let (entry, _) = store
+        .get(KEY_DRA_PDB_RBAC_MIGRATED, None)
+        .await
+        .map_err(|e| err_storage(format!("read internal DRA/PDB RBAC migration marker: {e}")))?;
+    Ok(entry.is_some())
+}
+
+/// Persists [`MARKER_DRA_PDB_RBAC_V1`] under [`KEY_DRA_PDB_RBAC_MIGRATED`].
+///
+/// # Errors
+/// [`ServerError`] on storage write failure.
+pub async fn write_dra_pdb_rbac_migrated<S: KvStore>(store: &S) -> Result<(), ServerError> {
+    let outcome = store
+        .txn(TxnRequest::put(
+            KEY_DRA_PDB_RBAC_MIGRATED,
+            MARKER_DRA_PDB_RBAC_V1.to_vec(),
+        ))
+        .await
+        .map_err(|e| err_storage(format!("write internal DRA/PDB RBAC migration marker: {e}")))?;
+    match outcome {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing internal DRA/PDB RBAC migration marker",
+        )),
+    }
+}
+
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
 /// # Errors
@@ -377,6 +418,18 @@ pub async fn write_bootstrap_rbac_migration_marker<S: KvStore>(
     }
 }
 
+/// Returns `true` when `store` has at least one persisted `ClusterRole`.
+///
+/// # Errors
+/// [`ServerError`] on storage read failure.
+pub async fn has_persisted_cluster_roles<S: KvStore>(store: &S) -> Result<bool, ServerError> {
+    let page = store
+        .list_page(PREFIX_CLUSTERROLES, None, 1, None)
+        .await
+        .map_err(|e| err_storage(format!("check persisted ClusterRoles: {e}")))?;
+    Ok(!page.entries.is_empty())
+}
+
 /// Username of the in-process single-node lifecycle/taint controller.
 pub const USER_NODE_CONTROLLER: &str = "system:controller:node-controller";
 /// ClusterRole / ClusterRoleBinding name for the node lifecycle controller.
@@ -386,6 +439,11 @@ pub const ROLE_NODE_CONTROLLER: &str = "system:controller:node-controller";
 pub const USER_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
 /// ClusterRole / ClusterRoleBinding name for the default ServiceAccount controller.
 pub const ROLE_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
+
+/// Username of the in-process DRA ResourceClaim lifecycle controller.
+pub const USER_RESOURCE_CLAIM_CONTROLLER: &str = "system:controller:resource-claim-controller";
+/// ClusterRole / ClusterRoleBinding name for the DRA ResourceClaim lifecycle controller.
+pub const ROLE_RESOURCE_CLAIM_CONTROLLER: &str = "system:controller:resource-claim-controller";
 
 /// Username of the in-process RBAC snapshot syncer.
 pub const USER_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
@@ -473,6 +531,12 @@ pub fn garbage_collector_identity() -> Identity {
 #[must_use]
 pub fn namespace_controller_identity() -> Identity {
     Identity::new(USER_NAMESPACE_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process DRA ResourceClaim lifecycle controller.
+#[must_use]
+pub fn resourceclaim_controller_identity() -> Identity {
+    Identity::new(USER_RESOURCE_CLAIM_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -590,6 +654,101 @@ pub fn sa_controller_cluster_role() -> ClusterRole {
 #[must_use]
 pub fn sa_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_SA_CONTROLLER, USER_SA_CONTROLLER)
+}
+
+/// Returns the narrow `ClusterRole` for the in-process DRA ResourceClaim
+/// lifecycle controller (upstream `system:controller:resource-claim-controller`
+/// plus read-only watch of `resourceclaimtemplates`).
+#[must_use]
+pub fn resourceclaim_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_RESOURCE_CLAIM_CONTROLLER),
+        rules: Some(vec![
+            PolicyRule {
+                verbs: Some(vec![
+                    "get".to_owned(),
+                    "list".to_owned(),
+                    "watch".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec!["pods".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec!["update".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["pods/finalizers".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec!["patch".to_owned(), "update".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["pods/status".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "delete".to_owned(),
+                    "get".to_owned(),
+                    "list".to_owned(),
+                    "patch".to_owned(),
+                    "update".to_owned(),
+                    "watch".to_owned(),
+                ]),
+                api_groups: vec!["resource.k8s.io".to_owned()],
+                resources: vec!["resourceclaims".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec!["patch".to_owned(), "update".to_owned()]),
+                api_groups: vec!["resource.k8s.io".to_owned()],
+                resources: vec![
+                    "resourceclaims/binding".to_owned(),
+                    "resourceclaims/status".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "get".to_owned(),
+                    "list".to_owned(),
+                    "watch".to_owned(),
+                ]),
+                api_groups: vec!["resource.k8s.io".to_owned()],
+                resources: vec!["resourceclaimtemplates".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "patch".to_owned(),
+                    "update".to_owned(),
+                ]),
+                api_groups: vec![String::new(), "events.k8s.io".to_owned()],
+                resources: vec!["events".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Returns the `ClusterRoleBinding` binding `User("system:controller:resource-claim-controller")`.
+#[must_use]
+pub fn resourceclaim_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        ROLE_RESOURCE_CLAIM_CONTROLLER,
+        USER_RESOURCE_CLAIM_CONTROLLER,
+    )
 }
 
 /// Returns the read-only `ClusterRole` for the live RBAC snapshot syncer:
@@ -1300,6 +1459,7 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     }
     roles.push(node_controller_cluster_role());
     roles.push(sa_controller_cluster_role());
+    roles.push(resourceclaim_controller_cluster_role());
     roles.push(rbac_syncer_cluster_role());
     roles.push(bootstrap_cluster_role());
     roles
@@ -1364,6 +1524,7 @@ pub fn bootstrap_cluster_role_bindings_for_mode(
     }
     bindings.push(node_controller_cluster_role_binding());
     bindings.push(sa_controller_cluster_role_binding());
+    bindings.push(resourceclaim_controller_cluster_role_binding());
     bindings.push(rbac_syncer_cluster_role_binding());
     bindings.push(bootstrap_cluster_role_binding());
     bindings.push(apiserver_kubelet_client_cluster_role_binding());

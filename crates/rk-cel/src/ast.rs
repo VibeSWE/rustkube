@@ -58,6 +58,31 @@ pub(crate) enum CompKind {
     MapFilter,
 }
 
+/// Two-variable CEL comprehension macro kind (`ext.TwoVarComprehensions`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum CompKind2 {
+    All,
+    Exists,
+    ExistsOne,
+    TransformList,
+    TransformListFilter,
+    TransformMap,
+    TransformMapFilter,
+    TransformMapEntry,
+    TransformMapEntryFilter,
+}
+
+/// Side-table payload for [`Expr::Comprehension2`], keeping `size_of::<Expr>() <= 24`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct TwoVarComp {
+    pub(crate) iter_range: ExprId,
+    pub(crate) iter_var1: u32,
+    pub(crate) iter_var2: u32,
+    pub(crate) kind: CompKind2,
+    pub(crate) filter: ExprId,
+    pub(crate) body: ExprId,
+}
+
 /// Packed flag bits for [`Expr::Select`].
 pub(crate) const SELECT_TEST_ONLY: u8 = 1 << 0;
 pub(crate) const SELECT_OPTIONAL: u8 = 1 << 1;
@@ -127,6 +152,16 @@ pub(crate) enum Expr {
         filter: ExprId,
         body: ExprId,
     },
+    /// Expanded two-variable CEL comprehension macro (`all`, `exists`, `exists_one`,
+    /// `transformList`, `transformMap`, `transformMapEntry`): index into
+    /// `ExprArena::two_var_comps`.
+    Comprehension2(u32),
+    /// Lazy lexical binding `cel.bind(var, init, body)` (also used by `sortBy`).
+    Bind {
+        var: u32,
+        init: ExprId,
+        body: ExprId,
+    },
 }
 
 const _: () = assert!(core::mem::size_of::<Expr>() <= 24);
@@ -146,6 +181,8 @@ pub(crate) struct ExprArena {
     pub(crate) map_entries: Vec<MapEntryExpr>,
     pub(crate) strings: Vec<String>,
     pub(crate) bytes: Vec<Vec<u8>>,
+    /// Side-table payloads for [`Expr::Comprehension2`].
+    pub(crate) two_var_comps: Vec<TwoVarComp>,
     pub(crate) root: ExprId,
 }
 
@@ -157,8 +194,25 @@ impl ExprArena {
             map_entries: Vec::new(),
             strings: Vec::with_capacity(8),
             bytes: Vec::new(),
+            two_var_comps: Vec::new(),
             root: NO_EXPR,
         }
+    }
+
+    pub(crate) fn push_two_var_comp(&mut self, comp: TwoVarComp) -> Result<u32, CelError> {
+        let id = u32::try_from(self.two_var_comps.len()).map_err(|_err| {
+            err_cold(
+                CelErrorKind::DepthLimitExceeded,
+                "two-var comp pool overflow",
+            )
+        })?;
+        self.two_var_comps.push(comp);
+        Ok(id)
+    }
+
+    #[inline]
+    pub(crate) fn two_var_comp(&self, idx: u32) -> Option<TwoVarComp> {
+        self.two_var_comps.get(idx as usize).copied()
     }
 
     pub(crate) fn push_node(&mut self, expr: Expr, max_nodes: usize) -> Result<ExprId, CelError> {
@@ -351,6 +405,23 @@ impl ExprArena {
                     if filter.is_present() {
                         self.collect_selected_fields(filter, ident, d, out);
                     }
+                    self.collect_selected_fields(body, ident, d, out);
+                }
+            }
+            Expr::Comprehension2(idx) => {
+                if let Some(c) = self.two_var_comp(idx) {
+                    self.collect_selected_fields(c.iter_range, ident, d, out);
+                    if self.str_at(c.iter_var1) != ident && self.str_at(c.iter_var2) != ident {
+                        if c.filter.is_present() {
+                            self.collect_selected_fields(c.filter, ident, d, out);
+                        }
+                        self.collect_selected_fields(c.body, ident, d, out);
+                    }
+                }
+            }
+            Expr::Bind { var, init, body } => {
+                self.collect_selected_fields(init, ident, d, out);
+                if self.str_at(var) != ident {
                     self.collect_selected_fields(body, ident, d, out);
                 }
             }

@@ -90,6 +90,19 @@ pub enum ResourceId {
     /// `apiregistration.k8s.io/v1` `apiservices` (opt-in: served only by a
     /// pipeline built with the aggregation layer enabled, never in [`ALL`]).
     ApiServices,
+    /// `resource.k8s.io/v1` `deviceclasses` (opt-in: served only when dynamic
+    /// resource allocation is enabled, never in [`ALL`]).
+    DeviceClasses,
+    /// `resource.k8s.io/v1` `resourceclaims` (opt-in: served only by a
+    /// pipeline built with dynamic resource allocation enabled, never in
+    /// [`ALL`]).
+    ResourceClaims,
+    /// `resource.k8s.io/v1` `resourceclaimtemplates` (opt-in: served only when
+    /// dynamic resource allocation is enabled, never in [`ALL`]).
+    ResourceClaimTemplates,
+    /// `resource.k8s.io/v1` `resourceslices` (opt-in: served only when dynamic
+    /// resource allocation is enabled, never in [`ALL`]).
+    ResourceSlices,
 }
 
 const _: () = assert!(core::mem::size_of::<ResourceId>() == 1);
@@ -160,6 +173,7 @@ impl ResourceDef {
             ("node.k8s.io", _) => "node.k8s.io/v1",
             ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
             ("apiregistration.k8s.io", _) => "apiregistration.k8s.io/v1",
+            ("resource.k8s.io", _) => "resource.k8s.io/v1",
             _ => "",
         }
     }
@@ -474,6 +488,33 @@ def!(APISERVICES, ApiServices, "apiregistration.k8s.io", "v1", "apiservices", "a
     prefix = "/registry/apiregistration.k8s.io/apiservices/", sub = SUB_STATUS, gen = false,
     ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
 
+// ---- resource.k8s.io/v1 (opt-in) -------------------------------------------
+// Upstream `pkg/registry/resource/*`: `deviceclasses`, `resourceclaims`
+// (`/status` carries allocation and `reservedFor`), `resourceclaimtemplates`
+// and `resourceslices`. The `deviceclass` and `resourceslice` strategies
+// maintain `metadata.generation` (1 on create, `+1` per spec change); the
+// claim and template strategies do not. `resourceslices` select on the
+// field labels of `resourceslice.toSelectableFields` (the upstream
+// ResourceSlice controller lists and watches by `spec.driver`).
+def!(DEVICECLASSES, DeviceClasses, "resource.k8s.io", "v1", "deviceclasses",
+    "deviceclass", "DeviceClass", "DeviceClassList", ns = false,
+    prefix = "/registry/deviceclasses/", sub = 0, gen = true, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(RESOURCECLAIMS, ResourceClaims, "resource.k8s.io", "v1", "resourceclaims",
+    "resourceclaim", "ResourceClaim", "ResourceClaimList", ns = true,
+    prefix = "/registry/resourceclaims/", sub = SUB_STATUS, gen = false, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(RESOURCECLAIMTEMPLATES, ResourceClaimTemplates, "resource.k8s.io", "v1",
+    "resourceclaimtemplates", "resourceclaimtemplate", "ResourceClaimTemplate",
+    "ResourceClaimTemplateList", ns = true,
+    prefix = "/registry/resourceclaimtemplates/", sub = 0, gen = false, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(RESOURCESLICES, ResourceSlices, "resource.k8s.io", "v1", "resourceslices",
+    "resourceslice", "ResourceSlice", "ResourceSliceList", ns = false,
+    prefix = "/registry/resourceslices/", sub = 0, gen = true, ret = false,
+    cou = false, uu = true, ttl = 0, short = [],
+    fields = ["spec.nodeName", "spec.driver", "spec.pool.name"]);
+
 /// Every registered resource in discovery order.
 pub static ALL: [&ResourceDef; 44] = [
     &PODS,
@@ -558,6 +599,32 @@ pub fn lookup_with(
     crds: bool,
 ) -> Option<&'static ResourceDef> {
     lookup_opt(group, version, resource, crds, false)
+}
+
+/// [`lookup_opt`] plus the opt-in `resource.k8s.io/v1` kinds when
+/// `dynamic_resources`.
+#[must_use]
+pub fn lookup_served(
+    group: &str,
+    version: &str,
+    resource: &str,
+    crds: bool,
+    aggregation: bool,
+    dynamic_resources: bool,
+) -> Option<&'static ResourceDef> {
+    lookup_opt(group, version, resource, crds, aggregation).or_else(|| {
+        if !dynamic_resources {
+            return None;
+        }
+        const DRA: [&ResourceDef; 4] = [
+            &DEVICECLASSES,
+            &RESOURCECLAIMS,
+            &RESOURCECLAIMTEMPLATES,
+            &RESOURCESLICES,
+        ];
+        DRA.into_iter()
+            .find(|d| d.group == group && d.version == version && d.resource == resource)
+    })
 }
 
 /// [`lookup`] plus the opt-in [`CUSTOMRESOURCEDEFINITIONS`] when `crds` and
@@ -785,6 +852,22 @@ macro_rules! with_kind {
             }
             __Rid::ApiServices => {
                 type $K = $crate::kind::types::APIService;
+                $body
+            }
+            __Rid::DeviceClasses => {
+                type $K = $crate::kind::types::DeviceClass;
+                $body
+            }
+            __Rid::ResourceClaims => {
+                type $K = $crate::kind::types::ResourceClaim;
+                $body
+            }
+            __Rid::ResourceClaimTemplates => {
+                type $K = $crate::kind::types::ResourceClaimTemplate;
+                $body
+            }
+            __Rid::ResourceSlices => {
+                type $K = $crate::kind::types::ResourceSlice;
                 $body
             }
         }

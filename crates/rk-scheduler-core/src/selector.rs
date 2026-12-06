@@ -307,6 +307,78 @@ impl NodeTerm {
     }
 }
 
+/// Evaluates uncompiled [`NodeSelectorTermInput`]s (OR across terms, AND within
+/// a term) against an interned node without mutating `interner`.
+///
+/// An empty term matches nothing (matching upstream `nodeaffinity.NewNodeSelector`),
+/// and an empty `terms` slice matches nothing.
+#[must_use]
+pub fn matches_node_selector_terms(
+    terms: &[NodeSelectorTermInput],
+    labels: &Labels,
+    node_name: Sym,
+    interner: &Interner,
+) -> bool {
+    let node_name_str = interner.resolve(node_name);
+    terms.iter().any(|t| {
+        if t.match_expressions.is_empty() && t.match_fields.is_empty() {
+            return false;
+        }
+        let exprs_ok = t
+            .match_expressions
+            .iter()
+            .all(|r| matches_raw_label_req(r, labels, interner));
+        if !exprs_ok {
+            return false;
+        }
+        t.match_fields.iter().all(|f| {
+            if f.key != "metadata.name" || f.values.is_empty() {
+                return false;
+            }
+            let found = f.values.iter().any(|v| v == node_name_str);
+            match f.operator.as_str() {
+                "In" => found,
+                "NotIn" => !found,
+                _ => false,
+            }
+        })
+    })
+}
+
+fn matches_raw_label_req(req: &RequirementInput, labels: &Labels, interner: &Interner) -> bool {
+    let label_val = interner
+        .get(&req.key)
+        .and_then(|k| labels.get(k))
+        .map(|v| interner.resolve(v));
+    match req.operator.as_str() {
+        "In" | "=" | "==" => {
+            !req.values.is_empty() && label_val.is_some_and(|v| req.values.iter().any(|x| x == v))
+        }
+        "NotIn" | "!=" => {
+            !req.values.is_empty() && label_val.is_none_or(|v| req.values.iter().all(|x| x != v))
+        }
+        "Exists" => req.values.is_empty() && label_val.is_some(),
+        "DoesNotExist" => req.values.is_empty() && label_val.is_none(),
+        "Gt" | "Lt" => {
+            let [only] = req.values.as_slice() else {
+                return false;
+            };
+            let Some(rhs) = crate::intern::parse_go_int64(only) else {
+                return false;
+            };
+            let Some(lhs) = label_val.and_then(crate::intern::parse_go_int64) else {
+                return false;
+            };
+            if req.operator == "Gt" {
+                lhs > rhs
+            } else {
+                lhs < rhs
+            }
+        }
+        _ => false,
+    }
+}
+
 /// `fwk.AffinityTerm` (namespaces resolved, selectors compiled).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AffinityTerm {

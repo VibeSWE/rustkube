@@ -447,6 +447,65 @@ impl ResourceRegistry {
         self.inner.publish_generation(next_gen);
     }
 
+    /// Replaces the full resource list from a served discovery snapshot,
+    /// firing registration/change hooks for any newly added, changed, or
+    /// removed resources and bumping the generation only when the list
+    /// actually changed.
+    pub fn sync_resources(&self, resources: Vec<ResourceInfo>) -> bool {
+        let mut deduped: Vec<ResourceInfo> = Vec::with_capacity(resources.len());
+        for info in resources {
+            if let Some(pos) = deduped.iter().position(|r| r.gvr == info.gvr) {
+                deduped.remove(pos);
+            }
+            deduped.push(info);
+        }
+        let next_gen = {
+            let mut st = self
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let old_entries = core::mem::take(&mut st.resources);
+            let mut kept_ids = std::collections::BTreeSet::new();
+            let mut next = Vec::with_capacity(deduped.len());
+            let mut added = Vec::new();
+            for info in deduped {
+                if let Some(existing) = old_entries.iter().find(|e| e.info == info) {
+                    kept_ids.insert(existing.id);
+                    next.push(existing.clone());
+                } else {
+                    let id = st.alloc_entry_id();
+                    added.push((id, info.clone()));
+                    next.push(ResourceEntry { id, info });
+                }
+            }
+            let removed: Vec<(u64, ResourceInfo)> = old_entries
+                .into_iter()
+                .filter(|e| !kept_ids.contains(&e.id))
+                .map(|e| (e.id, e.info))
+                .collect();
+            st.resources = next;
+            let changed = !added.is_empty() || !removed.is_empty();
+            changed.then(|| {
+                st.prune_hooks();
+                for (_, info) in &added {
+                    st.notify_register(info);
+                }
+                st.notify_change(&added, &removed);
+                self.inner
+                    .generation_counter
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    .wrapping_add(1)
+            })
+        };
+        if let Some(next_gen) = next_gen {
+            self.inner.publish_generation(next_gen);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Installs `hook`, run synchronously by every later
     /// [`Self::register`] (under the registry write lock, so `hook` must not
     /// call back into this registry) for as long as the returned guard

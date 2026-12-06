@@ -56,6 +56,7 @@ pub mod catalog;
 pub mod compaction;
 pub(crate) mod crd;
 pub mod discovery;
+pub mod dra;
 pub mod error;
 pub mod fence;
 pub mod httpcache;

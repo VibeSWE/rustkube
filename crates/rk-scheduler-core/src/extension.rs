@@ -64,6 +64,60 @@ pub trait NodeExtension {
     /// Filter verdict for `node` (`name` is its node name).
     fn filter(&mut self, node: NodeId, name: &str) -> ExtVerdict;
 
+    /// Filter verdict for `node` during preemption simulation when the pods
+    /// with UIDs in `removed_pod_uids` are hypothetically removed from `node`.
+    ///
+    /// Default implementation delegates to [`Self::filter`]; plugins whose
+    /// feasibility depends on pods occupying resources on the node (e.g. CSI
+    /// volume limits) override this to account for resources freed by
+    /// `removed_pod_uids`.
+    fn filter_without_pods(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        _removed_pod_uids: &[&str],
+    ) -> ExtVerdict {
+        self.filter(node, name)
+    }
+
+    /// Late-stage Filter verdict evaluated AFTER `PodTopologySpread` and
+    /// `InterPodAffinity` (upstream default-profile position of
+    /// `DynamicResources`, immediately before `DefaultPreemption`).
+    #[inline]
+    fn filter_late(&mut self, _node: NodeId, _name: &str) -> ExtVerdict {
+        ExtVerdict::PASS
+    }
+
+    /// Late-stage Filter verdict during preemption simulation when
+    /// `removed_pod_uids` are hypothetically removed from `node`.
+    ///
+    /// Default delegates to [`Self::filter_late`] (`DynamicResources` never
+    /// frees devices when pods are hypothetically removed).
+    #[inline]
+    fn filter_late_without_pods(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        _removed_pod_uids: &[&str],
+    ) -> ExtVerdict {
+        self.filter_late(node, name)
+    }
+
+    /// `true` when scalar resource `name` is backed by a DRA `DeviceClass`
+    /// mapping (explicit `spec.extendedResourceName` or implicit
+    /// `deviceclass.resource.kubernetes.io/<class>`) and should be delegated
+    /// from `NodeResourcesFit` to `DynamicResources` when the node has zero
+    /// allocatable for it (upstream `shouldDelegateResourceToDRA`).
+    #[inline]
+    fn is_dra_extended_resource(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Called once before [`Self::score`] with every feasible node's
+    /// [`NodeId::index`] (so a plugin can normalize its raw scores across the
+    /// feasible set, like upstream `NormalizeScore`).
+    fn prepare_score(&mut self, _feasible_node_indices: &[u32]) {}
+
     /// Weighted score contribution for a feasible `node`.
     fn score(&mut self, _node: NodeId, _name: &str) -> i64 {
         0

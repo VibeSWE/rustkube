@@ -1265,6 +1265,7 @@ impl Call<'_, '_> {
             identity: self.req.identity,
             dry_run: self.info.query.dry_run(),
             tracking: Tracking::Update(&self.manager),
+            patch: self.verb == Verb::Patch,
         }
     }
 }
@@ -1380,12 +1381,13 @@ where
         .flatten()
         {
             ns
-        } else if let Some(def) = registry::lookup_opt(
+        } else if let Some(def) = registry::lookup_served(
             info.api_group,
             info.api_version,
             info.resource,
             self.crds.is_some(),
             self.aggregation.is_some(),
+            self.dynamic_resources,
         ) {
             def.namespaced
         } else if self.serves_builtin_metrics_resource(
@@ -1744,12 +1746,13 @@ where
                 return Ok(reply);
             }
         }
-        let Some(def) = registry::lookup_opt(
+        let Some(def) = registry::lookup_served(
             info.api_group,
             info.api_version,
             info.resource,
             self.crds.is_some(),
             self.aggregation.is_some(),
+            self.dynamic_resources,
         ) else {
             if self.serves_builtin_metrics_resource(info.api_group, info.api_version, info.resource)
             {

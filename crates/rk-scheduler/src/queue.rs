@@ -141,8 +141,18 @@ impl ClusterEvent {
     pub const CSI_CAPACITY_CHANGE: Self = Self(1 << 15);
     /// `VolumeAttachment/Delete`: a CSI attach slot on the node was freed.
     pub const VOLUME_ATTACHMENT_DELETE: Self = Self(1 << 16);
+    /// `ResourceSlice/Add|Update|Delete`: DRA device pools changed.
+    pub const RESOURCE_SLICE_CHANGE: Self = Self(1 << 17);
+    /// `DeviceClass/Add|Update`: DRA device class selectors changed.
+    pub const DEVICE_CLASS_CHANGE: Self = Self(1 << 18);
+    /// `ResourceClaim/Add|Update|Delete`: DRA claim allocation or reservation changed.
+    pub const RESOURCE_CLAIM_CHANGE: Self = Self(1 << 19);
+    /// `ResourceClaimTemplate/Add|Update`: DRA claim template changed.
+    pub const RESOURCE_CLAIM_TEMPLATE_CHANGE: Self = Self(1 << 20);
+    /// `PodDisruptionBudget/Add|Update|Delete`: PDB disruption budget changed.
+    pub const PDB_CHANGE: Self = Self(1 << 21);
     /// Every event (`UnschedulableTimeout` / explicit flush).
-    pub const ALL: Self = Self((1 << 17) - 1);
+    pub const ALL: Self = Self((1 << 22) - 1);
 
     /// Union.
     #[must_use]
@@ -192,6 +202,7 @@ pub const fn plugin_interest(plugin: Plugin) -> ClusterEvent {
                 | ClusterEvent::POD_UPDATE.0
                 | ClusterEvent::POD_DELETE.0
                 | ClusterEvent::NOMINATED_POD_REMOVED.0
+                | ClusterEvent::DEVICE_CLASS_CHANGE.0
         }
         Plugin::PodTopologySpread => {
             ClusterEvent::NODE_ADD.0
@@ -237,6 +248,17 @@ pub const fn plugin_interest(plugin: Plugin) -> ClusterEvent {
                 | ClusterEvent::PV_CHANGE.0
                 | ClusterEvent::CSI_NODE_CHANGE.0
                 | ClusterEvent::VOLUME_ATTACHMENT_DELETE.0
+        }
+        // `dynamicresources.EventsToRegister`.
+        Plugin::DynamicResources => {
+            ClusterEvent::NODE_ADD.0
+                | ClusterEvent::NODE_LABEL.0
+                | ClusterEvent::POD_DELETE.0
+                | ClusterEvent::NOMINATED_POD_REMOVED.0
+                | ClusterEvent::RESOURCE_SLICE_CHANGE.0
+                | ClusterEvent::DEVICE_CLASS_CHANGE.0
+                | ClusterEvent::RESOURCE_CLAIM_CHANGE.0
+                | ClusterEvent::RESOURCE_CLAIM_TEMPLATE_CHANGE.0
         }
     };
     ClusterEvent(e)
@@ -673,6 +695,35 @@ impl<K: Clock> SchedulingQueue<K> {
         self.unschedulable.insert(key);
     }
 
+    /// The cycle for `key` did not run: the pod waits for something that is
+    /// not a scheduling failure (e.g. DRA start-up fencing). It is parked in
+    /// `unschedulableQ` under `plugins` like [`Self::done_unschedulable`],
+    /// but the attempt is not counted — the event that ends the wait
+    /// re-activates it without a backoff penalty — and a relevant event
+    /// that arrived while it was in flight puts it straight back into
+    /// `activeQ`.
+    pub fn done_waiting(&mut self, key: &str, plugins: PluginSet) {
+        let Some((k, p)) = self.pods.get_key_value(key) else {
+            return;
+        };
+        let key = Arc::clone(k);
+        let retry = p.dirty || self.move_request_cycle >= p.cycle;
+        let now = self.clock.now();
+        if let Some(p) = self.pods.get_mut(&key) {
+            p.attempts = p.attempts.saturating_sub(1);
+            if !retry {
+                p.location = QueueLocation::Unschedulable;
+                p.unschedulable_plugins = plugins;
+                p.timestamp = now;
+            }
+        }
+        if retry {
+            self.push_active(&key);
+        } else {
+            self.unschedulable.insert(key);
+        }
+    }
+
     /// The pod was assumed and its async bind started.
     pub fn binding(&mut self, key: &str) {
         if let Some(p) = self.pods.get_mut(key) {
@@ -714,6 +765,31 @@ impl<K: Clock> SchedulingQueue<K> {
         }
         self.stats.moved_by_events += matching.len() as u64;
         matching.len()
+    }
+
+    /// Upstream `Activate`: moves `key` from `unschedulableQ` / `backoffQ`
+    /// straight to `activeQ` (e.g. a lower-priority pod whose nomination a
+    /// preemption cleared). In-flight / binding / active pods are untouched
+    /// (an in-flight pod is marked dirty so it retries promptly). Returns
+    /// `true` when it moved.
+    pub fn activate(&mut self, key: &str) -> bool {
+        let Some((k, p)) = self.pods.get_key_value(key) else {
+            return false;
+        };
+        let key = Arc::clone(k);
+        match p.location {
+            QueueLocation::Unschedulable | QueueLocation::Backoff => {
+                self.push_active(&key);
+                true
+            }
+            QueueLocation::InFlight => {
+                if let Some(p) = self.pods.get_mut(&key) {
+                    p.dirty = true;
+                }
+                false
+            }
+            QueueLocation::Active | QueueLocation::Binding => false,
+        }
     }
 
     /// Explicit `flushUnschedulablePodsLeftover` equivalent: moves every

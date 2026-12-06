@@ -43,6 +43,10 @@ pub enum CelStringFormat {
 const OBJ_FLAG_PRESERVE_UNKNOWN: u8 = 1 << 0;
 const OBJ_FLAG_EMBEDDED_RESOURCE: u8 = 1 << 1;
 const OBJ_FLAG_NULLABLE: u8 = 1 << 2;
+/// When set, indexing/selecting an absent key on this object returns an empty
+/// map `{}` instead of a missing-key error (Kubernetes DRA `device.attributes`
+/// / `device.capacity` domain lookup semantics).
+const OBJ_FLAG_DEFAULT_EMPTY_MAP: u8 = 1 << 3;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct ListMapKeys(Vec<String>);
@@ -246,6 +250,21 @@ impl ObjectSchema {
         self
     }
 
+    /// When enabled, looking up an absent key on this object returns an empty
+    /// map `{}` (Kubernetes DRA domain-map semantics for `device.attributes`
+    /// and `device.capacity`). As upstream, this applies to field selection,
+    /// indexing, optional selection and the `has(m.key)` presence test (which
+    /// is therefore always `true`); `key in m` still tests real membership.
+    #[must_use]
+    pub fn with_default_empty_map(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.flags |= OBJ_FLAG_DEFAULT_EMPTY_MAP;
+        } else {
+            self.flags &= !OBJ_FLAG_DEFAULT_EMPTY_MAP;
+        }
+        self
+    }
+
     /// Sets typed `additionalProperties`.
     #[must_use]
     pub fn with_additional_properties(mut self, val_ty: CelType) -> Self {
@@ -379,6 +398,12 @@ impl ObjectSchema {
         (self.flags & OBJ_FLAG_NULLABLE) != 0
     }
 
+    /// Returns `true` if absent keys default to an empty map `{}`.
+    #[must_use]
+    pub const fn is_default_empty_map(&self) -> bool {
+        (self.flags & OBJ_FLAG_DEFAULT_EMPTY_MAP) != 0
+    }
+
     /// Returns the `maxProperties` bound (`None` when unbounded).
     #[must_use]
     pub const fn max_properties(&self) -> Option<u64> {
@@ -422,6 +447,8 @@ pub enum CelType {
     Timestamp,
     /// Kubernetes `resource.Quantity` (`rk_api_meta::Quantity`).
     Quantity,
+    /// Kubernetes CEL `Semver` (`semver(s)`; DRA `DeviceAttribute.version`).
+    Semver,
     /// Kubernetes CEL `URL` object (`url(s)`).
     Url,
     /// Kubernetes CEL `IP` address (`ip(s)`).
@@ -613,6 +640,7 @@ impl CelType {
             Self::Duration => h.byte(8),
             Self::Timestamp => h.byte(9),
             Self::Quantity => h.byte(10),
+            Self::Semver => h.byte(30),
             Self::Url => h.byte(11),
             Self::Ip => h.byte(12),
             Self::Cidr => h.byte(13),
@@ -700,6 +728,7 @@ impl fmt::Display for CelType {
             Self::Duration => f.write_str("google.protobuf.Duration"),
             Self::Timestamp => f.write_str("google.protobuf.Timestamp"),
             Self::Quantity => f.write_str("kubernetes.Quantity"),
+            Self::Semver => f.write_str("kubernetes.Semver"),
             Self::Url => f.write_str("kubernetes.URL"),
             Self::Ip => f.write_str("kubernetes.IP"),
             Self::Cidr => f.write_str("kubernetes.CIDR"),

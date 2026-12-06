@@ -10,10 +10,11 @@ use rk_api_core::core_v1::{
     TopologySpreadConstraint,
 };
 use rk_api_meta::{LabelSelector, Quantity};
+use rk_api_policy::PodDisruptionBudget;
 use rk_scheduler_core::{
-    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput,
-    PodAffinityInput, PodAffinityTermInput, PodInput, RequirementInput, ResourceList, TaintInput,
-    TolerationInput, TopologySpreadInput,
+    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
+    PodAffinityInput, PodAffinityTermInput, PodInput, PreemptionPolicy, RequirementInput,
+    ResourceList, TaintInput, TolerationInput, TopologySpreadInput,
 };
 
 /// `v1.DefaultSchedulerName`.
@@ -156,7 +157,7 @@ pub(crate) fn label_selector(sel: Option<&LabelSelector>) -> Option<LabelSelecto
     })
 }
 
-fn node_term(t: &NodeSelectorTerm) -> NodeSelectorTermInput {
+pub(crate) fn node_term(t: &NodeSelectorTerm) -> NodeSelectorTermInput {
     NodeSelectorTermInput {
         match_expressions: t
             .match_expressions
@@ -223,8 +224,22 @@ pub fn pod_to_input(pod: &Pod) -> PodInput {
     input.uid.clone_from(&meta.uid);
     input.labels = pairs(meta.labels.as_ref());
     input.terminating = meta.deletion_timestamp.is_some();
+    input.preempted_by_scheduler = pod.status.conditions.iter().any(|c| {
+        c.type_ == "DisruptionTarget" && c.status == "True" && c.reason == "PreemptionByScheduler"
+    });
+    input.mirror = meta
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key("kubernetes.io/config.mirror"));
     input.node_name.clone_from(&spec.node_name);
     input.priority = spec.priority.unwrap_or(0);
+    input.preemption_policy = PreemptionPolicy::parse(spec.preemption_policy.as_deref());
+    input.start_time_secs = pod
+        .status
+        .start_time
+        .as_ref()
+        .filter(|t| !t.is_zero())
+        .map(rk_api_meta::Time::unix_seconds);
     input
         .nominated_node_name
         .clone_from(&pod.status.nominated_node_name);
@@ -344,4 +359,22 @@ pub fn node_to_input(node: &Node) -> NodeInput {
 #[must_use]
 pub fn namespace_labels(ns: &rk_api_core::Namespace) -> Vec<(String, String)> {
     pairs(ns.metadata.labels.as_ref())
+}
+
+/// Translates a `policy/v1` `PodDisruptionBudget` into the kernel's [`PdbInput`].
+#[must_use]
+pub fn pdb_to_input(pdb: &PodDisruptionBudget) -> PdbInput {
+    PdbInput {
+        namespace: pdb.metadata.namespace.clone(),
+        name: pdb.metadata.name.clone(),
+        uid: pdb.metadata.uid.clone(),
+        selector: label_selector(pdb.spec.selector.as_deref()),
+        disruptions_allowed: pdb.status.disruptions_allowed,
+        disrupted_pods: pdb
+            .status
+            .disrupted_pods
+            .as_ref()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default(),
+    }
 }

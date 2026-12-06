@@ -206,6 +206,11 @@ pub fn unmanaged_pods_message(unmanaged: &[String]) -> String {
     msg
 }
 
+/// Callback invoked on a [`ResourceRegistry::lookup_kind`] cache miss when
+/// resolving a Pod controller's `/scale` subresource (e.g. a newly installed
+/// CRD).
+pub type DiscoveryRefresh = Arc<dyn Fn(&ResourceRegistry) + Send + Sync>;
+
 /// Disruption reconciler.
 pub struct DisruptionController<C, S> {
     ctx: ControllerContext<C, S>,
@@ -216,6 +221,7 @@ pub struct DisruptionController<C, S> {
     sts_lister: Lister<Kube<StatefulSet>>,
     rc_lister: Lister<Kube<ReplicationController>>,
     registry: ResourceRegistry,
+    discovery_refresh: Option<DiscoveryRefresh>,
     timer: DeadlineTimer<ObjectKey>,
     deletion_timeout: Duration,
     scale_recheck: Duration,
@@ -291,6 +297,7 @@ where
             sts_lister: inf.statefulsets.lister(),
             rc_lister: inf.replication_controllers.lister(),
             registry: ResourceRegistry::builtin(),
+            discovery_refresh: None,
             timer,
             deletion_timeout: DEFAULT_DELETION_TIMEOUT,
             scale_recheck: GENERIC_SCALE_RECHECK,
@@ -309,6 +316,14 @@ where
     #[must_use]
     pub fn with_registry(mut self, registry: ResourceRegistry) -> Self {
         self.registry = registry;
+        self
+    }
+
+    /// Installs a callback invoked on a [`ResourceRegistry::lookup_kind`] cache
+    /// miss so newly served custom `/scale` owners are discovered immediately.
+    #[must_use]
+    pub fn with_discovery_refresh(mut self, refresh: DiscoveryRefresh) -> Self {
+        self.discovery_refresh = Some(refresh);
         self
     }
 
@@ -399,8 +414,19 @@ where
         ns: &str,
         cref: &OwnerReference,
     ) -> Result<Option<(String, i32)>, String> {
-        let Some(info) = self.registry.lookup_kind(&cref.api_version, &cref.kind) else {
-            return Ok(None);
+        let info = match self.registry.lookup_kind(&cref.api_version, &cref.kind) {
+            Some(info) => info,
+            None => {
+                if let Some(refresh) = &self.discovery_refresh {
+                    refresh(&self.registry);
+                } else if self.registry.has_discovery_source() {
+                    let _refreshed = self.registry.refresh().await;
+                }
+                let Some(info) = self.registry.lookup_kind(&cref.api_version, &cref.kind) else {
+                    return Ok(None);
+                };
+                info
+            }
         };
         let target = ObjectRef::new(
             info.gvr,

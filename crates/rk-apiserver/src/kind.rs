@@ -15,14 +15,16 @@
 //!   printing.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rk_admission::AdmissionObject;
 use rk_api_meta::schema::Message;
 use rk_api_meta::validation::{
-    ErrorList, FieldError, FieldPath, name_is_dns_subdomain, validate_object_meta,
-    validate_object_meta_update,
+    BadValue, ErrorList, FieldError, FieldPath, invalid_each, is_dns1123_subdomain,
+    is_qualified_name, is_valid_label_value, name_is_dns_subdomain, validate_annotations,
+    validate_dns1123_label, validate_dns1123_subdomain, validate_label_name, validate_labels,
+    validate_object_meta, validate_object_meta_update,
 };
 use rk_api_meta::{ListMeta, ObjectMeta, Quantity, Table, TypeMeta};
 use rk_wire::{TableOptions, WireError};
@@ -50,6 +52,7 @@ pub mod types {
     pub use rk_api_node::RuntimeClass;
     pub use rk_api_policy::PodDisruptionBudget;
     pub use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
+    pub use rk_api_resource::{DeviceClass, ResourceClaim, ResourceClaimTemplate, ResourceSlice};
     pub use rk_api_scheduling::PriorityClass;
     pub use rk_api_storage::{
         CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment,
@@ -164,6 +167,15 @@ pub trait ApiKind:
     /// subresource, else `All`). E.g. CSR resets both `spec` and `status`
     /// (`pkg/registry/certificates/certificates/strategy.go:55-68`).
     const MAIN_RESET: Option<&'static [&'static [&'static str]]> = None;
+
+    /// Scheme defaulting of a **request** object that depends on the request
+    /// time (run right after [`Self::convert_incoming`], before field
+    /// tracking, on CREATE and UPDATE), together with the
+    /// [`Self::apply_defaults`] an in-process caller's typed object has not
+    /// seen yet: `resource.k8s.io` requests are validated as defaulted, and
+    /// a `ResourceSlice` device taint without `timeAdded` gets the request
+    /// time.
+    fn default_incoming(&mut self, _now: rk_api_meta::Time) {}
 
     /// The `/status` strategy's reset fields (`GetResetFields`):
     ///
@@ -296,6 +308,13 @@ pub trait ApiKind:
 
     /// The RBAC view of this object (RBAC kinds only).
     fn rbac(&self) -> Option<RbacObject<'_>> {
+        None
+    }
+
+    /// The `resource.k8s.io` view of this object, for the strategy checks
+    /// that read the namespace or consult the authorizer (`ResourceClaim`
+    /// and `ResourceClaimTemplate` only).
+    fn dra(&self) -> Option<crate::dra::DraObject<'_>> {
         None
     }
 
@@ -740,12 +759,13 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
         &["metadata", "ownerReferences"],
     ]);
 
-    /// `ValidatePodStatusUpdate`: generic `ValidateObjectMetaUpdate` plus
+    /// `ValidatePodStatusUpdate`: generic `ValidateObjectMetaUpdate`,
     /// Pod-specific annotation update validation (`pod-deletion-cost` with
     /// `pkg/api/pod/util.go:498` compatibility for pre-existing invalid values,
-    /// mirror-pod and legacy AppArmor annotation immutability) and rejection
-    /// of terminal-to-active phase transitions (`Succeeded`/`Failed` ->
-    /// non-terminal).
+    /// mirror-pod and legacy AppArmor annotation immutability), rejection of
+    /// terminal-to-active phase transitions (`Succeeded`/`Failed` ->
+    /// non-terminal), and `validatePodResourceClaimStatuses`
+    /// (`pkg/apis/core/validation/validation.go:6279`).
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         let mp = FieldPath::new("metadata");
         let mut errs = validate_object_meta_update(&self.metadata, &old.metadata, &mp);
@@ -765,6 +785,11 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
                 "cannot transition from terminal phase to non-terminal phase",
             ));
         }
+        errs.append(validate_pod_resource_claim_statuses(
+            &self.status.resource_claim_statuses,
+            &self.spec.resource_claims,
+            &FieldPath::new("status").child("resourceClaimStatuses"),
+        ));
         errs
     }
 
@@ -3483,6 +3508,2596 @@ api_kind!(APIService, rk_api_apiregistration::APIServiceList, APISERVICES {
     }
 });
 
+// ---------------------------------------------------------------------------
+// resource.k8s.io/v1 (opt-in)
+// ---------------------------------------------------------------------------
+//
+// Validation ported from upstream v1.37.3
+// `pkg/apis/resource/validation/validation.go`; field paths, error types and
+// details follow it so clients see the same `Status` causes. As upstream,
+// the validators see DEFAULTED objects (`allocationMode: ExactCount`,
+// `count: 1`, toleration `operator: Equal`): see `crate::dra` for the
+// defaulting, the disabled-gate field drops, the CEL selector compilation and
+// the strategy checks that need the namespace or the authorizer.
+//
+// Not ported (every validator below shares these omissions):
+//
+// * the value rules of fields whose feature gate is off by default in v1.37
+//   (`derivedAttributes`, `nodeAllocatableResources`,
+//   `partitionTypeAttribute`, `compatibilityGroups`, list-type attribute
+//   values beyond their size bounds): the strategy drops those fields before
+//   validation, so the rules are only reachable through an object that was
+//   stored while the gate was on, which RustKube never does;
+// * distinctions between an absent and an empty list (`sharedCounters: []`
+//   next to `devices`, an explicitly empty attribute list): the generated
+//   types fold both into an empty `Vec`.
+
+/// `resource.AllocationResultsMaxSize`.
+const DRA_ALLOCATION_RESULTS_MAX: usize = 32;
+/// `resource.DeviceRequestsMaxSize`.
+const DRA_DEVICE_REQUESTS_MAX: usize = DRA_ALLOCATION_RESULTS_MAX;
+/// `resource.FirstAvailableDeviceRequestMaxSize`.
+const DRA_FIRST_AVAILABLE_MAX: usize = 8;
+/// `resource.DeviceSelectorsMaxSize`.
+const DRA_DEVICE_SELECTORS_MAX: usize = 32;
+/// `resource.DeviceConstraintsMaxSize`.
+const DRA_DEVICE_CONSTRAINTS_MAX: usize = 32;
+/// `resource.DeviceConfigMaxSize`.
+const DRA_DEVICE_CONFIG_MAX: usize = 32;
+/// `2 * resource.DeviceConfigMaxSize` (class + claim configuration).
+const DRA_ALLOCATION_CONFIG_MAX: usize = 2 * DRA_DEVICE_CONFIG_MAX;
+/// `resource.OpaqueParametersMaxLength`.
+const DRA_OPAQUE_PARAMETERS_MAX_LEN: usize = 10 * 1024;
+/// `resource.ResourceClaimReservedForMaxSize`.
+const DRA_RESERVED_FOR_MAX: usize = 256;
+/// `resource.DriverNameMaxLength`.
+const DRA_DRIVER_NAME_MAX_LEN: usize = 63;
+/// `resource.PoolNameMaxLength`.
+const DRA_POOL_NAME_MAX_LEN: usize = 253;
+/// `resource.DeviceMaxIDLength`.
+const DRA_DEVICE_MAX_ID_LEN: usize = 32;
+/// `resource.BindingConditionsMaxSize`.
+const DRA_BINDING_CONDITIONS_MAX: usize = 4;
+/// `resource.BindingFailureConditionsMaxSize`.
+const DRA_BINDING_FAILURE_CONDITIONS_MAX: usize = 4;
+/// `resource.AllocatedDeviceStatusMaxConditions`.
+const DRA_DEVICE_STATUS_CONDITIONS_MAX: usize = 8;
+/// `resource.AllocatedDeviceStatusDataMaxLength`.
+const DRA_DEVICE_STATUS_DATA_MAX_LEN: usize = 10 * 1024;
+/// `resource.NetworkDeviceDataMaxIPs`.
+const DRA_NETWORK_IPS_MAX: usize = 16;
+/// `resource.NetworkDeviceDataInterfaceNameMaxLength`.
+const DRA_NETWORK_INTERFACE_NAME_MAX_LEN: usize = 256;
+/// `resource.NetworkDeviceDataHardwareAddressMaxLength`.
+const DRA_NETWORK_HARDWARE_ADDRESS_MAX_LEN: usize = 128;
+/// `resource.ResourceSliceMaxDevices`.
+const DRA_SLICE_DEVICES_MAX: usize = 128;
+/// `resource.ResourceSliceMaxDevicesWithAdvancedFeatures`.
+const DRA_SLICE_DEVICES_ADVANCED_MAX: usize = 64;
+/// `resource.ResourceSliceMaxCounterSets`.
+const DRA_SLICE_COUNTER_SETS_MAX: usize = 8;
+/// `resource.ResourceSliceMaxCountersPerCounterSet`.
+const DRA_SLICE_COUNTERS_PER_SET_MAX: usize = 32;
+/// `resource.ResourceSliceMaxDeviceCounterConsumptionsPerDevice`.
+const DRA_SLICE_CONSUMPTIONS_PER_DEVICE_MAX: usize = 2;
+/// `resource.ResourceSliceMaxCountersPerDeviceCounterConsumption`.
+const DRA_SLICE_COUNTERS_PER_CONSUMPTION_MAX: usize = 32;
+/// `resource.ResourceSliceMaxAttributesAndCapacitiesPerDevice`.
+const DRA_DEVICE_ATTRIBUTES_AND_CAPACITIES_MAX: usize = 32;
+/// `resource.ResourceSliceMaxAttributeValuesPerDevice`.
+const DRA_DEVICE_ATTRIBUTE_VALUES_MAX: usize = 48;
+/// `resource.DeviceAttributeMaxValueLength`.
+const DRA_DEVICE_ATTRIBUTE_VALUE_MAX_LEN: usize = 64;
+/// `resource.DeviceTaintsMaxLength`.
+const DRA_DEVICE_TAINTS_MAX: usize = 16;
+/// `resource.CapacityRequestPolicyDiscreteMaxOptions`.
+const DRA_REQUEST_POLICY_VALUES_MAX: usize = 10;
+/// `attributeAndCapacityMaxKeyLength`
+/// (`DeviceMaxDomainLength + 1 + DeviceMaxIDLength`).
+const DRA_ATTRIBUTE_KEY_MAX_LEN: usize = 63 + 1 + 32;
+/// `metav1validation` `maxReasonLen`.
+const CONDITION_REASON_MAX_LEN: usize = 1024;
+/// `metav1validation` `maxMessageLen`.
+const CONDITION_MESSAGE_MAX_LEN: usize = 32 * 1024;
+/// `validDeviceTaintEffects` as `sets.List` prints it.
+const DRA_TAINT_EFFECTS: [&str; 3] = ["NoExecute", "NoSchedule", "None"];
+/// `validateRequestNameRef`'s detail.
+const DRA_REQUEST_REF_MSG: &str = "must be the name of a request in the claim or the name of a request and a subrequest separated by '/'";
+
+fn dra_len(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+fn is_lowercase_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
+}
+
+/// The size gate of upstream `validateSlice` / `validateSet` / `validateMap`:
+/// reports `TooMany` and returns `false` when `len` exceeds `max`, in which
+/// case the items are not validated ("maxSize check short-circuits for DOS
+/// protection").
+fn dra_fits(len: usize, max: Option<usize>, path: &FieldPath, errs: &mut ErrorList) -> bool {
+    match max {
+        Some(max) if len > max => {
+            errs.push(FieldError::too_many(path, dra_len(len), dra_len(max)));
+            false
+        }
+        _ => true,
+    }
+}
+
+/// The uniqueness half of upstream `validateSet`: `Duplicate(path[i], key)`
+/// for every repeated key.
+fn dra_unique<K: Ord + AsRef<str>>(
+    keys: impl Iterator<Item = K>,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let mut seen = BTreeSet::new();
+    for (i, key) in keys.enumerate() {
+        if seen.contains(&key) {
+            errs.push(FieldError::duplicate(&path.index(i), key.as_ref()));
+        } else {
+            seen.insert(key);
+        }
+    }
+}
+
+/// `validatePodResourceClaimStatuses` (`pkg/apis/core/validation/validation.go:6279`):
+/// every status entry must reference an existing `spec.resourceClaims` slot, slot
+/// names must be unique, and any present `resourceClaimName` must be a valid
+/// DNS-1123 subdomain (rejecting explicitly empty or malformed names).
+fn validate_pod_resource_claim_statuses(
+    statuses: &[rk_api_core::PodResourceClaimStatus],
+    pod_claims: &[rk_api_core::PodResourceClaim],
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::default();
+    let mut seen = BTreeSet::new();
+    for (i, status) in statuses.iter().enumerate() {
+        let idx_path = path.index(i);
+        if !pod_claims.iter().any(|c| c.name == status.name) {
+            errs.push(FieldError::invalid(
+                &idx_path.child("name"),
+                status.name.as_str(),
+                "must match the name of an entry in `spec.resourceClaims`",
+            ));
+        }
+        if !seen.insert(status.name.as_str()) {
+            errs.push(FieldError::duplicate(
+                &idx_path.child("name"),
+                status.name.as_str(),
+            ));
+        }
+        if let Some(claim_name) = status.resource_claim_name.as_deref() {
+            errs.append(invalid_each(
+                &idx_path.child("resourceClaimName"),
+                claim_name,
+                name_is_dns_subdomain(claim_name, false),
+            ));
+        }
+    }
+    errs
+}
+
+/// `validateDriverName` (`corevalidation.ValidateCSIDriverName`).
+fn dra_driver_name(name: &str, path: &FieldPath, errs: &mut ErrorList) {
+    if name.is_empty() {
+        errs.push(FieldError::required(path, ""));
+        return;
+    }
+    if name.len() > DRA_DRIVER_NAME_MAX_LEN {
+        errs.push(FieldError::too_long(path, dra_len(DRA_DRIVER_NAME_MAX_LEN)));
+    }
+    errs.append(invalid_each(
+        path,
+        name,
+        is_dns1123_subdomain(&name.to_lowercase()),
+    ));
+}
+
+/// `validatePoolName`: `/`-separated DNS subdomains.
+fn dra_pool_name(name: &str, path: &FieldPath, errs: &mut ErrorList) {
+    if name.is_empty() {
+        errs.push(FieldError::required(path, ""));
+        return;
+    }
+    if name.len() > DRA_POOL_NAME_MAX_LEN {
+        errs.push(FieldError::too_long(path, dra_len(DRA_POOL_NAME_MAX_LEN)));
+    }
+    for part in name.split('/') {
+        errs.append(validate_dns1123_subdomain(part, path));
+    }
+}
+
+/// `validateNodeName` (`corevalidation.ValidateNodeName`).
+fn dra_node_name(name: &str, path: &FieldPath, errs: &mut ErrorList) {
+    errs.append(invalid_each(path, name, name_is_dns_subdomain(name, false)));
+}
+
+/// The error text of `uuid.Validate` (github.com/google/uuid), `None` when
+/// `s` is one of the forms it accepts.
+fn dra_uuid_error(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let body = match bytes.len() {
+        36 => bytes,
+        45 => {
+            let (prefix, rest) = bytes.split_at(9);
+            if !prefix.eq_ignore_ascii_case(b"urn:uuid:") {
+                return Some(format!(
+                    "invalid urn prefix: {:?}",
+                    String::from_utf8_lossy(prefix)
+                ));
+            }
+            rest
+        }
+        38 => match bytes {
+            [b'{', body @ .., b'}'] => body,
+            _ => return Some("invalid bracketed UUID format".to_owned()),
+        },
+        32 => {
+            return (!bytes.iter().all(u8::is_ascii_hexdigit))
+                .then(|| "invalid UUID format".to_owned());
+        }
+        n => return Some(format!("invalid UUID length: {n}")),
+    };
+    let well_formed = body.iter().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    });
+    (!well_formed).then(|| "invalid UUID format".to_owned())
+}
+
+/// `validateUID` (`shareID`).
+fn dra_share_id(uid: &str, path: &FieldPath, errs: &mut ErrorList) {
+    if let Some(e) = dra_uuid_error(uid) {
+        errs.push(FieldError::invalid(
+            path,
+            uid,
+            format!("error validating uid: {e}"),
+        ));
+    } else if !is_lowercase_uuid(uid) {
+        errs.push(FieldError::invalid(
+            path,
+            uid,
+            "uid must be in RFC 4122 normalized form, `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` with lowercase hexadecimal characters",
+        ));
+    }
+}
+
+/// `validateCIdentifier`.
+fn dra_c_identifier(id: &str, path: &FieldPath, errs: &mut ErrorList) {
+    if id.len() > DRA_DEVICE_MAX_ID_LEN {
+        errs.push(FieldError::too_long(path, dra_len(DRA_DEVICE_MAX_ID_LEN)));
+    }
+    let bytes = id.as_bytes();
+    let well_formed = matches!(bytes.first(), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if !well_formed {
+        errs.push(FieldError::invalid(
+            path,
+            id,
+            "a valid C identifier must start with alphabetic character or '_', followed by a string of alphanumeric characters or '_' (e.g. 'my_name',  or 'MY_NAME',  or 'MyName', regex used for validation is '[A-Za-z_][A-Za-z0-9_]*')",
+        ));
+    }
+}
+
+/// `validateQualifiedName`: a C identifier, optionally prefixed by a driver
+/// domain and `/` (as upstream, more than one `/` is not rejected).
+fn dra_qualified_name(name: &str, path: &FieldPath, errs: &mut ErrorList) {
+    let mut parts = name.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(id), None, _) => {
+            dra_c_identifier(id, path, errs);
+        }
+        (Some(domain), Some(id), None) => {
+            if domain.is_empty() {
+                errs.push(FieldError::invalid(
+                    path,
+                    "",
+                    "the domain must not be empty",
+                ));
+            } else {
+                dra_driver_name(domain, path, errs);
+            }
+            if id.is_empty() {
+                errs.push(FieldError::invalid(path, "", "the name must not be empty"));
+            } else {
+                dra_c_identifier(id, path, errs);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `validateFullyQualifiedName`: a qualified name that carries a domain.
+fn dra_fully_qualified_name(name: &str, path: &FieldPath, errs: &mut ErrorList) {
+    dra_qualified_name(name, path, errs);
+    if !name.contains('/') {
+        errs.push(FieldError::invalid(
+            path,
+            name,
+            "a fully qualified name must be a domain and a name separated by a slash",
+        ));
+    }
+}
+
+/// Upstream `requestNames` (`gatherRequestNames`): every request name with
+/// the names of its `firstAvailable` subrequests (`None` for a request
+/// without alternatives).
+struct DraRequestNames<'a>(BTreeMap<&'a str, Option<BTreeSet<&'a str>>>);
+
+impl<'a> DraRequestNames<'a> {
+    fn gather(claim: &'a rk_api_resource::DeviceClaim) -> Self {
+        let mut names = BTreeMap::new();
+        for r in claim.requests.as_deref().unwrap_or_default() {
+            let subs = (!r.first_available.is_empty())
+                .then(|| r.first_available.iter().map(|s| s.name.as_str()).collect());
+            names.insert(r.name.as_str(), subs);
+        }
+        Self(names)
+    }
+
+    /// `requestNames.Has`: `<request>` or `<request>/<subrequest>`.
+    fn has(&self, name: &str) -> bool {
+        let mut segments = name.split('/');
+        let (Some(request), sub, None) = (segments.next(), segments.next(), segments.next()) else {
+            return false;
+        };
+        match (self.0.get(request), sub) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(subs), Some(sub)) => subs.as_ref().is_some_and(|s| s.contains(sub)),
+        }
+    }
+}
+
+/// `validateRequestNameRef`.
+fn dra_request_ref(
+    name: &str,
+    path: &FieldPath,
+    names: &DraRequestNames<'_>,
+    errs: &mut ErrorList,
+) {
+    if name.split('/').count() > 2 {
+        errs.push(FieldError::invalid(path, name, DRA_REQUEST_REF_MSG));
+        return;
+    }
+    for segment in name.split('/') {
+        errs.append(validate_dns1123_label(segment, path));
+    }
+    if !names.has(name) {
+        errs.push(FieldError::invalid(path, name, DRA_REQUEST_REF_MSG));
+    }
+}
+
+/// A `requests` reference list (constraints, claim and allocation
+/// configuration): a bounded set of [`dra_request_ref`]s.
+fn dra_request_refs(
+    refs: &[String],
+    path: &FieldPath,
+    names: &DraRequestNames<'_>,
+    errs: &mut ErrorList,
+) {
+    if dra_fits(refs.len(), Some(DRA_DEVICE_REQUESTS_MAX), path, errs) {
+        for (i, r) in refs.iter().enumerate() {
+            dra_request_ref(r, &path.index(i), names, errs);
+        }
+        dra_unique(refs.iter(), path, errs);
+    }
+}
+
+/// `validateSelectorSlice` / `validateSelector`. `stored` selectors (an
+/// update that leaves them untouched) skip the expression checks; a new
+/// expression must be bounded, compile in the DRA `device` CEL environment,
+/// evaluate to `bool` and stay under the static cost limit
+/// ([`crate::dra::selector_expression`]).
+fn dra_selectors(
+    selectors: &[rk_api_resource::DeviceSelector],
+    path: &FieldPath,
+    stored: bool,
+    errs: &mut ErrorList,
+) {
+    if !dra_fits(selectors.len(), Some(DRA_DEVICE_SELECTORS_MAX), path, errs) {
+        return;
+    }
+    for (i, selector) in selectors.iter().enumerate() {
+        let cel_path = path.index(i).child("cel");
+        let Some(cel) = selector.cel.as_deref() else {
+            errs.push(FieldError::required(&cel_path, ""));
+            continue;
+        };
+        if !stored {
+            crate::dra::selector_expression(&cel.expression, &cel_path.child("expression"), errs);
+        }
+    }
+}
+
+/// `validateDeviceAllocationMode` (of a defaulted request: an unset mode is
+/// `ExactCount` and its unset count `1` by then, so what is left of an empty
+/// mode or a non-positive count is an error).
+fn dra_allocation_mode(
+    mode: &str,
+    count: i64,
+    mode_path: &FieldPath,
+    count_path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    match mode {
+        "All" => {
+            if count != 0 {
+                errs.push(FieldError::invalid(
+                    count_path,
+                    count,
+                    "must not be specified when allocationMode is 'All'",
+                ));
+            }
+        }
+        "ExactCount" => {
+            if count <= 0 {
+                errs.push(FieldError::invalid(
+                    count_path,
+                    count,
+                    "must be greater than zero",
+                ));
+            }
+        }
+        other => {
+            errs.push(FieldError::not_supported(
+                mode_path,
+                other,
+                &["All", "ExactCount"],
+            ));
+        }
+    }
+}
+
+/// `validateDeviceToleration` (of a defaulted toleration: an unset
+/// `operator` is `Equal` by then).
+fn dra_toleration(
+    toleration: &rk_api_resource::DeviceToleration,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    if !toleration.key.is_empty() {
+        errs.append(validate_label_name(&toleration.key, &path.child("key")));
+    }
+    let value = toleration.value.as_str();
+    match toleration.operator.as_str() {
+        "Exists" => {
+            if !value.is_empty() {
+                errs.push(FieldError::invalid(
+                    &path.child("value"),
+                    value,
+                    "must be empty for operator `Exists`",
+                ));
+            }
+        }
+        "Equal" => {
+            errs.append(invalid_each(
+                &path.child("value"),
+                value,
+                is_valid_label_value(value),
+            ));
+        }
+        "" => errs.push(FieldError::required(&path.child("operator"), "")),
+        other => {
+            errs.push(FieldError::not_supported(
+                &path.child("operator"),
+                other,
+                &["Equal", "Exists"],
+            ));
+        }
+    }
+    let effect = toleration.effect.as_str();
+    if !effect.is_empty() && !DRA_TAINT_EFFECTS.contains(&effect) {
+        errs.push(FieldError::not_supported(
+            &path.child("effect"),
+            effect,
+            &DRA_TAINT_EFFECTS,
+        ));
+    }
+}
+
+/// `validateDeviceClass` (a request's `deviceClassName`).
+fn dra_device_class_name(name: &str, path: &FieldPath, errs: &mut ErrorList) {
+    if name.is_empty() {
+        errs.push(FieldError::required(path, ""));
+    } else {
+        errs.append(validate_dns1123_subdomain(name, path));
+    }
+}
+
+/// The checks `validateExactDeviceRequest` and `validateDeviceSubRequest`
+/// share.
+fn dra_request_body(
+    device_class_name: &str,
+    selectors: &[rk_api_resource::DeviceSelector],
+    allocation_mode: &str,
+    count: i64,
+    tolerations: &[rk_api_resource::DeviceToleration],
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    dra_device_class_name(device_class_name, &path.child("deviceClassName"), errs);
+    dra_selectors(selectors, &path.child("selectors"), false, errs);
+    dra_allocation_mode(
+        allocation_mode,
+        count,
+        &path.child("allocationMode"),
+        &path.child("count"),
+        errs,
+    );
+    let tolerations_path = path.child("tolerations");
+    for (i, toleration) in tolerations.iter().enumerate() {
+        dra_toleration(toleration, &tolerations_path.index(i), errs);
+    }
+}
+
+/// `validateDeviceRequest`: a DNS-label name and exactly one of `exactly` or
+/// a bounded set of uniquely named `firstAvailable` alternatives.
+fn dra_device_request(
+    request: &rk_api_resource::DeviceRequest,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    errs.append(validate_dns1123_label(&request.name, &path.child("name")));
+    match (
+        request.exactly.as_deref(),
+        request.first_available.as_slice(),
+    ) {
+        (None, []) => {
+            errs.push(FieldError::required(
+                path,
+                "exactly one of `exactly` or `firstAvailable` is required",
+            ));
+        }
+        (Some(_), [_, ..]) => {
+            errs.push(FieldError::invalid(
+                path,
+                BadValue::Null,
+                "exactly one of `exactly` or `firstAvailable` is required, but multiple fields are set",
+            ));
+        }
+        (None, subs) => {
+            let subs_path = path.child("firstAvailable");
+            if dra_fits(subs.len(), Some(DRA_FIRST_AVAILABLE_MAX), &subs_path, errs) {
+                for (i, sub) in subs.iter().enumerate() {
+                    let sub_path = subs_path.index(i);
+                    errs.append(validate_dns1123_label(&sub.name, &sub_path.child("name")));
+                    dra_request_body(
+                        &sub.device_class_name,
+                        &sub.selectors,
+                        &sub.allocation_mode,
+                        sub.count,
+                        &sub.tolerations,
+                        &sub_path,
+                        errs,
+                    );
+                }
+                dra_unique(subs.iter().map(|s| s.name.as_str()), &subs_path, errs);
+            }
+        }
+        (Some(exactly), []) => {
+            dra_request_body(
+                &exactly.device_class_name,
+                &exactly.selectors,
+                &exactly.allocation_mode,
+                exactly.count,
+                &exactly.tolerations,
+                &path.child("exactly"),
+                errs,
+            );
+        }
+    }
+}
+
+/// `validateDeviceConstraint`.
+fn dra_constraint(
+    constraint: &rk_api_resource::DeviceConstraint,
+    path: &FieldPath,
+    names: &DraRequestNames<'_>,
+    errs: &mut ErrorList,
+) {
+    dra_request_refs(&constraint.requests, &path.child("requests"), names, errs);
+    if let Some(attribute) = constraint.match_attribute.as_deref() {
+        dra_fully_qualified_name(attribute, &path.child("matchAttribute"), errs);
+    } else if let Some(attribute) = constraint.distinct_attribute.as_deref() {
+        dra_fully_qualified_name(attribute, &path.child("distinctAttribute"), errs);
+    } else {
+        errs.push(FieldError::required(
+            path,
+            r#"exactly one of "matchAttribute" or "distinctAttribute" is required, but multiple fields are set"#,
+        ));
+    }
+}
+
+/// `validateRawExtension`: required, bounded unless `stored`, and a JSON
+/// object.
+fn dra_raw_extension(
+    raw: &rk_api_meta::RawExtension,
+    path: &FieldPath,
+    stored: bool,
+    max_len: usize,
+    errs: &mut ErrorList,
+) {
+    let bytes = raw.raw().unwrap_or_default();
+    if bytes.is_empty() {
+        errs.push(FieldError::required(path, ""));
+        return;
+    }
+    if !stored && bytes.len() > max_len {
+        errs.push(FieldError::too_long(path, dra_len(max_len)));
+        return;
+    }
+    // `write_json` validates and compacts the payload (transcoding CBOR).
+    let mut json = Vec::new();
+    if raw.write_json(&mut json).is_err() {
+        errs.push(FieldError::invalid(
+            path,
+            "<value omitted>",
+            "error parsing data as JSON",
+        ));
+    } else if json == b"null" {
+        errs.push(FieldError::required(path, ""));
+    } else if json.first() != Some(&b'{') {
+        errs.push(FieldError::invalid(
+            path,
+            "<value omitted>",
+            "must be a valid JSON object",
+        ));
+    }
+}
+
+/// `validateDeviceConfiguration` / `validateOpaqueConfiguration`.
+fn dra_device_configuration(
+    config: &rk_api_resource::DeviceConfiguration,
+    path: &FieldPath,
+    stored: bool,
+    errs: &mut ErrorList,
+) {
+    let opaque_path = path.child("opaque");
+    let Some(opaque) = config.opaque.as_deref() else {
+        errs.push(FieldError::required(&opaque_path, ""));
+        return;
+    };
+    dra_driver_name(&opaque.driver, &opaque_path.child("driver"), errs);
+    dra_raw_extension(
+        &opaque.parameters,
+        &opaque_path.child("parameters"),
+        stored,
+        DRA_OPAQUE_PARAMETERS_MAX_LEN,
+        errs,
+    );
+}
+
+/// `validateDeviceClaim` at `path` (`spec.devices`, or `spec.spec.devices`
+/// of a template): bounded, uniquely named requests, constraints and
+/// configuration whose request references name declared (sub)requests.
+fn dra_device_claim(claim: &rk_api_resource::DeviceClaim, path: &FieldPath, errs: &mut ErrorList) {
+    let names = DraRequestNames::gather(claim);
+    let requests = claim.requests.as_deref().unwrap_or_default();
+    let requests_path = path.child("requests");
+    if dra_fits(
+        requests.len(),
+        Some(DRA_DEVICE_REQUESTS_MAX),
+        &requests_path,
+        errs,
+    ) {
+        for (i, request) in requests.iter().enumerate() {
+            dra_device_request(request, &requests_path.index(i), errs);
+        }
+        dra_unique(
+            requests.iter().map(|r| r.name.as_str()),
+            &requests_path,
+            errs,
+        );
+    }
+    let constraints_path = path.child("constraints");
+    if dra_fits(
+        claim.constraints.len(),
+        Some(DRA_DEVICE_CONSTRAINTS_MAX),
+        &constraints_path,
+        errs,
+    ) {
+        for (i, constraint) in claim.constraints.iter().enumerate() {
+            dra_constraint(constraint, &constraints_path.index(i), &names, errs);
+        }
+    }
+    let config_path = path.child("config");
+    if dra_fits(
+        claim.config.len(),
+        Some(DRA_DEVICE_CONFIG_MAX),
+        &config_path,
+        errs,
+    ) {
+        for (i, config) in claim.config.iter().enumerate() {
+            let item_path = config_path.index(i);
+            dra_request_refs(&config.requests, &item_path.child("requests"), &names, errs);
+            dra_device_configuration(&config.device_configuration, &item_path, false, errs);
+        }
+    }
+}
+
+/// `validateDeviceBindingParameters`.
+fn dra_binding_conditions(
+    conditions: &[String],
+    failure_conditions: &[String],
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let conditions_path = path.child("bindingConditions");
+    let failures_path = path.child("bindingFailureConditions");
+    if dra_fits(
+        conditions.len(),
+        Some(DRA_BINDING_CONDITIONS_MAX),
+        &conditions_path,
+        errs,
+    ) {
+        for (i, condition) in conditions.iter().enumerate() {
+            errs.append(validate_label_name(condition, &conditions_path.index(i)));
+        }
+    }
+    if dra_fits(
+        failure_conditions.len(),
+        Some(DRA_BINDING_FAILURE_CONDITIONS_MAX),
+        &failures_path,
+        errs,
+    ) {
+        for (i, condition) in failure_conditions.iter().enumerate() {
+            errs.append(validate_label_name(condition, &failures_path.index(i)));
+        }
+    }
+    dra_unique(conditions.iter(), &conditions_path, errs);
+    dra_unique(failure_conditions.iter(), &failures_path, errs);
+    for (i, condition) in failure_conditions.iter().enumerate() {
+        if conditions.contains(condition) {
+            errs.push(FieldError::invalid(
+                &failures_path.index(i),
+                condition,
+                "bindingFailureConditions must not overlap with bindingConditions",
+            ));
+        }
+    }
+    if conditions.is_empty() && !failure_conditions.is_empty() {
+        errs.push(FieldError::invalid(
+            &conditions_path,
+            BadValue::string_list(Some(conditions)),
+            "bindingConditions are required to use bindingFailureConditions",
+        ));
+    }
+    if failure_conditions.is_empty() && !conditions.is_empty() {
+        errs.push(FieldError::invalid(
+            &failures_path,
+            BadValue::string_list(Some(failure_conditions)),
+            "bindingFailureConditions are required to use bindingConditions",
+        ));
+    }
+}
+
+/// `structured.SharedDeviceID` as an error value.
+fn dra_shared_device_id(driver: &str, pool: &str, device: &str, share_id: Option<&str>) -> String {
+    match share_id {
+        Some(share_id) => format!("{driver}/{pool}/{device}/{share_id}"),
+        None => format!("{driver}/{pool}/{device}"),
+    }
+}
+
+/// `validateAllocationResult` for a NEW allocation (`status.allocation` set
+/// on a previously unallocated claim): bounded results that reference
+/// declared (sub)requests and name a well-formed driver / pool / device, and
+/// bounded configuration from a known source.
+fn dra_allocation_result(
+    allocation: &rk_api_resource::AllocationResult,
+    path: &FieldPath,
+    names: &DraRequestNames<'_>,
+    errs: &mut ErrorList,
+) {
+    let results = &allocation.devices.results;
+    let results_path = path.child("devices").child("results");
+    if dra_fits(
+        results.len(),
+        Some(DRA_ALLOCATION_RESULTS_MAX),
+        &results_path,
+        errs,
+    ) {
+        for (i, result) in results.iter().enumerate() {
+            let item_path = results_path.index(i);
+            dra_request_ref(&result.request, &item_path.child("request"), names, errs);
+            dra_driver_name(&result.driver, &item_path.child("driver"), errs);
+            dra_pool_name(&result.pool, &item_path.child("pool"), errs);
+            errs.append(validate_dns1123_label(
+                &result.device,
+                &item_path.child("device"),
+            ));
+            dra_binding_conditions(
+                &result.binding_conditions,
+                &result.binding_failure_conditions,
+                &item_path,
+                errs,
+            );
+            let tolerations_path = item_path.child("tolerations");
+            for (ti, toleration) in result.tolerations.iter().enumerate() {
+                dra_toleration(toleration, &tolerations_path.index(ti), errs);
+            }
+            if let Some(share_id) = result.share_id.as_deref() {
+                dra_share_id(share_id, &item_path.child("shareID"), errs);
+            }
+            dra_skip_node_operations(
+                &result.skip_node_operations,
+                &item_path.child("skipNodeOperations"),
+                errs,
+            );
+        }
+    }
+    let config = &allocation.devices.config;
+    let config_path = path.child("devices").child("config");
+    if dra_fits(
+        config.len(),
+        Some(DRA_ALLOCATION_CONFIG_MAX),
+        &config_path,
+        errs,
+    ) {
+        for (i, item) in config.iter().enumerate() {
+            let item_path = config_path.index(i);
+            let source = item.source.as_str();
+            if source.is_empty() {
+                errs.push(FieldError::required(&item_path.child("source"), ""));
+            } else if !matches!(source, "FromClaim" | "FromClass") {
+                errs.push(FieldError::not_supported(
+                    &item_path.child("source"),
+                    source,
+                    &["FromClaim", "FromClass"],
+                ));
+            }
+            dra_request_refs(&item.requests, &item_path.child("requests"), names, errs);
+            dra_device_configuration(&item.device_configuration, &item_path, false, errs);
+        }
+    }
+    if let Some(selector) = allocation.node_selector.as_deref() {
+        errs.append(dra_node_selector(selector, &path.child("nodeSelector")));
+    }
+}
+
+/// `corevalidation.ValidateNodeSelector(selector, false, path)`: the node
+/// selector of a slice, a device or an allocation is a required node
+/// affinity, so label values are checked too.
+fn dra_node_selector(selector: &rk_api_core::NodeSelector, path: &FieldPath) -> ErrorList {
+    rk_api_core::validation::validate_node_selector(selector, true, path)
+}
+
+/// `validateSkipNodeOperations`: `NodePrepareResources` may only be skipped
+/// together with `NodeUnprepareResources` (or everything, `*`).
+fn dra_skip_node_operations(operations: &[String], path: &FieldPath, errs: &mut ErrorList) {
+    let has = |operation: &str| operations.iter().any(|o| o == operation);
+    if has(crate::dra::SKIP_NODE_PREPARE)
+        && !has(crate::dra::SKIP_NODE_UNPREPARE)
+        && !has(crate::dra::SKIP_NODE_ALL)
+    {
+        errs.push(FieldError::invalid(
+            path,
+            BadValue::string_list(Some(operations)),
+            "NodePrepareResources cannot be skipped unless NodeUnprepareResources is also skipped",
+        ));
+    }
+    // Declarative upstream (`+k8s:listType=set`, `+k8s:enum`).
+    dra_unique(operations.iter().map(String::as_str), path, errs);
+    for (i, operation) in operations.iter().enumerate() {
+        if !DRA_SKIP_NODE_OPERATIONS.contains(&operation.as_str()) {
+            errs.push(FieldError::not_supported(
+                &path.index(i),
+                operation,
+                &DRA_SKIP_NODE_OPERATIONS,
+            ));
+        }
+    }
+}
+
+/// `symbolsForSkipNodeOperation`, in the sorted order the error lists them.
+const DRA_SKIP_NODE_OPERATIONS: [&str; 3] = [
+    crate::dra::SKIP_NODE_ALL,
+    crate::dra::SKIP_NODE_PREPARE,
+    crate::dra::SKIP_NODE_UNPREPARE,
+];
+
+/// `metav1validation.IsValidConditionReason`
+/// (`[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?`).
+fn is_condition_reason(reason: &str) -> bool {
+    let bytes = reason.as_bytes();
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    matches!(bytes.first(), Some(b) if b.is_ascii_alphabetic())
+        && bytes.iter().all(|b| word(b) || matches!(b, b',' | b':'))
+        && (bytes.len() == 1 || bytes.last().is_some_and(word))
+}
+
+/// `metav1validation.ValidateConditions`: condition types are unique, and
+/// every condition has a qualified-name `type`, a `status` of `True` /
+/// `False` / `Unknown`, a non-negative `observedGeneration`, a
+/// `lastTransitionTime`, a CamelCase-like `reason` of at most 1024 bytes and
+/// a `message` of at most 32 KiB.
+fn dra_conditions(conditions: &[rk_api_meta::Condition], path: &FieldPath, errs: &mut ErrorList) {
+    let mut seen = BTreeSet::new();
+    for (i, condition) in conditions.iter().enumerate() {
+        let item_path = path.index(i);
+        if !seen.insert(condition.type_.as_str()) {
+            errs.push(FieldError::duplicate(&item_path, condition.type_.as_str()));
+        }
+        let type_path = item_path.child("type");
+        if condition.type_.is_empty() {
+            errs.push(FieldError::required(&type_path, "is required"));
+        } else {
+            errs.append(validate_label_name(&condition.type_, &type_path));
+        }
+        let status = condition.status.as_str();
+        if status.is_empty() {
+            errs.push(FieldError::required(&item_path.child("status"), ""));
+        } else if !matches!(status, "True" | "False" | "Unknown") {
+            errs.push(FieldError::not_supported(
+                &item_path.child("status"),
+                status,
+                &["False", "True", "Unknown"],
+            ));
+        }
+        if condition.observed_generation < 0 {
+            errs.push(FieldError::invalid(
+                &item_path.child("observedGeneration"),
+                condition.observed_generation,
+                "must be greater than or equal to zero",
+            ));
+        }
+        if condition.last_transition_time.is_zero() {
+            errs.push(FieldError::required(
+                &item_path.child("lastTransitionTime"),
+                "",
+            ));
+        }
+        let reason_path = item_path.child("reason");
+        if condition.reason.is_empty() {
+            errs.push(FieldError::required(&reason_path, ""));
+        } else {
+            if !is_condition_reason(&condition.reason) {
+                errs.push(FieldError::invalid(
+                    &reason_path,
+                    condition.reason.as_str(),
+                    "a condition reason must start with alphabetic character, optionally followed by a string of alphanumeric characters or '_,:', and must end with an alphanumeric character or '_' (e.g. 'my_name',  or 'MY_NAME',  or 'MyName',  or 'ReasonA,ReasonB',  or 'ReasonA:ReasonB', regex used for validation is '[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?')",
+                ));
+            }
+            if condition.reason.len() > CONDITION_REASON_MAX_LEN {
+                errs.push(FieldError::too_long(
+                    &reason_path,
+                    dra_len(CONDITION_REASON_MAX_LEN),
+                ));
+            }
+        }
+        if condition.message.len() > CONDITION_MESSAGE_MAX_LEN {
+            errs.push(FieldError::too_long(
+                &item_path.child("message"),
+                dra_len(CONDITION_MESSAGE_MAX_LEN),
+            ));
+        }
+    }
+}
+
+/// `netutils.ParseIPSloppy` for an IPv4 literal: four decimal fields, where
+/// (unlike the strict parser) leading zeros are accepted.
+fn parse_ipv4_sloppy(s: &str) -> Option<std::net::Ipv4Addr> {
+    let mut octets = [0u8; 4];
+    let mut fields = s.split('.');
+    for octet in &mut octets {
+        let field = fields.next()?;
+        if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        // Go's `dtoi` stops at 0xFFFFFF; anything above 255 is rejected.
+        let value = field.bytes().try_fold(0u32, |n, b| {
+            Some(n * 10 + u32::from(b - b'0')).filter(|n| *n <= 0xFF_FFFF)
+        })?;
+        *octet = u8::try_from(value).ok()?;
+    }
+    fields.next().is_none().then(|| octets.into())
+}
+
+/// The canonical form (`<ip>/<prefix length>`) of an "ifaddr"-style CIDR
+/// value as `validation.IsValidInterfaceAddress` computes it, `None` when
+/// `netutils.ParseCIDRSloppy` rejects the value. An IPv4-mapped IPv6 address
+/// prints as IPv4, with a prefix length above 32 reduced by 96.
+fn canonical_interface_address(value: &str) -> Option<String> {
+    let (address, prefix) = value.split_once('/')?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Go's `dtoi`: leading zeros are fine, the value is capped.
+    let prefix = prefix.bytes().try_fold(0u32, |n, b| {
+        Some(n * 10 + u32::from(b - b'0')).filter(|n| *n <= 0xFF_FFFF)
+    })?;
+    if let Some(v4) = parse_ipv4_sloppy(address) {
+        return (prefix <= 32).then(|| format!("{v4}/{prefix}"));
+    }
+    // A zone is not part of a CIDR value.
+    let v6: std::net::Ipv6Addr = address.parse().ok()?;
+    if prefix > 128 {
+        return None;
+    }
+    Some(match v6.to_ipv4_mapped() {
+        Some(v4) if prefix > 32 => format!("{v4}/{}", i64::from(prefix) - 96),
+        Some(v4) => format!("{v4}/{prefix}"),
+        None => format!("{v6}/{prefix}"),
+    })
+}
+
+/// `validation.IsValidInterfaceAddress`: a complete IP address with its
+/// subnet length (`10.9.8.7/24`), in canonical form.
+fn dra_interface_address(value: &str, path: &FieldPath, errs: &mut ErrorList) {
+    match canonical_interface_address(value) {
+        None => errs.push(FieldError::invalid(
+            path,
+            value,
+            "must be a valid address in CIDR form, (e.g. 10.9.8.7/24 or 2001:db8::1/64)",
+        )),
+        Some(canonical) if canonical != value => errs.push(FieldError::invalid(
+            path,
+            value,
+            format!("must be in canonical form ({canonical:?})"),
+        )),
+        Some(_) => {}
+    }
+}
+
+/// `validateDeviceStatus`: a well-formed device that the claim's allocation
+/// actually contains, with bounded, well-formed conditions
+/// ([`dra_conditions`]), bounded data, and network data whose `ips` are
+/// unique canonical interface addresses ([`dra_interface_address`]).
+fn dra_device_status(
+    device: &rk_api_resource::AllocatedDeviceStatus,
+    path: &FieldPath,
+    allocated: &BTreeSet<(&str, &str, &str, Option<&str>)>,
+    errs: &mut ErrorList,
+) {
+    let share_id = device.share_id.as_deref();
+    dra_driver_name(&device.driver, &path.child("driver"), errs);
+    dra_pool_name(&device.pool, &path.child("pool"), errs);
+    errs.append(validate_dns1123_label(
+        &device.device,
+        &path.child("device"),
+    ));
+    if let Some(share_id) = share_id {
+        dra_share_id(share_id, &path.child("shareID"), errs);
+    }
+    let id = (
+        device.driver.as_str(),
+        device.pool.as_str(),
+        device.device.as_str(),
+        share_id,
+    );
+    if !allocated.contains(&id) {
+        errs.push(FieldError::invalid(
+            path,
+            dra_shared_device_id(&device.driver, &device.pool, &device.device, share_id),
+            "must be an allocated device in the claim",
+        ));
+    }
+    let conditions = device.conditions.as_deref().unwrap_or_default();
+    if conditions.len() > DRA_DEVICE_STATUS_CONDITIONS_MAX {
+        errs.push(FieldError::too_many(
+            &path.child("conditions"),
+            dra_len(conditions.len()),
+            dra_len(DRA_DEVICE_STATUS_CONDITIONS_MAX),
+        ));
+    }
+    dra_conditions(conditions, &path.child("conditions"), errs);
+    if let Some(data) = device.data.as_ref() {
+        if data.raw().is_some_and(|raw| !raw.is_empty()) {
+            dra_raw_extension(
+                data,
+                &path.child("data"),
+                false,
+                DRA_DEVICE_STATUS_DATA_MAX_LEN,
+                errs,
+            );
+        }
+    }
+    if let Some(network) = device.network_data.as_deref() {
+        let network_path = path.child("networkData");
+        if network.interface_name.len() > DRA_NETWORK_INTERFACE_NAME_MAX_LEN {
+            errs.push(FieldError::too_long(
+                &network_path.child("interfaceName"),
+                dra_len(DRA_NETWORK_INTERFACE_NAME_MAX_LEN),
+            ));
+        }
+        if network.hardware_address.len() > DRA_NETWORK_HARDWARE_ADDRESS_MAX_LEN {
+            errs.push(FieldError::too_long(
+                &network_path.child("hardwareAddress"),
+                dra_len(DRA_NETWORK_HARDWARE_ADDRESS_MAX_LEN),
+            ));
+        }
+        let ips_path = network_path.child("ips");
+        if dra_fits(
+            network.ips.len(),
+            Some(DRA_NETWORK_IPS_MAX),
+            &ips_path,
+            errs,
+        ) {
+            for (i, ip) in network.ips.iter().enumerate() {
+                dra_interface_address(ip, &ips_path.index(i), errs);
+            }
+            dra_unique(network.ips.iter(), &ips_path, errs);
+        }
+    }
+}
+
+/// `ValidateResourceClaim` (create): object metadata and the device claim
+/// (see [`dra_device_claim`]).
+pub fn validate_resource_claim(claim: &ResourceClaim) -> ErrorList {
+    let mut errs = validate_object_meta(
+        &claim.metadata,
+        true,
+        name_is_dns_subdomain,
+        &FieldPath::new("metadata"),
+    );
+    dra_device_claim(
+        &claim.spec.devices,
+        &FieldPath::new("spec").child("devices"),
+        &mut errs,
+    );
+    errs
+}
+
+/// `ValidateResourceClaimUpdate` (main UPDATE): the object metadata is
+/// validated in full (`ValidateObjectMeta`, e.g. the finalizers a PUT sets)
+/// and as an update; `spec` is immutable and, as upstream, the stored spec
+/// is not validated again.
+pub fn validate_resource_claim_update(new: &ResourceClaim, old: &ResourceClaim) -> ErrorList {
+    let meta_path = FieldPath::new("metadata");
+    let mut errs = validate_object_meta(&new.metadata, true, name_is_dns_subdomain, &meta_path);
+    errs.append(validate_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &meta_path,
+    ));
+    if new.spec != old.spec {
+        errs.push(FieldError::immutable(&FieldPath::new("spec"), ""));
+    }
+    errs
+}
+
+/// `ValidateResourceClaimStatusUpdate` (`/status`):
+///
+/// - `status.reservedFor` is a set of at most 256 consumers keyed by `uid`,
+///   each with `resource`, `name` and `uid`; it requires an allocation, and
+///   no consumer may be added while the claim is being deleted;
+/// - `status.devices` is a set of well-formed statuses of allocated devices;
+/// - a populated `status.allocation` is immutable (deallocate first); a new
+///   allocation is validated by [`dra_allocation_result`], in particular every
+///   result must reference a request (or `request/subrequest`) of the spec.
+pub fn validate_resource_claim_status_update(
+    new: &ResourceClaim,
+    old: &ResourceClaim,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let names = DraRequestNames::gather(&new.spec.devices);
+    let status = &new.status;
+    let status_path = FieldPath::new("status");
+    let alloc_path = status_path.child("allocation");
+    let reserved_path = status_path.child("reservedFor");
+    let devices_path = status_path.child("devices");
+
+    if dra_fits(
+        status.reserved_for.len(),
+        Some(DRA_RESERVED_FOR_MAX),
+        &reserved_path,
+        &mut errs,
+    ) {
+        for (i, consumer) in status.reserved_for.iter().enumerate() {
+            let consumer_path = reserved_path.index(i);
+            if consumer.resource.is_empty() {
+                errs.push(FieldError::required(&consumer_path.child("resource"), ""));
+            }
+            if consumer.name.is_empty() {
+                errs.push(FieldError::required(&consumer_path.child("name"), ""));
+            }
+            if consumer.uid.is_empty() {
+                errs.push(FieldError::required(&consumer_path.child("uid"), ""));
+            }
+        }
+        dra_unique(
+            status.reserved_for.iter().map(|c| c.uid.as_str()),
+            &reserved_path,
+            &mut errs,
+        );
+    }
+
+    let allocated: BTreeSet<(&str, &str, &str, Option<&str>)> = status
+        .allocation
+        .as_deref()
+        .into_iter()
+        .flat_map(|a| &a.devices.results)
+        .map(|r| {
+            (
+                r.driver.as_str(),
+                r.pool.as_str(),
+                r.device.as_str(),
+                r.share_id.as_deref(),
+            )
+        })
+        .collect();
+    for (i, device) in status.devices.iter().enumerate() {
+        dra_device_status(device, &devices_path.index(i), &allocated, &mut errs);
+    }
+    dra_unique(
+        status
+            .devices
+            .iter()
+            .map(|d| dra_shared_device_id(&d.driver, &d.pool, &d.device, d.share_id.as_deref())),
+        &devices_path,
+        &mut errs,
+    );
+
+    if !status.reserved_for.is_empty() {
+        let deleting =
+            new.metadata.deletion_timestamp.is_some() || old.metadata.deletion_timestamp.is_some();
+        if status.allocation.is_none() {
+            errs.push(FieldError::forbidden(
+                &reserved_path,
+                "may not be specified when `allocated` is not set",
+            ));
+        } else if deleting
+            && status
+                .reserved_for
+                .iter()
+                .any(|c| !old.status.reserved_for.contains(c))
+        {
+            // Consumers may be removed while the claim is being deallocated,
+            // but not added.
+            errs.push(FieldError::forbidden(
+                &reserved_path,
+                "new entries may not be added while `deallocationRequested` or `deletionTimestamp` are set",
+            ));
+        }
+    }
+
+    match (
+        old.status.allocation.as_deref(),
+        status.allocation.as_deref(),
+    ) {
+        (Some(old_allocation), Some(allocation)) => {
+            // Unmodified results are not validated again (validation of new
+            // results is tighter than what stored ones had to pass).
+            if old_allocation != allocation {
+                errs.push(FieldError::immutable(&alloc_path, ""));
+            }
+        }
+        (None, Some(allocation)) => {
+            dra_allocation_result(allocation, &alloc_path, &names, &mut errs);
+        }
+        (_, None) => {}
+    }
+
+    errs
+}
+
+/// `corevalidation.ValidateTemplateObjectMeta`: the metadata of the claims a
+/// template stamps out carries labels and annotations only; every other
+/// `ObjectMeta` field that is set is `Forbidden` ("cannot be set"), in the
+/// order of the Go struct.
+fn dra_template_object_meta(meta: &ObjectMeta, path: &FieldPath, errs: &mut ErrorList) {
+    errs.append(validate_annotations(
+        meta.annotations.as_ref(),
+        &path.child("annotations"),
+    ));
+    errs.append(validate_labels(meta.labels.as_ref(), &path.child("labels")));
+    // `validateFieldAllowList`: the field name with a lower-cased first
+    // letter (so `UID` is `uID`).
+    let set = [
+        ("name", !meta.name.is_empty()),
+        ("generateName", !meta.generate_name.is_empty()),
+        ("namespace", !meta.namespace.is_empty()),
+        ("selfLink", !meta.self_link.is_empty()),
+        ("uID", !meta.uid.is_empty()),
+        ("resourceVersion", !meta.resource_version.is_empty()),
+        ("generation", meta.generation != 0),
+        ("creationTimestamp", !meta.creation_timestamp.is_zero()),
+        ("deletionTimestamp", meta.deletion_timestamp.is_some()),
+        (
+            "deletionGracePeriodSeconds",
+            meta.deletion_grace_period_seconds.is_some(),
+        ),
+        ("ownerReferences", !meta.owner_references.is_empty()),
+        ("finalizers", !meta.finalizers.is_empty()),
+        ("managedFields", !meta.managed_fields.is_empty()),
+    ];
+    for (field, is_set) in set {
+        if is_set {
+            errs.push(FieldError::forbidden(&path.child(field), "cannot be set"));
+        }
+    }
+}
+
+/// `ValidateResourceClaimTemplate` (create): object metadata, the template's
+/// metadata allow-list ([`dra_template_object_meta`]) and the embedded claim
+/// spec at `spec.spec`.
+pub fn validate_resource_claim_template(template: &ResourceClaimTemplate) -> ErrorList {
+    let mut errs = validate_object_meta(
+        &template.metadata,
+        true,
+        name_is_dns_subdomain,
+        &FieldPath::new("metadata"),
+    );
+    let spec_path = FieldPath::new("spec");
+    dra_template_object_meta(
+        &template.spec.metadata,
+        &spec_path.child("metadata"),
+        &mut errs,
+    );
+    dra_device_claim(
+        &template.spec.spec.devices,
+        &spec_path.child("spec").child("devices"),
+        &mut errs,
+    );
+    errs
+}
+
+/// `resourceClaimTemplateStrategy.ValidateUpdate`: the whole template is
+/// validated again (`ValidateResourceClaimTemplate`), then
+/// `ValidateResourceClaimTemplateUpdate`: `spec` is immutable.
+pub fn validate_resource_claim_template_update(
+    new: &ResourceClaimTemplate,
+    old: &ResourceClaimTemplate,
+) -> ErrorList {
+    let mut errs = validate_resource_claim_template(new);
+    errs.append(validate_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &FieldPath::new("metadata"),
+    ));
+    if new.spec != old.spec {
+        errs.push(FieldError::immutable(&FieldPath::new("spec"), ""));
+    }
+    errs
+}
+
+/// `v1helper.IsExtendedResourceName`.
+fn dra_is_extended_resource_name(name: &str) -> bool {
+    let native = !name.contains('/') || name.contains("kubernetes.io/");
+    !native
+        && !name.starts_with("requests.")
+        && is_qualified_name(&format!("requests.{name}")).is_empty()
+}
+
+/// `validateDeviceClassSpec`: bounded selectors and opaque configuration and
+/// a well-formed `extendedResourceName`. Selectors / configuration an update
+/// leaves untouched are "stored" and exempt from the length limits.
+fn dra_device_class_spec(
+    spec: &rk_api_resource::DeviceClassSpec,
+    old: Option<&rk_api_resource::DeviceClassSpec>,
+    errs: &mut ErrorList,
+) {
+    let path = FieldPath::new("spec");
+    let stored_selectors = old.is_some_and(|o| o.selectors == spec.selectors);
+    dra_selectors(
+        &spec.selectors,
+        &path.child("selectors"),
+        stored_selectors,
+        errs,
+    );
+    let stored_config = old.is_some_and(|o| o.config == spec.config);
+    let config_path = path.child("config");
+    if dra_fits(
+        spec.config.len(),
+        Some(DRA_DEVICE_CONFIG_MAX),
+        &config_path,
+        errs,
+    ) {
+        for (i, config) in spec.config.iter().enumerate() {
+            dra_device_configuration(
+                &config.device_configuration,
+                &config_path.index(i),
+                stored_config,
+                errs,
+            );
+        }
+    }
+    if let Some(name) = spec.extended_resource_name.as_deref() {
+        if !dra_is_extended_resource_name(name) {
+            errs.push(FieldError::invalid(
+                &path.child("extendedResourceName"),
+                name,
+                "must be a valid extended resource name",
+            ));
+        }
+    }
+}
+
+/// `ValidateDeviceClass` (create).
+pub fn validate_device_class(class: &DeviceClass) -> ErrorList {
+    let mut errs = validate_object_meta(
+        &class.metadata,
+        false,
+        name_is_dns_subdomain,
+        &FieldPath::new("metadata"),
+    );
+    dra_device_class_spec(&class.spec, None, &mut errs);
+    errs
+}
+
+/// `ValidateDeviceClassUpdate`: the object metadata is validated in full
+/// (`ValidateObjectMeta`) and as an update; the spec is mutable and
+/// validated again.
+pub fn validate_device_class_update(new: &DeviceClass, old: &DeviceClass) -> ErrorList {
+    let meta_path = FieldPath::new("metadata");
+    let mut errs = validate_object_meta(&new.metadata, false, name_is_dns_subdomain, &meta_path);
+    errs.append(validate_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &meta_path,
+    ));
+    dra_device_class_spec(&new.spec, Some(&old.spec), &mut errs);
+    errs
+}
+
+/// Upstream `semverRe`: the semver.org 2.0.0 grammar (no `v` prefix, no
+/// leading zeros in numeric identifiers).
+fn dra_is_semver(version: &str) -> bool {
+    let (rest, build) = match version.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
+        None => (version, None),
+    };
+    let (core, prerelease) = match rest.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (rest, None),
+    };
+    let numeric = |s: &str| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+    };
+    let identifier =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let prerelease_identifier =
+        |s: &str| identifier(s) && (numeric(s) || s.bytes().any(|b| !b.is_ascii_digit()));
+    core.split('.').count() == 3
+        && core.split('.').all(numeric)
+        && prerelease.is_none_or(|p| p.split('.').all(prerelease_identifier))
+        && build.is_none_or(|b| b.split('.').all(identifier))
+}
+
+/// `validateDeviceAttributeVersionValue`.
+fn dra_version_value(version: &str, path: &FieldPath, errs: &mut ErrorList) {
+    if !dra_is_semver(version) {
+        errs.push(FieldError::invalid(
+            path,
+            version,
+            "must be a string compatible with semver.org spec 2.0.0",
+        ));
+    }
+    if version.len() > DRA_DEVICE_ATTRIBUTE_VALUE_MAX_LEN {
+        errs.push(FieldError::too_long(
+            path,
+            dra_len(DRA_DEVICE_ATTRIBUTE_VALUE_MAX_LEN),
+        ));
+    }
+}
+
+/// `validateDeviceAttributeStringValue`.
+fn dra_string_value(value: &str, path: &FieldPath, errs: &mut ErrorList) {
+    if value.len() > DRA_DEVICE_ATTRIBUTE_VALUE_MAX_LEN {
+        errs.push(FieldError::too_long(
+            path,
+            dra_len(DRA_DEVICE_ATTRIBUTE_VALUE_MAX_LEN),
+        ));
+    }
+}
+
+/// `validateDeviceAttribute`: exactly one value, strings and versions bounded
+/// and versions semver. (An empty list is indistinguishable from an absent
+/// one here and counts as absent.)
+fn dra_device_attribute(
+    attribute: &rk_api_resource::DeviceAttribute,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let mut values = usize::from(attribute.bool.is_some())
+        + usize::from(attribute.int.is_some())
+        + usize::from(!attribute.bools.is_empty())
+        + usize::from(!attribute.ints.is_empty());
+    if let Some(value) = attribute.string.as_deref() {
+        values += 1;
+        dra_string_value(value, &path.child("string"), errs);
+    }
+    if let Some(version) = attribute.version.as_deref() {
+        values += 1;
+        dra_version_value(version, &path.child("version"), errs);
+    }
+    if !attribute.strings.is_empty() {
+        values += 1;
+        let strings_path = path.child("strings");
+        for (i, value) in attribute.strings.iter().enumerate() {
+            dra_string_value(value, &strings_path.index(i), errs);
+        }
+    }
+    if !attribute.versions.is_empty() {
+        values += 1;
+        let versions_path = path.child("versions");
+        for (i, version) in attribute.versions.iter().enumerate() {
+            dra_version_value(version, &versions_path.index(i), errs);
+        }
+    }
+    if values != 1 {
+        errs.push(FieldError::invalid(
+            path,
+            "",
+            "exactly one value must be specified",
+        ));
+    }
+}
+
+/// `validateDeviceTaint` (a new or changed taint).
+fn dra_device_taint(taint: &rk_api_resource::DeviceTaint, path: &FieldPath, errs: &mut ErrorList) {
+    errs.append(validate_label_name(&taint.key, &path.child("key")));
+    let value = taint.value.as_str();
+    if !value.is_empty() {
+        errs.append(invalid_each(
+            &path.child("value"),
+            value,
+            is_valid_label_value(value),
+        ));
+    }
+    let effect = taint.effect.as_str();
+    if effect.is_empty() {
+        errs.push(FieldError::required(&path.child("effect"), ""));
+    } else if !DRA_TAINT_EFFECTS.contains(&effect) {
+        errs.push(FieldError::not_supported(
+            &path.child("effect"),
+            effect,
+            &DRA_TAINT_EFFECTS,
+        ));
+    }
+}
+
+/// `validateCounterSet` / `validateDeviceCounterConsumption`: a DNS-label
+/// name at `name_field` and a non-empty, bounded map of DNS-label counters.
+fn dra_counters(
+    name: &str,
+    name_field: &str,
+    counters: Option<&BTreeMap<String, rk_api_resource::Counter>>,
+    max: usize,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let name_path = path.child(name_field);
+    if name.is_empty() {
+        errs.push(FieldError::required(&name_path, ""));
+    } else {
+        errs.append(validate_dns1123_label(name, &name_path));
+    }
+    let counters_path = path.child("counters");
+    let Some(counters) = counters.filter(|c| !c.is_empty()) else {
+        errs.push(FieldError::required(&counters_path, ""));
+        return;
+    };
+    if dra_fits(counters.len(), Some(max), &counters_path, errs) {
+        for key in counters.keys() {
+            errs.append(validate_dns1123_label(key, &counters_path));
+        }
+    }
+}
+
+/// `Quantity.Sign()`.
+fn dra_quantity_sign(q: &Quantity) -> core::cmp::Ordering {
+    q.cmp(&Quantity::default())
+}
+
+/// `isFractionalQuantity`: the value has sub-integer precision.
+fn dra_quantity_is_fractional(q: &Quantity) -> bool {
+    match q.as_nanos_i128() {
+        Some(nanos) => nanos % 1_000_000_000 != 0,
+        // Beyond the `i128` nano range only the canonical text tells.
+        None => q.as_str().ends_with(['m', 'u', 'n']) || q.as_str().contains("e-"),
+    }
+}
+
+/// `Quantity.MilliValue()` when the quantity is exactly that many
+/// milli-units (`q.Cmp(*NewMilliQuantity(q.MilliValue(), q.Format)) == 0`).
+fn dra_quantity_exact_milli(q: &Quantity) -> Option<i64> {
+    let nanos = q.as_nanos_i128()?;
+    (nanos % 1_000_000 == 0)
+        .then(|| i64::try_from(nanos / 1_000_000).ok())
+        .flatten()
+}
+
+/// Bounded canonical numeric key `(sign, trimmed_significant_digits, scale)`
+/// for `ResourceSlice` `validValues` uniqueness.
+///
+/// Represents `sign * digits * 10^scale` (with zero canonicalized to
+/// `(0, "", 0)`), preserving exact numeric equality (`1 == 1.0 == 1000m`,
+/// `1k == 1000`, `-0 == 0`, `1Gi == 1073741824`, `1e1000000000 == 10e999999999`)
+/// in `O(input_len)` time and memory without zero-expanding large exponents.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct DraQuantityKey {
+    /// `-1` for negative, `0` for zero, `1` for positive.
+    sign: i8,
+    /// Significant ASCII decimal digits with leading and trailing `'0'` stripped
+    /// (empty iff `sign == 0`).
+    digits: String,
+    /// Power of 10 multiplying `digits` (`0` when `sign == 0`).
+    scale: i64,
+    /// Only populated when `Quantity::as_nanos_i128()` is `None` AND
+    /// `!Quantity::display_is_exact()` (e.g. `1000E` whose display text drops
+    /// the exponent past `E`), ensuring it never collides with `1`.
+    opaque: Option<Quantity>,
+}
+
+impl DraQuantityKey {
+    /// Maximum plain-decimal width emitted in duplicate diagnostics before
+    /// switching to compact scientific notation so error strings stay bounded.
+    const MAX_PLAIN_DISPLAY_LEN: usize = 64;
+
+    fn from_quantity(q: &Quantity) -> Self {
+        if let Some(nanos) = q.as_nanos_i128() {
+            if nanos == 0 {
+                return Self {
+                    sign: 0,
+                    digits: String::new(),
+                    scale: 0,
+                    opaque: None,
+                };
+            }
+            let sign = if nanos < 0 { -1 } else { 1 };
+            let raw = nanos.unsigned_abs().to_string();
+            let trimmed = raw.trim_end_matches('0');
+            let trailing = raw.len().saturating_sub(trimmed.len());
+            let scale = -9 + i64::try_from(trailing).unwrap_or(0);
+            return Self {
+                sign,
+                digits: trimmed.to_owned(),
+                scale,
+                opaque: None,
+            };
+        }
+        if q.is_zero() {
+            return Self {
+                sign: 0,
+                digits: String::new(),
+                scale: 0,
+                opaque: None,
+            };
+        }
+        if !q.display_is_exact() {
+            return Self {
+                sign: 1,
+                digits: String::new(),
+                scale: 0,
+                opaque: Some(q.clone()),
+            };
+        }
+        let text = q.as_str();
+        let (sign, body) = match text.strip_prefix('-') {
+            Some(body) => (-1i8, body),
+            None => (1i8, text.strip_prefix('+').unwrap_or(text)),
+        };
+        let split = body
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(body.len());
+        let (number, suffix) = body.split_at(split);
+        let (int_part, fraction) = number.split_once('.').unwrap_or((number, ""));
+        let exponent: Option<i64> = match suffix {
+            "" => Some(0),
+            "n" => Some(-9),
+            "u" => Some(-6),
+            "m" => Some(-3),
+            "k" => Some(3),
+            "M" => Some(6),
+            "G" => Some(9),
+            "T" => Some(12),
+            "P" => Some(15),
+            "E" => Some(18),
+            other => other.strip_prefix(['e', 'E']).and_then(|e| e.parse().ok()),
+        };
+        let Some(exponent) = exponent else {
+            return Self {
+                sign,
+                digits: String::new(),
+                scale: 0,
+                opaque: Some(q.clone()),
+            };
+        };
+        let mut combined = String::with_capacity(int_part.len() + fraction.len());
+        combined.push_str(int_part);
+        combined.push_str(fraction);
+        let no_leading = combined.trim_start_matches('0');
+        if no_leading.is_empty() {
+            return Self {
+                sign: 0,
+                digits: String::new(),
+                scale: 0,
+                opaque: None,
+            };
+        }
+        let trimmed = no_leading.trim_end_matches('0');
+        let trailing = no_leading.len().saturating_sub(trimmed.len());
+        let scale = exponent
+            .saturating_sub(i64::try_from(fraction.len()).unwrap_or(i64::MAX))
+            .saturating_add(i64::try_from(trailing).unwrap_or(0));
+        Self {
+            sign,
+            digits: trimmed.to_owned(),
+            scale,
+            opaque: None,
+        }
+    }
+
+    /// Bounded human-readable representation for `FieldError::duplicate`:
+    /// emits plain decimal for ordinary values (matching upstream `1073741824`,
+    /// `1000`, `1.5`, `-2`, `0`) and compact scientific notation when expanding
+    /// zeros would exceed [`Self::MAX_PLAIN_DISPLAY_LEN`].
+    fn display_bounded(&self, original: &Quantity) -> String {
+        if self.opaque.is_some() {
+            return original.as_str().to_owned();
+        }
+        if self.sign == 0 {
+            return "0".to_owned();
+        }
+        let prefix = if self.sign < 0 { "-" } else { "" };
+        if self.scale >= 0 {
+            if let Ok(zeros) = usize::try_from(self.scale) {
+                if self.digits.len().saturating_add(zeros) <= Self::MAX_PLAIN_DISPLAY_LEN {
+                    return format!("{prefix}{}{}", self.digits, "0".repeat(zeros));
+                }
+            }
+            return format!("{prefix}{}e{}", self.digits, self.scale);
+        }
+        if let Ok(places) = usize::try_from(self.scale.unsigned_abs()) {
+            if self.digits.len().max(places + 1) <= Self::MAX_PLAIN_DISPLAY_LEN {
+                let padded = format!("{:0>width$}", self.digits, width = places + 1);
+                let (whole, fractional) = padded.split_at(padded.len() - places);
+                return format!("{prefix}{whole}.{fractional}");
+            }
+        }
+        format!("{prefix}{}e{}", self.digits, self.scale)
+    }
+}
+
+/// `validateRequestPolicyValidValues`: ascending, at most ten unique options,
+/// none above the capacity, and the default is one of them.
+fn dra_request_policy_values(
+    default: &Quantity,
+    capacity: &Quantity,
+    values: &[Quantity],
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    for (i, pair) in values.windows(2).enumerate() {
+        if let [previous, next] = pair {
+            if previous > next {
+                errs.push(FieldError::invalid(
+                    &path.index(i + 1),
+                    next.as_str(),
+                    "values must be sorted in ascending order",
+                ));
+            }
+        }
+    }
+    let mut found_default = false;
+    if dra_fits(
+        values.len(),
+        Some(DRA_REQUEST_POLICY_VALUES_MAX),
+        path,
+        errs,
+    ) {
+        let mut seen = BTreeSet::new();
+        for (i, option) in values.iter().enumerate() {
+            if option > capacity {
+                errs.push(FieldError::invalid(
+                    &path.index(i),
+                    option.as_str(),
+                    format!("option is larger than capacity value: {capacity}"),
+                ));
+            }
+            found_default |= option == default;
+            let key = DraQuantityKey::from_quantity(option);
+            if !seen.insert(key.clone()) {
+                errs.push(FieldError::duplicate(
+                    &path.index(i),
+                    key.display_bounded(option),
+                ));
+            }
+        }
+    }
+    if !found_default {
+        errs.push(FieldError::invalid(
+            path,
+            default.as_str(),
+            "default value is not valid according to the requestPolicy",
+        ));
+    }
+}
+
+/// `validateRequestPolicyRange` (with `DRAFractionalCapacityRange` on): a
+/// required `min`; `min`, `max` and the default ordered and within the
+/// capacity; a positive `step` that fits the capacity once; and the default
+/// and `max` a whole number of steps above `min` — in milli-units when any
+/// bound is fractional (every bound must then be an exact milli value), in
+/// whole units within `[0, MaxInt64]` otherwise.
+#[allow(clippy::too_many_lines)]
+fn dra_request_policy_range(
+    default: &Quantity,
+    capacity: &Quantity,
+    range: &rk_api_resource::CapacityRequestPolicyRange,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let Some(min) = range.min.as_ref() else {
+        errs.push(FieldError::required(
+            &path.child("min"),
+            "required when validRange is defined",
+        ));
+        return;
+    };
+    if min > capacity {
+        errs.push(FieldError::invalid(
+            &path.child("min"),
+            min.as_str(),
+            format!("min is larger than capacity value: {capacity}"),
+        ));
+    }
+    if default < min {
+        errs.push(FieldError::invalid(
+            &path.child("default"),
+            default.as_str(),
+            format!("default is less than min: {min}"),
+        ));
+    }
+    if let Some(max) = range.max.as_ref() {
+        if min > max {
+            errs.push(FieldError::invalid(
+                &path.child("max"),
+                min.as_str(),
+                format!("min is larger than max: {max}"),
+            ));
+        }
+        if max > capacity {
+            errs.push(FieldError::invalid(
+                &path.child("max"),
+                max.as_str(),
+                format!("max is larger than capacity value: {capacity}"),
+            ));
+        }
+        if default > max {
+            errs.push(FieldError::invalid(
+                &path.child("default"),
+                default.as_str(),
+                format!("default is more than max: {max}"),
+            ));
+        }
+    }
+    let bounds = [
+        ("default", Some(default)),
+        ("min", Some(min)),
+        ("max", range.max.as_ref()),
+        ("step", range.step.as_ref()),
+    ];
+    let present = || bounds.iter().filter_map(|(name, q)| Some((*name, (*q)?)));
+    let use_milli = present().any(|(_, q)| dra_quantity_is_fractional(q));
+    if use_milli {
+        let mut unsafe_value = false;
+        for (name, q) in present() {
+            if dra_quantity_exact_milli(q).is_none() {
+                errs.push(FieldError::invalid(
+                    &path.child(name),
+                    q.as_str(),
+                    "value cannot be represented as a milli value",
+                ));
+                unsafe_value = true;
+            }
+        }
+        if unsafe_value {
+            return;
+        }
+    }
+    let Some(step) = range.step.as_ref() else {
+        return;
+    };
+    let step_path = path.child("step");
+    if dra_quantity_sign(step).is_le() {
+        errs.push(FieldError::invalid(
+            &step_path,
+            step.as_str(),
+            "must be greater than zero",
+        ));
+        return;
+    }
+    if let Some(added) = min.checked_add(step).filter(|added| added > capacity) {
+        errs.push(FieldError::invalid(
+            &step_path,
+            step.as_str(),
+            format!("one step {added} is larger than capacity value: {capacity}"),
+        ));
+    }
+    // The whole-unit arithmetic reads `Quantity.Value()`, which only holds
+    // in `[0, MaxInt64]` (`validateInt64Range`).
+    let mut unsafe_value = false;
+    if !use_milli {
+        const MAX_INT64_NANOS: i128 = i64::MAX as i128 * 1_000_000_000;
+        for (name, q) in present() {
+            let detail = if dra_quantity_sign(q).is_lt() {
+                "must be greater than or equal to 0"
+            } else if q.as_nanos_i128().is_none_or(|n| n > MAX_INT64_NANOS) {
+                "must not be larger than 9223372036854775807"
+            } else {
+                continue;
+            };
+            errs.push(FieldError::invalid(&path.child(name), q.as_str(), detail));
+            unsafe_value = true;
+        }
+    }
+    if unsafe_value {
+        return;
+    }
+    let units = |q: &Quantity| {
+        if use_milli {
+            dra_quantity_exact_milli(q)
+        } else {
+            q.as_bytes_i64()
+        }
+        .map(i128::from)
+    };
+    let (Some(step_units), Some(min_units)) = (units(step), units(min)) else {
+        return;
+    };
+    // `validateRequestPolicyRangeStep` for the default, then for `max`.
+    for value in [Some(default), range.max.as_ref()].into_iter().flatten() {
+        if units(value).is_some_and(|v| step_units != 0 && (v - min_units) % step_units != 0) {
+            errs.push(FieldError::invalid(
+                &step_path,
+                value.as_str(),
+                format!("value is not a multiple of a given step ({step}) from ({min})"),
+            ));
+        }
+    }
+}
+
+/// `validateRequestPolicy` (a new or changed capacity of a device that
+/// allows multiple allocations): at most one of `validValues` and
+/// `validRange`, and whichever is set needs a `default` it admits.
+fn dra_request_policy(
+    capacity: &Quantity,
+    policy: &rk_api_resource::CapacityRequestPolicy,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let range = policy.valid_range.as_deref();
+    if !policy.valid_values.is_empty() && range.is_some() {
+        errs.push(FieldError::forbidden(
+            path,
+            r#"exactly one policy can be specified, cannot specify "validValues" and "validRange" at the same time"#,
+        ));
+    } else if !policy.valid_values.is_empty() {
+        match policy.default.as_ref() {
+            None => errs.push(FieldError::required(
+                &path.child("default"),
+                "required when validValues is defined",
+            )),
+            Some(default) => dra_request_policy_values(
+                default,
+                capacity,
+                &policy.valid_values,
+                &path.child("validValues"),
+                errs,
+            ),
+        }
+    } else if let Some(range) = range {
+        match policy.default.as_ref() {
+            None => errs.push(FieldError::required(
+                &path.child("default"),
+                "required when validRange is defined",
+            )),
+            Some(default) => {
+                dra_request_policy_range(default, capacity, range, &path.child("validRange"), errs);
+            }
+        }
+    }
+}
+
+/// `truncateIfTooLong(key, attributeAndCapacityMaxKeyLength)`: the map key
+/// of an attribute / capacity field path, cut in the middle when too long.
+fn dra_map_key(key: &str) -> Cow<'_, str> {
+    if key.len() <= DRA_ATTRIBUTE_KEY_MAX_LEN {
+        return Cow::Borrowed(key);
+    }
+    let remaining = DRA_ATTRIBUTE_KEY_MAX_LEN - "...".len();
+    // Upstream slices bytes; stay on character boundaries.
+    let mut head = remaining.div_ceil(2);
+    while !key.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = key.len() - remaining / 2;
+    while !key.is_char_boundary(tail) {
+        tail += 1;
+    }
+    Cow::Owned(format!(
+        "{}...{}",
+        key.get(..head).unwrap_or_default(),
+        key.get(tail..).unwrap_or_default()
+    ))
+}
+
+/// The attribute and capacity half of `validateDevice`: at most 32 entries
+/// and 48 attribute values, qualified names, exactly one value per attribute,
+/// and a `requestPolicy` only on a device that allows multiple allocations,
+/// where it must be consistent ([`dra_request_policy`]). Capacities an update
+/// leaves untouched are not validated again.
+fn dra_device_attributes(
+    device: &rk_api_resource::Device,
+    old: Option<&rk_api_resource::Device>,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let attributes = device.attributes.as_ref();
+    let capacity = device.capacity.as_ref();
+    let entries = attributes.map_or(0, BTreeMap::len) + capacity.map_or(0, BTreeMap::len);
+    if entries > DRA_DEVICE_ATTRIBUTES_AND_CAPACITIES_MAX {
+        errs.push(FieldError::invalid(
+            path,
+            dra_len(entries),
+            format!(
+                "the total number of attributes and capacities must not exceed {DRA_DEVICE_ATTRIBUTES_AND_CAPACITIES_MAX}"
+            ),
+        ));
+    }
+    // Every scalar counts once and every list item separately.
+    let values: usize = attributes
+        .into_iter()
+        .flat_map(BTreeMap::values)
+        .map(|a| (a.bools.len() + a.ints.len() + a.strings.len() + a.versions.len()).max(1))
+        .sum();
+    if values > DRA_DEVICE_ATTRIBUTE_VALUES_MAX {
+        errs.push(FieldError::invalid(
+            path,
+            dra_len(values),
+            format!(
+                "the total number of attribute values must not exceed {DRA_DEVICE_ATTRIBUTE_VALUES_MAX}"
+            ),
+        ));
+    }
+    let attributes_path = path.child("attributes");
+    for (name, attribute) in attributes.into_iter().flatten() {
+        dra_qualified_name(name, &attributes_path, errs);
+        dra_device_attribute(attribute, &attributes_path.key(&dra_map_key(name)), errs);
+    }
+
+    if !old.is_some_and(|o| o.capacity == device.capacity) {
+        let capacity_path = path.child("capacity");
+        let multi_allocatable = device.allow_multiple_allocations == Some(true);
+        for (name, item) in capacity.into_iter().flatten() {
+            dra_qualified_name(name, &capacity_path, errs);
+            let Some(policy) = item.request_policy.as_deref() else {
+                continue;
+            };
+            let policy_path = capacity_path.key(&dra_map_key(name)).child("requestPolicy");
+            if multi_allocatable {
+                dra_request_policy(&item.value, policy, &policy_path, errs);
+            } else {
+                errs.push(FieldError::forbidden(
+                    &policy_path,
+                    "allowMultipleAllocations must be true",
+                ));
+            }
+        }
+    }
+}
+
+/// The node-selection half of `validateDevice`: with
+/// `perDeviceNodeSelection` exactly one of `nodeName`, `nodeSelector` (a
+/// valid node selector, [`dra_node_selector`]) and `allNodes` is required,
+/// without it none may be set.
+fn dra_device_node_selection(
+    device: &rk_api_resource::Device,
+    per_device_node_selection: bool,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    if per_device_node_selection {
+        const ONE_OF: &str = "exactly one of `nodeName`, `nodeSelector`, or `allNodes` is required when `perDeviceNodeSelection` is set to true in the ResourceSlice spec";
+        let mut set: Vec<&str> = Vec::with_capacity(3);
+        if let Some(node_name) = device.node_name.as_deref() {
+            let node_name_path = path.child("nodeName");
+            if node_name.is_empty() {
+                errs.push(FieldError::invalid(
+                    &node_name_path,
+                    node_name,
+                    "must not be empty",
+                ));
+            } else {
+                set.push("`nodeName`");
+                dra_node_name(node_name, &node_name_path, errs);
+            }
+        }
+        if let Some(selector) = device.node_selector.as_deref() {
+            set.push("`nodeSelector`");
+            errs.append(dra_node_selector(selector, &path.child("nodeSelector")));
+        }
+        if let Some(all_nodes) = device.all_nodes {
+            if all_nodes {
+                set.push("`allNodes`");
+            } else {
+                errs.push(FieldError::invalid(
+                    &path.child("allNodes"),
+                    all_nodes,
+                    "must be either unset or set to true",
+                ));
+            }
+        }
+        if set.is_empty() {
+            errs.push(FieldError::required(path, ONE_OF));
+        } else if set.len() > 1 {
+            errs.push(FieldError::invalid(
+                path,
+                format!("{{{}}}", set.join(", ")),
+                ONE_OF,
+            ));
+        }
+    } else if device.node_name.is_some()
+        || device.node_selector.is_some()
+        || device.all_nodes.is_some()
+    {
+        errs.push(FieldError::invalid(
+            path,
+            BadValue::Null,
+            "`nodeName`, `nodeSelector` and `allNodes` can only be set if `perDeviceNodeSelection` is set to true in the ResourceSlice spec",
+        ));
+    }
+}
+
+/// `validateDevice`: a DNS-label name, bounded and well-formed attributes,
+/// capacities (validated again only when changed), taints (ditto) and counter
+/// consumption, node selection consistent with `perDeviceNodeSelection`, and
+/// binding conditions.
+fn dra_device(
+    device: &rk_api_resource::Device,
+    old: Option<&rk_api_resource::Device>,
+    per_device_node_selection: bool,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    errs.append(validate_dns1123_label(&device.name, &path.child("name")));
+
+    dra_device_attributes(device, old, path, errs);
+
+    if !old.is_some_and(|o| o.taints == device.taints) {
+        let taints_path = path.child("taints");
+        if dra_fits(
+            device.taints.len(),
+            Some(DRA_DEVICE_TAINTS_MAX),
+            &taints_path,
+            errs,
+        ) {
+            for (i, taint) in device.taints.iter().enumerate() {
+                dra_device_taint(taint, &taints_path.index(i), errs);
+            }
+        }
+    }
+
+    let consumes_path = path.child("consumesCounters");
+    if dra_fits(
+        device.consumes_counters.len(),
+        Some(DRA_SLICE_CONSUMPTIONS_PER_DEVICE_MAX),
+        &consumes_path,
+        errs,
+    ) {
+        for (i, consumption) in device.consumes_counters.iter().enumerate() {
+            dra_counters(
+                &consumption.counter_set,
+                "counterSet",
+                consumption.counters.as_ref(),
+                DRA_SLICE_COUNTERS_PER_CONSUMPTION_MAX,
+                &consumes_path.index(i),
+                errs,
+            );
+        }
+        dra_unique(
+            device
+                .consumes_counters
+                .iter()
+                .map(|c| c.counter_set.as_str()),
+            &consumes_path,
+            errs,
+        );
+    }
+
+    dra_device_node_selection(device, per_device_node_selection, path, errs);
+    dra_binding_conditions(
+        &device.binding_conditions,
+        &device.binding_failure_conditions,
+        path,
+        errs,
+    );
+}
+
+/// The node-selection half of `validateResourceSliceSpec`: exactly one of
+/// `nodeName`, `nodeSelector` (a valid node selector, [`dra_node_selector`],
+/// with exactly one term), `allNodes` and `perDeviceNodeSelection`.
+fn dra_slice_node_selection(
+    spec: &rk_api_resource::ResourceSliceSpec,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    const ONE_OF: &str = "exactly one of `nodeName`, `nodeSelector`, `allNodes`, `perDeviceNodeSelection` is required";
+    let node_name_path = path.child("nodeName");
+    let mut set: Vec<&str> = Vec::with_capacity(4);
+    if let Some(node_name) = spec.node_name.as_deref() {
+        if node_name.is_empty() {
+            errs.push(FieldError::invalid(
+                &node_name_path,
+                node_name,
+                "must be either unset or set to a non-empty string",
+            ));
+        } else {
+            set.push("`nodeName`");
+            dra_node_name(node_name, &node_name_path, errs);
+        }
+    }
+    if let Some(selector) = spec.node_selector.as_deref() {
+        set.push("`nodeSelector`");
+        errs.append(dra_node_selector(selector, &path.child("nodeSelector")));
+        // The single-term rule simplifies merging the selectors of devices
+        // that are allocated from different slices.
+        let terms = selector.node_selector_terms.as_deref().unwrap_or_default();
+        if terms.len() != 1 {
+            errs.push(FieldError::invalid(
+                &path.child("nodeSelector").child("nodeSelectorTerms"),
+                BadValue::GoSyntax(format!("<{} terms>", terms.len())),
+                "must have exactly one node selector term",
+            ));
+        }
+    }
+    if let Some(all_nodes) = spec.all_nodes {
+        if all_nodes {
+            set.push("`allNodes`");
+        } else {
+            errs.push(FieldError::invalid(
+                &path.child("allNodes"),
+                all_nodes,
+                "must be either unset or set to true",
+            ));
+        }
+    }
+    if let Some(per_device) = spec.per_device_node_selection {
+        if per_device {
+            set.push("`perDeviceNodeSelection`");
+        } else {
+            errs.push(FieldError::invalid(
+                &path.child("perDeviceNodeSelection"),
+                per_device,
+                "must be either unset or set to true",
+            ));
+        }
+    }
+    if set.is_empty() {
+        errs.push(FieldError::required(path, ONE_OF));
+    } else if set.len() > 1 {
+        errs.push(FieldError::invalid(
+            path,
+            format!("{{{}}}", set.join(", ")),
+            format!("{ONE_OF}, but multiple fields are set"),
+        ));
+    }
+}
+
+/// `validateResourceSliceSpec`: a well-formed driver and pool; on update
+/// `driver`, `pool.name` and `nodeName` are immutable; exactly one of
+/// `nodeName`, `nodeSelector` (one term), `allNodes`,
+/// `perDeviceNodeSelection`; either shared counters or devices; a bounded set
+/// of uniquely named devices ([`dra_device`]) and counter sets.
+fn dra_resource_slice_spec(
+    spec: &rk_api_resource::ResourceSliceSpec,
+    old: Option<&rk_api_resource::ResourceSliceSpec>,
+    errs: &mut ErrorList,
+) {
+    let path = FieldPath::new("spec");
+    let pool_path = path.child("pool");
+    let node_name_path = path.child("nodeName");
+    dra_driver_name(&spec.driver, &path.child("driver"), errs);
+    dra_pool_name(&spec.pool.name, &pool_path.child("name"), errs);
+    if spec.pool.resource_slice_count <= 0 {
+        errs.push(FieldError::invalid(
+            &pool_path.child("resourceSliceCount"),
+            spec.pool.resource_slice_count,
+            "must be greater than zero",
+        ));
+    }
+    if spec.pool.generation < 0 {
+        errs.push(FieldError::invalid(
+            &pool_path.child("generation"),
+            spec.pool.generation,
+            "must be greater than or equal to zero",
+        ));
+    }
+    if let Some(old) = old {
+        if spec.pool.name != old.pool.name {
+            errs.push(FieldError::immutable(
+                &pool_path.child("name"),
+                spec.pool.name.as_str(),
+            ));
+        }
+        if spec.driver != old.driver {
+            errs.push(FieldError::immutable(
+                &path.child("driver"),
+                spec.driver.as_str(),
+            ));
+        }
+        if spec.node_name != old.node_name {
+            errs.push(FieldError::immutable(
+                &node_name_path,
+                BadValue::opt_str(spec.node_name.as_deref()),
+            ));
+        }
+    }
+
+    dra_slice_node_selection(spec, &path, errs);
+
+    if !spec.shared_counters.is_empty() && !spec.devices.is_empty() {
+        errs.push(FieldError::invalid(
+            &path,
+            "",
+            "only one of `sharedCounters` or `devices` is allowed",
+        ));
+    }
+
+    // Device taints, counter consumption and list attributes halve the limit.
+    let advanced = spec.devices.iter().any(|d| {
+        !d.taints.is_empty()
+            || !d.consumes_counters.is_empty()
+            || d.attributes.iter().flat_map(BTreeMap::values).any(|a| {
+                !(a.bools.is_empty()
+                    && a.ints.is_empty()
+                    && a.strings.is_empty()
+                    && a.versions.is_empty())
+            })
+    });
+    let max_devices = if advanced {
+        DRA_SLICE_DEVICES_ADVANCED_MAX
+    } else {
+        DRA_SLICE_DEVICES_MAX
+    };
+    let devices_path = path.child("devices");
+    if dra_fits(spec.devices.len(), Some(max_devices), &devices_path, errs) {
+        let per_device = spec.per_device_node_selection == Some(true);
+        for (i, device) in spec.devices.iter().enumerate() {
+            let old_device = old.and_then(|o| o.devices.iter().find(|d| d.name == device.name));
+            dra_device(device, old_device, per_device, &devices_path.index(i), errs);
+        }
+        dra_unique(
+            spec.devices.iter().map(|d| d.name.as_str()),
+            &devices_path,
+            errs,
+        );
+    }
+
+    let counter_sets_path = path.child("sharedCounters");
+    if dra_fits(
+        spec.shared_counters.len(),
+        Some(DRA_SLICE_COUNTER_SETS_MAX),
+        &counter_sets_path,
+        errs,
+    ) {
+        for (i, counter_set) in spec.shared_counters.iter().enumerate() {
+            dra_counters(
+                &counter_set.name,
+                "name",
+                counter_set.counters.as_ref(),
+                DRA_SLICE_COUNTERS_PER_SET_MAX,
+                &counter_sets_path.index(i),
+                errs,
+            );
+        }
+        dra_unique(
+            spec.shared_counters.iter().map(|c| c.name.as_str()),
+            &counter_sets_path,
+            errs,
+        );
+    }
+
+    dra_skip_node_operations(
+        &spec.skip_node_operations,
+        &path.child("skipNodeOperations"),
+        errs,
+    );
+}
+
+/// `ValidateResourceSlice` (create).
+pub fn validate_resource_slice(slice: &ResourceSlice) -> ErrorList {
+    let mut errs = validate_object_meta(
+        &slice.metadata,
+        false,
+        name_is_dns_subdomain,
+        &FieldPath::new("metadata"),
+    );
+    dra_resource_slice_spec(&slice.spec, None, &mut errs);
+    errs
+}
+
+/// `ValidateResourceSliceUpdate`: `spec.driver`, `spec.pool.name` and
+/// `spec.nodeName` are immutable; everything else is validated again.
+pub fn validate_resource_slice_update(new: &ResourceSlice, old: &ResourceSlice) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    dra_resource_slice_spec(&new.spec, Some(&old.spec), &mut errs);
+    errs
+}
+
+// `deviceclass` strategy: the spec is mutable and `metadata.generation`
+// tracks it (`gen = true` in the registry).
+api_kind!(DeviceClass, rk_api_resource::DeviceClassList, DEVICECLASSES {
+    validators!(validate_device_class, validate_device_class_update);
+    default_table!();
+    spec_eq!();
+});
+
+api_kind!(ResourceClaim, rk_api_resource::ResourceClaimList, RESOURCECLAIMS {
+    validators!(validate_resource_claim, validate_resource_claim_update);
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::resource_claim(items, list, opts)
+    }
+    spec_eq!();
+
+    /// `SetObjectDefaults_ResourceClaim`.
+    fn apply_defaults(&mut self) {
+        crate::dra::default_claim_spec(&mut self.spec);
+        crate::dra::default_claim_status(&mut self.status);
+    }
+
+    fn default_incoming(&mut self, _now: rk_api_meta::Time) {
+        self.apply_defaults();
+    }
+
+    /// `resourceclaimStrategy.PrepareForCreate`: the status is reset and
+    /// disabled-gate fields are dropped.
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+        crate::dra::drop_disabled_claim_spec(&mut self.spec, None);
+    }
+
+    /// `resourceclaimStrategy.PrepareForUpdate`: the status is kept and
+    /// disabled-gate fields the stored spec does not use are dropped.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        crate::dra::drop_disabled_claim_spec(&mut self.spec, Some(&old.spec));
+    }
+
+    /// `resourceclaimStatusStrategy.PrepareForUpdate` (`self` is the stored
+    /// claim): disabled-gate status fields are dropped and the status of
+    /// deallocated devices is pruned before validation.
+    fn adopt_status(&mut self, new: &Self) {
+        let old = core::mem::replace(&mut self.status, new.status.clone());
+        crate::dra::prepare_claim_status(&mut self.status, &old);
+    }
+
+    fn dra(&self) -> Option<crate::dra::DraObject<'_>> {
+        Some(crate::dra::DraObject::Claim(self))
+    }
+
+    /// `resourceclaim.statusStrategy.PrepareForUpdate`: `spec` is kept and
+    /// `metav1.ResetObjectMetaForStatus` keeps labels, annotations,
+    /// finalizers and owner references from the stored object.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[
+        &["spec"],
+        &["metadata", "labels"],
+        &["metadata", "annotations"],
+        &["metadata", "finalizers"],
+        &["metadata", "ownerReferences"],
+    ]);
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        validate_resource_claim_status_update(self, old)
+    }
+});
+
+// `resourceclaimtemplate` strategy: the spec is immutable.
+api_kind!(
+    ResourceClaimTemplate,
+    rk_api_resource::ResourceClaimTemplateList,
+    RESOURCECLAIMTEMPLATES {
+    validators!(
+        validate_resource_claim_template,
+        validate_resource_claim_template_update
+    );
+    default_table!();
+    spec_eq!();
+
+    /// `SetObjectDefaults_ResourceClaimTemplate`.
+    fn apply_defaults(&mut self) {
+        crate::dra::default_claim_spec(&mut self.spec.spec);
+    }
+
+    fn default_incoming(&mut self, _now: rk_api_meta::Time) {
+        self.apply_defaults();
+    }
+
+    /// `resourceClaimTemplateStrategy.PrepareForCreate`.
+    fn prepare_for_create(&mut self) {
+        crate::dra::drop_disabled_claim_spec(&mut self.spec.spec, None);
+    }
+
+    /// `resourceClaimTemplateStrategy.PrepareForUpdate`.
+    fn prepare_for_update(&mut self, old: &Self) {
+        crate::dra::drop_disabled_claim_spec(&mut self.spec.spec, Some(&old.spec.spec));
+    }
+
+    fn dra(&self) -> Option<crate::dra::DraObject<'_>> {
+        Some(crate::dra::DraObject::Template(self))
+    }
+});
+
+/// `resourceSliceStrategy.WarningsOnCreate` / `WarningsOnUpdate`
+/// (`pkg/registry/resource/resourceslice/strategy.go:81`).
+fn dra_driver_case_warnings(driver: &str) -> Vec<String> {
+    if driver != driver.to_lowercase() {
+        vec![format!(
+            "spec.driver: driver names should be lowercase; {driver:?} contains uppercase characters"
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+// `resourceslice` strategy: `metadata.generation` tracks the spec
+// (`gen = true` in the registry).
+api_kind!(ResourceSlice, rk_api_resource::ResourceSliceList, RESOURCESLICES {
+    validators!(validate_resource_slice, validate_resource_slice_update);
+    default_table!();
+    spec_eq!();
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        dra_driver_case_warnings(&self.spec.driver)
+    }
+
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        dra_driver_case_warnings(&self.spec.driver)
+    }
+
+    /// `SetDefaults_DeviceTaint`: `timeAdded` defaults to the request time.
+    fn default_incoming(&mut self, now: rk_api_meta::Time) {
+        crate::dra::default_slice_taints(self, now);
+    }
+
+    /// `resourceSliceStrategy.PrepareForCreate`.
+    fn prepare_for_create(&mut self) {
+        crate::dra::drop_disabled_slice(self, None);
+    }
+
+    /// `resourceSliceStrategy.PrepareForUpdate`: upstream compares the specs
+    /// (for `metadata.generation`) BEFORE it drops disabled-gate fields, so
+    /// an update whose only change is such a field still bumps the
+    /// generation although the stored spec stays the same.
+    fn prepare_for_update(&mut self, old: &Self) {
+        let changed = self.spec != old.spec;
+        crate::dra::drop_disabled_slice(self, Some(old));
+        if changed && self.spec == old.spec {
+            self.metadata.generation = old.metadata.generation + 1;
+        }
+    }
+
+    /// `resourceslice.toSelectableFields`: an unset `spec.nodeName` selects
+    /// as the empty string.
+    fn field(&self, label: &str) -> Option<Cow<'_, str>> {
+        let spec = &self.spec;
+        Some(Cow::Borrowed(match label {
+            "spec.nodeName" => spec.node_name.as_deref().unwrap_or_default(),
+            "spec.driver" => spec.driver.as_str(),
+            "spec.pool.name" => spec.pool.name.as_str(),
+            _ => return None,
+        }))
+    }
+});
+
 /// Labels of `meta` as a lookup closure for selector matching.
 pub fn label_lookup<'a>(meta: &'a ObjectMeta) -> impl Fn(&str) -> Option<&'a str> + 'a {
     let labels: Option<&'a BTreeMap<String, String>> = meta.labels.as_ref();
@@ -3691,6 +6306,311 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(5),
             "dedup took {elapsed:?}"
+        );
+    }
+
+    /// `rk-scheduler-preemption-dra` R4 P1-10: the `validateRawExtension`
+    /// branches no JSON request reaches (a payload decoded from protobuf or
+    /// CBOR storage is kept verbatim), and its `stored` length exemption.
+    #[test]
+    fn dra_raw_extension_rejects_payloads_json_requests_cannot_carry() {
+        let path = FieldPath::new("parameters");
+        let check = |raw: &[u8], stored: bool| {
+            let mut errs = ErrorList::default();
+            let raw = rk_api_meta::RawExtension::new(raw.to_vec());
+            dra_raw_extension(&raw, &path, stored, 16, &mut errs);
+            errs.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(check(br#"{"a":1}"#, false), [] as [&str; 0]);
+        assert_eq!(check(b"", false), ["parameters: Required value"]);
+        assert_eq!(check(b" null ", false), ["parameters: Required value"]);
+        assert_eq!(
+            check(b"{not json", false),
+            ["parameters: Invalid value: \"<value omitted>\": error parsing data as JSON"]
+        );
+        // A bare CBOR map (no self-described tag) is not JSON either.
+        assert_eq!(
+            check(&[0xa0], false),
+            ["parameters: Invalid value: \"<value omitted>\": error parsing data as JSON"]
+        );
+        assert_eq!(
+            check(b"[1]", false),
+            ["parameters: Invalid value: \"<value omitted>\": must be a valid JSON object"]
+        );
+        let long = br#"{"blob":"0123456789"}"#;
+        assert_eq!(
+            check(long, false),
+            ["parameters: Too long: may not be more than 16 bytes"]
+        );
+        // Already-stored payloads are exempt from the length limit only.
+        assert_eq!(check(long, true), [] as [&str; 0]);
+        assert_eq!(check(b"", true), ["parameters: Required value"]);
+    }
+
+    /// R4 P1-12: `ValidateDeviceClassUpdate` exempts unchanged (stored)
+    /// selectors and configuration from the length limits, as upstream's
+    /// `stored` flag; any change to them is validated in full again.
+    #[test]
+    fn dra_device_class_update_exempts_only_stored_selectors_and_config() {
+        let long_expression = "1".repeat(crate::dra::CEL_SELECTOR_EXPRESSION_MAX_LEN + 1);
+        let long_parameters = format!(
+            r#"{{"blob":"{}"}}"#,
+            "x".repeat(DRA_OPAQUE_PARAMETERS_MAX_LEN)
+        );
+        let mut old = DeviceClass::default();
+        old.metadata.name = "gpu".to_owned();
+        old.metadata.resource_version = "1".to_owned();
+        old.spec.selectors = vec![rk_api_resource::DeviceSelector {
+            cel: Some(Box::new(rk_api_resource::CELDeviceSelector {
+                expression: long_expression,
+            })),
+        }];
+        let mut config = rk_api_resource::DeviceClassConfiguration::default();
+        config.device_configuration.opaque =
+            Some(Box::new(rk_api_resource::OpaqueDeviceConfiguration {
+                driver: "gpu.example.com".to_owned(),
+                parameters: rk_api_meta::RawExtension::new(long_parameters.into_bytes()),
+            }));
+        old.spec.config = vec![config];
+        let fields = |errs: ErrorList| errs.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        // On create both are over the limit.
+        assert_eq!(
+            fields(validate_device_class(&old)),
+            [
+                "spec.selectors[0].cel.expression: Too long: may not be more than 10240 bytes",
+                "spec.config[0].opaque.parameters: Too long: may not be more than 10240 bytes",
+            ]
+        );
+        // Unchanged on update: exempt.
+        let mut new = old.clone();
+        new.spec.extended_resource_name = Some("example.com/gpu".to_owned());
+        assert_eq!(
+            fields(validate_device_class_update(&new, &old)),
+            [] as [&str; 0]
+        );
+        // Changing one list re-validates that list only.
+        let mut selectors_changed = old.clone();
+        selectors_changed
+            .spec
+            .selectors
+            .push(rk_api_resource::DeviceSelector::default());
+        assert_eq!(
+            fields(validate_device_class_update(&selectors_changed, &old)),
+            [
+                "spec.selectors[0].cel.expression: Too long: may not be more than 10240 bytes",
+                "spec.selectors[1].cel: Required value",
+            ]
+        );
+        let mut config_changed = old.clone();
+        config_changed
+            .spec
+            .config
+            .push(rk_api_resource::DeviceClassConfiguration::default());
+        assert_eq!(
+            fields(validate_device_class_update(&config_changed, &old)),
+            [
+                "spec.config[0].opaque.parameters: Too long: may not be more than 10240 bytes",
+                "spec.config[1].opaque: Required value",
+            ]
+        );
+    }
+
+    /// A typed object from its JSON form, decoded like a request body.
+    fn typed<M: Message>(json: &serde_json::Value) -> M {
+        let mut warnings = Vec::new();
+        rk_wire::decode_json(
+            json.to_string().as_bytes(),
+            &rk_wire::DecodeOptions::default(),
+            &mut warnings,
+        )
+        .unwrap()
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn slice_of(spec: serde_json::Value) -> ResourceSlice {
+        typed(&serde_json::json!({
+            "metadata": {"name": "s"},
+            "spec": spec
+        }))
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn messages(errs: ErrorList) -> Vec<String> {
+        errs.iter().map(ToString::to_string).collect()
+    }
+
+    /// `rk-scheduler-preemption-dra` R5-20: under the default gates a write
+    /// cannot carry list-type attribute values (they are dropped unless the
+    /// stored slice has some), so the rules about them are only reachable
+    /// for such a stored slice. They are checked here on the validator.
+    #[test]
+    fn dra_list_attribute_rules_guard_slices_that_already_have_list_values() {
+        let slice = |devices: serde_json::Value| {
+            slice_of(serde_json::json!({
+                "driver": "gpu.example.com",
+                "pool": {"name": "pool-a", "generation": 1, "resourceSliceCount": 1},
+                "nodeName": "n1",
+                "devices": devices
+            }))
+        };
+        let device = |attributes: serde_json::Value| serde_json::json!([{"name": "g0", "attributes": attributes}]);
+        assert_eq!(
+            messages(validate_resource_slice(&slice(device(
+                serde_json::json!({"ids": {"ints": [1, 2]}, "tags": {"strings": ["a"]},
+                                   "flags": {"bools": [true]}, "fw": {"versions": ["1.2.3"]}})
+            )))),
+            [] as [&str; 0]
+        );
+        let ids: Vec<i64> = (0..49).collect();
+        let errs = messages(validate_resource_slice(&slice(device(
+            serde_json::json!({"ids": {"ints": ids}}),
+        ))));
+        assert!(
+            errs.iter()
+                .any(|e| e.starts_with("spec.devices[0]: Invalid value: ")
+                    && e.ends_with("the total number of attribute values must not exceed 48")),
+            "{errs:?}"
+        );
+        assert_eq!(
+            messages(validate_resource_slice(&slice(device(
+                serde_json::json!({"model": {"strings": ["ok", "x".repeat(65)]}})
+            )))),
+            [
+                "spec.devices[0].attributes[model].strings[1]: Too long: may not be more than 64 bytes"
+            ]
+        );
+        let errs = messages(validate_resource_slice(&slice(device(
+            serde_json::json!({"model": {"versions": ["1.2.3", "1.2"]}}),
+        ))));
+        assert!(
+            matches!(errs.as_slice(), [e] if e.starts_with(
+                "spec.devices[0].attributes[model].versions[1]: Invalid value: \"1.2\": must be a string compatible with semver.org spec 2.0.0"
+            )),
+            "{errs:?}"
+        );
+        // A slice with list attributes is limited to 64 devices.
+        let mut devices: Vec<serde_json::Value> = (0..65)
+            .map(|i| serde_json::json!({"name": format!("g{i}")}))
+            .collect();
+        assert_eq!(
+            messages(validate_resource_slice(&slice(serde_json::json!(devices)))),
+            [] as [&str; 0]
+        );
+        if let Some(first) = devices.first_mut() {
+            first["attributes"] = serde_json::json!({"models": {"strings": ["a", "b"]}});
+        }
+        assert_eq!(
+            messages(validate_resource_slice(&slice(serde_json::json!(devices)))),
+            ["spec.devices: Too many: 65: must have at most 64 items"]
+        );
+    }
+
+    /// R5-16: a stored selector is not compiled again (it was valid when it
+    /// was written), a new or changed one is.
+    #[test]
+    fn dra_device_class_update_compiles_only_new_selectors() {
+        let class = |expressions: &[&str]| {
+            let mut class = DeviceClass::default();
+            class.metadata.name = "gpu".to_owned();
+            class.metadata.resource_version = "1".to_owned();
+            class.spec.selectors = expressions
+                .iter()
+                .map(|e| rk_api_resource::DeviceSelector {
+                    cel: Some(Box::new(rk_api_resource::CELDeviceSelector {
+                        expression: (*e).to_owned(),
+                    })),
+                })
+                .collect();
+            class
+        };
+        // Stored before the expression was checked at admission.
+        let old = class(&["noSuchVar", "1"]);
+        let errs = messages(validate_device_class(&old));
+        assert!(
+            matches!(errs.as_slice(), [a, b]
+                if a.starts_with("spec.selectors[0].cel.expression: Invalid value: \"noSuchVar\": compilation failed: ")
+                    && b == "spec.selectors[1].cel.expression: Invalid value: \"1\": must evaluate to bool or the unknown type, not int"),
+            "{errs:?}"
+        );
+        let mut unchanged = old.clone();
+        unchanged.spec.extended_resource_name = Some("example.com/gpu".to_owned());
+        assert_eq!(
+            messages(validate_device_class_update(&unchanged, &old)),
+            [] as [&str; 0]
+        );
+        // Any change to the list validates the whole list as new.
+        let changed = class(&["noSuchVar", "true"]);
+        let errs = messages(validate_device_class_update(&changed, &old));
+        assert!(
+            matches!(errs.as_slice(), [a]
+                if a.starts_with("spec.selectors[0].cel.expression: Invalid value: \"noSuchVar\": compilation failed: ")),
+            "{errs:?}"
+        );
+    }
+
+    /// R5-18 / R5-16 / R6 P0-14: the helpers behind the request policy and the
+    /// `skipNodeOperations` rules.
+    #[test]
+    fn dra_quantity_keys_map_keys_and_skip_node_operations() {
+        let key = |s: &str| {
+            let q = Quantity::parse(s).unwrap();
+            DraQuantityKey::from_quantity(&q)
+        };
+        let disp = |s: &str| {
+            let q = Quantity::parse(s).unwrap();
+            DraQuantityKey::from_quantity(&q).display_bounded(&q)
+        };
+        assert_eq!(disp("1Gi"), "1073741824");
+        assert_eq!(disp("1k"), "1000");
+        assert_eq!(disp("1000"), "1000");
+        assert_eq!(disp("1500m"), "1.5");
+        assert_eq!(disp("-2"), "-2");
+        assert_eq!(disp("0"), "0");
+        assert_eq!(key("1"), key("1.0"));
+        assert_eq!(key("1"), key("1000m"));
+        assert_eq!(key("-0"), key("0"));
+        assert_eq!(key("1k"), key("1000"));
+        assert_eq!(key("1Gi"), key("1073741824"));
+        // Huge exponents stay O(input_len) without zero-expanding.
+        assert_eq!(key("1e999999"), key("10e999998"));
+        assert_eq!(key("1e1000000000"), key("10e999999999"));
+        assert_ne!(key("1e1000000000"), key("2e1000000000"));
+        assert_eq!(disp("1e1000000000"), "1e1000000000");
+
+        assert_eq!(dra_map_key("memory"), "memory");
+        let long = "k".repeat(97);
+        let shown = dra_map_key(&long);
+        assert!(shown.len() < long.len() && shown.contains("..."), "{shown}");
+        assert_eq!(dra_map_key(&"k".repeat(96)), "k".repeat(96));
+
+        let check = |ops: &[&str]| {
+            let mut errs = ErrorList::default();
+            let ops: Vec<String> = ops.iter().map(|s| (*s).to_owned()).collect();
+            dra_skip_node_operations(&ops, &FieldPath::new("skipNodeOperations"), &mut errs);
+            messages(errs)
+        };
+        assert_eq!(check(&[]), [] as [&str; 0]);
+        assert_eq!(
+            check(&["NodePrepareResources", "NodeUnprepareResources"]),
+            [] as [&str; 0]
+        );
+        assert_eq!(check(&["*"]), [] as [&str; 0]);
+        assert_eq!(
+            check(&["NodePrepareResources"]),
+            [
+                "skipNodeOperations: Invalid value: [\"NodePrepareResources\"]: NodePrepareResources cannot be skipped unless NodeUnprepareResources is also skipped"
+            ]
+        );
+        assert_eq!(
+            check(&["Reboot"]),
+            [
+                "skipNodeOperations[0]: Unsupported value: \"Reboot\": supported values: \"*\", \"NodePrepareResources\", \"NodeUnprepareResources\""
+            ]
+        );
+        assert_eq!(
+            check(&["*", "*"]),
+            ["skipNodeOperations[1]: Duplicate value: \"*\""]
         );
     }
 }

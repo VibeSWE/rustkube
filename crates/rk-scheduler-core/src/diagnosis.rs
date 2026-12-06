@@ -28,13 +28,16 @@ pub enum Plugin {
     /// `NodeVolumeLimits` (CSI `allocatable.count`, out-of-kernel
     /// [`crate::NodeExtension`]).
     NodeVolumeLimits = 9,
+    /// `DynamicResources` (DRA `resource.k8s.io/v1`, out-of-kernel
+    /// [`crate::NodeExtension`]).
+    DynamicResources = 10,
 }
 
 impl Plugin {
     /// All plugins in Filter order (upstream default profile:
     /// `NodeResourcesFit`, `NodeVolumeLimits`, `VolumeBinding`,
-    /// `PodTopologySpread`, `InterPodAffinity`).
-    pub const ALL: [Self; 10] = [
+    /// `DynamicResources`, `PodTopologySpread`, `InterPodAffinity`).
+    pub const ALL: [Self; 11] = [
         Self::NodeName,
         Self::NodeUnschedulable,
         Self::TaintToleration,
@@ -43,6 +46,7 @@ impl Plugin {
         Self::NodeResourcesFit,
         Self::NodeVolumeLimits,
         Self::VolumeBinding,
+        Self::DynamicResources,
         Self::PodTopologySpread,
         Self::InterPodAffinity,
     ];
@@ -61,6 +65,7 @@ impl Plugin {
             Self::InterPodAffinity => "InterPodAffinity",
             Self::VolumeBinding => "VolumeBinding",
             Self::NodeVolumeLimits => "NodeVolumeLimits",
+            Self::DynamicResources => "DynamicResources",
         }
     }
 
@@ -166,9 +171,29 @@ pub enum FailReason {
     VolumePvNotExist = 17,
     /// `nodevolumelimits.ErrReasonMaxVolumeCountExceeded`.
     MaxVolumeCountExceeded = 18,
+    /// `dynamicresources`: referenced `ResourceClaim` missing or terminating.
+    DraClaimNotFound = 19,
+    /// `dynamicresources`: already-allocated claim's `nodeSelector` does not match node.
+    DraNodeMismatch = 20,
+    /// `dynamicresources`: cannot allocate dynamic resources on node.
+    DraCannotAllocate = 21,
+    /// `dynamicresources`: allocated claim's `status.reservedFor` is at capacity.
+    DraReservedForFull = 22,
+    /// `dynamicresources`: an allocated claim's device binding failed
+    /// (`bindingFailureConditions`) or timed out waiting for its
+    /// `bindingConditions` (upstream `resourceclaim not available on the
+    /// node`).
+    DraClaimNotAvailable = 23,
+    /// `dynamicresources`: a `/status` write of this scheduler on the claim
+    /// has an unknown outcome and is still being settled / rolled back.
+    DraClaimWriteUnsettled = 24,
+    /// `dynamicresources`: a `resourceClaimTemplateName` slot of the pod is
+    /// not published in `pod.status.resourceClaimStatuses` yet (upstream
+    /// `resourceclaim.ErrClaimNotFound`).
+    DraClaimNotCreated = 25,
 }
 
-const REASON_COUNT: usize = 19;
+const REASON_COUNT: usize = 26;
 
 impl FailReason {
     /// All reasons.
@@ -192,6 +217,13 @@ impl FailReason {
         Self::VolumeNotEnoughSpace,
         Self::VolumePvNotExist,
         Self::MaxVolumeCountExceeded,
+        Self::DraClaimNotFound,
+        Self::DraNodeMismatch,
+        Self::DraCannotAllocate,
+        Self::DraReservedForFull,
+        Self::DraClaimNotAvailable,
+        Self::DraClaimWriteUnsettled,
+        Self::DraClaimNotCreated,
     ];
 
     /// Upstream status reason string.
@@ -225,6 +257,15 @@ impl FailReason {
                 "node(s) unavailable due to one or more pvc(s) bound to non-existent pv(s)"
             }
             Self::MaxVolumeCountExceeded => "node(s) exceed max volume count",
+            Self::DraClaimNotFound => "cannot allocate dynamic resources: resource claim not found",
+            Self::DraNodeMismatch => "node(s) didn't match allocated resource claim node selector",
+            Self::DraCannotAllocate => "cannot allocate dynamic resources",
+            Self::DraReservedForFull => "resource claim reservedFor is full",
+            Self::DraClaimNotAvailable => "resourceclaim not available on the node",
+            Self::DraClaimWriteUnsettled => {
+                "resource claim has a status write whose outcome is still being settled"
+            }
+            Self::DraClaimNotCreated => "ResourceClaim not created yet",
         }
     }
 
@@ -250,6 +291,13 @@ impl FailReason {
             | Self::VolumeNotEnoughSpace
             | Self::VolumePvNotExist => Plugin::VolumeBinding,
             Self::MaxVolumeCountExceeded => Plugin::NodeVolumeLimits,
+            Self::DraClaimNotFound
+            | Self::DraNodeMismatch
+            | Self::DraCannotAllocate
+            | Self::DraReservedForFull
+            | Self::DraClaimNotAvailable
+            | Self::DraClaimWriteUnsettled
+            | Self::DraClaimNotCreated => Plugin::DynamicResources,
         }
     }
 }

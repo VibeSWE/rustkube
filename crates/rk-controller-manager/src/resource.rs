@@ -21,6 +21,7 @@ use rk_api_discovery::EndpointSlice;
 use rk_api_meta::schema::Message;
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
 use rk_api_policy::PodDisruptionBudget;
+use rk_api_resource::{ResourceClaim, ResourceClaimTemplate};
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
@@ -267,6 +268,24 @@ api_kind!(
     "VolumeAttributesClass",
     "volumeattributesclasses",
     false
+);
+api_kind!(
+    ResourceClaim,
+    "resource.k8s.io",
+    "v1",
+    "resource.k8s.io/v1",
+    "ResourceClaim",
+    "resourceclaims",
+    true
+);
+api_kind!(
+    ResourceClaimTemplate,
+    "resource.k8s.io",
+    "v1",
+    "resource.k8s.io/v1",
+    "ResourceClaimTemplate",
+    "resourceclaimtemplates",
+    true
 );
 
 /// Zero-cost [`ResourceObject`] newtype over a generated [`ApiKind`] struct.

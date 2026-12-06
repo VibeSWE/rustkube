@@ -41,11 +41,14 @@ use tokio::task::JoinSet;
 use crate::authz::{
     BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V1_BOOTSTRAP_ROLE_NARROW,
     MIGRATION_V1_KUBELET_CLIENT, ROLE_BOOTSTRAP, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
-    ROLE_SA_CONTROLLER, apiserver_kubelet_client_cluster_role_binding,
-    bootstrap_cluster_role_bindings_for_mode, bootstrap_cluster_roles, bootstrap_identity,
-    narrow_r1_service_account_rules, rbac_syncer_identity, read_bootstrap_rbac_migration_marker,
-    read_kubelet_client_migration_marker, strip_node_scoped_resources,
-    strip_r1_bootstrap_role_grants, write_bootstrap_marker, write_bootstrap_rbac_migration_marker,
+    ROLE_RESOURCE_CLAIM_CONTROLLER, ROLE_SA_CONTROLLER,
+    apiserver_kubelet_client_cluster_role_binding, bootstrap_cluster_role_bindings_for_mode,
+    bootstrap_cluster_roles, bootstrap_identity, has_dra_pdb_rbac_migrated,
+    has_persisted_cluster_roles, narrow_r1_service_account_rules, rbac_syncer_identity,
+    read_bootstrap_rbac_migration_marker, read_kubelet_client_migration_marker,
+    resourceclaim_controller_cluster_role, resourceclaim_controller_cluster_role_binding,
+    strip_node_scoped_resources, strip_r1_bootstrap_role_grants, write_bootstrap_marker,
+    write_bootstrap_rbac_migration_marker, write_dra_pdb_rbac_migrated,
     write_kubelet_client_migration_marker,
 };
 use crate::config::ServerConfig;
@@ -1455,6 +1458,7 @@ fn is_server_managed_cluster_role(name: &str) -> bool {
         "system:node"
             | ROLE_NODE_CONTROLLER
             | ROLE_SA_CONTROLLER
+            | ROLE_RESOURCE_CLAIM_CONTROLLER
             | ROLE_RBAC_SYNCER
             | ROLE_BOOTSTRAP
     )
@@ -1592,6 +1596,34 @@ async fn migrate_v3_system_node_role<C: RkClient>(
     ))
 }
 
+async fn migrate_dra_pdb_controller_rbac<C>(
+    client: &C,
+    ctx: &RequestContext,
+) -> Result<(), ServerError>
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let cr = resourceclaim_controller_cluster_role();
+    let role_name = cr.metadata.name.clone();
+    create_if_absent(
+        client,
+        ctx,
+        &ClusterRoleObj(cr),
+        &format!("ClusterRole/{role_name}"),
+    )
+    .await?;
+
+    let crb = resourceclaim_controller_cluster_role_binding();
+    let binding_name = crb.metadata.name.clone();
+    create_if_absent(
+        client,
+        ctx,
+        &ClusterRoleBindingObj(crb),
+        &format!("ClusterRoleBinding/{binding_name}"),
+    )
+    .await
+}
+
 /// Bootstraps namespaces, default ServiceAccounts, the `kubernetes` Service,
 /// and RBAC roles/bindings over authenticated `Loopback` using least-privilege
 /// `system:rk-bootstrap` (NEVER `system:masters`), driven by the
@@ -1653,6 +1685,8 @@ where
     let needs_full_bootstrap = plan == BootstrapPlan::Full;
     let endpoint_ip = config.kubernetes_endpoint_ip();
     let slice_pending = Arc::new(AtomicBool::new(false));
+    let needs_dra_pdb_migration =
+        !needs_full_bootstrap && !has_dra_pdb_rbac_migrated(store).await?;
 
     // Wave 0: durably record a fresh first boot BEFORE any object is written so
     // an interruption at ANY later point is recognised as an interrupted first
@@ -1820,10 +1854,17 @@ where
     }
     drain_wave(wave3).await?;
 
+    if needs_dra_pdb_migration && has_persisted_cluster_roles(store).await? {
+        migrate_dra_pdb_controller_rbac(client, &ctx).await?;
+    }
+
     // Wave 4: commit the server-private `"v3-complete"` marker directly in
     // RaftStore ONLY AFTER all bootstrap waves succeeded.
     if plan != BootstrapPlan::Steady {
         write_bootstrap_marker(store, MARKER_V3_COMPLETE).await?;
+    }
+    if needs_full_bootstrap || needs_dra_pdb_migration {
+        write_dra_pdb_rbac_migrated(store).await?;
     }
 
     // Wave 5: the ordered one-time RBAC migrations, on EVERY plan (a full

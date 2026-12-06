@@ -49,8 +49,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rk_api_core::{Node, Taint};
+use rk_api_core::{Node, Pod, Taint};
 use rk_api_meta::MicroTime;
+use rk_api_resource::{ResourceClaim, ResourceClaimTemplate};
 use rk_authz::{RbacObjectCache, SnapshotStore};
 use rk_client_api::{
     CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient,
@@ -63,6 +64,10 @@ use rk_controller_manager::workloads::common::{
 use rk_controller_manager::workloads::nodelifecycle::{
     MANAGED_NO_SCHEDULE, desired_no_execute, desired_no_schedule, mark_conditions_unknown,
 };
+use rk_controller_manager::{
+    ControllerContext, Kube, ResourceClaimController, ResourceClaimInformers,
+};
+use rk_controller_runtime::{ControllerConfig, LiveWriteSink, RuntimeClock};
 use rk_informer::{
     InformerConfig, InformerEvent, OverflowPolicy, SharedInformerFactory, ShutdownSignal,
     SubscriptionConfig,
@@ -78,7 +83,8 @@ use crate::authz::{
     load_rbac_snapshot_from_store,
 };
 pub use crate::authz::{
-    node_controller_identity, rbac_syncer_identity, serviceaccount_controller_identity,
+    node_controller_identity, rbac_syncer_identity, resourceclaim_controller_identity,
+    serviceaccount_controller_identity,
 };
 use crate::bootstrap::{NamespaceObj, ServiceAccountObj, default_service_account};
 use crate::config::Ipv4Cidr;
@@ -1629,6 +1635,56 @@ async fn try_ensure_default_sa<C: RkClient>(
             );
         }
     }
+}
+
+/// Runs the in-process DRA `ResourceClaim` lifecycle controller
+/// (`system:controller:resource-claim-controller`) watching `Pods`,
+/// `ResourceClaims`, and `ResourceClaimTemplates` until `shutdown`.
+pub async fn run_resourceclaim_controller<C>(client: C, mut shutdown: ShutdownSignal)
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let ctx = RequestContext::new(resourceclaim_controller_identity())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
+    let factory = SharedInformerFactory::with_default_config(
+        client.clone(),
+        InformerConfig::new().with_request_context(ctx.clone()),
+    );
+    let (Ok(pods), Ok(claims), Ok(templates)) = (
+        factory.informer::<Kube<Pod>>(),
+        factory.informer::<Kube<ResourceClaim>>(),
+        factory.informer::<Kube<ResourceClaimTemplate>>(),
+    ) else {
+        return;
+    };
+    let inf = ResourceClaimInformers {
+        pods,
+        claims,
+        templates,
+    };
+    let cctx = ControllerContext::new(
+        client.clone(),
+        LiveWriteSink::new(client),
+        ctx,
+        RuntimeClock::System,
+    );
+    let Ok(ctrl) = ResourceClaimController::new(cctx, &inf).into_controller(
+        ControllerConfig::new("resourceclaim-controller").with_max_concurrent_reconciles(2),
+        &inf,
+    ) else {
+        return;
+    };
+    let Ok(handle) = factory.start() else {
+        return;
+    };
+    let synced = tokio::select! {
+        () = shutdown.cancelled() => false,
+        res = handle.wait_for_cache_sync() => res.is_ok(),
+    };
+    if synced {
+        let _stats = ctrl.run(shutdown).await;
+    }
+    handle.shutdown_and_join().await;
 }
 
 #[cfg(test)]

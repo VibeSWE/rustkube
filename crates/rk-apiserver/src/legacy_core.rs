@@ -221,6 +221,7 @@ where
             identity: req.identity,
             dry_run: info.query.dry_run(),
             tracking: Tracking::Update(&manager),
+            patch: false,
         };
         self.bind_with_route(
             crate::admission::BindingRoute::LegacyBindings,

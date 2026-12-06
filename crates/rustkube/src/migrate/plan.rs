@@ -48,12 +48,12 @@ use rk_apiserver::alloc::{owner_token, reservation_keys};
 use rk_apiserver::kind::types::{
     APIService, CSIDriver, CSINode, CSIStorageCapacity, CertificateSigningRequest, ClusterRole,
     ClusterRoleBinding, ConfigMap, ControllerRevision, CustomResourceDefinition, DaemonSet,
-    Deployment, EndpointSlice, Endpoints, Event, EventV1, HorizontalPodAutoscaler, IPAddress,
-    Ingress, IngressClass, Job, Lease, LimitRange, Namespace, NetworkPolicy, Node,
+    Deployment, DeviceClass, EndpointSlice, Endpoints, Event, EventV1, HorizontalPodAutoscaler,
+    IPAddress, Ingress, IngressClass, Job, Lease, LimitRange, Namespace, NetworkPolicy, Node,
     PersistentVolume, PersistentVolumeClaim, Pod, PodDisruptionBudget, PodTemplate, PriorityClass,
-    ReplicaSet, ReplicationController, ResourceQuota, Role, RoleBinding, RuntimeClass, Secret,
-    Service, ServiceAccount, ServiceCIDR, StatefulSet, StorageClass, VolumeAttachment,
-    VolumeAttributesClass,
+    ReplicaSet, ReplicationController, ResourceClaim, ResourceClaimTemplate, ResourceQuota,
+    ResourceSlice, Role, RoleBinding, RuntimeClass, Secret, Service, ServiceAccount, ServiceCIDR,
+    StatefulSet, StorageClass, VolumeAttachment, VolumeAttributesClass,
 };
 use rk_apiserver::registry::{self, ResourceDef, ResourceId};
 use rk_crd::compile::{CompiledCrd, compile_crd};
@@ -71,15 +71,17 @@ pub const BOOTSTRAP_MARKER_IN_PROGRESS: &[u8] = b"in-progress";
 /// The server-private one-shot markers a RustKube source carries over verbatim: the
 /// bootstrap marker ([`BOOTSTRAP_MARKER_KEY`]) and every one-time RBAC migration
 /// marker (`rustkube_server_single::authz::{KEY_RBAC_MIGRATION_MARKER,
-/// KEY_KUBELET_CLIENT_RBAC_MIGRATION, KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER}`,
-/// `node_role::KEY_NODE_ROLE_MIGRATION_MARKER`; pinned by a test). Each records a
-/// grant applied once; dropping it would re-apply the grant on first boot.
-pub const SERVER_MARKER_KEYS: [&[u8]; 5] = [
+/// KEY_KUBELET_CLIENT_RBAC_MIGRATION, KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER,
+/// KEY_DRA_PDB_RBAC_MIGRATED}`, `node_role::KEY_NODE_ROLE_MIGRATION_MARKER`;
+/// pinned by a test). Each records a grant applied once; dropping it would
+/// re-apply the grant on first boot.
+pub const SERVER_MARKER_KEYS: [&[u8]; 6] = [
     BOOTSTRAP_MARKER_KEY,
     b"/registry/rustkube.internal/single-node-rbac-migration",
     b"/registry/rustkube.internal/single-node-kubelet-client-rbac-migration",
     b"/registry/rustkube.internal/single-node-bootstrap-rbac-migration",
     b"/registry/rustkube.internal/single-node-node-role-migration",
+    b"/registry/rustkube.internal/single-node-dra-pdb-rbac",
 ];
 
 /// The exact key of the API server's etcd health probe (`<prefix>/health`).
@@ -350,6 +352,10 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         ResourceId::RuntimeClasses => go!(RuntimeClass),
         ResourceId::CustomResourceDefinitions => go!(CustomResourceDefinition),
         ResourceId::ApiServices => go!(APIService),
+        ResourceId::DeviceClasses => go!(DeviceClass),
+        ResourceId::ResourceClaims => go!(ResourceClaim),
+        ResourceId::ResourceClaimTemplates => go!(ResourceClaimTemplate),
+        ResourceId::ResourceSlices => go!(ResourceSlice),
     }
 }
 

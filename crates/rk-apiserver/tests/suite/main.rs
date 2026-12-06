@@ -80,6 +80,9 @@
 //!   `metrics.k8s.io/v1beta1` (`rk-metrics-api`) over HTTPS: RBAC, APF,
 //!   discovery / OpenAPI, selectors, Tables, zero storage writes, a
 //!   kubelet mTLS scrape, and metrics-server takeover / fallback.
+//! * [`dra_r4`] — regression tests for the `rk-scheduler-preemption-dra` R4
+//!   review findings on `resource.k8s.io/v1` (create / update / `/status`
+//!   validation, generation tracking, `ResourceSlice` field selectors).
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -111,6 +114,8 @@ mod crd_r5;
 mod crd_r6;
 mod csr_signer;
 mod discovery_openapi;
+mod dra_r4;
+mod dra_r5;
 mod http;
 mod loopback;
 mod node_proxy;

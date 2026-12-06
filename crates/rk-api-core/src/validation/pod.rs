@@ -3567,8 +3567,14 @@ fn validate_node_selector_term(
     errs
 }
 
-/// `ValidateNodeSelector`: at least one term, each valid.
-fn validate_node_selector(ns: &NodeSelector, check_values: bool, path: &FieldPath) -> ErrorList {
+/// `ValidateNodeSelector`: at least one term, each valid. `check_values` is
+/// the negation of upstream's `allowInvalidLabelValueInRequiredNodeAffinity`.
+#[must_use]
+pub fn validate_node_selector(
+    ns: &NodeSelector,
+    check_values: bool,
+    path: &FieldPath,
+) -> ErrorList {
     let tp = path.child("nodeSelectorTerms");
     let terms = ns.node_selector_terms.as_deref().unwrap_or_default();
     if terms.is_empty() {

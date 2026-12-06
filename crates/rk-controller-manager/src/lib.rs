@@ -75,6 +75,7 @@ pub mod namespace;
 pub mod registry;
 pub mod replicaset;
 pub mod resource;
+pub mod resourceclaim;
 pub mod rootca;
 pub mod serviceaccount;
 pub mod sink;
@@ -95,6 +96,7 @@ pub use registry::{
 };
 pub use replicaset::{DeletionTracker, ReplicaSetController};
 pub use resource::{ApiKind, Kube};
+pub use resourceclaim::{ResourceClaimController, ResourceClaimInformers, ResourceClaimKey};
 pub use rootca::RootCaPublisher;
 pub use serviceaccount::ServiceAccountController;
 pub use sink::{DeleteCollectionSink, FencedCollectionWriteClient, ManagerWriteSink, NoFencing};

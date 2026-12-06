@@ -220,6 +220,7 @@ impl<'a> CrWrite<'a> {
             identity,
             dry_run: self.dry_run,
             tracking: Tracking::Off,
+            patch: false,
         }
     }
 }

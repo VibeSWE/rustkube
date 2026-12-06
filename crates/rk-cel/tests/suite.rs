@@ -9,6 +9,8 @@
     clippy::cognitive_complexity
 )]
 
+#[path = "suite/celgo_cost.rs"]
+mod celgo_cost;
 #[path = "suite/k3s_crd_corpus.rs"]
 mod k3s_crd_corpus;
 
@@ -879,6 +881,7 @@ fn extra_vars_and_optional_old_self_work() {
     let extra = [ExtraVar {
         name: "maxAllowed",
         value: cap_doc.root_ref(),
+        schema: None,
     }];
     let mut scratch = EvalScratch::new();
 
@@ -4003,6 +4006,7 @@ fn r8_fix5_shadowed_optional_variable_uses_receiver_method_costing() {
     let extra = [ExtraVar {
         name: "optional",
         value: opt_doc.root_ref(),
+        schema: None,
     }];
     let out_env = prog_env
         .eval_with_context(
@@ -6426,6 +6430,7 @@ fn message_construction_desugars_to_string_keyed_maps() {
     let extra = [ExtraVar {
         name: "object",
         value: obj.root_ref(),
+        schema: None,
     }];
     let mut scratch = EvalScratch::new();
     let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&extra);
@@ -6511,6 +6516,7 @@ fn eval_with_context_charged_reports_cost_on_failure() {
     let extra = [ExtraVar {
         name: "object",
         value: obj.root_ref(),
+        schema: None,
     }];
     let mut scratch = EvalScratch::new();
     let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&extra);
@@ -6777,4 +6783,558 @@ fn authorizer_library_consults_host_hook() {
             .contains("authorizer is not available in this context"),
         "{err}"
     );
+}
+
+/// R2 P1 #13: Kubernetes CEL `semver` library (`semver`, `isSemver`,
+/// `major/minor/patch`, `isGreaterThan/isLessThan/compareTo`, precedence
+/// equality ignoring build metadata), plus a per-evaluation `ExtraVar`
+/// runtime schema that surfaces a `Dyn`-declared string as a typed
+/// `kubernetes.Semver` (DRA `DeviceAttribute.version`).
+#[test]
+fn semver_library_and_runtime_typed_extra_var() {
+    for (expr, want) in [
+        (
+            "semver('1.2.3').major() == 1 && semver('1.2.3').patch() == 3",
+            true,
+        ),
+        ("semver('1.2.3').isGreaterThan(semver('1.2.3-rc.1'))", true),
+        (
+            "semver('1.0.0-alpha').isLessThan(semver('1.0.0-alpha.1'))",
+            true,
+        ),
+        ("semver('1.10.0').compareTo(semver('1.9.0')) == 1", true),
+        ("semver('1.0.0+a') == semver('1.0.0+b')", true),
+        ("isSemver('1.2') == false && isSemver('v1.2', true)", true),
+        ("semver('v01.2', true) == semver('1.2.0')", true),
+    ] {
+        assert_eq!(eval_bool_dyn(expr, "{}"), want, "{expr}");
+    }
+    // Strict parse failure is a runtime error (never silently false).
+    let env = CompileEnv::new(CelType::Dyn).without_old_self();
+    let bad = CompiledProgram::compile("semver('01.2.3').major() == 1", &env).unwrap();
+    let doc = DynDoc::parse_str("{}").unwrap();
+    let mut scratch = EvalScratch::new();
+    assert!(
+        bad.eval_with_context(&EvalContext::new(doc.root_ref(), None), &mut scratch)
+            .is_err()
+    );
+    // Type errors are compile-time errors.
+    assert!(
+        CompiledProgram::compile("semver('1.0.0').isGreaterThan(quantity('1'))", &env).is_err()
+    );
+
+    // Runtime-typed extra var: `device.attributes.d.ver` declared `Dyn`.
+    let attr_map = CelType::map(
+        CelType::string(),
+        CelType::map(CelType::string(), CelType::Dyn),
+    );
+    let env = CompileEnv::new(CelType::Dyn).without_old_self().with_var(
+        "device",
+        CelType::object(rk_cel::ObjectSchema::new().with_field("attributes", attr_map)),
+    );
+    let prog = CompiledProgram::compile(
+        "device.attributes['d'].ver.isGreaterThan(semver('1.2.0')) && device.attributes['d'].ver == semver('1.3.0')",
+        &env,
+    )
+    .unwrap();
+    let dev = DynDoc::parse_str(r#"{"attributes":{"d":{"ver":"1.3.0"}}}"#).unwrap();
+    let runtime = CelType::object(rk_cel::ObjectSchema::new().with_field(
+        "attributes",
+        CelType::object(rk_cel::ObjectSchema::new().with_field(
+            "d",
+            CelType::object(rk_cel::ObjectSchema::new().with_field("ver", CelType::Semver)),
+        )),
+    ));
+    let null = DynDoc::parse_str("null").unwrap();
+    let typed = [ExtraVar {
+        name: "device",
+        value: dev.root_ref(),
+        schema: Some(&runtime),
+    }];
+    let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&typed);
+    assert_eq!(
+        prog.eval_with_context(&ctx, &mut scratch).unwrap().value,
+        EvalValue::Bool(true)
+    );
+    // Without the runtime schema the attribute is a plain string: comparing
+    // it as a semver is an error, never a silent `false`.
+    let untyped = [ExtraVar {
+        name: "device",
+        value: dev.root_ref(),
+        schema: None,
+    }];
+    let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&untyped);
+    let cmp_only = CompiledProgram::compile(
+        "device.attributes['d'].ver.isGreaterThan(semver('1.2.0'))",
+        &env,
+    )
+    .unwrap();
+    assert!(cmp_only.eval_with_context(&ctx, &mut scratch).is_err());
+}
+
+/// R4 P1-9: an object schema flagged `with_default_empty_map` models the
+/// Kubernetes DRA `device.attributes` / `device.capacity` mapper, whose
+/// `Find` returns an empty map with `found = true` for an absent domain.
+/// CEL's presence qualifier (`has(m.key)`) uses that `Find` result, so the
+/// presence test is `true`; the `in` operator uses `Contains` on the wrapped
+/// map and keeps reporting real membership.
+#[test]
+fn r4_p1_9_default_empty_map_presence_test_follows_find_not_membership() {
+    let domain_map = |value: CelType| CelType::map(CelType::string(), value);
+    let env = CompileEnv::new(CelType::Dyn).without_old_self().with_var(
+        "device",
+        CelType::object(
+            ObjectSchema::new()
+                .with_field(
+                    "attributes",
+                    domain_map(CelType::map(CelType::string(), CelType::Dyn)),
+                )
+                .with_field(
+                    "capacity",
+                    domain_map(CelType::map(CelType::string(), CelType::Quantity)),
+                )
+                .with_field(
+                    "plain",
+                    domain_map(CelType::map(CelType::string(), CelType::Dyn)),
+                ),
+        ),
+    );
+    let dev = DynDoc::parse_str(
+        r#"{"attributes":{"published":{"model":"H100"}},
+            "capacity":{"published":{"memory":"80Gi"}},
+            "plain":{"published":{"model":"H100"}}}"#,
+    )
+    .unwrap();
+    let runtime = CelType::object(
+        ObjectSchema::new()
+            .with_field(
+                "attributes",
+                CelType::object(
+                    ObjectSchema::new()
+                        .with_field(
+                            "published",
+                            CelType::object(
+                                ObjectSchema::new().with_field("model", CelType::string()),
+                            ),
+                        )
+                        .with_default_empty_map(true),
+                ),
+            )
+            .with_field(
+                "capacity",
+                CelType::object(
+                    ObjectSchema::new()
+                        .with_additional_properties(CelType::map(
+                            CelType::string(),
+                            CelType::Quantity,
+                        ))
+                        .with_default_empty_map(true),
+                ),
+            )
+            // Same shape WITHOUT the flag: ordinary CEL map semantics.
+            .with_field(
+                "plain",
+                CelType::object(
+                    ObjectSchema::new()
+                        .with_additional_properties(CelType::map(CelType::string(), CelType::Dyn)),
+                ),
+            ),
+    );
+    let null = DynDoc::parse_str("null").unwrap();
+    let vars = [ExtraVar {
+        name: "device",
+        value: dev.root_ref(),
+        schema: Some(&runtime),
+    }];
+    let ctx = EvalContext::new(null.root_ref(), None).with_extra_vars(&vars);
+    let mut scratch = EvalScratch::new();
+    let mut run = |expr: &str| -> Result<EvalValue, rk_cel::CelError> {
+        let prog = CompiledProgram::compile(expr, &env).expect(expr);
+        scratch.reset();
+        prog.eval_with_context(&ctx, &mut scratch).map(|o| o.value)
+    };
+    for (expr, want) in [
+        // Presence follows the mapper's `Find` (default applied) ...
+        ("has(device.attributes.unpublished)", true),
+        ("has(device.capacity.unpublished)", true),
+        ("has(device.attributes.published)", true),
+        ("has(device.capacity.published)", true),
+        // ... while `in` keeps testing actual membership, in the same expression too.
+        (r#""unpublished" in device.attributes"#, false),
+        (r#""unpublished" in device.capacity"#, false),
+        (r#""published" in device.attributes"#, true),
+        (r#""published" in device.capacity"#, true),
+        (
+            r#"has(device.attributes.unpublished) && !("unpublished" in device.attributes)"#,
+            true,
+        ),
+        (
+            r#"has(device.capacity.unpublished) && !("unpublished" in device.capacity)"#,
+            true,
+        ),
+        // The defaulted domain is an EMPTY map: nothing is present inside it.
+        ("has(device.attributes.unpublished.model)", false),
+        ("has(device.capacity.unpublished.memory)", false),
+        ("has(device.attributes.published.model)", true),
+        ("size(device.attributes.unpublished) == 0", true),
+        // Optional selection agrees with the presence test.
+        ("device.attributes.?unpublished.hasValue()", true),
+        // A map without the default keeps ordinary presence semantics.
+        ("has(device.plain.unpublished)", false),
+        ("has(device.plain.published)", true),
+        (r#""unpublished" in device.plain"#, false),
+    ] {
+        assert_eq!(run(expr).expect(expr), EvalValue::Bool(want), "{expr}");
+    }
+    // A missing key INSIDE a defaulted domain is still a runtime error.
+    assert!(run(r#"device.attributes.unpublished.model == "x""#).is_err());
+    assert!(run(r#"device.plain.unpublished.model == "x""#).is_err());
+}
+
+/// `rk-scheduler-preemption-dra` R4 (non-blocking): a numeric pre-release
+/// identifier above `u64::MAX` is not a semantic version, as `blang/semver`
+/// (`NewPRVersion` → `strconv.ParseUint(s, 10, 64)`), which backs upstream's
+/// CEL `isSemver` / `semver`. Alphanumeric and build identifiers are never
+/// read as numbers.
+#[test]
+fn r4_semver_numeric_prerelease_identifier_must_fit_u64() {
+    for (expr, want) in [
+        ("isSemver('1.0.0-18446744073709551615')", true),
+        ("isSemver('1.0.0-18446744073709551616')", false),
+        ("isSemver('1.0.0-rc.99999999999999999999')", false),
+        ("isSemver('v1-99999999999999999999', true)", false),
+        ("isSemver('1.0.0-99999999999999999999a')", true),
+        ("isSemver('1.0.0+99999999999999999999')", true),
+    ] {
+        assert_eq!(eval_bool_dyn(expr, "{}"), want, "{expr}");
+    }
+    let env = CompileEnv::new(CelType::Dyn).without_old_self();
+    let bad = CompiledProgram::compile("semver('1.0.0-18446744073709551616').major() == 1", &env)
+        .unwrap();
+    let doc = DynDoc::parse_str("{}").unwrap();
+    let mut scratch = EvalScratch::new();
+    assert!(
+        bad.eval_with_context(&EvalContext::new(doc.root_ref(), None), &mut scratch)
+            .is_err()
+    );
+}
+
+#[test]
+fn r6_p1_12_cel_bind_lazy_init_and_scoping() {
+    let env = CompileEnv::new(CelType::Dyn).with_cel_bind();
+    let cfg = CompileConfig {
+        static_cost_budget: u64::MAX,
+        ..CompileConfig::default()
+    };
+    let doc = DynDoc::parse_str(r#"{"driver": "gpu.example.com", "present": 42}"#).unwrap();
+    let mut scratch = EvalScratch::new();
+    let ctx = EvalContext::new(doc.root_ref(), None);
+
+    let mut run = |expr: &str| {
+        let prog = CompiledProgram::compile_with_config(expr, &env, &cfg)
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        scratch.reset();
+        prog.eval_with_context(&ctx, &mut scratch).map(|o| o.value)
+    };
+
+    // Unused failing initializer MUST NOT fail an otherwise true expression.
+    assert_eq!(
+        run("cel.bind(x, self.missing_field, true)").unwrap(),
+        EvalValue::Bool(true)
+    );
+    assert_eq!(
+        run("cel.bind(x, 1 / 0, self.driver == 'gpu.example.com')").unwrap(),
+        EvalValue::Bool(true)
+    );
+    // Short-circuited reference MUST NOT evaluate failing initializer.
+    assert_eq!(
+        run("cel.bind(x, self.missing_field, has(self.missing_field) && x == 1)").unwrap(),
+        EvalValue::Bool(false)
+    );
+    assert_eq!(
+        run("cel.bind(x, self.missing_field, !has(self.missing_field) || x == 1)").unwrap(),
+        EvalValue::Bool(true)
+    );
+    // Used failing initializer MUST still fail.
+    assert!(run("cel.bind(x, self.missing_field, x == 1)").is_err());
+    // Used valid initializer works and is memoized across multiple uses.
+    assert_eq!(
+        run("cel.bind(v, self.present + 1, v + v == 86)").unwrap(),
+        EvalValue::Bool(true)
+    );
+    // Lexical scoping: inner shadowing does NOT capture outer lazy init.
+    assert_eq!(
+        run("cel.bind(x, 1, cel.bind(y, x + 1, cel.bind(x, 100, y == 2)))").unwrap(),
+        EvalValue::Bool(true)
+    );
+    // Self-shadowing initializer sees outer binding, not itself.
+    assert_eq!(
+        run("cel.bind(x, 10, cel.bind(x, x + 5, x == 15))").unwrap(),
+        EvalValue::Bool(true)
+    );
+}
+
+#[test]
+fn r6_p1_13_two_var_comprehensions_and_sort_by() {
+    let env = CompileEnv::new(CelType::Dyn).without_old_self();
+    let cfg = CompileConfig {
+        static_cost_budget: u64::MAX,
+        ..CompileConfig::default()
+    };
+    let doc = DynDoc::parse_str(
+        r#"{"attributes": {"gpu.example.com": {"model": "h100", "count": 4}, "empty": {}}, "nums": [3, 1, 2]}"#,
+    )
+    .unwrap();
+    let mut scratch = EvalScratch::new();
+    let ctx = EvalContext::new(doc.root_ref(), None);
+
+    let mut run = |expr: &str| {
+        let prog = CompiledProgram::compile_with_config(expr, &env, &cfg)
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        scratch.reset();
+        prog.eval_with_context(&ctx, &mut scratch).map(|o| o.value)
+    };
+
+    for (expr, want) in [
+        ("self.attributes.all(domain, attrs, size(attrs) >= 0)", true),
+        ("self.attributes.all(domain, attrs, size(attrs) > 0)", false),
+        (
+            "self.attributes.exists(domain, attrs, domain == 'gpu.example.com' && attrs.model == 'h100')",
+            true,
+        ),
+        (
+            "self.attributes.exists_one(domain, attrs, size(attrs) == 0)",
+            true,
+        ),
+        (
+            "self.attributes.existsOne(domain, attrs, size(attrs) > 0)",
+            true,
+        ),
+        ("[10, 20, 30].all(i, v, v == (i + 1) * 10)", true),
+        ("[10, 20, 30].exists(i, v, i == 1 && v == 20)", true),
+        ("[10, 20, 30].exists_one(i, v, i == 2 && v == 30)", true),
+        ("[1, 2, 3].transformList(i, v, i + v) == [1, 3, 5]", true),
+        (
+            "[1, 2, 3].transformList(i, v, i % 2 == 0, v * 10) == [10, 30]",
+            true,
+        ),
+        (
+            "{'a': 1, 'b': 2}.transformList(k, v, k + ':' + string(v)).sort() == ['a:1', 'b:2']",
+            true,
+        ),
+        (
+            "{'a': 1, 'b': 2}.transformMap(k, v, v * 10) == {'a': 10, 'b': 20}",
+            true,
+        ),
+        (
+            "{'a': 1, 'b': 2}.transformMap(k, v, v > 1, v * 10) == {'b': 20}",
+            true,
+        ),
+        ("[10, 20].transformMap(i, v, v + i) == {0: 10, 1: 21}", true),
+        (
+            "{'a': 'x', 'b': 'y'}.transformMapEntry(k, v, {v: k}) == {'x': 'a', 'y': 'b'}",
+            true,
+        ),
+        (
+            "{'a': 'x', 'b': 'y'}.transformMapEntry(k, v, k == 'a', {v: k}) == {'x': 'a'}",
+            true,
+        ),
+        ("[2, 1].sortBy(x, x)[0] == 1", true),
+        ("[2, 1, 3].sortBy(x, -x) == [3, 2, 1]", true),
+        ("self.nums.sort() == [1, 2, 3]", true),
+        (
+            "['bb', 'a', 'ccc'].sortBy(s, size(s)) == ['a', 'bb', 'ccc']",
+            true,
+        ),
+        ("[].sortBy(x, x) == []", true),
+    ] {
+        assert_eq!(
+            run(expr).unwrap_or_else(|e| panic!("{expr}: {e}")),
+            EvalValue::Bool(want),
+            "{expr}"
+        );
+    }
+
+    // Duplicate key in transformMapEntry fails at runtime.
+    assert!(
+        run("{'a': 'dup', 'b': 'dup'}.transformMapEntry(k, v, {v: k})").is_err(),
+        "duplicate key in transformMapEntry must fail"
+    );
+
+    // Duplicate iter var names fail at compile time.
+    assert!(
+        CompiledProgram::compile("{'a': 1}.all(x, x, true)", &env).is_err(),
+        "duplicate two-var iter var must fail"
+    );
+
+    // celgo_max_cost parity in the shared DRA device selector environment.
+    let dra_env = CompileEnv::dra_device_selector();
+    let cfg = CompileConfig {
+        static_cost_budget: u64::MAX,
+        ..CompileConfig::default()
+    };
+    let p_all = CompiledProgram::compile_with_config(
+        "device.attributes.all(domain, attrs, size(attrs) >= 0)",
+        &dra_env,
+        &cfg,
+    )
+    .unwrap();
+    let cost_all = p_all.celgo_max_cost(&dra_env, 64).unwrap();
+    assert!(cost_all > 0 && cost_all < 1_000_000, "cost_all={cost_all}");
+
+    let p_sort =
+        CompiledProgram::compile_with_config("[2, 1].sortBy(x, x)[0] == 1", &dra_env, &cfg)
+            .unwrap();
+    let cost_sort = p_sort.celgo_max_cost(&dra_env, 64).unwrap();
+    assert!(
+        cost_sort > 0 && cost_sort < 1_000_000,
+        "cost_sort={cost_sort}"
+    );
+
+    // Unbounded/huge sortBy exceeds DRA cost budget (1_000_000).
+    let p_big_sort = CompiledProgram::compile_with_config(
+        "lists.range(2000).sortBy(x, x)[0] == 0",
+        &dra_env,
+        &cfg,
+    )
+    .unwrap();
+    let cost_big_sort = p_big_sort.celgo_max_cost(&dra_env, 64).unwrap();
+    assert!(
+        cost_big_sort > 1_000_000,
+        "expected lists.range(2000).sortBy(...) > 1_000_000, got {cost_big_sort}"
+    );
+}
+
+/// [Astra R6 P1-13] `transformMap` and `transformMapEntry` must run in linear
+/// runtime cost under Kubernetes's `1,000,000` runtime cost budget (not quadratic
+/// key scanning), while `transformMapEntry` still rejects duplicate keys in O(1).
+#[test]
+fn r7_p1_13_transform_map_and_entry_linear_runtime_cost() {
+    let env = CompileEnv::new(CelType::object(ObjectSchema::new()));
+    let doc = DynDoc::parse(br#"{}"#).unwrap();
+    let cfg = CompileConfig {
+        runtime_cost_budget: 1_000_000,
+        ..CompileConfig::default()
+    };
+
+    // 1. `size(lists.range(1500).transformMap(i, v, v)) == 1500` succeeds well
+    //    under Kubernetes's 1,000,000 runtime cost budget (and static cost < 1M).
+    let prog_map = CompiledProgram::compile_with_config(
+        "size(lists.range(1500).transformMap(i, v, v)) == 1500",
+        &env,
+        &cfg,
+    )
+    .expect("compile transformMap(1500)");
+    let static_map = prog_map.celgo_max_cost(&env, 64).unwrap();
+    assert!(
+        static_map < 1_000_000,
+        "expected transformMap(1500) celgo static cost < 1_000_000, got {static_map}"
+    );
+    let mut scratch = EvalScratch::new();
+    let out_map = prog_map
+        .eval_with_context(
+            &EvalContext::new(doc.root_ref(), None).with_cost_budget(1_000_000),
+            &mut scratch,
+        )
+        .expect("transformMap(1500) must succeed within 1,000,000 runtime cost budget");
+    assert_eq!(out_map.value, EvalValue::Bool(true));
+    assert!(
+        out_map.cost_used < 100_000,
+        "expected linear runtime cost for transformMap(1500), got {}",
+        out_map.cost_used
+    );
+
+    // Filtered transformMap over 1,500 items.
+    let prog_map_filter = CompiledProgram::compile_with_config(
+        "size(lists.range(1500).transformMap(i, v, i % 2 == 0, v * 2)) == 750",
+        &env,
+        &cfg,
+    )
+    .expect("compile transformMap filter(1500)");
+    let out_filter = prog_map_filter
+        .eval_with_context(
+            &EvalContext::new(doc.root_ref(), None).with_cost_budget(1_000_000),
+            &mut scratch,
+        )
+        .expect("filtered transformMap(1500) must succeed within budget");
+    assert_eq!(out_filter.value, EvalValue::Bool(true));
+
+    // 2. Large `transformMapEntry` with 1,500 integer entries AND 1,500 string
+    //    entries both stay linear and well within 1,000,000 runtime cost budget.
+    for expr in [
+        "size(lists.range(1500).transformMapEntry(i, v, {i: v})) == 1500",
+        "size(lists.range(1500).transformMapEntry(i, v, {'k' + string(i): v})) == 1500",
+    ] {
+        let prog = CompiledProgram::compile_with_config(expr, &env, &cfg)
+            .unwrap_or_else(|e| panic!("compile {expr}: {e}"));
+        let out = prog
+            .eval_with_context(
+                &EvalContext::new(doc.root_ref(), None).with_cost_budget(1_000_000),
+                &mut scratch,
+            )
+            .unwrap_or_else(|e| panic!("eval {expr} must succeed within 1M budget: {e}"));
+        assert_eq!(out.value, EvalValue::Bool(true), "{expr}");
+        assert!(
+            out.cost_used < 200_000,
+            "expected linear runtime cost for {expr}, got {}",
+            out.cost_used
+        );
+    }
+
+    // 3. Duplicate key rejection in `transformMapEntry` (same type + cross-type int/uint).
+    for dup_expr in [
+        "lists.range(10).transformMapEntry(i, v, {i % 5: v})",
+        "[0, 1].transformMapEntry(i, v, i == 0 ? {1: 'a'} : {1u: 'b'})",
+    ] {
+        let prog = CompiledProgram::compile_with_config(dup_expr, &env, &cfg)
+            .unwrap_or_else(|e| panic!("compile {dup_expr}: {e}"));
+        let err = prog
+            .eval_with_context(
+                &EvalContext::new(doc.root_ref(), None).with_cost_budget(1_000_000),
+                &mut scratch,
+            )
+            .expect_err("duplicate key in transformMapEntry must fail");
+        assert!(
+            err.to_string().contains("key already exists"),
+            "expected duplicate-key error for {dup_expr}, got: {err}"
+        );
+    }
+}
+
+/// [Astra R7 P1-7] `transformMapEntry` merges every entry of each per-item body map, and the
+/// evaluator charges once per merged entry, so the static bound must scale with
+/// `outer_size * body_map_size` (32 maps x 32 keys = 1,024 insertions, not 32).
+#[test]
+fn r8_p1_7_transform_map_entry_static_cost_bounds_actual_nested_map_insertions() {
+    let inner = CelType::map_bounded(CelType::string_bounded(16), CelType::Int, 32);
+    let env = CompileEnv::new(CelType::list_with_type(inner, CelListType::Atomic, 32));
+    let maps: Vec<String> = (0..32)
+        .map(|i| {
+            let entries: Vec<String> = (0..32).map(|j| format!(r#""m{i}k{j}":{j}"#)).collect();
+            format!("{{{}}}", entries.join(","))
+        })
+        .collect();
+    let doc = DynDoc::parse_str(&format!("[{}]", maps.join(","))).unwrap();
+    let prog = CompiledProgram::compile("self.transformMapEntry(i, v, v)", &env)
+        .expect("compile transformMapEntry over bounded nested maps");
+    let static_max_cost = prog.estimated_cost().max;
+    let mut scratch = EvalScratch::new();
+    let out = prog
+        .eval_with_context(&EvalContext::new(doc.root_ref(), None), &mut scratch)
+        .expect("transformMapEntry over 32 x 32 distinct keys must evaluate");
+    let actual_cost = out.cost_used;
+    assert!(
+        actual_cost >= 1_024,
+        "evaluator must charge once per merged entry (1,024), got {actual_cost}"
+    );
+    assert!(
+        actual_cost <= static_max_cost,
+        "transformMapEntry runtime cost {actual_cost} > static max {static_max_cost}"
+    );
+    let size_prog = CompiledProgram::compile("size(self.transformMapEntry(i, v, v)) == 1024", &env)
+        .expect("compile size(transformMapEntry)");
+    let size_out = size_prog
+        .eval_with_context(&EvalContext::new(doc.root_ref(), None), &mut scratch)
+        .unwrap();
+    assert_eq!(size_out.value, EvalValue::Bool(true));
 }

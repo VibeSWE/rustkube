@@ -6,7 +6,8 @@
     clippy::unwrap_used,
     clippy::panic,
     clippy::too_many_lines,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::large_futures
 )]
 
 mod csr_pin;
@@ -23,6 +24,7 @@ mod regress_r6;
 mod regress_r7;
 mod regress_r8;
 mod regress_r9;
+mod resourceclaim;
 mod storage;
 mod workloads;
 

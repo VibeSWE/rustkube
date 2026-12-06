@@ -34,6 +34,7 @@ use rk_api_meta::{
     ListMeta, ObjectMeta, PartialObjectMetadata, Status, StatusCause, StatusDetails, Time, TypeMeta,
 };
 use rk_api_policy::PodDisruptionBudget;
+use rk_api_resource::{ResourceClaim, ResourceClaimTemplate};
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_client_api::mock::{MockWatchHandle, MockWatchStream};
 use rk_client_api::{
@@ -161,6 +162,8 @@ obj_impl!(Job, status);
 obj_impl!(ReplicationController, status);
 obj_impl!(PodDisruptionBudget, status);
 obj_impl!(CertificateSigningRequest, status);
+obj_impl!(ResourceClaim, status);
+obj_impl!(ResourceClaimTemplate, spec);
 
 /// Metadata-only object of a kind without a typed model (e.g. `batch/v1`
 /// `Job`), served so the garbage collector's metadata monitors have
@@ -674,6 +677,18 @@ impl FakeServer {
             "storage.k8s.io",
             "csistoragecapacities",
             decode_generic,
+            true,
+        );
+        reg(
+            "resource.k8s.io",
+            "resourceclaims",
+            decode_box::<ResourceClaim>,
+            true,
+        );
+        reg(
+            "resource.k8s.io",
+            "resourceclaimtemplates",
+            decode_box::<ResourceClaimTemplate>,
             true,
         );
         reg("", "events", decode_box::<Event>, true);
@@ -2084,6 +2099,13 @@ impl FakeServer {
         token: Option<&FencingToken>,
     ) -> Result<RawObject, WriteErr> {
         let key = Self::kind_key(&target.gvr);
+        if matches!(sub, Some(Subresource::Status)) {
+            let status_key = gvr_key(
+                &target.gvr.group,
+                &format!("{}/status", target.gvr.resource),
+            );
+            self.fire_write_hook(&status_key, &target.name);
+        }
         if self.update_faults.lock().unwrap().contains(&key) {
             return Err(status_err(
                 500,

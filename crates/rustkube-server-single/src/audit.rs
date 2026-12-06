@@ -710,6 +710,17 @@ impl<S: KvStore> AuditingLoopback<S> {
         &self.inner
     }
 
+    /// Returns a clone of this loopback client negotiating `format` (e.g.
+    /// [`ContentFormat::Json`] for controllers that read JSON-only CRD
+    /// subresources such as `/scale`).
+    #[must_use]
+    pub fn with_format(&self, format: ContentFormat) -> Self {
+        Self {
+            inner: self.inner.clone().with_format(format),
+            sink: Arc::clone(&self.sink),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_audited<T, F>(
         &self,

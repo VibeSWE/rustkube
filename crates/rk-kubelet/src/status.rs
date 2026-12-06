@@ -647,6 +647,12 @@ pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime
         container_statuses: app_statuses,
         qos_class: qos_class(pod).to_owned(),
         nominated_node_name: pod.status.nominated_node_name.clone(),
+        resource_claim_statuses: pod.status.resource_claim_statuses.clone(),
+        extended_resource_claim_status: pod.status.extended_resource_claim_status.clone(),
+        node_allocatable_resource_claim_statuses: pod
+            .status
+            .node_allocatable_resource_claim_statuses
+            .clone(),
         ..v1::PodStatus::default()
     }
 }
@@ -906,6 +912,8 @@ impl<C: RkClient> StatusManager<C> {
             // kubelet: (upstream and RustKube) `NodeRestriction` answers a
             // node that changes (here: drops) any of them with `403 "node …
             // cannot update resource claim statuses"`.
+            next.nominated_node_name
+                .clone_from(&fresh.status.nominated_node_name);
             next.resource_claim_statuses
                 .clone_from(&fresh.status.resource_claim_statuses);
             next.extended_resource_claim_status
@@ -1235,5 +1243,115 @@ mod tests {
             status_differs(&s1, &s2),
             "generation bump must trigger pods/status write"
         );
+    }
+
+    #[tokio::test]
+    async fn sync_preserves_control_plane_dra_claim_statuses() {
+        let api = Arc::new(crate::fake::FakeApiServer::new(Arc::new(
+            crate::clock::SystemClock,
+        )));
+        let ctx = RequestContext::default();
+        let mut created_pod = v1::Pod::default();
+        created_pod.metadata.name = "dra-pod".to_owned();
+        created_pod.metadata.namespace = "default".to_owned();
+        created_pod.spec.node_name = "node-1".to_owned();
+        created_pod.spec.containers = Some(vec![ctr("c")]);
+
+        let created = api
+            .create_typed(
+                &ctx,
+                &crate::api::Typed(created_pod),
+                &rk_client_api::CreateOptions::default(),
+            )
+            .await
+            .expect("create pod")
+            .0;
+
+        let claim_statuses = vec![v1::PodResourceClaimStatus {
+            name: "gpu".to_owned(),
+            resource_claim_name: Some("dra-pod-gpu-abcde".to_owned()),
+        }];
+        let ext_status = Some(Box::new(v1::PodExtendedResourceClaimStatus {
+            request_mappings: Some(vec![v1::ContainerExtendedResourceRequest {
+                container_name: "c".to_owned(),
+                resource_name: "example.com/gpu".to_owned(),
+                request_name: "container-0-request-0".to_owned(),
+            }]),
+            resource_claim_name: "dra-pod-extended-resources-xyz".to_owned(),
+        }));
+        let node_alloc_statuses = vec![v1::NodeAllocatableResourceClaimStatus {
+            resource_claim_name: "dra-pod-alloc-1".to_owned(),
+            containers: vec!["c".to_owned()],
+            ..v1::NodeAllocatableResourceClaimStatus::default()
+        }];
+
+        // Simulate control plane (ResourceClaimController / scheduler) writing
+        // DRA claim statuses and nomination to pods/status.
+        let mut live_pod = created.clone();
+        live_pod.status.resource_claim_statuses = claim_statuses.clone();
+        live_pod.status.extended_resource_claim_status = ext_status.clone();
+        live_pod.status.node_allocatable_resource_claim_statuses = node_alloc_statuses.clone();
+        live_pod.status.nominated_node_name = "node-1".to_owned();
+        api.update_status(
+            &ctx,
+            &crate::api::Typed(live_pod),
+            &UpdateOptions::default(),
+        )
+        .await
+        .expect("control-plane pods/status update");
+
+        // Stale pod copy lacking control-plane-written DRA claim statuses.
+        let input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let computed = compute_pod_status(&created, &input, t0);
+        assert!(computed.resource_claim_statuses.is_empty());
+        assert!(computed.extended_resource_claim_status.is_none());
+
+        let mgr = StatusManager::new(Arc::clone(&api), ctx.clone());
+        let write = Box::pin(mgr.sync(&created, &computed))
+            .await
+            .expect("status sync must succeed");
+        assert_eq!(write, StatusWrite::Updated);
+        assert_eq!(mgr.writes(), 1);
+
+        let stored = api
+            .get_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::namespaced("default"),
+                "dra-pod",
+                &GetOptions::default(),
+            )
+            .await
+            .expect("get stored pod")
+            .0;
+        assert_eq!(stored.status.phase, "Running");
+        assert_eq!(stored.status.resource_claim_statuses, claim_statuses);
+        assert_eq!(stored.status.extended_resource_claim_status, ext_status);
+        assert_eq!(
+            stored.status.node_allocatable_resource_claim_statuses,
+            node_alloc_statuses
+        );
+        assert_eq!(stored.status.nominated_node_name, "node-1");
+
+        // Once the pod informer catches up, compute_pod_status carries the
+        // control-plane fields forward and StatusManager suppresses no-op writes.
+        let computed2 = compute_pod_status(&stored, &input, t0 + std::time::Duration::from_secs(5));
+        assert_eq!(computed2.resource_claim_statuses, claim_statuses);
+        assert_eq!(computed2.extended_resource_claim_status, ext_status);
+        let write2 = Box::pin(mgr.sync(&stored, &computed2))
+            .await
+            .expect("no-op status sync must succeed");
+        assert_eq!(write2, StatusWrite::Unchanged);
+        assert_eq!(mgr.writes(), 1);
     }
 }

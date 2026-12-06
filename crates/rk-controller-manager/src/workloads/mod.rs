@@ -11,7 +11,7 @@ pub mod statefulset;
 pub mod timer;
 
 pub use daemonset::{DaemonSetController, DaemonSetInformers};
-pub use disruption::{DisruptionController, DisruptionInformers};
+pub use disruption::{DiscoveryRefresh, DisruptionController, DisruptionInformers};
 pub use job::{JobController, JobInformers};
 pub use nodelifecycle::{NodeLifecycleConfig, NodeLifecycleController, NodeLifecycleInformers};
 pub use statefulset::{StatefulSetController, StatefulSetInformers};

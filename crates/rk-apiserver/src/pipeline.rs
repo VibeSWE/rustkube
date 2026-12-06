@@ -117,6 +117,10 @@ pub struct WriteOpts<'a> {
     /// `metadata.managedFields` maintenance ([`Tracking::Off`] for
     /// internal writes).
     pub tracking: Tracking<'a>,
+    /// The request verb is `patch` (not `update`): strategy authorization
+    /// checks (`resourceclaims/binding`, `resourceclaims/driver`) repeat the
+    /// verb of the request.
+    pub patch: bool,
 }
 
 impl<'a> WriteOpts<'a> {
@@ -127,6 +131,7 @@ impl<'a> WriteOpts<'a> {
             identity,
             dry_run,
             tracking: Tracking::Off,
+            patch: false,
         }
     }
 }
@@ -341,6 +346,9 @@ pub struct ApiPipeline<S: KvStore> {
     /// `apiregistration.k8s.io/v1` APIServices + the aggregation layer
     /// ([`Self::with_aggregation`]).
     pub(crate) aggregation: Option<Arc<crate::aggregation::AggregationState>>,
+    /// `resource.k8s.io/v1` `resourceclaims` storage
+    /// ([`Self::with_dynamic_resources`]).
+    pub(crate) dynamic_resources: bool,
     /// Dynamic admission: webhooks and admission policies
     /// ([`crate::webhook`]).
     pub(crate) hooks: Arc<crate::webhook::AdmissionHooks>,
@@ -475,6 +483,7 @@ impl<S: KvStore> ApiPipeline<S> {
             rbac_sync: Arc::new(crate::rbac::RbacSyncState::default()),
             crds: None,
             aggregation: None,
+            dynamic_resources: false,
             hooks: Arc::new(crate::webhook::AdmissionHooks::default()),
             metrics_api: None,
             component_statuses: None,
@@ -1241,6 +1250,7 @@ impl<S: KvStore> ApiPipeline<S> {
         // into `data`) precedes field tracking, so ownership is recorded on
         // the stored fields.
         obj.convert_incoming();
+        obj.default_incoming(self.now());
         if let Tracking::Update(manager) = w.tracking {
             crate::ssa::track::<K>(None, &mut obj, manager, "", self.now());
         }
@@ -1375,7 +1385,8 @@ impl<S: KvStore> ApiPipeline<S> {
             }
             None => SvcPlan::default(),
         };
-        validate_create_with(obj, &self.service_validation_options())?;
+        let strategy_errs = self.dra_create_errors(obj).await;
+        validate_create_with(obj, &self.service_validation_options(), strategy_errs)?;
         self.admit_validate::<K>(a, obj, None, w).await?;
         Ok(plan)
     }
@@ -1571,7 +1582,7 @@ impl<S: KvStore> ApiPipeline<S> {
 
     /// The `GuaranteedUpdate` loop of [`Self::update`] (holding the Service
     /// allocation lock `alloc`, if any).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn update_locked<K: ApiKind>(
         &self,
         ns: &str,
@@ -1616,6 +1627,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 attempt.meta_mut().resource_version = rv_string(entry.mod_rev);
             }
             attempt.convert_incoming();
+            attempt.default_incoming(self.now());
             if let Tracking::Update(manager) = w.tracking {
                 crate::ssa::track(
                     Some(&old),
@@ -1764,12 +1776,20 @@ impl<S: KvStore> ApiPipeline<S> {
             .tracking
             .is_on()
             .then(|| core::mem::take(&mut new.meta_mut().managed_fields));
-        let mut new = before_update_with(
+        let mut new = prepare_for_update(old, new, mode, self.now());
+        // Strategy checks that need the namespace or the authorizer run on
+        // the prepared object and report before the field validation.
+        let strategy_errs = if mode == UpdateMode::Status {
+            self.dra_status_errors(&new, old, w).await?
+        } else {
+            ErrorList::new()
+        };
+        validate_update_with(
             old,
-            new,
+            &new,
             mode,
-            self.now(),
             &self.service_validation_options(),
+            strategy_errs,
         )?;
         if let Some(m) = managed {
             new.meta_mut().managed_fields = m;
@@ -2901,15 +2921,18 @@ pub(crate) fn clear_type_meta<K: ApiKind>(obj: &mut K) {
     tm.kind.clear();
 }
 
-/// `rest.BeforeCreate` validation (after [`ApiPipeline::prepare_create`]).
+/// `rest.BeforeCreate` validation (after [`ApiPipeline::prepare_create`]):
+/// the kind's `Validate` after the strategy errors found before it (`pre`).
 pub(crate) fn validate_create_with<K: ApiKind>(
     obj: &K,
     svc_opts: &rk_api_core::validation::ServiceValidationOptions,
+    pre: ErrorList,
 ) -> ApiResult<()> {
-    let errs = match obj.service() {
+    let mut errs = pre;
+    errs.append(match obj.service() {
         Some(svc) => rk_api_core::validation::validate_service_with_options(svc, svc_opts),
         None => obj.validate(),
-    };
+    });
     if errs.is_empty() {
         Ok(())
     } else {
@@ -2919,23 +2942,25 @@ pub(crate) fn validate_create_with<K: ApiKind>(
 
 #[cfg(test)]
 pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> ApiResult<K> {
-    before_update_with(
+    let prepared = prepare_for_update(old, new, mode, rk_api_meta::Time::default());
+    validate_update_with(
         old,
-        new,
+        &prepared,
         mode,
-        rk_api_meta::Time::default(),
         &rk_api_core::validation::ServiceValidationOptions::default(),
-    )
+        ErrorList::new(),
+    )?;
+    Ok(prepared)
 }
 
-/// `rest.BeforeUpdate` + the mode's `PrepareForUpdate`.
-pub(crate) fn before_update_with<K: ApiKind>(
+/// `rest.BeforeUpdate` up to validation: the mode's `PrepareForUpdate` and
+/// the identity fields of the stored object.
+pub(crate) fn prepare_for_update<K: ApiKind>(
     old: &K,
     new: K,
     mode: UpdateMode,
     now: rk_api_meta::Time,
-    svc_opts: &rk_api_core::validation::ServiceValidationOptions,
-) -> ApiResult<K> {
+) -> K {
     let mut new = match mode {
         UpdateMode::Main | UpdateMode::Scale => {
             let mut n = new;
@@ -2958,7 +2983,20 @@ pub(crate) fn before_update_with<K: ApiKind>(
         }
     };
     fill_identity(new.meta_mut(), old.meta());
-    let errs = match mode {
+    new
+}
+
+/// `rest.BeforeUpdate` validation of the prepared object: the mode's
+/// `ValidateUpdate` after the strategy errors found before it (`pre`).
+pub(crate) fn validate_update_with<K: ApiKind>(
+    old: &K,
+    new: &K,
+    mode: UpdateMode,
+    svc_opts: &rk_api_core::validation::ServiceValidationOptions,
+    pre: ErrorList,
+) -> ApiResult<()> {
+    let mut errs = pre;
+    errs.append(match mode {
         UpdateMode::Main | UpdateMode::Scale => match (new.service(), old.service()) {
             (Some(ns), Some(os)) => {
                 rk_api_core::validation::validate_service_update_with_options(ns, os, svc_opts)
@@ -2969,11 +3007,12 @@ pub(crate) fn before_update_with<K: ApiKind>(
         UpdateMode::Finalize => new.validate_finalize_update(old),
         UpdateMode::Approval => new.validate_approval_update(old),
         UpdateMode::EphemeralContainers => new.validate_ephemeral_containers_update(old),
-    };
-    if !errs.is_empty() {
-        return Err(invalid::<K>(&new.meta().name, &errs));
+    });
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid::<K>(&new.meta().name, &errs))
     }
-    Ok(new)
 }
 
 #[cold]

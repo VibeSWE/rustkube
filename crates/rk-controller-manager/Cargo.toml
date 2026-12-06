@@ -19,6 +19,7 @@ rk-api-core.workspace = true
 rk-api-discovery.workspace = true
 rk-api-meta.workspace = true
 rk-api-policy.workspace = true
+rk-api-resource.workspace = true
 rk-api-storage.workspace = true
 rk-authn.workspace = true
 rk-client-api.workspace = true

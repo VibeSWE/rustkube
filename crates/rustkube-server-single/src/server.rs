@@ -32,7 +32,7 @@ use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
 use rk_raft_store::ha::HaRaftStore;
 use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
-use rk_scheduler::{Scheduler, SchedulerOptions};
+use rk_scheduler::{DraOptions, PreemptionOptions, Scheduler, SchedulerOptions};
 use rk_store_api::KvStore;
 use rk_wal::{Geometry, LinuxStoreConfig, MemStore, ProbeConfig, SyncChoice, SyncMode};
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
@@ -57,7 +57,7 @@ use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
     RbacSnapshotPublisher, RbacSnapshotSource, clear_ready_node_not_ready_taint,
     node_has_not_ready_taint, node_is_ready, run_default_sa_controller,
-    run_node_controller_with_join, run_rbac_syncer_with_source,
+    run_node_controller_with_join, run_rbac_syncer_with_source, run_resourceclaim_controller,
 };
 use crate::error::{
     ServerError, err_bootstrap, err_cancelled, err_config, err_kubelet, err_scheduler, err_server,
@@ -573,11 +573,11 @@ where
         }
     };
     // `apiextensions.k8s.io/v1` CustomResourceDefinitions and the custom
-    // resources they declare, the two storage-less legacy core resources
-    // (`bindings` and the deprecated `componentstatuses`), the aggregation
-    // layer (`apiregistration.k8s.io/v1`: APIService storage + discovery,
-    // the remote-APIService proxy with front-proxy client certificate +
-    // `X-Remote-*` headers, and the
+    // resources they declare, `resource.k8s.io/v1` (DRA), the two storage-less
+    // legacy core resources (`bindings` and the deprecated `componentstatuses`),
+    // the aggregation layer (`apiregistration.k8s.io/v1`: APIService storage +
+    // discovery, the remote-APIService proxy with front-proxy client
+    // certificate + `X-Remote-*` headers, and the
     // `kube-system/extension-apiserver-authentication` ConfigMap over the
     // persistent front-proxy PKI), and built-in `metrics.k8s.io/v1beta1`
     // (`node_metrics`) are served by the EXTERNAL pipeline only (bootstrap
@@ -597,6 +597,7 @@ where
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
                 .with_crds()
+                .with_dynamic_resources()
                 .with_legacy_core_apis(Arc::new(move || {
                     let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
                     health.snapshot(store_fenced)
@@ -954,8 +955,17 @@ where
     // Agent-join mode: joined `rustkube agent` Nodes are binding candidates
     // too (the node controller still cordons nothing but abandoned names
     // in single-node mode).
+    // Both default-on upstream plugins run under the bootstrap
+    // `system:kube-scheduler` role: DefaultPreemption (PDB-aware; pod
+    // priority comes from the Priority admission plugin, the role grants
+    // nothing on `priorityclasses`) and DynamicResources.
     let sched_opts = SchedulerOptions {
         allowed_node: (!agent_join && !disable_agent).then(|| config.node_name.clone()),
+        preemption: Some(PreemptionOptions {
+            watch_pdbs: true,
+            watch_priority_classes: false,
+        }),
+        dra: Some(DraOptions::default()),
         ..SchedulerOptions::default()
     };
     let scheduler = match Scheduler::new(loopback.clone(), sched_opts) {
@@ -1175,6 +1185,10 @@ where
     }
     bg_tasks.push(spawn_sa_controller(
         &config,
+        &loopback,
+        &bg_shutdown.signal(),
+    ));
+    bg_tasks.push(spawn_resourceclaim_controller(
         &loopback,
         &bg_shutdown.signal(),
     ));
@@ -1764,6 +1778,7 @@ async fn start_ha_control_plane(
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
                 .with_crds()
+                .with_dynamic_resources()
                 .with_legacy_core_apis(Arc::new(move || {
                     let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
                     health.snapshot(store_fenced)
@@ -2275,6 +2290,21 @@ where
 /// Concurrent EndpointSlice syncs of agent-join mode.
 pub(crate) const ENDPOINTSLICE_WORKERS: usize = 2;
 
+/// Spawns the long-running DRA ResourceClaim lifecycle controller.
+fn spawn_resourceclaim_controller<S>(
+    loopback: &AuditingLoopback<S>,
+    bg_signal: &ShutdownSignal,
+) -> JoinHandle<()>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    tokio::spawn(run_resourceclaim_controller(
+        loopback.clone(),
+        bg_signal.clone(),
+    ))
+}
+
 /// Initial backoff between failed degraded-bringup attempts.
 const DEGRADED_RETRY_INITIAL: Duration = Duration::from_millis(50);
 /// Backoff cap between failed degraded-bringup attempts.
@@ -2517,6 +2547,7 @@ where
 
     // Stage 2: controllers + initial abandoned-node reconciliation (BEFORE the scheduler).
     tasks.push(spawn_sa_controller(&config, &loopback, &bg_signal));
+    tasks.push(spawn_resourceclaim_controller(&loopback, &bg_signal));
     if (!config.disable_agent || config.agent_join.is_some())
         && !reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks)
             .await

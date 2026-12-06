@@ -35,6 +35,7 @@
 #![warn(missing_docs)]
 
 pub mod defaults;
+pub mod dra;
 pub mod objects;
 pub mod queue;
 pub mod report;
@@ -45,27 +46,46 @@ pub mod translate;
 pub mod volume;
 
 pub use defaults::{DefaultSpreadSources, SpreadSourceEvent, SpreadSourceKind};
+pub use dra::{
+    CLAIM_WRITE_FENCE_ANNOTATION, DRA_CLAIM_CLEANUP_CONDITION, DRA_CLAIM_CLEANUP_LEASE,
+    DRA_SCORE_WEIGHT, DraCelEvaluator, DraClaimRecovery, DraClaimUpdate, DraControllerState,
+    DraCycleResources, DraDeallocation, DraEvent, DraFilter, DraInFlightWrite, DraKind,
+    DraLogEntry, DraOptions, DraPreBindPlan, DraRecoveryJob, DraRecoveryOutcome, DraUnavailable,
+    DraWriteLog, POD_CLAIM_NAME_ANNOTATION, REASON_BINDING_CONDITIONS_PENDING, STARTUP_FENCE_OWNER,
+    allocation_from_api, allocation_to_api, bind_pod_dra, bind_pod_dra_at, device_class_to_input,
+    nanos_quantity, quantity_nanos, recover_claim, resource_claim_to_input,
+    resource_slice_to_input, rollback_dra_claims,
+};
 pub use objects::{
-    BindingObject, CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, EventObject,
-    NamespaceObject, NodeObject, PodObject, PvObject, PvcObject, ReplicaSetObject,
-    ReplicationControllerObject, ServiceObject, StatefulSetObject, StorageClassObject,
-    VolumeAttachmentObject,
+    BindingObject, CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject,
+    EventObject, NamespaceObject, NodeObject, PdbObject, PodObject, PriorityClassObject, PvObject,
+    PvcObject, ReplicaSetObject, ReplicationControllerObject, ResourceClaimObject,
+    ResourceClaimTemplateObject, ResourceSliceObject, ServiceObject, StatefulSetObject,
+    StorageClassObject, VolumeAttachmentObject,
 };
 pub use queue::{
     BackoffPolicy, Clock, ClusterEvent, FakeClock, PoppedPod, QueueLocation, QueueStats,
     SchedulingQueue, TokioClock, interest_of, plugin_interest,
 };
-pub use report::{BindVerdict, bind_error_is_ambiguous, bind_verdict, report_is_current};
+pub use report::{
+    BindVerdict, REASON_PREEMPTED, REASON_PREEMPTION_BY_SCHEDULER, bind_error_is_ambiguous,
+    bind_verdict, clear_nominated_node_patch, disruption_target_patch,
+    pod_status_patch_with_nomination, report_is_current,
+};
 pub use scheduler::{
-    BindCompletion, BindOutcome, BindRequest, CycleOutcome, ErrorReport, InvalidConfig,
-    MAX_ASSUME_TTL, PREBIND_CANCELLED, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
-    SchedulerOptions, UnschedulableReport, WatchConfirmedBind, prebind_and_bind,
+    BindCheck, BindCompletion, BindEstablished, BindOutcome, BindReport, BindRequest, CycleOutcome,
+    DRA_PREBIND_DISABLED, ErrorReport, InvalidConfig, MAX_ASSUME_TTL, NomineeRef,
+    PREBIND_CANCELLED, PreemptBasis, PreemptRequest, PreemptionOptions, PreemptionResult, RunStats,
+    Scheduler, SchedulerCore, SchedulerEvent, SchedulerOptions, UnschedulableReport,
+    WatchConfirmedBind, establish_bind, prebind_and_bind, prebind_and_bind_with_dra, run_bind,
 };
 pub use shadow::{
     ShadowComparison, ShadowDecision, ShadowNodeState, ShadowOptions, ShadowStats, ShadowVerdict,
     host_ports, node_admits, pod_requests, tolerates,
 };
-pub use translate::{DEFAULT_SCHEDULER_NAME, node_to_input, pod_key, pod_to_input, quantity_milli};
+pub use translate::{
+    DEFAULT_SCHEDULER_NAME, node_to_input, pdb_to_input, pod_key, pod_to_input, quantity_milli,
+};
 pub use volume::{
     MAX_BIND_TIMEOUT, PREBIND_TIMEOUT, VolumeBindingOptions, VolumeEvent, VolumeFilter, VolumeKind,
     VolumeState, bind_pod_volumes, prebind_deadline, verdict_of,

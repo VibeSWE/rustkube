@@ -710,9 +710,10 @@ pub async fn run_endpointslice_controller<C>(
             &slices,
         )
     })();
-    let started = built
-        .ok()
-        .and_then(|ctrl| factory.start().ok().map(|h| (ctrl, h)));
+    let started = match built {
+        Ok(ctrl) => factory.start().ok().map(|h| (ctrl, h)),
+        Err(_) => None,
+    };
     let Some((ctrl, handle)) = started else {
         if let Some(tx) = ready_tx {
             let _sent = tx.send(false);

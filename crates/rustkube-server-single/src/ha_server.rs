@@ -36,7 +36,7 @@ use rk_controller_manager::endpointslice::{
 use rk_controller_runtime::{LeaseElector, LeaseTerm};
 use rk_informer::{ShutdownController, ShutdownSignal};
 use rk_raft_store::ha::HaRaftStore;
-use rk_scheduler::{Scheduler, SchedulerOptions};
+use rk_scheduler::{DraOptions, PreemptionOptions, Scheduler, SchedulerOptions};
 use rk_store_api::KvStore as _;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -54,7 +54,7 @@ use crate::bootstrap::{
 use crate::config::{HaClusterConfig, ServerConfig};
 use crate::controllers::{
     NodeHealthOwner, RbacSnapshotPublisher, run_default_sa_controller,
-    run_node_controller_with_join, run_rbac_syncer_with_source,
+    run_node_controller_with_join, run_rbac_syncer_with_source, run_resourceclaim_controller,
 };
 use crate::error::{ServerError, err_cancelled, err_config, err_storage};
 use crate::lease_fence::LeaseFencedClient;
@@ -190,6 +190,11 @@ pub(crate) fn build_ha_electors(
         (!config.disable_agent && config.agent_join.is_none()).then(|| config.node_name.clone());
     let scheduler_options = SchedulerOptions {
         allowed_node,
+        preemption: Some(PreemptionOptions {
+            watch_pdbs: true,
+            watch_priority_classes: false,
+        }),
+        dra: Some(DraOptions::default()),
         ..SchedulerOptions::default()
     };
     scheduler_options
@@ -636,6 +641,12 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     term_tasks.spawn(run_default_sa_controller(
         fenced.clone(),
         args.config.automount_default_sa_token,
+        term_sig.clone(),
+    ));
+
+    // DRA ResourceClaim lifecycle controller.
+    term_tasks.spawn(run_resourceclaim_controller(
+        fenced.clone(),
         term_sig.clone(),
     ));
 
