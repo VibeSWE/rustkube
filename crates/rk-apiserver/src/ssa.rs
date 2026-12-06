@@ -631,14 +631,14 @@ pub(crate) fn track_scale<K: ApiKind>(
         manager,
         now,
         PARENT_REPLICAS,
-        &[(ver, PARENT_REPLICAS)],
+        &[(ver, Some(PARENT_REPLICAS))],
     )
 }
 
 /// [`track_scale`] for any parent (including multi-version custom resources
-/// whose served versions may declare different `specReplicasPath` paths in
-/// `parent_paths`, per `customresource_handler.go:708` and
-/// `scalehandler.go:62-162`).
+/// whose declared versions are listed in `parent_paths` with `Some(path)` when
+/// `/scale` is enabled and `None` when disabled, per
+/// `customresource_handler.go:708-725` and `scalehandler.go:62-162`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn track_scale_at(
     parent_version: &str,
@@ -648,7 +648,7 @@ pub(crate) fn track_scale_at(
     manager: &str,
     now: Time,
     replicas: &[&str],
-    parent_paths: &[(&str, &[&str])],
+    parent_paths: &[(&str, Option<&[&str]>)],
 ) -> Option<Vec<ManagedFieldsEntry>> {
     let descriptor = crate::patch::descriptor::<Scale>()?;
     let scale_managed = smd::scale_to_subresource_versions(parent_managed, parent_paths).ok()?;
@@ -698,34 +698,72 @@ pub(crate) fn apply_scale<K: ApiKind>(
     req: &ApplyRequest<'_>,
 ) -> ApiResult<ApplyOutcome<ScaleApplied>> {
     let ver = K::DEF.api_version();
-    apply_scale_at(
+    apply_scale_inner(
         ver,
         &parent.meta().managed_fields,
         scale,
         req,
         PARENT_REPLICAS,
-        &[(ver, PARENT_REPLICAS)],
+        &[(ver, Some(PARENT_REPLICAS))],
+        false,
     )
 }
 
-/// [`apply_scale`] for any parent (including multi-version custom resources):
-/// `parent_version` is the request `apiVersion`, `replicas` its
-/// `specReplicasPath` segments, and `parent_paths` maps every CRD version with
-/// a `/scale` subresource to its replicas path segments
-/// (`customresource_handler.go:708`, `scalehandler.go:62-162`).
-pub(crate) fn apply_scale_at(
+/// Server-side apply of an `autoscaling/v1.Scale` through a custom resource's
+/// `/scale` subresource.
+///
+/// Matches upstream `structuredmerge.go:96,166-174` +
+/// `apiextensions-apiserver/pkg/apiserver/conversion/converter.go:195`:
+/// conflicts (`force=false`) still surface `409 Conflict`, and no-op applies
+/// (`newObjTyped == nil` at `structuredmerge.go:162`) return `200`, while any
+/// apply that produces a new unstructured `Scale` (or creates a
+/// `before-first-apply` manager on an unowned `Scale`) fails `500` before
+/// admission or storage because `crConverter` rejects `autoscaling/v1`.
+pub(crate) fn apply_cr_scale(
     parent_version: &str,
     parent_managed: &[ManagedFieldsEntry],
     scale: &Scale,
     req: &ApplyRequest<'_>,
     replicas: &[&str],
-    parent_paths: &[(&str, &[&str])],
+    parent_paths: &[(&str, Option<&[&str]>)],
+) -> ApiResult<ApplyOutcome<ScaleApplied>> {
+    apply_scale_inner(
+        parent_version,
+        parent_managed,
+        scale,
+        req,
+        replicas,
+        parent_paths,
+        true,
+    )
+}
+
+fn apply_scale_inner(
+    parent_version: &str,
+    parent_managed: &[ManagedFieldsEntry],
+    scale: &Scale,
+    req: &ApplyRequest<'_>,
+    replicas: &[&str],
+    parent_paths: &[(&str, Option<&[&str]>)],
+    cr_converter: bool,
 ) -> ApiResult<ApplyOutcome<ScaleApplied>> {
     let descriptor = crate::patch::descriptor::<Scale>()
         .ok_or_else(|| ApiError::internal("no schema for server-side apply"))?;
     let to_api = |e: smd::SsaError| ApiError::from_status(e.into_status());
     let scale_managed =
         smd::scale_to_subresource_versions(parent_managed, parent_paths).map_err(to_api)?;
+    let (config, dups) = decode_config(req.body, req.validation)?;
+    if cr_converter && scale_managed.is_empty() && !scale.metadata.uid.is_empty() {
+        // Upstream `skipNonAppliedManager.Apply` -> `structuredmerge.go:96` ->
+        // `conversion/converter.go:195`: creating `before-first-apply` converts
+        // the live unstructured `Scale` to `autoscaling/v1` and fails 500
+        // (untyped Go error: `reason: ""`, no `details`).
+        return Err(ApiError::from_status(rk_api_meta::Status::failure(
+            500,
+            "",
+            "failed to create manager for existing fields: failed to convert live object (/; autoscaling/v1, Kind=Scale) to proper version: request to convert CR to an invalid group/version: autoscaling/v1",
+        )));
+    }
     let empty = to_value(&Scale::default())?;
     let t = Target {
         descriptor,
@@ -738,16 +776,29 @@ pub(crate) fn apply_scale_at(
         empty: Some(&empty),
         registry: None,
     };
-    let side = Side {
-        value: to_value(scale)?,
-        managed: &scale_managed,
-        uid: &scale.metadata.uid,
-    };
-    let out = apply_values(&t, &side, req)?;
-    let applied: Scale = decode_applied(&out.json)?;
+    let live_value = to_value(scale)?;
+    let out = smd::apply(&t, &live_value, &scale_managed, &config, req.force).map_err(to_api)?;
+    if cr_converter && out.object != live_value {
+        // Upstream `structuredmerge.go:166-174` -> `conversion/converter.go:195`:
+        // `TypedToObject` produces `*unstructured.Unstructured` (not typed
+        // `*autoscalingv1.Scale`), so `crConverter.ConvertToVersion` rejects
+        // `autoscaling/v1` with an untyped 500 before admission or storage.
+        let patch_ns = config_meta(&config, "namespace").unwrap_or_default();
+        let patch_name = config_meta(&config, "name").unwrap_or_default();
+        return Err(ApiError::from_status(rk_api_meta::Status::failure(
+            500,
+            "",
+            format!(
+                "failed to convert new object ({patch_ns}/{patch_name}; autoscaling/v1, Kind=Scale) to proper version: request to convert CR to an invalid group/version: autoscaling/v1"
+            ),
+        )));
+    }
+    let warnings = strict_check(req.validation, dups)?;
+    let pinned = config_meta(&config, "resourceVersion");
+    let applied: Scale = decode_applied(&out.object.to_json())?;
     let parent_managed = smd::scale_from_subresource_versions(
         parent_managed,
-        &out.managed,
+        &out.managed_fields,
         parent_version,
         replicas,
         parent_paths,
@@ -758,8 +809,8 @@ pub(crate) fn apply_scale_at(
             scale: applied,
             parent_managed,
         },
-        warnings: out.warnings,
-        pinned: out.pinned,
+        warnings,
+        pinned,
     })
 }
 

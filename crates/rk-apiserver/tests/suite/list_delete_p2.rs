@@ -16,7 +16,12 @@ fn api() -> ApiPipeline<MvccCacher> {
     ApiPipeline::new(MvccCacher::new())
 }
 
-fn req(api: &ApiPipeline<MvccCacher>, m: Method, p: &str, body: Value) -> (u16, Value) {
+fn req<S: rk_store_api::KvStore>(
+    api: &ApiPipeline<S>,
+    m: Method,
+    p: &str,
+    body: Value,
+) -> (u16, Value) {
     json_of(call(api, m, p, &body))
 }
 
@@ -531,6 +536,97 @@ fn dl6_collection_delete_returns_listed_snapshot_items_for_builtin_and_cr() {
         assert!(
             after["items"].as_array().unwrap().is_empty(),
             "{coll}: expected empty collection after DeleteCollection: {after}"
+        );
+    }
+}
+
+/// R5 P1-4 (`registry/generic/registry/store.go:1353,1431`):
+/// when a listed item is concurrently deleted before `DeleteCollection`'s
+/// per-item delete runs (so per-item delete gets `404 NotFound`), upstream
+/// ignores the `NotFound` and still includes every originally listed item in
+/// the reply — for both built-ins and custom resources.
+/// Deterministic zero-sleep race via `FaultStore::hook` on `list_page`.
+#[test]
+fn dl6_collection_delete_includes_concurrently_deleted_items_builtin_and_cr() {
+    use std::sync::Arc;
+
+    let fs = crate::r4::FaultStore::default();
+    let a = ApiPipeline::new(fs.clone()).with_crds();
+    let peer = Arc::new(ApiPipeline::new(fs.inner.clone()).with_crds());
+    create_crd(&a);
+
+    let parse_rv = |v: &Value| -> u64 {
+        v["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing resourceVersion in {v}"))
+            .parse()
+            .unwrap()
+    };
+
+    let cases: &[(&str, &str, &str, Value, Value)] = &[
+        (
+            "/api/v1/namespaces/ns/configmaps",
+            "/registry/configmaps/ns/",
+            "/api/v1/namespaces/ns/configmaps/race-1",
+            json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "race-1"}, "data": {"k": "1"}}),
+            json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "race-2"}, "data": {"k": "2"}}),
+        ),
+        (
+            WIDGETS,
+            "/registry/crds/example.com/widgets/default/",
+            "/apis/example.com/v1/namespaces/default/widgets/w-race-1",
+            widget("w-race-1", 1),
+            widget("w-race-2", 2),
+        ),
+    ];
+
+    for (coll, list_prefix, race_item_path, first, second) in cases {
+        let (c1, o1) = req(&a, Method::Post, coll, first.clone());
+        assert_eq!(c1, 201, "{coll} first: {o1}");
+        let (c2, o2) = req(&a, Method::Post, coll, second.clone());
+        assert_eq!(c2, 201, "{coll} second: {o2}");
+        let rv1 = parse_rv(&o1);
+        let rv2 = parse_rv(&o2);
+        let name1 = o1["metadata"]["name"].as_str().unwrap().to_owned();
+        let name2 = o2["metadata"]["name"].as_str().unwrap().to_owned();
+
+        // Delete the first item synchronously right after `list_page` returns,
+        // so `DeleteCollection`'s per-item delete deterministically hits 404.
+        let peer_c = Arc::clone(&peer);
+        let del_path = (*race_item_path).to_owned();
+        fs.hook((*list_prefix).to_owned(), move || {
+            let (dc, db) = req(&peer_c, Method::Delete, &del_path, Value::Null);
+            assert_eq!(dc, 200, "concurrent delete {del_path}: {db}");
+        });
+
+        let (cd, list) = req(&a, Method::Delete, coll, Value::Null);
+        assert_eq!(cd, 200, "DELETE {coll}: {list}");
+        assert_eq!(
+            fs.hooks_left(),
+            0,
+            "{coll}: list_page race hook must have fired"
+        );
+        let list_rv = parse_rv(&list);
+        let items = list["items"].as_array().expect("items array");
+        let got: std::collections::BTreeMap<String, u64> = items
+            .iter()
+            .map(|it| {
+                (
+                    it["metadata"]["name"].as_str().unwrap().to_owned(),
+                    parse_rv(it),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got.len(),
+            2,
+            "{coll}: DeleteCollection must still return concurrently-deleted item (got {got:?})"
+        );
+        assert_eq!(got[&name1], rv1, "{coll}/{name1} snapshot RV");
+        assert_eq!(got[&name2], rv2, "{coll}/{name2} snapshot RV");
+        assert!(
+            rv1 <= list_rv && rv2 <= list_rv,
+            "{coll}: list_rv={list_rv}"
         );
     }
 }
