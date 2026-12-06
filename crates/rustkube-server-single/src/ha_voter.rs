@@ -19,6 +19,7 @@
 //! | `GET /healthz` | `200 ok` while the replica is open and not poisoned |
 //! | `GET /raft/status` | JSON `{id, role, term, leader, commit, applied, revision, voters, wal_stalls}` |
 //! | `PUT /kv/<key>` (body = UTF-8 value) | `200 {"revision"}` only once the write is quorum-durable and applied; `400` on invalid UTF-8; `503 {"error","leader"}` on a follower; `504` when the outcome is unknown |
+//! | `PUT /kv/<key>?if_mod_rev=<n>` | RV-guarded write (`0` = create iff absent, `n > 0` = update iff the key's `mod_rev == n`): `409 {"error","revision","mod_rev"}` when the precondition fails — the fencing primitive behind `coordination.k8s.io/v1` Lease acquire / renew / takeover |
 //! | `GET /kv/<key>[?consistency=serializable]` | linearizable (ReadIndex) by default; `404` when absent |
 //! | `GET /kv?prefix=<p>[&consistency=serializable]` | JSON `{revision, count, items}` of every key under `<p>` at one revision |
 //!
@@ -51,7 +52,7 @@ use rk_raft_store::ha::{
     HaConfig, HaRaftStore, HaStatus, HaStoreConfig, NodeId, ReadConsistency, Role,
 };
 use rk_raft_store::{DirCheckpointOptions, DirCheckpointStore};
-use rk_store_api::{KvEntry, KvStore, StoreError, TxnOutcome, TxnRequest};
+use rk_store_api::{ExpectRev, KvEntry, KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 use rk_wal::{
     BlockStore, Geometry, LinuxDirectStore, LinuxStoreConfig, ProbeConfig, SyncChoice, SyncMode,
 };
@@ -811,7 +812,10 @@ async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Full<By
         }
         let key = key.to_owned();
         return match method {
-            Method::PUT => Box::pin(put(&shared, &key, req)).await,
+            Method::PUT => match put_precondition(query.as_deref()) {
+                Ok(expect) => Box::pin(put(&shared, &key, expect, req)).await,
+                Err(m) => bad_request(m),
+            },
             Method::GET => match consistency(query.as_deref()) {
                 Ok(c) => get(&shared, &key, c).await,
                 Err(m) => bad_request(m),
@@ -848,11 +852,34 @@ async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Full<By
     }
 }
 
+/// `?if_mod_rev=<n>` on `PUT /kv/<key>`: absent = unconditional, `0` = create iff the
+/// key is absent, `n > 0` = update iff the key exists with `mod_rev == n` (the Kubernetes
+/// `resourceVersion` precondition Lease leader election fences on).
+fn put_precondition(query: Option<&str>) -> Result<ExpectRev, &'static str> {
+    const BAD: &str = "if_mod_rev must be a decimal revision";
+    let Some(raw) = query_param(query, "if_mod_rev") else {
+        return Ok(ExpectRev::Any);
+    };
+    if raw.is_empty() || raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BAD);
+    }
+    match raw.parse::<u64>() {
+        Ok(0) => Ok(ExpectRev::Absent),
+        Ok(n) if n <= Revision::MAX.get() => Ok(ExpectRev::Exact(Revision(n))),
+        _ => Err(BAD),
+    }
+}
+
 fn validate_utf8_value(body: &[u8]) -> Result<&str, &'static str> {
     core::str::from_utf8(body).map_err(|_err| "value must be valid UTF-8")
 }
 
-async fn put(shared: &Shared, key: &str, req: Request<Incoming>) -> Response<Full<Bytes>> {
+async fn put(
+    shared: &Shared,
+    key: &str,
+    expect: ExpectRev,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
     let body = match Limited::new(req.into_body(), MAX_VALUE_BYTES)
         .collect()
         .await
@@ -868,10 +895,9 @@ async fn put(shared: &Shared, key: &str, req: Request<Incoming>) -> Response<Ful
     if let Err(msg) = validate_utf8_value(&body) {
         return bad_request(msg);
     }
-    let fut = shared.store.txn(TxnRequest::put(
-        Bytes::copy_from_slice(key.as_bytes()),
-        body,
-    ));
+    let mut txn = TxnRequest::put(Bytes::copy_from_slice(key.as_bytes()), body);
+    txn.expect = expect;
+    let fut = shared.store.txn(txn);
     match tokio::time::timeout(shared.write_timeout, fut).await {
         Err(_elapsed) => reply(
             StatusCode::GATEWAY_TIMEOUT,
@@ -882,9 +908,10 @@ async fn put(shared: &Shared, key: &str, req: Request<Incoming>) -> Response<Ful
             StatusCode::OK,
             &json!({"revision": rev.get(), "node": shared.store.id()}),
         ),
-        Ok(Ok(TxnOutcome::Conflict { rev, .. })) => reply(
+        Ok(Ok(TxnOutcome::Conflict { rev, current })) => reply(
             StatusCode::CONFLICT,
-            &json!({"error": "conflict", "revision": rev.get()}),
+            &json!({"error": "conflict", "revision": rev.get(),
+                   "mod_rev": current.as_ref().map(|e| e.mod_rev.get())}),
         ),
         Ok(Err(e)) => store_err(shared, &e),
     }
@@ -1097,6 +1124,31 @@ mod tests {
         );
         assert_eq!(consistency(None), Ok(ReadConsistency::Linearizable));
         assert!(consistency(Some("consistency=stale")).is_err());
+    }
+
+    #[test]
+    fn put_precondition_parses_if_mod_rev() {
+        assert_eq!(put_precondition(None), Ok(ExpectRev::Any));
+        assert_eq!(put_precondition(Some("x=1")), Ok(ExpectRev::Any));
+        assert_eq!(
+            put_precondition(Some("if_mod_rev=0")),
+            Ok(ExpectRev::Absent)
+        );
+        assert_eq!(
+            put_precondition(Some("a=b&if_mod_rev=42")),
+            Ok(ExpectRev::Exact(Revision(42)))
+        );
+        let too_big = format!("if_mod_rev={}", Revision::MAX.get() + 1);
+        for bad in [
+            "if_mod_rev=",
+            "if_mod_rev=-1",
+            "if_mod_rev=+3",
+            "if_mod_rev=1x",
+            "if_mod_rev=99999999999999999999999",
+            too_big.as_str(),
+        ] {
+            assert!(put_precondition(Some(bad)).is_err(), "{bad:?} accepted");
+        }
     }
 
     #[test]

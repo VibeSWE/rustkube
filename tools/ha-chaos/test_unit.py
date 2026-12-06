@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import http.server
+import io
 import json
 import os
 import pathlib
+import queue
 import shutil
 import signal
 import socket
@@ -136,9 +138,7 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(mod.latencies_between(recs, 1.0, 3.0), [300.0, 10.0])
 
     def test_leader_observer_flags_two_leaders_in_one_term(self) -> None:
-        obs = mod.LeaderObserver.__new__(mod.LeaderObserver)
-        obs.leaders_by_term = {}
-        obs.samples = 0
+        obs = mod.LeaderObserver(None)
         obs.record(1, {"role": "leader", "term": 3})
         obs.record(2, {"role": "leader", "term": 4})
         obs.record(3, {"role": "follower", "term": 4})
@@ -146,6 +146,9 @@ class TestHelpers(unittest.TestCase):
         obs.record(3, {"role": "leader", "term": 4})
         self.assertEqual(obs.dual_leaders(), {4: [2, 3]})
         self.assertEqual(obs.samples, 4)
+        self.assertEqual(obs.leader_samples, 3)
+        with self.assertRaises(ValueError):
+            obs.record(1, {"role": "leader", "term": "4"})
 
     def test_parse_args_defaults_and_validation(self) -> None:
         a = mod.parse_args(["--bin-dir", "/x"])
@@ -425,8 +428,11 @@ class TestTeardown(unittest.TestCase):
     def test_run_gate_reports_missing_binary(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             args = mod.parse_args(["--bin-dir", d])
-            with self.assertRaises(mod.GateError):
-                mod.run_gate(args)
+            report = mod.run_gate(args)
+            self.assertFalse(report["passed"])
+            self.assertFalse(report["counts_for_gate"])
+            self.assertIn("is not an executable", report["error"])
+            self.assertEqual(report["exit_code"], 1)
 
     def test_work_dir_removal_failure_fails_gate(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -456,6 +462,7 @@ class TestTeardown(unittest.TestCase):
     def test_sigterm_reaps_running_and_sigstopped_children_and_removes_work_dir(self) -> None:
         fake_binary_src = f"""#!{sys.executable}
 import http.server
+import io
 import json
 import os
 import pathlib
@@ -616,6 +623,1035 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
                             os.kill(pid, sig)
                         except OSError:
                             pass
+
+
+# ============================================================ Astra R2 regressions
+
+
+class FakeClock:
+    def __init__(self, t: float = 100.0) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, dt: float) -> None:
+        self.t += dt
+
+
+class FakeLeaseStore:
+    """In-memory voter KV with the server's `?if_mod_rev=` CAS semantics."""
+
+    def __init__(self, fenced: bool = True) -> None:
+        self.rev = 0
+        self.data: dict[str, tuple[str, int]] = {}
+        self.lock = threading.Lock()
+        self.fenced = fenced
+        self.put_mode: object = None  # e.g. (504, {...}) forces a PUT answer
+        self.calls: list[tuple[str, str]] = []
+
+    def call(self, port: int, method: str, path: str, body: bytes = b"",
+             timeout: float = 1.0) -> object:
+        with self.lock:
+            self.calls.append((method, path))
+            if method == "GET":
+                key = path[len("/kv/"):]
+                if key not in self.data:
+                    return 404, {"error": "not found", "revision": self.rev}
+                v, r = self.data[key]
+                return 200, {"key": key, "value": v, "mod_rev": r, "revision": self.rev}
+            if self.put_mode is not None:
+                return self.put_mode
+            key, _, q = path[len("/kv/"):].partition("?")
+            want = int(q.split("=", 1)[1]) if q else None
+            cur = self.data.get(key)
+            if self.fenced and want is not None:
+                if (want == 0 and cur is not None) or (want > 0 and (cur is None or cur[1] != want)):
+                    return 409, {"error": "conflict", "revision": self.rev,
+                                 "mod_rev": None if cur is None else cur[1]}
+            self.rev += 1
+            self.data[key] = (body.decode(), self.rev)
+            return 200, {"revision": self.rev, "node": port}
+
+
+def _elector(store: FakeLeaseStore, clock: FakeClock, ident: str, lease: float = 4.0,
+             renew: float = 3.0) -> "mod.LeaseElector":
+    return mod.LeaseElector("kube-scheduler", ident, {1: 1}, lease_duration=lease,
+                            renew_deadline=renew, retry_period=0.5, call=store.call,
+                            clock=clock)
+
+
+class TestLeaseFencing(unittest.TestCase):
+    """P1-1: scheduler/controller Lease election + fencing semantics and proof."""
+
+    def test_takeover_only_after_expiry_and_deposed_stale_renew_is_fenced(self) -> None:
+        store, clk = FakeLeaseStore(), FakeClock()
+        a, b = _elector(store, clk, "sched-a"), _elector(store, clk, "sched-b")
+        a.step()
+        self.assertTrue(a.leading)
+        b.step()
+        self.assertFalse(b.leading, "a held lease must not be taken")
+        for _ in range(10):
+            clk.advance(0.5)
+            a.step()
+            b.step()
+            self.assertTrue(a.leading)
+            self.assertFalse(b.leading)
+        last_renew = a.renew_sent_at
+        # `a` stalls (SIGSTOP / GC pause): no more steps.
+        clk.advance(3.9)
+        b.step()
+        self.assertFalse(b.leading, "takeover before leaseDurationSeconds expiry")
+        clk.advance(0.2)
+        b.step()
+        self.assertTrue(b.leading)
+        self.assertEqual(len(b.takeovers), 1)
+        self.assertGreaterEqual(b.takeovers[0]["sent"] - (last_renew or 0.0), 4.0)
+        # `a` resumes: its renew deadline passed, it steps down without writing.
+        writes_before = len(store.calls)
+        a.step()
+        self.assertFalse(a.leading)
+        self.assertEqual([m for m, _ in store.calls[writes_before:]], ["GET"])
+        r = a.stale_renew()
+        self.assertIsNotNone(r)
+        if r is not None:
+            self.assertEqual(r[0], 409, "stale-RV renew of the deposed holder must be fenced")
+        self.assertEqual(a.read()[0] if a.read() else None, "sched-b")
+        proof = mod.verify_lease_fencing({"kube-scheduler": [a, b]}, 4.0, 100.0, now=clk())
+        self.assertEqual(proof["violations"], [])
+        lease = proof["leases"]["kube-scheduler"]
+        self.assertEqual(lease["overlaps"], 0)
+        self.assertEqual(lease["holders"], ["sched-a", "sched-b"])
+        self.assertGreaterEqual(lease["min_takeover_gap_seconds"], 4.0)
+        a_end = lease["intervals"][0][2]
+        b_start = lease["intervals"][1][1]
+        self.assertLessEqual(a_end, b_start)
+
+    def test_proof_flags_overlap_and_premature_takeover(self) -> None:
+        store, clk = FakeLeaseStore(), FakeClock()
+        a = _elector(store, clk, "sched-a")
+        rogue = _elector(store, clk, "sched-b", lease=0.0, renew=0.0)
+        rogue.renew_deadline = 3.0
+        a.step()
+        clk.advance(0.5)
+        rogue.step()  # takes over immediately (ignores lease expiry)
+        self.assertTrue(rogue.leading)
+        clk.advance(0.5)
+        a.step()  # optimistic renew on its cached RV: fenced with 409 -> steps down
+        self.assertFalse(a.leading)
+        self.assertEqual(a.conflicts, 1)
+        proof = mod.verify_lease_fencing({"kube-scheduler": [a, rogue]}, 4.0, 100.0, now=clk())
+        text = " ".join(proof["violations"])
+        self.assertIn("overlapping active leases", text)
+        self.assertIn("leaseDurationSeconds", text)
+        self.assertEqual(proof["leases"]["kube-scheduler"]["overlaps"], 1)
+
+    def test_unknown_renew_outcome_never_extends_entitlement(self) -> None:
+        store, clk = FakeLeaseStore(), FakeClock()
+        a = _elector(store, clk, "sched-a")
+        a.step()
+        valid_until = a.valid_until
+        store.put_mode = (504, {"error": "write deadline exceeded (outcome unknown)"})
+        while clk() < valid_until - 0.25:
+            clk.advance(0.5)
+            a.step()
+            if clk() < valid_until:
+                self.assertTrue(a.leading)
+        clk.advance(0.5)
+        a.step()
+        self.assertFalse(a.leading)
+        self.assertEqual(a.valid_until, valid_until)
+        self.assertEqual(a.intervals[-1][1], valid_until, "window closes at the renew deadline")
+        self.assertTrue(a.unacked_writes)
+
+    def test_guarded_put_is_never_resent_after_unknown_outcome(self) -> None:
+        calls: list[tuple[int, str]] = []
+
+        def none(port: int, method: str, path: str, body: bytes = b"",
+                 timeout: float = 1.0) -> object:
+            calls.append((port, method))
+            return None
+
+        e = mod.LeaseElector("kube-scheduler", "x", {1: 11, 2: 12, 3: 13}, lease_duration=4,
+                             renew_deadline=3, retry_period=0.5, call=none)
+        self.assertIsNone(e._send("PUT", "/kv/k?if_mod_rev=5", b"{}"))
+        self.assertEqual(len(calls), 1, "an unknown-outcome guarded PUT was re-sent")
+        calls.clear()
+        self.assertIsNone(e._send("GET", "/kv/k"))
+        self.assertEqual(len(calls), 3, "a failed read must try every voter")
+
+    def test_follows_503_leader_hint_for_guarded_put(self) -> None:
+        store = FakeLeaseStore()
+
+        def call(port: int, method: str, path: str, body: bytes = b"",
+                 timeout: float = 1.0) -> object:
+            if method == "PUT" and port != 13:
+                return 503, {"error": "not the raft leader", "leader": 3}
+            return store.call(port, method, path, body, timeout)
+
+        e = mod.LeaseElector("kube-scheduler", "x", {1: 11, 2: 12, 3: 13}, lease_duration=4,
+                             renew_deadline=3, retry_period=0.5, call=call)
+        e.step()
+        self.assertTrue(e.leading)
+        self.assertEqual(e.leader_hint, 3)
+
+    def test_malformed_lease_ack_kills_elector_and_fails_proof(self) -> None:
+        def bad(port: int, method: str, path: str, body: bytes = b"",
+                timeout: float = 1.0) -> object:
+            return (404, {"error": "not found"}) if method == "GET" else (200, {"revision": "x"})
+
+        e = mod.LeaseElector("kube-scheduler", "x", {1: 1}, lease_duration=4,
+                             renew_deadline=3, retry_period=0.01, call=bad)
+        e.start()
+        deadline = time.monotonic() + 5
+        while not e.worker_errors and time.monotonic() < deadline:
+            time.sleep(0.01)
+        e.stop()
+        self.assertTrue(any("ValueError" in w for w in e.worker_errors), e.worker_errors)
+        proof = mod.verify_lease_fencing({"kube-scheduler": [e]}, 4.0, 0.0)
+        self.assertTrue(any("elector failed" in v for v in proof["violations"]))
+
+    def test_lease_record_round_trips_and_parse_rejects_malformed(self) -> None:
+        raw = mod.lease_record("kube-scheduler", "sched-a", 4, 2, 1.5, 2.25).decode()
+        rec = json.loads(raw)
+        self.assertEqual(rec["apiVersion"], "coordination.k8s.io/v1")
+        self.assertEqual(rec["kind"], "Lease")
+        self.assertEqual(rec["spec"]["leaseDurationSeconds"], 4)
+        self.assertEqual(mod.parse_lease({"value": raw, "mod_rev": 9}), ("sched-a", 9, 2))
+        for bad in (None, {"value": raw}, {"value": raw, "mod_rev": True},
+                    {"value": "{}", "mod_rev": 3}, {"value": 5, "mod_rev": 3},
+                    {"value": "not json", "mod_rev": 3}):
+            with self.assertRaises(ValueError):
+                mod.parse_lease(bad)
+
+    def test_lease_overlaps_and_timing_validation(self) -> None:
+        ivs = [("a", 0.0, 1.0), ("b", 1.0, 2.0), ("a", 2.5, 3.0), ("b", 2.9, 4.0)]
+        self.assertEqual(mod.lease_overlaps(ivs), [("a", 2.5, 3.0, "b", 2.9, 4.0)])
+        a = mod.parse_args(["--bin-dir", "/x"])
+        self.assertLess(a.lease_retry_period_seconds, a.lease_renew_deadline_seconds)
+        self.assertLess(a.lease_renew_deadline_seconds, a.lease_duration_seconds)
+        for bad in (["--lease-renew-deadline-seconds", "4"],
+                    ["--lease-retry-period-seconds", "3"],
+                    ["--lease-retry-period-seconds", "0"]):
+            with self.assertRaises(SystemExit):
+                with mock.patch("sys.stderr", new_callable=io.StringIO):
+                    mod.parse_args(["--bin-dir", "/x", *bad])
+        self.assertIn("lease-fencing", mod.ALL_SCENARIOS)
+        self.assertIn("lease-fencing", mod.REQUIRED_GATE_SCENARIOS)
+
+
+def _full_report() -> dict:
+    return {"passed": True,
+            "scenarios": [{"name": n, "passed": True} for n in mod.ALL_SCENARIOS],
+            "server_evidence": {"ok": True}, "global_verified": True,
+            "lease_fencing": {"proved": True}, "teardown_clean": True,
+            "work_dir_removed": True, "summary": {"dual_leader_terms": {}},
+            "settings": {"stall_seconds": 2.0, "stall_p95_ms": 250.0}}
+
+
+class TestGateEligibility(unittest.TestCase):
+    """P1-2: diagnostic vs gate-eligible runs."""
+
+    def test_full_run_counts_for_gate(self) -> None:
+        args = mod.parse_args(["--bin-dir", "/x"])
+        rep = _full_report()
+        mod.finalize_verdict(rep, args, None)
+        self.assertTrue(rep["counts_for_gate"])
+        self.assertEqual(rep["gate_exclusions"], [])
+        self.assertEqual(rep["exit_code"], 0)
+        self.assertEqual(rep["verdict"], "gate-pass")
+        self.assertTrue(all(rep["exit_criteria"].values()), rep["exit_criteria"])
+
+    def test_partial_or_loosened_runs_are_diagnostic_only(self) -> None:
+        cases = [
+            (["--scenarios", "process-stall"], lambda r: r.update(
+                scenarios=[{"name": "process-stall", "passed": True}]), "'leader-kill'"),
+            (["--stall-seconds", "1.0"], None, "--stall-seconds"),
+            (["--stall-p95-ms", "300"], None, "--stall-p95-ms"),
+            (["--failover-sla-seconds", "9"], None, "--failover-sla-seconds"),
+            (["--partition-seconds", "0.5"], None, "--partition-seconds"),
+            ([], lambda r: r.update(server_evidence={"ok": False}), "evidence"),
+            ([], lambda r: r.pop("server_evidence"), "evidence"),
+            ([], lambda r: r.update(global_verified=False), "global verification"),
+            ([], lambda r: r.update(teardown_clean=False), "teardown"),
+            ([], lambda r: r.update(work_dir_removed=False), "work dir"),
+            ([], lambda r: r.update(lease_fencing={"proved": False}), "lease-fencing"),
+            ([], lambda r: r["scenarios"].__setitem__(0, {"name": "leader-kill",
+                                                          "passed": False}), "'leader-kill'"),
+        ]
+        for extra, mutate, needle in cases:
+            args = mod.parse_args(["--bin-dir", "/x", *extra])
+            rep = _full_report()
+            if mutate is not None:
+                mutate(rep)
+            mod.finalize_verdict(rep, args, None)
+            self.assertFalse(rep["counts_for_gate"], extra or needle)
+            self.assertTrue(any(needle in x for x in rep["gate_exclusions"]),
+                            (needle, rep["gate_exclusions"]))
+            if rep["passed"]:
+                self.assertEqual(rep["exit_code"], mod.EXIT_NOT_GATE_ELIGIBLE)
+                self.assertEqual(rep["verdict"], "diagnostic-pass")
+        args = mod.parse_args(["--bin-dir", "/x", "--scenarios", "partition", "--diagnostic"])
+        rep = _full_report()
+        rep["scenarios"] = [{"name": "partition", "passed": True}]
+        mod.finalize_verdict(rep, args, None)
+        self.assertFalse(rep["counts_for_gate"])
+        self.assertEqual(rep["exit_code"], 0)
+
+    def test_failed_or_interrupted_runs_never_count(self) -> None:
+        args = mod.parse_args(["--bin-dir", "/x"])
+        rep = _full_report()
+        rep["passed"] = False
+        mod.finalize_verdict(rep, args, None)
+        self.assertFalse(rep["counts_for_gate"])
+        self.assertEqual(rep["exit_code"], 1)
+        rep = _full_report()
+        sig = mod.SignalCoordinator()
+        sig.pending = int(signal.SIGTERM)
+        mod.finalize_verdict(rep, args, sig)
+        self.assertFalse(rep["passed"])
+        self.assertFalse(rep["counts_for_gate"])
+        self.assertEqual(rep["interrupted_signal"], int(signal.SIGTERM))
+        self.assertEqual(rep["exit_code"], 128 + int(signal.SIGTERM))
+
+
+class TestMinorityReadFencing(unittest.TestCase):
+    """P1-3: an isolated leader must never give a definitive linearizable answer."""
+
+    def test_only_retriable_unavailability_counts_as_fenced(self) -> None:
+        self.assertTrue(mod.read_fenced(None))
+        for st in (503, 504):
+            self.assertTrue(mod.read_fenced((st, {"error": "x"})), st)
+        for st in (200, 201, 204, 301, 304, 400, 404, 409, 500):
+            self.assertFalse(mod.read_fenced((st, None)), st)
+            with self.assertRaises(mod.GateError):
+                mod.check_minority_read_fenced("k", (st, {"error": "not found"}))
+        mod.check_minority_read_fenced("k", (503, None))
+
+
+class TestProxyRace(unittest.TestCase):
+    """P1-4: an isolate() racing the relay registration must drop the connection."""
+
+    def test_isolate_between_upstream_connect_and_registration_drops_pair(self) -> None:
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        ups: "queue.Queue[socket.socket]" = queue.Queue()
+
+        def accept() -> None:
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                ups.put(c)
+
+        threading.Thread(target=accept, daemon=True).start()
+        parked, release = threading.Event(), threading.Event()
+
+        def hook() -> None:
+            parked.set()
+            release.wait(10)
+
+        link = mod.Link(srv.getsockname()[1], before_register=hook)
+        client = None
+        up = None
+        try:
+            client = socket.create_connection(("127.0.0.1", link.port), timeout=5)
+            self.assertTrue(parked.wait(5), "relay never reached the registration window")
+            up = ups.get(timeout=5)
+            link.set_blocked(True)  # the concurrent isolate()
+            release.set()
+            client.settimeout(5)
+            up.settimeout(5)
+            try:
+                client.sendall(b"ping")
+            except OSError:
+                pass
+            self.assertTrue(_closed_by_peer(client), "client half survived the partition")
+            self.assertTrue(_closed_by_peer(up), "upstream half survived the partition")
+            self.assertEqual(link.registered(), 0)
+            self.assertEqual(link.accepted, 0)
+            self.assertGreaterEqual(link.refused, 1)
+        finally:
+            release.set()
+            for s_ in (client, up):
+                if s_ is not None:
+                    s_.close()
+            link.close()
+            srv.close()
+
+
+def _closed_by_peer(s: socket.socket) -> bool:
+    try:
+        return s.recv(16) == b""
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+        return True
+    except OSError:
+        return False
+
+
+class TestFixedStallSchedule(unittest.TestCase):
+    """P1-5: the SIGCONT deadline is fixed before SIGSTOP and never extended."""
+
+    def test_leader_stall_resumes_on_schedule_without_failover(self) -> None:
+        fc = FakeCluster(leader=1)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                c = mod.Cluster(pathlib.Path("/bin/true"), pathlib.Path(d))
+                for i, v in fc.voters.items():
+                    c.voters[i].client_port = v.port
+                events: list[tuple[str, int, float]] = []
+                c.wait_leader = lambda among, timeout=20.0, exclude=None: 1  # type: ignore
+                c.agreed_leader = lambda among, timeout=2.0: 0  # type: ignore  # never re-elects
+                c.sigstop = lambda i: events.append(("stop", i, time.monotonic()))  # type: ignore
+                c.sigcont = lambda i: events.append(("cont", i, time.monotonic()))  # type: ignore
+                c.status = lambda i, timeout=2.0: {"role": "follower"}  # type: ignore
+                c.wait_converged = lambda *a, **k: 0.0  # type: ignore
+                args = mod.parse_args(["--bin-dir", d, "--stall-seconds", "0.4",
+                                       "--warmup-seconds", "0.15", "--settle-seconds", "0.05"])
+                ctx = mod.Ctx(c, args)
+                with self.assertRaises(mod.GateError):
+                    mod.scenario_leader_stall(ctx)
+                kinds = [e[0] for e in events]
+                self.assertEqual(kinds, ["stop", "cont"])
+                held = events[1][2] - events[0][2]
+                self.assertGreaterEqual(held, 0.38)
+                self.assertLess(held, 0.4 + mod.MAX_RESUME_LATENESS_SECONDS,
+                                "SIGCONT was delayed past the fixed stall deadline")
+        finally:
+            fc.close()
+
+    def test_observe_leader_stall_never_counts_events_after_resume(self) -> None:
+        class StubC:
+            def __init__(self, elect_at: float) -> None:
+                self.elect_at = elect_at
+
+            def agreed_leader(self, among: list, timeout: float = 2.0) -> int:
+                return 2 if time.monotonic() >= self.elect_at else 0
+
+        t0 = time.monotonic()
+        resume_at = t0 + 0.3
+        late = mod.WriteRecord("k", "v", 1, 2, t0 + 0.1, 400.0, 1)  # acked after resume_at
+        wl = mod.Workload({1: 1, 2: 2, 3: 3}, "p", acked=[late])
+        elected, ack = mod.observe_leader_stall(StubC(t0 + 0.05), wl, 1, t0, resume_at)
+        self.assertIsNotNone(elected)
+        self.assertIsNone(ack, "an ack after the scheduled SIGCONT must not count")
+        self.assertLess(time.monotonic() - resume_at, mod.MAX_RESUME_LATENESS_SECONDS)
+        t0 = time.monotonic()
+        elected, ack = mod.observe_leader_stall(StubC(t0 + 10.0), wl, 1, t0, t0 + 0.2)
+        self.assertIsNone(elected)
+        self.assertLess(time.monotonic() - (t0 + 0.2), mod.MAX_RESUME_LATENESS_SECONDS)
+
+    def test_verify_leader_stall_uses_the_fixed_budget(self) -> None:
+        ok = {"leader_after": 2, "stalled_voter": 1, "election_seconds": 1.2,
+              "first_majority_ack_seconds": 1.5}
+        mod.verify_leader_stall(ok, 2.0, 5.0)
+        for bad in ({"election_seconds": None}, {"election_seconds": 2.5},
+                    {"first_majority_ack_seconds": None},
+                    {"first_majority_ack_seconds": 4.0}, {"leader_after": 1}):
+            m = dict(ok)
+            m.update(bad)
+            with self.assertRaises(mod.GateError):
+                mod.verify_leader_stall(m, 2.0, 5.0)
+
+
+class _StubVoter:
+    alive = True
+
+
+class _StubGlobalCluster:
+    def __init__(self, statuses: dict) -> None:
+        self.statuses = statuses
+        self.voters = {i: _StubVoter() for i in mod.VOTER_IDS}
+
+    def wait_converged(self, *a: object, **k: object) -> float:
+        return 0.0
+
+    def status(self, i: int, timeout: float = 2.0) -> object:
+        return self.statuses.get(i)
+
+
+def _observer(samples: list) -> "mod.LeaderObserver":
+    obs = mod.LeaderObserver(None)
+    for node, st in samples:
+        obs.record(node, st)
+    return obs
+
+
+class TestVerifyGlobal(unittest.TestCase):
+    """P1-6: missing observations must never satisfy global verification."""
+
+    def _ctx(self, statuses: dict) -> "mod.Ctx":
+        return mod.Ctx(_StubGlobalCluster(statuses), mod.parse_args(["--bin-dir", "/x"]))
+
+    def test_complete_evidence_passes(self) -> None:
+        good = {i: {"revision": 42} for i in mod.VOTER_IDS}
+        obs = _observer([(1, {"role": "leader", "term": 3}), (2, {"role": "follower", "term": 3})])
+        out = mod.verify_global(self._ctx(good), obs)
+        self.assertEqual(out["final_revisions"], {1: 42, 2: 42, 3: 42})
+
+    def test_missing_or_malformed_evidence_fails(self) -> None:
+        good_obs = _observer([(1, {"role": "leader", "term": 3})])
+        for statuses in ({}, {1: {"revision": 5}, 2: {"revision": 5}},
+                         {i: {} for i in mod.VOTER_IDS},
+                         {i: {"revision": None} for i in mod.VOTER_IDS},
+                         {i: {"revision": 0} for i in mod.VOTER_IDS},
+                         {i: {"revision": True} for i in mod.VOTER_IDS},
+                         {1: {"revision": 5}, 2: {"revision": 5}, 3: {"revision": 6}}):
+            with self.assertRaises(mod.GateError, msg=str(statuses)):
+                mod.verify_global(self._ctx(statuses), good_obs)
+        good = {i: {"revision": 42} for i in mod.VOTER_IDS}
+        bad_observers = [
+            _observer([]),
+            _observer([(1, {"role": "follower", "term": 3})]),
+            _observer([(1, {"role": "leader", "term": 0})]),
+        ]
+        dead = _observer([(1, {"role": "leader", "term": 3})])
+        dead.worker_errors.append("leader observer died: ValueError")
+        bad_observers.append(dead)
+        for obs in bad_observers:
+            with self.assertRaises(mod.GateError):
+                mod.verify_global(self._ctx(good), obs)
+
+
+class TestWorkerDeath(unittest.TestCase):
+    """P1-7: a background worker dying must fail the gate."""
+
+    def test_malformed_ack_kills_writer_and_fails_verify_workload(self) -> None:
+        def call(port: int, method: str, path: str, body: bytes = b"",
+                 timeout: float = 1.0) -> object:
+            if method == "PUT":
+                return 200, {"revision": "not-a-number"}
+            return 200, {"value": "v0", "mod_rev": 1}
+
+        wl = mod.Workload({1: 1}, "p", call=call, probe_every=0)
+        # An earlier successful write must not mask the writer's death.
+        wl.acked.append(mod.WriteRecord("p/w-x", "v", 1, 1, 0.0, 1.0, 1))
+        wl.start()
+        deadline = time.monotonic() + 5
+        while not wl.worker_errors and time.monotonic() < deadline:
+            time.sleep(0.01)
+        wl.stop()
+        self.assertTrue(any("ValueError" in e for e in wl.worker_errors), wl.worker_errors)
+        with self.assertRaises(mod.GateError):
+            mod.verify_workload("unit", wl)
+
+    def test_premature_exit_and_prober_death_are_recorded(self) -> None:
+        wl = mod.Workload({1: 1}, "p", probe_every=0)
+        wl._run = lambda: None  # type: ignore[method-assign]
+        wl.start()
+        time.sleep(0.1)
+        wl.stop()
+        self.assertTrue(any("prematurely" in e for e in wl.worker_errors), wl.worker_errors)
+        with self.assertRaises(mod.GateError):
+            mod.verify_workload("unit", wl)
+
+        wl2 = mod.Workload({1: 1, 2: 2}, "p", probe_every=1,
+                           call=lambda *a, **k: (200, {"revision": 1}))
+        wl2.acked.append(mod.WriteRecord("p/w-x", "v", 1, 1, 0.0, 1.0, 1))
+
+        def boom(rec: object) -> None:
+            raise RuntimeError("probe exploded")
+
+        wl2.probe = boom  # type: ignore[method-assign]
+        wl2._run = lambda: wl2._stop.wait(5)  # type: ignore[method-assign]
+        wl2.start()
+        deadline = time.monotonic() + 5
+        while not wl2.worker_errors and time.monotonic() < deadline:
+            time.sleep(0.01)
+        wl2.stop()
+        self.assertTrue(any("prober" in e and "RuntimeError" in e for e in wl2.worker_errors))
+
+    def test_observer_thread_death_is_recorded(self) -> None:
+        class BadStatus:
+            def status(self, i: int, timeout: float = 1.0) -> dict:
+                return {"role": "leader", "term": "three"}
+
+        obs = mod.LeaderObserver(BadStatus(), period=0.01)
+        obs.start()
+        deadline = time.monotonic() + 5
+        while not obs.worker_errors and time.monotonic() < deadline:
+            time.sleep(0.01)
+        obs.stop()
+        self.assertTrue(any("ValueError" in e for e in obs.worker_errors), obs.worker_errors)
+
+
+_SPAWN_DRIVER = r'''
+import json, os, pathlib, signal, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import test_ha_chaos as mod
+work = pathlib.Path(sys.argv[2])
+fake = work / "fake-voter"
+fake.write_text("#!/bin/sh\nexec sleep 60\n")
+fake.chmod(0o755)
+sig = mod.SignalCoordinator()
+sig.install()
+c = mod.Cluster(fake, work, signals=sig)
+
+class L:
+    def __init__(self, port):
+        self.port = port
+    def close(self):
+        pass
+
+c.links = {(a, b): L(1) for a in mod.VOTER_IDS for b in mod.VOTER_IDS if a != b}
+spawned = []
+real_popen = subprocess.Popen
+
+def popen(*a, **kw):
+    p = real_popen(*a, **kw)
+    spawned.append(p.pid)
+    os.kill(os.getpid(), signal.SIGTERM)  # lands exactly at the Popen -> v.proc boundary
+    for _ in range(200000):
+        pass
+    return p
+
+mod.subprocess.Popen = popen
+outcome = "none"
+try:
+    c.start(1)
+except mod.SignalInterrupt as e:
+    outcome = "interrupted:%d" % e.signum
+owned = c.voters[1].proc is not None and c.voters[1].proc.pid == spawned[0]
+sigign = None
+try:
+    for line in pathlib.Path("/proc/%d/status" % spawned[0]).read_text().splitlines():
+        if line.startswith("SigIgn:"):
+            sigign = int(line.split()[1], 16)
+except OSError:
+    pass
+sig.begin_cleanup()
+failures = c.teardown(reap_timeout=5.0)
+try:
+    os.kill(spawned[0], 0)
+    alive = True
+except ProcessLookupError:
+    alive = False
+if alive:
+    os.kill(spawned[0], signal.SIGKILL)
+print(json.dumps({"outcome": outcome, "owned": owned, "alive_after_teardown": alive,
+                  "failures": failures, "sigign": sigign}))
+'''
+
+
+class TestSpawnSignalDeferral(unittest.TestCase):
+    """P1-8: SIGTERM at the Popen -> ownership boundary must not orphan the child."""
+
+    def test_sigterm_at_popen_boundary_is_deferred_until_owned(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            out = subprocess.run([sys.executable, "-c", _SPAWN_DRIVER, str(TOOLS_DIR), d],
+                                 capture_output=True, timeout=60, check=False)
+            self.assertEqual(out.returncode, 0, out.stderr.decode(errors="replace"))
+            res = json.loads(out.stdout.decode().strip().splitlines()[-1])
+            self.assertEqual(res["outcome"], f"interrupted:{int(signal.SIGTERM)}")
+            self.assertTrue(res["owned"], "the child was spawned but never owned")
+            self.assertFalse(res["alive_after_teardown"], "the child was orphaned")
+            self.assertEqual(res["failures"], [])
+            if res["sigign"] is not None:
+                self.assertEqual(res["sigign"] & ((1 << (int(signal.SIGTERM) - 1))
+                                                  | (1 << (int(signal.SIGINT) - 1))), 0,
+                                 "children must not inherit ignored SIGTERM/SIGINT")
+
+    def test_deferred_section_raises_once_on_exit(self) -> None:
+        sig = mod.SignalCoordinator()
+        with self.assertRaises(mod.SignalInterrupt):
+            with sig.deferred():
+                sig._handler(int(signal.SIGTERM), None)
+                self.assertEqual(sig.pending, int(signal.SIGTERM))
+        with sig.deferred():
+            pass  # delivered once; never re-raised
+        sig2 = mod.SignalCoordinator()
+        sig2.begin_cleanup()
+        sig2._handler(int(signal.SIGINT), None)  # recorded, not raised
+        self.assertEqual(sig2.pending, int(signal.SIGINT))
+
+
+class TestTeardownReaping(unittest.TestCase):
+    """P1-9: never report a clean teardown for an unreaped voter; no PGID reuse."""
+
+    def test_unreapable_voter_keeps_ownership_and_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            c = mod.Cluster(pathlib.Path("/bin/true"), pathlib.Path(d))
+            p = subprocess.Popen(["sleep", "60"])
+            try:
+                c.voters[2].proc = p
+                c.voters[2].pgid = 999999
+                with mock.patch.object(mod, "_signal_voter"), \
+                        mock.patch.object(mod, "_reap", return_value=False):
+                    failures = c.teardown(reap_timeout=0.01)
+                self.assertEqual(len(failures), 1)
+                self.assertIn("voter 2", failures[0])
+                self.assertIs(c.voters[2].proc, p, "ownership must be retained")
+                self.assertEqual(c.voters[2].pgid, 999999)
+            finally:
+                p.kill()
+                p.wait()
+
+    def test_group_signals_precede_reaping_of_the_leader(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            gfile = pathlib.Path(d) / "grandchild.pid"
+            c = mod.Cluster(pathlib.Path("/bin/true"), pathlib.Path(d))
+            p = subprocess.Popen(["sh", "-c", f"sleep 60 & echo $! > {gfile}; wait"],
+                                 start_new_session=True)
+            deadline = time.monotonic() + 5
+            while not (gfile.exists() and gfile.read_text().strip()) and \
+                    time.monotonic() < deadline:
+                time.sleep(0.01)
+            gpid = int(gfile.read_text().strip())
+            c.voters[1].proc = p
+            c.voters[1].pgid = p.pid
+            events: list[tuple[str, object]] = []
+            real_killpg, real_reap = os.killpg, mod._reap
+
+            def killpg(pgid: int, sig: int) -> None:
+                events.append(("killpg", p.returncode))
+                real_killpg(pgid, sig)
+
+            def reap(proc: object, timeout: float) -> bool:
+                events.append(("reap", None))
+                return real_reap(proc, timeout)  # type: ignore[arg-type]
+
+            try:
+                with mock.patch.object(mod.os, "killpg", side_effect=killpg), \
+                        mock.patch.object(mod, "_reap", side_effect=reap):
+                    failures = c.teardown()
+                self.assertEqual(failures, [])
+                first_reap = [k for k, _ in events].index("reap")
+                group = [e for e in events if e[0] == "killpg"]
+                self.assertGreaterEqual(len(group), 4)
+                self.assertTrue(all(i < first_reap for i, e in enumerate(events)
+                                    if e[0] == "killpg"), events)
+                self.assertTrue(all(rc is None for _, rc in group),
+                                "a group signal was sent after the leader was reaped")
+                self.assertIsNotNone(p.returncode)
+                self.assertIsNone(c.voters[1].proc)
+                gone = False
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not gone:
+                    try:
+                        st = pathlib.Path(f"/proc/{gpid}/stat").read_text()
+                        gone = st.rsplit(")", 1)[1].split()[0] in ("Z", "X")
+                    except OSError:
+                        gone = True
+                    time.sleep(0.02)
+                self.assertTrue(gone, "grandchild in the voter's group survived")
+            finally:
+                for pid in (p.pid, gpid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                if p.returncode is None:
+                    p.wait()
+
+    def test_run_gate_fails_and_keeps_work_dir_when_teardown_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            fake_bin = pathlib.Path(d) / mod.BIN_NAME
+            fake_bin.write_text("#!/bin/sh\nexit 1\n")
+            fake_bin.chmod(0o755)
+            args = mod.parse_args(["--bin-dir", d, "--scenarios", "process-stall"])
+            with mock.patch.object(mod.Cluster, "teardown",
+                                   return_value=["voter 2 (pid 1) was not reaped"]):
+                report = mod.run_gate(args)
+            work = pathlib.Path(report["work_dir"])
+            try:
+                self.assertFalse(report["passed"])
+                self.assertFalse(report["teardown_clean"])
+                self.assertFalse(report["work_dir_removed"])
+                self.assertTrue(work.exists(), "work dir must be retained")
+                self.assertFalse(report["counts_for_gate"])
+                self.assertNotEqual(report["exit_code"], 0)
+                self.assertIn("teardown failed", report["error"])
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+
+
+_MAIN_DRIVER = r'''
+import json, os, pathlib, signal, sys
+sys.path.insert(0, sys.argv[1])
+import test_ha_chaos as mod
+mode, root = sys.argv[2], pathlib.Path(sys.argv[3])
+
+def poke():
+    os.kill(os.getpid(), signal.SIGTERM)
+    for _ in range(200000):
+        pass
+
+class StubVoter:
+    alive = True
+
+class StubCluster:
+    def __init__(self, binary, work, tick_ms=100, write_timeout_ms=2000, signals=None):
+        self.voters = {i: StubVoter() for i in mod.VOTER_IDS}
+    def bootstrap(self):
+        pass
+    def wait_leader(self, among, timeout=20.0, exclude=None):
+        return 1
+    def tail_log(self, i):
+        return ""
+    def teardown(self):
+        if mode == "teardown":
+            poke()
+        return []
+
+class StubObserver:
+    def __init__(self, cluster):
+        self._stop = mod.threading.Event()
+    def start(self):
+        pass
+    def stop(self):
+        pass
+
+mod.Cluster = StubCluster
+mod.LeaderObserver = StubObserver
+mod.SCENARIOS = {"noop": lambda ctx: {"ok": True}}
+mod.verify_global = lambda ctx, obs: {"dual_leader_terms": {}}
+mod.collect_server_evidence = lambda c: {"ok": True}
+real_publish = mod.publish_report
+calls = []
+
+def publish(path, text):
+    calls.append(json.loads(text).get("status"))
+    if mode == "publish" and len(calls) == 2:  # 1 = provisional, 2 = first final verdict
+        poke()
+    real_publish(path, text)
+
+mod.publish_report = publish
+bindir = root / "bin"
+bindir.mkdir()
+b = bindir / mod.BIN_NAME
+b.write_text("#!/bin/sh\n")
+b.chmod(0o755)
+sys.exit(mod.main(["--bin-dir", str(bindir), "--scenarios", "noop", "--diagnostic",
+                   "--report-out", str(root / "report.json")]))
+'''
+
+
+class TestCleanupCancellation(unittest.TestCase):
+    """P1-10: SIGTERM during cleanup / publication must fail the verdict (128+signum)."""
+
+    def _run(self, mode: str) -> tuple[int, dict]:
+        with tempfile.TemporaryDirectory() as d:
+            out = subprocess.run([sys.executable, "-c", _MAIN_DRIVER, str(TOOLS_DIR), mode, d],
+                                 capture_output=True, timeout=60, check=False)
+            report = json.loads((pathlib.Path(d) / "report.json").read_text())
+            leftovers = [p.name for p in pathlib.Path(d).iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+            return out.returncode, report
+
+    def test_control_run_passes_as_diagnostic(self) -> None:
+        rc, rep = self._run("none")
+        self.assertEqual(rc, 0)
+        self.assertTrue(rep["passed"])
+        self.assertFalse(rep["counts_for_gate"])
+        self.assertEqual(rep["exit_code"], 0)
+        self.assertNotIn("interrupted_signal", rep)
+
+    def test_sigterm_during_teardown_fails_with_128_plus_signum(self) -> None:
+        rc, rep = self._run("teardown")
+        term = int(signal.SIGTERM)
+        self.assertEqual(rc, 128 + term)
+        self.assertFalse(rep["passed"])
+        self.assertFalse(rep["counts_for_gate"])
+        self.assertEqual(rep["interrupted_signal"], term)
+        self.assertEqual(rep["exit_code"], 128 + term)
+        self.assertTrue(rep["teardown_clean"], "cleanup must still finish completely")
+
+    def test_sigterm_during_publication_is_republished(self) -> None:
+        rc, rep = self._run("publish")
+        term = int(signal.SIGTERM)
+        self.assertEqual(rc, 128 + term)
+        self.assertFalse(rep["passed"], "a committed PASS disagrees with the exit code")
+        self.assertEqual(rep["interrupted_signal"], term)
+        self.assertEqual(rep["exit_code"], rc)
+
+
+class TestReportPublication(unittest.TestCase):
+    """P1-11: every terminal verdict is published atomically; no stale PASS survives."""
+
+    def test_preflight_failure_replaces_a_stale_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            out = pathlib.Path(d) / "r" / "report.json"
+            out.parent.mkdir()
+            out.write_text('{"passed": true, "counts_for_gate": true}\n')
+            empty = pathlib.Path(d) / "empty"
+            empty.mkdir()
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                rc = mod.main(["--bin-dir", str(empty), "--report-out", str(out)])
+            self.assertEqual(rc, 1)
+            rep = json.loads(out.read_text())
+            self.assertFalse(rep["passed"])
+            self.assertFalse(rep["counts_for_gate"])
+            self.assertIn("is not an executable", rep["error"])
+            self.assertEqual(rep["exit_code"], 1)
+            self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["report.json"])
+
+    def test_argument_failure_replaces_a_stale_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            out = pathlib.Path(d) / "report.json"
+            out.write_text('{"passed": true}\n')
+            with mock.patch("sys.stderr", new_callable=io.StringIO), \
+                    self.assertRaises(SystemExit) as cm:
+                mod.main(["--bin-dir", d, "--scenarios", "bogus", "--report-out", str(out)])
+            self.assertNotEqual(cm.exception.code, 0)
+            rep = json.loads(out.read_text())
+            self.assertFalse(rep["passed"])
+            self.assertIn("invalid command-line arguments", rep["error"])
+
+    def test_publish_replaces_symlink_without_following_it(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            victim = root / "victim.txt"
+            victim.write_text("untouched\n")
+            out = root / "report.json"
+            out.symlink_to(victim)
+            mod.publish_report(out, '{"passed": false}\n')
+            self.assertFalse(out.is_symlink())
+            self.assertEqual(out.read_text(), '{"passed": false}\n')
+            self.assertEqual(victim.read_text(), "untouched\n")
+            self.assertEqual(sorted(p.name for p in root.iterdir()),
+                             ["report.json", "victim.txt"])
+
+    def test_publish_never_follows_a_planted_temp_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            victim = root / "victim.txt"
+            victim.write_text("untouched\n")
+            out = root / "report.json"
+            planted = root / f".report.json.{os.getpid()}.fixed.tmp"
+            planted.symlink_to(victim)
+            with mock.patch.object(mod.secrets, "token_hex", side_effect=["fixed", "other"]):
+                mod.publish_report(out, "new\n")
+            self.assertEqual(out.read_text(), "new\n")
+            self.assertEqual(victim.read_text(), "untouched\n")
+            self.assertTrue(planted.is_symlink())
+
+    def test_publish_error_removes_temp_and_keeps_previous_report(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            out = root / "report.json"
+            out.write_text("old\n")
+            with mock.patch.object(mod.os, "fsync", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    mod.publish_report(out, "new\n")
+            self.assertEqual(out.read_text(), "old\n")
+            self.assertEqual([p.name for p in root.iterdir()], ["report.json"])
+            with mock.patch.object(mod.os, "replace", side_effect=OSError("EXDEV")):
+                with self.assertRaises(OSError):
+                    mod.publish_report(out, "new\n")
+            self.assertEqual(out.read_text(), "old\n")
+            self.assertEqual([p.name for p in root.iterdir()], ["report.json"])
+
+
+class LeaseFakeVoters:
+    """Three loopback voters over ONE linearizable CAS store; a killed / stopped /
+    isolated voter answers 503 (never a definitive answer) and loses leadership."""
+
+    def __init__(self) -> None:
+        self.store = FakeLeaseStore()
+        self.down: set[int] = set()
+        self.leader = 1
+        self.servers: dict[int, http.server.ThreadingHTTPServer] = {}
+        self.ports: dict[int, int] = {}
+        outer = self
+        for node in mod.VOTER_IDS:
+            class Handler(http.server.BaseHTTPRequestHandler):
+                me = node
+
+                def log_message(self, *args: object) -> None:
+                    pass
+
+                def _send(self, status: int, body: object) -> None:
+                    raw = json.dumps(body).encode()
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:  # noqa: N802
+                    if self.me in outer.down:
+                        self._send(503, {"error": "unavailable", "leader": 0})
+                        return
+                    self._send(*outer.store.call(self.me, "GET", self.path))  # type: ignore
+
+                def do_PUT(self) -> None:  # noqa: N802
+                    n = int(self.headers.get("Content-Length", "0"))
+                    body = self.rfile.read(n)
+                    if self.me in outer.down or self.me != outer.leader:
+                        self._send(503, {"error": "not the raft leader",
+                                         "leader": 0 if self.me in outer.down else outer.leader})
+                        return
+                    self._send(*outer.store.call(self.me, "PUT", self.path, body))  # type: ignore
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self.servers[node] = srv
+            self.ports[node] = int(srv.server_address[1])
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def fail(self, i: int) -> None:
+        self.down.add(i)
+        if self.leader == i:
+            self.leader = next(j for j in mod.VOTER_IDS if j not in self.down)
+
+    def recover(self, i: int) -> None:
+        self.down.discard(i)
+
+    def wait_leader(self, among: list, timeout: float = 20.0, exclude: object = None) -> int:
+        if self.leader not in among or self.leader == exclude or self.leader in self.down:
+            self.leader = next(j for j in among if j != exclude and j not in self.down)
+        return self.leader
+
+    def close(self) -> None:
+        for srv in self.servers.values():
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestLeaseFencingScenario(unittest.TestCase):
+    """P1-1: the full `lease-fencing` scenario flow (normal, Raft-leader kill / stall /
+    partition, stalled holder, partitioned holder) produces a complete fencing proof."""
+
+    def test_scenario_proves_fencing_over_every_phase(self) -> None:
+        fv = LeaseFakeVoters()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                c = mod.Cluster(pathlib.Path("/bin/true"), pathlib.Path(d))
+                for i in mod.VOTER_IDS:
+                    c.voters[i].client_port = fv.ports[i]
+                c.wait_leader = fv.wait_leader  # type: ignore[method-assign]
+                c.sigkill = fv.fail  # type: ignore[method-assign]
+                c.start = fv.recover  # type: ignore[method-assign]
+                c.sigstop = fv.fail  # type: ignore[method-assign]
+                c.sigcont = fv.recover  # type: ignore[method-assign]
+                c.isolate = lambda i, on: fv.fail(i) if on else fv.recover(i)  # type: ignore
+                args = mod.parse_args([
+                    "--bin-dir", d, "--stall-seconds", "0.3", "--partition-seconds", "0.3",
+                    "--lease-duration-seconds", "1", "--lease-renew-deadline-seconds", "0.6",
+                    "--lease-retry-period-seconds", "0.1"])
+                ctx = mod.Ctx(c, args)
+                m = mod.scenario_lease_fencing(ctx)
+                proof = ctx.lease_proof
+                self.assertTrue(proof["proved"], proof.get("violations"))
+                self.assertEqual(proof["violations"], [])
+                self.assertEqual(m["overlapping_active_leases"], 0)
+                self.assertEqual(m["stale_renew_statuses"], [409, 409, 409])
+                self.assertEqual(m["phases"], [
+                    "steady", "raft-leader-kill", "raft-leader-stall", "raft-leader-partition",
+                    "holder-stall/kube-scheduler", "holder-stall/kube-controller-manager",
+                    "holder-partition"])
+                for n in mod.LEASE_NAMES:
+                    lease = proof["leases"][n]
+                    self.assertGreaterEqual(len(lease["takeovers"]), 1)
+                    self.assertGreaterEqual(lease["min_takeover_gap_seconds"], 1.0)
+                    self.assertEqual(lease["overlaps"], 0)
+                self.assertGreater(m["partitioned_holder_unacked_writes"], 0)
+                rep = mod.new_report(args)
+                rep["lease_fencing"] = proof
+                ok, excl = mod.gate_eligibility(rep, args)
+                self.assertNotIn("lease-fencing proof missing", excl)
+        finally:
+            fv.close()
 
 
 if __name__ == "__main__":
