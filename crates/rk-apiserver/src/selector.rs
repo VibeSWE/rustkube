@@ -4,6 +4,7 @@ use rk_meta_soa::LabelSelector;
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::{ApiKind, field_value, label_lookup};
+use crate::registry::FieldLabelConversion;
 
 /// One `fields.Selector` term.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,14 +25,29 @@ pub struct FieldSelector {
 }
 
 impl FieldSelector {
-    /// Parses `raw` (`a=b,c!=d`, with `\` escapes for `\`, `,`, `=` and `!`).
+    /// Parses `raw` exactly like upstream `fields.ParseSelector`
+    /// (`staging/src/k8s.io/apimachinery/pkg/fields/selector.go:376-457`):
+    /// terms split on unescaped `,` are sorted, empty terms are skipped, the
+    /// field label is taken verbatim up to the first `!=` / `==` / `=` (no
+    /// trimming, no escapes) and the value is unescaped (`\\`, `\,`, `\=`).
     pub fn parse(raw: &str) -> ApiResult<Self> {
-        let mut terms = Vec::new();
-        for part in split_unescaped(raw, ',') {
-            if part.trim().is_empty() {
+        let mut parts = split_terms(raw);
+        parts.sort_unstable();
+        let mut terms = Vec::with_capacity(parts.len());
+        for part in parts {
+            if part.is_empty() {
                 continue;
             }
-            terms.push(parse_term(&part)?);
+            let Some((field, negate, rhs)) = split_term(part) else {
+                return Err(ApiError::bad_request(format!(
+                    "invalid selector: '{raw}'; can't understand '{part}'"
+                )));
+            };
+            terms.push(FieldTerm {
+                field: field.to_owned(),
+                value: unescape_value(rhs).map_err(ApiError::bad_request)?,
+                negate,
+            });
         }
         Ok(Self { terms })
     }
@@ -62,99 +78,93 @@ impl FieldSelector {
     }
 }
 
+/// The `400` message of an unsupported field label: upstream
+/// `Scheme.ConvertFieldLabel` (`staging/src/k8s.io/apimachinery/pkg/runtime/scheme.go:472-478`)
+/// reports a registered conversion func's own error (`field label not
+/// supported: X`, `pkg/apis/core/v1/conversion.go`,
+/// `pkg/apis/events/v1/conversion.go`, `pkg/apis/certificates/v1/conversion.go`)
+/// and otherwise `DefaultMetaV1FieldSelectorConversion`'s
+/// (`staging/src/k8s.io/apimachinery/pkg/runtime/conversion.go:30-39`).
 #[cold]
 #[inline(never)]
 fn unknown_field_selector<K: ApiKind>(field: &str) -> ApiError {
-    let mut allowed = String::from("\"metadata.name\"");
-    if K::DEF.namespaced {
-        allowed.push_str(", \"metadata.namespace\"");
-    }
-    for extra in K::DEF.field_labels {
-        allowed.push_str(", \"");
-        allowed.push_str(extra);
-        allowed.push('"');
-    }
-    ApiError::bad_request(format!(
-        "\"{field}\" is not a known field selector: only {allowed}"
-    ))
-}
-
-/// Splits on unescaped `sep`, keeping escapes for the term parser.
-fn split_unescaped(raw: &str, sep: char) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            cur.push(c);
-            if let Some(n) = chars.next() {
-                cur.push(n);
-            }
-        } else if c == sep {
-            out.push(core::mem::take(&mut cur));
-        } else {
-            cur.push(c);
-        }
-    }
-    out.push(cur);
-    out
-}
-
-fn parse_term(raw: &str) -> ApiResult<FieldTerm> {
-    let mut field = String::new();
-    let mut chars = raw.chars().peekable();
-    let mut op: Option<bool> = None;
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                if let Some(n) = chars.next() {
-                    field.push(n);
-                }
-            }
-            '!' if chars.peek() == Some(&'=') => {
-                chars.next();
-                op = Some(true);
-                break;
-            }
-            '=' => {
-                if chars.peek() == Some(&'=') {
-                    chars.next();
-                }
-                op = Some(false);
-                break;
-            }
-            _ => field.push(c),
-        }
-    }
-    let Some(negate) = op else {
-        return Err(ApiError::bad_request(format!(
-            "invalid selector: '{raw}'; can't understand '{raw}'"
-        )));
-    };
-    let mut value = String::new();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some(n @ ('\\' | ',' | '=' | '!')) => value.push(n),
-                _ => {
-                    return Err(ApiError::bad_request(format!(
-                        "invalid field selector: '{raw}': invalid escape sequence"
-                    )));
-                }
-            }
-        } else if matches!(c, ',' | '=' | '!') {
-            return Err(ApiError::bad_request(format!(
-                "invalid field selector: '{raw}': unescaped '{c}'"
-            )));
-        } else {
-            value.push(c);
-        }
-    }
-    Ok(FieldTerm {
-        field: field.trim().to_owned(),
-        value,
-        negate,
+    ApiError::bad_request(match K::DEF.field_label_conversion() {
+        FieldLabelConversion::Custom { .. } => format!("field label not supported: {field}"),
+        FieldLabelConversion::Default => format!(
+            "{} is not a known field selector: only \"metadata.name\", \"metadata.namespace\"",
+            rk_authz_eval::rule::go_quote(field)
+        ),
     })
+}
+
+/// `fields.splitTerms`: splits on `,` not preceded by an unescaped `\`,
+/// keeping escapes in the terms (`""` has no terms).
+fn split_terms(raw: &str) -> Vec<&str> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut terms = Vec::new();
+    let (mut start, mut in_slash) = (0, false);
+    for (i, c) in raw.char_indices() {
+        if in_slash {
+            in_slash = false;
+        } else if c == '\\' {
+            in_slash = true;
+        } else if c == ',' {
+            terms.push(raw.get(start..i).unwrap_or_default());
+            start = i + 1;
+        }
+    }
+    terms.push(raw.get(start..).unwrap_or_default());
+    terms
+}
+
+/// `fields.splitTerm`: `(field, negate, raw value)` split at the first
+/// `!=` / `==` / `=` (checked in that order at each position).
+fn split_term(term: &str) -> Option<(&str, bool, &str)> {
+    for (i, _) in term.char_indices() {
+        let (lhs, rest) = term.split_at(i);
+        for (op, negate) in [("!=", true), ("==", false), ("=", false)] {
+            if let Some(rhs) = rest.strip_prefix(op) {
+                return Some((lhs, negate, rhs));
+            }
+        }
+    }
+    None
+}
+
+/// `fields.UnescapeValue`: `\\`, `\,` and `\=` are the only escapes, and
+/// unescaped `,` / `=` are rejected (Go prints the rune as a number).
+fn unescape_value(s: &str) -> Result<String, String> {
+    if !s.contains(['\\', ',', '=']) {
+        return Ok(s.to_owned());
+    }
+    let mut v = String::with_capacity(s.len());
+    let mut in_slash = false;
+    for c in s.chars() {
+        if in_slash {
+            if !matches!(c, '\\' | ',' | '=') {
+                return Err(format!(
+                    "invalid field selector: invalid escape sequence: \\{c}"
+                ));
+            }
+            v.push(c);
+            in_slash = false;
+        } else if c == '\\' {
+            in_slash = true;
+        } else if matches!(c, ',' | '=') {
+            return Err(format!(
+                "invalid field selector: unescaped character in value: {}",
+                u32::from(c)
+            ));
+        } else {
+            v.push(c);
+        }
+    }
+    if in_slash {
+        return Err("invalid field selector: invalid escape sequence: \\".to_owned());
+    }
+    Ok(v)
 }
 
 /// Label + field selector pair of one list / watch.
@@ -169,6 +179,10 @@ pub struct Selectors {
 impl Selectors {
     /// Parses both selectors for kind `K`.
     pub fn parse<K: ApiKind>(label: &str, field: &str) -> ApiResult<Self> {
+        // Upstream's exact `labels.Parse` error text (`400 BadRequest`).
+        if let Some(msg) = rk_meta_soa::label_parse_error(label) {
+            return Err(ApiError::bad_request(msg));
+        }
         let labels = if label.trim().is_empty() {
             None
         } else {
@@ -199,7 +213,9 @@ impl Selectors {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rk_api_core::{ConfigMap, Node, Pod};
+    use rk_api_apps::ReplicaSet;
+    use rk_api_core::{ConfigMap, Namespace, Node, PersistentVolume, Pod};
+    use rk_api_rbac::ClusterRole;
 
     #[test]
     fn field_selector_terms() {
@@ -229,29 +245,125 @@ mod tests {
 
     #[test]
     fn unknown_field_selector_matches_upstream_message() {
-        let err = Selectors::parse::<ConfigMap>("", "data.a=1").unwrap_err();
-        assert_eq!(err.code(), 400);
-        assert_eq!(err.reason(), "BadRequest");
+        let msg = |r: ApiResult<Selectors>| {
+            let e = r.unwrap_err();
+            assert_eq!((e.code(), e.reason()), (400, "BadRequest"));
+            e.message().to_owned()
+        };
+        // `DefaultMetaV1FieldSelectorConversion` kinds.
         assert_eq!(
-            err.message(),
+            msg(Selectors::parse::<ConfigMap>("", "data.a=1")),
             "\"data.a\" is not a known field selector: only \"metadata.name\", \"metadata.namespace\""
         );
-
-        let pod_err = Selectors::parse::<Pod>("", "spec.bogus=x").unwrap_err();
-        assert_eq!(pod_err.code(), 400);
-        assert!(
-            pod_err
-                .message()
-                .starts_with("\"spec.bogus\" is not a known field selector: only \"metadata.name\", \"metadata.namespace\", \"spec.nodeName\""),
-            "unexpected pod message: {}",
-            pod_err.message()
-        );
-
-        let node_err = Selectors::parse::<Node>("", "spec.bogus=x").unwrap_err();
-        assert_eq!(node_err.code(), 400);
         assert_eq!(
-            node_err.message(),
-            "\"spec.bogus\" is not a known field selector: only \"metadata.name\", \"spec.unschedulable\""
+            msg(Selectors::parse::<PersistentVolume>("", "name=x")),
+            "\"name\" is not a known field selector: only \"metadata.name\", \"metadata.namespace\""
         );
+        // LS7: apps/v1 ReplicaSet has no conversion func of its own.
+        assert_eq!(
+            msg(Selectors::parse::<ReplicaSet>("", "status.replicas=0")),
+            "\"status.replicas\" is not a known field selector: only \"metadata.name\", \"metadata.namespace\""
+        );
+        // Kind-specific conversion funcs.
+        assert_eq!(
+            msg(Selectors::parse::<Pod>("", "spec.bogus=x")),
+            "field label not supported: spec.bogus"
+        );
+        assert_eq!(
+            msg(Selectors::parse::<Node>("", "spec.bogus=x")),
+            "field label not supported: spec.bogus"
+        );
+        // LS7: Namespace / Node conversion funcs reject `metadata.namespace`.
+        assert_eq!(
+            msg(Selectors::parse::<Namespace>("", "metadata.namespace=")),
+            "field label not supported: metadata.namespace"
+        );
+        assert_eq!(
+            msg(Selectors::parse::<Node>("", "metadata.namespace=")),
+            "field label not supported: metadata.namespace"
+        );
+        // LS7: the field label is not trimmed.
+        assert_eq!(
+            msg(Selectors::parse::<ConfigMap>("", " metadata.name=cm1")),
+            "\" metadata.name\" is not a known field selector: only \"metadata.name\", \"metadata.namespace\""
+        );
+        assert_eq!(
+            msg(Selectors::parse::<Pod>(
+                "",
+                "metadata.name=n1, metadata.namespace=ls-g"
+            )),
+            "field label not supported:  metadata.namespace"
+        );
+        // Terms are checked in sorted order, like upstream's sorted `andTerm`.
+        assert_eq!(
+            msg(Selectors::parse::<Pod>("", "zz=1,aa=2")),
+            "field label not supported: aa"
+        );
+        assert!(Selectors::parse::<Namespace>("", "metadata.name=a,status.phase=Active").is_ok());
+        assert!(Selectors::parse::<ClusterRole>("", "metadata.namespace=x").is_ok());
+    }
+
+    /// Messages of upstream `fields.ParseSelector` (apimachinery v0.37.3).
+    #[test]
+    fn field_selector_parse_matches_upstream() {
+        let err = |raw: &str| FieldSelector::parse(raw).unwrap_err().message().to_owned();
+        assert_eq!(
+            err("nonsense"),
+            "invalid selector: 'nonsense'; can't understand 'nonsense'"
+        );
+        assert_eq!(
+            err("b=1,nonsense,a=2"),
+            "invalid selector: 'b=1,nonsense,a=2'; can't understand 'nonsense'"
+        );
+        assert_eq!(
+            err("a=1, "),
+            "invalid selector: 'a=1, '; can't understand ' '"
+        );
+        assert_eq!(err(" "), "invalid selector: ' '; can't understand ' '");
+        assert_eq!(
+            err("a=b=c"),
+            "invalid field selector: unescaped character in value: 61"
+        );
+        assert_eq!(
+            err(r"a\=b=c"),
+            "invalid field selector: unescaped character in value: 61"
+        );
+        assert_eq!(
+            err(r"a=b\c"),
+            r"invalid field selector: invalid escape sequence: \c"
+        );
+        assert_eq!(
+            err(r"a=b\"),
+            r"invalid field selector: invalid escape sequence: \"
+        );
+        let ok = FieldSelector::parse("a=b!c").unwrap();
+        assert_eq!(
+            (ok.terms[0].field.as_str(), ok.terms[0].value.as_str()),
+            ("a", "b!c")
+        );
+        assert!(FieldSelector::parse(",").unwrap().is_empty());
+        let s = FieldSelector::parse(r"x!=1,a==2,m=\,\=\\").unwrap();
+        let got: Vec<_> = s
+            .terms
+            .iter()
+            .map(|t| (t.field.as_str(), t.value.as_str(), t.negate))
+            .collect();
+        assert_eq!(
+            got,
+            [("a", "2", false), ("m", r",=\", false), ("x", "1", true)]
+        );
+    }
+
+    /// LS8: label selector errors carry upstream `labels.Parse`'s text.
+    #[test]
+    fn label_selector_errors_match_upstream() {
+        let e = Selectors::parse::<Pod>("env in prod", "").unwrap_err();
+        assert_eq!((e.code(), e.reason()), (400, "BadRequest"));
+        assert_eq!(
+            e.message(),
+            "unable to parse requirement: found 'prod' expected: '('"
+        );
+        let e = Selectors::parse::<Pod>("env=prod,", "").unwrap_err();
+        assert_eq!(e.message(), "found '', expected: identifier after ','");
     }
 }

@@ -470,6 +470,25 @@ impl Target<'_> {
     }
 }
 
+/// The API group of an `apiVersion` (`""` for the core group).
+fn api_group(api_version: &str) -> &str {
+    api_version.split_once('/').map_or("", |(g, _)| g)
+}
+
+/// Drops the managers whose entries are versioned in another API group than
+/// the request: upstream's field manager only converts between versions of
+/// its own group, so `versionConverter.Convert` fails with
+/// `IsMissingVersionError` and the manager is deleted
+/// (`sigs.k8s.io/structured-merge-diff/v6/merge/update.go:96-116` in
+/// `update`, `:192-197` in `reconcileManagedFieldsWithSchemaChanges`;
+/// `staging/src/k8s.io/apimachinery/pkg/util/managedfields/internal/versionconverter.go`).
+/// Only the cohabiting `Event` groups (`v1` / `events.k8s.io/v1`) reach
+/// this in practice.
+fn drop_other_group_managers(t: &Target<'_>, managed: &mut Managed) {
+    let group = api_group(t.api_version);
+    managed.retain(|_, o| api_group(&o.api_version) == group);
+}
+
 /// `merge.Updater.update`: strips the fields `new` changed relative to
 /// `live` from every other manager (conflicts when `force` is off) and the
 /// removed fields from everyone.
@@ -481,6 +500,7 @@ fn update_owners(
     me: &ManagerId,
     force: bool,
 ) -> Result<Comparison, Vec<(ManagerId, Path)>> {
+    drop_other_group_managers(t, managed);
     let mut cmp = compare(t.reg(), t.ty(), live, new);
     cmp.added = t.scope.filter(&cmp.added);
     cmp.modified = t.scope.filter(&cmp.modified);
@@ -742,6 +762,9 @@ fn apply_inner(
     if managed.is_empty() && has_uid(live) {
         before_first_apply(t, live, &mut managed);
     }
+    // After the before-first-apply check: upstream's `skipNonApplied`
+    // wrapper sees the stored entries before structured-merge drops any.
+    drop_other_group_managers(t, &mut managed);
     let (reg, ty) = (t.reg(), t.ty());
     let me = ManagerId::new(
         effective_manager(t.manager),

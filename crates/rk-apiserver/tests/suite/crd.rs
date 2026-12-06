@@ -526,10 +526,15 @@ fn custom_resource_crud_validation_and_defaults() {
         404
     );
 
-    // Delete returns the object; deletecollection.
+    // Delete returns `Status{Success}` (no `ReturnDeletedObject` for custom
+    // resources); deletecollection.
     let (code, d) = json_of(call(&api, Method::Delete, &a, &Value::Null));
     assert_eq!(code, 200);
-    assert_eq!(d["kind"], "Widget");
+    assert_eq!(
+        (&d["kind"], &d["status"]),
+        (&json!("Status"), &json!("Success")),
+        "{d}"
+    );
     let (code, dc) = json_of(call(&api, Method::Delete, WIDGETS, &Value::Null));
     assert_eq!(code, 200, "{dc}");
     let (_, l) = get_json(&api, WIDGETS, "application/json");

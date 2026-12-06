@@ -7,6 +7,9 @@
 //! * [`semantics`] — REST-level v1.37 semantics.
 //! * [`loopback`] — in-process `RkClient`.
 //! * [`http`] — hyper HTTP/1.1 + HTTP/2 (+ TLS / mTLS) end-to-end.
+//! * [`list_delete_p2`] — round-2 audit P2 list / delete divergences
+//!   (field-label acceptance, selector error text, namespace routing,
+//!   `DELETE` replies).
 //! * [`conformance`] — regression tests for the upstream-conformance and
 //!   security fixes (authn/authz, admission, lifecycle, strategies).
 //! * [`r3`] — regression tests for the R3 review findings (pinned RBAC
@@ -108,6 +111,7 @@ mod crd_r6;
 mod csr_signer;
 mod discovery_openapi;
 mod http;
+mod list_delete_p2;
 mod loopback;
 mod node_proxy;
 mod r3;

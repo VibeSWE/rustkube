@@ -1569,8 +1569,14 @@ fn events_k8s_io_v1_cohabits_with_core_v1() {
     assert_eq!(tbl["rows"].as_array().unwrap().len(), 2);
 }
 
+/// PA-4: SSA across the cohabiting `Event` groups. Upstream's field
+/// manager cannot convert a managed-fields entry of the other group
+/// (`structured-merge-diff/v6/merge/update.go:96-116`,
+/// `IsMissingVersionError` -> `delete(managers, manager)`), so a write
+/// through one group drops the other group's managers instead of reporting
+/// conflicts, and entries are never re-versioned on read.
 #[test]
-fn events_ssa_cross_version_managed_fields_conflict_and_force_takeover() {
+fn events_ssa_cross_group_drops_other_group_managers() {
     let a = api();
     let v1_item = "/api/v1/namespaces/ns/events/ssa-ev";
     let ev1_item = "/apis/events.k8s.io/v1/namespaces/ns/events/ssa-ev";
@@ -1585,96 +1591,95 @@ fn events_ssa_cross_version_managed_fields_conflict_and_force_takeover() {
             "application/json",
         ))
     };
+    let managers = |obj: &Value| -> Vec<(String, String, String)> {
+        obj["metadata"]["managedFields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["manager"].as_str().unwrap().to_owned(),
+                    e["operation"].as_str().unwrap().to_owned(),
+                    e["apiVersion"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let owned =
+        |mgr: &str, api_version: &str| (mgr.to_owned(), "Apply".to_owned(), api_version.to_owned());
 
-    // 1. Manager A applies via events.k8s.io/v1 with `note: "a"`.
-    let apply_a = json!({
-        "apiVersion": "events.k8s.io/v1",
-        "kind": "Event",
-        "metadata": {"name": "ssa-ev", "namespace": "ns"},
-        "eventTime": "2026-01-01T00:00:00.000000Z",
-        "reportingController": "ssa.rustkube.dev/a",
-        "reportingInstance": "inst-a",
-        "action": "Testing",
-        "reason": "CrossVersion",
-        "note": "a",
-        "type": "Normal",
-        "regarding": {
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "name": "cm-ssa",
-            "namespace": "ns",
-            "uid": "uid-cm-ssa"
-        }
-    });
-    let (c, created) = ssa(&format!("{ev1_item}?fieldManager=mgr-a"), apply_a);
-    assert_eq!(c, 201, "{created}");
-    assert_eq!(created["note"], "a");
-
-    // 2. Manager B applies via core/v1 with `message: "b"` WITHOUT force -> 409 Conflict naming mgr-a.
-    let apply_b = json!({
-        "apiVersion": "v1",
-        "kind": "Event",
-        "metadata": {"name": "ssa-ev", "namespace": "ns"},
-        "message": "b"
-    });
-    let (c, conflict) = ssa(&format!("{v1_item}?fieldManager=mgr-b"), apply_b.clone());
-    assert_eq!(c, 409, "expected 409 Conflict, got {c}: {conflict}");
-    let msg = conflict["message"].as_str().unwrap_or("");
-    assert!(
-        msg.contains("mgr-a") && msg.contains(".message"),
-        "conflict must name mgr-a and .message: {conflict}"
+    // 1. Manager A applies via events.k8s.io/v1.
+    let (c, created) = ssa(
+        &format!("{ev1_item}?fieldManager=mgr-a"),
+        json!({
+            "apiVersion": "events.k8s.io/v1",
+            "kind": "Event",
+            "metadata": {"name": "ssa-ev", "namespace": "ns", "labels": {"l": "1"}},
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "reportingController": "ssa.rustkube.dev/a",
+            "reportingInstance": "inst-a",
+            "action": "Testing",
+            "reason": "CrossVersion",
+            "note": "a",
+            "type": "Normal",
+            "regarding": {"apiVersion": "v1", "kind": "ConfigMap", "name": "cm-ssa", "namespace": "ns"}
+        }),
     );
+    assert_eq!(c, 201, "{created}");
 
-    // 3. Manager B retries with `force=true` -> 200 OK and clean ownership transfer.
-    let (c, forced) = ssa(&format!("{v1_item}?fieldManager=mgr-b&force=true"), apply_b);
-    assert_eq!(c, 200, "{forced}");
-    assert_eq!(forced["message"], "b");
-
-    // Verify single owner for `message` in core/v1 and `note` in events.k8s.io/v1.
+    // 2. Read through core/v1: the entry keeps its apiVersion and field names.
     let (c, core_get) = req(&a, Method::Get, v1_item, Value::Null);
     assert_eq!(c, 200, "{core_get}");
-    assert_eq!(core_get["message"], "b");
-    let core_owners: Vec<&str> = core_get["metadata"]["managedFields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| {
-            e["fieldsV1"].get("f:message").is_some() || e["fieldsV1"].get("f:note").is_some()
-        })
-        .map(|e| e["manager"].as_str().unwrap())
-        .collect();
-    assert_eq!(core_owners, vec!["mgr-b"], "{core_get}");
-
-    let (c, ev1_get) = req(&a, Method::Get, ev1_item, Value::Null);
-    assert_eq!(c, 200, "{ev1_get}");
-    assert_eq!(ev1_get["note"], "b");
-    let ev1_owners: Vec<&str> = ev1_get["metadata"]["managedFields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| {
-            e["fieldsV1"].get("f:note").is_some() || e["fieldsV1"].get("f:message").is_some()
-        })
-        .map(|e| e["manager"].as_str().unwrap())
-        .collect();
-    assert_eq!(ev1_owners, vec!["mgr-b"], "{ev1_get}");
-
-    // 4. Reverse direction: Manager A applying `note: "c"` via events.k8s.io/v1 without force
-    // must now conflict with mgr-b.
-    let apply_a_again = json!({
-        "apiVersion": "events.k8s.io/v1",
-        "kind": "Event",
-        "metadata": {"name": "ssa-ev", "namespace": "ns"},
-        "note": "c"
-    });
-    let (c, rev_conflict) = ssa(&format!("{ev1_item}?fieldManager=mgr-a"), apply_a_again);
-    assert_eq!(c, 409, "expected reverse 409 Conflict: {rev_conflict}");
+    assert_eq!(managers(&core_get), [owned("mgr-a", "events.k8s.io/v1")]);
+    let fields = &core_get["metadata"]["managedFields"][0]["fieldsV1"];
     assert!(
-        rev_conflict["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("mgr-b"),
-        "reverse conflict must name mgr-b: {rev_conflict}"
+        fields.get("f:note").is_some() && fields.get("f:message").is_none(),
+        "{fields}"
+    );
+
+    // 3. Manager B applies an overlapping label via core/v1 without force:
+    //    no conflict, A's events.k8s.io/v1 entry is dropped.
+    let (c, applied) = ssa(
+        &format!("{v1_item}?fieldManager=mgr-b"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": {"name": "ssa-ev", "namespace": "ns", "labels": {"l": "2"}},
+            "message": "b"
+        }),
+    );
+    assert_eq!(c, 200, "{applied}");
+    assert_eq!(applied["metadata"]["labels"]["l"], "2");
+    assert_eq!(managers(&applied), [owned("mgr-b", "v1")]);
+
+    // 4. Reverse direction: A applies via events.k8s.io/v1 without force.
+    let (c, applied) = ssa(
+        &format!("{ev1_item}?fieldManager=mgr-a"),
+        json!({
+            "apiVersion": "events.k8s.io/v1",
+            "kind": "Event",
+            "metadata": {"name": "ssa-ev", "namespace": "ns", "labels": {"l": "3"}}
+        }),
+    );
+    assert_eq!(c, 200, "{applied}");
+    assert_eq!(applied["metadata"]["labels"]["l"], "3");
+    assert_eq!(managers(&applied), [owned("mgr-a", "events.k8s.io/v1")]);
+
+    // 5. A non-apply write (merge patch) through core/v1 drops it too.
+    let (c, patched) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &format!("{v1_item}?fieldManager=mgr-c"),
+        br#"{"metadata":{"labels":{"m":"1"}}}"#,
+        "application/merge-patch+json",
+        "application/json",
+    ));
+    assert_eq!(c, 200, "{patched}");
+    let got = managers(&patched);
+    assert_eq!(
+        got,
+        [("mgr-c".to_owned(), "Update".to_owned(), "v1".to_owned())],
+        "{patched}"
     );
 }
 
@@ -1916,140 +1921,6 @@ fn events_core_source_field_selector_falls_back_to_reporting_controller() {
     assert!(
         list_other["items"].as_array().unwrap().is_empty(),
         "{list_other}"
-    );
-}
-
-#[test]
-fn events_managed_fields_cross_version_union_preserves_conflicts() {
-    use bytes::Bytes;
-    use rk_api_core::{Event as CoreEvent, ObjectReference};
-    use rk_api_meta::{FieldsV1, ManagedFieldsEntry, ObjectMeta, Time, TypeMeta};
-    use rk_dst::block_on;
-    use rk_store_api::{ExpectRev, KvStore, TxnRequest, TxnReturnFlags, WriteOp};
-
-    let a = api();
-    let v1_item = "/api/v1/namespaces/ns/events/ev-union";
-    let ev1_item = "/apis/events.k8s.io/v1/namespaces/ns/events/ev-union";
-
-    let t1 = Time::from_unix_seconds(1_700_000_100);
-    let t2 = Time::from_unix_seconds(1_700_000_200);
-    let seeded = CoreEvent {
-        type_meta: TypeMeta::new("v1", "Event"),
-        metadata: ObjectMeta {
-            name: "ev-union".to_owned(),
-            namespace: "ns".to_owned(),
-            uid: "uid-ev-union".to_owned(),
-            managed_fields: vec![
-                ManagedFieldsEntry {
-                    manager: "orig-mgr".to_owned(),
-                    operation: "Update".to_owned(),
-                    api_version: "events.k8s.io/v1".to_owned(),
-                    time: Some(t1),
-                    fields_type: "FieldsV1".to_owned(),
-                    fields_v1: Some(FieldsV1::new(br#"{"f:note":{}}"#.to_vec())),
-                    subresource: String::new(),
-                },
-                ManagedFieldsEntry {
-                    manager: "orig-mgr".to_owned(),
-                    operation: "Update".to_owned(),
-                    api_version: "v1".to_owned(),
-                    time: Some(t2),
-                    fields_type: "FieldsV1".to_owned(),
-                    fields_v1: Some(FieldsV1::new(br#"{"f:reason":{}}"#.to_vec())),
-                    subresource: String::new(),
-                },
-            ],
-            ..ObjectMeta::default()
-        },
-        involved_object: ObjectReference {
-            api_version: "v1".to_owned(),
-            kind: "ConfigMap".to_owned(),
-            name: "cm-u".to_owned(),
-            namespace: "ns".to_owned(),
-            ..ObjectReference::default()
-        },
-        reason: "OriginalReason".to_owned(),
-        message: "original note".to_owned(),
-        type_: "Normal".to_owned(),
-        ..CoreEvent::default()
-    };
-    let mut raw = Vec::new();
-    rk_wire::encode_protobuf(&seeded, &mut raw).unwrap();
-    block_on(a.store().txn(TxnRequest {
-        key: Bytes::from_static(b"/registry/events/ns/ev-union"),
-        expect: ExpectRev::Absent,
-        op: WriteOp::Put {
-            value: Bytes::from(raw),
-            ttl_secs: Some(3600),
-            rv_offset: None,
-        },
-        return_flags: TxnReturnFlags {
-            return_prev: false,
-            return_current: false,
-        },
-    }))
-    .unwrap();
-
-    // Reading via core/v1 must union both entries into one Update entry keeping latest time.
-    let (c, got) = req(&a, Method::Get, v1_item, Value::Null);
-    assert_eq!(c, 200, "{got}");
-    let mf = got["metadata"]["managedFields"].as_array().unwrap();
-    assert_eq!(mf.len(), 1, "colliding entries must be unioned: {got}");
-    assert_eq!(mf[0]["manager"], "orig-mgr");
-    assert_eq!(mf[0]["apiVersion"], "v1");
-    assert!(
-        mf[0]["fieldsV1"].get("f:message").is_some() && mf[0]["fieldsV1"].get("f:reason").is_some(),
-        "merged entry must retain both f:message and f:reason: {mf:?}"
-    );
-
-    // Non-force SSA from another manager modifying `message` must 409 naming `orig-mgr`.
-    let ssa = |url: &str, body: Value| -> (u16, Value) {
-        let bytes = serde_json::to_vec(&body).unwrap();
-        json_of(call_raw(
-            &a,
-            Method::Patch,
-            url,
-            &bytes,
-            "application/apply-patch+yaml",
-            "application/json",
-        ))
-    };
-
-    let (c, conflict) = ssa(
-        &format!("{v1_item}?fieldManager=other-mgr"),
-        json!({
-            "apiVersion": "v1",
-            "kind": "Event",
-            "metadata": {"name": "ev-union", "namespace": "ns"},
-            "message": "hijacked"
-        }),
-    );
-    assert_eq!(c, 409, "expected 409 Conflict, got {c}: {conflict}");
-    assert!(
-        conflict["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("orig-mgr"),
-        "conflict must name orig-mgr: {conflict}"
-    );
-
-    // Same conflict when applying via events.k8s.io/v1 against `note`.
-    let (c, ev1_conflict) = ssa(
-        &format!("{ev1_item}?fieldManager=other-mgr"),
-        json!({
-            "apiVersion": "events.k8s.io/v1",
-            "kind": "Event",
-            "metadata": {"name": "ev-union", "namespace": "ns"},
-            "note": "hijacked-v1"
-        }),
-    );
-    assert_eq!(c, 409, "expected 409 Conflict, got {c}: {ev1_conflict}");
-    assert!(
-        ev1_conflict["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("orig-mgr"),
-        "events.k8s.io/v1 conflict must name orig-mgr: {ev1_conflict}"
     );
 }
 
@@ -2951,11 +2822,11 @@ fn events_paginated_list_across_primary_and_legacy_is_linear() {
     assert!(m2.continue_.is_empty());
 }
 
-/// R3 P1-1 (REST): cross-version `managedFields` entries owning
-/// `metadata.labels` and `metadata.labels.a` union to the canonical
-/// `{".":{},"f:a":{}}` and keep that ownership across a non-force SSA.
+/// PA-4: stored `managedFields` of both `Event` groups are served verbatim
+/// through either endpoint; same-group ownership still conflicts, while a
+/// write drops the other group's entries.
 #[test]
-fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
+fn events_managed_fields_verbatim_and_same_group_conflicts() {
     use bytes::Bytes;
     use rk_api_core::{Event as CoreEvent, ObjectReference};
     use rk_api_meta::{FieldsV1, ManagedFieldsEntry, ObjectMeta, Time, TypeMeta};
@@ -2974,6 +2845,18 @@ fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
         fields_v1: Some(FieldsV1::new(fields.as_bytes().to_vec())),
         subresource: String::new(),
     };
+    let seeded_entries = vec![
+        entry(
+            "events.k8s.io/v1",
+            1_700_000_100,
+            r#"{"f:metadata":{"f:labels":{}},"f:note":{}}"#,
+        ),
+        entry(
+            "v1",
+            1_700_000_200,
+            r#"{"f:metadata":{"f:labels":{"f:a":{}}},"f:reason":{}}"#,
+        ),
+    ];
     let seeded = CoreEvent {
         type_meta: TypeMeta::new("v1", "Event"),
         metadata: ObjectMeta {
@@ -2981,18 +2864,7 @@ fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
             namespace: "ns".to_owned(),
             uid: "uid-ev-labels".to_owned(),
             labels: Some([("a".to_owned(), "1".to_owned())].into_iter().collect()),
-            managed_fields: vec![
-                entry(
-                    "events.k8s.io/v1",
-                    1_700_000_100,
-                    r#"{"f:metadata":{"f:labels":{}},"f:note":{}}"#,
-                ),
-                entry(
-                    "v1",
-                    1_700_000_200,
-                    r#"{"f:metadata":{"f:labels":{"f:a":{}}},"f:reason":{}}"#,
-                ),
-            ],
+            managed_fields: seeded_entries,
             ..ObjectMeta::default()
         },
         involved_object: ObjectReference {
@@ -3015,22 +2887,39 @@ fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
     )))
     .unwrap();
 
-    let orig_labels = |obj: &Value| -> Value {
-        let mf = obj["metadata"]["managedFields"].as_array().unwrap();
-        let orig: Vec<&Value> = mf.iter().filter(|e| e["manager"] == "orig-mgr").collect();
-        assert_eq!(orig.len(), 1, "orig-mgr entries must be unioned: {obj}");
-        orig[0]["fieldsV1"]["f:metadata"]["f:labels"].clone()
+    let versions = |obj: &Value| -> Vec<String> {
+        obj["metadata"]["managedFields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}@{}",
+                    e["manager"].as_str().unwrap(),
+                    e["apiVersion"].as_str().unwrap()
+                )
+            })
+            .collect()
     };
-    let canonical = json!({".": {}, "f:a": {}});
-
     for item in [v1_item, ev1_item] {
         let (c, got) = req(&a, Method::Get, item, Value::Null);
         assert_eq!(c, 200, "{got}");
-        assert_eq!(orig_labels(&got), canonical, "{item}: {got}");
+        assert_eq!(
+            versions(&got),
+            ["orig-mgr@events.k8s.io/v1", "orig-mgr@v1"],
+            "{item}: {got}"
+        );
+        let mf = &got["metadata"]["managedFields"];
+        assert_eq!(
+            mf[0]["fieldsV1"],
+            json!({"f:metadata": {"f:labels": {}}, "f:note": {}})
+        );
+        assert_eq!(
+            mf[1]["fieldsV1"],
+            json!({"f:metadata": {"f:labels": {"f:a": {}}}, "f:reason": {}})
+        );
     }
 
-    // A non-force SSA by another manager on an unrelated field succeeds and
-    // the stored orig-mgr entry still owns both `labels` and `labels.a`.
     let ssa = |url: &str, body: Value| -> (u16, Value) {
         let bytes = serde_json::to_vec(&body).unwrap();
         json_of(call_raw(
@@ -3042,6 +2931,25 @@ fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
             "application/json",
         ))
     };
+    // orig-mgr's core/v1 entry owns `labels.a`: a non-force core/v1 SSA
+    // changing it conflicts, naming the same-group manager.
+    let (c, conflict) = ssa(
+        &format!("{v1_item}?fieldManager=other-mgr"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": {"name": "ev-labels", "namespace": "ns", "labels": {"a": "2"}},
+        }),
+    );
+    assert_eq!(c, 409, "{conflict}");
+    assert_eq!(
+        conflict["message"],
+        "Apply failed with 1 conflict: conflict with \"orig-mgr\" using v1: .metadata.labels.a",
+        "{conflict}"
+    );
+
+    // A non-force core/v1 SSA of an unrelated field succeeds and drops only
+    // the events.k8s.io/v1 entry.
     let (c, applied) = ssa(
         &format!("{v1_item}?fieldManager=other-mgr"),
         json!({
@@ -3052,29 +2960,10 @@ fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
         }),
     );
     assert_eq!(c, 200, "{applied}");
-    assert_eq!(orig_labels(&applied), canonical, "{applied}");
-    for item in [v1_item, ev1_item] {
-        let (c, got) = req(&a, Method::Get, item, Value::Null);
-        assert_eq!(c, 200, "{got}");
-        assert_eq!(orig_labels(&got), canonical, "{item} after SSA: {got}");
-    }
-
-    // orig-mgr still owns `labels.a`: a non-force SSA changing it conflicts.
-    let (c, conflict) = ssa(
-        &format!("{v1_item}?fieldManager=other-mgr"),
-        json!({
-            "apiVersion": "v1",
-            "kind": "Event",
-            "metadata": {"name": "ev-labels", "namespace": "ns", "labels": {"a": "2"}},
-        }),
-    );
-    assert_eq!(c, 409, "{conflict}");
-    assert!(
-        conflict["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("orig-mgr"),
-        "{conflict}"
+    assert_eq!(
+        versions(&applied),
+        ["other-mgr@v1", "orig-mgr@v1"],
+        "{applied}"
     );
 }
 

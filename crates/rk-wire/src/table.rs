@@ -2190,7 +2190,7 @@ impl Printer for RoleBinding {
         col(
             "Role",
             "string",
-            "RoleRef can reference a Role in the current namespace or a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.",
+            "roleRef can reference a Role in the current namespace or a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.",
         ),
         AGE,
         wide("Users", "string", "Users in the roleBinding"),
@@ -2223,7 +2223,7 @@ impl Printer for ClusterRoleBinding {
         col(
             "Role",
             "string",
-            "RoleRef can only reference a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.",
+            "roleRef can only reference a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.",
         ),
         AGE,
         wide("Users", "string", "Users in the clusterRoleBinding"),
@@ -2534,5 +2534,29 @@ mod tests {
         let cells = row_cells(&t);
         assert_eq!(cells.get(3).map(String::as_str), Some("\"0\""));
         assert_eq!(cells.get(4).map(String::as_str), Some("\"RWO,RWX,RWOP\""));
+    }
+
+    /// LS8: the binding `Role` column descriptions are upstream's
+    /// `rbacv1beta1.{,Cluster}RoleBinding{}.SwaggerDoc()["roleRef"]`
+    /// (`pkg/printers/internalversion/printers.go:394,405`).
+    #[test]
+    fn binding_role_column_descriptions_match_upstream() {
+        let role = |cols: &[Column]| {
+            cols.iter()
+                .find(|c| c.name == "Role")
+                .map(|c| c.description)
+        };
+        assert_eq!(
+            role(<RoleBinding as Printer>::COLUMNS),
+            Some(
+                "roleRef can reference a Role in the current namespace or a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error."
+            )
+        );
+        assert_eq!(
+            role(<ClusterRoleBinding as Printer>::COLUMNS),
+            Some(
+                "roleRef can only reference a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error."
+            )
+        );
     }
 }
