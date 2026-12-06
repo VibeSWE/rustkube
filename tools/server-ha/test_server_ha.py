@@ -264,6 +264,12 @@ def decode_checkpoint_payload(blob: bytes) -> bytes:
     return zstd_decompress(blob)
 
 
+# `rk-wal` ring segment naming (`crates/rk-wal/src/device.rs::parse_segment_name`):
+# canonical `seg-NNNN.wal` (`u32` slot formatted with `{slot:04}`).
+WAL_SEGMENT_PREFIX = "seg-"
+WAL_SEGMENT_SUFFIX = ".wal"
+WAL_SLOT_MAX = 2**32 - 1
+
 # `rk-raft-store` checkpoint store naming (`checkpoint_file_name`):
 # `checkpoint-<20-digit index>.chk` (published) / `.tmp` (in-flight write).
 CHECKPOINT_NAME_PREFIX = "checkpoint-"
@@ -299,6 +305,18 @@ def crc32c(data: bytes) -> int:
     for b in data:
         crc = _CRC32C_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8)
     return crc ^ 0xFFFFFFFF
+
+
+def is_wal_segment_name(name: str) -> bool:
+    """True iff `name` is a canonical `rk-wal` ring segment (`seg-NNNN.wal`,
+    mirroring `rk_wal::device::parse_segment_name`)."""
+    if not (name.startswith(WAL_SEGMENT_PREFIX) and name.endswith(WAL_SEGMENT_SUFFIX)):
+        return False
+    digits = name[len(WAL_SEGMENT_PREFIX) : -len(WAL_SEGMENT_SUFFIX)]
+    if len(digits) < 4 or not all("0" <= c <= "9" for c in digits):
+        return False
+    slot = int(digits)
+    return slot <= WAL_SLOT_MAX and f"{slot:04d}" == digits
 
 
 def parse_checkpoint_name(name: str) -> tuple[int, bool] | None:
@@ -593,7 +611,8 @@ def inspect_encrypted_store(
                 raise GateError(f"unreadable store file {path}: {e}") from e
             summary["files"] += 1
             blobs: list[tuple[str, bytes]] = [("raw", data)]
-            if path.parent == wal_dir and data:
+            is_wal_segment = path.parent == wal_dir and is_wal_segment_name(name)
+            if is_wal_segment and data:
                 summary["wal_segments"] += 1
             if path.parent == checkpoints_dir:
                 parsed = parse_checkpoint_name(name)
@@ -623,7 +642,7 @@ def inspect_encrypted_store(
                 for needle in sentinels:
                     check(needle not in blob, f"plaintext Secret bytes found in {kind} {path}")
                 evidence = (kind == "decoded-checkpoint" and path.parent == checkpoints_dir) or (
-                    kind == "raw" and path.parent == wal_dir
+                    kind == "raw" and is_wal_segment
                 )
                 if evidence and envelope_near_key(blob, secret_key):
                     summary["envelope_found_in"].append(f"{kind}:{path.relative_to(store_dir)}")
@@ -1324,7 +1343,7 @@ def self_test_rkhs_decoder(tmp: Path, envelope_record: bytes, expect_fail: Any) 
         bad = tmp / f"forged-{label}"
         (bad / "wal").mkdir(parents=True)
         (bad / "checkpoints").mkdir()
-        (bad / "wal" / "seg-0").write_bytes(envelope_record)
+        (bad / "wal" / "seg-0000.wal").write_bytes(envelope_record)
         (bad / "checkpoints" / f"{CHECKPOINT_NAME_PREFIX}{42:020}{CHECKPOINT_SUFFIX}").write_bytes(forged[label])
         expect_fail(bad, f"forged published checkpoint ({label})")
 
@@ -1367,7 +1386,7 @@ def self_test_store_inspection(tmp: Path) -> None:
     leaky = tmp / "leaky"
     (leaky / "wal").mkdir(parents=True)
     (leaky / "checkpoints").mkdir()
-    (leaky / "wal" / "seg-0").write_bytes(envelope_record)
+    (leaky / "wal" / "seg-0000.wal").write_bytes(envelope_record)
     leaky_ckpt = checkpoint(sentinel + b"-plaintext-secret")
     check(sentinel not in leaky_ckpt, "self-test fixture must hide the sentinel behind zstd")
     (leaky / "checkpoints" / published(42)).write_bytes(leaky_ckpt)
@@ -1377,20 +1396,20 @@ def self_test_store_inspection(tmp: Path) -> None:
     broken = tmp / "broken"
     (broken / "wal").mkdir(parents=True)
     (broken / "checkpoints").mkdir()
-    (broken / "wal" / "seg-0").write_bytes(envelope_record)
+    (broken / "wal" / "seg-0000.wal").write_bytes(envelope_record)
     (broken / "checkpoints" / published(1)).write_bytes(SNAPSHOT_MAGIC + b"\x01\x00" + ZSTD_FRAME_MAGIC + b"garbage")
     expect_fail(broken, "undecodable checkpoint")
 
     # Plaintext sentinel in a raw WAL segment -> FAIL.
     raw_leak = tmp / "raw-leak"
     (raw_leak / "wal").mkdir(parents=True)
-    (raw_leak / "wal" / "seg-0").write_bytes(envelope_record + b"..." + sentinel)
+    (raw_leak / "wal" / "seg-0000.wal").write_bytes(envelope_record + b"..." + sentinel)
     expect_fail(raw_leak, "plaintext in WAL")
 
     # No KMS envelope for the Secret key anywhere -> FAIL (positive check).
     no_env = tmp / "no-envelope"
     (no_env / "wal").mkdir(parents=True)
-    (no_env / "wal" / "seg-0").write_bytes(b"\x0a" + key + b"\x12\x10" + os.urandom(16))
+    (no_env / "wal" / "seg-0000.wal").write_bytes(b"\x0a" + key + b"\x12\x10" + os.urandom(16))
     expect_fail(no_env, "missing KMS envelope")
 
     # CRC32C known-answer test (RFC 3720 / iSCSI check value).
@@ -1404,7 +1423,7 @@ def self_test_store_inspection(tmp: Path) -> None:
     truncated = tmp / "truncated-rk"
     (truncated / "wal").mkdir(parents=True)
     (truncated / "checkpoints").mkdir()
-    (truncated / "wal" / "seg-0").write_bytes(envelope_record)
+    (truncated / "wal" / "seg-0000.wal").write_bytes(envelope_record)
     (truncated / "checkpoints" / "checkpoint-00000000000000000001.chk").write_bytes(b"RK")
     expect_fail(truncated, "published checkpoint truncated to b'RK'")
 
@@ -1420,7 +1439,7 @@ def self_test_store_inspection(tmp: Path) -> None:
         bad = tmp / f"bad-ckpt-{label}"
         (bad / "wal").mkdir(parents=True)
         (bad / "checkpoints").mkdir()
-        (bad / "wal" / "seg-0").write_bytes(envelope_record)
+        (bad / "wal" / "seg-0000.wal").write_bytes(envelope_record)
         (bad / "checkpoints" / published(42)).write_bytes(blob)
         expect_fail(bad, f"unreadable published checkpoint ({label})")
 
@@ -1429,7 +1448,7 @@ def self_test_store_inspection(tmp: Path) -> None:
         oddly = tmp / f"odd-{odd}"
         (oddly / "wal").mkdir(parents=True)
         (oddly / "checkpoints").mkdir()
-        (oddly / "wal" / "seg-0").write_bytes(envelope_record)
+        (oddly / "wal" / "seg-0000.wal").write_bytes(envelope_record)
         (oddly / "checkpoints" / odd).write_bytes(checkpoint(envelope_record))
         expect_fail(oddly, f"non-canonical checkpoint name {odd}")
 
@@ -1438,7 +1457,7 @@ def self_test_store_inspection(tmp: Path) -> None:
     side_ok = tmp / "sidecar-ok"
     (side_ok / "wal").mkdir(parents=True)
     (side_ok / "checkpoints").mkdir()
-    (side_ok / "wal" / "seg-0").write_bytes(envelope_record)
+    (side_ok / "wal" / "seg-0000.wal").write_bytes(envelope_record)
     (side_ok / "checkpoints" / published(HARD_STATE_INDEX)).write_bytes(sidecar())
     side_summary = inspect_encrypted_store(side_ok, sentinels, key)
     check(side_summary["hard_state_sidecars"] == 1, f"sidecar not verified: {side_summary}")
@@ -1447,7 +1466,7 @@ def self_test_store_inspection(tmp: Path) -> None:
         side_bad = tmp / f"sidecar-{label}"
         (side_bad / "wal").mkdir(parents=True)
         (side_bad / "checkpoints").mkdir()
-        (side_bad / "wal" / "seg-0").write_bytes(envelope_record)
+        (side_bad / "wal" / "seg-0000.wal").write_bytes(envelope_record)
         (side_bad / "checkpoints" / published(HARD_STATE_INDEX)).write_bytes(blob)
         expect_fail(side_bad, f"corrupt hard-state sidecar ({label})")
 
@@ -1469,7 +1488,7 @@ def self_test_store_inspection(tmp: Path) -> None:
         misfiled = tmp / f"misfiled-{label}"
         (misfiled / "wal").mkdir(parents=True)
         (misfiled / "checkpoints").mkdir()
-        (misfiled / "wal" / "seg-0").write_bytes(wal_bytes)
+        (misfiled / "wal" / "seg-0000.wal").write_bytes(wal_bytes)
         (misfiled / "checkpoints" / published(1)).write_bytes(misfiled_ckpt)
         expect_fail(misfiled, f"snapshot applied at 42 filed under index 1 ({label})")
 
@@ -1477,27 +1496,45 @@ def self_test_store_inspection(tmp: Path) -> None:
     # never envelope evidence (Raft never loads it) -> FAIL without a WAL envelope.
     stray = tmp / "stray-blob"
     (stray / "wal").mkdir(parents=True)
-    (stray / "wal" / "seg-0").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
+    (stray / "wal" / "seg-0000.wal").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
     (stray / "stray.bin").write_bytes(checkpoint(envelope_value))
     expect_fail(stray, "envelope only in a non-canonical blob")
 
     # Valid index-42 checkpoints placed outside `checkpoints/` (directly under
-    # `ha/` or in a nested subdirectory) are never loaded by Raft -> FAIL
-    # without a WAL envelope, and still fail if they hide plaintext.
-    for label, rel_parent in (("root", Path(".")), ("nested", Path("checkpoints") / "nested")):
+    # `ha/`, in a nested subdirectory, or inside `ha/wal/`) are never loaded by
+    # Raft -> FAIL without a WAL envelope, and still fail if they hide plaintext.
+    for label, rel_parent in (
+        ("root", Path(".")),
+        ("nested", Path("checkpoints") / "nested"),
+        ("wal", Path("wal")),
+    ):
         misplaced = tmp / f"misplaced-{label}"
         (misplaced / "wal").mkdir(parents=True)
         (misplaced / "checkpoints").mkdir(exist_ok=True)
-        (misplaced / "wal" / "seg-0").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
+        (misplaced / "wal" / "seg-0000.wal").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
         dest_dir = misplaced / rel_parent
         dest_dir.mkdir(parents=True, exist_ok=True)
         (dest_dir / published(42)).write_bytes(checkpoint(envelope_value, 42))
         expect_fail(misplaced, f"valid checkpoint misplaced under {rel_parent}")
 
+    # Non-canonical files directly under `ha/wal/` are ignored by `rk-wal`
+    # (`parse_segment_name` only recognizes `seg-NNNN.wal`) -> never counted as
+    # WAL segments and never envelope evidence.
+    for bad_wal in ("seg-0", "seg-0000.wal.tmp", "seg-00000.wal", "stray.wal"):
+        non_wal = tmp / f"non-wal-{bad_wal}"
+        (non_wal / "wal").mkdir(parents=True)
+        (non_wal / "wal" / "seg-0000.wal").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
+        (non_wal / "wal" / bad_wal).write_bytes(envelope_record)
+        expect_fail(non_wal, f"envelope only in non-canonical WAL file {bad_wal}")
+        no_canon = tmp / f"no-canon-wal-{bad_wal}"
+        (no_canon / "wal").mkdir(parents=True)
+        (no_canon / "wal" / bad_wal).write_bytes(envelope_record)
+        expect_fail(no_canon, f"only non-canonical WAL file {bad_wal} present")
+
     misplaced_leaky = tmp / "misplaced-leaky"
     (misplaced_leaky / "wal").mkdir(parents=True)
     (misplaced_leaky / "checkpoints").mkdir()
-    (misplaced_leaky / "wal" / "seg-0").write_bytes(envelope_record)
+    (misplaced_leaky / "wal" / "seg-0000.wal").write_bytes(envelope_record)
     (misplaced_leaky / published(42)).write_bytes(checkpoint(b"leaked-" + sentinels[0], 42))
     expect_fail(misplaced_leaky, "misplaced checkpoint hiding compressed plaintext")
 
@@ -1506,7 +1543,7 @@ def self_test_store_inspection(tmp: Path) -> None:
     good = tmp / "good"
     (good / "wal").mkdir(parents=True)
     (good / "checkpoints").mkdir()
-    (good / "wal" / "seg-0").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
+    (good / "wal" / "seg-0000.wal").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
     (good / "checkpoints" / published(42)).write_bytes(checkpoint(envelope_value, 42))
     (good / "checkpoints" / published(HARD_STATE_INDEX)).write_bytes(sidecar())
     (good / "checkpoints" / "checkpoint-00000000000000000002.tmp").write_bytes(b"RK")
@@ -1517,7 +1554,7 @@ def self_test_store_inspection(tmp: Path) -> None:
     # Envelope in a WAL segment -> PASS.
     wal_only = tmp / "wal-only"
     (wal_only / "wal").mkdir(parents=True)
-    (wal_only / "wal" / "seg-0").write_bytes(envelope_record)
+    (wal_only / "wal" / "seg-0000.wal").write_bytes(envelope_record)
     check(inspect_encrypted_store(wal_only, sentinels, key)["wal_segments"] == 1, "WAL segment not counted")
 
 
