@@ -32,6 +32,8 @@ use rk_store_api::{
 };
 use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode, WalErrorKind};
 
+mod format_golden;
+
 struct Unpark(Thread);
 
 impl Wake for Unpark {

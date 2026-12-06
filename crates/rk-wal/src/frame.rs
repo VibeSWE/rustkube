@@ -5,7 +5,7 @@
 //! ```text
 //! segment (preallocated + zero-filled, recycled in place)
 //! ┌──────────── block 0: SegmentHeader (52 B used, rest zero) ────────────┐
-//! │ 0 magic "RKWS" │ 4 ver=2 │ 5 rsvd │ 6 hdr_len=52 │ 8 epoch u64       │
+//! │ 0 magic "RKWS" │ 4 ver=2 │ 5 minor │ 6 hdr_len=52 │ 8 epoch u64      │
 //! │ 16 slot u32 │ 20 rsvd u32 │ 24 base_seq u64 │ 32 base_index u64        │
 //! │ 40 segment_len u64 │ 48 crc32c(0..48) u32                             │
 //! ├──────────── block 1..: frames, each a multiple of 4096 bytes ─────────┤
@@ -16,6 +16,28 @@
 //! │    zero padding to the next 4 KiB boundary (not covered by the CRC)    │
 //! └───────────────────────────────────────────────────────────────────────┘
 //! ```
+//!
+//! **Version contract** (N ↔ N+1 upgrade / rollback; `format_contract_*` unit tests,
+//! `rk-raft-store` golden fixtures, `tools/upgrade-rollback-format`):
+//! * **Recorded in every segment:** byte 4 of every segment header is the incompatible format
+//!   version ([`FORMAT_VERSION`]). Seal-on-open means every frame in a segment was written by
+//!   the binary that activated it, so the segment header speaks for all of its frames.
+//! * **Stable envelope:** every future segment header keeps `magic "RKWS" | version u8 |
+//!   minor u8 | hdr_len u16` at bytes 0..8, `hdr_len <= 512` (one sector) and a CRC32C of
+//!   bytes `[0, hdr_len - 4)` in its last four bytes, so this build can tell a header written
+//!   in another format from a torn or garbled block (which stays corrupt).
+//! * **Major = incompatible:** a well-formed segment header with another version is
+//!   [`HeaderState::Unsupported`]; recovery refuses with
+//!   [`crate::WalErrorKind::UnsupportedFormat`] under **every** [`crate::ChainBreakPolicy`] and
+//!   before any byte is written (it is never scrubbed as "corrupt", so a rollback can never
+//!   destroy a newer binary's log). Any change an older reader cannot decode (frame layout,
+//!   frame flags, a new [`WalRecordKind`]) MUST bump [`FORMAT_VERSION`].
+//! * **Minor = compatible:** byte 5 ([`FORMAT_MINOR`]) is covered by the header CRC but
+//!   ignored by readers of the same major, so a newer binary may record an additive revision
+//!   there and an older one still opens the ring.
+//! * **Defense in depth:** a CRC-valid frame carrying a record kind this build does not know is
+//!   [`FrameError::UnknownRecordKind`] (a newer writer, never bit rot), which recovery also
+//!   refuses instead of treating it as a torn tail.
 //!
 //! Invariants (each enforced by [`decode_frame`] and covered by unit / property tests):
 //! * **Alignment:** every frame starts and ends on a [`BLOCK`] boundary, so frames never share a
@@ -42,8 +64,12 @@ pub const BLOCK_U64: u64 = BLOCK as u64;
 pub const FRAME_MAGIC: u32 = u32::from_le_bytes(*b"RKWF");
 /// Segment header magic (`"RKWS"` little-endian).
 pub const SEGMENT_MAGIC: u32 = u32::from_le_bytes(*b"RKWS");
-/// On-disk format version (v1 was the `rk-wal-spike` untyped-record format).
+/// On-disk (incompatible, "major") format version, recorded in byte 4 of every segment
+/// header and frame (v1 was the `rk-wal-spike` untyped-record format).
 pub const FORMAT_VERSION: u8 = 2;
+/// Compatible ("minor") format revision written into byte 5 of every segment header. Readers
+/// of the same [`FORMAT_VERSION`] accept any value (module docs: version contract).
+pub const FORMAT_MINOR: u8 = 0;
 /// Bytes of frame header before the payload.
 pub const FRAME_HEADER_LEN: usize = 48;
 /// Bytes of block 0 that carry the segment header (the rest of the block is zero).
@@ -186,8 +212,12 @@ pub enum FrameError {
     SeqMismatch,
     /// Valid frame, but its first index does not continue the log.
     IndexMismatch,
-    /// CRC-valid payload whose record framing / kinds do not add up.
+    /// CRC-valid payload whose record framing does not add up.
     BadRecords,
+    /// CRC-valid payload carrying a record kind this build does not know: written by a newer
+    /// binary (a CRC cannot be produced by bit rot), so recovery refuses instead of cutting the
+    /// log here.
+    UnknownRecordKind(u8),
     /// `seq + 1` or `first_index + record_count` overflows `u64`.
     Overflow,
 }
@@ -539,9 +569,33 @@ pub fn decode_frame(buf: &[u8], expect: Expect) -> Result<(FrameHeader, &[u8]), 
         return Err(FrameError::Overflow);
     }
     if Records::new(payload, h.first_index).count_checked() != Some(h.record_count) {
-        return Err(FrameError::BadRecords);
+        return Err(bad_records(payload));
     }
     Ok((h, payload))
+}
+
+/// Classifies a CRC-valid payload whose records do not add up: the first malformed prefix
+/// naming an unknown kind is [`FrameError::UnknownRecordKind`], anything else `BadRecords`.
+#[cold]
+#[inline(never)]
+fn bad_records(payload: &[u8]) -> FrameError {
+    let mut rest = payload;
+    while let Some(p) = rest.get(..RECORD_PREFIX_LEN) {
+        let prefix = le_u32(p, 0);
+        let kind = prefix.to_le_bytes()[3];
+        if WalRecordKind::from_u8(kind).is_none() {
+            return FrameError::UnknownRecordKind(kind);
+        }
+        let Some(next) = usize::try_from(prefix & 0x00FF_FFFF)
+            .ok()
+            .and_then(|len| RECORD_PREFIX_LEN.checked_add(len))
+            .and_then(|end| rest.get(end..))
+        else {
+            break;
+        };
+        rest = next;
+    }
+    FrameError::BadRecords
 }
 
 /// Zero-copy iterator over the typed records of a frame payload.
@@ -620,7 +674,7 @@ pub fn encode_segment_header(block: &mut [u8], h: &SegmentHeader) {
     };
     let mut p = Put { buf: hdr, at: 0 };
     p.bytes(&SEGMENT_MAGIC.to_le_bytes());
-    p.bytes(&[FORMAT_VERSION, 0]);
+    p.bytes(&[FORMAT_VERSION, FORMAT_MINOR]);
     p.bytes(&SEGMENT_HEADER_LEN_U16.to_le_bytes());
     p.bytes(&h.epoch.to_le_bytes());
     p.bytes(&h.slot.to_le_bytes());
@@ -634,8 +688,9 @@ pub fn encode_segment_header(block: &mut [u8], h: &SegmentHeader) {
     }
 }
 
-/// Decodes a segment header; `None` for a zero or corrupt header block. A CRC-valid header
-/// with `epoch`, `base_seq` or `base_index == 0` is corrupt (all three start at 1).
+/// Decodes a segment header; `None` for a zero or corrupt header block (or another format
+/// version: see [`classify_segment_header`]). A CRC-valid header with `epoch`, `base_seq` or
+/// `base_index == 0` is corrupt (all three start at 1). Byte 5 ([`FORMAT_MINOR`]) is ignored.
 #[must_use]
 pub fn decode_segment_header(block: &[u8]) -> Option<SegmentHeader> {
     let b = block.get(..SEGMENT_HEADER_LEN)?;
@@ -666,6 +721,10 @@ pub enum HeaderState {
     /// Non-zero but not a valid header: media corruption (the 52-byte header sits in one
     /// 512-byte sector, whose power-fail atomicity is the device assumption), never "unused".
     Corrupt,
+    /// A well-formed (stable-envelope, CRC-valid) header of another format version (the
+    /// payload): written by a newer (or a pre-release) binary. Never decoded, never scrubbed:
+    /// recovery refuses to start.
+    Unsupported(u8),
 }
 
 /// Classifies block 0 of a segment.
@@ -674,9 +733,32 @@ pub fn classify_segment_header(block0: &[u8]) -> HeaderState {
     let block0 = block0.get(..BLOCK).unwrap_or(block0);
     if let Some(h) = decode_segment_header(block0) {
         HeaderState::Valid(h)
+    } else if let Some(v) = foreign_version(block0) {
+        HeaderState::Unsupported(v)
     } else if block0.iter().all(|&b| b == 0) {
         HeaderState::Unused
     } else {
         HeaderState::Corrupt
     }
+}
+
+/// The version byte of a **well-formed** segment header of another format version: the
+/// stable envelope (module docs) — segment magic, a version other than [`FORMAT_VERSION`], a
+/// header length in `16..=512` and a CRC32C over `[0, hdr_len - 4)` stored in the header's
+/// last four bytes. A torn or garbled block 0 fails the CRC and stays
+/// [`HeaderState::Corrupt`] (crash recovery is unchanged); only a header a binary actually
+/// wrote in another format is [`HeaderState::Unsupported`].
+#[inline]
+fn foreign_version(block0: &[u8]) -> Option<u8> {
+    let v = block0.get(4).copied()?;
+    if le_u32(block0, 0) != SEGMENT_MAGIC || v == FORMAT_VERSION {
+        return None;
+    }
+    let hdr_len = usize::from(le_u16(block0, 6));
+    if !(16..=512).contains(&hdr_len) {
+        return None;
+    }
+    let crc_at = hdr_len.checked_sub(4)?;
+    let body = block0.get(..crc_at)?;
+    (le_u32(block0, crc_at) == crc32c(body)).then_some(v)
 }

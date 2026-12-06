@@ -55,6 +55,8 @@ pub enum CodecError {
     BadVersion(u16),
     /// Unknown entry / op tag.
     BadTag(u8),
+    /// Unknown (CRC-valid) checkpoint header flags.
+    BadFlags(u16),
     /// CRC32C mismatch.
     BadCrc,
     /// Bytes left over after the last field.
@@ -72,6 +74,7 @@ impl fmt::Display for CodecError {
             Self::BadMagic => f.write_str("bad magic"),
             Self::BadVersion(v) => write!(f, "unsupported version {v}"),
             Self::BadTag(t) => write!(f, "unknown tag {t}"),
+            Self::BadFlags(v) => write!(f, "unknown flags {v:#06x}"),
             Self::BadCrc => f.write_str("crc32c mismatch"),
             Self::TrailingBytes => f.write_str("trailing bytes"),
             Self::Invalid(why) => write!(f, "invalid: {why}"),
@@ -81,6 +84,20 @@ impl fmt::Display for CodecError {
 }
 
 impl std::error::Error for CodecError {}
+
+impl CodecError {
+    /// `true` for the errors only a **CRC-valid** record of another on-disk format revision
+    /// produces (an unknown version, entry tag or header flag): written by a newer binary,
+    /// never bit rot (which fails the CRC first). Recovery refuses these with
+    /// [`crate::ErrorKind::UnsupportedFormat`] instead of skipping or truncating them.
+    #[must_use]
+    pub const fn is_unsupported_format(self) -> bool {
+        matches!(
+            self,
+            Self::BadVersion(_) | Self::BadTag(_) | Self::BadFlags(_)
+        )
+    }
+}
 
 /// A put as recorded in the log: the **exact** post-image the leader computed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -561,6 +578,40 @@ mod tests {
         );
         assert_eq!(buf.len(), ENTRY_HEADER_LEN + CRC_LEN);
         assert_eq!(LogEntry::decode(&buf).unwrap(), e);
+    }
+
+    /// Format contract: a CRC-valid entry of another version or with an unknown tag was
+    /// written by another binary (`is_unsupported_format`, refused at replay); bit rot never
+    /// gets past the CRC.
+    #[test]
+    fn crc_valid_foreign_version_or_tag_is_unsupported_format_not_rot() {
+        let e = LogEntry {
+            term: 1,
+            index: 1,
+            kind: EntryKind::Noop,
+        };
+        let mut buf = Vec::new();
+        e.encode_into(&mut buf).unwrap();
+        let reseal = |b: &mut Vec<u8>| {
+            let body = b.len() - CRC_LEN;
+            let crc = crc32c(&b[..body]);
+            b[body..].copy_from_slice(&crc.to_le_bytes());
+        };
+        let mut v2 = buf.clone();
+        v2[2] = ENTRY_VERSION + 1;
+        reseal(&mut v2);
+        let err = LogEntry::decode(&v2).unwrap_err();
+        assert_eq!(err, CodecError::BadVersion(u16::from(ENTRY_VERSION + 1)));
+        assert!(err.is_unsupported_format());
+        let mut tag = buf.clone();
+        tag[3] = 0xEE;
+        reseal(&mut tag);
+        assert!(LogEntry::decode(&tag).unwrap_err().is_unsupported_format());
+        let mut rot = buf;
+        rot[2] ^= 0x10;
+        let err = LogEntry::decode(&rot).unwrap_err();
+        assert_eq!(err, CodecError::BadCrc);
+        assert!(!err.is_unsupported_format());
     }
 
     #[test]

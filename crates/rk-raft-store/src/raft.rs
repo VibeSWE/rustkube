@@ -1472,8 +1472,18 @@ fn replay_record(mvcc: &MvccCacher, st: &mut ReplayState, rec: RecordRef<'_>) ->
     if rec.kind != WalRecordKind::Entry {
         return Err(err(ErrorKind::Replay, "unexpected WAL record kind"));
     }
-    let entry = LogEntry::decode(rec.data)
-        .map_err(|e| codec_err(ErrorKind::EntryCorrupt, "decode log entry", e))?;
+    let entry = LogEntry::decode(rec.data).map_err(|e| {
+        if e.is_unsupported_format() {
+            codec_err(
+                ErrorKind::UnsupportedFormat,
+                "log entry was written in another on-disk format (a newer RustKube); refusing \
+                 to start before any record is written: run the newer binary again",
+                e,
+            )
+        } else {
+            codec_err(ErrorKind::EntryCorrupt, "decode log entry", e)
+        }
+    })?;
     if entry.index != rec.index || entry.index != st.expect {
         return Err(err(ErrorKind::Replay, "log index not contiguous"));
     }

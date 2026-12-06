@@ -8,6 +8,14 @@
 //!         | crc32c u32                      (bytes = len u32, raw; little-endian)
 //! ```
 //!
+//! **Version contract** (N ↔ N+1 upgrade / rollback): `version` is the incompatible format
+//! version (v1 and v2 are read, v2 is written) and `flags` must be zero. Both sit under the
+//! CRC, so a CRC-valid file with another version or a flag set was written by another
+//! (newer) binary: [`load_latest`] refuses it with [`ErrorKind::UnsupportedFormat`] before
+//! anything is synced, pruned or replayed — it is never skipped as "corrupt" and then
+//! deleted, which would let a rollback destroy the newer binary's checkpoint. The bytes this
+//! build writes are pinned by `tests/format_golden/` (committed fixtures, run by `linux_e2e`).
+//!
 //! Entries are in strictly ascending key order (the snapshot's order); the decoder
 //! enforces it, so a checkpoint can never smuggle in a duplicate key.
 //!
@@ -170,8 +178,9 @@ pub fn decode_checkpoint(buf: &[u8]) -> core::result::Result<Checkpoint, CodecEr
     if version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION_V2 {
         return Err(CodecError::BadVersion(version));
     }
-    if r.u16()? != 0 {
-        return Err(CodecError::Invalid("unknown checkpoint flags"));
+    let flags = r.u16()?;
+    if flags != 0 {
+        return Err(CodecError::BadFlags(flags));
     }
     let term = r.u64()?;
     let applied_index = r.u64()?;
@@ -683,11 +692,23 @@ pub fn load_latest(
             out.stale.push(index);
             continue;
         }
-        let decoded = store
+        let decoded = match store
             .read(index, max_bytes)
-            .ok()
-            .and_then(|raw| decode_checkpoint(&raw).ok())
-            .filter(|c| c.meta.applied_index == index);
+            .map(|raw| decode_checkpoint(&raw))
+        {
+            Ok(Err(e)) if e.is_unsupported_format() => {
+                return Err(codec_err(
+                    ErrorKind::UnsupportedFormat,
+                    "checkpoint was written in another on-disk format (a newer RustKube); \
+                     refusing to start (nothing modified): run the newer binary again, or \
+                     restore a snapshot taken with this version (this build reads checkpoint \
+                     format v1-v2)",
+                    e,
+                ));
+            }
+            Ok(Ok(c)) if c.meta.applied_index == index => Some(c),
+            _ => None,
+        };
         match decoded {
             Some(c) => {
                 out.retained_valid.push(index);

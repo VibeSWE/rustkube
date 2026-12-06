@@ -50,7 +50,7 @@
 use core::ops::ControlFlow;
 use std::collections::VecDeque;
 
-use crate::error::{Result, WalError, WalErrorKind, err};
+use crate::error::{Result, WalError, WalErrorKind, err, unsupported_format};
 use crate::frame::{
     BLOCK, BLOCK_U64, BatchBuf, FRAME_HEADER_LEN, FrameError, FrameHeader, HeaderState,
     MAX_FRAME_BYTES, RecordRef, Records, SegmentHeader, classify_segment_header, decode_frame,
@@ -273,6 +273,7 @@ impl<S: BlockStore> WalEngine<S> {
                 {
                     candidates.push((h.epoch, slot, h));
                 }
+                HeaderState::Unsupported(v) => return Err(unsupported_format(Some(v))),
                 HeaderState::Valid(_) | HeaderState::Corrupt => {
                     corrupt = corrupt.saturating_add(1);
                     self.set_slot(slot, SlotState::Corrupt);
@@ -296,6 +297,9 @@ impl<S: BlockStore> WalEngine<S> {
                 continue;
             }
             let (info, stop, frames) = self.scan_segment(&h)?;
+            if let StopReason::Frame(FrameError::UnknownRecordKind(_)) = stop {
+                return Err(unsupported_format(None));
+            }
             if prev.is_none() {
                 rep.first_index = info.base_index;
             }

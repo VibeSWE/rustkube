@@ -241,7 +241,10 @@ fn crc_valid_unknown_kind_or_bad_framing_is_bad_records() {
     let payload = [&((9u32 << 24) | 2).to_le_bytes()[..], b"hi"].concat();
     let mut out = vec![0u8; BLOCK];
     encode_frame(&mut out, 1, 1, 1, 1, &payload).unwrap();
-    assert_eq!(decode_frame(&out, exp), Err(FrameError::BadRecords));
+    assert_eq!(
+        decode_frame(&out, exp),
+        Err(FrameError::UnknownRecordKind(9))
+    );
     // Record count disagrees with the payload.
     let ok = [&((1u32 << 24) | 2).to_le_bytes()[..], b"hi"].concat();
     encode_frame(&mut out, 1, 1, 1, 2, &ok).unwrap();
@@ -273,6 +276,180 @@ fn zero_base_or_corrupt_headers_are_corrupt_not_unused() {
     ));
     block[9] ^= 1;
     assert_eq!(classify_segment_header(&block), HeaderState::Corrupt);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Format version contract (N <-> N+1 upgrade / rollback; `frame` module docs)
+// ---------------------------------------------------------------------------------------------
+
+/// [`reopen`] borrowing the store, so a refused open can be checked for untouched bytes.
+fn reopen_ref(
+    store: &mut MemStore,
+    policy: ChainBreakPolicy,
+) -> crate::Result<WalEngine<&mut MemStore>> {
+    reopen_at(store, policy, 0)
+}
+
+/// A WAL with `n` committed records over a 4-slot ring (slot 0 activated).
+fn written_ring(n: u64) -> MemStore {
+    let mut eng = reopen(mem(4 * BLOCK as u64, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, n, 100);
+    eng.into_store()
+}
+
+/// Rewrites byte `at` of `slot`'s segment header and re-seals its CRC, so the header is a
+/// well-formed header of another (major or minor) revision rather than bit rot.
+fn reseal_header_byte(store: &mut MemStore, slot: u32, at: usize, value: u8) {
+    let img = store.image_mut(slot).unwrap();
+    img[at] = value;
+    let crc = crc32c(&img[..48]);
+    img[48..52].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn format_contract_version_is_recorded_in_every_segment_header() {
+    let mut eng = reopen(mem(2 * BLOCK as u64, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 3, 100);
+    let store = eng.into_store();
+    let used: Vec<_> = store.images().iter().filter(|i| i[..4] != [0; 4]).collect();
+    assert_eq!(
+        used.len(),
+        3,
+        "one frame per segment: three activated segments"
+    );
+    for (slot, img) in used.into_iter().enumerate() {
+        assert_eq!(&img[..4], b"RKWS", "slot {slot}");
+        assert_eq!(img[4], crate::FORMAT_VERSION, "slot {slot}");
+        assert_eq!(img[5], crate::FORMAT_MINOR, "slot {slot}");
+        assert_eq!(
+            img[BLOCK + 4],
+            crate::FORMAT_VERSION,
+            "frame of slot {slot}"
+        );
+    }
+    assert_eq!((crate::FORMAT_VERSION, crate::FORMAT_MINOR), (2, 0));
+}
+
+#[test]
+fn format_contract_other_major_refuses_under_every_policy_and_touches_nothing() {
+    for (found, newer) in [(3u8, true), (u8::MAX, true), (1, false), (0, false)] {
+        for policy in [ChainBreakPolicy::Refuse, ChainBreakPolicy::TruncateToPrefix] {
+            let mut store = written_ring(5);
+            reseal_header_byte(&mut store, 0, 4, found);
+            assert_eq!(
+                classify_segment_header(&store.images()[0][..BLOCK]),
+                HeaderState::Unsupported(found)
+            );
+            let before = store.images().to_vec();
+            let writes = store.writes();
+            let e = reopen_ref(&mut store, policy).expect_err("must refuse");
+            assert_eq!(
+                e.kind(),
+                WalErrorKind::UnsupportedFormat,
+                "v{found} {policy:?}"
+            );
+            assert_eq!(e.found_format_version(), Some(found));
+            let msg = e.to_string();
+            assert!(msg.contains("nothing modified"), "{msg}");
+            assert!(msg.contains(&format!("format v{found}")), "{msg}");
+            assert_eq!(msg.contains("newer RustKube"), newer, "{msg}");
+            assert_eq!(store.writes(), writes, "no write under {policy:?}");
+            assert_eq!(
+                store.images(),
+                &before[..],
+                "bytes untouched under {policy:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn format_contract_garbled_header_keeping_the_magic_stays_corrupt() {
+    // A torn / garbled block 0 can keep the magic and scramble the version byte (the DST
+    // crash model does exactly that): without a valid envelope CRC it is still `Corrupt`, so
+    // crash recovery (`TruncateToPrefix` scrubbing) is unchanged.
+    let mut store = written_ring(5);
+    let img = store.image_mut(0).unwrap();
+    img[4] = 34;
+    assert_eq!(classify_segment_header(&img[..BLOCK]), HeaderState::Corrupt);
+    img[6..8].copy_from_slice(&600u16.to_le_bytes());
+    let crc = crc32c(&img[..596]);
+    img[596..600].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(
+        classify_segment_header(&img[..BLOCK]),
+        HeaderState::Corrupt,
+        "an envelope longer than one sector is not trusted"
+    );
+    // A future header with its own (longer) envelope is recognised.
+    img[6..8].copy_from_slice(&64u16.to_le_bytes());
+    let crc = crc32c(&img[..60]);
+    img[60..64].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(
+        classify_segment_header(&img[..BLOCK]),
+        HeaderState::Unsupported(34)
+    );
+}
+
+#[test]
+fn format_contract_unsupported_middle_segment_is_never_scrubbed() {
+    // Three segments; the middle one comes from a newer binary. Under
+    // `TruncateToPrefix` a merely corrupt header would be scrubbed; a newer-format one must
+    // refuse instead (a rollback never destroys the newer binary's acknowledged records).
+    let mut eng = reopen(mem(2 * BLOCK as u64, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 3, 100);
+    let mut store = eng.into_store();
+    let pristine = store.clone();
+    reseal_header_byte(&mut store, 1, 4, crate::FORMAT_VERSION + 1);
+    let before = store.images().to_vec();
+    let e = reopen_ref(&mut store, ChainBreakPolicy::TruncateToPrefix).expect_err("must refuse");
+    assert_eq!(e.kind(), WalErrorKind::UnsupportedFormat);
+    assert_eq!(store.images(), &before[..]);
+    // Whereas genuine rot in that header is still scrubbed under the HA policy.
+    let mut rotted = pristine;
+    rotted.image_mut(1).unwrap()[9] ^= 1;
+    assert_eq!(
+        classify_segment_header(&rotted.images()[1][..BLOCK]),
+        HeaderState::Corrupt
+    );
+    let eng = reopen_ref(&mut rotted, ChainBreakPolicy::TruncateToPrefix).unwrap();
+    assert_eq!(
+        eng.recovery().records,
+        1,
+        "valid prefix kept, rest scrubbed"
+    );
+}
+
+#[test]
+fn format_contract_any_minor_revision_is_accepted_both_ways() {
+    for minor in [1u8, 7, u8::MAX] {
+        let mut store = written_ring(5);
+        reseal_header_byte(&mut store, 0, 5, minor);
+        let mut eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
+        assert_eq!(eng.recovery().records, 5, "minor {minor}");
+        assert_eq!(collect(&mut eng, 1).len(), 5);
+        // New writes still go out under this build's own minor.
+        commit_n(&mut eng, 6, 2, 10);
+        let store = eng.into_store();
+        let mut eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
+        assert_eq!(collect(&mut eng, 1).len(), 7);
+    }
+}
+
+#[test]
+fn format_contract_crc_valid_unknown_record_kind_refuses_instead_of_truncating() {
+    for policy in [ChainBreakPolicy::Refuse, ChainBreakPolicy::TruncateToPrefix] {
+        let mut store = written_ring(3);
+        // Replace frame 2 (block 2 of slot 0) by a CRC-valid frame with record kind 9.
+        let payload = [&((9u32 << 24) | 2).to_le_bytes()[..], b"hi"].concat();
+        let mut frame = vec![0u8; BLOCK];
+        encode_frame(&mut frame, 1, 2, 2, 1, &payload).unwrap();
+        store.image_mut(0).unwrap()[2 * BLOCK..3 * BLOCK].copy_from_slice(&frame);
+        let before = store.images().to_vec();
+        let e = reopen_ref(&mut store, policy).expect_err("must refuse");
+        assert_eq!(e.kind(), WalErrorKind::UnsupportedFormat, "{policy:?}");
+        assert_eq!(e.found_format_version(), None);
+        assert_eq!(store.images(), &before[..]);
+    }
 }
 
 #[test]

@@ -217,6 +217,10 @@ run_step "coredns-stock run.sh syntax check" bash -n tools/coredns-stock/run.sh
 run_step "coredns-stock syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/coredns-stock/test_coredns_stock.py tools/coredns-stock/test_unit.py
 run_step "coredns-stock unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/coredns-stock/test_unit.py
 run_step "coredns-stock unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/coredns-stock/test_unit.py
+run_step "upgrade-rollback-format run.sh syntax check" bash -n tools/upgrade-rollback-format/run.sh
+run_step "upgrade-rollback-format syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/upgrade-rollback-format/test_upgrade_rollback.py tools/upgrade-rollback-format/format_inspect.py tools/upgrade-rollback-format/test_unit.py
+run_step "upgrade-rollback-format unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
+run_step "upgrade-rollback-format unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
 run_step "k3s-corpus-roundtrip run.sh syntax check" bash -n tools/k3s-corpus-roundtrip/run.sh
 run_step "k3s-crd-corpus-offline run.sh syntax check" bash -n tools/k3s-crd-corpus-offline/run.sh
 run_step "etcd-robustness-k8s run.sh syntax check" bash -n tools/etcd-robustness-k8s/run.sh

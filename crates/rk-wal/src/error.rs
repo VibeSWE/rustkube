@@ -13,7 +13,7 @@
 //! | [`WalErrorKind::Io`] | **yes** (writer poisoned) | the frame may or may not be durable |
 //! | [`WalErrorKind::PartialWrite`] | **yes** (writer poisoned) | a prefix of the batch's frames is durable |
 //! | [`WalErrorKind::Poisoned`] | yes | none (an earlier `Io` / `PartialWrite` failure) |
-//! | open-time kinds (`Locked`, `Layout`, `Corrupt`, `MissingPrefix`, `IndexRegression`, `VolatileFs`, `NoDurableMode`, `InvalidConfig`) | — | refused before any byte is written |
+//! | open-time kinds (`Locked`, `Layout`, `Corrupt`, `UnsupportedFormat`, `MissingPrefix`, `IndexRegression`, `VolatileFs`, `NoDurableMode`, `InvalidConfig`) | — | refused before any byte is written |
 //!
 //! [`crate::WalEngine::commit`] guarantees: an `Err` with [`crate::WalEngine::is_poisoned`]
 //! still `false` wrote **nothing** (the batch's indexes may be reused); every failure after the
@@ -44,6 +44,11 @@ pub enum WalErrorKind {
     /// refuses to start and leaves every byte untouched (unless the caller opted into
     /// [`crate::ChainBreakPolicy::TruncateToPrefix`]).
     Corrupt,
+    /// A segment was written in another on-disk format version (a newer RustKube, before a
+    /// rollback) or carries a CRC-valid record kind this build does not know. Refused before
+    /// any byte is written under **every** [`crate::ChainBreakPolicy`]: the segment is never
+    /// scrubbed. [`WalError::found_format_version`] names the version found on disk.
+    UnsupportedFormat,
     /// The recovered log starts above `compacted_index + 1`: uncompacted history
     /// `compacted_index + 1 .. first_index` is missing (the oldest segment header was damaged or
     /// zeroed). Refused before any byte is written under **every** [`crate::ChainBreakPolicy`].
@@ -81,6 +86,7 @@ impl WalErrorKind {
             Self::Locked => "locked",
             Self::Layout => "layout",
             Self::Corrupt => "corrupt",
+            Self::UnsupportedFormat => "unsupported-format",
             Self::MissingPrefix => "missing-prefix",
             Self::IndexRegression => "index-regression",
             Self::IndexUnavailable => "index-unavailable",
@@ -105,6 +111,7 @@ struct ErrorInner {
     kind: WalErrorKind,
     detail: &'static str,
     source: Option<io::Error>,
+    found_version: Option<u8>,
 }
 
 /// WAL error: one boxed pointer (8 bytes).
@@ -125,6 +132,7 @@ pub fn err(kind: WalErrorKind, detail: &'static str) -> WalError {
         kind,
         detail,
         source: None,
+        found_version: None,
     }))
 }
 
@@ -137,6 +145,36 @@ pub fn io_err(kind: WalErrorKind, detail: &'static str, source: io::Error) -> Wa
         kind,
         detail,
         source: Some(source),
+        found_version: None,
+    }))
+}
+
+/// Builds the [`WalErrorKind::UnsupportedFormat`] refusal for a segment whose header carries
+/// format version `found` (`None`: a CRC-valid frame with an unknown record kind).
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn unsupported_format(found: Option<u8>) -> WalError {
+    let detail = match found {
+        Some(v) if v > crate::frame::FORMAT_VERSION => {
+            "WAL segment was written by a newer RustKube on-disk format; refusing to start \
+             (nothing modified): run the newer binary again, or restore a snapshot taken with \
+             this version"
+        }
+        Some(_) => {
+            "WAL segment uses an older, unsupported on-disk format; refusing to start \
+             (nothing modified): restore a snapshot taken with a supported version"
+        }
+        None => {
+            "WAL frame carries a record kind unknown to this build (written by a newer \
+             RustKube); refusing to start (nothing modified): run the newer binary again"
+        }
+    };
+    WalError(Box::new(ErrorInner {
+        kind: WalErrorKind::UnsupportedFormat,
+        detail,
+        source: None,
+        found_version: found,
     }))
 }
 
@@ -151,6 +189,12 @@ impl WalError {
     #[must_use]
     pub fn detail(&self) -> &'static str {
         self.0.detail
+    }
+
+    /// For [`WalErrorKind::UnsupportedFormat`]: the on-disk format version found.
+    #[must_use]
+    pub fn found_format_version(&self) -> Option<u8> {
+        self.0.found_version
     }
 
     /// Raw OS errno, when the error came from a syscall.
@@ -198,6 +242,13 @@ impl From<WalError> for StoreError {
 impl fmt::Display for WalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "rk-wal {}: {}", self.0.kind.as_str(), self.0.detail)?;
+        if let Some(v) = self.0.found_version {
+            write!(
+                f,
+                " [on-disk WAL format v{v}, this build reads v{}]",
+                crate::frame::FORMAT_VERSION
+            )?;
+        }
         if let Some(src) = &self.0.source {
             write!(f, " ({src})")?;
         }
