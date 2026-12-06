@@ -46,28 +46,36 @@ use crate::registry;
 /// Pod annotation validation matching upstream `setPodNodeAndMetadata`).
 fn apply_binding_to_pod(
     target_name: &str,
+    key: &str,
     b: &Binding,
     old: &Pod,
     now: rk_api_meta::Time,
 ) -> ApiResult<Pod> {
     let m = &old.metadata;
     if !b.metadata.uid.is_empty() && b.metadata.uid != m.uid {
-        return Err(ApiError::precondition_uid(
-            "",
-            "Pod",
+        // Upstream `pkg/registry/core/pod/storage/storage.go:234,312-313`
+        // -> `storage.Preconditions.Check` -> `storage.NewInvalidObjError`
+        // -> `storeerr.InterpretUpdateError(..., api.Resource("pods"), podID)`.
+        return Err(ApiError::storage_invalid_obj_conflict(
+            qr::<Pod>(),
             target_name,
-            &b.metadata.uid,
-            &m.uid,
+            key,
+            &format!(
+                "Precondition failed: UID in precondition: {}, UID in object meta: {}",
+                b.metadata.uid, m.uid
+            ),
         ));
     }
     if !b.metadata.resource_version.is_empty() && b.metadata.resource_version != m.resource_version
     {
-        return Err(ApiError::precondition_rv(
-            "",
-            "Pod",
+        return Err(ApiError::storage_invalid_obj_conflict(
+            qr::<Pod>(),
             target_name,
-            &b.metadata.resource_version,
-            &m.resource_version,
+            key,
+            &format!(
+                "Precondition failed: ResourceVersion in precondition: {}, ResourceVersion in object meta: {}",
+                b.metadata.resource_version, m.resource_version
+            ),
         ));
     }
     if m.deletion_timestamp.is_some() {
@@ -393,6 +401,7 @@ fn can_ignore_pdb(pod: &Pod) -> bool {
 impl<S: KvStore> ApiPipeline<S> {
     /// GET `/scale`.
     pub async fn get_scale<K: ApiKind>(&self, ns: &str, name: &str) -> ApiResult<Scale> {
+        crate::pipeline::check_item_scope::<K>(ns)?;
         let obj = self.get::<K>(ns, name, "").await?;
         scale_of(&obj)
     }
@@ -435,6 +444,7 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
         is_put: bool,
     ) -> ApiResult<Scale> {
+        crate::pipeline::check_item_scope::<K>(ns)?;
         check_scale_namespace::<K>(ns, scale)?;
         check_scale_name(name, scale)?;
         let rv = &scale.metadata.resource_version;
@@ -504,6 +514,7 @@ impl<S: KvStore> ApiPipeline<S> {
         req: &crate::ssa::ApplyRequest<'_>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(Scale, Vec<String>)> {
+        crate::pipeline::check_item_scope::<K>(ns)?;
         for _ in 0..MAX_RETRIES {
             let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
             obj.stamp_type_meta();
@@ -677,7 +688,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let key = registry::PODS.key(ns, &target_name);
         for _ in 0..MAX_RETRIES {
             let (entry, old) = self.fetch_obj::<Pod>(ns, &target_name).await?;
-            let mut new = apply_binding_to_pod(&target_name, &b, &old, self.now())?;
+            let mut new = apply_binding_to_pod(&target_name, &key, &b, &old, self.now())?;
             if w.dry_run {
                 return Ok(());
             }
