@@ -641,13 +641,17 @@ class FakeClock:
 
 
 class FakeLeaseStore:
-    """In-memory voter KV with the server's `?if_mod_rev=` CAS semantics."""
+    """In-memory voter KV with the server's `?if_mod_rev=` CAS semantics and its atomic
+    Lease fence (`&fence_key=<lease>&fence_mod_rev=<token>`: checked first, in the same
+    critical section as the put). `fenced=False` ignores `if_mod_rev`;
+    `lease_fenced=False` ignores the Lease fence (the R4 server: object RV only)."""
 
     def __init__(self, fenced: bool = True) -> None:
         self.rev = 0
         self.data: dict[str, tuple[str, int]] = {}
         self.lock = threading.Lock()
         self.fenced = fenced
+        self.lease_fenced = True
         self.put_mode: object = None  # e.g. (504, {...}) forces a PUT answer
         self.calls: list[tuple[str, str]] = []
 
@@ -664,8 +668,14 @@ class FakeLeaseStore:
             if self.put_mode is not None:
                 return self.put_mode
             key, _, q = path[len("/kv/"):].partition("?")
-            want = int(q.split("=", 1)[1]) if q else None
+            params = dict(kv.split("=", 1) for kv in q.split("&") if "=" in kv)
+            want = int(params["if_mod_rev"]) if "if_mod_rev" in params else None
             cur = self.data.get(key)
+            if self.lease_fenced and "fence_key" in params:
+                fcur = self.data.get(params["fence_key"])
+                if fcur is None or fcur[1] != int(params["fence_mod_rev"]):
+                    return 409, {"error": "conflict", "fenced": True,
+                                 "mod_rev": None if fcur is None else fcur[1]}
             if self.fenced and want is not None:
                 if (want == 0 and cur is not None) or (want > 0 and (cur is None or cur[1] != want)):
                     return 409, {"error": "conflict", "revision": self.rev,
@@ -1439,11 +1449,27 @@ def publish(path, text, **kw):
         os.close(r)
         os.dup2(w, 1)  # stdout is now a pipe without a reader: writes raise EPIPE
         os.close(w)
+    if mode == "devfull" and len(calls) == 2:
+        full = os.open("/dev/full", os.O_WRONLY)
+        os.dup2(full, 1)  # stdout is now /dev/full: every flush raises ENOSPC
+        os.close(full)
     return ok
 
 mod.publish_report = publish
 
-if mode in ("enospc-final", "stdout", "commit", "epipe"):
+if mode == "eio-dirsync":
+    import stat
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        # The FINAL publication's directory fsync (after the rename) fails with EIO.
+        if len(calls) >= 2 and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "Input/output error")
+        return real_fsync(fd)
+
+    os.fsync = fsync
+
+if mode in ("enospc-final", "stdout", "commit", "epipe", "eio-dirsync", "devfull"):
     # Make the stub run gate-eligible: only real failure reasons stay exclusions.
     real_elig = mod.gate_eligibility
 
@@ -1587,6 +1613,33 @@ class TestReportPublication(unittest.TestCase):
             self.assertEqual(out.read_text(), "new\n")
             self.assertEqual(victim.read_text(), "untouched\n")
             self.assertTrue(planted.is_symlink())
+
+    def test_directory_fsync_error_after_rename_is_raised(self) -> None:
+        """R4 P1: `EIO` on the directory fsync is never swallowed."""
+        import stat as stat_mod
+        real_fsync = os.fsync
+
+        def fsync(fd: int) -> None:
+            if stat_mod.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "Input/output error")
+            real_fsync(fd)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            out = root / "report.json"
+            out.write_text("old\n")
+            with mock.patch.object(mod.os, "fsync", side_effect=fsync):
+                with self.assertRaises(OSError) as cm:
+                    mod.publish_report(out, "new\n")
+            self.assertEqual(cm.exception.errno, errno.EIO)
+            self.assertEqual([p.name for p in root.iterdir()], ["report.json"],
+                             "no temp file may remain")
+            # The provisional path fails closed on it too: the stale file is removed.
+            args = mod.parse_args(["--bin-dir", d, "--report-out", str(out)])
+            with mock.patch.object(mod.os, "fsync", side_effect=fsync), \
+                    mock.patch.object(mod, "_stderr"):
+                self.assertFalse(mod.publish_provisional(args))
+            self.assertFalse(out.exists())
 
     def test_publish_error_removes_temp_and_keeps_previous_report(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -1742,49 +1795,93 @@ class TestFencedControllerWrite(unittest.TestCase):
         self.assertTrue(a.leading)
         return clk, a, b
 
-    def test_new_holder_write_accepted_and_delayed_stale_holder_write_rejected(self) -> None:
-        store = FakeLeaseStore()
+    def _delayed_after_takeover(self, store: FakeLeaseStore) -> tuple:
         clk, a, b = self._takeover(store)
         ctx, rec = _fenced_ctx(), []
         key = mod.FENCED_KEY_PREFIX + "kube-scheduler"
-        mod.fenced_controller_write(ctx, a, "pre", rec)  # the holder's own write: accepted
+        own = mod.fenced_controller_write(ctx, a, "pre", rec)  # the holder's own write
         delayed = mod.prepare_fenced_write(a, key, "delayed")  # prepared under a's token
         self.assertEqual(delayed.token, a.held_rev)
+        self.assertEqual(delayed.if_mod_rev, own[1])
         # `a` stalls; `b` takes over only after leaseDurationSeconds.
         for _ in range(10):
             clk.advance(0.5)
             b.step()
         self.assertTrue(b.leading)
+        self.assertTrue(a.leading, "a is still paused: it believes it holds the lease")
+        return ctx, rec, key, own, delayed, a, b
+
+    def test_delayed_write_after_takeover_before_new_holders_write_is_rejected(self) -> None:
+        """R4 P1 (Rule 4): the delayed write lands AFTER the takeover and BEFORE the new
+        holder's first write (object RV unchanged): the stale Lease token alone fences it,
+        in the same atomic PUT."""
+        store = FakeLeaseStore()
+        ctx, rec, key, own, delayed, a, b = self._delayed_after_takeover(store)
+        stored_before = store.data[key]
+        self.assertEqual(stored_before, (own[0].value, own[1]))
+        mod.delayed_stale_fenced_write(a, delayed, "post-takeover", own, rec)
+        self.assertEqual(store.data[key], stored_before, "the stale write modified the key")
+        stale_puts = [p for m, p in store.calls if m == "PUT" and p.startswith(f"/kv/{key}?")]
+        self.assertEqual(stale_puts[-1],
+                         f"/kv/{key}?if_mod_rev={own[1]}&fence_key="
+                         f"{mod.LEASE_KEY_PREFIX}kube-scheduler&fence_mod_rev={delayed.token}")
+        self.assertEqual(rec[-1]["object_mod_rev_at_delivery"], own[1])
+        self.assertEqual(rec[-1]["lease_mod_rev_at_delivery"], b.held_rev)
         a.step()
         self.assertFalse(a.leading)
         with self.assertRaises(mod.GateError):
             mod.prepare_fenced_write(a, key, "deposed")  # no fencing token any more
         accepted = mod.fenced_controller_write(ctx, b, "post-takeover", rec)
         self.assertGreater(accepted[0].token, delayed.token)
-        stored_before = store.data[key]
-        mod.delayed_stale_fenced_write(a, delayed, "post-takeover", accepted, rec)
-        self.assertEqual(store.data[key], stored_before, "the stale write modified the key")
         self.assertEqual(store.data[key], (accepted[0].value, accepted[1]))
         self.assertEqual([(r["identity"], r["kind"], r["status"]) for r in rec],
-                         [("sched-a", "holder", 200), ("sched-b", "holder", 200),
-                          ("sched-a", "stale", 409)])
+                         [("sched-a", "holder", 200), ("sched-a", "stale", 409),
+                          ("sched-b", "holder", 200)])
         self.assertEqual(ctx.acked_total[key], accepted[0].value)
+
+    def test_object_rv_only_store_accepting_the_delayed_write_fails(self) -> None:
+        """Astra R4 reproduction: a store that checks only the protected object's
+        `mod_rev` returns 200 for the delayed write delivered before the new holder's
+        first write -- the gate MUST fail."""
+        store = FakeLeaseStore()
+        ctx, rec, key, own, delayed, a, _b = self._delayed_after_takeover(store)
+        store.lease_fenced = False
+        with self.assertRaises(mod.GateError):
+            mod.delayed_stale_fenced_write(a, delayed, "post-takeover", own, rec)
+        self.assertEqual(rec[-1]["status"], 200)
+        self.assertNotEqual(store.data[key][0], own[0].value, "the stale write landed")
 
     def test_unfenced_store_accepting_the_stale_write_fails(self) -> None:
         store = FakeLeaseStore()
-        clk, a, b = self._takeover(store)
+        ctx, rec, key, own, delayed, a, _b = self._delayed_after_takeover(store)
+        store.fenced = False
+        store.lease_fenced = False
+        with self.assertRaises(mod.GateError):
+            mod.delayed_stale_fenced_write(a, delayed, "post-takeover", own, rec)
+        self.assertEqual(rec[-1]["status"], 200)
+
+    def test_delayed_write_after_the_new_holders_write_is_not_the_required_race(self) -> None:
+        """Delivering the delayed write only after the new holder changed the object
+        would let the object RV alone reject it: the harness refuses that ordering."""
+        store = FakeLeaseStore()
+        ctx, rec, key, own, delayed, a, b = self._delayed_after_takeover(store)
+        mod.fenced_controller_write(ctx, b, "post-takeover", rec)
+        n_puts = len([c for c in store.calls if c[0] == "PUT"])
+        with self.assertRaises(mod.GateError):
+            mod.delayed_stale_fenced_write(a, delayed, "post-takeover", own, rec)
+        self.assertEqual(len([c for c in store.calls if c[0] == "PUT"]), n_puts,
+                         "the delayed write must not be sent in the wrong ordering")
+
+    def test_delayed_write_before_takeover_is_refused(self) -> None:
+        store = FakeLeaseStore()
+        clk, a, _b = self._takeover(store)
         ctx, rec = _fenced_ctx(), []
         key = mod.FENCED_KEY_PREFIX + "kube-scheduler"
-        mod.fenced_controller_write(ctx, a, "pre", rec)
+        own = mod.fenced_controller_write(ctx, a, "pre", rec)
         delayed = mod.prepare_fenced_write(a, key, "delayed")
-        for _ in range(10):
-            clk.advance(0.5)
-            b.step()
-        accepted = mod.fenced_controller_write(ctx, b, "post-takeover", rec)
-        store.fenced = False  # a store that ignores `if_mod_rev` lets the stale write in
         with self.assertRaises(mod.GateError):
-            mod.delayed_stale_fenced_write(a, delayed, "post-takeover", accepted, rec)
-        self.assertEqual(rec[-1]["status"], 200)
+            mod.delayed_stale_fenced_write(a, delayed, "no-takeover", own, rec)
+        self.assertEqual(store.data[key], (own[0].value, own[1]))
 
 
 class TestLeaderStallMajorityProbe(unittest.TestCase):
@@ -1854,6 +1951,112 @@ class TestLeaderStallMajorityProbe(unittest.TestCase):
             mod.verify_leader_stall({"leader_after": 2, "stalled_voter": 1,
                                      "election_seconds": 0.3,
                                      "first_majority_ack_seconds": first_ack}, 0.5, 5.0)
+
+
+class StallFakeCluster(FakeCluster):
+    """`FakeCluster` whose SIGSTOPped voter HANGS every request until SIGCONT (a real
+    stopped process never answers); the survivors elect voter 2 `elect_after` seconds
+    after the SIGSTOP."""
+
+    def __init__(self, elect_after: float) -> None:
+        super().__init__(leader=1)
+        self.elect_after = elect_after
+        self.stopped: set[int] = set()
+        self.resumed = threading.Event()
+        self.resumed.set()
+        self.events: list[tuple[str, int, float]] = []
+
+    def put(self, node: int, key: str, value: str) -> tuple[int, object]:
+        if node in self.stopped:
+            self.resumed.wait(30.0)
+        return super().put(node, key, value)
+
+    def sigstop(self, i: int) -> None:
+        self.events.append(("stop", i, time.monotonic()))
+        self.resumed.clear()
+        self.stopped.add(i)
+
+        def elect() -> None:
+            with self.lock:
+                self.leader = 2
+
+        threading.Timer(self.elect_after, elect).start()
+
+    def sigcont(self, i: int) -> None:
+        self.events.append(("cont", i, time.monotonic()))
+        self.stopped.discard(i)
+        self.resumed.set()
+
+    def agreed_leader(self, among: list, timeout: float = 2.0) -> int:
+        with self.lock:
+            return self.leader if self.leader in among and self.leader not in self.stopped \
+                else 0
+
+
+class TestLeaderStallProgressCountsMajorityProbe(unittest.TestCase):
+    """Astra R4 P1 (Rule 5): the writer sits on the SIGSTOPped old leader through SIGCONT
+    while the majority elects and acknowledges a probe inside the 2 s window: the
+    leader-stall scenario MUST pass, with the writer's latency series kept separate."""
+
+    def test_metrics_count_probe_acks_separately_from_the_writer(self) -> None:
+        t0, t1 = 10.0, 12.0
+        spans = mod.WriteRecord("w1", "v1", 2, 2, 9.95, 2600.0, 2)      # acked after t1
+        post = mod.WriteRecord("w2", "v2", 4, 2, 12.6, 10.0, 1)
+        probe = mod.WriteRecord("chaos/leader-stall/stall-probe-0001", "p1", 3, 2,
+                                10.42, 12.0, 1)                         # acked at 10.432
+        old = mod.WriteRecord("chaos/leader-stall/stall-probe-0000", "p0", 1, 1,
+                              10.1, 5.0, 1)                             # the stopped leader
+        wl = mod.Workload({1: 1, 2: 2, 3: 3}, "p", acked=[spans, post],
+                          side_acked=[old, probe])
+        m = mod._stall_metrics(wl, t0, t1, 250.0, exclude_node=1)
+        self.assertEqual(m["writes_acked_during_stall"], 0)
+        self.assertEqual(m["probe_writes_acked_during_stall"], 1)
+        self.assertEqual(m["writes_in_stall_window"], 1, "probes must not enter the writer series")
+        self.assertEqual(m["max_ms"], 2600.0)
+        with self.assertRaises(mod.GateError):
+            mod.verify_stall_progress("process-stall", m)  # never for follower stalls
+        mod.verify_stall_progress("leader-stall", m, majority_probes=True)
+        wl_none = mod.Workload({1: 1, 2: 2, 3: 3}, "p", acked=[spans, post], side_acked=[old])
+        m_none = mod._stall_metrics(wl_none, t0, t1, 250.0, exclude_node=1)
+        with self.assertRaises(mod.GateError):
+            mod.verify_stall_progress("leader-stall", m_none, majority_probes=True)
+
+    def test_scenario_passes_with_writer_blocked_on_old_leader_through_sigcont(self) -> None:
+        fc = StallFakeCluster(elect_after=0.4)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                c = mod.Cluster(pathlib.Path("/bin/true"), pathlib.Path(d))
+                for i, v in fc.voters.items():
+                    c.voters[i].client_port = v.port
+                c.wait_leader = lambda among, timeout=20.0, exclude=None: fc.leader  # type: ignore
+                c.agreed_leader = fc.agreed_leader  # type: ignore[method-assign]
+                c.sigstop = fc.sigstop  # type: ignore[method-assign]
+                c.sigcont = fc.sigcont  # type: ignore[method-assign]
+                c.status = lambda i, timeout=2.0: {"role": "follower"}  # type: ignore
+                c.wait_converged = lambda *a, **k: 0.0  # type: ignore
+                args = mod.parse_args(["--bin-dir", d, "--stall-seconds", "2",
+                                       "--warmup-seconds", "0.3", "--settle-seconds", "0.1"])
+                ctx = mod.Ctx(c, args)
+                m = mod.scenario_leader_stall(ctx)
+                wl = ctx.workloads[-1]
+        finally:
+            fc.resumed.set()
+            fc.close()
+        self.assertEqual([e[0] for e in fc.events], ["stop", "cont"])
+        self.assertEqual(m["writes_acked_during_stall"], 0,
+                         "the sequential writer must have been blocked on the old leader")
+        self.assertGreaterEqual(m["probe_writes_acked_during_stall"], 1)
+        self.assertIsNotNone(m["election_seconds"])
+        self.assertLessEqual(m["election_seconds"], 2.0)
+        self.assertIsNotNone(m["first_majority_ack_seconds"])
+        self.assertLessEqual(m["first_majority_ack_seconds"], 2.0)
+        self.assertEqual(m["leader_after"], 2)
+        # The writer's latency series is its own: the write that sat on the stopped
+        # leader through SIGCONT is in it, the probe acks are not.
+        self.assertGreaterEqual(m["max_ms"], 1900.0)
+        probe_keys = {r.key for r in wl.side_snapshot()}
+        self.assertTrue(probe_keys and all("stall-probe" in k for k in probe_keys))
+        self.assertFalse(probe_keys & {r.key for r in wl.snapshot()})
 
 
 class TestLeaseCandidateRotation(unittest.TestCase):
@@ -2132,6 +2335,32 @@ class TestFinalPublication(unittest.TestCase):
         rc, rep, out, err = self._run("epipe")
         self.assertEqual((rc, rep["verdict"], rep["exit_code"]), (0, "gate-pass", 0))
         self.assertNotIn("Traceback", err)
+
+    def test_eio_on_final_directory_fsync_withdraws_the_pass(self) -> None:
+        """Astra R4 P1 (Rule 5): `EIO` on the directory fsync AFTER the rename is a
+        failed publication -- the PASS is withdrawn and the run exits non-zero."""
+        rc, rep, out, err = self._run("eio-dirsync")
+        self.assertEqual(rc, 1)
+        self.assertIsNone(rep, "a report whose rename is not durable must be withdrawn")
+        printed = self._stdout_report(out)
+        self.assertEqual((printed["verdict"], printed["exit_code"]), ("fail", 1))
+        self.assertIs(printed["passed"], False)
+        self.assertIs(printed["report_published"], False)
+        self.assertIn("could not publish", printed["error"])
+        self.assertIn("Input/output error", printed["error"])
+        self.assertNotIn("gate-pass", out)
+        self.assertIn("[test-ha-chaos] FAIL", out)
+        self.assertNotIn("[test-ha-chaos] PASS", out)
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_dev_full_stdout_after_commit_keeps_the_committed_exit_code(self) -> None:
+        """Astra R4 P1 (Rule 5): stdout redirected to /dev/full right after the commit
+        (`ENOSPC` on every flush) must not turn the committed exit 0 into 120."""
+        rc, rep, out, err = self._run("devfull")
+        self.assertEqual((rep["verdict"], rep["exit_code"]), ("gate-pass", 0))
+        self.assertEqual(rc, 0, f"exit status contradicts the committed report: {err}")
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("Exception ignored", err)
 
 
 if __name__ == "__main__":

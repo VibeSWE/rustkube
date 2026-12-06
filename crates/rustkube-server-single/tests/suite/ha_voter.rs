@@ -11,7 +11,9 @@
 //!   unacknowledged writes;
 //! * `coordination.k8s.io/v1` Lease fencing on the real store: RV-guarded
 //!   (`?if_mod_rev=`) acquire / renew / takeover, where a deposed or partitioned holder's
-//!   stale-RV renewal is rejected with `409 Conflict`.
+//!   stale-RV renewal is rejected with `409 Conflict`, and a controller write fenced on
+//!   the holder's Lease token (`?fence_key=&fence_mod_rev=`, one atomic `batch_txn`) is
+//!   rejected once the Lease was taken over, even before the new holder wrote the object.
 //!
 //! Partitions use per-direction TCP proxies between voters (each voter's
 //! `--initial-cluster` points at the proxies), so blocking a link is a real dropped
@@ -466,6 +468,23 @@ fn lease_put(c: &Cluster, id: u64, holder: &str, if_mod_rev: u64) -> Option<(u16
     )
 }
 
+/// The object a Lease holder's controller writes under its fencing token.
+const PROTECTED: &str = "chaos/lease-fencing/kube-scheduler";
+
+/// A controller write of [`PROTECTED`] fenced on the writer's Lease token (the Lease
+/// `mod_rev` it holds) and guarded on the object's own `mod_rev` (`0` = create).
+fn fenced_put(
+    c: &Cluster,
+    id: u64,
+    writer: &str,
+    token: u64,
+    if_mod_rev: u64,
+) -> Option<(u16, String)> {
+    let path =
+        format!("/kv/{PROTECTED}?if_mod_rev={if_mod_rev}&fence_key={LEASE}&fence_mod_rev={token}");
+    http(c.client(id), "PUT", &path, writer.as_bytes())
+}
+
 /// The committed revision of a `200` lease write (panics with the answer otherwise).
 fn lease_ok(r: Option<(u16, String)>, what: &str) -> u64 {
     match r {
@@ -608,11 +627,46 @@ fn ha_voters_elect_replicate_and_survive_leader_sigkill() {
         r2,
         "stale-RV renew by the holder",
     );
+    let p1 = lease_ok(
+        fenced_put(&c, leader, "sched-a", r2, 0),
+        "holder's fenced controller write",
+    );
     let r3 = lease_ok(lease_put(&c, leader, "sched-b", r2), "takeover");
     assert_lease_conflict(
         lease_put(&c, leader, "sched-a", r2),
         r3,
         "stale-RV renew by the deposed holder",
+    );
+    // The deposed holder's delayed controller write lands AFTER the takeover and BEFORE
+    // the new holder touched the object (its `if_mod_rev` still matches): the stale Lease
+    // token alone must fence it, atomically, without modifying the object.
+    assert_lease_conflict(
+        fenced_put(&c, leader, "sched-a-delayed", r2, p1),
+        r3,
+        "deposed holder's delayed fenced write",
+    );
+    let (st, body) = http(c.client(leader), "GET", &format!("/kv/{PROTECTED}"), b"").unwrap();
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(json_of(&body)["mod_rev"].as_u64(), Some(p1), "{body}");
+    assert_eq!(json_of(&body)["value"], "sched-a", "{body}");
+    let p2 = lease_ok(
+        fenced_put(&c, leader, "sched-b", r3, p1),
+        "new holder's fenced controller write",
+    );
+    assert!(
+        p2 > p1,
+        "fenced write must advance the object RV: {p1} -> {p2}"
+    );
+    let (st, body) = http(
+        c.client(leader),
+        "PUT",
+        &format!("/kv/{PROTECTED}?fence_key={LEASE}"),
+        b"x",
+    )
+    .unwrap();
+    assert_eq!(
+        st, 400,
+        "fence_key without fence_mod_rev must be rejected: {body}"
     );
     let (st, body) = http(
         c.client(leader),

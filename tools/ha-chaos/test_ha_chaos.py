@@ -42,10 +42,14 @@ the scenarios inject faults:
                    holder and a partitioned holder: two holders NEVER hold
                    overlapping active leases, a takeover only happens after
                    `leaseDurationSeconds` expiry, and the deposed holder's stale-RV
-                   renewal is fenced with `409 Conflict`. After every takeover the new
-                   holder's controller write fenced on its Lease token is accepted and
-                   the deposed holder's delayed fenced write is rejected (`409`)
-                   without touching the protected key.
+                   renewal is fenced with `409 Conflict`. Controller writes are fenced
+                   on the writer's Lease token in ONE atomic store transaction
+                   (`PUT /kv/<obj>?if_mod_rev=<rv>&fence_key=<lease>&fence_mod_rev=<token>`):
+                   after every takeover the deposed holder's delayed write is
+                   delivered BEFORE the new holder touches the protected object (its
+                   object RV still matches) and MUST be rejected (`409`) on the stale
+                   Lease token alone without touching the object; the new holder's
+                   fenced write is accepted afterwards.
 
 Throughout, a status observer asserts there are never two leaders in the same term
 and the sequential writer asserts acknowledged revisions strictly increase
@@ -1043,10 +1047,17 @@ def verify_workload(name: str, wl: Workload) -> None:
               f"{name}: zero successful follower linearizable probes")
 
 
-def verify_stall_progress(name: str, metrics: dict[str, Any]) -> None:
-    check(metrics["writes_in_stall_window"] > 0,
+def verify_stall_progress(name: str, metrics: dict[str, Any], *,
+                          majority_probes: bool = False) -> None:
+    """The quorum made progress during the stall: a write was in flight in the window
+    and one was acknowledged strictly before it ended. With `majority_probes` (the
+    leader-stall, whose sequential writer may sit on the SIGSTOPped leader through
+    SIGCONT) the surviving majority's bounded probe acks inside the window count too;
+    they never enter the writer's latency series."""
+    probes = int(metrics["probe_writes_acked_during_stall"]) if majority_probes else 0
+    check(metrics["writes_in_stall_window"] + probes > 0,
           f"{name}: quorum wrote nothing during the stall")
-    check(metrics["writes_acked_during_stall"] > 0,
+    check(metrics["writes_acked_during_stall"] + probes > 0,
           f"{name}: no write acknowledged strictly before the stall ended")
 
 
@@ -1195,8 +1206,25 @@ class LeaseElector:
         self.conflicts = 0
         self.worker_errors: list[str] = []
         self.paused = threading.Event()
+        # Held around every elector step: `quiesced()` waits out an in-flight renew.
+        self._step_lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    @contextlib.contextmanager
+    def quiesced(self) -> Iterator[None]:
+        """Pauses the candidate and waits out any in-flight step: inside, its Lease
+        state -- and so its fencing token (the held Lease `mod_rev`) -- cannot change,
+        so a controller write prepared and committed inside is never fenced by the
+        holder's OWN renew. The previous `paused` state is restored on exit."""
+        was_paused = self.paused.is_set()
+        self.paused.set()
+        try:
+            with self._step_lock:
+                yield
+        finally:
+            if not was_paused:
+                self.paused.clear()
 
     # -- transport
     def set_ports(self, ports: dict[int, int]) -> None:
@@ -1401,8 +1429,9 @@ class LeaseElector:
     def _guard(self) -> None:
         try:
             while not self._stop.is_set():
-                if not self.paused.is_set():
-                    self.step()
+                with self._step_lock:
+                    if not self.paused.is_set():
+                        self.step()
                 self._stop.wait(self.retry_period)
         except Exception as e:  # noqa: BLE001 - a dead elector fails the gate
             self.worker_errors.append(f"{self.identity}: {type(e).__name__}: {e}")
@@ -1510,9 +1539,11 @@ def verify_lease_fencing(leases: dict[str, list[LeaseElector]], lease_duration: 
 class FencedWrite:
     """A controller write prepared under a Lease fencing token: `token` is the Lease
     `mod_rev` the writer held, `if_mod_rev` the protected object's `mod_rev` it read
-    while holding it (0 = absent). Committed as ONE RV-guarded
-    `PUT /kv/<key>?if_mod_rev=<if_mod_rev>`, so a write prepared under a deposed
-    holder's token is rejected (`409`) once the new holder's fenced write landed."""
+    while holding it (0 = absent). Committed as ONE atomic store transaction
+    `PUT /kv/<key>?if_mod_rev=<if_mod_rev>&fence_key=<lease_key>&fence_mod_rev=<token>`
+    (a compare-only check of the Lease `mod_rev` + the RV-guarded put), so a write
+    prepared under a deposed holder's token is rejected (`409`) as soon as the Lease
+    was taken over -- even while the protected object itself is unchanged."""
 
     lease: str
     identity: str
@@ -1520,6 +1551,12 @@ class FencedWrite:
     token: int
     if_mod_rev: int
     value: str
+    lease_key: str = ""
+
+    def path(self) -> str:
+        lease_key = self.lease_key or LEASE_KEY_PREFIX + self.lease
+        return (f"/kv/{self.key}?if_mod_rev={self.if_mod_rev}"
+                f"&fence_key={lease_key}&fence_mod_rev={self.token}")
 
 
 def _read_definitive(el: LeaseElector, key: str, timeout: float) -> tuple[int, Any]:
@@ -1566,15 +1603,16 @@ def prepare_fenced_write(el: LeaseElector, key: str, payload: str,
           f"token {cur_token} that last wrote {key}")
     value = json.dumps({"lease": el.name, "holder": el.identity, "fencing_token": token,
                         "payload": payload, "nonce": secrets.token_hex(8)}, sort_keys=True)
-    return FencedWrite(el.name, el.identity, key, int(token or 0), cur_rev, value)
+    return FencedWrite(el.name, el.identity, key, int(token or 0), cur_rev, value,
+                       LEASE_KEY_PREFIX + el.name)
 
 
 def commit_fenced_write(el: LeaseElector, fw: FencedWrite, timeout: float = 10.0
                         ) -> tuple[Optional[int], Optional[int]]:
-    """Sends the guarded PUT until definitive: `(200, revision)` or `(409, None)`; on
-    the deadline `(last status or None, None)`. A `409` after an unknown outcome is
+    """Sends the Lease-fenced PUT until definitive: `(200, revision)` or `(409, None)`;
+    on the deadline `(last status or None, None)`. A `409` after an unknown outcome is
     resolved by reading the object back (the value carries a nonce)."""
-    path = f"/kv/{fw.key}?if_mod_rev={fw.if_mod_rev}"
+    path = fw.path()
     deadline = time.monotonic() + timeout
     unknown = False
     while True:
@@ -1707,11 +1745,15 @@ def _stall_metrics(
     t_req = min(t1, t0 + GATE_MIN_STALL_SECONDS)
     lat_req = latencies_between(recs, t0, t_req)
     acked_in = acked_during(recs, t0, t1, exclude_node=exclude_node)
+    # Majority probe acks (leader-stall) are counted on their own: they overlap the
+    # sequential writer in real time and never enter its latency series.
+    probes_in = acked_during(wl.side_snapshot(), t0, t1, exclude_node=exclude_node)
     p95 = percentile(lat, 95.0)
     base = [r.latency_ms for r in recs if r.started + r.latency_ms / 1000.0 < t0]
     near = [(round(r.started - t0, 3), round(r.latency_ms, 1), r.node, r.attempts)
             for r in recs if t0 - 1.0 <= r.started <= t1 + 1.0][:40]
     return {"writes_in_stall_window": len(lat), "writes_acked_during_stall": len(acked_in),
+            "probe_writes_acked_during_stall": len(probes_in),
             "p95_ms": round(p95, 2),
             "required_window_seconds": round(t_req - t0, 3),
             "writes_in_required_window": len(lat_req),
@@ -1853,7 +1895,7 @@ def _stall(ctx: Ctx, name: str, target: str, how: str) -> tuple[Workload, dict[s
     wl, m = run_with_workload(ctx, name, fault)
     check(m["resume_lateness_seconds"] <= MAX_RESUME_LATENESS_SECONDS,
           f"{name}: stall released {m['resume_lateness_seconds']}s after its fixed deadline")
-    verify_stall_progress(name, m)
+    verify_stall_progress(name, m, majority_probes=(how == "sigstop" and target == "leader"))
     moved = m["leader_after"] != m["leader_before"]
     m["leadership_moved"] = moved
     if how == "wal" and target == "leader" and moved and not ctx.args.strict_leader_disk_stall:
@@ -2021,10 +2063,12 @@ def _fenced_stale_renew(name: str, holder: LeaseElector, record: list[dict[str, 
 def fenced_controller_write(ctx: Ctx, el: LeaseElector, phase: str,
                             record: list[dict[str, Any]]) -> tuple[FencedWrite, int]:
     """A controller write by the CURRENT holder under its fencing token: MUST be
-    accepted. The acknowledged value is required to converge on every voter."""
+    accepted. Prepared and committed with the holder quiesced (no renew of its own can
+    move the token in between). The acknowledged value must converge on every voter."""
     key = FENCED_KEY_PREFIX + el.name
-    fw = prepare_fenced_write(el, key, phase)
-    status, rev = commit_fenced_write(el, fw)
+    with el.quiesced():
+        fw = prepare_fenced_write(el, key, phase)
+        status, rev = commit_fenced_write(el, fw)
     record.append({"lease": el.name, "identity": el.identity, "phase": phase,
                    "kind": "holder", "token": fw.token, "if_mod_rev": fw.if_mod_rev,
                    "status": status, "revision": rev})
@@ -2035,23 +2079,49 @@ def fenced_controller_write(ctx: Ctx, el: LeaseElector, phase: str,
     return fw, int(rev or 0)
 
 
+def _lease_mod_rev(el: LeaseElector, timeout: float = 10.0) -> int:
+    status, body = _read_definitive(el, LEASE_KEY_PREFIX + el.name, timeout)
+    rev = body.get("mod_rev") if status == 200 and isinstance(body, dict) else None
+    check(_pos_int(rev), f"lease-fencing: malformed Lease read of {el.name}: {status} {body!r}")
+    return int(rev)
+
+
 def delayed_stale_fenced_write(el: LeaseElector, delayed: FencedWrite, phase: str,
-                               accepted: tuple[FencedWrite, int],
+                               before: tuple[FencedWrite, int],
                                record: list[dict[str, Any]]) -> None:
     """The deposed holder's DELAYED controller write (prepared under its old fencing
-    token before it lost the lease) MUST be rejected with `409` and leave the protected
-    object exactly as the new holder's fenced write left it."""
+    token before it lost the lease) is delivered AFTER the Lease takeover and BEFORE
+    the new holder wrote the protected object: the object's `mod_rev` still equals the
+    write's `if_mod_rev` (`before` = the last accepted fenced write), so ONLY the stale
+    Lease token can reject it. It MUST be rejected with `409` and leave the object
+    exactly as `before` left it."""
+    prev_fw, prev_rev = before
+    lease_rev = _lease_mod_rev(el)
+    cur0 = read_fenced_object(el, delayed.key)
+    check(delayed.token == el.last_held_rev,
+          f"lease-fencing: {phase}: the delayed write of {el.identity} must carry its FINAL "
+          f"Lease token {el.last_held_rev} (got {delayed.token}): only the takeover may "
+          f"make it stale")
+    check(lease_rev != delayed.token,
+          f"lease-fencing: {phase}: the Lease of {el.name} was not taken over before the "
+          f"deposed {el.identity}'s delayed write (mod_rev {lease_rev} == its token)")
+    check(cur0 is not None and cur0[0] == prev_fw.value and cur0[1] == prev_rev
+          and delayed.if_mod_rev == prev_rev,
+          f"lease-fencing: {phase}: the delayed write of {el.identity} must race the new "
+          f"holder's FIRST write (object {cur0}, if_mod_rev {delayed.if_mod_rev}, "
+          f"expected mod_rev {prev_rev})")
     status, _ = commit_fenced_write(el, delayed)
     cur = read_fenced_object(el, delayed.key)
-    new_fw, new_rev = accepted
     record.append({"lease": el.name, "identity": el.identity, "phase": phase,
                    "kind": "stale", "token": delayed.token, "if_mod_rev": delayed.if_mod_rev,
-                   "status": status, "new_holder_token": new_fw.token,
+                   "status": status, "lease_mod_rev_at_delivery": lease_rev,
+                   "object_mod_rev_at_delivery": prev_rev,
                    "mod_rev_after": None if cur is None else cur[1]})
     check(status == 409,
           f"lease-fencing: delayed controller write of deposed {el.identity} on "
-          f"{delayed.key} under stale token {delayed.token} was not fenced with 409: {status}")
-    check(cur is not None and cur[0] == new_fw.value and cur[1] == new_rev,
+          f"{delayed.key} under stale token {delayed.token} (Lease now at {lease_rev}) was "
+          f"not fenced with 409 before the new holder's first write: {status}")
+    check(cur is not None and cur[0] == prev_fw.value and cur[1] == prev_rev,
           f"lease-fencing: the protected object {delayed.key} changed after the deposed "
           f"{el.identity}'s fenced write was rejected: {cur}")
 
@@ -2061,9 +2131,10 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
     no overlapping active leases across normal operation, Raft-leader SIGKILL,
     SIGSTOP stall and partition, a stalled holder and a partitioned holder; takeover
     only after `leaseDurationSeconds`; deposed holders' stale-RV renews fenced (409).
-    After every takeover the NEW holder's fenced controller write (guarded under its
-    Lease fencing token) is accepted and the deposed holder's delayed write, prepared
-    under its old token, is rejected with `409` without touching the protected key."""
+    After every takeover the deposed holder's delayed controller write, prepared under
+    its old Lease token, is delivered BEFORE the new holder's first write (object RV
+    unchanged) and is rejected with `409` on the stale token alone without touching
+    the protected key; the NEW holder's fenced write is accepted afterwards."""
     c = ctx.cluster
     a = ctx.args
     lease_s = float(a.lease_duration_seconds)
@@ -2149,22 +2220,27 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
             t = time.monotonic()
             holder = holder_of(n)
             contender = next(e for e in els if e is not holder)
-            fenced_controller_write(ctx, holder, f"holder-stall/{n}", fenced)
-            delayed = prepare_fenced_write(holder, FENCED_KEY_PREFIX + n,
-                                           f"holder-stall/{n}/delayed")
             holder.paused.set()
             try:
+                # The holder's last controller write, then the write it has in flight
+                # (prepared under the same, FINAL token) when it stalls.
+                with holder.quiesced():
+                    own = fenced_controller_write(ctx, holder, f"holder-stall/{n}", fenced)
+                    delayed = prepare_fenced_write(holder, FENCED_KEY_PREFIX + n,
+                                                   f"holder-stall/{n}/delayed")
                 wait_for(lambda: contender.leading, hold_timeout,
                          f"lease-fencing: {contender.identity} never took {n} over from the "
                          f"stalled {holder.identity}")
+                # The paused holder's in-flight write lands right after the takeover,
+                # before the new holder's first write: only the Lease token fences it.
+                delayed_stale_fenced_write(holder, delayed, f"holder-stall/{n}", own, fenced)
             finally:
                 holder.paused.clear()
             wait_for(lambda: not holder.leading,
                      float(a.lease_renew_deadline_seconds) + 4 * float(a.lease_retry_period_seconds)
                      + 5.0, f"lease-fencing: resumed {holder.identity} never stepped down")
             _fenced_stale_renew(n, holder, stale)
-            accepted = fenced_controller_write(ctx, contender, f"holder-stall/{n}", fenced)
-            delayed_stale_fenced_write(holder, delayed, f"holder-stall/{n}", accepted, fenced)
+            fenced_controller_write(ctx, contender, f"holder-stall/{n}", fenced)
             mark(f"holder-stall/{n}", t, deposed=holder.identity, new_holder=contender.identity)
 
         # A partitioned holder: it reaches only the isolated Raft leader, the contender
@@ -2182,11 +2258,16 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
         wait_for(lambda: holder.leading and (holder.renew_sent_at or 0.0) > t_pin,
                  lease_s * 2, f"lease-fencing: {holder.identity} never renewed {n} via the "
                               f"Raft leader")
-        fenced_controller_write(ctx, holder, "holder-partition", fenced)
-        delayed = prepare_fenced_write(holder, FENCED_KEY_PREFIX + n, "holder-partition/delayed")
         t_iso = time.monotonic()
-        c.isolate(leader, True)
         try:
+            # Its last controller write and the in-flight one (same, FINAL token: no
+            # renew lands before the partition) -- then the partition.
+            with holder.quiesced():
+                own = fenced_controller_write(ctx, holder, "holder-partition", fenced)
+                delayed = prepare_fenced_write(holder, FENCED_KEY_PREFIX + n,
+                                               "holder-partition/delayed")
+                t_iso = time.monotonic()
+                c.isolate(leader, True)
             wait_for(lambda: contender.leading, hold_timeout,
                      f"lease-fencing: {contender.identity} never took {n} over from the "
                      f"partitioned {holder.identity}")
@@ -2200,11 +2281,13 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
             holder.set_ports(ports)
             contender.set_ports(ports)
         c.wait_leader(all_ids)
+        # After heal, the partitioned holder's delayed write reaches the majority before
+        # the new holder's first write: only the Lease token fences it.
+        delayed_stale_fenced_write(holder, delayed, "holder-partition", own, fenced)
         wait_for(lambda: not holder.leading, float(a.lease_renew_deadline_seconds) + 5.0,
                  f"lease-fencing: partitioned {holder.identity} never stepped down")
         _fenced_stale_renew(n, holder, stale)
-        accepted = fenced_controller_write(ctx, contender, "holder-partition", fenced)
-        delayed_stale_fenced_write(holder, delayed, "holder-partition", accepted, fenced)
+        fenced_controller_write(ctx, contender, "holder-partition", fenced)
         mark("holder-partition", t, raft_leader=leader, deposed=holder.identity,
              new_holder=contender.identity, partitioned_holder_unacked_writes=partition_unacked)
     finally:
@@ -2622,7 +2705,10 @@ def publish_report(path: pathlib.Path, text: str,
     """Atomically publishes `text` at `path`: a unique same-directory temp file created
     with `O_CREAT|O_EXCL|O_NOFOLLOW`, fully written and fsynced, then ONE `os.replace`
     (a symlink at `path` is replaced, never followed) and a directory fsync. On any
-    error the temp file is removed and `path` is left untouched.
+    error BEFORE the rename the temp file is removed and `path` is left untouched. A
+    failed directory open / fsync AFTER the rename (e.g. `EIO`) is raised too: the new
+    `path` is then not known to be durable, so the caller must treat the publication
+    as failed and withdraw `path` (`_publication_failed` / `publish_provisional`).
 
     The commit point -- `commit_gate()` (False aborts: temp removed, `path` untouched,
     returns False), `os.replace`, directory fsync -- runs with SIGTERM/SIGINT blocked,
@@ -2660,12 +2746,12 @@ def publish_report(path: pathlib.Path, text: str,
                 return False
             os.replace(tmp, path)
             tmp = None
-            with contextlib.suppress(OSError):
-                dfd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
+            # Never suppressed: a report whose rename is not durable is not published.
+            dfd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
     except BaseException:
         if tmp is not None:
             with contextlib.suppress(OSError):
@@ -2758,25 +2844,49 @@ def publish_final(report: dict[str, Any], args: Optional[argparse.Namespace],
             return int(report["exit_code"])
 
 
-def _stderr(msg: str) -> None:
+def _silence_stream(name: str) -> None:
+    """After a terminal write / flush error on `sys.<name>`, points its file descriptor
+    at /dev/null so the data still buffered in it can never fail the interpreter's
+    final flush (CPython exits with status 120 when flushing stdout / stderr fails at
+    shutdown, contradicting the committed verdict). When the descriptor cannot be
+    redirected the stream object is replaced by a /dev/null stream."""
+    stream = getattr(sys, name, None)
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, stream.fileno())  # type: ignore[union-attr]
+        finally:
+            os.close(devnull)
+        return
+    except (OSError, ValueError, AttributeError):
+        pass
     with contextlib.suppress(OSError, ValueError):
-        print(msg, file=sys.stderr, flush=True)
+        setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))  # noqa: SIM115
+
+
+def _emit(name: str, text: str) -> None:
+    stream = getattr(sys, name, None)
+    if stream is None:
+        return
+    try:
+        stream.write(text)
+        stream.flush()
+    except OSError:  # EPIPE, ENOSPC (/dev/full), EIO, ...
+        _silence_stream(name)
+    except ValueError:  # closed stream: nothing buffered can be flushed later
+        pass
+
+
+def _stderr(msg: str) -> None:
+    _emit("stderr", msg + "\n")
 
 
 def emit_stdout(text: str) -> None:
-    """Writes the final verdict to stdout; a closed pipe (`BrokenPipeError`) never
-    changes the exit code (stdout is redirected to /dev/null so the interpreter's
-    final flush cannot fail with status 120)."""
-    try:
-        sys.stdout.write(text)
-        sys.stdout.flush()
-    except BrokenPipeError:
-        with contextlib.suppress(OSError, ValueError, AttributeError):
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, sys.stdout.fileno())
-            os.close(devnull)
-    except (OSError, ValueError):
-        pass
+    """Writes the final verdict to stdout. ANY terminal write / flush error -- a closed
+    pipe (`EPIPE`), a full device (`ENOSPC`, e.g. /dev/full), `EIO` -- never changes
+    the exit code: stdout is redirected to /dev/null (`_silence_stream`) so the
+    interpreter's final flush cannot fail with status 120 after the commit."""
+    _emit("stdout", text)
 
 
 def status_line(report: dict[str, Any]) -> str:

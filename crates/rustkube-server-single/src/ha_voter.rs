@@ -20,6 +20,7 @@
 //! | `GET /raft/status` | JSON `{id, role, term, leader, commit, applied, revision, voters, wal_stalls}` |
 //! | `PUT /kv/<key>` (body = UTF-8 value) | `200 {"revision"}` only once the write is quorum-durable and applied; `400` on invalid UTF-8; `503 {"error","leader"}` on a follower; `504` when the outcome is unknown |
 //! | `PUT /kv/<key>?if_mod_rev=<n>` | RV-guarded write (`0` = create iff absent, `n > 0` = update iff the key's `mod_rev == n`): `409 {"error","revision","mod_rev"}` when the precondition fails — the fencing primitive behind `coordination.k8s.io/v1` Lease acquire / renew / takeover |
+//! | `PUT /kv/<key>?[if_mod_rev=<n>&]fence_key=<lease>&fence_mod_rev=<t>` | Lease-fenced write: ONE atomic `batch_txn` of a compare-only check (`<lease>` exists with `mod_rev == t`, the holder's fencing token) and the put (with its own optional `if_mod_rev`): `409 {"error","fenced","mod_rev"}` when either precondition fails, so a deposed holder's delayed write is rejected the moment its Lease was taken over, even before the new holder touched `<key>` |
 //! | `GET /kv/<key>[?consistency=serializable]` | linearizable (ReadIndex) by default; `404` when absent |
 //! | `GET /kv?prefix=<p>[&consistency=serializable]` | JSON `{revision, count, items}` of every key under `<p>` at one revision |
 //!
@@ -52,7 +53,10 @@ use rk_raft_store::ha::{
     HaConfig, HaRaftStore, HaStatus, HaStoreConfig, NodeId, ReadConsistency, Role,
 };
 use rk_raft_store::{DirCheckpointOptions, DirCheckpointStore};
-use rk_store_api::{ExpectRev, KvEntry, KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
+use rk_store_api::{
+    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, Revision, StoreError, TxnOutcome,
+    TxnRequest,
+};
 use rk_wal::{
     BlockStore, Geometry, LinuxDirectStore, LinuxStoreConfig, ProbeConfig, SyncChoice, SyncMode,
 };
@@ -812,9 +816,14 @@ async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Full<By
         }
         let key = key.to_owned();
         return match method {
-            Method::PUT => match put_precondition(query.as_deref()) {
-                Ok(expect) => Box::pin(put(&shared, &key, expect, req)).await,
-                Err(m) => bad_request(m),
+            Method::PUT => match (
+                put_precondition(query.as_deref()),
+                put_fence(query.as_deref(), &key),
+            ) {
+                (Ok(expect), Ok(fence)) => {
+                    Box::pin(put(&shared, &key, expect, fence.as_ref(), req)).await
+                }
+                (Err(m), _) | (_, Err(m)) => bad_request(m),
             },
             Method::GET => match consistency(query.as_deref()) {
                 Ok(c) => get(&shared, &key, c).await,
@@ -870,6 +879,89 @@ fn put_precondition(query: Option<&str>) -> Result<ExpectRev, &'static str> {
     }
 }
 
+/// A Lease fencing precondition of a `PUT /kv/<key>`: the write commits only while
+/// `key` exists with exactly `mod_rev` (the writer's Lease token).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PutFence {
+    key: String,
+    mod_rev: Revision,
+}
+
+/// `?fence_key=<lease>&fence_mod_rev=<t>` on `PUT /kv/<key>`: both or neither; `<t>` is a
+/// positive decimal revision and `<lease>` a valid key other than `<key>`.
+fn put_fence(query: Option<&str>, key: &str) -> Result<Option<PutFence>, &'static str> {
+    const BAD: &str =
+        "fence_key and fence_mod_rev (a positive decimal revision) must be given together";
+    let (fence_key, raw) = match (
+        query_param(query, "fence_key"),
+        query_param(query, "fence_mod_rev"),
+    ) {
+        (None, None) => return Ok(None),
+        (Some(k), Some(raw)) => (k, raw),
+        _ => return Err(BAD),
+    };
+    if !valid_key(fence_key) {
+        return Err("invalid fence_key");
+    }
+    if fence_key == key {
+        return Err("fence_key must differ from the written key");
+    }
+    if raw.is_empty() || raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BAD);
+    }
+    match raw.parse::<u64>() {
+        Ok(n) if n > 0 && n <= Revision::MAX.get() => Ok(Some(PutFence {
+            key: fence_key.to_owned(),
+            mod_rev: Revision(n),
+        })),
+        _ => Err(BAD),
+    }
+}
+
+/// The atomic Lease-fenced write: a compare-only check of the fence key's `mod_rev`
+/// and the put, evaluated against ONE pre-batch snapshot of the leader's tentative
+/// state (the fence check is first, so a `409`'s `mod_rev` is the fence key's live
+/// `mod_rev` whenever the token is stale).
+fn fenced_put_request(
+    key: &str,
+    expect: ExpectRev,
+    fence: &PutFence,
+    body: Bytes,
+) -> BatchTxnRequest {
+    BatchTxnRequest::new(vec![
+        BatchOp::check(
+            Bytes::copy_from_slice(fence.key.as_bytes()),
+            ExpectRev::Exact(fence.mod_rev),
+        ),
+        BatchOp::put(Bytes::copy_from_slice(key.as_bytes()), body).with_expect(expect),
+    ])
+}
+
+async fn fenced_put(shared: &Shared, req: BatchTxnRequest) -> Response<Full<Bytes>> {
+    let fut = shared.store.batch_txn(req);
+    match tokio::time::timeout(shared.write_timeout, fut).await {
+        Err(_elapsed) => reply(
+            StatusCode::GATEWAY_TIMEOUT,
+            &json!({"error": "write deadline exceeded (outcome unknown)",
+                   "leader": shared.store.leader_hint()}),
+        ),
+        Ok(Ok(r)) if r.mutated => reply(
+            StatusCode::OK,
+            &json!({"revision": r.rev.get(), "node": shared.store.id()}),
+        ),
+        Ok(Ok(r)) => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({"error": "fenced write committed no mutation", "revision": r.rev.get()}),
+        ),
+        Ok(Err(StoreError::Conflict { current })) => reply(
+            StatusCode::CONFLICT,
+            &json!({"error": "conflict", "fenced": true,
+                   "mod_rev": current.map(Revision::get)}),
+        ),
+        Ok(Err(e)) => store_err(shared, &e),
+    }
+}
+
 fn validate_utf8_value(body: &[u8]) -> Result<&str, &'static str> {
     core::str::from_utf8(body).map_err(|_err| "value must be valid UTF-8")
 }
@@ -878,6 +970,7 @@ async fn put(
     shared: &Shared,
     key: &str,
     expect: ExpectRev,
+    fence: Option<&PutFence>,
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     let body = match Limited::new(req.into_body(), MAX_VALUE_BYTES)
@@ -894,6 +987,13 @@ async fn put(
     };
     if let Err(msg) = validate_utf8_value(&body) {
         return bad_request(msg);
+    }
+    if let Some(fence) = fence {
+        return Box::pin(fenced_put(
+            shared,
+            fenced_put_request(key, expect, fence, body),
+        ))
+        .await;
     }
     let mut txn = TxnRequest::put(Bytes::copy_from_slice(key.as_bytes()), body);
     txn.expect = expect;
@@ -1149,6 +1249,52 @@ mod tests {
         ] {
             assert!(put_precondition(Some(bad)).is_err(), "{bad:?} accepted");
         }
+    }
+
+    #[test]
+    fn put_fence_parses_lease_token_and_builds_one_atomic_batch() {
+        let key = "chaos/lease-fencing/kube-scheduler";
+        assert_eq!(put_fence(None, key), Ok(None));
+        assert_eq!(put_fence(Some("if_mod_rev=3"), key), Ok(None));
+        let fence = PutFence {
+            key: "leases/kube-system/kube-scheduler".to_owned(),
+            mod_rev: Revision(7),
+        };
+        assert_eq!(
+            put_fence(
+                Some("if_mod_rev=3&fence_key=leases/kube-system/kube-scheduler&fence_mod_rev=7"),
+                key,
+            ),
+            Ok(Some(fence.clone()))
+        );
+        for bad in [
+            "fence_key=leases/x",
+            "fence_mod_rev=7",
+            "fence_key=leases/x&fence_mod_rev=0",
+            "fence_key=leases/x&fence_mod_rev=",
+            "fence_key=leases/x&fence_mod_rev=-1",
+            "fence_key=leases/x&fence_mod_rev=7x",
+            "fence_key=leases/x&fence_mod_rev=99999999999999999999999",
+            "fence_key=a%20b&fence_mod_rev=7",
+            "fence_key=&fence_mod_rev=7",
+            "fence_key=chaos/lease-fencing/kube-scheduler&fence_mod_rev=7",
+        ] {
+            assert!(put_fence(Some(bad), key).is_err(), "{bad:?} accepted");
+        }
+        let req = fenced_put_request(key, ExpectRev::Exact(Revision(3)), &fence, Bytes::from("v"));
+        assert_eq!(req.expect_head, None);
+        assert_eq!(
+            req.ops,
+            vec![
+                BatchOp::check(
+                    Bytes::from("leases/kube-system/kube-scheduler"),
+                    ExpectRev::Exact(Revision(7)),
+                ),
+                BatchOp::put(Bytes::from(key), Bytes::from("v"))
+                    .with_expect(ExpectRev::Exact(Revision(3))),
+            ]
+        );
+        assert_eq!(req.check_positions(), vec![0]);
     }
 
     #[test]
