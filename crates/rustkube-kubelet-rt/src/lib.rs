@@ -1644,7 +1644,52 @@ impl Inner {
     fn remove_container(&self, id: ContainerId) -> Result<()> {
         let r = self.call(REQUEST_TIMEOUT, |c| c.remove_container(id));
         tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("remove container", &e))?;
-        self.release_rootfs(&id)
+        // Resolve the owner BEFORE releasing (the marker goes with the dir).
+        let owner = self.rootfs_owner(&id);
+        self.release_rootfs(&id)?;
+        self.untrack_rootfs(&id, owner.as_ref())
+    }
+
+    /// Owning pod of a container's rootfs: its readable
+    /// [`ROOTFS_POD_MARKER`], else the [`ROOTFS_OWNER_INDEX`] entry (the
+    /// marker is gone once an earlier release removed the directory).
+    fn rootfs_owner(&self, id: &ContainerId) -> Option<PodUid> {
+        let marker = self.container_dir(id).join(ROOTFS_POD_MARKER);
+        if let Some(pod) = std::fs::read_to_string(marker)
+            .ok()
+            .and_then(|s| PodUid::new(s.trim()))
+        {
+            return Some(pod);
+        }
+        let owners = self.indexed_owners().ok()?;
+        owners
+            .get(id.as_str())
+            .and_then(|p| PodUid::new(p.as_str()))
+    }
+
+    /// Unlinks a released container's [`ROOTFS_OWNER_INDEX`] entry so a
+    /// crash-looping pod does not accumulate one index inode per attempt
+    /// until sandbox teardown. Only once the rootfs directory is confirmed
+    /// gone (the index is the fail-closed attribution of a surviving
+    /// rootfs); an already-missing entry is fine (idempotent).
+    ///
+    /// # Errors
+    /// The index entry exists but cannot be removed.
+    fn untrack_rootfs(&self, id: &ContainerId, owner: Option<&PodUid>) -> Result<()> {
+        let Some(pod) = owner else {
+            return Ok(());
+        };
+        let gone = matches!(
+            std::fs::symlink_metadata(self.container_dir(id)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        );
+        if !gone {
+            // Rootfs still present (or unknowable): keep its attribution.
+            return Ok(());
+        }
+        let r = std::fs::remove_file(self.owner_index_dir(pod).join(id.as_str()));
+        tolerate(r, io::ErrorKind::NotFound)
+            .map_err(|e| rt_err("remove rootfs owner index entry", &e))
     }
 
     fn remove_sandbox(&self, uid: &PodUid) -> Result<()> {
@@ -3433,5 +3478,103 @@ mod tests {
             rk_kubelet::runtime::SeccompProfile::Localhost("profiles/audit.json".to_owned());
         let err_local = container_spec(&ctr).unwrap_err();
         assert_eq!(err_local.kind(), ErrorKind::Unsupported, "{err_local}");
+    }
+
+    /// R4 P1-2 regression: an ordinary `remove_container` (crash-loop
+    /// restart; the sandbox stays alive) unlinks the container's
+    /// [`ROOTFS_OWNER_INDEX`] entry together with its rootfs, so the index
+    /// never accumulates one inode per attempt until sandbox teardown. A
+    /// retry whose rootfs is already gone (marker lost) still finds and
+    /// unlinks the stale entry through the index; the live sibling's entry
+    /// is untouched.
+    #[tokio::test]
+    async fn remove_container_unlinks_owner_index_entry_while_sandbox_lives() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        use rustkube_rt::api::{Frame, Request, Response};
+
+        let dir =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-untrack-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("rt.sock");
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socket");
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).expect("addr")).expect("bind");
+        rustix::net::listen(&listener, 8).expect("listen");
+        // Minimal rustkube-rt: acknowledges every `RemoveContainer` on the
+        // pooled connection; anything else ends the session.
+        let server = std::thread::spawn(move || {
+            let conn = rustix::net::accept(&listener).expect("accept");
+            let (mut buf, mut out, mut removed) = (Vec::new(), Vec::new(), 0usize);
+            while let Ok(Some((n, _fds))) = rustkube_rt::transport::recv_frame(&conn, &mut buf) {
+                let frame = rustkube_rt::api::decode_frame(buf.get(..n).unwrap_or_default());
+                let Ok(Frame::Request {
+                    req_id,
+                    req: Request::RemoveContainer(_),
+                }) = frame
+                else {
+                    break;
+                };
+                removed += 1;
+                let resp = Frame::Response {
+                    req_id,
+                    resp: Response::Ok,
+                };
+                assert!(rustkube_rt::api::encode_frame(&mut out, &resp));
+                rustkube_rt::transport::send_frame(&conn, &out, &[]).expect("send");
+            }
+            removed
+        });
+
+        let state = dir.join("state");
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: sock,
+            state_dir: state,
+            ..RtRuntimeConfig::default()
+        });
+        let pod = PodUid::new("pod-crashloop").expect("uid");
+        let idx = rt.inner.owner_index_dir(&pod);
+        let live = ContainerId::new("kc-live").expect("id");
+        rt.inner.track_rootfs(&live, &pod).expect("track live");
+        for attempt in 0..3 {
+            let id = ContainerId::new(&format!("kc-{attempt}")).expect("id");
+            rt.inner.track_rootfs(&id, &pod).expect("track");
+            std::fs::create_dir_all(rt.inner.container_dir(&id).join("upper/etc")).expect("mkdir");
+            assert!(idx.join(id.as_str()).is_file());
+            rt.remove_container(id.as_str()).await.expect("remove");
+            assert!(!rt.inner.container_dir(&id).exists(), "rootfs released");
+            assert!(
+                !idx.join(id.as_str()).exists(),
+                "attempt {attempt}: owner index entry must go with the container"
+            );
+        }
+        // A previous release removed the rootfs (and its marker) but not the
+        // index entry: the retry still unlinks it via the index.
+        let stale = ContainerId::new("kc-stale").expect("id");
+        std::fs::write(idx.join(stale.as_str()), b"").expect("stale index entry");
+        rt.remove_container(stale.as_str())
+            .await
+            .expect("idempotent remove");
+        assert!(!idx.join(stale.as_str()).exists());
+        // Only the live sibling remains attributed; its rootfs is untouched.
+        let left: Vec<String> = std::fs::read_dir(&idx)
+            .expect("index dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["kc-live".to_owned()]);
+        assert!(
+            rt.inner
+                .container_dir(&live)
+                .join(ROOTFS_POD_MARKER)
+                .is_file()
+        );
+        drop(rt);
+        assert_eq!(server.join().expect("server"), 4);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

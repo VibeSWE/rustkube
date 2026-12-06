@@ -37,7 +37,6 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 use rustix::fs::{FlockOperation, Mode, OFlags, StatVfsMountFlags};
 use rustix::mount::{
@@ -1333,44 +1332,69 @@ pub fn build_image_from_layers(state_dir: &Path, layers: &[PathBuf]) -> io::Resu
 
 /// Result of scanning `<state_dir>/containers/*` for ComposeFS users.
 struct LiveComposeFs {
-    /// Image digests pinned by post-R3 containers' `composefs-image` markers.
+    /// Image digests pinned by post-R3 containers' `composefs-image` markers
+    /// plus the images legacy (pre-R3, marker-less) containers are proven
+    /// to have mounted (their `erofs` mount source).
     images: HashSet<String>,
-    /// Upper bound on the creation time of every legacy (pre-R3) ComposeFS
-    /// container that lacks a `composefs-image` marker: such a container can
-    /// only be mounting an image (and blobs) that existed when it was set up,
-    /// i.e. an artifact with `mtime <= legacy_cutoff`. `None` = no legacy
-    /// container is running.
-    legacy_cutoff: Option<SystemTime>,
+    /// A legacy ComposeFS container exists whose image cannot be identified
+    /// from its actual EROFS mount: it may reference ANY image/blob, so
+    /// nothing may be reclaimed. Wall-clock `mtime` is never used to bound
+    /// what it may reference (a backward clock step would make a live image
+    /// look newer than the container that mounts it).
+    unpinned_legacy: bool,
 }
 
-/// Newest of the container dir / `rootfs-backend` marker / `work` dir mtimes
-/// of a legacy container: all are written after its EROFS image was built
-/// and mounted, so every artifact that container can reference is at least
-/// that old. `None` when no timestamp is readable (caller stays conservative).
-fn legacy_container_cutoff(cdir: &Path) -> Option<SystemTime> {
-    let mut newest: Option<SystemTime> = None;
-    for p in [
-        cdir.to_path_buf(),
-        cdir.join(ROOTFS_BACKEND_MARKER),
-        cdir.join("work"),
-    ] {
-        if let Ok(t) = std::fs::symlink_metadata(&p).and_then(|m| m.modified()) {
-            newest = Some(newest.map_or(t, |n| n.max(t)));
-        }
+/// `<hex>` of the ComposeFS image backing mount `id` in raw
+/// `/proc/self/mountinfo` bytes: an `erofs` mount whose source is
+/// `.../<sha256 hex>.erofs`. `None` for any other mount, or a missing /
+/// unparsable entry.
+///
+/// Line format: `id parent maj:min root mountpoint opts [optional...] -
+/// fstype source superopts` (the final source component is a plain
+/// `<hex>.erofs`, never octal-escaped).
+fn erofs_image_hex_from_mountinfo(info: &[u8], id: u64) -> Option<String> {
+    let id = id.to_string();
+    let line = info
+        .split(|&b| b == b'\n')
+        .find(|line| line.split(|&b| b == b' ').next() == Some(id.as_bytes()))?;
+    let mut tail = line
+        .split(|&b| b == b' ')
+        .skip(6)
+        .skip_while(|field| *field != b"-");
+    let _separator = tail.next()?;
+    if tail.next()? != b"erofs" {
+        return None;
     }
-    newest
+    let name = tail.next()?.rsplit(|&b| b == b'/').next()?;
+    let hex = std::str::from_utf8(name).ok()?.strip_suffix(".erofs")?;
+    is_sha256_hex(hex).then(|| hex.to_owned())
+}
+
+/// The image a legacy container actually has mounted at `<cdir>/erofs`
+/// (resolved through its mount ID, never through timestamps). `None` when
+/// it is not an active EROFS mount or its source cannot be read.
+fn legacy_mounted_image(cdir: &Path) -> Option<String> {
+    let erofs_dir = cdir.join("erofs");
+    if !is_mount_point(&erofs_dir) {
+        return None;
+    }
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(erofs_dir.as_path(), flags, Mode::empty()).ok()?;
+    let id = rk_mount::mount_id(&fd).ok()?;
+    let info = std::fs::read("/proc/self/mountinfo").ok()?;
+    erofs_image_hex_from_mountinfo(&info, id)
 }
 
 /// Scans `<state_dir>/containers/*` to collect live ComposeFS EROFS image
-/// digests plus the legacy (pre-R3, marker-less) container cutoff. Returns
-/// `Ok(None)` when the scan cannot be trusted at all (unreadable entry or
-/// marker, malformed marker, legacy container without readable timestamps):
-/// the caller then reclaims nothing.
+/// digests and whether an unidentifiable legacy (pre-R3, marker-less)
+/// container exists. Returns `Ok(None)` when the scan cannot be trusted at
+/// all (unreadable entry or marker, malformed marker): the caller then
+/// reclaims nothing.
 fn scan_live_composefs_images(state_dir: &Path) -> io::Result<Option<LiveComposeFs>> {
     let containers_dir = state_dir.join("containers");
     let mut out = LiveComposeFs {
         images: HashSet::new(),
-        legacy_cutoff: None,
+        unpinned_legacy: false,
     };
     let entries = match std::fs::read_dir(&containers_dir) {
         Ok(it) => it,
@@ -1399,10 +1423,12 @@ fn scan_live_composefs_images(state_dir: &Path) -> io::Result<Option<LiveCompose
                     .is_ok_and(|s| s.trim() == BACKEND_LABEL_COMPOSEFS)
                     || is_mount_point(&cdir.join("erofs"));
                 if is_legacy_cfs {
-                    let Some(t) = legacy_container_cutoff(&cdir) else {
-                        return Ok(None);
-                    };
-                    out.legacy_cutoff = Some(out.legacy_cutoff.map_or(t, |c| c.max(t)));
+                    match legacy_mounted_image(&cdir) {
+                        Some(hex) => {
+                            out.images.insert(hex);
+                        }
+                        None => out.unpinned_legacy = true,
+                    }
                 }
             }
             Err(_) => return Ok(None),
@@ -1411,103 +1437,25 @@ fn scan_live_composefs_images(state_dir: &Path) -> io::Result<Option<LiveCompose
     Ok(Some(out))
 }
 
-/// Modification time of image `hex` (its `.erofs`, else its `.blobs`).
-fn image_mtime(images_dir: &Path, hex: &str) -> Option<SystemTime> {
-    ["erofs", "blobs"].iter().find_map(|ext| {
-        std::fs::symlink_metadata(images_dir.join(format!("{hex}.{ext}")))
-            .and_then(|m| m.modified())
-            .ok()
-    })
-}
-
-/// `true` when `t` (unknown = `None`) is not provably newer than `cutoff`.
-fn not_newer_than(t: Option<SystemTime>, cutoff: SystemTime) -> bool {
-    t.is_none_or(|t| t <= cutoff)
-}
-
-/// Images to keep: every marker-pinned image, plus — while a legacy
-/// container runs — every image that may predate it (`mtime <= cutoff`, or
-/// unknown). `None` if the images dir cannot be listed while a legacy
-/// container runs (its image cannot be identified: keep everything).
-fn retained_images(images_dir: &Path, live: &LiveComposeFs) -> Option<HashSet<String>> {
-    let mut retained = live.images.clone();
-    let Some(cutoff) = live.legacy_cutoff else {
-        return Some(retained);
-    };
-    let entries = match std::fs::read_dir(images_dir) {
-        Ok(it) => it,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(retained),
-        Err(_) => return None,
-    };
-    for ent in entries {
-        let Ok(ent) = ent else {
-            return None;
-        };
-        let name = ent.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(hex) = name
-            .strip_suffix(".erofs")
-            .or_else(|| name.strip_suffix(".blobs"))
-            .filter(|h| is_sha256_hex(h))
-        else {
-            continue;
-        };
-        if not_newer_than(image_mtime(images_dir, hex), cutoff) {
-            retained.insert(hex.to_owned());
-        }
-    }
-    Some(retained)
-}
-
-/// Blob references of the retained images.
-struct LiveObjects {
-    objects: HashSet<String>,
-    /// A marker-pinned (post-R3) image has no readable manifest: no blob may
-    /// be deleted.
-    conservative: bool,
-    /// A legacy-protected image has no manifest (built before R3): its blob
-    /// set is unknown, so only blobs provably created AFTER the legacy
-    /// cutoff (which no legacy image can reference) may be deleted.
-    legacy_unmanifested: bool,
-}
-
-fn collect_live_objects(
-    images_dir: &Path,
-    live: &LiveComposeFs,
-    retained: &HashSet<String>,
-) -> LiveObjects {
-    let mut out = LiveObjects {
-        objects: HashSet::new(),
-        conservative: false,
-        legacy_unmanifested: false,
-    };
-    for hex in retained {
-        let blobs_path = images_dir.join(format!("{hex}.blobs"));
-        match std::fs::read_to_string(&blobs_path) {
-            Ok(text) => {
-                for line in text.lines() {
-                    let h = line.trim();
-                    if is_sha256_hex(h) {
-                        out.objects.insert(h.to_owned());
-                    }
-                }
+/// Blob references of the live images; `None` when a live image has no
+/// readable manifest (pre-R3 image or I/O error): its blob set is unknown,
+/// so no blob may be deleted.
+fn collect_live_objects(images_dir: &Path, live: &LiveComposeFs) -> Option<HashSet<String>> {
+    let mut objects = HashSet::new();
+    for hex in &live.images {
+        let text = std::fs::read_to_string(images_dir.join(format!("{hex}.blobs"))).ok()?;
+        for line in text.lines() {
+            let h = line.trim();
+            if is_sha256_hex(h) {
+                objects.insert(h.to_owned());
             }
-            Err(_) if live.images.contains(hex) => out.conservative = true,
-            Err(_) => out.legacy_unmanifested = true,
         }
     }
-    out
+    Some(objects)
 }
 
-/// Deletes object files not in `live_objects`; with `keep_not_newer_than`,
-/// also keeps every object whose mtime is not provably newer than it.
-fn sweep_unused_objects(
-    objects_dir: &Path,
-    live_objects: &HashSet<String>,
-    keep_not_newer_than: Option<SystemTime>,
-) -> usize {
+/// Deletes object files not in `live_objects`.
+fn sweep_unused_objects(objects_dir: &Path, live_objects: &HashSet<String>) -> usize {
     let Ok(buckets) = std::fs::read_dir(objects_dir) else {
         return 0;
     };
@@ -1528,15 +1476,7 @@ fn sweep_unused_objects(
                 remaining += 1;
                 continue;
             };
-            let legacy_aged = keep_not_newer_than.is_some_and(|cutoff| {
-                not_newer_than(
-                    std::fs::symlink_metadata(&fpath)
-                        .and_then(|m| m.modified())
-                        .ok(),
-                    cutoff,
-                )
-            });
-            if name_str.starts_with(".tmp-") || live_objects.contains(name_str) || legacy_aged {
+            if name_str.starts_with(".tmp-") || live_objects.contains(name_str) {
                 remaining += 1;
                 continue;
             }
@@ -1557,14 +1497,14 @@ fn sweep_unused_objects(
 /// object files under `<state_dir>/{images,objects}` that no running
 /// container can reference.
 ///
-/// Post-R3 containers pin their image by `composefs-image` marker. A legacy
-/// pre-R3 ComposeFS container (no marker) no longer freezes GC: it can only
-/// be mounting an image — and blobs — that already existed when it was set
-/// up, so every image/blob not newer than the newest legacy container's
-/// setup time is preserved (plus every blob listed by a retained image's
-/// manifest), while images created afterwards and referenced by no marker
-/// (retired short-lived post-R3 pods), and blobs referenced only by them,
-/// are reclaimed.
+/// Post-R3 containers pin their image by `composefs-image` marker; a legacy
+/// pre-R3 ComposeFS container (no marker) pins the image its `erofs` mount
+/// actually uses (mount ID → `/proc/self/mountinfo` source). While any
+/// legacy container's image cannot be identified that way, GC reclaims
+/// nothing — wall-clock `mtime` cutoffs are never trusted to decide what
+/// it may reference. A live image without a `.blobs` manifest keeps every
+/// blob (its references are unknown); images referenced by no live
+/// container are always reclaimed.
 ///
 /// Serialized against concurrent [`mount_rootfs`] builds via an exclusive
 /// `flock` on `<state_dir>/.composefs-gc.lock`. Returns the number of files
@@ -1578,11 +1518,11 @@ pub fn gc_unused_artifacts(state_dir: &Path) -> io::Result<usize> {
     let Some(live) = scan_live_composefs_images(state_dir)? else {
         return Ok(0);
     };
-    let images_dir = state_dir.join("images");
-    let Some(retained) = retained_images(&images_dir, &live) else {
+    if live.unpinned_legacy {
         return Ok(0);
-    };
-    let objs = collect_live_objects(&images_dir, &live, &retained);
+    }
+    let images_dir = state_dir.join("images");
+    let objs = collect_live_objects(&images_dir, &live);
     let mut removed = 0usize;
     if let Ok(entries) = std::fs::read_dir(&images_dir) {
         for ent in entries.flatten() {
@@ -1599,18 +1539,13 @@ pub fn gc_unused_artifacts(state_dir: &Path) -> io::Result<usize> {
             let Some(hex) = hex.filter(|h| is_sha256_hex(h)) else {
                 continue;
             };
-            if !retained.contains(hex) && std::fs::remove_file(&path).is_ok() {
+            if !live.images.contains(hex) && std::fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }
     }
-    if !objs.conservative {
-        let keep_aged = if objs.legacy_unmanifested {
-            live.legacy_cutoff
-        } else {
-            None
-        };
-        removed += sweep_unused_objects(&state_dir.join("objects"), &objs.objects, keep_aged);
+    if let Some(objects) = objs {
+        removed += sweep_unused_objects(&state_dir.join("objects"), &objects);
     }
     Ok(removed)
 }
@@ -2836,16 +2771,18 @@ mod tests {
         state.join("objects").join(hex.get(..2).unwrap()).join(&hex)
     }
 
-    /// R3 blocker 7 regression: a still-running pre-R3 ComposeFS container
-    /// (no `composefs-image` marker, image without `.blobs` manifest) keeps
-    /// its image and every blob it may reference, while EROFS images of
-    /// retired post-R3 short-lived pods and their unique blobs ARE reclaimed
-    /// — one long-lived upgraded pod no longer pins all cache growth.
+    /// R4 blocker 3 regression: a backward wall-clock step between building
+    /// an image and setting up the pre-R3 (marker-less) container that
+    /// mounts it leaves the live image's `mtime` AFTER the container's
+    /// timestamps. GC must never use `mtime` to decide what such a container
+    /// may reference: while its image cannot be identified from its actual
+    /// mount, every image and blob is retained — including ones that look
+    /// "newer" than the container. Once it is gone, GC reclaims normally.
     #[test]
-    fn composefs_gc_reclaims_retired_post_r3_images_beside_running_legacy_container() {
+    fn composefs_gc_keeps_everything_for_unpinned_legacy_container_despite_clock_jump() {
         use std::time::{Duration, SystemTime};
 
-        let root = scratch("composefs-gc-legacy");
+        let root = scratch("composefs-gc-clock-jump");
         let state = root.join("state");
         let mk_layer = |name: &str, file: &str, content: &[u8]| {
             let l = root.join(name);
@@ -2863,21 +2800,24 @@ mod tests {
         let l_live = mk_layer("l-live", "live.bin", &only_live);
 
         let now = SystemTime::now();
-        let t_image = now - Duration::from_secs(3600);
-        let t_legacy_ctr = now - Duration::from_secs(1800);
+        // The clock stepped back one hour after the image was built: the
+        // image (and its blobs) carry the pre-step time, the container the
+        // post-step time.
+        let t_image = now + Duration::from_secs(3600);
+        let t_legacy_ctr = now;
 
-        // 1. Pre-R3 image: built long ago, never got a `.blobs` manifest.
+        // 1. Pre-R3 image (no `.blobs` manifest), built before the step.
         let img_legacy = build_image_from_layers(&state, &[l_legacy, l_shared.clone()]).unwrap();
         let hex_legacy = image_hex_of(&img_legacy).unwrap().to_owned();
-        let legacy_blobs = state.join("images").join(format!("{hex_legacy}.blobs"));
-        std::fs::remove_file(&legacy_blobs).unwrap();
+        std::fs::remove_file(state.join("images").join(format!("{hex_legacy}.blobs"))).unwrap();
         set_mtime(&img_legacy, t_image);
         for c in [&shared[..], &only_legacy[..]] {
             set_mtime(&object_path(&state, c), t_image);
         }
 
-        // 2. The running pre-R3 container mounting it: composefs backend
-        //    marker, no `composefs-image` marker, set up after the image.
+        // 2. The running pre-R3 container: composefs backend marker, no
+        //    `composefs-image` marker, no identifiable EROFS mount, set up
+        //    "before" its image according to the stepped-back clock.
         let ctr_legacy = state.join("containers/ctr-legacy");
         std::fs::create_dir_all(ctr_legacy.join("work")).unwrap();
         std::fs::write(
@@ -2893,9 +2833,13 @@ mod tests {
         ] {
             set_mtime(&p, t_legacy_ctr);
         }
+        assert!(
+            std::fs::metadata(&img_legacy).unwrap().modified().unwrap()
+                > std::fs::metadata(&ctr_legacy).unwrap().modified().unwrap(),
+            "the live image looks newer than the container mounting it"
+        );
 
-        // 3. After the upgrade: a retired short-lived post-R3 pod's image
-        //    (shares a blob with the legacy image) and a live post-R3 pod.
+        // 3. A retired post-R3 image and a live marker-pinned post-R3 pod.
         let img_retired = build_image_from_layers(&state, &[l_retired, l_shared.clone()]).unwrap();
         let hex_retired = image_hex_of(&img_retired).unwrap().to_owned();
         let img_live = build_image_from_layers(&state, &[l_live, l_shared]).unwrap();
@@ -2903,59 +2847,72 @@ mod tests {
         let ctr_live = state.join("containers/ctr-live");
         std::fs::create_dir_all(&ctr_live).unwrap();
         std::fs::write(ctr_live.join(COMPOSEFS_IMAGE_MARKER), &hex_live).unwrap();
-        // The shared blob keeps its original (pre-upgrade) creation time.
-        assert!(
-            std::fs::metadata(object_path(&state, &shared))
-                .unwrap()
-                .modified()
-                .unwrap()
-                <= t_legacy_ctr
-        );
 
+        // Unidentifiable legacy container: nothing is reclaimed.
+        assert_eq!(gc_unused_artifacts(&state).unwrap(), 0);
+        for img in [&img_legacy, &img_retired, &img_live] {
+            assert!(img.exists(), "{} must survive GC", img.display());
+        }
+        for c in [
+            &shared[..],
+            &only_legacy[..],
+            &only_retired[..],
+            &only_live[..],
+        ] {
+            assert!(object_path(&state, c).exists(), "every blob kept");
+        }
+
+        // The legacy container is gone: retired + legacy images and their
+        // unique blobs are reclaimed; the live pod keeps its image + blobs.
+        std::fs::remove_dir_all(&ctr_legacy).unwrap();
         let removed = gc_unused_artifacts(&state).unwrap();
-        assert!(
-            removed >= 3,
-            "retired .erofs + .blobs + unique blob must be reclaimed, got {removed}"
-        );
-        // (1) The running pre-R3 container's image and blobs are untouched.
-        assert!(img_legacy.exists(), "legacy image must survive GC");
-        assert!(
-            object_path(&state, &only_legacy).exists(),
-            "legacy-only blob kept"
-        );
-        assert!(
-            object_path(&state, &shared).exists(),
-            "blob shared with legacy kept"
-        );
-        // Live post-R3 pod keeps its image and blobs.
-        assert!(img_live.exists());
-        assert!(
-            state
-                .join("images")
-                .join(format!("{hex_live}.blobs"))
-                .exists()
-        );
-        assert!(object_path(&state, &only_live).exists());
-        // (2) The retired post-R3 image, its manifest and its unique blob are
-        //     reclaimed even though the legacy container is still running.
-        assert!(
-            !img_retired.exists(),
-            "retired post-R3 EROFS image reclaimed"
-        );
+        assert!(removed >= 5, "legacy/retired images + blobs, got {removed}");
+        assert!(!img_legacy.exists() && !img_retired.exists());
         assert!(
             !state
                 .join("images")
                 .join(format!("{hex_retired}.blobs"))
-                .exists(),
-            "retired post-R3 manifest reclaimed"
+                .exists()
         );
-        assert!(
-            !object_path(&state, &only_retired).exists(),
-            "blob referenced only by the retired image reclaimed"
-        );
-
-        // Idempotent: a second pass removes nothing more.
+        assert!(!object_path(&state, &only_legacy).exists());
+        assert!(!object_path(&state, &only_retired).exists());
+        assert!(img_live.exists());
+        assert!(object_path(&state, &only_live).exists());
+        assert!(object_path(&state, &shared).exists());
         assert_eq!(gc_unused_artifacts(&state).unwrap(), 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A legacy container's image is identified from the mount it actually
+    /// has (mount ID → `/proc/self/mountinfo` source), never from mtimes.
+    #[test]
+    fn erofs_mount_source_identifies_legacy_image() {
+        let hex = "ab".repeat(32);
+        let info = format!(
+            "21 1 0:20 / / rw shared:1 - ext4 /dev/sda1 rw\n\
+             97 21 0:51 / /var/lib/rk/containers/c1/erofs ro,relatime shared:9 - erofs \
+             /var/lib/rk/images/{hex}.erofs ro,user_xattr\n\
+             98 21 0:52 / /var/lib/rk/containers/c2/erofs ro - erofs /var/lib/rk/images/x.erofs ro\n\
+             99 21 0:53 / /var/lib/rk/containers/c3/merged rw - overlay overlay rw\n"
+        );
+        let info = info.as_bytes();
+        assert_eq!(erofs_image_hex_from_mountinfo(info, 97), Some(hex));
+        assert_eq!(
+            erofs_image_hex_from_mountinfo(info, 98),
+            None,
+            "not a digest"
+        );
+        assert_eq!(erofs_image_hex_from_mountinfo(info, 99), None, "not erofs");
+        assert_eq!(erofs_image_hex_from_mountinfo(info, 21), None, "not erofs");
+        assert_eq!(
+            erofs_image_hex_from_mountinfo(info, 7),
+            None,
+            "no such mount"
+        );
+        // No mount at `erofs/`: not identifiable (GC stays conservative).
+        let root = scratch("composefs-unmounted-legacy");
+        std::fs::create_dir_all(root.join("erofs")).unwrap();
+        assert_eq!(legacy_mounted_image(&root), None);
         std::fs::remove_dir_all(&root).ok();
     }
 }

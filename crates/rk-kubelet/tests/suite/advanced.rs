@@ -2879,6 +2879,104 @@ async fn restart_tears_down_default_sandbox_for_unsupported_runtime_class() {
     h.kubelet.shutdown().await;
 }
 
+/// R4 blocker 1 regression: on kubelet restart, a running sandbox left on
+/// the default handler for a pod whose `RuntimeClass` now resolves to a
+/// different (supported) handler MUST be torn down even while a required
+/// volume (a missing `ConfigMap`) keeps failing `MountVolume.SetUp` — the
+/// isolation check runs before volume setup, so the wrong-handler workload
+/// never survives the volume retries.
+#[tokio::test(start_paused = true)]
+async fn restart_tears_down_wrong_handler_sandbox_while_required_volume_is_missing() {
+    use rk_kubelet::runtime::{NetworkAttachment, PodNetwork, PodRuntime, SandboxConfig};
+
+    let mut h = Harness::start().await;
+    h.rt.set_runtime_handler("kata", false);
+    h.api
+        .create(&rk_api_node::RuntimeClass {
+            metadata: rk_api_meta::ObjectMeta {
+                name: "rc-kata".to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            handler: "kata".to_owned(),
+            ..rk_api_node::RuntimeClass::default()
+        })
+        .expect("create rc-kata");
+
+    h.kubelet.shutdown().await;
+    let mut p = pod("rc-wrong-handler-novol", vec![container("app")]);
+    p.spec.runtime_class_name = Some("rc-kata".to_owned());
+    p.spec.volumes = vec![v1::Volume {
+        name: "config".to_owned(),
+        volume_source: v1::VolumeSource {
+            config_map: Some(Box::new(v1::ConfigMapVolumeSource {
+                local_object_reference: v1::LocalObjectReference {
+                    name: "missing-config".to_owned(),
+                },
+                ..v1::ConfigMapVolumeSource::default()
+            })),
+            ..v1::VolumeSource::default()
+        },
+    }];
+    let uid = h.create_pod(&p).metadata.uid;
+    // The previous kubelet left a Ready default-handler sandbox + CNI attachment.
+    h.rt.create_sandbox(&SandboxConfig {
+        pod_uid: uid.clone(),
+        name: "rc-wrong-handler-novol".to_owned(),
+        namespace: NS.to_owned(),
+        hostname: "rc-wrong-handler-novol".to_owned(),
+        host_network: false,
+        share_pid: false,
+        user_ns: None,
+        runtime_handler: String::new(),
+    })
+    .await
+    .unwrap();
+    h.net
+        .setup(&NetworkAttachment {
+            pod_uid: uid.clone(),
+            name: "rc-wrong-handler-novol".to_owned(),
+            namespace: NS.to_owned(),
+            netns: h.rt.sandbox_netns(&uid),
+        })
+        .await
+        .unwrap();
+    assert_eq!(h.rt.sandbox_ready(&uid), Some(true));
+
+    h.restart_kubelet().await;
+    wait_until(
+        "wrong-handler sandbox torn down despite the missing volume",
+        Duration::from_secs(30),
+        || h.rt.sandbox_ready(&uid).is_none(),
+    )
+    .await;
+    assert!(
+        h.op_index(&format!("remove_sandbox {uid}")).is_some(),
+        "wrong-handler sandbox must be removed: {:?}",
+        h.rt.op_names()
+    );
+    assert!(h.has_event("SandboxChanged", "will be killed and re-created"));
+    assert!(
+        h.net.teardowns().contains(&uid),
+        "stale CNI attachment of the wrong-handler sandbox released"
+    );
+    wait_until("FailedMount", Duration::from_secs(30), || {
+        h.has_event("FailedMount", "missing-config")
+    })
+    .await;
+
+    // Volume retries never resurrect (or create) a sandbox while the
+    // required volume is still missing.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(h.rt.sandbox_config(&uid).is_none());
+    assert_eq!(
+        h.ops_matching(&format!("create_sandbox {uid}")).len(),
+        1,
+        "only the pre-restart sandbox was ever created: {:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
+}
+
 /// R3 blocker 6 regression: recreating the sandbox of the same pod UID
 /// replaces its pod parent cgroup (fresh, unlimited), so the pod-level cgroup
 /// limits MUST be re-applied to the new sandbox before any container starts

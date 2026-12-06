@@ -1022,8 +1022,8 @@ impl<E: KubeletEnv> Worker<E> {
     /// scratch, so regular init containers run again before app containers
     /// (`initialized` is reset). A failed CNI `DEL` keeps the old sandbox
     /// (and its netns) and is retried with back-off — `ADD` never runs over
-    /// a stale attachment.
-    async fn invalidate_sandbox(&mut self) {
+    /// a stale attachment. Returns `true` once the old sandbox is gone.
+    async fn invalidate_sandbox(&mut self) -> bool {
         self.st.sandbox_ready = false;
         self.st.pod_ips.clear();
         self.st.initialized = false;
@@ -1035,8 +1035,11 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         self.st.post_started.clear();
-        if !Box::pin(self.release_stale_sandbox()).await {
+        if Box::pin(self.release_stale_sandbox()).await {
+            true
+        } else {
             self.retry_sandbox();
+            false
         }
     }
 
@@ -1365,21 +1368,15 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    async fn ensure_sandbox(&mut self) -> Result<bool> {
-        if let Some(at) = self.st.sandbox_retry_at {
-            let now = Instant::now();
-            if now < at {
-                self.set_wake(at - now);
-                return Ok(false);
-            }
-        }
-        if !self.setup_volumes().await? {
-            return Ok(false);
-        }
-        let pod = Arc::clone(&self.pod);
-        let rt = Arc::clone(&self.sh.deps.runtime);
-        let net = Arc::clone(&self.sh.deps.network);
-        let observed = self.observe_sandbox().await?;
+    /// Observes the pod's current sandbox and resolves its `RuntimeClass`
+    /// handler, tearing down any sandbox that cannot satisfy the requested
+    /// isolation (wrong/unsupported handler or user namespace). Runs BEFORE
+    /// volume setup so a pod whose required volume is missing (FailedMount)
+    /// never keeps a previous kubelet's sandbox running under the wrong
+    /// handler across every volume retry. `Ok(None)` ⇒ back off and retry;
+    /// otherwise the (still valid) observed sandbox and resolved handler.
+    async fn isolate_observed_sandbox(&mut self) -> Result<Option<(Option<SandboxInfo>, String)>> {
+        let mut observed = self.observe_sandbox().await?;
         let runtime_handler = match self.resolve_runtime_handler().await {
             Ok(h) => h,
             Err(e) if e.kind() == ErrorKind::Api && observed.is_some() => return Err(e),
@@ -1404,9 +1401,46 @@ impl<E: KubeletEnv> Worker<E> {
                 self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
                     .await;
                 self.retry_sandbox();
-                return Ok(false);
+                return Ok(None);
             }
         };
+        if observed
+            .as_ref()
+            .is_some_and(|s| !self.sandbox_user_ns_matches(s, &runtime_handler))
+        {
+            self.record(
+                "",
+                EventType::Normal,
+                reason::SANDBOX_CHANGED,
+                "Pod sandbox changed, it will be killed and re-created.",
+            )
+            .await;
+            if !Box::pin(self.invalidate_sandbox()).await {
+                return Ok(None);
+            }
+            observed = None;
+        }
+        Ok(Some((observed, runtime_handler)))
+    }
+
+    async fn ensure_sandbox(&mut self) -> Result<bool> {
+        if let Some(at) = self.st.sandbox_retry_at {
+            let now = Instant::now();
+            if now < at {
+                self.set_wake(at - now);
+                return Ok(false);
+            }
+        }
+        let pod = Arc::clone(&self.pod);
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let net = Arc::clone(&self.sh.deps.network);
+        let Some((observed, runtime_handler)) = Box::pin(self.isolate_observed_sandbox()).await?
+        else {
+            return Ok(false);
+        };
+        if !self.setup_volumes().await? {
+            return Ok(false);
+        }
         let sandbox_ok = observed
             .as_ref()
             .is_some_and(|s| self.sandbox_user_ns_matches(s, &runtime_handler));

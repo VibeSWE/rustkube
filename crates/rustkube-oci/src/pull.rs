@@ -470,6 +470,8 @@ impl ImagePuller {
         // only after the manifest record is durably published: cancelling this
         // async caller can never drop the pin while the writer still runs.
         spawn_blocking_pinned(pull_pin, move || {
+            #[cfg(test)]
+            pin_tests::manifest_writer_hook(&record_key);
             store_rec.write_manifest_record(&record_key, &record)
         })
         .await
@@ -785,6 +787,188 @@ pub fn platform_record_key(reference: &ImageReference, platform: &Platform) -> S
 #[cfg(test)]
 mod pin_tests {
     use super::*;
+
+    /// Pauses the PRODUCTION manifest writer of the pull whose record key
+    /// contains `key_part` (see [`manifest_writer_hook`]).
+    struct WriterHook {
+        key_part: String,
+        started: std::sync::mpsc::SyncSender<()>,
+        go: std::sync::mpsc::Receiver<()>,
+    }
+
+    static WRITER_HOOK: Mutex<Option<WriterHook>> = Mutex::new(None);
+
+    /// Test seam called inside `pull_inner`'s blocking manifest-writer
+    /// closure, right before `write_manifest_record`: the matching pull's
+    /// writer reports it started and blocks until the test releases it.
+    pub(super) fn manifest_writer_hook(record_key: &str) {
+        let hook = {
+            let mut slot = WRITER_HOOK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot
+                .as_ref()
+                .is_some_and(|h| record_key.contains(h.key_part.as_str()))
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(h) = hook {
+            h.started.send(()).ok();
+            h.go.recv().ok();
+        }
+    }
+
+    /// R4 blocker 6 regression, end to end through [`ImagePuller`]: a real
+    /// pull from a local registry reaches the PRODUCTION manifest writer in
+    /// `pull_inner`; the caller is cancelled while that writer is still
+    /// publishing, and a GC scan (under `gc.lock`, as image GC does) must
+    /// still see the manifest + config digests pinned. Releasing the pin
+    /// before / outside the writer (the pre-R3 shape) fails this test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn image_puller_production_writer_holds_pin_across_cancellation() {
+        use crate::manifest::{MEDIA_TYPE_OCI_CONFIG_V1, MEDIA_TYPE_OCI_MANIFEST_V1};
+        use crate::registry::RegistryConfig;
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper_util::rt::TokioIo;
+
+        let repo = format!("pin/writer-{}", std::process::id());
+        let config =
+            br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#
+                .to_vec();
+        let config_digest = Digest::sha256(&config);
+        let manifest = format!(
+            r#"{{"schemaVersion":2,"mediaType":"{MEDIA_TYPE_OCI_MANIFEST_V1}","config":{{"mediaType":"{MEDIA_TYPE_OCI_CONFIG_V1}","digest":"{config_digest}","size":{}}},"layers":[]}}"#,
+            config.len()
+        )
+        .into_bytes();
+        let manifest_digest = Digest::sha256(&manifest);
+        let routes: Arc<HashMap<String, (&'static str, Vec<u8>)>> = Arc::new(HashMap::from([
+            (
+                format!("/v2/{repo}/manifests/latest"),
+                (MEDIA_TYPE_OCI_MANIFEST_V1, manifest),
+            ),
+            (
+                format!("/v2/{repo}/blobs/{config_digest}"),
+                ("application/octet-stream", config),
+            ),
+        ]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let routes = Arc::clone(&routes);
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(
+                        move |req: http::Request<hyper::body::Incoming>| {
+                            let hit = routes.get(req.uri().path()).cloned();
+                            async move {
+                                match hit {
+                                    Some((ct, body)) => http::Response::builder()
+                                        .status(http::StatusCode::OK)
+                                        .header(http::header::CONTENT_TYPE, ct)
+                                        .body(Full::new(Bytes::from(body))),
+                                    None => http::Response::builder()
+                                        .status(http::StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new())),
+                                }
+                            }
+                        },
+                    );
+                    drop(
+                        hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await,
+                    );
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "rk-oci-pin-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let store = ImageStore::open(&root).expect("open");
+        let client =
+            RegistryClient::new(RegistryConfig::default().with_insecure_registry(addr.to_string()))
+                .expect("client");
+        let puller = Arc::new(ImagePuller::new(client, store.clone()));
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *WRITER_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WriterHook {
+            key_part: repo.clone(),
+            started: started_tx,
+            go: go_rx,
+        });
+        let image_ref = format!("{addr}/{repo}:latest");
+        let platform = Platform::linux_amd64();
+        let caller = {
+            let (puller, image_ref, platform) =
+                (Arc::clone(&puller), image_ref.clone(), platform.clone());
+            tokio::spawn(async move {
+                puller
+                    .pull_for_platform(&image_ref, &platform)
+                    .await
+                    .map(|_| ())
+            })
+        };
+        let started = tokio::task::spawn_blocking(move || {
+            started_rx.recv_timeout(std::time::Duration::from_secs(30))
+        })
+        .await
+        .expect("join");
+        if started.is_err() {
+            let outcome = caller.await;
+            panic!("the production manifest writer never ran: {outcome:?}");
+        }
+
+        // Cancel the async caller while the production writer is mid-publish.
+        caller.abort();
+        assert!(caller.await.is_err(), "caller was cancelled");
+        let pinned = store
+            .acquire_gc_lock()
+            .expect("gc lock")
+            .collect_pinned_hex()
+            .expect("scan");
+        assert!(
+            pinned.contains(&manifest_digest.hex()) && pinned.contains(&config_digest.hex()),
+            "the production writer must hold the pull pin while publishing: {pinned:?}"
+        );
+
+        go_tx.send(()).expect("finish publish");
+        let reference = ImageReference::parse(&image_ref).expect("reference");
+        let record = store.manifest_record_path(&platform_record_key(&reference, &platform));
+        let mut released = false;
+        for _ in 0..500 {
+            let still = store
+                .acquire_gc_lock()
+                .expect("gc lock")
+                .collect_pinned_hex()
+                .expect("scan");
+            if still.is_empty() && record.exists() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            released,
+            "the writer publishes the record, then releases the pin"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     /// R3 blocker 8B regression: the pull pin is owned by the blocking
     /// manifest writer, so dropping (cancelling) the async caller mid-write

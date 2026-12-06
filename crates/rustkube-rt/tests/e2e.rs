@@ -1410,23 +1410,38 @@ fn ephemeral_target_pid_namespace() {
     println!("RK e2e ephemeral_target_pid_namespace ok");
 }
 
-/// Highest `SCAN <n>` heartbeat the target watcher wrote to `log`.
-fn max_scan(log: &str) -> u64 {
+/// Highest `<tag><n>` counter in `log` (CRI-prefixed lines).
+fn max_count(log: &str, tag: &str) -> u64 {
     log.lines()
-        .filter_map(|l| {
-            l.rsplit_once("SCAN ")
-                .and_then(|(_, n)| n.trim().parse().ok())
-        })
+        .filter_map(|l| l.rsplit_once(tag).and_then(|(_, n)| n.trim().parse().ok()))
         .max()
         .unwrap_or(0)
 }
 
+/// Highest `SCAN <n>` heartbeat the target watcher wrote to `log`: the
+/// number of VALID scans (every visible `/proc` entry actually read).
+fn max_scan(log: &str) -> u64 {
+    max_count(log, "SCAN ")
+}
+
+/// Exact `<tag>` result (`ok` / `errno:N`) of a seccomp probe line in `log`.
+fn probe_value<'a>(log: &'a str, tag: &str) -> Option<&'a str> {
+    log.lines()
+        .find_map(|l| l.rsplit_once(tag).map(|(_, v)| v.trim()))
+}
+
+/// Valid watcher scans that must observe the live debugger BEFORE it may
+/// exit (the debugger blocks on `/rwsub/watch-seen` until then).
+const REQUIRED_PRE_EXIT_SCANS: u64 = 3;
+
 /// Shell probe proving which seccomp decision the kernel applied to the
 /// container itself: `unshare(0)` (always permitted to an unprivileged task,
 /// denied by `RuntimeDefault`) and, on `x86_64`, the same call through the
-/// x32 ABI (`__X32_SYSCALL_BIT | nr`). Prints `UNSHARE0=ok|errno:N` and
-/// `X32=ok|errno:N`, or `NO_PROBE_TOOL` when neither perl nor util-linux
-/// `unshare` exists (the caller fails loudly on that).
+/// x32 ABI (`__X32_SYSCALL_BIT | nr`), both as RAW `syscall(2)`s (perl, else
+/// python3 `ctypes`) reporting the kernel's ACTUAL errno — never a guessed
+/// one. Prints `UNSHARE0=ok|errno:N` and (always on `x86_64`)
+/// `X32=ok|errno:N`, or `NO_PROBE_TOOL` when neither interpreter exists
+/// (the caller fails loudly on that).
 fn seccomp_probe_script() -> String {
     #[cfg(target_arch = "x86_64")]
     let (nr, x32) = (272u64, Some(0x4000_0000u64 | 272));
@@ -1438,8 +1453,13 @@ fn seccomp_probe_script() -> String {
            perl -e 'for my $c ([\"UNSHARE0\", $ARGV[0]], [\"X32\", $ARGV[1]]) {{ \
              next if $c->[1] eq \"none\"; my $r = syscall($c->[1] + 0, 0); \
              print $c->[0], \"=\", ($r == 0 ? \"ok\" : \"errno:\" . ($! + 0)), \"\\n\"; }}' {nr} {x32}; \
-         elif command -v unshare >/dev/null 2>&1; then \
-           if unshare true 2>/dev/null; then echo UNSHARE0=ok; else echo UNSHARE0=errno:1; fi; \
+         elif command -v python3 >/dev/null 2>&1; then \
+           python3 -c 'import ctypes, sys; \
+             f = ctypes.CDLL(None, use_errno=True).syscall; f.restype = ctypes.c_long; \
+             [print(n + \"=\" + (\"ok\" if f(ctypes.c_long(int(v)), ctypes.c_long(0)) == 0 \
+               else \"errno:%d\" % ctypes.get_errno())) \
+              for n, v in ((\"UNSHARE0\", sys.argv[1]), (\"X32\", sys.argv[2])) if v != \"none\"]' \
+             {nr} {x32}; \
          else echo NO_PROBE_TOOL; fi; echo PROBE_DONE"
     )
 }
@@ -1493,28 +1513,49 @@ fn ephemeral_target_confinement_and_seccomp() {
         "unconfined baseline must be allowed unshare(0) (an inherited host filter \
          would make the RuntimeDefault check meaningless): {baseline_log}"
     );
+    #[cfg(target_arch = "x86_64")]
+    assert!(
+        probe_value(&baseline_log, "X32=").is_some(),
+        "x86_64 probe must always exercise the x32 ABI: {baseline_log}"
+    );
 
     // Target continuously samples every visible process in its PID namespace
     // (cmdline + Uid line), checking whether any `rustkube-launch` or UID-0
     // foreign process ever appears during ephemeral container startup. It
-    // writes WATCH_START once, `SCAN <n>` after every complete scan, and
-    // WATCH_STOPPED on TERM — so an empty / unreadable log is never "clean".
+    // writes WATCH_START once and `SCAN <n>` only after a VALID scan — its
+    // own `/proc/$$/status` and every listed, still-existing `/proc/<pid>`
+    // status were actually read; any failed read makes the scan `BLIND <n>`
+    // instead. Each valid scan that saw the live debugger (marker in its
+    // cmdline) bumps `SAW_DEBUGGER <n>` and publishes the count to the shared
+    // `/rwsub` tmpfs, which the debugger waits on before it may exit.
     let watcher_script = concat!(
         "trap 'echo WATCH_STOPPED; exit 0' TERM; ",
-        "echo WATCH_START; i=0; ",
+        "echo WATCH_START; v=0; b=0; seen=0; ",
         "while :; do ",
-        "  i=$((i+1)); ",
+        "  ok=1; dbg=0; ",
+        "  me=$(awk '/^Uid:/{print $2}' /proc/$$/status 2>/dev/null || true); ",
+        "  [ -n \"$me\" ] || ok=0; ",
         "  for p in /proc/[0-9]*; do ",
+        "    [ -d \"$p\" ] || { ok=0; continue; }; ",
         "    pid=${p#/proc/}; ",
         "    [ \"$pid\" = \"1\" ] || [ \"$pid\" = \"$$\" ] && continue; ",
-        "    ppid=$(awk '/^PPid:/{print $2}' \"$p/status\" 2>/dev/null || true); ",
+        "    st=$(cat \"$p/status\" 2>/dev/null || true); ",
+        "    if [ -z \"$st\" ]; then [ -d \"$p\" ] && ok=0; continue; fi; ",
+        "    ppid=$(printf '%s\\n' \"$st\" | awk '/^PPid:/{print $2}'); ",
         "    [ \"$ppid\" = \"1\" ] || [ \"$ppid\" = \"$$\" ] && continue; ",
+        "    uid=$(printf '%s\\n' \"$st\" | awk '/^Uid:/{print $2}'); ",
         "    cmd=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null || true); ",
-        "    uid=$(awk '/^Uid:/{print $2}' \"$p/status\" 2>/dev/null || true); ",
         "    case \"$cmd\" in *rustkube-launch*) echo \"LEAK_LAUNCHER pid=$pid uid=$uid cmd=$cmd\" ;; esac; ",
         "    if [ \"$uid\" = \"0\" ]; then echo \"LEAK_ROOT pid=$pid cmd=$cmd\"; fi; ",
+        "    case \"$cmd\" in *RK_DEBUGGER_MARK*) dbg=1 ;; esac; ",
         "  done; ",
-        "  echo \"SCAN $i\"; ",
+        "  if [ \"$ok\" = 1 ]; then ",
+        "    v=$((v+1)); echo \"SCAN $v\"; ",
+        "    if [ \"$dbg\" = 1 ]; then ",
+        "      seen=$((seen+1)); echo \"SAW_DEBUGGER $seen\"; ",
+        "      echo \"$seen\" > /rwsub/.watch-seen.tmp && mv -f /rwsub/.watch-seen.tmp /rwsub/watch-seen; ",
+        "    fi; ",
+        "  else b=$((b+1)); echo \"BLIND $b\"; fi; ",
         "  sleep 0.01; ",
         "done"
     );
@@ -1537,9 +1578,19 @@ fn ephemeral_target_confinement_and_seccomp() {
     // Launch a non-root targeted ephemeral container with dropped caps and
     // RuntimeDefault seccomp; verify it runs confined with Seccomp: 2 AND that
     // the runtime's own filter actually denies what the baseline was allowed.
+    // It stays alive (marker in its cmdline) until the watcher published
+    // REQUIRED_PRE_EXIT_SCANS valid scans that observed it, so the required
+    // scans provably happened BEFORE the debugger exits.
     let probe = format!(
-        "awk '/^(Uid|Seccomp|CapEff):/{{print}}' /proc/self/status; {}; exit 0",
-        seccomp_probe_script()
+        "awk '/^(Uid|Seccomp|CapEff):/{{print}}' /proc/self/status; {probe}; \
+         : RK_DEBUGGER_MARK; n=0; \
+         while [ $n -lt 750 ]; do \
+           w=$(cat /rwsub/watch-seen 2>/dev/null || true); \
+           [ \"${{w:-0}}\" -ge {need} ] && break; n=$((n+1)); sleep 0.02; \
+         done; \
+         echo \"WATCHER_SAW=$(cat /rwsub/watch-seen 2>/dev/null || echo 0)\"; exit 0",
+        probe = seccomp_probe_script(),
+        need = REQUIRED_PRE_EXIT_SCANS,
     );
     let dbg_id = s.run_sh(&mut c, &pod, "debugger", &probe, |sp| {
         sp.rootfs = root.to_string_lossy().into_owned();
@@ -1551,12 +1602,13 @@ fn ephemeral_target_confinement_and_seccomp() {
         sp.pid_target = Some(target);
         sp.seccomp_profile = rustkube_rt::api::SeccompProfile::RuntimeDefault;
     });
-    let ex = wait_exit(&mut ev, dbg_id, Duration::from_secs(15));
+    let ex = wait_exit(&mut ev, dbg_id, Duration::from_secs(30));
     assert_eq!(exit_of(&ex).code, 0, "debugger exited {ex:?}");
     let dbg_log = c.container_status(dbg_id).unwrap().log_path;
     assert!(
         wait_until(Duration::from_secs(5), || {
-            std::fs::read_to_string(&dbg_log).is_ok_and(|t| t.contains("PROBE_DONE"))
+            std::fs::read_to_string(&dbg_log)
+                .is_ok_and(|t| t.contains("PROBE_DONE") && t.contains("WATCHER_SAW="))
         }),
         "timed out waiting for debugger seccomp probe"
     );
@@ -1569,17 +1621,24 @@ fn ephemeral_target_confinement_and_seccomp() {
         log.contains("Uid:\t1000\t"),
         "expected non-root uid 1000 in ephemeral container: {log}"
     );
-    assert!(
-        log.contains("UNSHARE0=errno:1"),
+    assert_eq!(
+        probe_value(&log, "UNSHARE0="),
+        Some("errno:1"),
         "RuntimeDefault must deny unshare(0) with EPERM (baseline allowed it): {log}"
     );
+    // Never optional on x86_64: an omitted X32 line fails here.
     #[cfg(target_arch = "x86_64")]
-    if log.contains("X32=") {
-        assert!(
-            log.contains("X32=errno:1"),
-            "RuntimeDefault must deny x32-ABI syscalls with EPERM: {log}"
-        );
-    }
+    assert_eq!(
+        probe_value(&log, "X32="),
+        Some("errno:1"),
+        "RuntimeDefault must deny the x32-ABI unshare with EPERM: {log}"
+    );
+    let saw_before_exit = max_count(&log, "WATCHER_SAW=");
+    assert!(
+        saw_before_exit >= REQUIRED_PRE_EXIT_SCANS,
+        "debugger exited before the watcher completed {REQUIRED_PRE_EXIT_SCANS} valid \
+         scans observing it (saw {saw_before_exit}): {log}"
+    );
 
     // The watcher must have kept completing full scans after the payload
     // exited, i.e. it observed the whole launch window.
@@ -1597,6 +1656,14 @@ fn ephemeral_target_confinement_and_seccomp() {
     assert!(
         tlog.contains("WATCH_START") && max_scan(&tlog) > scans_before_launch,
         "target watcher log lacks positive heartbeat evidence: {tlog}"
+    );
+    assert!(
+        max_count(&tlog, "SAW_DEBUGGER ") >= REQUIRED_PRE_EXIT_SCANS,
+        "watcher never validly observed the live debugger: {tlog}"
+    );
+    assert!(
+        !tlog.contains("BLIND "),
+        "watcher had scans whose /proc reads failed (blind during launch): {tlog}"
     );
     assert!(
         !tlog.contains("LEAK_LAUNCHER") && !tlog.contains("LEAK_ROOT"),
