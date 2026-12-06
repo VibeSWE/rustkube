@@ -48,8 +48,9 @@ use crate::bootstrap::{
 };
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
-    RbacSnapshotPublisher, RbacSnapshotSource, node_has_not_ready_taint, node_is_ready,
-    run_default_sa_controller, run_node_controller_with_join, run_rbac_syncer_with_source,
+    RbacSnapshotPublisher, RbacSnapshotSource, clear_ready_node_not_ready_taint,
+    node_has_not_ready_taint, node_is_ready, run_default_sa_controller,
+    run_node_controller_with_join, run_rbac_syncer_with_source,
 };
 use crate::error::{
     ServerError, err_cancelled, err_kubelet, err_scheduler, err_server, err_storage,
@@ -932,6 +933,7 @@ impl SingleNodeServer {
             &kubelet,
             &config.node_name,
             config.startup_timeout,
+            config.enable_controllers,
             &mut shutdown,
         ))
         .await
@@ -1254,11 +1256,19 @@ fn spawn_node_controller(
     node_init_tx: oneshot::Sender<bool>,
     bg_signal: &ShutdownSignal,
 ) -> JoinHandle<()> {
+    // With the controller manager running, node health is the NodeLifecycle
+    // controller's (see `CORE_CONTROLLERS`).
+    let health = if config.enable_controllers {
+        crate::controllers::NodeHealthOwner::NodeLifecycle
+    } else {
+        crate::controllers::NodeHealthOwner::Server
+    };
     tokio::spawn(run_node_controller_with_join(
         loopback.clone(),
         config.node_name.clone(),
         config.pod_cidr,
         config.agent_join.as_ref().map(|j| j.node_lease_grace),
+        health,
         Some(node_init_tx),
         bg_signal.clone(),
     ))
@@ -1574,6 +1584,7 @@ async fn degraded_bringup(
             &kubelet,
             &config.node_name,
             config.startup_timeout,
+            config.enable_controllers,
             &mut cancel,
         ))
         .await;
@@ -1865,6 +1876,7 @@ async fn served_deletable_resources(
 }
 
 pub(crate) fn start_core_controllers(
+    config: &ServerConfig,
     loopback: &SingleNodeLoopback,
     root_ca_pem: &str,
 ) -> Result<ManagerHandle, ServerError> {
@@ -1902,11 +1914,39 @@ pub(crate) fn start_core_controllers(
             ),
         ],
         registry,
+        node_lifecycle: node_lifecycle_config(config),
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)
         .start()
         .map_err(|e| err_server(format!("start rk-controller-manager: {e}")))
+}
+
+/// NodeLifecycle tuning: upstream v1.37 defaults, except that
+///
+/// * in agent-join mode a joined worker is declared unreachable after the
+///   server's `node_lease_grace` (the `node-monitor-grace-period` it has
+///   always promised its agents; never below
+///   [`crate::config::MIN_CONTROLLER_NODE_LEASE_GRACE`]) instead of
+///   upstream's 50s;
+/// * the controller restarts with the whole control plane, so a node that
+///   predates it is judged on its PERSISTED heartbeat age instead of a
+///   fresh grace period (a worker that died during the outage is not
+///   schedulable again after the restart) — except the server's own Node,
+///   whose in-process kubelet only starts renewing after the controller
+///   manager is up.
+fn node_lifecycle_config(
+    config: &ServerConfig,
+) -> rk_controller_manager::workloads::NodeLifecycleConfig {
+    let mut nl = rk_controller_manager::workloads::NodeLifecycleConfig::default();
+    if let Some(join) = &config.agent_join {
+        nl.grace_period = join
+            .node_lease_grace
+            .max(crate::config::MIN_CONTROLLER_NODE_LEASE_GRACE);
+    }
+    nl.seed_persisted_heartbeat = true;
+    nl.unseeded_nodes = vec![config.node_name.clone()];
+    nl
 }
 
 fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> KubeletConfig {
@@ -2017,16 +2057,29 @@ fn build_kubelet(
     }
 }
 
+/// How long the local Node may report `Ready=True` while still carrying
+/// `not-ready:NoSchedule` before the server's node controller lifts it
+/// itself ([`clear_ready_node_not_ready_taint`]; NodeLifecycle normally
+/// does within milliseconds).
+const LOCAL_NOT_READY_FALLBACK: Duration = Duration::from_secs(1);
+
+/// `lifecycle_owns_health`: the controller manager runs (NodeLifecycle owns
+/// the `not-ready` taint); a revoked controller-manager binding then must
+/// not turn into a control-plane startup outage, so once the local Node is
+/// `Ready=True` for [`LOCAL_NOT_READY_FALLBACK`] its stale `not-ready`
+/// taint is lifted by the independently authorized node controller.
 async fn wait_node_schedulable(
     client: &SingleNodeLoopback,
     kubelet: &KubeletInstance,
     node_name: &str,
     timeout: Duration,
+    lifecycle_owns_health: bool,
     shutdown: &mut ShutdownSignal,
 ) -> Result<(), ServerError> {
     let ctx = RequestContext::new(node_controller_identity())
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let deadline = Instant::now() + timeout;
+    let mut ready_since: Option<Instant> = None;
     loop {
         if shutdown.is_triggered() {
             return Err(err_cancelled(
@@ -2042,8 +2095,19 @@ async fn wait_node_schedulable(
             ))
             .await
             {
-                if node_is_ready(&node.0) && !node_has_not_ready_taint(&node.0) {
-                    return Ok(());
+                if node_is_ready(&node.0) {
+                    if !node_has_not_ready_taint(&node.0) {
+                        return Ok(());
+                    }
+                    let since = *ready_since.get_or_insert_with(Instant::now);
+                    if lifecycle_owns_health
+                        && since.elapsed() >= LOCAL_NOT_READY_FALLBACK
+                        && Box::pin(clear_ready_node_not_ready_taint(client, &ctx, node_name)).await
+                    {
+                        return Ok(());
+                    }
+                } else {
+                    ready_since = None;
                 }
             }
         }
@@ -2125,6 +2189,39 @@ mod component_health_tests {
             no_cm.snapshot(Some(false))[1]
                 .error
                 .contains("--no-controllers")
+        );
+    }
+}
+
+#[cfg(test)]
+mod node_lifecycle_config_tests {
+    use super::*;
+    use crate::config::{AgentJoin, MIN_CONTROLLER_NODE_LEASE_GRACE};
+
+    /// Astra R1 P1-1 + Opus P2: the shipped NodeLifecycle judges
+    /// pre-existing nodes on their persisted heartbeat age (never the
+    /// server's own Node), uses the agent-join lease grace, and never runs
+    /// below the controller floor.
+    #[test]
+    fn seeds_persisted_heartbeats_except_the_local_node_and_floors_the_grace() {
+        let mut c = ServerConfig::for_tests("/tmp/x");
+        c.node_name = "cp-1".to_owned();
+        let nl = node_lifecycle_config(&c);
+        assert!(nl.seed_persisted_heartbeat);
+        assert_eq!(nl.unseeded_nodes, vec!["cp-1".to_owned()]);
+        assert_eq!(nl.grace_period, Duration::from_secs(50));
+        c.agent_join = Some(AgentJoin::default());
+        assert_eq!(
+            node_lifecycle_config(&c).grace_period,
+            Duration::from_secs(40)
+        );
+        c.agent_join = Some(AgentJoin {
+            node_lease_grace: Duration::from_secs(3),
+            ..AgentJoin::default()
+        });
+        assert_eq!(
+            node_lifecycle_config(&c).grace_period,
+            MIN_CONTROLLER_NODE_LEASE_GRACE
         );
     }
 }
