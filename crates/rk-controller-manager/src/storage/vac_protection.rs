@@ -12,6 +12,7 @@
 //! never lose the class it references.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use rk_api_core::{PersistentVolume, PersistentVolumeClaim};
 use rk_api_meta::ObjectMeta;
@@ -297,6 +298,15 @@ pub struct StorageProtectionHandle<C: RkClient + Clone + 'static> {
     tasks: Vec<JoinHandle<()>>,
     informers: FactoryHandle,
     _factory: SharedInformerFactory<C>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct ProtectionAliveGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ProtectionAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl<C: RkClient + Clone + 'static> core::fmt::Debug for StorageProtectionHandle<C> {
@@ -307,6 +317,13 @@ impl<C: RkClient + Clone + 'static> core::fmt::Debug for StorageProtectionHandle
 }
 
 impl<C: RkClient + Clone + 'static> StorageProtectionHandle<C> {
+    /// Live liveness flag (`true` while all three storage-protection tasks are
+    /// running, `false` once any task exits or shuts down).
+    #[must_use]
+    pub fn liveness(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.alive)
+    }
+
     /// Stops all three protection controllers and drains their informers.
     pub async fn shutdown(self) {
         self.stop.shutdown();
@@ -359,17 +376,22 @@ pub fn start_storage_protection<C: RkClient + Clone + 'static>(
 
     let informers = factory.start()?;
     let stop = ShutdownController::new();
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (a1, a2, a3) = (Arc::clone(&alive), Arc::clone(&alive), Arc::clone(&alive));
     let s1 = stop.signal();
     let s2 = stop.signal();
     let s3 = stop.signal();
     let tasks = vec![
         tokio::spawn(async move {
+            let _guard = ProtectionAliveGuard(a1);
             drop(pvc_ctrl.run(s1).await);
         }),
         tokio::spawn(async move {
+            let _guard = ProtectionAliveGuard(a2);
             drop(pv_ctrl.run(s2).await);
         }),
         tokio::spawn(async move {
+            let _guard = ProtectionAliveGuard(a3);
             drop(vac_ctrl.run(s3).await);
         }),
     ];
@@ -378,5 +400,6 @@ pub fn start_storage_protection<C: RkClient + Clone + 'static>(
         tasks,
         informers,
         _factory: factory,
+        alive,
     })
 }

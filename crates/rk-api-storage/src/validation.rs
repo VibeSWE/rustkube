@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rk_api_core::core_v1::TopologySelectorTerm;
 use rk_api_meta::generated::meta_v1::LabelSelector;
+use rk_api_meta::semantic::semantic_eq;
 use rk_api_meta::{ObjectMeta, Quantity};
 
 use crate::storage_v1::{
@@ -293,8 +294,14 @@ pub fn validate_storage_class_update(new: &StorageClass, old: &StorageClass) -> 
 // VolumeAttachment.
 // ---------------------------------------------------------------------------
 
-/// `validateVolumeAttachmentSource`.
-fn validate_volume_attachment_source(src: &VolumeAttachmentSource, path: &FieldPath) -> ErrorList {
+/// `validateVolumeAttachmentSource` with optional inline-spec skip (used ONLY
+/// for finalizer removal on a deleting R1-era `VolumeAttachment` whose `spec`
+/// is unchanged).
+fn validate_volume_attachment_source_with(
+    src: &VolumeAttachmentSource,
+    path: &FieldPath,
+    allow_legacy_empty_inline_spec: bool,
+) -> ErrorList {
     const EXACTLY_ONE: &str =
         "must specify exactly one of inlineVolumeSpec and persistentVolumeName";
     match (
@@ -308,6 +315,7 @@ fn validate_volume_attachment_source(src: &VolumeAttachmentSource, path: &FieldP
             "must specify non empty persistentVolumeName",
         )
         .into(),
+        (Some(_), None) if allow_legacy_empty_inline_spec => ErrorList::new(),
         (Some(spec), None) => rk_api_core::validation::validate_inline_persistent_volume_spec(
             spec,
             &path.child("inlineVolumeSpec"),
@@ -361,6 +369,13 @@ fn validate_volume_attachment_status(s: &VolumeAttachmentStatus, path: &FieldPat
 /// `ValidateVolumeAttachment`.
 #[must_use]
 pub fn validate_volume_attachment(va: &VolumeAttachment) -> ErrorList {
+    validate_volume_attachment_inner(va, false)
+}
+
+fn validate_volume_attachment_inner(
+    va: &VolumeAttachment,
+    allow_legacy_empty_inline_spec: bool,
+) -> ErrorList {
     let mut errs =
         validate_object_meta(&va.metadata, false, name_is_dns_subdomain, &metadata_path());
     let sp = FieldPath::new("spec");
@@ -368,9 +383,10 @@ pub fn validate_volume_attachment(va: &VolumeAttachment) -> ErrorList {
         &va.spec.attacher,
         &sp.child("attacher"),
     ));
-    errs.append(validate_volume_attachment_source(
+    errs.append(validate_volume_attachment_source_with(
         &va.spec.source,
         &sp.child("source"),
+        allow_legacy_empty_inline_spec,
     ));
     errs.append(invalid_each(
         &sp.child("nodeName"),
@@ -394,13 +410,24 @@ pub fn validate_volume_attachment(va: &VolumeAttachment) -> ErrorList {
 /// `rest.BeforeUpdate` common-field validation followed by
 /// `ValidateVolumeAttachmentUpdate` (main and `/status` strategies): the
 /// object's identity is unchanged, it stays valid and `spec` is immutable.
+///
+/// Upgrade cleanup path: a deleting (`deletionTimestamp` set) pre-R2
+/// `VolumeAttachment` whose `spec` is unchanged may still remove its
+/// finalizers even if its stored `spec.source.inlineVolumeSpec` would be
+/// rejected on `CREATE`.
 #[must_use]
 pub fn validate_volume_attachment_update(
     new: &VolumeAttachment,
     old: &VolumeAttachment,
 ) -> ErrorList {
     let mut errs = validate_common_update_fields(&new.metadata, &old.metadata);
-    errs.append(validate_volume_attachment(new));
+    let deleting_unchanged_spec = old.metadata.deletion_timestamp.is_some()
+        && new.metadata.deletion_timestamp.is_some()
+        && semantic_eq(&new.spec, &old.spec);
+    errs.append(validate_volume_attachment_inner(
+        new,
+        deleting_unchanged_spec,
+    ));
     errs.append(validate_immutable_field_semantic(
         &new.spec,
         &old.spec,
@@ -1101,5 +1128,43 @@ mod tests {
             bodies(&validate_volume_attributes_class_update(&changed, &vac)),
             ["driverName: Forbidden: updates to driverName are forbidden."]
         );
+    }
+
+    /// P1-5: R1-era `VolumeAttachment` with an empty `inlineVolumeSpec` is
+    /// rejected on CREATE and on non-deleting UPDATE, but allows finalizer
+    /// removal while deleting when `spec` is unchanged (and still rejects spec
+    /// mutations).
+    #[test]
+    fn volume_attachment_deleting_unchanged_spec_allows_finalizer_removal() {
+        let mut old = VolumeAttachment::default();
+        old.metadata.name = "r1-va".to_owned();
+        old.metadata.resource_version = "1".to_owned();
+        old.metadata.finalizers = vec!["external-attacher/csi".to_owned()];
+        old.spec.attacher = "csi.example.com".to_owned();
+        old.spec.node_name = "node-1".to_owned();
+        old.spec.source.inline_volume_spec = Some(Box::default());
+
+        // Strict on CREATE.
+        assert!(!validate_volume_attachment(&old).is_empty());
+
+        // Still rejected when NOT deleting.
+        let mut live_upd = old.clone();
+        live_upd.metadata.finalizers.clear();
+        assert!(!validate_volume_attachment_update(&live_upd, &old).is_empty());
+
+        // Deleting + unchanged spec + finalizer removal: allowed!
+        old.metadata.deletion_timestamp = Some(rk_api_meta::Time::from_unix(1_700_000_000, 0));
+        let mut del_upd = old.clone();
+        del_upd.metadata.finalizers.clear();
+        assert!(
+            validate_volume_attachment_update(&del_upd, &old).is_empty(),
+            "{:?}",
+            bodies(&validate_volume_attachment_update(&del_upd, &old))
+        );
+
+        // Deleting + spec mutation: still rejected.
+        let mut mut_spec = del_upd;
+        mut_spec.spec.node_name = "node-2".to_owned();
+        assert!(!validate_volume_attachment_update(&mut_spec, &old).is_empty());
     }
 }

@@ -35,6 +35,8 @@ pub struct SandboxConfig {
     pub host_network: bool,
     /// `spec.shareProcessNamespace`.
     pub share_pid: bool,
+    /// CRI runtime handler resolved from `spec.runtimeClassName` (`""` = default handler).
+    pub runtime_handler: String,
 }
 
 /// Sandbox as listed by the runtime.

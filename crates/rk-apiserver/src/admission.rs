@@ -31,7 +31,8 @@ use rk_admission::{
 };
 use rk_api_authentication::TokenRequest;
 use rk_api_core::{
-    LimitRange, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, ServiceAccount,
+    Binding, LimitRange, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
+    ServiceAccount,
 };
 use rk_api_meta::ObjectMeta;
 use rk_api_node::RuntimeClass;
@@ -93,6 +94,31 @@ fn rejected(e: &AdmissionError) -> ApiError {
 
 /// `(group, version, resource)` of an admitted request.
 pub(crate) type Gvr<'a> = (&'a str, &'a str, &'a str);
+
+/// Route identity of a `Binding` CREATE request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BindingRoute {
+    /// `POST /api/v1/namespaces/{ns}/pods/{name}/binding`
+    PodSubresource,
+    /// `POST /api/v1/namespaces/{ns}/bindings`
+    LegacyBindings,
+}
+
+impl BindingRoute {
+    const fn gvr(self) -> Gvr<'static> {
+        match self {
+            Self::PodSubresource => ("", "v1", "pods"),
+            Self::LegacyBindings => ("", "v1", "bindings"),
+        }
+    }
+
+    const fn subresource(self) -> &'static str {
+        match self {
+            Self::PodSubresource => "binding",
+            Self::LegacyBindings => "",
+        }
+    }
+}
 
 /// Request coordinates handed to the admission chain.
 #[derive(Clone, Copy, Debug)]
@@ -583,7 +609,83 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(())
     }
 
-    /// CREATE admission of a `pods/<sub>` payload (`binding`, `eviction`).
+    /// Mutating phase of CREATE admission for `pods/binding` or legacy
+    /// `bindings`, running the built-in chain + plugins and dynamic mutating
+    /// webhooks / `MutatingAdmissionPolicy` under the actual route resource
+    /// identity and returning the admitted (potentially mutated) [`Binding`].
+    pub(crate) async fn admit_binding_mutate(
+        &self,
+        route: BindingRoute,
+        ns: &str,
+        name: &str,
+        mut b: Binding,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Binding> {
+        if !self.admits() {
+            return Ok(b);
+        }
+        let gvr = route.gvr();
+        let a = Admit {
+            op: AdmissionOperation::Create,
+            ns,
+            name,
+            sub: route.subresource(),
+        };
+        if self.static_admits() {
+            let mut obj = AdmissionObject::binding(b);
+            Box::pin(self.admit_mutate_gvr(gvr, &a, &mut obj, None, w)).await?;
+            b = binding_of(obj)?;
+        }
+        if self.hooks.active() {
+            let mut req = self.hook_request(gvr, "Binding", &a, w);
+            req.kind_gv = Some((String::new(), "v1".to_owned()));
+            let mut v = binding_value(&b)?;
+            Box::pin(self.hooks_mutate(&req, &mut v, None, None)).await?;
+            b = from_value(&v).map_err(|e| {
+                ApiError::internal(format!(
+                    "mutating admission produced an invalid Binding: {e}"
+                ))
+            })?;
+        }
+        Ok(b)
+    }
+
+    /// Validating phase of CREATE admission for `pods/binding` or legacy
+    /// `bindings`, running the built-in chain + plugins and dynamic validating
+    /// webhooks / `ValidatingAdmissionPolicy` under the actual route resource
+    /// identity against the post-mutation [`Binding`].
+    pub(crate) async fn admit_binding_validate(
+        &self,
+        route: BindingRoute,
+        ns: &str,
+        name: &str,
+        b: &Binding,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        if !self.admits() {
+            return Ok(());
+        }
+        let gvr = route.gvr();
+        let a = Admit {
+            op: AdmissionOperation::Create,
+            ns,
+            name,
+            sub: route.subresource(),
+        };
+        if self.static_admits() {
+            let obj = AdmissionObject::binding(b.clone());
+            Box::pin(self.admit_validate_gvr(gvr, &a, &obj, None, w)).await?;
+        }
+        if self.hooks.active() {
+            let mut req = self.hook_request(gvr, "Binding", &a, w);
+            req.kind_gv = Some((String::new(), "v1".to_owned()));
+            let v = binding_value(b)?;
+            Box::pin(self.hooks_validate(&req, Some(&v), None, None)).await?;
+        }
+        Ok(())
+    }
+
+    /// CREATE admission of a `pods/<sub>` payload (`eviction`).
     pub(crate) async fn admit_pod_subresource(
         &self,
         ns: &str,
@@ -796,6 +898,26 @@ impl<S: KvStore> ApiPipeline<S> {
         Box::pin(self.hooks_mutate(req, &mut v, None, None)).await?;
         Ok(v)
     }
+}
+
+/// The `Binding` an admission phase left behind.
+fn binding_of(obj: AdmissionObject) -> ApiResult<Binding> {
+    match obj {
+        AdmissionObject::Binding(b) => Ok(*b),
+        _ => Err(ApiError::internal(
+            "binding admission replaced the Binding object",
+        )),
+    }
+}
+
+/// A `Binding` as the admission JSON object (`v1`).
+fn binding_value(b: &Binding) -> ApiResult<Value> {
+    let mut v = to_value(b).map_err(ApiError::internal)?;
+    if let Some(m) = v.as_object_mut() {
+        m.insert("apiVersion".to_owned(), Value::from("v1"));
+        m.insert("kind".to_owned(), Value::from("Binding"));
+    }
+    Ok(v)
 }
 
 /// The `TokenRequest` an admission phase left behind.

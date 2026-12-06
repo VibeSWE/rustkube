@@ -223,13 +223,19 @@ pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
 /// the server runs since `batch/v1` Jobs are served. Administrator deletions
 /// and customisations are preserved, as before.
 pub const MIGRATION_V5_CONTROLLER_MANAGER: &[u8] = b"v5-controller-manager";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V5_CONTROLLER_MANAGER`], the garbage collector and the
 /// Namespace controller were granted their own upstream-shaped roles
 /// ([`garbage_collector_cluster_role`],
-/// [`namespace_controller_cluster_role`]) once. The ordered table of all
-/// migrations is [`crate::rbac_migration::MIGRATIONS`].
+/// [`namespace_controller_cluster_role`]) once.
 pub const MIGRATION_V6_CONTROLLER_IDENTITIES: &[u8] = b"v6-controller-identities";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V6_CONTROLLER_IDENTITIES`], the storage-protection controllers
+/// (`pvc-protection`, `pv-protection`, `volumeattributesclass-protection`)
+/// were granted their own narrowly scoped, revocable role
+/// ([`storage_protection_cluster_role`]) once. The ordered table of all
+/// migrations is [`crate::rbac_migration::MIGRATIONS`].
+pub const MIGRATION_V7_STORAGE_PROTECTION: &[u8] = b"v7-storage-protection";
 
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
@@ -297,6 +303,9 @@ pub const ROLE_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-coll
 pub const USER_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
 /// `ClusterRole` (and binding) of [`USER_NAMESPACE_CONTROLLER`].
 pub const ROLE_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
+/// `ClusterRole` (and binding) of
+/// [`crate::storage_protection::STORAGE_PROTECTION_USER`].
+pub const ROLE_STORAGE_PROTECTION: &str = crate::storage_protection::STORAGE_PROTECTION_USER;
 
 pub(crate) const PREFIX_CLUSTERROLES: &[u8] = b"/registry/clusterroles/";
 pub(crate) const PREFIX_CLUSTERROLEBINDINGS: &[u8] = b"/registry/clusterrolebindings/";
@@ -912,6 +921,47 @@ pub fn namespace_controller_cluster_role() -> ClusterRole {
 #[must_use]
 pub fn namespace_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_NAMESPACE_CONTROLLER, USER_NAMESPACE_CONTROLLER)
+}
+
+/// Narrowly scoped, revocable `ClusterRole` for the in-process
+/// storage-object-in-use protection controllers (`pvc-protection`,
+/// `pv-protection`, `volumeattributesclass-protection`): grants ONLY the verbs
+/// required by upstream's storage protection controllers.
+#[must_use]
+pub fn storage_protection_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_STORAGE_PROTECTION),
+        rules: Some(vec![
+            wildcard_rule(&["get", "list", "watch"], &[""], &["pods"]),
+            wildcard_rule(
+                &["get", "list", "watch", "update"],
+                &[""],
+                &["persistentvolumeclaims", "persistentvolumes"],
+            ),
+            wildcard_rule(
+                &["get", "list", "watch", "update"],
+                &["storage.k8s.io"],
+                &["volumeattributesclasses"],
+            ),
+            wildcard_rule(
+                &["create", "patch", "update"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`storage_protection_cluster_role`] to
+/// [`crate::storage_protection::STORAGE_PROTECTION_USER`].
+#[must_use]
+pub fn storage_protection_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        ROLE_STORAGE_PROTECTION,
+        crate::storage_protection::STORAGE_PROTECTION_USER,
+    )
 }
 
 fn is_node_graph_scoped_resource(resource: &str) -> bool {
@@ -1869,16 +1919,11 @@ pub fn build_authorizer_with(
         reconciled: bootstrap_reconciled,
     });
 
-    let storage_prot: Arc<dyn RbacTraitAuthorizer> =
-        Arc::new(crate::storage_protection::StorageProtectionAuthorizer);
-    let mut external: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
-        ("node".to_owned(), Arc::clone(&node_authz) as _),
-        ("storage-protection".to_owned(), Arc::clone(&storage_prot)),
-    ];
+    let mut external: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> =
+        vec![("node".to_owned(), Arc::clone(&node_authz) as _)];
     let mut internal: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
         ("bootstrap".to_owned(), bootstrap_authz as _),
         ("node".to_owned(), node_authz as _),
-        ("storage-protection".to_owned(), storage_prot),
     ];
     if agent_join {
         let join: Arc<dyn RbacTraitAuthorizer> = Arc::new(AgentJoinAuthorizer);

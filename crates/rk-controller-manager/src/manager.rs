@@ -1089,19 +1089,19 @@ where
         let gc_monitors = gc_wiring.as_ref().map(|w| {
             // Raise the gate for every monitored kind BEFORE any controller
             // runs — and, through a synchronous registry hook, inside every
-            // later `register()` — so the collector is gated until the whole
-            // graph is populated.
-            gc_gate = Some(gc_monitor::install_gate(
-                &self.config.registry,
-                &w.state,
-                &w.typed,
-            ));
+            // later `register()` / `refresh()` — so the collector is gated
+            // until the whole graph (including any replacement CRD monitor) is
+            // populated.
+            let (guard, tracker) =
+                gc_monitor::install_gate_with_tracker(&self.config.registry, &w.state, &w.typed);
+            gc_gate = Some(guard);
             tokio::spawn(gc_monitor::supervise(
                 self.client.clone(),
                 self.config.request_for(ControllerName::GarbageCollector),
                 self.config.registry.clone(),
                 w.state.clone(),
                 w.typed.clone(),
+                tracker,
                 global.signal(),
             ))
         });
@@ -1140,6 +1140,7 @@ where
         };
         let elector_stop = ShutdownController::new();
         let grace = self.config.lease_shutdown_grace;
+        let alive = Arc::new(AtomicBool::new(true));
         let mut tasks: BTreeMap<ControllerName, JoinHandle<RunResult>> = BTreeMap::new();
         let leader_task = if let Some(elector) = elector.clone() {
             let entries = Arc::clone(&entries);
@@ -1147,7 +1148,9 @@ where
             let shutdown = elector_stop.signal();
             let results: Arc<Mutex<RunResults>> = Arc::default();
             let out = Arc::clone(&results);
+            let alive_flag = Arc::clone(&alive);
             let task = tokio::spawn(async move {
+                let _guard = ManagerAliveGuard(alive_flag);
                 let res = elector
                     .run_loop(shutdown, move |term| {
                         let entries = Arc::clone(&entries);
@@ -1169,8 +1172,13 @@ where
             for e in entries.iter() {
                 let ctrl = Arc::clone(&e.ctrl);
                 let signal = e.stop.signal();
+                let alive_flag = Arc::clone(&alive);
                 // PERF-ALLOW(spawn-in-loop): one long-lived task per enabled controller (<= ControllerName::ALL.len()), each individually stoppable
-                tasks.insert(e.name, tokio::spawn(ctrl.run(signal)));
+                let handle = tokio::spawn(async move {
+                    let _guard = ManagerAliveGuard(alive_flag);
+                    ctrl.run(signal).await
+                });
+                tasks.insert(e.name, handle);
             }
             None
         };
@@ -1191,6 +1199,7 @@ where
             slot,
             elector: elector.map(|e| e as Arc<dyn LeaderView>),
             registry: self.config.registry.clone(),
+            alive,
         })
     }
 }
@@ -1534,6 +1543,17 @@ pub struct ManagerHandle {
     slot: TermSlot,
     elector: Option<Arc<dyn LeaderView>>,
     registry: ResourceRegistry,
+    /// Remains `true` while every spawned controller / leader task is alive;
+    /// flipped to `false` as soon as any task exits or panics.
+    alive: Arc<AtomicBool>,
+}
+
+struct ManagerAliveGuard(Arc<AtomicBool>);
+
+impl Drop for ManagerAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl fmt::Debug for ManagerHandle {
@@ -1578,6 +1598,13 @@ impl ManagerHandle {
     #[must_use]
     pub const fn registry(&self) -> &ResourceRegistry {
         &self.registry
+    }
+
+    /// Live liveness flag (`true` while every controller task is running,
+    /// `false` once any task exits or shuts down).
+    #[must_use]
+    pub fn liveness(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.alive)
     }
 
     /// `true` while this manager holds a valid leadership term (always `true`

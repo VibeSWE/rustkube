@@ -81,6 +81,19 @@ impl Addons {
         Self::default()
     }
 
+    /// Live liveness flags for the running controller-manager tasks (core
+    /// controller manager + storage-protection controllers).
+    pub(crate) fn controller_liveness(&self) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        let mut out = Vec::new();
+        if let Some(cm) = &self.controller_mgr {
+            out.push(cm.liveness());
+        }
+        if let Some(sp) = &self.storage_protection {
+            out.push(sp.liveness());
+        }
+        out
+    }
+
     /// Starts the enabled add-ons: the core controller manager, then (in
     /// production `RuntimeMode::Rt` on Linux) `rk-proxy`, waiting (bounded by
     /// `deadline`, cancellable via `cancel`) for its initial nftables sync.

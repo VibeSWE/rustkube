@@ -30,6 +30,7 @@ use rk_api_authentication::TokenRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::{GroupResource, ListMeta, Status};
+use rk_api_node::RuntimeClass;
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
     DeleteCollectionOptions, DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody,
@@ -146,6 +147,7 @@ impl FakeKind for v1::Event {}
 impl FakeKind for v1::ConfigMap {}
 impl FakeKind for v1::Secret {}
 impl FakeKind for Lease {}
+impl FakeKind for RuntimeClass {}
 
 type Key = (String, String, String);
 
@@ -1212,6 +1214,8 @@ struct RtState {
     /// so the next inventory attributes it to the pod again (and reports
     /// zero unreadable markers).
     transient_unreadable_on_remove: HashSet<String>,
+    /// Non-default runtime handlers explicitly configured on this fake runtime.
+    supported_handlers: BTreeSet<String>,
 }
 
 struct RtInner {
@@ -1319,6 +1323,7 @@ impl FakeRuntime {
                     unreadable_markers: 0,
                     unreadable_on_remove: HashSet::new(),
                     transient_unreadable_on_remove: HashSet::new(),
+                    supported_handlers: BTreeSet::new(),
                 }),
                 clock,
             }),
@@ -1333,6 +1338,23 @@ impl FakeRuntime {
     /// Fails the next `n` sandbox creations.
     pub fn fail_sandbox_creates(&self, n: u32) {
         lock(&self.inner.state).fail_sandbox = n;
+    }
+
+    /// Configures a non-default CRI runtime handler as supported by this fake
+    /// runtime (empty/default handler `""` is always supported).
+    pub fn allow_runtime_handler(&self, handler: impl Into<String>) {
+        lock(&self.inner.state)
+            .supported_handlers
+            .insert(handler.into());
+    }
+
+    /// Stored [`SandboxConfig`] for `pod_uid`, if created.
+    #[must_use]
+    pub fn sandbox_config(&self, pod_uid: &str) -> Option<SandboxConfig> {
+        lock(&self.inner.state)
+            .sandboxes
+            .get(pod_uid)
+            .map(|(cfg, _, _)| cfg.clone())
     }
 
     /// Fails the next `n` `start_container` calls of containers named `name`.
@@ -1572,6 +1594,16 @@ impl PodRuntime for FakeRuntime {
         let out = if st.fail_sandbox > 0 {
             st.fail_sandbox -= 1;
             Err(rt_err("injected sandbox creation failure"))
+        } else if !cfg.runtime_handler.is_empty()
+            && !st.supported_handlers.contains(&cfg.runtime_handler)
+        {
+            Err(err(
+                ErrorKind::Unsupported,
+                format!(
+                    "runtime handler {:?} is not supported by this runtime",
+                    cfg.runtime_handler
+                ),
+            ))
         } else {
             st.sandboxes
                 .entry(cfg.pod_uid.clone())

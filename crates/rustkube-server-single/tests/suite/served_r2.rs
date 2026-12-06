@@ -774,3 +774,494 @@ async fn served_r2_f13_kubelet_token_request_for_csi_driver_audience() {
 
     handle.shutdown().await.unwrap();
 }
+
+/// [R3 P0-1] Replacing a CRD (plural A) with a new CRD sharing `(group,
+/// version, kind)` (plural B) reconciles the GC registry, retires plural A's
+/// monitor, gates plural B's monitor until its initial list completes, and
+/// NEVER deletes a live dependent of an owner in plural B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn served_r3_p0_1_gc_crd_plural_replacement_keeps_live_dependent() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = durable_cfg(dir.path(), "node-a");
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = Https::admin(&handle);
+
+    let make_crd = |plural: &str, singular: &str| {
+        json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": format!("{plural}.r3gc.example.com")},
+            "spec": {
+                "group": "r3gc.example.com",
+                "scope": "Namespaced",
+                "names": {
+                    "plural": plural,
+                    "singular": singular,
+                    "kind": "Widget"
+                },
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object"}}
+                }]
+            }
+        })
+    };
+
+    let crds = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+    let plural_a = "/apis/r3gc.example.com/v1/namespaces/default/widgetas";
+    let plural_b = "/apis/r3gc.example.com/v1/namespaces/default/widgetbs";
+    let cms = "/api/v1/namespaces/default/configmaps";
+
+    // 1. Create CRD v1 (plural A) and verify it is served AND registered in GC
+    //    discovery (proved deterministically by GC collecting a canary owned
+    //    by a nonexistent Widget while only plural A exists).
+    admin
+        .post(crds, &make_crd("widgetas", "widgeta"))
+        .await
+        .expect(201);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if admin.get(plural_a).await.code == 200 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "CRD v1 (widgetas) never served");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    admin
+        .post(
+            cms,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "plural-a-sync-canary",
+                    "namespace": "default",
+                    "ownerReferences": [{
+                        "apiVersion": "r3gc.example.com/v1",
+                        "kind": "Widget",
+                        "name": "no-such-widget-a",
+                        "uid": "deadbeef-dead-4eef-8ead-deadbeef0000",
+                    }]
+                }
+            }),
+        )
+        .await
+        .expect(201);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if admin.get(&format!("{cms}/plural-a-sync-canary")).await.code == 404 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "GC never synced CRD v1 (widgetas) into discovery"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 2. Delete CRD v1 (plural A) and wait until retired (404).
+    admin
+        .delete(&format!("{crds}/widgetas.r3gc.example.com"))
+        .await
+        .expect(200);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if admin.get(plural_a).await.code == 404 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "CRD v1 (widgetas) never retired");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. Establish CRD v2 (same GVK `r3gc.example.com/v1 Widget`, plural B).
+    admin
+        .post(crds, &make_crd("widgetbs", "widgetb"))
+        .await
+        .expect(201);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if admin.get(plural_b).await.code == 200 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "CRD v2 (widgetbs) never served");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 4. Create live owner in plural B + a temporary ConfigMap owner + a
+    //    dependent ConfigMap owned by BOTH. Deleting `temp-owner` forces GC's
+    //    `attempt_to_delete` / `classify` to live-GET `live-owner` via
+    //    `lookup_kind("r3gc.example.com/v1", "Widget")`: if retired `widgetas`
+    //    remained ahead of `widgetbs`, GC would get 404, classify `live-owner`
+    //    as Absent, and delete `live-dependent`!
+    let owner_b = admin
+        .post(
+            plural_b,
+            &json!({
+                "apiVersion": "r3gc.example.com/v1",
+                "kind": "Widget",
+                "metadata": {"name": "live-owner", "namespace": "default"}
+            }),
+        )
+        .await
+        .expect(201)
+        .json;
+    let owner_uid = owner_b["metadata"]["uid"].as_str().unwrap().to_owned();
+
+    let temp_owner = admin
+        .post(
+            cms,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "temp-owner", "namespace": "default"}
+            }),
+        )
+        .await
+        .expect(201)
+        .json;
+    let temp_uid = temp_owner["metadata"]["uid"].as_str().unwrap().to_owned();
+
+    admin
+        .post(
+            cms,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "live-dependent",
+                    "namespace": "default",
+                    "ownerReferences": [
+                        {
+                            "apiVersion": "r3gc.example.com/v1",
+                            "kind": "Widget",
+                            "name": "live-owner",
+                            "uid": owner_uid,
+                        },
+                        {
+                            "apiVersion": "v1",
+                            "kind": "ConfigMap",
+                            "name": "temp-owner",
+                            "uid": temp_uid,
+                        }
+                    ]
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    // Delete `temp-owner` so GC runs `classify` on `live-dependent` and must
+    // strip ONLY `temp-owner` while keeping `live-dependent` alive because
+    // `live-owner` is live on replacement plural B.
+    admin.delete(&format!("{cms}/temp-owner")).await.expect(200);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let cur = admin.get(&format!("{cms}/live-dependent")).await;
+        assert_eq!(
+            cur.code, 200,
+            "GC falsely deleted live dependent through retired CRD plural: {}",
+            cur.text
+        );
+        let refs = cur.json["metadata"]["ownerReferences"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if refs.len() == 1 && refs[0]["uid"] == json!(owner_uid) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "GC never pruned temp-owner from live-dependent: {cur:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Deleting the replacement owner in plural B MUST now trigger GC deletion.
+    admin
+        .delete(&format!("{plural_b}/live-owner"))
+        .await
+        .expect(200);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if admin.get(&format!("{cms}/live-dependent")).await.code == 404 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "GC did not collect dependent after replacement owner deletion"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [R3 P1-5] An R1-era `VolumeAttachment` persisted with an empty
+/// `spec.source.inlineVolumeSpec` and a finalizer can be cleanly deleted after
+/// a server restart by issuing DELETE and removing the finalizer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn served_r3_p1_5_r1_volume_attachment_empty_inline_spec_upgrade_deletion() {
+    let dir = TempDir::new().unwrap();
+
+    // Boot 1: seed an R1-era VolumeAttachment directly into durable storage.
+    {
+        let handle = SingleNodeServer::start(durable_cfg(dir.path(), "node-a"))
+            .await
+            .unwrap();
+        let mut legacy_va = rk_api_storage::VolumeAttachment::default();
+        legacy_va.metadata.name = "r1-empty-inline-va".to_owned();
+        legacy_va.metadata.uid = "55555555-5555-4555-8555-555555555555".to_owned();
+        legacy_va.metadata.finalizers = vec!["external-attacher/r1-csi".to_owned()];
+        legacy_va.spec.attacher = "csi.example.com".to_owned();
+        legacy_va.spec.node_name = "node-a".to_owned();
+        legacy_va.spec.source.inline_volume_spec = Some(Box::default());
+
+        let key = rk_apiserver::registry::VOLUMEATTACHMENTS.key("", "r1-empty-inline-va");
+        let mut buf = Vec::new();
+        rk_wire::encode_protobuf(&legacy_va, &mut buf).unwrap();
+        rk_store_api::KvStore::txn(
+            handle.store(),
+            rk_store_api::TxnRequest::put(key.into_bytes(), buf),
+        )
+        .await
+        .unwrap();
+        handle.shutdown().await.unwrap();
+    }
+
+    // Boot 2: restarted server — DELETE sets deletionTimestamp, then removing
+    // the finalizer completes deletion cleanly.
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "node-a"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let url = format!("{VA}/r1-empty-inline-va");
+
+    // Non-deleting update removing the finalizer is still rejected.
+    let mut live = admin.get(&url).await.expect(200).json;
+    live["metadata"]["finalizers"] = json!([]);
+    admin.put(&url, &live).await.expect(422);
+
+    // Issue DELETE -> sets deletionTimestamp while finalizer holds object.
+    admin.delete(&url).await.expect(200);
+    let mut deleting = admin.get(&url).await.expect(200).json;
+    assert!(
+        deleting["metadata"]["deletionTimestamp"].is_string(),
+        "expected deletionTimestamp: {deleting}"
+    );
+
+    // Remove the finalizer on the deleting object with unchanged spec -> 200!
+    deleting["metadata"]["finalizers"] = json!([]);
+    admin.put(&url, &deleting).await.expect(200);
+
+    // Verify completed deletion.
+    admin.get(&url).await.expect(404);
+    handle.shutdown().await.unwrap();
+}
+
+/// [R3 P1-7] The in-process storage-protection controllers reconcile normally
+/// via their revocable RBAC `ClusterRole` + `ClusterRoleBinding`, and an
+/// external HTTPS request authenticated as
+/// `system:controller:storage-protection-controller` WITHOUT that binding is
+/// denied (`403 Forbidden`), including across restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn served_r3_p1_7_storage_protection_reconciles_and_external_https_without_rbac_denied() {
+    use rustkube_server_single::authz::ROLE_STORAGE_PROTECTION;
+    use rustkube_server_single::storage_protection::STORAGE_PROTECTION_USER;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = durable_cfg(dir.path(), "node-a");
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = Https::admin(&handle);
+    let sp_https = Https::new(&handle, STORAGE_PROTECTION_USER, &["system:authenticated"]);
+
+    // 1. Storage-protection controller reconciles normally: adds
+    //    `kubernetes.io/vac-protection` to a VolumeAttributesClass and removes
+    //    `kubernetes.io/pvc-protection` when an unused PVC is deleted.
+    let pvcs = "/api/v1/namespaces/default/persistentvolumeclaims";
+    let vacs = "/apis/storage.k8s.io/v1/volumeattributesclasses";
+    admin
+        .post(
+            vacs,
+            &json!({
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "VolumeAttributesClass",
+                "metadata": {"name": "sp-vac"},
+                "driverName": "csi.example.com",
+                "parameters": {"iops": "100"},
+            }),
+        )
+        .await
+        .expect(201);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let cur = admin.get(&format!("{vacs}/sp-vac")).await.expect(200).json;
+        let has_fin = cur["metadata"]["finalizers"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|f| f == "kubernetes.io/vac-protection"));
+        if has_fin {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "vac-protection controller did not add finalizer: {cur}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    admin
+        .post(
+            pvcs,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": "sp-pvc"},
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}},
+                }
+            }),
+        )
+        .await
+        .expect(201);
+    admin.delete(&format!("{pvcs}/sp-pvc")).await.expect(200);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if admin.get(&format!("{pvcs}/sp-pvc")).await.code == 404 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pvc-protection controller did not remove finalizer on unused deleting PVC"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Create another PVC so external HTTPS probes have a live target.
+    admin
+        .post(
+            pvcs,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": "sp-pvc-target"},
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}},
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    // 2. Delete the revocable ClusterRoleBinding for the storage-protection
+    //    controller: external HTTPS requests authenticated as that identity
+    //    MUST now be denied with 403 Forbidden (no hard-coded bypass!).
+    admin
+        .delete(&format!(
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/{ROLE_STORAGE_PROTECTION}"
+        ))
+        .await
+        .expect(200);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let r = sp_https.get(&format!("{pvcs}/sp-pvc-target")).await;
+        if r.code == 403 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "external HTTPS as storage-protection user was not denied after deleting ClusterRoleBinding: {} {}",
+            r.code,
+            r.text
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pvc_body = admin
+        .get(&format!("{pvcs}/sp-pvc-target"))
+        .await
+        .expect(200)
+        .json;
+    sp_https
+        .put(&format!("{pvcs}/sp-pvc-target"), &pvc_body)
+        .await
+        .expect(403);
+    sp_https.get(vacs).await.expect(403);
+
+    handle.shutdown().await.unwrap();
+
+    // 3. Restart on the same store: the deleted ClusterRoleBinding is NOT
+    //    resurrected, and external HTTPS remains 403 Forbidden.
+    let mut cfg2 = durable_cfg(dir.path(), "node-a");
+    cfg2.enable_controllers = true;
+    let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let admin2 = Https::admin(&handle2);
+    let sp_https2 = Https::new(&handle2, STORAGE_PROTECTION_USER, &["system:authenticated"]);
+    admin2
+        .get(&format!(
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/{ROLE_STORAGE_PROTECTION}"
+        ))
+        .await
+        .expect(404);
+    sp_https2
+        .get(&format!("{pvcs}/sp-pvc-target"))
+        .await
+        .expect(403);
+    handle2.shutdown().await.unwrap();
+}
+
+/// [R3 P2-1] `/api/v1/componentstatuses` reports live per-component health for
+/// `scheduler`, `controller-manager`, and `etcd-0`, and reports
+/// `controller-manager` unhealthy when disabled (`--no-controllers`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn served_r3_p2_1_componentstatuses_live_health() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = durable_cfg(dir.path(), "node-a");
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = Https::admin(&handle);
+    let list = admin
+        .get("/api/v1/componentstatuses")
+        .await
+        .expect(200)
+        .json;
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{list}");
+    for name in ["controller-manager", "etcd-0", "scheduler"] {
+        let item = items
+            .iter()
+            .find(|c| c["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in {list}"));
+        assert_eq!(item["conditions"][0]["status"], json!("True"), "{item}");
+    }
+    handle.shutdown().await.unwrap();
+
+    let dir2 = TempDir::new().unwrap();
+    let mut cfg2 = durable_cfg(dir2.path(), "node-a");
+    cfg2.enable_controllers = false;
+    let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let admin2 = Https::admin(&handle2);
+    let cm = admin2
+        .get("/api/v1/componentstatuses/controller-manager")
+        .await
+        .expect(200)
+        .json;
+    assert_eq!(cm["conditions"][0]["status"], json!("False"), "{cm}");
+    let sched = admin2
+        .get("/api/v1/componentstatuses/scheduler")
+        .await
+        .expect(200)
+        .json;
+    assert_eq!(sched["conditions"][0]["status"], json!("True"), "{sched}");
+    let etcd = admin2
+        .get("/api/v1/componentstatuses/etcd-0")
+        .await
+        .expect(200)
+        .json;
+    assert_eq!(etcd["conditions"][0]["status"], json!("True"), "{etcd}");
+    handle2.shutdown().await.unwrap();
+}

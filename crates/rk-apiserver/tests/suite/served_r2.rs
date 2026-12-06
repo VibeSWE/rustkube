@@ -611,13 +611,28 @@ fn f9_job_template_drops_disabled_fields_and_checks_security_and_scheduling() {
         "{o}"
     );
 
-    // Updating minCount within parallelism succeeds.
-    let mut valid_upd = seeded;
-    valid_upd["spec"]["scheduling"]["schedulingPolicy"]["gang"]["minCount"] = json!(3);
-    let updated = ok(&a2, Method::Put, &format!("{JOBS}/sched-job"), valid_upd);
+    // Unrelated update preserving unchanged stored scheduling data succeeds
+    // even while WorkloadWithJob is disabled (upstream zz_generated.validations.go:515).
+    let mut unrelated = seeded.clone();
+    unrelated["metadata"]["labels"] = json!({"keep-sched": "yes"});
+    let preserved = ok(&a2, Method::Put, &format!("{JOBS}/sched-job"), unrelated);
     assert_eq!(
-        updated["spec"]["scheduling"]["schedulingPolicy"]["gang"]["minCount"],
-        json!(3)
+        preserved["spec"]["scheduling"]["schedulingPolicy"]["gang"]["minCount"],
+        json!(2)
+    );
+    assert_eq!(preserved["metadata"]["labels"]["keep-sched"], json!("yes"));
+
+    // Modifying stored minCount (2 -> 3) while WorkloadWithJob is disabled is
+    // REJECTED with 422 Forbidden on spec.scheduling.
+    let mut changed_min = preserved;
+    changed_min["spec"]["scheduling"]["schedulingPolicy"]["gang"]["minCount"] = json!(3);
+    let (c, o) = req(&a2, Method::Put, &format!("{JOBS}/sched-job"), changed_min);
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        causes(&o)
+            .iter()
+            .any(|cause| cause == "spec.scheduling FieldValueForbidden"),
+        "expected spec.scheduling FieldValueForbidden, got {o}"
     );
 }
 
@@ -1169,5 +1184,349 @@ fn f14_strategy_warnings_emitted_in_write_responses() {
     assert!(
         w.iter().any(|s| s.contains("deprecated since v1.14")),
         "{w:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R3 P1-3: Legacy `Binding` admission identity & mutation persistence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p1_3_legacy_binding_admission_identity_and_mutation() {
+    use rk_api_admissionregistration::{
+        MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, ValidatingAdmissionPolicy,
+        ValidatingAdmissionPolicyBinding,
+    };
+
+    fn decode_policy<T: rk_api_meta::schema::Message>(v: &Value) -> T {
+        let raw = serde_json::to_vec(v).unwrap();
+        let mut w = Vec::new();
+        rk_wire::decode_json(&raw, &rk_wire::DecodeOptions::default(), &mut w).unwrap()
+    }
+
+    let a = api().with_legacy_core_apis(std::sync::Arc::new(Vec::new));
+    seed_default_ns(&a);
+
+    let make_pod = |name: &str| {
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": {"containers": [{"name": "c", "image": "busybox:1"}]}
+        })
+    };
+    ok(&a, Method::Post, PODS, make_pod("pod-deny"));
+    ok(&a, Method::Post, PODS, make_pod("pod-subres"));
+    ok(&a, Method::Post, PODS, make_pod("pod-mutate"));
+
+    // 1. ValidatingAdmissionPolicy scoped strictly to `resources: ["bindings"]`
+    //    (NOT `pods/binding`): denies `target.name == 'blocked-node'`.
+    let vap: ValidatingAdmissionPolicy = decode_policy(&json!({
+        "metadata": {"name": "deny-legacy-bindings-node"},
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["bindings"]
+                }]
+            },
+            "validations": [{
+                "expression": "object.target.name != 'blocked-node'",
+                "message": "blocked-node is forbidden on legacy bindings"
+            }]
+        }
+    }));
+    let vapb: ValidatingAdmissionPolicyBinding = decode_policy(&json!({
+        "metadata": {"name": "deny-legacy-bindings-node-binding"},
+        "spec": {
+            "policyName": "deny-legacy-bindings-node",
+            "validationActions": ["Deny"]
+        }
+    }));
+    a.set_validating_admission_policies(&[vap], &[vapb])
+        .unwrap();
+
+    // Legacy `/api/v1/namespaces/default/bindings` MUST be denied with 403/422.
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/default/bindings",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Binding",
+            "metadata": {"name": "pod-deny", "namespace": "default"},
+            "target": {"apiVersion": "v1", "kind": "Node", "name": "blocked-node"}
+        }),
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        message(&o).contains("blocked-node is forbidden on legacy bindings"),
+        "{o}"
+    );
+    let stored_denied = ok(&a, Method::Get, &format!("{PODS}/pod-deny"), Value::Null);
+    assert!(
+        stored_denied["spec"].get("nodeName").is_none(),
+        "denied legacy binding must not bind pod: {stored_denied}"
+    );
+
+    // Confirm route identity separation: `pods/binding` is NOT matched by the
+    // `resources: ["bindings"]` policy, so it succeeds.
+    ok(
+        &a,
+        Method::Post,
+        &format!("{PODS}/pod-subres/binding"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Binding",
+            "metadata": {"name": "pod-subres", "namespace": "default"},
+            "target": {"apiVersion": "v1", "kind": "Node", "name": "blocked-node"}
+        }),
+    );
+    let stored_sub = ok(&a, Method::Get, &format!("{PODS}/pod-subres"), Value::Null);
+    assert_eq!(stored_sub["spec"]["nodeName"], json!("blocked-node"));
+
+    // 2. MutatingAdmissionPolicy scoped to `resources: ["bindings"]` rewrites
+    //    `target.name` from `requested-node` to `mutated-node` and adds a label.
+    let map: MutatingAdmissionPolicy = decode_policy(&json!({
+        "metadata": {"name": "rewrite-legacy-binding-target"},
+        "spec": {
+            "failurePolicy": "Fail",
+            "reinvocationPolicy": "Never",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["bindings"]
+                }]
+            },
+            "mutations": [{
+                "patchType": "JSONPatch",
+                "jsonPatch": {
+                    "expression": "[JSONPatch{op: 'replace', path: '/target/name', value: 'mutated-node'}]"
+                }
+            }]
+        }
+    }));
+    let mapb: MutatingAdmissionPolicyBinding = decode_policy(&json!({
+        "metadata": {"name": "rewrite-legacy-binding-target-binding"},
+        "spec": {"policyName": "rewrite-legacy-binding-target"}
+    }));
+    a.set_mutating_admission_policies(&[map], &[mapb]).unwrap();
+
+    ok(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/default/bindings",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Binding",
+            "metadata": {"name": "pod-mutate", "namespace": "default"},
+            "target": {"apiVersion": "v1", "kind": "Node", "name": "requested-node"}
+        }),
+    );
+    let stored_mut = ok(&a, Method::Get, &format!("{PODS}/pod-mutate"), Value::Null);
+    assert_eq!(
+        stored_mut["spec"]["nodeName"],
+        json!("mutated-node"),
+        "mutated Binding target must be persisted: {stored_mut}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R3 P1-4: Post-merge Pod annotation validation & label copying on Binding
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p1_4_binding_post_merge_annotation_validation_and_label_copy() {
+    let a = api().with_legacy_core_apis(std::sync::Arc::new(Vec::new));
+    seed_default_ns(&a);
+
+    let big_val = "x".repeat(150 * 1024);
+
+    for (suffix, use_legacy) in [("subres", false), ("legacy", true)] {
+        let bind_url = |pod_name: &str| {
+            if use_legacy {
+                "/api/v1/namespaces/default/bindings".to_owned()
+            } else {
+                format!("{PODS}/{pod_name}/binding")
+            }
+        };
+
+        // 1. Merged annotations exceeding 256 KiB are rejected (even though the
+        //    Pod and Binding each stay under 256 KiB individually).
+        let oversize_pod = format!("bind-oversize-{suffix}");
+        ok(
+            &a,
+            Method::Post,
+            PODS,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": oversize_pod,
+                    "namespace": "default",
+                    "annotations": {"existing.example.com/blob": big_val}
+                },
+                "spec": {"containers": [{"name": "c", "image": "busybox:1"}]}
+            }),
+        );
+        let (c, o) = req(
+            &a,
+            Method::Post,
+            &bind_url(&oversize_pod),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Binding",
+                "metadata": {
+                    "name": oversize_pod,
+                    "namespace": "default",
+                    "annotations": {"binding.example.com/blob": big_val}
+                },
+                "target": {"apiVersion": "v1", "kind": "Node", "name": "node-a"}
+            }),
+        );
+        assert_eq!(c, 422, "{suffix}: {o}");
+        assert!(
+            causes(&o)
+                .iter()
+                .any(|cause| cause == "metadata.annotations FieldValueTooLong"),
+            "{suffix}: expected metadata.annotations FieldValueTooLong, got {o}"
+        );
+        let check = ok(
+            &a,
+            Method::Get,
+            &format!("{PODS}/{oversize_pod}"),
+            Value::Null,
+        );
+        assert!(
+            check["spec"].get("nodeName").is_none(),
+            "{suffix}: failed bind must leave pod unbound: {check}"
+        );
+
+        // 2. Forbidden Pod-specific annotation update (adding mirror pod
+        //    annotation via Binding) is rejected.
+        let mirror_pod = format!("bind-mirror-{suffix}");
+        ok(
+            &a,
+            Method::Post,
+            PODS,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": mirror_pod, "namespace": "default"},
+                "spec": {"containers": [{"name": "c", "image": "busybox:1"}]}
+            }),
+        );
+        let (c, o) = req(
+            &a,
+            Method::Post,
+            &bind_url(&mirror_pod),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Binding",
+                "metadata": {
+                    "name": mirror_pod,
+                    "namespace": "default",
+                    "annotations": {"kubernetes.io/config.mirror": "forged"}
+                },
+                "target": {"apiVersion": "v1", "kind": "Node", "name": "node-a"}
+            }),
+        );
+        assert_eq!(c, 422, "{suffix}: {o}");
+        assert!(
+            message(&o).contains("may not add mirror pod annotation"),
+            "{suffix}: {o}"
+        );
+
+        // 3. Label transfer (new labels added, conflicting labels overwritten,
+        //    untouched Pod labels preserved) + valid annotation merge succeeds.
+        let labels_pod = format!("bind-labels-{suffix}");
+        ok(
+            &a,
+            Method::Post,
+            PODS,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": labels_pod,
+                    "namespace": "default",
+                    "labels": {"keep": "yes", "zone": "old-zone"}
+                },
+                "spec": {"containers": [{"name": "c", "image": "busybox:1"}]}
+            }),
+        );
+        ok(
+            &a,
+            Method::Post,
+            &bind_url(&labels_pod),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Binding",
+                "metadata": {
+                    "name": labels_pod,
+                    "namespace": "default",
+                    "labels": {"zone": "us-east-1a", "topology.kubernetes.io/region": "us-east-1"},
+                    "annotations": {"sched.example.com/ok": "true"}
+                },
+                "target": {"apiVersion": "v1", "kind": "Node", "name": "node-a"}
+            }),
+        );
+        let bound = ok(
+            &a,
+            Method::Get,
+            &format!("{PODS}/{labels_pod}"),
+            Value::Null,
+        );
+        assert_eq!(bound["spec"]["nodeName"], json!("node-a"));
+        assert_eq!(bound["metadata"]["labels"]["keep"], json!("yes"));
+        assert_eq!(bound["metadata"]["labels"]["zone"], json!("us-east-1a"));
+        assert_eq!(
+            bound["metadata"]["labels"]["topology.kubernetes.io/region"],
+            json!("us-east-1")
+        );
+        assert_eq!(
+            bound["metadata"]["annotations"]["sched.example.com/ok"],
+            json!("true")
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R3 P2-3: Job Pod-template warning for deprecated node label in required affinity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p2_3_job_required_node_affinity_deprecated_label_warning() {
+    let a = api();
+    seed_default_ns(&a);
+
+    let mut job = minimal_job("warn-affinity-job");
+    job["spec"]["template"]["spec"]["affinity"] = json!({
+        "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": [{
+                    "matchExpressions": [{
+                        "key": "beta.kubernetes.io/os",
+                        "operator": "In",
+                        "values": ["linux"]
+                    }]
+                }]
+            }
+        }
+    });
+    let (c, o, w) = req_w(&a, Method::Post, JOBS, job);
+    assert_eq!(c, 201, "{o}");
+    assert!(
+        w.iter().any(|s| {
+            s.contains(
+                "spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key",
+            ) && s.contains("deprecated since v1.14")
+        }),
+        "expected required nodeAffinity deprecated label warning, got {w:?}"
     );
 }

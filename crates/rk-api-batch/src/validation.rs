@@ -29,6 +29,7 @@ use rk_api_core::core_v1::{Affinity, PodSpec, PodTemplateSpec};
 use rk_api_core::validation::{PodValidationOptions, validate_pod_template_spec_with_options};
 use rk_api_meta::Time;
 use rk_api_meta::generated::meta_v1::{LabelSelector, ObjectMeta};
+use rk_api_meta::semantic::semantic_eq;
 
 use crate::batch_v1::{
     Job, JobCondition, JobSpec, PodFailurePolicyOnExitCodesRequirement,
@@ -251,6 +252,11 @@ pub struct JobValidationOptions {
     pub require_prefixed_labels: bool,
     /// Container resources of the template may change (suspended Job).
     pub allow_mutable_pod_resources: bool,
+    /// `WorkloadWithJob` feature gate (v1.37 alpha, off by default): when
+    /// disabled, creating or modifying non-empty `spec.scheduling` is
+    /// forbidden, while unrelated updates preserve unchanged stored scheduling
+    /// data (`zz_generated.validations.go:515`).
+    pub workload_with_job: bool,
 }
 
 /// `shouldAllowMutablePodTemplate`.
@@ -272,6 +278,7 @@ pub fn validation_options_for_job(old: Option<&Job>) -> JobValidationOptions {
         allow_mutable_scheduling_directives: false,
         require_prefixed_labels: true,
         allow_mutable_pod_resources: false,
+        workload_with_job: false,
     };
     if let Some(old) = old {
         opts.allow_invalid_label_value_in_selector =
@@ -377,6 +384,12 @@ pub fn validate_job(job: &Job) -> ErrorList {
         opts.require_prefixed_labels,
     ));
     errs.append(validate_job_spec(&job.spec, &FieldPath::new("spec"), opts));
+    if !opts.workload_with_job && job.spec.scheduling.is_some() {
+        errs.push(FieldError::forbidden(
+            &FieldPath::new("spec").child("scheduling"),
+            "forbidden when WorkloadWithJob feature gate is disabled",
+        ));
+    }
     errs.append(validate_name_allows_completions(job));
     errs
 }
@@ -1046,29 +1059,60 @@ fn validate_job_scheduling(spec: &JobSpec, path: &FieldPath) -> ErrorList {
     }
 }
 
-/// `validateJobSchedulingUpdate`: the basic/gang policy variant is frozen
-/// after creation; only `schedulingPolicy.gang.minCount` may change.
-fn validate_job_scheduling_update(spec: &JobSpec, old: &JobSpec, path: &FieldPath) -> ErrorList {
-    let (Some(new_p), Some(old_p)) = (
+/// `validateJobSchedulingUpdate` + upstream v1.37.3 declarative validation for
+/// `batchv1.JobSpec.Scheduling` (`zz_generated.validations.go:515`):
+///
+/// * Unchanged stored scheduling data (`semantic_eq(&spec.scheduling, &old.scheduling)`)
+///   is preserved without revalidating the `WorkloadWithJob` gate (so unrelated
+///   updates continue to work when the gate is disabled).
+/// * When `WorkloadWithJob` is disabled, any update that changes
+///   `spec.scheduling` to a non-empty value is forbidden (matching
+///   `validate.IfOption(..., "WorkloadWithJob", false, validate.ForbiddenPointer)`).
+/// * When `WorkloadWithJob` is enabled, `spec.scheduling` cannot be set or
+///   unset after creation (`NoSet`/`NoUnset`), and the basic/gang policy
+///   variant is frozen after creation (only `schedulingPolicy.gang.minCount`
+///   may change).
+fn validate_job_scheduling_update(
+    spec: &JobSpec,
+    old: &JobSpec,
+    path: &FieldPath,
+    opts: JobValidationOptions,
+) -> ErrorList {
+    if semantic_eq(&spec.scheduling, &old.scheduling) {
+        return ErrorList::new();
+    }
+    let mut errs = ErrorList::new();
+    if !opts.workload_with_job {
+        if spec.scheduling.is_some() {
+            errs.push(FieldError::forbidden(
+                path,
+                "may not be modified when WorkloadWithJob feature gate is disabled",
+            ));
+        }
+    } else if old.scheduling.is_none() != spec.scheduling.is_none() {
+        errs.push(FieldError::invalid(
+            path,
+            BadValue::Omitted,
+            "field is immutable",
+        ));
+    }
+    if let (Some(new_p), Some(old_p)) = (
         spec.scheduling
             .as_deref()
             .and_then(|s| s.scheduling_policy.as_deref()),
         old.scheduling
             .as_deref()
             .and_then(|s| s.scheduling_policy.as_deref()),
-    ) else {
-        return ErrorList::new();
-    };
-    if old_p.basic.is_some() != new_p.basic.is_some() {
-        FieldError::invalid(
-            &path.child("schedulingPolicy"),
-            BadValue::Null,
-            "the basic/gang policy variant is immutable after creation; only schedulingPolicy.gang.minCount may be updated",
-        )
-        .into()
-    } else {
-        ErrorList::new()
+    ) {
+        if old_p.basic.is_some() != new_p.basic.is_some() {
+            errs.push(FieldError::invalid(
+                &path.child("schedulingPolicy"),
+                BadValue::Null,
+                "the basic/gang policy variant is immutable after creation; only schedulingPolicy.gang.minCount may be updated",
+            ));
+        }
     }
+    errs
 }
 
 /// `ValidateJobSpecUpdate`.
@@ -1125,6 +1169,7 @@ fn validate_job_spec_update(
         spec,
         old,
         &path.child("scheduling"),
+        opts,
     ));
     errs
 }

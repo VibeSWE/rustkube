@@ -2,8 +2,10 @@
 //! `WarningsOnUpdate` (`pkg/registry/batch/job/strategy.go`) and
 //! `WarningsForJobSpec` (`pkg/api/job/warnings.go`, Kubernetes v1.37.3).
 
-use rk_api_core::core_v1::PodTemplateSpec;
-use rk_api_core::warnings::deprecated_node_label_message;
+use std::collections::BTreeSet;
+
+use rk_api_core::core_v1::{Container, PodTemplateSpec};
+use rk_api_core::warnings::{deprecated_node_label_message, warnings_for_node_selector_term};
 use rk_api_meta::validation::{FieldPath, is_dns1123_label};
 
 use crate::batch_v1::{Job, JobSpec};
@@ -79,17 +81,68 @@ pub fn warnings_for_job_spec(path: &FieldPath, spec: &JobSpec) -> Vec<String> {
     warnings
 }
 
-/// Subset of `pod.GetWarningsForPodTemplate` for deprecated node labels and
-/// deprecated pod annotations.
+/// `pod.GetWarningsForPodTemplate` (`pkg/api/pod/warnings.go:89`): deprecated
+/// node labels in `nodeSelector`, `affinity.nodeAffinity` (required &
+/// preferred terms) and `topologySpreadConstraints`, deprecated annotations
+/// (including seccomp/AppArmor), deprecated volume plugins, duplicate
+/// `hostAliases` / `imagePullSecrets` / container `env`.
 fn warnings_for_pod_template(path: &FieldPath, template: &PodTemplateSpec) -> Vec<String> {
     let mut warnings = Vec::new();
     let sp = path.child("spec");
+    warnings_for_node_placement(&sp, template, &mut warnings);
+    warnings_for_template_annotations(path, template, &mut warnings);
+    warnings_for_volumes(&sp, template, &mut warnings);
+    warnings_for_host_and_pull_secrets(&sp, template, &mut warnings);
+    warnings_for_containers(path, &sp, template, &mut warnings);
+    warnings
+}
+
+fn warnings_for_node_placement(
+    sp: &FieldPath,
+    template: &PodTemplateSpec,
+    warnings: &mut Vec<String>,
+) {
     if let Some(sel) = template.spec.node_selector.as_ref() {
         let nsp = sp.child("nodeSelector");
         for key in sel.keys() {
             if let Some(msg) = deprecated_node_label_message(key) {
                 warnings.push(format!("{}: {msg}", nsp.key(key).as_str()));
             }
+        }
+    }
+    if let Some(na) = template
+        .spec
+        .affinity
+        .as_deref()
+        .and_then(|a| a.node_affinity.as_deref())
+    {
+        let nap = sp.child("affinity").child("nodeAffinity");
+        if let Some(req) = na
+            .required_during_scheduling_ignored_during_execution
+            .as_deref()
+        {
+            let term_path = nap
+                .child("requiredDuringSchedulingIgnoredDuringExecution")
+                .child("nodeSelectorTerms");
+            for (i, term) in req.node_selector_terms.iter().flatten().enumerate() {
+                warnings.extend(warnings_for_node_selector_term(
+                    term,
+                    false,
+                    &term_path.index(i),
+                ));
+            }
+        }
+        let pref_path = nap.child("preferredDuringSchedulingIgnoredDuringExecution");
+        for (i, term) in na
+            .preferred_during_scheduling_ignored_during_execution
+            .iter()
+            .enumerate()
+        {
+            warnings.extend(warnings_for_node_selector_term(
+                &term.preference,
+                true,
+                &pref_path.index(i).child("preference"),
+            ));
         }
     }
     for (i, t) in template.spec.topology_spread_constraints.iter().enumerate() {
@@ -108,15 +161,216 @@ fn warnings_for_pod_template(path: &FieldPath, template: &PodTemplateSpec) -> Ve
             ));
         }
     }
-    if let Some(ann) = template.metadata.annotations.as_ref() {
-        let ap = path.child("metadata").child("annotations");
-        for (key, msg) in DEPRECATED_POD_ANNOTATIONS {
-            if ann.contains_key(key) {
-                warnings.push(format!("{}: {msg}", ap.key(key).as_str()));
+}
+
+fn warnings_for_template_annotations(
+    path: &FieldPath,
+    template: &PodTemplateSpec,
+    warnings: &mut Vec<String>,
+) {
+    let Some(ann) = template.metadata.annotations.as_ref() else {
+        return;
+    };
+    let ann_path = path.child("metadata").child("annotations");
+    for (key, msg) in DEPRECATED_POD_ANNOTATIONS {
+        if ann.contains_key(key) {
+            warnings.push(format!("{}: {msg}", ann_path.key(key).as_str()));
+        }
+    }
+    let has_pod_seccomp = template
+        .spec
+        .security_context
+        .as_deref()
+        .is_some_and(|sc| sc.seccomp_profile.is_some());
+    let pod_seccomp_key = "seccomp.security.alpha.kubernetes.io/pod";
+    if !has_pod_seccomp && ann.contains_key(pod_seccomp_key) {
+        warnings.push(format!(
+            "{}: non-functional in v1.27+; use the \"seccompProfile\" field instead",
+            ann_path.key(pod_seccomp_key).as_str()
+        ));
+    }
+}
+
+fn warnings_for_volumes(sp: &FieldPath, template: &PodTemplateSpec, warnings: &mut Vec<String>) {
+    let vp = sp.child("volumes");
+    for (i, v) in template.spec.volumes.iter().enumerate() {
+        let vidx = vp.index(i);
+        let src = &v.volume_source;
+        let checks: [(bool, &str, &str); 9] = [
+            (
+                src.photon_persistent_disk.is_some(),
+                "photonPersistentDisk",
+                "deprecated in v1.11, non-functional in v1.16+",
+            ),
+            (
+                src.git_repo.is_some(),
+                "gitRepo",
+                "deprecated in v1.11, and disabled by default in v1.33+",
+            ),
+            (
+                src.scale_io.is_some(),
+                "scaleIO",
+                "deprecated in v1.16, non-functional in v1.22+",
+            ),
+            (
+                src.flocker.is_some(),
+                "flocker",
+                "deprecated in v1.22, non-functional in v1.25+",
+            ),
+            (
+                src.storageos.is_some(),
+                "storageOS",
+                "deprecated in v1.22, non-functional in v1.25+",
+            ),
+            (
+                src.quobyte.is_some(),
+                "quobyte",
+                "deprecated in v1.22, non-functional in v1.25+",
+            ),
+            (
+                src.glusterfs.is_some(),
+                "glusterfs",
+                "deprecated in v1.25, non-functional in v1.26+",
+            ),
+            (
+                src.cephfs.is_some(),
+                "cephfs",
+                "deprecated in v1.28, non-functional in v1.31+",
+            ),
+            (
+                src.rbd.is_some(),
+                "rbd",
+                "deprecated in v1.28, non-functional in v1.31+",
+            ),
+        ];
+        for (present, field, msg) in checks {
+            if present {
+                warnings.push(format!("{}: {msg}", vidx.child(field).as_str()));
             }
         }
     }
-    warnings
+}
+
+fn warnings_for_host_and_pull_secrets(
+    sp: &FieldPath,
+    template: &PodTemplateSpec,
+    warnings: &mut Vec<String>,
+) {
+    if template.spec.host_aliases.len() > 1 {
+        let mut seen = BTreeSet::new();
+        let hp = sp.child("hostAliases");
+        for (i, item) in template.spec.host_aliases.iter().enumerate() {
+            if !seen.insert(item.ip.as_str()) {
+                warnings.push(format!(
+                    "{}: duplicate ip {:?}",
+                    hp.index(i).child("ip").as_str(),
+                    item.ip
+                ));
+            }
+        }
+    }
+    if template.spec.image_pull_secrets.len() > 1 {
+        let mut seen = BTreeSet::new();
+        let ip = sp.child("imagePullSecrets");
+        for (i, item) in template.spec.image_pull_secrets.iter().enumerate() {
+            if !seen.insert(item.name.as_str()) {
+                warnings.push(format!(
+                    "{}: duplicate name {:?}",
+                    ip.index(i).child("name").as_str(),
+                    item.name
+                ));
+            }
+        }
+    }
+    for (i, item) in template.spec.image_pull_secrets.iter().enumerate() {
+        if item.name.is_empty() {
+            warnings.push(format!(
+                "{}: invalid empty name \"\"",
+                sp.child("imagePullSecrets").index(i).child("name").as_str()
+            ));
+        }
+    }
+}
+
+fn warnings_for_containers(
+    path: &FieldPath,
+    sp: &FieldPath,
+    template: &PodTemplateSpec,
+    warnings: &mut Vec<String>,
+) {
+    let ann_path = path.child("metadata").child("annotations");
+    let ann = template.metadata.annotations.as_ref();
+    let init_path = sp.child("initContainers");
+    for (i, c) in template.spec.init_containers.iter().enumerate() {
+        warnings_for_one_container(c, &init_path.index(i), &ann_path, ann, warnings);
+    }
+    let app_path = sp.child("containers");
+    for (i, c) in template
+        .spec
+        .containers
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        warnings_for_one_container(c, &app_path.index(i), &ann_path, ann, warnings);
+    }
+}
+
+fn warnings_for_one_container(
+    c: &Container,
+    cp: &FieldPath,
+    ann_path: &FieldPath,
+    ann: Option<&std::collections::BTreeMap<String, String>>,
+    warnings: &mut Vec<String>,
+) {
+    if let Some(ann) = ann {
+        let has_seccomp = c
+            .security_context
+            .as_deref()
+            .is_some_and(|sc| sc.seccomp_profile.is_some());
+        if !has_seccomp {
+            let key = format!("container.seccomp.security.alpha.kubernetes.io/{}", c.name);
+            if ann.contains_key(&key) {
+                warnings.push(format!(
+                    "{}: non-functional in v1.27+; use the \"seccompProfile\" field instead",
+                    ann_path.key(&key).as_str()
+                ));
+            }
+        }
+        let has_apparmor = c
+            .security_context
+            .as_deref()
+            .is_some_and(|sc| sc.app_armor_profile.is_some());
+        if !has_apparmor {
+            let key = format!("container.apparmor.security.beta.kubernetes.io/{}", c.name);
+            if ann.contains_key(&key) {
+                warnings.push(format!(
+                    "{}: deprecated since v1.30; use the \"appArmorProfile\" field instead",
+                    ann_path.key(&key).as_str()
+                ));
+            }
+        }
+    }
+    if c.env.len() > 1 {
+        let mut seen = BTreeSet::new();
+        let ep = cp.child("env");
+        for (i, item) in c.env.iter().enumerate() {
+            if !seen.insert(item.name.as_str()) {
+                let ref_str = format!("$({})", item.name);
+                let bad = item.value_from.is_some()
+                    || item.value == ref_str
+                    || !item.value.contains(&ref_str);
+                if bad {
+                    warnings.push(format!(
+                        "{}: hides previous definition of {:?}, which may be dropped when using apply",
+                        ep.index(i).as_str(),
+                        item.name
+                    ));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -154,6 +408,37 @@ mod tests {
             warnings_on_update_job(&new, &old),
             [
                 "spec.template.spec.nodeSelector[beta.kubernetes.io/os]: deprecated since v1.14; use \"kubernetes.io/os\" instead"
+            ]
+        );
+    }
+
+    #[test]
+    fn deprecated_node_label_in_required_node_affinity_warns() {
+        use rk_api_core::core_v1::{
+            Affinity, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
+        };
+        let mut job = Job::default();
+        job.metadata.name = "aff-job".to_owned();
+        job.spec.template.spec.affinity = Some(Box::new(Affinity {
+            node_affinity: Some(Box::new(NodeAffinity {
+                required_during_scheduling_ignored_during_execution: Some(Box::new(NodeSelector {
+                    node_selector_terms: Some(vec![NodeSelectorTerm {
+                        match_expressions: vec![NodeSelectorRequirement {
+                            key: "failure-domain.beta.kubernetes.io/zone".to_owned(),
+                            operator: "In".to_owned(),
+                            values: vec!["us-east-1a".to_owned()],
+                        }],
+                        match_fields: Vec::new(),
+                    }]),
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }));
+        assert_eq!(
+            warnings_on_create_job(&job),
+            [
+                "spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key: failure-domain.beta.kubernetes.io/zone is deprecated since v1.17; use \"topology.kubernetes.io/zone\" instead"
             ]
         );
     }

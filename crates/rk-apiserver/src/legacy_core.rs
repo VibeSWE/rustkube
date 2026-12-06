@@ -95,8 +95,8 @@ fn print_row(cs: &ComponentStatus, _now: i64, row: &mut rk_wire::table::Row) {
     row.push_str(&cs.metadata.name);
     row.push_str(match healthy.map(|c| c.status.as_str()) {
         Some("True") => "Healthy",
-        Some(_) => "Unhealthy",
-        None => "Unknown",
+        Some("False") => "Unhealthy",
+        _ => "Unknown",
     });
     row.push_str(healthy.map_or("", |c| c.message.as_str()));
     row.push_str(healthy.map_or("", |c| c.error.as_str()));
@@ -222,7 +222,14 @@ where
             dry_run: info.query.dry_run(),
             tracking: Tracking::Update(&manager),
         };
-        self.bind(info.namespace, &b.metadata.name, &b, &w).await?;
+        self.bind_with_route(
+            crate::admission::BindingRoute::LegacyBindings,
+            info.namespace,
+            &b.metadata.name,
+            &b,
+            &w,
+        )
+        .await?;
         with_warnings(
             status_reply(n, n.pretty() || info.query.pretty(), 201, &created_status()),
             warnings,

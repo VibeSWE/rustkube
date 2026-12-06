@@ -187,9 +187,44 @@ pub type RegisterHook = Arc<HookFn>;
 /// The hook callable itself.
 pub type HookFn = dyn Fn(&ResourceInfo) + Send + Sync;
 
-#[derive(Default)]
+/// Internal change-hook callable invoked synchronously (under the registry
+/// write lock) with `(added_entries, removed_entries)` whenever the active
+/// resource inventory changes.
+pub(crate) type ChangeHookFn = dyn Fn(&[(u64, ResourceInfo)], &[(u64, ResourceInfo)]) + Send + Sync;
+
+/// Internal change hook.
+pub(crate) type ChangeHook = Arc<ChangeHookFn>;
+
+#[derive(Clone, Debug)]
+struct ResourceEntry {
+    id: u64,
+    info: ResourceInfo,
+}
+
+enum StoredHook {
+    Register(Weak<HookFn>),
+    Change(Weak<ChangeHookFn>),
+}
+
+impl StoredHook {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Register(h) => h.strong_count() > 0,
+            Self::Change(h) => h.strong_count() > 0,
+        }
+    }
+}
+
+#[allow(dead_code)] // Held for RAII lifetime of the registered hook Arc.
+enum OwnedHook {
+    Register(RegisterHook),
+    Change(ChangeHook),
+}
+
 struct RegistryState {
-    resources: Vec<ResourceInfo>,
+    resources: Vec<ResourceEntry>,
+    /// Next unique incarnation id for a registered resource entry.
+    next_entry_id: u64,
     discovery_error: Option<String>,
     /// Authoritative discovery, when the embedder installed one.
     source: Option<DiscoverySource>,
@@ -197,14 +232,57 @@ struct RegistryState {
     source_error: Option<String>,
     /// `(id, hook)`; weak: owned by the [`RegisterHookGuard`] returned at
     /// installation, which removes its `id` when dropped.
-    hooks: Vec<(u64, Weak<HookFn>)>,
+    hooks: Vec<(u64, StoredHook)>,
     /// Next hook id (unique per registry).
     next_hook_id: u64,
 }
 
+impl Default for RegistryState {
+    fn default() -> Self {
+        Self {
+            resources: Vec::new(),
+            next_entry_id: 1,
+            discovery_error: None,
+            source: None,
+            source_error: None,
+            hooks: Vec::new(),
+            next_hook_id: 0,
+        }
+    }
+}
+
 impl RegistryState {
+    fn alloc_entry_id(&mut self) -> u64 {
+        let id = self.next_entry_id;
+        self.next_entry_id = self.next_entry_id.wrapping_add(1).max(1);
+        id
+    }
+
     fn prune_hooks(&mut self) {
-        self.hooks.retain(|(_, h)| h.strong_count() > 0);
+        self.hooks.retain(|(_, h)| h.is_alive());
+    }
+
+    fn notify_register(&self, info: &ResourceInfo) {
+        for (_, h) in &self.hooks {
+            if let StoredHook::Register(w) = h {
+                if let Some(hook) = w.upgrade() {
+                    hook(info);
+                }
+            }
+        }
+    }
+
+    fn notify_change(&self, added: &[(u64, ResourceInfo)], removed: &[(u64, ResourceInfo)]) {
+        if added.is_empty() && removed.is_empty() {
+            return;
+        }
+        for (_, h) in &self.hooks {
+            if let StoredHook::Change(w) = h {
+                if let Some(hook) = w.upgrade() {
+                    hook(added, removed);
+                }
+            }
+        }
     }
 }
 
@@ -213,7 +291,7 @@ impl RegistryState {
 #[must_use = "dropping the guard unregisters the hook immediately"]
 pub struct RegisterHookGuard {
     id: u64,
-    hook: Option<RegisterHook>,
+    hook: Option<OwnedHook>,
     registry: Weak<RwLock<RegistryState>>,
 }
 
@@ -291,11 +369,29 @@ impl ResourceRegistry {
         {
             let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
             st.prune_hooks();
-            for hook in st.hooks.iter().filter_map(|(_, h)| h.upgrade()) {
-                hook(&info);
+            let existing = st
+                .resources
+                .iter()
+                .position(|r| r.info.gvr == info.gvr)
+                .map(|idx| st.resources.remove(idx));
+            match existing {
+                Some(prev) if prev.info == info => {
+                    st.notify_register(&info);
+                    st.resources.push(prev);
+                }
+                Some(prev) => {
+                    let id = st.alloc_entry_id();
+                    st.notify_register(&info);
+                    st.notify_change(&[(id, info.clone())], &[(prev.id, prev.info)]);
+                    st.resources.push(ResourceEntry { id, info });
+                }
+                None => {
+                    let id = st.alloc_entry_id();
+                    st.notify_register(&info);
+                    st.notify_change(&[(id, info.clone())], &[]);
+                    st.resources.push(ResourceEntry { id, info });
+                }
             }
-            st.resources.retain(|r| r.gvr != info.gvr);
-            st.resources.push(info);
         }
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
     }
@@ -309,12 +405,42 @@ impl ResourceRegistry {
         st.prune_hooks();
         let id = st.next_hook_id;
         st.next_hook_id = st.next_hook_id.wrapping_add(1);
-        st.hooks.push((id, Arc::downgrade(&hook)));
+        st.hooks
+            .push((id, StoredHook::Register(Arc::downgrade(&hook))));
         RegisterHookGuard {
             id,
-            hook: Some(hook),
+            hook: Some(OwnedHook::Register(hook)),
             registry: Arc::downgrade(&self.state),
         }
+    }
+
+    /// Installs an internal change hook run synchronously under the registry
+    /// write lock with `(added, removed)` entries whenever the inventory
+    /// changes.
+    pub(crate) fn add_change_hook(&self, hook: ChangeHook) -> RegisterHookGuard {
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        st.prune_hooks();
+        let id = st.next_hook_id;
+        st.next_hook_id = st.next_hook_id.wrapping_add(1);
+        st.hooks
+            .push((id, StoredHook::Change(Arc::downgrade(&hook))));
+        RegisterHookGuard {
+            id,
+            hook: Some(OwnedHook::Change(hook)),
+            registry: Arc::downgrade(&self.state),
+        }
+    }
+
+    /// Every registered resource together with its unique incarnation id.
+    #[must_use]
+    pub(crate) fn entries(&self) -> Vec<(u64, ResourceInfo)> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resources
+            .iter()
+            .map(|e| (e.id, e.info.clone()))
+            .collect()
     }
 
     /// Number of live registration hooks (dead ones are pruned first).
@@ -338,7 +464,9 @@ impl ResourceRegistry {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .resources
-            .clone()
+            .iter()
+            .map(|e| e.info.clone())
+            .collect()
     }
 
     /// Sets (or clears) a simulated partial discovery failure.
@@ -379,11 +507,12 @@ impl ResourceRegistry {
             .is_some()
     }
 
-    /// Re-reads the discovery source (a no-op without one) and registers
-    /// every resource that is new or changed; already known resources are
-    /// left alone (no generation bump, no collector gate). Kinds that are no
-    /// longer served stay registered: their lists answer `404`, which both
-    /// consumers treat as "not served".
+    /// Re-reads the discovery source (a no-op without one) and reconciles the
+    /// active registry to the returned snapshot: new or changed resources are
+    /// registered (raising collector gates), unchanged resources keep their
+    /// incarnation without bumping generation, and resources absent from the
+    /// snapshot are removed (so retired CRDs cannot shadow replacement plurals
+    /// sharing `(group, version, kind)` and obsolete monitors are retired).
     ///
     /// # Errors
     /// The source's error; it is also reported by
@@ -400,16 +529,50 @@ impl ResourceRegistry {
         };
         match source().await {
             Ok(served) => {
-                let known = self.all();
+                // Deduplicate by GVR (last wins) so each served endpoint appears once.
+                let mut deduped: Vec<ResourceInfo> = Vec::with_capacity(served.len());
                 for info in served {
-                    if !known.contains(&info) {
-                        self.register(info);
+                    if let Some(pos) = deduped.iter().position(|r| r.gvr == info.gvr) {
+                        deduped.remove(pos);
                     }
+                    deduped.push(info);
                 }
-                self.state
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .source_error = None;
+                let changed = {
+                    let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+                    let old_entries = core::mem::take(&mut st.resources);
+                    let mut kept_ids = std::collections::BTreeSet::new();
+                    let mut next = Vec::with_capacity(deduped.len());
+                    let mut added = Vec::new();
+                    for info in deduped {
+                        if let Some(existing) = old_entries.iter().find(|e| e.info == info) {
+                            kept_ids.insert(existing.id);
+                            next.push(existing.clone());
+                        } else {
+                            let id = st.alloc_entry_id();
+                            added.push((id, info.clone()));
+                            next.push(ResourceEntry { id, info });
+                        }
+                    }
+                    let removed: Vec<(u64, ResourceInfo)> = old_entries
+                        .into_iter()
+                        .filter(|e| !kept_ids.contains(&e.id))
+                        .map(|e| (e.id, e.info))
+                        .collect();
+                    st.resources = next;
+                    st.source_error = None;
+                    let changed = !added.is_empty() || !removed.is_empty();
+                    if changed {
+                        st.prune_hooks();
+                        for (_, info) in &added {
+                            st.notify_register(info);
+                        }
+                        st.notify_change(&added, &removed);
+                    }
+                    changed
+                };
+                if changed {
+                    self.generation.send_modify(|g| *g = g.wrapping_add(1));
+                }
                 Ok(())
             }
             Err(e) => {
@@ -430,8 +593,8 @@ impl ResourceRegistry {
             .unwrap_or_else(PoisonError::into_inner)
             .resources
             .iter()
-            .filter(|r| r.namespaced)
-            .cloned()
+            .filter(|r| r.info.namespaced)
+            .map(|r| r.info.clone())
             .collect()
     }
 
@@ -443,8 +606,8 @@ impl ResourceRegistry {
             .unwrap_or_else(PoisonError::into_inner)
             .resources
             .iter()
-            .find(|r| r.kind == kind && r.gvr.api_version() == api_version)
-            .cloned()
+            .find(|r| r.info.kind == kind && r.info.gvr.api_version() == api_version)
+            .map(|r| r.info.clone())
     }
 }
 
@@ -500,8 +663,8 @@ mod tests {
         assert_eq!(reg.refresh().await, Ok(()));
         assert_eq!(reg.discovery_error(), None);
         assert!(reg.lookup_kind("example.com/v1", "Widget").is_some());
-        // Built-ins the source does not list stay registered.
-        assert!(reg.lookup_kind("apps/v1", "ReplicaSet").is_some());
+        // Resources absent from the authoritative snapshot are retired.
+        assert!(reg.lookup_kind("apps/v1", "ReplicaSet").is_none());
         assert!(rx.has_changed().unwrap_or(false));
         let generation = *rx.borrow_and_update();
 
@@ -617,5 +780,87 @@ mod tests {
         assert_eq!(fired.load(Ordering::SeqCst), 1);
         drop(other);
         assert_eq!(reg.register_hook_count(), 0);
+    }
+
+    /// P0-1: replacing a retired CRD (plural A) with a new CRD sharing
+    /// `(group, version, kind)` (plural B) removes plural A from the registry,
+    /// so `lookup_kind` resolves plural B instead of hitting the retired
+    /// endpoint, and synchronously notifies the change hook with both removal
+    /// and addition.
+    #[tokio::test]
+    async fn refresh_reconciles_retired_crd_plural_for_same_gvk() {
+        use std::sync::Mutex;
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p2 = Arc::clone(&phase);
+        let reg = ResourceRegistry::empty();
+        reg.set_discovery_source(Arc::new(move || {
+            let step = p2.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                match step {
+                    0 => Ok(vec![
+                        ResourceInfo::new("", "v1", "configmaps", "ConfigMap", true),
+                        ResourceInfo::new("example.com", "v1", "widgetas", "Widget", true),
+                    ]),
+                    1 => Ok(vec![ResourceInfo::new(
+                        "",
+                        "v1",
+                        "configmaps",
+                        "ConfigMap",
+                        true,
+                    )]),
+                    _ => Ok(vec![
+                        ResourceInfo::new("", "v1", "configmaps", "ConfigMap", true),
+                        ResourceInfo::new("example.com", "v1", "widgetbs", "Widget", true),
+                    ]),
+                }
+            })
+        }));
+
+        type ChangeLog = Vec<(Vec<String>, Vec<String>)>;
+        let events: Arc<Mutex<ChangeLog>> = Arc::default();
+        let ev2 = Arc::clone(&events);
+        let _guard = reg.add_change_hook(Arc::new(move |added, removed| {
+            ev2.lock().unwrap().push((
+                added.iter().map(|(_, i)| i.gvr.resource.clone()).collect(),
+                removed
+                    .iter()
+                    .map(|(_, i)| i.gvr.resource.clone())
+                    .collect(),
+            ));
+        }));
+
+        reg.refresh().await.unwrap();
+        assert_eq!(
+            reg.lookup_kind("example.com/v1", "Widget")
+                .map(|r| r.gvr.resource),
+            Some("widgetas".to_owned())
+        );
+
+        // Delete CRD v1 (plural A).
+        phase.store(1, std::sync::atomic::Ordering::SeqCst);
+        reg.refresh().await.unwrap();
+        assert!(reg.lookup_kind("example.com/v1", "Widget").is_none());
+
+        // Establish CRD v2 (same GVK, plural B).
+        phase.store(2, std::sync::atomic::Ordering::SeqCst);
+        reg.refresh().await.unwrap();
+        assert_eq!(
+            reg.lookup_kind("example.com/v1", "Widget")
+                .map(|r| r.gvr.resource),
+            Some("widgetbs".to_owned())
+        );
+        assert_eq!(
+            reg.all()
+                .iter()
+                .filter(|r| r.kind == "Widget")
+                .map(|r| r.gvr.resource.as_str())
+                .collect::<Vec<_>>(),
+            vec!["widgetbs"]
+        );
+
+        let log = events.lock().unwrap();
+        assert_eq!(log.len(), 3, "{log:?}");
+        assert_eq!(log[1], (vec![], vec!["widgetas".to_owned()]));
+        assert_eq!(log[2], (vec!["widgetbs".to_owned()], vec![]));
     }
 }

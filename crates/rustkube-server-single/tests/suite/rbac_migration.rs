@@ -246,6 +246,7 @@ fn cases() -> Vec<Case> {
     const V4: &[u8] = b"v4-controller-manager";
     const V5: &[u8] = b"v5-controller-manager";
     const V6: &[u8] = b"v6-controller-identities";
+    const V7: &[u8] = b"v7-storage-protection";
     const FUTURE: &[u8] = b"v9-written-by-a-newer-server";
     let r1 = fixture_rules("controller-manager-role.127db85.json");
     let v4 = fixture_rules("controller-manager-role.381ebd1.json");
@@ -293,7 +294,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "pre-controller-manager store (v2-complete, MigrateV3): granted once",
@@ -305,7 +306,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "127db85 store, untouched R1 role: R1 -> v4 -> v5",
@@ -317,7 +318,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "127db85 store, operator-edited R1 role: preserved",
@@ -329,7 +330,7 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&r1)),
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         // --- v3 marker: `12500f7` (granted, R1 not upgraded) ---------------
         case(
@@ -342,7 +343,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "12500f7 store with its own (v4) role: v4 -> v5",
@@ -354,7 +355,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "12500f7 store, role and binding deleted by the operator: not recreated",
@@ -366,7 +367,7 @@ fn cases() -> Vec<Case> {
             &absent,
             false,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "12500f7 store, operator-edited role: preserved",
@@ -378,7 +379,7 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&v4)),
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         // --- v4 marker: `381ebd1` -----------------------------------------
         case(
@@ -391,7 +392,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "381ebd1 store whose operator put the R1 rules back: preserved (R1 only matches before v4)",
@@ -403,7 +404,7 @@ fn cases() -> Vec<Case> {
             &rules(&r1),
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "381ebd1 store, operator-edited role: preserved",
@@ -415,7 +416,7 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&v4)),
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "381ebd1 store, role deleted by the operator: not recreated",
@@ -427,7 +428,7 @@ fn cases() -> Vec<Case> {
             &absent,
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         // --- v5 marker: `bbdcad8` -----------------------------------------
         case(
@@ -440,7 +441,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "bbdcad8 store whose operator went back to the v4 rules: preserved",
@@ -452,7 +453,7 @@ fn cases() -> Vec<Case> {
             &rules(&v4),
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "bbdcad8 store, operator-edited role: preserved",
@@ -464,11 +465,11 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&v5)),
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
-        // --- current marker: steady state ----------------------------------
+        // --- v6 -> v7 upgrade + current marker steady state ----------------
         case(
-            "steady: nothing is touched",
+            "v6 store: advances to v7 without touching existing roles",
             steady,
             Some(V6),
             &now,
@@ -477,10 +478,10 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
-            "steady: operator deleted the controller identities and narrowed the role: kept",
+            "v6 store: operator deleted the controller identities and narrowed the role: kept on v7",
             steady,
             Some(V6),
             &rules(&v4),
@@ -489,7 +490,19 @@ fn cases() -> Vec<Case> {
             &rules(&v4),
             false,
             false,
-            Some(V6),
+            Some(V7),
+        ),
+        case(
+            "steady (v7): nothing is touched",
+            steady,
+            Some(V7),
+            &now,
+            true,
+            true,
+            &now,
+            true,
+            true,
+            Some(V7),
         ),
         // --- a marker this server does not know ----------------------------
         case(
@@ -527,7 +540,7 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&v5)),
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "resumed full bootstrap started by a 381ebd1 server: v4 -> v5",
@@ -539,7 +552,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "resumed full bootstrap, nothing created yet: created",
@@ -551,7 +564,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V6),
+            Some(V7),
         ),
         case(
             "resumed full bootstrap under an unknown marker: the role survives",

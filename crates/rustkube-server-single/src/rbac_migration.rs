@@ -61,12 +61,13 @@ use rk_raft_store::RaftStore;
 
 use crate::authz::{
     MIGRATION_V3_CONTROLLER_MANAGER, MIGRATION_V4_CONTROLLER_MANAGER,
-    MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_IDENTITIES, ROLE_CONTROLLER_MANAGER,
-    controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, garbage_collector_cluster_role,
-    garbage_collector_cluster_role_binding, namespace_controller_cluster_role,
-    namespace_controller_cluster_role_binding, read_rbac_migration_marker,
-    write_rbac_migration_marker,
+    MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_IDENTITIES,
+    MIGRATION_V7_STORAGE_PROTECTION, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+    controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
+    garbage_collector_cluster_role, garbage_collector_cluster_role_binding,
+    namespace_controller_cluster_role, namespace_controller_cluster_role_binding,
+    read_rbac_migration_marker, storage_protection_cluster_role,
+    storage_protection_cluster_role_binding, write_rbac_migration_marker,
 };
 use crate::bootstrap::{ClusterRoleBindingObj, ClusterRoleObj};
 use crate::error::{ServerError, err_bootstrap};
@@ -157,6 +158,16 @@ pub const MIGRATIONS: &[Row] = &[
                 binding: namespace_controller_cluster_role_binding,
             },
         ],
+    },
+    // Narrowly scoped, revocable RBAC grant for the in-process
+    // storage-object-in-use protection controllers (replaces the unrevocable
+    // external authorizer bypass).
+    Row {
+        marker: MIGRATION_V7_STORAGE_PROTECTION,
+        steps: &[Step::Grant {
+            role: storage_protection_cluster_role,
+            binding: storage_protection_cluster_role_binding,
+        }],
     },
 ];
 
@@ -578,9 +589,10 @@ mod tests {
                 b"v4-controller-manager",
                 b"v5-controller-manager",
                 b"v6-controller-identities",
+                b"v7-storage-protection",
             ]
         );
-        assert_eq!(latest_marker(), b"v6-controller-identities");
+        assert_eq!(latest_marker(), b"v7-storage-protection");
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
         assert_eq!(position(Some(b"v5-controller-manager")), Position::Next(3));
@@ -588,7 +600,7 @@ mod tests {
             position(Some(latest_marker())),
             Position::Next(MIGRATIONS.len())
         );
-        assert_eq!(position(Some(b"v7-from-the-future")), Position::Unknown);
+        assert_eq!(position(Some(b"v8-from-the-future")), Position::Unknown);
         assert_eq!(position(Some(b"")), Position::Unknown);
 
         let mut last: std::collections::BTreeMap<&str, Vec<PolicyRule>> =

@@ -667,10 +667,11 @@ def prove_worker_a_checks(k: Kubectl) -> dict:
         k.run("delete", "pvc", "surface-default-pvc", "-n", "default", "--ignore-not-found=true")
         k.run("delete", "storageclass", "surface-default-sc", "--ignore-not-found=true")
 
-    # 2. RuntimeClass on a Pod (Worker A Finding 7)
+    # 2. RuntimeClass on an actual scheduled Pod (R2 Finding 7 + R3 P1-2 + P2-2)
     rc_yaml = (
         "apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: surface-rc-pod\n"
-        "handler: runc\noverhead:\n  podFixed:\n    cpu: 100m\n"
+        "handler: kata-unavailable\noverhead:\n  podFixed:\n    cpu: 100m\n"
+        "scheduling:\n  tolerations:\n  - key: surface-rc-tol\n    operator: Exists\n    effect: NoSchedule\n"
     )
     bad_rc_pod = (
         "apiVersion: v1\nkind: Pod\nmetadata:\n  name: surface-bad-rc-pod\n  namespace: default\n"
@@ -678,43 +679,88 @@ def prove_worker_a_checks(k: Kubectl) -> dict:
     )
     good_rc_pod = (
         "apiVersion: v1\nkind: Pod\nmetadata:\n  name: surface-good-rc-pod\n  namespace: default\n"
-        "spec:\n  schedulerName: manual-surface-scheduler\n  runtimeClassName: surface-rc-pod\n"
+        "spec:\n  runtimeClassName: surface-rc-pod\n"
         "  containers:\n  - name: c\n    image: registry.invalid/surface/pause:1\n"
     )
     try:
         k.ok("create", "-f", "-", stdin=rc_yaml)
         r_bad = k.run("create", "-f", "-", stdin=bad_rc_pod)
         if r_bad.returncode == 0:
-            errs.append("Pod referencing missing RuntimeClass was accepted (needs worker A Finding 7)")
+            errs.append("Pod referencing missing RuntimeClass was accepted")
             k.run("delete", "pod", "surface-bad-rc-pod", "-n", "default", "--ignore-not-found=true")
+        elif "forbidden" not in r_bad.stderr.lower() or 'RuntimeClass "does-not-exist-rc" not found' not in r_bad.stderr:
+            errs.append(
+                f"missing RuntimeClass rejection did not report expected Forbidden reason/class: stderr={r_bad.stderr!r}"
+            )
         k.ok("create", "-f", "-", stdin=good_rc_pod)
-        pod = k.json("get", "pod", "surface-good-rc-pod", "-n", "default")
+        pod = wait_for(
+            "surface-good-rc-pod scheduled",
+            lambda: (
+                p
+                if (p := k.json("get", "pod", "surface-good-rc-pod", "-n", "default"))["spec"].get("nodeName")
+                else None
+            ),
+            timeout=30.0,
+        )
         if pod["spec"].get("overhead", {}).get("cpu") != "100m":
             errs.append(
-                f"RuntimeClass overhead not applied to Pod (needs worker A Finding 7): got overhead={pod['spec'].get('overhead')!r}"
+                f"RuntimeClass overhead not applied to scheduled Pod: got overhead={pod['spec'].get('overhead')!r}"
+            )
+        tols = pod["spec"].get("tolerations") or []
+        if not any(t.get("key") == "surface-rc-tol" for t in tols):
+            errs.append(
+                f"RuntimeClass scheduling toleration not applied to scheduled Pod: got tolerations={tols!r}"
+            )
+        # Non-default unavailable handler MUST fail sandbox creation with
+        # FailedCreatePodSandBox mentioning the handler rather than silently
+        # starting on the default sandbox.
+        def sandbox_failed_event():
+            ev_list = k.json(
+                "get",
+                "events",
+                "-n",
+                "default",
+                "--field-selector=involvedObject.name=surface-good-rc-pod",
+            )
+            for item in ev_list.get("items", []):
+                if item.get("reason") == "FailedCreatePodSandBox" and "kata-unavailable" in item.get("message", ""):
+                    return item
+            return None
+
+        wait_for("FailedCreatePodSandBox event for kata-unavailable", sandbox_failed_event, timeout=30.0)
+        pod_after = k.json("get", "pod", "surface-good-rc-pod", "-n", "default")
+        if pod_after.get("status", {}).get("phase") == "Running":
+            errs.append(
+                f"Pod with unavailable RuntimeClass handler silently entered Running: {pod_after.get('status')!r}"
             )
     except Failure as e:
-        errs.append(f"RuntimeClass Pod check (needs worker A Finding 7): {e}")
+        errs.append(f"RuntimeClass Pod check: {e}")
     finally:
-        k.run("delete", "pod", "surface-good-rc-pod", "-n", "default", "--ignore-not-found=true")
+        k.run("delete", "pod", "surface-good-rc-pod", "-n", "default", "--ignore-not-found=true", "--force", "--grace-period=0")
         k.run("delete", "pod", "surface-bad-rc-pod", "-n", "default", "--ignore-not-found=true")
         k.run("delete", "runtimeclass", "surface-rc-pod", "--ignore-not-found=true")
 
-    # 3. Strategy `Warning:` header on CSIDriver tokenRequests without serviceAccountTokenInSecrets (Worker A Finding 14)
+    # 3. Strategy `Warning:` header on CSIDriver tokenRequests without serviceAccountTokenInSecrets (R2 Finding 14 + R3 P2-2)
     warn_cd = (
         "apiVersion: storage.k8s.io/v1\nkind: CSIDriver\nmetadata:\n  name: warn.surface.example.com\n"
         "spec:\n  tokenRequests:\n  - audience: warn.example.com\n"
     )
+    expected_cd_warn = (
+        "spec.serviceAccountTokenInSecrets is unset; if supported by this CSI driver, "
+        "set to true to prevent possible logging of tokens in volume attributes"
+    )
     try:
         _, err = k.ok_with_stderr("create", "-f", "-", stdin=warn_cd)
-        if "Warning:" not in err:
-            errs.append(f"missing HTTP Warning header on CSIDriver create (needs worker A Finding 14): stderr={err!r}")
+        if "Warning:" not in err or expected_cd_warn not in err:
+            errs.append(
+                f"missing expected CSIDriver Warning header text: expected {expected_cd_warn!r}, stderr={err!r}"
+            )
     except Failure as e:
-        errs.append(f"Warning header check (needs worker A Finding 14): {e}")
+        errs.append(f"Warning header check: {e}")
     finally:
         k.run("delete", "csidriver", "warn.surface.example.com", "--ignore-not-found=true")
 
-    # 4. Empty `inlineVolumeSpec: {}` rejected on VolumeAttachment (Worker A Finding 3)
+    # 4. Empty `inlineVolumeSpec: {}` rejected on VolumeAttachment (R2 Finding 3 + R3 P2-2)
     bad_inline_va = (
         "apiVersion: storage.k8s.io/v1\nkind: VolumeAttachment\nmetadata:\n  name: surface-bad-inline-va\n"
         "spec:\n  attacher: csi.example.com\n  nodeName: node-a\n  source:\n    inlineVolumeSpec: {}\n"
@@ -722,10 +768,18 @@ def prove_worker_a_checks(k: Kubectl) -> dict:
     try:
         r_inline = k.run("create", "-f", "-", stdin=bad_inline_va)
         if r_inline.returncode == 0:
-            errs.append("VolumeAttachment with empty inlineVolumeSpec: {} was accepted (needs worker A Finding 3)")
+            errs.append("VolumeAttachment with empty inlineVolumeSpec: {} was accepted")
             k.run("delete", "volumeattachment", "surface-bad-inline-va", "--ignore-not-found=true")
+        elif (
+            "invalid" not in r_inline.stderr.lower()
+            or "spec.source.inlineVolumeSpec.csi" not in r_inline.stderr
+            or "Required value" not in r_inline.stderr
+        ):
+            errs.append(
+                f"empty inlineVolumeSpec rejection did not report expected Invalid reason/field: stderr={r_inline.stderr!r}"
+            )
     except Failure as e:
-        errs.append(f"inline-volume rejection check (needs worker A Finding 3): {e}")
+        errs.append(f"inline-volume rejection check: {e}")
     finally:
         k.run("delete", "volumeattachment", "surface-bad-inline-va", "--ignore-not-found=true")
 
