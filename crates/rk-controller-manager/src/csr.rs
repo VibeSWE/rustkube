@@ -697,20 +697,25 @@ impl NodeClaim {
 
     /// Records `rec` in the current generation: prunes fingerprints expired
     /// at `now`, appends `rec`'s (once, unless already expired), bounds the list to
-    /// [`MAX_CLAIM_FINGERPRINTS`] (earliest-expiring dropped first) and, for
-    /// a fresh issuance, adds a recovery record for its request digest
-    /// (expired records pruned, at most [`MAX_CLAIM_RECOVERIES`] kept,
-    /// earliest-expiring dropped first).
+    /// [`MAX_CLAIM_FINGERPRINTS`] (earliest-expiring OTHER entry dropped
+    /// first: `rec`'s is always kept) and, for a fresh issuance, adds a
+    /// recovery record for its request digest (expired records pruned, at
+    /// most [`MAX_CLAIM_RECOVERIES`] kept, earliest-expiring other record
+    /// dropped first).
     fn record(&mut self, rec: &IssuedRecord, now: i64) {
+        let kept = &rec.fingerprint.sha256;
         self.cert_fingerprints.retain(|f| f.not_after >= now);
-        if rec.fingerprint.not_after >= now && !self.has_fingerprint(&rec.fingerprint.sha256) {
+        if rec.fingerprint.not_after >= now && !self.has_fingerprint(kept) {
             self.cert_fingerprints.push(rec.fingerprint.clone());
         }
+        // Never evict `rec` itself (it may expire first): the certificate
+        // just issued / pinned must stay usable for its own renewal.
         while self.cert_fingerprints.len() > MAX_CLAIM_FINGERPRINTS {
             let Some(oldest) = self
                 .cert_fingerprints
                 .iter()
                 .enumerate()
+                .filter(|(_, f)| f.sha256 != *kept)
                 .min_by_key(|(_, f)| f.not_after)
                 .map(|(i, _)| i)
             else {
@@ -731,10 +736,12 @@ impl NodeClaim {
             );
         }
         self.issued_recoveries.retain(|_, r| r.not_after > now);
+        let fresh = rec.issued.as_ref().map(|(_, request)| request);
         while self.issued_recoveries.len() > MAX_CLAIM_RECOVERIES {
             let Some(oldest) = self
                 .issued_recoveries
                 .iter()
+                .filter(|(k, _)| Some(*k) != fresh)
                 .min_by_key(|(_, r)| r.not_after)
                 .map(|(k, _)| k.clone())
             else {
@@ -1517,12 +1524,16 @@ pub async fn pin_installed_certificate<C: RkClient>(
             "an operator must repair or delete it".to_owned(),
         ));
     };
+    // The generation is checked against THIS snapshot, so it must be the
+    // exact revision the operator inspected; the write then keeps the
+    // fetched resourceVersion as its precondition.
+    if cm.0.metadata.resource_version != req.expected_resource_version {
+        return Err(PinError::Conflict {
+            expected: req.expected_resource_version.to_owned(),
+        });
+    }
     let pinned = held.pin_installed(req.node, &fingerprint, req.expected_owner_generation, now)?;
     pinned.write_into(&mut cm.0);
-    // The operator's resourceVersion, NOT the one just read: the API server
-    // rejects the write if the claim changed since the operator read it.
-    req.expected_resource_version
-        .clone_into(&mut cm.0.metadata.resource_version);
     match client
         .update_typed(ctx, &cm, &UpdateOptions::default())
         .await
@@ -2488,6 +2499,59 @@ mod tests {
     /// The server-stamped key digest of a certificate for `key_hex`.
     fn key_digest(key_hex: &str) -> String {
         rk_authn::public_key_sha256_hex(&unhex(key_hex).unwrap())
+    }
+
+    /// R8 P1-2: at capacity, recording a certificate that expires BEFORE
+    /// every held entry evicts the earliest-expiring EXISTING fingerprint /
+    /// recovery record, never the one just recorded.
+    #[test]
+    fn record_at_capacity_keeps_the_new_entry() {
+        let mut c = claim("u1", 10_000, 100, 1);
+        c.cert_fingerprints = (0..MAX_CLAIM_FINGERPRINTS)
+            .map(|i| CertFingerprint {
+                sha256: format!("{i:064x}"),
+                not_after: 5_000 + i64::try_from(i).unwrap(),
+            })
+            .collect();
+        c.issued_recoveries = (0..MAX_CLAIM_RECOVERIES)
+            .map(|i| {
+                let not_after = 5_000 + i64::try_from(i).unwrap();
+                (
+                    format!("req-{i}"),
+                    RecoveryEntry {
+                        cert_pem: String::new(),
+                        not_after,
+                    },
+                )
+            })
+            .collect();
+        let fresh = CertFingerprint {
+            sha256: FP_CURRENT.to_owned(),
+            not_after: 4_000,
+        };
+        c.record(
+            &IssuedRecord {
+                fingerprint: fresh.clone(),
+                issued: Some(("pem".to_owned(), "req-new".to_owned())),
+            },
+            1_000,
+        );
+        assert!(c.has_fingerprint(FP_CURRENT));
+        assert_eq!(c.cert_fingerprints.len(), MAX_CLAIM_FINGERPRINTS);
+        assert!(!c.has_fingerprint(&format!("{:064x}", 0)));
+        assert!(c.issued_recoveries.contains_key("req-new"));
+        assert_eq!(c.issued_recoveries.len(), MAX_CLAIM_RECOVERIES);
+        assert!(!c.issued_recoveries.contains_key("req-0"));
+        // Pinning the installed certificate goes through the same bound.
+        let mut p = c.clone();
+        p.cert_fingerprints.retain(|f| f.sha256 != FP_CURRENT);
+        p.cert_fingerprints.push(CertFingerprint {
+            sha256: FP_OLD.to_owned(),
+            not_after: 9_000,
+        });
+        let pinned = p.pin_installed("n", &fresh, 1, 1_000).unwrap();
+        assert!(pinned.has_fingerprint(FP_CURRENT));
+        assert_eq!(pinned.cert_fingerprints.len(), MAX_CLAIM_FINGERPRINTS);
     }
 
     /// R3 P1-2: the ownership epoch round-trips, R2 claims (no epoch keys)

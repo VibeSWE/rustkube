@@ -54,9 +54,10 @@ use rk_controller_manager::csr::{
     CLAIM_KEY_CERT_FINGERPRINTS, CLAIM_KEY_CSR_UID, CLAIM_KEY_EXPIRES_AT,
     CLAIM_KEY_FINGERPRINTS_TRACKED, CLAIM_KEY_ISSUED_RECOVERIES,
     CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING, CLAIM_KEY_NODE, CLAIM_LABEL, CLAIM_NAMESPACE,
-    ClaimOutcome, CsrControllerConfig, NodeClaim, PinError, PinOutcome, PinRequest,
-    REASON_NODE_IDENTITY_CLAIMED, REASON_RECOVERED, acquire_claim, claim_name, collect_csr_at,
-    gc_due, pin_installed_certificate, reconcile_csr_at, request_sha256,
+    CertFingerprint, ClaimOutcome, CsrControllerConfig, MAX_CLAIM_FINGERPRINTS, NodeClaim,
+    PinError, PinOutcome, PinRequest, REASON_NODE_IDENTITY_CLAIMED, REASON_RECOVERED,
+    acquire_claim, claim_name, collect_csr_at, gc_due, pin_installed_certificate, reconcile_csr_at,
+    request_sha256,
 };
 use rk_controller_manager::resource::Kube;
 use rk_proxy::rk_proxy_model::Protocol;
@@ -3081,6 +3082,94 @@ async fn rotated_key_legacy_node_is_recovered_by_an_operator_pin() {
     let after = claim_of(&admin, "node-k").await.unwrap();
     assert!(after.has_fingerprint(&cert_sha256(&renewed)) && !after.is_legacy());
     assert_eq!(after.owner_generation, legacy.owner_generation);
+    server.shutdown().await.unwrap();
+}
+
+/// R8 P1-2: a claim already holding [`MAX_CLAIM_FINGERPRINTS`]
+/// fingerprints that ALL expire later than the installed certificate:
+/// pinning evicts the earliest-expiring EXISTING entry, never the
+/// certificate just pinned (nor, later, the renewal just issued), so the
+/// rotated-key node self-renews afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pin_at_fingerprint_capacity_keeps_the_installed_certificate() {
+    let (dir, server, admin) = Box::pin(start_claims_server("claims-r8-pin-cap")).await;
+    let signer = server.pki().signing_ca().unwrap();
+    let cfg = CsrControllerConfig {
+        max_duration: Duration::from_secs(3600),
+        ..CsrControllerConfig::default()
+    };
+    let ca_pem = server.pki().ca_cert_pem().to_owned();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, &ca_pem).unwrap();
+    let url = server.server_url().to_owned();
+    Box::pin(create_csr_as(
+        &admin,
+        &as_bootstrapper(),
+        "c-boot",
+        "node-c",
+    ))
+    .await;
+    assert!(reconcile(&admin, &signer, &cfg, "c-boot", unix_now()).await);
+    delete_csr(&admin, "c-boot").await;
+    // The node's key rotated (g2); its certificate is unrecorded and the
+    // claim is full of fingerprints expiring strictly LATER than it.
+    let g2 = generate_node_client_csr("node-c").unwrap();
+    let cert2 = signed_client_cert(&signer, "system:node:node-c", &g2.public_key);
+    let not_after = cert_not_after_pem(&cert2);
+    let held = claim_cm(&admin, "node-c").await;
+    let mut full = NodeClaim::from_config_map(&held.0).unwrap();
+    full.cert_fingerprints = (0..MAX_CLAIM_FINGERPRINTS)
+        .map(|i| CertFingerprint {
+            sha256: format!("{i:064x}"),
+            not_after: not_after + 1_000 + i64::try_from(i).unwrap(),
+        })
+        .collect();
+    full.fingerprints_tracked = true;
+    full.legacy_owner_migration_pending = false;
+    let mut cm = Kube(full.to_config_map(&claim_name("node-c").unwrap()));
+    cm.0.metadata = held.0.metadata.clone();
+    let rv = admin
+        .update_typed(&ctx(), &cm, &UpdateOptions::default())
+        .await
+        .unwrap()
+        .0
+        .metadata
+        .resource_version;
+    let installed_file = dir.join("c2.pem");
+    let w2 = cert_client(&url, &ca, &installed_file, &cert2, &g2.key_pem);
+    let installed = std::fs::read(&installed_file).unwrap();
+
+    let pinned = pin(
+        &admin,
+        &ca_pem,
+        "node-c",
+        &installed,
+        (full.owner_generation, &rv),
+        unix_now(),
+    )
+    .await
+    .unwrap();
+    let stored = claim_of(&admin, "node-c").await.unwrap();
+    assert_eq!(stored, pinned.claim);
+    assert!(stored.has_fingerprint(&cert_sha256(&cert2)));
+    assert_eq!(stored.cert_fingerprints.len(), MAX_CLAIM_FINGERPRINTS);
+    assert!(
+        !stored.has_fingerprint(&format!("{:064x}", 0)),
+        "earliest evicted"
+    );
+
+    Box::pin(create_csr_as(&w2, &ctx(), "c-renew", "node-c")).await;
+    assert!(reconcile(&admin, &signer, &cfg, "c-renew", unix_now()).await);
+    let renew = csr_named(&admin, "c-renew").await;
+    assert!(
+        condition(&renew, "Denied").is_none() && condition(&renew, "Failed").is_none(),
+        "{:?}",
+        renew.status.conditions
+    );
+    let renewed = issued_pem(&admin, "c-renew").await.unwrap();
+    let after = claim_of(&admin, "node-c").await.unwrap();
+    assert!(after.has_fingerprint(&cert_sha256(&renewed)));
+    assert_eq!(after.cert_fingerprints.len(), MAX_CLAIM_FINGERPRINTS);
     server.shutdown().await.unwrap();
 }
 
