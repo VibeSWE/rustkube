@@ -726,6 +726,7 @@ mod tests {
     /// overlaps the storage-protection role's resources it does not need,
     /// and holds no wildcard, `escalate`/`bind`, secrets or events grant.
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn v9_grants_only_the_volume_controllers_own_role() {
         use crate::authz::{
             ROLE_VOLUME_CONTROLLERS, storage_protection_cluster_role,

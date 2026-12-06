@@ -860,7 +860,7 @@ async fn role_migration_table_preserves_operator_edits_for_every_plan() {
 /// pre-created (narrowed) volume-controllers role, and — once v9 is recorded
 /// — a deleted or narrowed volume-controllers role / binding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn v8_store_upgrades_to_v9_volume_controllers_preserving_operator_choices() {
     const V8: &[u8] = b"v8-workload-controllers";
     const V9: &[u8] = b"v9-volume-controllers";
@@ -897,7 +897,8 @@ async fn v8_store_upgrades_to_v9_volume_controllers_preserving_operator_choices(
     };
     let absent = RoleState::Absent;
     // (name, stored marker, volume role, volume binding, want role, want binding)
-    let cases: [(&str, &[u8], &RoleState, bool, &RoleState, bool); 5] = [
+    type MigrationCase<'a> = (&'a str, &'a [u8], &'a RoleState, bool, &'a RoleState, bool);
+    let cases: [MigrationCase<'_>; 5] = [
         (
             "v8 store: volume role + binding granted once",
             V8,
