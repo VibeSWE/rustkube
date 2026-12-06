@@ -732,21 +732,27 @@ impl rk_authz::Authorizer for AuthzBridge<'_> {
     }
 }
 
+/// `responsewriters.Forbidden`
+/// (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/responsewriters/errors.go:38-57`):
+/// `errors.NewForbidden(GroupResource{group, resource}, name, msg)`, so the
+/// details always exist (`{}` for a non-resource path) and name the
+/// **resource without its subresource**, while the message keeps
+/// `resource/subresource`.
 #[cold]
 #[inline(never)]
 fn forbidden(a: &AuthzAttributes<'_>, reason: &str) -> ApiError {
     let user = &a.identity.username;
     if !a.resource_request {
-        return ApiError::from_status(rk_api_meta::Status::failure(
-            403,
-            "Forbidden",
-            format!(
-                "forbidden: User \"{user}\" cannot {} path \"{}\"{}",
+        return ApiError::forbidden(
+            gr("", ""),
+            "",
+            &format!(
+                "User \"{user}\" cannot {} path \"{}\"{}",
                 a.verb,
                 a.path,
                 suffix(reason)
             ),
-        ));
+        );
     }
     let resource = if a.subresource.is_empty() {
         a.resource.to_owned()
@@ -764,7 +770,7 @@ fn forbidden(a: &AuthzAttributes<'_>, reason: &str) -> ApiError {
         a.api_group,
         suffix(reason)
     );
-    ApiError::forbidden(gr(a.api_group, &resource), a.name, &why)
+    ApiError::forbidden(gr(a.api_group, a.resource), a.name, &why)
 }
 
 fn suffix(reason: &str) -> String {
@@ -818,6 +824,53 @@ mod tests {
         assert_eq!(
             e.message(),
             "pods \"p\" is forbidden: User \"alice\" cannot get resource \"pods\" in API group \"\" in the namespace \"ns\""
+        );
+    }
+
+    /// EK11: a subresource keeps `resource/subresource` in the message but
+    /// reports the plain resource as the `GroupResource` (message prefix and
+    /// `details.kind`); a non-resource path still carries `details: {}`.
+    #[test]
+    fn forbidden_subresource_and_path_match_upstream() {
+        let id = Identity::new("bob");
+        let a = AuthzAttributes {
+            identity: &id,
+            verb: "get",
+            resource_request: true,
+            api_group: "",
+            resource: "pods",
+            subresource: "status",
+            namespace: "ns",
+            name: "p",
+            path: "/api/v1/namespaces/ns/pods/p/status",
+        };
+        let e = check(&DenyAll, &a).unwrap_err();
+        assert_eq!(
+            e.message(),
+            "pods \"p\" is forbidden: User \"bob\" cannot get resource \"pods/status\" in API group \"\" in the namespace \"ns\""
+        );
+        let d = e.status().details.as_deref().unwrap();
+        assert_eq!((d.kind.as_str(), d.name.as_str()), ("pods", "p"));
+
+        let a = AuthzAttributes {
+            identity: &id,
+            verb: "get",
+            resource_request: false,
+            api_group: "",
+            resource: "",
+            subresource: "",
+            namespace: "",
+            name: "",
+            path: "/metrics",
+        };
+        let e = check(&DenyAll, &a).unwrap_err();
+        assert_eq!(
+            e.message(),
+            "forbidden: User \"bob\" cannot get path \"/metrics\""
+        );
+        assert_eq!(
+            e.status().details.as_deref(),
+            Some(&rk_api_meta::StatusDetails::default())
         );
     }
 

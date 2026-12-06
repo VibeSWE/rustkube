@@ -7,6 +7,9 @@
 //! * [`semantics`] — REST-level v1.37 semantics.
 //! * [`loopback`] — in-process `RkClient`.
 //! * [`http`] — hyper HTTP/1.1 + HTTP/2 (+ TLS / mTLS) end-to-end.
+//! * [`http_envelope`] — round-2 audit HTTP / error-envelope parity
+//!   (`HEAD` / `405`, option `422`s, decode framing, pretty, unroutable
+//!   paths).
 //! * [`conformance`] — regression tests for the upstream-conformance and
 //!   security fixes (authn/authz, admission, lifecycle, strategies).
 //! * [`r3`] — regression tests for the R3 review findings (pinned RBAC
@@ -107,6 +110,7 @@ mod crd_r6;
 mod csr_signer;
 mod discovery_openapi;
 mod http;
+mod http_envelope;
 mod loopback;
 mod node_proxy;
 mod r3;

@@ -6538,7 +6538,8 @@ async fn first_pod_https_h2_head_watch_sends_headers_only_and_never_streams() {
             creds,
         ))
         .await;
-        assert_eq!(code, 200, "{headers:?}");
+        // EK8: upstream registers no `HEAD` route on resources (`405`).
+        assert_eq!(code, 405, "{headers:?}");
         let ct = headers
             .get("content-type")
             .map(|v| v.to_str().unwrap().to_owned())
@@ -6553,7 +6554,6 @@ async fn first_pod_https_h2_head_watch_sends_headers_only_and_never_streams() {
             "HEAD watch must END_STREAM on HEADERS (zero DATA frames): {headers:?}"
         );
         assert!(body.is_empty());
-        assert!(headers.get("content-length").is_none(), "{headers:?}");
     }
     // A real GET watch over the same server still streams.
     let (code, _) = raw_https_get(
@@ -8149,6 +8149,147 @@ async fn n1_r2_deferred_client_cert_tls_401_and_bearer_fallback() {
             .allows_anonymous(),
         "ClusterPki::authenticator_chain() must default to fail-closed (allow_anonymous=false)"
     );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// EK16: an oversized (> 3 MiB) HTTP/1.1 body streamed without
+/// `Expect: 100-continue` is discarded (bounded) and answered with
+/// upstream's `413` Status instead of a dropped connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ek16_oversized_http1_body_gets_413_status() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let body = format!(
+        "{{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{{\"name\":\"big\"}},\"data\":{{\"a\":\"{}\"}}}}",
+        "x".repeat(3 * 1024 * 1024 + 10)
+    );
+    for (method, path) in [
+        ("POST", "/api/v1/namespaces/default/configmaps"),
+        ("PATCH", "/api/v1/namespaces/default/configmaps/big"),
+    ] {
+        let ct = if method == "PATCH" {
+            "application/merge-patch+json"
+        } else {
+            "application/json"
+        };
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {ct}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(body.as_bytes());
+        let (code, resp) = raw_tls_exchange_bytes(
+            handle.local_addr(),
+            &ca_pem,
+            admin_creds,
+            &req,
+            Duration::from_secs(30),
+            true,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{method} {path}: connection dropped instead of 413: {e}"));
+        assert_eq!(code, 413, "{method} {path}: {resp}");
+        assert!(
+            resp.contains(r#""message":"Request entity too large: limit is 3145728","reason":"RequestEntityTooLarge""#),
+            "{method} {path}: {resp}"
+        );
+    }
+
+    // `Expect: 100-continue` with an oversized Content-Length is answered at
+    // once: the body is never requested.
+    let expect_req = format!(
+        "POST /api/v1/namespaces/default/configmaps HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+        64 * 1024 * 1024
+    );
+    let (code, resp) = raw_tls_exchange_bytes(
+        handle.local_addr(),
+        &ca_pem,
+        admin_creds,
+        expect_req.as_bytes(),
+        Duration::from_secs(5),
+        false,
+    )
+    .await
+    .expect("Expect: 100-continue oversized request must be answered immediately");
+    assert_eq!(code, 413, "{resp}");
+
+    handle.shutdown().await.unwrap();
+}
+
+/// EK15 / EK14 through the shipped pre-body path: unroutable paths reach
+/// upstream's 404 (plain `404 page not found` outside the API roots, the
+/// `NotFound` Status inside them) instead of a pre-body `400`, and errors
+/// answered before `handle` honour `?pretty=true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ek15_ek14_shipped_pre_body_paths() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let get = |target: &str, ua: &str| {
+        format!(
+            "GET {target} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: {ua}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        )
+    };
+    let exchange = |req: String, creds| {
+        let ca_pem = ca_pem.clone();
+        let addr = handle.local_addr();
+        async move {
+            raw_tls_exchange_bytes(
+                addr,
+                &ca_pem,
+                creds,
+                req.as_bytes(),
+                Duration::from_secs(10),
+                true,
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let (code, resp) = exchange(get("//api/v1/namespaces", "kubectl/v1.37.3"), admin).await;
+    assert_eq!(code, 404, "{resp}");
+    assert!(resp.ends_with("\r\n\r\n404 page not found\n"), "{resp}");
+
+    for target in ["/api/v1/namespaces/default/configmaps/./c", "/api//v1"] {
+        let (code, resp) = exchange(get(target, "kubectl/v1.37.3"), admin).await;
+        assert_eq!(code, 404, "{target}: {resp}");
+        assert!(
+            resp.contains(r#""message":"the server could not find the requested resource","reason":"NotFound","details":{},"code":404"#),
+            "{target}: {resp}"
+        );
+    }
+
+    // Anonymous 403 from pre-body authorization: compact for kubectl,
+    // indented for `?pretty=true` and for a curl User-Agent.
+    let forbidden = "/api/v1/namespaces/default/secrets";
+    let (code, resp) = exchange(get(forbidden, "kubectl/v1.37.3"), None).await;
+    assert_eq!(code, 403, "{resp}");
+    assert!(resp.contains(r#"{"kind":"Status","#), "{resp}");
+    for (target, ua) in [
+        (format!("{forbidden}?pretty=true"), "kubectl/v1.37.3"),
+        (forbidden.to_owned(), "curl/8.0"),
+    ] {
+        let (code, resp) = exchange(get(&target, ua), None).await;
+        assert_eq!(code, 403, "{target} {ua}: {resp}");
+        assert!(
+            resp.contains("{\n  \"kind\": \"Status\",\n"),
+            "{target} {ua}: {resp}"
+        );
+    }
 
     handle.shutdown().await.unwrap();
 }

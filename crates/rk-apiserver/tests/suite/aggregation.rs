@@ -1740,7 +1740,8 @@ async fn percent_encoded_paths_cannot_bypass_a_takeover() {
         // stopped by the pipeline's local-storage guard.
         assert_eq!(v["message"], "service unavailable", "{path}: {v}");
     }
-    // Paths the local router refuses are refused, never served.
+    // Paths the local router refuses are refused (upstream's unmatched-route
+    // `404`, EK15), never served.
     let (code, _) = rig
         .call(
             "admin",
@@ -1749,7 +1750,7 @@ async fn percent_encoded_paths_cannot_bypass_a_takeover() {
             &Value::Null,
         )
         .await;
-    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(code, StatusCode::NOT_FOUND);
 }
 
 /// P1-4: a takeover persisted before the server started is routed from the
