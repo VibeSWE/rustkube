@@ -523,7 +523,7 @@ where
                 let changed = match ev {
                     InformerEvent::Added(_) | InformerEvent::Deleted(_) => true,
                     InformerEvent::Modified { old, new } => {
-                        claim_usage(&old.0) != claim_usage(&new.0)
+                        claim_update_affects_quota(&old.0, &new.0)
                     }
                     InformerEvent::Resync(_) => false,
                 };
@@ -581,6 +581,18 @@ where
             self.resync
         }))
     }
+}
+
+/// Returns `true` when a PVC update changes either its charged quota usage or
+/// its referenced `VolumeAttributesClass` set (which can move the PVC into or
+/// out of a `VolumeAttributesClass`-scoped `ResourceQuota`).
+pub(crate) fn claim_update_affects_quota(
+    old: &PersistentVolumeClaim,
+    new: &PersistentVolumeClaim,
+) -> bool {
+    claim_usage(old) != claim_usage(new)
+        || evaluator::referenced_volume_attributes_class_names(old)
+            != evaluator::referenced_volume_attributes_class_names(new)
 }
 
 /// Replenishes the quotas counting core `resource` whenever one of its

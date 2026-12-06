@@ -234,6 +234,15 @@ pub const MAX_CLAIM_FINGERPRINTS: usize = 64;
 /// Most recovery records a claim keeps (expired ones are pruned first;
 /// beyond this the earliest-expiring are dropped).
 pub const MAX_CLAIM_RECOVERIES: usize = 16;
+/// `Approved` reason written by SAR auto-approval (`nodeclient` /
+/// `selfnodeclient`).
+pub const REASON_AUTO_APPROVED: &str = "AutoApproved";
+/// `Approved` message written when auto-approved via `selfnodeclient`.
+const MSG_AUTO_APPROVE_SELF_NODE: &str =
+    "Auto approving self kubelet client certificate after SubjectAccessReview.";
+/// `Approved` message written when auto-approved via `nodeclient`.
+const MSG_AUTO_APPROVE_NODE_CLIENT: &str =
+    "Auto approving kubelet client certificate after SubjectAccessReview.";
 /// `Approved` reason of a bootstrap request that re-publishes the
 /// still-valid certificate already issued for its exact PKCS#10 request.
 pub const REASON_RECOVERED: &str = "AutoApprovedRecoveredCertificate";
@@ -275,6 +284,9 @@ impl Default for CsrControllerConfig {
 }
 
 fn is_older_than(t: Time, now: i64, ttl: Duration) -> bool {
+    if t.is_zero() {
+        return false;
+    }
     let ts = t.unix_seconds();
     if ts == 0 {
         return false;
@@ -407,6 +419,67 @@ pub fn requester_path(csr: &CertificateSigningRequest) -> Option<(ApprovalPath, 
         return Some((ApprovalPath::Bootstrap, node.to_owned()));
     }
     None
+}
+
+/// Re-derives the [`ApprovalPath`] recorded on an already-auto-approved kubelet
+/// client CSR's `Approved` condition, if any.
+fn approved_condition_path(csr: &CertificateSigningRequest, node: &str) -> Option<ApprovalPath> {
+    let mut saw_generic_auto = false;
+    for c in &csr.status.conditions {
+        if c.type_ != "Approved" || c.status != "True" {
+            continue;
+        }
+        if c.reason == "SelfNodeClientAutoApprove"
+            || (c.reason == REASON_AUTO_APPROVED && c.message == MSG_AUTO_APPROVE_SELF_NODE)
+        {
+            return Some(ApprovalPath::SelfNode);
+        }
+        if c.reason == "NodeClientAutoApprove"
+            || c.reason == REASON_RECOVERED
+            || (c.reason == REASON_AUTO_APPROVED && c.message == MSG_AUTO_APPROVE_NODE_CLIENT)
+        {
+            return Some(ApprovalPath::Bootstrap);
+        }
+        if c.reason == REASON_AUTO_APPROVED || c.reason.starts_with(REASON_AUTO_APPROVED) {
+            saw_generic_auto = true;
+        }
+    }
+    if saw_generic_auto {
+        // Never fall back to `ClaimIssuer::Operator` for an auto-approved CSR
+        // whose requester is outside `system:nodes` / `system:bootstrappers`.
+        if csr
+            .spec
+            .username
+            .strip_prefix(NODE_CN_PREFIX)
+            .is_some_and(|n| n == node)
+        {
+            return Some(ApprovalPath::SelfNode);
+        }
+        return Some(ApprovalPath::Bootstrap);
+    }
+    None
+}
+
+/// Effective [`ApprovalPath`] for signing and claim verification of `csr`.
+///
+/// For an already-approved kubelet-client CSR whose `Approved` condition
+/// records auto-approval, returns the recorded auto-approval path so retries
+/// for SAR-approved requesters outside `system:nodes` / `system:bootstrappers`
+/// never fall back to [`ClaimIssuer::Operator`]. Otherwise delegates to
+/// [`requester_path`].
+#[must_use]
+pub fn effective_requester_path(csr: &CertificateSigningRequest) -> Option<(ApprovalPath, String)> {
+    if csr.spec.signer_name != SIGNER_KUBE_APISERVER_CLIENT_KUBELET {
+        return None;
+    }
+    let parsed = rk_authn::parse_csr_pem(csr.spec.request.as_deref()?).ok()?;
+    let node = rk_authn::validate_kubelet_client_csr(&parsed, &csr.spec.usages).ok()?;
+    if is_approved(csr) {
+        if let Some(path) = approved_condition_path(csr, node) {
+            return Some((path, node.to_owned()));
+        }
+    }
+    requester_path(csr)
 }
 
 /// The auto-approval policy `csr` matches and the node name it requests
@@ -1763,16 +1836,7 @@ pub fn approval_decision(
     csr: &CertificateSigningRequest,
     cfg: &CsrControllerConfig,
 ) -> Option<(&'static str, &'static str)> {
-    approval_path(csr, cfg).map(|(path, _)| match path {
-        ApprovalPath::SelfNode => (
-            "AutoApproved",
-            "Auto approving self kubelet client certificate after SubjectAccessReview.",
-        ),
-        ApprovalPath::Bootstrap => (
-            "AutoApproved",
-            "Auto approving kubelet client certificate after SubjectAccessReview.",
-        ),
-    })
+    approval_path(csr, cfg).map(|(path, _)| approval_message(path))
 }
 
 /// `true` when `other` (a CSR other than `name`) carries an issued kubelet
@@ -1996,6 +2060,17 @@ async fn self_renewal_verdict<C: RkClient>(
     node: &str,
     now: i64,
 ) -> Option<Result<(), String>> {
+    if csr
+        .spec
+        .username
+        .strip_prefix(NODE_CN_PREFIX)
+        .is_none_or(|n| n != node)
+    {
+        return Some(Err(format!(
+            "self-renewal requester {:?} does not match node identity {node:?}",
+            csr.spec.username
+        )));
+    }
     let Some(name) = claim_name(node) else {
         return Some(Err(format!(
             "node name {node:?} is not a claimable DNS subdomain"
@@ -2091,12 +2166,15 @@ async fn claim_for_issuance<C: RkClient>(
         csr.metadata.uid.as_str(),
         csr.metadata.creation_timestamp.unix_seconds(),
     );
-    let issuer = match requester {
-        Some((ApprovalPath::Bootstrap, _)) => ClaimIssuer::Bootstrap {
+    let resolved = requester
+        .map(|(p, _)| *p)
+        .or_else(|| effective_requester_path(csr).map(|(p, _)| p));
+    let issuer = match resolved {
+        Some(ApprovalPath::Bootstrap) => ClaimIssuer::Bootstrap {
             csr_uid,
             key_hex: &key_hex,
         },
-        Some((ApprovalPath::SelfNode, _)) => ClaimIssuer::SelfRenewal {
+        Some(ApprovalPath::SelfNode) => ClaimIssuer::SelfRenewal {
             csr_uid,
             key_hex: &key_hex,
             created,
@@ -2260,14 +2338,8 @@ async fn authorize_csr_subresource<C: RkClient>(
 
 fn approval_message(path: ApprovalPath) -> (&'static str, &'static str) {
     match path {
-        ApprovalPath::SelfNode => (
-            "AutoApproved",
-            "Auto approving self kubelet client certificate after SubjectAccessReview.",
-        ),
-        ApprovalPath::Bootstrap => (
-            "AutoApproved",
-            "Auto approving kubelet client certificate after SubjectAccessReview.",
-        ),
+        ApprovalPath::SelfNode => (REASON_AUTO_APPROVED, MSG_AUTO_APPROVE_SELF_NODE),
+        ApprovalPath::Bootstrap => (REASON_AUTO_APPROVED, MSG_AUTO_APPROVE_NODE_CLIENT),
     }
 }
 
@@ -2455,7 +2527,7 @@ pub async fn reconcile_csr_at<C: RkClient>(
             NamespaceScope::Cluster,
             name,
         );
-        let requester = requester_path(&csr.0);
+        let requester = effective_requester_path(&csr.0);
         match recover_step(client, ctx, cfg, &target, &mut csr, requester.as_ref(), now).await {
             Step::Return(done) => return done,
             Step::Retry => continue,
@@ -3795,5 +3867,147 @@ K8ZGx13t8woSCXvOpX8bapuLsycq57IbRAk8bWNkurWxBA4=
             gc_due(&issued_expired, base, &cfg),
             "issued CSR with expired certificate must be cleaned"
         );
+    }
+
+    /// R3b P1-5 (controller side): Go's year-one zero time (`0001-01-01T00:00:00Z`,
+    /// Unix `-62135596800`) on `lastUpdateTime` or `creationTimestamp` must NOT
+    /// cause the cleaner to treat a freshly approved CSR as immediately ancient.
+    #[test]
+    fn r3b_p1_5_csr_cleaner_ignores_go_year_one_zero_time() {
+        let cfg = CsrControllerConfig::default();
+        let base = 1_700_000_000i64;
+        assert!(Time::ZERO.is_zero());
+        assert_eq!(Time::ZERO.unix_seconds(), -62_135_596_800);
+
+        // Freshly approved unissued CSR whose Approved condition has Time::ZERO.
+        let mut approved_zero = csr(
+            "z-unissued",
+            "system:node:z-unissued",
+            &[NODES_GROUP],
+            SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+        );
+        approved_zero.metadata.creation_timestamp = Time::from_unix_seconds(base - 10);
+        approved_zero
+            .status
+            .conditions
+            .push(CertificateSigningRequestCondition {
+                type_: "Approved".to_owned(),
+                status: "True".to_owned(),
+                reason: "KubectlApprove".to_owned(),
+                last_update_time: Time::ZERO,
+                last_transition_time: Time::ZERO,
+                ..CertificateSigningRequestCondition::default()
+            });
+        assert!(
+            !gc_due(&approved_zero, base, &cfg),
+            "freshly approved unissued CSR with Go zero lastUpdateTime must not be swept"
+        );
+
+        // Issued CSR whose Approved condition has Time::ZERO (and valid unexpired cert).
+        let fixed_clock = rk_authn::FixedClock::new(base - 60);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &fixed_clock).unwrap();
+        let leaf = ca
+            .sign_leaf(
+                &LeafCertSpec::client("system:node:z-issued", vec![NODES_GROUP.to_owned()])
+                    .with_validity_secs(3600),
+                &fixed_clock,
+            )
+            .unwrap();
+        let mut issued_zero = approved_zero.clone();
+        issued_zero.status.certificate = Some(leaf.cert_pem.into_bytes());
+        assert!(
+            !gc_due(&issued_zero, base, &cfg),
+            "freshly approved issued CSR with Go zero lastUpdateTime must not be swept"
+        );
+
+        // Denied / Failed with Time::ZERO must not be treated as ancient either.
+        for kind in ["Denied", "Failed"] {
+            let mut c = csr(
+                "z-term",
+                "system:node:z-term",
+                &[NODES_GROUP],
+                SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+            );
+            c.status
+                .conditions
+                .push(CertificateSigningRequestCondition {
+                    type_: kind.to_owned(),
+                    status: "True".to_owned(),
+                    last_update_time: Time::ZERO,
+                    ..CertificateSigningRequestCondition::default()
+                });
+            assert!(
+                !gc_due(&c, base, &cfg),
+                "{kind} CSR with Go zero lastUpdateTime must not be swept"
+            );
+        }
+
+        // Pending CSR with Time::ZERO creationTimestamp is also not swept.
+        let mut pending_zero = csr(
+            "z-pending",
+            "system:node:z-pending",
+            &[NODES_GROUP],
+            SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+        );
+        pending_zero.metadata.creation_timestamp = Time::ZERO;
+        assert!(
+            !gc_due(&pending_zero, base, &cfg),
+            "pending CSR with Go zero creationTimestamp must not be swept"
+        );
+    }
+
+    /// R3b P1-4: `effective_requester_path` preserves auto-approval paths for
+    /// SAR-approved requesters outside `system:nodes` and `system:bootstrappers`.
+    #[test]
+    fn r3b_p1_4_effective_requester_path_preserves_auto_approval_outside_default_groups() {
+        let mut boot = csr(
+            "sar-boot",
+            "provisioner-bot",
+            &["custom:provisioners"],
+            SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+        );
+        assert_eq!(requester_path(&boot), None);
+        assert_eq!(effective_requester_path(&boot), None);
+
+        let (reason, msg) = approval_message(ApprovalPath::Bootstrap);
+        boot.status
+            .conditions
+            .push(condition("Approved", reason, msg));
+        assert_eq!(requester_path(&boot), None);
+        assert_eq!(
+            effective_requester_path(&boot),
+            Some((ApprovalPath::Bootstrap, "sar-boot".to_owned()))
+        );
+
+        let mut self_csr = csr(
+            "sar-self",
+            "system:node:sar-self",
+            &["custom:nodes"],
+            SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+        );
+        assert_eq!(requester_path(&self_csr), None);
+        let (reason, msg) = approval_message(ApprovalPath::SelfNode);
+        self_csr
+            .status
+            .conditions
+            .push(condition("Approved", reason, msg));
+        assert_eq!(
+            effective_requester_path(&self_csr),
+            Some((ApprovalPath::SelfNode, "sar-self".to_owned()))
+        );
+
+        // Manual operator approval for a non-default requester still resolves to None (Operator).
+        let mut manual = csr(
+            "manual-node",
+            "cluster-admin",
+            &["system:masters"],
+            SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+        );
+        manual.status.conditions.push(condition(
+            "Approved",
+            "KubectlApprove",
+            "Approved by operator",
+        ));
+        assert_eq!(effective_requester_path(&manual), None);
     }
 }

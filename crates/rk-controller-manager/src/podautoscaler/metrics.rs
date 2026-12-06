@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_autoscaling::autoscaling_v2::CrossVersionObjectReference;
-use rk_api_meta::wellknown::Quantity;
+use rk_api_meta::wellknown::{Duration as MetaDuration, Quantity};
 use rk_api_meta::{LabelSelector as MetaLabelSelector, Time};
 use rk_client_api::{
     CollectionRef, GroupVersionResource, ListOptions, NamespaceScope, RequestContext, RkClient,
@@ -411,10 +411,17 @@ fn at<'a>(v: &'a serde_json::Value, path: &[&str]) -> &'a serde_json::Value {
         .unwrap_or(&NULL)
 }
 
-fn json_time(v: &serde_json::Value) -> Nanos {
-    v.as_str()
-        .and_then(|s| Time::parse(s).ok())
-        .map_or(0, |t| time_nanos(&t))
+fn parse_json_time(v: Option<&serde_json::Value>, field: &str) -> Result<Nanos, String> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(0),
+        Some(serde_json::Value::String(s)) => {
+            let t = Time::parse(s).map_err(|e| format!("invalid {field} ({s:?}): {e}"))?;
+            Ok(time_nanos(&t))
+        }
+        Some(other) => Err(format!(
+            "invalid {field}: expected RFC3339 string, got {other}"
+        )),
+    }
 }
 
 /// Unix nanoseconds of a `metav1.Time`.
@@ -447,41 +454,58 @@ fn parse_json_milli(v: Option<&serde_json::Value>, field: &str) -> Result<i64, S
         .ok_or_else(|| format!("out-of-range metric quantity {field} ({raw:?})"))
 }
 
-/// Go `time.ParseDuration` for the forms the metrics API emits
-/// (`30s`, `1m0s`, `15.5s`, `500ms`).
-fn json_window(v: &serde_json::Value) -> Duration {
-    let Some(s) = v.as_str() else {
-        return DEFAULT_METRIC_WINDOW;
-    };
-    let mut total = 0f64;
-    let mut num = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_ascii_digit() || c == '.' {
-            num.push(c);
-            continue;
+/// Strictly parses `metav1.Duration` (`time.ParseDuration`), rejecting
+/// malformed strings, negative durations, and non-string JSON values.
+fn parse_json_window(v: Option<&serde_json::Value>, field: &str) -> Result<Duration, String> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(DEFAULT_METRIC_WINDOW),
+        Some(serde_json::Value::String(s)) => {
+            let d = MetaDuration::parse(s).map_err(|e| format!("invalid {field} ({s:?}): {e}"))?;
+            d.to_std()
+                .ok_or_else(|| format!("invalid negative {field} ({s:?})"))
         }
-        let mut unit = String::from(c);
-        while let Some(&n) = chars.peek() {
-            if n.is_ascii_digit() || n == '.' {
-                break;
-            }
-            unit.push(n);
-            chars.next();
-        }
-        let scale = match unit.as_str() {
-            "h" => 3600.0,
-            "m" => 60.0,
-            "s" => 1.0,
-            "ms" => 1e-3,
-            "us" | "µs" => 1e-6,
-            "ns" => 1e-9,
-            _ => return DEFAULT_METRIC_WINDOW,
-        };
-        total += num.parse::<f64>().unwrap_or(0.0) * scale;
-        num.clear();
+        Some(other) => Err(format!(
+            "invalid {field}: expected duration string, got {other}"
+        )),
     }
-    Duration::try_from_secs_f64(total).unwrap_or(DEFAULT_METRIC_WINDOW)
+}
+
+/// Strictly parses optional `*int64` `windowSeconds` fields on custom and
+/// external metrics, rejecting non-integer or negative values.
+fn parse_json_window_seconds(
+    v: Option<&serde_json::Value>,
+    field: &str,
+) -> Result<Duration, String> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(DEFAULT_METRIC_WINDOW),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("invalid {field}: expected non-negative integer, got {n}")),
+        Some(other) => Err(format!("invalid {field}: expected integer, got {other}")),
+    }
+}
+
+fn validate_optional_string(v: Option<&serde_json::Value>, field: &str) -> Result<(), String> {
+    match v {
+        None | Some(serde_json::Value::Null | serde_json::Value::String(_)) => Ok(()),
+        Some(other) => Err(format!("invalid {field}: expected string, got {other}")),
+    }
+}
+
+fn validate_optional_string_map(v: Option<&serde_json::Value>, field: &str) -> Result<(), String> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::Object(map)) => {
+            for (k, val) in map {
+                if !val.is_string() {
+                    return Err(format!("invalid {field}.{k}: expected string, got {val}"));
+                }
+            }
+            Ok(())
+        }
+        Some(other) => Err(format!("invalid {field}: expected object, got {other}")),
+    }
 }
 
 impl MetricsClient for RestMetricsClient {
@@ -509,12 +533,17 @@ impl MetricsClient for RestMetricsClient {
             if !m.is_object() {
                 return Err(fail("expected PodMetrics JSON object item".to_owned()));
             }
-            let Some(name) = at(m, &["metadata", "name"]).as_str() else {
+            let Some(name) = at(m, &["metadata", "name"])
+                .as_str()
+                .filter(|s| !s.is_empty())
+            else {
                 return Err(fail("missing metadata.name in PodMetrics item".to_owned()));
             };
+            let timestamp = parse_json_time(m.get("timestamp"), "timestamp").map_err(fail)?;
+            let window = parse_json_window(m.get("window"), "window").map_err(fail)?;
             let sample = |value| PodMetric {
-                timestamp: json_time(at(m, &["timestamp"])),
-                window: json_window(at(m, &["window"])),
+                timestamp,
+                window,
                 value,
             };
             let containers = match m.get("containers") {
@@ -527,6 +556,9 @@ impl MetricsClient for RestMetricsClient {
                 let mut sum = 0i64;
                 let mut missing = containers.is_empty();
                 for c in containers {
+                    if !c.is_object() {
+                        return Err(fail("container entry must be a JSON object".to_owned()));
+                    }
                     let Some(usage) = c.get("usage") else {
                         missing = true;
                         break;
@@ -604,14 +636,14 @@ impl MetricsClient for RestMetricsClient {
                     "missing describedObject.name in MetricValue item".to_owned(),
                 ));
             };
+            let timestamp = parse_json_time(m.get("timestamp"), "timestamp").map_err(fail)?;
+            let window =
+                parse_json_window_seconds(m.get("windowSeconds"), "windowSeconds").map_err(fail)?;
             let value = parse_json_milli(m.get("value"), "value").map_err(fail)?;
-            let window = at(m, &["windowSeconds"])
-                .as_u64()
-                .map_or(DEFAULT_METRIC_WINDOW, Duration::from_secs);
             res.insert(
                 name.to_owned(),
                 PodMetric {
-                    timestamp: json_time(at(m, &["timestamp"])),
+                    timestamp,
                     window,
                     value,
                 },
@@ -679,6 +711,9 @@ impl MetricsClient for RestMetricsClient {
                 if !one.is_object() {
                     return Err(fail("expected MetricValue JSON object item".to_owned()));
                 }
+                let _ = parse_json_time(one.get("timestamp"), "timestamp").map_err(fail)?;
+                let _ = parse_json_window_seconds(one.get("windowSeconds"), "windowSeconds")
+                    .map_err(fail)?;
                 parse_json_milli(one.get("value"), "value").map_err(fail)
             }
             other => Err(fail(format!(
@@ -713,6 +748,11 @@ impl MetricsClient for RestMetricsClient {
                     "expected ExternalMetricValue JSON object item".to_owned(),
                 ));
             }
+            validate_optional_string(m.get("metricName"), "metricName").map_err(fail)?;
+            validate_optional_string_map(m.get("metricLabels"), "metricLabels").map_err(fail)?;
+            let _ = parse_json_time(m.get("timestamp"), "timestamp").map_err(fail)?;
+            let _ =
+                parse_json_window_seconds(m.get("windowSeconds"), "windowSeconds").map_err(fail)?;
             out.push(parse_json_milli(m.get("value"), "value").map_err(fail)?);
         }
         Ok(out)

@@ -819,3 +819,61 @@ async fn r2_p2_2_pvc_volume_attributes_class_scope() {
     assert_eq!(used.get("persistentvolumeclaims"), Some(&q("1")));
     assert_eq!(used.get("requests.storage"), Some(&q("5Gi")));
 }
+
+/// R3b P2-1: a PVC update that changes ONLY its referenced
+/// `VolumeAttributesClass` (`spec.volumeAttributesClassName`,
+/// `status.currentVolumeAttributesClassName`, or
+/// `status.modifyVolumeStatus.targetVolumeAttributesClassName`) leaves
+/// `claim_usage` equal, yet MUST trigger immediate quota recalculation.
+#[test]
+fn r3b_p2_1_pvc_volume_attributes_class_only_update_triggers_quota_recalc() {
+    use rk_api_core::ModifyVolumeStatus;
+
+    let mut base = claim("5Gi", Some("fast"), None);
+    base.metadata.name = "pvc-vac".to_owned();
+    base.metadata.namespace = "ns".to_owned();
+    base.spec.volume_attributes_class_name = Some("silver".to_owned());
+
+    // 1. Changing ONLY `spec.volumeAttributesClassName` ("silver" -> "gold").
+    let mut spec_changed = base.clone();
+    spec_changed.spec.volume_attributes_class_name = Some("gold".to_owned());
+    assert_eq!(claim_usage(&base), claim_usage(&spec_changed));
+    assert!(
+        claim_update_affects_quota(&base, &spec_changed),
+        "spec.volumeAttributesClassName change must trigger quota recalculation"
+    );
+
+    // 2. Changing ONLY `status.currentVolumeAttributesClassName`.
+    let mut cur_changed = base.clone();
+    cur_changed.status.current_volume_attributes_class_name = Some("gold".to_owned());
+    assert_eq!(claim_usage(&base), claim_usage(&cur_changed));
+    assert!(
+        claim_update_affects_quota(&base, &cur_changed),
+        "status.currentVolumeAttributesClassName change must trigger quota recalculation"
+    );
+
+    // 3. Changing ONLY `status.modifyVolumeStatus.targetVolumeAttributesClassName`.
+    let mut target_changed = base.clone();
+    target_changed.status.modify_volume_status = Some(Box::new(ModifyVolumeStatus {
+        target_volume_attributes_class_name: "platinum".to_owned(),
+        status: "InProgress".to_owned(),
+    }));
+    assert_eq!(claim_usage(&base), claim_usage(&target_changed));
+    assert!(
+        claim_update_affects_quota(&base, &target_changed),
+        "status.modifyVolumeStatus target VAC change must trigger quota recalculation"
+    );
+
+    // 4. Same VAC set in different field slots (e.g. spec="silver", current="gold"
+    //    vs spec="gold", current="silver") or unrelated metadata change -> no-op.
+    let mut same_set_a = base.clone();
+    same_set_a.status.current_volume_attributes_class_name = Some("gold".to_owned());
+    let mut same_set_b = base.clone();
+    same_set_b.spec.volume_attributes_class_name = Some("gold".to_owned());
+    same_set_b.status.current_volume_attributes_class_name = Some("silver".to_owned());
+    assert!(!claim_update_affects_quota(&same_set_a, &same_set_b));
+
+    let mut unrelated = base.clone();
+    unrelated.status.phase = "Bound".to_owned();
+    assert!(!claim_update_affects_quota(&base, &unrelated));
+}
