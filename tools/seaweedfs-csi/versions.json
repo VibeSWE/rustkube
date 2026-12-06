@@ -1,0 +1,70 @@
+{
+  "schema": 1,
+  "gate": "test-seaweedfs-csi",
+  "verified": {
+    "date": "2026-12-05",
+    "method": "Registry HEAD of the tag with OCI index / Docker manifest-list Accept headers (registry-1.docker.io, registry.k8s.io); chart values read from github.com/seaweedfs/seaweedfs-csi-driver at tag v1.4.40",
+    "note": "Each digest is the multi-arch index digest the registry returned for the tag on the verification date. The harness deploys the images by tag@digest, so a re-pushed tag cannot change what runs."
+  },
+  "upstream": {
+    "seaweedfs_csi_driver": {
+      "repo": "https://github.com/seaweedfs/seaweedfs-csi-driver",
+      "tag": "v1.4.40",
+      "helm_chart": "deploy/helm/seaweedfs-csi-driver",
+      "helm_chart_version": "0.2.47",
+      "helm_chart_app_version": "v1.4.40"
+    },
+    "seaweedfs": {
+      "repo": "https://github.com/seaweedfs/seaweedfs",
+      "tag": "4.55"
+    }
+  },
+  "driver_name": "seaweedfs-csi-driver",
+  "images": {
+    "seaweedfs": {
+      "repository": "docker.io/chrislusf/seaweedfs",
+      "tag": "4.55",
+      "digest": "sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9"
+    },
+    "csi_plugin": {
+      "repository": "docker.io/chrislusf/seaweedfs-csi-driver",
+      "tag": "v1.4.40",
+      "digest": "sha256:fca86305a731b57830ccddce406c6e80af69a0028dc3132629a25a90aa5d2e37"
+    },
+    "mount_service": {
+      "repository": "docker.io/chrislusf/seaweedfs-mount",
+      "tag": "v1.4.40",
+      "digest": "sha256:f210bcac9e1ada2497061d09c33f419e1bedb63e75b2580847c6ef8ed76120e1"
+    },
+    "csi_provisioner": {
+      "repository": "registry.k8s.io/sig-storage/csi-provisioner",
+      "tag": "v3.5.0",
+      "digest": "sha256:d078dc174323407e8cc6f0f9abd4efaac5db27838f1564d0253d5e3233e3f17f"
+    },
+    "csi_resizer": {
+      "repository": "registry.k8s.io/sig-storage/csi-resizer",
+      "tag": "v1.8.0",
+      "digest": "sha256:2e2b44393539d744a55b9370b346e8ebd95a77573064f3f9a8caf18c22f4d0d0"
+    },
+    "csi_attacher": {
+      "repository": "registry.k8s.io/sig-storage/csi-attacher",
+      "tag": "v4.3.0",
+      "digest": "sha256:4eb73137b66381b7b5dfd4d21d460f4b4095347ab6ed4626e0199c29d8d021af"
+    },
+    "csi_node_driver_registrar": {
+      "repository": "registry.k8s.io/sig-storage/csi-node-driver-registrar",
+      "tag": "v2.8.0",
+      "digest": "sha256:f6717ce72a2615c7fbc746b4068f788e78579c54c43b8716e5ce650d97af2df1"
+    },
+    "csi_livenessprobe": {
+      "repository": "registry.k8s.io/sig-storage/livenessprobe",
+      "tag": "v2.10.0",
+      "digest": "sha256:4dc0b87ccd69f9865b89234d8555d3a614ab0a16ed94a3016ffd27f8106132ce"
+    },
+    "busybox": {
+      "repository": "docker.io/library/busybox",
+      "tag": "1.37.0",
+      "digest": "sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+    }
+  }
+}
