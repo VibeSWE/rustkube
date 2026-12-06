@@ -286,7 +286,12 @@ fn message_reply<M: Message>(
     }))
 }
 
-fn status_reply(n: Negotiated, pretty: bool, code: u16, s: &Status) -> ApiResult<RestReply> {
+pub(crate) fn status_reply(
+    n: Negotiated,
+    pretty: bool,
+    code: u16,
+    s: &Status,
+) -> ApiResult<RestReply> {
     let mut r = message_reply(n, pretty, code, s)?;
     if let RestReply::Response(resp) = &mut r {
         resp.is_status = true;
@@ -726,9 +731,26 @@ fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>, has_token_issuer: bool) -
     let scope_ok = if def.namespaced {
         collection || !info.namespace.is_empty()
     } else {
-        info.namespace.is_empty() || def.id == ResourceId::Namespaces
+        // Cluster-scoped kinds are installed only at the cluster path
+        // (upstream `endpoints/installer.go`); `/api/v1/namespaces/{name}`
+        // carries its own name as the namespace (`request/requestinfo.go`),
+        // but `/api/v1/namespaces/{ns}/namespaces[/...]` is a `404`.
+        info.namespace.is_empty()
+            || (def.id == ResourceId::Namespaces
+                && *info.name == *info.namespace
+                && !nested_namespaces_path(info.path))
     };
     sub_ok && scope_ok
+}
+
+/// `/…/namespaces/{ns}/namespaces[/…]`: the namespaced-path form of the
+/// cluster-scoped `namespaces` resource, which upstream never installs.
+fn nested_namespaces_path(path: &str) -> bool {
+    path.split_once("/namespaces/")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .is_some_and(|(_, after_ns)| {
+            after_ns == "namespaces" || after_ns.starts_with("namespaces/")
+        })
 }
 
 /// Percent-decodes a short query component (`%XX`, `+` → space) into

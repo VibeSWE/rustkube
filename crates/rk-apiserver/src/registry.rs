@@ -214,12 +214,65 @@ impl ResourceDef {
         Some(k)
     }
 
-    /// Whether `label` is a supported field-selector label.
+    /// Which upstream field-label conversion func serves this kind
+    /// (`Scheme.ConvertFieldLabel`,
+    /// `staging/src/k8s.io/apimachinery/pkg/runtime/scheme.go:472-478`).
+    #[must_use]
+    pub const fn field_label_conversion(&self) -> FieldLabelConversion {
+        use ResourceId as R;
+        match self.id {
+            // `pkg/apis/core/v1/conversion.go:34-55` (Pod), `:75-87` (ReplicationController),
+            // `:267-289` (Event), `:304-316` (Secret), `:318-331` (Service);
+            // `pkg/apis/events/v1/conversion.go:63-86` (events.k8s.io Event).
+            R::Pods
+            | R::ReplicationControllers
+            | R::Events
+            | R::Secrets
+            | R::Services
+            | R::EventsV1 => FieldLabelConversion::Custom { namespace: true },
+            // `pkg/apis/core/v1/conversion.go:60-72` (Node), `:291-302` (Namespace);
+            // `pkg/apis/certificates/v1/conversion.go:30-41` (CertificateSigningRequest).
+            R::Nodes | R::Namespaces | R::CertificateSigningRequests => {
+                FieldLabelConversion::Custom { namespace: false }
+            }
+            _ => FieldLabelConversion::Default,
+        }
+    }
+
+    /// Whether `label` is a supported field-selector label, exactly as
+    /// upstream's conversion func accepts it ([`Self::field_label_conversion`]):
+    /// the default func takes only `metadata.name` / `metadata.namespace`
+    /// (even on cluster-scoped kinds); a kind-specific func takes
+    /// `metadata.name`, its [`Self::field_labels`] and `metadata.namespace`
+    /// only where it lists it.
     #[must_use]
     pub fn supports_field(&self, label: &str) -> bool {
-        matches!(label, "metadata.name" | "metadata.namespace")
-            || self.field_labels.contains(&label)
+        match self.field_label_conversion() {
+            FieldLabelConversion::Default => {
+                matches!(label, "metadata.name" | "metadata.namespace")
+            }
+            FieldLabelConversion::Custom { namespace } => {
+                label == "metadata.name"
+                    || (namespace && label == "metadata.namespace")
+                    || self.field_labels.contains(&label)
+            }
+        }
     }
+}
+
+/// Upstream field-label conversion func of a kind (`fieldSelector` keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldLabelConversion {
+    /// `runtime.DefaultMetaV1FieldSelectorConversion`: `metadata.name` and
+    /// `metadata.namespace` only; rejects with `"X" is not a known field
+    /// selector: only "metadata.name", "metadata.namespace"`.
+    Default,
+    /// A kind-specific `AddFieldLabelConversionFunc`; rejects with `field
+    /// label not supported: X`.
+    Custom {
+        /// Whether the func lists `metadata.namespace`.
+        namespace: bool,
+    },
 }
 
 macro_rules! def {
@@ -271,9 +324,13 @@ def!(CONFIGMAPS, ConfigMaps, "", "v1", "configmaps", "configmap", "ConfigMap", "
 def!(SECRETS, Secrets, "", "v1", "secrets", "secret", "Secret", "SecretList", ns = true,
     prefix = "/registry/secrets/", sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0,
     short = [], fields = ["type"]);
+// `ret = true`: `ReturnDeletedObject: true` in upstream
+// `pkg/registry/core/{serviceaccount,persistentvolume,persistentvolumeclaim,
+// resourcequota,podtemplate}/storage/storage.go` (also pods, services and
+// namespaces; every other served store returns a `Status`).
 def!(SERVICEACCOUNTS, ServiceAccounts, "", "v1", "serviceaccounts", "serviceaccount",
     "ServiceAccount", "ServiceAccountList", ns = true, prefix = "/registry/serviceaccounts/",
-    sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["sa"], fields = []);
+    sub = 0, gen = false, ret = true, cou = false, uu = true, ttl = 0, short = ["sa"], fields = []);
 def!(NAMESPACES, Namespaces, "", "v1", "namespaces", "namespace", "Namespace", "NamespaceList",
     ns = false, prefix = "/registry/namespaces/", sub = SUB_STATUS | SUB_FINALIZE, gen = false,
     ret = true, cou = false, uu = true, ttl = 0, short = ["ns"], fields = ["status.phase"]);
@@ -282,10 +339,10 @@ def!(NODES, Nodes, "", "v1", "nodes", "node", "Node", "NodeList", ns = false,
     short = ["no"], fields = ["spec.unschedulable"]);
 def!(PERSISTENTVOLUMES, PersistentVolumes, "", "v1", "persistentvolumes", "persistentvolume",
     "PersistentVolume", "PersistentVolumeList", ns = false, prefix = "/registry/persistentvolumes/",
-    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["pv"], fields = []);
+    sub = SUB_STATUS, gen = false, ret = true, cou = false, uu = true, ttl = 0, short = ["pv"], fields = []);
 def!(PERSISTENTVOLUMECLAIMS, PersistentVolumeClaims, "", "v1", "persistentvolumeclaims",
     "persistentvolumeclaim", "PersistentVolumeClaim", "PersistentVolumeClaimList", ns = true,
-    prefix = "/registry/persistentvolumeclaims/", sub = SUB_STATUS, gen = false, ret = false,
+    prefix = "/registry/persistentvolumeclaims/", sub = SUB_STATUS, gen = false, ret = true,
     cou = false, uu = true, ttl = 0, short = ["pvc"], fields = []);
 def!(EVENTS, Events, "", "v1", "events", "event", "Event", "EventList", ns = true,
     prefix = "/registry/events/", sub = 0, gen = false, ret = false, cou = true, uu = true, ttl = 3600,
@@ -298,7 +355,7 @@ def!(LIMITRANGES, LimitRanges, "", "v1", "limitranges", "limitrange", "LimitRang
     ret = false, cou = false, uu = true, ttl = 0, short = ["limits"], fields = []);
 def!(RESOURCEQUOTAS, ResourceQuotas, "", "v1", "resourcequotas", "resourcequota",
     "ResourceQuota", "ResourceQuotaList", ns = true, prefix = "/registry/resourcequotas/",
-    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["quota"],
+    sub = SUB_STATUS, gen = false, ret = true, cou = false, uu = true, ttl = 0, short = ["quota"],
     fields = []);
 def!(REPLICATIONCONTROLLERS, ReplicationControllers, "", "v1", "replicationcontrollers",
     "replicationcontroller", "ReplicationController", "ReplicationControllerList", ns = true,
@@ -306,7 +363,7 @@ def!(REPLICATIONCONTROLLERS, ReplicationControllers, "", "v1", "replicationcontr
     cou = false, uu = true, ttl = 0, short = ["rc"], fields = ["status.replicas"]);
 def!(PODTEMPLATES, PodTemplates, "", "v1", "podtemplates", "podtemplate", "PodTemplate",
     "PodTemplateList", ns = true, prefix = "/registry/podtemplates/", sub = 0, gen = false,
-    ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+    ret = true, cou = false, uu = true, ttl = 0, short = [], fields = []);
 
 // ---- apps/v1 ---------------------------------------------------------------
 def!(DEPLOYMENTS, Deployments, "apps", "v1", "deployments", "deployment", "Deployment",
@@ -314,7 +371,7 @@ def!(DEPLOYMENTS, Deployments, "apps", "v1", "deployments", "deployment", "Deplo
     gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["deploy"], fields = []);
 def!(REPLICASETS, ReplicaSets, "apps", "v1", "replicasets", "replicaset", "ReplicaSet",
     "ReplicaSetList", ns = true, prefix = "/registry/replicasets/", sub = SUB_STATUS | SUB_SCALE,
-    gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["rs"], fields = ["status.replicas"]);
+    gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["rs"], fields = []);
 def!(DAEMONSETS, DaemonSets, "apps", "v1", "daemonsets", "daemonset", "DaemonSet",
     "DaemonSetList", ns = true, prefix = "/registry/daemonsets/", sub = SUB_STATUS, gen = true,
     ret = false, cou = false, uu = true, ttl = 0, short = ["ds"], fields = []);
@@ -716,5 +773,54 @@ mod tests {
         assert_eq!(PODS.collection_prefix("a"), "/registry/pods/a/");
         assert!(PODS.supports_field("spec.nodeName") && !PODS.supports_field("spec.bogus"));
         assert!(lookup("", "v1", "bogus").is_none());
+    }
+
+    /// DL6: exactly the stores upstream builds with `ReturnDeletedObject:
+    /// true` return the deleted object from `DELETE`.
+    #[test]
+    fn return_deleted_matches_upstream_stores() {
+        let mut ret: Vec<&str> = ALL
+            .iter()
+            .filter(|d| d.return_deleted)
+            .map(|d| d.resource)
+            .collect();
+        ret.sort_unstable();
+        assert_eq!(
+            ret,
+            [
+                "namespaces",
+                "persistentvolumeclaims",
+                "persistentvolumes",
+                "pods",
+                "podtemplates",
+                "resourcequotas",
+                "serviceaccounts",
+                "services",
+            ]
+        );
+    }
+
+    /// LS7: field-label acceptance follows upstream's per-kind conversion
+    /// funcs; the default func ignores kind-specific labels entirely.
+    #[test]
+    fn field_label_acceptance_matches_upstream_conversion_funcs() {
+        for d in ALL {
+            if d.field_label_conversion() == FieldLabelConversion::Default {
+                assert!(d.field_labels.is_empty(), "{}", d.resource);
+                assert!(d.supports_field("metadata.namespace"), "{}", d.resource);
+            }
+            assert!(d.supports_field("metadata.name"), "{}", d.resource);
+            assert!(!d.supports_field(" metadata.name"), "{}", d.resource);
+        }
+        assert!(!NAMESPACES.supports_field("metadata.namespace"));
+        assert!(!NODES.supports_field("metadata.namespace"));
+        assert!(!CERTIFICATESIGNINGREQUESTS.supports_field("metadata.namespace"));
+        assert!(PODS.supports_field("metadata.namespace"));
+        assert!(EVENTS_V1.supports_field("metadata.namespace"));
+        assert!(!REPLICASETS.supports_field("status.replicas"));
+        assert!(REPLICATIONCONTROLLERS.supports_field("status.replicas"));
+        // Cluster-scoped default kinds still accept `metadata.namespace`.
+        assert!(CLUSTERROLES.supports_field("metadata.namespace"));
+        assert!(PERSISTENTVOLUMES.supports_field("metadata.namespace"));
     }
 }

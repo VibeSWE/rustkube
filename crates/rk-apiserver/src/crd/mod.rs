@@ -325,7 +325,9 @@ fn cr_resource_info(crd: &CompiledCrd, v: &CompiledVersion) -> ResourceInfo {
         categories: n.categories.clone(),
         storage_version_hash: storage_version_hash(&crd.group, &crd.storage_version, &n.kind),
         subresources,
-        delete_returns_object: true,
+        // Upstream CR stores return a `Status` from `DELETE` (OpenAPI
+        // `apiextensions-apiserver/pkg/controller/openapi/builder/builder.go:174`).
+        delete_returns_object: false,
         json_only: false,
         schema: Some(Arc::clone(&v.openapi)),
     }

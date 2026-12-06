@@ -242,8 +242,32 @@ fn tracked(
         new_managed,
     };
     match smd::track_update(t, &input) {
-        Tracked::Managed(m) => Some(m),
+        Tracked::Managed(mut m) => {
+            if t.subresource == "scale" {
+                untime_scale_update_entries(&mut m, t.api_version, t.now);
+            }
+            Some(m)
+        }
         Tracked::Untouched => None,
+    }
+}
+
+/// `ScaleHandler.ToParent` (`staging/src/k8s.io/apimachinery/pkg/util/managedfields/scalehandler.go:94-160`):
+/// an `Update` through `/scale` is tracked in `autoscaling/v1` space and its
+/// entry is mapped back onto the parent with
+/// `t[manager] = decodedParentEntries.Times()[manager]`, keyed by the
+/// `autoscaling/v1` identity no parent entry carries, so the parent entry
+/// written by this request has no `time`. Entries kept as they were (their
+/// time predates this request) are untouched.
+fn untime_scale_update_entries(m: &mut [ManagedFieldsEntry], parent_api_version: &str, now: Time) {
+    for e in m {
+        if e.subresource == "scale"
+            && e.operation == "Update"
+            && e.api_version == parent_api_version
+            && e.time == Some(now)
+        {
+            e.time = None;
+        }
     }
 }
 
