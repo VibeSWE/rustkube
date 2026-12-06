@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -1751,12 +1752,14 @@ class ProcessTeardown(TmpCase):
         os.chmod(fake_ksm, 0o755)
         pin = mod.make_workdir(str(self.tmp))
         kc = mod.materialize_pinned_kubeconfig(PLAIN_INFO)
+        exe = _seal_fake(mod, fake_ksm)
         self.addCleanup(mod.close_workdir_pin, pin)
         self.addCleanup(kc.close)
+        self.addCleanup(exe.close)
         spawned: list[mod.KsmProcess] = []
         try:
             with self.assertRaises(mod.VerificationError):
-                mod.start_ksm_process(fake_ksm, kc, self.tmp, "watch", 0.3, on_spawn=spawned.append)
+                mod.start_ksm_process(exe, kc, self.tmp, "watch", 0.3, on_spawn=spawned.append)
             self.assertEqual(len(spawned), 1)
             self.assertTrue(spawned[0].alive())
         finally:
@@ -2749,6 +2752,134 @@ class AstraR4(TmpCase):
         self.assertTrue(_k_r4_p1_9_read_only_retraction_failure(mod))
 
 
+class AstraR5(TmpCase):
+    # -- P1-1: the teardown read-and-clear of the pending signal is atomic --------------
+
+    def test_r5_p1_1_sigterm_between_read_and_clear_is_never_discarded(self) -> None:
+        self.assertTrue(_k_r5_p1_1_take_pending_is_atomic(mod))
+
+    # -- P1-2: a namespace holding foreign / unresolved objects is never deleted ---------
+
+    def test_r5_p1_2_unresolved_namespaced_create_preserves_the_namespace(self) -> None:
+        self.assertTrue(_k_r5_p1_2_namespace_preserved_for_unresolved_create(mod))
+
+    def test_r5_p1_2_foreign_uid_in_the_namespace_preserves_it(self) -> None:
+        self.assertTrue(_k_r5_p1_2_namespace_preserved_for_uid_replaced(mod))
+
+    def test_r5_p1_2_post_409_preserves_the_namespace(self) -> None:
+        state = mod.RunState()
+        obj = mod.SeedObject("configmaps", "cm", "ksm-ns", {"metadata": {"name": "cm", "labels": {_R4_LABEL[0]: "x"}}})
+        with self.assertRaises(mod.VerificationError):
+            mod._create(_StubApi(409, {"message": "AlreadyExists"}), state, obj, lambda: 0.0)
+        self.assertEqual(list(state.preserved_namespaces), ["ksm-ns"])
+        self.assertEqual(state.pending_creates, [])
+
+    # -- P1-3: a malformed live UID never certifies a deletion --------------------------
+
+    def test_r5_p1_3_malformed_uid_after_202_fails_closed(self) -> None:
+        self.assertTrue(_k_r5_p1_3_malformed_uid_after_202(mod))
+
+    def test_r5_p1_3_malformed_uid_after_409_fails_closed(self) -> None:
+        self.assertTrue(_k_r5_p1_3_malformed_uid_after_409(mod))
+
+    def test_r5_p1_3_malformed_uid_is_a_recorded_protocol_error(self) -> None:
+        self.assertTrue(_k_r5_p1_3_protocol_error_recorded(mod))
+
+    # -- P1-4: YAML null semantics ------------------------------------------------------
+
+    def test_r5_p1_4_unquoted_null_current_context_is_unset(self) -> None:
+        self.assertTrue(_k_r5_p1_4_unquoted_null_context_refused(mod))
+        with self.assertRaisesRegex(mod.GateError, "no current-context"):
+            mod.parse_kubeconfig_text(kc_doc().replace("current-context: rk\n", "current-context: ~\n"), self.tmp)
+
+    def test_r5_p1_4_null_mapping_keys_are_refused(self) -> None:
+        self.assertTrue(_k_r5_p1_4_null_key_refused(mod))
+
+    # -- P1-5: server URL userinfo never connects, reports or leaks ---------------------
+
+    def test_r5_p1_5_userinfo_server_url_is_refused_without_echoing_it(self) -> None:
+        self.assertTrue(_k_r5_p1_5_userinfo_url_refused(mod))
+        self.assertEqual(mod.redact_url("https://a:b@h:1/p?q"), "https://***@h:1/p?q")
+        self.assertEqual(mod.redact_url("https://h:1/p"), "https://h:1/p")
+        self.assertTrue(mod.url_has_userinfo("https://@h"))
+        self.assertFalse(mod.url_has_userinfo("https://h:1/a@b"))
+
+    def test_r5_p1_5_ksm_kubeconfig_never_carries_userinfo(self) -> None:
+        self.assertTrue(_k_r5_p1_5_render_refuses_userinfo(mod))
+
+    def test_r5_p1_5_userinfo_never_reaches_the_report(self) -> None:
+        self.assertTrue(_k_r5_p1_5_userinfo_never_reported(mod))
+
+    # -- P1-6: both launches exec the sealed, verified executable bytes -----------------
+
+    def test_r5_p1_6_swapped_on_disk_binary_never_runs(self) -> None:
+        self.assertTrue(_k_r5_p1_6_both_launches_exec_sealed_bytes(mod))
+
+    def test_r5_p1_6_launch_reverifies_the_exec_memfd(self) -> None:
+        self.assertTrue(_k_r5_p1_6_launch_reverifies_exec_memfd(mod))
+        with self.assertRaises(mod.GateError):
+            mod.start_ksm_process(self.tmp / "ksm", mod.materialize_pinned_kubeconfig(PLAIN_INFO), self.tmp,
+                                  "watch", 1)  # type: ignore[arg-type]
+
+    def test_r5_p1_6_sealing_verifies_the_pinned_digest(self) -> None:
+        self.assertTrue(_k_r5_p1_6_seal_checks_digest(mod))
+
+    def test_r5_p1_6_real_deps_seal_and_self_report_via_memfd(self) -> None:
+        self.assertTrue(_k_r5_p1_6_real_deps_seal_and_self_report(mod))
+
+    def test_r5_p1_6_teardown_closes_the_exec_memfd(self) -> None:
+        self.assertTrue(_k_r5_p1_6_teardown_closes_exec_memfd(mod))
+
+    # -- P1-7: a failed group kill is never a successful stop ---------------------------
+
+    def test_r5_p1_7_zombie_leader_group_kill_eperm(self) -> None:
+        self.assertTrue(_k_r5_p1_7_zombie_group_kill_eperm(mod))
+
+    def test_r5_p1_7_straggler_kill_eperm(self) -> None:
+        self.assertTrue(_k_r5_p1_7_straggler_kill_eperm(mod))
+
+    def test_r5_p1_7_forced_sigkill_eperm(self) -> None:
+        self.assertTrue(_k_r5_p1_7_sigkill_eperm(mod))
+
+    def test_r5_p1_7_teardown_keeps_workdir_after_failed_group_kill(self) -> None:
+        self.assertTrue(_k_r5_p1_7_teardown_keeps_workdir(mod))
+
+    # -- P1-8: publications to one destination are serialized ---------------------------
+
+    def test_r5_p1_8_two_writer_interleaving_is_serialized(self) -> None:
+        self.assertTrue(_k_r5_p1_8_publishers_serialized(mod))
+
+    def test_r5_p1_8_retraction_never_touches_another_writers_report(self) -> None:
+        self.assertTrue(_k_r5_p1_8_retraction_never_touches_foreign_report(mod))
+
+    # -- P1-9: durability failure handled before any diagnostic write --------------------
+
+    def test_r5_p1_9_closed_stderr_never_prevents_retraction(self) -> None:
+        self.assertTrue(_k_r5_p1_9_retraction_before_diagnostics(mod))
+
+    def test_r5_p1_9_log_never_raises(self) -> None:
+        for broken in (_BrokenStderr(self.tmp / "x"), None):
+            with contextlib.redirect_stderr(broken):  # type: ignore[type-var]
+                mod.log("diagnostic")
+        closed = io.StringIO()
+        closed.close()
+        with contextlib.redirect_stderr(closed):
+            mod.log("diagnostic")
+
+    # -- P1-10: newly created report ancestors are durable -------------------------------
+
+    def test_r5_p1_10_new_ancestors_and_parents_fsynced(self) -> None:
+        self.assertTrue(_k_r5_p1_10_new_ancestors_fsynced(mod))
+
+    def test_r5_p1_10_raced_symlink_ancestor_refused(self) -> None:
+        self.assertTrue(_k_r5_p1_10_new_ancestor_symlink_refused(mod))
+
+    # -- P2: work dir creation + registration deferred -----------------------------------
+
+    def test_r5_p2_sigterm_right_after_workdir_creation_cleans_it_up(self) -> None:
+        self.assertTrue(_k_r5_p2_sigterm_after_workdir_creation(mod))
+
+
 # ---------------------------------------------------------------------------
 # Mutation checks: every mutant of the harness must be caught
 # ---------------------------------------------------------------------------
@@ -3085,10 +3216,11 @@ def _k_p1_11_on_spawn(m: types.ModuleType) -> bool:
         os.chmod(fake_ksm, 0o755)
         pin = m.make_workdir(d)
         kc = m.materialize_pinned_kubeconfig(PLAIN_INFO)
+        exe = _seal_fake(m, fake_ksm)
         seen: list[Any] = []
         try:
             try:
-                m.start_ksm_process(fake_ksm, kc, p, "watch", 0.15, on_spawn=seen.append)
+                m.start_ksm_process(exe, kc, p, "watch", 0.15, on_spawn=seen.append)
             except m.VerificationError:
                 pass
             return len(seen) == 1
@@ -3096,6 +3228,7 @@ def _k_p1_11_on_spawn(m: types.ModuleType) -> bool:
             for k in seen:
                 k.stop()
             kc.close()
+            exe.close()
             m.close_workdir_pin(pin)
 
 
@@ -3509,6 +3642,11 @@ def _k_r3_p1_3_csr_key_not_written(m: types.ModuleType) -> bool:
         return pem == FAKE_CSR and keyout == os.devnull and os.listdir(d) == []
 
 
+def _seal_fake(m: types.ModuleType, path: pathlib.Path) -> Any:
+    """Seal a fake KSM executable the way the real harness seals the verified stock binary."""
+    return m.seal_verified_executable(path, hashlib.sha256(path.read_bytes()).hexdigest())
+
+
 def _fake_ksm_reader(tmp: pathlib.Path, tag: str = "") -> tuple[pathlib.Path, pathlib.Path]:
     """A fake KSM recording `--kubeconfig=<path>`, what it read there AND via the inherited FD's offset."""
     marker = tmp / f"ksm-read{tag}"
@@ -3537,14 +3675,17 @@ def _fake_ksm_reader(tmp: pathlib.Path, tag: str = "") -> tuple[pathlib.Path, pa
 
 def _launch_reader(m: types.ModuleType, fake: pathlib.Path, kc: Any, tmp: pathlib.Path, label: str) -> list[Any]:
     seen: list[Any] = []
+    exe = fake if isinstance(fake, m.SealedExecutable) else _seal_fake(m, fake)
     try:
         try:
-            m.start_ksm_process(fake, kc, tmp, label, 10, on_spawn=seen.append)
+            m.start_ksm_process(exe, kc, tmp, label, 10, on_spawn=seen.append)
         except m.VerificationError:
             pass  # the fake exits right after reading
     finally:
         for k in seen:
             k.stop()
+        if exe is not fake:
+            exe.close()
     return seen
 
 
@@ -3574,10 +3715,11 @@ def _k_r3_p1_3_launch_verifies_identity(m: types.ModuleType) -> bool:
         os.dup2(other, pf.fd)  # the FD number now refers to a different file
         os.close(other)
         fake, marker = _fake_ksm_reader(tmp)
+        exe = _seal_fake(m, fake)
         seen: list[Any] = []
         try:
             try:
-                m.start_ksm_process(fake, pf, tmp, "watch", 10, on_spawn=seen.append)
+                m.start_ksm_process(exe, pf, tmp, "watch", 10, on_spawn=seen.append)
             except m.GateError as exc:
                 return not seen and not marker.exists() and not isinstance(exc, m.VerificationError)
             return False
@@ -3585,6 +3727,7 @@ def _k_r3_p1_3_launch_verifies_identity(m: types.ModuleType) -> bool:
             for k in seen:
                 k.stop()
             pf.close()
+            exe.close()
 
 
 def _reap_behind_back_on(proc: subprocess.Popen[Any], at_sig: int, sigs: list[int]) -> Callable[[int, int], None]:
@@ -4165,10 +4308,11 @@ def _k_r4_p1_5_unsealed_memfd_refused(m: types.ModuleType) -> bool:
     with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
         tmp = pathlib.Path(d)
         fake, marker = _fake_ksm_reader(tmp)
+        exe = _seal_fake(m, fake)
         seen: list[Any] = []
         try:
             try:
-                m.start_ksm_process(fake, fake_kc, tmp, "watch", 10, on_spawn=seen.append)
+                m.start_ksm_process(exe, fake_kc, tmp, "watch", 10, on_spawn=seen.append)
             except m.GateError as exc:
                 return not seen and not marker.exists() and not isinstance(exc, m.VerificationError)
             return False
@@ -4176,6 +4320,7 @@ def _k_r4_p1_5_unsealed_memfd_refused(m: types.ModuleType) -> bool:
             for k in seen:
                 k.stop()
             fake_kc.close()
+            exe.close()
 
 
 def _k_r4_p1_5_digest_checked(m: types.ModuleType) -> bool:
@@ -4383,6 +4528,623 @@ def _k_r4_p1_9_read_only_retraction_failure(m: types.ModuleType) -> bool:
                 and bool(rep.get("publication_error")) and rep["retraction"]["ok"] is False)
 
 
+# -- Astra R5 killers ---------------------------------------------------------------------
+
+
+def _k_r5_p1_1_take_pending_is_atomic(m: types.ModuleType) -> bool:
+    """SIGTERM between teardown's read and clear of the pending signal: never discarded (CLI run)."""
+    fired: list[int] = []
+
+    def local(frame: Any, event: str, _arg: Any) -> Any:
+        if event == "line" and not fired and "sig" in frame.f_locals:
+            fired.append(frame.f_lineno)  # `sig` was read, the clear is the next line
+            os.kill(os.getpid(), signal.SIGTERM)
+        return local
+
+    def tracer(frame: Any, event: str, _arg: Any) -> Any:
+        if (event == "call" and not fired and frame.f_code.co_name == "_take_pending_signal"
+                and frame.f_globals is m.__dict__ and frame.f_back is not None
+                and frame.f_back.f_code.co_name == "run_gate"):
+            return local
+        return None
+
+    with _noop_sigterm(), tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        prev = sys.gettrace()
+        sys.settrace(tracer)
+        try:
+            rc, rep = _run_main(m, d, FakeDeps(FakeApi(), d, harness=m))
+        finally:
+            sys.settrace(prev)
+    return (
+        bool(fired) and rep is not None and rc == 128 + signal.SIGTERM and rep.get("interrupted") is True
+        and rep["verdict"] == "error" and rep["counts_for_gate"] is False and m.report_exit_code(rep) == rc
+    )
+
+
+def _foreign_namespaced_create(resource: str = "configmaps") -> Callable[[str, str, Any, "FakeApi"], None]:
+    """Right before our POST of `resource`, a FOREIGN object takes the name and our POST's answer is lost."""
+    def hook(method: str, path: str, body: Any, api: "FakeApi") -> None:
+        segs = [s for s in path.split("/") if s]
+        if method == "POST" and segs[-1:] == [resource] and "namespaces" in segs[:-1] and isinstance(body, dict):
+            ns = segs[segs.index("namespaces") + 1]
+            name = body["metadata"]["name"]
+            if (resource, ns, name) not in api.store:
+                api._put((resource, ns, name), {"metadata": {"name": name, "namespace": ns,
+                                                             "labels": {"owner": "someone-else"}}})
+            raise TimeoutError(f"lost POST response for {resource}/{name}")
+    return hook
+
+
+def _k_r5_p1_2_namespace_preserved_for_unresolved_create(m: types.ModuleType) -> bool:
+    """A foreign object inside the run namespace (ambiguous create): the namespace is NOT deleted (no cascade)."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        api = FakeApi(on_before_request=_foreign_namespaced_create())
+        rep = m.run_gate(fast_cfg(owned=False, create_settle_timeout=2.0), FakeDeps(api, d, harness=m))
+        ns = rep.get("run", {}).get("namespace")
+        foreign = [k for k, o in api.store.items() if k[0] == "configmaps"
+                   and (o["metadata"].get("labels") or {}).get("owner") == "someone-else"]
+        steps = {s["name"]: s for s in rep["teardown"]["steps"]}
+        ns_step = steps.get(f"delete namespaces/{ns}", {})
+        return (
+            bool(ns) and len(foreign) == 1 and foreign[0][1] == ns and ("namespaces", None, ns) in api.store
+            and rep["verdict"] == "fail" and rep["teardown"]["ok"] is False
+            and ns_step.get("preserved") is True and ns_step.get("ok") is False
+            and not any(mth == "DELETE" and p.endswith(f"/namespaces/{ns}") for mth, p in api.calls)
+            and rep["teardown"].get("preserved_namespaces", [{}])[0].get("namespace") == ns
+        )
+
+
+def _k_r5_p1_2_namespace_preserved_for_uid_replaced(m: types.ModuleType) -> bool:
+    """Teardown finds a foreign object (other UID) at one of our names in the namespace: no namespace DELETE."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        api = FakeApi()
+        ns_obj = api._put(("namespaces", None, "ksm-ns"), {"metadata": {"name": "ksm-ns"}})
+        api._put(("configmaps", "ksm-ns", "cm"), {"metadata": {"name": "cm", "uid": "foreign-uid"}})
+        st = m.RunState(api=api, owned=False)
+        st.created = [m.CreatedObject("namespaces", "ksm-ns", None, ns_obj["metadata"]["uid"]),
+                      m.CreatedObject("configmaps", "cm", "ksm-ns", "our-uid")]
+        out = m.teardown(fast_cfg(owned=False), FakeDeps(api, d, harness=m), st)
+        steps = {s["name"]: s for s in out["steps"]}
+        return (
+            not out["ok"] and steps["delete configmaps/cm"].get("confirmed") == "uid_replaced"
+            and steps["delete namespaces/ksm-ns"].get("preserved") is True
+            and ("configmaps", "ksm-ns", "cm") in api.store and ("namespaces", None, "ksm-ns") in api.store
+            and ("DELETE", "/api/v1/namespaces/ksm-ns") not in api.calls
+        )
+
+
+class _MethodStubApi:
+    def __init__(self, responses: dict[str, tuple[int, Any]]) -> None:
+        self.responses = responses
+        self.calls: list[tuple[str, str]] = []
+
+    def request(self, method: str, path: str, body: Any = None, **_kw: Any) -> tuple[int, Any]:
+        self.calls.append((method, path))
+        status, data = self.responses[method]
+        return status, copy.deepcopy(data)
+
+
+_R5_BAD_UIDS = (12345, 0, ["x"], {"a": 1}, "", None, True)
+
+
+def _malformed_get_after_delete(m: types.ModuleType, delete_status: int) -> bool:
+    rec = m.CreatedObject("configmaps", "cm", "ns", "our-uid")
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        deps = FakeDeps(FakeApi(), d, harness=m)
+        for bad in _R5_BAD_UIDS:
+            for data in ({"metadata": {"uid": bad}},) + (({}, {"metadata": "x"}) if bad is None else ()):
+                api = _MethodStubApi({"DELETE": (delete_status, {}), "GET": (200, data)})
+                res = m._delete_and_confirm(api, deps, rec, 5.0, 0.5)
+                if res.get("ok") is not False or res.get("protocol_error") is not True or res.get("confirmed"):
+                    return False
+        api = _MethodStubApi({"DELETE": (delete_status, {}), "GET": (200, {"metadata": {"uid": "other-uid"}})})
+        ok = m._delete_and_confirm(api, deps, rec, 5.0, 0.5)
+        return ok.get("ok") is True and ok.get("confirmed") == "uid_replaced"
+
+
+def _k_r5_p1_3_malformed_uid_after_202(m: types.ModuleType) -> bool:
+    return _malformed_get_after_delete(m, 202)
+
+
+def _k_r5_p1_3_malformed_uid_after_409(m: types.ModuleType) -> bool:
+    return _malformed_get_after_delete(m, 409)
+
+
+def _k_r5_p1_3_protocol_error_recorded(m: types.ModuleType) -> bool:
+    """Teardown AND the delete phase record a malformed post-DELETE UID as a protocol error (never clean)."""
+    api = _MethodStubApi({"DELETE": (202, {}), "GET": (200, {"metadata": {"uid": 12345}})})
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        deps = FakeDeps(FakeApi(), d, harness=m)
+        st = m.RunState(api=api, owned=False)
+        st.created = [m.CreatedObject("storageclasses", "sc", None, "our-uid")]
+        out = m.teardown(fast_cfg(owned=False), deps, st)
+        st2 = m.RunState(api=api, owned=False)
+        st2.created = [m.CreatedObject("storageclasses", "sc", None, "our-uid")]
+        obj = m.SeedObject("storageclasses", "sc", None, {"metadata": {"name": "sc"}})
+        try:
+            m._delete(api, deps, fast_cfg(owned=False), st2, obj)
+            return False
+        except m.VerificationError as exc:
+            phase_ok = "protocol error" in str(exc)
+    return (not out["ok"] and len(st.protocol_errors) == 1 and "protocol error" in st.protocol_errors[0]
+            and phase_ok and len(st2.protocol_errors) == 1 and len(st2.created) == 1)
+
+
+def _k_r5_p1_4_unquoted_null_context_refused(m: types.ModuleType) -> bool:
+    """`current-context: null` / `~` is unset (YAML null), never the entry literally named "null" / "~"."""
+    for plain, quoted in (("null", '"null"'), ("~", "'~'"), ("NULL", '"NULL"'), ("Null", "'Null'")):
+        text = kc_doc().replace("current-context: rk\n", f"current-context: {plain}\n").replace(
+            "- name: rk\n  context:", f"- name: {quoted}\n  context:")
+        if not _kc_refused(m, text):
+            return False
+        ok = text.replace(f"current-context: {plain}\n", f"current-context: {quoted}\n")
+        if m.parse_kubeconfig_text(ok, pathlib.Path(".")).token != "tok":
+            return False
+    doc = m.parse_kubeconfig_yaml("a: null\nb: ~\nc: 'null'\nd: \"~\"\ne: nullx\nf:\n- null\n")
+    return doc == {"a": None, "b": None, "c": "null", "d": "~", "e": "nullx", "f": [None]}
+
+
+def _k_r5_p1_4_null_key_refused(m: types.ModuleType) -> bool:
+    for text in ("null: x\n", "~: x\n", "a:\n  NULL: y\n"):
+        try:
+            m.parse_kubeconfig_yaml(text)
+            return False
+        except m.GateError:
+            pass
+    return m.parse_kubeconfig_yaml('"null": x\n') == {"null": "x"}
+
+
+_R5_SECRET = "s3cr3t-pw"
+
+
+def _k_r5_p1_5_userinfo_url_refused(m: types.ModuleType) -> bool:
+    """A server URL with userinfo is refused before anything connects, and the error never echoes it."""
+    for server in (f"https://alice:{_R5_SECRET}@127.0.0.1:6443", f"https://{_R5_SECRET}@127.0.0.1:6443",
+                   f"https://:{_R5_SECRET}@127.0.0.1:6443/base", f"http://alice:{_R5_SECRET}@127.0.0.1:6443"):
+        try:
+            m.parse_kubeconfig_text(kc_doc(cluster=f"    server: {server}\n"), pathlib.Path("."))
+            return False
+        except m.GateError as exc:
+            if _R5_SECRET in str(exc) or "alice" in str(exc):
+                return False
+    info = m.parse_kubeconfig_text(kc_doc(cluster="    server: https://127.0.0.1:6443/base\n"), pathlib.Path("."))
+    return info.server == "https://127.0.0.1:6443/base" and info.base_path == "/base"
+
+
+def _k_r5_p1_5_render_refuses_userinfo(m: types.ModuleType) -> bool:
+    info = m.KubeconfigInfo(f"https://alice:{_R5_SECRET}@127.0.0.1:1", "127.0.0.1", 1, None, None, None, "tok", True)
+    try:
+        m.render_pinned_kubeconfig(info)
+        return False
+    except m.GateError as exc:
+        return _R5_SECRET not in str(exc)
+
+
+def _k_r5_p1_5_userinfo_never_reported(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        api = FakeApi()
+        api.kubeconfig_info = m.KubeconfigInfo(f"https://alice:{_R5_SECRET}@127.0.0.1:6443", "127.0.0.1", 6443,
+                                               None, None, None, "tok", False)
+        rep = m.run_gate(fast_cfg(owned=False), FakeDeps(api, d, harness=m))
+        return rep["verdict"] != "prep-pass" and _R5_SECRET not in json.dumps(rep) and not rep["counts_for_gate"]
+
+
+def _script_writing(tmp: pathlib.Path, tag: str) -> str:
+    return (f"#!{sys.executable}\nimport os\n"
+            f"open(os.path.join({str(tmp)!r}, '{tag}.' + str(os.getpid())), 'w').write('{tag}')\n")
+
+
+def _k_r5_p1_6_both_launches_exec_sealed_bytes(m: types.ModuleType) -> bool:
+    """Swap the on-disk binary (in place AND by rename) after sealing: watch + relist exec the verified bytes."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        tmp = pathlib.Path(d)
+        marks = tmp / "marks"
+        marks.mkdir()
+        binp = tmp / "kube-state-metrics"
+        binp.write_text(_script_writing(marks, "VERIFIED"), encoding="utf-8")
+        os.chmod(binp, 0o755)
+        exe = _seal_fake(m, binp)
+        pf = m.materialize_pinned_kubeconfig(PLAIN_INFO)
+        try:
+            binp.write_text(_script_writing(marks, "SWAPPED"), encoding="utf-8")  # rewritten in place
+            sw = _launch_reader(m, exe, pf, tmp, "watch")
+            evil = tmp / "evil"
+            evil.write_text(_script_writing(marks, "SWAPPED"), encoding="utf-8")
+            os.chmod(evil, 0o755)
+            os.replace(evil, binp)  # replaced by rename
+            sr = _launch_reader(m, exe, pf, tmp, "relist")
+            exe.verify()
+        finally:
+            pf.close()
+            exe.close()
+        got = sorted(p.name.split(".")[0] for p in marks.iterdir())
+        return len(sw) == 1 and len(sr) == 1 and got == ["VERIFIED", "VERIFIED"] and exe.fd == -1
+
+
+def _k_r5_p1_6_launch_reverifies_exec_memfd(m: types.ModuleType) -> bool:
+    """The exec FD swapped for an unsealed file (same number) after sealing: refused, nothing spawned."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        tmp = pathlib.Path(d)
+        marks = tmp / "marks"
+        marks.mkdir()
+        binp = tmp / "kube-state-metrics"
+        binp.write_text(_script_writing(marks, "VERIFIED"), encoding="utf-8")
+        os.chmod(binp, 0o755)
+        exe = _seal_fake(m, binp)
+        evil = tmp / "evil"
+        evil.write_text(_script_writing(marks, "SWAPPED"), encoding="utf-8")
+        os.chmod(evil, 0o755)
+        other = os.open(evil, os.O_RDONLY)
+        os.dup2(other, exe.fd)
+        os.close(other)
+        pf = m.materialize_pinned_kubeconfig(PLAIN_INFO)
+        seen: list[Any] = []
+        try:
+            try:
+                m.start_ksm_process(exe, pf, tmp, "watch", 10, on_spawn=seen.append)
+            except m.GateError as exc:
+                refused = not isinstance(exc, m.VerificationError)
+            else:
+                refused = False
+        finally:
+            for k in seen:
+                k.stop()
+            pf.close()
+            exe.close()
+        return refused and not seen and list(marks.iterdir()) == []
+
+
+def _k_r5_p1_6_seal_checks_digest(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        binp = pathlib.Path(d) / "kube-state-metrics"
+        binp.write_bytes(b"#!/bin/true\n")
+        try:
+            m.seal_verified_executable(binp, "0" * 64).close()
+            return False
+        except m.GateError:
+            pass
+        exe = _seal_fake(m, binp)
+        try:
+            need = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
+            return (fcntl.fcntl(exe.fd, fcntl.F_GET_SEALS) & need == need
+                    and _rewrites_refused(exe.fd, exe.proc_path(), exe.size)
+                    and os.readlink(exe.proc_path()).startswith("/memfd:" + m.KSM_EXEC_MEMFD_NAME))
+        finally:
+            exe.close()
+
+
+def _k_r5_p1_6_real_deps_seal_and_self_report(m: types.ModuleType) -> bool:
+    """RealDeps hands out the sealed exec memfd; the version/help self-report runs it, not the on-disk copy."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        tmp = pathlib.Path(d)
+        src = tmp / "ksm-src"
+        src.write_text(f"#!{sys.executable}\nprint('kube-state-metrics, version VERIFIED')\n", encoding="utf-8")
+        os.chmod(src, 0o755)
+        plat = m.host_platform()
+        pin = {**PIN, "platforms": {plat: {"binary_sha256": hashlib.sha256(src.read_bytes()).hexdigest()}}}
+        cfg = fast_cfg(owned=False, ksm_bin=str(src), cache_dir=str(tmp / "cache"), offline=True)
+        wd = tmp / "wd"
+        wd.mkdir()
+        exe, info = m.RealDeps().ensure_ksm_binary(cfg, {**VERSIONS, "kube-state-metrics": pin}, wd)
+        try:
+            if not isinstance(exe, m.SealedExecutable) or info.get("exec") != exe.describe():
+                return False
+            pathlib.Path(info["path"]).chmod(0o700)
+            pathlib.Path(info["path"]).write_text(f"#!{sys.executable}\nprint('SWAPPED')\n", encoding="utf-8")
+            text = m.RealDeps().ksm_self_report(exe)["version_text"]
+        finally:
+            if isinstance(exe, m.SealedMemfd):
+                exe.close()
+        return "VERIFIED" in text and "SWAPPED" not in text
+
+
+def _k_r5_p1_6_teardown_closes_exec_memfd(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        binp = pathlib.Path(d) / "kube-state-metrics"
+        binp.write_bytes(b"#!/bin/true\n")
+        exe = _seal_fake(m, binp)
+        fd = exe.fd
+        try:
+            m.teardown(fast_cfg(owned=False), FakeDeps(FakeApi(), d, harness=m), m.RunState(ksm_executable=exe))
+            try:
+                os.fstat(fd)
+                return False  # still open
+            except OSError:
+                return exe.fd == -1
+        finally:
+            exe.close()
+
+
+def _wait_zombie(m: types.ModuleType, proc: subprocess.Popen[Any]) -> None:
+    deadline = time.monotonic() + 10
+    while m._leader_state(proc) != m.LEADER_EXITED_UNREAPED and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+def _killpg_eperm_on(sigs_to_fail: tuple[int, ...], calls: list[int]) -> Callable[[int, int], None]:
+    real = os.killpg
+
+    def killpg(pgid: int, sig: int) -> None:
+        calls.append(int(sig))
+        if int(sig) in sigs_to_fail:
+            raise PermissionError(errno.EPERM, "Operation not permitted (injected)")
+        real(pgid, sig)
+
+    return killpg
+
+
+def _k_r5_p1_7_zombie_group_kill_eperm(m: types.ModuleType) -> bool:
+    proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _wait_zombie(m, proc)
+    calls: list[int] = []
+    with mock.patch.object(os, "killpg", _killpg_eperm_on((int(signal.SIGKILL),), calls)):
+        res = m.stop_process_group(proc, require_alive=False)
+    proc.wait(timeout=5) if proc.returncode is None else None
+    return (calls == [int(signal.SIGKILL)] and res.get("stopped") is False and res.get("ok") is False
+            and res.get("group_kill_failed") is True and "not permitted" in res.get("error", ""))
+
+
+def _k_r5_p1_7_straggler_kill_eperm(m: types.ModuleType) -> bool:
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    calls: list[int] = []
+    try:
+        with mock.patch.object(os, "killpg", _killpg_eperm_on((int(signal.SIGKILL),), calls)):
+            res = m.stop_process_group(proc, grace_s=5)
+        return (calls == [int(signal.SIGTERM), int(signal.SIGKILL)] and res.get("stopped") is False
+                and res.get("ok") is False and res.get("group_kill_failed") is True)
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+
+
+def _k_r5_p1_7_sigkill_eperm(m: types.ModuleType) -> bool:
+    proc = subprocess.Popen(
+        [sys.executable, "-c",
+         "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(1.0)"],
+        start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    calls: list[int] = []
+    try:
+        if proc.stdout is not None:
+            proc.stdout.readline()
+        with mock.patch.object(os, "killpg", _killpg_eperm_on((int(signal.SIGKILL),), calls)):
+            res = m.stop_process_group(proc, grace_s=0.2)
+        return (calls == [int(signal.SIGTERM), int(signal.SIGKILL)] and res.get("stopped") is False
+                and res.get("ok") is False and res.get("group_kill_failed") is True)
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+
+def _k_r5_p1_7_teardown_keeps_workdir(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _wait_zombie(m, proc)
+        pin = m.make_workdir(d)
+        try:
+            state = m.RunState(workdir_pin=pin, workdir=pin.path)
+            state.ksms.append(m.KsmProcess("watch", proc, 1, 2, pin.path / "ksm-watch.log"))
+            with mock.patch.object(os, "killpg", _killpg_eperm_on((int(signal.SIGKILL),), [])):
+                out = m.teardown(fast_cfg(owned=False), FakeDeps(FakeApi(), d, harness=m), state)
+            steps = {s["name"]: s for s in out["steps"]}
+            return (pin.path.is_dir() and not out["ok"]
+                    and steps["stop kube-state-metrics (watch)"].get("stopped") is False
+                    and steps["remove work dir"].get("skipped") is True)
+        finally:
+            m.close_workdir_pin(pin)
+            if proc.returncode is None:
+                proc.wait(timeout=5)
+
+
+def _k_r5_p1_8_publishers_serialized(m: types.ModuleType) -> bool:
+    """Astra's interleaving: B publishes right after A's rename, then A's dir fsync fails.
+
+    Serialized: B cannot commit until A's publication (incl. its retraction) is
+    over, A retracts only its OWN report, and B's report is what stays.
+    """
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        out = pathlib.Path(d) / "rep.json"
+        main_tid = threading.get_ident()
+        b_res: dict[str, Any] = {}
+        b_done = threading.Event()
+        during_a: list[bool] = []
+        real_fsync = os.fsync
+
+        def writer_b() -> None:
+            try:
+                b_res["meta"] = m.write_report({"verdict": "prep-pass", "writer": "B", "errors": []}, str(out))
+            except BaseException as exc:  # noqa: BLE001 - reported to the killer
+                b_res["exc"] = exc
+            finally:
+                b_done.set()
+
+        thread_b = threading.Thread(target=writer_b, daemon=True)
+
+        def fsync(fd: int) -> None:
+            if threading.get_ident() == main_tid and stat.S_ISDIR(os.fstat(fd).st_mode) and not during_a:
+                thread_b.start()  # B publishes to the same destination right after A's rename...
+                during_a.append(b_done.wait(2.0))
+                raise OSError(errno.EIO, "injected directory writeback error")  # ...then A's dir fsync fails
+            real_fsync(fd)
+
+        a_exc: Any = None
+        with mock.patch.object(os, "fsync", fsync):
+            try:
+                m.write_report({"verdict": "prep-pass", "writer": "A", "errors": []}, str(out))
+            except m.ReportPublicationError as exc:
+                a_exc = exc
+            thread_b.join(15)
+        disk = json.loads(out.read_text(encoding="utf-8"))
+        leftovers = [p.name for p in pathlib.Path(d).iterdir() if p.name != "rep.json"]
+        return (
+            a_exc is not None and a_exc.retraction["ok"] is True and a_exc.retraction["replaced"] is True
+            and during_a == [False] and b_done.is_set() and "exc" not in b_res
+            and b_res.get("meta", {}).get("committed") is True
+            and disk.get("writer") == "B" and disk["verdict"] == "prep-pass" and leftovers == []
+        )
+
+
+def _k_r5_p1_8_retraction_never_touches_foreign_report(m: types.ModuleType) -> bool:
+    """A writer that bypasses the lock replaces the report before A's retraction: A leaves it untouched."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        out = pathlib.Path(d) / "rep.json"
+        foreign = pathlib.Path(d) / "foreign.json"
+        real_fsync = os.fsync
+        fired: list[int] = []
+
+        def fsync(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and not fired:
+                fired.append(fd)
+                foreign.write_text('{"verdict": "pass", "writer": "B"}\n', encoding="utf-8")
+                os.rename(foreign, out)
+                raise OSError(errno.EIO, "injected directory writeback error")
+            real_fsync(fd)
+
+        with mock.patch.object(os, "fsync", fsync):
+            try:
+                m.write_report({"verdict": "prep-pass", "writer": "A", "errors": []}, str(out))
+                return False
+            except m.ReportPublicationError as exc:
+                r, msg = exc.retraction, str(exc)
+        disk = json.loads(out.read_text(encoding="utf-8"))
+        return (r["ok"] is False and r["foreign"] is True and not r["replaced"] and not r["unlinked"]
+                and disk == {"verdict": "pass", "writer": "B"} and "RETRACTION FAILED" in msg)
+
+
+class _BrokenStderr:
+    """stderr whose every write fails (EPIPE), recording what the destination showed at that moment."""
+
+    def __init__(self, dest: pathlib.Path) -> None:
+        self.dest = dest
+        self.seen: list[str] = []
+
+    def _record(self) -> None:
+        try:
+            self.seen.append(json.loads(self.dest.read_text(encoding="utf-8")).get("verdict", "?"))
+        except FileNotFoundError:
+            self.seen.append("absent")
+        except (OSError, ValueError):
+            self.seen.append("unreadable")
+
+    def write(self, _text: str) -> int:
+        self._record()
+        raise OSError(errno.EPIPE, "Broken pipe (injected closed stderr)")
+
+    def flush(self) -> None:
+        raise OSError(errno.EPIPE, "Broken pipe (injected closed stderr)")
+
+
+def _k_r5_p1_9_retraction_before_diagnostics(m: types.ModuleType) -> bool:
+    """Absorbed SIGTERM + closed stderr + dir-fsync EIO: the retraction still runs and completes first."""
+    with _noop_sigterm(), tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        out = pathlib.Path(d) / "rep.json"
+        real_replace, real_fsync = os.replace, os.fsync
+        st = {"committed": 0, "dir_fsyncs": 0}
+
+        def replace(src: Any, dst: Any, *a: Any, **kw: Any) -> None:
+            real_replace(src, dst, *a, **kw)
+            if str(dst) == "rep.json" and not st["committed"]:
+                st["committed"] += 1
+                os.kill(os.getpid(), signal.SIGTERM)  # absorbed (after the commit point)
+
+        def fsync(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                st["dir_fsyncs"] += 1
+                if st["dir_fsyncs"] == 1:
+                    raise OSError(errno.EIO, "injected directory writeback error")
+            real_fsync(fd)
+
+        broken = _BrokenStderr(out)
+        with mock.patch.object(os, "replace", replace), mock.patch.object(os, "fsync", fsync), \
+                contextlib.redirect_stderr(broken):  # type: ignore[type-var]
+            try:
+                rc, rep = _run_main(m, d, FakeDeps(FakeApi(), d, harness=m))
+            except OSError:
+                return False  # a diagnostic write aborted the CLI
+        return (
+            st["committed"] == 1 and rc == m.EXIT_ERROR and rep is not None and rep["verdict"] == "error"
+            and bool(rep.get("report_publication_error")) and len(broken.seen) >= 2
+            and "prep-pass" not in broken.seen
+        )
+
+
+def _k_r5_p1_10_new_ancestors_fsynced(m: types.ModuleType) -> bool:
+    """Every newly created report ancestor AND its pre-existing parent are fsynced before the commit."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        root = pathlib.Path(d)
+        real_fsync, real_replace = os.fsync, os.replace
+        events: list[tuple[str, int]] = []
+
+        def fsync(fd: int) -> None:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                events.append(("fsync", st.st_ino))
+            real_fsync(fd)
+
+        def replace(*a: Any, **kw: Any) -> None:
+            events.append(("replace", 0))
+            real_replace(*a, **kw)
+
+        with mock.patch.object(os, "fsync", fsync), mock.patch.object(os, "replace", replace):
+            meta = m.write_report({"verdict": "prep-pass", "errors": []}, str(root / "n1" / "n2" / "rep.json"))
+        inos = [os.stat(p).st_ino for p in (root, root / "n1", root / "n1" / "n2")]
+        before = {ino for ev, ino in events[:events.index(("replace", 0))] if ev == "fsync"}
+        return (set(inos) <= before and meta["created_dirs"] == [str(root / "n1"), str(root / "n1" / "n2")]
+                and json.loads((root / "n1" / "n2" / "rep.json").read_text(encoding="utf-8"))["verdict"] == "prep-pass")
+
+
+def _k_r5_p1_10_new_ancestor_symlink_refused(m: types.ModuleType) -> bool:
+    """A missing ancestor raced into a symlink is refused (never followed)."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        root = pathlib.Path(d)
+        elsewhere = root / "elsewhere"
+        elsewhere.mkdir()
+        real_mkdir = os.mkdir
+
+        def mkdir(path: Any, mode: int = 0o777, *, dir_fd: Any = None) -> None:
+            if str(path) == "n1" and dir_fd is not None:
+                os.symlink(str(elsewhere), "n1", dir_fd=dir_fd)
+                raise FileExistsError(errno.EEXIST, "raced")
+            real_mkdir(path, mode, dir_fd=dir_fd)
+
+        with mock.patch.object(os, "mkdir", mkdir):
+            try:
+                m.write_report({"verdict": "prep-pass", "errors": []}, str(root / "n1" / "rep.json"))
+                return False
+            except OSError:
+                pass
+        return list(elsewhere.iterdir()) == []
+
+
+def _k_r5_p2_sigterm_after_workdir_creation(m: types.ModuleType) -> bool:
+    """SIGTERM right after the work dir is created: it is registered and removed by teardown."""
+    with _noop_sigterm(), tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        base = pathlib.Path(d) / "wb"
+        base.mkdir()
+
+        class D(FakeDeps):
+            def make_workdir(self, cfg: Any) -> Any:
+                pin = super().make_workdir(cfg)
+                os.kill(os.getpid(), signal.SIGTERM)
+                return pin
+
+        rc, rep = _run_main(m, d, D(FakeApi(), str(base), harness=m))
+        steps = {s["name"]: s for s in (rep or {}).get("teardown", {}).get("steps", [])}
+        rm = steps.get("remove work dir", {})
+        return (
+            rep is not None and rc == 128 + signal.SIGTERM and rep.get("interrupted") is True
+            and list(base.iterdir()) == [] and rm.get("removed") is True and rm.get("note") != "never created"
+            and str(rm.get("path", "")).startswith(str(base))
+        )
+
+
 MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleType], bool]], ...] = (
     ("list/watch error threshold 0 -> 1", (("            if bad != 0:", "            if bad > 1:"),), _k_list_error),
     ("errors on unexpected resources ignored",
@@ -4549,12 +5311,12 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
      (("            if st.st_dev != dev:", "            if False:"),),
      _k_r2_p1_3_no_cross_device),
     ("R2 P1-4a: leader reaped before the final straggler SIGKILL",
-     (("    _kill_group_quietly(proc.pid)\n    rc = _reap_leader(proc)\n    out.update(stopped=True, returncode=rc)",
-       "    rc = _reap_leader(proc)\n    _kill_group_quietly(proc.pid)\n    out.update(stopped=True, returncode=rc)"),),
+     (("    straggler_kill_error = _kill_group_stragglers(proc.pid)\n    rc = _reap_leader(proc)\n",
+       "    rc = _reap_leader(proc)\n    straggler_kill_error = _kill_group_stragglers(proc.pid)\n"),),
      _k_r2_p1_4_normal_path),
     ("R2 P1-4b: already-exited leader reaped before its group is killed",
-     (("        _kill_group_quietly(proc.pid)\n        rc = _reap_leader(proc)",
-       "        rc = _reap_leader(proc)\n        _kill_group_quietly(proc.pid)"),),
+     (("        zombie_kill_error = _kill_group_stragglers(proc.pid)\n        rc = _reap_leader(proc)",
+       "        rc = _reap_leader(proc)\n        zombie_kill_error = _kill_group_stragglers(proc.pid)"),),
      _k_r2_p1_4_exited_path),
     ("R2 P1-4c: group of a leader reaped elsewhere still signalled",
      (("    if initial == LEADER_LOST:", "    if False:"),),
@@ -4611,11 +5373,12 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
      (("        keyout = os.devnull", "        keyout = str(workdir / \"csr.key\")"),),
      _k_r3_p1_3_csr_key_not_written),
     ("R3 P1-3b: KSM re-resolves a kubeconfig pathname instead of the sealed FD",
-     (("    argv = build_ksm_argv(str(binary), kubeconfig.proc_path(), port, tport)",
-       "    argv = build_ksm_argv(str(binary), str(workdir / \"ksm.kubeconfig\"), port, tport)"),),
+     (("    argv = build_ksm_argv(binary.proc_path(), kubeconfig.proc_path(), port, tport)",
+       "    argv = build_ksm_argv(binary.proc_path(), str(workdir / \"ksm.kubeconfig\"), port, tport)"),),
      _k_r3_p1_3_ksm_reads_pinned_fd),
     ("R3 P1-3c: pinned kubeconfig FD not inherited by KSM",
-     (("start_new_session=True, env=env, pass_fds=(kubeconfig.fd,))", "start_new_session=True, env=env)"),),
+     (("start_new_session=True, env=env, pass_fds=(kubeconfig.fd, binary.fd))",
+       "start_new_session=True, env=env, pass_fds=(binary.fd,))"),),
      _k_r3_p1_3_ksm_reads_pinned_fd),
     ("R3 P1-3d: pinned kubeconfig FD identity not verified at launch",
      (("    kubeconfig.verify()\n    kubeconfig.rewind()\n", "    kubeconfig.rewind()\n"),),
@@ -4672,7 +5435,7 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
        "                            fsync_error = exc"),),
      _k_r3_p1_7_dir_fsync_propagates),
     ("R3 P1-7b: passing report left on disk after a failed directory fsync",
-     (("            retraction = _retract_report(dfd, name, report, why)",
+     (("            retraction = _retract_report(dfd, name, report, why, committed)",
        "            retraction = {\"ok\": False, \"replaced\": False, \"unlinked\": False, \"durable\": False, \"errors\": []}"),),
      _k_r3_p1_7_no_pass_left_on_disk),
     ("R3 P1-8a: YAML flow mappings accepted as plain scalars",
@@ -4804,8 +5567,114 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
      (("            report[\"retraction_failed\"] = not retraction[\"ok\"]", "            report[\"retraction_failed\"] = False"),),
      _k_r4_p1_9_read_only_retraction_failure),
     ("R4 P1-9f: dir-fsync failure retracted but not raised (exit 0 next to a retracted report)",
-     (("            raise ReportPublicationError(", "            if False:\n                raise ReportPublicationError("),),
+     (("        if failure is not None:\n            raise failure from fsync_error",
+       "        if False:\n            raise failure from fsync_error"),),
      _k_r4_p1_9_successful_retraction),
+    # Astra R5 P1-1..P1-10 + P2 mutation kills
+    ("R5 P1-1: pending signal read and cleared with signals unblocked",
+     (("    with _kernel_signals_blocked():\n        sig = _PENDING_SIGNAL\n        _PENDING_SIGNAL = None\n    return sig",
+       "    sig = _PENDING_SIGNAL\n    _PENDING_SIGNAL = None\n    return sig"),),
+     _k_r5_p1_1_take_pending_is_atomic),
+    ("R5 P1-2a: namespace with foreign / unresolved contents deleted anyway (cascade)",
+     (("            if rec.resource == \"namespaces\" and rec.name in state.preserved_namespaces:", "            if False:"),),
+     _k_r5_p1_2_namespace_preserved_for_unresolved_create),
+    ("R5 P1-2b: unresolved namespaced intent does not mark its namespace",
+     (("        state.preserved_namespaces.setdefault(namespace, []).append(why)", "        pass"),),
+     _k_r5_p1_2_namespace_preserved_for_unresolved_create),
+    ("R5 P1-2c: foreign UID found at a namespaced name does not mark the namespace",
+     (("            if rec.namespace is not None and res.get(\"confirmed\") == \"uid_replaced\":", "            if False:"),),
+     _k_r5_p1_2_namespace_preserved_for_uid_replaced),
+    ("R5 P1-3a: malformed live UID after DELETE 409 certifies replacement",
+     (("                if not valid_uid(cur_uid):\n", "                if False:\n"),),
+     _k_r5_p1_3_malformed_uid_after_409),
+    ("R5 P1-3b: malformed live UID after DELETE 2xx certifies replacement",
+     (("                    if not valid_uid(live_uid):\n", "                    if False:\n"),),
+     _k_r5_p1_3_malformed_uid_after_202),
+    ("R5 P1-3c: teardown drops the malformed-UID protocol error",
+     (("            if res.get(\"protocol_error\"):\n                state.protocol_errors.append(str(res.get(\"error\")))",
+       "            if False:\n                state.protocol_errors.append(str(res.get(\"error\")))"),),
+     _k_r5_p1_3_protocol_error_recorded),
+    ("R5 P1-4a: unquoted null / ~ read as the strings \"null\" / \"~\"",
+     (("    if plain in _YAML_NULL_PLAIN:\n        return None", "    if False:\n        return None"),),
+     _k_r5_p1_4_unquoted_null_context_refused),
+    ("R5 P1-4b: null mapping keys accepted as strings",
+     (("            if key in _YAML_NULL_PLAIN:", "            if False:"),),
+     _k_r5_p1_4_null_key_refused),
+    ("R5 P1-5a: server URL userinfo accepted",
+     (("    if url_has_userinfo(server):", "    if False:"),),
+     _k_r5_p1_5_userinfo_url_refused),
+    ("R5 P1-5b: KSM kubeconfig rendered with a userinfo server URL",
+     (("    if not isinstance(info.server, str) or url_has_userinfo(info.server):", "    if False:"),),
+     _k_r5_p1_5_render_refuses_userinfo),
+    ("R5 P1-5c: userinfo diagnostics echo the raw URL",
+     (("        raise GateError(f\"kubeconfig server URL must not carry userinfo (credentials) in its authority, \"\n"
+       "                        f\"got {redact_url(server)!r}\")",
+       "        raise GateError(f\"kubeconfig server URL must not carry userinfo (credentials) in its authority, \"\n"
+       "                        f\"got {server!r}\")"),),
+     _k_r5_p1_5_userinfo_url_refused),
+    ("R5 P1-6a: KSM launched from the on-disk pathname instead of the sealed exec memfd",
+     (("    argv = build_ksm_argv(binary.proc_path(), kubeconfig.proc_path(), port, tport)",
+       "    argv = build_ksm_argv(binary.source, kubeconfig.proc_path(), port, tport)"),),
+     _k_r5_p1_6_both_launches_exec_sealed_bytes),
+    ("R5 P1-6b: exec memfd seals / digest not re-verified at launch",
+     (("    binary.verify()\n    kubeconfig.verify()\n", "    kubeconfig.verify()\n"),),
+     _k_r5_p1_6_launch_reverifies_exec_memfd),
+    ("R5 P1-6c: sealed executable digest not checked against the pin",
+     (("    if got != expected_sha256:\n", "    if False:\n"),),
+     _k_r5_p1_6_seal_checks_digest),
+    ("R5 P1-6d: self-report runs the on-disk binary",
+     (("                cp = subprocess.run([binary.proc_path(), *args],", "                cp = subprocess.run([binary.source, *args],"),),
+     _k_r5_p1_6_real_deps_seal_and_self_report),
+    ("R5 P1-6e: RealDeps hands out the unsealed path",
+     (("        sealed = seal_verified_executable(path, info[\"sha256\"])\n        return sealed, {**info, \"exec\": sealed.describe()}",
+       "        return path, {**info, \"exec\": str(path)}"),),
+     _k_r5_p1_6_real_deps_seal_and_self_report),
+    ("R5 P1-6f: exec memfd not closed by teardown",
+     (("    if isinstance(state.ksm_executable, SealedMemfd):\n        state.ksm_executable.close()\n", ""),),
+     _k_r5_p1_6_teardown_closes_exec_memfd),
+    ("R5 P1-7a: PermissionError from the group SIGKILL suppressed",
+     (("    except ProcessLookupError:\n        return None\n    except OSError as exc:",
+       "    except (ProcessLookupError, PermissionError):\n        return None\n    except OSError as exc:"),),
+     _k_r5_p1_7_straggler_kill_eperm),
+    ("R5 P1-7b: failed zombie-group kill reported as stopped",
+     (("        if zombie_kill_error is not None:", "        if False:"),),
+     _k_r5_p1_7_zombie_group_kill_eperm),
+    ("R5 P1-7c: failed straggler kill reported as stopped",
+     (("    if straggler_kill_error is not None:", "    if False:"),),
+     _k_r5_p1_7_straggler_kill_eperm),
+    ("R5 P1-7d: failed forced SIGKILL ignored",
+     (("        if sigkill_error is not None:", "        if False:"),),
+     _k_r5_p1_7_sigkill_eperm),
+    ("R5 P1-7e: work dir removed after a failed group kill",
+     (("        if zombie_kill_error is not None:", "        if False:"),),
+     _k_r5_p1_7_teardown_keeps_workdir),
+    ("R5 P1-8a: publications to one destination not serialized (no lock)",
+     (("        fcntl.flock(dfd, fcntl.LOCK_EX)\n", ""),),
+     _k_r5_p1_8_publishers_serialized),
+    ("R5 P1-8b: retraction does not verify the destination is still our committed inode",
+     (("    return (cur.st_dev, cur.st_ino) == committed", "    return True"),),
+     _k_r5_p1_8_retraction_never_touches_foreign_report),
+    ("R5 P1-9a: absorbed-signal diagnostics written before the durability failure is handled",
+     (("        failure: ReportPublicationError | None = None\n",
+       "        for sig in meta[\"absorbed_signals\"]:\n"
+       "            log(f\"signal {sig} after the report commit: absorbed (report and exit code agree)\")\n"
+       "        meta[\"absorbed_signals\"] = []\n"
+       "        failure: ReportPublicationError | None = None\n"),),
+     _k_r5_p1_9_retraction_before_diagnostics),
+    ("R5 P1-9b: diagnostic stderr write can raise",
+     (("    try:\n        print(f\"[{NODE_ID}] {msg}\", file=sys.stderr, flush=True)\n    except (OSError, ValueError, AttributeError):\n        pass",
+       "    print(f\"[{NODE_ID}] {msg}\", file=sys.stderr, flush=True)"),),
+     _k_r5_p1_9_retraction_before_diagnostics),
+    ("R5 P1-10a: parent of a newly created report dir not fsynced",
+     (("                os.fsync(sub)\n                os.fsync(dfd)\n", "                os.fsync(sub)\n"),),
+     _k_r5_p1_10_new_ancestors_fsynced),
+    ("R5 P1-10b: newly created report ancestor re-opened following symlinks",
+     (("            sub = os.open(comp, _DIR_OPEN_FLAGS, dir_fd=dfd)", "            sub = os.open(comp, follow_flags, dir_fd=dfd)"),),
+     _k_r5_p1_10_new_ancestor_symlink_refused),
+    ("R5 P2: work dir creation not deferred through registration",
+     (("    with _defer_signals():\n        state.workdir_pin = deps.make_workdir(cfg)",
+       "    if True:\n        state.workdir_pin = deps.make_workdir(cfg)"),),
+     _k_r5_p2_sigterm_after_workdir_creation),
 )
 
 

@@ -6,6 +6,10 @@ Runs the UNMODIFIED upstream kube-state-metrics release pinned in
 layer -> binary SHA-256; every hop is verified) against RustKube with ALL of
 its default collectors enabled (no `--resources`, allow/deny lists,
 namespace filters or sharding flags; the harness refuses such argv).
+The verified bytes are loaded into a sealed exec memfd (`rk-ksm-bin`,
+SHA-256 checked over exactly those bytes, re-verified before every launch);
+the self-report and BOTH KSM launches exec `/proc/self/fd/<fd>` of it, never
+a pathname that could be swapped after verification.
 
 Target (exactly one):
   --bin-dir DIR      boot the shipped release `DIR/rustkube-server-single`
@@ -37,12 +41,16 @@ Phases:
 
 The `--kubeconfig` file is parsed as a strict block-YAML subset (flow
 collections, anchors, aliases, tags, block scalars, multi-docs, duplicate
-keys and whitespace before a key's `:` are refused) and every parsed mapping
+keys, null keys and whitespace before a key's `:` are refused; unquoted
+`null` / `~` are YAML null, so `current-context: null` is unset) and every
+parsed mapping
 is checked: proxy / exec / impersonation / basic-auth / tokenFile routing
 options and unknown cluster/user/context keys are refused before connecting.
 Credentials are resolved ONLY through `current-context` -> its `contexts`
 entry -> the exactly-named `clusters` and `users` entries (missing or
-ambiguous references are refused); other entries are never read. Client TLS
+ambiguous references are refused); other entries are never read. A server
+URL with userinfo (`user:pass@`) is refused before connecting, and URLs are
+redacted in every diagnostic and in the report. Client TLS
 credentials are written only through the pinned work dir FD. Both KSM
 instances read ONE immutable kubeconfig rendered from the exact target the
 Python client validated (server URL, CA, client cert/key or token) and staged
@@ -57,10 +65,14 @@ shows up is reported in `unresolved_creates` and fails teardown, since
 absence never proves an ambiguous POST did not commit), created objects are
 deleted with UID preconditions (kubeconfig mode; namespaced objects and the
 namespace before cluster-scoped ones, so a claim is gone before its volume is
-awaited), cordons are undone, KSM and the owned server are stopped by process
-group (the leader stays unreaped until every group signal is sent; a leader
-reaped behind our back, ECHILD, stops all further group signals and fails the
-stop), and the private work dir is removed through directory FDs (never
+awaited; a namespace in which reconciliation found a foreign or unresolved
+object is NEVER deleted, so the namespace controller cannot cascade-delete
+it, and teardown fails; a live UID after DELETE counts as "replaced" only if
+it is a valid non-empty string), cordons are undone, KSM and the owned server
+are stopped by process group (the leader stays unreaped until every group
+signal is sent; a leader reaped behind our back, ECHILD, stops all further
+group signals and fails the stop, and so does any group-kill error other
+than ESRCH, e.g. EPERM), and the private work dir is removed through directory FDs (never
 descending into another mount, by device and by mount ID; each rmdir proven
 by `st_nlink == 0` on the still-open FD). A dirty teardown fails the gate
 (a group leader reaped before teardown, too: its stragglers may be alive).
@@ -68,14 +80,17 @@ SIGTERM/SIGINT are DEFERRED by default: they raise only inside the one narrow
 `_cancellable()` window around the main body, so they can never escape at the
 entry of teardown, during it, during the final verdict, or during the atomic
 publication of the JSON `--report-out` (temp + fsync, `os.replace`,
-directory fsync). The commit itself runs with both signals blocked in the
+directory fsync; missing ancestors are created and fsynced with their
+parents; the whole publication holds an exclusive `flock` on the destination
+directory, so concurrent publishers are serialized). The commit itself runs with both signals blocked in the
 kernel (`pthread_sigmask`): signals recorded or kernel-pending at the final
 pre-commit check turn the report into an interrupted `error` (exit
 128+signum); ones arriving after that check are drained and absorbed before
 unblocking, and the CLI switches to SIG_IGN under the same kernel block, so
 the published report and the exit code always agree. A report whose
-directory fsync fails is retracted (replaced by an `error` report, else
-unlinked); a retraction that fails is surfaced as `retraction_failed` on
+directory fsync fails is retracted FIRST, before any diagnostic write
+(replaced by an `error` report, else unlinked, and only while the
+destination is still the inode we committed); a retraction that fails is surfaced as `retraction_failed` on
 stderr and in the in-memory report. Release consumers MUST require exit code
 0 alongside a `pass` / `prep-pass` report: a non-zero exit always wins.
 
@@ -166,6 +181,9 @@ UNSUPPORTED_KUBECONFIG_KEYS = (
 KSM_STRIPPED_ENV = frozenset({"KUBECONFIG", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"})
 # Anonymous sealed memfd both KSM instances read their kubeconfig from.
 KSM_KUBECONFIG_MEMFD_NAME = "rk-ksm-kubeconfig"
+# Anonymous sealed exec memfd holding the verified stock KSM binary (both launches exec it).
+KSM_EXEC_MEMFD_NAME = "rk-ksm-bin"
+_MFD_EXEC = 0x10
 _MEMFD_REQUIRED_SEALS = (
     getattr(fcntl, "F_SEAL_WRITE", 0x8) | getattr(fcntl, "F_SEAL_SHRINK", 0x2)
     | getattr(fcntl, "F_SEAL_GROW", 0x4) | getattr(fcntl, "F_SEAL_SEAL", 0x1)
@@ -271,7 +289,11 @@ def check(condition: bool, message: str) -> None:
 
 
 def log(msg: str) -> None:
-    print(f"[{NODE_ID}] {msg}", file=sys.stderr, flush=True)
+    """Diagnostic-only stderr line: a closed / broken stderr never aborts the caller (retraction, verdict)."""
+    try:
+        print(f"[{NODE_ID}] {msg}", file=sys.stderr, flush=True)
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1439,6 +1461,35 @@ class KubeconfigInfo:
     base_path: str = ""
 
 
+def _url_authority(url: str) -> str:
+    """The raw authority of `url` (between `//` and the next `/`, `?` or `#`), no parsing involved."""
+    _, sep, rest = url.partition("//")
+    if not sep:
+        return ""
+    return re.split(r"[/?#]", rest, maxsplit=1)[0]
+
+
+def url_has_userinfo(url: str) -> bool:
+    """True if `url` carries `user[:password]@` in its authority (credentials that must never be reported)."""
+    if "@" in _url_authority(url):
+        return True
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return parts.username is not None or parts.password is not None
+    except ValueError:
+        return True  # unparseable: treat as possibly carrying credentials
+
+
+def redact_url(url: Any) -> str:
+    """`url` with any userinfo replaced by `***` (for diagnostics; never echoes credentials)."""
+    text = str(url)
+    auth = _url_authority(text)
+    if "@" not in auth:
+        return text
+    head, _, rest = text.partition("//")
+    return f"{head}//***@{auth.rsplit('@', 1)[1]}{rest[len(auth):]}"
+
+
 def _normalize_base_path(raw: str) -> str:
     cleaned = raw.rstrip("/")
     if not cleaned:
@@ -1457,6 +1508,9 @@ _YAML_PLAIN_FORBIDDEN_START = frozenset("{}[]&*!|>%@`,#?'\"")
 _YAML_DQ_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "n": "\n", "t": "\t"}
 # The only flow collections accepted: kubectl writes `preferences: {}`.
 _YAML_EMPTY_FLOW = {"{}": {}, "[]": []}
+# Plain (unquoted) scalars a YAML parser reads as null (YAML 1.1 / 1.2 core schema): `null` here is
+# None, never the string "null" (a quoted "null" / '~' stays a string).
+_YAML_NULL_PLAIN = frozenset({"null", "Null", "NULL", "~"})
 # Keys a kubeconfig `cluster` / `user` / `context` body and a `clusters` / `users` /
 # `contexts` list entry may carry (anything else is refused).
 KUBECONFIG_ALLOWED_KEYS = {
@@ -1535,6 +1589,8 @@ def _yaml_scalar(text: str, lineno: int) -> Any:
                                   "block scalar)")
     if plain.startswith("- ") or plain == "-" or ": " in plain or plain.endswith(":"):
         raise _yaml_error(lineno, f"unsupported nested value {plain!r}")
+    if plain in _YAML_NULL_PLAIN:
+        return None
     return plain
 
 
@@ -1583,6 +1639,8 @@ def _yaml_tokens(text: str) -> list[_YamlTok]:
                 raise _yaml_error(lineno, f"whitespace before ':' in mapping key {key!r}")
             if not key or key[:1] in _YAML_PLAIN_FORBIDDEN_START or key == "<<" or key.startswith("- "):
                 raise _yaml_error(lineno, f"unsupported mapping key {key!r}")
+            if key in _YAML_NULL_PLAIN:
+                raise _yaml_error(lineno, f"null mapping key {key!r}")
             rest = body[m.end():]
         rest = rest.lstrip(" ")
         tok = _YamlTok(lineno, col, False, key=key)
@@ -1749,12 +1807,23 @@ def parse_kubeconfig_text(text: str, base_dir: pathlib.Path) -> KubeconfigInfo:
     server = _kc_scalar(cluster, "server", "cluster")
     if not server:
         raise GateError("kubeconfig has no cluster server URL")
-    parts = urllib.parse.urlsplit(server)
+    try:
+        parts = urllib.parse.urlsplit(server)
+    except ValueError as exc:
+        raise GateError(f"kubeconfig server URL {redact_url(server)!r} is malformed") from exc
+    if url_has_userinfo(server):
+        # Checked FIRST: the URL (and so its credentials) never reaches a connection, the report,
+        # the KSM kubeconfig or any diagnostic.
+        raise GateError(f"kubeconfig server URL must not carry userinfo (credentials) in its authority, "
+                        f"got {redact_url(server)!r}")
     if parts.scheme != "https" or not parts.hostname:
-        raise GateError(f"kubeconfig server must be an https URL, got {server!r}")
+        raise GateError(f"kubeconfig server must be an https URL, got {redact_url(server)!r}")
     if parts.query or parts.fragment:
-        raise GateError(f"kubeconfig server URL must not have a query or fragment, got {server!r}")
-    port = parts.port or 443
+        raise GateError(f"kubeconfig server URL must not have a query or fragment, got {redact_url(server)!r}")
+    try:
+        port = parts.port or 443
+    except ValueError as exc:
+        raise GateError(f"kubeconfig server URL {redact_url(server)!r} has an invalid port") from exc
     base_path = _normalize_base_path(parts.path)
 
     def blob(body: dict[str, Any], where: str, data_key: str, file_key: str) -> bytes | None:
@@ -1872,6 +1941,8 @@ def render_pinned_kubeconfig(info: KubeconfigInfo) -> bytes:
     inline, so client-go can neither re-resolve a context nor read other files.
     """
     name = "rk-ksm-pinned"
+    if not isinstance(info.server, str) or url_has_userinfo(info.server):
+        raise GateError(f"refusing to hand kube-state-metrics a server URL with userinfo: {redact_url(info.server)!r}")
     cluster: dict[str, Any] = {"server": info.server}
     if info.insecure:
         cluster["insecure-skip-tls-verify"] = True
@@ -1898,8 +1969,8 @@ def render_pinned_kubeconfig(info: KubeconfigInfo) -> bytes:
 
 
 @dataclasses.dataclass
-class SealedKubeconfig:
-    """The KSM kubeconfig in an anonymous memfd sealed against ANY change (write, shrink, grow, re-seal).
+class SealedMemfd:
+    """Bytes in an anonymous memfd sealed against ANY change (write, shrink, grow, re-seal).
 
     Unlike a file (even an open, pinned one), its bytes cannot be rewritten in
     place by anyone, including the file owner: `F_SEAL_WRITE` makes every
@@ -1910,11 +1981,14 @@ class SealedKubeconfig:
     size: int
     sha256: str
 
+    WHAT = "sealed memfd"
+    MEMFD_NAME = "rk-ksm-sealed"
+
     def proc_path(self) -> str:
         return f"/proc/self/fd/{self.fd}"
 
     def describe(self) -> str:
-        return f"memfd:{KSM_KUBECONFIG_MEMFD_NAME} (sealed, {self.size} bytes, sha256:{self.sha256})"
+        return f"memfd:{self.MEMFD_NAME} (sealed, {self.size} bytes, sha256:{self.sha256})"
 
     def verify(self) -> None:
         """Fail closed unless the FD is still the fully sealed memfd holding exactly the staged bytes."""
@@ -1923,13 +1997,13 @@ class SealedKubeconfig:
             seals = fcntl.fcntl(self.fd, getattr(fcntl, "F_GET_SEALS", 1034))
             data = os.pread(self.fd, self.size + 1, 0)
         except OSError as exc:
-            raise GateError(f"sealed kubeconfig FD {self.fd} is unusable: {exc}") from exc
+            raise GateError(f"{self.WHAT} FD {self.fd} is unusable: {exc}") from exc
         if not stat.S_ISREG(st.st_mode) or st.st_size != self.size:
-            raise GateError(f"sealed kubeconfig FD {self.fd} is not the staged {self.size}-byte memfd")
+            raise GateError(f"{self.WHAT} FD {self.fd} is not the staged {self.size}-byte memfd")
         if seals & _MEMFD_REQUIRED_SEALS != _MEMFD_REQUIRED_SEALS:
-            raise GateError(f"kubeconfig FD {self.fd} is not sealed (seals {seals:#x}, want {_MEMFD_REQUIRED_SEALS:#x})")
+            raise GateError(f"{self.WHAT} FD {self.fd} is not sealed (seals {seals:#x}, want {_MEMFD_REQUIRED_SEALS:#x})")
         if len(data) != self.size or hashlib.sha256(data).hexdigest() != self.sha256:
-            raise GateError(f"sealed kubeconfig FD {self.fd} content does not match its staged digest")
+            raise GateError(f"{self.WHAT} FD {self.fd} content does not match its staged digest")
 
     def rewind(self) -> None:
         os.lseek(self.fd, 0, os.SEEK_SET)
@@ -1943,19 +2017,108 @@ class SealedKubeconfig:
             self.fd = -1
 
 
-def seal_kubeconfig_bytes(data: bytes) -> SealedKubeconfig:
-    """Stage `data` into a `memfd_create(MFD_CLOEXEC|MFD_ALLOW_SEALING)` and seal it (verified)."""
+@dataclasses.dataclass
+class SealedKubeconfig(SealedMemfd):
+    """The KSM kubeconfig, sealed in a memfd that both KSM instances read via `/proc/self/fd/<fd>`."""
+
+    WHAT = "sealed kubeconfig"
+    MEMFD_NAME = KSM_KUBECONFIG_MEMFD_NAME
+
+
+@dataclasses.dataclass
+class SealedExecutable(SealedMemfd):
+    """The verified stock KSM executable, sealed in a memfd and exec'd ONLY through it.
+
+    Both KSM launches (and the version / help self-report) `execve`
+    `/proc/self/fd/<fd>` of this inherited memfd, never a pathname: replacing
+    or rewriting the on-disk copy (or the whole work dir) after verification
+    cannot change what runs. Seals and SHA-256 are re-verified before each
+    launch.
+    """
+
+    source: str = ""
+
+    WHAT = "sealed kube-state-metrics executable"
+    MEMFD_NAME = KSM_EXEC_MEMFD_NAME
+
+    def __str__(self) -> str:
+        return f"{self.describe()} from {self.source}"
+
+
+def _sealed_memfd(name: str, data: bytes, *, executable: bool = False) -> int:
+    """`memfd_create(MFD_CLOEXEC|MFD_ALLOW_SEALING[|MFD_EXEC])` holding `data`, sealed; returns the FD."""
     memfd_create = getattr(os, "memfd_create", None)
     if memfd_create is None or not hasattr(fcntl, "F_ADD_SEALS"):
-        raise GateError("sealing the KSM kubeconfig needs Linux memfd_create + F_ADD_SEALS")
-    fd = memfd_create(KSM_KUBECONFIG_MEMFD_NAME, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        raise GateError(f"sealing {name} needs Linux memfd_create + F_ADD_SEALS")
+    flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+    if executable:
+        try:
+            fd = memfd_create(name, flags | getattr(os, "MFD_EXEC", _MFD_EXEC))
+        except OSError as exc:
+            if exc.errno != errno.EINVAL:  # kernels before 6.3 know no MFD_EXEC (and are exec-able anyway)
+                raise
+            fd = memfd_create(name, flags)
+    else:
+        fd = memfd_create(name, flags)
     try:
         view = memoryview(data)
         while view:
             view = view[os.write(fd, view):]
         os.lseek(fd, 0, os.SEEK_SET)
+        if executable:
+            os.fchmod(fd, 0o500)
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, _MEMFD_REQUIRED_SEALS)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def seal_kubeconfig_bytes(data: bytes) -> SealedKubeconfig:
+    """Stage `data` into a `memfd_create(MFD_CLOEXEC|MFD_ALLOW_SEALING)` and seal it (verified)."""
+    fd = _sealed_memfd(KSM_KUBECONFIG_MEMFD_NAME, data)
+    try:
         sealed = SealedKubeconfig(fd, len(data), hashlib.sha256(data).hexdigest())
+        sealed.verify()
+    except BaseException:
+        os.close(fd)
+        raise
+    return sealed
+
+
+def seal_verified_executable(path: pathlib.Path, expected_sha256: str) -> SealedExecutable:
+    """Load the run-owned binary copy into a sealed exec memfd and verify THOSE bytes against the pin.
+
+    The digest is computed over exactly the bytes written into the memfd (and
+    re-verified from the sealed memfd), so whatever happens to `path` later,
+    only the pinned stock binary can ever be executed.
+    """
+    try:
+        src = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        raise GateError(f"cannot open verified binary {path}: {exc}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(src).st_mode):
+            raise GateError(f"verified binary {path} is not a regular file")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(src, 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > BINARY_MAX_BYTES:
+                raise GateError(f"{path}: exceeds {BINARY_MAX_BYTES} bytes")
+            chunks.append(chunk)
+    finally:
+        os.close(src)
+    data = b"".join(chunks)
+    got = hashlib.sha256(data).hexdigest()
+    if got != expected_sha256:
+        raise GateError(f"{path}: sha256 {got} != pinned {expected_sha256} (refusing to seal it for execution)")
+    fd = _sealed_memfd(KSM_EXEC_MEMFD_NAME, data, executable=True)
+    try:
+        sealed = SealedExecutable(fd, len(data), got, source=str(path))
         sealed.verify()
     except BaseException:
         os.close(fd)
@@ -2222,10 +2385,18 @@ def _install_signal_handlers(*, absorb_late: bool = False) -> Iterator[None]:
 
 
 def _take_pending_signal() -> int | None:
-    """Consume a SIGTERM/SIGINT that was deferred (e.g. during teardown)."""
+    """Atomically consume a SIGTERM/SIGINT that was deferred (e.g. during teardown).
+
+    The read and the clear run with both signals blocked in the kernel, so no
+    handler can record a signal between them that the clear would discard: one
+    arriving meanwhile stays kernel-pending and is recorded (`_PENDING_SIGNAL`)
+    as soon as the mask is restored (or drained by a caller that is itself
+    blocked), for the next check (publication) to apply.
+    """
     global _PENDING_SIGNAL
-    sig = _PENDING_SIGNAL
-    _PENDING_SIGNAL = None
+    with _kernel_signals_blocked():
+        sig = _PENDING_SIGNAL
+        _PENDING_SIGNAL = None
     return sig
 
 
@@ -2335,9 +2506,11 @@ def stop_process_group(
         return out
     if initial == LEADER_EXITED_UNREAPED:
         # Unreaped zombie leader: its PGID is still pinned, so stragglers can be killed safely.
-        _kill_group_quietly(proc.pid)
+        zombie_kill_error = _kill_group_stragglers(proc.pid)
         rc = _reap_leader(proc)
         out.update(stopped=True, already_exited=True, returncode=rc, graceful=False)
+        if zombie_kill_error is not None:
+            return _group_kill_failed(out, zombie_kill_error)
         if require_alive or rc != 0:
             out["ok"] = False
             out["error"] = f"process already exited before shutdown (rc={rc})"
@@ -2355,7 +2528,10 @@ def stop_process_group(
         out["signal"] = "SIGTERM"
         out["graceful"] = True
     else:
-        _kill_group_quietly(proc.pid)
+        sigkill_error = _kill_group_stragglers(proc.pid)
+        if sigkill_error is not None:
+            out.update(signal="SIGKILL", graceful=False, returncode=None)
+            return _group_kill_failed(out, sigkill_error)
         after_kill = _wait_leader_exit(proc, 10)
         if after_kill == LEADER_LOST:
             return _lost_leader(out, "after SIGKILL")
@@ -2371,9 +2547,11 @@ def stop_process_group(
             return out
         out["signal"] = "SIGKILL"
         out["graceful"] = False
-    _kill_group_quietly(proc.pid)
+    straggler_kill_error = _kill_group_stragglers(proc.pid)
     rc = _reap_leader(proc)
     out.update(stopped=True, returncode=rc)
+    if straggler_kill_error is not None:
+        return _group_kill_failed(out, straggler_kill_error)
     if out["signal"] == "SIGKILL":
         out["ok"] = not require_graceful
         if require_graceful:
@@ -2388,12 +2566,26 @@ def stop_process_group(
     return out
 
 
-def _kill_group_quietly(pgid: int) -> None:
-    """Reap stragglers left in the group (children of the leader)."""
+def _kill_group_stragglers(pgid: int) -> str | None:
+    """SIGKILL every member left in the group; returns why that failed, or None.
+
+    Only `ESRCH` (no member left) counts as done. `EPERM` or any other error
+    means surviving members may never have been signalled: the caller reports
+    the group as NOT stopped (teardown fails and the work dir is kept).
+    """
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+    except ProcessLookupError:
+        return None
+    except OSError as exc:
+        return f"killpg({pgid}, SIGKILL) failed: {exc}"
+    return None
+
+
+def _group_kill_failed(out: dict[str, Any], why: str) -> dict[str, Any]:
+    out.update(stopped=False, ok=False, group_kill_failed=True,
+               error=f"{why}: surviving group members may not have been signalled")
+    return out
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3114,7 +3306,7 @@ class KsmProcess:
 
 
 def start_ksm_process(
-    binary: pathlib.Path,
+    binary: SealedExecutable,
     kubeconfig: SealedKubeconfig,
     workdir: pathlib.Path,
     label: str,
@@ -3122,20 +3314,28 @@ def start_ksm_process(
     *,
     on_spawn: Callable[[KsmProcess], None] | None = None,
 ) -> KsmProcess:
-    """Launch KSM reading the sealed kubeconfig memfd through its inherited FD (`/proc/self/fd/<fd>`)."""
+    """Exec the sealed KSM memfd (`/proc/self/fd/<exec fd>`) reading the sealed kubeconfig via its inherited FD.
+
+    Nothing is resolved by pathname: both the executable and the kubeconfig
+    are inherited memfds whose seals and SHA-256 are re-verified right here,
+    before every launch.
+    """
+    if not isinstance(binary, SealedExecutable):
+        raise GateError(f"kube-state-metrics executable {binary!r} is not the sealed, verified exec memfd")
     if not isinstance(kubeconfig, SealedKubeconfig):
         raise GateError(f"kube-state-metrics kubeconfig {kubeconfig!r} is not the sealed kubeconfig memfd")
+    binary.verify()
     kubeconfig.verify()
     kubeconfig.rewind()
     port, tport = pick_free_ports(2)
-    argv = build_ksm_argv(str(binary), kubeconfig.proc_path(), port, tport)
+    argv = build_ksm_argv(binary.proc_path(), kubeconfig.proc_path(), port, tport)
     log_path = workdir / f"ksm-{label}.log"
     env = build_ksm_env(os.environ)
     registered = False
     with open(log_path, "ab") as log_fh:
         with _defer_signals():
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
-                                    start_new_session=True, env=env, pass_fds=(kubeconfig.fd,))
+                                    start_new_session=True, env=env, pass_fds=(kubeconfig.fd, binary.fd))
             ksm = KsmProcess(label, proc, port, tport, log_path)
             if on_spawn is not None:
                 on_spawn(ksm)
@@ -3204,9 +3404,10 @@ class RealDeps:
         cfg: GateConfig,
         versions: dict[str, Any],
         workdir: pathlib.Path,
-    ) -> tuple[pathlib.Path, dict[str, Any]]:
+    ) -> tuple[SealedExecutable, dict[str, Any]]:
+        """The pinned binary, verified AND sealed in an exec memfd (every later exec goes through it)."""
         cache = pathlib.Path(cfg.cache_dir) if cfg.cache_dir else default_cache_dir()
-        return acquire_ksm_binary(
+        path, info = acquire_ksm_binary(
             versions,
             host_platform(),
             explicit=cfg.ksm_bin,
@@ -3215,12 +3416,18 @@ class RealDeps:
             fetcher=self.fetcher,
             run_dir=workdir / "bin",
         )
+        sealed = seal_verified_executable(path, info["sha256"])
+        return sealed, {**info, "exec": sealed.describe()}
 
-    def ksm_self_report(self, binary: pathlib.Path) -> dict[str, Any]:
+    def ksm_self_report(self, binary: SealedExecutable) -> dict[str, Any]:
+        if not isinstance(binary, SealedExecutable):
+            raise GateError(f"kube-state-metrics executable {binary!r} is not the sealed, verified exec memfd")
+
         def run(args: list[str]) -> str:
+            binary.verify()
             try:
-                cp = subprocess.run([str(binary), *args], stdin=subprocess.DEVNULL, capture_output=True,
-                                    timeout=30, check=False)
+                cp = subprocess.run([binary.proc_path(), *args], stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=30, check=False, pass_fds=(binary.fd,))
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise GateError(f"cannot run {binary} {' '.join(args)}: {exc}") from exc
             return (cp.stdout + cp.stderr).decode("utf-8", errors="replace")
@@ -3292,7 +3499,7 @@ class RealDeps:
 
     def start_ksm(
         self,
-        binary: pathlib.Path,
+        binary: SealedExecutable,
         kubeconfig: SealedKubeconfig,
         workdir: pathlib.Path,
         label: str,
@@ -3339,6 +3546,9 @@ class RunState:
     cordoned_node: str | None = None
     owned: bool = False
     ksm_kubeconfig: Any = None
+    ksm_executable: Any = None
+    # Namespace -> why it must NOT be deleted (foreign / unresolved objects inside: no cascade).
+    preserved_namespaces: dict[str, list[str]] = dataclasses.field(default_factory=dict)
     protocol_errors: list[str] = dataclasses.field(default_factory=list)
 
 
@@ -3619,6 +3829,9 @@ def _create(
         if 400 <= status < 500 and status != 408:
             if intent in state.pending_creates:
                 state.pending_creates.remove(intent)
+            if status == 409:
+                # AlreadyExists: a foreign object holds our name (inside the run namespace, if namespaced).
+                _preserve_namespace(state, obj.namespace, f"{obj.resource}/{obj.name}: foreign object (POST 409)")
         else:
             try:
                 _reconcile_intent(api, state, intent)
@@ -3712,6 +3925,18 @@ def _apply_mutation(api: Any, state: RunState, mut: Mutation) -> dict[str, Any]:
     raise GateError(f"unknown mutation action {mut.action!r}")
 
 
+def _malformed_live_uid(rec: CreatedObject, status: int, uid: Any) -> dict[str, Any]:
+    """Fail closed: a GET whose metadata.uid is not a non-empty string never certifies a deletion."""
+    return {
+        "ok": False,
+        "status": status,
+        "confirmed": None,
+        "protocol_error": True,
+        "error": (f"protocol error: GET {rec.resource}/{rec.name} after DELETE (HTTP {status}) returned "
+                  f"metadata.uid {uid!r}, not a non-empty string: deletion of UID {rec.uid} NOT confirmed"),
+    }
+
+
 def _delete_and_confirm(
     api: Any,
     deps: Any,
@@ -3725,6 +3950,9 @@ def _delete_and_confirm(
     - On 2xx (including 202), polls GET until 404 or a different UID appears.
     - On 409, inspects GET: only treats as already-replaced if the live UID
       differs from `rec.uid`; retries if the same UID is still present.
+    - "Replaced" needs a VALID live UID (`valid_uid`): a malformed one (number,
+      list, empty, missing) proves nothing and fails closed (`ok=False`,
+      `protocol_error`) on both the 409 and the 2xx path.
     """
     path = object_path(rec.resource, rec.name, rec.namespace)
     opts = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": rec.uid}}
@@ -3740,8 +3968,11 @@ def _delete_and_confirm(
             if gstatus == 404:
                 return {"ok": True, "status": 404, "confirmed": "not_found_after_409"}
             if _ok(gstatus) and isinstance(gdata, dict):
-                cur_uid = (gdata.get("metadata") or {}).get("uid")
-                if cur_uid and cur_uid != rec.uid:
+                gmeta = gdata.get("metadata")
+                cur_uid = gmeta.get("uid") if isinstance(gmeta, dict) else None
+                if not valid_uid(cur_uid):
+                    return _malformed_live_uid(rec, 409, cur_uid)
+                if cur_uid != rec.uid:
                     return {
                         "ok": True,
                         "status": 409,
@@ -3762,8 +3993,11 @@ def _delete_and_confirm(
                 if gstatus == 404:
                     return {"ok": True, "status": status, "confirmed": "gone"}
                 if _ok(gstatus) and isinstance(gdata, dict):
-                    cur_uid = (gdata.get("metadata") or {}).get("uid")
-                    if cur_uid and cur_uid != rec.uid:
+                    lmeta = gdata.get("metadata")
+                    live_uid = lmeta.get("uid") if isinstance(lmeta, dict) else None
+                    if not valid_uid(live_uid):
+                        return _malformed_live_uid(rec, status, live_uid)
+                    if live_uid != rec.uid:
                         return {"ok": True, "status": status, "confirmed": "uid_replaced"}
                 if deps.monotonic() >= deadline:
                     return {
@@ -3834,6 +4068,8 @@ def _delete(api: Any, deps: Any, cfg: GateConfig, state: RunState, obj: SeedObje
     if rec is None:
         raise GateError(f"delete {obj.resource}/{obj.name}: not created by this run")
     res = _delete_and_confirm(api, deps, rec, cfg.converge_timeout, cfg.poll_interval)
+    if res.get("protocol_error"):
+        state.protocol_errors.append(str(res.get("error")))
     if not res.get("ok"):
         detail = res.get("error") or f"HTTP {res.get('status')}"
         raise VerificationError(f"delete {obj.resource}/{obj.name}: {detail}")
@@ -3856,11 +4092,16 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
             f"only-harness={sorted(set(RESOURCES) - set(expected_types))}"
         )
 
-    state.workdir_pin = deps.make_workdir(cfg)
-    state.workdir = state.workdir_pin.path if isinstance(state.workdir_pin, PinnedWorkdir) else state.workdir_pin
+    # Creation AND registration are one deferred step: a SIGTERM right after the mkdir is raised
+    # only once teardown can see (and remove) the new work dir.
+    with _defer_signals():
+        state.workdir_pin = deps.make_workdir(cfg)
+        state.workdir = state.workdir_pin.path if isinstance(state.workdir_pin, PinnedWorkdir) else state.workdir_pin
 
     with _Phase(report, deps, "kube-state-metrics binary") as ph:
-        binary, ksm_info = deps.ensure_ksm_binary(cfg, versions, state.workdir)
+        with _defer_signals():
+            binary, ksm_info = deps.ensure_ksm_binary(cfg, versions, state.workdir)
+            state.ksm_executable = binary  # sealed exec memfd: closed by teardown
         selfrep = deps.ksm_self_report(binary)
         first = selfrep["version_text"].strip().splitlines()[:1]
         ksm_info["version_line"] = first[0] if first else ""
@@ -3908,7 +4149,8 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
         target_info = getattr(api, "kubeconfig_info", None)
         ksm_kubeconfig = materialize_pinned_kubeconfig(target_info)
         state.ksm_kubeconfig = ksm_kubeconfig
-        report["target"]["server"] = getattr(target_info, "server", None)
+        server_url = getattr(target_info, "server", None)
+        report["target"]["server"] = redact_url(server_url) if server_url is not None else None
         report["target"]["ksm_kubeconfig"] = ksm_kubeconfig.describe()
         report["target"]["ksm_kubeconfig_sha256"] = ksm_kubeconfig.sha256
         ph["detail"] = f"RustKube {report['target']['identity'].get('gitVersion')}"
@@ -4055,6 +4297,12 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
         ph["detail"] = "0 list errors, 0 watch errors across all collectors"
 
 
+def _preserve_namespace(state: RunState, namespace: str | None, why: str) -> None:
+    """Never delete `namespace`: reconciliation found a foreign or unresolved object inside it."""
+    if namespace is not None:
+        state.preserved_namespaces.setdefault(namespace, []).append(why)
+
+
 def teardown(cfg: GateConfig, deps: Any, state: RunState) -> dict[str, Any]:
     """Best-effort, ordered teardown; every step is recorded."""
     out: dict[str, Any] = {"ok": True, "steps": []}
@@ -4114,6 +4362,8 @@ def teardown(cfg: GateConfig, deps: Any, state: RunState) -> dict[str, Any]:
                 out.setdefault("unresolved_creates", []).append(
                     {"resource": intent.resource, "name": intent.name, "namespace": intent.namespace}
                 )
+                _preserve_namespace(state, intent.namespace,
+                                    f"{intent.resource}/{intent.name}: {rec.get('last_outcome') or 'unresolved'}")
     elif state.pending_creates and not state.owned and not api_usable:
         step(
             "reconcile pending creates",
@@ -4126,12 +4376,28 @@ def teardown(cfg: GateConfig, deps: Any, state: RunState) -> dict[str, Any]:
     if state.created and api_usable and not state.owned:
         # Namespaced objects (claims!), then the namespace, then cluster-scoped objects (volumes).
         for rec in teardown_delete_order(state.created):
-            step(
+            if rec.resource == "namespaces" and rec.name in state.preserved_namespaces:
+                # Deleting it would make the namespace controller cascade-delete the foreign /
+                # unresolved objects inside: keep it, and fail teardown (never certified clean).
+                why = state.preserved_namespaces[rec.name]
+                step(f"delete {rec.resource}/{rec.name}", lambda rec=rec, why=why: {
+                    "ok": False, "skipped": True, "preserved": True, "contents": list(why),
+                    "error": (f"namespace {rec.name} preserved: it holds foreign or unresolved objects {why}; "
+                              "deleting it would cascade-delete them"),
+                })
+                out.setdefault("preserved_namespaces", []).append({"namespace": rec.name, "contents": list(why)})
+                continue
+            res = step(
                 f"delete {rec.resource}/{rec.name}",
                 lambda rec=rec: _delete_and_confirm(
                     state.api, deps, rec, cfg.converge_timeout, cfg.poll_interval
                 ),
             )
+            if res.get("protocol_error"):
+                state.protocol_errors.append(str(res.get("error")))
+            if rec.namespace is not None and res.get("confirmed") == "uid_replaced":
+                # A foreign object now sits at our name inside the run namespace.
+                _preserve_namespace(state, rec.namespace, f"{rec.resource}/{rec.name}: foreign object (UID replaced)")
     elif state.created and state.owned:
         out["steps"].append({"name": "delete seeded objects", "ok": True,
                              "note": "owned server: objects go away with its data dir"})
@@ -4160,6 +4426,8 @@ def teardown(cfg: GateConfig, deps: Any, state: RunState) -> dict[str, Any]:
 
     if state.ksm_kubeconfig is not None:
         state.ksm_kubeconfig.close()
+    if isinstance(state.ksm_executable, SealedMemfd):
+        state.ksm_executable.close()
     if cfg.keep_workdir and state.workdir is not None:
         close_workdir_pin(state.workdir_pin)
         out["steps"].append({"name": "keep work dir", "ok": True, "path": str(state.workdir)})
@@ -4284,8 +4552,8 @@ def _check_report_dest(dfd: int, name: str, dest: pathlib.Path) -> None:
         raise GateError(f"refusing to write report to non-regular path {dest}")
 
 
-def _stage_report(dfd: int, name: str, payload: bytes) -> str:
-    """Write `payload` to a fresh exclusive temp file in the open dir (fsynced); returns its name."""
+def _stage_report(dfd: int, name: str, payload: bytes) -> tuple[str, tuple[int, int]]:
+    """Write `payload` to a fresh exclusive temp file in the open dir (fsynced); returns `(name, (dev, ino))`."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     for _ in range(32):
         tmp = f".{name}.{secrets.token_hex(12)}.tmp"
@@ -4298,11 +4566,12 @@ def _stage_report(dfd: int, name: str, payload: bytes) -> str:
                 fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
+                st = os.fstat(fh.fileno())
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp, dir_fd=dfd)
             raise
-        return tmp
+        return tmp, (st.st_dev, st.st_ino)
     raise GateError(f"failed to create an exclusive report temp file for {name}")
 
 
@@ -4318,27 +4587,55 @@ class ReportPublicationError(GateError):
         self.retraction = retraction
 
 
-def _retract_report(dfd: int, name: str, report: dict[str, Any], why: str) -> dict[str, Any]:
-    """After a failed directory fsync: replace the published report with an `error` one, else unlink it.
+def _dest_is_ours(dfd: int, name: str, committed: tuple[int, int]) -> bool:
+    """True iff the destination entry is still the very inode WE committed (never another writer's report)."""
+    try:
+        cur = os.lstat(name, dir_fd=dfd)
+    except FileNotFoundError:
+        return False
+    return (cur.st_dev, cur.st_ino) == committed
 
-    Nothing is suppressed: `ok` is True only if the passing report is no
-    longer visible (`replaced` or `unlinked`) AND that change was made durable
-    (directory fsync); every failure is listed in `errors`.
+
+def _retract_report(dfd: int, name: str, report: dict[str, Any], why: str,
+                    committed: tuple[int, int]) -> dict[str, Any]:
+    """After a failed directory fsync: replace OUR published report with an `error` one, else unlink it.
+
+    Runs under the destination lock (`write_report`), and only ever touches
+    the destination while its `(st_dev, st_ino)` is still the inode we
+    committed: if another writer replaced (or removed) it, that report is left
+    untouched (`foreign=True`, `ok=False`). Nothing is suppressed: `ok` is True
+    only if our passing report is no longer visible (`replaced` or
+    `unlinked`) AND that change was made durable (directory fsync); every
+    failure is listed in `errors`.
     """
     failed = json.loads(json.dumps(report))
     failed.update(verdict="error", counts_for_gate=False, exit_code=EXIT_ERROR, report_publication_error=why)
     failed.setdefault("errors", []).append(f"report publication failed: {why}")
-    out: dict[str, Any] = {"ok": False, "replaced": False, "unlinked": False, "durable": False, "errors": []}
+    out: dict[str, Any] = {"ok": False, "replaced": False, "unlinked": False, "durable": False, "foreign": False,
+                           "errors": []}
+    if not _dest_is_ours(dfd, name, committed):
+        out["foreign"] = True
+        out["errors"].append("the destination no longer holds the report we committed (another writer replaced "
+                             "or removed it): left untouched, NOT retracted")
+        return out
     try:
-        tmp = _stage_report(dfd, name, _report_payload(failed))
+        tmp, _ = _stage_report(dfd, name, _report_payload(failed))
+        if not _dest_is_ours(dfd, name, committed):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=dfd)
+            out["foreign"] = True
+            raise GateError("the destination was replaced by another writer during the retraction: left untouched")
         os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
         out["replaced"] = True
     except (OSError, GateError) as exc:
         out["errors"].append(f"replacing it with an error report failed: {exc}")
         try:
+            if out["foreign"] or not _dest_is_ours(dfd, name, committed):
+                out["foreign"] = True
+                raise GateError("not unlinking another writer's report")
             os.unlink(name, dir_fd=dfd)
             out["unlinked"] = True
-        except OSError as uexc:
+        except (OSError, GateError) as uexc:
             out["errors"].append(f"unlinking it failed: {uexc}")
     if out["replaced"] or out["unlinked"]:
         try:
@@ -4350,31 +4647,84 @@ def _retract_report(dfd: int, name: str, report: dict[str, Any], why: str) -> di
     return out
 
 
+def _open_report_dir(parent: pathlib.Path) -> tuple[int, list[str]]:
+    """`(dir FD, newly created dirs)` for the report directory, creating missing ancestors durably.
+
+    The deepest existing ancestor is opened as before; each missing component
+    is then created relative to its parent FD, re-opened `O_DIRECTORY |
+    O_NOFOLLOW` (a symlink swapped in is refused), and both the new directory
+    and its parent are fsynced before descending: a crash can never lose a
+    newly created ancestor entry (and the report beneath it) after exit 0.
+    """
+    follow_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    missing: list[str] = []
+    base = parent
+    while True:
+        try:
+            dfd = os.open(base, follow_flags)
+            break
+        except FileNotFoundError:
+            if base.name in ("", ".", "..") or base.parent == base:
+                raise
+            missing.append(base.name)
+            base = base.parent
+    created: list[str] = []
+    try:
+        cur = base
+        for comp in reversed(missing):
+            try:
+                os.mkdir(comp, 0o755, dir_fd=dfd)
+            except FileExistsError:
+                pass  # raced: still re-opened without following symlinks, and fsynced below
+            sub = os.open(comp, _DIR_OPEN_FLAGS, dir_fd=dfd)
+            try:
+                os.fsync(sub)
+                os.fsync(dfd)
+            except BaseException:
+                os.close(sub)
+                raise
+            os.close(dfd)
+            dfd = sub
+            cur = cur / comp
+            created.append(str(cur))
+    except BaseException:
+        os.close(dfd)
+        raise
+    return dfd, created
+
+
 def write_report(report: dict[str, Any], path: str) -> dict[str, Any]:
     """Atomically publish the report: exclusive temp + fsync, `os.replace`, then fsync the directory.
 
-    All steps are anchored to one open FD of the destination directory. The
-    commit section (destination `lstat`, final pending-signal check,
-    `os.replace`, directory fsync) runs with SIGTERM/SIGINT blocked in the
-    kernel and spawns nothing: a signal recorded or kernel-pending at the
-    final check is applied to the report, which is re-staged (unblocked) and
-    re-checked; one arriving after the check is drained and absorbed before
-    unblocking (`absorbed_signals`). If the directory fsync fails, the
-    published file is retracted (`_retract_report`) and `ReportPublicationError`
+    All steps are anchored to one open FD of the destination directory
+    (missing ancestors are created and fsynced together with their parents,
+    `_open_report_dir`), and the whole publication, from staging through any
+    retraction, holds an exclusive `flock` on that directory FD: two
+    publishers to one destination are serialized, so one can never retract
+    the other's report. The commit section (destination `lstat`, final
+    pending-signal check, `os.replace`, directory fsync) runs with
+    SIGTERM/SIGINT blocked in the kernel and spawns nothing: a signal recorded
+    or kernel-pending at the final check is applied to the report, which is
+    re-staged (unblocked) and re-checked; one arriving after the check is
+    drained and absorbed before unblocking (`absorbed_signals`). If the
+    directory fsync fails, the published file is retracted FIRST
+    (`_retract_report`, only while the destination is still our committed
+    inode), before any diagnostic write, and `ReportPublicationError`
     (carrying the retraction outcome) is raised: the CLI then exits 2, and
     since a failed retraction may leave a stale report visible, consumers
     must require exit code 0 alongside the report.
     """
     dest = pathlib.Path(path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
     name = dest.name
-    dfd = os.open(dest.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
-    meta: dict[str, Any] = {"committed": False, "absorbed_signals": []}
+    dfd, created_dirs = _open_report_dir(dest.parent)
+    meta: dict[str, Any] = {"committed": False, "absorbed_signals": [], "created_dirs": created_dirs}
     try:
+        fcntl.flock(dfd, fcntl.LOCK_EX)
         _check_report_dest(dfd, name, dest)
         fsync_error: OSError | None = None
+        committed = (-1, -1)
         while True:
-            tmp = _stage_report(dfd, name, _report_payload(report))
+            tmp, staged = _stage_report(dfd, name, _report_payload(report))
             sigs: list[int] = []
             try:
                 with _kernel_signals_blocked():
@@ -4384,6 +4734,7 @@ def write_report(report: dict[str, Any], path: str) -> dict[str, Any]:
                     if not sigs:
                         os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
                         meta["committed"] = True
+                        committed = staged
                         try:
                             os.fsync(dfd)
                         except OSError as exc:
@@ -4400,15 +4751,19 @@ def write_report(report: dict[str, Any], path: str) -> dict[str, Any]:
                 os.unlink(tmp, dir_fd=dfd)
                 continue
             break
-        for sig in meta["absorbed_signals"]:
-            log(f"signal {sig} after the report commit: absorbed (report and exit code agree)")
+        failure: ReportPublicationError | None = None
         if fsync_error is not None:
+            # Durability failure handled FIRST: retract before any (fallible) diagnostic write.
             why = f"fsync of {dest.parent} failed after replace: {fsync_error}"
-            retraction = _retract_report(dfd, name, report, why)
+            retraction = _retract_report(dfd, name, report, why, committed)
             meta["retraction"] = retraction
             state = "retracted" if retraction["ok"] else "RETRACTION FAILED (" + "; ".join(retraction["errors"]) + ")"
-            raise ReportPublicationError(f"report {dest} not durable: directory fsync failed: {fsync_error}; {state}",
-                                         retraction) from fsync_error
+            failure = ReportPublicationError(f"report {dest} not durable: directory fsync failed: {fsync_error}; {state}",
+                                             retraction)
+        for sig in meta["absorbed_signals"]:
+            log(f"signal {sig} after the report commit: absorbed (report and exit code agree)")
+        if failure is not None:
+            raise failure from fsync_error
     finally:
         os.close(dfd)
     return meta
