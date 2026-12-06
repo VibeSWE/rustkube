@@ -2032,15 +2032,21 @@ async fn node_lifecycle_rate_limits_tainting_per_zone_and_detects_full_disruptio
             .all(|n| node_has(&server, n, TAINT_NOT_READY, NO_SCHEDULE))
     );
 
-    // zb recovers: za (fully disrupted, not all zones) taints at the
-    // normal rate again, one node per token.
+    // zb recovers: za (fully disrupted, not all zones) swaps from 0 QPS to
+    // 0.1 QPS with a drained burst-1 bucket (`rate_limited_queue.go:294`), so
+    // no token issues during the first 10s, then one node per 10s.
     post_status(&server, "b1", &[("Ready", "True")], wall(&clock));
     eventually(&server, "zones", "b1 observed ready", || {
         !node_has(&server, "b1", TAINT_NOT_READY, NO_SCHEDULE)
     })
     .await;
     clock.advance(Duration::from_secs(5));
-    eventually(&server, "zones", "tainting resumes", || {
+    consistently("drained bucket after 0->0.1 QPS swap", SHORT, || {
+        no_execute_count(&server, &a) == 0
+    })
+    .await;
+    clock.advance(Duration::from_secs(5));
+    eventually(&server, "zones", "tainting resumes after 10s", || {
         no_execute_count(&server, &a) >= 1
     })
     .await;

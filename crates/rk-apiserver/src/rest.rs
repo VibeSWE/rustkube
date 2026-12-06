@@ -112,6 +112,9 @@ pub struct RawList {
     pub meta: ListMeta,
     /// Items.
     pub items: Vec<RawItem>,
+    /// Negotiated wire format of every item in `items`
+    /// (`client-go/rest/request.go:1214`).
+    pub format: WireFormat,
 }
 
 /// One encoded watch event.
@@ -1852,7 +1855,11 @@ where
                     resource_version: it.meta().resource_version.clone(),
                 });
             }
-            return Ok(RestReply::List(RawList { meta, items: raw }));
+            return Ok(RestReply::List(RawList {
+                meta,
+                items: raw,
+                format: n.format,
+            }));
         }
         let pretty = c.pretty(n);
         let body = match n.target {

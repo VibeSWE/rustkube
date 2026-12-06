@@ -93,6 +93,14 @@ impl<S: KvStore> LoopbackClient<S> {
     }
 }
 
+const fn content_format_for(f: WireFormat) -> ContentFormat {
+    match f {
+        WireFormat::Json | WireFormat::Yaml => ContentFormat::Json,
+        WireFormat::Protobuf => ContentFormat::Protobuf,
+        WireFormat::Cbor => ContentFormat::Cbor,
+    }
+}
+
 /// Minimal RFC 3986 query-component escaping.
 fn escape(out: &mut String, v: &str) {
     for b in v.bytes() {
@@ -252,16 +260,23 @@ where
 
     fn raw_list(&self, reply: RestReply) -> Result<ListResult<RawObject>, ClientError> {
         match reply {
-            RestReply::List(RawList { meta, items }) => Ok(ListResult::new(
+            RestReply::List(RawList {
                 meta,
-                items
-                    .into_iter()
-                    .map(|i| RawObject {
-                        body: EncodedBody::new(self.format, i.body),
-                        resource_version: i.resource_version,
-                    })
-                    .collect(),
-            )),
+                items,
+                format,
+            }) => {
+                let fmt = content_format_for(format);
+                Ok(ListResult::new(
+                    meta,
+                    items
+                        .into_iter()
+                        .map(|i| RawObject {
+                            body: EncodedBody::new(fmt, i.body),
+                            resource_version: i.resource_version,
+                        })
+                        .collect(),
+                ))
+            }
             RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
             RestReply::Response(_) | RestReply::Watch(_) => {
                 Ok(ListResult::new(ListMeta::default(), Vec::new()))
@@ -573,7 +588,11 @@ where
             .opt("sendInitialEvents", opts.send_initial_events);
         let t = q.finish(collection.api_path()?);
         match self.call(ctx, Method::Get, &t, &[], "", false).await {
-            RestReply::Watch(w) => Ok(LoopbackWatch::new(w.stream, self.format, w.timeout)),
+            RestReply::Watch(w) => Ok(LoopbackWatch::new(
+                w.stream,
+                content_format_for(w.format),
+                w.timeout,
+            )),
             RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
             RestReply::Response(_) | RestReply::List(_) => {
                 Err(ClientError::codec("watch did not stream"))

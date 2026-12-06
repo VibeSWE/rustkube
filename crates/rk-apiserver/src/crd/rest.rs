@@ -1274,6 +1274,7 @@ where
             return Ok(RestReply::List(RawList {
                 meta: lm,
                 items: raw,
+                format: WireFormat::Json,
             }));
         }
         let pretty = c.pretty(n);

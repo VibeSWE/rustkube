@@ -7073,7 +7073,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     pre_upgrade_marker: &'static [u8],
 ) {
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_WORKLOAD_CONTROLLERS,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS,
     };
     let dir = TempDir::new().unwrap();
     let durable = || {
@@ -7083,7 +7083,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     };
     let upgraded = (
         Some(MARKER_V3_COMPLETE.to_vec()),
-        Some(MIGRATION_V5_WORKLOAD_CONTROLLERS.to_vec()),
+        Some(MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS.to_vec()),
     );
 
     // 1. Fresh boot: full bootstrap creates both, records the migration and
@@ -7145,8 +7145,9 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
 async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_preserved() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_WORKLOAD_CONTROLLERS, ROLE_CONTROLLER_MANAGER,
-        controller_manager_cluster_role, controller_manager_cluster_role_r1,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS,
+        ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        controller_manager_cluster_role_r1,
     };
     let dir = TempDir::new().unwrap();
     let durable = || {
@@ -7213,7 +7214,7 @@ async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_pres
             .unwrap();
         assert_eq!(
             m.map(|e| e.value.to_vec()),
-            Some(MIGRATION_V5_WORKLOAD_CONTROLLERS.to_vec()),
+            Some(MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS.to_vec()),
             "{what}"
         );
         h.shutdown().await.unwrap();
@@ -7237,7 +7238,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER,
-        MIGRATION_V5_WORKLOAD_CONTROLLERS, ROLE_CONTROLLER_MANAGER,
+        MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS, ROLE_CONTROLLER_MANAGER,
         controller_manager_cluster_role, controller_manager_cluster_role_r1,
     };
     #[derive(Clone, Copy, Debug)]
@@ -7359,7 +7360,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
                 .unwrap();
             assert_eq!(
                 m.map(|e| e.value.to_vec()),
-                Some(MIGRATION_V5_WORKLOAD_CONTROLLERS.to_vec()),
+                Some(MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS.to_vec()),
                 "{prior:?} after {boot}"
             );
             h.shutdown().await.unwrap();

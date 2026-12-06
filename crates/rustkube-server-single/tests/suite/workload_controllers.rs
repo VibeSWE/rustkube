@@ -14,8 +14,8 @@ use rk_api_rbac::PolicyRule;
 use rk_apiserver::{ApiPipeline, LoopbackClient};
 use rk_client_api::{
     CollectionRef, ContentFormat, CreateOptions, DeleteOptions, EncodedBody, GetOptions,
-    GroupVersionResource, Identity, NamespaceScope, ObjectRef, RequestContext, RkClient,
-    UpdateOptions,
+    GroupVersionResource, Identity, ListOptions, NamespaceScope, ObjectRef, RequestContext,
+    RkClient, UpdateOptions, WatchOptions, WatchStream as _,
 };
 use rk_client_remote::RemoteClient;
 use rk_controller_manager::{ControllerManager, ControllerManagerConfig, ControllerName};
@@ -24,12 +24,13 @@ use rk_store_api::{KvStore as _, TxnRequest};
 use rk_wal::{Geometry, MemStore};
 use rustkube_server_single::authz::{
     KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER, MIGRATION_V5_WORKLOAD_CONTROLLERS,
-    ROLE_CONTROLLER_MANAGER, ROLE_DAEMONSET_CONTROLLER, ROLE_DISRUPTION_CONTROLLER,
-    ROLE_NODELIFECYCLE_CONTROLLER, ROLE_STATEFULSET_CONTROLLER, USER_DAEMONSET_CONTROLLER,
-    USER_DISRUPTION_CONTROLLER, USER_NODELIFECYCLE_CONTROLLER, USER_STATEFULSET_CONTROLLER,
-    cas_rbac_migration_marker, controller_manager_cluster_role, controller_manager_cluster_role_r1,
-    controller_manager_cluster_role_v4, read_rbac_migration_marker_with_rev,
-    workload_controller_cluster_roles,
+    MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS, ROLE_CONTROLLER_MANAGER, ROLE_DAEMONSET_CONTROLLER,
+    ROLE_DISRUPTION_CONTROLLER, ROLE_NODELIFECYCLE_CONTROLLER, ROLE_STATEFULSET_CONTROLLER,
+    USER_DAEMONSET_CONTROLLER, USER_DISRUPTION_CONTROLLER, USER_NODELIFECYCLE_CONTROLLER,
+    USER_STATEFULSET_CONTROLLER, cas_rbac_migration_marker, controller_manager_cluster_role,
+    controller_manager_cluster_role_r1, controller_manager_cluster_role_v4,
+    controller_manager_cluster_role_v5_broad, read_rbac_migration_marker_with_rev,
+    workload_controller_cluster_role_bindings, workload_controller_cluster_roles,
 };
 use rustkube_server_single::config::AgentJoin;
 use rustkube_server_single::server::discovery_backed_registry;
@@ -433,12 +434,179 @@ async fn a2_cd2_v4_controller_manager_role_upgraded_once_custom_preserved() {
                 .unwrap();
             assert_eq!(
                 m.map(|e| e.value.to_vec()),
-                Some(MIGRATION_V5_WORKLOAD_CONTROLLERS.to_vec()),
+                Some(MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS.to_vec()),
                 "{what} after {boot}"
             );
             h.shutdown().await.unwrap();
         }
     }
+}
+
+/// W2-6 P0-4: upgrading from a store that ran intermediate commit `f3612bf0`
+/// (carries `v5-workload-controllers`, the broad shared
+/// `system:rk-controller-manager` role, and NONE of the four per-controller
+/// roles/bindings) MUST narrow the broad shared role back to least-privilege,
+/// create all four isolated roles and bindings, commit the v6 marker via CAS,
+/// and allow DaemonSet reconciliation without 403.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p0_4_upgrade_from_f3612bf0_v5_broad_store_isolates_workload_rbac() {
+    let dir = TempDir::new().unwrap();
+    let durable = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg.enable_controllers = true;
+        cfg
+    };
+    let admin = RequestContext::new(Identity::apiserver());
+    let v5_broad = controller_manager_cluster_role_v5_broad();
+    let least_priv = controller_manager_cluster_role();
+    assert_ne!(v5_broad.rules, least_priv.rules);
+
+    // 1. Seed a durable store in the EXACT intermediate `f3612bf0` state:
+    //    `v5-workload-controllers` marker, broad shared role, NO per-controller
+    //    roles or bindings.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+    let mut shared = remote
+        .get_typed::<CrObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    shared.0.rules.clone_from(&v5_broad.rules);
+    remote
+        .update_typed(&admin, &shared, &UpdateOptions::default())
+        .await
+        .unwrap();
+    for wr in workload_controller_cluster_roles() {
+        remote
+            .delete_typed::<CrObj>(
+                &admin,
+                NamespaceScope::Cluster,
+                &wr.metadata.name,
+                &DeleteOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    for wb in workload_controller_cluster_role_bindings() {
+        api.write(
+            "DELETE",
+            &format!(
+                "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/{}",
+                wb.metadata.name
+            ),
+            "application/json",
+            "",
+        )
+        .await;
+    }
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V5_WORKLOAD_CONTROLLERS.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    // 2. Restart at the new head: v6 migration runs, narrows broad role,
+    //    creates all 4 isolated roles + bindings, and commits v6 marker.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+    let migrated_shared = remote
+        .get_typed::<CrObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        migrated_shared.0.rules, least_priv.rules,
+        "f3612bf0 broad shared role must be narrowed back to least privilege"
+    );
+    for wr in workload_controller_cluster_roles() {
+        assert!(
+            remote
+                .get_typed::<CrObj>(
+                    &admin,
+                    NamespaceScope::Cluster,
+                    &wr.metadata.name,
+                    &GetOptions::default(),
+                )
+                .await
+                .is_ok(),
+            "missing isolated ClusterRole {}",
+            wr.metadata.name
+        );
+    }
+    for wb in workload_controller_cluster_role_bindings() {
+        let (st, _) = api
+            .get(&format!(
+                "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/{}",
+                wb.metadata.name
+            ))
+            .await;
+        assert_eq!(
+            st, 200,
+            "missing isolated ClusterRoleBinding {}",
+            wb.metadata.name
+        );
+    }
+    let (m, _) = h
+        .store()
+        .get(KEY_RBAC_MIGRATION_MARKER, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        m.map(|e| e.value.to_vec()),
+        Some(MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS.to_vec())
+    );
+
+    // 3. Prove DaemonSet controller writes succeed (no 403) after upgrade.
+    api.create(
+        "/api/v1/namespaces",
+        &serde_json::json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "v6up"}}),
+    )
+    .await;
+    api.create(
+        "/apis/apps/v1/namespaces/v6up/daemonsets",
+        &serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "metadata": {"name": "ds-up"},
+            "spec": {
+                "selector": {"matchLabels": {"app": "ds-up"}},
+                "template": pod_template("ds-up")
+            }
+        }),
+    )
+    .await;
+    api.until(
+        "DaemonSet creates ControllerRevision after f3612bf0 upgrade",
+        "/apis/apps/v1/namespaces/v6up/controllerrevisions",
+        |list| {
+            list["items"]
+                .as_array()
+                .filter(|items| {
+                    items.iter().any(|cr| {
+                        cr["metadata"]["name"]
+                            .as_str()
+                            .is_some_and(|n| n.starts_with("ds-up-"))
+                    })
+                })
+                .cloned()
+        },
+    )
+    .await;
+    h.shutdown().await.unwrap();
 }
 
 /// P0-5: An unknown NEWER marker written by a newer server on
@@ -451,6 +619,7 @@ async fn p0_5_unknown_newer_marker_skips_migration_and_cas_rejects_stale_rev() {
     let durable = || {
         let mut cfg = ServerConfig::for_tests(dir.path());
         cfg.storage = StorageMode::Durable;
+        cfg.enable_controllers = true;
         cfg
     };
     let admin = RequestContext::new(Identity::apiserver());
@@ -475,7 +644,7 @@ async fn p0_5_unknown_newer_marker_skips_migration_and_cas_rejects_stale_rev() {
     let stale_res = cas_rbac_migration_marker(
         h.store(),
         Some(rev_before),
-        MIGRATION_V5_WORKLOAD_CONTROLLERS,
+        MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS,
     )
     .await
     .unwrap();
@@ -1076,6 +1245,71 @@ async fn p1_1_discovery_backed_registry_resolves_crd_scale_for_disruption() {
         .await
         .unwrap();
     let cr_val: Value = serde_json::from_slice(cr_raw.body.as_slice()).unwrap();
+
+    // W2-6 P1: default protobuf LoopbackClient listing and watching a JSON-only
+    // CRD MUST tag list items and watch objects with the negotiated Json format
+    // (`client-go/rest/request.go:1214`).
+    let widgets_col = CollectionRef::new(
+        GroupVersionResource::new("example.com", "v1", "widgets"),
+        NamespaceScope::namespaced("default"),
+    );
+    let listed = client
+        .list(&ctx, &widgets_col, &ListOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(
+        listed.items[0].body.format,
+        ContentFormat::Json,
+        "CRD list item must carry negotiated Json format"
+    );
+    let list_item_json: Value = serde_json::from_slice(listed.items[0].body.as_slice()).unwrap();
+    assert_eq!(list_item_json["metadata"]["name"], "w1");
+
+    let mut watch = client
+        .watch(
+            &ctx,
+            &widgets_col,
+            &WatchOptions {
+                resource_version: listed.metadata.resource_version.clone(),
+                timeout_seconds: Some(5),
+                ..WatchOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .create(
+            &ctx,
+            &widgets_col,
+            EncodedBody::new(
+                ContentFormat::Json,
+                serde_json::json!({
+                    "apiVersion": "example.com/v1",
+                    "kind": "Widget",
+                    "metadata": {"name": "w2"},
+                    "spec": {"replicas": 1}
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), watch.next_event())
+        .await
+        .expect("CRD watch event arrived")
+        .expect("watch stream not closed")
+        .expect("CRD watch event decoded");
+    let watch_obj = ev.object().expect("watch event carries object");
+    assert_eq!(
+        watch_obj.body.format,
+        ContentFormat::Json,
+        "CRD watch object must carry negotiated Json format"
+    );
+    let watch_json: Value = serde_json::from_slice(watch_obj.body.as_slice()).unwrap();
+    assert_eq!(watch_json["metadata"]["name"], "w2");
     let cr_uid = cr_val["metadata"]["uid"].as_str().unwrap().to_owned();
 
     // Create a Pod owned by the Widget CR and a percentage PDB selecting it.
@@ -1250,7 +1484,7 @@ async fn r3_daemonset_pod_template_generation_annotation_and_event_dedup() {
     .await;
     let plain_pod = api
         .until(
-            "ds-plain pod created without pod-template-generation",
+            "ds-plain pod created with controller-revision-hash",
             "/api/v1/namespaces/r3/pods",
             |list| {
                 list["items"]
@@ -1265,8 +1499,10 @@ async fn r3_daemonset_pod_template_generation_annotation_and_event_dedup() {
         )
         .await;
     assert!(
-        plain_pod["metadata"]["labels"]["pod-template-generation"].is_null(),
-        "ds-plain pod must omit pod-template-generation: {plain_pod}"
+        plain_pod["metadata"]["labels"]["controller-revision-hash"]
+            .as_str()
+            .is_some_and(|h| !h.is_empty()),
+        "ds-plain pod must carry controller-revision-hash: {plain_pod}"
     );
 
     // 1c. ControllerRevision label exclusivity (DS: controller-revision-hash only;

@@ -211,14 +211,17 @@ pub const MIGRATION_V3_CONTROLLER_MANAGER: &[u8] = b"v3-controller-manager";
 /// -> current store must still be checked once; administrator deletions and
 /// customisations are preserved either way.
 pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
-/// Migration marker (current): on top of [`MIGRATION_V4_CONTROLLER_MANAGER`],
-/// an **exact** v4 controller-manager `ClusterRole`
-/// ([`controller_manager_cluster_role_v4`], frozen) was upgraded in place
-/// (`resourceVersion`-guarded) to the role that also covers the DaemonSet,
-/// StatefulSet, Disruption and NodeLifecycle controllers the server now runs
-/// ([`CORE_CONTROLLERS`]). Administrator deletions and customisations are
-/// preserved, as before.
+/// Migration marker: intermediate commit `f3612bf0` wrote this marker with a
+/// broadened shared `system:rk-controller-manager` role and no per-controller
+/// roles/bindings; `a8722b66` also wrote this marker with isolated roles.
 pub const MIGRATION_V5_WORKLOAD_CONTROLLERS: &[u8] = b"v5-workload-controllers";
+/// Migration marker (current): upgrades any store from pre-v5 OR from the
+/// intermediate `f3612bf0` broad-role `v5-workload-controllers` state so that
+/// the four isolated workload-controller `ClusterRole`s / `ClusterRoleBinding`s
+/// exist and any exact `f3612bf0` broad `system:rk-controller-manager` role is
+/// narrowed back to least-privilege (`resourceVersion`-guarded). Administrator
+/// deletions and customisations after `v6` are preserved.
+pub const MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS: &[u8] = b"v6-isolated-workload-controllers";
 
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
@@ -1175,6 +1178,74 @@ const CONTROLLER_MANAGER_V4: &[FrozenRule] = &[
         &["deployments/status", "replicasets/status"],
     ),
 ];
+
+/// The frozen intermediate `f3612bf0` broad `ClusterRole/system:rk-controller-manager`
+/// rules (same first 12 GC rules as [`CONTROLLER_MANAGER_V4`], plus the broad
+/// workload-controller create / subresource / `*/scale` rules that were later
+/// split into the four isolated workload-controller roles).
+const CONTROLLER_MANAGER_V5_BROAD_TAIL: &[FrozenRule] = &[
+    (
+        &["create"],
+        "",
+        &["configmaps", "events", "persistentvolumeclaims", "pods"],
+    ),
+    (&["create"], "apps", &["controllerrevisions", "replicasets"]),
+    (&["create"], "discovery.k8s.io", &["endpointslices"]),
+    (&["create"], "events.k8s.io", &["events"]),
+    (
+        &["patch", "update"],
+        "",
+        &[
+            "namespaces/finalize",
+            "namespaces/status",
+            "nodes/status",
+            "pods/status",
+        ],
+    ),
+    (
+        &["patch", "update"],
+        "apps",
+        &[
+            "daemonsets/status",
+            "deployments/status",
+            "replicasets/status",
+            "statefulsets/status",
+        ],
+    ),
+    (
+        &["patch", "update"],
+        "policy",
+        &["poddisruptionbudgets/status"],
+    ),
+    (&["get"], "*", &["*/scale"]),
+];
+
+/// The frozen intermediate `f3612bf0` broad `ClusterRole/system:rk-controller-manager`:
+/// the [`MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS`] migration narrows this
+/// exact rule set back to least-privilege [`controller_manager_cluster_role`]
+/// (`resourceVersion`-guarded) while leaving administrator-customised roles
+/// untouched.
+#[must_use]
+pub fn controller_manager_cluster_role_v5_broad() -> ClusterRole {
+    let rules: Vec<PolicyRule> = CONTROLLER_MANAGER_V4
+        .iter()
+        .take(12)
+        .chain(CONTROLLER_MANAGER_V5_BROAD_TAIL.iter())
+        .map(|&(verbs, group, resources)| PolicyRule {
+            verbs: Some(strs(verbs)),
+            api_groups: vec![group.to_owned()],
+            resources: strs(resources),
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        })
+        .collect();
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CONTROLLER_MANAGER),
+        rules: Some(rules),
+        aggregation_rule: None,
+    }
+}
 
 /// The frozen v4 (`381ebd1`) `ClusterRole/system:rk-controller-manager`
 /// ([`CONTROLLER_MANAGER_V4`]): the only rule set (besides

@@ -5,22 +5,25 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use rk_api_apps::{StatefulSet, StatefulSetUpdateStrategy};
+use rk_api_coordination::{Lease, LeaseSpec};
 use rk_api_core::{Event, Node, NodeCondition, Pod, PodCondition, Toleration};
-use rk_api_meta::{IntOrString, ObjectMeta, OwnerReference, Time};
+use rk_api_meta::{IntOrString, MicroTime, ObjectMeta, OwnerReference, Time};
 use rk_api_policy::PodDisruptionBudget;
-use rk_controller_manager::workloads::common::{NO_EXECUTE, NO_SCHEDULE, TAINT_UNREACHABLE};
+use rk_controller_manager::workloads::common::{
+    NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNREACHABLE,
+};
 use rk_controller_manager::workloads::daemonset::{
     DEPRECATED_TEMPLATE_GENERATION_ANNOTATION, POD_TEMPLATE_GENERATION_LABEL,
 };
 use rk_controller_manager::workloads::disruption::{
-    DISRUPTION_TARGET_CONDITION, REASON_TERMINATION_BY_KUBELET, REASON_UNMANAGED_PODS,
-    STALE_POD_DISRUPTION_TIMEOUT,
+    DISRUPTION_TARGET_CONDITION, REASON_CALCULATE_EXPECTED_POD_COUNT_FAILED, REASON_NO_PODS,
+    REASON_TERMINATION_BY_KUBELET, REASON_UNMANAGED_PODS, STALE_POD_DISRUPTION_TIMEOUT,
 };
 use rk_controller_manager::workloads::history::{
     CONTROLLER_HASH_LABEL, CONTROLLER_REVISION_HASH_LABEL,
 };
 use rk_controller_manager::workloads::nodelifecycle::{
-    LEGACY_ZONE_LABEL, NODE_MONITOR_PERIOD, NodeLifecycleConfig,
+    LEGACY_ZONE_LABEL, NODE_LEASE_NAMESPACE, NODE_MONITOR_PERIOD, NodeLifecycleConfig,
 };
 use rk_controller_manager::workloads::statefulset::{POD_INDEX_LABEL, POD_NAME_LABEL};
 use rk_controller_manager::{ControllerName, ResourceInfo, ResourceRegistry};
@@ -816,6 +819,531 @@ async fn p1_2_daemonset_controller_revision_uses_upstream_deep_hash() {
                         && p.metadata.label(POD_TEMPLATE_GENERATION_LABEL).is_none()
                 })
         },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// W2-6 P0-2: Two Ready nodes lose heartbeats together; NodeLifecycle MUST
+/// collect BOTH health results first, then enter cluster full-disruption mode,
+/// so NO zero-toleration pod on the first node is evicted before the
+/// disruption decision (`node_lifecycle_controller.go:788`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p0_2_two_ready_nodes_lose_heartbeats_together_no_same_pass_eviction() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    make_ns(&server, "p02two").await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+    seed_node_with_ready(&server, "node-a", &[], "True", t0);
+    seed_node_with_ready(&server, "node-b", &[], "True", t0);
+    server.create_now(pod_on_node("p02two", "zero-a", "node-a", Some(0)));
+    server.create_now(pod_on_node("p02two", "zero-b", "node-b", Some(0)));
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle = NodeLifecycleConfig {
+        grace_period: Duration::from_secs(50),
+        default_toleration_seconds: None,
+        ..NodeLifecycleConfig::default()
+    };
+    let h = start(&server, cfg).await;
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    clock.advance(Duration::from_secs(55));
+
+    eventually(
+        &server,
+        "p02two",
+        "both nodes transition to Unknown together",
+        || {
+            ["node-a", "node-b"].iter().all(|name| {
+                server.get::<Node>("", name).is_some_and(|n| {
+                    n.status
+                        .conditions
+                        .iter()
+                        .any(|c| c.type_ == "Ready" && c.status == "Unknown")
+                        && has_taint(&n, TAINT_UNREACHABLE, NO_SCHEDULE)
+                })
+            })
+        },
+    )
+    .await;
+
+    clock.advance(NODE_MONITOR_PERIOD * 3);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    for name in ["node-a", "node-b"] {
+        let n = server.get::<Node>("", name).unwrap();
+        assert!(
+            !has_taint(&n, TAINT_UNREACHABLE, NO_EXECUTE),
+            "{name} must not get NoExecute taint in cluster full disruption: {:?}",
+            n.spec.taints
+        );
+    }
+    for pod_name in ["zero-a", "zero-b"] {
+        let pod = server
+            .get::<Pod>("p02two", pod_name)
+            .unwrap_or_else(|| panic!("zero-toleration pod {pod_name} must NOT be evicted"));
+        assert!(pod.metadata.deletion_timestamp.is_none());
+    }
+    stop(h).await;
+}
+
+/// W2-6 P0 Lease-cache consistency gate: when the Lease informer is held
+/// behind a live read for node `a`, while `b` also expires alongside a healthy
+/// peer `c`, the controller-wide consistency gate MUST suspend ALL health
+/// decisions (including `b`!) until the Lease informer catches up
+/// (`node_lifecycle_controller.go:850,972`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p0_lease_cache_consistency_gate_suspends_all_nodes_until_catchup() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    make_ns(&server, "p0gate").await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+    for name in ["a", "b", "c"] {
+        seed_node_with_ready(&server, name, &[], "True", t0);
+    }
+    server.create_now(Lease {
+        metadata: ObjectMeta {
+            namespace: NODE_LEASE_NAMESPACE.to_owned(),
+            name: "a".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: LeaseSpec {
+            holder_identity: Some("a".to_owned()),
+            renew_time: Some(MicroTime::from_unix(t0.unix_seconds(), 0)),
+            ..LeaseSpec::default()
+        },
+        ..Lease::default()
+    });
+    server.create_now(pod_on_node("p0gate", "pod-b", "b", Some(0)));
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle = NodeLifecycleConfig {
+        grace_period: Duration::from_secs(50),
+        default_toleration_seconds: None,
+        ..NodeLifecycleConfig::default()
+    };
+    let h = start(&server, cfg).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Hold Lease informer behind live mutations on node `a`, keep `c` healthy,
+    // and let both `a` and `b` pass grace_period.
+    server.hold_watch_events("coordination.k8s.io", "leases");
+    server.mutate_lease(NODE_LEASE_NAMESPACE, "a", |l| {
+        l.spec.renew_time = Some(MicroTime::from_unix(t0.unix_seconds() + 30, 0));
+    });
+    // Heartbeat peer `c` so cluster is NOT in full disruption.
+    clock.advance(Duration::from_secs(30));
+    let t30 = wall(&clock);
+    let mut c_node = server.get::<Node>("", "c").unwrap();
+    c_node.status.conditions[0].last_heartbeat_time = t30;
+    server.update_status_now(c_node);
+
+    clock.advance(Duration::from_secs(30));
+    // Wait until live Lease GET on `a` runs and trips the consistency gate.
+    eventually(&server, "p0gate", "live lease read on a", || {
+        server.gets_of("coordination.k8s.io", "leases", "a") >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Because the Lease informer is behind live read for `a`, `b` MUST stay
+    // Ready=True, carry NO NoExecute taint, and keep its zero-toleration pod.
+    let b = server.get::<Node>("", "b").unwrap();
+    assert!(
+        b.status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Ready" && c.status == "True"),
+        "node b must stay Ready while lease gate is tripped: {:?}",
+        b.status.conditions
+    );
+    assert!(
+        !has_taint(&b, TAINT_UNREACHABLE, NO_EXECUTE),
+        "node b must not be tainted while lease gate is tripped"
+    );
+    assert!(
+        server.get::<Pod>("p0gate", "pod-b").is_some(),
+        "pod on b must survive while lease gate is tripped"
+    );
+
+    // Release Lease watch events: informer catches up, `a` is renewed and
+    // stays Ready, while silent `b` is now judged Unknown + tainted.
+    server.release_watch_events("coordination.k8s.io", "leases");
+    let t60 = wall(&clock);
+    let mut c_node = server.get::<Node>("", "c").unwrap();
+    c_node.status.conditions[0].last_heartbeat_time = t60;
+    server.update_status_now(c_node);
+    clock.advance(NODE_MONITOR_PERIOD);
+    eventually(
+        &server,
+        "p0gate",
+        "node b transitions once cache catches up",
+        || {
+            server.get::<Node>("", "b").is_some_and(|n| {
+                n.status
+                    .conditions
+                    .iter()
+                    .any(|c| c.type_ == "Ready" && c.status == "Unknown")
+                    && has_taint(&n, TAINT_UNREACHABLE, NO_EXECUTE)
+            })
+        },
+    )
+    .await;
+    let a = server.get::<Node>("", "a").unwrap();
+    assert!(
+        a.status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Ready" && c.status == "True"),
+        "renewed node a must stay Ready after catch-up"
+    );
+    stop(h).await;
+}
+
+/// W2-6 P0 rate-limiter swap: when a small partially disrupted zone (QPS 0)
+/// recovers one node to Normal (QPS 0.1 = 1 token/10s), the replacement bucket
+/// MUST start drained so no pending node gets a NoExecute taint during the
+/// first 10 seconds (`rate_limited_queue.go:294`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p0_rate_limiter_swap_drains_bucket_after_zero_qps_recovery() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+    // Small zone z1: 3 unhealthy (Ready=False) + 1 healthy => PartialDisruption (QPS 0).
+    for name in ["bad-1", "bad-2", "pending"] {
+        seed_node_with_ready(&server, name, &[(LEGACY_ZONE_LABEL, "z1")], "False", t0);
+    }
+    seed_node_with_ready(&server, "ok-1", &[(LEGACY_ZONE_LABEL, "z1")], "True", t0);
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle.eviction_rate = 0.1; // 1 token per 10s
+    cfg.node_lifecycle.large_cluster_threshold = 50;
+    cfg.node_lifecycle.unhealthy_zone_threshold = 0.55;
+    let h = start(&server, cfg).await;
+
+    eventually(&server, "", "zone enters partial disruption", || {
+        ["bad-1", "bad-2", "pending"].iter().all(|name| {
+            server
+                .get::<Node>("", name)
+                .is_some_and(|n| has_taint(&n, TAINT_NOT_READY, NO_SCHEDULE))
+        })
+    })
+    .await;
+    // Stay at QPS 0 for 20s so any old deadline would have expired if not drained.
+    clock.advance(Duration::from_secs(20));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for name in ["bad-1", "bad-2", "pending"] {
+        assert!(!has_taint(
+            &server.get::<Node>("", name).unwrap(),
+            TAINT_NOT_READY,
+            NO_EXECUTE
+        ));
+    }
+
+    // Recover `bad-1`: zone now has 2 Ready + 2 NotReady (50% < 55%) => Normal (0.1 QPS).
+    let t20 = wall(&clock);
+    let mut recovered = server.get::<Node>("", "bad-1").unwrap();
+    recovered.status.conditions[0].status = "True".to_owned();
+    recovered.status.conditions[0].last_heartbeat_time = t20;
+    server.update_status_now(recovered);
+    let mut ok1 = server.get::<Node>("", "ok-1").unwrap();
+    ok1.status.conditions[0].last_heartbeat_time = t20;
+    server.update_status_now(ok1);
+
+    // Wait for `bad-1`'s NoSchedule taint to clear (proving recovery pass ran).
+    eventually(&server, "", "bad-1 recovered", || {
+        server
+            .get::<Node>("", "bad-1")
+            .is_some_and(|n| !has_taint(&n, TAINT_NOT_READY, NO_SCHEDULE))
+    })
+    .await;
+    // Advance 8s (< 10s interval): drained bucket MUST NOT issue a token yet!
+    clock.advance(Duration::from_secs(8));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for name in ["bad-2", "pending"] {
+        let n = server.get::<Node>("", name).unwrap();
+        assert!(
+            !has_taint(&n, TAINT_NOT_READY, NO_EXECUTE),
+            "{name} tainted early during first 10s after 0->0.1 QPS swap: {:?}",
+            n.spec.taints
+        );
+    }
+
+    // Advance past 10s: 1 token refills and taints one of the two remaining bad nodes.
+    clock.advance(Duration::from_secs(3));
+    eventually(&server, "", "token refills after 10s", || {
+        ["bad-2", "pending"].iter().any(|name| {
+            server
+                .get::<Node>("", name)
+                .is_some_and(|n| has_taint(&n, TAINT_NOT_READY, NO_EXECUTE))
+        })
+    })
+    .await;
+    stop(h).await;
+}
+
+/// W2-6 P1: a legacy DaemonSet pod carrying matching `pod-template-generation`
+/// and NO `controller-revision-hash` counts as updated (`daemonset_util.go:165`)
+/// and is NOT replaced during RollingUpdate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_daemonset_legacy_pod_generation_label_without_hash_not_replaced() {
+    let clock = manual_clock();
+    let server = FakeServer::new();
+    make_ns(&server, "dsleg").await;
+    let mut ds = daemonset("dsleg", "ds-leg", "v1");
+    ds.metadata.annotations = Some(labels(&[(DEPRECATED_TEMPLATE_GENERATION_ANNOTATION, "1")]));
+    let ds = server.create_now(ds);
+
+    let h = start(&server, config_with(&[ControllerName::DaemonSet], &clock)).await;
+    eventually(&server, "dsleg", "ds-leg healthy", || {
+        ds_status_is(&server, "dsleg", "ds-leg", (1, 1, 1, 1, 1, 0, 0))
+    })
+    .await;
+
+    let orig_pod = pods_of(&server, "dsleg", "ds-leg")[0].clone();
+    assert_eq!(
+        orig_pod.metadata.label(POD_TEMPLATE_GENERATION_LABEL),
+        Some("1")
+    );
+    // Strip `controller-revision-hash`, leaving only `pod-template-generation: "1"`.
+    update_retry::<Pod, _>(&server, "dsleg", &orig_pod.metadata.name, |p| {
+        if let Some(l) = p.metadata.labels.as_mut() {
+            l.remove(CONTROLLER_REVISION_HASH_LABEL);
+        }
+    });
+
+    // Advance time & ensure the legacy pod is STILL counted as updated and NOT replaced!
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pods_after = pods_of(&server, "dsleg", "ds-leg");
+    assert_eq!(pods_after.len(), 1);
+    assert_eq!(
+        pods_after[0].metadata.uid, orig_pod.metadata.uid,
+        "legacy pod with matching pod-template-generation must NOT be replaced"
+    );
+    assert!(ds_status_is(
+        &server,
+        "dsleg",
+        "ds-leg",
+        (1, 1, 1, 1, 1, 0, 0)
+    ));
+    assert_eq!(owned_crs(&server, "dsleg", &ds.metadata.uid).len(), 1);
+    stop(h).await;
+}
+
+/// W2-6 P1 + P2-a + P2: Disruption emits `Normal/NoPods`,
+/// `Warning/CalculateExpectedPodCountFailed`, Go `%v` `&LabelSelector{...}` in
+/// `UnmanagedPods`, and `<object>.<hex UnixNano>` event names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_p2_pdb_events_no_pods_calc_failed_and_go_selector_format() {
+    let clock = manual_clock();
+    let server = FakeServer::new();
+    make_ns(&server, "pdbev").await;
+
+    // 1. PDB selecting 0 pods => `Normal/NoPods "No matching pods found"`.
+    server.create_now(pdb(
+        "pdbev",
+        "empty-pdb",
+        "nobody",
+        Some(IntOrString::from(1)),
+        None,
+    ));
+
+    // 2. PDB selecting a pod whose owner controller does not exist =>
+    //    `Warning/CalculateExpectedPodCountFailed`.
+    server.create_now(pdb(
+        "pdbev",
+        "broken-pdb",
+        "broken",
+        None,
+        Some(IntOrString::from("50%")),
+    ));
+    let mut orphan_ref_pod = Pod {
+        metadata: ObjectMeta {
+            namespace: "pdbev".to_owned(),
+            name: "broken-pod".to_owned(),
+            labels: Some(labels(&[("app", "broken")])),
+            owner_references: vec![OwnerReference {
+                api_version: "apps/v1".to_owned(),
+                kind: "ReplicaSet".to_owned(),
+                name: "missing-rs".to_owned(),
+                uid: "missing-uid".to_owned(),
+                controller: Some(true),
+                block_owner_deletion: Some(true),
+            }],
+            ..ObjectMeta::default()
+        },
+        ..Pod::default()
+    };
+    orphan_ref_pod.status.phase = "Running".to_owned();
+    server.create_now(orphan_ref_pod);
+
+    // 3. PDB selecting unmanaged pod => `Warning/UnmanagedPods` with Go `%v`
+    //    `&LabelSelector{...}` message and `<object>.<hex UnixNano>` name.
+    server.create_now(pdb(
+        "pdbev",
+        "unm-pdb",
+        "unm",
+        Some(IntOrString::from("50%")),
+        None,
+    ));
+    let mut unm_pod = Pod {
+        metadata: ObjectMeta {
+            namespace: "pdbev".to_owned(),
+            name: "unm-pod".to_owned(),
+            labels: Some(labels(&[("app", "unm")])),
+            ..ObjectMeta::default()
+        },
+        ..Pod::default()
+    };
+    unm_pod.status.phase = "Running".to_owned();
+    server.create_now(unm_pod);
+
+    let h = start(&server, config_with(&[ControllerName::Disruption], &clock)).await;
+
+    eventually(&server, "pdbev", "all three PDB events emitted", || {
+        let evs = server.list::<Event>(Some("pdbev"));
+        let has_no_pods = evs.iter().any(|e| {
+            e.involved_object.name == "empty-pdb"
+                && e.type_ == "Normal"
+                && e.reason == REASON_NO_PODS
+                && e.message == "No matching pods found"
+        });
+        let has_calc_err = evs.iter().any(|e| {
+            e.involved_object.name == "broken-pdb"
+                && e.type_ == "Warning"
+                && e.reason == REASON_CALCULATE_EXPECTED_POD_COUNT_FAILED
+                && e.message
+                    .starts_with("Failed to calculate the number of expected pods:")
+        });
+        let has_unm = evs.iter().any(|e| {
+            e.involved_object.name == "unm-pdb"
+                && e.type_ == "Warning"
+                && e.reason == REASON_UNMANAGED_PODS
+        });
+        has_no_pods && has_calc_err && has_unm
+    })
+    .await;
+
+    let evs = server.list::<Event>(Some("pdbev"));
+    let unm_ev = evs
+        .iter()
+        .find(|e| e.involved_object.name == "unm-pdb" && e.reason == REASON_UNMANAGED_PODS)
+        .unwrap();
+    assert!(
+        unm_ev.message.contains(
+            "(selector: &LabelSelector{MatchLabels:map[string]string{app: unm,},MatchExpressions:[]LabelSelectorRequirement{},})"
+        ),
+        "UnmanagedPods selector must match Go %v format: {}",
+        unm_ev.message
+    );
+    let suffix = unm_ev
+        .metadata
+        .name
+        .strip_prefix("unm-pdb.")
+        .expect("Event name must be <object>.<hex UnixNano>");
+    assert!(
+        !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "Event suffix must be hex UnixNano: {}",
+        unm_ev.metadata.name
+    );
+    stop(h).await;
+}
+
+/// W2-6 P1: `EventSourceObjectSpamFilter` wired ahead of `EventCorrelator` in
+/// `run_event_recorder` caps identical PDB warnings at burst 25 within 5
+/// minutes (`events_cache.go:43,514`) and refills 1 token after 300s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_event_spam_filter_caps_pdb_warnings_at_25_then_refills_after_300s() {
+    let clock = manual_clock();
+    let server = FakeServer::new();
+    make_ns(&server, "spam").await;
+
+    server.create_now(pdb(
+        "spam",
+        "s-pdb",
+        "s-app",
+        Some(IntOrString::from("50%")),
+        None,
+    ));
+    let mut pod = Pod {
+        metadata: ObjectMeta {
+            namespace: "spam".to_owned(),
+            name: "s-pod".to_owned(),
+            labels: Some(labels(&[("app", "s-app")])),
+            ..ObjectMeta::default()
+        },
+        ..Pod::default()
+    };
+    pod.status.phase = "Running".to_owned();
+    server.create_now(pod);
+
+    let h = start(&server, config_with(&[ControllerName::Disruption], &clock)).await;
+
+    let count_of = || -> i32 {
+        server
+            .list::<Event>(Some("spam"))
+            .into_iter()
+            .find(|e| e.involved_object.name == "s-pdb" && e.reason == REASON_UNMANAGED_PODS)
+            .map_or(0, |e| e.count)
+    };
+    eventually(&server, "spam", "initial warning recorded", || {
+        count_of() >= 1
+    })
+    .await;
+
+    // Trigger 26 more separately processed syncs within the same 5-minute window.
+    for i in 1..=26 {
+        let prev = count_of();
+        update_retry::<PodDisruptionBudget, _>(&server, "spam", "s-pdb", |p| {
+            p.metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert("tick".to_owned(), i.to_string());
+        });
+        if prev < 25 {
+            eventually(&server, "spam", "event count advances", || {
+                count_of() > prev
+            })
+            .await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+    assert_eq!(
+        count_of(),
+        25,
+        "26th+ event within 5m must be suppressed at burst 25"
+    );
+
+    // Advance 300s: 1 token refills and one more sync advances count to 26.
+    clock.advance(Duration::from_secs(300));
+    update_retry::<PodDisruptionBudget, _>(&server, "spam", "s-pdb", |p| {
+        p.metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .insert("tick".to_owned(), "after-300s".to_owned());
+    });
+    eventually(
+        &server,
+        "spam",
+        "count advances to 26 after 300s refill",
+        || count_of() == 26,
     )
     .await;
     stop(h).await;

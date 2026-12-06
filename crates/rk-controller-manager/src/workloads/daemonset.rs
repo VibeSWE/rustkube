@@ -364,6 +364,22 @@ fn pod_hash(pod: &Pod) -> &str {
         .unwrap_or_default()
 }
 
+/// Upstream `util.IsPodUpdated` (`pkg/controller/daemon/util/daemonset_util.go:165-171`):
+/// a pod is up-to-date when EITHER its `controller-revision-hash` label
+/// matches `hash` OR its `pod-template-generation` label matches the
+/// DaemonSet's `deprecated.daemonset.template.generation` annotation (legacy
+/// pod compatibility).
+#[must_use]
+pub fn is_pod_updated(pod: &Pod, hash: &str, ds_template_generation: Option<i64>) -> bool {
+    let hash_matches = !hash.is_empty() && pod_hash(pod) == hash;
+    let template_matches = ds_template_generation.is_some_and(|g| {
+        pod.metadata
+            .label(POD_TEMPLATE_GENERATION_LABEL)
+            .is_some_and(|v| v == g.to_string())
+    });
+    hash_matches || template_matches
+}
+
 fn by_creation(a: &Arc<PodObj>, b: &Arc<PodObj>) -> core::cmp::Ordering {
     a.metadata
         .creation_timestamp
@@ -375,10 +391,10 @@ fn by_creation(a: &Arc<PodObj>, b: &Arc<PodObj>) -> core::cmp::Ordering {
 /// carries more than one pod of either kind.
 type NewOld = (Option<Arc<PodObj>>, Option<Arc<PodObj>>);
 
-fn split_pods(pods: &[Arc<PodObj>], hash: &str) -> Option<NewOld> {
+fn split_pods(pods: &[Arc<PodObj>], hash: &str, ds_gen: Option<i64>) -> Option<NewOld> {
     let (mut new, mut old) = (None, None);
     for p in pods {
-        let slot = if pod_hash(p) == hash {
+        let slot = if is_pod_updated(p, hash, ds_gen) {
             &mut new
         } else {
             &mut old
@@ -486,6 +502,7 @@ fn excess(
     running: Vec<Arc<PodObj>>,
     surge: bool,
     hash: &str,
+    ds_gen: Option<i64>,
     available: &impl Fn(&Pod) -> bool,
 ) -> Vec<Arc<PodObj>> {
     let (mut oldest_new, mut oldest_old): (Option<Arc<PodObj>>, Option<Arc<PodObj>>) = (None, None);
@@ -497,7 +514,7 @@ fn excess(
             }
             continue;
         }
-        let slot = if pod_hash(&p) == hash {
+        let slot = if is_pod_updated(&p, hash, ds_gen) {
             &mut oldest_new
         } else {
             &mut oldest_old
@@ -672,7 +689,13 @@ where
             } else if !should_continue {
                 plan.delete.extend(running);
             } else if running.len() > 1 {
-                plan.delete.extend(excess(running, surge, hash, &available));
+                plan.delete.extend(excess(
+                    running,
+                    surge,
+                    hash,
+                    template_generation(ds),
+                    &available,
+                ));
             }
         }
         // Daemon pods bound to nodes that no longer exist.
@@ -715,11 +738,12 @@ where
                 .cloned()
                 .collect()
         };
+        let ds_gen = template_generation(ds);
         if max_surge == 0 {
             let mut unavailable = 0i32;
             let (mut allowed, mut candidates) = (Vec::new(), Vec::new());
             for pods in by_node.values() {
-                match split_pods(&live(pods), hash) {
+                match split_pods(&live(pods), hash, ds_gen) {
                     None | Some((None, None) | (Some(_), Some(_))) => unavailable += 1,
                     Some((Some(new), None)) => {
                         if !available(&new) {
@@ -747,7 +771,7 @@ where
         let (mut allowed, mut candidates, mut should_not_run) =
             (Vec::new(), Vec::new(), Vec::new());
         for (node, pods) in by_node {
-            let Some((new, old)) = split_pods(&live(pods), hash) else {
+            let Some((new, old)) = split_pods(&live(pods), hash, ds_gen) else {
                 // Excess pods: the manage loop cleans up; counts as surge.
                 surging += 1;
                 continue;
@@ -948,7 +972,7 @@ where
                     }
                 }
             }
-            if pod_hash(pod) == hash {
+            if is_pod_updated(pod, hash, template_generation(ds)) {
                 updated += 1;
             }
         }
@@ -1151,11 +1175,14 @@ mod tests {
             v.iter().map(|p| p.metadata.name.clone()).collect()
         };
         let unready_old = vec![mk("old", "h1", false, 1), mk("new", "h2", false, 2)];
-        assert_eq!(names(excess(unready_old, true, "h2", &never)), vec!["old"]);
-        let ready_old = vec![mk("old", "h1", true, 1), mk("new", "h2", false, 2)];
-        assert!(excess(ready_old.clone(), true, "h2", &never).is_empty());
         assert_eq!(
-            names(excess(ready_old, true, "h2", &|_: &Pod| true)),
+            names(excess(unready_old, true, "h2", None, &never)),
+            vec!["old"]
+        );
+        let ready_old = vec![mk("old", "h1", true, 1), mk("new", "h2", false, 2)];
+        assert!(excess(ready_old.clone(), true, "h2", None, &never).is_empty());
+        assert_eq!(
+            names(excess(ready_old, true, "h2", None, &|_: &Pod| true)),
             vec!["old"]
         );
     }

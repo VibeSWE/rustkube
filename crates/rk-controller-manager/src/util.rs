@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use rk_api_core::{Event, EventSource, ObjectReference, Pod, PodTemplateSpec};
 use rk_api_meta::{IntOrString, LabelSelector, ObjectMeta, OwnerReference, Time};
 use rk_client_api::{ClientError, RequestContext};
-use rk_controller_runtime::{ControllerError, RuntimeClock};
+use rk_controller_runtime::{ControllerError, RuntimeClock, RuntimeInstant};
 use tokio::sync::mpsc;
 
 use crate::resource::{ApiKind, Kube};
@@ -28,6 +28,109 @@ pub const DEFAULT_AGGREGATE_MAX_EVENTS: usize = 10;
 /// Rolling aggregation window in seconds
 /// (`client-go/tools/record/events_cache.go:41`).
 pub const DEFAULT_AGGREGATE_INTERVAL_SECS: i64 = 600;
+/// Upstream `defaultSpamBurst` (`client-go/tools/record/events_cache.go:47`):
+/// burst of 25 events allowed per `(source, involvedObject, type)`.
+pub const DEFAULT_SPAM_BURST: u32 = 25;
+/// Upstream `defaultSpamQPS` (`client-go/tools/record/events_cache.go:48`):
+/// refill rate of 1 token per 300 seconds (5 minutes).
+pub const DEFAULT_SPAM_QPS: f64 = 1.0 / 300.0;
+
+/// Spam-filter key (`client-go/tools/record/events_cache.go:70-82` `getSpamKey`).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SpamEventKey {
+    component: String,
+    host: String,
+    kind: String,
+    namespace: String,
+    name: String,
+    uid: String,
+    api_version: String,
+    event_type: String,
+}
+
+impl SpamEventKey {
+    fn from_event(ev: &Event) -> Self {
+        Self {
+            component: ev.source.component.clone(),
+            host: ev.source.host.clone(),
+            kind: ev.involved_object.kind.clone(),
+            namespace: ev.involved_object.namespace.clone(),
+            name: ev.involved_object.name.clone(),
+            uid: ev.involved_object.uid.clone(),
+            api_version: ev.involved_object.api_version.clone(),
+            event_type: ev.type_.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SpamBucket {
+    tokens: f64,
+    last_refill: RuntimeInstant,
+}
+
+/// Upstream `client-go/tools/record.EventSourceObjectSpamFilter`
+/// (`client-go/tools/record/events_cache.go:43-152,514`): per-source+object
+/// token bucket with burst 25 and refill rate 1 token per 300 seconds.
+#[derive(Debug)]
+pub struct EventSourceObjectSpamFilter {
+    burst: f64,
+    qps: f64,
+    buckets: BoundedCache<SpamEventKey, SpamBucket>,
+}
+
+impl Default for EventSourceObjectSpamFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventSourceObjectSpamFilter {
+    /// Creates an [`EventSourceObjectSpamFilter`] with upstream defaults
+    /// (`maxLruCacheEntries = 4096`, `defaultSpamBurst = 25`,
+    /// `defaultSpamQPS = 1/300`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_limits(
+            MAX_EVENT_CORRELATOR_ENTRIES,
+            DEFAULT_SPAM_BURST,
+            DEFAULT_SPAM_QPS,
+        )
+    }
+
+    /// Creates a spam filter with explicit LRU capacity, burst and QPS.
+    #[must_use]
+    pub fn with_limits(max_entries: usize, burst: u32, qps: f64) -> Self {
+        Self {
+            burst: f64::from(burst),
+            qps: qps.max(0.0),
+            buckets: BoundedCache::new(max_entries),
+        }
+    }
+
+    /// Returns `true` when `event` exceeds the per-(source, object, type)
+    /// token bucket and MUST be suppressed (`events_cache.go:128-152`).
+    pub fn filter(&mut self, event: &Event, now: RuntimeInstant) -> bool {
+        let key = SpamEventKey::from_event(event);
+        let mut bucket = self.buckets.get(&key).cloned().unwrap_or(SpamBucket {
+            tokens: self.burst,
+            last_refill: now,
+        });
+        let elapsed = now
+            .saturating_duration_since(bucket.last_refill)
+            .as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.qps).min(self.burst);
+        bucket.last_refill = now;
+        let filtered = if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            false
+        } else {
+            true
+        };
+        self.buckets.insert(key, bucket);
+        filtered
+    }
+}
 
 /// Exact-match correlation key (`client-go/tools/record/events_cache.go:52-67`
 /// `getEventKey`).
@@ -331,8 +434,15 @@ impl EventCorrelator {
         if !should_aggregate {
             return (event, exact_key);
         }
+        // Upstream `events_cache.go:282-296`: aggregate Event omits
+        // `reportingComponent` / `reportingInstance` and uses `<object>.<hex UnixNano>`.
+        let base_nanos = now
+            .unix_seconds()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i64::from(now.nanos()));
+        let agg_nanos = next_event_unix_nano(base_nanos);
         let mut combined = Event::default();
-        combined.metadata.name = event.metadata.name;
+        combined.metadata.name = format!("{}.{:x}", event.involved_object.name, agg_nanos);
         combined.metadata.namespace = event.metadata.namespace;
         combined.count = 1;
         combined.first_timestamp = now;
@@ -342,8 +452,6 @@ impl EventCorrelator {
         combined.type_ = event.type_;
         combined.reason = event.reason;
         combined.source = event.source;
-        combined.reporting_component = event.reporting_component;
-        combined.reporting_instance = event.reporting_instance;
         (
             combined,
             EventCorrelationKey(CorrelatorKeyKind::Aggregate(agg_key)),
@@ -458,6 +566,7 @@ impl<C, S> ControllerContext<C, S> {
 }
 
 static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+static LAST_EVENT_UNIX_NANO: AtomicU64 = AtomicU64::new(0);
 static PROCESS_EVENT_SALT: OnceLock<u64> = OnceLock::new();
 
 fn process_event_salt() -> u64 {
@@ -477,21 +586,78 @@ fn event_entropy(seq: u64, salt: u64) -> u64 {
     std::collections::hash_map::RandomState::new().hash_one((std::process::id(), salt, seq))
 }
 
-/// Builds a DNS-1123 subdomain-safe, process-unique `Event.metadata.name`.
+/// Returns `candidate_nanos` when strictly newer than the last event timestamp,
+/// otherwise bumps by +1ns so two distinct events emitted in the same frozen
+/// manual-clock instant still carry distinct `<object>.<hex UnixNano>` names.
+fn next_event_unix_nano(candidate_nanos: i64) -> i64 {
+    let cand = u64::try_from(candidate_nanos.max(0)).unwrap_or(0);
+    let mut prev = LAST_EVENT_UNIX_NANO.load(AtomicOrdering::Relaxed);
+    loop {
+        let next = if cand > prev {
+            cand
+        } else {
+            prev.saturating_add(1)
+        };
+        match LAST_EVENT_UNIX_NANO.compare_exchange_weak(
+            prev,
+            next,
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+        ) {
+            Ok(_) => return i64::try_from(next).unwrap_or(i64::MAX),
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// RFC 1123 DNS subdomain check (`apimachinery/pkg/util/validation.IsDNS1123Subdomain`).
+fn is_dns1123_subdomain(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 {
+        return false;
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    for label in s.split('.') {
+        let b = label.as_bytes();
+        let (Some(&first), Some(&last)) = (b.first(), b.last()) else {
+            return false;
+        };
+        if b.len() > 63 || !is_alnum(first) || !is_alnum(last) {
+            return false;
+        }
+        if !b.iter().all(|&c| is_alnum(c) || c == b'-') {
+            return false;
+        }
+    }
+    true
+}
+
+fn event_uuid_fallback(seq: u64, salt: u64) -> String {
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = event_entropy(seq, salt).to_be_bytes();
+    let [l0, l1, l2, l3, l4, l5, l6, l7] = event_entropy(
+        seq.wrapping_add(0x9e37_79b9_7f4a_7c15),
+        salt ^ 0x5555_5555_5555_5555,
+    )
+    .to_be_bytes();
+    let a = u32::from_be_bytes([h0, h1, h2, h3]);
+    let b = u16::from_be_bytes([h4, h5]);
+    let c = (u16::from_be_bytes([h6, h7]) & 0x0fff) | 0x4000;
+    let d = (u16::from_be_bytes([l0, l1]) & 0x3fff) | 0x8000;
+    let e = u64::from_be_bytes([0, 0, l2, l3, l4, l5, l6, l7]);
+    format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}")
+}
+
+/// Upstream `client-go/tools/record/util.GenerateEventName`
+/// (`k8s.io/client-go/tools/record/util/util.go:50-57`):
+/// `<refName>.<hex UnixNano>` when that forms a valid DNS-1123 subdomain,
+/// otherwise a UUID v4 fallback.
 #[must_use]
-fn build_event_name(involved_name: &str, secs: u64, seq: u64, entropy: u64) -> String {
-    // 16-hex-char process+call entropy suffix guarantees two controller-manager
-    // processes emitting in the same second never collide.
-    let suffix = format!(".{secs:x}{seq:x}.{entropy:016x}");
-    let max_prefix = 253usize.saturating_sub(suffix.len());
-    let mut prefix: String = involved_name.chars().take(max_prefix).collect();
-    while prefix.ends_with(['-', '.']) {
-        prefix.pop();
+pub fn generate_event_name(ref_name: &str, unix_nano: i64) -> String {
+    let candidate = format!("{ref_name}.{unix_nano:x}");
+    if is_dns1123_subdomain(&candidate) {
+        return candidate;
     }
-    if prefix.is_empty() {
-        prefix.push_str("event");
-    }
-    format!("{prefix}{suffix}")
+    let seq = EVENT_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    event_uuid_fallback(seq, process_event_salt())
 }
 
 /// Builds an `ObjectReference` suitable for `Event.involvedObject`.
@@ -528,16 +694,18 @@ impl<C, S> ControllerContext<C, S> {
         };
         let now_micro = self.clock.now_wall_micro();
         let now = Time::from_unix_seconds(now_micro.unix_seconds());
-        let seq = EVENT_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
         let ns = if involved.namespace.is_empty() {
             "default".to_owned()
         } else {
             involved.namespace.clone()
         };
-        let secs = u64::try_from(now_micro.unix_seconds().max(0)).unwrap_or(0);
-        let entropy = event_entropy(seq, process_event_salt());
+        let base_nanos = now_micro
+            .unix_seconds()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i64::from(now_micro.nanos()));
+        let unix_nano = next_event_unix_nano(base_nanos);
         let mut ev = Event::default();
-        ev.metadata.name = build_event_name(&involved.name, secs, seq, entropy);
+        ev.metadata.name = generate_event_name(&involved.name, unix_nano);
         ev.metadata.namespace = ns;
         ev.involved_object = involved;
         ev.reason = reason.to_owned();
@@ -1198,28 +1366,114 @@ mod tests {
     }
 
     #[test]
-    fn event_names_are_process_unique_and_dns_bounded() {
-        // Two instances emitting at the exact same timestamp and sequence with
-        // different salts must never produce colliding Event names.
-        let e1 = event_entropy(1, 0x1111_2222_3333_4444);
-        let e2 = event_entropy(1, 0xaaaa_bbbb_cccc_dddd);
-        let n1 = build_event_name("web-rs", 1_700_000_000, 1, e1);
-        let n2 = build_event_name("web-rs", 1_700_000_000, 1, e2);
-        assert_ne!(n1, n2);
-        assert!(n1.len() <= 253 && n2.len() <= 253);
+    fn event_names_follow_upstream_hex_unix_nano_and_uuid_fallback() {
+        let ts: i64 = 1_700_000_000_123_456_789;
+        let name = generate_event_name("web-rs", ts);
+        assert_eq!(name, format!("web-rs.{ts:x}"));
+        assert!(is_dns1123_subdomain(&name));
+
+        // Over-long or invalid object names fall back to a lowercase UUID v4
+        // matching `client-go/tools/record/util/util.go:52-55`.
+        let long = "a".repeat(250);
+        let fallback_long = generate_event_name(&long, ts);
+        assert_eq!(fallback_long.len(), 36, "{fallback_long}");
+        assert!(is_dns1123_subdomain(&fallback_long));
+
+        let invalid = generate_event_name("---.", ts);
+        assert_eq!(invalid.len(), 36, "{invalid}");
+        assert!(is_dns1123_subdomain(&invalid));
+    }
+
+    #[test]
+    fn event_spam_filter_enforces_burst_25_and_300s_refill() {
+        use core::time::Duration;
+        let clock = rk_controller_runtime::ManualRuntimeClock::with_offsets(Duration::ZERO, 1_000);
+        let rt_clock = RuntimeClock::Manual(Arc::clone(&clock));
+        let mut filter = EventSourceObjectSpamFilter::new();
+        let mut ev = Event::default();
+        ev.source.component = "controllermanager".to_owned();
+        ev.involved_object = ObjectReference {
+            api_version: "policy/v1".to_owned(),
+            kind: "PodDisruptionBudget".to_owned(),
+            namespace: "ns".to_owned(),
+            name: "pdb-1".to_owned(),
+            uid: "uid-1".to_owned(),
+            ..ObjectReference::default()
+        };
+        ev.type_ = "Warning".to_owned();
+        ev.reason = "UnmanagedPods".to_owned();
+
+        for i in 0..DEFAULT_SPAM_BURST {
+            assert!(
+                !filter.filter(&ev, rt_clock.now_monotonic()),
+                "event {i} within burst 25 must pass"
+            );
+        }
         assert!(
-            n1.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'),
-            "{n1}"
+            filter.filter(&ev, rt_clock.now_monotonic()),
+            "26th event within 5m must be suppressed"
         );
+        // 299s is not enough for 1 token (rate = 1/300s).
+        clock.advance(Duration::from_secs(299));
+        assert!(filter.filter(&ev, rt_clock.now_monotonic()));
+        // At 300s, 1 token refills and passes, then 27th is suppressed again.
+        clock.advance(Duration::from_secs(1));
+        assert!(!filter.filter(&ev, rt_clock.now_monotonic()));
+        assert!(filter.filter(&ev, rt_clock.now_monotonic()));
+    }
 
-        let long = "a".repeat(300);
-        let bounded = build_event_name(&long, 1_700_000_000, 42, e1);
-        assert!(bounded.len() <= 253, "len={}", bounded.len());
-        assert!(bounded.starts_with("aaa"));
-
-        let empty = build_event_name("---.", 1_700_000_000, 1, e1);
-        assert!(empty.starts_with("event."));
+    #[test]
+    fn event_correlator_aggregate_omits_reporting_fields_and_uses_hex_unix_nano_name() {
+        let mut corr = EventCorrelator::new();
+        let mut last_agg = None;
+        for i in 0..DEFAULT_AGGREGATE_MAX_EVENTS {
+            let t = Time::from_unix_seconds(1_700_000_000 + i64::try_from(i).unwrap());
+            let mut ev = Event::default();
+            ev.metadata.name = format!("pdb-1.custom-{i}");
+            ev.metadata.namespace = "ns".to_owned();
+            ev.involved_object = ObjectReference {
+                api_version: "policy/v1".to_owned(),
+                kind: "PodDisruptionBudget".to_owned(),
+                namespace: "ns".to_owned(),
+                name: "pdb-1".to_owned(),
+                uid: "uid-1".to_owned(),
+                ..ObjectReference::default()
+            };
+            ev.source.component = "controllermanager".to_owned();
+            ev.reporting_component = "controllermanager".to_owned();
+            ev.reporting_instance = "inst-1".to_owned();
+            ev.type_ = "Warning".to_owned();
+            ev.reason = "UnmanagedPods".to_owned();
+            ev.message = format!("distinct message {i}");
+            ev.first_timestamp = t;
+            ev.last_timestamp = t;
+            ev.count = 1;
+            let res = corr.correlate(ev);
+            if i + 1 == DEFAULT_AGGREGATE_MAX_EVENTS {
+                last_agg = Some(res.event);
+            }
+        }
+        let agg = last_agg.expect("10th distinct message triggers aggregate");
+        assert!(agg.message.starts_with("(combined from similar events): "));
+        assert!(
+            agg.reporting_component.is_empty() && agg.reporting_instance.is_empty(),
+            "aggregate event must omit reporting fields: component={:?} instance={:?}",
+            agg.reporting_component,
+            agg.reporting_instance
+        );
+        let suffix = agg
+            .metadata
+            .name
+            .strip_prefix("pdb-1.")
+            .expect("aggregate event name must be <object>.<hex UnixNano>");
+        assert!(
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "aggregate suffix must be lowercase hex UnixNano: {}",
+            agg.metadata.name
+        );
     }
 
     #[test]

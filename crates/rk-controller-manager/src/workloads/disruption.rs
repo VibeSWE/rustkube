@@ -64,9 +64,56 @@ pub const DISRUPTION_TARGET_CONDITION: &str = "DisruptionTarget";
 /// Kubelet-set `DisruptionTarget` reason that is never considered stale
 /// (`pkg/controller/disruption/disruption.go:1051`).
 pub const REASON_TERMINATION_BY_KUBELET: &str = "TerminationByKubelet";
+/// Normal event reason emitted when a PDB selects zero pods
+/// (`pkg/controller/disruption/disruption.go:740`).
+pub const REASON_NO_PODS: &str = "NoPods";
+/// Warning event reason emitted when expected pod count calculation fails
+/// (`pkg/controller/disruption/disruption.go:745`).
+pub const REASON_CALCULATE_EXPECTED_POD_COUNT_FAILED: &str = "CalculateExpectedPodCountFailed";
+/// Warning event reason emitted when a disrupted pod was not deleted before
+/// `DeletionTimeout` (`pkg/controller/disruption/disruption.go:963`).
+pub const REASON_NOT_DELETED: &str = "NotDeleted";
+/// Warning event reason emitted when a pod matches more than one PDB
+/// (`pkg/controller/disruption/disruption.go:619`).
+pub const REASON_MULTIPLE_PDBS: &str = "MultiplePodDisruptionBudgets";
 /// Warning event reason emitted for unmanaged pods under a percentage PDB
 /// (`pkg/controller/disruption/disruption.go:751`).
 pub const REASON_UNMANAGED_PODS: &str = "UnmanagedPods";
+
+/// Formats `*metav1.LabelSelector` identically to upstream Go's `%v`
+/// (`k8s.io/apimachinery/pkg/apis/meta/v1/generated.pb.go:3178-3215`).
+#[must_use]
+pub fn format_label_selector_go(sel: Option<&rk_api_meta::LabelSelector>) -> String {
+    let Some(sel) = sel else {
+        return "nil".to_owned();
+    };
+    let mut out = String::from("&LabelSelector{MatchLabels:map[string]string{");
+    if let Some(labels) = sel.match_labels.as_ref() {
+        for (k, v) in labels {
+            out.push_str(k);
+            out.push_str(": ");
+            out.push_str(v);
+            out.push(',');
+        }
+    }
+    out.push_str("},MatchExpressions:[]LabelSelectorRequirement{");
+    for req in &sel.match_expressions {
+        out.push_str("LabelSelectorRequirement{Key:");
+        out.push_str(&req.key);
+        out.push_str(",Operator:");
+        out.push_str(&req.operator);
+        out.push_str(",Values:[");
+        for (i, v) in req.values.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str(v);
+        }
+        out.push_str("],},");
+    }
+    out.push_str("},}");
+    out
+}
 /// Internal workqueue sentinel key triggering stale `DisruptionTarget` cleanup.
 const STALE_POD_SENTINEL: &str = "__rk_disruption_stale_pod__";
 /// `DisruptionAllowed` condition type.
@@ -124,20 +171,22 @@ pub fn count_healthy(pods: &[Arc<PodObj>], disrupted: &BTreeMap<String, Time>) -
     i32::try_from(n).unwrap_or(i32::MAX)
 }
 
-/// Upstream `buildDisruptedPodMap`: keeps the entries of live pods whose
-/// disruption is younger than `timeout`; returns them plus the time until
-/// the earliest one expires.
+/// Upstream `buildDisruptedPodMap` (`pkg/controller/disruption/disruption.go:941-973`):
+/// keeps the entries of live pods whose disruption is younger than `timeout`;
+/// returns them, the earliest expiry, and any live pods whose disruption
+/// timed out without being deleted (for the `NotDeleted` Warning Event).
 #[must_use]
-pub fn build_disrupted_map(
+pub fn build_disrupted_map_with_expired(
     pdb: &PodDisruptionBudget,
     pods: &[Arc<PodObj>],
     now: Time,
     timeout: Duration,
-) -> (BTreeMap<String, Time>, Option<Duration>) {
+) -> (BTreeMap<String, Time>, Option<Duration>, Vec<Arc<PodObj>>) {
     let mut out = BTreeMap::new();
     let mut recheck: Option<Duration> = None;
+    let mut expired = Vec::new();
     let Some(prev) = pdb.status.disrupted_pods.as_ref() else {
-        return (out, None);
+        return (out, None, expired);
     };
     let secs = i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX);
     for pod in pods
@@ -149,12 +198,27 @@ pub fn build_disrupted_map(
         };
         let expires = time_add_secs(*at, secs);
         if expires <= now {
+            expired.push(Arc::clone(pod));
             continue;
         }
         let d = until(now, expires);
         recheck = Some(recheck.map_or(d, |r| r.min(d)));
         out.insert(pod.metadata.name.clone(), *at);
     }
+    (out, recheck, expired)
+}
+
+/// Upstream `buildDisruptedPodMap`: keeps the entries of live pods whose
+/// disruption is younger than `timeout`; returns them plus the time until
+/// the earliest one expires.
+#[must_use]
+pub fn build_disrupted_map(
+    pdb: &PodDisruptionBudget,
+    pods: &[Arc<PodObj>],
+    now: Time,
+    timeout: Duration,
+) -> (BTreeMap<String, Time>, Option<Duration>) {
+    let (out, recheck, _) = build_disrupted_map_with_expired(pdb, pods, now, timeout);
     (out, recheck)
 }
 
@@ -337,24 +401,47 @@ fn pdb_keys_for_labels(
     }
 }
 
-fn map_pod_event(lister: &Lister<PdbObj>, ev: &InformerEvent<PodObj>) -> Vec<ObjectKey> {
-    let mut out = Vec::new();
+fn map_pod_event<C, S>(
+    ctx: &ControllerContext<C, S>,
+    lister: &Lister<PdbObj>,
+    ev: &InformerEvent<PodObj>,
+) -> Vec<ObjectKey> {
+    let mut current = Vec::new();
     let obj = ev.object();
     pdb_keys_for_labels(
         lister,
         &obj.metadata.namespace,
         obj.metadata.labels_or_empty(),
-        &mut out,
+        &mut current,
     );
+    // Upstream `getPdbForPod` (`disruption.go:616-620`): warn on the pod when
+    // it matches more than one PDB.
+    if current.len() > 1 && !matches!(ev, InformerEvent::Resync(_)) {
+        if let Some(first) = current.first() {
+            let msg = format!(
+                "Pod {:?}/{:?} matches multiple PodDisruptionBudgets.  Chose {:?} arbitrarily.",
+                obj.metadata.namespace,
+                obj.metadata.name,
+                first.name()
+            );
+            ctx.emit_event(
+                "controllermanager",
+                object_ref(&obj.0),
+                "Warning",
+                REASON_MULTIPLE_PDBS,
+                msg,
+            );
+        }
+    }
     if let Some(old) = ev.old_object() {
         pdb_keys_for_labels(
             lister,
             &old.metadata.namespace,
             old.metadata.labels_or_empty(),
-            &mut out,
+            &mut current,
         );
     }
-    out
+    current
 }
 
 fn namespace_pdbs(lister: &Lister<PdbObj>, ns: &str) -> Vec<ObjectKey> {
@@ -430,6 +517,7 @@ where
         inf: &DisruptionInformers,
     ) -> Result<Arc<Controller<ObjectKey, Self>>, ControllerError> {
         let lister = self.pdb_lister.clone();
+        let pod_ctx = self.ctx.clone();
         let timer = self.timer.clone();
         let stale_timer = self.stale_timer.clone();
         let stale_ready = Arc::clone(&self.stale_ready);
@@ -441,7 +529,7 @@ where
         let st_timer = stale_timer.clone();
         let st_ready = Arc::clone(&stale_ready);
         ctrl.watch_informer_many(&inf.pods, move |ev| {
-            let mut keys = map_pod_event(&l, ev);
+            let mut keys = map_pod_event(&pod_ctx, &l, ev);
             let pod = ev.object();
             let pod_key = ObjectKey::namespaced(&pod.metadata.namespace, &pod.metadata.name);
             if matches!(ev, InformerEvent::Deleted(_)) {
@@ -734,33 +822,37 @@ where
         }
     }
 
+    async fn sync_stale_sentinel(&self) -> Result<ReconcileAction, ControllerError> {
+        let (next_pod, more) = {
+            let mut q = self
+                .stale_ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (q.pop_front(), !q.is_empty())
+        };
+        let Some(pod_key) = next_pod else {
+            return Ok(ReconcileAction::Done);
+        };
+        if let Err(e) = self.sync_stale_pod(&pod_key).await {
+            let mut q = self
+                .stale_ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !q.contains(&pod_key) {
+                q.push_back(pod_key);
+            }
+            return Err(e);
+        }
+        Ok(if more {
+            ReconcileAction::Requeue
+        } else {
+            ReconcileAction::Done
+        })
+    }
+
     async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
         if key.namespace().is_empty() && key.name() == STALE_POD_SENTINEL {
-            let (next_pod, more) = {
-                let mut q = self
-                    .stale_ready
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                (q.pop_front(), !q.is_empty())
-            };
-            let Some(pod_key) = next_pod else {
-                return Ok(ReconcileAction::Done);
-            };
-            if let Err(e) = self.sync_stale_pod(&pod_key).await {
-                let mut q = self
-                    .stale_ready
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if !q.contains(&pod_key) {
-                    q.push_back(pod_key);
-                }
-                return Err(e);
-            }
-            return Ok(if more {
-                ReconcileAction::Requeue
-            } else {
-                ReconcileAction::Done
-            });
+            return self.sync_stale_sentinel().await;
         }
         let Some(pdb) = self.pdb_lister.get(key.namespace(), key.name()) else {
             self.timer.forget(key);
@@ -771,9 +863,29 @@ where
         }
         let now = self.ctx.now();
         let pods = self.pods_for(&pdb);
+        // Upstream `disruption.go:739-741`: emit `Normal/NoPods` when no pods
+        // match the PDB selector.
+        if pods.is_empty() {
+            self.ctx.emit_event(
+                "controllermanager",
+                object_ref(&pdb.0),
+                "Normal",
+                REASON_NO_PODS,
+                "No matching pods found".to_owned(),
+            );
+        }
         let (expected, desired, scale) = match self.expected_and_desired(&pdb, &pods).await {
             Ok(v) => v,
             Err(msg) => {
+                // Upstream `disruption.go:744-746`: emit
+                // `Warning/CalculateExpectedPodCountFailed` before fail-safe.
+                self.ctx.emit_event(
+                    "controllermanager",
+                    object_ref(&pdb.0),
+                    "Warning",
+                    REASON_CALCULATE_EXPECTED_POD_COUNT_FAILED,
+                    format!("Failed to calculate the number of expected pods: {msg}"),
+                );
                 // Fail safe: no disruption is allowed while the budget can
                 // not be computed.
                 let mut st = pdb.status.clone();
@@ -793,7 +905,22 @@ where
                 return Err(ControllerError::reconcile(msg));
             }
         };
-        let (disrupted, recheck) = build_disrupted_map(&pdb, &pods, now, self.deletion_timeout);
+        let (disrupted, recheck, expired_pods) =
+            build_disrupted_map_with_expired(&pdb, &pods, now, self.deletion_timeout);
+        // Upstream `disruption.go:963-964`: emit `Warning/NotDeleted` on pods
+        // that remained live past `DeletionTimeout`.
+        for pod in &expired_pods {
+            self.ctx.emit_event(
+                "controllermanager",
+                object_ref(&pod.0),
+                "Warning",
+                REASON_NOT_DELETED,
+                format!(
+                    "Pod was expected by PDB {}/{} to be deleted but it wasn't",
+                    pdb.metadata.namespace, pdb.metadata.namespace
+                ),
+            );
+        }
         let healthy = count_healthy(&pods, &disrupted);
         let allowed = if expected <= 0 {
             0
@@ -810,14 +937,15 @@ where
         st.expected_pods = expected;
         // Upstream `disruption.go:749-755`: unmanaged pods under a percentage
         // PDB emit an `UnmanagedPods` Warning Event rather than stuffing text
-        // into the `DisruptionAllowed` condition message.
+        // into the `DisruptionAllowed` condition message, with the selector
+        // formatted identically to Go `%v` (`&LabelSelector{...}`).
         if !scale.unmanaged.is_empty() {
+            let selector_str = format_label_selector_go(pdb.spec.selector.as_deref());
             let msg = format!(
-                "Pods selected by this PodDisruptionBudget (selector: {:?}) were found \
+                "Pods selected by this PodDisruptionBudget (selector: {selector_str}) were found \
                  to be unmanaged. As a result, the status of the PDB cannot be calculated \
                  correctly, which may result in undefined behavior. To account for these \
-                 pods please set \".spec.minAvailable\" field of the PDB to an integer value.",
-                pdb.spec.selector
+                 pods please set \".spec.minAvailable\" field of the PDB to an integer value."
             );
             self.ctx.emit_event(
                 "controllermanager",

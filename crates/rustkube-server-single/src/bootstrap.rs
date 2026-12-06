@@ -38,17 +38,18 @@ use tokio::task::JoinSet;
 use crate::authz::{
     BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V1_BOOTSTRAP_ROLE_NARROW,
     MIGRATION_V1_KUBELET_CLIENT, MIGRATION_V3_CONTROLLER_MANAGER, MIGRATION_V4_CONTROLLER_MANAGER,
-    MIGRATION_V5_WORKLOAD_CONTROLLERS, ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER,
-    ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER,
+    MIGRATION_V5_WORKLOAD_CONTROLLERS, MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS, ROLE_BOOTSTRAP,
+    ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER,
     apiserver_kubelet_client_cluster_role_binding, bootstrap_cluster_role_bindings,
     bootstrap_cluster_roles, bootstrap_identity, cas_rbac_migration_marker,
     controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, narrow_r1_service_account_rules, rbac_syncer_identity,
-    read_bootstrap_rbac_migration_marker, read_kubelet_client_migration_marker,
-    read_rbac_migration_marker_with_rev, strip_node_scoped_resources,
-    strip_r1_bootstrap_role_grants, workload_controller_cluster_role_bindings,
-    workload_controller_cluster_roles, write_bootstrap_marker,
-    write_bootstrap_rbac_migration_marker, write_kubelet_client_migration_marker,
+    controller_manager_cluster_role_r1, controller_manager_cluster_role_v5_broad,
+    narrow_r1_service_account_rules, rbac_syncer_identity, read_bootstrap_rbac_migration_marker,
+    read_kubelet_client_migration_marker, read_rbac_migration_marker_with_rev,
+    strip_node_scoped_resources, strip_r1_bootstrap_role_grants,
+    workload_controller_cluster_role_bindings, workload_controller_cluster_roles,
+    write_bootstrap_marker, write_bootstrap_rbac_migration_marker,
+    write_kubelet_client_migration_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -986,8 +987,11 @@ enum RbacMigrationMarker {
     V3,
     /// `v4-controller-manager`.
     V4,
-    /// `v5-workload-controllers` (current).
+    /// `v5-workload-controllers` (may carry intermediate `f3612bf0` broad role
+    /// without per-controller bindings).
     V5,
+    /// `v6-isolated-workload-controllers` (current).
+    V6,
     /// Unknown (e.g. written by a newer server binary): never run older
     /// migrations and never overwrite or downgrade the marker.
     UnknownNewer,
@@ -999,6 +1003,7 @@ fn classify_rbac_migration_marker(raw: Option<&[u8]>) -> RbacMigrationMarker {
         Some(v) if v == MIGRATION_V3_CONTROLLER_MANAGER => RbacMigrationMarker::V3,
         Some(v) if v == MIGRATION_V4_CONTROLLER_MANAGER => RbacMigrationMarker::V4,
         Some(v) if v == MIGRATION_V5_WORKLOAD_CONTROLLERS => RbacMigrationMarker::V5,
+        Some(v) if v == MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS => RbacMigrationMarker::V6,
         Some(_) => RbacMigrationMarker::UnknownNewer,
     }
 }
@@ -1040,15 +1045,19 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
         let state = classify_rbac_migration_marker(observed.as_ref().map(|(v, _)| v.as_slice()));
         if matches!(
             state,
-            RbacMigrationMarker::V5 | RbacMigrationMarker::UnknownNewer
+            RbacMigrationMarker::V6 | RbacMigrationMarker::UnknownNewer
         ) {
             return Ok(());
         }
         if !created_by_full_bootstrap {
             let granted_before = state != RbacMigrationMarker::Absent;
-            let past_v4 = state == RbacMigrationMarker::V4;
+            let past_v4 = matches!(state, RbacMigrationMarker::V4 | RbacMigrationMarker::V5);
             if !past_v4 {
-                migrate_controller_manager_role(client, ctx, !granted_before, true).await?;
+                migrate_controller_manager_role(client, ctx, !granted_before, true, true).await?;
+            } else if state == RbacMigrationMarker::V5 {
+                // Narrow an exact intermediate `f3612bf0` broad shared role back
+                // to least-privilege while preserving custom or deleted roles.
+                migrate_controller_manager_role(client, ctx, false, false, true).await?;
             }
             if !granted_before {
                 let binding = controller_manager_cluster_role_binding();
@@ -1065,13 +1074,17 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
             }
         }
         let expect_rev = observed.as_ref().map(|(_, rev)| *rev);
-        match cas_rbac_migration_marker(store, expect_rev, MIGRATION_V5_WORKLOAD_CONTROLLERS)
-            .await?
+        match cas_rbac_migration_marker(
+            store,
+            expect_rev,
+            MIGRATION_V6_ISOLATED_WORKLOAD_CONTROLLERS,
+        )
+        .await?
         {
             Ok(()) => return Ok(()),
             Err(current) => {
                 // Re-classify against the concurrently updated marker; never
-                // overwrite V5 or an unknown newer marker.
+                // overwrite V6 or an unknown newer marker.
                 observed = current;
             }
         }
@@ -1088,6 +1101,9 @@ pub(crate) enum RoleMigration {
     Created,
     /// The exact R1 default was replaced in place (`resourceVersion`-guarded).
     UpgradedFromR1,
+    /// The exact intermediate `f3612bf0` broad v5 role was narrowed back in
+    /// place (`resourceVersion`-guarded).
+    NarrowedFromV5Broad,
     /// Already the current least-privilege rules.
     AlreadyCurrent,
     /// Administrator-modified: preserved untouched.
@@ -1097,9 +1113,10 @@ pub(crate) enum RoleMigration {
     PreservedAbsent,
 }
 
-/// Creates (only when `create_if_absent`) or upgrades
-/// `ClusterRole/system:rk-controller-manager` from the exact R1 default to the
-/// least-privilege v4 rule set when `upgrade_r1` is `true`
+/// Creates (only when `create_if_absent`) or migrates
+/// `ClusterRole/system:rk-controller-manager` from the exact R1 default
+/// (`upgrade_r1`) or exact intermediate `f3612bf0` broad v5 default
+/// (`narrow_v5_broad`) to the least-privilege rule set
 /// (`resourceVersion`-guarded).
 ///
 /// # Errors
@@ -1109,9 +1126,11 @@ pub(crate) async fn migrate_controller_manager_role<C: RkClient>(
     ctx: &RequestContext,
     create_if_absent: bool,
     upgrade_r1: bool,
+    narrow_v5_broad: bool,
 ) -> Result<RoleMigration, ServerError> {
     let desired = controller_manager_cluster_role();
     let r1 = controller_manager_cluster_role_r1();
+    let v5_broad = controller_manager_cluster_role_v5_broad();
     let name = desired.metadata.name.clone();
     for _ in 0..RBAC_REFRESH_MAX_RETRIES {
         let existing = match client
@@ -1150,6 +1169,8 @@ pub(crate) async fn migrate_controller_manager_role<C: RkClient>(
             None
         } else if upgrade_r1 && existing.0.rules == r1.rules {
             Some(RoleMigration::UpgradedFromR1)
+        } else if narrow_v5_broad && existing.0.rules == v5_broad.rules {
+            Some(RoleMigration::NarrowedFromV5Broad)
         } else {
             None
         };

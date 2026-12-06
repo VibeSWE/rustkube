@@ -95,8 +95,8 @@ use crate::storage::{
     PvcObj, PvcProtectionController,
 };
 use crate::util::{
-    ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventCorrelator, EventRecorder, RecordedEvent,
-    is_not_found,
+    ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventCorrelator, EventRecorder,
+    EventSourceObjectSpamFilter, RecordedEvent, is_not_found,
 };
 use crate::workloads::disruption::DEFAULT_DELETION_TIMEOUT;
 use crate::workloads::nodelifecycle::NODE_LEASE_NAMESPACE;
@@ -1070,6 +1070,7 @@ where
         let event_recorder = Some(tokio::spawn(run_event_recorder(
             sink.clone(),
             self.config.request.clone(),
+            self.config.clock.clone(),
             event_recorder_rx,
             global.signal(),
         )));
@@ -1173,11 +1174,13 @@ where
 async fn run_event_recorder<S: WriteSink>(
     sink: S,
     request: RequestContext,
+    clock: RuntimeClock,
     mut rx: tokio::sync::mpsc::Receiver<RecordedEvent>,
     mut stop: ShutdownSignal,
 ) {
     let create_opts = CreateOptions::default();
     let patch_opts = PatchOptions::default();
+    let mut spam_filter = EventSourceObjectSpamFilter::new();
     let mut correlator = EventCorrelator::new();
     loop {
         tokio::select! {
@@ -1185,6 +1188,9 @@ async fn run_event_recorder<S: WriteSink>(
             () = stop.cancelled() => return,
             maybe_ev = rx.recv() => {
                 let Some(rec) = maybe_ev else { return; };
+                if spam_filter.filter(&rec.event.0, clock.now_monotonic()) {
+                    continue;
+                }
                 let req = rec.request.as_ref().unwrap_or(&request);
                 let mut correlated = correlator.correlate(rec.event.0);
                 let saved = if let Some(patch_bytes) = correlated.patch {
