@@ -1,0 +1,1168 @@
+#!/usr/bin/env python3
+"""Phase-3 build-graph gate `test-bench-vs-k3s-baseline`.
+
+Benchmark comparison of a RustKube cluster against the recorded K3s baseline.
+
+The comparison re-uses the Phase-0 harness (`tools/baseline-harness/measure.py`,
+`schema_version: 1`) verbatim: the recorded K3s baseline report and the RustKube
+report must both be `measure.py` reports (single-shot, continuous or
+`--merge`d `merged_cluster` reports), so the side-by-side is apples-to-apples.
+
+Two modes:
+
+(a) live:   `--bin-dir <dir with rustkube-server-single> --kubeconfig <path>`
+            verifies the shipped release binary (sha256 + `--version`), verifies the
+            serving apiserver identity via `kubectl version -o json`
+            (`compiler == "rustc"` and `gitCommit == "rustkube"`), then re-runs
+            `measure.py --target rustkube` on this host and compares.
+(b) report: `--rustkube-report <json>` (or `--rustkube-node-report` x N, merged with
+            `measure.merge_node_reports`) plus `--server-version-json` (captured
+            `kubectl version -o json` or raw `/version` body) for the identity proof.
+
+Exit criteria (verbatim from `docs/build-graph/graph.yaml`, see `EXIT_CRITERIA`):
+  * `3-node PSS <= 96 MiB hard gate`
+  * `API p95 write <= 50 ms normal`
+  * `per-pod overhead < 1 MiB`
+
+Beyond the exit criteria every comparable metric is checked for regressions
+against the K3s baseline (`--regression-threshold-pct`). The comparison fails
+closed: any required metric that is missing, non-numeric, NaN/Inf, negative, or
+backed by zero samples is a FAIL, never a SKIP.
+
+The JSON report (`--report-out`) never carries hostnames, kubeconfig server URLs,
+tokens, or raw `--measure-arg` values.
+
+Exit codes: 0 = PASS, 1 = FAIL, 2 = usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+TOOL_DIR = pathlib.Path(__file__).resolve().parent
+DEFAULT_MEASURE_PY = TOOL_DIR.parent / "baseline-harness" / "measure.py"
+
+
+def load_harness(path: pathlib.Path = DEFAULT_MEASURE_PY) -> Any:
+    """Import `tools/baseline-harness/measure.py` as the single schema authority."""
+    name = "rk_baseline_harness_measure"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load baseline harness from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+measure = load_harness()
+
+MIB = measure.MIB
+KIB = measure.KIB
+
+COMPARISON_SCHEMA_VERSION = 1
+DESCRIPTION = "Phase-3 gate test-bench-vs-k3s-baseline: compare RustKube against the recorded K3s baseline."
+COMPARISON_TYPE = "bench_vs_k3s_baseline"
+GRAPH_NODE_ID = "test-bench-vs-k3s-baseline"
+
+# (gate id, verbatim graph.yaml exit criterion). Contract-tested against graph.yaml.
+EXIT_CRITERIA: Tuple[Tuple[str, str], ...] = (
+    ("bench_3node_pss_hard_gate", "3-node PSS <= 96 MiB hard gate"),
+    ("bench_api_write_p95_normal", "API p95 write <= 50 ms normal"),
+    ("bench_per_pod_overhead", "per-pod overhead < 1 MiB"),
+)
+
+EXPECTED_NODE_COUNT = 3
+PSS_3NODE_LIMIT_MIB = 96.0
+API_WRITE_P95_LIMIT_MS = 50.0
+PER_POD_OVERHEAD_LIMIT_BYTES = float(MIB)
+
+DEFAULT_REGRESSION_THRESHOLD_PCT = 10.0
+DEFAULT_PARITY_TOLERANCE_PCT = 10.0
+DEFAULT_MIN_LATENCY_SAMPLES = 1
+
+RUSTKUBE_COMPILER = "rustc"
+RUSTKUBE_GIT_COMMIT = "rustkube"
+SERVER_BINARY_NAME = "rustkube-server-single"
+
+REQUIRED = "required"
+ADVISORY = "advisory"
+
+_EPS = 1e-9
+
+# (metric id, label, path under report["summary"], divisor, unit, tier,
+#  sample-count path under summary or None, ratio kind)
+COMPARE_METRICS: Tuple[Tuple[str, str, Tuple[str, ...], float, str, str, Optional[Tuple[str, ...]], str], ...] = (
+    ("core_plumbing_pss_mib", "Core plumbing PSS (excl. DNS/aux)",
+     ("memory_process", "total_plumbing_excl_dns_pss_bytes"), MIB, "MiB", REQUIRED, None, "reduction"),
+    ("core_plumbing_rss_mib", "Core plumbing RSS (excl. DNS/aux)",
+     ("memory_process", "total_plumbing_excl_dns_rss_bytes"), MIB, "MiB", REQUIRED, None, "reduction"),
+    ("control_plane_pss_mib", "Control-plane PSS",
+     ("memory_process", "by_role", "control_plane", "pss_bytes"), MIB, "MiB", REQUIRED, None, "reduction"),
+    ("api_all_p50_ms", "API latency p50 (all, excl. WATCH)",
+     ("latency", "api", "all", "p50_ms"), 1.0, "ms", REQUIRED, ("latency", "api", "all", "count"), "speedup"),
+    ("api_all_p95_ms", "API latency p95 (all, excl. WATCH)",
+     ("latency", "api", "all", "p95_ms"), 1.0, "ms", REQUIRED, ("latency", "api", "all", "count"), "speedup"),
+    ("api_all_p99_ms", "API latency p99 (all, excl. WATCH)",
+     ("latency", "api", "all", "p99_ms"), 1.0, "ms", REQUIRED, ("latency", "api", "all", "count"), "speedup"),
+    ("api_write_p50_ms", "API write latency p50 (POST/PUT/PATCH/DELETE)",
+     ("latency", "api", "writes", "p50_ms"), 1.0, "ms", REQUIRED, ("latency", "api", "writes", "count"), "speedup"),
+    ("api_write_p95_ms", "API write latency p95 (POST/PUT/PATCH/DELETE)",
+     ("latency", "api", "writes", "p95_ms"), 1.0, "ms", REQUIRED, ("latency", "api", "writes", "count"), "speedup"),
+    ("api_write_p99_ms", "API write latency p99 (POST/PUT/PATCH/DELETE)",
+     ("latency", "api", "writes", "p99_ms"), 1.0, "ms", REQUIRED, ("latency", "api", "writes", "count"), "speedup"),
+    ("api_read_p50_ms", "API read latency p50 (GET/LIST)",
+     ("latency", "api", "reads", "p50_ms"), 1.0, "ms", REQUIRED, ("latency", "api", "reads", "count"), "speedup"),
+    ("api_read_p95_ms", "API read latency p95 (GET/LIST)",
+     ("latency", "api", "reads", "p95_ms"), 1.0, "ms", REQUIRED, ("latency", "api", "reads", "count"), "speedup"),
+    ("api_read_p99_ms", "API read latency p99 (GET/LIST)",
+     ("latency", "api", "reads", "p99_ms"), 1.0, "ms", REQUIRED, ("latency", "api", "reads", "count"), "speedup"),
+    ("etcd_p50_ms", "etcd/store latency p50",
+     ("latency", "etcd", "p50_ms"), 1.0, "ms", ADVISORY, ("latency", "etcd", "count"), "speedup"),
+    ("etcd_p95_ms", "etcd/store latency p95",
+     ("latency", "etcd", "p95_ms"), 1.0, "ms", ADVISORY, ("latency", "etcd", "count"), "speedup"),
+    ("etcd_p99_ms", "etcd/store latency p99",
+     ("latency", "etcd", "p99_ms"), 1.0, "ms", ADVISORY, ("latency", "etcd", "count"), "speedup"),
+    ("idle_cpu_pct", "Idle CPU (% of 1 core)",
+     ("cpu_and_scheduling", "idle_cpu_percent_of_one_core"), 1.0, "%", ADVISORY, None, "reduction"),
+    ("wakeups_per_sec", "Wakeups / sec",
+     ("cpu_and_scheduling", "wakeups_per_sec"), 1.0, "/s", ADVISORY, None, "reduction"),
+    ("alloc_churn_kib_s", "Allocation churn",
+     ("alloc_churn", "alloc_bytes_per_sec"), KIB, "KiB/s", ADVISORY, None, "reduction"),
+)
+
+# Loaded (peak over the continuous capture) memory from `timeseries_stats`; merged
+# cluster reports carry `{}` here, so these are advisory.
+PEAK_METRICS: Tuple[Tuple[str, str, Tuple[str, ...], float, str], ...] = (
+    ("core_plumbing_pss_peak_mib", "Core plumbing PSS peak (continuous capture max)",
+     ("total_plumbing_excl_dns_pss_bytes", "max"), MIB, "MiB"),
+    ("core_plumbing_rss_peak_mib", "Core plumbing RSS peak (continuous capture max)",
+     ("total_plumbing_excl_dns_rss_bytes", "max"), MIB, "MiB"),
+)
+
+PER_POD_METRIC_ID = "per_pod_overhead_kib"
+
+
+# ---------------------------------------------------------------------------
+# Value validation (fail-closed)
+# ---------------------------------------------------------------------------
+
+
+def _get_path(obj: Any, path: Sequence[str]) -> Tuple[bool, Any]:
+    cur = obj
+    for key in path:
+        if not isinstance(cur, dict) or key not in cur:
+            return False, None
+        cur = cur[key]
+    return True, cur
+
+
+def check_number(present: bool, raw: Any) -> Tuple[Optional[float], Optional[str]]:
+    """Return (finite non-negative float, None) or (None, problem)."""
+    if not present:
+        return None, "missing"
+    if raw is None:
+        return None, "null"
+    if isinstance(raw, bool):
+        return None, "bool"
+    if not isinstance(raw, (int, float)):
+        return None, "non_numeric"
+    val = float(raw)
+    if math.isnan(val):
+        return None, "nan"
+    if math.isinf(val):
+        return None, "inf"
+    if val < 0.0:
+        return None, "negative"
+    return val, None
+
+
+def number_at(obj: Any, path: Sequence[str]) -> Tuple[Optional[float], Optional[str]]:
+    present, raw = _get_path(obj, path)
+    return check_number(present, raw)
+
+
+def count_at(obj: Any, path: Sequence[str]) -> Tuple[Optional[int], Optional[str]]:
+    val, problem = number_at(obj, path)
+    if problem is not None:
+        return None, problem
+    v = val if val is not None else 0.0
+    if v != math.floor(v):
+        return None, "non_integer"
+    return int(v), None
+
+
+# Problems that mean "corrupt data" (always FAIL) vs "absent" (SKIP for advisory).
+CORRUPT_PROBLEMS = frozenset({"bool", "non_numeric", "nan", "inf", "negative", "non_integer"})
+
+
+# ---------------------------------------------------------------------------
+# Report loading & validation
+# ---------------------------------------------------------------------------
+
+
+class InputError(Exception):
+    """Unreadable or structurally unusable input; becomes a FAIL verdict."""
+
+
+def _reject_constant(name: str) -> float:
+    # Keep NaN/Infinity literals visible to the validators instead of crashing.
+    return float(name.replace("Infinity", "inf"))
+
+
+def load_json(path: str, what: str) -> Any:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh, parse_constant=_reject_constant)
+    except FileNotFoundError:
+        raise InputError(f"{what}: file not found: {path}") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputError(f"{what}: unreadable ({type(exc).__name__})") from None
+    except json.JSONDecodeError as exc:
+        raise InputError(f"{what}: invalid JSON at line {exc.lineno} col {exc.colno}") from None
+
+
+def validate_report(report: Any, role: str, expected_target: str) -> List[str]:
+    """Structural + provenance validation of one measure.py report. Returns errors."""
+    errors: List[str] = []
+    if not isinstance(report, dict):
+        return [f"{role}: report is not a JSON object"]
+    sv = report.get("schema_version")
+    if isinstance(sv, bool) or sv != measure.SCHEMA_VERSION:
+        errors.append(
+            f"{role}: unsupported schema_version={sv!r} (baseline-harness expects {measure.SCHEMA_VERSION})"
+        )
+        return errors
+    if report.get("type") == "baseline_diff":
+        errors.append(f"{role}: is a measure.py --diff output, not a capture report")
+        return errors
+    for key in ("target", "host", "capture", "summary"):
+        if not isinstance(report.get(key), dict):
+            errors.append(f"{role}: missing object {key!r}")
+    if errors:
+        return errors
+    detected = report["target"].get("detected")
+    if detected != expected_target:
+        errors.append(f"{role}: target.detected={detected!r} (expected {expected_target!r})")
+    sc, problem = count_at(report, ("capture", "sample_count"))
+    if problem is not None:
+        errors.append(f"{role}: capture.sample_count {problem}")
+    elif sc is not None and sc < 1:
+        errors.append(f"{role}: capture.sample_count == 0 (zero-sample capture)")
+    mem = report["summary"].get("memory_process")
+    if not isinstance(mem, dict):
+        errors.append(f"{role}: summary.memory_process missing")
+    else:
+        pc, problem = count_at(mem, ("process_count",))
+        if problem is not None or not pc:
+            errors.append(f"{role}: summary.memory_process.process_count is {problem or 0} (empty capture)")
+        if "core_process_count" in mem:
+            cpc, problem = count_at(mem, ("core_process_count",))
+            if problem is not None or not cpc:
+                errors.append(
+                    f"{role}: summary.memory_process.core_process_count is {problem or 0} (only dns/aux matched)"
+                )
+        _approx, _missing, _smaps, unreliable = measure._assess_core_pss_reliability(
+            mem, report.get("processes")
+        )
+        if unreliable:
+            errors.append(
+                f"{role}: core PSS is approximate/missing (smaps_rollup incomplete); PSS comparison would not be exact"
+            )
+    invalid_nodes = report.get("invalid_merged_nodes") or []
+    if invalid_nodes:
+        errors.append(f"{role}: merged report contains {len(invalid_nodes)} invalid node report(s)")
+    for key in ("shim_accounting", "latency"):
+        if not isinstance(report["summary"].get(key), dict):
+            errors.append(f"{role}: summary.{key} missing")
+    return errors
+
+
+def node_count_of(report: Dict[str, Any]) -> Tuple[Optional[int], Optional[str]]:
+    return count_at(report, ("target", "node_count"))
+
+
+# ---------------------------------------------------------------------------
+# RustKube identity
+# ---------------------------------------------------------------------------
+
+
+def extract_server_version(obj: Any) -> Optional[Dict[str, Any]]:
+    """Accept `kubectl version -o json` ({"serverVersion": {...}}) or a raw /version body."""
+    if not isinstance(obj, dict):
+        return None
+    if "serverVersion" in obj:
+        sv = obj.get("serverVersion")
+        return sv if isinstance(sv, dict) else None
+    if "gitCommit" in obj or "compiler" in obj:
+        return obj
+    return None
+
+
+def verify_rustkube_identity(version_obj: Any) -> Dict[str, Any]:
+    sv = extract_server_version(version_obj)
+    if sv is None:
+        return {
+            "verified": False,
+            "detail": "no serverVersion in version JSON (server unreachable or wrong input)",
+            "compiler": None,
+            "git_commit": None,
+            "git_version": None,
+            "platform": None,
+        }
+    compiler = sv.get("compiler")
+    git_commit = sv.get("gitCommit")
+    ok = compiler == RUSTKUBE_COMPILER and git_commit == RUSTKUBE_GIT_COMMIT
+    detail = (
+        "serverVersion compiler == 'rustc' and gitCommit == 'rustkube'"
+        if ok
+        else f"not a RustKube apiserver: compiler={compiler!r}, gitCommit={git_commit!r}"
+    )
+    return {
+        "verified": ok,
+        "detail": detail,
+        "compiler": compiler if isinstance(compiler, str) else None,
+        "git_commit": git_commit if isinstance(git_commit, str) else None,
+        "git_version": sv.get("gitVersion") if isinstance(sv.get("gitVersion"), str) else None,
+        "platform": sv.get("platform") if isinstance(sv.get("platform"), str) else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Exit-criteria gates
+# ---------------------------------------------------------------------------
+
+
+def _gate(gid: str, criterion: str, status: str, actual: Optional[float], limit: float,
+          op: str, unit: str, detail: str) -> Dict[str, Any]:
+    return {
+        "id": gid,
+        "criterion": criterion,
+        "severity": "hard",
+        "status": status,
+        "actual": None if actual is None else round(actual, 4),
+        "limit": limit,
+        "op": op,
+        "unit": unit,
+        "detail": detail,
+    }
+
+
+def _criterion(gid: str) -> str:
+    for cid, text in EXIT_CRITERIA:
+        if cid == gid:
+            return text
+    raise KeyError(gid)
+
+
+def per_pod_overhead_bytes(report: Dict[str, Any]) -> Tuple[Optional[float], Optional[str], Dict[str, Any]]:
+    """per-pod overhead = per-pod shim PSS + runtime-daemon PSS amortized over node-local pods."""
+    shim = (report.get("summary") or {}).get("shim_accounting")
+    parts: Dict[str, Any] = {"pod_count": None, "per_pod_shim_pss_bytes": None,
+                             "per_pod_runtime_amortized_pss_bytes": None}
+    if not isinstance(shim, dict):
+        return None, "summary.shim_accounting missing", parts
+    pods, problem = count_at(shim, ("pod_count",))
+    if problem is not None:
+        return None, f"shim_accounting.pod_count {problem}", parts
+    parts["pod_count"] = pods
+    if not pods:
+        return None, "shim_accounting.pod_count == 0 (zero-sample: no pods to amortize over)", parts
+    shim_pp, problem = number_at(shim, ("per_pod_shim_pss_bytes",))
+    if problem is not None:
+        return None, f"shim_accounting.per_pod_shim_pss_bytes {problem}", parts
+    rt_pp, problem = number_at(shim, ("per_pod_runtime_amortized_pss_bytes",))
+    if problem is not None:
+        return None, f"shim_accounting.per_pod_runtime_amortized_pss_bytes {problem}", parts
+    parts["per_pod_shim_pss_bytes"] = shim_pp
+    parts["per_pod_runtime_amortized_pss_bytes"] = rt_pp
+    total = (shim_pp or 0.0) + (rt_pp or 0.0)
+    return total, None, parts
+
+
+def evaluate_exit_criteria(candidate: Dict[str, Any], min_samples: int) -> List[Dict[str, Any]]:
+    gates: List[Dict[str, Any]] = []
+
+    # 1) 3-node PSS <= 96 MiB hard gate (same field measure.py gates ADR-019 on).
+    gid = "bench_3node_pss_hard_gate"
+    nodes, nproblem = node_count_of(candidate)
+    pss, problem = number_at(candidate, ("summary", "memory_process", "total_plumbing_excl_dns_pss_bytes"))
+    if nproblem is not None or nodes != EXPECTED_NODE_COUNT:
+        gates.append(_gate(gid, _criterion(gid), "FAIL", None if pss is None else pss / MIB,
+                           PSS_3NODE_LIMIT_MIB, "<=", "MiB",
+                           f"candidate target.node_count={nodes if nproblem is None else nproblem}; "
+                           f"gate requires a {EXPECTED_NODE_COUNT}-node cluster capture"))
+    elif problem is not None:
+        gates.append(_gate(gid, _criterion(gid), "FAIL", None, PSS_3NODE_LIMIT_MIB, "<=", "MiB",
+                           f"summary.memory_process.total_plumbing_excl_dns_pss_bytes {problem}"))
+    elif not pss:
+        gates.append(_gate(gid, _criterion(gid), "FAIL", 0.0, PSS_3NODE_LIMIT_MIB, "<=", "MiB",
+                           "0-byte core PSS is an empty capture and cannot pass"))
+    else:
+        mib = (pss or 0.0) / MIB
+        ok = mib <= PSS_3NODE_LIMIT_MIB
+        gates.append(_gate(gid, _criterion(gid), "PASS" if ok else "FAIL", mib, PSS_3NODE_LIMIT_MIB,
+                           "<=", "MiB", f"{mib:.3f} MiB <= {PSS_3NODE_LIMIT_MIB:.1f} MiB"))
+
+    # 2) API p95 write <= 50 ms normal (write observations required; never all-request p95).
+    gid = "bench_api_write_p95_normal"
+    api = ((candidate.get("summary") or {}).get("latency") or {}).get("api")
+    if not isinstance(api, dict) or api.get("available") is not True:
+        gates.append(_gate(gid, _criterion(gid), "FAIL", None, API_WRITE_P95_LIMIT_MS, "<=", "ms",
+                           "API latency histogram unavailable"))
+    else:
+        cnt, cproblem = count_at(api, ("writes", "count"))
+        p95, problem = number_at(api, ("writes", "p95_ms"))
+        if cproblem is not None or (cnt or 0) < min_samples:
+            gates.append(_gate(gid, _criterion(gid), "FAIL", p95, API_WRITE_P95_LIMIT_MS, "<=", "ms",
+                               f"API write sample count {cproblem or cnt} < {min_samples} (zero-sample)"))
+        elif problem is not None:
+            gates.append(_gate(gid, _criterion(gid), "FAIL", None, API_WRITE_P95_LIMIT_MS, "<=", "ms",
+                               f"latency.api.writes.p95_ms {problem}"))
+        else:
+            v = p95 or 0.0
+            ok = v <= API_WRITE_P95_LIMIT_MS
+            gates.append(_gate(gid, _criterion(gid), "PASS" if ok else "FAIL", v, API_WRITE_P95_LIMIT_MS,
+                               "<=", "ms", f"{v:.3f} ms <= {API_WRITE_P95_LIMIT_MS:.1f} ms over {cnt} writes"))
+
+    # 3) per-pod overhead < 1 MiB (strict).
+    gid = "bench_per_pod_overhead"
+    total, problem, parts = per_pod_overhead_bytes(candidate)
+    limit_kib = PER_POD_OVERHEAD_LIMIT_BYTES / KIB
+    if problem is not None:
+        gates.append(_gate(gid, _criterion(gid), "FAIL", None, limit_kib, "<", "KiB", problem))
+    else:
+        v = total or 0.0
+        ok = v < PER_POD_OVERHEAD_LIMIT_BYTES
+        g = _gate(gid, _criterion(gid), "PASS" if ok else "FAIL", v / KIB, limit_kib, "<", "KiB",
+                  f"({parts['per_pod_shim_pss_bytes']:.1f} B shim + "
+                  f"{parts['per_pod_runtime_amortized_pss_bytes']:.1f} B runtime amortized over "
+                  f"{parts['pod_count']} pods) < {limit_kib:.0f} KiB")
+        g["components"] = parts
+        gates.append(g)
+    return gates
+
+
+# ---------------------------------------------------------------------------
+# Side-by-side metric comparison
+# ---------------------------------------------------------------------------
+
+
+def _row(mid: str, label: str, unit: str, tier: str, ratio_kind: str, threshold_pct: float) -> Dict[str, Any]:
+    return {
+        "id": mid,
+        "label": label,
+        "unit": unit,
+        "tier": tier,
+        "better": "lower",
+        "baseline_k3s": None,
+        "rustkube": None,
+        "delta": None,
+        "delta_pct": None,
+        "ratio_kind": ratio_kind,
+        "ratio_k3s_over_rustkube": None,
+        "reduction_pct": None,
+        "regression_threshold_pct": threshold_pct,
+        "status": "SKIP",
+        "detail": "",
+    }
+
+
+def _finish_row(row: Dict[str, Any], b: float, c: float, threshold_pct: float) -> None:
+    delta = c - b
+    row["baseline_k3s"] = round(b, 4)
+    row["rustkube"] = round(c, 4)
+    row["delta"] = round(delta, 4)
+    if b > 0.0:
+        row["delta_pct"] = round(delta / b * 100.0, 3)
+        row["reduction_pct"] = round(-delta / b * 100.0, 3)
+    elif c == 0.0:
+        row["delta_pct"] = 0.0
+        row["reduction_pct"] = 0.0
+    if c > 0.0:
+        row["ratio_k3s_over_rustkube"] = round(b / c, 4)
+    allowed = b * (1.0 + threshold_pct / 100.0)
+    if c > allowed + _EPS:
+        row["status"] = "FAIL"
+        row["detail"] = (
+            f"regression: rustkube {c:.4f} {row['unit']} > k3s {b:.4f} {row['unit']} "
+            f"+{threshold_pct:.1f}% (allowed {allowed:.4f})"
+        )
+    else:
+        row["status"] = "PASS"
+        row["detail"] = f"within +{threshold_pct:.1f}% of k3s baseline"
+    if c == 0.0 and b > 0.0:
+        row["detail"] += "; rustkube value is 0 (ratio unbounded)"
+
+
+def _compare_values(row: Dict[str, Any], tier: str,
+                    b: Tuple[Optional[float], Optional[str]],
+                    c: Tuple[Optional[float], Optional[str]],
+                    threshold_pct: float, warnings: List[str]) -> None:
+    (bv, bp), (cv, cp) = b, c
+    if bp is None and cp is None:
+        _finish_row(row, bv or 0.0, cv or 0.0, threshold_pct)
+        return
+    reasons = []
+    if bp is not None:
+        reasons.append(f"k3s baseline {bp}")
+    if cp is not None:
+        reasons.append(f"rustkube {cp}")
+    corrupt = (bp in CORRUPT_PROBLEMS) or (cp in CORRUPT_PROBLEMS)
+    if tier == REQUIRED or corrupt:
+        row["status"] = "FAIL"
+        row["detail"] = "required metric unusable: " + ", ".join(reasons) if tier == REQUIRED else (
+            "corrupt metric: " + ", ".join(reasons))
+    else:
+        row["status"] = "SKIP"
+        row["detail"] = "advisory metric unavailable: " + ", ".join(reasons)
+        if bp is None and cp is not None:
+            warnings.append(f"coverage: k3s baseline recorded {row['id']} but rustkube capture did not ({cp})")
+    if bv is not None:
+        row["baseline_k3s"] = round(bv, 4)
+    if cv is not None:
+        row["rustkube"] = round(cv, 4)
+
+
+def _scaled(pair: Tuple[Optional[float], Optional[str]], div: float) -> Tuple[Optional[float], Optional[str]]:
+    v, p = pair
+    return (None, p) if v is None else (v / div, None)
+
+
+def _sampled_value(report: Dict[str, Any], path: Sequence[str], count_path: Optional[Sequence[str]],
+                   min_samples: int, div: float) -> Tuple[Optional[float], Optional[str]]:
+    summary = report.get("summary") or {}
+    if count_path is not None:
+        cnt, cp = count_at(summary, count_path)
+        if cp is not None:
+            return None, f"sample count {cp}" if cp in CORRUPT_PROBLEMS else cp
+        if (cnt or 0) < min_samples:
+            # zero-sample latency is treated as corrupt (never silently comparable)
+            present, _raw = _get_path(summary, path)
+            return None, ("zero_sample" if present else "missing")
+    return _scaled(number_at(summary, path), div)
+
+
+def compare_metrics(baseline: Dict[str, Any], candidate: Dict[str, Any], threshold_pct: float,
+                    overrides: Dict[str, float], min_samples: int,
+                    warnings: List[str]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for mid, label, path, div, unit, tier, count_path, ratio_kind in COMPARE_METRICS:
+        thr = overrides.get(mid, threshold_pct)
+        row = _row(mid, label, unit, tier, ratio_kind, thr)
+        b = _sampled_value(baseline, path, count_path, min_samples, div)
+        c = _sampled_value(candidate, path, count_path, min_samples, div)
+        if b[1] == "zero_sample" or c[1] == "zero_sample":
+            # zero-sample is corrupt for required metrics, absent for advisory ones
+            if tier == ADVISORY:
+                b = (b[0], "missing" if b[1] == "zero_sample" else b[1])
+                c = (c[0], "missing" if c[1] == "zero_sample" else c[1])
+        _compare_values(row, tier, b, c, thr, warnings)
+        rows.append(row)
+
+    # Derived: per-pod overhead (required; it is an exit criterion and recorded in the baseline).
+    thr = overrides.get(PER_POD_METRIC_ID, threshold_pct)
+    row = _row(PER_POD_METRIC_ID, "Per-pod overhead (shim PSS + amortized runtime PSS)", "KiB/pod",
+               REQUIRED, "reduction", thr)
+    bt, bp, _ = per_pod_overhead_bytes(baseline)
+    ct, cp, _ = per_pod_overhead_bytes(candidate)
+    _compare_values(row, REQUIRED,
+                    (None if bt is None else bt / KIB, None if bp is None else bp),
+                    (None if ct is None else ct / KIB, None if cp is None else cp),
+                    thr, warnings)
+    rows.append(row)
+
+    # Loaded (peak) memory from continuous captures (advisory).
+    for mid, label, path, div, unit in PEAK_METRICS:
+        thr = overrides.get(mid, threshold_pct)
+        row = _row(mid, label, unit, ADVISORY, "reduction", thr)
+        b = _scaled(number_at(baseline.get("timeseries_stats") or {}, path), div)
+        c = _scaled(number_at(candidate.get("timeseries_stats") or {}, path), div)
+        _compare_values(row, ADVISORY, b, c, thr, warnings)
+        rows.append(row)
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Hardware / environment / workload parity
+# ---------------------------------------------------------------------------
+
+
+def _rel_diff_pct(a: float, b: float) -> float:
+    ref = max(abs(a), abs(b))
+    return 0.0 if ref == 0.0 else abs(a - b) / ref * 100.0
+
+
+def parity_checks(baseline: Dict[str, Any], candidate: Dict[str, Any], tolerance_pct: float
+                  ) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+    """Return (parity rows, warnings, hard errors). Hostnames are never copied."""
+    rows: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    errors: List[str] = []
+    bh = baseline.get("host") or {}
+    ch = candidate.get("host") or {}
+
+    def add(kind: str, field: str, b: Any, c: Any, ok: Optional[bool], detail: str, hard: bool = False) -> None:
+        status = "MATCH" if ok else ("UNKNOWN" if ok is None else ("MISMATCH_FATAL" if hard else "MISMATCH"))
+        rows.append({"kind": kind, "field": field, "baseline_k3s": b, "rustkube": c, "status": status,
+                     "detail": detail})
+        if ok is None:
+            warnings.append(f"{kind} parity: {field} unknown ({detail})")
+        elif not ok:
+            (errors if hard else warnings).append(f"{kind} parity: {field} mismatch ({detail})")
+
+    # Topology: node count mismatch invalidates "equivalent workload" -> hard error.
+    bn, bnp = node_count_of(baseline)
+    cn, cnp = node_count_of(candidate)
+    if bnp is not None or cnp is not None:
+        add("topology", "target.node_count", bn, cn, None, "node_count unreadable", hard=True)
+        errors.append("topology parity: target.node_count unreadable")
+    else:
+        add("topology", "target.node_count", bn, cn, bn == cn, f"k3s={bn} rustkube={cn}", hard=True)
+
+    for field in ("arch", "cgroup_version", "kernel"):
+        b, c = bh.get(field), ch.get(field)
+        if not isinstance(b, str) or not isinstance(c, str):
+            add("hardware", f"host.{field}", b if isinstance(b, str) else None,
+                c if isinstance(c, str) else None, None, "not recorded on both sides")
+        else:
+            add("hardware", f"host.{field}", b, c, b == c, f"k3s={b} rustkube={c}")
+
+    for field, unit, div in (("cpu_count", "cpus", 1.0), ("mem_total_bytes", "MiB", float(MIB))):
+        b, bp = number_at(bh, (field,))
+        c, cp = number_at(ch, (field,))
+        if bp is not None or cp is not None:
+            add("hardware", f"host.{field}", None if b is None else b / div, None if c is None else c / div,
+                None, f"k3s {bp or 'ok'}, rustkube {cp or 'ok'}")
+            continue
+        bv, cv = (b or 0.0) / div, (c or 0.0) / div
+        d = _rel_diff_pct(bv, cv)
+        add("hardware", f"host.{field}", round(bv, 3), round(cv, 3), d <= tolerance_pct,
+            f"k3s={bv:.0f} {unit} rustkube={cv:.0f} {unit} ({d:.1f}% apart, tolerance {tolerance_pct:.1f}%)")
+
+    # Workload parity: node-local pod count and API request throughput.
+    b, bp = number_at(baseline, ("summary", "shim_accounting", "pod_count"))
+    c, cp = number_at(candidate, ("summary", "shim_accounting", "pod_count"))
+    if bp is not None or cp is not None:
+        add("workload", "shim_accounting.pod_count", b, c, None, f"k3s {bp or 'ok'}, rustkube {cp or 'ok'}")
+    else:
+        d = _rel_diff_pct(b or 0.0, c or 0.0)
+        add("workload", "shim_accounting.pod_count", b, c, d <= tolerance_pct,
+            f"k3s={b:.0f} rustkube={c:.0f} pods ({d:.1f}% apart)")
+
+    b, bp = number_at(baseline, ("summary", "latency", "api", "all", "rate_per_sec"))
+    c, cp = number_at(candidate, ("summary", "latency", "api", "all", "rate_per_sec"))
+    if bp is not None or cp is not None:
+        add("workload", "latency.api.all.rate_per_sec", b, c, None, f"k3s {bp or 'ok'}, rustkube {cp or 'ok'}")
+    else:
+        d = _rel_diff_pct(b or 0.0, c or 0.0)
+        add("workload", "latency.api.all.rate_per_sec", b, c, d <= tolerance_pct,
+            f"k3s={b:.3f} rustkube={c:.3f} req/s ({d:.1f}% apart)")
+
+    b, bp = number_at(baseline, ("capture", "duration_actual_sec"))
+    c, cp = number_at(candidate, ("capture", "duration_actual_sec"))
+    if bp is None and cp is None:
+        d = _rel_diff_pct(b or 0.0, c or 0.0)
+        add("environment", "capture.duration_actual_sec", b, c, d <= tolerance_pct,
+            f"k3s={b:.0f}s rustkube={c:.0f}s capture window ({d:.1f}% apart)")
+    else:
+        add("environment", "capture.duration_actual_sec", b, c, None, f"k3s {bp or 'ok'}, rustkube {cp or 'ok'}")
+
+    for field in ("harness_version", "mode"):
+        b, c = baseline.get(field), candidate.get(field)
+        add("environment", field, b, c, b == c, f"k3s={b} rustkube={c}")
+
+    for role, rep in (("k3s baseline", baseline), ("rustkube", candidate)):
+        if (rep.get("capture") or {}).get("interrupted") is True:
+            warnings.append(f"environment: {role} capture was interrupted before its requested duration")
+        win = (((rep.get("summary") or {}).get("latency") or {}).get("api") or {}).get("window")
+        if win == "cumulative_fallback":
+            warnings.append(f"environment: {role} API latency fell back to cumulative counters (idle window)")
+    bver = (baseline.get("target") or {}).get("version")
+    if not (isinstance(bver, str) and "k3s" in bver):
+        warnings.append(f"environment: k3s baseline target.version={bver!r} does not name a k3s build")
+    return rows, warnings, errors
+
+
+def throughput_summary(baseline: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for fam in ("all", "writes", "reads"):
+        b, bp = number_at(baseline, ("summary", "latency", "api", fam, "rate_per_sec"))
+        c, cp = number_at(candidate, ("summary", "latency", "api", fam, "rate_per_sec"))
+        out[f"api_{fam}_rate_per_sec"] = {
+            "baseline_k3s": b,
+            "rustkube": c,
+            "ratio_rustkube_over_k3s": round(c / b, 4) if (b and c is not None and bp is None and cp is None) else None,
+        }
+    for role, rep in (("baseline_k3s", baseline), ("rustkube", candidate)):
+        v, _p = number_at(rep, ("summary", "latency", "api", "error_5xx_count"))
+        out.setdefault("api_error_5xx_count", {})[role] = v
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Live mode (a): shipped release binary + kubeconfig
+# ---------------------------------------------------------------------------
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _run(cmd: Sequence[str], timeout: float) -> Tuple[int, str, str]:
+    try:
+        proc = subprocess.run(list(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout, check=False)
+    except FileNotFoundError:
+        return 127, "", "executable not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout:.0f}s"
+    return proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+
+
+def inspect_release_binary(bin_dir: str) -> Tuple[Dict[str, Any], List[str]]:
+    errors: List[str] = []
+    path = pathlib.Path(bin_dir) / SERVER_BINARY_NAME
+    info: Dict[str, Any] = {"name": SERVER_BINARY_NAME, "sha256": None, "version_output": None}
+    if not path.is_file() or not os.access(path, os.X_OK):
+        errors.append(f"--bin-dir does not contain an executable {SERVER_BINARY_NAME}")
+        return info, errors
+    info["sha256"] = sha256_file(path)
+    rc, out, _err = _run([str(path), "--version"], timeout=15.0)
+    if rc != 0:
+        errors.append(f"{SERVER_BINARY_NAME} --version exited {rc}")
+    else:
+        info["version_output"] = out.strip().splitlines()[0][:200] if out.strip() else ""
+    return info, errors
+
+
+def kubectl_server_version(kubectl: str, kubeconfig: str) -> Tuple[Optional[Any], Optional[str]]:
+    rc, out, _err = _run([kubectl, "--kubeconfig", kubeconfig, "version", "-o", "json",
+                          "--request-timeout=15s"], timeout=30.0)
+    # kubectl exits non-zero when the server is unreachable but still prints clientVersion.
+    try:
+        obj = json.loads(out) if out.strip() else None
+    except json.JSONDecodeError:
+        obj = None
+    if obj is None:
+        return None, f"kubectl version exited {rc} without JSON output"
+    return obj, None
+
+
+def run_live_capture(args: argparse.Namespace, out_path: pathlib.Path) -> Optional[str]:
+    cmd: List[str] = [
+        sys.executable, str(args.measure_py),
+        "--target", "rustkube",
+        "--node-role", "cluster" if args.expected_nodes >= 3 else "single",
+        "--cluster-nodes", str(args.expected_nodes),
+        "--kubeconfig", args.kubeconfig,
+        "--duration", args.duration,
+        "--interval", args.interval,
+        "--no-samples-file",
+        "-o", str(out_path),
+    ]
+    for extra in args.measure_arg or []:
+        cmd.append(extra)
+    timeout = max(60.0, measure.parse_duration(args.duration) + 600.0)
+    rc, _out, _err = _run(cmd, timeout=timeout)
+    if rc != 0:
+        return f"measure.py capture exited {rc}"
+    if not out_path.is_file():
+        return "measure.py capture produced no report"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Redaction & JSON output
+# ---------------------------------------------------------------------------
+
+
+def _hostnames(*reports: Any) -> List[str]:
+    names: List[str] = []
+    for rep in reports:
+        if not isinstance(rep, dict):
+            continue
+        host = rep.get("host")
+        hn = host.get("hostname") if isinstance(host, dict) else None
+        if isinstance(hn, str):
+            names.extend(x for x in hn.split(",") if x and x != "?")
+        for n in rep.get("merged_nodes") or []:
+            if isinstance(n, str) and n:
+                names.append(n)
+        for n in rep.get("invalid_merged_nodes") or []:
+            if isinstance(n, str) and n:
+                names.append(n)
+    # longest first so substrings never leave a partial name behind
+    return sorted(set(names), key=len, reverse=True)
+
+
+def redact(obj: Any, names: Sequence[str], secrets: Sequence[str] = ()) -> Any:
+    if isinstance(obj, dict):
+        return {k: redact(v, names, secrets) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact(v, names, secrets) for v in obj]
+    if isinstance(obj, str):
+        s = obj
+        for sec in secrets:
+            if sec:
+                s = s.replace(sec, "<redacted>")
+        for n in names:
+            s = re.sub(re.escape(n), "<redacted-host>", s)
+        return s
+    if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
+        return None
+    return obj
+
+
+def write_report(path: pathlib.Path, report: Dict[str, Any]) -> None:
+    """Atomic strict-JSON write (NaN/Infinity can never reach the artifact)."""
+    payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def harness_side_by_side(baseline: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
+    """Embed measure.diff_reports (the Phase-0 harness diff) minus host identity."""
+    try:
+        diff = measure.diff_reports(baseline, candidate, allow_skips=False)
+    except Exception as exc:  # harness raised on malformed input: record, verdict already FAIL-able
+        return {"error": f"measure.diff_reports failed: {type(exc).__name__}"}
+    for side in ("base", "candidate"):
+        if isinstance(diff.get(side), dict):
+            diff[side].pop("host", None)
+    return {
+        "metrics": diff.get("metrics"),
+        "budget_gates": diff.get("budget_gates"),
+        "base": diff.get("base"),
+        "candidate": diff.get("candidate"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main comparison
+# ---------------------------------------------------------------------------
+
+
+def compare(baseline: Any, candidate: Any, identity: Dict[str, Any], *,
+            threshold_pct: float = DEFAULT_REGRESSION_THRESHOLD_PCT,
+            overrides: Optional[Dict[str, float]] = None,
+            tolerance_pct: float = DEFAULT_PARITY_TOLERANCE_PCT,
+            min_samples: int = DEFAULT_MIN_LATENCY_SAMPLES,
+            fail_on_parity_warnings: bool = False,
+            mode: str = "report",
+            binary: Optional[Dict[str, Any]] = None,
+            extra_errors: Sequence[str] = ()) -> Dict[str, Any]:
+    errors: List[str] = list(extra_errors)
+    warnings: List[str] = []
+    errors.extend(validate_report(baseline, "k3s baseline", "k3s"))
+    errors.extend(validate_report(candidate, "rustkube", "rustkube"))
+    if not identity.get("verified"):
+        errors.append(f"rustkube identity unverified: {identity.get('detail')}")
+
+    structural_ok = isinstance(baseline, dict) and isinstance(candidate, dict) and all(
+        isinstance(r.get(k), dict) for r in (baseline, candidate) for k in ("target", "host", "capture", "summary")
+    )
+
+    gates: List[Dict[str, Any]] = []
+    metrics: List[Dict[str, Any]] = []
+    parity: List[Dict[str, Any]] = []
+    throughput: Dict[str, Any] = {}
+    side_by_side: Dict[str, Any] = {}
+    if structural_ok:
+        gates = evaluate_exit_criteria(candidate, min_samples)
+        metrics = compare_metrics(baseline, candidate, threshold_pct, overrides or {}, min_samples, warnings)
+        parity, pwarn, perr = parity_checks(baseline, candidate, tolerance_pct)
+        warnings.extend(pwarn)
+        errors.extend(perr)
+        throughput = throughput_summary(baseline, candidate)
+        side_by_side = harness_side_by_side(baseline, candidate)
+    else:
+        gates = [_gate(gid, text, "FAIL", None, 0.0, "n/a", "", "inputs unusable; see errors")
+                 for gid, text in EXIT_CRITERIA]
+
+    failed_gates = [g["id"] for g in gates if g["status"] != "PASS"]
+    failed_metrics = [m["id"] for m in metrics if m["status"] == "FAIL"]
+    if fail_on_parity_warnings and warnings:
+        errors.append(f"--fail-on-parity-warnings: {len(warnings)} parity warning(s)")
+    passed = not errors and not failed_gates and not failed_metrics and len(gates) == len(EXIT_CRITERIA)
+
+    report: Dict[str, Any] = {
+        "schema_version": COMPARISON_SCHEMA_VERSION,
+        "type": COMPARISON_TYPE,
+        "graph_node": GRAPH_NODE_ID,
+        "generated_at_utc": measure.utc_now_iso(),
+        "verdict": "PASS" if passed else "FAIL",
+        "mode": mode,
+        "harness": {
+            "baseline_schema_version": measure.SCHEMA_VERSION,
+            "harness_version": measure.HARNESS_VERSION,
+        },
+        "baseline_k3s": _provenance(baseline),
+        "rustkube": dict(_provenance(candidate), identity=identity, binary=binary),
+        "settings": {
+            "regression_threshold_pct": threshold_pct,
+            "metric_threshold_overrides": dict(sorted((overrides or {}).items())),
+            "parity_tolerance_pct": tolerance_pct,
+            "min_latency_samples": min_samples,
+            "fail_on_parity_warnings": fail_on_parity_warnings,
+        },
+        "exit_criteria": gates,
+        "metrics": metrics,
+        "throughput": throughput,
+        "parity": parity,
+        "harness_side_by_side": side_by_side,
+        "summary": {
+            "failed_exit_criteria": failed_gates,
+            "failed_metrics": failed_metrics,
+            "error_count": len(errors),
+            "warning_count": len(warnings),
+        },
+        "errors": errors,
+        "warnings": warnings,
+    }
+    return redact(report, _hostnames(baseline, candidate))
+
+
+def _provenance(rep: Any) -> Dict[str, Any]:
+    if not isinstance(rep, dict):
+        return {}
+    t = rep.get("target") if isinstance(rep.get("target"), dict) else {}
+    c = rep.get("capture") if isinstance(rep.get("capture"), dict) else {}
+    return {
+        "detected": t.get("detected"),
+        "version": t.get("version"),
+        "node_count": t.get("node_count"),
+        "node_role": t.get("node_role"),
+        "mode": rep.get("mode"),
+        "captured_at_utc": rep.get("captured_at_utc"),
+        "capture_duration_actual_sec": c.get("duration_actual_sec"),
+        "capture_sample_count": c.get("sample_count"),
+    }
+
+
+def format_text(report: Dict[str, Any]) -> str:
+    lines = [f"test-bench-vs-k3s-baseline: {report['verdict']} (mode={report['mode']})"]
+    for g in report["exit_criteria"]:
+        lines.append(f"  [{g['status']}] {g['criterion']}: {g['detail']}")
+    for m in report["metrics"]:
+        ratio = m["ratio_k3s_over_rustkube"]
+        lines.append(
+            f"  [{m['status']}] {m['id']}: k3s={m['baseline_k3s']} rustkube={m['rustkube']} {m['unit']}"
+            + (f" ({ratio}x {m['ratio_kind']})" if ratio is not None else "")
+        )
+    for e in report["errors"]:
+        lines.append(f"  ERROR: {e}")
+    for w in report["warnings"]:
+        lines.append(f"  WARN: {w}")
+    return "\n".join(lines) + "\n"
+
+
+def _parse_override(spec: str) -> Tuple[str, float]:
+    if "=" not in spec:
+        raise argparse.ArgumentTypeError("expected METRIC_ID=PCT")
+    mid, pct = spec.split("=", 1)
+    known = {m[0] for m in COMPARE_METRICS} | {m[0] for m in PEAK_METRICS} | {PER_POD_METRIC_ID}
+    if mid not in known:
+        raise argparse.ArgumentTypeError(f"unknown metric id {mid!r}")
+    return mid, _nonneg_float(pct)
+
+
+def _nonneg_float(s: str) -> float:
+    try:
+        v = float(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {s!r}") from None
+    if math.isnan(v) or math.isinf(v) or v < 0.0:
+        raise argparse.ArgumentTypeError(f"must be finite and >= 0: {s!r}")
+    return v
+
+
+def _pos_int(s: str) -> int:
+    try:
+        v = int(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {s!r}") from None
+    if v < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return v
+
+
+def build_parser() -> argparse.ArgumentParser:
+    # Never derive help text from __doc__: `python3 -OO` strips docstrings.
+    p = argparse.ArgumentParser(prog="compare_baseline.py", description=DESCRIPTION)
+    p.add_argument("--baseline-report", required=True,
+                   help="Recorded K3s baseline report (tools/baseline-harness schema_version 1).")
+    src = p.add_argument_group("RustKube source (choose report mode OR live mode)")
+    src.add_argument("--rustkube-report", help="Already-captured RustKube measure.py report.")
+    src.add_argument("--rustkube-node-report", action="append", default=[],
+                     help="Per-node RustKube report; repeat per node, merged via measure.merge_node_reports.")
+    src.add_argument("--server-version-json",
+                     help="Report mode: `kubectl version -o json` output or raw /version body of the RustKube server.")
+    src.add_argument("--bin-dir", help="Live mode: directory containing the shipped release rustkube-server-single.")
+    src.add_argument("--kubeconfig", help="Live mode: kubeconfig for the running RustKube cluster.")
+    src.add_argument("--kubectl", default=None, help="Live mode: kubectl binary (default: PATH, then --bin-dir).")
+    src.add_argument("--measure-py", type=pathlib.Path, default=DEFAULT_MEASURE_PY,
+                     help="Live mode: baseline-harness measure.py to run (default: the in-repo harness).")
+    src.add_argument("--measure-arg", action="append", default=[],
+                     help="Live mode: extra token forwarded to measure.py (e.g. --metrics-url=...); never echoed.")
+    src.add_argument("--duration", default="0", help="Live mode: measure.py --duration (default single-shot).")
+    src.add_argument("--interval", default="60s", help="Live mode: measure.py --interval.")
+    p.add_argument("--expected-nodes", type=_pos_int, default=EXPECTED_NODE_COUNT,
+                   help="Live mode: --cluster-nodes passed to measure.py (gate requires 3).")
+    p.add_argument("--regression-threshold-pct", type=_nonneg_float, default=DEFAULT_REGRESSION_THRESHOLD_PCT,
+                   help="Max allowed RustKube regression vs K3s per metric (default 10%%).")
+    p.add_argument("--metric-threshold", action="append", default=[], type=_parse_override,
+                   help="Per-metric override METRIC_ID=PCT.")
+    p.add_argument("--parity-tolerance-pct", type=_nonneg_float, default=DEFAULT_PARITY_TOLERANCE_PCT,
+                   help="Hardware/workload parity tolerance before warning (default 10%%).")
+    p.add_argument("--min-latency-samples", type=_pos_int, default=DEFAULT_MIN_LATENCY_SAMPLES,
+                   help="Minimum histogram observations per latency family (default 1).")
+    p.add_argument("--fail-on-parity-warnings", action="store_true",
+                   help="Treat any hardware/environment/workload parity warning as FAIL.")
+    p.add_argument("--allow-duplicate-nodes", action="store_true",
+                   help="Forwarded to measure.merge_node_reports for --rustkube-node-report.")
+    p.add_argument("--report-out", help="Write the JSON comparison report here.")
+    p.add_argument("--quiet", action="store_true", help="Do not print the text summary.")
+    return p
+
+
+def _secret_tokens(args: argparse.Namespace) -> List[str]:
+    """Values that must never surface in output (URLs, token/cert paths, kubeconfig path)."""
+    out: List[str] = []
+    for tok in list(args.measure_arg or []) + ([args.kubeconfig] if args.kubeconfig else []):
+        val = tok.split("=", 1)[1] if (tok.startswith("--") and "=" in tok) else tok
+        if not val.startswith("--") and len(val) >= 8:
+            out.append(val)
+    return sorted(set(out), key=len, reverse=True)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    report_mode = bool(args.rustkube_report or args.rustkube_node_report)
+    live_mode = bool(args.bin_dir or args.kubeconfig)
+    if report_mode and live_mode:
+        parser.error("choose report mode (--rustkube-report/--rustkube-node-report) OR live mode "
+                     "(--bin-dir/--kubeconfig), not both")
+    if not report_mode and not live_mode:
+        parser.error("no RustKube source: pass --rustkube-report, --rustkube-node-report, or --bin-dir + --kubeconfig")
+    if args.rustkube_report and args.rustkube_node_report:
+        parser.error("--rustkube-report and --rustkube-node-report are mutually exclusive")
+    if live_mode and not (args.bin_dir and args.kubeconfig):
+        parser.error("live mode needs both --bin-dir and --kubeconfig")
+    if report_mode and not args.server_version_json:
+        parser.error("report mode needs --server-version-json (RustKube identity proof)")
+
+    errors: List[str] = []
+    baseline: Any = None
+    candidate: Any = None
+    identity: Dict[str, Any] = verify_rustkube_identity(None)
+    binary: Optional[Dict[str, Any]] = None
+    try:
+        baseline = load_json(args.baseline_report, "--baseline-report")
+    except InputError as exc:
+        errors.append(str(exc))
+
+    if report_mode:
+        try:
+            identity = verify_rustkube_identity(load_json(args.server_version_json, "--server-version-json"))
+        except InputError as exc:
+            errors.append(str(exc))
+        if args.rustkube_report:
+            try:
+                candidate = load_json(args.rustkube_report, "--rustkube-report")
+            except InputError as exc:
+                errors.append(str(exc))
+        else:
+            nodes: List[Any] = []
+            for i, path in enumerate(args.rustkube_node_report):
+                try:
+                    nodes.append(load_json(path, f"--rustkube-node-report[{i}]"))
+                except InputError as exc:
+                    errors.append(str(exc))
+            if not errors:
+                try:
+                    candidate = measure.merge_node_reports(
+                        nodes, allow_duplicate_nodes=args.allow_duplicate_nodes, allow_skips=False)
+                except (ValueError, KeyError, TypeError) as exc:
+                    errors.append(f"measure.merge_node_reports rejected node reports: {type(exc).__name__}: "
+                                  f"{str(exc)[:200]}")
+                    candidate = None
+    else:
+        binary, berr = inspect_release_binary(args.bin_dir)
+        errors.extend(berr)
+        shipped_kubectl = pathlib.Path(args.bin_dir) / "kubectl"
+        kubectl = args.kubectl or (
+            str(shipped_kubectl) if os.access(shipped_kubectl, os.X_OK) else (shutil.which("kubectl") or "kubectl"))
+        if not os.path.isfile(args.kubeconfig):
+            errors.append("--kubeconfig: file not found")
+        else:
+            vobj, verr = kubectl_server_version(kubectl, args.kubeconfig)
+            if verr:
+                errors.append(verr)
+            identity = verify_rustkube_identity(vobj)
+        # Never benchmark something that is not a verified RustKube release binary.
+        if not errors and identity.get("verified"):
+            with tempfile.TemporaryDirectory(prefix="rk-bench-") as tmp:
+                out = pathlib.Path(tmp) / "rustkube-capture.json"
+                cerr = run_live_capture(args, out)
+                if cerr:
+                    errors.append(cerr)
+                else:
+                    try:
+                        candidate = load_json(str(out), "measure.py capture")
+                    except InputError as exc:
+                        errors.append(str(exc))
+
+    report = compare(
+        baseline, candidate, identity,
+        threshold_pct=args.regression_threshold_pct,
+        overrides=dict(args.metric_threshold),
+        tolerance_pct=args.parity_tolerance_pct,
+        min_samples=args.min_latency_samples,
+        fail_on_parity_warnings=args.fail_on_parity_warnings,
+        mode="report" if report_mode else "live",
+        binary=binary,
+        extra_errors=errors,
+    )
+    report = redact(report, [], secrets=_secret_tokens(args))
+    if args.report_out:
+        write_report(pathlib.Path(args.report_out), report)
+    if not args.quiet:
+        sys.stdout.write(format_text(report))
+    return 0 if report["verdict"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
