@@ -20,6 +20,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -36,6 +37,14 @@ pub const INITIAL_EVENTS_END: &str = "k8s.io/initial-events-end";
 
 /// Upstream `410 Expired` watch message.
 pub const WATCH_TOO_OLD: &str = "The resourceVersion for the provided watch is too old.";
+
+/// Wait-until-fresh timeout for WatchList (`sendInitialEvents=true`) requests
+/// whose `resourceVersion` is ahead of the store (upstream
+/// `cacher/watch_cache.go` `blockTimeout = 3 * time.Second`).
+pub(crate) const WATCH_FRESH_WAIT: Duration = Duration::from_secs(3);
+/// Poll interval while waiting for an unrelated store write to advance the
+/// global revision to a future WatchList `resourceVersion`.
+const WATCH_FRESH_POLL: Duration = Duration::from_millis(50);
 
 /// Watch request parameters.
 #[derive(Clone, Debug, Default)]
@@ -76,6 +85,7 @@ pub enum WatchItem<K> {
 pub struct KindWatch<K, W> {
     cursor: Option<W>,
     dual: Option<Box<DualWatch<W>>>,
+    wait_fresh: Option<Box<WaitFresh<W>>>,
     sel: Selectors,
     allow_bookmarks: bool,
     hide_initial_end: bool,
@@ -83,6 +93,10 @@ pub struct KindWatch<K, W> {
     initial_done: bool,
     pending_error: Option<Box<Status>>,
     last_rev: Revision,
+    /// Minimum revision floor for live events: live events with `rev <= min_rev`
+    /// are suppressed (and progress bookmarks are withheld until `last_rev >=
+    /// min_rev`), supporting watches established from a future `resourceVersion`.
+    min_rev: Revision,
     /// Some, not all, transitions of a live dual revision were delivered:
     /// a progress bookmark now would trail an already-delivered event.
     rev_open: bool,
@@ -92,10 +106,176 @@ pub struct KindWatch<K, W> {
 impl<K, W> core::fmt::Debug for KindWatch<K, W> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KindWatch")
-            .field("open", &(self.cursor.is_some() || self.dual.is_some()))
+            .field(
+                "open",
+                &(self.cursor.is_some() || self.dual.is_some() || self.wait_fresh.is_some()),
+            )
             .field("last_rev", &self.last_rev)
             .finish_non_exhaustive()
     }
+}
+
+/// WatchList cursor opened once the store catches up to a future target RV.
+pub(crate) enum WatchListOpened<W> {
+    Single(W),
+    Dual(Box<DualWatch<W>>),
+}
+
+/// Store callbacks driving [`WaitFresh`] without exposing `S` in `KindWatch<K, W>`.
+pub(crate) trait FreshOpener<W>: Send + Sync {
+    fn current_revision(&self) -> Revision;
+    fn subscribe_wake(&self, from: Revision) -> Result<W, StoreError>;
+    fn open_watch_list(&self) -> Result<WatchListOpened<W>, StoreError>;
+}
+
+/// Asynchronous wait-until-fresh state for a `sendInitialEvents=true` WatchList
+/// whose `resourceVersion` is ahead of the store (upstream
+/// `cacher.waitUntilWatchCacheFreshAndForceAllEvents`).
+pub(crate) struct WaitFresh<W> {
+    target: Revision,
+    deadline: tokio::time::Instant,
+    opener: Box<dyn FreshOpener<W>>,
+    wake: Option<W>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<W: WatchCursor> WaitFresh<W> {
+    pub(crate) fn new(target: Revision, opener: Box<dyn FreshOpener<W>>, wait: Duration) -> Self {
+        let head = opener.current_revision();
+        let wake = opener.subscribe_wake(head).ok();
+        Self {
+            target,
+            deadline: tokio::time::Instant::now() + wait,
+            opener,
+            wake,
+            sleep: None,
+        }
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<WatchListOpened<W>, Box<Status>>> {
+        loop {
+            let cur = self.opener.current_revision();
+            if cur >= self.target {
+                self.wake = None;
+                self.sleep = None;
+                return Poll::Ready(self.opener.open_watch_list().map_err(|e| error_status(&e)));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= self.deadline {
+                self.wake = None;
+                self.sleep = None;
+                return Poll::Ready(Err(Box::new(
+                    ApiError::too_large_resource_version(self.target.get(), cur.get())
+                        .into_status(),
+                )));
+            }
+            if let Some(wake) = self.wake.as_mut() {
+                match wake.poll_event(cx) {
+                    Poll::Ready(Ok(_)) => continue,
+                    Poll::Ready(Err(_)) => {
+                        let cur = self.opener.current_revision();
+                        if cur >= self.target {
+                            continue;
+                        }
+                        self.wake = self.opener.subscribe_wake(cur).ok();
+                        continue;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let next = self.deadline.min(now + WATCH_FRESH_POLL);
+                let sleep = self
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(next)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    let cur = self.opener.current_revision();
+                    if cur >= self.target {
+                        continue;
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= self.deadline {
+                        continue;
+                    }
+                    let next = self.deadline.min(now + WATCH_FRESH_POLL);
+                    sleep.as_mut().reset(next);
+                    if sleep.as_mut().poll(cx).is_ready() {
+                        continue;
+                    }
+                }
+            }
+            return Poll::Pending;
+        }
+    }
+}
+
+struct StoreWatchOpener<S> {
+    store: Arc<S>,
+    prefix: String,
+    legacy_prefix: Option<String>,
+}
+
+impl<S: KvStore> FreshOpener<S::Watch> for StoreWatchOpener<S> {
+    fn current_revision(&self) -> Revision {
+        self.store.current_revision()
+    }
+
+    fn subscribe_wake(&self, from: Revision) -> Result<S::Watch, StoreError> {
+        match self.legacy_prefix.as_deref() {
+            Some(legacy) => self
+                .store
+                .subscribe_prefixes(&[self.prefix.as_bytes(), legacy.as_bytes()], from),
+            None => self.store.subscribe(self.prefix.as_bytes(), from),
+        }
+    }
+
+    fn open_watch_list(&self) -> Result<WatchListOpened<S::Watch>, StoreError> {
+        match self.legacy_prefix.as_deref() {
+            Some(legacy) => {
+                let cursor = self
+                    .store
+                    .watch_list_prefixes(&[self.prefix.as_bytes(), legacy.as_bytes()])?;
+                let reader = Box::new(StoreReader(Arc::clone(&self.store)));
+                Ok(WatchListOpened::Dual(Box::new(DualWatch::new(
+                    cursor,
+                    self.prefix.clone(),
+                    legacy.to_owned(),
+                    reader,
+                    true,
+                    Revision(0),
+                ))))
+            }
+            None => self
+                .store
+                .watch_list(self.prefix.as_bytes())
+                .map(WatchListOpened::Single),
+        }
+    }
+}
+
+/// Subscribes for live events after `requested`, falling back to the store's
+/// current revision when `requested` is in the future so the watch stays open
+/// until the store reaches `requested` (matching upstream `cacher.Watch`).
+pub(crate) fn subscribe_from_or_future<W>(
+    current_rev: impl Fn() -> Revision,
+    sub: impl Fn(Revision) -> Result<W, StoreError>,
+    requested: Revision,
+) -> Result<(W, Revision), StoreError> {
+    for attempt in 0..3 {
+        let head = current_rev();
+        let from = if requested > head { head } else { requested };
+        match sub(from) {
+            Ok(c) => return Ok((c, from)),
+            Err(StoreError::Compacted { .. }) if from < requested && attempt + 1 < 3 => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let head = current_rev();
+    let from = if requested > head { head } else { requested };
+    sub(from).map(|c| (c, from))
 }
 
 /// Logical step produced by [`DualWatch`] across a primary prefix and its
@@ -235,7 +415,7 @@ fn same_version(a: Option<&KvEntry>, b: Option<&KvEntry>) -> bool {
 /// * **WatchList.** The snapshot streams in key order: legacy entries are
 ///   buffered (`O(L)`) and merged in key order with the primary entries,
 ///   shadowed duplicates dropped, then the `initial-events-end` bookmark.
-struct DualWatch<W> {
+pub(crate) struct DualWatch<W> {
     cursor: W,
     primary_prefix: String,
     legacy_prefix: String,
@@ -251,6 +431,8 @@ struct DualWatch<W> {
     /// the open revision is resolved.
     carry: Option<(WatchEvent, bool)>,
     ready: VecDeque<DualStep>,
+    /// Skip live revisions `<= min_rev` without buffering or companion reads.
+    min_rev: Revision,
 }
 
 impl<W: WatchCursor> DualWatch<W> {
@@ -260,6 +442,7 @@ impl<W: WatchCursor> DualWatch<W> {
         legacy_prefix: String,
         reader: Box<dyn PointRead>,
         watch_list: bool,
+        min_rev: Revision,
     ) -> Self {
         Self {
             cursor,
@@ -272,6 +455,7 @@ impl<W: WatchCursor> DualWatch<W> {
             closing: None,
             carry: None,
             ready: VecDeque::new(),
+            min_rev,
         }
     }
 
@@ -427,8 +611,38 @@ impl<W: WatchCursor> DualWatch<W> {
     /// One live cursor event; `more`: the cursor has more events of its revision.
     fn on_live(&mut self, ev: WatchEvent, more: bool) {
         let rev = ev.rev();
-        let boundary = matches!(ev, WatchEvent::Bookmark { .. })
-            || self.open.as_ref().is_some_and(|o| o.rev != rev);
+        if let WatchEvent::Bookmark {
+            rev,
+            initial_events_end,
+        } = ev
+        {
+            if self.open.is_some() {
+                self.close_open();
+                self.carry = Some((
+                    WatchEvent::Bookmark {
+                        rev,
+                        initial_events_end,
+                    },
+                    more,
+                ));
+                return;
+            }
+            if !initial_events_end && rev < self.min_rev {
+                return;
+            }
+            self.ready.push_back(DualStep::Bookmark {
+                rev,
+                initial_events_end,
+            });
+            return;
+        }
+        if rev <= self.min_rev {
+            if !more {
+                self.ready.push_back(DualStep::Progress(rev));
+            }
+            return;
+        }
+        let boundary = self.open.as_ref().is_some_and(|o| o.rev != rev);
         if boundary && self.open.is_some() {
             // The cursor moved past the open revision without saying so:
             // resolve it first, then come back for `ev`.
@@ -437,16 +651,7 @@ impl<W: WatchCursor> DualWatch<W> {
             return;
         }
         let (key, pre, post) = match ev {
-            WatchEvent::Bookmark {
-                rev,
-                initial_events_end,
-            } => {
-                self.ready.push_back(DualStep::Bookmark {
-                    rev,
-                    initial_events_end,
-                });
-                return;
-            }
+            WatchEvent::Bookmark { .. } => return,
             WatchEvent::Added { entry } => (entry.key.clone(), None, Some(entry)),
             WatchEvent::Modified { entry, prev } => (entry.key.clone(), Some(prev), Some(entry)),
             WatchEvent::Deleted { prev, .. } => (prev.key.clone(), Some(prev), None),
@@ -575,16 +780,19 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         p: &WatchParams,
         hide_initial_end: bool,
         start: Option<Revision>,
+        min_rev: Revision,
     ) -> Self {
         Self {
             cursor,
             dual: None,
+            wait_fresh: None,
             sel,
             allow_bookmarks: p.allow_bookmarks,
             hide_initial_end,
             initial_done: start.is_some(),
             pending_error: None,
             last_rev: start.unwrap_or(Revision(0)),
+            min_rev,
             rev_open: false,
             _kind: PhantomData,
         }
@@ -596,16 +804,36 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         p: &WatchParams,
         hide_initial_end: bool,
         start: Option<Revision>,
+        min_rev: Revision,
     ) -> Self {
         Self {
             cursor: None,
             dual: Some(Box::new(dual)),
+            wait_fresh: None,
             sel,
             allow_bookmarks: p.allow_bookmarks,
             hide_initial_end,
             initial_done: start.is_some(),
             pending_error: None,
             last_rev: start.unwrap_or(Revision(0)),
+            min_rev,
+            rev_open: false,
+            _kind: PhantomData,
+        }
+    }
+
+    fn waiting_fresh(wait: WaitFresh<W>, sel: Selectors, p: &WatchParams) -> Self {
+        Self {
+            cursor: None,
+            dual: None,
+            wait_fresh: Some(Box::new(wait)),
+            sel,
+            allow_bookmarks: p.allow_bookmarks,
+            hide_initial_end: !p.allow_bookmarks,
+            initial_done: false,
+            pending_error: None,
+            last_rev: Revision(0),
+            min_rev: Revision(0),
             rev_open: false,
             _kind: PhantomData,
         }
@@ -615,12 +843,14 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         Self {
             cursor: None,
             dual: None,
+            wait_fresh: None,
             sel: Selectors::default(),
             allow_bookmarks: false,
             hide_initial_end: false,
             initial_done: false,
             pending_error: Some(e),
             last_rev: start,
+            min_rev: Revision(0),
             rev_open: false,
             _kind: PhantomData,
         }
@@ -632,10 +862,15 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
     }
 
     /// Whether a periodic progress bookmark may be sent now: requested, the
-    /// initial snapshot (if any) fully delivered, and no revision partially
+    /// initial snapshot (if any) fully delivered, the store has reached any
+    /// requested future `resourceVersion`, and no revision is partially
     /// delivered.
     pub fn bookmarks_allowed(&self) -> bool {
-        self.allow_bookmarks && self.initial_done && !self.rev_open
+        self.allow_bookmarks
+            && self.initial_done
+            && !self.rev_open
+            && self.last_rev >= self.min_rev
+            && self.wait_fresh.is_none()
     }
 
     /// The initial snapshot (if any) has been delivered.
@@ -649,7 +884,26 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             if let Some(e) = self.pending_error.take() {
                 self.cursor = None;
                 self.dual = None;
+                self.wait_fresh = None;
                 return Poll::Ready(Some(WatchItem::Error(e)));
+            }
+            if let Some(wait) = self.wait_fresh.as_mut() {
+                match wait.poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(WatchListOpened::Single(c))) => {
+                        self.wait_fresh = None;
+                        self.cursor = Some(c);
+                    }
+                    Poll::Ready(Ok(WatchListOpened::Dual(d))) => {
+                        self.wait_fresh = None;
+                        self.dual = Some(d);
+                    }
+                    Poll::Ready(Err(status)) => {
+                        self.wait_fresh = None;
+                        self.pending_error = Some(status);
+                    }
+                }
+                continue;
             }
             if let Some(dual) = self.dual.as_mut() {
                 match dual.poll_step(cx) {
@@ -687,6 +941,9 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 rev,
                 initial_events_end,
             } => {
+                if !initial_events_end && rev < self.min_rev {
+                    return None;
+                }
                 let show = if initial_events_end {
                     self.initial_done = true;
                     !self.hide_initial_end
@@ -704,6 +961,9 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             // Progress through a live revision only advances at its
             // `Progress` step, once every transition of it was emitted.
             DualStep::Transition { prev, cur, rev } => {
+                if self.initial_done && rev <= self.min_rev {
+                    return None;
+                }
                 self.rev_open = self.initial_done;
                 self.transition(prev.as_ref(), cur.as_ref(), rev)
             }
@@ -743,25 +1003,34 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
 
     fn map_event(&mut self, ev: WatchEvent) -> Option<WatchItem<K>> {
         let rev = ev.rev();
-        let item = match ev {
-            WatchEvent::Bookmark {
+        if let WatchEvent::Bookmark {
+            rev,
+            initial_events_end,
+        } = ev
+        {
+            if !initial_events_end && rev < self.min_rev {
+                return None;
+            }
+            let show = if initial_events_end {
+                self.initial_done = true;
+                !self.hide_initial_end
+            } else {
+                self.allow_bookmarks && self.initial_done
+            };
+            if self.initial_done {
+                self.last_rev = self.last_rev.max(rev);
+            }
+            return show.then_some(WatchItem::Bookmark {
                 rev,
                 initial_events_end,
-            } => {
-                let show = if initial_events_end {
-                    self.initial_done = true;
-                    !self.hide_initial_end
-                } else {
-                    self.allow_bookmarks && self.initial_done
-                };
-                if self.initial_done {
-                    self.last_rev = self.last_rev.max(rev);
-                }
-                return show.then_some(WatchItem::Bookmark {
-                    rev,
-                    initial_events_end,
-                });
-            }
+            });
+        }
+        if self.initial_done && rev <= self.min_rev {
+            self.last_rev = self.last_rev.max(rev);
+            return None;
+        }
+        let item = match ev {
+            WatchEvent::Bookmark { .. } => return None,
             WatchEvent::Added { entry } => self.transition(None, Some(&entry), rev),
             WatchEvent::Modified { entry, prev } => self.transition(Some(&prev), Some(&entry), rev),
             WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev),
@@ -822,46 +1091,55 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<KindWatch<K, S::Watch>> {
         let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
         let prefix = K::DEF.collection_prefix(ns);
-        let rv = p.resource_version.as_str();
-        let unset = rv.is_empty() || rv == "0";
-        let (use_watchlist, hide_end, start) = match p.send_initial_events {
-            Some(true) => {
-                if let Some(r) = parse_rv(rv)?.filter(|r| r.get() > 0) {
-                    self.check_not_too_large(r)?;
-                }
-                (true, false, None)
+        let parsed_rv = parse_rv(p.resource_version.as_str())?;
+        let legacy_prefix = K::DEF.legacy_collection_prefix(ns);
+
+        let (use_watchlist, hide_end, requested) = match (p.send_initial_events, parsed_rv) {
+            (Some(true), Some(r)) if r > self.store.current_revision() => {
+                let opener = Box::new(StoreWatchOpener {
+                    store: Arc::clone(&self.store),
+                    prefix,
+                    legacy_prefix,
+                });
+                let wait = WaitFresh::new(r, opener, WATCH_FRESH_WAIT);
+                return Ok(KindWatch::waiting_fresh(wait, sel, p));
             }
-            None if unset => (true, true, None),
-            Some(false) if unset => {
+            (Some(true), _) => (true, !p.allow_bookmarks, None),
+            (None, None) => (true, true, None),
+            (Some(false), None) => {
                 // No snapshot: start at the current revision.
                 let r = self.store.current_revision();
                 (false, false, Some(r))
             }
-            _ => {
-                let r = parse_rv(rv)?.unwrap_or(Revision(0));
-                self.check_not_too_large(r)?;
-                (false, false, Some(r))
-            }
+            (_, Some(r)) => (false, false, Some(r)),
         };
-        let fail_rev = start.unwrap_or_else(|| self.store.current_revision());
+        let fail_rev = requested.unwrap_or_else(|| self.store.current_revision());
 
-        if let Some(legacy_prefix) = K::DEF.legacy_collection_prefix(ns) {
+        if let Some(legacy_prefix) = legacy_prefix {
             // One revision-ordered cursor registered on exactly both
             // prefixes (other namespaces never charge its queue); companion
             // keys are resolved on demand (no snapshot slot, no listing).
             // Every acquisition error propagates.
             let prefixes = [prefix.as_bytes(), legacy_prefix.as_bytes()];
-            let cursor = if use_watchlist {
-                self.store.watch_list_prefixes(&prefixes)
-            } else {
+            let opened = if use_watchlist {
                 self.store
-                    .subscribe_prefixes(&prefixes, start.unwrap_or(Revision(0)))
+                    .watch_list_prefixes(&prefixes)
+                    .map(|c| (c, None, Revision(0)))
+            } else {
+                let req = requested.unwrap_or(Revision(0));
+                subscribe_from_or_future(
+                    || self.store.current_revision(),
+                    |from| self.store.subscribe_prefixes(&prefixes, from),
+                    req,
+                )
+                .map(|(c, sub_from)| (c, Some(sub_from), req))
             };
-            return match cursor {
-                Ok(c) => {
+            return match opened {
+                Ok((c, start, min_rev)) => {
                     let reader = Box::new(StoreReader(Arc::clone(&self.store)));
-                    let dual = DualWatch::new(c, prefix, legacy_prefix, reader, use_watchlist);
-                    Ok(KindWatch::new_dual(dual, sel, p, hide_end, start))
+                    let dual =
+                        DualWatch::new(c, prefix, legacy_prefix, reader, use_watchlist, min_rev);
+                    Ok(KindWatch::new_dual(dual, sel, p, hide_end, start, min_rev))
                 }
                 Err(e @ StoreError::Compacted { .. }) => {
                     Ok(KindWatch::failed(error_status(&e), fail_rev))
@@ -870,14 +1148,23 @@ impl<S: KvStore> ApiPipeline<S> {
             };
         }
 
-        let cursor = if use_watchlist {
-            self.store.watch_list(prefix.as_bytes())
-        } else {
+        let opened = if use_watchlist {
             self.store
-                .subscribe(prefix.as_bytes(), start.unwrap_or(Revision(0)))
+                .watch_list(prefix.as_bytes())
+                .map(|c| (c, None, Revision(0)))
+        } else {
+            let req = requested.unwrap_or(Revision(0));
+            subscribe_from_or_future(
+                || self.store.current_revision(),
+                |from| self.store.subscribe(prefix.as_bytes(), from),
+                req,
+            )
+            .map(|(c, sub_from)| (c, Some(sub_from), req))
         };
-        match cursor {
-            Ok(c) => Ok(KindWatch::new(Some(c), sel, p, hide_end, start)),
+        match opened {
+            Ok((c, start, min_rev)) => {
+                Ok(KindWatch::new(Some(c), sel, p, hide_end, start, min_rev))
+            }
             Err(e @ StoreError::Compacted { .. }) => {
                 Ok(KindWatch::failed(error_status(&e), fail_rev))
             }

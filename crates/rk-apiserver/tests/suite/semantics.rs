@@ -3120,6 +3120,7 @@ mod events_dual_prefix {
                 "ns",
                 &WatchParams {
                     send_initial_events: Some(true),
+                    allow_bookmarks: true,
                     ..WatchParams::default()
                 },
             )
@@ -3192,6 +3193,7 @@ mod events_dual_prefix {
                 "ns",
                 &WatchParams {
                     send_initial_events: Some(true),
+                    allow_bookmarks: true,
                     ..WatchParams::default()
                 },
             )

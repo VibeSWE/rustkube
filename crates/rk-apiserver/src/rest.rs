@@ -389,26 +389,20 @@ pub(crate) fn list_options_invalid(errs: &ErrorList) -> ApiError {
     ApiError::invalid("meta.k8s.io", "ListOptions", "", errs)
 }
 
-/// `ValidateListOptions` for watches (KEP-3157 constraints): bookmarks are
-/// mandatory only for an explicit `sendInitialEvents=true` (the
-/// initial-events-end marker is a bookmark) — a legacy initial snapshot
-/// (`sendInitialEvents` unset) never requires them — and
-/// `resourceVersionMatch` is forbidden together with `continue`
-/// (`apimachinery/pkg/apis/meta/internalversion/validation`).
+/// `ValidateListOptions` for watches (KEP-3157 constraints, matching upstream
+/// `apimachinery/pkg/apis/meta/internalversion/validation/validation.go`):
+/// `sendInitialEvents` requires `resourceVersionMatch=NotOlderThan` (while
+/// `allowWatchBookmarks=false` is permitted and simply omits the synthetic
+/// `k8s.io/initial-events-end` bookmark), and `resourceVersionMatch` is
+/// forbidden without `sendInitialEvents` or together with `continue`.
 pub(crate) fn validate_watch(q: &QueryOptions<'_>) -> ApiResult<()> {
     let mut errs = ErrorList::new();
     match q.send_initial_events() {
-        Some(sie) => {
+        Some(_) => {
             if q.resource_version_match != ResourceVersionMatch::NotOlderThan {
                 errs.push(FieldError::forbidden(
                     &FieldPath::new("resourceVersionMatch"),
                     "sendInitialEvents requires setting resourceVersionMatch to NotOlderThan",
-                ));
-            }
-            if sie && !q.allow_watch_bookmarks() {
-                errs.push(FieldError::forbidden(
-                    &FieldPath::new("allowWatchBookmarks"),
-                    "sendInitialEvents requires setting allowWatchBookmarks to true",
                 ));
             }
         }
@@ -1713,9 +1707,8 @@ where
             new.apply_defaults();
             mark_managed_fields_reset(&mut new, &raw);
             let patched_rv = new.meta().resource_version.as_str();
-            if !patched_rv.is_empty() {
-                check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
-            } else if !K::DEF.unconditional_update {
+            let pinned = check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
+            if !pinned && !K::DEF.unconditional_update {
                 return Err(unconditional_update_invalid::<K>(c.name()));
             }
             // Always pin the store CAS write to the exact revision the patch
@@ -2000,10 +1993,12 @@ pub(crate) fn parse_rv_u64(raw: &str) -> Option<u64> {
 }
 
 /// The resourceVersion precondition of a write whose input was read at
-/// `read_rev`: a non-empty `metadata.resourceVersion` is parsed as a decimal
-/// `u64` (upstream `api_object_versioner.go:83`) and must equal `read_rev`
-/// (else a final `409 Conflict`). Returns whether the request pinned a
-/// version (a lost CAS race is then final too).
+/// `read_rev`: `""` and `"0"` (parsed as `0`, matching upstream
+/// `generic/registry/store.go` `newResourceVersion == 0`) are unconditional
+/// (`Ok(false)`), while any other value is parsed as a decimal `u64`
+/// (upstream `api_object_versioner.go:83`) and must equal `read_rev` (else a
+/// final `409 Conflict`). Returns whether the request pinned a version (a lost
+/// CAS race is then final too).
 pub(crate) fn check_apply_rv(
     qr: rk_api_meta::GroupResource<'_>,
     name: &str,
@@ -2012,6 +2007,7 @@ pub(crate) fn check_apply_rv(
 ) -> ApiResult<bool> {
     match client_rv {
         None | Some("") => Ok(false),
+        Some(rv) if parse_rv_u64(rv) == Some(0) => Ok(false),
         Some(rv) if parse_rv_u64(rv) == Some(read_rev.get()) => Ok(true),
         Some(_) => Err(ApiError::conflict_modified(qr, name)),
     }
@@ -2130,9 +2126,11 @@ mod tests {
         let cm = gr("", "configmaps");
         assert!(!check_apply_rv(cm, "cm", None, Revision(7)).unwrap());
         assert!(!check_apply_rv(cm, "cm", Some(""), Revision(7)).unwrap());
+        assert!(!check_apply_rv(cm, "cm", Some("0"), Revision(7)).unwrap());
+        assert!(!check_apply_rv(cm, "cm", Some("00"), Revision(7)).unwrap());
         assert!(check_apply_rv(cm, "cm", Some("7"), Revision(7)).unwrap());
         assert!(check_apply_rv(cm, "cm", Some("007"), Revision(7)).unwrap());
-        for bad in ["008", "0", "+7", "-7", "abc", "99999999999999999999999"] {
+        for bad in ["008", "1", "+7", "-7", "abc", "99999999999999999999999"] {
             let err = check_apply_rv(cm, "cm", Some(bad), Revision(7)).unwrap_err();
             assert_eq!(err.code(), 409, "{bad}: {err:?}");
         }

@@ -60,7 +60,10 @@ use super::rest::{CrRef, CrSelectors, partial};
 use crate::error::{ApiError, ApiResult};
 use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, rv_string};
 use crate::rest::{RestWatch, WatchOut, encode_msg};
-use crate::watch::{INITIAL_EVENTS_END, WatchParams, error_status};
+use crate::watch::{
+    FreshOpener, INITIAL_EVENTS_END, WATCH_FRESH_WAIT, WaitFresh, WatchListOpened, WatchParams,
+    error_status, subscribe_from_or_future,
+};
 
 /// The negotiated encoding of watch events.
 #[derive(Clone, Copy, Debug)]
@@ -440,6 +443,7 @@ impl Drop for ThreadAlarm {
 pub(crate) struct CrWatch<W> {
     r: CrRef,
     cursor: Option<W>,
+    wait_fresh: Option<Box<WaitFresh<W>>>,
     binding: Binding<W>,
     sel: CrSelectors,
     allow_bookmarks: bool,
@@ -447,11 +451,33 @@ pub(crate) struct CrWatch<W> {
     initial_done: bool,
     pending_error: Option<Box<Status>>,
     last_rev: Revision,
+    min_rev: Revision,
     target: WatchTarget,
     /// An event of a `strategy: Webhook` CRD waiting for its conversion
     /// webhook call (driven by `poll_out`, on the watch's own task;
     /// dropping the watch cancels it): the event, the round and the call.
     converting: Option<(WatchEvent, usize, Resolving)>,
+}
+
+struct CrWatchOpener<S> {
+    store: Arc<S>,
+    prefix: String,
+}
+
+impl<S: KvStore> FreshOpener<S::Watch> for CrWatchOpener<S> {
+    fn current_revision(&self) -> Revision {
+        self.store.current_revision()
+    }
+
+    fn subscribe_wake(&self, from: Revision) -> Result<S::Watch, StoreError> {
+        self.store.subscribe(self.prefix.as_bytes(), from)
+    }
+
+    fn open_watch_list(&self) -> Result<WatchListOpened<S::Watch>, StoreError> {
+        self.store
+            .watch_list(self.prefix.as_bytes())
+            .map(WatchListOpened::Single)
+    }
 }
 
 impl<W: WatchCursor> CrWatch<W> {
@@ -529,25 +555,34 @@ impl<W: WatchCursor> CrWatch<W> {
 
     fn map_event(&mut self, ev: WatchEvent) -> Option<Item> {
         let rev = ev.rev();
-        let item = match ev {
-            WatchEvent::Bookmark {
-                rev,
-                initial_events_end,
-            } => {
-                let show = if initial_events_end {
-                    self.initial_done = true;
-                    !self.hide_initial_end
-                } else {
-                    self.allow_bookmarks && self.initial_done
-                };
-                if self.initial_done {
-                    self.last_rev = self.last_rev.max(rev);
-                }
-                return show.then_some(Item::Bookmark {
-                    rev,
-                    end: initial_events_end,
-                });
+        if let WatchEvent::Bookmark {
+            rev,
+            initial_events_end,
+        } = ev
+        {
+            if !initial_events_end && rev < self.min_rev {
+                return None;
             }
+            let show = if initial_events_end {
+                self.initial_done = true;
+                !self.hide_initial_end
+            } else {
+                self.allow_bookmarks && self.initial_done
+            };
+            if self.initial_done {
+                self.last_rev = self.last_rev.max(rev);
+            }
+            return show.then_some(Item::Bookmark {
+                rev,
+                end: initial_events_end,
+            });
+        }
+        if self.initial_done && rev <= self.min_rev {
+            self.last_rev = self.last_rev.max(rev);
+            return None;
+        }
+        let item = match ev {
+            WatchEvent::Bookmark { .. } => return None,
             WatchEvent::Added { entry } => self.transition(None, Some(&entry), rev),
             WatchEvent::Modified { entry, prev } => self.transition(Some(&prev), Some(&entry), rev),
             WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev),
@@ -671,6 +706,7 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
         loop {
             if let Some(e) = self.pending_error.take() {
                 self.cursor = None;
+                self.wait_fresh = None;
                 return Poll::Ready(Some(self.encode(Item::Error(e))));
             }
             if let Some((_, _, call)) = self.converting.as_mut() {
@@ -692,7 +728,7 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
                 }
                 continue;
             }
-            if self.cursor.is_some() {
+            if self.cursor.is_some() || self.wait_fresh.is_some() {
                 match self.binding.poll_state(cx) {
                     Bound::Serving => {}
                     // Re-reading the CRD after an overflow: no custom
@@ -701,16 +737,37 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
                     // The serving CRD is gone / recreated / unserved this
                     // version: end the stream (clients re-list and
                     // re-watch).
-                    Bound::Ended => self.cursor = None,
+                    Bound::Ended => {
+                        self.cursor = None;
+                        self.wait_fresh = None;
+                    }
                     // The store kept failing: report it, then end.
                     Bound::Failed => {
                         self.pending_error = self.binding.failure.take();
                         if self.pending_error.is_none() {
                             self.cursor = None;
+                            self.wait_fresh = None;
                         }
                         continue;
                     }
                 }
+            }
+            if let Some(wait) = self.wait_fresh.as_mut() {
+                match wait.poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(WatchListOpened::Single(c))) => {
+                        self.wait_fresh = None;
+                        self.cursor = Some(c);
+                    }
+                    Poll::Ready(Ok(WatchListOpened::Dual(_))) => {
+                        self.wait_fresh = None;
+                    }
+                    Poll::Ready(Err(status)) => {
+                        self.wait_fresh = None;
+                        self.pending_error = Some(status);
+                    }
+                }
+                continue;
             }
             let Some(cursor) = self.cursor.as_mut() else {
                 return Poll::Ready(None);
@@ -733,7 +790,11 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
     }
 
     fn progress_bookmark(&mut self) -> Option<WatchOut> {
-        if !(self.allow_bookmarks && self.initial_done) || self.cursor.is_none() {
+        if !(self.allow_bookmarks && self.initial_done)
+            || self.cursor.is_none()
+            || self.wait_fresh.is_some()
+            || self.last_rev < self.min_rev
+        {
             return None;
         }
         // `last_rev` never advances for an event still parked for
@@ -819,42 +880,93 @@ where
             prefix.push('/');
         }
         let binding = self.bind_crd(&r)?;
-        let rv = p.resource_version.as_str();
-        let unset = rv.is_empty() || rv == "0";
-        let (cursor, hide_end, start) = match p.send_initial_events {
-            Some(true) => {
-                if let Some(x) = parse_rv(rv)?.filter(|x| x.get() > 0) {
-                    self.check_not_too_large(x)?;
-                }
-                (self.store.watch_list(prefix.as_bytes()), false, None)
+        let parsed_rv = parse_rv(p.resource_version.as_str())?;
+        if let (Some(true), Some(x)) = (p.send_initial_events, parsed_rv) {
+            if x > self.store.current_revision() {
+                let opener = Box::new(CrWatchOpener {
+                    store: Arc::clone(&self.store),
+                    prefix,
+                });
+                let wait = WaitFresh::new(x, opener, WATCH_FRESH_WAIT);
+                return Ok(CrWatch {
+                    r,
+                    cursor: None,
+                    wait_fresh: Some(Box::new(wait)),
+                    binding,
+                    sel,
+                    allow_bookmarks: p.allow_bookmarks,
+                    hide_initial_end: !p.allow_bookmarks,
+                    initial_done: false,
+                    pending_error: None,
+                    last_rev: Revision(0),
+                    min_rev: Revision(0),
+                    target,
+                    converting: None,
+                });
             }
-            None if unset => (self.store.watch_list(prefix.as_bytes()), true, None),
-            Some(false) if unset => {
+        }
+        let (opened, hide_end, requested) = match (p.send_initial_events, parsed_rv) {
+            (Some(true), _) => (
+                self.store
+                    .watch_list(prefix.as_bytes())
+                    .map(|c| (c, None, Revision(0))),
+                !p.allow_bookmarks,
+                None,
+            ),
+            (None, None) => (
+                self.store
+                    .watch_list(prefix.as_bytes())
+                    .map(|c| (c, None, Revision(0))),
+                true,
+                None,
+            ),
+            (Some(false), None) => {
                 let x = self.store.current_revision();
-                (self.store.subscribe(prefix.as_bytes(), x), false, Some(x))
+                (
+                    self.store
+                        .subscribe(prefix.as_bytes(), x)
+                        .map(|c| (c, Some(x), x)),
+                    false,
+                    Some(x),
+                )
             }
-            _ => {
-                let x = parse_rv(rv)?.unwrap_or(Revision(0));
-                self.check_not_too_large(x)?;
-                (self.store.subscribe(prefix.as_bytes(), x), false, Some(x))
-            }
+            (_, Some(x)) => (
+                subscribe_from_or_future(
+                    || self.store.current_revision(),
+                    |from| self.store.subscribe(prefix.as_bytes(), from),
+                    x,
+                )
+                .map(|(c, sub_from)| (c, Some(sub_from), x)),
+                false,
+                Some(x),
+            ),
         };
-        let fail_rev = start.unwrap_or_else(|| self.store.current_revision());
-        let (cursor, pending_error, last_rev) = match cursor {
-            Ok(c) => (Some(c), None, start.unwrap_or(Revision(0))),
-            Err(e @ StoreError::Compacted { .. }) => (None, Some(error_status(&e)), fail_rev),
+        let fail_rev = requested.unwrap_or_else(|| self.store.current_revision());
+        let (cursor, pending_error, last_rev, min_rev, initial_done) = match opened {
+            Ok((c, start, min_rev)) => (
+                Some(c),
+                None,
+                start.unwrap_or(Revision(0)),
+                min_rev,
+                start.is_some(),
+            ),
+            Err(e @ StoreError::Compacted { .. }) => {
+                (None, Some(error_status(&e)), fail_rev, Revision(0), false)
+            }
             Err(e) => return Err(ApiError::store(super::object::cr_gr(&r.crd), "", &e)),
         };
         Ok(CrWatch {
             r,
             cursor,
+            wait_fresh: None,
             binding,
             sel,
             allow_bookmarks: p.allow_bookmarks && pending_error.is_none(),
             hide_initial_end: hide_end,
-            initial_done: start.is_some(),
+            initial_done,
             pending_error,
             last_rev,
+            min_rev,
             target,
             converting: None,
         })

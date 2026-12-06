@@ -810,12 +810,13 @@ fn watch_option_validation_matches_upstream() {
         call(&a, Method::Get, &format!("{CMS}?{q}"), &Value::Null),
         RestReply::Watch(_)
     ));
-    // An explicit sendInitialEvents=true still requires them.
+    // An explicit sendInitialEvents=true works without allowWatchBookmarks=true
+    // (upstream KEP-3157: streams initial ADDED events without a bookmark).
     let q = "watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan";
-    assert_eq!(
-        json_of(call(&a, Method::Get, &format!("{CMS}?{q}"), &Value::Null)).0,
-        422
-    );
+    let evs = drain(call(&a, Method::Get, &format!("{CMS}?{q}"), &Value::Null))
+        .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    assert!(evs.iter().any(|e| e.kind == "ADDED"), "{q}: {evs:?}");
+    assert!(evs.iter().all(|e| e.kind != "BOOKMARK"), "{q}: {evs:?}");
     // resourceVersionMatch together with continue is forbidden.
     let q = "watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&continue=abc";
     let (c, o) = json_of(call(&a, Method::Get, &format!("{CMS}?{q}"), &Value::Null));

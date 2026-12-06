@@ -2373,3 +2373,97 @@ fn unsatisfiable_accept_encoding_rejects_before_mutating() {
         srv.shutdown().await;
     });
 }
+
+#[test]
+fn w3_future_rv_watch_http_timeout_and_watchlist_error() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+
+        // 1. Regular watch from a far-future RV returns HTTP 200 (not 504),
+        // stays open for timeoutSeconds=1, and closes with an empty body.
+        let started = std::time::Instant::now();
+        let resp = c
+            .open(
+                "GET",
+                &format!("{CMS}?watch=true&resourceVersion=999999999999999999&timeoutSeconds=1"),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = timeout(Duration::from_secs(5), resp.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        assert!(body.is_empty(), "expected empty body, got {body:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(800),
+            "watch closed too early ({:?})",
+            started.elapsed()
+        );
+
+        // 2. Regular watch from a near-future RV wakes and delivers once writes pass it.
+        let (code, seed) = c.json("POST", CMS, &cm("seed")).await;
+        assert_eq!(code, 201, "{seed}");
+        let cur: u64 = seed["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let target = cur + 2;
+        let mut resp = c
+            .open(
+                "GET",
+                &format!("{CMS}?watch=true&resourceVersion={target}&timeoutSeconds=5"),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(c.json("POST", CMS, &cm("skip-1")).await.0, 201);
+        assert_eq!(c.json("POST", CMS, &cm("skip-2")).await.0, 201);
+        assert_eq!(c.json("POST", CMS, &cm("deliver-3")).await.0, 201);
+        let mut buf = Vec::new();
+        let ev = read_events(resp.body_mut(), &mut buf, 1).await;
+        assert_eq!(ev[0]["type"], "ADDED");
+        assert_eq!(ev[0]["object"]["metadata"]["name"], "deliver-3");
+        drop(resp);
+
+        // 3. WatchList (`sendInitialEvents=true`) from a far-future RV returns
+        // HTTP 200, waits ~3s, then emits a watch ERROR event with code 504.
+        let wl_started = std::time::Instant::now();
+        let mut resp = c
+            .open(
+                "GET",
+                &format!(
+                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999999999999999&timeoutSeconds=6"
+                ),
+                &[],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut buf = Vec::new();
+        let ev = read_events(resp.body_mut(), &mut buf, 1).await;
+        assert!(
+            wl_started.elapsed() >= Duration::from_secs(2),
+            "WatchList failed too early ({:?})",
+            wl_started.elapsed()
+        );
+        assert_eq!(ev[0]["type"], "ERROR", "{ev:?}");
+        assert_eq!(ev[0]["object"]["code"], 504, "{ev:?}");
+        assert_eq!(ev[0]["object"]["reason"], "Timeout", "{ev:?}");
+        assert_eq!(
+            ev[0]["object"]["details"]["causes"][0]["reason"],
+            "ResourceVersionTooLarge",
+            "{ev:?}"
+        );
+
+        srv.shutdown().await;
+    });
+}

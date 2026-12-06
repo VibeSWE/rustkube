@@ -856,14 +856,18 @@ fn send_initial_events_false_skips_snapshot_without_bookmarks() {
     assert_eq!(evs.len(), 1, "{evs:?}");
     assert_eq!(evs[0].kind, "ADDED");
     assert_eq!(evs[0].object["metadata"]["name"], "new");
-    // sendInitialEvents=true still requires bookmarks.
-    let (c, _) = json_of(call(
+    // sendInitialEvents=true without allowWatchBookmarks=true is allowed (upstream
+    // KEP-3157 / watcher_tests.go): streams initial ADDED events without a bookmark.
+    let reply = call(
         &a,
         Method::Get,
         &format!("{CMS}?watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan"),
         &Value::Null,
-    ));
-    assert_eq!(c, 422);
+    );
+    assert!(matches!(reply, RestReply::Watch(_)));
+    let evs = drain(reply).unwrap();
+    assert!(evs.iter().any(|e| e.kind == "ADDED"), "{evs:?}");
+    assert!(evs.iter().all(|e| e.kind != "BOOKMARK"), "{evs:?}");
 }
 
 #[test]
@@ -1398,4 +1402,283 @@ fn unsafe_delete_of_corrupt_object_requires_extra_verb() {
         JSON,
     );
     assert_eq!(c, 200, "{body}");
+}
+
+// ---------------------------------------------------------------------------
+// Upstream Audit Batch 4: S2 (RV "0"), S3 (WatchList without bookmarks),
+// W3 (future-RV watch)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn s2_resource_version_zero_unconditional_create_update_patch() {
+    let a = api();
+
+    // Create with resourceVersion: "0" and "00" succeeds (201) and stamps a real RV.
+    let mut cm0 = cm("rv0");
+    cm0["metadata"]["resourceVersion"] = json!("0");
+    let (c, created) = req(&a, Method::Post, CMS, cm0);
+    assert_eq!(c, 201, "{created}");
+    let rv1 = created["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rv1, "0");
+    assert!(!rv1.is_empty());
+
+    let mut cm00 = cm("rv00");
+    cm00["metadata"]["resourceVersion"] = json!("00");
+    let (c, created00) = req(&a, Method::Post, CMS, cm00);
+    assert_eq!(c, 201, "{created00}");
+
+    // Create with a non-zero resourceVersion still fails with 500.
+    let mut cm_nz = cm("rv-nz");
+    cm_nz["metadata"]["resourceVersion"] = json!("99");
+    let (c, err) = req(&a, Method::Post, CMS, cm_nz);
+    assert_eq!(c, 500, "{err}");
+    assert!(
+        msg(&err).contains("resourceVersion should not be set on objects to be created"),
+        "{err}"
+    );
+
+    // PUT ConfigMap with resourceVersion: "0" is unconditional (200).
+    let path = format!("{CMS}/rv0");
+    let mut put0 = cm("rv0");
+    put0["metadata"]["resourceVersion"] = json!("0");
+    put0["data"] = json!({"step": "put0"});
+    let (c, updated) = req(&a, Method::Put, &path, put0);
+    assert_eq!(c, 200, "{updated}");
+    let rv2 = updated["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rv2, rv1);
+
+    // PUT ConfigMap with a non-zero stale RV still returns 409 Conflict.
+    let mut put_stale = cm("rv0");
+    put_stale["metadata"]["resourceVersion"] = json!(rv1);
+    put_stale["data"] = json!({"step": "stale"});
+    let (c, err) = req(&a, Method::Put, &path, put_stale);
+    assert_eq!(c, 409, "{err}");
+
+    // Merge PATCH with resourceVersion: "0" succeeds (200); stale non-zero RV returns 409.
+    let (c, patched) = patch(
+        &a,
+        &path,
+        "application/merge-patch+json",
+        r#"{"metadata":{"resourceVersion":"0"},"data":{"step":"merge0"}}"#,
+    );
+    assert_eq!(c, 200, "{patched}");
+    let (c, err) = patch(
+        &a,
+        &path,
+        "application/merge-patch+json",
+        &json!({"metadata": {"resourceVersion": rv1}, "data": {"step": "merge-stale"}}).to_string(),
+    );
+    assert_eq!(c, 409, "{err}");
+
+    // JSON PATCH setting resourceVersion: "0" succeeds (200).
+    let (c, patched) = patch(
+        &a,
+        &path,
+        "application/json-patch+json",
+        r#"[{"op":"replace","path":"/metadata/resourceVersion","value":"0"},{"op":"replace","path":"/data/step","value":"jsonp0"}]"#,
+    );
+    assert_eq!(c, 200, "{patched}");
+
+    // Strategic Merge PATCH with resourceVersion: "0" succeeds (200).
+    let (c, patched) = patch(
+        &a,
+        &path,
+        "application/strategic-merge-patch+json",
+        r#"{"metadata":{"resourceVersion":"0"},"data":{"step":"smp0"}}"#,
+    );
+    assert_eq!(c, 200, "{patched}");
+
+    // Server-Side Apply with resourceVersion: "0" succeeds (200); stale non-zero RV returns 409.
+    let ssa_path = format!("{path}?fieldManager=s2-test&force=true");
+    let ssa_body = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: rv0\n  resourceVersion: \"0\"\ndata:\n  step: ssa0\n";
+    let (c, applied) = patch(&a, &ssa_path, "application/apply-patch+yaml", ssa_body);
+    assert_eq!(c, 200, "{applied}");
+    let ssa_stale = format!(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: rv0\n  resourceVersion: \"{rv1}\"\ndata:\n  step: ssa-stale\n"
+    );
+    let (c, err) = patch(&a, &ssa_path, "application/apply-patch+yaml", &ssa_stale);
+    assert_eq!(c, 409, "{err}");
+
+    // Kind that disallows unconditional updates (Lease): resourceVersion: "0"
+    // returns 422 "must be specified for an update" (upstream store.go:799),
+    // while stale non-zero RV returns 409.
+    let leases = "/apis/coordination.k8s.io/v1/namespaces/ns/leases";
+    let lease = json!({
+        "apiVersion": "coordination.k8s.io/v1",
+        "kind": "Lease",
+        "metadata": {"name": "l0", "resourceVersion": "0"},
+        "spec": {"holderIdentity": "h1"}
+    });
+    let (c, created_l) = req(&a, Method::Post, leases, lease);
+    assert_eq!(c, 201, "{created_l}");
+    let l_rv = created_l["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut put_l0 = created_l.clone();
+    put_l0["metadata"]["resourceVersion"] = json!("0");
+    let (c, err) = req(&a, Method::Put, &format!("{leases}/l0"), put_l0);
+    assert_eq!(c, 422, "{err}");
+    assert!(
+        msg(&err).contains("must be specified for an update"),
+        "{err}"
+    );
+
+    let mut put_l_stale = created_l;
+    put_l_stale["metadata"]["resourceVersion"] = json!("999999");
+    let (c, err) = req(&a, Method::Put, &format!("{leases}/l0"), put_l_stale);
+    assert_eq!(c, 409, "{err}");
+    assert!(!l_rv.is_empty());
+}
+
+#[test]
+fn s3_watchlist_without_allow_watch_bookmarks_streams_initial_events_only() {
+    let a = api();
+    assert_eq!(req(&a, Method::Post, CMS, cm("a")).0, 201);
+    assert_eq!(req(&a, Method::Post, CMS, cm("b")).0, 201);
+
+    // sendInitialEvents=true without allowWatchBookmarks=true returns a watch
+    // with initial ADDED events, NO bookmark, and continues streaming live events.
+    let reply = call(
+        &a,
+        Method::Get,
+        &format!(
+            "{CMS}?watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&resourceVersion=0"
+        ),
+        &Value::Null,
+    );
+    let RestReply::Watch(mut w) = reply else {
+        panic!("expected Watch stream");
+    };
+    let mut cx = Context::from_waker(core::task::Waker::noop());
+    let mut init_kinds = Vec::new();
+    while let Poll::Ready(Some(ev)) = w.stream.poll_out(&mut cx) {
+        init_kinds.push(ev.event);
+    }
+    assert_eq!(
+        init_kinds,
+        [rk_wire::EventType::Added, rk_wire::EventType::Added],
+        "expected 2 ADDED and no BOOKMARK: {init_kinds:?}"
+    );
+    assert!(w.stream.initial_events_done());
+    assert!(w.stream.progress_bookmark().is_none());
+
+    // Live events continue after the initial snapshot.
+    assert_eq!(req(&a, Method::Post, CMS, cm("c")).0, 201);
+    let Poll::Ready(Some(live)) = w.stream.poll_out(&mut cx) else {
+        panic!("expected live ADDED event");
+    };
+    assert_eq!(live.event, rk_wire::EventType::Added);
+    let live_obj: Value = serde_json::from_slice(&live.body).unwrap();
+    assert_eq!(live_obj["metadata"]["name"], "c");
+
+    // With allowWatchBookmarks=true, the synthetic initial-events-end bookmark IS sent.
+    let evs = drain(call(
+        &a,
+        Method::Get,
+        &format!(
+            "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=0"
+        ),
+        &Value::Null,
+    ))
+    .unwrap();
+    let kinds: Vec<&str> = evs.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["ADDED", "ADDED", "ADDED", "BOOKMARK"]);
+    assert_eq!(
+        evs[3].object["metadata"]["annotations"]["k8s.io/initial-events-end"],
+        "true"
+    );
+
+    // Omitting resourceVersionMatch=NotOlderThan still fails with 422.
+    let (c, err) = json_of(call(
+        &a,
+        Method::Get,
+        &format!("{CMS}?watch=true&sendInitialEvents=true"),
+        &Value::Null,
+    ));
+    assert_eq!(c, 422, "{err}");
+}
+
+#[test]
+fn w3_future_rv_watch_holds_open_and_delivers_once_store_catches_up() {
+    use rk_store_api::KvStore as _;
+
+    let a = api();
+    let cur = a.store().current_revision().get();
+    let target = cur + 2;
+
+    // 1. Regular watch from a future RV returns a Watch stream (NOT 504).
+    let RestReply::Watch(mut w) = call(
+        &a,
+        Method::Get,
+        &format!("{CMS}?watch=true&resourceVersion={target}&allowWatchBookmarks=true"),
+        &Value::Null,
+    ) else {
+        panic!("expected Watch stream for future RV");
+    };
+    let mut cx = Context::from_waker(core::task::Waker::noop());
+    assert!(matches!(w.stream.poll_out(&mut cx), Poll::Pending));
+    assert!(
+        w.stream.progress_bookmark().is_none(),
+        "must not emit backwards bookmark below requested future RV"
+    );
+
+    // Writes at cur+1 and cur+2 (<= target) are suppressed.
+    assert_eq!(req(&a, Method::Post, CMS, cm("at-plus-1")).0, 201);
+    assert!(matches!(w.stream.poll_out(&mut cx), Poll::Pending));
+    assert_eq!(req(&a, Method::Post, CMS, cm("at-plus-2")).0, 201);
+    assert!(matches!(w.stream.poll_out(&mut cx), Poll::Pending));
+
+    // Write at cur+3 (> target) is delivered!
+    assert_eq!(req(&a, Method::Post, CMS, cm("at-plus-3")).0, 201);
+    let Poll::Ready(Some(ev)) = w.stream.poll_out(&mut cx) else {
+        panic!("expected ADDED event once store passed future RV");
+    };
+    assert_eq!(ev.event, rk_wire::EventType::Added);
+    let obj: Value = serde_json::from_slice(&ev.body).unwrap();
+    assert_eq!(obj["metadata"]["name"], "at-plus-3");
+    assert!(w.stream.progress_bookmark().is_some());
+
+    // 2. WatchList (`sendInitialEvents=true`) from a future RV waits until the
+    // store reaches target, then streams initial ADDED events + bookmark.
+    let cur2 = a.store().current_revision().get();
+    let wl_target = cur2 + 2;
+    let RestReply::Watch(mut wl) = call(
+        &a,
+        Method::Get,
+        &format!(
+            "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={wl_target}"
+        ),
+        &Value::Null,
+    ) else {
+        panic!("expected WatchList stream for future RV");
+    };
+    assert!(!wl.stream.initial_events_done());
+    assert!(matches!(wl.stream.poll_out(&mut cx), Poll::Pending));
+    assert_eq!(req(&a, Method::Post, CMS, cm("wl-1")).0, 201);
+    assert!(matches!(wl.stream.poll_out(&mut cx), Poll::Pending));
+    assert_eq!(req(&a, Method::Post, CMS, cm("wl-2")).0, 201);
+
+    let mut saw_added = 0usize;
+    let mut saw_end = false;
+    while let Poll::Ready(Some(ev)) = wl.stream.poll_out(&mut cx) {
+        if ev.event == rk_wire::EventType::Added {
+            saw_added += 1;
+        } else if ev.event == rk_wire::EventType::Bookmark && ev.initial_events_end {
+            saw_end = true;
+            let rv_num: u64 = ev.resource_version.parse().unwrap();
+            assert!(rv_num >= wl_target, "bookmark rv {rv_num} < {wl_target}");
+        }
+    }
+    assert_eq!(
+        saw_added, 5,
+        "all 5 existing ConfigMaps must be in snapshot"
+    );
+    assert!(saw_end, "expected k8s.io/initial-events-end bookmark");
 }

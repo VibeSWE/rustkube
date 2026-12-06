@@ -1483,9 +1483,12 @@ where
         Self::check_not_terminating(&r.crd, "create")?;
         ensure_ns(&r.crd, ns, &mut meta)?;
         if !meta.resource_version.is_empty() {
-            return Err(ApiError::internal(
-                "resourceVersion should not be set on objects to be created",
-            ));
+            if crate::rest::parse_rv_u64(&meta.resource_version).is_some_and(|v| v != 0) {
+                return Err(ApiError::internal(
+                    "resourceVersion should not be set on objects to be created",
+                ));
+            }
+            meta.resource_version.clear();
         }
         let name = meta.name.clone();
         let a = Admit {
@@ -1815,10 +1818,21 @@ where
             check_gvk(&obj, &r.crd, &r.ver)?;
             let mut meta = meta_of(&obj, fv, &mut warnings)?;
             let read_rv = rv_string(entry.mod_rev);
-            if pinned && meta.resource_version != read_rv {
-                return Err(ApiError::conflict_modified(r.gr(), c.name()));
+            if pinned {
+                let matched = check_apply_rv(
+                    r.gr(),
+                    c.name(),
+                    Some(&meta.resource_version),
+                    entry.mod_rev,
+                )?;
+                if matched {
+                    meta.resource_version = read_rv;
+                } else {
+                    meta.resource_version.clear();
+                }
+            } else {
+                meta.resource_version = read_rv;
             }
-            meta.resource_version = read_rv;
             match self
                 .cr_update(r, ns, c.name(), obj, meta, c.info.subresource, w)
                 .await
@@ -1986,9 +2000,12 @@ where
             None => self.cr_fetch(r, c.ns, c.name()).await?,
         };
         let rv = rv_string(entry.mod_rev);
-        if !scale.metadata.resource_version.is_empty() && scale.metadata.resource_version != rv {
-            return Err(ApiError::conflict_modified(r.gr(), c.name()));
-        }
+        let _ = check_apply_rv(
+            r.gr(),
+            c.name(),
+            Some(&scale.metadata.resource_version),
+            entry.mod_rev,
+        )?;
         let w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
@@ -1997,7 +2014,9 @@ where
         let old = scale_of(r, &obj, false)?;
         let mut proposed = scale.clone();
         proposed.status = old.status.clone();
-        if proposed.metadata.resource_version.is_empty() {
+        if proposed.metadata.resource_version.is_empty()
+            || crate::rest::parse_rv_u64(&proposed.metadata.resource_version) == Some(0)
+        {
             proposed.metadata.resource_version.clone_from(&rv);
         }
         let admitted = self
@@ -2005,9 +2024,12 @@ where
             .await?;
         let scale = &admitted;
         validate_scale(r, scale)?;
-        if scale.metadata.resource_version != rv {
-            return Err(ApiError::conflict_modified(r.gr(), c.name()));
-        }
+        let _ = check_apply_rv(
+            r.gr(),
+            c.name(),
+            Some(&scale.metadata.resource_version),
+            entry.mod_rev,
+        )?;
         set_path(
             &mut obj,
             &paths.spec_replicas_path,

@@ -7423,3 +7423,333 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
     assert!(err.is_not_found(), "{err}");
     h.shutdown().await.unwrap();
 }
+
+/// Upstream Audit Batch 4 shipped-server binary proof for S2, S3, and W3:
+/// spawns the actual `rustkube-server-single` binary and exercises over HTTPS:
+/// - S2: `metadata.resourceVersion: "0"` create (201), PUT (200), PATCH (200),
+///   while non-zero RV on create returns 500 and stale non-zero RV on PUT/PATCH returns 409.
+/// - S3: `sendInitialEvents=true` without `allowWatchBookmarks=true` returns 200 + initial
+///   `ADDED` events (and no `BOOKMARK`); with `allowWatchBookmarks=true` includes the
+///   `k8s.io/initial-events-end` bookmark.
+/// - W3: future-RV watch returns 200 (not 504), holds open until `timeoutSeconds` or until
+///   writes advance the store past the requested RV.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shipped_server_watch_and_rv_semantics_s2_s3_w3() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+        .args([
+            "server",
+            "--single-node",
+            "--ephemeral",
+            "--fake-runtime",
+            "--no-metrics",
+            "--bind-addr=127.0.0.1:0",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let _guard = KillOnDrop(child);
+
+    let ready_line = tokio::task::spawn_blocking(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "rustkube-server-single exited before becoming ready");
+            if line.contains("ready in") {
+                return line;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let api_url = ready_line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("api="))
+        .unwrap_or_else(|| panic!("missing api= in ready line: {ready_line:?}"));
+    let addr: SocketAddr = api_url
+        .strip_prefix("https://")
+        .unwrap_or(api_url)
+        .parse()
+        .unwrap_or_else(|e| panic!("bad api addr {api_url:?}: {e}"));
+
+    let ca_pem = std::fs::read_to_string(data_dir.join("pki/ca.crt")).unwrap();
+    let cert_pem = std::fs::read_to_string(data_dir.join("pki/admin.crt")).unwrap();
+    let key_pem = std::fs::read_to_string(data_dir.join("pki/admin.key")).unwrap();
+
+    let send_req =
+        |method: &'static str, path: String, content_type: Option<&'static str>, body: String| {
+            let ca_pem = ca_pem.clone();
+            let cert_pem = cert_pem.clone();
+            let key_pem = key_pem.clone();
+            async move {
+                let ca_ders = rk_authn::decode_pem_all(&ca_pem, "CERTIFICATE").unwrap();
+                let mut roots = rustls::RootCertStore::empty();
+                for der in ca_ders {
+                    roots.add(CertificateDer::from(der)).unwrap();
+                }
+                #[allow(deprecated)]
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let certs: Vec<CertificateDer<'static>> =
+                    rk_authn::decode_pem_all(&cert_pem, "CERTIFICATE")
+                        .unwrap()
+                        .into_iter()
+                        .map(CertificateDer::from)
+                        .collect();
+                let key = rk_authn::decode_pem_single_secret(&key_pem, "PRIVATE KEY").unwrap();
+                let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_client_auth_cert(
+                        certs,
+                        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+                    )
+                    .unwrap();
+                tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let server_name = ServerName::try_from("localhost").unwrap();
+                let tls = connector.connect(server_name, tcp).await.unwrap();
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                    .await
+                    .unwrap();
+                tokio::spawn(async move {
+                    let _ignored = conn.await;
+                });
+                let mut req_b = Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header("host", format!("127.0.0.1:{}", addr.port()))
+                    .header("accept", "application/json");
+                if let Some(ct) = content_type {
+                    req_b = req_b.header("content-type", ct);
+                }
+                let req = req_b
+                    .body(http_body_util::Full::new(Bytes::from(body)))
+                    .unwrap();
+                let resp = sender.send_request(req).await.unwrap();
+                let status = resp.status().as_u16();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+    let cms = "/api/v1/namespaces/default/configmaps";
+
+    // --- S2: resourceVersion: "0" ---
+    let (code, body) = send_req(
+        "POST",
+        cms.to_owned(),
+        Some("application/json"),
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "s2-cm", "resourceVersion": "0"},
+            "data": {"k": "v1"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 201, "S2 create with RV=0 failed: {body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rv1 = created["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rv1, "0");
+
+    // Non-zero RV on create still returns 500.
+    let (code, body) = send_req(
+        "POST",
+        cms.to_owned(),
+        Some("application/json"),
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "s2-cm-bad", "resourceVersion": "99"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 500, "create with non-zero RV must fail 500: {body}");
+
+    // PUT with resourceVersion: "0" succeeds (200).
+    let (code, body) = send_req(
+        "PUT",
+        format!("{cms}/s2-cm"),
+        Some("application/json"),
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "s2-cm", "resourceVersion": "0"},
+            "data": {"k": "v2"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "S2 PUT with RV=0 failed: {body}");
+
+    // PATCH with resourceVersion: "0" succeeds (200).
+    let (code, body) = send_req(
+        "PATCH",
+        format!("{cms}/s2-cm"),
+        Some("application/merge-patch+json"),
+        serde_json::json!({
+            "metadata": {"resourceVersion": "0"},
+            "data": {"k": "v3"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "S2 PATCH with RV=0 failed: {body}");
+    let patched: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let cur_rv: u64 = patched["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // PUT with stale non-zero RV still returns 409.
+    let (code, body) = send_req(
+        "PUT",
+        format!("{cms}/s2-cm"),
+        Some("application/json"),
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "s2-cm", "resourceVersion": rv1},
+            "data": {"k": "stale"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 409, "stale non-zero RV PUT must fail 409: {body}");
+
+    // --- S3: WatchList sendInitialEvents=true without allowWatchBookmarks=true ---
+    let (code, body) = send_req(
+        "GET",
+        format!(
+            "{cms}?watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&resourceVersion=0&timeoutSeconds=1"
+        ),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(code, 200, "S3 WatchList without bookmarks failed: {body}");
+    let events: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "ADDED" && e["object"]["metadata"]["name"] == "s2-cm"),
+        "expected initial ADDED for s2-cm: {events:?}"
+    );
+    assert!(
+        events.iter().all(|e| e["type"] != "BOOKMARK"),
+        "must not emit BOOKMARK when allowWatchBookmarks=false: {events:?}"
+    );
+
+    // With allowWatchBookmarks=true, synthetic initial-events-end bookmark is emitted.
+    let (code, body) = send_req(
+        "GET",
+        format!(
+            "{cms}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion=0&timeoutSeconds=1"
+        ),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(code, 200, "S3 WatchList with bookmarks failed: {body}");
+    let events: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        events.iter().any(|e| {
+            e["type"] == "BOOKMARK"
+                && e["object"]["metadata"]["annotations"]["k8s.io/initial-events-end"] == "true"
+        }),
+        "expected initial-events-end BOOKMARK: {events:?}"
+    );
+
+    // --- W3: Future-RV watch ---
+    let started = Instant::now();
+    let (code, body) = send_req(
+        "GET",
+        format!("{cms}?watch=true&resourceVersion=999999999999999999&timeoutSeconds=1"),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(code, 200, "W3 future-RV watch must return 200: {body}");
+    assert!(body.trim().is_empty(), "expected empty body: {body:?}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(800),
+        "W3 watch returned too quickly ({:?})",
+        started.elapsed()
+    );
+
+    // Near-future RV watch wakes and delivers once writes advance past target RV.
+    let target = cur_rv + 2;
+    let watch_fut = send_req(
+        "GET",
+        format!("{cms}?watch=true&resourceVersion={target}&timeoutSeconds=2"),
+        None,
+        String::new(),
+    );
+    let writer_fut = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        for name in ["w3-skip-1", "w3-skip-2", "w3-hit-3"] {
+            let (c, b) = send_req(
+                "POST",
+                cms.to_owned(),
+                Some("application/json"),
+                serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": name}
+                })
+                .to_string(),
+            )
+            .await;
+            assert_eq!(c, 201, "create {name} failed: {b}");
+        }
+    };
+    let ((code, body), ()) = tokio::join!(watch_fut, writer_fut);
+    assert_eq!(code, 200, "W3 near-future watch failed: {body}");
+    let events: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "ADDED" && e["object"]["metadata"]["name"] == "w3-hit-3"),
+        "expected w3-hit-3 after store passed RV {target}: {events:?}"
+    );
+}
