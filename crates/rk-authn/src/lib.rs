@@ -47,8 +47,8 @@ pub mod x509;
 
 pub use ca::{
     CaBootstrapConfig, ClusterCa, DEFAULT_CA_VALIDITY_SECS, DEFAULT_LEAF_VALIDITY_SECS,
-    DEFAULT_NOT_BEFORE_SKEW_SECS, IssuedCertificate, LeafCertSpec, LeafKeyUsage, SignedCertificate,
-    time_ordered_serial, write_public_file_atomic, write_secret_file_atomic,
+    DEFAULT_NOT_BEFORE_SKEW_SECS, IssuedCertificate, KeyUsageBits, LeafCertSpec, LeafKeyUsage,
+    SignedCertificate, time_ordered_serial, write_public_file_atomic, write_secret_file_atomic,
 };
 pub use chain::{
     AuthMethod, AuthOutcome, AuthRequest, AuthenticatorChain, BOOTSTRAP_EXTRA_GROUP_PREFIX,

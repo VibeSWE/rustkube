@@ -211,15 +211,21 @@ pub const MIGRATION_V3_CONTROLLER_MANAGER: &[u8] = b"v3-controller-manager";
 /// -> current store must still be checked once; administrator deletions and
 /// customisations are preserved either way.
 pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
-/// Migration marker (current): on top of
+/// Migration marker (R1): on top of
 /// [`MIGRATION_V4_CONTROLLER_MANAGER`], the **additive**
 /// [`ROLE_CONTROLLER_MANAGER_REST`] `ClusterRole` + `ClusterRoleBinding`
-/// (grants of the `rk-controllers-rest` controllers) were created once on a
-/// store bootstrapped before they existed. The main
-/// `system:rk-controller-manager` role is never rewritten for them, so an
-/// administrator's narrowing of it survives; once this marker is recorded
-/// the additive objects are never recreated either.
+/// (grants of the R1 `rk-controllers-rest` controllers) were created once on a
+/// store bootstrapped before they existed.
 pub const MIGRATION_V5_CONTROLLER_MANAGER: &[u8] = b"v5-controller-manager-rest";
+/// Migration marker (current): on top of [`MIGRATION_V5_CONTROLLER_MANAGER`],
+/// upgrades an **exact** R1 [`ROLE_CONTROLLER_MANAGER_REST`] role in place
+/// (`resourceVersion`-guarded) to add R2's `endpoints` +
+/// `replicationcontrollers/status` grants (and recovers an interrupted R1
+/// migration), and creates the revocable CSR auto-approval bindings ONLY after
+/// verifying each referenced target `ClusterRole` still carries its exact stock
+/// rules with no `aggregationRule`. Administrator deletions and customizations
+/// are strictly preserved across upgrades and restarts.
+pub const MIGRATION_V6_CONTROLLER_MANAGER: &[u8] = b"v6-controllers-rest-rbac";
 
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
@@ -617,6 +623,57 @@ pub fn controller_manager_rest_cluster_role() -> ClusterRole {
         ]),
         aggregation_rule: None,
     }
+}
+
+/// The **exact** `ClusterRole/system:rk-controller-manager:controllers-rest`
+/// that R1 (`f28ebc48`) created under [`MIGRATION_V5_CONTROLLER_MANAGER`],
+/// before R2 added `create endpoints` and `patch/update
+/// replicationcontrollers/status`. Frozen here solely so the v6 upgrade can
+/// recognize an untouched R1 role (and an interrupted R1 migration) and add
+/// the two R2 rules in place with a `resourceVersion` precondition while
+/// leaving any administrator-customized role untouched.
+#[must_use]
+pub fn controller_manager_rest_cluster_role_r1() -> ClusterRole {
+    let rule = |verbs: &[&str], group: &str, resources: &[&str]| PolicyRule {
+        verbs: Some(strs(verbs)),
+        api_groups: vec![group.to_owned()],
+        resources: strs(resources),
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    };
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CONTROLLER_MANAGER_REST),
+        rules: Some(vec![
+            rule(&["create"], "batch", &["jobs"]),
+            rule(
+                &["patch", "update"],
+                "batch",
+                &["cronjobs/status", "jobs/status"],
+            ),
+            rule(
+                &["patch", "update"],
+                "autoscaling",
+                &["horizontalpodautoscalers/status"],
+            ),
+            rule(&["get", "update"], "*", &["*/scale"]),
+            rule(&["list"], "metrics.k8s.io", &["pods"]),
+            rule(&["get", "list"], "custom.metrics.k8s.io", &["*"]),
+            rule(&["get", "list"], "external.metrics.k8s.io", &["*"]),
+            rule(&["update"], "", &["resourcequotas/status"]),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Returns the expected stock bootstrap `ClusterRole` referenced by a CSR
+/// auto-approval `ClusterRoleBinding` (`selfnodeclient` / `nodeclient`), or
+/// `None` if `name` is not one of those stock roles.
+#[must_use]
+pub fn expected_csr_autoapprove_target_role(name: &str) -> Option<ClusterRole> {
+    rbac_bootstrap::cluster_roles()
+        .into_iter()
+        .find(|cr| cr.metadata.name == name)
 }
 
 /// Name of the revocable RBAC `ClusterRoleBinding` granting `system:nodes`

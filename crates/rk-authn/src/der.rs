@@ -10,6 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use zeroize::Zeroizing;
 
+use crate::ca::KeyUsageBits;
 use crate::error::{AuthError, AuthResult};
 
 pub(crate) const TAG_BOOLEAN: u8 = 0x01;
@@ -497,6 +498,8 @@ pub struct ParsedCertificate {
     pub subject_key_id: Option<Vec<u8>>,
     /// Raw public key bytes from `SubjectPublicKeyInfo`.
     pub subject_public_key: Vec<u8>,
+    /// Parsed X.509 `KeyUsage` extension bits (empty if extension is absent).
+    key_usage: KeyUsageBits,
     flags: CertFlags,
 }
 
@@ -513,6 +516,13 @@ impl ParsedCertificate {
     #[must_use]
     pub const fn has_key_usage_extension(&self) -> bool {
         self.flags.has_key_usage_extension()
+    }
+
+    /// Parsed X.509 `KeyUsage` extension bits ([`KeyUsageBits::EMPTY`] if absent).
+    #[inline]
+    #[must_use]
+    pub const fn key_usage(&self) -> KeyUsageBits {
+        self.key_usage
     }
 
     /// `true` when `KeyUsage` sets the `keyCertSign` bit.
@@ -600,6 +610,7 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
     }
 
     let mut flags = CertFlags::default();
+    let mut key_usage = KeyUsageBits::EMPTY;
     let mut dns_names = Vec::new();
     let mut ip_addresses = Vec::new();
     let mut subject_key_id = None;
@@ -612,6 +623,7 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
         parse_extensions(
             exts_body,
             &mut flags,
+            &mut key_usage,
             &mut dns_names,
             &mut ip_addresses,
             &mut subject_key_id,
@@ -633,6 +645,7 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
         ip_addresses,
         subject_key_id,
         subject_public_key,
+        key_usage,
         flags,
     })
 }
@@ -870,6 +883,7 @@ pub(crate) fn parse_spki_key_bytes(spki_body: &[u8]) -> AuthResult<Vec<u8>> {
 fn parse_extensions(
     exts_body: &[u8],
     flags: &mut CertFlags,
+    key_usage: &mut KeyUsageBits,
     dns_names: &mut Vec<String>,
     ip_addresses: &mut Vec<IpAddr>,
     subject_key_id: &mut Option<Vec<u8>>,
@@ -887,7 +901,7 @@ fn parse_extensions(
 
         match oid {
             OID_BASIC_CONSTRAINTS => parse_basic_constraints(val, flags)?,
-            OID_KEY_USAGE => parse_key_usage(val, flags)?,
+            OID_KEY_USAGE => parse_key_usage(val, flags, key_usage)?,
             OID_EXT_KEY_USAGE => parse_eku(val, flags)?,
             OID_SUBJECT_ALT_NAME => parse_san(val, dns_names, ip_addresses)?,
             OID_SUBJECT_KEY_IDENTIFIER => {
@@ -920,7 +934,11 @@ fn parse_basic_constraints(val: &[u8], flags: &mut CertFlags) -> AuthResult<()> 
     Ok(())
 }
 
-fn parse_key_usage(val: &[u8], flags: &mut CertFlags) -> AuthResult<()> {
+fn parse_key_usage(
+    val: &[u8],
+    flags: &mut CertFlags,
+    key_usage: &mut KeyUsageBits,
+) -> AuthResult<()> {
     flags.0 |= CertFlags::HAS_KEY_USAGE_EXTENSION;
     let mut r = DerReader::new(val);
     let bits = r.expect_tag(TAG_BIT_STRING)?;
@@ -933,16 +951,10 @@ fn parse_key_usage(val: &[u8], flags: &mut CertFlags) -> AuthResult<()> {
             "invalid unused bit count in KeyUsage",
         ));
     }
-    // Bit 5 (MSB-first) is keyCertSign = 0x04 in the first octet.
-    if let Some(&first) = octets.first() {
-        let valid_bits_in_first = if octets.len() == 1 {
-            8u8.saturating_sub(unused)
-        } else {
-            8
-        };
-        if valid_bits_in_first >= 6 && (first & 0x04) != 0 {
-            flags.0 |= CertFlags::HAS_KEY_CERT_SIGN;
-        }
+    let parsed = KeyUsageBits::from_der_bit_string_octets(octets, unused);
+    *key_usage = key_usage.union(parsed);
+    if parsed.contains(KeyUsageBits::KEY_CERT_SIGN) {
+        flags.0 |= CertFlags::HAS_KEY_CERT_SIGN;
     }
     Ok(())
 }

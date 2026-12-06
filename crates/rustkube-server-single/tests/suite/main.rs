@@ -7009,7 +7009,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     pre_upgrade_marker: &'static [u8],
 ) {
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V6_CONTROLLER_MANAGER,
     };
     let dir = TempDir::new().unwrap();
     let durable = || {
@@ -7019,7 +7019,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
     };
     let upgraded = (
         Some(MARKER_V3_COMPLETE.to_vec()),
-        Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
+        Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec()),
     );
 
     // 1. Fresh boot: full bootstrap creates both, records the migration and
@@ -7081,7 +7081,7 @@ async fn controller_manager_rbac_is_granted_once_on_upgrade_from(
 async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_preserved() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER,
         controller_manager_cluster_role, controller_manager_cluster_role_r1,
     };
     let dir = TempDir::new().unwrap();
@@ -7149,7 +7149,7 @@ async fn coredns_r2_p1_5_r1_controller_manager_role_is_migrated_custom_role_pres
             .unwrap();
         assert_eq!(
             m.map(|e| e.value.to_vec()),
-            Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
+            Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec()),
             "{what}"
         );
         h.shutdown().await.unwrap();
@@ -7173,7 +7173,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V3_CONTROLLER_MANAGER,
-        MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
         controller_manager_cluster_role_r1,
     };
     #[derive(Clone, Copy, Debug)]
@@ -7295,7 +7295,7 @@ async fn coredns_r3_p1_4_v3_marker_store_still_upgrades_exact_r1_role() {
                 .unwrap();
             assert_eq!(
                 m.map(|e| e.value.to_vec()),
-                Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
+                Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec()),
                 "{prior:?} after {boot}"
             );
             h.shutdown().await.unwrap();
@@ -7483,7 +7483,7 @@ async fn delete_rest_rbac(remote: &RemoteClient) {
 async fn rest_v5_migration_grants_the_additive_role_exactly_once() {
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
-        MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
         controller_manager_rest_cluster_role,
     };
     let dir = TempDir::new().unwrap();
@@ -7494,7 +7494,7 @@ async fn rest_v5_migration_grants_the_additive_role_exactly_once() {
     };
     let ctx = RequestContext::new(Identity::apiserver());
 
-    // 1. Fresh boot: both objects, the exact compiled rules, marker v5.
+    // 1. Fresh boot: both objects, the exact compiled rules, marker v6.
     let h = SingleNodeServer::start(durable()).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
     assert_eq!(rest_rbac_exists(&remote).await, (true, true));
@@ -7510,7 +7510,7 @@ async fn rest_v5_migration_grants_the_additive_role_exactly_once() {
     assert_eq!(role.0.rules, controller_manager_rest_cluster_role().rules);
     assert_eq!(
         stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-        Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec())
+        Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
     );
 
     // 2. Rewind to a store of the previous release: no additive objects,
@@ -7561,7 +7561,7 @@ async fn rest_v5_migration_grants_the_additive_role_exactly_once() {
     );
     assert_eq!(
         stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
-        Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec())
+        Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
     );
 
     // 4. An administrator's deletion survives every later restart.
@@ -8569,7 +8569,7 @@ async fn r2_p1_4_v5_migration_refuses_conflicting_existing_role_without_binding(
     use rk_api_rbac::PolicyRule;
     use rustkube_server_single::authz::{
         KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
-        MIGRATION_V5_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
+        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
     };
 
     let dir = TempDir::new().unwrap();
@@ -8651,8 +8651,8 @@ async fn r2_p1_4_v5_migration_refuses_conflicting_existing_role_without_binding(
     .unwrap();
     assert_ne!(
         stored_value(&store, KEY_RBAC_MIGRATION_MARKER).await,
-        Some(MIGRATION_V5_CONTROLLER_MANAGER.to_vec()),
-        "v5 marker must not be recorded on conflict"
+        Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec()),
+        "v6 marker must not be recorded on conflict"
     );
     let binding_key = format!("/registry/clusterrolebindings/{ROLE_CONTROLLER_MANAGER_REST}");
     assert!(
@@ -9642,4 +9642,537 @@ fn base64_std(input: &[u8]) -> String {
         });
     }
     out
+}
+
+/// R3a P1-1(a): A stock R1 store that already carries the `v5` marker (stock R1
+/// `controllers-rest` role + binding, NO CSR auto-approval bindings) must
+/// upgrade under `v6` to receive the new `endpoints` +
+/// `replicationcontrollers/status` grants and both CSR auto-approval bindings,
+/// and later admin revocations must survive restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3a_p1_1_stock_r1_v5_store_upgrades_rest_role_and_adds_csr_bindings() {
+    use rustkube_server_single::authz::{
+        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP, BINDING_NODE_AUTOAPPROVE_ROTATION,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER,
+        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
+        controller_manager_rest_cluster_role, controller_manager_rest_cluster_role_r1,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let durable = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg
+    };
+    let ctx = RequestContext::new(Identity::apiserver());
+
+    // Simulate a stock R1 store: v5 marker, R1 controllers-rest role, no CSR
+    // auto-approval bindings.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let mut role = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER_REST,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let r1 = controller_manager_rest_cluster_role_r1();
+    let r2 = controller_manager_rest_cluster_role();
+    assert_ne!(r1.rules, r2.rules);
+    role.0.rules = r1.rules.clone();
+    remote
+        .update_typed(&ctx, &role, &UpdateOptions::default())
+        .await
+        .unwrap();
+    for b in [
+        BINDING_NODE_AUTOAPPROVE_ROTATION,
+        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+    ] {
+        remote
+            .delete_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, b, &DeleteOptions::default())
+            .await
+            .unwrap();
+    }
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V5_CONTROLLER_MANAGER.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    // Upgrade boot: receives R2 rules + both CSR bindings + v6 marker.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let upgraded_role = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER_REST,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        upgraded_role.0.rules, r2.rules,
+        "stock R1 rest role on v5 store must upgrade to include R2 grants"
+    );
+    for b in [
+        BINDING_NODE_AUTOAPPROVE_ROTATION,
+        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+    ] {
+        assert!(
+            remote
+                .get_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, b, &GetOptions::default())
+                .await
+                .is_ok(),
+            "CSR auto-approval binding {b} must be created on R1->R2 upgrade"
+        );
+    }
+    assert_eq!(
+        stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+        Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+    );
+
+    // Admin revokes CSR bindings after v6; restarts never resurrect them.
+    for b in [
+        BINDING_NODE_AUTOAPPROVE_ROTATION,
+        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+    ] {
+        remote
+            .delete_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, b, &DeleteOptions::default())
+            .await
+            .unwrap();
+    }
+    h.shutdown().await.unwrap();
+
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    for b in [
+        BINDING_NODE_AUTOAPPROVE_ROTATION,
+        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+    ] {
+        assert!(
+            remote
+                .get_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, b, &GetOptions::default())
+                .await
+                .is_err(),
+            "admin-deleted CSR binding {b} must stay deleted after v6"
+        );
+    }
+    h.shutdown().await.unwrap();
+}
+
+/// R3a P1-1(b): An interrupted R1 migration (v4 marker, exact R1
+/// `controllers-rest` role already created, binding and CSR bindings absent)
+/// must complete cleanly instead of failing with a custom-role conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3a_p1_1_interrupted_r1_migration_completes_cleanly() {
+    use rustkube_server_single::authz::{
+        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP, BINDING_NODE_AUTOAPPROVE_ROTATION,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V4_CONTROLLER_MANAGER,
+        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
+        controller_manager_rest_cluster_role, controller_manager_rest_cluster_role_r1,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let durable = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg
+    };
+    let ctx = RequestContext::new(Identity::apiserver());
+
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    // Leave exact R1 role present, delete its binding and CSR bindings, rewind marker to v4.
+    let mut role = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER_REST,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    role.0.rules = controller_manager_rest_cluster_role_r1().rules;
+    remote
+        .update_typed(&ctx, &role, &UpdateOptions::default())
+        .await
+        .unwrap();
+    for b in [
+        ROLE_CONTROLLER_MANAGER_REST,
+        BINDING_NODE_AUTOAPPROVE_ROTATION,
+        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+    ] {
+        remote
+            .delete_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, b, &DeleteOptions::default())
+            .await
+            .unwrap();
+    }
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V4_CONTROLLER_MANAGER.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    // Upgrade boot must succeed and finish migrating everything.
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let upgraded_role = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            ROLE_CONTROLLER_MANAGER_REST,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        upgraded_role.0.rules,
+        controller_manager_rest_cluster_role().rules
+    );
+    for b in [
+        ROLE_CONTROLLER_MANAGER_REST,
+        BINDING_NODE_AUTOAPPROVE_ROTATION,
+        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+    ] {
+        assert!(
+            remote
+                .get_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, b, &GetOptions::default())
+                .await
+                .is_ok(),
+            "missing binding {b} must be created when finishing interrupted R1 migration"
+        );
+    }
+    assert_eq!(
+        stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+        Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+    );
+    h.shutdown().await.unwrap();
+}
+
+/// R3a P1-1(c): On a `v5` store where an administrator narrowed/customized OR
+/// deleted `system:rk-controller-manager:controllers-rest`, the `v6` upgrade
+/// strictly preserves those admin revocations/customizations without
+/// overwriting or recreating them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3a_p1_1_v5_admin_revocations_and_customizations_preserved() {
+    use rustkube_server_single::authz::{
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER,
+        MIGRATION_V6_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
+        controller_manager_rest_cluster_role_r1,
+    };
+
+    // Case 1: Admin narrowed the R1 rest role (removed batch/jobs create) on a v5 store.
+    {
+        let dir = TempDir::new().unwrap();
+        let durable = || {
+            let mut cfg = ServerConfig::for_tests(dir.path());
+            cfg.storage = StorageMode::Durable;
+            cfg
+        };
+        let ctx = RequestContext::new(Identity::apiserver());
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let mut role = remote
+            .get_typed::<CrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                ROLE_CONTROLLER_MANAGER_REST,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut narrowed = controller_manager_rest_cluster_role_r1().rules.unwrap();
+        narrowed.remove(0); // admin revoked batch/jobs create
+        role.0.rules = Some(narrowed.clone());
+        remote
+            .update_typed(&ctx, &role, &UpdateOptions::default())
+            .await
+            .unwrap();
+        h.store()
+            .txn(TxnRequest::put(
+                KEY_RBAC_MIGRATION_MARKER,
+                MIGRATION_V5_CONTROLLER_MANAGER.to_vec(),
+            ))
+            .await
+            .unwrap();
+        h.shutdown().await.unwrap();
+
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let after = remote
+            .get_typed::<CrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                ROLE_CONTROLLER_MANAGER_REST,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after.0.rules,
+            Some(narrowed),
+            "admin-narrowed rest role must be preserved untouched across v5->v6 upgrade"
+        );
+        assert_eq!(
+            stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+            Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+        );
+        h.shutdown().await.unwrap();
+    }
+
+    // Case 2: Admin deleted the rest role and binding on a v5 store.
+    {
+        let dir = TempDir::new().unwrap();
+        let durable = || {
+            let mut cfg = ServerConfig::for_tests(dir.path());
+            cfg.storage = StorageMode::Durable;
+            cfg
+        };
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        delete_rest_rbac(&remote).await;
+        h.store()
+            .txn(TxnRequest::put(
+                KEY_RBAC_MIGRATION_MARKER,
+                MIGRATION_V5_CONTROLLER_MANAGER.to_vec(),
+            ))
+            .await
+            .unwrap();
+        h.shutdown().await.unwrap();
+
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        assert_eq!(
+            rest_rbac_exists(&remote).await,
+            (false, false),
+            "admin-deleted rest role/binding on v5 store must NOT be recreated by v6"
+        );
+        assert_eq!(
+            stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+            Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+        );
+        h.shutdown().await.unwrap();
+    }
+}
+
+/// R3a P1-2: Before creating each CSR auto-approval `ClusterRoleBinding`, the
+/// migration must verify the referenced `ClusterRole`'s live `rules` match the
+/// exact stock rules AND `aggregationRule` is absent. A widened target role or
+/// an `aggregationRule`-bearing target role must cause that binding to be
+/// skipped rather than widening permissions for all nodes or bootstrappers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3a_p1_2_csr_binding_migration_skips_widened_or_aggregated_target_roles() {
+    use rk_api_meta::LabelSelector;
+    use rk_api_rbac::{AggregationRule, PolicyRule};
+    use rustkube_server_single::authz::{
+        BINDING_NODE_AUTOAPPROVE_BOOTSTRAP, BINDING_NODE_AUTOAPPROVE_ROTATION,
+        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V5_CONTROLLER_MANAGER,
+        MIGRATION_V6_CONTROLLER_MANAGER,
+    };
+
+    const ROLE_NODECLIENT: &str =
+        "system:certificates.k8s.io:certificatesigningrequests:nodeclient";
+    const ROLE_SELFNODECLIENT: &str =
+        "system:certificates.k8s.io:certificatesigningrequests:selfnodeclient";
+
+    // Subtest 1: `nodeclient` has widened rules (secrets access), and
+    // `selfnodeclient` has an `aggregationRule` -> NEITHER binding is created.
+    {
+        let dir = TempDir::new().unwrap();
+        let durable = || {
+            let mut cfg = ServerConfig::for_tests(dir.path());
+            cfg.storage = StorageMode::Durable;
+            cfg
+        };
+        let ctx = RequestContext::new(Identity::apiserver());
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+        for b in [
+            BINDING_NODE_AUTOAPPROVE_ROTATION,
+            BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+        ] {
+            remote
+                .delete_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, b, &DeleteOptions::default())
+                .await
+                .unwrap();
+        }
+
+        // Widen `nodeclient` rules.
+        let mut nc = remote
+            .get_typed::<CrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                ROLE_NODECLIENT,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        nc.0.rules.get_or_insert_with(Vec::new).push(PolicyRule {
+            verbs: Some(vec!["get".to_owned(), "list".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["secrets".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        });
+        remote
+            .update_typed(&ctx, &nc, &UpdateOptions::default())
+            .await
+            .unwrap();
+
+        // Add `aggregationRule` to `selfnodeclient` while keeping stock rules.
+        let mut snc = remote
+            .get_typed::<CrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                ROLE_SELFNODECLIENT,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut match_labels = BTreeMap::new();
+        match_labels.insert("rbac.example.com/aggregate".to_owned(), "true".to_owned());
+        snc.0.aggregation_rule = Some(Box::new(AggregationRule {
+            cluster_role_selectors: vec![LabelSelector {
+                match_labels: Some(match_labels),
+                match_expressions: Vec::new(),
+            }],
+        }));
+        remote
+            .update_typed(&ctx, &snc, &UpdateOptions::default())
+            .await
+            .unwrap();
+
+        h.store()
+            .txn(TxnRequest::put(
+                KEY_RBAC_MIGRATION_MARKER,
+                MIGRATION_V5_CONTROLLER_MANAGER.to_vec(),
+            ))
+            .await
+            .unwrap();
+        h.shutdown().await.unwrap();
+
+        // Upgrade boot must skip BOTH bindings rather than granting widened/aggregated roles.
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        assert!(
+            remote
+                .get_typed::<CrbObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+                    &GetOptions::default(),
+                )
+                .await
+                .is_err(),
+            "must NOT bind widened nodeclient ClusterRole to system:bootstrappers"
+        );
+        assert!(
+            remote
+                .get_typed::<CrbObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    BINDING_NODE_AUTOAPPROVE_ROTATION,
+                    &GetOptions::default(),
+                )
+                .await
+                .is_err(),
+            "must NOT bind aggregationRule-bearing selfnodeclient ClusterRole to system:nodes"
+        );
+        assert_eq!(
+            stored_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+            Some(MIGRATION_V6_CONTROLLER_MANAGER.to_vec())
+        );
+        h.shutdown().await.unwrap();
+    }
+
+    // Subtest 2: Only `nodeclient` is widened while `selfnodeclient` remains
+    // stock -> bootstrap binding is skipped, rotation binding IS created.
+    {
+        let dir = TempDir::new().unwrap();
+        let durable = || {
+            let mut cfg = ServerConfig::for_tests(dir.path());
+            cfg.storage = StorageMode::Durable;
+            cfg
+        };
+        let ctx = RequestContext::new(Identity::apiserver());
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+        for b in [
+            BINDING_NODE_AUTOAPPROVE_ROTATION,
+            BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+        ] {
+            remote
+                .delete_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, b, &DeleteOptions::default())
+                .await
+                .unwrap();
+        }
+        let mut nc = remote
+            .get_typed::<CrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                ROLE_NODECLIENT,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        nc.0.rules.get_or_insert_with(Vec::new).push(PolicyRule {
+            verbs: Some(vec!["*".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["pods".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        });
+        remote
+            .update_typed(&ctx, &nc, &UpdateOptions::default())
+            .await
+            .unwrap();
+        h.store()
+            .txn(TxnRequest::put(
+                KEY_RBAC_MIGRATION_MARKER,
+                MIGRATION_V5_CONTROLLER_MANAGER.to_vec(),
+            ))
+            .await
+            .unwrap();
+        h.shutdown().await.unwrap();
+
+        let h = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        assert!(
+            remote
+                .get_typed::<CrbObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
+                    &GetOptions::default(),
+                )
+                .await
+                .is_err(),
+            "widened nodeclient binding must be skipped"
+        );
+        assert!(
+            remote
+                .get_typed::<CrbObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    BINDING_NODE_AUTOAPPROVE_ROTATION,
+                    &GetOptions::default(),
+                )
+                .await
+                .is_ok(),
+            "unmodified stock selfnodeclient binding must still be created"
+        );
+        h.shutdown().await.unwrap();
+    }
 }
