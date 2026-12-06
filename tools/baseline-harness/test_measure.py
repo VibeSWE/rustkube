@@ -2446,5 +2446,40 @@ class TestAstraR6Fixes(unittest.TestCase):
         self.assertIn("per_pod_shim_pss_bytes", measure._create_ts_trackers())
 
 
+
+class TestAstraR7Fixes(unittest.TestCase):
+    """Astra R7 P1: the merge persists each node's paired-median evidence (`node_per_pod[i].
+    paired_median_evidence`) so an archived merged report can be re-checked without its source captures."""
+
+    RT = TestAstraR6Fixes.RT
+    EV = "paired_median_evidence"
+
+    def test_r7_p1_merge_persists_recorded_median_evidence(self) -> None:
+        reports = TestAstraR6Fixes._continuous(self)
+        sh = measure.merge_node_reports(reports)["summary"]["shim_accounting"]
+        for entry in sh["node_per_pod"]:
+            self.assertEqual(entry[self.EV]["capture_mode"], "continuous")
+            for field in measure.PAIRED_MEDIAN_FIELDS:
+                self.assertEqual(entry[self.EV][field]["paired_by"], "recorded_median")
+                self.assertEqual(entry[self.EV][field]["recorded_p50"], entry[field])
+        self.assertNotIn("per_pod_shim_rss_bytes", sh["node_per_pod"][0][self.EV])  # only paired fields
+
+    def test_r7_p1_unverified_shares_keep_their_evidence(self) -> None:
+        # contradicting median: recorded, but the share is unverified (None) -> the gate fails closed
+        sh = measure.merge_node_reports(TestAstraR6Fixes._continuous(self, 2.0 * measure.MIB))["summary"]
+        ev = sh["shim_accounting"]["node_per_pod"][0][self.EV][self.RT]
+        self.assertEqual(ev, {"recorded_p50": 2.0 * measure.MIB, "paired_by": None})
+        # older continuous capture without a median: nothing recorded, nothing verified
+        sh = measure.merge_node_reports(TestAstraR6Fixes._continuous(self, drop=True))["summary"]
+        self.assertEqual(sh["shim_accounting"]["node_per_pod"][1][self.EV][self.RT],
+                         {"recorded_p50": None, "paired_by": None})
+        # single-shot capture without a median: paired by construction
+        reports = TestAstraR5Fixes._nodes(self, 100.0 * measure.KIB)
+        sh = measure.merge_node_reports(reports)["summary"]["shim_accounting"]
+        ev = sh["node_per_pod"][2][self.EV]
+        self.assertNotEqual(ev["capture_mode"], "continuous")
+        self.assertEqual(ev[self.RT], {"recorded_p50": None, "paired_by": "single_snapshot"})
+
+
 if __name__ == "__main__":
     unittest.main()

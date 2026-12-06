@@ -5217,17 +5217,25 @@ def merge_node_reports(
         "per_pod_runtime_amortized_pss_bytes": "runtime_daemon_pss_bytes",
     }
 
-    def _node_ratio(r: Dict[str, Any], field: str) -> Optional[float]:
+    def _node_ratio_evidence(r: Dict[str, Any], field: str) -> Tuple[Optional[float], Dict[str, Any]]:
+        """(node's paired per-pod share or None, what the merge verified about it).
+
+        The evidence (Astra R7 P1) persists the capture's recorded paired median and HOW the share was
+        verified as paired, so a consumer of the merged archive can re-run the median consistency check
+        without the per-node captures: `paired_by` is "recorded_median" (summary == recorded p50 within
+        rounding), "single_snapshot" (non-continuous capture without a recorded median: paired by
+        construction) or None (not verified: the share is unknown)."""
+        ev: Dict[str, Any] = {"recorded_p50": None, "paired_by": None}
         sh = r["summary"]["shim_accounting"]
         val = sh.get(field)
         if isinstance(val, bool):
-            return None
+            return None, ev
         f = safe_float(val)
         if f is None or not math.isfinite(f) or f < 0.0:
-            return None
+            return None, ev
         mem = safe_float(sh.get(ratio_memory[field]))
         if f == 0.0 and (mem or 0.0) > 0.0 and (safe_float(sh.get("pod_count")) or 0.0) > 0.0:
-            return None
+            return None, ev
         if field in PAIRED_MEDIAN_FIELDS and (safe_float(sh.get("pod_count")) or 0.0) > 0.0:
             # Astra R6 P1-1: only a share that IS the node's recorded paired per-interval median counts as a
             # paired ratio. A continuous capture without that median (older harness: final-snapshot share
@@ -5237,10 +5245,24 @@ def merge_node_reports(
             med = None if isinstance(entry.get("p50"), bool) else safe_float(entry.get("p50"))
             if med is None or not math.isfinite(med):
                 if r.get("mode") == "continuous" or entry.get("p50") is not None:
-                    return None
-            elif abs(f - med) > PAIRED_MEDIAN_TOL_BYTES:
-                return None
-        return f
+                    return None, ev
+                ev["paired_by"] = "single_snapshot"
+            else:
+                ev["recorded_p50"] = med
+                if abs(f - med) > PAIRED_MEDIAN_TOL_BYTES:
+                    return None, ev
+                ev["paired_by"] = "recorded_median"
+        return f, ev
+
+    def _node_ratio(r: Dict[str, Any], field: str) -> Optional[float]:
+        return _node_ratio_evidence(r, field)[0]
+
+    def _paired_median_evidence(r: Dict[str, Any]) -> Dict[str, Any]:
+        mode = r.get("mode")
+        out: Dict[str, Any] = {"capture_mode": mode if isinstance(mode, str) else None}
+        for field in PAIRED_MEDIAN_FIELDS:
+            out[field] = _node_ratio_evidence(r, field)[1]
+        return out
 
     node_per_pod = [
         {
@@ -5250,6 +5272,9 @@ def merge_node_reports(
             "per_pod_shim_pss_bytes": _node_ratio(r, "per_pod_shim_pss_bytes"),
             "per_pod_shim_rss_bytes": _node_ratio(r, "per_pod_shim_rss_bytes"),
             "per_pod_runtime_amortized_pss_bytes": _node_ratio(r, "per_pod_runtime_amortized_pss_bytes"),
+            # Astra R7 P1: the per-node median evidence survives the merge, so an archived merged report
+            # can be re-checked on its own; an archive without it must be judged from its source captures.
+            "paired_median_evidence": _paired_median_evidence(r),
         }
         for idx, r in enumerate(reports)
     ]

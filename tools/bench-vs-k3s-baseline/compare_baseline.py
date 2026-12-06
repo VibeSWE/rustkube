@@ -587,10 +587,12 @@ def paired_per_pod_problems(report: Any) -> List[str]:
     recorded median (2 MiB/pod median vs an ~89 KiB/pod final-snapshot share) is rejected, and so is a
     continuous capture that never recorded the paired median (older captures kept only the final-snapshot
     share, which pairs averaged memory with one interval's pod count). Single-shot captures are paired by
-    construction (one snapshot); a median they do record must agree too. Merged reports are judged from
-    `shim_accounting.node_per_pod` instead."""
-    if not isinstance(report, dict) or report.get("mode") == "merged_cluster":
+    construction (one snapshot); a median they do record must agree too. Merged reports are judged from the
+    per-node median evidence their merge persisted (`merged_paired_median_problems`, Astra R7 P1)."""
+    if not isinstance(report, dict):
         return []
+    if report.get("mode") == "merged_cluster":
+        return merged_paired_median_problems(report)
     shim = _get_path(report, ("summary", "shim_accounting"))[1]
     pods, pproblem = count_at(shim, ("pod_count",))
     if not isinstance(shim, dict) or pproblem is not None or not pods:
@@ -612,6 +614,62 @@ def paired_per_pod_problems(report: Any) -> List[str]:
         if abs((val or 0.0) - (med or 0.0)) > PAIRED_MEDIAN_TOL_BYTES:
             problems.append(f"shim_accounting.{field} ({val or 0.0:.2f} B/pod) contradicts its recorded paired "
                             f"per-interval median timeseries_stats.{field}.p50 ({med or 0.0:.2f} B/pod)")
+    return problems
+
+
+# Astra R7 P1: a merged archive must prove every node's per-pod share was verified against its capture's
+# recorded paired median; an archive that cannot is judged only through its source captures.
+MERGED_MEDIAN_SOURCE_HINT = ("supply the per-node source captures via --baseline-node-report (each is "
+                             "validated and re-merged in-repo) instead of the archived merged report")
+
+
+def merged_paired_median_problems(report: Dict[str, Any]) -> List[str]:
+    """The paired-median check of `paired_per_pod_problems`, re-run on every node of a merged report from the
+    evidence `measure.merge_node_reports` persists in `shim_accounting.node_per_pod[i].paired_median_evidence`
+    (Astra R7 P1): the capture mode, each per-pod field's recorded paired per-interval median and how the merge
+    verified the share (`paired_by`). A node share must equal its recorded median ("recorded_median"), or come
+    from a non-continuous capture that recorded none ("single_snapshot", paired by construction). An archive
+    whose merge never persisted that evidence (pre-R8 harness: per-node summary values only, so continuous
+    captures without a recorded median were indistinguishable from verified ones) is rejected with a pointer
+    to `--baseline-node-report`, never silently accepted. Unusable node shares / malformed entries are left to
+    the per-pod gate (`merged_per_pod_overhead`), which fails closed on them."""
+    shim = _get_path(report, ("summary", "shim_accounting"))[1]
+    entries = shim.get("node_per_pod") if isinstance(shim, dict) else None
+    if not isinstance(entries, list):
+        return []
+    problems: List[str] = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        pods, pproblem = count_at(entry, ("pod_count",))
+        if pproblem is not None or not pods:
+            continue
+        ev = entry.get("paired_median_evidence")
+        mode = ev.get("capture_mode") if isinstance(ev, dict) else None
+        if not isinstance(ev, dict) or not _nonempty_str(mode):
+            problems.append(f"shim_accounting.node_per_pod #{i} has no recorded per-pod median evidence (merged by "
+                            "a harness that never verified each node's paired per-interval median, so its per-pod "
+                            f"shares are unproven): {MERGED_MEDIAN_SOURCE_HINT}")
+            continue
+        for field in PAIRED_PER_POD_FIELDS:
+            node_val, vproblem = number_at(entry, (field,))
+            if vproblem is not None:
+                continue
+            fev = ev.get(field)
+            paired_by = fev.get("paired_by") if isinstance(fev, dict) else None
+            node_med, mproblem = number_at(fev, ("recorded_p50",))
+            where = f"shim_accounting.node_per_pod #{i} {field}"
+            if paired_by == "recorded_median" and mproblem is None:
+                if abs((node_val or 0.0) - (node_med or 0.0)) > PAIRED_MEDIAN_TOL_BYTES:
+                    problems.append(f"{where} ({node_val or 0.0:.2f} B/pod) contradicts its recorded paired "
+                                    f"per-interval median paired_median_evidence.{field}.recorded_p50 "
+                                    f"({node_med or 0.0:.2f} B/pod)")
+            elif paired_by == "single_snapshot" and mode != "continuous" and mproblem == "null":
+                continue
+            else:
+                problems.append(f"{where} has no usable recorded paired per-interval median (capture_mode={mode!r}, "
+                                f"paired_by={paired_by!r}, recorded_p50 {mproblem or 'present'}): a continuous "
+                                f"capture's per-pod share must be its recorded median; {MERGED_MEDIAN_SOURCE_HINT}")
     return problems
 
 

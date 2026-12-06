@@ -522,7 +522,7 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
             m, live=True, extra=("--measure-arg=--metrics-url=http://127.0.0.1:1/metrics",
                                  "--measure-arg=--no-kubectl")), "FAIL", None),
     ] + astra_r2_scenarios() + astra_r3_scenarios() + astra_r4_scenarios() + astra_r5_scenarios() \
-        + astra_r6_scenarios()
+        + astra_r6_scenarios() + astra_r7_scenarios()
 
 
 # ---------------------------------------------------------------------------
@@ -1876,6 +1876,114 @@ def astra_r6_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str
          "FAIL", None),
         ("r6_p1_14_dynamic_map_keys_redacted", r6_dynamic_map_keys, "PASS", None),
         ("r6_p1_13_side_by_side_typed", r6_side_by_side_typed, "FAIL", None),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Astra R7 P1 repro (in scope: an archived merged baseline bypassing the paired-median check)
+# ---------------------------------------------------------------------------
+
+EVID = "paired_median_evidence"
+
+
+def r7_r6_captures() -> List[Dict[str, Any]]:
+    """The unmodified R6 K3s fixtures: three continuous captures whose summaries carry per-pod shares but that
+    never recorded the paired per-interval median (`timeseries_stats.<field>.p50`)."""
+    nodes = [k3s_node(n) for n in NODE_NAMES]
+    for node in nodes:
+        for field in cb.PAIRED_PER_POD_FIELDS:
+            del node["timeseries_stats"][field]
+    return nodes
+
+
+def r7_strip_evidence(rep: Dict[str, Any], idx: Optional[int] = None) -> Dict[str, Any]:
+    for i, entry in enumerate(rep["summary"]["shim_accounting"]["node_per_pod"]):
+        if idx is None or i == idx:
+            del entry[EVID]
+    return rep
+
+
+def r7_r6_archive() -> Dict[str, Any]:
+    """What the R6 merger wrote for `r7_r6_captures()`: every node's summary share copied into `node_per_pod`
+    unverified, with no per-node median evidence (merged reports keep no timeseries, so this is the same
+    archive byte for byte apart from `captured_at_utc`)."""
+    return r7_strip_evidence(k3s_cluster())
+
+
+def r7_forged_contradiction(delta: Optional[float] = None) -> Dict[str, Any]:
+    """A merged archive whose per-node runtime shares (and worst-node scalar) were deflated to the
+    final-snapshot-style 2 MiB / 23 pods while each node's persisted recorded median still says ~7.5 MiB/pod.
+    With `delta`, only node #1's recorded median is moved by `delta` bytes away from its (honest) share."""
+    rep = k3s_cluster()
+    sh = rep["summary"]["shim_accounting"]
+    if delta is not None:
+        entry = sh["node_per_pod"][1]
+        entry[EVID][RT_PP]["recorded_p50"] = entry[RT_PP] + delta
+        return rep
+    share = round(2 * MIB / 23, 2)
+    for entry in sh["node_per_pod"]:
+        entry[RT_PP] = share
+    sh[RT_PP] = share
+    return rep
+
+
+def r7_forged_evidence(idx: int = 0, field: str = RT_PP, mode: Optional[str] = None,
+                       **ev: Any) -> Dict[str, Any]:
+    """A merged archive with node `idx`'s persisted evidence for `field` (and/or capture mode) rewritten."""
+    rep = k3s_cluster()
+    entry = rep["summary"]["shim_accounting"]["node_per_pod"][idx]
+    if mode is not None:
+        entry[EVID]["capture_mode"] = mode
+    entry[EVID][field].update(ev)
+    return rep
+
+
+def r7_single_shot_archive() -> Dict[str, Any]:
+    """Freshly merged single-shot captures without recorded medians (paired by construction)."""
+    nodes = [k3s_node(n) for n in NODE_NAMES]
+    for node in nodes:
+        node["mode"] = "single_shot"
+        for field in cb.PAIRED_PER_POD_FIELDS:
+            del node["timeseries_stats"][field]
+    return merged(nodes)
+
+
+def _pm(mod: Any, rep: Dict[str, Any]) -> Dict[str, Any]:
+    probs = mod.paired_per_pod_problems(rep)
+    return {"verdict": "FAIL" if probs else "PASS", "errors": probs}
+
+
+def astra_r7_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optional[Tuple[str, str]]]]:
+    def base(mod: Any, rep: Any) -> Dict[str, Any]:
+        return cli_report(mod, nodes=rk_nodes(), base=rep)
+
+    def base_nodes(mod: Any, nodes: List[Dict[str, Any]], archive: Any = None) -> Dict[str, Any]:
+        return cli_report(mod, nodes=rk_nodes(), base=archive, base_nodes=nodes)
+
+    return [
+        # Astra's exact repro: the same three continuous R6 captures in both CLI forms must FAIL alike.
+        ("r7_p1_r6_captures_via_baseline_node_report", lambda m: base_nodes(m, r7_r6_captures()), "FAIL", None),
+        ("r7_p1_r6_archive_via_baseline_report", lambda m: base(m, r7_r6_archive()), "FAIL", None),
+        ("r7_p1_one_node_without_evidence", lambda m: base(m, r7_strip_evidence(k3s_cluster(), 1)), "FAIL", None),
+        ("r7_p1_fresh_r8_archive_ok", lambda m: base(m, k3s_cluster()), "PASS", ("bench_per_pod_overhead", "PASS")),
+        ("r7_p1_fresh_r8_captures_ok", lambda m: base_nodes(m, [k3s_node(n) for n in NODE_NAMES]), "PASS", None),
+        # the source captures remain the clean path for a pre-R8 archive (it must re-merge to the same figures)
+        ("r7_p1_pre_r8_archive_with_source_captures_ok", lambda m: base_nodes(
+            m, phase0_k3s_nodes(), r7_strip_evidence(phase0_archived_merge())), "PASS", None),
+        # forged archives: per-node summary vs the persisted recorded median
+        ("r7_p1_forged_deflated_shares_vs_median", lambda m: base(m, r7_forged_contradiction()), "FAIL", None),
+        ("r7_p1_forged_median_off_by_one_byte", lambda m: _pm(m, r7_forged_contradiction(1.0)), "FAIL", None),
+        ("r7_p1_forged_median_within_rounding_ok", lambda m: _pm(m, r7_forged_contradiction(0.005)), "PASS", None),
+        ("r7_p1_forged_shim_median", lambda m: _pm(m, r7_forged_evidence(2, SHIM_PP, recorded_p50=1.0)), "FAIL",
+         None),
+        ("r7_p1_continuous_claims_single_snapshot", lambda m: _pm(m, r7_forged_evidence(
+            paired_by="single_snapshot", recorded_p50=None)), "FAIL", None),
+        ("r7_p1_unverified_share_with_matching_median", lambda m: _pm(m, r7_forged_evidence(paired_by=None)),
+         "FAIL", None),
+        ("r7_p1_single_snapshot_with_contradicting_median", lambda m: _pm(m, r7_forged_evidence(
+            mode="single_shot", paired_by="single_snapshot", recorded_p50=2.0 * MIB)), "FAIL", None),
+        ("r7_p1_missing_capture_mode", lambda m: _pm(m, r7_forged_evidence(mode="")), "FAIL", None),
+        ("r7_p1_single_shot_archive_ok", lambda m: _pm(m, r7_single_shot_archive()), "PASS", None),
     ]
 
 
@@ -3982,6 +4090,69 @@ class AstraR6BlockerTests(unittest.TestCase):
         self.assertEqual(rep["harness_side_by_side"]["candidate"]["mode"], "merged_cluster")
 
 
+class AstraR7BlockerTests(unittest.TestCase):
+    """Astra R7 in-scope P1 (Rule 5): an archived merged K3s baseline can no longer bypass the paired-median
+    check. Each case also feeds the mutation table through `astra_r7_scenarios`."""
+
+    HINT = "supply the per-node source captures via --baseline-node-report"
+
+    def test_r6_captures_fail_in_both_cli_forms(self) -> None:
+        via_nodes = cli_report(cb, nodes=rk_nodes(), base=None, base_nodes=r7_r6_captures())
+        self.assertEqual(via_nodes["verdict"], "FAIL")
+        self.assertTrue(any(f"timeseries_stats.{RT_PP}.p50 missing" in e for e in via_nodes["errors"]),
+                        via_nodes["errors"])
+        via_archive = cli_report(cb, nodes=rk_nodes(), base=r7_r6_archive())
+        self.assertEqual(via_archive["verdict"], "FAIL")
+        for i in range(3):
+            self.assertTrue(any(e.startswith(f"k3s baseline: shim_accounting.node_per_pod #{i} has no recorded "
+                                             "per-pod median evidence") and self.HINT in e
+                                for e in via_archive["errors"]), via_archive["errors"])
+
+    def test_merger_persists_per_node_median_evidence(self) -> None:
+        for entry in k3s_cluster()["summary"]["shim_accounting"]["node_per_pod"]:
+            ev = entry[EVID]
+            self.assertEqual(ev["capture_mode"], "continuous")
+            for field in cb.PAIRED_PER_POD_FIELDS:
+                self.assertEqual(ev[field], {"recorded_p50": entry[field], "paired_by": "recorded_median"})
+        # a contradicting capture keeps its recorded median as evidence, but its share is unknown (unverified)
+        ev = merged(r6_median_contradicts())["summary"]["shim_accounting"]["node_per_pod"][0][EVID][RT_PP]
+        self.assertEqual(ev, {"recorded_p50": 2.0 * MIB, "paired_by": None})
+        ev = r7_single_shot_archive()["summary"]["shim_accounting"]["node_per_pod"][0][EVID]
+        self.assertEqual((ev["capture_mode"], ev[RT_PP]), ("single_shot", {"recorded_p50": None,
+                                                                           "paired_by": "single_snapshot"}))
+
+    def test_forged_archive_contradicting_its_median_fails(self) -> None:
+        forged = r7_forged_contradiction()
+        # the forged figures are internally consistent: only the persisted median evidence exposes them
+        self.assertEqual(cb.per_pod_overhead_bytes(forged)[1], None)
+        probs = cb.paired_per_pod_problems(forged)
+        self.assertIn(f"shim_accounting.node_per_pod #0 {RT_PP} (91180.52 B/pod) contradicts its recorded paired "
+                      f"per-interval median {EVID}.{RT_PP}.recorded_p50 (7887115.13 B/pod)", probs)
+        out = cli_report(cb, nodes=rk_nodes(), base=forged)
+        self.assertEqual(out["verdict"], "FAIL")
+        self.assertEqual(_pm(cb, r7_forged_contradiction(0.005))["verdict"], "PASS")
+        self.assertEqual(_pm(cb, r7_forged_contradiction(1.0))["verdict"], "FAIL")
+
+    def test_unverified_or_misattributed_evidence_fails(self) -> None:
+        probs = cb.paired_per_pod_problems(r7_forged_evidence(paired_by="single_snapshot", recorded_p50=None))
+        self.assertTrue(any("capture_mode='continuous', paired_by='single_snapshot', recorded_p50 null" in p
+                            and self.HINT in p for p in probs), probs)
+        self.assertEqual(_pm(cb, r7_forged_evidence(paired_by=None))["verdict"], "FAIL")
+        self.assertEqual(_pm(cb, r7_forged_evidence(mode="single_shot", paired_by="single_snapshot",
+                                                    recorded_p50=2.0 * MIB))["verdict"], "FAIL")
+
+    def test_fresh_r8_archive_and_source_capture_paths_pass(self) -> None:
+        self.assertEqual(cb.paired_per_pod_problems(k3s_cluster()), [])
+        self.assertEqual(cb.paired_per_pod_problems(rk_cluster()), [])
+        self.assertEqual(cb.paired_per_pod_problems(r7_single_shot_archive()), [])
+        out = cli_report(cb, nodes=rk_nodes(), base=k3s_cluster())
+        self.assertEqual((out["verdict"], out["errors"]), ("PASS", []))
+        # a pre-R8 archive is still usable alongside its source captures (the in-repo re-merge is compared)
+        out = cli_report(cb, nodes=rk_nodes(), base=r7_strip_evidence(phase0_archived_merge()),
+                         base_nodes=phase0_k3s_nodes())
+        self.assertEqual((out["verdict"], out["errors"]), ("PASS", []))
+
+
 # (description, exact unique substring of compare_baseline.py, replacement)
 MUTATIONS: List[Tuple[str, str, str]] = [
     ("pss gate <= becomes <", "ok = mib <= PSS_3NODE_LIMIT_MIB", "ok = mib < PSS_3NODE_LIMIT_MIB"),
@@ -4367,6 +4538,28 @@ MUTATIONS: List[Tuple[str, str, str]] = [
     # Astra R6 P1-13 (kept; P2 scope): side-by-side provenance strictly typed.
     ("R6 P1-13 raw diff provenance in side-by-side", "        \"base\": _side_provenance(baseline),",
      "        \"base\": diff.get(\"base\"),"),
+    # Astra R7 P1: a merged archive must carry and agree with its per-node paired-median evidence.
+    ("R7 P1 merged reports skip the median check", "        return merged_paired_median_problems(report)\n",
+     "        return []\n"),
+    ("R7 P1 archive without evidence accepted",
+     "        if not isinstance(ev, dict) or not _nonempty_str(mode):\n            problems.append(",
+     "        if not isinstance(ev, dict) or not _nonempty_str(mode):\n            continue\n            problems.append("),
+    ("R7 P1 contradicting persisted median accepted",
+     "                if abs((node_val or 0.0) - (node_med or 0.0)) > PAIRED_MEDIAN_TOL_BYTES:", "                if False:"),
+    ("R7 P1 unverified share accepted", "            if paired_by == \"recorded_median\" and mproblem is None:",
+     "            if mproblem is None:"),
+    ("R7 P1 continuous capture accepted as single snapshot",
+     "paired_by == \"single_snapshot\" and mode != \"continuous\" and mproblem == \"null\"",
+     "paired_by == \"single_snapshot\" and mproblem == \"null\""),
+    ("R7 P1 single snapshot with recorded median accepted",
+     "paired_by == \"single_snapshot\" and mode != \"continuous\" and mproblem == \"null\"",
+     "paired_by == \"single_snapshot\" and mode != \"continuous\""),
+    ("R7 P1 unknown evidence state accepted",
+     "                continue\n            else:\n                problems.append(f\"{where} has no usable",
+     "                continue\n            elif False:\n                problems.append(f\"{where} has no usable"),
+    ("R7 P1 shim evidence not checked",
+     "        for field in PAIRED_PER_POD_FIELDS:\n            node_val, vproblem",
+     "        for field in PAIRED_PER_POD_FIELDS[1:]:\n            node_val, vproblem"),
 ]
 
 
