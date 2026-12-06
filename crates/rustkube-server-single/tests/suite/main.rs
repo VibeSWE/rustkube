@@ -10409,3 +10409,6 @@ async fn audit_batch1_r2_p1_2_finalizer_on_owned_ipv6_endpointslice_does_not_blo
     );
     h3.shutdown().await.unwrap();
 }
+
+// Audit round 2 DO2 / DO3: port-forward and the proxy subresources.
+mod connect_proxy;

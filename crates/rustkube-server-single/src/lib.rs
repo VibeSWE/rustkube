@@ -14,6 +14,13 @@
 //! (`system:kube-scheduler`), and kubelet (`system:node:<node-name>`) — passes
 //! through the full apiserver authz, admission, validation, and audit pipeline
 //! with zero `system:masters` bypass.
+//!
+//! `kubectl port-forward` (`pods/portforward`) and the `pods|services|nodes/proxy`
+//! subresources are served the upstream way: the HTTPS API authorizes and admits
+//! the request and relays it to the pod's IP, a ready Service endpoint, or the
+//! node's kubelet HTTPS endpoint (`rk-kubelet-streaming`, started with the
+//! kubelet), which dials the port inside the pod's network namespace
+//! (`kubelet_api` module docs).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -37,6 +44,7 @@ pub mod controllers;
 pub mod csi;
 pub mod error;
 mod https;
+mod kubelet_api;
 #[cfg(unix)]
 pub mod managed_rt;
 pub mod node_graph;

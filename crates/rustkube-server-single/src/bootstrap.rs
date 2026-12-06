@@ -37,13 +37,15 @@ use tokio::task::JoinSet;
 
 use crate::authz::{
     BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V1_BOOTSTRAP_ROLE_NARROW,
-    MIGRATION_V4_CONTROLLER_MANAGER, ROLE_BOOTSTRAP, ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER,
-    ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
-    bootstrap_identity, controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, narrow_r1_service_account_rules, rbac_syncer_identity,
-    read_bootstrap_rbac_migration_marker, read_rbac_migration_marker, strip_node_scoped_resources,
+    MIGRATION_V1_KUBELET_CLIENT, MIGRATION_V4_CONTROLLER_MANAGER, ROLE_BOOTSTRAP,
+    ROLE_CONTROLLER_MANAGER, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER,
+    apiserver_kubelet_client_cluster_role_binding, bootstrap_cluster_role_bindings,
+    bootstrap_cluster_roles, bootstrap_identity, controller_manager_cluster_role,
+    controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
+    narrow_r1_service_account_rules, rbac_syncer_identity, read_bootstrap_rbac_migration_marker,
+    read_kubelet_client_migration_marker, read_rbac_migration_marker, strip_node_scoped_resources,
     strip_r1_bootstrap_role_grants, write_bootstrap_marker, write_bootstrap_rbac_migration_marker,
-    write_rbac_migration_marker,
+    write_kubelet_client_migration_marker, write_rbac_migration_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -1027,6 +1029,29 @@ pub(crate) async fn migrate_controller_manager_rbac<C: RkClient>(
     write_rbac_migration_marker(store, MIGRATION_V4_CONTROLLER_MANAGER).await
 }
 
+/// One-time, idempotent migration creating
+/// `ClusterRoleBinding/kubeadm:apiserver-kubelet-client` on persisted stores
+/// bootstrapped before the API server proxied to the kubelet endpoint. Once
+/// [`MIGRATION_V1_KUBELET_CLIENT`] is committed, admin deletions are preserved
+/// across every subsequent restart.
+async fn migrate_kubelet_client_rbac<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    store: &RaftStore,
+    created_by_full_bootstrap: bool,
+) -> Result<(), ServerError> {
+    let marker = read_kubelet_client_migration_marker(store).await?;
+    if marker.as_deref() == Some(MIGRATION_V1_KUBELET_CLIENT) {
+        return Ok(());
+    }
+    if !created_by_full_bootstrap {
+        let binding = apiserver_kubelet_client_cluster_role_binding();
+        let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
+        create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
+    }
+    write_kubelet_client_migration_marker(store, MIGRATION_V1_KUBELET_CLIENT).await
+}
+
 /// What [`migrate_controller_manager_role`] did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RoleMigration {
@@ -1536,6 +1561,7 @@ where
     // `ClusterRole/system:rk-bootstrap`.
     migrate_controller_manager_rbac(client, &ctx, store, needs_full_bootstrap).await?;
     migrate_r1_bootstrap_cluster_role(client, &ctx, store, needs_full_bootstrap).await?;
+    migrate_kubelet_client_rbac(client, &ctx, store, needs_full_bootstrap).await?;
 
     let pending_kubernetes_slice =
         slice_pending

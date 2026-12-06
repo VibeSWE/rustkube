@@ -308,6 +308,13 @@ pub struct ServerConfig {
     pub local_csi: bool,
     /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
     pub agent_join: Option<AgentJoin>,
+    /// Port of the node's kubelet HTTPS endpoint on [`Self::node_ip`]
+    /// (`--kubelet-port`; serves port-forwarding and `nodes/proxy` to the API
+    /// server, see `kubelet_api`). `0` (default) binds an ephemeral port;
+    /// either way the port actually bound is published in the Node's
+    /// `status.daemonEndpoints.kubeletEndpoint`. Upstream's fixed port is
+    /// `10250`.
+    pub kubelet_port: u16,
     /// Enables anonymous requests to the secure API server port
     /// (`--anonymous-auth`, default `true`, matching upstream
     /// `kube-apiserver`). Requests without credentials authenticate as
@@ -427,6 +434,7 @@ impl ServerConfig {
             rt_pod_cgroup_root: None,
             local_csi: true,
             agent_join: None,
+            kubelet_port: 0,
             anonymous_auth: true,
         }
     }
