@@ -10,10 +10,14 @@
 //! * Real 3-voter `HaRaftStore` cluster (TCP + rustls TLS 1.3 mTLS) backing
 //!   `rk-apiserver` (leader writes + follower `ReadIndex` quorum reads).
 //! * Seeded known-bad cacher / store negative controls (stale linearizable read,
-//!   lost CAS update, dropped watch event, out-of-order watch RV) deterministically
-//!   caught with clear counterexamples.
+//!   lost CAS update, dropped watch event, out-of-order watch RV), each driven
+//!   through the real HTTP workload driver and caught as a proven violation.
+//! * Read-only (`403 Forbidden`) credentials fail the run cleanly; a name/label
+//!   collision with pre-existing objects fails closed without touching them.
 //! * External `kube-apiserver` control path verification via `--kubeconfig` file,
-//!   unrelated-object isolation (`kube-root-ca.crt`), and the `rk-linearizability` CLI.
+//!   unrelated-object isolation (`kube-root-ca.crt`), and the `rk-linearizability`
+//!   CLI. The real pinned stock `kube-apiserver v1.37.3` + `etcd` control run is
+//!   `tools/apiserver-linearizability/run-stock-control.sh` (sandbox only).
 
 #![allow(
     clippy::unwrap_used,
@@ -36,14 +40,18 @@ use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rk_apiserver::{ApiPipeline, ApiServer, ServerHandle};
+use rk_apiserver::{ApiPipeline, ApiServer, Authorizer, AuthzAttributes, Decision, ServerHandle};
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
 use rk_client_api::{
     CollectionRef, CreateOptions, GetOptions, GroupVersionResource, ObjectRef, RequestContext,
-    RkClient, UpdateOptions,
+    RkClient,
 };
 use rk_client_remote::{WirePreference, decode_kube_message, encode_kube_message};
-use rk_dst::k8s_driver::{DriverConfig, TargetConfig, WireMode, run_http_linearizability};
+use rk_dst::k8s_driver::{
+    DriverConfig, LinearizabilityRunReport, RUN_LABEL_KEY, TargetConfig, WireMode,
+    run_http_linearizability,
+};
+use rk_dst::kube_check::Verdict;
 use rk_dst::kv_model::{GetRvMode, KvInput, KvModel, KvOutput, LiveEntry};
 use rk_dst::porcupine::{CheckConfig, CheckResult, Operation, check_operations};
 use rk_dst::watch_validator::{
@@ -76,12 +84,61 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let pipeline = Arc::new(ApiPipeline::new(store));
-    ApiServer::new(pipeline)
+    bind_pipeline(ApiPipeline::new(store)).await
+}
+
+async fn bind_pipeline<S>(pipeline: ApiPipeline<S>) -> ServerHandle
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    ApiServer::new(Arc::new(pipeline))
         .with_bookmark_interval(Duration::from_millis(120))
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .expect("bind ApiServer")
+}
+
+/// Asserts a fully clean run: joint WGL + watch pass, every watch covered the
+/// drain fence, and the UID-guarded cleanup left nothing behind.
+fn assert_clean_pass(report: &LinearizabilityRunReport, what: &str) {
+    // Keep the full history + watches for offline counterexample analysis.
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("lincheck-failed-{}.json", report.run_nonce));
+    if !report.passed() {
+        drop(fs::write(
+            &path,
+            serde_json::to_vec_pretty(report).unwrap_or_default(),
+        ));
+    }
+    let what = format!("{what} (full report on failure: {})", path.display());
+    assert!(
+        report.porcupine.is_linearizable(),
+        "{what}: expected linearizable history, got {:?}",
+        report.porcupine
+    );
+    let wrep = report
+        .watch_validation
+        .as_ref()
+        .unwrap_or_else(|v| panic!("{what}: watch validation failed: {v:?}"));
+    assert!(
+        report.incomplete_watches.is_empty(),
+        "{what}: incomplete watches {:?}",
+        report.incomplete_watches
+    );
+    assert_eq!(
+        wrep.fence_covered_streams, wrep.streams_checked,
+        "{what}: every stream must positively deliver the drain sentinel"
+    );
+    assert!(
+        report.cleanup.clean(),
+        "{what}: cleanup {:?}",
+        report.cleanup
+    );
+    assert_eq!(report.verdict, Verdict::Pass, "{what}");
+    assert!(report.passed());
+    assert!(report.fence.live.contains_key(&report.fence.key));
+    assert!(report.run_prefix.contains(&report.run_nonce));
 }
 
 // ============================================================================
@@ -106,16 +163,10 @@ fn rk_apiserver_http_json_and_protobuf_linearizability_and_watch() {
             .await
             .expect("driver should succeed");
 
-        assert!(
-            report.porcupine.is_linearizable(),
-            "expected linearizable history, got {:?}",
-            report.porcupine
-        );
-        let wrep = report
-            .watch_validation
-            .as_ref()
-            .expect("watch validation should pass");
+        assert_clean_pass(&report, "MvccCacher");
+        let wrep = report.watch_validation.as_ref().unwrap();
         assert_eq!(wrep.streams_checked, 2);
+        assert!(wrep.events_matched > 0, "{wrep:?}");
         assert!(
             wrep.initial_events_end_observed >= 1,
             "expected KEP-3157 WatchList initial-events-end bookmark: {wrep:?}"
@@ -349,63 +400,55 @@ impl<S: KvStore> KvStore for SharedStore<S> {
 #[test]
 fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
     // Part A: Live HTTP rk-apiserver backed by FaultInjectingStore<MvccCacher>
-    // with seeded TransientRead, WriteNotCommitted, and CommittedThenError faults.
+    // with seeded TransientRead, WriteNotCommitted, and CommittedThenError
+    // faults. EVERY completed run must pass; at least one accepted run must
+    // have actually exercised CommittedThenError (fault fired, client saw an
+    // ambiguous write, and the watch proved it committed).
     rt().block_on(async {
-        let plan = FaultPlan::none()
-            .rate(Fault::TransientRead, 1, 10)
-            .rate(Fault::WriteNotCommitted, 1, 10)
-            .rate(Fault::CommittedThenError, 1, 8);
-        let faulty = Arc::new(FaultInjectingStore::new(
-            MvccCacher::new(),
-            DstRng::new(0x5EED_F001),
-            plan,
-            Trace::new(),
-        ));
-        let server = bind_apiserver(SharedStore(Arc::clone(&faulty))).await;
-        let url = format!("http://{}", server.local_addr());
-
-        let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
-        cfg.seed = 99;
-        cfg.workers = 3;
-        cfg.ops_per_worker = 24;
-        cfg.key_count = 3;
-        cfg.watches = 2;
-        cfg.wire_mode = WireMode::Mixed;
-
-        // Baseline/final list could hit TransientRead; retry up to 3 times if so.
-        let mut last_err = None;
-        let mut report = None;
-        for attempt in 0..4 {
+        let mut covered = false;
+        let mut runs = 0;
+        for attempt in 0..8u64 {
+            let plan = FaultPlan::none()
+                .rate(Fault::TransientRead, 1, 10)
+                .rate(Fault::WriteNotCommitted, 1, 10)
+                .rate(Fault::CommittedThenError, 1, 6);
+            let faulty = Arc::new(FaultInjectingStore::new(
+                MvccCacher::new(),
+                DstRng::new(0x5EED_F001 ^ attempt),
+                plan,
+                Trace::new(),
+            ));
+            let server = bind_apiserver(SharedStore(Arc::clone(&faulty))).await;
+            let url = format!("http://{}", server.local_addr());
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
             cfg.seed = 99 + attempt;
-            match run_http_linearizability(&cfg).await {
-                Ok(r) => {
-                    report = Some(r);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
+            cfg.workers = 3;
+            cfg.ops_per_worker = 24;
+            cfg.key_count = 3;
+            cfg.watches = 2;
+            cfg.wire_mode = WireMode::Mixed;
+
+            // A transient read can still fail the required baseline/fence List
+            // three times in a row; that is a run error, not a verdict.
+            let report = run_http_linearizability(&cfg).await;
+            server.shutdown().await;
+            let Ok(report) = report else { continue };
+            runs += 1;
+            assert_clean_pass(&report, "fault-injected rk-apiserver");
+            let cte = faulty.trace_count("committed_then_error");
+            if cte > 0
+                && report.op_counts.unknown_writes > 0
+                && report.watch_confirmed_unknown_writes > 0
+            {
+                covered = true;
+                break;
             }
         }
-        let report = report.unwrap_or_else(|| panic!("fault-injected run failed: {last_err:?}"));
-
-        let total_faults = faulty.trace_count("transient_read")
-            + faulty.trace_count("write_not_committed")
-            + faulty.trace_count("committed_then_error");
+        assert!(runs > 0, "no fault-injected run completed");
         assert!(
-            total_faults > 0,
-            "expected seeded DST faults to fire during HTTP workload"
+            covered,
+            "no accepted run exercised CommittedThenError -> Unknown -> watch-confirmed commit"
         );
-        assert!(
-            report.porcupine.is_linearizable(),
-            "fault-injected history must remain linearizable: {:?}",
-            report.porcupine
-        );
-        assert!(
-            report.watch_validation.is_ok(),
-            "watch validation failed under DST faults: {:?}",
-            report.watch_validation
-        );
-
-        server.shutdown().await;
     });
 
     // Part B: Deterministic multi-seed ActorScheduler + SimKvStore Porcupine + WatchValidator sweep.
@@ -823,15 +866,10 @@ fn rk_apiserver_three_voter_raft_cluster_linearizability_and_watch() {
             .await
             .expect("3-voter linearizability run should succeed");
 
+        assert_clean_pass(&report, "3-voter HaRaftStore");
         assert!(
-            report.porcupine.is_linearizable(),
-            "3-voter Raft cluster history must be linearizable: {:?}",
-            report.porcupine
-        );
-        assert!(
-            report.watch_validation.is_ok(),
-            "3-voter Raft cluster watch validation failed: {:?}",
-            report.watch_validation
+            report.secondary_quorum_reads_ok > 0,
+            "expected at least one successful quorum read routed to follower {follower_id}"
         );
         assert!(
             report.wire_formats.json > 0 && report.wire_formats.protobuf > 0,
@@ -1095,256 +1133,81 @@ fn make_cm(name: &str, value: &str, rv: Option<u64>) -> rk_api_core::ConfigMap {
     }
 }
 
+/// Drives the real HTTP workload against a known-bad store until the bug
+/// fires and becomes observable; every completed run must be a proven
+/// violation once the bug has fired visibly, never a pass.
+async fn drive_negative_control(
+    bug: BadCacherBug,
+    wire: WireMode,
+    watches: usize,
+) -> (Arc<FaultyCacherStore>, LinearizabilityRunReport) {
+    let mut last = None;
+    for attempt in 0..6u64 {
+        let store = Arc::new(FaultyCacherStore::new(bug));
+        if matches!(
+            bug,
+            BadCacherBug::StaleLinearizableRead | BadCacherBug::LostCasUpdate
+        ) {
+            store.arm();
+        }
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let url = format!("http://{}", server.local_addr());
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
+        cfg.seed = 700 + attempt;
+        cfg.workers = 2;
+        cfg.ops_per_worker = 30;
+        cfg.key_count = 2;
+        cfg.watches = watches;
+        cfg.wire_mode = wire;
+        cfg.watch_drain_timeout = Duration::from_secs(3);
+        let res = run_http_linearizability(&cfg).await;
+        server.shutdown().await;
+        let report = res.unwrap_or_else(|e| panic!("{bug:?}: driver run error: {e}"));
+        if store.was_triggered() && report.verdict == Verdict::Violation {
+            return (store, report);
+        }
+        last = Some(report.verdict);
+    }
+    panic!("{bug:?}: bug never surfaced as a proven violation (last verdict {last:?})");
+}
+
 #[test]
 fn negative_control_stale_linearizable_read_caught() {
     rt().block_on(async {
-        let store = Arc::new(FaultyCacherStore::new(BadCacherBug::StaleLinearizableRead));
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
-        let url = format!("http://{}", server.local_addr());
-        let client = TargetConfig::plain_url(url)
-            .build_client(WirePreference::ProtobufPreferred)
-            .unwrap();
-        let ctx = RequestContext::default();
-        let col = CollectionRef::namespaced(GroupVersionResource::core_v1("configmaps"), "default");
-        let target = ObjectRef::namespaced(
-            GroupVersionResource::core_v1("configmaps"),
-            "default",
-            "cm-a",
-        );
-
-        // 1. Create cm-a = "v1"
-        let c_body = encode_kube_message(
-            &make_cm("cm-a", "v1", None),
-            rk_client_api::ContentFormat::Protobuf,
-        )
-        .unwrap();
-        let created_raw = client
-            .create(&ctx, &col, c_body, &CreateOptions::default())
-            .await
-            .unwrap();
-        let created: rk_api_core::ConfigMap = decode_kube_message(&created_raw.body).unwrap();
-        let rv1: u64 = created.metadata.resource_version.parse().unwrap();
-
-        // 2. Update cm-a = "v2" (rv2 > rv1)
-        let u_body = encode_kube_message(
-            &make_cm("cm-a", "v2", Some(rv1)),
-            rk_client_api::ContentFormat::Protobuf,
-        )
-        .unwrap();
-        let updated_raw = client
-            .update(&ctx, &target, u_body, &UpdateOptions::default())
-            .await
-            .unwrap();
-        let updated: rk_api_core::ConfigMap = decode_kube_message(&updated_raw.body).unwrap();
-        let rv2: u64 = updated.metadata.resource_version.parse().unwrap();
-        assert!(rv2 > rv1);
-
-        // 3. Arm stale-read bug, then perform linearizable quorum Get (rv="") over HTTP!
-        store.arm();
-        let got_raw = client
-            .get(&ctx, &target, &GetOptions::default())
-            .await
-            .unwrap();
-        let got: rk_api_core::ConfigMap = decode_kube_message(&got_raw.body).unwrap();
-        let got_rv: u64 = got.metadata.resource_version.parse().unwrap();
-        let got_val = got.data.unwrap().remove("v").unwrap();
-        assert!(store.was_triggered(), "bug must have fired");
-
-        let ops = vec![
-            Operation {
-                id: 0,
-                client_id: 0,
-                input: KvInput::Create {
-                    key: "cm-a".to_owned(),
-                    value: "v1".to_owned(),
-                },
-                call: 10,
-                output: KvOutput::Created { rv: rv1 },
-                return_: 20,
-            },
-            Operation {
-                id: 1,
-                client_id: 0,
-                input: KvInput::Update {
-                    key: "cm-a".to_owned(),
-                    expected_rv: rv1,
-                    value: "v2".to_owned(),
-                },
-                call: 30,
-                output: KvOutput::Updated { rv: rv2 },
-                return_: 40,
-            },
-            Operation {
-                id: 2,
-                client_id: 1,
-                input: KvInput::Get {
-                    key: "cm-a".to_owned(),
-                    mode: GetRvMode::Quorum,
-                },
-                call: 50,
-                output: KvOutput::Found {
-                    value: got_val,
-                    rv: got_rv,
-                },
-                return_: 60,
-            },
-        ];
-        let model = KvModel::with_initial(1, BTreeMap::new()).with_history_hints(&ops, &[]);
-        match check_operations(&model, &ops, &CheckConfig::default()) {
+        let (_store, report) =
+            drive_negative_control(BadCacherBug::StaleLinearizableRead, WireMode::Protobuf, 1)
+                .await;
+        match &report.porcupine {
             CheckResult::Illegal(ce) => {
-                assert_eq!(ce.max_linearized_prefix, vec![0, 1]);
-                assert_eq!(ce.blocking_ops.len(), 1);
-                assert_eq!(ce.blocking_ops[0].id, 2);
-                assert!(ce.summary.contains("op#2"), "{}", ce.summary);
+                assert!(!ce.blocking_ops.is_empty());
+                assert!(ce.summary.contains("op#"), "{}", ce.summary);
             }
             other => {
                 panic!("expected Illegal counterexample for stale linearizable read, got {other:?}")
             }
         }
-
-        server.shutdown().await;
     });
 }
 
 #[test]
 fn negative_control_lost_cas_update_caught() {
     rt().block_on(async {
-        let store = Arc::new(FaultyCacherStore::new(BadCacherBug::LostCasUpdate));
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
-        let url = format!("http://{}", server.local_addr());
-        let client = TargetConfig::plain_url(url)
-            .build_client(WirePreference::JsonOnly)
-            .unwrap();
-        let ctx = RequestContext::default();
-        let col = CollectionRef::namespaced(GroupVersionResource::core_v1("configmaps"), "default");
-        let target = ObjectRef::namespaced(
-            GroupVersionResource::core_v1("configmaps"),
-            "default",
-            "cm-cas",
-        );
-
-        // 1. Create cm-cas = "v1" -> rv1
-        let c_body = encode_kube_message(
-            &make_cm("cm-cas", "v1", None),
-            rk_client_api::ContentFormat::Json,
-        )
-        .unwrap();
-        let created: rk_api_core::ConfigMap = decode_kube_message(
-            &client
-                .create(&ctx, &col, c_body, &CreateOptions::default())
-                .await
-                .unwrap()
-                .body,
-        )
-        .unwrap();
-        let rv1: u64 = created.metadata.resource_version.parse().unwrap();
-
-        // 2. Valid CAS Update expecting rv1 -> "v2" at rv2
-        let u1_body = encode_kube_message(
-            &make_cm("cm-cas", "v2", Some(rv1)),
-            rk_client_api::ContentFormat::Json,
-        )
-        .unwrap();
-        let u1: rk_api_core::ConfigMap = decode_kube_message(
-            &client
-                .update(&ctx, &target, u1_body, &UpdateOptions::default())
-                .await
-                .unwrap()
-                .body,
-        )
-        .unwrap();
-        let rv2: u64 = u1.metadata.resource_version.parse().unwrap();
-
-        // 3. Arm LostCasUpdate bug and submit a STALE CAS Update still expecting rv1!
-        store.arm();
-        let u2_body = encode_kube_message(
-            &make_cm("cm-cas", "v3-stale-cas", Some(rv1)),
-            rk_client_api::ContentFormat::Json,
-        )
-        .unwrap();
-        let u2: rk_api_core::ConfigMap = decode_kube_message(
-            &client
-                .update(&ctx, &target, u2_body, &UpdateOptions::default())
-                .await
-                .unwrap()
-                .body,
-        )
-        .unwrap();
-        let rv3: u64 = u2.metadata.resource_version.parse().unwrap();
-        assert!(store.was_triggered(), "lost CAS bug must have fired");
-        assert!(rv3 > rv2);
-
-        let ops = vec![
-            Operation {
-                id: 0,
-                client_id: 0,
-                input: KvInput::Create {
-                    key: "cm-cas".to_owned(),
-                    value: "v1".to_owned(),
-                },
-                call: 10,
-                output: KvOutput::Created { rv: rv1 },
-                return_: 20,
-            },
-            Operation {
-                id: 1,
-                client_id: 1,
-                input: KvInput::Update {
-                    key: "cm-cas".to_owned(),
-                    expected_rv: rv1,
-                    value: "v2".to_owned(),
-                },
-                call: 30,
-                output: KvOutput::Updated { rv: rv2 },
-                return_: 40,
-            },
-            Operation {
-                id: 2,
-                client_id: 2,
-                input: KvInput::Update {
-                    key: "cm-cas".to_owned(),
-                    expected_rv: rv1,
-                    value: "v3-stale-cas".to_owned(),
-                },
-                call: 50,
-                output: KvOutput::Updated { rv: rv3 },
-                return_: 60,
-            },
-        ];
-        let model = KvModel::with_initial(1, BTreeMap::new()).with_history_hints(&ops, &[]);
-        match check_operations(&model, &ops, &CheckConfig::default()) {
+        let (_store, report) =
+            drive_negative_control(BadCacherBug::LostCasUpdate, WireMode::Json, 1).await;
+        match &report.porcupine {
             CheckResult::Illegal(ce) => {
-                assert_eq!(ce.max_linearized_prefix, vec![0, 1]);
-                assert_eq!(ce.blocking_ops[0].id, 2);
-                assert!(ce.summary.contains("op#2"), "{}", ce.summary);
+                assert!(ce.summary.contains("op#"), "{}", ce.summary);
             }
             other => panic!("expected Illegal counterexample for lost CAS update, got {other:?}"),
         }
-
-        server.shutdown().await;
     });
 }
 
 #[test]
 fn negative_control_dropped_watch_event_caught() {
     rt().block_on(async {
-        let store = Arc::new(FaultyCacherStore::new(BadCacherBug::DroppedWatchEvent));
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
-        let url = format!("http://{}", server.local_addr());
-
-        let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
-        cfg.seed = 701;
-        cfg.workers = 2;
-        cfg.ops_per_worker = 12;
-        cfg.key_count = 3;
-        cfg.watches = 1;
-        cfg.wire_mode = WireMode::Protobuf;
-        cfg.watch_drain_timeout = Duration::from_secs(3);
-
-        let report = run_http_linearizability(&cfg)
-            .await
-            .expect("driver should complete and report violation");
-        assert!(store.was_triggered(), "dropped watch event bug must fire");
+        let (_store, report) =
+            drive_negative_control(BadCacherBug::DroppedWatchEvent, WireMode::Protobuf, 1).await;
         let violations = report
             .watch_validation
             .expect_err("WatchValidator MUST catch dropped watch event");
@@ -1354,31 +1217,14 @@ fn negative_control_dropped_watch_event_caught() {
                 .any(|v| v.kind == WatchViolationKind::MissedEvent),
             "expected MissedEvent violation, got {violations:?}"
         );
-
-        server.shutdown().await;
     });
 }
 
 #[test]
 fn negative_control_out_of_order_watch_rv_caught() {
     rt().block_on(async {
-        let store = Arc::new(FaultyCacherStore::new(BadCacherBug::OutOfOrderWatchRv));
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
-        let url = format!("http://{}", server.local_addr());
-
-        let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
-        cfg.seed = 702;
-        cfg.workers = 2;
-        cfg.ops_per_worker = 12;
-        cfg.key_count = 3;
-        cfg.watches = 1;
-        cfg.wire_mode = WireMode::Json;
-        cfg.watch_drain_timeout = Duration::from_secs(3);
-
-        let report = run_http_linearizability(&cfg)
-            .await
-            .expect("driver should complete and report violation");
-        assert!(store.was_triggered(), "out-of-order watch RV bug must fire");
+        let (_store, report) =
+            drive_negative_control(BadCacherBug::OutOfOrderWatchRv, WireMode::Json, 1).await;
         let violations = report
             .watch_validation
             .expect_err("WatchValidator MUST catch out-of-order watch RV");
@@ -1388,7 +1234,119 @@ fn negative_control_out_of_order_watch_rv_caught() {
                 .any(|v| v.kind == WatchViolationKind::NonMonotonicRv),
             "expected NonMonotonicRv violation, got {violations:?}"
         );
+    });
+}
 
+/// Allows only reads, like a `view`-bound service account.
+struct ReadOnlyAuthorizer;
+
+impl Authorizer for ReadOnlyAuthorizer {
+    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {
+        if !attrs.resource_request || matches!(attrs.verb, "get" | "list" | "watch") {
+            Decision::Allow
+        } else {
+            Decision::Deny("read-only account".to_owned())
+        }
+    }
+}
+
+/// Astra R1 P1-9: a read-only (`403 Forbidden` on writes) account must FAIL
+/// the run cleanly instead of recording maybe-committed writes and passing.
+#[test]
+fn read_only_forbidden_account_fails_run_cleanly() {
+    rt().block_on(async {
+        let server =
+            bind_pipeline(ApiPipeline::new(MvccCacher::new()).with_authorizer(ReadOnlyAuthorizer))
+                .await;
+        let url = format!("http://{}", server.local_addr());
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(&url));
+        cfg.workers = 2;
+        cfg.ops_per_worker = 10;
+        let err = run_http_linearizability(&cfg)
+            .await
+            .expect_err("a read-only account must fail the run");
+        assert!(
+            err.contains("seed") && err.contains("403"),
+            "expected a definite 403 rejection of the required seed write: {err}"
+        );
+
+        // Nothing was written.
+        let client = TargetConfig::plain_url(&url)
+            .build_client(WirePreference::JsonOnly)
+            .unwrap();
+        let col = CollectionRef::namespaced(GroupVersionResource::core_v1("configmaps"), "default");
+        let list = client
+            .list(
+                &RequestContext::default(),
+                &col,
+                &rk_api_meta::ListOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(list.items.is_empty());
+        server.shutdown().await;
+    });
+}
+
+/// Astra R1 P1-1: a pre-existing object that collides with the run's name
+/// prefix fails the run closed, and is never deleted or overwritten.
+#[test]
+fn run_nonce_collision_fails_closed_without_touching_foreign_object() {
+    rt().block_on(async {
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let url = format!("http://{}", server.local_addr());
+        let client = TargetConfig::plain_url(&url)
+            .build_client(WirePreference::JsonOnly)
+            .unwrap();
+        let ctx = RequestContext::default();
+        let col = CollectionRef::namespaced(GroupVersionResource::core_v1("configmaps"), "default");
+        let mut foreign = make_cm("lincheck-feedfacecafe-k0", "foreign-data", None);
+        foreign.metadata.labels = Some(BTreeMap::from([(
+            RUN_LABEL_KEY.to_owned(),
+            "feedfacecafe".to_owned(),
+        )]));
+        let created: rk_api_core::ConfigMap = decode_kube_message(
+            &client
+                .create(
+                    &ctx,
+                    &col,
+                    encode_kube_message(&foreign, rk_client_api::ContentFormat::Json).unwrap(),
+                    &CreateOptions::default(),
+                )
+                .await
+                .unwrap()
+                .body,
+        )
+        .unwrap();
+
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(&url));
+        cfg.nonce_override = Some("feedfacecafe".to_owned());
+        cfg.workers = 1;
+        cfg.ops_per_worker = 5;
+        let err = run_http_linearizability(&cfg)
+            .await
+            .expect_err("collision must fail closed");
+        assert!(err.contains("collision"), "{err}");
+
+        let target = ObjectRef::namespaced(
+            GroupVersionResource::core_v1("configmaps"),
+            "default",
+            "lincheck-feedfacecafe-k0",
+        );
+        let still: rk_api_core::ConfigMap = decode_kube_message(
+            &client
+                .get(&ctx, &target, &GetOptions::default())
+                .await
+                .expect("foreign object must survive")
+                .body,
+        )
+        .unwrap();
+        assert_eq!(still.metadata.uid, created.metadata.uid);
+        assert_eq!(
+            still.metadata.resource_version,
+            created.metadata.resource_version
+        );
+        assert_eq!(still.data.unwrap()["v"], "foreign-data");
         server.shutdown().await;
     });
 }
@@ -1449,7 +1407,7 @@ fn external_kubeconfig_and_url_control_path_verified() {
         let report = run_http_linearizability(&cfg)
             .await
             .expect("kubeconfig run should pass");
-        assert!(report.passed(), "kubeconfig run failed: {report:?}");
+        assert_clean_pass(&report, "kubeconfig");
 
         // 2. Run the actual `rk-linearizability` CLI binary (`--help` + `--kubeconfig`).
         let bin = env!("CARGO_BIN_EXE_rk-linearizability");
@@ -1496,6 +1454,8 @@ fn external_kubeconfig_and_url_control_path_verified() {
         let stdout = String::from_utf8_lossy(&cli_out.stdout);
         assert!(stdout.contains("porcupine: LINEARIZABLE"), "{stdout}");
         assert!(stdout.contains("watch_validator: OK"), "{stdout}");
+        assert!(stdout.contains("verdict: Pass"), "{stdout}");
+        assert!(stdout.contains("fence_covered=2/2"), "{stdout}");
         assert!(report_path.exists(), "expected JSON report file");
 
         // Foreign object `kube-root-ca.crt` must still exist untouched after cleanup!

@@ -110,6 +110,10 @@ pub enum UnknownReason {
     StepBudgetExceeded,
     /// Memoization table budget (`CheckConfig::max_cache_entries`) was exceeded.
     CacheBudgetExceeded,
+    /// The rest of the history linearized, but some reads observed historical
+    /// state before the modeled epoch (e.g. an `Exact` list below the baseline
+    /// revision on an external cluster) and can be neither verified nor refuted.
+    UnverifiablePreEpochRead,
 }
 
 impl fmt::Display for UnknownReason {
@@ -118,6 +122,9 @@ impl fmt::Display for UnknownReason {
             Self::Timeout => f.write_str("timeout exceeded"),
             Self::StepBudgetExceeded => f.write_str("DFS step budget exceeded"),
             Self::CacheBudgetExceeded => f.write_str("memoization cache budget exceeded"),
+            Self::UnverifiablePreEpochRead => {
+                f.write_str("historical read before the modeled epoch is unverifiable")
+            }
         }
     }
 }
@@ -155,7 +162,9 @@ impl<I: fmt::Debug, O: fmt::Debug> fmt::Display for Counterexample<I, O> {
 pub enum CheckResult<I, O> {
     /// A valid linearization witness (ordered operation IDs) was found.
     Linearizable {
-        /// Ordered operation IDs forming a valid sequential execution.
+        /// Ordered operation IDs forming a valid sequential execution. With
+        /// several partitions the per-partition witnesses are merged so the
+        /// result respects BOTH every partition's order and real-time order.
         linearization: Vec<usize>,
         /// Total DFS transitions explored.
         steps: usize,
@@ -377,7 +386,7 @@ pub fn check_operations<M: Model>(
 ) -> CheckResult<M::Input, M::Output> {
     let deadline = config.timeout.map(|d| Instant::now() + d);
     let partitions = model.partition(ops);
-    let mut combined_linearization = Vec::with_capacity(ops.len());
+    let mut part_witnesses: Vec<Vec<usize>> = Vec::with_capacity(partitions.len());
     let mut total_steps = 0usize;
     let mut total_cache_hits = 0usize;
 
@@ -401,7 +410,7 @@ pub fn check_operations<M: Model>(
             } => {
                 total_steps = total_steps.saturating_add(steps);
                 total_cache_hits = total_cache_hits.saturating_add(cache_hits);
-                combined_linearization.extend(linearization);
+                part_witnesses.push(linearization);
             }
             CheckResult::Illegal(mut ce) => {
                 ce.steps = ce.steps.saturating_add(total_steps);
@@ -423,10 +432,36 @@ pub fn check_operations<M: Model>(
     }
 
     CheckResult::Linearizable {
-        linearization: combined_linearization,
+        linearization: merge_witnesses(ops, &part_witnesses),
         steps: total_steps,
         cache_hits: total_cache_hits,
     }
+}
+
+/// Merges per-partition linearizations into one global witness.
+///
+/// Each op in a partition witness gets the point `p_i = max(call_i, p_{i-1})`,
+/// which lies in `[call_i, return_i]` (every op ordered before `i` was called
+/// no later than `i` returned) and is non-decreasing along the witness. Sorting
+/// all ops by `(point, partition, position)` therefore keeps each partition's
+/// order, and `a.return < b.call` implies `p_a <= a.return < b.call <= p_b`,
+/// so real-time order across partitions is preserved too.
+fn merge_witnesses<I, O>(ops: &[Operation<I, O>], parts: &[Vec<usize>]) -> Vec<usize> {
+    if parts.len() <= 1 {
+        return parts.first().cloned().unwrap_or_default();
+    }
+    let call_of: std::collections::BTreeMap<usize, u64> =
+        ops.iter().map(|op| (op.id, op.call)).collect();
+    let mut keyed: Vec<(u64, usize, usize, usize)> = Vec::with_capacity(ops.len());
+    for (part, witness) in parts.iter().enumerate() {
+        let mut point = 0u64;
+        for (pos, &id) in witness.iter().enumerate() {
+            point = point.max(call_of.get(&id).copied().unwrap_or(0));
+            keyed.push((point, part, pos, id));
+        }
+    }
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(_, _, _, id)| id).collect()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -764,6 +799,72 @@ mod tests {
             check_operations(&RegisterModel, &uncommitted_ops, &CheckConfig::default())
                 .is_linearizable()
         );
+    }
+
+    /// Two independent registers checked as separate partitions.
+    struct TwoRegisters;
+
+    impl Model for TwoRegisters {
+        type State = u64;
+        type Input = (usize, RegIn);
+        type Output = RegOut;
+
+        fn init(&self) -> u64 {
+            0
+        }
+
+        fn steps(&self, state: &u64, input: &(usize, RegIn), output: &RegOut, out: &mut Vec<u64>) {
+            RegisterModel.steps(state, &input.1, output, out);
+        }
+
+        fn partition(&self, ops: &[Operation<(usize, RegIn), RegOut>]) -> Vec<Vec<usize>> {
+            let mut parts = vec![Vec::new(), Vec::new()];
+            for (i, op) in ops.iter().enumerate() {
+                if let Some(p) = parts.get_mut(op.input.0) {
+                    p.push(i);
+                }
+            }
+            parts
+        }
+    }
+
+    /// Astra R1 P2-2: a real-time order crossing partitions (register 1 is
+    /// written and returns before register 0 is written) must be preserved in
+    /// the merged witness instead of naive partition-0-then-partition-1 order.
+    #[test]
+    fn merged_partition_witness_preserves_cross_partition_real_time_order() {
+        let mk = |id, reg, input, call, output, ret| Operation {
+            id,
+            client_id: id,
+            input: (reg, input),
+            call,
+            output,
+            return_: ret,
+        };
+        let ops = vec![
+            mk(0, 0, RegIn::Write(5), 100, RegOut::Ok, 110),
+            mk(1, 1, RegIn::Write(7), 0, RegOut::Ok, 10),
+            mk(2, 0, RegIn::Read, 120, RegOut::Val(5), 130),
+            mk(3, 1, RegIn::Read, 20, RegOut::Val(7), 30),
+        ];
+        let res = check_operations(&TwoRegisters, &ops, &CheckConfig::default());
+        let CheckResult::Linearizable { linearization, .. } = res else {
+            panic!("expected linearizable, got {res:?}");
+        };
+        assert_eq!(linearization, vec![1, 3, 0, 2]);
+        let pos = |id: usize| {
+            linearization
+                .iter()
+                .position(|&x| x == id)
+                .unwrap_or(usize::MAX)
+        };
+        for a in &ops {
+            for b in &ops {
+                if a.return_ < b.call {
+                    assert!(pos(a.id) < pos(b.id), "{} must precede {}", a.id, b.id);
+                }
+            }
+        }
     }
 
     #[test]

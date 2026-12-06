@@ -20,7 +20,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rk_dst::k8s_driver::{DriverConfig, TargetConfig, WireMode, run_http_linearizability};
+use rk_dst::k8s_driver::{
+    DriverConfig, LinearizabilityRunReport, TargetConfig, WireMode, run_http_linearizability,
+};
 use rk_dst::porcupine::{CheckConfig, CheckResult};
 
 const USAGE: &str = "\
@@ -37,7 +39,7 @@ TARGET (exactly one required):
 
 WORKLOAD & CHECKER OPTIONS:
   --namespace <NS>              Target namespace for test ConfigMaps [default: default]
-  --prefix <PREFIX>             Object name prefix isolating this run [default: lincheck-]
+  --prefix <PREFIX>             Object name prefix; a fresh per-run nonce is appended [default: lincheck-]
   --format <json|protobuf|mixed> Wire encoding mode [default: mixed]
   --workers <N>                 Concurrent CRUD/List worker count [default: 4]
   --ops-per-worker <N>          Operations per worker [default: 25]
@@ -51,9 +53,13 @@ WORKLOAD & CHECKER OPTIONS:
   -h, --help                    Print this help message
 
 EXIT CODES:
-  0   Linearizable and all watch invariants passed
-  1   Non-linearizable history or watch violation detected (counterexample printed)
-  2   Inconclusive (budget/timeout) or CLI/transport error
+  0   Linearizable, all watch invariants passed, every watch covered the drain
+      fence, and UID-guarded cleanup left nothing behind
+  1   PROVEN violation: non-linearizable history and/or watch violation
+      (takes precedence over any inconclusive result)
+  2   Inconclusive (checker budget, incomplete watch coverage, unverifiable
+      pre-epoch read, unclean cleanup) or run error (e.g. 401/403/422
+      rejection, failed seed/fence write, name collision, transport error)
 ";
 
 struct CliArgs {
@@ -221,8 +227,28 @@ fn main() {
         }
     }
 
+    print_summary(&report);
+    println!("verdict: {:?}", report.verdict);
+
+    let exit_code = report.verdict.exit_code();
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+/// Human-readable run summary (stdout for pass lines, stderr for failures).
+fn print_summary(report: &LinearizabilityRunReport) {
     println!(
-        "ops={} (create={} get_q={} get_0={} list_q={} list_0={} list_not_older={} list_exact={} update={} delete={} conflicts={} unknown={}) wire(json={}, proto={}) rv={}..{}",
+        "run nonce={} prefix={} epoch_rv={} baseline_rv={} fence={}@{}",
+        report.run_nonce,
+        report.run_prefix,
+        report.epoch_rv,
+        report.initial_rv,
+        report.fence.key,
+        report.fence.rv
+    );
+    println!(
+        "ops={} (create={} get_q={} get_0={} list_q={} list_0={} list_not_older={} list_exact={} update={} delete={} conflicts={} unknown={} watch_confirmed_unknown={}) wire(json={}, proto={}) rv={}..{}",
         report.op_counts.total,
         report.op_counts.create,
         report.op_counts.get_quorum,
@@ -235,49 +261,41 @@ fn main() {
         report.op_counts.delete,
         report.op_counts.conflicts,
         report.op_counts.unknown_writes,
+        report.watch_confirmed_unknown_writes,
         report.wire_formats.json,
         report.wire_formats.protobuf,
         report.initial_rv,
         report.final_rv
     );
 
-    let mut exit_code = 0;
     match &report.porcupine {
         CheckResult::Linearizable {
             linearization,
             steps,
             cache_hits,
-        } => {
-            println!(
-                "porcupine: LINEARIZABLE (ops={}, steps={steps}, cache_hits={cache_hits})",
-                linearization.len()
-            );
-        }
-        CheckResult::Illegal(ce) => {
-            eprintln!("porcupine: ILLEGAL — {ce}");
-            exit_code = 1;
-        }
+        } => println!(
+            "porcupine: LINEARIZABLE (ops={}, steps={steps}, cache_hits={cache_hits})",
+            linearization.len()
+        ),
+        CheckResult::Illegal(ce) => eprintln!("porcupine: ILLEGAL — {ce}"),
         CheckResult::Unknown {
             reason,
             steps,
             cache_hits,
-        } => {
-            eprintln!("porcupine: UNKNOWN ({reason}; steps={steps}, cache_hits={cache_hits})");
-            exit_code = 2;
-        }
+        } => eprintln!("porcupine: UNKNOWN ({reason}; steps={steps}, cache_hits={cache_hits})"),
     }
-
     match &report.watch_validation {
-        Ok(wrep) => {
-            println!(
-                "watch_validator: OK (streams={}, events={}, bookmarks={}, initial_events_end={}, crud_verified={})",
-                wrep.streams_checked,
-                wrep.total_events,
-                wrep.bookmarks_observed,
-                wrep.initial_events_end_observed,
-                wrep.crud_mutations_verified
-            );
-        }
+        Ok(wrep) => println!(
+            "watch_validator: OK (streams={}, events={}, bookmarks={}, initial_events_end={}, crud_verified={}, events_matched={}, fence_covered={}/{})",
+            wrep.streams_checked,
+            wrep.total_events,
+            wrep.bookmarks_observed,
+            wrep.initial_events_end_observed,
+            wrep.crud_mutations_verified,
+            wrep.events_matched,
+            wrep.fence_covered_streams,
+            wrep.streams_checked
+        ),
         Err(violations) => {
             eprintln!(
                 "watch_validator: FAILED ({} violation(s)):",
@@ -286,14 +304,22 @@ fn main() {
             for v in violations {
                 eprintln!("  - {v}");
             }
-            if exit_code == 0 {
-                exit_code = 1;
-            }
         }
     }
-
-    if exit_code != 0 {
-        std::process::exit(exit_code);
+    if !report.incomplete_watches.is_empty() {
+        eprintln!(
+            "watch coverage: INCOMPLETE — streams {:?} never delivered the drain fence",
+            report.incomplete_watches
+        );
+    }
+    if report.cleanup.attempted {
+        println!(
+            "cleanup: deleted={} skipped_foreign={:?} errors={:?} residual={}",
+            report.cleanup.deleted,
+            report.cleanup.skipped_foreign,
+            report.cleanup.errors,
+            report.cleanup.residual
+        );
     }
 }
 

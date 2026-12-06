@@ -19,6 +19,7 @@
 //! | [`porcupine`] | Porcupine-style WGL + memoized linearizability checker with counterexamples |
 //! | [`kv_model`] | Kubernetes/etcd CRUD + CAS + MVCC `resourceVersion` [`KvModel`] |
 //! | [`watch_validator`] | [`WatchValidator`] for watch ordering, bookmarks, and CRUD correlation |
+//! | [`kube_check`] | Joint WGL + watch-evidence checker with a [`Verdict`] |
 //! | [`k8s_driver`] | Live HTTP/Protobuf API server driver (`rk-apiserver` and external `--kubeconfig`/`--url`) |
 //! | [`runner`] | [`run_seeded`] — `DST_SEED`/`DST_ITERS` sweeps, replay commands, `DST_COVERAGE` |
 
@@ -28,6 +29,7 @@ pub mod assertions;
 pub mod clock;
 pub mod faults;
 pub mod k8s_driver;
+pub mod kube_check;
 pub mod kv_model;
 pub mod oracle;
 pub mod porcupine;
@@ -45,9 +47,10 @@ pub use assertions::{AssertKind, AssertionRegistry};
 pub use clock::{SimClock, TICK_NS};
 pub use faults::{Fault, FaultPlan, FaultPoint};
 pub use k8s_driver::{
-    DriverConfig, LinearizabilityRunReport, OpCounts, TargetConfig, WireFormatCounts, WireMode,
-    run_http_linearizability,
+    CleanupReport, DriverConfig, LinearizabilityRunReport, OpCounts, TargetConfig,
+    WireFormatCounts, WireMode, run_http_linearizability,
 };
+pub use kube_check::{JointCheckInput, JointOutcome, Verdict, check_joint, reconcile_history};
 pub use kv_model::{GetRvMode, KvInput, KvModel, KvOutput, KvState, ListRvMode, LiveEntry};
 pub use oracle::{
     ApiHandler, ApiRequest, ApiResponse, GoldenTranscript, K8sModelOracle, LeaseModel,
@@ -65,6 +68,7 @@ pub use sim_store::{SimKvStore, SimWatch};
 pub use sim_wal::{SimWalDevice, WalConfig, WalError, crc32c};
 pub use trace::Trace;
 pub use watch_validator::{
-    RecordedWatchEvent, WatchEventKind, WatchReport, WatchStreamRecord, WatchValidator,
-    WatchValidatorConfig, WatchViolation, WatchViolationKind,
+    ObservedCommit, RecordedWatchEvent, WatchAnalysis, WatchCheckSpec, WatchEventKind, WatchFence,
+    WatchReport, WatchStreamRecord, WatchValidator, WatchValidatorConfig, WatchViolation,
+    WatchViolationKind,
 };
