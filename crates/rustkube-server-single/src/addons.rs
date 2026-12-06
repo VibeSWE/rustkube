@@ -114,6 +114,7 @@ impl Addons {
         let mut addons = Self::none();
         if config.enable_controllers {
             addons.controller_mgr = Some(Box::new(crate::server::start_core_controllers(
+                config,
                 loopback,
                 root_ca_pem,
             )?));

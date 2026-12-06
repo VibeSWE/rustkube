@@ -17,8 +17,16 @@
 //!   `MemoryPressure`, `DiskPressure` and `PIDPressure` `Unknown`
 //!   (`NodeStatusUnknown` / `NodeStatusNeverUpdated`) and marks the node's
 //!   pods `Ready=False` (upstream `MarkPodsNotReady`).
-//! * **NoSchedule taints** mirror conditions: `not-ready` (`Ready=False`),
-//!   `unreachable` (`Ready=Unknown`), `memory-pressure`, `disk-pressure`,
+//!   Opt-in ([`NodeLifecycleConfig::seed_persisted_heartbeat`]): a node that
+//!   already existed when the controller started is NOT handed a fresh
+//!   grace period — its probe starts as old as its newest persisted
+//!   heartbeat (Lease `renewTime`, `Ready.lastHeartbeatTime`, or its
+//!   creation), so a worker that died while the control plane was down is
+//!   judged on its real age after a restart.
+//! * **NoSchedule taints** mirror conditions: `not-ready` (`Ready=False`,
+//!   or NO `Ready` condition at all: a node that never reported `Ready`
+//!   keeps the admission-added `not-ready` taint even while it renews its
+//!   Lease), `unreachable` (`Ready=Unknown`), `memory-pressure`, `disk-pressure`,
 //!   `pid-pressure`, `network-unavailable`, and `unschedulable`
 //!   (`spec.unschedulable`).
 //! * **NoExecute taints** `not-ready` / `unreachable` (with `timeAdded`)
@@ -101,7 +109,7 @@ pub const POD_NODE_NAME_INDEX: &str = "rk-nodelifecycle-spec.nodeName";
 /// Conditions marked `Unknown` when the kubelet stops posting status.
 const WATCHED_CONDITIONS: [&str; 4] = ["Ready", "MemoryPressure", "DiskPressure", "PIDPressure"];
 /// NoSchedule taint keys owned by this controller.
-const MANAGED_NO_SCHEDULE: [&str; 7] = [
+pub const MANAGED_NO_SCHEDULE: [&str; 7] = [
     TAINT_NOT_READY,
     TAINT_UNREACHABLE,
     TAINT_MEMORY_PRESSURE,
@@ -131,6 +139,18 @@ pub struct NodeLifecycleConfig {
     /// `DefaultTolerationSeconds` for `not-ready` / `unreachable` (300s;
     /// `None` disables the default).
     pub default_toleration_seconds: Option<i64>,
+    /// Seed a node that existed before the controller started with the age
+    /// of its newest persisted heartbeat (Lease `renewTime`,
+    /// `Ready.lastHeartbeatTime`, creation time; capped at the grace
+    /// period) instead of starting its probe at first observation
+    /// (upstream). A control plane that restarts together with this
+    /// controller enables it, so a worker that died during the outage is
+    /// not schedulable for a fresh grace period. Off by default.
+    pub seed_persisted_heartbeat: bool,
+    /// Nodes never seeded by [`Self::seed_persisted_heartbeat`]: a kubelet
+    /// co-located with (and restarted together with) this controller only
+    /// renews after the controller is up.
+    pub unseeded_nodes: Vec<String>,
 }
 
 impl Default for NodeLifecycleConfig {
@@ -143,6 +163,8 @@ impl Default for NodeLifecycleConfig {
             large_cluster_threshold: 50,
             unhealthy_zone_threshold: 0.55,
             default_toleration_seconds: Some(300),
+            seed_persisted_heartbeat: false,
+            unseeded_nodes: Vec::new(),
         }
     }
 }
@@ -210,14 +232,19 @@ pub fn zone_eviction_rate(cfg: &NodeLifecycleConfig, state: ZoneState, zone_size
     }
 }
 
-/// NoSchedule taint keys the node's conditions call for.
+/// NoSchedule taint keys the node's conditions call for. A node WITHOUT a
+/// `Ready` condition (registered, never reported) is not ready: it keeps
+/// `not-ready:NoSchedule` until `Ready=True` is actually posted, so a
+/// kubelet that only publishes capacity and renews its Lease never becomes
+/// schedulable.
 #[must_use]
 pub fn desired_no_schedule(node: &Node) -> Vec<&'static str> {
     let mut out = Vec::new();
     match node_condition(node, "Ready").map(|c| c.status.as_str()) {
-        Some("False") => out.push(TAINT_NOT_READY),
+        Some("True") => {}
         Some("Unknown") => out.push(TAINT_UNREACHABLE),
-        _ => {}
+        // `False`, absent, or anything else.
+        _ => out.push(TAINT_NOT_READY),
     }
     for (cond, key) in [
         ("MemoryPressure", TAINT_MEMORY_PRESSURE),
@@ -429,10 +456,39 @@ pub fn set_disruption_target(conds: &mut Vec<PodCondition>, generation: i64, now
 #[derive(Debug)]
 struct Health {
     probe: RuntimeInstant,
+    /// Heartbeat age already accumulated at `probe` (a pre-existing node's
+    /// persisted age, [`NodeLifecycleConfig::seed_persisted_heartbeat`]);
+    /// cleared by every refresh.
+    carried: Duration,
     heartbeat: Time,
     status: String,
     /// Last observed Lease `spec.renewTime`.
     renew: Option<MicroTime>,
+}
+
+/// Age (capped at `grace`) of a pre-existing node's newest persisted
+/// heartbeat (Lease `renewTime` or `Ready.lastHeartbeatTime`; its creation
+/// time when it has neither) at controller start: `0` for a node created at
+/// or after `started` (upstream: a new node gets the full grace period).
+#[must_use]
+pub fn persisted_heartbeat_age(
+    created: Time,
+    ready_heartbeat: Time,
+    renew: Option<MicroTime>,
+    started: Time,
+    now: Time,
+    grace: Duration,
+) -> Duration {
+    let created = created.unix_seconds();
+    if created >= started.unix_seconds() {
+        return Duration::ZERO;
+    }
+    // A zero (`0001-01-01`) or pre-epoch time is no heartbeat.
+    let renew = renew.map(|r| r.unix_seconds()).filter(|s| *s > 0);
+    let heartbeat = Some(ready_heartbeat.unix_seconds()).filter(|s| *s > 0);
+    let last = renew.max(heartbeat).unwrap_or(created);
+    let age = now.unix_seconds().saturating_sub(last);
+    Duration::from_secs(u64::try_from(age).unwrap_or(0)).min(grace)
 }
 
 /// Per pod UID: the SCHEDULED eviction deadline (upstream
@@ -480,6 +536,8 @@ pub struct NodeLifecycleController<C, S> {
     leases: Lister<Kube<Lease>>,
     pod_index: bool,
     cfg: NodeLifecycleConfig,
+    /// Wall time the controller was built (pre-existing nodes predate it).
+    started: Time,
     health: Mutex<HashMap<String, Health>>,
     deadlines: EvictionDeadlines,
     /// Per-zone token bucket (burst 1): the next instant a token is free.
@@ -598,6 +656,7 @@ where
             }
             Err(_) => false,
         };
+        let started = ctx.now();
         Self {
             ctx,
             nodes: inf.nodes.lister(),
@@ -605,6 +664,7 @@ where
             leases: inf.leases.lister(),
             pod_index,
             cfg,
+            started,
             health: Mutex::new(HashMap::new()),
             deadlines: EvictionDeadlines::default(),
             limiters: Mutex::new(HashMap::new()),
@@ -663,12 +723,14 @@ where
             .entry(node.metadata.name.clone())
             .or_insert_with(|| Health {
                 probe: now,
+                carried: self.seed_age(node, heartbeat, renew, grace),
                 heartbeat,
                 status: status.clone(),
                 renew,
             });
         if entry.heartbeat != heartbeat || entry.status != status {
             entry.probe = now;
+            entry.carried = Duration::ZERO;
             entry.heartbeat = heartbeat;
             entry.status = status;
         }
@@ -677,10 +739,39 @@ where
         if let Some(r) = renew {
             if entry.renew.is_none_or(|old| old < r) {
                 entry.probe = now;
+                entry.carried = Duration::ZERO;
                 entry.renew = Some(r);
             }
         }
-        (now.saturating_duration_since(entry.probe), grace)
+        (
+            now.saturating_duration_since(entry.probe)
+                .saturating_add(entry.carried),
+            grace,
+        )
+    }
+
+    /// Initial probe age of a node seen for the first time
+    /// ([`NodeLifecycleConfig::seed_persisted_heartbeat`]).
+    fn seed_age(
+        &self,
+        node: &Node,
+        heartbeat: Time,
+        renew: Option<MicroTime>,
+        grace: Duration,
+    ) -> Duration {
+        if !self.cfg.seed_persisted_heartbeat
+            || self.cfg.unseeded_nodes.contains(&node.metadata.name)
+        {
+            return Duration::ZERO;
+        }
+        persisted_heartbeat_age(
+            node.metadata.creation_timestamp,
+            heartbeat,
+            renew,
+            self.started,
+            self.ctx.now(),
+            grace,
+        )
     }
 
     /// Records our own condition write so it does not count as a heartbeat.
@@ -751,6 +842,7 @@ where
             if let Some(entry) = health.get_mut(node) {
                 if entry.renew.is_none_or(|old| old < r) {
                     entry.probe = now;
+                    entry.carried = Duration::ZERO;
                     entry.renew = Some(r);
                     return Ok(LeaseCheck::Renewed);
                 }
@@ -1290,6 +1382,87 @@ mod tests {
         );
         assert!(!confirmed(Some(&lease("10", 1_001))));
         assert!(!confirmed(None));
+    }
+
+    /// Astra R1 P1-2 (rk-controllers-workloads): a node that never posted
+    /// `Ready` keeps `not-ready:NoSchedule` (only `Ready=True` clears it).
+    #[test]
+    fn absent_ready_condition_keeps_not_ready_no_schedule() {
+        let mut node = Node::default();
+        assert_eq!(desired_no_schedule(&node), vec![TAINT_NOT_READY]);
+        // No NoExecute for a never-reported node (upstream: the startup
+        // grace period marks it `Unknown` first).
+        assert_eq!(desired_no_execute(&node), None);
+        node.status.conditions.push(rk_api_core::NodeCondition {
+            type_: "MemoryPressure".to_owned(),
+            status: "False".to_owned(),
+            ..rk_api_core::NodeCondition::default()
+        });
+        assert_eq!(desired_no_schedule(&node), vec![TAINT_NOT_READY]);
+        for (status, want) in [
+            ("False", vec![TAINT_NOT_READY]),
+            ("", vec![TAINT_NOT_READY]),
+            ("Unknown", vec![TAINT_UNREACHABLE]),
+            ("True", Vec::new()),
+        ] {
+            node.status.conditions = vec![rk_api_core::NodeCondition {
+                type_: "Ready".to_owned(),
+                status: status.to_owned(),
+                ..rk_api_core::NodeCondition::default()
+            }];
+            assert_eq!(desired_no_schedule(&node), want, "Ready={status:?}");
+        }
+    }
+
+    /// Astra R1 P1-1 (rk-controllers-workloads): a node that predates the
+    /// controller is judged on its persisted heartbeat age; a new one gets
+    /// the full grace period.
+    #[test]
+    fn persisted_heartbeat_age_seeds_pre_existing_nodes_only() {
+        let t = Time::from_unix_seconds;
+        let grace = Duration::from_secs(40);
+        let started = t(10_000);
+        let now = t(10_002);
+        let renew = |s| Some(MicroTime::from_unix(s, 0));
+        // Worker died 300s before the restart: already past the grace.
+        assert_eq!(
+            persisted_heartbeat_age(t(1_000), t(9_700), renew(9_700), started, now, grace),
+            grace
+        );
+        // Lease renewed 30s ago, older Ready heartbeat: 32s old now.
+        assert_eq!(
+            persisted_heartbeat_age(t(1_000), t(5_000), renew(9_970), started, now, grace),
+            Duration::from_secs(32)
+        );
+        // A newer Ready heartbeat than the Lease counts too.
+        assert_eq!(
+            persisted_heartbeat_age(t(1_000), t(10_001), renew(9_000), started, now, grace),
+            Duration::from_secs(1)
+        );
+        // Lease and heartbeat both older than the creation: they count.
+        assert_eq!(
+            persisted_heartbeat_age(t(9_990), t(9_000), renew(9_100), started, now, grace),
+            grace
+        );
+        // No Lease and no heartbeat: the creation time.
+        assert_eq!(
+            persisted_heartbeat_age(t(9_990), Time::default(), None, started, now, grace),
+            Duration::from_secs(12)
+        );
+        // Created at / after the controller start: upstream (fresh probe).
+        for created in [10_000, 10_001] {
+            assert_eq!(
+                persisted_heartbeat_age(t(created), t(1), renew(1), started, now, grace),
+                Duration::ZERO
+            );
+        }
+        // A heartbeat ahead of the local clock (skew) never goes negative.
+        assert_eq!(
+            persisted_heartbeat_age(t(1_000), t(20_000), None, started, now, grace),
+            Duration::ZERO
+        );
+        let cfg = NodeLifecycleConfig::default();
+        assert!(!cfg.seed_persisted_heartbeat && cfg.unseeded_nodes.is_empty());
     }
 
     #[test]

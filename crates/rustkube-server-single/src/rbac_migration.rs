@@ -62,12 +62,13 @@ use rk_raft_store::RaftStore;
 use crate::authz::{
     MIGRATION_V3_CONTROLLER_MANAGER, MIGRATION_V4_CONTROLLER_MANAGER,
     MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_IDENTITIES,
-    MIGRATION_V7_STORAGE_PROTECTION, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
-    controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
-    garbage_collector_cluster_role, garbage_collector_cluster_role_binding,
-    namespace_controller_cluster_role, namespace_controller_cluster_role_binding,
-    read_rbac_migration_marker, storage_protection_cluster_role,
-    storage_protection_cluster_role_binding, write_rbac_migration_marker,
+    MIGRATION_V7_STORAGE_PROTECTION, MIGRATION_V8_WORKLOAD_CONTROLLERS, ROLE_CONTROLLER_MANAGER,
+    controller_manager_cluster_role, controller_manager_cluster_role_binding,
+    controller_manager_cluster_role_r1, garbage_collector_cluster_role,
+    garbage_collector_cluster_role_binding, namespace_controller_cluster_role,
+    namespace_controller_cluster_role_binding, read_rbac_migration_marker,
+    storage_protection_cluster_role, storage_protection_cluster_role_binding,
+    write_rbac_migration_marker,
 };
 use crate::bootstrap::{ClusterRoleBindingObj, ClusterRoleObj};
 use crate::error::{ServerError, err_bootstrap};
@@ -167,6 +168,17 @@ pub const MIGRATIONS: &[Row] = &[
         steps: &[Step::Grant {
             role: storage_protection_cluster_role,
             binding: storage_protection_cluster_role_binding,
+        }],
+    },
+    // The DaemonSet, StatefulSet, Disruption and NodeLifecycle controllers
+    // run in the server (`controllerrevisions` / PVC creates, their status
+    // subresources, `*/scale` reads).
+    Row {
+        marker: MIGRATION_V8_WORKLOAD_CONTROLLERS,
+        steps: &[Step::Replace {
+            role: ROLE_CONTROLLER_MANAGER,
+            from: controller_manager_rules_v5,
+            to: controller_manager_rules_v8,
         }],
     },
 ];
@@ -360,6 +372,53 @@ const CONTROLLER_MANAGER_V4: &[FrozenRule] = &[
 const CONTROLLER_MANAGER_V5_EXTRA: &[FrozenRule] =
     &[(&["patch", "update"], "batch", &["jobs/status"])];
 
+/// Number of leading [`CONTROLLER_MANAGER_V4`] rules (the per-group
+/// garbage-collector / namespace-cleanup rules and the two RBAC rules) that
+/// v8 keeps verbatim; v8 replaces everything after them by
+/// [`CONTROLLER_MANAGER_V8_TAIL`].
+const CONTROLLER_MANAGER_V8_KEPT: usize = 12;
+
+/// The `create`, status-subresource and `*/scale` rules of the v8 default
+/// (marker `v8-workload-controllers`), in the order the role derivation
+/// emits them. FROZEN.
+const CONTROLLER_MANAGER_V8_TAIL: &[FrozenRule] = &[
+    (
+        &["create"],
+        "",
+        &["configmaps", "events", "persistentvolumeclaims", "pods"],
+    ),
+    (&["create"], "apps", &["controllerrevisions", "replicasets"]),
+    (&["create"], "discovery.k8s.io", &["endpointslices"]),
+    (&["create"], "events.k8s.io", &["events"]),
+    (
+        &["patch", "update"],
+        "",
+        &[
+            "namespaces/finalize",
+            "namespaces/status",
+            "nodes/status",
+            "pods/status",
+        ],
+    ),
+    (
+        &["patch", "update"],
+        "apps",
+        &[
+            "daemonsets/status",
+            "deployments/status",
+            "replicasets/status",
+            "statefulsets/status",
+        ],
+    ),
+    (&["patch", "update"], "batch", &["jobs/status"]),
+    (
+        &["patch", "update"],
+        "policy",
+        &["poddisruptionbudgets/status"],
+    ),
+    (&["get"], "*", &["*/scale"]),
+];
+
 fn thaw(rules: &[FrozenRule]) -> Vec<PolicyRule> {
     let strs = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     rules
@@ -393,6 +452,19 @@ pub fn controller_manager_rules_v4() -> Vec<PolicyRule> {
 pub fn controller_manager_rules_v5() -> Vec<PolicyRule> {
     let mut rules = thaw(CONTROLLER_MANAGER_V4);
     rules.extend(thaw(CONTROLLER_MANAGER_V5_EXTRA));
+    rules
+}
+
+/// Frozen v8 rules of the controller-manager role (marker
+/// `v8-workload-controllers`): the v4 garbage-collector / RBAC rules, then
+/// [`CONTROLLER_MANAGER_V8_TAIL`].
+#[must_use]
+pub fn controller_manager_rules_v8() -> Vec<PolicyRule> {
+    let kept = CONTROLLER_MANAGER_V4
+        .get(..CONTROLLER_MANAGER_V8_KEPT)
+        .unwrap_or(CONTROLLER_MANAGER_V4);
+    let mut rules = thaw(kept);
+    rules.extend(thaw(CONTROLLER_MANAGER_V8_TAIL));
     rules
 }
 
@@ -590,9 +662,10 @@ mod tests {
                 b"v5-controller-manager",
                 b"v6-controller-identities",
                 b"v7-storage-protection",
+                b"v8-workload-controllers",
             ]
         );
-        assert_eq!(latest_marker(), b"v7-storage-protection");
+        assert_eq!(latest_marker(), b"v8-workload-controllers");
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
         assert_eq!(position(Some(b"v5-controller-manager")), Position::Next(3));
@@ -600,7 +673,7 @@ mod tests {
             position(Some(latest_marker())),
             Position::Next(MIGRATIONS.len())
         );
-        assert_eq!(position(Some(b"v8-from-the-future")), Position::Unknown);
+        assert_eq!(position(Some(b"v9-from-the-future")), Position::Unknown);
         assert_eq!(position(Some(b"")), Position::Unknown);
 
         let mut last: std::collections::BTreeMap<&str, Vec<PolicyRule>> =
@@ -620,7 +693,7 @@ mod tests {
             last.get(ROLE_CONTROLLER_MANAGER),
             controller_manager_cluster_role().rules.as_ref(),
             "the controller-manager default changed: append a `Step::Replace` row \
-             from the frozen v5 rules to a new frozen literal"
+             from the frozen v8 rules to a new frozen literal"
         );
         assert_eq!(last.len(), 1);
     }
@@ -644,6 +717,62 @@ mod tests {
         // No frozen default ever held a wildcard.
         for rule in v4.iter().chain(&v5) {
             assert!(!rule.api_groups.iter().any(|g| g == "*"));
+            assert!(!rule.resources.iter().any(|r| r == "*"));
+        }
+    }
+
+    /// v8 keeps every v4 garbage-collector / RBAC rule, only ADDS grants to
+    /// the v5 `create` / status rules (nothing v5 allowed is dropped), and
+    /// its only wildcard is the read-only `get` on `*/scale`.
+    #[test]
+    fn frozen_v8_extends_v5_with_the_workload_controller_grants() {
+        let (v4, v5, v8) = (
+            controller_manager_rules_v4(),
+            controller_manager_rules_v5(),
+            controller_manager_rules_v8(),
+        );
+        assert_eq!(v8.len(), 21);
+        assert_eq!(v8.get(..12), v4.get(..12));
+        assert_eq!(v8, controller_manager_cluster_role().rules.unwrap());
+        let grants = |rules: &[PolicyRule]| {
+            let mut out = std::collections::BTreeSet::new();
+            for r in rules {
+                for v in r.verbs.iter().flatten() {
+                    for g in &r.api_groups {
+                        for res in &r.resources {
+                            out.insert((v.clone(), g.clone(), res.clone()));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let (g5, g8) = (grants(&v5), grants(&v8));
+        assert!(g5.is_subset(&g8), "v8 dropped {:?}", g5.difference(&g8));
+        let added: Vec<(String, String, String)> = g8.difference(&g5).cloned().collect();
+        let t = |v: &str, g: &str, r: &str| (v.to_owned(), g.to_owned(), r.to_owned());
+        let mut want = vec![
+            t("create", "", "persistentvolumeclaims"),
+            t("create", "apps", "controllerrevisions"),
+            t("get", "*", "*/scale"),
+        ];
+        for (g, r) in [
+            ("", "nodes/status"),
+            ("", "pods/status"),
+            ("apps", "daemonsets/status"),
+            ("apps", "statefulsets/status"),
+            ("policy", "poddisruptionbudgets/status"),
+        ] {
+            want.push(t("patch", g, r));
+            want.push(t("update", g, r));
+        }
+        want.sort();
+        assert_eq!(added, want);
+        for rule in &v8 {
+            if rule.api_groups.iter().any(|g| g == "*") {
+                assert_eq!(rule.resources, ["*/scale"]);
+                assert_eq!(rule.verbs.as_deref(), Some(&["get".to_owned()][..]));
+            }
             assert!(!rule.resources.iter().any(|r| r == "*"));
         }
     }

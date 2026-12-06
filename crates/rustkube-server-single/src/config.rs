@@ -352,6 +352,13 @@ pub const DEFAULT_KUBELET_CERT_TTL: Duration = Duration::from_secs(24 * 3600);
 /// is tainted `node.kubernetes.io/unreachable:NoSchedule` (upstream
 /// `nodeLeaseDurationSeconds`).
 pub const DEFAULT_NODE_LEASE_GRACE: Duration = Duration::from_secs(40);
+/// Smallest `node_lease_grace` accepted while the controller manager runs:
+/// it is NodeLifecycle's `node-monitor-grace-period`, and a grace under two
+/// kubelet Lease renewals (every 10s: the 40s Lease / 4) would flap healthy
+/// workers to `Unknown` and trigger NoExecute evictions.
+pub const MIN_CONTROLLER_NODE_LEASE_GRACE: Duration = Duration::from_secs(20);
+const _: () =
+    assert!(MIN_CONTROLLER_NODE_LEASE_GRACE.as_secs() <= DEFAULT_NODE_LEASE_GRACE.as_secs());
 
 /// Remote `rustkube agent` join settings: kubelet TLS bootstrap tokens
 /// (`<id>.<secret>`, group `system:bootstrappers`), the in-process
@@ -723,6 +730,13 @@ impl ServerConfig {
             if join.node_lease_grace < Duration::from_secs(1) {
                 return Err(err_config("agent join node lease grace must be >= 1s"));
             }
+            if self.enable_controllers && join.node_lease_grace < MIN_CONTROLLER_NODE_LEASE_GRACE {
+                return Err(err_config(format!(
+                    "agent join node lease grace must be >= {}s with the controller manager \
+                     (it is NodeLifecycle's node-monitor-grace-period)",
+                    MIN_CONTROLLER_NODE_LEASE_GRACE.as_secs()
+                )));
+            }
             if join.kubelet_cert_ttl < Duration::from_secs(600) {
                 return Err(err_config("--kubelet-cert-ttl-secs must be >= 600"));
             }
@@ -1054,6 +1068,30 @@ mod tests {
         // Smaller than /29 (< 8 addresses) is rejected per upstream ServiceIPRange.
         c.service_cidr = "10.100.0.0/30".parse().unwrap();
         assert!(c.validate().is_err());
+    }
+
+    /// Opus P2 (rk-controllers-workloads): with the controller manager the
+    /// lease grace is NodeLifecycle's grace period and must outlast two
+    /// kubelet Lease renewals; without it the server's own monitor keeps
+    /// accepting short test graces.
+    #[test]
+    fn controller_node_lease_grace_has_a_floor() {
+        let mut c = ServerConfig::for_tests("/tmp/x");
+        c.agent_join = Some(AgentJoin {
+            node_lease_grace: Duration::from_secs(3),
+            ..AgentJoin::default()
+        });
+        c.enable_controllers = false;
+        assert!(c.validate().is_ok());
+        c.enable_controllers = true;
+        assert!(c.validate().is_err());
+        c.agent_join = Some(AgentJoin {
+            node_lease_grace: MIN_CONTROLLER_NODE_LEASE_GRACE,
+            ..AgentJoin::default()
+        });
+        assert!(c.validate().is_ok());
+        c.agent_join = Some(AgentJoin::default());
+        assert!(c.validate().is_ok());
     }
 
     #[test]
