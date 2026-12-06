@@ -1332,9 +1332,22 @@ api_kind!(DaemonSet, rk_api_apps::DaemonSetList, DAEMONSETS {
         rk_api_apps::strategy::template_generation(self).map(drop)
     }
 
+    /// `Convert_v1_DaemonSet_To_apps_DaemonSet` ->
+    /// `Convert_apps_DaemonSet_To_v1_DaemonSet` (`pkg/apis/apps/v1/conversion.go:83-91, 102-116`):
+    /// a legacy DaemonSet stored without `deprecated.daemonset.template.generation`
+    /// decodes as `TemplateGeneration = 0` and surfaces `"0"`.
+    fn normalize_stored(&mut self) {
+        rk_api_apps::strategy::normalize_stored_daemon_set(self);
+    }
+
     /// `daemonSetStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
-    spec_eq!();
+
+    /// `daemonSetStrategy.PrepareForUpdate` (`pkg/registry/apps/daemonset/strategy.go:106-113`):
+    /// semantic equality (`apiequality.Semantic.DeepEqual`) on `spec`.
+    fn spec_eq(&self, old: &Self) -> bool {
+        rk_api_apps::strategy::daemon_set_spec_semantic_eq(self, old)
+    }
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         let st = &self.status;

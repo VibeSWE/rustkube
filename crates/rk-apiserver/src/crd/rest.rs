@@ -1600,18 +1600,59 @@ where
             identity: Some(c.req.identity),
         };
         let out = self
-            .cr_update(r, c.ns, c.name(), obj, meta, c.info.subresource, w)
+            .cr_update_put(r, c.ns, c.name(), obj, meta, c.info.subresource, w)
             .await?;
         self.cr_object_reply(c, r, n, 200, &out, warnings)
     }
 
-    /// PUT on the main resource, `/status` or (internally) `/scale`:
-    /// mutating admission on the submitted object, the strategy (status /
-    /// spec reset, generation), validation, validating admission, then the
-    /// fenced write (`/status` and `/scale` splice into the stored object).
-    /// `/scale` writes were admitted on their `Scale` objects already.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    /// HTTP PUT on the main resource or `/status`: enforces a non-empty body
+    /// `metadata.uid` as the storage UID precondition (`409`), matching
+    /// upstream `customresource.REST` / `StatusREST` ->
+    /// `genericregistry.Store.Update`
+    /// (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:46-142`,
+    /// `apiserver/pkg/registry/generic/registry/store.go:697-709`,
+    /// `apiserver/pkg/registry/rest/update.go:202-217`,
+    /// `apiserver/pkg/storage/etcd3/store.go:493-525`).
+    #[allow(clippy::too_many_arguments)]
+    async fn cr_update_put(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        new: Value,
+        nmeta: ObjectMeta,
+        sub: &str,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Value> {
+        let uid = (!nmeta.uid.is_empty()).then(|| nmeta.uid.clone());
+        self.cr_update_inner(r, ns, name, new, nmeta, sub, w, uid.as_deref())
+            .await
+    }
+
+    /// Update on the main resource, `/status` or (internally) `/scale`
+    /// without a PUT UID precondition (PATCH / SSA / internal callers).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn cr_update(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        new: Value,
+        nmeta: ObjectMeta,
+        sub: &str,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Value> {
+        self.cr_update_inner(r, ns, name, new, nmeta, sub, w, None)
+            .await
+    }
+
+    /// Shared update core: mutating admission on the submitted object, the
+    /// strategy (status / spec reset, generation), validation, validating
+    /// admission, then the fenced write (`/status` and `/scale` splice into
+    /// the stored object). `/scale` writes were admitted on their `Scale`
+    /// objects already.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn cr_update_inner(
         &self,
         r: &CrRef,
         ns: &str,
@@ -1620,6 +1661,7 @@ where
         mut nmeta: ObjectMeta,
         sub: &str,
         w: CrWrite<'_>,
+        uid: Option<&str>,
     ) -> ApiResult<Value> {
         ensure_ns(&r.crd, ns, &mut nmeta)?;
         if nmeta.name != name {
@@ -1628,20 +1670,29 @@ where
                 nmeta.name
             )));
         }
-        let Some(want) = parse_rv(&nmeta.resource_version)? else {
-            return Err(cr_unconditional_update_invalid(r, name));
-        };
         let key = r.key(ns, name);
         let entry = self
             .cr_entry(r, &key, name)
             .await?
             .ok_or_else(|| ApiError::not_found(r.gr(), name).storage_race())?;
-        if entry.mod_rev != want {
-            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
-        }
         let rv = rv_string(entry.mod_rev);
         let old = with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
         let ometa = stored_meta(&old)?;
+        if let Some(u) = uid.filter(|u| *u != ometa.uid) {
+            return Err(ApiError::update_precondition_uid(
+                r.gr(),
+                name,
+                &key,
+                u,
+                &ometa.uid,
+            ));
+        }
+        let Some(want) = parse_rv(&nmeta.resource_version)? else {
+            return Err(cr_unconditional_update_invalid(r, name));
+        };
+        if entry.mod_rev != want {
+            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+        }
         let a = Admit {
             op: AdmissionOperation::Update,
             ns,
@@ -2029,14 +2080,30 @@ where
         scale: &Scale,
         base: Option<(KvEntry, Value)>,
     ) -> ApiResult<Scale> {
-        validate_scale(r, scale)?;
         let Some(paths) = r.ver.scale.as_ref() else {
             return Err(ApiError::route_not_found());
         };
+        let is_put = base.is_none();
         let (entry, mut obj) = match base {
             Some(b) => b,
             None => self.cr_fetch(r, c.ns, c.name()).await?,
         };
+        // `ScaleREST.Update` (`customresource/etcd.go:188-206, 308-310`):
+        // `scaleUpdatedObjectInfo.Preconditions` forwards the PUT body's
+        // `metadata.uid` to `genericregistry.Store.Update`.
+        if is_put && !scale.metadata.uid.is_empty() {
+            let ometa = stored_meta(&obj)?;
+            if scale.metadata.uid != ometa.uid {
+                return Err(ApiError::update_precondition_uid(
+                    r.gr(),
+                    c.name(),
+                    &r.key(c.ns, c.name()),
+                    &scale.metadata.uid,
+                    &ometa.uid,
+                ));
+            }
+        }
+        validate_scale(r, scale)?;
         let rv = rv_string(entry.mod_rev);
         let pinned = check_apply_rv(
             r.gr(),

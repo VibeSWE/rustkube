@@ -31,6 +31,7 @@
     )
 )]
 
+pub mod equality;
 #[rustfmt::skip]
 pub mod generated;
 mod go_isprint;
@@ -40,6 +41,7 @@ pub mod status;
 pub mod validation;
 pub mod wellknown;
 
+pub use equality::semantic_eq;
 pub use generated::meta_v1;
 pub use generated::meta_v1::{
     APIGroup, APIGroupList, APIResource, APIResourceList, APIVersions, ApplyOptions, Condition,
