@@ -548,9 +548,11 @@ impl SingleNodeServer {
         let authn: Arc<dyn rk_apiserver::Authenticator> = chain_authn;
         pipeline.set_token_reviewer(Arc::downgrade(&authn));
 
-        // `pods/log`: the API listener relays it to the pod's node, whose
-        // kubelet endpoint starts with the kubelet (see `kubelet_api`). It is
-        // the one connect subresource served, so the one added to discovery.
+        // `pods/log`, `pods/portforward`, `pods|services|nodes/proxy`: the API
+        // listener relays them to the pod, a ready Service endpoint or the
+        // node's kubelet endpoint, which starts with the kubelet (see
+        // `kubelet_api`). Exactly those are served, so exactly those are
+        // added to discovery.
         let kubelet_setup = kubelet_api::node_proxy(&pki).and_then(|proxy| {
             let authz = Arc::clone(&metrics_authz);
             KubeletApiSetup::new(&config, &pki, kubelet_listener, Arc::clone(&authn), authz)
@@ -563,10 +565,11 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
-        let (connect_resource, connect_subresource) = kubelet_api::SERVED_CONNECT;
-        pipeline
-            .catalog()
-            .set_connect_subresource(connect_resource, connect_subresource, true);
+        for (resource, subresource) in kubelet_api::SERVED_CONNECT {
+            pipeline
+                .catalog()
+                .set_connect_subresource(resource, subresource, true);
+        }
 
         let api_https = match serve_https(
             api_listener,
