@@ -12,6 +12,8 @@ publish.workspace = true
 [dependencies]
 rk-api-apps.workspace = true
 rk-api-autoscaling.workspace = true
+# Shadow-mode RBAC preflight (`SelfSubjectAccessReview`).
+rk-api-authorization.workspace = true
 rk-api-batch.workspace = true
 rk-api-certificates.workspace = true
 rk-api-coordination.workspace = true

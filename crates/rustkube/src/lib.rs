@@ -9,7 +9,12 @@
 //! rustkube ctl snapshot status  <FILE> [-o json]
 //! rustkube server --single-node [OPTIONS]     (also: rustkube --single-node [OPTIONS])
 //! rustkube agent --server URL --ca-cert PEM --bootstrap-token ID.SECRET --node-name NAME [OPTIONS]
+//! rustkube controller-manager --shadow-read-only --kubeconfig FILE [OPTIONS]
 //! ```
+//!
+//! `controller-manager --shadow-read-only` runs the RustKube Deployment /
+//! ReplicaSet / EndpointSlice controllers against a live cluster without ever
+//! writing to it and reports per-controller semantic diffs (see [`shadow`]).
 //!
 //! `agent` joins this host as a remote worker node (see [`agent`]): kubelet TLS
 //! bootstrap through a `certificates.k8s.io/v1` CSR, an mTLS kubelet, and live
@@ -47,6 +52,7 @@ use std::path::Path;
 pub mod agent;
 pub mod json;
 pub mod server;
+pub mod shadow;
 pub mod snapshot;
 
 /// Exit code of a usage error.
@@ -60,6 +66,7 @@ commands:
   ctl snapshot save|restore|verify|status   portable, checksummed store snapshots
   server --single-node [OPTIONS]            run the single-node server (rustkube-server-single)
   agent [OPTIONS]                           join a control plane as a worker node
+  controller-manager --shadow-read-only …   read-only controller shadow diff against a live cluster
 
 run `rustkube ctl snapshot --help` for details.
 ";
@@ -112,6 +119,7 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             ),
         },
         Some((cmd, rest)) if cmd == "agent" => agent::run(rest, out, err),
+        Some((cmd, rest)) if cmd == "controller-manager" => shadow::run(rest, out, err),
         Some((h, _)) if h == "-h" || h == "--help" || h == "help" => help(out, USAGE),
         Some((v, _)) if v == "--version" || v == "version" => {
             help(out, concat!("rustkube ", env!("CARGO_PKG_VERSION"), "\n"))
