@@ -39,7 +39,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTi
 use zeroize::Zeroizing;
 
 use crate::config::ServerConfig;
-use crate::error::{ServerError, err_cancelled, err_io, err_pki};
+use crate::error::{ServerError, err_cancelled, err_io, err_pki, err_storage};
 
 /// Admin client certificate Common Name (`CN=kubernetes-admin`).
 pub const ADMIN_COMMON_NAME: &str = "kubernetes-admin";
@@ -110,6 +110,85 @@ pub(crate) fn acquire_init_lock(data_dir: &Path) -> Result<InitLockGuard, Server
                 Err(e) => {
                     return Err(err_io(format!(
                         "acquire exclusive flock on {}: {e}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = lock_path;
+        Ok(InitLockGuard { _file: file })
+    }
+}
+
+/// Acquires `<data-dir>/.init.lock` with a single non-blocking exclusive
+/// `flock(LOCK_EX | LOCK_NB)` on an **already existing** data directory.
+///
+/// Used by offline maintenance commands (such as `store delete-key`) so they
+/// immediately refuse to run while a server is initializing or holding the
+/// data-dir lock, without creating a non-existent data directory.
+pub(crate) fn try_acquire_init_lock(data_dir: &Path) -> Result<InitLockGuard, ServerError> {
+    let meta = fs::symlink_metadata(data_dir)
+        .map_err(|e| err_io(format!("stat data-dir {}: {e}", data_dir.display())))?;
+    if !meta.file_type().is_dir() {
+        return Err(err_io(format!(
+            "data-dir {} must be an existing directory (not a symlink or file)",
+            data_dir.display()
+        )));
+    }
+    let lock_path = data_dir.join(".init.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(err_pki(format!(
+                "init lock path {} must be a regular file (not a symlink or directory)",
+                lock_path.display()
+            )));
+        }
+        Ok(_) | Err(_) => {}
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+
+        let fd = rustix::fs::open(
+            &lock_path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+        File::from(fd)
+    };
+
+    #[cfg(not(unix))]
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::FlockOperation;
+
+        loop {
+            match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(InitLockGuard { _file: file }),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    return Err(err_storage(format!(
+                        "data-dir lock {} is held by another process; stop the server before running offline store repair",
+                        lock_path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(err_io(format!(
+                        "acquire non-blocking exclusive flock on {}: {e}",
                         lock_path.display()
                     )));
                 }

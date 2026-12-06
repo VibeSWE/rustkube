@@ -20,6 +20,7 @@ use rk_informer::ShutdownController;
 use rustkube_server_single::cli::{Command, USAGE, parse_args};
 #[cfg(unix)]
 use rustkube_server_single::managed_rt::{ManagedRuntime, READY_TIMEOUT};
+use rustkube_server_single::store_repair::{StoreDeleteKeyConfig, delete_key};
 use rustkube_server_single::{ErrorKind, SingleNodeServer};
 
 fn write_stdout(msg: &str) {
@@ -225,7 +226,7 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
     let state = if handle.is_ready() {
         "ready"
     } else {
-        "DEGRADED (corrupt persisted RBAC; /readyz 503 until a system:masters repair)"
+        "DEGRADED (corrupt persisted RBAC; /readyz 503 until repaired offline via `rustkube-server-single store delete-key`)"
     };
     write_stdout(&format!(
         "rustkube-server-single {state} in {}ms: api={} node={} kubeconfig={}\n",
@@ -273,6 +274,40 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
     ExitCode::SUCCESS
 }
 
+/// Runs offline `store delete-key` and prints the machine-readable outcome.
+fn run_store_delete_key(cfg: &StoreDeleteKeyConfig) -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            write_stderr(&format!("error: build tokio runtime: {e}\n"));
+            return ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(delete_key(cfg)) {
+        Ok(outcome) => {
+            if let Some(rev) = outcome.delete_revision {
+                write_stdout(&format!(
+                    "deleted: key={} value_bytes={} prev_mod_revision={} revision={rev}\n",
+                    outcome.key, outcome.value_bytes, outcome.prev_mod_revision
+                ));
+            } else {
+                write_stdout(&format!(
+                    "dry-run: key={} value_bytes={} mod_revision={}\n",
+                    outcome.key, outcome.value_bytes, outcome.prev_mod_revision
+                ));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            write_stderr(&format!("error: store delete-key: {e}\n"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Tokio worker thread stack size (8 MiB): provides ample headroom for deep
 /// unoptimised debug async chains (kubelet status writes over loopback and
 /// HTTP/1.1 workload writes) as well as release admission/webhook stacks.
@@ -301,6 +336,7 @@ fn main() -> ExitCode {
             ));
             ExitCode::SUCCESS
         }
+        Command::StoreDeleteKey(cfg) => run_store_delete_key(&cfg),
         Command::RunSingleNode(cfg) => {
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
             let rt = match tokio::runtime::Builder::new_multi_thread()

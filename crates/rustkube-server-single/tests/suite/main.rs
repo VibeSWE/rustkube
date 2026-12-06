@@ -5211,11 +5211,521 @@ async fn agent_join_r2_p1_4_v3_migration_narrows_r1_system_node_service_accounts
     handle2.shutdown().await.unwrap();
 }
 
-/// [R5 P1-2] Restarting with an undecodable RBAC entry on disk still binds HTTPS
-/// (degraded: `/readyz` `503`, non-admin RBAC `403`) so `system:masters` can
-/// break-glass delete it, after which bringup completes and `/readyz` is `200`.
+struct SpawnedSingleNode {
+    child: Option<std::process::Child>,
+    stdout_drain: Option<std::thread::JoinHandle<()>>,
+    stderr_drain: Option<std::thread::JoinHandle<()>>,
+    stdout_buf: Arc<std::sync::Mutex<String>>,
+    stderr_buf: Arc<std::sync::Mutex<String>>,
+    api_addr: SocketAddr,
+    banner: String,
+}
+
+impl SpawnedSingleNode {
+    async fn start(bin: &std::path::Path, data_dir: &std::path::Path, node: &str) -> Self {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(bin)
+            .args([
+                "server",
+                "--single-node",
+                "--fake-runtime",
+                "--no-metrics",
+                "--no-proxy",
+                "--bind-addr=127.0.0.1:0",
+                "--advertise-host=127.0.0.1",
+                "--wal-segment-mib=4",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+            ])
+            .arg(format!("--node-name={node}"))
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let stdout_buf = Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
+        let (banner_tx, banner_rx) = tokio::sync::oneshot::channel::<String>();
+
+        let out_cap = Arc::clone(&stdout_buf);
+        let stdout_drain = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let mut tx = Some(banner_tx);
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(mut buf) = out_cap.lock() {
+                            if buf.len() < 64 * 1024 {
+                                buf.push_str(&line);
+                            }
+                        }
+                        if line.starts_with("rustkube-server-single ")
+                            && line.contains(" api=https://")
+                        {
+                            if let Some(ch) = tx.take() {
+                                let _ignored = ch.send(line.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let err_cap = Arc::clone(&stderr_buf);
+        let stderr_drain = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(mut buf) = err_cap.lock() {
+                            if buf.len() < 64 * 1024 {
+                                buf.push_str(&line);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut proc_guard = Self {
+            child: Some(child),
+            stdout_drain: Some(stdout_drain),
+            stderr_drain: Some(stderr_drain),
+            stdout_buf,
+            stderr_buf,
+            api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            banner: String::new(),
+        };
+        let banner = match tokio::time::timeout(Duration::from_secs(30), banner_rx).await {
+            Ok(Ok(line)) => line,
+            other => {
+                let out = proc_guard.stdout_buf.lock().unwrap().clone();
+                let err = proc_guard.stderr_buf.lock().unwrap().clone();
+                panic!("server banner wait failed ({other:?})\nstdout:\n{out}\nstderr:\n{err}");
+            }
+        };
+        let api_str = banner
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("api=https://"))
+            .unwrap_or_else(|| panic!("banner missing api=https://...: {banner}"));
+        proc_guard.api_addr = api_str
+            .parse::<SocketAddr>()
+            .unwrap_or_else(|e| panic!("parse api addr {api_str:?}: {e}"));
+        proc_guard.banner = banner;
+        proc_guard
+    }
+
+    async fn stop_gracefully(mut self) {
+        let mut child = self.child.take().unwrap();
+        let pid = child.id().to_string();
+        let _sig = std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("send SIGTERM to rustkube-server-single");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if Instant::now() >= deadline {
+                let _ignored = child.kill();
+                let _ignored = child.wait();
+                let out = self.stdout_buf.lock().unwrap().clone();
+                let err = self.stderr_buf.lock().unwrap().clone();
+                panic!("server did not exit within 20s of SIGTERM\nstdout:\n{out}\nstderr:\n{err}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        if let Some(t) = self.stdout_drain.take() {
+            let _ignored = t.join();
+        }
+        if let Some(t) = self.stderr_drain.take() {
+            let _ignored = t.join();
+        }
+        assert!(
+            status.success(),
+            "server exited non-zero after SIGTERM ({status})\nstdout:\n{}\nstderr:\n{}",
+            self.stdout_buf.lock().unwrap(),
+            self.stderr_buf.lock().unwrap()
+        );
+    }
+}
+
+impl Drop for SpawnedSingleNode {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ignored = child.kill();
+            let _ignored = child.wait();
+        }
+        if let Some(t) = self.stdout_drain.take() {
+            let _ignored = t.join();
+        }
+        if let Some(t) = self.stderr_drain.take() {
+            let _ignored = t.join();
+        }
+    }
+}
+
+/// [R5 P1-2 / A2-B1 R6] End-to-end operator repair gate exercising the shipped
+/// `rustkube-server-single` binary (overrideable via `RUSTKUBE_SERVER_SINGLE_BIN`
+/// for release-binary verification) with zero in-process server or store repair:
+/// 1. Boot durable server, seed a `ServiceAccount` + `ClusterRole`/`ClusterRoleBinding`
+///    granting `list` on `configmaps` (but not `secrets`), mint its SA token, stop.
+/// 2. Inject undecodable bytes at `/registry/clusterroles/corrupt-rbac-entry`.
+/// 3. Restart -> degraded banner + `/readyz` `503` + non-admin RBAC `403` fail-closed.
+/// 4. `system:masters` API unsafe-delete returns `500` (upstream v1.37.3 parity);
+///    offline `store delete-key` refuses while the running server holds the lock.
+/// 5. Stop server -> run `store delete-key --dry-run` (prints key + byte size, keeps key)
+///    -> run `store delete-key` (deletes single key durably via WAL).
+/// 6. Restart -> `/readyz` `200`, allowed request (`configmaps`) `200`, denied request
+///    (`secrets`) `403`, and new Pod reaches `Running`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
 async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let kubeconfig_path = data_dir.join("admin.kubeconfig");
+    let corrupt_key = "/registry/clusterroles/corrupt-rbac-entry";
+    let corrupt_bytes = b"\xff\xff\xff\xff\x00corrupt-protobuf";
+
+    // 1. Boot 1 (healthy): seed SA `default/carol` + RBAC grant for `configmaps` only.
+    let boot1 = SpawnedSingleNode::start(&bin, data_dir, "degraded-node").await;
+    assert!(
+        boot1.banner.contains("ready in"),
+        "expected healthy boot1 banner: {}",
+        boot1.banner
+    );
+    let kc_yaml = std::fs::read_to_string(&kubeconfig_path).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/serviceaccounts",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"carol","namespace":"default"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create SA carol: {body}");
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"carol-cm"},"rules":[{"apiGroups":[""],"resources":["configmaps"],"verbs":["list"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create ClusterRole carol-cm: {body}");
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"carol-cm"},"subjects":[{"kind":"ServiceAccount","name":"carol","namespace":"default"}],"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"carol-cm"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create ClusterRoleBinding carol-cm: {body}");
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/serviceaccounts/carol/token",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "mint carol token: {body}");
+    let carol_token = serde_json::from_str::<serde_json::Value>(&body).unwrap()["status"]["token"]
+        .as_str()
+        .expect("carol TokenRequest status.token")
+        .to_owned();
+    let carol_auth = format!("Bearer {carol_token}");
+    let carol_hdr = [("authorization", carol_auth.as_str())];
+
+    // Sanity check before corruption: allowed `configmaps` (200), denied `secrets` (403).
+    let (code, body) = raw_https_request(
+        boot1.api_addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        None,
+        &carol_hdr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "pre-corruption carol configmaps: {body}");
+    let (code, body) = raw_https_request(
+        boot1.api_addr,
+        "GET",
+        "/api/v1/namespaces/default/secrets",
+        &kc.ca_cert_pem,
+        None,
+        &carol_hdr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "pre-corruption carol secrets must be 403: {body}"
+    );
+    boot1.stop_gracefully().await;
+
+    // 2. Offline test fault injection: write undecodable bytes at a ClusterRole key.
+    {
+        let inject_dir = data_dir.to_path_buf();
+        let store = open_durable_store_direct(&inject_dir);
+        store
+            .txn(TxnRequest::put(
+                corrupt_key.as_bytes(),
+                corrupt_bytes.as_slice(),
+            ))
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .unwrap();
+    }
+
+    // 3. Boot 2 (degraded restart): observe degraded `/readyz` 503 and fail-closed RBAC.
+    let boot2 = SpawnedSingleNode::start(&bin, data_dir, "degraded-node").await;
+    assert!(
+        boot2.banner.contains("DEGRADED"),
+        "expected DEGRADED boot2 banner: {}",
+        boot2.banner
+    );
+    let (code, body) = raw_https_get(boot2.api_addr, "/readyz", &kc.ca_cert_pem, admin_creds).await;
+    assert_eq!(code, 503, "/readyz must be 503 while degraded: {body}");
+    let (code, body) = raw_https_request(
+        boot2.api_addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        None,
+        &carol_hdr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 403, "carol must fail closed while degraded: {body}");
+    assert!(
+        body.contains(RBAC_UNHEALTHY_DENY_REASON),
+        "expected {RBAC_UNHEALTHY_DENY_REASON} in degraded 403 body: {body}"
+    );
+
+    // 4. API unsafe-delete as `system:masters` returns upstream 500 before storage.
+    let (code, body) = raw_https_request(
+        boot2.api_addr,
+        "DELETE",
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/corrupt-rbac-entry?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &kc.ca_cert_pem,
+        admin_creds,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 500,
+        "ClusterRole API unsafe-delete must return upstream 500: {body}"
+    );
+    assert!(
+        body.contains("no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential"),
+        "unexpected 500 body: {body}"
+    );
+
+    // Offline repair CLI MUST refuse while Boot 2 holds the data-dir lock.
+    for extra in [&["--dry-run"][..], &[][..]] {
+        let out = std::process::Command::new(&bin)
+            .args([
+                "store",
+                "delete-key",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+            ])
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .args(extra)
+            .arg(corrupt_key)
+            .output()
+            .expect("run store delete-key while server holds lock");
+        assert!(
+            !out.status.success(),
+            "store delete-key ({extra:?}) must refuse while server runs; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.to_ascii_lowercase().contains("lock"),
+            "expected lock refusal in stderr ({extra:?}): {stderr}"
+        );
+    }
+
+    // Stop Boot 2 cleanly (proves degraded shutdown releases the WAL lock).
+    boot2.stop_gracefully().await;
+
+    // 5. Operator repair via offline `rustkube-server-single store delete-key`.
+    let dry = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+            "--dry-run",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg(corrupt_key)
+        .output()
+        .expect("run store delete-key --dry-run");
+    assert!(
+        dry.status.success(),
+        "store delete-key --dry-run failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        dry_out.contains("dry-run:")
+            && dry_out.contains(corrupt_key)
+            && dry_out.contains(&format!("value_bytes={}", corrupt_bytes.len())),
+        "unexpected --dry-run output: {dry_out}"
+    );
+
+    let del = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg(corrupt_key)
+        .output()
+        .expect("run store delete-key");
+    assert!(
+        del.status.success(),
+        "store delete-key failed: {}",
+        String::from_utf8_lossy(&del.stderr)
+    );
+    let del_out = String::from_utf8_lossy(&del.stdout);
+    assert!(
+        del_out.contains("deleted:")
+            && del_out.contains(corrupt_key)
+            && del_out.contains(&format!("value_bytes={}", corrupt_bytes.len())),
+        "unexpected delete output: {del_out}"
+    );
+
+    // Repeating delete on the already-deleted key fails with key not found.
+    let second = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg(corrupt_key)
+        .output()
+        .expect("run second store delete-key");
+    assert!(!second.status.success());
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("key not found"),
+        "expected key not found: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    // 6. Boot 3 (recovered restart): `/readyz` 200 and full RBAC enforcement restored.
+    let boot3 = SpawnedSingleNode::start(&bin, data_dir, "degraded-node").await;
+    assert!(
+        boot3.banner.contains("ready in"),
+        "expected healthy boot3 banner after repair: {}",
+        boot3.banner
+    );
+    let (code, body) = raw_https_get(boot3.api_addr, "/readyz", &kc.ca_cert_pem, admin_creds).await;
+    assert_eq!(
+        code, 200,
+        "/readyz must return 200 after operator repair: {body}"
+    );
+
+    // Allowed request succeeds (`200`) and denied request is still denied (`403`).
+    let (code, body) = raw_https_request(
+        boot3.api_addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        None,
+        &carol_hdr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "persisted carol configmaps grant must be restored after repair: {body}"
+    );
+    let (code, body) = raw_https_request(
+        boot3.api_addr,
+        "GET",
+        "/api/v1/namespaces/default/secrets",
+        &kc.ca_cert_pem,
+        None,
+        &carol_hdr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "RBAC must still deny unauthorized carol secrets list after repair: {body}"
+    );
+
+    // Healthy control-plane write + scheduling smoke after recovery.
+    let (code, body) = raw_https_post_json(
+        boot3.api_addr,
+        "/api/v1/namespaces/default/pods",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"after-repair","namespace":"default"},"spec":{"containers":[{"name":"c","image":"busybox"}]}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create pod after repair: {body}");
+    let pod_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (c, b) = raw_https_get(
+            boot3.api_addr,
+            "/api/v1/namespaces/default/pods/after-repair",
+            &kc.ca_cert_pem,
+            admin_creds,
+        )
+        .await;
+        if c == 200 {
+            let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+            if v["status"]["phase"] == "Running" && v["spec"]["nodeName"] == "degraded-node" {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < pod_deadline,
+            "pod after-repair did not reach Running on degraded-node (last {c}: {b})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    boot3.stop_gracefully().await;
+}
+
+/// Extra in-process unit test for live `degraded_bringup` polling after a
+/// corrupt RBAC key is removed directly from the store (the shipped-binary
+/// operator repair gate is [`r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_p1_2_in_process_degraded_bringup_recovers_after_corrupt_rbac_removed() {
     let dir = TempDir::new().unwrap();
     let handle1 = SingleNodeServer::start(durable_cfg(dir.path(), "degraded-node"))
         .await

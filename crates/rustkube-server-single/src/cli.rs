@@ -9,12 +9,15 @@ use crate::config::{
     ServerConfig, StorageMode, WalSync,
 };
 use crate::error::{ServerError, err_config};
+use crate::store_repair::StoreDeleteKeyConfig;
 
 /// Parsed CLI command.
 #[derive(Clone, Debug)]
 pub enum Command {
     /// Run `server --single-node`.
     RunSingleNode(Box<ServerConfig>),
+    /// Run offline `store delete-key --data-dir <PATH> [--dry-run] <KEY>`.
+    StoreDeleteKey(Box<StoreDeleteKeyConfig>),
     /// Print usage text and exit 0.
     Help,
     /// Print version string and exit 0.
@@ -23,9 +26,16 @@ pub enum Command {
 
 /// Usage summary printed for `--help`.
 pub const USAGE: &str = "\
-Usage: rustkube-server-single server --single-node [OPTIONS]
+Usage:
+  rustkube-server-single server --single-node [OPTIONS]
+  rustkube-server-single store delete-key --data-dir <PATH> [--dry-run] <KEY>
 
-Options:
+Offline Store Maintenance:
+  store delete-key --data-dir <PATH> [--dry-run] [--wal-fdatasync] [--allow-volatile-wal] [--] <KEY>
+                               Inspect (--dry-run) or durably delete one raw KV key while
+                               the server is stopped (refuses while the data-dir lock is held)
+
+Server Options:
   --single-node                Run single-node control plane + kubelet (required)
   --data-dir <PATH>            Data root (default: /var/lib/rustkube)
   --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 127.0.0.1:6443)
@@ -217,9 +227,12 @@ where
     if matches!(first, "-V" | "--version" | "version") {
         return Ok(Command::Version);
     }
+    if first == "store" {
+        return parse_store_args(items.get(1..).unwrap_or(&[]));
+    }
     if first != "server" {
         return Err(err_config(format!(
-            "unknown subcommand {first:?} (expected `server --single-node`)"
+            "unknown subcommand {first:?} (expected `server --single-node` or `store delete-key`)"
         )));
     }
 
@@ -329,6 +342,92 @@ where
     };
     state.cfg.validate()?;
     Ok(Command::RunSingleNode(Box::new(state.cfg)))
+}
+
+fn parse_store_args(items: &[String]) -> Result<Command, ServerError> {
+    let sub = items.first().map_or("", String::as_str);
+    if items.is_empty() || matches!(sub, "-h" | "--help" | "help") {
+        return Ok(Command::Help);
+    }
+    if sub != "delete-key" {
+        return Err(err_config(format!(
+            "unknown `store` subcommand {sub:?} (expected `delete-key`)"
+        )));
+    }
+
+    let mut data_dir: Option<PathBuf> = None;
+    let mut key: Option<String> = None;
+    let mut dry_run = false;
+    let mut wal_sync = WalSync::Probe;
+    let mut allow_volatile_wal = false;
+    let mut end_of_flags = false;
+    let mut i = 1usize;
+
+    while let Some(arg) = items.get(i) {
+        if !end_of_flags && arg == "--" {
+            end_of_flags = true;
+            i += 1;
+            continue;
+        }
+        if !end_of_flags && arg.starts_with('-') {
+            let (flag, inline_val) = match arg.split_once('=') {
+                Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+                _ => (arg.as_str(), None),
+            };
+            match flag {
+                "-h" | "--help" => return Ok(Command::Help),
+                "-V" | "--version" => return Ok(Command::Version),
+                "--dry-run" => dry_run = bool_switch(flag, inline_val)?,
+                "--wal-fdatasync" => {
+                    wal_sync = if bool_switch(flag, inline_val)? {
+                        WalSync::Fdatasync
+                    } else {
+                        WalSync::Probe
+                    };
+                }
+                "--allow-volatile-wal" => allow_volatile_wal = bool_switch(flag, inline_val)?,
+                "--data-dir" => {
+                    let value = match inline_val {
+                        Some(v) => v.to_owned(),
+                        None => {
+                            i += 1;
+                            items
+                                .get(i)
+                                .cloned()
+                                .ok_or_else(|| err_config("missing value for --data-dir"))?
+                        }
+                    };
+                    data_dir = Some(PathBuf::from(value));
+                }
+                other => return Err(err_config(format!("unrecognized flag {other:?}"))),
+            }
+        } else if key.is_none() {
+            key = Some(arg.clone());
+        } else {
+            return Err(err_config(format!(
+                "unexpected extra positional argument {arg:?} (`store delete-key` deletes exactly one key)"
+            )));
+        }
+        i += 1;
+    }
+
+    let Some(data_dir) = data_dir else {
+        return Err(err_config(
+            "`store delete-key` requires `--data-dir <PATH>`",
+        ));
+    };
+    let Some(key) = key else {
+        return Err(err_config("`store delete-key` requires exactly one <KEY>"));
+    };
+    let cfg = StoreDeleteKeyConfig {
+        data_dir,
+        key,
+        dry_run,
+        wal_sync,
+        allow_volatile_wal,
+    };
+    cfg.validate()?;
+    Ok(Command::StoreDeleteKey(Box::new(cfg)))
 }
 
 /// Upper bound of a `--bootstrap-token-file`.
@@ -702,5 +801,76 @@ mod tests {
         assert!(bare_cfg.anonymous_auth);
 
         assert!(parse(&["--anonymous-auth=maybe"]).is_err());
+    }
+
+    #[test]
+    fn parses_store_delete_key_flags_and_rejects_bad_invocations() {
+        let Command::StoreDeleteKey(cfg) = parse_args([
+            "store",
+            "delete-key",
+            "--data-dir",
+            "/var/lib/rk",
+            "--dry-run",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+            "/registry/clusterroles/bad",
+        ])
+        .unwrap() else {
+            panic!("expected StoreDeleteKey");
+        };
+        assert_eq!(cfg.data_dir, PathBuf::from("/var/lib/rk"));
+        assert_eq!(cfg.key, "/registry/clusterroles/bad");
+        assert!(cfg.dry_run);
+        assert_eq!(cfg.wal_sync, WalSync::Fdatasync);
+        assert!(cfg.allow_volatile_wal);
+
+        // `--` allows keys starting with `-`, and `--dry-run=false` disables dry-run.
+        let Command::StoreDeleteKey(cfg) = parse_args([
+            "store",
+            "delete-key",
+            "--data-dir=/tmp/rk",
+            "--dry-run",
+            "--dry-run=false",
+            "--",
+            "-weird-key",
+        ])
+        .unwrap() else {
+            panic!("expected StoreDeleteKey");
+        };
+        assert_eq!(cfg.key, "-weird-key");
+        assert!(!cfg.dry_run);
+
+        // Help variants.
+        assert!(matches!(parse_args(["store"]).unwrap(), Command::Help));
+        assert!(matches!(
+            parse_args(["store", "delete-key", "--help"]).unwrap(),
+            Command::Help
+        ));
+
+        // Reject missing --data-dir, missing key, extra keys, empty key, unknown subcommand.
+        for bad in [
+            &["store", "nope"][..],
+            &["store", "delete-key", "/registry/clusterroles/a"],
+            &["store", "delete-key", "--data-dir", "/tmp/rk"],
+            &["store", "delete-key", "--data-dir", "/tmp/rk", ""],
+            &[
+                "store",
+                "delete-key",
+                "--data-dir",
+                "/tmp/rk",
+                "/registry/a",
+                "/registry/b",
+            ],
+            &[
+                "store",
+                "delete-key",
+                "--data-dir",
+                "/tmp/rk",
+                "--bogus",
+                "/registry/a",
+            ],
+        ] {
+            assert!(parse_args(bad.iter().copied()).is_err(), "{bad:?}");
+        }
     }
 }

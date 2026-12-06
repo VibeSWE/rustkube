@@ -54,6 +54,7 @@ mod proxy_owner;
 pub mod rbac_migration;
 pub mod server;
 pub mod storage_protection;
+pub mod store_repair;
 
 pub use audit::{
     AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer, AuditingLoopback,
@@ -71,3 +72,4 @@ pub use server::{
     FakeKubeletEnv, FakeKubeletHandles, RtKubeletEnv, ServerHandle, SingleNodeLoopback,
     SingleNodeServer, build_rt_volume_manager,
 };
+pub use store_repair::{DeleteKeyOutcome, StoreDeleteKeyConfig};
