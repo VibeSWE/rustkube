@@ -20,6 +20,10 @@
 # --work-base <dir> (default $TMPDIR; holds the small private rk-ksm-* work
 # dir), --keep-workdir, --startup-timeout/--sync-timeout/--converge-timeout.
 #
+# Release consumers MUST require exit code 0 together with a pass/prep-pass
+# --report-out: a non-zero exit always wins (e.g. exit 2 with
+# `retraction_failed` on stderr means a stale report may still be visible).
+#
 # Unit tests (no network, no server):
 #   python3 -m unittest discover -s tools/kube-state-metrics -p 'test_unit.py' -v
 set -euo pipefail

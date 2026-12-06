@@ -36,16 +36,20 @@ Phases:
      carry no reflector list/watch failures.
 
 The `--kubeconfig` file is parsed as a strict block-YAML subset (flow
-collections, anchors, aliases, tags, block scalars, multi-docs and duplicate
-keys are refused) and every parsed mapping is checked: proxy / exec /
-impersonation / basic-auth / tokenFile routing options and unknown
-cluster/user/context keys are refused before connecting. Client TLS
+collections, anchors, aliases, tags, block scalars, multi-docs, duplicate
+keys and whitespace before a key's `:` are refused) and every parsed mapping
+is checked: proxy / exec / impersonation / basic-auth / tokenFile routing
+options and unknown cluster/user/context keys are refused before connecting.
+Credentials are resolved ONLY through `current-context` -> its `contexts`
+entry -> the exactly-named `clusters` and `users` entries (missing or
+ambiguous references are refused); other entries are never read. Client TLS
 credentials are written only through the pinned work dir FD. Both KSM
-instances read ONE immutable (0400) kubeconfig that the harness writes into
-its private work dir from the exact target the Python client validated
-(server URL, CA, client cert/key or token) and keeps OPEN: each instance gets
-that FD (`pass_fds`, `--kubeconfig=/proc/self/fd/<fd>`, identity re-verified
-at launch), and proxy env vars are stripped from KSM.
+instances read ONE immutable kubeconfig rendered from the exact target the
+Python client validated (server URL, CA, client cert/key or token) and staged
+in an anonymous kernel-sealed memfd (`F_SEAL_WRITE|SHRINK|GROW|SEAL`, seals
+and content digest re-verified and the offset rewound at every launch): each
+instance gets that FD (`pass_fds`, `--kubeconfig=/proc/self/fd/<fd>`), and
+proxy env vars are stripped from KSM.
 
 Teardown always runs in `finally:`: ambiguous creates are re-checked for a
 bounded window (an object that materializes is deleted; one that never
@@ -58,12 +62,22 @@ group (the leader stays unreaped until every group signal is sent; a leader
 reaped behind our back, ECHILD, stops all further group signals and fails the
 stop), and the private work dir is removed through directory FDs (never
 descending into another mount, by device and by mount ID; each rmdir proven
-by `st_nlink == 0` on the still-open FD). A dirty teardown fails the gate.
-SIGTERM/SIGINT stay deferred through teardown, the final verdict and the
-atomic publication of the JSON `--report-out` (temp + fsync, `os.replace`,
-directory fsync): a recorded signal always turns the report into an
-interrupted `error` (exit 128+signum), and one landing after the commit is
-absorbed, so the published report and the exit code always agree.
+by `st_nlink == 0` on the still-open FD). A dirty teardown fails the gate
+(a group leader reaped before teardown, too: its stragglers may be alive).
+SIGTERM/SIGINT are DEFERRED by default: they raise only inside the one narrow
+`_cancellable()` window around the main body, so they can never escape at the
+entry of teardown, during it, during the final verdict, or during the atomic
+publication of the JSON `--report-out` (temp + fsync, `os.replace`,
+directory fsync). The commit itself runs with both signals blocked in the
+kernel (`pthread_sigmask`): signals recorded or kernel-pending at the final
+pre-commit check turn the report into an interrupted `error` (exit
+128+signum); ones arriving after that check are drained and absorbed before
+unblocking, and the CLI switches to SIG_IGN under the same kernel block, so
+the published report and the exit code always agree. A report whose
+directory fsync fails is retracted (replaced by an `error` report, else
+unlinked); a retraction that fails is surfaced as `retraction_failed` on
+stderr and in the in-memory report. Release consumers MUST require exit code
+0 alongside a `pass` / `prep-pass` report: a non-zero exit always wins.
 
 Verdicts never rely on Python `assert`, so the gate behaves identically under
 `python3 -O` / `-OO`.
@@ -77,6 +91,7 @@ import contextlib
 import dataclasses
 import datetime
 import errno
+import fcntl
 import gzip
 import hashlib
 import http.client
@@ -149,7 +164,12 @@ UNSUPPORTED_KUBECONFIG_KEYS = (
 )
 # Environment client-go would consult for routing (the harness' client never does).
 KSM_STRIPPED_ENV = frozenset({"KUBECONFIG", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"})
-PINNED_KUBECONFIG_NAME = "ksm.kubeconfig"
+# Anonymous sealed memfd both KSM instances read their kubeconfig from.
+KSM_KUBECONFIG_MEMFD_NAME = "rk-ksm-kubeconfig"
+_MEMFD_REQUIRED_SEALS = (
+    getattr(fcntl, "F_SEAL_WRITE", 0x8) | getattr(fcntl, "F_SEAL_SHRINK", 0x2)
+    | getattr(fcntl, "F_SEAL_GROW", 0x4) | getattr(fcntl, "F_SEAL_SEAL", 0x1)
+)
 _DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 WORKDIR_PREFIX = "rk-ksm-"
@@ -1437,12 +1457,16 @@ _YAML_PLAIN_FORBIDDEN_START = frozenset("{}[]&*!|>%@`,#?'\"")
 _YAML_DQ_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "n": "\n", "t": "\t"}
 # The only flow collections accepted: kubectl writes `preferences: {}`.
 _YAML_EMPTY_FLOW = {"{}": {}, "[]": []}
-# Keys a kubeconfig `cluster` / `user` / `context` entry may carry (anything else is refused).
+# Keys a kubeconfig `cluster` / `user` / `context` body and a `clusters` / `users` /
+# `contexts` list entry may carry (anything else is refused).
 KUBECONFIG_ALLOWED_KEYS = {
     "cluster": frozenset({"server", "certificate-authority", "certificate-authority-data",
                           "insecure-skip-tls-verify", "disable-compression", "extensions"}),
     "user": frozenset({"client-certificate", "client-certificate-data", "client-key", "client-key-data", "token"}),
     "context": frozenset({"cluster", "user", "namespace", "extensions"}),
+    "clusters": frozenset({"name", "cluster"}),
+    "users": frozenset({"name", "user"}),
+    "contexts": frozenset({"name", "context"}),
 }
 
 
@@ -1553,6 +1577,10 @@ def _yaml_tokens(text: str) -> list[_YamlTok]:
                 toks[-1].value, toks[-1].has_value = _yaml_scalar(body, lineno), True
                 continue
             key = m.group(1)
+            if key != key.rstrip(" "):
+                # YAML drops the trailing spaces (`as : admin` IS the key `as`): refuse instead of
+                # letting `as ` / `token ` slip past the duplicate, denylist and allowlist checks.
+                raise _yaml_error(lineno, f"whitespace before ':' in mapping key {key!r}")
             if not key or key[:1] in _YAML_PLAIN_FORBIDDEN_START or key == "<<" or key.startswith("- "):
                 raise _yaml_error(lineno, f"unsupported mapping key {key!r}")
             rest = body[m.end():]
@@ -1635,24 +1663,61 @@ def _kc_dicts(node: Any, parent_key: str | None = None) -> Iterator[tuple[str | 
             yield from _kc_dicts(v, parent_key)
 
 
-def _kc_values(doc: Any, key: str) -> list[str]:
-    vals: list[str] = []
-    for _, d in _kc_dicts(doc):
-        if key in d:
-            v = d[key]
-            if v is None:
-                continue
-            if not isinstance(v, str):
-                raise GateError(f"kubeconfig `{key}` must be a scalar, got {type(v).__name__}")
-            vals.append(v)
-    return vals
+def _kc_scalar(body: dict[str, Any], key: str, where: str) -> str | None:
+    """`body[key]` of ONE resolved mapping: a string, or None when absent / null."""
+    v = body.get(key)
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise GateError(f"kubeconfig {where}.{key} must be a scalar, got {type(v).__name__}")
+    return v
 
 
-def _kc_single(doc: Any, key: str) -> str | None:
-    vals = _kc_values(doc, key)
-    if len(set(vals)) > 1:
-        raise GateError(f"kubeconfig has several `{key}` values: pass a single-cluster, single-user kubeconfig")
-    return vals[0] if vals else None
+def _kc_ref(body: dict[str, Any], key: str, where: str) -> str:
+    ref = _kc_scalar(body, key, where)
+    if not ref:
+        raise GateError(f"kubeconfig {where} has no `{key}` reference: credentials cannot be resolved")
+    return ref
+
+
+def _kc_named(doc: dict[str, Any], list_key: str, name: str, body_key: str) -> dict[str, Any]:
+    """The `body_key` mapping of the ONE `list_key` entry named exactly `name` (missing/ambiguous refused)."""
+    entries = doc.get(list_key)
+    if not isinstance(entries, list):
+        raise GateError(f"kubeconfig has no `{list_key}` list: cannot resolve {name!r}")
+    names: list[str] = []
+    for entry in entries:
+        entry_name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(entry_name, str) or not entry_name:
+            raise GateError(f"kubeconfig `{list_key}` entries must be mappings with a non-empty `name`")
+        names.append(entry_name)
+    matches = [e for e in entries if e["name"] == name]
+    if not matches:
+        raise GateError(f"kubeconfig {list_key} has no entry named {name!r} (unresolved reference)")
+    if len(matches) > 1 or len(set(names)) != len(names):
+        raise GateError(f"kubeconfig {list_key} has duplicate entry names {sorted(names)} (ambiguous reference)")
+    entry = matches[0]
+    if body_key not in entry:
+        raise GateError(f"kubeconfig {list_key} entry {name!r} has no `{body_key}` mapping")
+    body = entry[body_key]
+    if body is None:
+        return {}
+    if not isinstance(body, dict):
+        raise GateError(f"kubeconfig {list_key} entry {name!r}: `{body_key}` must be a mapping")
+    return body
+
+
+def resolve_kubeconfig_target(doc: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """`(cluster, user)` bodies selected by `current-context` (exact names; nothing else is ever read)."""
+    if not isinstance(doc, dict):
+        raise GateError("kubeconfig is not a mapping")
+    current = doc.get("current-context")
+    if not isinstance(current, str) or not current:
+        raise GateError("kubeconfig has no current-context: the target cluster and user cannot be resolved")
+    context = _kc_named(doc, "contexts", current, "context")
+    cluster = _kc_named(doc, "clusters", _kc_ref(context, "cluster", f"context {current!r}"), "cluster")
+    user = _kc_named(doc, "users", _kc_ref(context, "user", f"context {current!r}"), "user")
+    return cluster, user
 
 
 def kubeconfig_unsupported_keys(doc: Any) -> list[str]:
@@ -1667,7 +1732,12 @@ def kubeconfig_unsupported_keys(doc: Any) -> list[str]:
 
 
 def parse_kubeconfig_text(text: str, base_dir: pathlib.Path) -> KubeconfigInfo:
-    """Parse (strictly) and validate a kubeconfig BEFORE anything connects with it."""
+    """Parse (strictly) and validate a kubeconfig BEFORE anything connects with it.
+
+    Server / CA / insecure come ONLY from the cluster, and client cert / key /
+    token ONLY from the user, that `current-context` names: credentials on any
+    other (inactive) entry are never used.
+    """
     doc = parse_kubeconfig_yaml(text)
     unsupported = kubeconfig_unsupported_keys(doc)
     if unsupported:
@@ -1675,7 +1745,8 @@ def parse_kubeconfig_text(text: str, base_dir: pathlib.Path) -> KubeconfigInfo:
             f"kubeconfig uses unsupported routing/auth options {unsupported}: kube-state-metrics (client-go) and "
             "the harness client would reach the cluster differently; pass a plain single-cluster kubeconfig"
         )
-    server = _kc_single(doc, "server")
+    cluster, user = resolve_kubeconfig_target(doc)
+    server = _kc_scalar(cluster, "server", "cluster")
     if not server:
         raise GateError("kubeconfig has no cluster server URL")
     parts = urllib.parse.urlsplit(server)
@@ -1686,14 +1757,14 @@ def parse_kubeconfig_text(text: str, base_dir: pathlib.Path) -> KubeconfigInfo:
     port = parts.port or 443
     base_path = _normalize_base_path(parts.path)
 
-    def blob(data_key: str, file_key: str) -> bytes | None:
-        data = _kc_single(doc, data_key)
+    def blob(body: dict[str, Any], where: str, data_key: str, file_key: str) -> bytes | None:
+        data = _kc_scalar(body, data_key, where)
         if data:
             try:
                 return base64.b64decode(data, validate=True)
             except ValueError as exc:
                 raise GateError(f"kubeconfig {data_key} is not base64") from exc
-        ref = _kc_single(doc, file_key)
+        ref = _kc_scalar(body, file_key, where)
         if ref:
             path = pathlib.Path(ref)
             if not path.is_absolute():
@@ -1704,15 +1775,15 @@ def parse_kubeconfig_text(text: str, base_dir: pathlib.Path) -> KubeconfigInfo:
                 raise GateError(f"kubeconfig {file_key} {path}: {exc}") from exc
         return None
 
-    insecure = (_kc_single(doc, "insecure-skip-tls-verify") or "false").lower() == "true"
+    insecure = (_kc_scalar(cluster, "insecure-skip-tls-verify", "cluster") or "false").lower() == "true"
     return KubeconfigInfo(
         server=server,
         host=parts.hostname,
         port=port,
-        ca_pem=blob("certificate-authority-data", "certificate-authority"),
-        client_cert_pem=blob("client-certificate-data", "client-certificate"),
-        client_key_pem=blob("client-key-data", "client-key"),
-        token=_kc_single(doc, "token"),
+        ca_pem=blob(cluster, "cluster", "certificate-authority-data", "certificate-authority"),
+        client_cert_pem=blob(user, "user", "client-certificate-data", "client-certificate"),
+        client_key_pem=blob(user, "user", "client-key-data", "client-key"),
+        token=_kc_scalar(user, "token", "user") or None,
         insecure=insecure,
         base_path=base_path,
     )
@@ -1826,20 +1897,82 @@ def render_pinned_kubeconfig(info: KubeconfigInfo) -> bytes:
     return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def materialize_pinned_kubeconfig(info: Any, target: Any) -> PinnedFile:
-    """Write the immutable (0400) KSM kubeconfig via the pinned work dir FD and keep it OPEN.
+@dataclasses.dataclass
+class SealedKubeconfig:
+    """The KSM kubeconfig in an anonymous memfd sealed against ANY change (write, shrink, grow, re-seal).
 
-    The returned `PinnedFile` holds an `O_RDONLY|O_NOFOLLOW` FD of exactly the
-    inode that was written (dev/ino verified); both KSM instances read it via
-    `/proc/self/fd/<fd>` (`pass_fds`), so replacing the directory entry between
-    launches cannot change what either instance reads.
+    Unlike a file (even an open, pinned one), its bytes cannot be rewritten in
+    place by anyone, including the file owner: `F_SEAL_WRITE` makes every
+    write / writable mmap fail, and `F_SEAL_SEAL` forbids removing seals.
+    """
+
+    fd: int
+    size: int
+    sha256: str
+
+    def proc_path(self) -> str:
+        return f"/proc/self/fd/{self.fd}"
+
+    def describe(self) -> str:
+        return f"memfd:{KSM_KUBECONFIG_MEMFD_NAME} (sealed, {self.size} bytes, sha256:{self.sha256})"
+
+    def verify(self) -> None:
+        """Fail closed unless the FD is still the fully sealed memfd holding exactly the staged bytes."""
+        try:
+            st = os.fstat(self.fd)
+            seals = fcntl.fcntl(self.fd, getattr(fcntl, "F_GET_SEALS", 1034))
+            data = os.pread(self.fd, self.size + 1, 0)
+        except OSError as exc:
+            raise GateError(f"sealed kubeconfig FD {self.fd} is unusable: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode) or st.st_size != self.size:
+            raise GateError(f"sealed kubeconfig FD {self.fd} is not the staged {self.size}-byte memfd")
+        if seals & _MEMFD_REQUIRED_SEALS != _MEMFD_REQUIRED_SEALS:
+            raise GateError(f"kubeconfig FD {self.fd} is not sealed (seals {seals:#x}, want {_MEMFD_REQUIRED_SEALS:#x})")
+        if len(data) != self.size or hashlib.sha256(data).hexdigest() != self.sha256:
+            raise GateError(f"sealed kubeconfig FD {self.fd} content does not match its staged digest")
+
+    def rewind(self) -> None:
+        os.lseek(self.fd, 0, os.SEEK_SET)
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
+
+
+def seal_kubeconfig_bytes(data: bytes) -> SealedKubeconfig:
+    """Stage `data` into a `memfd_create(MFD_CLOEXEC|MFD_ALLOW_SEALING)` and seal it (verified)."""
+    memfd_create = getattr(os, "memfd_create", None)
+    if memfd_create is None or not hasattr(fcntl, "F_ADD_SEALS"):
+        raise GateError("sealing the KSM kubeconfig needs Linux memfd_create + F_ADD_SEALS")
+    fd = memfd_create(KSM_KUBECONFIG_MEMFD_NAME, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.lseek(fd, 0, os.SEEK_SET)
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, _MEMFD_REQUIRED_SEALS)
+        sealed = SealedKubeconfig(fd, len(data), hashlib.sha256(data).hexdigest())
+        sealed.verify()
+    except BaseException:
+        os.close(fd)
+        raise
+    return sealed
+
+
+def materialize_pinned_kubeconfig(info: Any) -> SealedKubeconfig:
+    """Render the validated target and stage it in ONE sealed memfd that both KSM instances read.
+
+    Each instance gets that FD (`pass_fds`, `--kubeconfig=/proc/self/fd/<fd>`);
+    nothing is written to any directory, so there is no file to rewrite or
+    replace between the watch and the relist launches.
     """
     if info is None:
         raise GateError("API client carries no validated kubeconfig target")
-    if not isinstance(target, PinnedWorkdir):
-        raise GateError(f"work dir {target!r} is not pinned: cannot materialize the KSM kubeconfig")
-    written = _write_pinned(target, PINNED_KUBECONFIG_NAME, render_pinned_kubeconfig(info), 0o400)
-    return open_pinned_file(target, PINNED_KUBECONFIG_NAME, (written.st_dev, written.st_ino), mode=0o400)
+    return seal_kubeconfig_bytes(render_pinned_kubeconfig(info))
 
 
 class KubeApi:
@@ -1941,81 +2074,151 @@ def pick_free_ports(count: int) -> list[int]:
     return ports
 
 
+# SIGTERM / SIGINT guard. While `_install_signal_handlers` is active, both
+# signals are DEFERRED (only recorded) by default; they raise
+# InterruptedBySignal ONLY inside the one explicit `_cancellable()` window
+# around the run's main body (and never inside a nested `_defer_signals()`).
+# So nothing can raise at `finally:` entry, during teardown, the verdict or
+# publication, and the handler closes the window itself when it raises.
+_GUARDED_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT})
 _SIGNAL_DEFER_DEPTH = 0
+_CANCEL_WINDOW = False
 _PENDING_SIGNAL: int | None = None
 # Set once a SIGTERM/SIGINT was raised as InterruptedBySignal: every later one
-# is only recorded (pending) so it can never escape from cleanup/publication.
+# is only recorded (pending) and applied to the report by teardown.
 _SIGNAL_RAISED = False
 
 
-@contextlib.contextmanager
-def _defer_signals(*, raise_pending: bool = True) -> Iterator[None]:
-    """Defer SIGINT/SIGTERM across Popen + handle registration (and teardown).
+def _raise_if_cancellable() -> None:
+    """Raise the recorded signal now iff the cancellable window is open and nothing defers it."""
+    global _PENDING_SIGNAL, _SIGNAL_RAISED, _CANCEL_WINDOW
+    if _CANCEL_WINDOW and _SIGNAL_DEFER_DEPTH == 0 and not _SIGNAL_RAISED and _PENDING_SIGNAL is not None:
+        sig = _PENDING_SIGNAL
+        _PENDING_SIGNAL = None
+        _SIGNAL_RAISED = True
+        _CANCEL_WINDOW = False
+        raise InterruptedBySignal(sig)
 
-    Uses an in-process deferral guard instead of blocking the kernel signal mask
-    so spawned children never inherit a blocked SIGTERM/SIGINT mask.
+
+def _signal_handler(signum: int, _frame: Any) -> None:
+    global _PENDING_SIGNAL
+    if _PENDING_SIGNAL is None:
+        _PENDING_SIGNAL = signum
+    _raise_if_cancellable()
+
+
+class _Cancellable:
+    """The ONLY window in which a SIGTERM/SIGINT raises (wrap exactly the run's main body).
+
+    Entering raises a signal recorded before the window opened; leaving closes
+    the window before any `except` / `finally` of the caller runs.
     """
-    global _SIGNAL_DEFER_DEPTH, _PENDING_SIGNAL, _SIGNAL_RAISED
+
+    def __enter__(self) -> "_Cancellable":
+        global _CANCEL_WINDOW
+        _CANCEL_WINDOW = True
+        _raise_if_cancellable()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        global _CANCEL_WINDOW
+        _CANCEL_WINDOW = False
+        return False
+
+
+def _cancellable() -> _Cancellable:
+    return _Cancellable()
+
+
+@contextlib.contextmanager
+def _defer_signals() -> Iterator[None]:
+    """Hold a signal back across Popen + handle registration (raised right after, if cancellable).
+
+    An in-process guard, not the kernel signal mask, so spawned children never
+    inherit a blocked SIGTERM/SIGINT mask.
+    """
+    global _SIGNAL_DEFER_DEPTH
     _SIGNAL_DEFER_DEPTH += 1
     try:
         yield
     finally:
         _SIGNAL_DEFER_DEPTH -= 1
-        if _SIGNAL_DEFER_DEPTH == 0 and raise_pending and _PENDING_SIGNAL is not None and not _SIGNAL_RAISED:
-            sig = _PENDING_SIGNAL
-            _PENDING_SIGNAL = None
-            _SIGNAL_RAISED = True
-            raise InterruptedBySignal(sig)
+    _raise_if_cancellable()
+
+
+@contextlib.contextmanager
+def _kernel_signals_blocked() -> Iterator[None]:
+    """Block SIGTERM/SIGINT in the kernel (this thread) for a tiny NON-spawning critical section.
+
+    `pthread_sigmask` runs any already-tripped Python handler when it returns,
+    so every signal delivered before the block is recorded (`_PENDING_SIGNAL`);
+    every later one stays kernel-pending until `_consume_blocked_signals()`.
+    Never spawn a child inside: it would inherit the blocked mask.
+    """
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, _GUARDED_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def _consume_blocked_signals() -> list[int]:
+    """Drain (accept without delivery) every kernel-pending SIGTERM/SIGINT; call only while blocked."""
+    got: list[int] = []
+    while True:
+        pending = signal.sigpending() & _GUARDED_SIGNALS
+        if not pending:
+            return got
+        info = signal.sigtimedwait(pending, 0)
+        if info is None:
+            return got
+        got.append(int(info.si_signo))
 
 
 @contextlib.contextmanager
 def _install_signal_handlers(*, absorb_late: bool = False) -> Iterator[None]:
-    """Route SIGTERM and SIGINT through InterruptedBySignal so teardown always runs.
+    """Route SIGTERM and SIGINT through the deferred-by-default guard so teardown always runs.
 
-    The run's report is finalized AND published inside this context (with
-    signals deferred), so a signal is either applied to the published report
-    or absorbed. With `absorb_late=True` (the CLI) the handlers are left as
-    SIG_IGN on exit instead of being restored, so no signal can land between
-    publication and process exit and make the exit code disagree with the report.
+    The run's report is finalized AND published inside this context, so a
+    signal is either applied to the published report or absorbed. On exit the
+    handlers switch (with both signals blocked in the kernel, so none can slip
+    in between) to SIG_IGN with `absorb_late=True` (the CLI: nothing can land
+    between publication and process exit and make the exit code disagree with
+    the report) or back to the previous ones; signals pending at that point
+    are drained and absorbed.
     """
-    global _PENDING_SIGNAL, _SIGNAL_RAISED
+    global _PENDING_SIGNAL, _SIGNAL_RAISED, _CANCEL_WINDOW, _SIGNAL_DEFER_DEPTH
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-
-    def _handle(signum: int, _frame: Any) -> None:
-        global _PENDING_SIGNAL, _SIGNAL_RAISED
-        if _SIGNAL_DEFER_DEPTH > 0 or _SIGNAL_RAISED:
-            if _PENDING_SIGNAL is None:
-                _PENDING_SIGNAL = signum
-            return
-        _SIGNAL_RAISED = True
-        raise InterruptedBySignal(signum)
-
-    global _SIGNAL_DEFER_DEPTH
     _PENDING_SIGNAL = None
     _SIGNAL_RAISED = False
+    _CANCEL_WINDOW = False
+    _SIGNAL_DEFER_DEPTH = 0
     prev_term = signal.getsignal(signal.SIGTERM)
     prev_int = signal.getsignal(signal.SIGINT)
-    signal.signal(signal.SIGTERM, _handle)
-    signal.signal(signal.SIGINT, _handle)
+    signal.signal(signal.SIGTERM, _signal_handler)
+    signal.signal(signal.SIGINT, _signal_handler)
     try:
         yield
     finally:
-        # Everything was published inside the context: whatever lands now is
-        # absorbed (the published report and the exit code already agree).
-        _SIGNAL_DEFER_DEPTH += 1
-        try:
+        # Still deferred here (no cancellable window is open): swap the disposition atomically.
+        _CANCEL_WINDOW = False
+        absorbed: list[int] = []
+        with _kernel_signals_blocked():
             if absorb_late:
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
             else:
                 signal.signal(signal.SIGTERM, prev_term)
                 signal.signal(signal.SIGINT, prev_int)
-        finally:
-            _SIGNAL_DEFER_DEPTH -= 1
-            _PENDING_SIGNAL = None
+            absorbed = _consume_blocked_signals()
+            late = _take_pending_signal()
+            if late is not None:
+                absorbed.append(late)
             _SIGNAL_RAISED = False
+        for sig in absorbed:
+            log(f"signal {sig} after the report was published: absorbed (report and exit code agree)")
 
 
 def _take_pending_signal() -> int | None:
@@ -2113,8 +2316,9 @@ def stop_process_group(
 
     When `require_alive=True`, a process that already exited before SIGTERM
     fails the shutdown check (`ok=False`). If the leader is found reaped
-    behind our back (`ECHILD`) after SIGTERM or SIGKILL, no further group
-    signal is sent and the stop fails (`stopped=False`, `lost_child=True`).
+    (`ECHILD`, or by `Popen`) before teardown, after SIGTERM or after SIGKILL,
+    no further group signal is sent and the stop fails (`stopped=False`,
+    `lost_child=True`): its stragglers may survive, so the work dir is kept.
     When `require_graceful=True`
     (default), a forced SIGKILL fallback or non-clean SIGTERM exit code also
     fails the shutdown check (`ok=False`) even after reaping (`stopped=True`).
@@ -2124,15 +2328,10 @@ def stop_process_group(
     out: dict[str, Any] = {"pid": proc.pid}
     initial = _leader_state(proc)
     if initial == LEADER_LOST:
-        out.update(
-            stopped=True,
-            already_exited=True,
-            returncode=proc.returncode,
-            graceful=False,
-            group_signalled=False,
-            ok=False,
-            error="group leader was reaped before teardown: refusing to signal a possibly reused PGID",
-        )
+        # Same failure path as a leader lost after SIGTERM/SIGKILL: the group was never signalled,
+        # so descendants may still be alive -> NOT stopped (teardown fails, work dir preserved).
+        _lost_leader(out, "before teardown (refusing to signal a possibly reused PGID)")
+        out.update(already_exited=True, group_signalled=False, returncode=proc.returncode)
         return out
     if initial == LEADER_EXITED_UNREAPED:
         # Unreaped zombie leader: its PGID is still pinned, so stragglers can be killed safely.
@@ -2336,63 +2535,6 @@ def write_pinned_file(target: PinnedWorkdir, name: str, data: bytes, mode: int =
     """Create `name` exclusively inside the pinned work dir via its FD (never via a path walk)."""
     _write_pinned(target, name, data, mode)
     return target.path / name
-
-
-@dataclasses.dataclass
-class PinnedFile:
-    """An open read-only FD of one pinned work dir file (identity fixed at open)."""
-
-    path: pathlib.Path
-    fd: int
-    dev: int
-    ino: int
-    mode: int
-
-    def proc_path(self) -> str:
-        return f"/proc/self/fd/{self.fd}"
-
-    def verify(self) -> None:
-        """Fail closed unless the FD is still exactly the pinned regular, `mode` file."""
-        try:
-            st = os.fstat(self.fd)
-        except OSError as exc:
-            raise GateError(f"pinned file FD {self.fd} for {self.path} is gone: {exc}") from exc
-        if (st.st_dev, st.st_ino) != (self.dev, self.ino) or not stat.S_ISREG(st.st_mode):
-            raise GateError(f"pinned file FD {self.fd} no longer refers to {self.path} (dev/ino changed)")
-        if stat.S_IMODE(st.st_mode) != self.mode:
-            raise GateError(f"pinned file {self.path} mode is {stat.S_IMODE(st.st_mode):o}, want {self.mode:o}")
-
-    def close(self) -> None:
-        if self.fd >= 0:
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
-            self.fd = -1
-
-
-def open_pinned_file(
-    target: PinnedWorkdir, name: str, expect: tuple[int, int] | None = None, *, mode: int = 0o400
-) -> PinnedFile:
-    """Open `name` `O_RDONLY|O_NOFOLLOW` via the pinned dir FD and check its identity (and `expect` dev/ino)."""
-    if "/" in name or name in ("", ".", ".."):
-        raise GateError(f"bad pinned file name {name!r}")
-    dfd, owned = _open_pinned_dir(target)
-    try:
-        fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=dfd)
-    finally:
-        if owned:
-            os.close(dfd)
-    st = os.fstat(fd)
-    pf = PinnedFile(target.path / name, fd, st.st_dev, st.st_ino, mode)
-    try:
-        if expect is not None and (st.st_dev, st.st_ino) != expect:
-            raise GateError(f"pinned file {pf.path} was replaced between write and open")
-        pf.verify()
-    except BaseException:
-        pf.close()
-        raise
-    return pf
 
 
 FDINFO_DIR = "/proc/self/fdinfo"
@@ -2973,17 +3115,18 @@ class KsmProcess:
 
 def start_ksm_process(
     binary: pathlib.Path,
-    kubeconfig: PinnedFile,
+    kubeconfig: SealedKubeconfig,
     workdir: pathlib.Path,
     label: str,
     timeout_s: float,
     *,
     on_spawn: Callable[[KsmProcess], None] | None = None,
 ) -> KsmProcess:
-    """Launch KSM reading the pinned kubeconfig through its inherited FD (`/proc/self/fd/<fd>`)."""
-    if not isinstance(kubeconfig, PinnedFile):
-        raise GateError(f"kube-state-metrics kubeconfig {kubeconfig!r} is not a pinned open file")
+    """Launch KSM reading the sealed kubeconfig memfd through its inherited FD (`/proc/self/fd/<fd>`)."""
+    if not isinstance(kubeconfig, SealedKubeconfig):
+        raise GateError(f"kube-state-metrics kubeconfig {kubeconfig!r} is not the sealed kubeconfig memfd")
     kubeconfig.verify()
+    kubeconfig.rewind()
     port, tport = pick_free_ports(2)
     argv = build_ksm_argv(str(binary), kubeconfig.proc_path(), port, tport)
     log_path = workdir / f"ksm-{label}.log"
@@ -3150,7 +3293,7 @@ class RealDeps:
     def start_ksm(
         self,
         binary: pathlib.Path,
-        kubeconfig: PinnedFile,
+        kubeconfig: SealedKubeconfig,
         workdir: pathlib.Path,
         label: str,
         cfg: GateConfig,
@@ -3196,6 +3339,7 @@ class RunState:
     cordoned_node: str | None = None
     owned: bool = False
     ksm_kubeconfig: Any = None
+    protocol_errors: list[str] = dataclasses.field(default_factory=list)
 
 
 def new_report(cfg: GateConfig) -> dict[str, Any]:
@@ -3363,7 +3507,13 @@ def _record_created(state: RunState, resource: str, name: str, namespace: str | 
     return rec
 
 
-INTENT_RESOLVED = ("discovered_owned", "foreign_object_left_alone")
+# Only seeing OUR object (run label + valid UID) resolves an ambiguous create.
+INTENT_RESOLVED = ("discovered_owned",)
+
+
+def valid_uid(uid: Any) -> bool:
+    """A server-assigned `metadata.uid`: a non-empty string (never a number, mapping, or empty)."""
+    return isinstance(uid, str) and bool(uid)
 
 
 def _reconcile_intent(
@@ -3376,11 +3526,13 @@ def _reconcile_intent(
 ) -> dict[str, Any]:
     """Reconcile an ambiguous POST via GET using our run-unique ownership label.
 
-    Only seeing the object resolves the intent: ours (run label AND a valid
-    non-empty `metadata.uid`) is recorded for UID-preconditioned deletion; an
-    object WITHOUT our run label is foreign and left alone. A 404 never
-    resolves it (absence does not prove an ambiguous create will not commit),
-    and an object carrying our run label without a valid UID stays unresolved.
+    Only seeing OUR object resolves the intent: run label AND a valid
+    non-empty `metadata.uid` -> recorded for UID-preconditioned deletion. An
+    object WITHOUT our run label is foreign: left untouched, but the intent
+    stays pending (the foreign object may vanish before our outstanding POST
+    commits). A 404 never resolves it (absence does not prove an ambiguous
+    create will not commit), and our run label without a valid UID stays
+    unresolved too.
     `now` / `settle_s` are accepted for the caller's bookkeeping only.
     """
     path = object_path(intent.resource, intent.name, intent.namespace)
@@ -3398,7 +3550,7 @@ def _reconcile_intent(
         key, want_val = intent.owner_label
         uid = meta.get("uid")
         if (labels or {}).get(key) == want_val:
-            if isinstance(uid, str) and uid:
+            if valid_uid(uid):
                 _record_created(state, intent.resource, intent.name, intent.namespace, uid)
                 if intent in state.pending_creates:
                     state.pending_creates.remove(intent)
@@ -3406,9 +3558,9 @@ def _reconcile_intent(
             return {"ok": False, "status": status, "outcome": "owned_without_uid",
                     "error": f"{intent.resource}/{intent.name} carries our run label but no valid metadata.uid: "
                              "ownership unresolved"}
-        if intent in state.pending_creates:
-            state.pending_creates.remove(intent)
-        return {"ok": True, "status": status, "outcome": "foreign_object_left_alone"}
+        return {"ok": False, "status": status, "outcome": "foreign_object_present",
+                "error": f"{intent.resource}/{intent.name} exists WITHOUT our run label (left untouched): our "
+                         "ambiguous POST may still commit once it is gone, so the intent stays unresolved"}
     return {"ok": False, "status": status, "error": f"reconcile GET {path} failed: HTTP {status}: {api_message(data)}"}
 
 
@@ -3473,13 +3625,14 @@ def _create(
             except Exception:  # noqa: BLE001 - teardown will retry reconciliation
                 pass
         raise VerificationError(f"create {obj.resource}/{obj.name}: HTTP {status}: {api_message(data)}")
-    uid = (data.get("metadata") or {}).get("uid")
-    if not uid:
-        try:
-            _reconcile_intent(api, state, intent)
-        except Exception:  # noqa: BLE001 - teardown will retry reconciliation
-            pass
-        raise VerificationError(f"create {obj.resource}/{obj.name}: response has no metadata.uid")
+    meta = data.get("metadata")
+    uid = meta.get("uid") if isinstance(meta, dict) else None
+    if not valid_uid(uid):
+        # Committed, but with no usable UID: the intent stays pending (teardown settles it by GET with
+        # the same strict check) and the malformed response is a protocol error.
+        msg = f"create {obj.resource}/{obj.name}: protocol error: 2xx response metadata.uid {uid!r} is not a non-empty string"
+        state.protocol_errors.append(msg)
+        raise VerificationError(msg)
     _record_created(state, obj.resource, obj.name, obj.namespace, uid)
     if intent in state.pending_creates:
         state.pending_creates.remove(intent)
@@ -3628,12 +3781,12 @@ def _delete_and_confirm(
 def _settle_intent(api: Any, deps: Any, cfg: GateConfig, state: RunState, intent: CreateIntent) -> dict[str, Any]:
     """Re-check an ambiguous create until it resolves or its bounded window passes.
 
-    Resolves ONLY when the object shows up (ours -> recorded for
-    UID-preconditioned deletion; foreign -> left alone). Re-checks continue
-    until `create_settle_timeout` after the POST so a late commit is caught;
-    still absent (or GET errors, or our label without a UID) at the end is
-    reported unresolved: the POST never got a server-side answer, so absence
-    is never certified as "not created".
+    Resolves ONLY when OUR object shows up (recorded for UID-preconditioned
+    deletion). Re-checks continue until `create_settle_timeout` after the
+    POST so a late commit is caught; still absent, a foreign object in its
+    place (left untouched), GET errors, or our label without a UID at the end
+    is reported unresolved: the POST never got a server-side answer, so the
+    run never certifies that it did not create the object.
     """
     settle = cfg.create_settle_timeout
     deadline = intent.issued_at + settle
@@ -3753,10 +3906,11 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
         # One immutable kubeconfig, materialized from the exact target the client
         # above validated, is the only one either KSM instance ever reads.
         target_info = getattr(api, "kubeconfig_info", None)
-        ksm_kubeconfig = materialize_pinned_kubeconfig(target_info, state.workdir_pin)
+        ksm_kubeconfig = materialize_pinned_kubeconfig(target_info)
         state.ksm_kubeconfig = ksm_kubeconfig
         report["target"]["server"] = getattr(target_info, "server", None)
-        report["target"]["ksm_kubeconfig"] = str(ksm_kubeconfig.path)
+        report["target"]["ksm_kubeconfig"] = ksm_kubeconfig.describe()
+        report["target"]["ksm_kubeconfig_sha256"] = ksm_kubeconfig.sha256
         ph["detail"] = f"RustKube {report['target']['identity'].get('gitVersion')}"
 
         # Node to observe (and, on an owned server, to cordon/uncordon).
@@ -4059,10 +4213,13 @@ def run_gate(
 ) -> dict[str, Any]:
     """Run the gate; teardown, the final verdict AND `publish(report)` all run with signals deferred.
 
-    A SIGTERM/SIGINT recorded before publication is applied to the report
-    unconditionally (`apply_interrupt`); `write_report` re-checks right before
-    its atomic `os.replace`; one landing after the commit is absorbed, so the
-    published report and `report_exit_code(report)` always agree.
+    SIGTERM/SIGINT raise only inside the `_cancellable()` window around the
+    phases. Everything after it (the `except` clauses, `finally:` entry,
+    teardown, verdict, publication) is deferred: a signal recorded before the
+    report's commit point is applied to it unconditionally (`apply_interrupt`;
+    `write_report` re-checks with both signals blocked in the kernel right
+    before its atomic `os.replace`), one arriving after the commit is absorbed,
+    so the published report and `report_exit_code(report)` always agree.
     """
     deps = deps or RealDeps()
     report = new_report(cfg)
@@ -4070,52 +4227,49 @@ def run_gate(
     t0 = deps.monotonic()
     with _install_signal_handlers(absorb_late=absorb_late_signals):
         try:
-            try:
+            with _cancellable():
                 _run_phases(cfg, deps, report, state)
                 _finalize_success_verdict(report)
-            except (KeyboardInterrupt, InterruptedBySignal) as exc:
-                report["verdict"] = "error"
-                apply_interrupt(report, getattr(exc, "signum", int(signal.SIGINT)), "run")
-            except TargetRefusedError as exc:
-                report["verdict"] = "refused"
-                report["counts_for_gate"] = False
-                report["errors"].append(str(exc))
-            except VerificationError as exc:
-                report["verdict"] = "fail"
-                report["counts_for_gate"] = False
-                report["errors"].append(str(exc))
-            except GateError as exc:
-                report["verdict"] = "error"
-                report["counts_for_gate"] = False
-                report["errors"].append(str(exc))
-            except Exception as exc:  # noqa: BLE001 - recorded, never swallowed silently
-                report["verdict"] = "error"
-                report["counts_for_gate"] = False
-                report["errors"].append(f"{type(exc).__name__}: {exc}")
         except (KeyboardInterrupt, InterruptedBySignal) as exc:
-            # Landed inside an `except` clause above (later ones stay pending).
+            report["verdict"] = "error"
             apply_interrupt(report, getattr(exc, "signum", int(signal.SIGINT)), "run")
+        except TargetRefusedError as exc:
+            report["verdict"] = "refused"
+            report["counts_for_gate"] = False
+            report["errors"].append(str(exc))
+        except VerificationError as exc:
+            report["verdict"] = "fail"
+            report["counts_for_gate"] = False
+            report["errors"].append(str(exc))
+        except GateError as exc:
+            report["verdict"] = "error"
+            report["counts_for_gate"] = False
+            report["errors"].append(str(exc))
+        except Exception as exc:  # noqa: BLE001 - recorded, never swallowed silently
+            report["verdict"] = "error"
+            report["counts_for_gate"] = False
+            report["errors"].append(f"{type(exc).__name__}: {exc}")
         finally:
-            # Teardown, the final verdict and publication run with SIGTERM/SIGINT
-            # deferred: cleanup always completes and a pending signal is applied
-            # to the report before it is published, never dropped.
-            with _defer_signals(raise_pending=False):
-                report["teardown"] = teardown(cfg, deps, state)
-                if not report["teardown"]["ok"]:
-                    report["errors"].append("teardown was not clean")
-                    if report["verdict"] in (VERDICT_PASS, VERDICT_PREP_PASS):
-                        report["verdict"] = "fail"
-                if report["verdict"] != VERDICT_PASS:
-                    report["counts_for_gate"] = False
-                report["duration_s"] = round(deps.monotonic() - t0, 3)
-                sig = _take_pending_signal()
-                if sig is not None:
-                    apply_interrupt(report, sig, "teardown")
-                if publish is not None:
-                    publish(report)
-                late = _take_pending_signal()
-                if late is not None:
-                    log(f"signal {late} after the report was published: absorbed (report and exit code agree)")
+            # Deferred (outside the cancellable window): cleanup always completes and a pending
+            # signal is applied to the report before it is published, never dropped.
+            report["teardown"] = teardown(cfg, deps, state)
+            if state.protocol_errors:
+                report["protocol_errors"] = list(state.protocol_errors)
+            if not report["teardown"]["ok"]:
+                report["errors"].append("teardown was not clean")
+                if report["verdict"] in (VERDICT_PASS, VERDICT_PREP_PASS):
+                    report["verdict"] = "fail"
+            if report["verdict"] != VERDICT_PASS:
+                report["counts_for_gate"] = False
+            report["duration_s"] = round(deps.monotonic() - t0, 3)
+            sig = _take_pending_signal()
+            if sig is not None:
+                apply_interrupt(report, sig, "teardown")
+            if publish is not None:
+                publish(report)
+            late = _take_pending_signal()
+            if late is not None:
+                log(f"signal {late} after the report was published: absorbed (report and exit code agree)")
     return report
 
 
@@ -4156,59 +4310,108 @@ def _report_payload(report: dict[str, Any]) -> bytes:
     return (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def _retract_report(dfd: int, name: str, report: dict[str, Any], why: str) -> None:
-    """After a failed directory fsync: replace the published report with an `error` one, else unlink it."""
+class ReportPublicationError(GateError):
+    """The report was committed but is not durable; `retraction` says what is left on disk."""
+
+    def __init__(self, message: str, retraction: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.retraction = retraction
+
+
+def _retract_report(dfd: int, name: str, report: dict[str, Any], why: str) -> dict[str, Any]:
+    """After a failed directory fsync: replace the published report with an `error` one, else unlink it.
+
+    Nothing is suppressed: `ok` is True only if the passing report is no
+    longer visible (`replaced` or `unlinked`) AND that change was made durable
+    (directory fsync); every failure is listed in `errors`.
+    """
     failed = json.loads(json.dumps(report))
     failed.update(verdict="error", counts_for_gate=False, exit_code=EXIT_ERROR, report_publication_error=why)
     failed.setdefault("errors", []).append(f"report publication failed: {why}")
+    out: dict[str, Any] = {"ok": False, "replaced": False, "unlinked": False, "durable": False, "errors": []}
     try:
         tmp = _stage_report(dfd, name, _report_payload(failed))
         os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
-        with contextlib.suppress(OSError):
-            os.fsync(dfd)
-    except (OSError, GateError):
-        with contextlib.suppress(OSError):
+        out["replaced"] = True
+    except (OSError, GateError) as exc:
+        out["errors"].append(f"replacing it with an error report failed: {exc}")
+        try:
             os.unlink(name, dir_fd=dfd)
+            out["unlinked"] = True
+        except OSError as uexc:
+            out["errors"].append(f"unlinking it failed: {uexc}")
+    if out["replaced"] or out["unlinked"]:
+        try:
+            os.fsync(dfd)
+            out["durable"] = True
+        except OSError as exc:
+            out["errors"].append(f"directory fsync after the retraction failed: {exc}")
+    out["ok"] = (out["replaced"] or out["unlinked"]) and out["durable"]
+    return out
 
 
-def write_report(report: dict[str, Any], path: str) -> None:
+def write_report(report: dict[str, Any], path: str) -> dict[str, Any]:
     """Atomically publish the report: exclusive temp + fsync, `os.replace`, then fsync the directory.
 
-    All steps are anchored to one open FD of the destination directory. A
-    deferred SIGTERM/SIGINT pending right before `os.replace` is applied to the
-    report (re-serialized) first. If the directory fsync fails after the
-    replace, the published file is overwritten with an `error` report (or
-    unlinked) and the error propagates, so a passing report is never left on
-    disk next to a non-zero exit.
+    All steps are anchored to one open FD of the destination directory. The
+    commit section (destination `lstat`, final pending-signal check,
+    `os.replace`, directory fsync) runs with SIGTERM/SIGINT blocked in the
+    kernel and spawns nothing: a signal recorded or kernel-pending at the
+    final check is applied to the report, which is re-staged (unblocked) and
+    re-checked; one arriving after the check is drained and absorbed before
+    unblocking (`absorbed_signals`). If the directory fsync fails, the
+    published file is retracted (`_retract_report`) and `ReportPublicationError`
+    (carrying the retraction outcome) is raised: the CLI then exits 2, and
+    since a failed retraction may leave a stale report visible, consumers
+    must require exit code 0 alongside the report.
     """
     dest = pathlib.Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     name = dest.name
     dfd = os.open(dest.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    meta: dict[str, Any] = {"committed": False, "absorbed_signals": []}
     try:
         _check_report_dest(dfd, name, dest)
+        fsync_error: OSError | None = None
         while True:
             tmp = _stage_report(dfd, name, _report_payload(report))
+            sigs: list[int] = []
             try:
-                sig = _take_pending_signal()
-                if sig is not None:
-                    apply_interrupt(report, sig, "report publication")
-                    os.unlink(tmp, dir_fd=dfd)
-                    continue
-                _check_report_dest(dfd, name, dest)
-                os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                with _kernel_signals_blocked():
+                    _check_report_dest(dfd, name, dest)
+                    pending = _take_pending_signal()
+                    sigs = ([pending] if pending is not None else []) + _consume_blocked_signals()
+                    if not sigs:
+                        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                        meta["committed"] = True
+                        try:
+                            os.fsync(dfd)
+                        except OSError as exc:
+                            fsync_error = exc
+                        meta["absorbed_signals"] = _consume_blocked_signals()
             except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp, dir_fd=dfd)
+                if not meta["committed"]:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp, dir_fd=dfd)
                 raise
+            if sigs:
+                for sig in sigs:
+                    apply_interrupt(report, sig, "report publication")
+                os.unlink(tmp, dir_fd=dfd)
+                continue
             break
-        try:
-            os.fsync(dfd)
-        except OSError as exc:
-            _retract_report(dfd, name, report, f"fsync of {dest.parent} failed after replace: {exc}")
-            raise GateError(f"report {dest} not durable: directory fsync failed: {exc}") from exc
+        for sig in meta["absorbed_signals"]:
+            log(f"signal {sig} after the report commit: absorbed (report and exit code agree)")
+        if fsync_error is not None:
+            why = f"fsync of {dest.parent} failed after replace: {fsync_error}"
+            retraction = _retract_report(dfd, name, report, why)
+            meta["retraction"] = retraction
+            state = "retracted" if retraction["ok"] else "RETRACTION FAILED (" + "; ".join(retraction["errors"]) + ")"
+            raise ReportPublicationError(f"report {dest} not durable: directory fsync failed: {fsync_error}; {state}",
+                                         retraction) from fsync_error
     finally:
         os.close(dfd)
+    return meta
 
 
 # ---------------------------------------------------------------------------
@@ -4262,7 +4465,27 @@ def config_from_args(args: argparse.Namespace) -> GateConfig:
     )
 
 
+def publish_report(report: dict[str, Any], path: str) -> str | None:
+    """`write_report`; a failure is returned AND recorded in the in-memory report.
+
+    Sets `publication_error`, and after a failed directory fsync also
+    `retraction` (what `_retract_report` did) and `retraction_failed` (a stale
+    report may still be visible: only the non-zero exit code is authoritative).
+    """
+    try:
+        write_report(report, path)
+    except (GateError, OSError) as exc:
+        report["publication_error"] = str(exc)
+        retraction = getattr(exc, "retraction", None)
+        if retraction is not None:
+            report["retraction"] = retraction
+            report["retraction_failed"] = not retraction["ok"]
+        return str(exc)
+    return None
+
+
 def main(argv: list[str] | None = None, deps: Any = None, *, absorb_late_signals: bool = False) -> int:
+    """CLI entry; exit 0 only for a published `pass` / `prep-pass` (consumers MUST check it with the report)."""
     args = parse_args(argv)
     try:
         cfg = config_from_args(args)
@@ -4272,16 +4495,17 @@ def main(argv: list[str] | None = None, deps: Any = None, *, absorb_late_signals
     publish_errors: list[str] = []
 
     def publish(rep: dict[str, Any]) -> None:
-        if not args.report_out:
-            return
-        try:
-            write_report(rep, args.report_out)
-        except (GateError, OSError) as exc:
-            publish_errors.append(str(exc))
+        if args.report_out:
+            err = publish_report(rep, args.report_out)
+            if err is not None:
+                publish_errors.append(err)
 
     report = run_gate(cfg, deps, publish=publish, absorb_late_signals=absorb_late_signals)
     if publish_errors:
-        log(f"error: failed to write report {args.report_out}: {publish_errors[0]}")
+        log(f"error: publication_error: failed to write report {args.report_out}: {publish_errors[0]}")
+        if report.get("retraction_failed"):
+            log(f"error: retraction_failed: {args.report_out} may still show a stale report; it is NOT valid: "
+                f"exit code {EXIT_ERROR} wins (consumers must require exit code 0 alongside the report)")
         return EXIT_ERROR
     for err in report["errors"]:
         log(f"error: {err}")
