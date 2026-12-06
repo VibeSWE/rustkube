@@ -4,7 +4,8 @@
 //! [`rk_dyndoc::DynDoc`] arena DOM with upstream-exact semantics and HTTP
 //! status mapping ([`PatchError::to_status`]):
 //!
-//! * [`json_patch`] — RFC 6902 / RFC 6901 (`application/json-patch+json`),
+//! * [`json_patch`] — RFC 6902 as `evanphx/json-patch.v4` applies it
+//!   (`application/json-patch+json`),
 //! * [`merge_patch`] — RFC 7386 (`application/merge-patch+json`),
 //! * [`strategic_merge`] — Kubernetes strategic merge patch
 //!   (`application/strategic-merge-patch+json`), driven by the generated
