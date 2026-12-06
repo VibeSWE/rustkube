@@ -1,10 +1,10 @@
 //! `rustkube server --single-node …` / `rustkube --single-node …`: forwards to
 //! the `rustkube-server-single` binary installed next to `rustkube`.
 //!
-//! The multicall binary stays lean (no async runtime, no apiserver in its
-//! dependency graph; `cargo xtask dep-lint`): on Unix it `execve`s the server in
-//! place, so signals, the exit code and the pid (for `kill -TERM`) are the
-//! server's own.
+//! The multicall binary never links the server (`cargo xtask dep-lint`; only
+//! `migrate` reuses the API server's storage codecs, offline): on Unix it
+//! `execve`s the server in place, so signals, the exit code and the pid (for
+//! `kill -TERM`) are the server's own.
 
 use std::ffi::OsString;
 use std::io::Write;

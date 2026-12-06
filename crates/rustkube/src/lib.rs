@@ -7,6 +7,7 @@
 //! rustkube ctl snapshot restore <FILE> --data-dir-root ROOT --initial-cluster n1=URL,n2=URL,n3=URL
 //! rustkube ctl snapshot verify  <FILE> [-o json]
 //! rustkube ctl snapshot status  <FILE> [-o json]
+//! rustkube migrate import-snapshot <SOURCE> --data-dir DIR [--format F] [--dry-run] [--force] [-o json]
 //! rustkube server --single-node [OPTIONS]     (also: rustkube --single-node [OPTIONS])
 //! rustkube agent --server URL --ca-cert PEM --bootstrap-token ID.SECRET --node-name NAME [OPTIONS]
 //! ```
@@ -14,6 +15,10 @@
 //! `agent` joins this host as a remote worker node (see [`agent`]): kubelet TLS
 //! bootstrap through a `certificates.k8s.io/v1` CSR, an mTLS kubelet, and live
 //! client-certificate rotation.
+//!
+//! `migrate import-snapshot` imports an etcd v3 snapshot, a K3s / kine SQLite
+//! `state.db` or a JSON bundle into a fresh `rustkube-server-single` data dir (see
+//! [`migrate`]).
 //!
 //! `server` `execve`s `rustkube-server-single` from the same directory (see [`server`]).
 //!
@@ -46,6 +51,7 @@ use std::path::Path;
 
 pub mod agent;
 pub mod json;
+pub mod migrate;
 pub mod server;
 pub mod snapshot;
 
@@ -58,10 +64,11 @@ usage: rustkube <command> …
 
 commands:
   ctl snapshot save|restore|verify|status   portable, checksummed store snapshots
+  migrate import-snapshot <SOURCE>          import an etcd / K3s state.db / JSON snapshot
   server --single-node [OPTIONS]            run the single-node server (rustkube-server-single)
   agent [OPTIONS]                           join a control plane as a worker node
 
-run `rustkube ctl snapshot --help` for details.
+run `rustkube ctl snapshot --help` or `rustkube migrate --help` for details.
 ";
 
 /// Runs the CLI on `args` (`args[0]` is the program name) and returns the exit code.
@@ -112,6 +119,7 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             ),
         },
         Some((cmd, rest)) if cmd == "agent" => agent::run(rest, out, err),
+        Some((cmd, rest)) if cmd == "migrate" => migrate::run(rest, out, err),
         Some((h, _)) if h == "-h" || h == "--help" || h == "help" => help(out, USAGE),
         Some((v, _)) if v == "--version" || v == "version" => {
             help(out, concat!("rustkube ", env!("CARGO_PKG_VERSION"), "\n"))

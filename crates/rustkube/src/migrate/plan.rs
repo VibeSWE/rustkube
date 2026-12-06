@@ -1,0 +1,642 @@
+//! Classification, validation and re-keying of a [`Source`] into the exact
+//! keyspace a RustKube single-node store serves.
+//!
+//! * **CRDs first.** Every `CustomResourceDefinition` is decoded through the API
+//!   server's own storage codec, defaulted, validated (`rk_crd::validation`) and
+//!   compiled (`rk_crd::compile`) before any custom resource is looked at; a custom
+//!   resource is only accepted for a CRD that compiled, under one of its declared
+//!   versions, and when it validates against that version's structural schema.
+//! * **Built-ins** are decoded with the served kind's own `ApiKind` storage codec
+//!   (protobuf envelopes pass through byte-for-byte; JSON-stored objects —
+//!   `--storage-media-type=application/json` or a bundle — are transcoded to the
+//!   storage protobuf and decoded back), and their `metadata` must match the key.
+//! * **Custom resources** move from upstream's `/registry/<group>/<plural>/…` to
+//!   RustKube's isolated [`rk_crd::CR_STORAGE_ROOT`]; values (JSON) are unchanged.
+//! * **Revisions** keep their order and spacing: RustKube revisions are fixed-width
+//!   13-digit numbers starting above [`INITIAL_REVISION`], so a source whose
+//!   revisions lie below it is shifted by exactly `INITIAL_REVISION`
+//!   (`resourceVersion = 10^12 + source revision`); a source already in that range
+//!   (another RustKube) keeps them verbatim. `uid`, labels, spec and status are the
+//!   source bytes.
+//! * Service ClusterIP / NodePort reservations are synthesized for every imported
+//!   Service (owner token `<namespace>/<uid>`), and the server-private bootstrap
+//!   marker is seeded as `in-progress`, so the first boot runs the full, idempotent
+//!   bootstrap (creating RustKube's own roles next to the imported ones).
+//!
+//! Keys that are not portable are **skipped** with a reason (Events and other
+//! lease-bound keys, allocator state, server-owned `default/kubernetes`, built-in
+//! resources this build does not serve, K3s bootstrap data); anything else that
+//! cannot be imported faithfully is a **reject**.
+
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use rk_api_meta::ObjectMeta;
+use rk_apiserver::ApiKind;
+use rk_apiserver::alloc::{owner_token, reservation_keys};
+use rk_apiserver::kind::types::{
+    APIService, CertificateSigningRequest, ClusterRole, ClusterRoleBinding, ConfigMap,
+    ControllerRevision, CustomResourceDefinition, DaemonSet, Deployment, EndpointSlice, Endpoints,
+    Event, EventV1, HorizontalPodAutoscaler, IPAddress, Ingress, IngressClass, Lease, LimitRange,
+    Namespace, NetworkPolicy, Node, PersistentVolume, PersistentVolumeClaim, Pod,
+    PodDisruptionBudget, PodTemplate, PriorityClass, ReplicaSet, ReplicationController,
+    ResourceQuota, Role, RoleBinding, Secret, Service, ServiceAccount, ServiceCIDR, StatefulSet,
+};
+use rk_apiserver::registry::{self, ResourceDef, ResourceId};
+use rk_crd::compile::{CompiledCrd, compile_crd};
+use rk_store_api::{INITIAL_REVISION, KvEntry, MAX_REVISION, Revision};
+use rk_wire::{DecodeOptions, FieldValidation};
+use serde_json::Value;
+
+use super::source::{Source, SourceKv};
+
+/// `rustkube_server_single::authz::KEY_BOOTSTRAP_MARKER` (pinned by a test).
+pub const BOOTSTRAP_MARKER_KEY: &[u8] = b"/registry/rustkube.internal/single-node-bootstrap";
+/// `rustkube_server_single::authz::MARKER_IN_PROGRESS` (pinned by a test).
+pub const BOOTSTRAP_MARKER_IN_PROGRESS: &[u8] = b"in-progress";
+
+/// Upstream keys of the server-owned `default/kubernetes` objects.
+const SERVER_OWNED: [&str; 3] = [
+    "/registry/services/specs/default/kubernetes",
+    "/registry/services/endpoints/default/kubernetes",
+    "/registry/endpointslices/default/kubernetes",
+];
+
+/// One skipped or rejected key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    /// The source key (or bundle item).
+    pub key: String,
+    /// Why.
+    pub reason: String,
+}
+
+/// What the planner did, per category.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    /// Live keys read from the source.
+    pub source_keys: u64,
+    /// Imported objects per resource (`configmaps`, `widgets.example.com`, …).
+    pub resources: BTreeMap<String, u64>,
+    /// Imported CustomResourceDefinition names.
+    pub crds: Vec<String>,
+    /// Imported built-in objects (CRDs included).
+    pub builtin_objects: u64,
+    /// Imported custom resources.
+    pub custom_resources: u64,
+    /// Synthesized Service IP / port reservations.
+    pub reservations: u64,
+    /// Protobuf values copied byte-for-byte.
+    pub passthrough: u64,
+    /// JSON values transcoded to the storage protobuf.
+    pub transcoded: u64,
+    /// Not portable (with reasons).
+    pub skipped: Vec<Item>,
+    /// Not importable faithfully (with reasons).
+    pub rejects: Vec<Item>,
+    /// Added to every source revision.
+    pub revision_offset: u64,
+}
+
+/// The planned keyspace.
+#[derive(Debug)]
+pub struct Plan {
+    /// Entries in strictly ascending key order.
+    pub entries: Vec<KvEntry>,
+    /// Store head revision.
+    pub head_rev: u64,
+    /// Store compaction floor (`0` = never compacted).
+    pub compacted_rev: u64,
+    /// The source's own head revision.
+    pub source_head_rev: u64,
+    /// Category counts, skips and rejects.
+    pub report: Report,
+}
+
+/// A compiled CRD (or the reason it was rejected), by `(group, plural)`.
+type Crds = BTreeMap<(String, String), Result<CompiledCrd, String>>;
+
+/// Reservation key → (owner token, create, mod).
+type Reservations = BTreeMap<String, (String, Revision, Revision)>;
+
+fn storage_opts() -> DecodeOptions {
+    DecodeOptions {
+        validation: FieldValidation::Ignore,
+        max_len: usize::MAX,
+        ..DecodeOptions::default()
+    }
+}
+
+/// Why `key` is not portable, if it is not.
+fn static_skip(key: &str) -> Option<&'static str> {
+    const RULES: [(&str, &str); 7] = [
+        (
+            "/registry/rustkube.internal/",
+            "server-private RustKube state (re-seeded on import)",
+        ),
+        (
+            "/registry/masterleases/",
+            "apiserver endpoint lease (re-created by the server)",
+        ),
+        (
+            "/registry/ranges/",
+            "IP / port allocator state (rebuilt from the imported Services)",
+        ),
+        ("/registry/events/", "Events are TTL-bound and not migrated"),
+        (
+            "/registry/events.k8s.io/",
+            "Events are TTL-bound and not migrated",
+        ),
+        (
+            "/registry/apiregistration.k8s.io/",
+            "APIService registrations are re-created by the server (re-register aggregated APIs)",
+        ),
+        ("/registry/health", "etcd health probe key"),
+    ];
+    if !key.starts_with("/registry/") {
+        return Some("not a Kubernetes API object key (e.g. K3s bootstrap data)");
+    }
+    if SERVER_OWNED.contains(&key) {
+        return Some("server-owned `default/kubernetes` object (re-created by the server)");
+    }
+    RULES
+        .iter()
+        .find(|(p, _)| key.starts_with(p))
+        .map(|&(_, r)| r)
+}
+
+/// The built-in resource of an upstream key (longest prefix).
+fn builtin_def(key: &str) -> Option<&'static ResourceDef> {
+    registry::ALL
+        .iter()
+        .copied()
+        .filter(|d| key.starts_with(d.prefix))
+        .max_by_key(|d| d.prefix.len())
+}
+
+/// Splits the part of a key after its resource prefix into `(namespace, name)`.
+fn split_rest(rest: &str, namespaced: bool) -> Result<(&str, &str), String> {
+    let parts = if namespaced {
+        rest.split_once('/')
+    } else {
+        Some(("", rest))
+    };
+    match parts {
+        Some((ns, name))
+            if !name.is_empty() && !name.contains('/') && (namespaced != ns.is_empty()) =>
+        {
+            Ok((ns, name))
+        }
+        _ => Err(format!("malformed object key suffix `{rest}`")),
+    }
+}
+
+/// A decoded built-in value: the bytes to store and the object's metadata.
+struct Decoded {
+    value: Vec<u8>,
+    meta: ObjectMeta,
+    transcoded: bool,
+}
+
+fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
+    let opts = storage_opts();
+    if raw.starts_with(b"k8s\0") {
+        let obj =
+            K::decode_from_storage(raw, &opts).map_err(|e| format!("protobuf decode: {e}"))?;
+        let meta = obj.meta().clone();
+        return Ok((
+            obj,
+            Decoded {
+                value: raw.to_vec(),
+                meta,
+                transcoded: false,
+            },
+        ));
+    }
+    if raw.starts_with(b"k8s:enc:") {
+        return Err(
+            "encrypted at rest (`k8s:enc:`): decrypt the source (or migrate with its keys) first"
+                .to_owned(),
+        );
+    }
+    if raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err("value is neither a Kubernetes protobuf envelope nor JSON".to_owned());
+    }
+    let mut warnings = Vec::new();
+    let mut obj: K =
+        rk_wire::decode_json(raw, &opts, &mut warnings).map_err(|e| format!("JSON decode: {e}"))?;
+    let tm = obj.type_meta_mut();
+    let want = K::DEF.api_version();
+    if !tm.api_version.is_empty() && (tm.api_version != want || tm.kind != K::DEF.kind) {
+        return Err(format!(
+            "stored as {} {}, but RustKube stores {} as {want} {}",
+            tm.api_version,
+            tm.kind,
+            K::DEF.resource,
+            K::DEF.kind
+        ));
+    }
+    obj.meta_mut().resource_version.clear();
+    obj.stamp_type_meta();
+    let mut out = Vec::with_capacity(raw.len());
+    obj.encode_for_storage(&mut out)
+        .map_err(|e| format!("protobuf encode: {e}"))?;
+    let back = K::decode_from_storage(&out, &opts)
+        .map_err(|e| format!("transcoded value does not decode: {e}"))?;
+    let meta = back.meta().clone();
+    Ok((
+        back,
+        Decoded {
+            value: out,
+            meta,
+            transcoded: true,
+        },
+    ))
+}
+
+/// Decodes a built-in value with the served kind's own storage codec.
+fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
+    macro_rules! go {
+        ($t:ty) => {
+            decode_typed::<$t>(raw).map(|(_, d)| d)
+        };
+    }
+    match id {
+        ResourceId::Pods => go!(Pod),
+        ResourceId::Services => go!(Service),
+        ResourceId::Endpoints => go!(Endpoints),
+        ResourceId::ConfigMaps => go!(ConfigMap),
+        ResourceId::Secrets => go!(Secret),
+        ResourceId::ServiceAccounts => go!(ServiceAccount),
+        ResourceId::Namespaces => go!(Namespace),
+        ResourceId::Nodes => go!(Node),
+        ResourceId::PersistentVolumes => go!(PersistentVolume),
+        ResourceId::PersistentVolumeClaims => go!(PersistentVolumeClaim),
+        ResourceId::Events => go!(Event),
+        ResourceId::LimitRanges => go!(LimitRange),
+        ResourceId::ResourceQuotas => go!(ResourceQuota),
+        ResourceId::ReplicationControllers => go!(ReplicationController),
+        ResourceId::PodTemplates => go!(PodTemplate),
+        ResourceId::Deployments => go!(Deployment),
+        ResourceId::ReplicaSets => go!(ReplicaSet),
+        ResourceId::DaemonSets => go!(DaemonSet),
+        ResourceId::StatefulSets => go!(StatefulSet),
+        ResourceId::ControllerRevisions => go!(ControllerRevision),
+        ResourceId::Leases => go!(Lease),
+        ResourceId::EndpointSlices => go!(EndpointSlice),
+        ResourceId::EventsV1 => go!(EventV1),
+        ResourceId::Roles => go!(Role),
+        ResourceId::RoleBindings => go!(RoleBinding),
+        ResourceId::ClusterRoles => go!(ClusterRole),
+        ResourceId::ClusterRoleBindings => go!(ClusterRoleBinding),
+        ResourceId::Ingresses => go!(Ingress),
+        ResourceId::NetworkPolicies => go!(NetworkPolicy),
+        ResourceId::IngressClasses => go!(IngressClass),
+        ResourceId::IpAddresses => go!(IPAddress),
+        ResourceId::ServiceCidrs => go!(ServiceCIDR),
+        ResourceId::PodDisruptionBudgets => go!(PodDisruptionBudget),
+        ResourceId::HorizontalPodAutoscalers => go!(HorizontalPodAutoscaler),
+        ResourceId::PriorityClasses => go!(PriorityClass),
+        ResourceId::CertificateSigningRequests => go!(CertificateSigningRequest),
+        ResourceId::CustomResourceDefinitions => go!(CustomResourceDefinition),
+        ResourceId::ApiServices => go!(APIService),
+    }
+}
+
+fn check_meta(meta: &ObjectMeta, ns: &str, name: &str) -> Result<(), String> {
+    if meta.name != name || meta.namespace != ns {
+        return Err(format!(
+            "metadata `{}/{}` does not match its key `{ns}/{name}`",
+            meta.namespace, meta.name
+        ));
+    }
+    if meta.uid.is_empty() {
+        return Err("missing metadata.uid".to_owned());
+    }
+    Ok(())
+}
+
+/// Maps source revisions into RustKube's fixed-width revision space.
+fn map_revs(kv: &SourceKv, offset: u64) -> Result<(Revision, Revision, u64), String> {
+    let (Some(c), Some(m)) = (
+        kv.create_rev.checked_add(offset),
+        kv.mod_rev.checked_add(offset),
+    ) else {
+        return Err("revision out of range".to_owned());
+    };
+    if c <= INITIAL_REVISION || c > m || m > MAX_REVISION {
+        return Err(format!(
+            "revisions create={} mod={} cannot be mapped into RustKube's revision space",
+            kv.create_rev, kv.mod_rev
+        ));
+    }
+    Ok((Revision(c), Revision(m), kv.version.max(1)))
+}
+
+fn entry(key: Vec<u8>, value: Vec<u8>, c: Revision, m: Revision, version: u64) -> KvEntry {
+    KvEntry {
+        key: Bytes::from(key),
+        value: Bytes::from(value),
+        create_rev: c,
+        mod_rev: m,
+        version,
+    }
+}
+
+struct Planner {
+    offset: u64,
+    crds: Crds,
+    reservations: Reservations,
+    entries: Vec<KvEntry>,
+    report: Report,
+}
+
+impl Planner {
+    fn reject(&mut self, key: &str, reason: impl Into<String>) {
+        self.report.rejects.push(Item {
+            key: key.to_owned(),
+            reason: reason.into(),
+        });
+    }
+
+    fn count(&mut self, resource: String) {
+        *self.report.resources.entry(resource).or_insert(0) += 1;
+    }
+
+    fn crd(&mut self, kv: &SourceKv, key: &str) -> Result<(), String> {
+        let name = key.strip_prefix(rk_crd::CRD_PREFIX).unwrap_or_default();
+        let (plural, group) = name.split_once('.').unwrap_or((name, ""));
+        let gp = (group.to_owned(), plural.to_owned());
+        let r = self.crd_inner(kv, name);
+        self.crds.insert(
+            gp,
+            r.clone()
+                .map_err(|e| format!("its CustomResourceDefinition `{name}` was rejected: {e}")),
+        );
+        r.map(|_| ())
+    }
+
+    fn crd_inner(&mut self, kv: &SourceKv, name: &str) -> Result<CompiledCrd, String> {
+        let (c, m, v) = map_revs(kv, self.offset)?;
+        let (mut crd, d) = decode_typed::<CustomResourceDefinition>(&kv.value)?;
+        check_meta(&d.meta, "", name)?;
+        rk_crd::validation::set_defaults(&mut crd);
+        let errs = rk_crd::validation::validate_crd(&crd);
+        if !errs.is_empty() {
+            return Err(format!("invalid CustomResourceDefinition: {errs}"));
+        }
+        let compiled = compile_crd(&crd).map_err(|e| format!("does not compile: {e}"))?;
+        if compiled.group != crd.spec.group || compiled.spec_plural != crd.spec.names.plural {
+            return Err("compiled names differ from spec".to_owned());
+        }
+        self.note_value(d.transcoded);
+        self.entries.push(entry(kv.key.clone(), d.value, c, m, v));
+        self.report.crds.push(name.to_owned());
+        self.report.builtin_objects += 1;
+        self.count("customresourcedefinitions.apiextensions.k8s.io".to_owned());
+        Ok(compiled)
+    }
+
+    fn note_value(&mut self, transcoded: bool) {
+        if transcoded {
+            self.report.transcoded += 1;
+        } else {
+            self.report.passthrough += 1;
+        }
+    }
+
+    fn builtin(&mut self, kv: &SourceKv, key: &str, def: &ResourceDef) -> Result<(), String> {
+        let rest = key.get(def.prefix.len()..).unwrap_or_default();
+        let (ns, name) = split_rest(rest, def.namespaced)?;
+        let (c, m, v) = map_revs(kv, self.offset)?;
+        let d = decode_builtin(def.id, &kv.value)?;
+        check_meta(&d.meta, ns, name)?;
+        if def.id == ResourceId::Services {
+            self.reserve(&d.value, c, m)?;
+        }
+        self.note_value(d.transcoded);
+        self.entries.push(entry(kv.key.clone(), d.value, c, m, v));
+        self.report.builtin_objects += 1;
+        let res = if def.group.is_empty() {
+            def.resource.to_owned()
+        } else {
+            format!("{}.{}", def.resource, def.group)
+        };
+        self.count(res);
+        Ok(())
+    }
+
+    /// Records the ClusterIP / NodePort reservations of an imported Service.
+    fn reserve(&mut self, value: &[u8], c: Revision, m: Revision) -> Result<(), String> {
+        let svc = <Service as ApiKind>::decode_from_storage(value, &storage_opts())
+            .map_err(|e| format!("protobuf decode: {e}"))?;
+        let owner = owner_token(&svc);
+        let keys = reservation_keys(&svc);
+        if let Some((k, (o, _, _))) = keys
+            .iter()
+            .find_map(|k| self.reservations.get(k).map(|v| (k, v)))
+        {
+            return Err(format!("`{k}` is already held by Service `{o}`"));
+        }
+        for k in keys {
+            self.reservations.insert(k, (owner.clone(), c, m));
+        }
+        Ok(())
+    }
+
+    fn custom(&mut self, kv: &SourceKv, key: &str) -> Option<Result<(), String>> {
+        let rest = key.strip_prefix("/registry/")?;
+        // A RustKube source (etcd shim) already uses the isolated root.
+        let rest = rest.strip_prefix("crds/").unwrap_or(rest);
+        let mut it = rest.splitn(3, '/');
+        let (group, plural, tail) = (it.next()?, it.next()?, it.next()?);
+        let crd = match self.crds.get(&(group.to_owned(), plural.to_owned()))? {
+            Ok(c) => c.clone(),
+            Err(e) => return Some(Err(e.clone())),
+        };
+        Some(self.custom_inner(kv, &crd, tail))
+    }
+
+    fn custom_inner(&mut self, kv: &SourceKv, crd: &CompiledCrd, tail: &str) -> Result<(), String> {
+        let (ns, name) = split_rest(tail, crd.namespaced)?;
+        let (c, m, v) = map_revs(kv, self.offset)?;
+        let obj: Value = serde_json::from_slice(&kv.value)
+            .map_err(|e| format!("custom resources must be stored as JSON: {e}"))?;
+        let av = obj
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let kind = obj.get("kind").and_then(Value::as_str).unwrap_or_default();
+        let (g, ver) = av.rsplit_once('/').unwrap_or(("", av));
+        let version = crd
+            .version(ver)
+            .filter(|_| g == crd.group)
+            .ok_or_else(|| format!("apiVersion `{av}` is not a version of `{}`", crd.name))?;
+        if kind != crd.names.kind {
+            return Err(format!("kind `{kind}` is not `{}`", crd.names.kind));
+        }
+        let meta = obj.get("metadata");
+        let s = |f: &str| {
+            meta.and_then(|m| m.get(f))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        };
+        if s("name") != name || s("namespace") != ns {
+            return Err(format!(
+                "metadata `{}/{}` does not match its key `{ns}/{name}`",
+                s("namespace"),
+                s("name")
+            ));
+        }
+        if s("uid").is_empty() {
+            return Err("missing metadata.uid".to_owned());
+        }
+        let doc = version
+            .schema
+            .decode_and_prune(&kv.value, rk_schema::FieldValidation::Ignore)
+            .map_err(|e| format!("does not decode against the `{ver}` schema: {e}"))?;
+        let errs = version.schema.validate(&doc.doc);
+        if !errs.is_empty() {
+            let detail: Vec<String> = errs.iter().map(ToString::to_string).collect();
+            return Err(format!(
+                "fails `{}/{ver}` schema validation: {}",
+                crd.name,
+                detail.join("; ")
+            ));
+        }
+        let mut new_key = rk_crd::storage_prefix(&crd.group, &crd.spec_plural);
+        new_key.push_str(tail);
+        self.report.passthrough += 1;
+        self.entries
+            .push(entry(new_key.into_bytes(), kv.value.clone(), c, m, v));
+        self.report.custom_resources += 1;
+        self.count(format!("{}.{}", crd.spec_plural, crd.group));
+        Ok(())
+    }
+
+    fn other(&mut self, kv: &SourceKv, key: &str) {
+        if let Some(def) = builtin_def(key) {
+            if let Err(e) = self.builtin(kv, key, def) {
+                self.reject(key, e);
+            }
+            return;
+        }
+        match self.custom(kv, key) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => self.reject(key, e),
+            None => match unserved_upstream(key) {
+                Some(seg) => self.report.skipped.push(Item {
+                    key: key.to_owned(),
+                    reason: format!(
+                        "built-in resource `{seg}` is not served by this RustKube build"
+                    ),
+                }),
+                None => self.reject(
+                    key,
+                    "no served resource or imported CustomResourceDefinition owns this key",
+                ),
+            },
+        }
+    }
+}
+
+/// The first key segment when it names an upstream built-in resource or group.
+fn unserved_upstream(key: &str) -> Option<&str> {
+    let seg = key.strip_prefix("/registry/")?.split('/').next()?;
+    rk_crd::reserved::UPSTREAM
+        .iter()
+        .any(|b| b.plural == seg || (!b.group.is_empty() && b.group == seg))
+        .then_some(seg)
+}
+
+/// Plans the import of `src`.
+#[must_use]
+pub fn plan(src: &Source) -> Plan {
+    let offset = if !src.kvs.is_empty() && src.kvs.iter().all(|kv| kv.create_rev > INITIAL_REVISION)
+    {
+        0
+    } else {
+        INITIAL_REVISION
+    };
+    let mut p = Planner {
+        offset,
+        crds: Crds::new(),
+        reservations: Reservations::new(),
+        entries: Vec::with_capacity(src.kvs.len() + 1),
+        report: Report {
+            source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
+            revision_offset: offset,
+            ..Report::default()
+        },
+    };
+    for r in &src.rejects {
+        p.reject(&r.key, r.reason.clone());
+    }
+    let mut kvs: Vec<&SourceKv> = src.kvs.iter().collect();
+    kvs.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut rest = Vec::with_capacity(kvs.len());
+    for kv in kvs {
+        let Ok(key) = core::str::from_utf8(&kv.key) else {
+            p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8");
+            continue;
+        };
+        if let Some(reason) = static_skip(key) {
+            p.report.skipped.push(Item {
+                key: key.to_owned(),
+                reason: reason.to_owned(),
+            });
+        } else if kv.lease != 0 {
+            p.report.skipped.push(Item {
+                key: key.to_owned(),
+                reason: "bound to an etcd lease (TTL); not migrated".to_owned(),
+            });
+        } else if key.starts_with(rk_crd::CRD_PREFIX) {
+            if let Err(e) = p.crd(kv, key) {
+                p.reject(key, e);
+            }
+        } else {
+            rest.push((kv, key));
+        }
+    }
+    for (kv, key) in rest {
+        p.other(kv, key);
+    }
+    finish(p, src)
+}
+
+fn finish(mut p: Planner, src: &Source) -> Plan {
+    let max_mod = p.entries.iter().map(|e| e.mod_rev.get()).max().unwrap_or(0);
+    let head = src
+        .head_rev
+        .saturating_add(p.offset)
+        .max(max_mod)
+        .clamp(INITIAL_REVISION + 1, MAX_REVISION);
+    for (k, (owner, c, m)) in core::mem::take(&mut p.reservations) {
+        p.entries
+            .push(entry(k.into_bytes(), owner.into_bytes(), c, m, 1));
+        p.report.reservations += 1;
+    }
+    p.entries.push(entry(
+        BOOTSTRAP_MARKER_KEY.to_vec(),
+        BOOTSTRAP_MARKER_IN_PROGRESS.to_vec(),
+        Revision(head),
+        Revision(head),
+        1,
+    ));
+    p.entries.sort_by(|a, b| a.key.cmp(&b.key));
+    p.entries.dedup_by(|a, b| a.key == b.key);
+    p.report.skipped.sort_by(|a, b| a.key.cmp(&b.key));
+    p.report.rejects.sort_by(|a, b| a.key.cmp(&b.key));
+    let compacted = if src.compacted_rev == 0 {
+        0
+    } else {
+        src.compacted_rev.saturating_add(p.offset).min(head)
+    };
+    Plan {
+        entries: p.entries,
+        head_rev: head,
+        compacted_rev: compacted,
+        source_head_rev: src.head_rev,
+        report: p.report,
+    }
+}

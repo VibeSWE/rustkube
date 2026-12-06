@@ -1,6 +1,6 @@
 [package]
 name = "rustkube"
-description = "Tier 3 multicall RustKube binary: `rustkube ctl snapshot save|restore|verify|status` (portable, checksummed rk-raft-store snapshots, 1- and N-voter restore), `rustkube server --single-node` (execs the sibling `rustkube-server-single`), and `rustkube agent` (remote worker join: CSR TLS bootstrap, mTLS kubelet, live client-cert rotation, rk-proxy Service dataplane)."
+description = "Tier 3 multicall RustKube binary: `rustkube ctl snapshot save|restore|verify|status` (portable, checksummed rk-raft-store snapshots, 1- and N-voter restore), `rustkube migrate import-snapshot` (etcd v3 / K3s kine SQLite / JSON bundle import into a server data dir), `rustkube server --single-node` (execs the sibling `rustkube-server-single`), and `rustkube agent` (remote worker join: CSR TLS bootstrap, mTLS kubelet, live client-cert rotation, rk-proxy Service dataplane)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,23 +11,35 @@ publish.workspace = true
 name = "rustkube"
 path = "src/main.rs"
 
-# Lean by design: hand-rolled argv parsing and JSON output (no clap, no serde_json).
-# All storage logic lives in rk-raft-store-snapshot; the async runtime is only
-# entered by `rustkube agent` (kubelet + client-cert rotator over rk-client-remote).
+# Lean by design: hand-rolled argv parsing and JSON output (no clap).
+# All snapshot storage logic lives in rk-raft-store-snapshot; the async runtime is
+# only entered by `rustkube agent` (kubelet + client-cert rotator over
+# rk-client-remote). `migrate import-snapshot` reuses the API server's storage
+# codecs (rk-apiserver kinds, rk-crd / rk-schema) offline, without a runtime.
 [dependencies]
+bytes.workspace = true
+ring = "0.17"
 rk-api-certificates.workspace = true
+rk-api-meta.workspace = true
+rk-apiserver.workspace = true
 rk-authn.workspace = true
 rk-client-api.workspace = true
 rk-client-remote.workspace = true
 rk-cni.workspace = true
 rk-controller-manager.workspace = true
+rk-crd.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
 rk-proxy.workspace = true
+rk-raft-store.workspace = true
 rk-raft-store-snapshot.workspace = true
+rk-schema.workspace = true
+rk-store-api.workspace = true
+rk-wire.workspace = true
+rustix.workspace = true
 rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
-rustix.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "sync", "time"] }
 zeroize = "1"
 
@@ -35,9 +47,6 @@ zeroize = "1"
 rk-api-coordination.workspace = true
 rk-api-core.workspace = true
 rk-api-discovery.workspace = true
-rk-api-meta.workspace = true
-rk-raft-store.workspace = true
-rk-store-api.workspace = true
 rk-wal.workspace = true
 rustkube-server-single.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }

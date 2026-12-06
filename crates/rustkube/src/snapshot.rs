@@ -64,7 +64,7 @@ exit codes: 0 ok, 1 I/O or store, 2 usage, 3 corrupt, 4 refused, 5 unsupported
 ";
 
 /// Flag specification: `(canonical, aliases, takes_value)`.
-type Spec = &'static [(&'static str, &'static [&'static str], bool)];
+pub(crate) type Spec = &'static [(&'static str, &'static [&'static str], bool)];
 
 const COMMON: Spec = &[("--output", &["-o"], true)];
 const SAVE: Spec = &[
@@ -91,17 +91,17 @@ const RESTORE: Spec = &[
 ];
 
 #[derive(Debug, Default)]
-struct Parsed {
-    file: Option<PathBuf>,
+pub(crate) struct Parsed {
+    pub(crate) file: Option<PathBuf>,
     vals: BTreeMap<&'static str, String>,
-    json: bool,
+    pub(crate) json: bool,
 }
 
 impl Parsed {
-    fn get(&self, k: &str) -> Option<&str> {
+    pub(crate) fn get(&self, k: &str) -> Option<&str> {
         self.vals.get(k).map(String::as_str)
     }
-    fn has(&self, k: &str) -> bool {
+    pub(crate) fn has(&self, k: &str) -> bool {
         self.vals.contains_key(k)
     }
 }
@@ -113,7 +113,7 @@ fn lookup(spec: Spec, flag: &str) -> Option<(&'static str, bool)> {
         .map(|&(c, _, v)| (c, v))
 }
 
-fn parse(args: &[String], spec: Spec) -> Result<Parsed, String> {
+pub(crate) fn parse(args: &[String], spec: Spec) -> Result<Parsed, String> {
     let mut p = Parsed::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
