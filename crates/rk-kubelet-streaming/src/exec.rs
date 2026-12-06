@@ -951,22 +951,35 @@ async fn pump_pipes(
     } else {
         None
     };
-    let stdout_io = if opts.stdout {
-        stdout
-            .map(FdIo::new)
-            .transpose()
-            .map_err(crate::error::BackendError::from)?
+    // An output the client did not ask for is still DRAINED (upstream's
+    // `io.Discard`): a held but unread pipe would block the process once it
+    // fills (~64 KiB), and closing it early could kill it with `SIGPIPE`.
+    let (stdout, stdout_unread) = if opts.stdout {
+        (stdout, None)
     } else {
-        None
+        (None, stdout)
     };
-    let stderr_io = if opts.stderr {
-        stderr
-            .map(FdIo::new)
-            .transpose()
-            .map_err(crate::error::BackendError::from)?
+    let (stderr, stderr_unread) = if opts.stderr {
+        (stderr, None)
     } else {
-        None
+        (None, stderr)
     };
+    let stdout_io = stdout
+        .map(FdIo::new)
+        .transpose()
+        .map_err(crate::error::BackendError::from)?;
+    let stderr_io = stderr
+        .map(FdIo::new)
+        .transpose()
+        .map_err(crate::error::BackendError::from)?;
+    let discard_out = stdout_unread
+        .map(FdIo::new)
+        .transpose()
+        .map_err(crate::error::BackendError::from)?;
+    let discard_err = stderr_unread
+        .map(FdIo::new)
+        .transpose()
+        .map_err(crate::error::BackendError::from)?;
 
     let out_tx = tx.clone();
     let err_tx = tx.clone();
@@ -1018,8 +1031,16 @@ async fn pump_pipes(
         drop(stdin_io);
     };
 
+    // Drained alongside the session, never awaited for EOF: a background child
+    // still holding an unrequested pipe cannot keep the session open.
+    let discard_fut = async move {
+        tokio::join!(drain_fd(discard_out), drain_fd(discard_err));
+        core::future::pending::<()>().await;
+    };
+
     tokio::pin!(done_fut);
     tokio::pin!(stdin_fut);
+    tokio::pin!(discard_fut);
 
     let mut stdin_active = true;
     loop {
@@ -1028,7 +1049,16 @@ async fn pump_pipes(
             () = &mut stdin_fut, if stdin_active => {
                 stdin_active = false;
             }
+            () = &mut discard_fut => {}
         }
+    }
+}
+
+/// Reads `fd` (if any) to EOF, discarding every byte.
+async fn drain_fd(fd: Option<FdIo>) {
+    if let Some(fd) = fd {
+        let mut buf = vec![0u8; IO_CHUNK_BYTES];
+        while matches!(fd.read(&mut buf).await, Ok(n) if n > 0) {}
     }
 }
 
@@ -1221,5 +1251,58 @@ mod tests {
                 .status,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    /// R1 P1-5: a stdout-only session whose process first writes far more than a
+    /// pipe buffer to its (unrequested) stderr neither hangs nor leaks the
+    /// stderr bytes: the unrequested pipe is drained to nothing (upstream
+    /// `io.Discard`), then stdout and the exit code arrive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unrequested_stderr_flood_is_drained_not_blocking() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("head -c 262144 /dev/zero >&2; echo out-marker; exit 0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let stdout = child.stdout.take().map(std::os::fd::OwnedFd::from);
+        let stderr = child.stderr.take().map(std::os::fd::OwnedFd::from);
+        let exit: crate::backend::ExitFuture = Box::pin(async move {
+            let status = tokio::task::spawn_blocking(move || child.wait())
+                .await
+                .expect("join")
+                .expect("wait");
+            Ok(status.code().unwrap_or(-1))
+        });
+        let (tx, mut out_rx) = mpsc::channel(1024);
+        let (_stdin_tx, stdin_rx) = mpsc::channel(1);
+        let opts = StreamOptions {
+            stdin: false,
+            stdout: true,
+            stderr: false,
+            tty: false,
+        };
+        let code = tokio::time::timeout(
+            Duration::from_secs(30),
+            pump_pipes(None, stdout, stderr, opts, exit, &tx, stdin_rx, None),
+        )
+        .await
+        .expect("a stdout-only exec flooding stderr must not hang")
+        .expect("exit");
+        assert_eq!(code, 0);
+        drop(tx);
+        let mut stdout_bytes = Vec::new();
+        while let Some(msg) = out_rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdout, b) => stdout_bytes.extend_from_slice(&b),
+                ChannelMsg::Data(Channel::Stderr, b) => {
+                    panic!("unrequested stderr leaked {} bytes", b.len())
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(stdout_bytes, b"out-marker\n");
     }
 }

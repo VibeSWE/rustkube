@@ -396,7 +396,7 @@ impl Rt {
                 Err(e) => self.reply_result(i, req_id, Err(e)),
             },
             Request::Attach(id) => match self.attach(&id) {
-                Ok(fd) => self.reply(i, req_id, Response::Ok, vec![fd]),
+                Ok(fds) => self.reply(i, req_id, Response::Ok, fds.into()),
                 Err(e) => self.reply_result(i, req_id, Err(e)),
             },
             Request::SubscribeEvents { from_seq } => self.subscribe(i, req_id, from_seq),

@@ -4,17 +4,30 @@
 //! ([`crate::node_proxy`]) reach.
 //!
 //! Every target is resolved from the **runtime's own records**, never from a
-//! name guess: the sandbox of `{namespace}/{pod}` (and, when the path names
+//! name guess: the sandbox of `{namespace}/{pod}` (and, when the request names
 //! it, that exact pod UID; the newest one otherwise), then that sandbox's
-//! container attempts of the named container.
+//! container attempts of the named container. The API server always names the
+//! UID of the Pod object it resolved (`/exec|attach/{ns}/{pod}/{uid}/{c}`,
+//! `/portForward/{ns}/{pod}/{uid}`, `/containerLogs/…?podUID=`), so a
+//! same-name replacement Pod is never served by a previous Pod's sandbox that
+//! is still running (`404` until the replacement's own sandbox exists).
+//!
+//! Nothing here parks a blocking-pool thread for a session's lifetime, and no
+//! blocking job ever waits for another one: runtime lookups are awaited on the
+//! async runtime (also for logs, [`StreamingBackend::resolve_log_target`]),
+//! and an exec's exit is awaited on its pidfd's epoll readiness.
 //!
 //! * **`rustkube-rt`** ([`NodeRuntime::Rt`], production): exec starts the
 //!   process inside the running container (`setns`) and hands its stdio / PTY
-//!   master over as file descriptors; attach streams the container's output
-//!   (attaching stdin is refused: the runtime keeps no stdin open);
-//!   port-forward dials `localhost:<port>` inside the sandbox's pinned network
-//!   namespace; logs are the CRI files the runtime writes under the kubelet's
-//!   log root (`<ns>_<pod>_<uid>/<container>/<attempt>.log`).
+//!   master over as file descriptors (killed through its pidfd when the session
+//!   ends first — also when the client left while the launch was in flight);
+//!   attach streams the container's stdout and stderr on separate pipes; the
+//!   runtime starts every container with stdin on `/dev/null` (its container
+//!   config carries no `stdin`), so — like containerd for a container without
+//!   `stdin: true` — attached input is accepted and discarded; port-forward
+//!   dials `localhost:<port>` inside the sandbox's pinned network namespace;
+//!   logs are the CRI files the runtime writes under the kubelet's log root
+//!   (`<ns>_<pod>_<uid>/<container>/<attempt>.log`).
 //! * **`--fake-runtime`** ([`NodeRuntime::Fake`], the in-memory runtime: no
 //!   processes, no filesystem, no pod network) answers with a deterministic
 //!   **simulation**, so the whole connect-subresource path (API authz,
@@ -38,7 +51,6 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rk_kubelet::fake::FakeRuntime;
@@ -75,6 +87,10 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const FAKE_ATTACH_MAX: Duration = Duration::from_secs(3600);
 /// How often attach re-checks that its container is still running.
 const ATTACH_POLL: Duration = Duration::from_millis(500);
+/// How often (and how many times) an exited exec's status is re-queried
+/// while the kernel has not published it yet.
+const EXIT_STATUS_POLL: Duration = Duration::from_millis(10);
+const EXIT_STATUS_TRIES: u32 = 200;
 /// Longest `sleep` the exec simulation accepts.
 const FAKE_SLEEP_MAX: u64 = 3600;
 /// Largest HTTP request head the fake pod port reads before answering.
@@ -136,8 +152,9 @@ impl NodeStreamingBackend {
         Self { runtime, log_root }
     }
 
-    /// The pod's sandbox on this node (the newest one of that name, or the
-    /// exact UID the path names).
+    /// The pod's sandbox on this node: the one of the exact UID the request
+    /// names (a sandbox of the same name but another UID — a previous Pod still
+    /// being torn down — is never chosen), else the newest one of that name.
     async fn sandbox(&self, pod: &PodRef) -> Result<SandboxInfo, BackendError> {
         self.runtime
             .sandboxes()
@@ -149,11 +166,15 @@ impl NodeStreamingBackend {
                     && pod.uid.as_deref().is_none_or(|u| u == s.pod_uid)
             })
             .max_by_key(|s| s.created_ns)
-            .ok_or_else(|| {
-                BackendError::not_found(format!(
+            .ok_or_else(|| match &pod.uid {
+                Some(uid) => BackendError::not_found(format!(
+                    "pod {}/{} (uid {uid}) not found on this node",
+                    pod.namespace, pod.name
+                )),
+                None => BackendError::not_found(format!(
                     "pod {}/{} not found on this node",
                     pod.namespace, pod.name
-                ))
+                )),
             })
     }
 
@@ -234,7 +255,11 @@ impl NodeStreamingBackend {
                 rt.exec_sync(&c.id, &req.command, Duration::from_secs(1))
                     .await
                     .map_err(|e| runtime_error(&e))?;
-                spawn_sim(req, Program::Exec(req.command.clone()), sim_ctx(rt, target))
+                spawn_sim(
+                    req,
+                    Program::Exec(req.command.clone()),
+                    sim_ctx(rt, target, &c),
+                )
             }
             NodeRuntime::Rt(rt) => rt_exec(rt, &c, req).await,
         }
@@ -247,7 +272,7 @@ impl NodeStreamingBackend {
     ) -> Result<ProcessIo, BackendError> {
         let (_, c) = self.running(target).await?;
         match &self.runtime {
-            NodeRuntime::Fake(rt) => spawn_sim(req, Program::Attach, sim_ctx(rt, target)),
+            NodeRuntime::Fake(rt) => spawn_sim(req, Program::Attach, sim_ctx(rt, target, &c)),
             NodeRuntime::Rt(rt) => rt_attach(rt, &c, req).await,
         }
     }
@@ -299,49 +324,51 @@ impl StreamingBackend for NodeStreamingBackend {
         Box::pin(self.dial_inner(pod, port))
     }
 
-    /// Runs on a blocking thread (the streaming server's contract), so the
-    /// runtime lookup is driven to completion here.
+    /// Never used by the streaming server, which resolves log targets through
+    /// [`Self::resolve_log_target`]: the runtime lookup is asynchronous (the
+    /// `rustkube-rt` client queues blocking-pool jobs), and driving it with
+    /// `block_on` from a blocking thread deadlocks once every pool worker waits
+    /// that way (R1 P1-1).
     fn log_target(
         &self,
-        target: &ContainerRef,
-        previous: bool,
+        _target: &ContainerRef,
+        _previous: bool,
     ) -> Result<ConfinedLogTarget, BackendError> {
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|e| BackendError::internal(format!("no runtime for log lookup: {e}")))?;
-        let (sb, c) = handle.block_on(self.log_attempt(target, previous))?;
-        let log = ConfinedLogTarget::cri(
-            self.log_root.clone(),
-            format!("{}_{}_{}", sb.namespace, sb.name, sb.pod_uid),
-            c.name.clone(),
-            format!("{}.log", c.attempt),
-        )?;
-        if matches!(self.runtime, NodeRuntime::Fake(_)) {
-            let line = fake_log_line(&sb, &c);
-            ensure_fake_log(&log.full_path(), &line)
-                .map_err(|e| io_error("write fake runtime container log", &e))?;
-        }
-        Ok(log)
+        Err(BackendError::internal(
+            "the node's log targets are resolved asynchronously (resolve_log_target)",
+        ))
+    }
+
+    fn resolve_log_target(
+        self: Arc<Self>,
+        target: ContainerRef,
+        previous: bool,
+    ) -> BoxFuture<'static, Result<ConfinedLogTarget, BackendError>> {
+        Box::pin(async move {
+            let (sb, c) = self.log_attempt(&target, previous).await?;
+            let log = ConfinedLogTarget::cri(
+                self.log_root.clone(),
+                format!("{}_{}_{}", sb.namespace, sb.name, sb.pod_uid),
+                c.name.clone(),
+                format!("{}.log", c.attempt),
+            )?;
+            if matches!(self.runtime, NodeRuntime::Fake(_)) {
+                let (path, line) = (log.full_path(), fake_log_line(&sb, &c));
+                // One small file write: its own short blocking job, which never
+                // waits for another one.
+                tokio::task::spawn_blocking(move || ensure_fake_log(&path, &line))
+                    .await
+                    .map_err(|e| BackendError::internal(format!("fake log task failed: {e}")))?
+                    .map_err(|e| io_error("write fake runtime container log", &e))?;
+            }
+            Ok(log)
+        })
     }
 }
 
 // ---------------------------------------------------------------------------
 // rustkube-rt
 // ---------------------------------------------------------------------------
-
-/// Kills an exec'd process whose session ended before it exited (the client
-/// went away): nothing is left running behind a dropped stream.
-struct KillUnlessExited {
-    exec: Arc<StreamingExec>,
-    exited: Arc<AtomicBool>,
-}
-
-impl Drop for KillUnlessExited {
-    fn drop(&mut self) {
-        if !self.exited.load(Ordering::Acquire) {
-            self.exec.kill();
-        }
-    }
-}
 
 async fn rt_exec(
     rt: &RtPodRuntime,
@@ -363,30 +390,45 @@ async fn rt_exec(
         ProcessStdio::Pipes {
             // Not requested: dropped here, so the process sees EOF at once.
             stdin: stdin.filter(|_| req.stdin),
+            // Both outputs are always handed over: one the client did not ask
+            // for is drained (discarded) by the streaming server, never left
+            // unread (the process would block once its pipe fills) nor closed
+            // (it could die of `SIGPIPE`).
             stdout,
             stderr,
         }
     };
-    let exec = Arc::new(exec);
-    let exited = Arc::new(AtomicBool::new(false));
-    let guard = KillUnlessExited {
-        exec: Arc::clone(&exec),
-        exited: Arc::clone(&exited),
-    };
-    let exit = Box::pin(async move {
-        let _guard = guard;
-        let waited = tokio::task::spawn_blocking(move || {
-            let code = exec.wait();
-            exited.store(true, Ordering::Release);
-            code
-        })
-        .await
-        .map_err(|e| BackendError::internal(format!("exec wait task failed: {e}")))?;
-        waited.ok_or_else(|| {
-            BackendError::internal("exec exit status unavailable (kernel without PIDFD_INFO_EXIT)")
-        })
-    });
+    // The exit future owns the process: dropping it (the session ended first)
+    // kills it ([`StreamingExec`] is kill-on-drop).
+    let exit = Box::pin(wait_exec_exit(exec));
     Ok(ProcessIo { stdio, exit })
+}
+
+/// Awaits the exec'd process' exit on its pidfd's epoll readiness: no thread
+/// is parked while it runs (R1 P1-2).
+async fn wait_exec_exit(exec: StreamingExec) -> Result<i32, BackendError> {
+    let pidfd = exec
+        .pidfd()
+        .try_clone_to_owned()
+        .map_err(|e| io_error("exec pidfd", &e))?;
+    // `OwnedFd` exclusively owns the descriptor for the lifetime of `AsyncFd`.
+    #[allow(deprecated)]
+    let pidfd = AsyncFd::with_interest(pidfd, tokio::io::Interest::READABLE)
+        .map_err(|e| io_error("watch exec pidfd", &e))?;
+    let ready = pidfd
+        .readable()
+        .await
+        .map_err(|e| io_error("wait for exec exit", &e))?;
+    drop(ready);
+    for _ in 0..EXIT_STATUS_TRIES {
+        if let Some(code) = exec.try_exit_code() {
+            return Ok(code);
+        }
+        tokio::time::sleep(EXIT_STATUS_POLL).await;
+    }
+    Err(BackendError::internal(
+        "exec exit status unavailable (kernel without PIDFD_INFO_EXIT)",
+    ))
 }
 
 async fn rt_attach(
@@ -394,36 +436,55 @@ async fn rt_attach(
     c: &ContainerInfo,
     req: &StreamRequest,
 ) -> Result<ProcessIo, BackendError> {
-    if req.stdin {
-        return Err(BackendError::bad_request(
-            "attaching stdin is not supported by the rustkube-rt runtime (output only)",
-        ));
-    }
+    // The container's stdin is `/dev/null` (see the module docs): attached
+    // input is accepted and discarded, as containerd does for a container
+    // without `stdin: true`.
+    let stdin = if req.stdin {
+        let (sink, theirs) = stream_pair()?;
+        Some((sink, theirs))
+    } else {
+        None
+    };
     let out = rt
         .attach_output(&c.id)
         .await
         .map_err(|e| runtime_error(&e))?;
     let rt = Arc::clone(rt);
     let (pod_uid, id) = (c.pod_uid.clone(), c.id.clone());
+    let (sink, stdin) = stdin.map_or((None, None), |(a, b)| (Some(a), Some(b)));
     let exit = Box::pin(async move {
-        loop {
-            tokio::time::sleep(ATTACH_POLL).await;
-            let cs = rt
-                .list_containers(Some(&pod_uid))
-                .await
-                .map_err(|e| runtime_error(&e))?;
-            match cs.into_iter().find(|c| c.id == id) {
-                Some(c) if c.state == ContainerRunState::Running => {}
-                Some(c) => return Ok(c.exit.map_or(0, |e| e.code)),
-                None => return Ok(0),
+        let watch = async {
+            loop {
+                tokio::time::sleep(ATTACH_POLL).await;
+                let cs = rt
+                    .list_containers(Some(&pod_uid))
+                    .await
+                    .map_err(|e| runtime_error(&e))?;
+                match cs.into_iter().find(|c| c.id == id) {
+                    Some(c) if c.state == ContainerRunState::Running => {}
+                    Some(c) => return Ok(c.exit.map_or(0, |e| e.code)),
+                    None => return Ok(0),
+                }
             }
+        };
+        let discard = async {
+            if let Some(sink) = &sink {
+                let mut buf = vec![0_u8; 8192];
+                while matches!(sink.read(&mut buf).await, Ok(n) if n > 0) {}
+            }
+            core::future::pending::<()>().await;
+        };
+        tokio::select! {
+            r = watch => r,
+            () = discard => Ok(0),
         }
     });
     Ok(ProcessIo {
         stdio: ProcessStdio::Pipes {
-            stdin: None,
-            stdout: Some(out),
-            stderr: None,
+            stdin,
+            stdout: Some(out.stdout),
+            // `None` only from an rt predating the split (stdout carries both).
+            stderr: out.stderr,
         },
         exit,
     })
@@ -445,26 +506,36 @@ struct SimCtx {
     namespace: String,
     pod: String,
     container: String,
+    /// The exact runtime container (attempt) the session targets.
+    container_id: String,
 }
 
-fn sim_ctx(rt: &Arc<FakeRuntime>, target: &ContainerRef) -> SimCtx {
+fn sim_ctx(rt: &Arc<FakeRuntime>, target: &ContainerRef, c: &ContainerInfo) -> SimCtx {
     SimCtx {
         runtime: Arc::clone(rt),
         namespace: target.pod.namespace.clone(),
         pod: target.pod.name.clone(),
         container: target.container.clone(),
+        container_id: c.id.clone(),
     }
 }
 
 impl SimCtx {
     fn container_running(&self) -> bool {
-        self.runtime.containers().iter().any(|c| {
-            c.name == self.container
-                && c.state == ContainerRunState::Running
-                && self.runtime.container_config(&c.id).is_some_and(|cfg| {
-                    cfg.pod_namespace == self.namespace && cfg.pod_name == self.pod
-                })
-        })
+        self.runtime
+            .containers()
+            .iter()
+            .any(|c| c.id == self.container_id && c.state == ContainerRunState::Running)
+    }
+}
+
+/// Aborts a simulated session's task when its session drops the exit future:
+/// nothing (task, timers, descriptors) outlives the stream (R1 P1-6).
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -661,7 +732,7 @@ fn spawn_sim(
         )
     };
     let (tx, rx) = oneshot::channel();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let code = match program {
             Program::Exec(argv) => Box::pin(run_exec(&argv, &io, &ctx)).await,
             Program::Attach => Box::pin(run_attach(&io, &ctx)).await,
@@ -671,7 +742,9 @@ fn spawn_sim(
         drop(io);
         let _sent = tx.send(code);
     });
+    let guard = AbortOnDrop(task.abort_handle());
     let exit = Box::pin(async move {
+        let _guard = guard;
         rx.await
             .map_err(|_closed| BackendError::internal("fake runtime session ended"))
     });
@@ -1010,6 +1083,489 @@ fn ensure_fake_log(path: &Path, line: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal `rustkube-rt` API server on a real `SOCK_SEQPACKET` socket:
+    /// answers list / exec / attach the way rt does (exec spawns a real host
+    /// process and hands over `[pidfd, stdin_w, stdout_r, stderr_r]`).
+    mod fake_rt {
+        use std::os::fd::{AsFd as _, OwnedFd};
+        use std::path::PathBuf;
+        use std::process::{Child, Command, Stdio};
+        use std::sync::mpsc::{Receiver, SyncSender};
+        use std::sync::{Arc, Mutex};
+
+        use rustkube_rt::api::{
+            self, ContainerState, ContainerStatus, ErrorCode, Frame, Request, Response,
+            SandboxSpec, SandboxState, SandboxStatus,
+        };
+        use rustkube_rt::ids::{ContainerId, PodUid};
+        use rustkube_rt::transport;
+
+        /// `(launched, release)`: an exec reply waits for `release` after the
+        /// process was started and `launched` was signalled.
+        pub(super) type ExecGate = (SyncSender<()>, Receiver<()>);
+
+        #[derive(Default)]
+        pub(super) struct State {
+            pub(super) sandboxes: Vec<SandboxStatus>,
+            pub(super) containers: Vec<ContainerStatus>,
+            pub(super) exec_gate: Option<ExecGate>,
+            /// Every process an exec started.
+            pub(super) children: Vec<Child>,
+            /// Attach pipe write ends (kept open).
+            pub(super) attach_writers: Vec<OwnedFd>,
+        }
+
+        pub(super) struct FakeRt {
+            pub(super) dir: tempfile::TempDir,
+            pub(super) socket: PathBuf,
+            pub(super) state: Arc<Mutex<State>>,
+        }
+
+        pub(super) fn sandbox(uid: &str, ns: &str, name: &str, created_ns: u64) -> SandboxStatus {
+            SandboxStatus {
+                spec: SandboxSpec {
+                    pod_uid: PodUid::new(uid).unwrap(),
+                    name: name.to_owned(),
+                    namespace: ns.to_owned(),
+                    hostname: name.to_owned(),
+                    share_pid: false,
+                },
+                state: SandboxState::Ready,
+                created_ns,
+            }
+        }
+
+        pub(super) fn running(id: &str, uid: &str, name: &str) -> ContainerStatus {
+            ContainerStatus {
+                id: ContainerId::new(id).unwrap(),
+                pod_uid: PodUid::new(uid).unwrap(),
+                name: name.to_owned(),
+                state: ContainerState::Running,
+                pid: 1,
+                created_ns: 1,
+                started_ns: 2,
+                exit: None,
+                log_path: String::new(),
+                log_incomplete: false,
+            }
+        }
+
+        impl FakeRt {
+            pub(super) fn start(state: State) -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let socket = dir.path().join("rt.sock");
+                let listener = transport::listen(&socket).unwrap();
+                // `listen` hands out a non-blocking listener (rt polls it);
+                // this thread blocks in `accept` instead.
+                rustix::io::ioctl_fionbio(&listener, false).unwrap();
+                let state = Arc::new(Mutex::new(state));
+                let st = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    while let Ok(conn) = rustix::net::accept(&listener) {
+                        let st = Arc::clone(&st);
+                        std::thread::spawn(move || serve(&conn, &st));
+                    }
+                });
+                Self { dir, socket, state }
+            }
+
+            pub(super) fn runtime(&self) -> Arc<RtPodRuntime> {
+                Arc::new(RtPodRuntime::new(rustkube_kubelet_rt::RtRuntimeConfig {
+                    socket: self.socket.clone(),
+                    run_dir: self.dir.path().to_path_buf(),
+                    state_dir: self.dir.path().join("state"),
+                    ..rustkube_kubelet_rt::RtRuntimeConfig::default()
+                }))
+            }
+        }
+
+        use rustkube_kubelet_rt::RtPodRuntime;
+
+        fn serve(conn: &OwnedFd, st: &Mutex<State>) {
+            let mut buf = Vec::new();
+            let mut out = Vec::new();
+            while let Ok(Some((n, _fds))) = transport::recv_frame(conn, &mut buf) {
+                let Ok(Frame::Request { req_id, req }) = api::decode_frame(&buf[..n]) else {
+                    return;
+                };
+                let (resp, fds) = answer(req, st);
+                assert!(api::encode_frame(
+                    &mut out,
+                    &Frame::Response { req_id, resp }
+                ));
+                let borrowed: Vec<_> = fds.iter().map(|f| f.as_fd()).collect();
+                if transport::send_frame(conn, &out, &borrowed).is_err() {
+                    return;
+                }
+            }
+        }
+
+        fn answer(req: Request, st: &Mutex<State>) -> (Response, Vec<OwnedFd>) {
+            match req {
+                Request::ListSandboxes => {
+                    let list = st.lock().unwrap().sandboxes.clone();
+                    (Response::Sandboxes { list, more: false }, Vec::new())
+                }
+                Request::ListContainers(pod) => {
+                    let list = st
+                        .lock()
+                        .unwrap()
+                        .containers
+                        .iter()
+                        .filter(|c| pod.as_ref().is_none_or(|p| *p == c.pod_uid))
+                        .cloned()
+                        .collect();
+                    (Response::Containers { list, more: false }, Vec::new())
+                }
+                Request::Exec { argv, .. } => {
+                    let mut child = Command::new(&argv[0])
+                        .args(&argv[1..])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    let pid =
+                        rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+                    let pidfd =
+                        rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+                            .unwrap();
+                    let fds = vec![
+                        pidfd,
+                        OwnedFd::from(child.stdin.take().unwrap()),
+                        OwnedFd::from(child.stdout.take().unwrap()),
+                        OwnedFd::from(child.stderr.take().unwrap()),
+                    ];
+                    let gate = {
+                        let mut g = st.lock().unwrap();
+                        g.children.push(child);
+                        g.exec_gate.take()
+                    };
+                    if let Some((launched, release)) = gate {
+                        launched.send(()).unwrap();
+                        release.recv().unwrap();
+                    }
+                    (
+                        Response::Exec {
+                            pid: pid.as_raw_nonzero().get(),
+                            tty: false,
+                        },
+                        fds,
+                    )
+                }
+                Request::Attach(_) => {
+                    let (out_r, out_w) = rustix::pipe::pipe().unwrap();
+                    let (err_r, err_w) = rustix::pipe::pipe().unwrap();
+                    rustix::io::write(&out_w, b"attach-stdout\n").unwrap();
+                    rustix::io::write(&err_w, b"attach-stderr\n").unwrap();
+                    st.lock().unwrap().attach_writers.extend([out_w, err_w]);
+                    (Response::Ok, vec![out_r, err_r])
+                }
+                other => (
+                    Response::Error {
+                        code: ErrorCode::Unsupported,
+                        message: format!("fake rt: {other:?}"),
+                    },
+                    Vec::new(),
+                ),
+            }
+        }
+    }
+
+    const UID_A: &str = "aaaaaaaa-0000-4000-8000-00000000000a";
+    const UID_B: &str = "bbbbbbbb-0000-4000-8000-00000000000b";
+
+    fn target(uid: Option<&str>) -> ContainerRef {
+        ContainerRef {
+            pod: PodRef {
+                namespace: "default".to_owned(),
+                name: "web".to_owned(),
+                uid: uid.map(str::to_owned),
+            },
+            container: "app".to_owned(),
+        }
+    }
+
+    /// One running `web` pod (UID A) with container `app` (attempt 0) whose
+    /// CRI log holds `line`.
+    fn rt_backend(line: &str) -> (fake_rt::FakeRt, Arc<NodeStreamingBackend>) {
+        let rt = fake_rt::FakeRt::start(fake_rt::State {
+            sandboxes: vec![fake_rt::sandbox(UID_A, "default", "web", 1)],
+            containers: vec![fake_rt::running("c-app-0", UID_A, "app")],
+            ..fake_rt::State::default()
+        });
+        let log_root = rt.dir.path().join("logs");
+        let dir = log_root.join(format!("default_web_{UID_A}")).join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("0.log"),
+            format!("2026-01-01T00:00:00.000000000Z stdout F {line}\n"),
+        )
+        .unwrap();
+        let backend = Arc::new(NodeStreamingBackend::new(
+            NodeRuntime::Rt(rt.runtime()),
+            log_root,
+        ));
+        (rt, backend)
+    }
+
+    /// A multi-thread runtime whose blocking pool has exactly ONE thread.
+    fn one_blocking_worker() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    async fn read_log(backend: Arc<NodeStreamingBackend>, uid: Option<&str>) -> Vec<u8> {
+        let (_stop, stop_rx) = tokio::sync::watch::channel(false);
+        let mut rx = rk_kubelet_streaming::logs::stream_logs(
+            backend,
+            target(uid),
+            rk_kubelet_streaming::logs::LogOptions::default(),
+            Duration::from_millis(20),
+            stop_rx,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            got.extend_from_slice(&chunk);
+        }
+        got
+    }
+
+    /// R1 P1-1: concurrent log reads through the `rustkube-rt` runtime (whose
+    /// lookups are blocking-pool jobs) complete on a ONE-thread blocking pool:
+    /// the lookup is awaited on the async runtime, never `block_on`'d from a
+    /// blocking job waiting for another one (the old code deadlocked here
+    /// even for a single read).
+    #[test]
+    fn rt_log_reads_never_deadlock_a_one_thread_blocking_pool() {
+        let (_rt, backend) = rt_backend("hello-log");
+        one_blocking_worker().block_on(async {
+            let reads: Vec<_> = (0..8)
+                .map(|_| tokio::spawn(read_log(Arc::clone(&backend), Some(UID_A))))
+                .collect();
+            for r in reads {
+                let got = tokio::time::timeout(Duration::from_secs(20), r)
+                    .await
+                    .expect("log read deadlocked the blocking pool")
+                    .unwrap();
+                assert_eq!(got, b"hello-log\n");
+            }
+        });
+    }
+
+    /// R1 P1-2: an open exec session holds NO blocking thread while its
+    /// process runs: on a one-thread blocking pool an unrelated runtime call
+    /// (rt status listing) completes at once; ending the session kills the
+    /// process.
+    #[test]
+    fn open_rt_exec_session_parks_no_blocking_thread() {
+        let (rt, backend) = rt_backend("x");
+        let runtime = rt.runtime();
+        one_blocking_worker().block_on(async {
+            let req = StreamRequest {
+                command: vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
+                stdin: true,
+                stdout: true,
+                ..StreamRequest::default()
+            };
+            let io = backend.exec(&target(Some(UID_A)), &req).await.unwrap();
+            let ProcessIo { stdio, exit } = io;
+            let session = tokio::spawn(exit);
+            // Let the session start waiting for the exit.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for _ in 0..3 {
+                let listed = tokio::time::timeout(Duration::from_secs(5), runtime.list_sandboxes())
+                    .await
+                    .expect("an idle exec session starved the blocking pool");
+                assert_eq!(listed.unwrap().len(), 1);
+            }
+            assert!(!session.is_finished(), "the process is still running");
+            session.abort();
+            let _aborted = session.await;
+            drop(stdio);
+        });
+        let mut child = rt.state.lock().unwrap().children.pop().unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "the dropped session's process was SIGKILLed"
+        );
+    }
+
+    /// R1 P1-6 (rustkube-rt): a client that leaves while the exec launch is
+    /// in flight (the runtime started the process but the handoff did not
+    /// complete) leaves nothing running: the launched process is killed as
+    /// soon as the abandoned launch completes.
+    #[test]
+    fn exec_abandoned_between_launch_and_handoff_is_killed() {
+        let (launched_tx, launched_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let (rt, backend) = rt_backend("x");
+        rt.state.lock().unwrap().exec_gate = Some((launched_tx, release_rx));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let req = StreamRequest {
+                command: vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
+                stdout: true,
+                ..StreamRequest::default()
+            };
+            let t = target(Some(UID_A));
+            let fut = backend.exec(&t, &req);
+            let launched = tokio::task::spawn_blocking(move || {
+                launched_rx.recv_timeout(Duration::from_secs(20))
+            });
+            tokio::select! {
+                r = fut => panic!("exec finished before the handoff: {r:?}"),
+                l = launched => l.unwrap().unwrap(),
+            }
+            // The exec future was dropped mid-launch; now let the handoff land.
+            release_tx.send(()).unwrap();
+        });
+        let mut child = rt.state.lock().unwrap().children.pop().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the abandoned exec's process is still running"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9)
+        );
+        drop(runtime);
+    }
+
+    /// R1 P1-3: with Pod B (the API's current object) not yet on the node and
+    /// a same-name Pod A still running, a request naming B never reaches A
+    /// (exec, attach, port-forward, logs: `404`); naming A still works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_name_previous_pod_is_never_reached() {
+        let (_rt, backend) = rt_backend("pod-a-log");
+        let req = StreamRequest {
+            command: vec!["/bin/true".into()],
+            stdout: true,
+            ..StreamRequest::default()
+        };
+        let b = target(Some(UID_B));
+        let e = backend.exec(&b, &req).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+        let e = backend.attach(&b, &req).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+        let e = backend.dial(&b.pod, 80).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+        let e = Arc::clone(&backend)
+            .resolve_log_target(b, false)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+        assert_eq!(
+            read_log(Arc::clone(&backend), Some(UID_A)).await,
+            b"pod-a-log\n"
+        );
+    }
+
+    /// R1 P1-4: production attach keeps stdout and stderr apart (each on its
+    /// own runtime pipe) and accepts stdin (discarded: the container's stdin
+    /// is `/dev/null`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rt_attach_keeps_streams_separate_and_accepts_stdin() {
+        let (_rt, backend) = rt_backend("x");
+        let req = StreamRequest {
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            ..StreamRequest::default()
+        };
+        let ProcessIo { stdio, exit } = backend.attach(&target(Some(UID_A)), &req).await.unwrap();
+        // The session drives the exit future (which also drains stdin).
+        let session = tokio::spawn(exit);
+        let ProcessStdio::Pipes {
+            stdin: Some(stdin),
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+        } = stdio
+        else {
+            panic!("attach must hand over stdin, stdout and stderr: {stdio:?}");
+        };
+        let read = |fd: OwnedFd| {
+            let mut buf = [0_u8; 64];
+            let n = rustix::io::read(&fd, &mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        assert_eq!(read(stdout), b"attach-stdout\n");
+        assert_eq!(read(stderr), b"attach-stderr\n");
+        let stdin = FdStream::new(stdin).unwrap();
+        for _ in 0..64 {
+            tokio::time::timeout(Duration::from_secs(10), stdin.write_all(&[b'x'; 4096]))
+                .await
+                .expect("attached stdin is drained, never blocks")
+                .unwrap();
+        }
+        assert!(!session.is_finished());
+        session.abort();
+    }
+
+    /// R1 P1-6 (`--fake-runtime`): dropping a simulated session's exit future
+    /// (the session ended) aborts the simulation at once — its stdio closes
+    /// even though the simulated command would sleep for an hour.
+    #[tokio::test(start_paused = true)]
+    async fn dropped_fake_session_aborts_its_simulation() {
+        let fake = Arc::new(FakeRuntime::default());
+        let ctx = SimCtx {
+            runtime: Arc::clone(&fake),
+            namespace: "default".into(),
+            pod: "web".into(),
+            container: "app".into(),
+            container_id: "c-app-0".into(),
+        };
+        let req = StreamRequest {
+            command: vec!["sleep".into(), "3600".into()],
+            stdout: true,
+            ..StreamRequest::default()
+        };
+        let io = spawn_sim(&req, Program::Exec(req.command.clone()), ctx).unwrap();
+        let ProcessStdio::Pipes {
+            stdout: Some(stdout),
+            ..
+        } = io.stdio
+        else {
+            panic!("pipes");
+        };
+        assert_eq!(
+            Arc::strong_count(&fake),
+            2,
+            "the simulation holds its context"
+        );
+        drop(io.exit);
+        let stdout = FdStream::new(stdout).unwrap();
+        let mut buf = [0_u8; 16];
+        // Paused clock: an un-aborted simulation would only end after the
+        // simulated hour; the 5 s timeout fires long before that.
+        let n = tokio::time::timeout(Duration::from_secs(5), stdout.read(&mut buf))
+            .await
+            .expect("the simulation outlived its session")
+            .unwrap();
+        assert_eq!(n, 0, "stdout closed (EOF)");
+        assert_eq!(Arc::strong_count(&fake), 1, "the simulation task is gone");
+    }
 
     #[test]
     fn split_words_groups_quotes() {

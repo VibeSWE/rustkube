@@ -70,6 +70,7 @@ use rustkube_rt::api::{
     ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, MountSpec, SandboxSpec,
     SandboxState, SandboxStatus,
 };
+pub use rustkube_rt::client::AttachStreams;
 use rustkube_rt::client::Client;
 use rustkube_rt::ids::{ContainerId, PodUid};
 use tokio::sync::mpsc;
@@ -430,6 +431,11 @@ fn tolerate(r: io::Result<()>, ok: io::ErrorKind) -> io::Result<()> {
 }
 
 /// A process started by [`RtPodRuntime::exec_streaming`].
+///
+/// **Kill on drop**: dropping it `SIGKILL`s the process through its pidfd (a
+/// no-op once it exited; a pidfd never names a recycled pid). Nothing started
+/// for a stream outlives it — not even when the caller gave up while the
+/// launch was still in flight, since the launching blocking job then drops it.
 #[derive(Debug)]
 pub struct StreamingExec {
     /// `[stdin_w, stdout_r, stderr_r]`, or `[pty_master]` with a TTY.
@@ -437,7 +443,33 @@ pub struct StreamingExec {
     session: rustkube_rt::client::ExecSession,
 }
 
+impl Drop for StreamingExec {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 impl StreamingExec {
+    /// The process' pidfd: readable (`poll`/`epoll`) once it exited, so its exit
+    /// can be awaited asynchronously without parking a thread.
+    #[must_use]
+    pub fn pidfd(&self) -> BorrowedFd<'_> {
+        self.session.pidfd.as_fd()
+    }
+
+    /// Never blocks: the Kubernetes exit code once the kernel published it
+    /// (`PIDFD_INFO_EXIT`, `>= 6.15`), else `None` (still running, not
+    /// published yet, or unsupported).
+    #[must_use]
+    pub fn try_exit_code(&self) -> Option<i32> {
+        match rustkube_rt::exitinfo::query_exit(&self.session.pidfd) {
+            rustkube_rt::exitinfo::IoctlOutcome::Exit(raw) => {
+                Some(rustkube_rt::exitinfo::WaitStatus::from_raw(raw).k8s_exit_code())
+            }
+            _ => None,
+        }
+    }
+
     /// Blocks until the process exits: its Kubernetes exit code (`128 +
     /// signal` for signals), or `None` when the kernel publishes no exit
     /// status (`< 6.15`).
@@ -1455,12 +1487,13 @@ impl RtPodRuntime {
         .await
     }
 
-    /// Attaches to running container `id`'s output (kubelet `/attach`): a
-    /// pipe read end carrying its raw stdout and stderr bytes from now on.
+    /// Attaches to running container `id`'s output (kubelet `/attach`): pipe
+    /// read ends carrying its raw stdout and stderr bytes, each on its own
+    /// pipe, from now on.
     ///
     /// # Errors
     /// An invalid id, or the runtime refusing the attach.
-    pub async fn attach_output(&self, id: &str) -> Result<OwnedFd> {
+    pub async fn attach_output(&self, id: &str) -> Result<AttachStreams> {
         let id = cid(id)?;
         self.blocking(move |i| {
             i.call(REQUEST_TIMEOUT, |c| c.attach(id))

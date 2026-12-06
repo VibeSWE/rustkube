@@ -135,8 +135,19 @@ fn lifecycle_exit_codes_logs_stop_exec() {
     c.stop_container(l, 0).unwrap();
     drop(at);
 
+    // Attach keeps stdout and stderr apart (R1 P1-4).
+    let m = s.run_sh(
+        &mut c,
+        &pod,
+        "m",
+        "while :; do echo out-tick; echo err-tick >&2; sleep 0.05; done",
+        |_| {},
+    );
+    assert_attach_streams_separate(&mut c, m);
+    c.stop_container(m, 0).unwrap();
+
     // Remove + idempotence + list.
-    for id in [a, b, k, l] {
+    for id in [a, b, k, l, m] {
         c.remove_container(id).unwrap();
         c.remove_container(id).unwrap();
     }
@@ -147,6 +158,44 @@ fn lifecycle_exit_codes_logs_stop_exec() {
     assert!(
         c.create_container(rustkube_rt::api::ContainerSpec::default())
             .is_err()
+    );
+}
+
+/// Attach (R1 P1-4): stdout and stderr each arrive on their own pipe, never
+/// merged, and a reader that closed one stream keeps receiving the other.
+fn assert_attach_streams_separate(c: &mut rustkube_rt::client::Client, m: ContainerId) {
+    let at = c.attach(m).unwrap();
+    let stderr = at
+        .stderr
+        .expect("rt answers attach with separate stdout/stderr pipes");
+    let read_ticks = |fd: std::os::fd::OwnedFd| {
+        let mut f = std::fs::File::from(fd);
+        let mut got = Vec::new();
+        let mut buf = [0_u8; 256];
+        while got.len() < 64 {
+            let n = f.read(&mut buf).unwrap();
+            assert!(n > 0, "attach pipe closed early");
+            got.extend_from_slice(buf.get(..n).unwrap());
+        }
+        String::from_utf8(got).unwrap()
+    };
+    let out = read_ticks(at.stdout);
+    let errs = read_ticks(stderr);
+    assert!(
+        out.contains("out-tick") && !out.contains("err-tick"),
+        "{out:?}"
+    );
+    assert!(
+        errs.contains("err-tick") && !errs.contains("out-tick"),
+        "{errs:?}"
+    );
+    // A reader that closed one stream keeps receiving the other.
+    let at = c.attach(m).unwrap();
+    drop(at.stderr);
+    let out = read_ticks(at.stdout);
+    assert!(
+        out.contains("out-tick") && !out.contains("err-tick"),
+        "{out:?}"
     );
 }
 

@@ -225,6 +225,7 @@ run_step "etcd-robustness-k8s JSON manifest check" env PYTHONPYCACHEPREFIX="$py_
 run_step "apiserver-node-proxy run.sh syntax check" bash -n tools/apiserver-node-proxy/run.sh
 run_step "apiserver-node-proxy self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
 run_step "apiserver-node-proxy self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
+run_step "apiserver-node-proxy self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
 
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release

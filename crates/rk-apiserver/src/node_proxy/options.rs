@@ -151,7 +151,7 @@ pub(crate) fn encode_into(out: &mut String, v: &str) {
     }
 }
 
-fn push_param(out: &mut String, k: &str, v: &str) {
+pub(crate) fn push_param(out: &mut String, k: &str, v: &str) {
     if !out.is_empty() {
         out.push('&');
     }

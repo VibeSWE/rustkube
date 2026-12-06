@@ -434,6 +434,30 @@ pub trait StreamingBackend: Send + Sync + 'static {
         previous: bool,
     ) -> Result<ConfinedLogTarget, BackendError>;
 
+    /// Resolves [`Self::log_target`] from the async runtime; the server calls this
+    /// (never `log_target` directly) **before** opening the file on a blocking
+    /// thread.
+    ///
+    /// The default runs [`Self::log_target`] on its own blocking-pool job. A backend
+    /// whose lookup is itself asynchronous (a runtime client that queues its own
+    /// blocking jobs) must override this instead of driving that lookup with
+    /// `block_on` from inside `log_target`: a blocking job that waits for another
+    /// blocking job deadlocks once every pool worker is such a waiter.
+    ///
+    /// # Errors
+    /// As [`Self::log_target`].
+    fn resolve_log_target(
+        self: std::sync::Arc<Self>,
+        target: ContainerRef,
+        previous: bool,
+    ) -> BoxFuture<'static, Result<ConfinedLogTarget, BackendError>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || self.log_target(&target, previous))
+                .await
+                .map_err(|e| BackendError::internal(format!("log lookup task failed: {e}")))?
+        })
+    }
+
     /// Full filesystem display path derived from [`Self::log_target`] (never used directly
     /// to open files).
     ///

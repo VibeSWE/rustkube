@@ -11,14 +11,20 @@ subresource with the real pinned `kubectl` v1.37.3:
     `InternalIP`.
   * kubelet TLS: the embedded kubelet endpoint presents a cluster-CA-signed
     serving certificate for the node IP (verified here with the cluster CA
-    only), refuses anonymous clients, and the API server refuses a rogue
-    self-signed "kubelet" (no request byte reaches it).
-  * `kubectl logs` (+ `--previous` error), `kubectl exec` over WebSocket (the
-    default, no SPDY fallback) and SPDY/3.1
-    (`KUBECTL_REMOTE_COMMAND_WEBSOCKETS=false`) with stdout / stderr / stdin /
-    exit codes, `kubectl attach -i` over both, `kubectl port-forward` over
-    WebSocket and SPDY (`KUBECTL_PORT_FORWARD_WEBSOCKETS=false`), raw
-    WebSocket v5 / v4 and SPDY/3.1 handshakes.
+    only), refuses anonymous clients, and the API server refuses rogue
+    "kubelets" -- one self-signed, one cluster-CA-signed for the wrong IP
+    SAN: kubectl gets the proxy's `502 error dialing backend` certificate
+    error, the rogue listener accepted the TCP connection and saw a failed
+    handshake, and no handshake completed / no application byte arrived.
+  * HTTPS proxy backends are verified, never skipped: a backend signed by
+    the `--proxy-backend-ca` bundle is reached over `https:`, a self-signed
+    one is refused the same way as the rogue kubelets.
+  * `kubectl logs` (+ `--previous` error), `kubectl exec` with stdout /
+    stderr / stdin / exit codes, `kubectl attach -i` and `kubectl
+    port-forward`, each over WebSocket (forced on, and the `-v=7` request log
+    must show the WebSocket upgrade GET answered `101` with no SPDY POST and
+    no fallback) and over SPDY/3.1 (`KUBECTL_*_WEBSOCKETS=false`: only the
+    SPDY upgrade POST); raw WebSocket v5 / v4 and SPDY/3.1 handshakes.
   * `kubectl get --raw` through `nodes/<n>/proxy`, `pods/<p>:<port>/proxy`
     and `services/<s>:<port>/proxy` (pod / service backends are an HTTP
     server of this harness on the node address).
@@ -27,10 +33,12 @@ subresource with the real pinned `kubectl` v1.37.3:
     `403` on every subresource (kubectl and raw WebSocket / SPDY upgrades;
     no backend request); `get pods/exec` alone still cannot exec (`create`
     is required); after granting the subresources everything succeeds.
-  * clean SIGTERM shutdown (exit 0).
+  * clean SIGTERM shutdown (exit 0) of a server that was still running.
 
-Verdicts never rely on Python `assert` (the gate is also run with
-`PYTHONOPTIMIZE=1`). `--self-test` runs the offline unit tests.
+The run passes only when it recorded exactly `EXPECTED_CHECKS`. The default
+temp work dir is removed on exit (a `--work-dir` is kept). Verdicts never rely
+on Python `assert` (the gate is also run with `PYTHONOPTIMIZE=1/2`).
+`--self-test` runs the offline unit tests.
 """
 
 from __future__ import annotations
@@ -42,6 +50,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import ssl
@@ -76,6 +85,33 @@ EXPECTED_SUBRESOURCES: dict[str, set[str]] = {
     "nodes/proxy": PROXY_VERBS,
     "services/proxy": PROXY_VERBS,
 }
+
+
+# Stable check IDs: a run passes only when it recorded each exactly once.
+EXPECTED_CHECKS: tuple[str, ...] = (
+    "server-start",
+    "discovery",
+    "node-status",
+    "kubelet-tls",
+    "rogue-kubelet-self-signed",
+    "rogue-kubelet-wrong-san",
+    "workloads",
+    "https-backend",
+    "logs",
+    "exec-websocket",
+    "attach-websocket",
+    "port-forward-websocket",
+    "exec-spdy",
+    "attach-spdy",
+    "port-forward-spdy",
+    "raw-proxies",
+    "raw-upgrades",
+    "rbac-forbidden",
+    "rbac-get-exec-only",
+    "rbac-granted",
+    "sigterm-exit-0",
+)
+MODES = ("websocket", "spdy")
 
 
 class GateFailure(Exception):
@@ -183,6 +219,153 @@ def ws_read_frames(buf: bytearray) -> list[tuple[int, bytes]]:
     return frames
 
 
+def verdict_problems(checks: list[str]) -> list[str]:
+    """Why a run that recorded `checks` is not a PASS: every check of
+    `EXPECTED_CHECKS` exactly once and nothing else."""
+    problems = [f"check {c} missing" for c in EXPECTED_CHECKS if c not in checks]
+    for c in dict.fromkeys(checks):
+        if c not in EXPECTED_CHECKS:
+            problems.append(f"unexpected check {c}")
+        elif checks.count(c) > 1:
+            problems.append(f"check {c} recorded {checks.count(c)} times")
+    return problems
+
+
+CERT_ERROR_RE = re.compile(r"certificate|UnknownIssuer|NotValidForName|handshake|\btls\b", re.IGNORECASE)
+
+
+def tls_rejection_problems(rc: int, stderr: str, stats: dict[str, int]) -> list[str]:
+    """Why a proxied request to a backend with an untrusted or mismatched
+    certificate was not refused the expected way. kubectl must fail with the
+    proxy's `502 BadGateway: error dialing backend: <certificate error>`
+    (not some unrelated error such as NotFound), and the backend listener must
+    have accepted >= 1 TCP connection and seen >= 1 failed handshake, with no
+    completed handshake and no application byte."""
+    problems = []
+    if rc == 0:
+        problems.append("kubectl succeeded")
+    if "BadGateway" not in stderr or "error dialing backend" not in stderr:
+        problems.append("no `(BadGateway): error dialing backend` in stderr")
+    if not CERT_ERROR_RE.search(stderr):
+        problems.append("no certificate / TLS verification error in stderr")
+    if "notfound" in stderr.lower().replace(" ", ""):
+        problems.append("stderr reports NotFound")
+    if stats.get("accepted", 0) < 1:
+        problems.append("backend accepted no TCP connection")
+    if stats.get("handshakes_failed", 0) < 1:
+        problems.append("backend saw no failed TLS handshake")
+    if stats.get("handshakes_ok", 0) != 0:
+        problems.append(f"{stats['handshakes_ok']} TLS handshakes completed")
+    if stats.get("requests", 0) != 0 or stats.get("app_bytes", 0) != 0:
+        problems.append(f"backend received {stats.get('requests', 0)} requests / "
+                        f"{stats.get('app_bytes', 0)} application bytes")
+    return problems
+
+
+REQUEST_RE = re.compile(r'"Request" verb="([A-Z]+)" url="([^"]*)" headers=<\n(.*?)\n\s*>', re.DOTALL)
+RESPONSE_RE = re.compile(r'"Response" status="([^"]*)"')
+FALLBACK_RE = re.compile(r"RemoteCommand fallback|fallback to secondary dialer", re.IGNORECASE)
+
+
+def upgrade_requests(stderr: str, sub: str) -> list[tuple[str, str, str]]:
+    """`(verb, transport, response status)` of each request to the `sub`
+    subresource (`exec`, `attach`, `portforward`) in a kubectl `-v=7` log.
+    The transport is `websocket` (`Sec-Websocket-Protocol` header), `spdy`
+    (`X-Stream-Protocol-Version`) or `plain`."""
+    out = []
+    for m in REQUEST_RE.finditer(stderr):
+        verb, url, headers = m.groups()
+        if not url.split("?", 1)[0].endswith("/" + sub):
+            continue
+        h = headers.lower()
+        kind = ("websocket" if "sec-websocket-protocol:" in h
+                else "spdy" if "x-stream-protocol-version:" in h else "plain")
+        resp = RESPONSE_RE.search(stderr, m.end())
+        out.append((verb, kind, resp.group(1) if resp else ""))
+    return out
+
+
+def transport_problems(stderr: str, mode: str, sub: str) -> list[str]:
+    """Why a kubectl `-v=7` log does not prove that `sub` ran over `mode`:
+    exactly one upgrade request (WebSocket GET or SPDY POST) answered `101`,
+    no request over the other transport, no fallback."""
+    want = ("GET", "websocket") if mode == "websocket" else ("POST", "spdy")
+    reqs = upgrade_requests(stderr, sub)
+    problems = []
+    if [(v, k) for v, k, _ in reqs] != [want]:
+        problems.append(f"{sub} requests {reqs}, want exactly one {want[0]} {mode} upgrade")
+    elif not reqs[0][2].startswith("101"):
+        problems.append(f"{sub} {mode} upgrade answered {reqs[0][2]!r}, want 101")
+    if FALLBACK_RE.search(stderr):
+        problems.append(f"{sub} logged a transport fallback")
+    return problems
+
+
+def stop_process(proc: subprocess.Popen[Any], what: str, timeout: float = 60, group: bool = False) -> None:
+    """SIGTERMs a still-running `proc` and requires exit 0. A process that
+    already exited fails: the shutdown being verified must be observed."""
+    rc = proc.poll()
+    if rc is not None:
+        raise GateFailure(f"{what} already exited with status {rc} before SIGTERM")
+    proc.send_signal(signal.SIGTERM)
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if group:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+        proc.wait()
+        raise GateFailure(f"{what} did not exit within {timeout:.0f}s of SIGTERM") from None
+    check(rc == 0, f"{what} exited {rc} on SIGTERM")
+
+
+class WorkDir:
+    """The gate's work directory: an explicit `--work-dir` is kept; the
+    default fresh temp dir is removed on exit, pass or fail."""
+
+    def __init__(self, path: str | None) -> None:
+        self.owned = path is None
+        self.path = Path(tempfile.mkdtemp(prefix="rk-np-gate-")) if path is None else Path(path)
+
+    def __enter__(self) -> Path:
+        self.path.mkdir(parents=True, exist_ok=True)
+        return self.path
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self.owned:
+            shutil.rmtree(self.path, ignore_errors=True)
+            if self.path.exists():
+                log(f"could not remove work dir {self.path}")
+
+
+def openssl(*argv: str) -> None:
+    subprocess.run(["openssl", *argv], check=True, capture_output=True, timeout=30)
+
+
+def make_cert(work: Path, name: str, san: str = "", ca: tuple[Path, Path] | None = None,
+              is_ca: bool = False) -> tuple[Path, Path]:
+    """An ECDSA P-256 `(cert, key)` pair from `openssl`: self-signed, or
+    signed by `ca = (ca.crt, ca.key)`; a server leaf for `san` unless
+    `is_ca`."""
+    cert, key = work / f"{name}.crt", work / f"{name}.key"
+    exts = (["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign,cRLSign"] if is_ca else
+            [f"subjectAltName={san}", "basicConstraints=critical,CA:FALSE",
+             "keyUsage=critical,digitalSignature", "extendedKeyUsage=serverAuth"])
+    newkey = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(key),
+              "-subj", f"/CN={name}"]
+    if ca is None:
+        openssl("req", "-x509", *newkey, "-days", "1", *[a for e in exts for a in ("-addext", e)], "-out", str(cert))
+    else:
+        csr, ext = work / f"{name}.csr", work / f"{name}.ext"
+        ext.write_text("\n".join(exts) + "\n")
+        openssl("req", "-new", *newkey, "-out", str(csr))
+        openssl("x509", "-req", "-in", str(csr), "-CA", str(ca[0]), "-CAkey", str(ca[1]),
+                "-set_serial", str(secrets.randbits(62) | 1), "-days", "1", "-sha256",
+                "-extfile", str(ext), "-out", str(cert))
+    return cert, key
+
+
 def detect_host_ipv4() -> str:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -248,28 +431,21 @@ class Backend:
         self.server.server_close()
 
 
-class RogueKubelet:
-    """A TLS "kubelet" with a self-signed certificate (`openssl`)."""
+class TlsListener:
+    """A TLS server on `host` (the given cert) that counts accepted TCP
+    connections, failed / completed handshakes, requests and post-handshake
+    application bytes, and answers any request `200 <body>`. Used as a rogue
+    "kubelet" and as the HTTPS proxy backend."""
 
-    def __init__(self, work: Path) -> None:
-        cert, key = work / "rogue.crt", work / "rogue.key"
-        subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-             "-nodes", "-days", "1", "-subj", "/CN=system:node:rogue-node",
-             "-addext", "subjectAltName=IP:127.0.0.1,DNS:rogue-node",
-             "-addext", "basicConstraints=critical,CA:FALSE",
-             "-addext", "extendedKeyUsage=serverAuth",
-             "-keyout", str(key), "-out", str(cert)],
-            check=True, capture_output=True, timeout=30,
-        )
+    def __init__(self, host: str, cert: Path, key: Path, body: bytes) -> None:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(cert, key)
-        self.handshakes_ok = 0
-        self.requests = 0
+        self.accepted = self.handshakes_failed = self.handshakes_ok = self.requests = self.app_bytes = 0
         self.sock = socket.socket()
-        self.sock.bind(("127.0.0.1", 0))
+        self.sock.bind((host, 0))
         self.sock.listen(16)
         self.port = self.sock.getsockname()[1]
+        reply = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body)
 
         def serve() -> None:
             while True:
@@ -277,18 +453,31 @@ class RogueKubelet:
                     conn, _ = self.sock.accept()
                 except OSError:
                     return
+                self.accepted += 1
+                conn.settimeout(5)
                 try:
-                    conn.settimeout(5)
                     tls = ctx.wrap_socket(conn, server_side=True)
-                    self.handshakes_ok += 1
-                    if tls.recv(4096):
-                        self.requests += 1
-                        tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nrogue")
-                    tls.close()
                 except (OSError, ssl.SSLError):
+                    self.handshakes_failed += 1
                     conn.close()
+                    continue
+                self.handshakes_ok += 1
+                try:
+                    data = tls.recv(65536)
+                    self.app_bytes += len(data)
+                    if data:
+                        self.requests += 1
+                        tls.sendall(reply)
+                except (OSError, ssl.SSLError):
+                    pass
+                finally:
+                    tls.close()
 
         threading.Thread(target=serve, daemon=True).start()
+
+    def stats(self) -> dict[str, int]:
+        return {"accepted": self.accepted, "handshakes_failed": self.handshakes_failed,
+                "handshakes_ok": self.handshakes_ok, "requests": self.requests, "app_bytes": self.app_bytes}
 
     def close(self) -> None:
         self.sock.close()
@@ -298,10 +487,9 @@ class RogueKubelet:
 
 
 class Gate:
-    def __init__(self, args: argparse.Namespace) -> None:
+    def __init__(self, args: argparse.Namespace, work: Path) -> None:
         self.args = args
-        self.work = Path(args.work_dir) if args.work_dir else Path(tempfile.mkdtemp(prefix="rk-np-gate-"))
-        self.work.mkdir(parents=True, exist_ok=True)
+        self.work = work
         self.node_ip = args.node_ip or detect_host_ipv4()
         self.api_port = free_port()
         self.kubectl_bin = self.resolve_kubectl()
@@ -309,9 +497,11 @@ class Gate:
         self.server: subprocess.Popen[bytes] | None = None
         self.server_log = self.work / "server.log"
         self.checks: list[str] = []
+        self.details: dict[str, str] = {}
         self.children: list[subprocess.Popen[str]] = []
         self.backend: Backend | None = None
-        self.rogue: RogueKubelet | None = None
+        self.listeners: list[TlsListener] = []
+        self.backend_ca: tuple[Path, Path] | None = None
 
     # -- infrastructure
 
@@ -328,9 +518,11 @@ class Gate:
         check(got == KUBECTL_VERSION, f"kubectl {path} is {got}, want {KUBECTL_VERSION}")
         return path
 
-    def passed(self, name: str) -> None:
-        self.checks.append(name)
-        log(f"PASS {name}")
+    def passed(self, check_id: str, detail: str) -> None:
+        check(check_id in EXPECTED_CHECKS, f"unknown check id {check_id}")
+        self.checks.append(check_id)
+        self.details[check_id] = detail
+        log(f"PASS {check_id}: {detail}")
 
     def kubectl(
         self,
@@ -355,10 +547,12 @@ class Gate:
         return r.stdout
 
     def start_server(self) -> None:
+        # An extra CA bundle for HTTPS proxy backends (`step_https_backend`).
+        self.backend_ca = make_cert(self.work, "np-gate-backend-ca", is_ca=True)
         cmd = [self.args.server_bin, "server", "--single-node", "--fake-runtime", "--ephemeral",
                "--data-dir", str(self.work / "data"), "--bind-addr", f"127.0.0.1:{self.api_port}",
                "--no-metrics", "--no-proxy", "--node-name", NODE_NAME, "--node-ip", self.node_ip,
-               "--kubeconfig", str(self.kubeconfig)]
+               "--kubeconfig", str(self.kubeconfig), "--proxy-backend-ca", str(self.backend_ca[0])]
         log(f"starting {' '.join(cmd)}")
         self.server = subprocess.Popen(cmd, stdout=self.server_log.open("wb"), stderr=subprocess.STDOUT,
                                        start_new_session=True)
@@ -385,19 +579,13 @@ class Gate:
             return any(c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
 
         wait_until(f"Node {NODE_NAME} Ready", 90, node_ready, 0.5)
-        self.passed("server started; Node Ready")
+        self.passed("server-start", "server started; Node Ready")
 
     def stop_server(self) -> None:
-        if self.server is None or self.server.poll() is not None:
-            return
-        self.server.send_signal(signal.SIGTERM)
-        try:
-            rc = self.server.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.server.pid, signal.SIGKILL)
-            raise GateFailure("server did not exit within 60s of SIGTERM") from None
-        check(rc == 0, f"server exited {rc} on SIGTERM")
-        self.passed("SIGTERM: server exit 0")
+        check(self.server is not None, "server never started")
+        if self.server is not None:
+            stop_process(self.server, "server", group=True)
+        self.passed("sigterm-exit-0", "SIGTERM: running server exited 0")
 
     def cleanup(self) -> None:
         for p in self.children:
@@ -407,9 +595,10 @@ class Gate:
         if self.server is not None and self.server.poll() is None:
             os.killpg(self.server.pid, signal.SIGKILL)
             self.server.wait()
-        for x in (self.backend, self.rogue):
-            if x is not None:
-                x.close()
+        if self.backend is not None:
+            self.backend.close()
+        for listener in self.listeners:
+            listener.close()
 
     # -- raw HTTPS / upgrade probes
 
@@ -488,14 +677,14 @@ class Gate:
         disc = json.loads(self.ok("get", "--raw", "/api/v1"))
         problems = discovery_problems(disc)
         check(not problems, f"/api/v1 discovery: {problems}")
-        self.passed("discovery: 7 connect subresources with upstream verbs")
+        self.passed("discovery", "7 connect subresources with upstream verbs")
         node = json.loads(self.ok("get", "node", NODE_NAME, "-o", "json"))
         self.kubelet_port = node["status"]["daemonEndpoints"]["kubeletEndpoint"]["Port"]
         check(isinstance(self.kubelet_port, int) and self.kubelet_port > 0,
               f"kubeletEndpoint.Port = {self.kubelet_port!r}")
         addrs = {(a["type"], a["address"]) for a in node["status"].get("addresses", [])}
         check(("InternalIP", self.node_ip) in addrs, f"Node addresses {addrs} lack InternalIP {self.node_ip}")
-        self.passed(f"Node status: InternalIP {self.node_ip}, kubeletEndpoint.Port {self.kubelet_port}")
+        self.passed("node-status", f"InternalIP {self.node_ip}, kubeletEndpoint.Port {self.kubelet_port}")
 
     def step_kubelet_tls(self) -> None:
         # Verified with the cluster CA only, hostname check against the node IP.
@@ -521,28 +710,65 @@ class Gate:
         code, _, _, s = self.raw("GET", "/healthz", {}, host=self.node_ip, port=self.kubelet_port, client_cert=False)
         s.close()
         check(code == 401, f"anonymous kubelet /healthz: {code}, want 401")
-        self.passed(f"kubelet TLS: cluster-CA-signed serving cert (issuer {issuer.get('commonName')}), "
+        self.passed("kubelet-tls", f"cluster-CA-signed serving cert (issuer {issuer.get('commonName')}), "
                     "IP SAN verified, anonymous 401")
 
-    def step_rogue_kubelet(self) -> None:
-        self.rogue = RogueKubelet(self.work)
-        node = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": "rogue-node"}}
-        self.ok("create", "-f", "-", stdin=json.dumps(node))
-        status = {"status": {"addresses": [{"type": "InternalIP", "address": "127.0.0.1"}],
-                             "daemonEndpoints": {"kubeletEndpoint": {"Port": self.rogue.port}}}}
-        wait_until("rogue Node status", 30, lambda: self.kubectl(
-            "patch", "node", "rogue-node", "--subresource=status", "--type=merge",
-            "-p", json.dumps(status)).returncode == 0)
-        pod = self.pod_manifest("rogue-pod")
-        pod["spec"]["nodeName"] = "rogue-node"
+    def wait_tls_rejected(self, what: str, r: subprocess.CompletedProcess[str], listener: TlsListener) -> None:
+        """`tls_rejection_problems` must clear (the listener thread may count
+        the failed handshake just after kubectl returned)."""
+
+        def rejected() -> bool:
+            problems = tls_rejection_problems(r.returncode, r.stderr, listener.stats())
+            check(not problems, f"{problems}; rc {r.returncode}, stats {listener.stats()}, "
+                                f"stderr {r.stderr.strip()[:300]!r}")
+            return True
+
+        wait_until(f"{what} refused at the TLS handshake", 10, rejected, 0.1)
+
+    def step_rogue_kubelet(self, case: str, cert: tuple[Path, Path]) -> None:
+        """A Node whose "kubelet" presents `cert` for 127.0.0.1: `kubectl
+        logs` of a Pod bound to it must fail at the TLS handshake."""
+        rogue = TlsListener("127.0.0.1", *cert, b"rogue")
+        self.listeners.append(rogue)
+        node = f"rogue-{case}"
+        self.kubelet_less_node(node, "127.0.0.1", rogue.port)
+        pod = self.pod_manifest(f"{node}-pod")
+        pod["spec"]["nodeName"] = node
         self.ok("create", "-f", "-", stdin=json.dumps(pod))
-        r = self.kubectl("logs", "rogue-pod")
-        check(r.returncode != 0, f"logs via rogue kubelet succeeded: {r.stdout!r}")
-        check(self.rogue.handshakes_ok == 0 and self.rogue.requests == 0,
-              f"rogue kubelet completed {self.rogue.handshakes_ok} handshakes / {self.rogue.requests} requests")
-        self.ok("delete", "pod", "rogue-pod", "--grace-period=0", "--force", "--wait=false")
-        self.ok("delete", "node", "rogue-node", "--wait=false")
-        self.passed(f"rogue self-signed kubelet refused before any request ({r.stderr.strip()[:120]})")
+        r = self.kubectl("logs", f"{node}-pod")
+        self.wait_tls_rejected(f"rogue kubelet ({case})", r, rogue)
+        self.ok("delete", "pod", f"{node}-pod", "--grace-period=0", "--force", "--wait=false")
+        self.ok("delete", "node", node, "--wait=false")
+        self.passed(f"rogue-kubelet-{case}", f"refused at the handshake, no request byte {rogue.stats()} "
+                                             f"({r.stderr.strip()[:160]})")
+
+    def step_rogue_kubelets(self) -> None:
+        self.step_rogue_kubelet("self-signed", make_cert(self.work, "rogue-self-signed", "IP:127.0.0.1,DNS:rogue"))
+        pki = self.work / "data" / "pki"
+        check((pki / "ca.key").exists(), f"cluster CA key missing at {pki}")
+        # Trusted issuer, wrong IP SAN: the proxy must check the name too.
+        self.step_rogue_kubelet("wrong-san", make_cert(self.work, "rogue-wrong-san", "IP:10.9.9.9",
+                                                       ca=(pki / "ca.crt", pki / "ca.key")))
+
+    def step_https_backend(self) -> None:
+        """`https:` nodes/proxy backends: one signed by the `--proxy-backend-ca`
+        bundle is reached; a self-signed one is refused at the handshake."""
+        check(self.backend_ca is not None, "backend CA not generated")
+        ca = self.backend_ca
+        good = TlsListener(self.node_ip, *make_cert(self.work, "https-backend", f"IP:{self.node_ip}", ca=ca),
+                           b"gate-https-backend\n")
+        bad = TlsListener(self.node_ip, *make_cert(self.work, "https-self-signed", f"IP:{self.node_ip}"),
+                          b"rogue\n")
+        self.listeners += [good, bad]
+        self.kubelet_less_node("https-node", self.node_ip, 1)
+        out = self.ok("get", "--raw", f"/api/v1/nodes/https:https-node:{good.port}/proxy/hello")
+        check(out == "gate-https-backend\n" and good.requests >= 1,
+              f"https: backend signed by --proxy-backend-ca: {out!r} {good.stats()}")
+        r = self.kubectl("get", "--raw", f"/api/v1/nodes/https:https-node:{bad.port}/proxy/")
+        self.wait_tls_rejected("self-signed https: backend", r, bad)
+        self.ok("delete", "node", "https-node", "--wait=false")
+        self.passed("https-backend", "--proxy-backend-ca-signed https: backend reached; self-signed one refused "
+                                     f"at the handshake {bad.stats()}")
 
     @staticmethod
     def pod_manifest(name: str, host_network: bool = False, port: int = 8080) -> dict[str, Any]:
@@ -602,7 +828,8 @@ class Gate:
         for p in ("web", "hostweb"):
             wait_until(f"pod {p} Running", 60, lambda p=p: self.kubectl(
                 "get", "pod", p, "-o", "jsonpath={.status.phase}").stdout == "Running")
-        self.passed("pods web + hostweb Running; extweb (kubelet-less node) + Service backend at the harness backend")
+        self.passed("workloads", "pods web + hostweb Running; extweb (kubelet-less node) + Service backend "
+                                 "at the harness backend")
 
     def step_logs(self, kc: Path | None = None) -> None:
         out = self.ok("logs", "web", kubeconfig=kc)
@@ -612,36 +839,48 @@ class Gate:
         r = self.kubectl("logs", "web", "--previous", kubeconfig=kc)
         check(r.returncode != 0 and "previous terminated container" in r.stderr, f"--previous: {r.stderr!r}")
 
+    @staticmethod
+    def remote_command_env(mode: str) -> dict[str, str]:
+        return {"KUBECTL_REMOTE_COMMAND_WEBSOCKETS": "true" if mode == "websocket" else "false"}
+
     def step_exec(self, mode: str, kc: Path | None = None) -> None:
-        env = {"KUBECTL_REMOTE_COMMAND_WEBSOCKETS": "false"} if mode == "spdy" else {}
-        r = self.kubectl("-v=4", "exec", "web", "--", "sh", "-c", "echo out; echo err >&2; exit 3",
-                         env=env, kubeconfig=kc)
+        env = self.remote_command_env(mode)
+        r = self.kubectl("-v=7", "exec", "web", "--", "echo", f"probe-{mode}", env=env, kubeconfig=kc)
+        check(r.returncode == 0 and r.stdout == f"probe-{mode}\n", f"exec ({mode}) probe: {r.returncode} {r.stdout!r}")
+        problems = transport_problems(r.stderr, mode, "exec")
+        check(not problems, f"exec transport ({mode}): {problems}")
+        r = self.kubectl("exec", "web", "--", "sh", "-c", "echo out; echo err >&2; exit 3", env=env, kubeconfig=kc)
         check(r.returncode == 3, f"exec ({mode}) exit {r.returncode}, want 3: {r.stderr!r}")
         check(r.stdout == "out\n", f"exec ({mode}) stdout {r.stdout!r}")
-        check("err" in r.stderr, f"exec ({mode}) stderr {r.stderr!r}")
-        if mode == "websocket":
-            check("fallback" not in r.stderr.lower(), f"WebSocket exec fell back to SPDY: {r.stderr!r}")
+        check(r.stderr.startswith("err\n"), f"exec ({mode}) stderr {r.stderr!r}")
         r = self.kubectl("exec", "-i", "web", "--", "cat", stdin="ping-stdin\n", env=env, kubeconfig=kc)
         check(r.returncode == 0 and r.stdout == "ping-stdin\n", f"exec -i cat ({mode}): {r.returncode} {r.stdout!r}")
         r = self.kubectl("exec", "web", "-c", "app", "--", "echo", "hello", env=env, kubeconfig=kc)
         check(r.returncode == 0 and r.stdout == "hello\n", f"exec echo ({mode}): {r.stdout!r}")
 
     def step_attach(self, mode: str, kc: Path | None = None) -> None:
-        env = {"KUBECTL_REMOTE_COMMAND_WEBSOCKETS": "false"} if mode == "spdy" else {}
-        r = self.kubectl("attach", "-i", "web", "-c", "app", stdin="hello-attach\n", env=env, kubeconfig=kc)
+        r = self.kubectl("-v=7", "attach", "-i", "web", "-c", "app", stdin="hello-attach\n",
+                         env=self.remote_command_env(mode), kubeconfig=kc)
         check(r.returncode == 0 and "hello-attach" in r.stdout,
-              f"attach -i ({mode}): {r.returncode} {r.stdout!r} {r.stderr!r}")
+              f"attach -i ({mode}): {r.returncode} {r.stdout!r} {r.stderr[-600:]!r}")
+        problems = transport_problems(r.stderr, mode, "attach")
+        check(not problems, f"attach transport ({mode}): {problems}")
 
-    def port_forward(self, mode: str, kc: Path | None = None) -> tuple[subprocess.Popen[str], int | None, str]:
-        env = {**os.environ, "HOME": str(self.work)}
-        if mode == "spdy":
-            env["KUBECTL_PORT_FORWARD_WEBSOCKETS"] = "false"
+    def port_forward(self, mode: str, kc: Path | None = None,
+                     verbose: bool = False) -> tuple[subprocess.Popen[str], int | None, str, list[str]]:
+        """`kubectl port-forward pod/web :8080`; returns the process, the
+        local port (None if it never forwarded), stdout so far and the live
+        list of stderr lines (drained by a thread so `-v=7` cannot fill the
+        pipe)."""
+        env = {**os.environ, "HOME": str(self.work),
+               "KUBECTL_PORT_FORWARD_WEBSOCKETS": "true" if mode == "websocket" else "false"}
         p = subprocess.Popen(
             [self.kubectl_bin, f"--kubeconfig={kc or self.kubeconfig}", f"--cache-dir={self.work / 'kcache'}",
-             "port-forward", "pod/web", ":8080", "--address", "127.0.0.1"],
+             *(["-v=7"] if verbose else []), "port-forward", "pod/web", ":8080", "--address", "127.0.0.1"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, env=env)
         self.children.append(p)
         lines: list[str] = []
+        errs: list[str] = []
         found: list[int] = []
 
         def reader() -> None:
@@ -651,14 +890,29 @@ class Gate:
                 if port is not None:
                     found.append(port)
 
+        def err_reader() -> None:
+            for line in p.stderr or ():
+                errs.append(line)
+
         threading.Thread(target=reader, daemon=True).start()
+        threading.Thread(target=err_reader, daemon=True).start()
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and not found and p.poll() is None:
             time.sleep(0.05)
-        return p, (found[0] if found else None), "".join(lines)
+        return p, (found[0] if found else None), "".join(lines), errs
+
+    @staticmethod
+    def finish(p: subprocess.Popen[str]) -> None:
+        p.terminate()
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        time.sleep(0.2)  # let the stderr reader drain the pipe
 
     def step_port_forward(self, mode: str, kc: Path | None = None) -> None:
-        p, port, out = self.port_forward(mode, kc)
+        p, port, out, errs = self.port_forward(mode, kc, verbose=True)
         try:
             check(port is not None, f"port-forward ({mode}) did not forward: {out!r}")
             for _ in range(2):  # two connections over one session
@@ -674,8 +928,9 @@ class Gate:
                 check(b"rustkube fake runtime: default/web port 8080" in data,
                       f"port-forward ({mode}) response {data!r}")
         finally:
-            p.terminate()
-            p.wait(timeout=10)
+            self.finish(p)
+        problems = transport_problems("".join(errs), mode, "portforward")
+        check(not problems, f"port-forward transport ({mode}): {problems}")
 
     def step_raw_proxies(self, kc: Path | None = None) -> None:
         backend = self.backend
@@ -711,7 +966,7 @@ class Gate:
         s.close()
         check(code == 101 and rh.get("upgrade", "").lower() == "spdy/3.1",
               f"SPDY/3.1 exec: {code} {rh} {body[:200]!r}")
-        self.passed("raw handshakes: WebSocket v5 + v4 (stdout relayed) and SPDY/3.1 -> 101")
+        self.passed("raw-upgrades", "WebSocket v5 + v4 (stdout relayed) and SPDY/3.1 -> 101")
 
     def can_i(self, kc: Path, verb: str, resource: str) -> bool:
         # `can-i VERB pods/exec` would mean the pod *named* "exec".
@@ -751,12 +1006,13 @@ class Gate:
                   f"{what} as limited SA: rc {r.returncode}, want Forbidden on {sub}: {text.strip()[:300]!r}")
 
         forbidden("logs", "pods/log", self.kubectl("logs", "web", kubeconfig=kc))
-        for mode, env in (("websocket", {}), ("spdy", {"KUBECTL_REMOTE_COMMAND_WEBSOCKETS": "false"})):
+        for mode in MODES:
+            env = self.remote_command_env(mode)
             forbidden(f"exec ({mode})", "pods/exec", self.kubectl("exec", "web", "--", "true", env=env, kubeconfig=kc))
             forbidden(f"attach ({mode})", "pods/attach",
                       self.kubectl("attach", "-i", "web", stdin="x\n", env=env, kubeconfig=kc))
-        for mode in ("websocket", "spdy"):
-            p, port, out = self.port_forward(mode, kc)
+        for mode in MODES:
+            p, port, out, errs = self.port_forward(mode, kc)
             if port is not None:
                 # kubectl opens the tunnel per connection: provoke it.
                 try:
@@ -767,13 +1023,9 @@ class Gate:
                     check(b"rustkube fake runtime" not in got, f"port-forward ({mode}) relayed while forbidden")
                 except OSError:
                     pass
-            p.terminate()
-            try:
-                _, err = p.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                _, err = p.communicate()
-            check("forbidden" in (err or "").lower() and "pods/portforward" in (err or ""),
+            self.finish(p)
+            err = "".join(errs)
+            check("forbidden" in err.lower() and "pods/portforward" in err,
                   f"port-forward ({mode}) as limited SA: {out!r} {err!r}")
         for path, sub in ((f"/api/v1/nodes/{NODE_NAME}/proxy/healthz", "nodes/proxy"),
                           (f"/api/v1/namespaces/{NS}/pods/extweb:{self.backend.port if self.backend else 0}/proxy/",
@@ -797,8 +1049,8 @@ class Gate:
             check(code == 403, f"raw {what} as limited SA: {code} {body[:200]!r}")
         check((len(self.backend.hits) if self.backend else 0) == backend_hits,
               "a forbidden proxy request reached the backend")
-        self.passed("RBAC: limited SA token -> 403 on every connect subresource before upgrade/dial "
-                    "(kubectl WS+SPDY, raw upgrades; no backend hit)")
+        self.passed("rbac-forbidden", "limited SA token -> 403 on every connect subresource before "
+                                      "upgrade/dial (kubectl WS+SPDY, raw upgrades; no backend hit)")
 
         # `get pods/exec` alone does not allow exec: upgrades need `create`.
         role["metadata"]["name"] = "np-gate-exec-get"
@@ -810,7 +1062,7 @@ class Gate:
         r = self.kubectl("exec", "web", "--", "true", kubeconfig=kc)
         check(r.returncode != 0 and 'cannot create resource "pods/exec"' in r.stderr,
               f"exec with only get pods/exec: {r.returncode} {r.stderr!r}")
-        self.passed('RBAC: "get pods/exec" alone -> exec Forbidden (cannot create pods/exec)')
+        self.passed("rbac-get-exec-only", '"get pods/exec" alone -> exec Forbidden (cannot create pods/exec)')
 
         role["metadata"]["name"] = "np-gate-connect"
         role["rules"] = [
@@ -825,31 +1077,34 @@ class Gate:
                 f"--serviceaccount={NS}:limited")
         wait_until("connect subresources granted", 20, lambda: self.can_i(kc, "create", "pods/portforward"))
         self.step_logs(kc)
-        for mode in ("websocket", "spdy"):
+        for mode in MODES:
             self.step_exec(mode, kc)
             self.step_attach(mode, kc)
             self.step_port_forward(mode, kc)
         self.step_raw_proxies(kc)
-        self.passed("RBAC: after granting the subresources the same SA succeeds on all of them")
+        self.passed("rbac-granted", "after granting the subresources the same SA succeeds on all of them")
 
     def run(self) -> None:
         try:
             self.start_server()
             self.step_discovery_and_node()
             self.step_kubelet_tls()
-            self.step_rogue_kubelet()
+            self.step_rogue_kubelets()
             self.step_workloads()
+            self.step_https_backend()
             self.step_logs()
-            self.passed("kubectl logs (+ --timestamps, --previous error)")
-            for mode in ("websocket", "spdy"):
+            self.passed("logs", "kubectl logs (+ --timestamps, --previous error)")
+            for mode in MODES:
                 self.step_exec(mode)
-                self.passed(f"kubectl exec over {mode}: stdout/stderr/stdin/exit code 3")
+                self.passed(f"exec-{mode}", f"kubectl exec over {mode} only (-v=7 upgrade log): "
+                                            "stdout/stderr/stdin/exit code 3")
                 self.step_attach(mode)
-                self.passed(f"kubectl attach -i over {mode}")
+                self.passed(f"attach-{mode}", f"kubectl attach -i over {mode} only")
                 self.step_port_forward(mode)
-                self.passed(f"kubectl port-forward over {mode} (2 connections)")
+                self.passed(f"port-forward-{mode}", f"kubectl port-forward over {mode} only (2 connections)")
             self.step_raw_proxies()
-            self.passed("kubectl get --raw nodes/proxy, pods/proxy, services/proxy (hostNetwork pod refused)")
+            self.passed("raw-proxies", "kubectl get --raw nodes/proxy, pods/proxy, services/proxy "
+                                       "(hostNetwork pod refused)")
             self.step_raw_upgrades()
             self.step_rbac()
             self.stop_server()
@@ -915,6 +1170,164 @@ class SelfTest(unittest.TestCase):
         with self.assertRaises(GateFailure):
             wait_until("never", 0.2, lambda: False, 0.05)
 
+    def test_verdict_requires_every_check_once(self) -> None:
+        self.assertEqual(verdict_problems(list(EXPECTED_CHECKS)), [])
+        short = [c for c in EXPECTED_CHECKS if c not in ("sigterm-exit-0", "port-forward-spdy")]
+        self.assertEqual(verdict_problems(short), ["check port-forward-spdy missing", "check sigterm-exit-0 missing"])
+        self.assertEqual(verdict_problems([]), [f"check {c} missing" for c in EXPECTED_CHECKS])
+        self.assertEqual(verdict_problems([*EXPECTED_CHECKS, "logs", "bogus"]),
+                         ["check logs recorded 2 times", "unexpected check bogus"])
+
+    REJECTED = {"accepted": 1, "handshakes_failed": 1, "handshakes_ok": 0, "requests": 0, "app_bytes": 0}
+    BAD_GATEWAY = ("Error from server (BadGateway): error dialing backend: "
+                   "invalid peer certificate: UnknownIssuer\n")
+
+    def test_tls_rejection_verdict(self) -> None:
+        self.assertEqual(tls_rejection_problems(1, self.BAD_GATEWAY, self.REJECTED), [])
+        # The old gate's blind spot: an unrelated NotFound, no TLS attempt.
+        not_found = 'Error from server (NotFound): pods "rogue-pod" not found\n'
+        zero = dict.fromkeys(self.REJECTED, 0)
+        self.assertEqual(tls_rejection_problems(1, not_found, zero), [
+            "no `(BadGateway): error dialing backend` in stderr",
+            "no certificate / TLS verification error in stderr",
+            "stderr reports NotFound",
+            "backend accepted no TCP connection",
+            "backend saw no failed TLS handshake",
+        ])
+        # Right error text, but no connection reached the listener.
+        self.assertIn("backend accepted no TCP connection", tls_rejection_problems(1, self.BAD_GATEWAY, zero))
+        # Accepted but closed without a handshake attempt counts as no rejection.
+        self.assertEqual(tls_rejection_problems(1, self.BAD_GATEWAY, {**self.REJECTED, "handshakes_failed": 0}),
+                         ["backend saw no failed TLS handshake"])
+        leaked = {**self.REJECTED, "handshakes_ok": 1, "requests": 1, "app_bytes": 80}
+        self.assertEqual(tls_rejection_problems(0, "rogue", leaked), [
+            "kubectl succeeded",
+            "no `(BadGateway): error dialing backend` in stderr",
+            "no certificate / TLS verification error in stderr",
+            "1 TLS handshakes completed",
+            "backend received 1 requests / 80 application bytes",
+        ])
+        wrong_name = ("Error from server (BadGateway): error dialing backend: invalid peer certificate: "
+                      "NotValidForNameContext { expected: IpAddress(127.0.0.1) }")
+        self.assertEqual(tls_rejection_problems(1, wrong_name, self.REJECTED), [])
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_tls_listener_counts_rejected_and_completed_handshakes(self) -> None:
+        with WorkDir(None) as work:
+            ca = make_cert(work, "test-ca", is_ca=True)
+            cases = (("self-signed", make_cert(work, "self", "IP:127.0.0.1"), None),
+                     ("wrong-san", make_cert(work, "wrong", "IP:10.9.9.9", ca=ca), ca[0]))
+            for name, cert, trust in cases:
+                listener = TlsListener("127.0.0.1", *cert, b"rogue")
+                try:
+                    ctx = ssl.create_default_context(cafile=str(trust) if trust else None)
+                    with socket.create_connection(("127.0.0.1", listener.port), timeout=5) as raw:
+                        with self.assertRaises(ssl.SSLCertVerificationError, msg=name):
+                            ctx.wrap_socket(raw, server_hostname="127.0.0.1")
+                    stats = wait_until(name, 5, lambda listener=listener: (
+                        listener.stats() if listener.handshakes_failed else None), 0.02)
+                    self.assertEqual(stats, self.REJECTED, name)
+                finally:
+                    listener.close()
+            good = TlsListener("127.0.0.1", *make_cert(work, "good", "IP:127.0.0.1", ca=ca), b"hello")
+            try:
+                ctx = ssl.create_default_context(cafile=str(ca[0]))
+                with socket.create_connection(("127.0.0.1", good.port), timeout=5) as raw:
+                    with ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+                        tls.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                        data = b""
+                        while chunk := tls.recv(4096):
+                            data += chunk
+                self.assertTrue(data.endswith(b"\r\n\r\nhello"), data)
+                self.assertEqual({k: good.stats()[k] for k in ("accepted", "handshakes_failed", "handshakes_ok",
+                                                               "requests")},
+                                 {"accepted": 1, "handshakes_failed": 0, "handshakes_ok": 1, "requests": 1})
+            finally:
+                good.close()
+
+    WS_EXEC = (
+        'I1205 round_trippers.go:527] "Request" verb="GET" url="https://h/api/v1/namespaces/default/pods/web" '
+        'headers=<\n\tAccept: application/json, */*\n >\n'
+        'I1205 round_trippers.go:632] "Response" status="200 OK" milliseconds=0\n'
+        'I1205 round_trippers.go:527] "Request" verb="GET" url="https://h/api/v1/namespaces/default/pods/web/exec'
+        '?command=true&stdout=true" headers=<\n\tAuthorization: Bearer <masked>\n'
+        '\tSec-Websocket-Protocol: v5.channel.k8s.io\n\tUser-Agent: kubectl/v1.37.3\n >\n'
+        'I1205 round_trippers.go:632] "Response" status="101 Switching Protocols" milliseconds=41\n')
+    SPDY_EXEC = (
+        'I1205 round_trippers.go:527] "Request" verb="POST" url="https://h/api/v1/namespaces/default/pods/web/exec'
+        '?command=true&stdout=true" headers=<\n\tAuthorization: Bearer <masked>\n'
+        '\tX-Stream-Protocol-Version: v5.channel.k8s.io\n\tX-Stream-Protocol-Version: channel.k8s.io\n >\n'
+        'I1205 round_trippers.go:632] "Response" status="101 Switching Protocols" milliseconds=2\n')
+
+    def test_transport_verdict(self) -> None:
+        self.assertEqual(upgrade_requests(self.WS_EXEC, "exec"), [("GET", "websocket", "101 Switching Protocols")])
+        self.assertEqual(transport_problems(self.WS_EXEC, "websocket", "exec"), [])
+        self.assertEqual(transport_problems(self.SPDY_EXEC, "spdy", "exec"), [])
+        # A WebSocket that failed and silently fell back to SPDY.
+        fallback = (self.WS_EXEC.replace("101 Switching Protocols", "400 Bad Request")
+                    + 'I1205 fallback.go:56] "RemoteCommand fallback" err="unable to upgrade"\n' + self.SPDY_EXEC)
+        problems = transport_problems(fallback, "websocket", "exec")
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("want exactly one GET websocket upgrade", problems[0])
+        self.assertEqual(problems[1], "exec logged a transport fallback")
+        self.assertNotEqual(transport_problems(fallback, "spdy", "exec"), [])
+        self.assertNotEqual(transport_problems(self.SPDY_EXEC, "websocket", "exec"), [])
+        self.assertNotEqual(transport_problems(self.WS_EXEC, "spdy", "exec"), [])
+        self.assertEqual(transport_problems(self.WS_EXEC.replace("101 Switching Protocols", ""), "websocket", "exec"),
+                         ["exec websocket upgrade answered '', want 101"])
+        # No log at all (e.g. -v=7 missing) is not proof of anything.
+        self.assertNotEqual(transport_problems("", "websocket", "exec"), [])
+        pf = self.WS_EXEC.replace("/exec?command=true&stdout=true", "/portforward").replace(
+            "v5.channel.k8s.io", "SPDY/3.1+portforward.k8s.io")
+        self.assertEqual(transport_problems(pf, "websocket", "portforward"), [])
+        self.assertNotEqual(transport_problems(pf + "I1206 fallback_dialer.go:86] fallback to secondary dialer "
+                                                    "from primary dialer err: x\n", "websocket", "portforward"), [])
+        self.assertNotEqual(transport_problems(pf, "websocket", "exec"), [])
+
+    @staticmethod
+    def child(code: str) -> subprocess.Popen[str]:
+        return subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+
+    def test_stop_process_requires_a_running_clean_exit(self) -> None:
+        early = self.child("import sys; sys.exit(17)")
+        early.wait(timeout=10)
+        with self.assertRaises(GateFailure) as e:
+            stop_process(early, "server")
+        self.assertIn("already exited with status 17", str(e.exception))
+        handler = ("import signal, sys, time\n"
+                   "signal.signal(signal.SIGTERM, lambda *_: sys.exit({rc}))\n"
+                   "print('ready', flush=True)\ntime.sleep(60)\n")
+        clean = self.child(handler.format(rc=0))
+        self.assertEqual(clean.stdout.readline() if clean.stdout else "", "ready\n")
+        stop_process(clean, "server", timeout=10)
+        dirty = self.child(handler.format(rc=3))
+        self.assertEqual(dirty.stdout.readline() if dirty.stdout else "", "ready\n")
+        with self.assertRaises(GateFailure) as e:
+            stop_process(dirty, "server", timeout=10)
+        self.assertIn("exited 3 on SIGTERM", str(e.exception))
+        for c in (early, clean, dirty):
+            if c.stdout:
+                c.stdout.close()
+
+    def test_default_work_dir_is_removed(self) -> None:
+        with WorkDir(None) as work:
+            (work / "data" / "pki").mkdir(parents=True)
+            (work / "data" / "pki" / "ca.key").write_text("k")
+            os.chmod(work / "data" / "pki" / "ca.key", 0o600)
+        self.assertFalse(work.exists())
+        with self.assertRaises(GateFailure):
+            with WorkDir(None) as work:
+                (work / "server.log").write_text("x")
+                raise GateFailure("boom")
+        self.assertFalse(work.exists())
+        keep = Path(tempfile.mkdtemp(prefix="rk-np-gate-selftest-"))
+        try:
+            with WorkDir(str(keep / "w")) as work:
+                (work / "f").write_text("x")
+            self.assertTrue((keep / "w" / "f").exists())
+        finally:
+            shutil.rmtree(keep)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -931,14 +1344,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
     if not args.server_bin:
         ap.error("--server-bin is required")
-    gate = Gate(args)
     started = time.monotonic()
-    try:
-        gate.run()
-    except (GateFailure, subprocess.CalledProcessError, OSError) as e:
-        print(f"apiserver-node-proxy gate: FAIL after {len(gate.checks)} checks: {e}")
+    with WorkDir(args.work_dir) as work:
+        gate = Gate(args, work)
+        try:
+            gate.run()
+        except (GateFailure, subprocess.CalledProcessError, OSError) as e:
+            print(f"apiserver-node-proxy gate: FAIL after {len(gate.checks)} checks: {e}")
+            return 1
+    problems = verdict_problems(gate.checks)
+    if problems:
+        print(f"apiserver-node-proxy gate: FAIL, incomplete run: {problems}")
         return 1
-    print(json.dumps({"kubectl": KUBECTL_VERSION, "node_ip": gate.node_ip, "checks": gate.checks}, indent=1))
+    print(json.dumps({"kubectl": KUBECTL_VERSION, "node_ip": gate.node_ip, "checks": gate.details}, indent=1))
     print(f"apiserver-node-proxy gate: PASS ({len(gate.checks)} checks, {time.monotonic() - started:.1f}s)")
     return 0
 

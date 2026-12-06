@@ -108,6 +108,11 @@ pub use tls::{KubeletClientConfig, NodeProxyConfig};
 pub use transport::ProxyBody;
 
 use self::options::{LogOptions, PortForwardOptions, Query, StreamOptions};
+
+/// `/containerLogs` query parameter carrying the resolved Pod's UID (see
+/// [`target::kubelet_pod_uid`]); same name as the kubelet side's
+/// `rk_kubelet_streaming::route::LOG_POD_UID_PARAM`.
+pub const LOG_POD_UID_PARAM: &str = "podUID";
 use self::route::{is_dns1123_label, is_dns1123_subdomain};
 use self::target::{Host, KubeletEndpoint, Upstream, Via};
 use self::translate::{LogFraming, PortForwardFraming};
@@ -791,7 +796,13 @@ impl NodeProxy {
                 }
                 let k = self.kubelet_of(p, &pod.spec.node_name).await?;
                 let path = format!("/containerLogs/{ns}/{}/{c}", snp.name);
-                kubelet(k, with_query(path, &o.kubelet_query()))
+                let mut q = o.kubelet_query();
+                // The log path has no UID segment upstream: the resolved Pod's
+                // UID travels as `podUID` (ignored by upstream kubelets).
+                if let Some(uid) = target::kubelet_pod_uid(&pod) {
+                    options::push_param(&mut q, LOG_POD_UID_PARAM, uid);
+                }
+                kubelet(k, with_query(path, &q))
             }
             (ProxyKind::PodExec | ProxyKind::PodAttach, Decoded::Stream(o)) => {
                 let pod = target::get_pod(p, ns, snp.name).await?;
@@ -803,14 +814,22 @@ impl NodeProxy {
                 } else {
                     "attach"
                 };
-                let path = format!("/{verb}/{ns}/{}/{c}", snp.name);
+                // Upstream's `/{verb}/{ns}/{pod}/{uid}/{container}`: the kubelet
+                // serves exactly the resolved Pod, never a same-name previous one.
+                let path = match target::kubelet_pod_uid(&pod) {
+                    Some(uid) => format!("/{verb}/{ns}/{}/{uid}/{c}", snp.name),
+                    None => format!("/{verb}/{ns}/{}/{c}", snp.name),
+                };
                 kubelet(k, with_query(path, &o.kubelet_query()))
             }
             (ProxyKind::PodPortForward, Decoded::PortForward(o)) => {
                 let pod = target::get_pod(p, ns, snp.name).await?;
                 let node = target::node_of(&pod)?;
                 let k = self.kubelet_of(p, node).await?;
-                let path = format!("/portForward/{ns}/{}", snp.name);
+                let path = match target::kubelet_pod_uid(&pod) {
+                    Some(uid) => format!("/portForward/{ns}/{}/{uid}", snp.name),
+                    None => format!("/portForward/{ns}/{}", snp.name),
+                };
                 kubelet(k, with_query(path, &o.kubelet_query()))
             }
             (ProxyKind::PodProxy, Decoded::Proxy { path }) => {

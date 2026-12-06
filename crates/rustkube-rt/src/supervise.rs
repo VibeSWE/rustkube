@@ -86,7 +86,9 @@ pub struct Live {
     pub(crate) log_errors: u32,
     pub(crate) prior_log_error: bool,
     pub(crate) log_error_reported: bool,
-    pub(crate) attach: Vec<OwnedFd>,
+    /// Attach readers: the write ends of their `[stdout, stderr]` pipes (`None`
+    /// once that stream's reader closed its end).
+    pub(crate) attach: Vec<[Option<OwnedFd>; 2]>,
     pub(crate) phase: Phase,
     pub(crate) anchor_status: Option<i32>,
     pub(crate) oom_kills: u64,
@@ -573,9 +575,23 @@ impl Rt {
         } else {
             let data = self.buf.get(..n).unwrap_or_default();
             sp.feed(&mut self.logbuf, now, stream_kind(k), data);
-            // Attach readers get raw bytes; a full or closed pipe detaches the reader.
-            l.attach
-                .retain(|w| matches!(rustix::io::write(w, data), Ok(m) if m == data.len()));
+            // Attach readers get the raw bytes on the pipe of the same stream
+            // (stdout and stderr stay separate). A reader that fell behind (full
+            // pipe) is detached; one that closed this stream's end only stops
+            // receiving it.
+            l.attach.retain_mut(|pair| {
+                let Some(slot) = pair.get_mut(k) else {
+                    return false;
+                };
+                if let Some(w) = slot.as_ref() {
+                    match rustix::io::write(w, data) {
+                        Ok(m) if m == data.len() => {}
+                        Err(rustix::io::Errno::PIPE) => *slot = None,
+                        _ => return false,
+                    }
+                }
+                pair.iter().any(Option::is_some)
+            });
         }
         self.write_log(i, now);
     }
@@ -1298,11 +1314,12 @@ impl Rt {
         Ok((msg.pid, fds))
     }
 
-    /// `Attach`: a pipe read end that receives the container's raw output from now on.
+    /// `Attach`: `[stdout, stderr]` pipe read ends receiving the container's raw
+    /// output of each stream from now on.
     ///
     /// # Errors
     /// API error.
-    pub(crate) fn attach(&mut self, id: &ContainerId) -> Result<OwnedFd, ApiErr> {
+    pub(crate) fn attach(&mut self, id: &ContainerId) -> Result<[OwnedFd; 2], ApiErr> {
         let l = self
             .live_mut(id)
             .filter(|l| l.phase == Phase::Running)
@@ -1313,11 +1330,16 @@ impl Rt {
                 "too many attach sessions",
             ));
         }
-        let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
-            .map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
-        set_nonblocking(&w).map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
-        l.attach.push(w);
-        Ok(r)
+        let pipe = || -> Result<(OwnedFd, OwnedFd), ApiErr> {
+            let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+                .map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
+            set_nonblocking(&w).map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
+            Ok((r, w))
+        };
+        let (out_r, out_w) = pipe()?;
+        let (err_r, err_w) = pipe()?;
+        l.attach.push([Some(out_w), Some(err_w)]);
+        Ok([out_r, err_r])
     }
 
     /// Satisfied waiters get their (deferred) responses.

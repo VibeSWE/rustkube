@@ -616,7 +616,7 @@ async fn handle_metrics_resource(state: Arc<SharedState>) -> Response<ResBody> {
 }
 
 async fn handle_container_logs(
-    target: ContainerRef,
+    mut target: ContainerRef,
     query: &Query,
     state: Arc<SharedState>,
     permit: Option<OwnedSemaphorePermit>,
@@ -625,6 +625,10 @@ async fn handle_container_logs(
         Ok(o) => o,
         Err(err) => return body::from_route_error(&err),
     };
+    match crate::route::log_pod_uid(query) {
+        Ok(uid) => target.pod.uid = uid,
+        Err(err) => return body::from_route_error(&err),
+    }
     let tasks = Arc::clone(&state.tasks);
     match logs::prepare_log_stream(
         Arc::clone(&state.backend),

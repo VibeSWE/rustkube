@@ -12,7 +12,8 @@
 #   SKEW_HARNESS_CACHE=<dir>  Pinned kubectl cache (tools/kubectl-skew-harness)
 #
 # The suite never relies on Python `assert`; it is also run with
-# `PYTHONOPTIMIZE=1`. Offline unit tests: `test_apiserver_node_proxy.py --self-test`.
+# `PYTHONOPTIMIZE=1` / `2`. Offline unit tests: `test_apiserver_node_proxy.py --self-test`.
+# The default temp work dir is removed on exit; pass `--work-dir` to keep it.
 #
 # Usage:
 #   tools/apiserver-node-proxy/run.sh [--node-ip <ip>] [--work-dir <dir>]

@@ -38,7 +38,9 @@
 //! * **Never insecure.** The kubelet client trusts exactly the cluster CA; a
 //!   kubelet presenting any other certificate (self-signed, another CA, wrong
 //!   SAN) fails the handshake and the request is a `502` before a byte of it is
-//!   sent ([`rk_apiserver::node_proxy::tls`]).
+//!   sent ([`rk_apiserver::node_proxy::tls`]). `https:` pod / service / node
+//!   backends of `*/proxy` are verified the same way against the cluster CA plus
+//!   the optional `--proxy-backend-ca` bundle ([`backend_ca`]).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -91,13 +93,20 @@ pub(crate) fn reserved_port(listener: Option<&TcpListener>) -> Option<u16> {
 
 /// The API server's kubelet client: verifies kubelets against the cluster CA
 /// and presents an unprivileged [`USER_APISERVER_KUBELET_CLIENT`] certificate
-/// (no `system:masters` group, authorized through RBAC).
+/// (no `system:masters` group, authorized through RBAC). `https:` backends of
+/// `pods|services|nodes/proxy` are verified against [`backend_ca`].
 ///
 /// # Errors
-/// Certificate issuance or TLS client construction.
-pub(crate) fn build_node_proxy(pki: &ClusterPki) -> Result<Arc<NodeProxy>, ServerError> {
+/// Certificate issuance, an unreadable / invalid `--proxy-backend-ca`, or TLS
+/// client construction.
+pub(crate) fn build_node_proxy(
+    pki: &ClusterPki,
+    config: &ServerConfig,
+) -> Result<Arc<NodeProxy>, ServerError> {
     let client = pki.issue_client_cert(USER_APISERVER_KUBELET_CLIENT, Vec::new())?;
+    let backend_ca = backend_ca(pki, config.proxy_backend_ca.as_deref())?;
     let proxy = NodeProxy::new(NodeProxyConfig {
+        backend_ca,
         kubelet: KubeletClientConfig {
             ca: vec![CertificateDer::from(pki.ca_cert_der().to_vec())],
             client_cert_chain: vec![CertificateDer::from(client.cert_der.clone())],
@@ -114,6 +123,39 @@ pub(crate) fn build_node_proxy(pki: &ClusterPki) -> Result<Arc<NodeProxy>, Serve
     })
     .map_err(|e| err_server(format!("build kubelet client: {e}")))?;
     Ok(Arc::new(proxy))
+}
+
+/// Trust anchors of `https:` proxy backends (pods, services, non-kubelet node
+/// ports): the cluster CA — which signs in-cluster serving certificates — plus
+/// every certificate of the optional PEM bundle at `extra`
+/// (`--proxy-backend-ca`). Backend certificates are always verified (chain and
+/// the dialed IP / DNS name), never skipped.
+///
+/// # Errors
+/// `extra` unreadable, holding no certificate, or holding an invalid one.
+pub(crate) fn backend_ca(
+    pki: &ClusterPki,
+    extra: Option<&std::path::Path>,
+) -> Result<Vec<CertificateDer<'static>>, ServerError> {
+    let mut ca = vec![CertificateDer::from(pki.ca_cert_der().to_vec())];
+    if let Some(path) = extra {
+        let pem = std::fs::read_to_string(path)
+            .map_err(|e| err_server(format!("read --proxy-backend-ca {}: {e}", path.display())))?;
+        let ders = rk_authn::decode_pem_all(&pem, "CERTIFICATE")
+            .map_err(|e| err_server(format!("parse --proxy-backend-ca {}: {e}", path.display())))?;
+        if ders.is_empty() {
+            return Err(err_server(format!(
+                "--proxy-backend-ca {}: no CERTIFICATE block",
+                path.display()
+            )));
+        }
+        for der in ders {
+            rk_authn::parse_certificate(&der)
+                .map_err(|e| err_server(format!("--proxy-backend-ca {}: {e}", path.display())))?;
+            ca.push(CertificateDer::from(der));
+        }
+    }
+    Ok(ca)
 }
 
 /// Everything the kubelet endpoint needs besides the runtime, prepared before

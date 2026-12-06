@@ -55,6 +55,15 @@ struct Cluster {
 
 impl Cluster {
     async fn start(node: &str, node_ip: Option<IpAddr>) -> Self {
+        Self::start_with(node, node_ip, |_, _| {}).await
+    }
+
+    /// [`Self::start`], `tweak`ing the config (given the data dir) first.
+    async fn start_with(
+        node: &str,
+        node_ip: Option<IpAddr>,
+        tweak: impl FnOnce(&mut ServerConfig, &std::path::Path),
+    ) -> Self {
         let dir = TempDir::new().unwrap();
         let mut cfg = ServerConfig::for_tests(dir.path());
         cfg.storage = StorageMode::Durable;
@@ -62,6 +71,7 @@ impl Cluster {
         if let Some(ip) = node_ip {
             cfg.node_ip = ip;
         }
+        tweak(&mut cfg, dir.path());
         let node_ip = cfg.node_ip;
         let handle = SingleNodeServer::start(cfg).await.unwrap();
         let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
@@ -451,6 +461,12 @@ struct RogueLog {
 /// A TLS "kubelet" presenting `cert` / `key`; answers `200 rogue` to any
 /// request that gets through.
 async fn rogue_kubelet(cert_der: Vec<u8>, key_der: Vec<u8>) -> (u16, Arc<RogueLog>) {
+    tls_server(IpAddr::V4(Ipv4Addr::LOCALHOST), cert_der, key_der).await
+}
+
+/// A TLS server on `ip` presenting `cert` / `key`; answers `200 rogue` to any
+/// request that gets through.
+async fn tls_server(ip: IpAddr, cert_der: Vec<u8>, key_der: Vec<u8>) -> (u16, Arc<RogueLog>) {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -464,7 +480,7 @@ async fn rogue_kubelet(cert_der: Vec<u8>, key_der: Vec<u8>) -> (u16, Arc<RogueLo
         .unwrap();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let listener = TcpListener::bind((ip, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let log = Arc::new(RogueLog::default());
     let l2 = Arc::clone(&log);
@@ -686,6 +702,110 @@ async fn kubelet_serving_certificate_is_verified_against_cluster_ca() {
     .await;
     assert_eq!(code, 403, "kubelet must authorize nodes/proxy");
 
+    c.handle.shutdown().await.unwrap();
+}
+
+/// R1 P1-7: the shipped server proxies `https:` backends (here a non-kubelet
+/// port of its own node through `nodes/https:<node>:<port>/proxy/`) with
+/// VERIFIED TLS: a backend certificate of the cluster CA for the dialed IP is
+/// served; a self-signed one, another CA's and a cluster-CA one for another
+/// address are refused (`502`, failed handshake, no request byte). A CA from
+/// `--proxy-backend-ca` is trusted too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn https_proxy_backends_are_verified_never_skipped() {
+    let Some(ip) = host_ip() else {
+        eprintln!("skip: no routable host address (nodes/proxy refuses loopback)");
+        return;
+    };
+    let clock = rk_authn::SystemClock;
+    let extra_ca =
+        rk_authn::ClusterCa::generate(&rk_authn::CaBootstrapConfig::default(), &clock).unwrap();
+    let extra_pem = extra_ca.cert_pem().to_owned();
+    let c = Cluster::start_with("https-node", Some(ip), |cfg, dir| {
+        let path = dir.join("proxy-backend-ca.pem");
+        std::fs::write(&path, &extra_pem).unwrap();
+        cfg.proxy_backend_ca = Some(path);
+    })
+    .await;
+
+    let selfsigned =
+        rk_authn::ClusterCa::generate(&rk_authn::CaBootstrapConfig::default(), &clock).unwrap();
+    let other_ca =
+        rk_authn::ClusterCa::generate(&rk_authn::CaBootstrapConfig::default(), &clock).unwrap();
+    let other_leaf = other_ca
+        .sign_leaf(
+            &rk_authn::LeafCertSpec::server("backend", vec![], vec![ip]),
+            &clock,
+        )
+        .unwrap();
+    let extra_leaf = extra_ca
+        .sign_leaf(
+            &rk_authn::LeafCertSpec::server("backend", vec![], vec![ip]),
+            &clock,
+        )
+        .unwrap();
+    let pki = c.handle.pki();
+    let wrong_san = pki
+        .issue_kubelet_serving_cert("elsewhere", IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9)))
+        .unwrap();
+    let good = pki.issue_kubelet_serving_cert("backend", ip).unwrap();
+    let cases = [
+        (
+            "selfsigned",
+            selfsigned.cert_der().to_vec(),
+            selfsigned.key_pkcs8_der().to_vec(),
+            false,
+        ),
+        (
+            "otherca",
+            other_leaf.cert_der.clone(),
+            other_leaf.key_pkcs8_der.to_vec(),
+            false,
+        ),
+        (
+            "wrongsan",
+            wrong_san.cert_der.clone(),
+            wrong_san.key_pkcs8_der.to_vec(),
+            false,
+        ),
+        (
+            "clusterca",
+            good.cert_der.clone(),
+            good.key_pkcs8_der.to_vec(),
+            true,
+        ),
+        (
+            "proxy-backend-ca",
+            extra_leaf.cert_der.clone(),
+            extra_leaf.key_pkcs8_der.to_vec(),
+            true,
+        ),
+    ];
+    for (name, cert, key, accepted) in cases {
+        let (port, log) = tls_server(ip, cert, key).await;
+        let (code, body) = c
+            .get(
+                &format!("/api/v1/nodes/https:https-node:{port}/proxy/"),
+                c.admin(),
+            )
+            .await;
+        if accepted {
+            assert_eq!((code, body.as_str()), (200, "rogue"), "{name}");
+            assert_eq!(log.requests.load(Ordering::SeqCst), 1, "{name}");
+        } else {
+            assert_eq!(code, 502, "{name}: {body}");
+            assert_eq!(log.requests.load(Ordering::SeqCst), 0, "{name}");
+            assert_eq!(log.handshakes_ok.load(Ordering::SeqCst), 0, "{name}");
+            wait_until(
+                &format!("{name}: the backend saw a refused handshake"),
+                || {
+                    let failed = log.handshakes_failed.load(Ordering::SeqCst);
+                    async move { failed >= 1 }
+                },
+            )
+            .await;
+        }
+    }
     c.handle.shutdown().await.unwrap();
 }
 

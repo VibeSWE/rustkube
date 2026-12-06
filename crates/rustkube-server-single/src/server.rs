@@ -546,10 +546,12 @@ impl SingleNodeServer {
         // `services/proxy`, `nodes/proxy`): the API listener relays them to the
         // pod's node, whose kubelet endpoint starts with the kubelet (see
         // `node_proxy`), and discovery / OpenAPI advertise them.
-        let node_proxy_setup = crate::node_proxy::build_node_proxy(&pki).and_then(|proxy| {
-            let authz = Arc::clone(&metrics_authz);
-            KubeletEndpointSetup::new(&config, &pki, kubelet_listener, authz).map(|s| (proxy, s))
-        });
+        let node_proxy_setup =
+            crate::node_proxy::build_node_proxy(&pki, &config).and_then(|proxy| {
+                let authz = Arc::clone(&metrics_authz);
+                KubeletEndpointSetup::new(&config, &pki, kubelet_listener, authz)
+                    .map(|s| (proxy, s))
+            });
         let (node_proxy, kubelet_setup) = match node_proxy_setup {
             Ok(v) => v,
             Err(e) => {
@@ -1004,7 +1006,8 @@ impl ServerHandle {
 
     /// Coordinated graceful shutdown: enters the TERMINAL `SHUTTING_DOWN`
     /// readiness state FIRST (`/readyz` `503` forever: a degraded bringup that
-    /// finishes concurrently can no longer flip it back to `200`), then drains
+    /// finishes concurrently can no longer flip it back to `200`), then ends
+    /// every kubelet-endpoint stream (exec'd processes are killed), drains
     /// kubelet, scheduler, and controllers, closes HTTPS listeners, and
     /// flushes/closes `RaftStore` (releasing the WAL lock).
     ///
@@ -1022,12 +1025,18 @@ impl ServerHandle {
             }
         }
 
-        // 1. Stop kubelet (drains workers & lease/status loops); with an
+        // 1. Stop the kubelet endpoint first: every exec / attach /
+        //    port-forward / log stream ends (an exec'd process is killed), so
+        //    no streaming session can hold runtime resources or delay the
+        //    kubelet's own teardown below.
+        self.kubelet_endpoint.shutdown().await;
+
+        // 2. Stop kubelet (drains workers & lease/status loops); with an
         //    owned runtime, also tear every sandbox down (CNI DEL, netns
         //    unpin, overlay unmount) while rt and the CNI plugins still run.
         let teardown = self.kubelet.stop(self.owns_runtime).await;
 
-        // 2. Stop the add-ons (controller manager; rk-proxy + removal of its
+        // 3. Stop the add-ons (controller manager; rk-proxy + removal of its
         //    owned nftables table), then scheduler and in-process controllers.
         let addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop()).await;
         self.bg_shutdown.shutdown();
@@ -1035,15 +1044,13 @@ impl ServerHandle {
             let _joined = task.await;
         }
 
-        // 3. Stop the kubelet endpoint (every relayed stream ends), then the
-        //    HTTPS listeners.
-        self.kubelet_endpoint.shutdown().await;
+        // 4. Stop the HTTPS listeners (every relayed stream ends).
         if let Some(m) = self.metrics_https {
             m.shutdown().await;
         }
         self.api_https.shutdown().await;
 
-        // 4. Flush and close RaftStore (releases exclusive WAL flock).
+        // 5. Flush and close RaftStore (releases exclusive WAL flock).
         shutdown_store(self.store).await;
         teardown.and(addons_stopped)
     }

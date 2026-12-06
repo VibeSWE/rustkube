@@ -69,8 +69,10 @@ rustix = { workspace = true, features = ["event", "fs", "pty", "termios"] }
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 rk-client-remote.workspace = true
+# The node-stream tests serve the real `rustkube-rt` wire protocol.
+rustkube-rt.workspace = true
 tempfile = "3.27"
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util", "test-util"] }
 
 [lints]
 workspace = true

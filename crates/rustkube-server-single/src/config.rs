@@ -322,6 +322,11 @@ pub struct ServerConfig {
     /// published in the Node's `status.daemonEndpoints.kubeletEndpoint`.
     /// Upstream's fixed port is `10250`.
     pub kubelet_port: u16,
+    /// Extra PEM CA bundle (`--proxy-backend-ca`) that `https:` pod / service /
+    /// non-kubelet node-port backends reached through `*/proxy` may chain to,
+    /// in addition to the cluster CA (always trusted). Backend certificates are
+    /// always verified (chain + IP / DNS SAN), never skipped.
+    pub proxy_backend_ca: Option<PathBuf>,
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -434,6 +439,7 @@ impl ServerConfig {
             agent_join: None,
             anonymous_auth: true,
             kubelet_port: 0,
+            proxy_backend_ca: None,
         }
     }
 

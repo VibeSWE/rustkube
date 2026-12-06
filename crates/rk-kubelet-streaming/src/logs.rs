@@ -1804,8 +1804,10 @@ pub(crate) async fn prepare_log_stream(
     let now = Timestamp::now();
     let previous = opts.previous;
     let init_opts = opts.clone();
+    // The target is resolved on the async runtime first; only the file open runs
+    // on a blocking thread (a blocking job never waits for another one).
+    let confined = backend.resolve_log_target(target, previous).await?;
     let (follower, initial_chunks) = tokio::task::spawn_blocking(move || {
-        let confined = backend.log_target(&target, previous)?;
         LogFollower::open_confined_with_budget(confined, init_opts, now, max_tail_bytes)
             .map_err(BackendError::from)
     })

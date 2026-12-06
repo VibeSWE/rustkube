@@ -37,6 +37,8 @@ Options:
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
                                logs, exec, attach, port-forward and nodes/proxy to
                                the API server (default: 0 = ephemeral; upstream uses 10250)
+  --proxy-backend-ca <PATH>    PEM CA bundle that https pod/service/node backends of */proxy
+                               may chain to, besides the cluster CA (always verified)
   --service-cidr <CIDR>        Service ClusterIP range (default: 10.96.0.0/12)
   --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16)
   --cluster-dns <IP>           Cluster DNS IP for pod /etc/resolv.conf (default: 10.96.0.10)
@@ -121,6 +123,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<u16>()
                 .map_err(|e| err_config(format!("invalid --kubelet-port {value:?}: {e}")))?;
         }
+        "--proxy-backend-ca" => state.cfg.proxy_backend_ca = Some(PathBuf::from(value)),
         "--service-cidr" => state.cfg.service_cidr = value.parse::<Ipv4Cidr>()?,
         "--pod-cidr" => state.cfg.pod_cidr = value.parse::<Ipv4Cidr>()?,
         "--cluster-dns" => {

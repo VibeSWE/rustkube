@@ -35,6 +35,16 @@ pub struct VersionInfo {
     pub exit_info: String,
 }
 
+/// An `Attach` answer: the container's output from now on.
+#[derive(Debug)]
+pub struct AttachStreams {
+    /// Read end of the stdout pipe (both streams, merged, from an rt predating
+    /// the split: then [`Self::stderr`] is `None`).
+    pub stdout: OwnedFd,
+    /// Read end of the stderr pipe.
+    pub stderr: Option<OwnedFd>,
+}
+
 /// A running exec session.
 #[derive(Debug)]
 pub struct ExecSession {
@@ -487,17 +497,23 @@ impl Client {
         }
     }
 
-    /// `Attach`: read end of a pipe carrying the container's raw output.
+    /// `Attach`: read ends of pipes carrying the container's raw output.
     ///
     /// # Errors
     /// See [`Self::call`].
-    pub fn attach(&mut self, id: ContainerId) -> io::Result<OwnedFd> {
+    pub fn attach(&mut self, id: ContainerId) -> io::Result<AttachStreams> {
         let req_id = self.send(Request::Attach(id))?;
         match self.response(req_id)? {
-            (Response::Ok, fds) => fds
-                .into_iter()
-                .next()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no fd")),
+            (Response::Ok, fds) => {
+                let mut it = fds.into_iter();
+                let stdout = it
+                    .next()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no fd"))?;
+                Ok(AttachStreams {
+                    stdout,
+                    stderr: it.next(),
+                })
+            }
             (other, _) => Err(unexpected(&other)),
         }
     }

@@ -114,6 +114,16 @@ pub(crate) async fn get_pod<S: KvStore>(
         .ok_or_else(|| ApiError::not_found(gr("", "pods"), name))
 }
 
+/// The UID the kubelet request names so it reaches exactly this Pod (never a
+/// same-name previous Pod whose sandbox is still on the node): the kubelet API
+/// UID segment grammar (hex digits and dashes, at most 64 bytes; every UID the
+/// API server assigns is a UUID). `None` only for a UID outside that grammar.
+pub(crate) fn kubelet_pod_uid(pod: &Pod) -> Option<&str> {
+    let uid = pod.metadata.uid.as_str();
+    (!uid.is_empty() && uid.len() <= 64 && uid.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
+        .then_some(uid)
+}
+
 /// Upstream `validateContainer`: the named container must exist (regular,
 /// init or ephemeral); without a name, a single-container pod's container is
 /// used and anything else is ambiguous (`400`).

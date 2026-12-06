@@ -425,9 +425,11 @@ pub enum Request {
     Snapshot,
     /// Re-`execve` rt in place (zero-downtime upgrade; containers untouched).
     Reexec,
-    /// Attach to a running container's output: answered with `Ok` + `SCM_RIGHTS[pipe
-    /// read end]` carrying the raw stdout+stderr bytes from now on (a reader that falls
-    /// behind by more than the pipe buffer is detached, never blocking rt).
+    /// Attach to a running container's output: answered with `Ok` +
+    /// `SCM_RIGHTS[stdout pipe read end, stderr pipe read end]` carrying each
+    /// stream's raw bytes from now on (a reader that falls behind by more than the
+    /// pipe buffer is detached, never blocking rt). An rt predating the split
+    /// answers with one pipe carrying both streams.
     Attach(ContainerId),
 }
 
