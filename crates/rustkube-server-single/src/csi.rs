@@ -64,6 +64,61 @@ pub fn local_driver_config(data_dir: &Path, node_name: &str, csi_root: &Path) ->
     c
 }
 
+/// The node's built-in driver, opened **once** per server process and
+/// shared by the node CSI stack ([`NodeCsi`]) and the in-process
+/// provisioner ([`crate::csi_provisioner`]): two driver instances over one
+/// storage root would each keep their own in-memory volume tables.
+#[derive(Clone)]
+pub enum LocalCsi {
+    /// `--no-local-csi`.
+    Disabled,
+    /// The opened driver.
+    Ready(LocalDriver),
+    /// Why the driver could not be opened (CSI volumes then fail their setup
+    /// with this reason; nothing is provisioned).
+    Failed(Arc<str>),
+}
+
+impl core::fmt::Debug for LocalCsi {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("LocalCsi::Disabled"),
+            Self::Ready(d) => f.debug_tuple("LocalCsi::Ready").field(&d.name()).finish(),
+            Self::Failed(why) => f.debug_tuple("LocalCsi::Failed").field(why).finish(),
+        }
+    }
+}
+
+impl LocalCsi {
+    /// Opens the driver of `config` (crash recovery included) under
+    /// `<data-dir>/csi-local`, targets confined to `<kubelet-root>/csi`.
+    #[must_use]
+    pub fn open(config: &crate::ServerConfig) -> Self {
+        if !config.local_csi {
+            return Self::Disabled;
+        }
+        let kubelet_root = config.data_dir.join("kubelet");
+        let root = csi_root(&kubelet_root);
+        let cfg = local_driver_config(&config.data_dir, &config.node_name, &root);
+        match LocalDriver::open(cfg) {
+            Ok(d) => Self::Ready(d),
+            Err(e) => Self::Failed(Arc::from(format!(
+                "open {}: {e}",
+                rk_csi_local::DRIVER_NAME
+            ))),
+        }
+    }
+
+    /// The opened driver.
+    #[must_use]
+    pub const fn driver(&self) -> Option<&LocalDriver> {
+        match self {
+            Self::Ready(d) => Some(d),
+            Self::Disabled | Self::Failed(_) => None,
+        }
+    }
+}
+
 type Backend = HybridBackend<CsiRegistryBackend>;
 
 /// Mount table of the volume manager: the kernel's (external drivers'
@@ -154,13 +209,29 @@ impl NodeCsi {
         plugins_dir: &Path,
         node_name: &str,
     ) -> Result<Self, String> {
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|e| format!("the CSI volume manager needs a Tokio runtime: {e}"))?;
         for dir in [csi_root, plugins_dir] {
             std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
         let driver = LocalDriver::open(config)
             .map_err(|e| format!("open {}: {e}", rk_csi_local::DRIVER_NAME))?;
+        Self::start_with_driver(driver, csi_root, plugins_dir, node_name)
+    }
+
+    /// [`Self::start`] over an already opened (shared) driver.
+    ///
+    /// # Errors
+    /// Registration-directory or volume-manager start-up failures.
+    pub fn start_with_driver(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+    ) -> Result<Self, String> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|e| format!("the CSI volume manager needs a Tokio runtime: {e}"))?;
+        for dir in [csi_root, plugins_dir] {
+            std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        }
         let registry = CsiPluginRegistry::new();
         let backend = HybridBackend::new(driver.clone(), CsiRegistryBackend::new(registry.clone()));
         let manager = VolumeManager::new(
@@ -407,6 +478,33 @@ pub fn node_csi_host(
         &plugins_registry_dir(kubelet_root),
         node_name,
     ) {
+        Ok(csi) => {
+            let csi = Arc::new(csi);
+            (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
+        }
+        Err(why) => (Arc::new(UnavailableCsi(why)), None),
+    }
+}
+
+/// [`node_csi_host`] over the server's shared [`LocalCsi`] driver (never a
+/// second driver instance on the same storage root).
+#[must_use]
+pub fn node_csi_host_with(
+    local: &LocalCsi,
+    kubelet_root: &Path,
+    node_name: &str,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>) {
+    let started = match local {
+        LocalCsi::Ready(driver) => NodeCsi::start_with_driver(
+            driver.clone(),
+            &csi_root(kubelet_root),
+            &plugins_registry_dir(kubelet_root),
+            node_name,
+        ),
+        LocalCsi::Failed(why) => Err(why.to_string()),
+        LocalCsi::Disabled => Err(format!("{} is disabled", rk_csi_local::DRIVER_NAME)),
+    };
+    match started {
         Ok(csi) => {
             let csi = Arc::new(csi);
             (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))

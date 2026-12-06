@@ -183,6 +183,8 @@ test_obj!(
 
 // Uses `test_obj!` (above) and the helpers below.
 mod controllers_storage;
+// Uses `test_obj!` (above) and the helpers below.
+mod csi_local;
 
 fn node_is_ready(n: &Node) -> bool {
     n.status

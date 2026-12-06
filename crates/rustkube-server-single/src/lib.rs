@@ -35,6 +35,7 @@ pub mod cli;
 pub mod config;
 pub mod controllers;
 pub mod csi;
+pub mod csi_provisioner;
 pub mod error;
 mod https;
 #[cfg(unix)]
