@@ -1265,3 +1265,90 @@ async fn served_r3_p2_1_componentstatuses_live_health() {
     assert_eq!(etcd["conditions"][0]["status"], json!("True"), "{etcd}");
     handle2.shutdown().await.unwrap();
 }
+
+/// Astra R6 P1 (rk-csi-local): the PV reclaim marker is rejected on create
+/// by the served API itself (`ApiKind::validate` on the HTTPS create path),
+/// not only by the `validate_pv_create` helper: a real `POST
+/// /api/v1/persistentvolumes` of an otherwise valid PV carrying
+/// `local.csi.rustkube.io/reclaim-in-progress` is `422` on
+/// `metadata.annotations` and stores nothing; the same PV without the marker
+/// is `201`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn served_r6_pv_create_with_reclaim_marker_is_422_over_https() {
+    use rk_apiserver::kind::PV_RECLAIM_IN_PROGRESS_ANNOTATION;
+
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "node-a"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let mut pv = json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolume",
+        "metadata": {
+            "name": "pv-premarked",
+            "annotations": {"example.com/note": "kept"},
+        },
+        "spec": {
+            "capacity": {"storage": "1Gi"},
+            "accessModes": ["ReadWriteOnce"],
+            "persistentVolumeReclaimPolicy": "Delete",
+            "csi": {"driver": "csi.example.com", "volumeHandle": "h-premarked"},
+        },
+    });
+    let annotations = pv["metadata"]["annotations"].as_object_mut().unwrap();
+    annotations.insert(
+        PV_RECLAIM_IN_PROGRESS_ANNOTATION.to_owned(),
+        json!("node-a:1"),
+    );
+
+    let rejected = admin.post("/api/v1/persistentvolumes", &pv).await;
+    assert_eq!(rejected.code, 422, "{}", rejected.text);
+    assert_eq!(
+        rejected.json["reason"],
+        json!("Invalid"),
+        "{}",
+        rejected.text
+    );
+    assert!(
+        rejected.text.contains("metadata.annotations"),
+        "{}",
+        rejected.text
+    );
+    assert!(
+        rejected.text.contains(PV_RECLAIM_IN_PROGRESS_ANNOTATION),
+        "{}",
+        rejected.text
+    );
+    admin
+        .get("/api/v1/persistentvolumes/pv-premarked")
+        .await
+        .expect(404);
+
+    // The marker is the only problem: the same PV without it is created.
+    pv["metadata"]["annotations"]
+        .as_object_mut()
+        .unwrap()
+        .remove(PV_RECLAIM_IN_PROGRESS_ANNOTATION);
+    let created = admin
+        .post("/api/v1/persistentvolumes", &pv)
+        .await
+        .expect(201)
+        .json;
+    assert_eq!(
+        created["metadata"]["annotations"]["example.com/note"],
+        json!("kept"),
+        "{created}"
+    );
+    assert!(
+        created["metadata"]["annotations"]
+            .get(PV_RECLAIM_IN_PROGRESS_ANNOTATION)
+            .is_none(),
+        "{created}"
+    );
+    admin
+        .get("/api/v1/persistentvolumes/pv-premarked")
+        .await
+        .expect(200);
+    handle.shutdown().await.unwrap();
+}

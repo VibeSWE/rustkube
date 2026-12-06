@@ -30,7 +30,12 @@ use rustkube_server_single::rbac_migration::{
     controller_manager_rules_r1, controller_manager_rules_v4, controller_manager_rules_v5,
     controller_manager_rules_v8, latest_marker,
 };
+use rustkube_server_single::volume_controllers::{
+    VOLUME_CONTROLLERS_USER, volume_controllers_identity,
+};
+use serde_json::{Value, json};
 
+use super::served_r2::Https;
 use super::*;
 
 fn fixture_role(file: &str) -> ClusterRole {
@@ -1029,4 +1034,232 @@ async fn v8_store_upgrades_to_v9_volume_controllers_preserving_operator_choices(
     if let Some(last) = h.take() {
         last.shutdown().await.unwrap();
     }
+}
+
+/// Static class of the V9 revocation test: `Immediate`, no provisioner, so
+/// only the PV binder (never the local CSI provisioner) can bind its claims.
+const V9_STATIC_CLASS: &str = "rm-v9-static";
+
+fn v9_static_pv(name: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolume",
+        "metadata": {"name": name},
+        "spec": {
+            "capacity": {"storage": "1Gi"},
+            "accessModes": ["ReadWriteOnce"],
+            "persistentVolumeReclaimPolicy": "Retain",
+            "storageClassName": V9_STATIC_CLASS,
+            "csi": {"driver": "csi.example.com", "volumeHandle": name},
+        },
+    })
+}
+
+fn v9_static_claim(name: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {"name": name},
+        "spec": {
+            "storageClassName": V9_STATIC_CLASS,
+            "accessModes": ["ReadWriteOnce"],
+            "resources": {"requests": {"storage": "1Gi"}},
+        },
+    })
+}
+
+/// `(status.phase, spec.volumeName)` of claim `default/<name>`.
+async fn v9_claim_state(admin: &Https, name: &str) -> (String, String) {
+    let c = admin
+        .get(&format!(
+            "/api/v1/namespaces/default/persistentvolumeclaims/{name}"
+        ))
+        .await
+        .expect(200)
+        .json;
+    (
+        c["status"]["phase"].as_str().unwrap_or_default().to_owned(),
+        c["spec"]["volumeName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    )
+}
+
+/// Waits (up to `within`) until `claim` is `Bound` to `volume` and the
+/// volume's `claimRef` names it.
+async fn v9_wait_bound(admin: &Https, claim: &str, volume: &str, within: Duration) {
+    let deadline = Instant::now() + within;
+    loop {
+        let (phase, bound_to) = v9_claim_state(admin, claim).await;
+        if phase == "Bound" && bound_to == volume {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{claim}: not bound to {volume} (phase {phase:?}, volumeName {bound_to:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let pv = admin
+        .get(&format!("/api/v1/persistentvolumes/{volume}"))
+        .await
+        .expect(200)
+        .json;
+    assert_eq!(pv["spec"]["claimRef"]["name"], json!(claim), "{pv}");
+}
+
+/// HTTP status of `GET` claim `default/<name>` as the volume controllers'
+/// identity (the admin impersonating it).
+async fn v9_volume_identity_get_claim(remote: &RemoteClient, name: &str) -> Option<i32> {
+    let ctx =
+        RequestContext::new(Identity::default()).with_impersonate(volume_controllers_identity());
+    match remote
+        .get_typed::<PvcObj>(
+            &ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            name,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(_) => Some(200),
+        Err(e) => e.status_code(),
+    }
+}
+
+/// Astra R6 P1: the running PV binder is authorized ONLY through the V9
+/// `ClusterRoleBinding/system:rk-volume-controllers` (never through
+/// `system:masters` or an authorizer bypass). With controllers enabled:
+/// a static claim binds; once the binding is revoked the controllers'
+/// identity is denied (`403`), the binder's own writes for a new PV / claim
+/// are audited as RBAC denials and the claim stays unbound; restoring the
+/// binding lets the binder reconcile and bind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+async fn v9_volume_controllers_binding_revocation_stops_binding_until_restored() {
+    const PROBE_CLAIM: &str = "rm-v9-claim-a";
+    const CLAIM: &str = "rm-v9-claim-b";
+    const VOLUME: &str = "rm-v9-pv-b";
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Durable;
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = Https::admin(&handle);
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let crb_path =
+        format!("/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/{ROLE_VOLUME_CONTROLLERS}");
+    admin.get(&crb_path).await.expect(200);
+
+    // Granted: the binder (running as the volume controllers) binds.
+    admin
+        .post(
+            "/apis/storage.k8s.io/v1/storageclasses",
+            &json!({
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "StorageClass",
+                "metadata": {"name": V9_STATIC_CLASS},
+                "provisioner": "kubernetes.io/no-provisioner",
+                "reclaimPolicy": "Retain",
+                "volumeBindingMode": "Immediate",
+            }),
+        )
+        .await
+        .expect(201);
+    admin
+        .post("/api/v1/persistentvolumes", &v9_static_pv("rm-v9-pv-a"))
+        .await
+        .expect(201);
+    admin
+        .post(
+            "/api/v1/namespaces/default/persistentvolumeclaims",
+            &v9_static_claim(PROBE_CLAIM),
+        )
+        .await
+        .expect(201);
+    v9_wait_bound(&admin, PROBE_CLAIM, "rm-v9-pv-a", Duration::from_secs(30)).await;
+    assert_eq!(
+        v9_volume_identity_get_claim(&remote, PROBE_CLAIM).await,
+        Some(200)
+    );
+
+    // Revoke the V9 binding: the controllers' identity is denied.
+    Box::pin(set_object::<CrbObj>(&remote, ROLE_VOLUME_CONTROLLERS, None)).await;
+    admin.get(&crb_path).await.expect(404);
+    wait_until("volume controllers denied after revocation", || async {
+        v9_volume_identity_get_claim(&remote, PROBE_CLAIM).await == Some(403)
+    })
+    .await;
+    let revoked_at = handle
+        .audit()
+        .snapshot()
+        .iter()
+        .map(|r| r.seq)
+        .max()
+        .unwrap_or(0);
+
+    // A new PV + claim: the binder's own requests are RBAC-denied and the
+    // claim is not bound while revoked.
+    admin
+        .post("/api/v1/persistentvolumes", &v9_static_pv(VOLUME))
+        .await
+        .expect(201);
+    admin
+        .post(
+            "/api/v1/namespaces/default/persistentvolumeclaims",
+            &v9_static_claim(CLAIM),
+        )
+        .await
+        .expect(201);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let denied = handle.audit().snapshot().iter().any(|r| {
+            r.seq > revoked_at
+                && r.username == VOLUME_CONTROLLERS_USER
+                && r.decision == AuditDecision::Deny
+                && r.verb != "get"
+                && (r.resource == "persistentvolumes" || r.resource == "persistentvolumeclaims")
+        });
+        if denied {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no RBAC-denied volume-controller request after revoking the V9 binding"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for _ in 0..20 {
+        let (phase, bound_to) = v9_claim_state(&admin, CLAIM).await;
+        assert!(
+            phase != "Bound" && bound_to.is_empty(),
+            "claim bound while the V9 binding is revoked: phase {phase:?}, volumeName {bound_to:?}"
+        );
+        let pv = admin
+            .get(&format!("/api/v1/persistentvolumes/{VOLUME}"))
+            .await
+            .expect(200)
+            .json;
+        assert!(pv["spec"]["claimRef"].is_null(), "{pv}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Restore the binding: the binder reconciles and binds the claim.
+    Box::pin(set_object(
+        &remote,
+        ROLE_VOLUME_CONTROLLERS,
+        Some(CrbObj(volume_controllers_cluster_role_binding())),
+    ))
+    .await;
+    wait_until("volume controllers allowed after restore", || async {
+        v9_volume_identity_get_claim(&remote, PROBE_CLAIM).await == Some(200)
+    })
+    .await;
+    v9_wait_bound(&admin, CLAIM, VOLUME, Duration::from_secs(60)).await;
+    assert_eq!(
+        role_state(&remote, ROLE_VOLUME_CONTROLLERS).await,
+        RoleState::Rules(volume_controllers_cluster_role().rules.unwrap())
+    );
+    handle.shutdown().await.unwrap();
 }
