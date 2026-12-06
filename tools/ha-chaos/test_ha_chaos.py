@@ -17,13 +17,15 @@ the scenarios inject faults:
   process-stall    SIGSTOP one follower for 2 s, then SIGCONT: quorum stays
                    available (p95 bound), zero loss, clean catch-up.
   leader-stall     SIGSTOP the leader for 2 s: the majority re-elects AND acknowledges
-                   a write inside that fixed window (the SIGCONT deadline is fixed
-                   before the SIGSTOP and never extended), the deposed leader rejoins
-                   as a follower.
+                   a write inside that fixed window (bounded probe writes go straight
+                   to the surviving voters; the SIGCONT deadline is fixed before the
+                   SIGSTOP and never extended), the deposed leader rejoins as a
+                   follower.
   disk-stall       2 s WAL stall on a follower, then on the leader
                    (`--fault-wal-stall-file`): write
                    p95 stays <= `--stall-p95-ms` (default 250 ms, graph exit
-                   criterion), zero loss, catch-up. A follower stall must not
+                   criterion; the first 2 s of a longer stall are also evaluated on
+                   their own), zero loss, catch-up. A follower stall must not
                    move leadership; a leader stall that does is reported under
                    `findings` (`--strict-leader-disk-stall` makes it fatal).
   partition        isolate the leader (a minority of one): it never acknowledges a
@@ -40,7 +42,10 @@ the scenarios inject faults:
                    holder and a partitioned holder: two holders NEVER hold
                    overlapping active leases, a takeover only happens after
                    `leaseDurationSeconds` expiry, and the deposed holder's stale-RV
-                   renewal is fenced with `409 Conflict`.
+                   renewal is fenced with `409 Conflict`. After every takeover the new
+                   holder's controller write fenced on its Lease token is accepted and
+                   the deposed holder's delayed fenced write is rejected (`409`)
+                   without touching the protected key.
 
 Throughout, a status observer asserts there are never two leaders in the same term
 and the sequential writer asserts acknowledged revisions strictly increase
@@ -62,7 +67,14 @@ be reaped. SIGTERM/SIGINT are deferred -- never ignored -- around child spawning
 during cleanup and report publication, then applied to the verdict (exit
 `128 + signum`). `--report-out` is published atomically (same-directory
 `O_CREAT|O_EXCL|O_NOFOLLOW` temp file, fsync, `os.replace`) for EVERY terminal
-verdict, including argument and preflight failures.
+verdict, including argument and preflight failures; a provisional FAIL replaces a
+stale report first (removed when even that cannot be written). The verdict has ONE
+commit point (`publish_final`): signals before it fail the run, signals after it are
+absorbed; a failed final publication is a FAIL on stdout and in the exit code, so the
+file, stdout and the exit status always agree.
+
+Final verification waits (bounded) for ordinary Raft catch-up of every key the suite
+wrote (`chaos/` and `leases/`) and equal valid revisions on all three voters.
 
 `python3 -m unittest tools/ha-chaos/test_ha_chaos.py` runs the offline unit suite
 in the sibling `test_unit.py` (see `load_tests`).
@@ -113,6 +125,10 @@ MAX_RESUME_LATENESS_SECONDS = 0.5
 LEASE_NAMES = ("kube-scheduler", "kube-controller-manager")
 LEASE_NAMESPACE = "kube-system"
 LEASE_KEY_PREFIX = f"leases/{LEASE_NAMESPACE}/"
+# Every key prefix the suite writes (final catch-up verification covers all of them).
+LEASE_ROOT_PREFIX = "leases/"
+# The object a lease holder's controller writes under its fencing token.
+FENCED_KEY_PREFIX = "chaos/lease-fencing/"
 
 
 class GateError(Exception):
@@ -199,7 +215,10 @@ class SignalCoordinator:
       never created without being owned by teardown;
     * cleanup (`begin_cleanup()`): the signal is only recorded; it is applied to the
       verdict (`passed = False`, exit `128 + signum`) once cleanup and report
-      publication finished.
+      publication finished;
+    * frozen (`freeze()`, the single verdict COMMIT POINT -- see `publish_final`): the
+      verdict is final; a later signal is ABSORBED (recorded in `absorbed`, reported
+      on stderr) because the committed report, stdout and the exit code must agree.
 
     The handler stays installed throughout -- never `SIG_IGN`, which children would
     inherit across `exec`.
@@ -212,6 +231,8 @@ class SignalCoordinator:
         self.delivered = False
         self.depth = 0
         self.cleanup = False
+        self.frozen = False
+        self.absorbed: list[int] = []
         self.installed = False
         self._prev: dict[int, Any] = {}
 
@@ -235,6 +256,9 @@ class SignalCoordinator:
         self.installed = False
 
     def _handler(self, signum: int, _frame: Any) -> None:
+        if self.frozen:
+            self.absorbed.append(signum)
+            return
         if self.pending is None:
             self.pending = signum
         if self.depth == 0 and not self.cleanup and not self.delivered:
@@ -255,6 +279,26 @@ class SignalCoordinator:
 
     def begin_cleanup(self) -> None:
         self.cleanup = True
+
+    def freeze(self) -> None:
+        """The verdict commit point: from here on signals are absorbed, never applied."""
+        self.cleanup = True
+        self.frozen = True
+
+
+@contextlib.contextmanager
+def signals_blocked() -> Iterator[None]:
+    """Blocks SIGTERM/SIGINT delivery to the main thread (best effort; a signal that
+    arrives meanwhile is delivered on exit from the block)."""
+    mask = getattr(signal, "pthread_sigmask", None)
+    if mask is None or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    old = mask(signal.SIG_BLOCK, SignalCoordinator.SIGNALS)
+    try:
+        yield
+    finally:
+        mask(signal.SIG_SETMASK, old)
 
 
 # --------------------------------------------------------------------------- HTTP
@@ -791,6 +835,10 @@ class Workload:
     failures: list[tuple[float, int, Any, Any, float]] = field(default_factory=list)
     attempts_failed: int = 0
     probes_ok: int = 0
+    # Acknowledged writes issued OUTSIDE the sequential writer (e.g. the leader-stall
+    # majority probe): they must converge, but never enter the writer's monotonic /
+    # latency series (they overlap it in real time).
+    side_acked: list[WriteRecord] = field(default_factory=list)
     _stop: threading.Event = field(default_factory=threading.Event)
     _thread: Optional[threading.Thread] = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -836,8 +884,19 @@ class Workload:
         with self._lock:
             return list(self.acked)
 
+    def side_snapshot(self) -> list[WriteRecord]:
+        with self._lock:
+            return list(self.side_acked)
+
+    def add_side_ack(self, rec: WriteRecord) -> None:
+        with self._lock:
+            self.side_acked.append(rec)
+        self.uncertain.pop(rec.key, None)
+
     def acked_map(self) -> dict[str, str]:
-        return {r.key: r.value for r in self.snapshot()}
+        out = {r.key: r.value for r in self.snapshot()}
+        out.update({r.key: r.value for r in self.side_snapshot()})
+        return out
 
     def _targets(self) -> list[int]:
         ids = sorted(self.ports)
@@ -1114,6 +1173,9 @@ class LeaseElector:
         self._lock = threading.RLock()
         self._ports = dict(ports)
         self.leader_hint = 0
+        # Round-robin start for attempts without a leader hint: moved PAST a voter whose
+        # guarded PUT had an unknown outcome, so a dead voter is never retried forever.
+        self._rr = 0
         self.leading = False
         self.held_rev: Optional[int] = None
         self.last_held_rev: Optional[int] = None
@@ -1143,17 +1205,35 @@ class LeaseElector:
             if self.leader_hint not in self._ports:
                 self.leader_hint = 0
 
-    def _send(self, method: str, path: str, body: bytes = b"") -> Optional[tuple[int, Any]]:
-        """Leader-following request. A guarded PUT is re-sent elsewhere only after a
-        definite `503` (never after an unknown `504`/transport outcome); a GET moves on
-        until a definitive `200`/`404`."""
+    def _order(self) -> tuple[dict[int, int], list[int]]:
+        """The ports and the voter order of ONE attempt: the leader hint first, else
+        the round-robin start."""
         with self._lock:
             ports = dict(self._ports)
             hint = self.leader_hint
-        order = sorted(ports)
+            ids = sorted(ports)
+            start = self._rr % len(ids) if ids else 0
+        order = ids[start:] + ids[:start]
         if hint in ports:
             order.remove(hint)
             order.insert(0, hint)
+        return ports, order
+
+    def _rotate_past(self, node: int) -> None:
+        with self._lock:
+            if self.leader_hint == node:
+                self.leader_hint = 0
+            ids = sorted(self._ports)
+            if node in ids:
+                self._rr = (ids.index(node) + 1) % len(ids)
+
+    def _send(self, method: str, path: str, body: bytes = b"") -> Optional[tuple[int, Any]]:
+        """Leader-following request. A guarded PUT is re-sent elsewhere only after a
+        definite `503` (never after an unknown `504`/transport outcome: that in-flight
+        PUT ends the attempt); the NEXT independent attempt then starts past the voter
+        that gave the unknown outcome (round-robin), so a dead voter can never pin a
+        candidate. A GET moves on until a definitive `200`/`404`."""
+        ports, order = self._order()
         tried: set[int] = set()
         last: Optional[tuple[int, Any]] = None
         idx = 0
@@ -1165,17 +1245,16 @@ class LeaseElector:
             tried.add(node)
             r = self.call(ports[node], method, path, body, timeout=self.request_timeout)
             last = r
-            if r is not None and (r[0] in (200, 404, 409) or (method == "PUT" and r[0] != 503)):
-                if method == "PUT" and r[0] in (200, 409):
-                    with self._lock:
-                        self.leader_hint = node
-                return r
-            if method == "PUT" and r is None:
-                # Unknown outcome: never re-sent elsewhere; forget the hint so the next
-                # attempt re-discovers the leader (the hinted voter may be dead).
+            if method == "PUT" and r is not None and r[0] in (200, 409):
                 with self._lock:
-                    if self.leader_hint == node:
-                        self.leader_hint = 0
+                    self.leader_hint = node
+                return r
+            if method == "PUT" and (r is None or r[0] != 503):
+                # Unknown outcome: never re-sent elsewhere within this attempt; the next
+                # attempt re-discovers the leader starting PAST this (maybe dead) voter.
+                self._rotate_past(node)
+                return r
+            if method != "PUT" and r is not None and r[0] in (200, 404, 409):
                 return r
             nxt = _as_int(r[1].get("leader")) if r is not None and isinstance(r[1], dict) else 0
             if nxt in ports and nxt not in tried:
@@ -1288,6 +1367,13 @@ class LeaseElector:
             self.leading = False
             self.held_rev = None
             self.stepdowns.append({"at": at, "why": why})
+
+    def fencing_token(self) -> Optional[int]:
+        """The fencing token of a CURRENT holder (its held Lease `mod_rev`), else None."""
+        with self._lock:
+            if self.leading and self.held_rev and self.clock() < self.valid_until:
+                return int(self.held_rev)
+            return None
 
     def stale_renew(self, timeout: float = 10.0) -> Optional[tuple[int, Any]]:
         """The deposed holder re-sends a renew guarded on its last held RV (what a
@@ -1420,6 +1506,96 @@ def verify_lease_fencing(leases: dict[str, list[LeaseElector]], lease_duration: 
             "clock": "single-process CLOCK_MONOTONIC"}
 
 
+@dataclass
+class FencedWrite:
+    """A controller write prepared under a Lease fencing token: `token` is the Lease
+    `mod_rev` the writer held, `if_mod_rev` the protected object's `mod_rev` it read
+    while holding it (0 = absent). Committed as ONE RV-guarded
+    `PUT /kv/<key>?if_mod_rev=<if_mod_rev>`, so a write prepared under a deposed
+    holder's token is rejected (`409`) once the new holder's fenced write landed."""
+
+    lease: str
+    identity: str
+    key: str
+    token: int
+    if_mod_rev: int
+    value: str
+
+
+def _read_definitive(el: LeaseElector, key: str, timeout: float) -> tuple[int, Any]:
+    deadline = time.monotonic() + timeout
+    while True:
+        r = el._send("GET", f"/kv/{key}")
+        if r is not None and r[0] in (200, 404):
+            return r
+        if time.monotonic() >= deadline:
+            raise GateError(f"lease-fencing: no definitive read of {key}: {r}")
+        time.sleep(0.1)
+
+
+def read_fenced_object(el: LeaseElector, key: str, timeout: float = 10.0
+                       ) -> Optional[tuple[str, int, int]]:
+    """`(raw value, mod_rev, stored fencing token)` of the protected object (None when
+    absent); GateError when malformed."""
+    status, body = _read_definitive(el, key, timeout)
+    if status == 404:
+        return None
+    raw = body.get("value") if isinstance(body, dict) else None
+    mod_rev = body.get("mod_rev") if isinstance(body, dict) else None
+    try:
+        rec = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        rec = None
+    token = rec.get("fencing_token") if isinstance(rec, dict) else None
+    check(isinstance(raw, str) and _pos_int(mod_rev) and _pos_int(token),
+          f"lease-fencing: malformed fenced object {key}: {body!r}")
+    return str(raw), int(mod_rev), int(token)
+
+
+def prepare_fenced_write(el: LeaseElector, key: str, payload: str,
+                         timeout: float = 10.0) -> FencedWrite:
+    """Prepares a controller write under `el`'s CURRENT fencing token: refuses when `el`
+    holds no lease or a newer token already wrote the object."""
+    token = el.fencing_token()
+    check(token is not None,
+          f"lease-fencing: {el.identity} holds no {el.name} lease (no fencing token)")
+    cur = read_fenced_object(el, key, timeout)
+    cur_rev, cur_token = (0, 0) if cur is None else (cur[1], cur[2])
+    check(cur_token <= int(token or 0),
+          f"lease-fencing: {el.identity}'s fencing token {token} is older than the "
+          f"token {cur_token} that last wrote {key}")
+    value = json.dumps({"lease": el.name, "holder": el.identity, "fencing_token": token,
+                        "payload": payload, "nonce": secrets.token_hex(8)}, sort_keys=True)
+    return FencedWrite(el.name, el.identity, key, int(token or 0), cur_rev, value)
+
+
+def commit_fenced_write(el: LeaseElector, fw: FencedWrite, timeout: float = 10.0
+                        ) -> tuple[Optional[int], Optional[int]]:
+    """Sends the guarded PUT until definitive: `(200, revision)` or `(409, None)`; on
+    the deadline `(last status or None, None)`. A `409` after an unknown outcome is
+    resolved by reading the object back (the value carries a nonce)."""
+    path = f"/kv/{fw.key}?if_mod_rev={fw.if_mod_rev}"
+    deadline = time.monotonic() + timeout
+    unknown = False
+    while True:
+        r = el._send("PUT", path, fw.value.encode())
+        if r is not None and r[0] == 200:
+            rev = r[1].get("revision") if isinstance(r[1], dict) else None
+            check(_pos_int(rev), f"lease-fencing: malformed fenced-write ack {r[1]!r}")
+            return 200, int(rev)
+        if r is not None and r[0] == 409:
+            if unknown:
+                cur = read_fenced_object(el, fw.key, timeout)
+                if cur is not None and cur[0] == fw.value:
+                    return 200, cur[1]
+            return 409, None
+        if r is None or r[0] != 503:
+            unknown = True
+        if time.monotonic() >= deadline:
+            return (None if r is None else r[0]), None
+        time.sleep(0.1)
+
+
 # ------------------------------------------------------------------------ scenarios
 
 
@@ -1525,6 +1701,11 @@ def _stall_metrics(
         time.sleep(0.02)
     recs = wl.snapshot()
     lat = latencies_between(recs, t0, t1)
+    # The graph criterion is about the FIRST `GATE_MIN_STALL_SECONDS` of the stall: its
+    # p95 is evaluated on its own, so fast writes later in a longer stall can never
+    # dilute a failing two-second p95.
+    t_req = min(t1, t0 + GATE_MIN_STALL_SECONDS)
+    lat_req = latencies_between(recs, t0, t_req)
     acked_in = acked_during(recs, t0, t1, exclude_node=exclude_node)
     p95 = percentile(lat, 95.0)
     base = [r.latency_ms for r in recs if r.started + r.latency_ms / 1000.0 < t0]
@@ -1532,6 +1713,9 @@ def _stall_metrics(
             for r in recs if t0 - 1.0 <= r.started <= t1 + 1.0][:40]
     return {"writes_in_stall_window": len(lat), "writes_acked_during_stall": len(acked_in),
             "p95_ms": round(p95, 2),
+            "required_window_seconds": round(t_req - t0, 3),
+            "writes_in_required_window": len(lat_req),
+            "p95_required_window_ms": round(percentile(lat_req, 95.0), 2),
             "baseline_p50_ms": round(percentile(base, 50.0), 2),
             "baseline_p95_ms": round(percentile(base, 95.0), 2), "baseline_writes": len(base),
             "timeline_near_window": near,
@@ -1543,14 +1727,51 @@ def _stall_metrics(
             "max_ms": round(max(lat) if lat else 0.0, 2), "p95_budget_ms": budget_ms}
 
 
+STALL_PROBE_MAX_TIMEOUT = 0.5
+
+
+def majority_probe_write(wl: Workload, node: int, seq: int, t0: float, resume_at: float
+                         ) -> tuple[Optional[float], int]:
+    """ONE bounded probe write sent DIRECTLY to surviving voter `node` (never through
+    the sequential writer, which may sit up to `put_timeout` on the stopped leader).
+    Returns `(ack_offset, leader_hint)`: `ack_offset` is the ack time relative to `t0`
+    when it was acknowledged strictly before `resume_at` (else None). Every
+    acknowledged probe must converge (`side_acked`); an unknown outcome is recorded as
+    `uncertain`; a `503` is definitely not applied."""
+    key, value = f"{wl.prefix}/stall-probe-{seq:04d}", f"p{seq}"
+    sent = time.monotonic()
+    timeout = max(0.05, min(STALL_PROBE_MAX_TIMEOUT, resume_at - sent))
+    r = wl.call(wl.ports[node], "PUT", f"/kv/{key}", value.encode(), timeout=timeout)
+    done = time.monotonic()
+    if r is not None and r[0] == 200:
+        rev = r[1].get("revision") if isinstance(r[1], dict) else None
+        if not _pos_int(rev):
+            wl.uncertain[key] = value
+            raise GateError(f"leader-stall: malformed probe ack from {node}: {r[1]!r}")
+        wl.add_side_ack(WriteRecord(key, value, int(rev), node, sent,
+                                    (done - sent) * 1000.0, 1))
+        return (round(done - t0, 3) if done < resume_at else None), node
+    if r is None or r[0] != 503:
+        wl.uncertain[key] = value
+    hint = _as_int(r[1].get("leader", 0)) if r is not None and isinstance(r[1], dict) else 0
+    return None, hint
+
+
 def observe_leader_stall(c: Any, wl: Workload, victim: int, t0: float, resume_at: float
                          ) -> tuple[Optional[float], Optional[float]]:
     """Inside the FIXED stall window `[t0, resume_at)` only: seconds until the majority
     agreed on a new leader and until it acknowledged a write (`None` = not within the
-    window). Never waits past `resume_at`."""
-    others = [i for i in VOTER_IDS if i != victim]
+    window). Never waits past `resume_at`.
+
+    The majority ack does not depend on the sequential writer (whose in-flight PUT to
+    the SIGSTOPped leader can block for up to `put_timeout` > the window): bounded probe
+    writes go DIRECTLY to the surviving voters (the agreed new leader once known,
+    following `503` leader hints, rotating otherwise)."""
+    others = [i for i in VOTER_IDS if i != victim and i in wl.ports]
     elected: Optional[float] = None
     first_ack: Optional[float] = None
+    target: Optional[int] = None
+    seq = 0
     while True:
         now = time.monotonic()
         remaining = resume_at - now
@@ -1560,11 +1781,23 @@ def observe_leader_stall(c: Any, wl: Workload, victim: int, t0: float, resume_at
             leader = c.agreed_leader(others, timeout=max(0.05, min(0.5, remaining)))
             if leader and leader != victim and time.monotonic() < resume_at:
                 elected = round(time.monotonic() - t0, 3)
-        if elected is not None and first_ack is None:
-            acks = acked_during(wl.snapshot(), t0, min(time.monotonic(), resume_at),
-                                exclude_node=victim)
+                target = leader
+        if first_ack is None:
+            end = min(time.monotonic(), resume_at)
+            acks = (acked_during(wl.snapshot(), t0, end, exclude_node=victim)
+                    + acked_during(wl.side_snapshot(), t0, end, exclude_node=victim))
             if acks:
                 first_ack = round(min(r.started + r.latency_ms / 1000.0 for r in acks) - t0, 3)
+        if first_ack is None and others and time.monotonic() < resume_at:
+            node = target if target in others else others[seq % len(others)]
+            ack, hint = majority_probe_write(wl, node, seq, t0, resume_at)
+            seq += 1
+            if ack is not None:
+                first_ack = ack
+            elif hint in others:
+                target = hint
+            elif target == node:
+                target = None
         if elected is not None and first_ack is not None:
             break
         time.sleep(max(0.0, min(0.02, resume_at - time.monotonic())))
@@ -1635,9 +1868,8 @@ def _stall(ctx: Ctx, name: str, target: str, how: str) -> tuple[Workload, dict[s
               f"{name}: leadership moved {m['leader_before']} -> {m['leader_after']} "
               f"during a {target} stall")
     if not (how == "sigstop" and target == "leader"):
-        check(m["p95_ms"] <= ctx.args.stall_p95_ms,
-              f"{name}: p95 {m['p95_ms']}ms > {ctx.args.stall_p95_ms}ms during a "
-              f"{ctx.args.stall_seconds}s {target} stall")
+        verify_stall_p95(name, m, float(ctx.args.stall_p95_ms), float(ctx.args.stall_seconds),
+                         target)
     if how == "wal":
         check(bool(m["wal_stalls"]), f"{name}: the stall hook never held a WAL write: {m}")
     m["catchup_seconds"] = round(
@@ -1648,6 +1880,21 @@ def _stall(ctx: Ctx, name: str, target: str, how: str) -> tuple[Workload, dict[s
         check(st is not None and st.get("role") == "follower",
               f"{name}: deposed leader did not step down: {st}")
     return wl, m
+
+
+def verify_stall_p95(name: str, m: dict[str, Any], budget_ms: float,
+                     stall_seconds: float, target: str) -> None:
+    """Both the whole-stall p95 AND the required first-window p95 (the first
+    `GATE_MIN_STALL_SECONDS`, evaluated independently) must stay within budget."""
+    check(m["p95_ms"] <= budget_ms,
+          f"{name}: p95 {m['p95_ms']}ms > {budget_ms}ms during a {stall_seconds}s "
+          f"{target} stall")
+    check(m["writes_in_required_window"] > 0,
+          f"{name}: no write in the required first {m['required_window_seconds']}s "
+          f"stall window")
+    check(m["p95_required_window_ms"] <= budget_ms,
+          f"{name}: p95 {m['p95_required_window_ms']}ms > {budget_ms}ms in the required "
+          f"first {m['required_window_seconds']}s of a {stall_seconds}s {target} stall")
 
 
 def scenario_process_stall(ctx: Ctx) -> dict[str, Any]:
@@ -1771,11 +2018,52 @@ def _fenced_stale_renew(name: str, holder: LeaseElector, record: list[dict[str, 
           f"renew: {cur}")
 
 
+def fenced_controller_write(ctx: Ctx, el: LeaseElector, phase: str,
+                            record: list[dict[str, Any]]) -> tuple[FencedWrite, int]:
+    """A controller write by the CURRENT holder under its fencing token: MUST be
+    accepted. The acknowledged value is required to converge on every voter."""
+    key = FENCED_KEY_PREFIX + el.name
+    fw = prepare_fenced_write(el, key, phase)
+    status, rev = commit_fenced_write(el, fw)
+    record.append({"lease": el.name, "identity": el.identity, "phase": phase,
+                   "kind": "holder", "token": fw.token, "if_mod_rev": fw.if_mod_rev,
+                   "status": status, "revision": rev})
+    check(status == 200 and rev is not None,
+          f"lease-fencing: fenced controller write by holder {el.identity} on {key} "
+          f"(token {fw.token}, if_mod_rev {fw.if_mod_rev}) was not accepted: {status}")
+    ctx.acked_total[key] = fw.value
+    return fw, int(rev or 0)
+
+
+def delayed_stale_fenced_write(el: LeaseElector, delayed: FencedWrite, phase: str,
+                               accepted: tuple[FencedWrite, int],
+                               record: list[dict[str, Any]]) -> None:
+    """The deposed holder's DELAYED controller write (prepared under its old fencing
+    token before it lost the lease) MUST be rejected with `409` and leave the protected
+    object exactly as the new holder's fenced write left it."""
+    status, _ = commit_fenced_write(el, delayed)
+    cur = read_fenced_object(el, delayed.key)
+    new_fw, new_rev = accepted
+    record.append({"lease": el.name, "identity": el.identity, "phase": phase,
+                   "kind": "stale", "token": delayed.token, "if_mod_rev": delayed.if_mod_rev,
+                   "status": status, "new_holder_token": new_fw.token,
+                   "mod_rev_after": None if cur is None else cur[1]})
+    check(status == 409,
+          f"lease-fencing: delayed controller write of deposed {el.identity} on "
+          f"{delayed.key} under stale token {delayed.token} was not fenced with 409: {status}")
+    check(cur is not None and cur[0] == new_fw.value and cur[1] == new_rev,
+          f"lease-fencing: the protected object {delayed.key} changed after the deposed "
+          f"{el.identity}'s fenced write was rejected: {cur}")
+
+
 def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
     """Scheduler / controller-manager Lease leader election on the live HA cluster:
     no overlapping active leases across normal operation, Raft-leader SIGKILL,
     SIGSTOP stall and partition, a stalled holder and a partitioned holder; takeover
-    only after `leaseDurationSeconds`; deposed holders' stale-RV renews fenced (409)."""
+    only after `leaseDurationSeconds`; deposed holders' stale-RV renews fenced (409).
+    After every takeover the NEW holder's fenced controller write (guarded under its
+    Lease fencing token) is accepted and the deposed holder's delayed write, prepared
+    under its old token, is rejected with `409` without touching the protected key."""
     c = ctx.cluster
     a = ctx.args
     lease_s = float(a.lease_duration_seconds)
@@ -1790,6 +2078,7 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
     proof["proved"] = False
     phases: list[dict[str, Any]] = []
     stale: list[dict[str, Any]] = []
+    fenced: list[dict[str, Any]] = []
     partition_unacked = 0
     hold_timeout = lease_s * 3 + float(a.failover_sla_seconds) * 2
     t_base = time.monotonic()
@@ -1860,6 +2149,9 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
             t = time.monotonic()
             holder = holder_of(n)
             contender = next(e for e in els if e is not holder)
+            fenced_controller_write(ctx, holder, f"holder-stall/{n}", fenced)
+            delayed = prepare_fenced_write(holder, FENCED_KEY_PREFIX + n,
+                                           f"holder-stall/{n}/delayed")
             holder.paused.set()
             try:
                 wait_for(lambda: contender.leading, hold_timeout,
@@ -1871,6 +2163,8 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
                      float(a.lease_renew_deadline_seconds) + 4 * float(a.lease_retry_period_seconds)
                      + 5.0, f"lease-fencing: resumed {holder.identity} never stepped down")
             _fenced_stale_renew(n, holder, stale)
+            accepted = fenced_controller_write(ctx, contender, f"holder-stall/{n}", fenced)
+            delayed_stale_fenced_write(holder, delayed, f"holder-stall/{n}", accepted, fenced)
             mark(f"holder-stall/{n}", t, deposed=holder.identity, new_holder=contender.identity)
 
         # A partitioned holder: it reaches only the isolated Raft leader, the contender
@@ -1888,6 +2182,8 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
         wait_for(lambda: holder.leading and (holder.renew_sent_at or 0.0) > t_pin,
                  lease_s * 2, f"lease-fencing: {holder.identity} never renewed {n} via the "
                               f"Raft leader")
+        fenced_controller_write(ctx, holder, "holder-partition", fenced)
+        delayed = prepare_fenced_write(holder, FENCED_KEY_PREFIX + n, "holder-partition/delayed")
         t_iso = time.monotonic()
         c.isolate(leader, True)
         try:
@@ -1907,6 +2203,8 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
         wait_for(lambda: not holder.leading, float(a.lease_renew_deadline_seconds) + 5.0,
                  f"lease-fencing: partitioned {holder.identity} never stepped down")
         _fenced_stale_renew(n, holder, stale)
+        accepted = fenced_controller_write(ctx, contender, "holder-partition", fenced)
+        delayed_stale_fenced_write(holder, delayed, "holder-partition", accepted, fenced)
         mark("holder-partition", t, raft_leader=leader, deposed=holder.identity,
              new_holder=contender.identity, partitioned_holder_unacked_writes=partition_unacked)
     finally:
@@ -1916,7 +2214,7 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
             e.stop()
         result = verify_lease_fencing(leases, lease_s, t_base)
         proof.update(result)
-        proof.update({"phases": phases, "stale_renews": stale,
+        proof.update({"phases": phases, "stale_renews": stale, "fenced_writes": fenced,
                       "renew_deadline_seconds": float(a.lease_renew_deadline_seconds),
                       "retry_period_seconds": float(a.lease_retry_period_seconds),
                       "partitioned_holder_unacked_writes": partition_unacked})
@@ -1927,6 +2225,11 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
               f"lease-fencing: no takeover of {n} was exercised")
     check(len(stale) == len(LEASE_NAMES) + 1 and all(s["status"] == 409 for s in stale),
           f"lease-fencing: stale-RV renews not all fenced: {stale}")
+    stale_fw = [f for f in fenced if f["kind"] == "stale"]
+    new_fw = [f for f in fenced if f["kind"] == "holder"]
+    check(len(stale_fw) == len(LEASE_NAMES) + 1 and all(f["status"] == 409 for f in stale_fw)
+          and len(new_fw) == 2 * len(stale_fw) and all(f["status"] == 200 for f in new_fw),
+          f"lease-fencing: fenced controller writes not proven after every takeover: {fenced}")
     proof["proved"] = True
     return {"phases": [p["phase"] for p in phases],
             "takeovers": {n: len(proof["leases"][n]["takeovers"]) for n in LEASE_NAMES},
@@ -1935,6 +2238,8 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
             "overlapping_active_leases": sum(proof["leases"][n]["overlaps"]
                                              for n in LEASE_NAMES),
             "stale_renew_statuses": [s["status"] for s in stale],
+            "fenced_write_statuses": [f["status"] for f in new_fw],
+            "stale_fenced_write_statuses": [f["status"] for f in stale_fw],
             "partitioned_holder_unacked_writes": partition_unacked}
 
 
@@ -1952,7 +2257,9 @@ SCENARIOS: dict[str, Callable[[Ctx], dict[str, Any]]] = {
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__ and __doc__.splitlines()[0])
+    # No abbreviations: `run.sh` must find `--report-out` / `--bin-dir` verbatim.
+    p = argparse.ArgumentParser(description=__doc__ and __doc__.splitlines()[0],
+                                allow_abbrev=False)
     p.add_argument("--bin-dir", type=pathlib.Path,
                    default=os.environ.get("RK_HA_CHAOS_BIN_DIR"),
                    help=f"directory holding the release {BIN_NAME}")
@@ -1994,17 +2301,55 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return args
 
 
-def verify_global(ctx: Ctx, observer: LeaderObserver) -> dict[str, Any]:
+def final_catchup_problems(c: Any, ctx: Ctx) -> tuple[list[str], dict[int, Any]]:
+    """One poll of the final catch-up condition over EVERY key the suite wrote: the
+    `chaos/` views converged on the acknowledged writes (only uncertain extras), the
+    `leases/` views identical on all voters and holding every elected Lease, and all
+    three voters reporting the same valid revision. Returns `(problems, revisions)`."""
+    problems: list[str] = []
+    chaos = [c.local_items(i, "chaos/") for i in VOTER_IDS]
+    if not converged(chaos, ctx.acked_total, ctx.uncertain()):
+        counts = [None if v is None else len(v) for v in chaos]
+        problems.append(f"chaos/ views not converged on {len(ctx.acked_total)} acknowledged "
+                        f"keys: counts={counts}")
+    leases = [c.local_items(i, LEASE_ROOT_PREFIX) for i in VOTER_IDS]
+    lease_keys = {LEASE_KEY_PREFIX + n
+                  for n in (ctx.lease_proof.get("leases") or {})}
+    if (any(v is None for v in leases) or any(v != leases[0] for v in leases[1:])
+            or not lease_keys <= set(leases[0] or {})):
+        problems.append(f"{LEASE_ROOT_PREFIX} views not identical / missing "
+                        f"{sorted(lease_keys)}: "
+                        f"{[None if v is None else sorted(v) for v in leases]}")
+    statuses = {i: c.status(i) for i in VOTER_IDS}
+    revisions = {i: (s.get("revision") if isinstance(s, dict) else None)
+                 for i, s in statuses.items()}
+    missing = [i for i, s in statuses.items() if not isinstance(s, dict)]
+    if missing:
+        problems.append(f"final /raft/status missing from voters {missing}")
+    bad = {i: r for i, r in revisions.items() if not _pos_int(r)}
+    if bad:
+        problems.append(f"voters reported no valid final revision: {bad}")
+    elif len(set(revisions.values())) != 1:
+        problems.append(f"voters disagree on the revision: {revisions}")
+    return problems, revisions
+
+
+def verify_global(ctx: Ctx, observer: LeaderObserver, timeout: float = 30.0,
+                  poll: float = 0.1) -> dict[str, Any]:
+    """Final verification. Ordinary Raft catch-up (a follower a few entries behind)
+    is waited for -- up to `timeout` -- before declaring the voters diverged."""
     c = ctx.cluster
     check(all(v.alive for v in c.voters.values()), "not every voter is running at the end")
-    seconds = c.wait_converged("chaos/", ctx.acked_total, allowed_extra=ctx.uncertain())
-    statuses = {i: c.status(i) for i in VOTER_IDS}
-    missing = [i for i, s in statuses.items() if not isinstance(s, dict)]
-    check(not missing, f"final /raft/status missing from voters {missing}")
-    revisions = {i: (s or {}).get("revision") for i, s in statuses.items()}
-    bad = {i: r for i, r in revisions.items() if not _pos_int(r)}
-    check(not bad, f"voters reported no valid final revision: {bad}")
-    check(len(set(revisions.values())) == 1, f"voters disagree on the revision: {revisions}")
+    start = time.monotonic()
+    while True:
+        problems, revisions = final_catchup_problems(c, ctx)
+        if not problems:
+            break
+        if time.monotonic() - start >= timeout:
+            raise GateError(f"voters did not catch up within {timeout}s: "
+                            + "; ".join(problems))
+        time.sleep(poll)
+    seconds = time.monotonic() - start
     check(not observer.worker_errors, f"leader observer failed: {observer.worker_errors[:5]}")
     check(observer.samples > 0, "leader observer collected no status samples")
     check(observer.leader_samples > 0 and len(observer.leaders_by_term) > 0,
@@ -2077,6 +2422,8 @@ def gate_eligibility(report: dict[str, Any],
         ex.append("teardown was not clean")
     if report.get("work_dir_removed") is False:
         ex.append("temporary work dir was not removed")
+    if report.get("report_published") is False:
+        ex.append("the report could not be published")
     return (not ex), ex
 
 
@@ -2270,11 +2617,16 @@ def _cleanup(report: dict[str, Any], args: argparse.Namespace, work: Optional[pa
 # ------------------------------------------------------------------ report publication
 
 
-def publish_report(path: pathlib.Path, text: str) -> None:
+def publish_report(path: pathlib.Path, text: str,
+                   commit_gate: Optional[Callable[[], bool]] = None) -> bool:
     """Atomically publishes `text` at `path`: a unique same-directory temp file created
     with `O_CREAT|O_EXCL|O_NOFOLLOW`, fully written and fsynced, then ONE `os.replace`
-    (a symlink at `path` is replaced, never followed). On any error the temp file is
-    removed and `path` is left untouched."""
+    (a symlink at `path` is replaced, never followed) and a directory fsync. On any
+    error the temp file is removed and `path` is left untouched.
+
+    The commit point -- `commit_gate()` (False aborts: temp removed, `path` untouched,
+    returns False), `os.replace`, directory fsync -- runs with SIGTERM/SIGINT blocked,
+    so no signal can land between the last verdict check and the durable rename."""
     path = pathlib.Path(path)
     parent = path.parent
     parent.mkdir(parents=True, exist_ok=True)
@@ -2301,17 +2653,39 @@ def publish_report(path: pathlib.Path, text: str) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(tmp, path)
+        with signals_blocked():
+            if commit_gate is not None and not commit_gate():
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                return False
+            os.replace(tmp, path)
+            tmp = None
+            with contextlib.suppress(OSError):
+                dfd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
         raise
-    with contextlib.suppress(OSError):
-        dfd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+    return True
+
+
+def withdraw_report(path: Optional[pathlib.Path]) -> Optional[str]:
+    """Fail closed: removes whatever is at `path` (a stale PASS must never survive a
+    failed publication). Returns an error string when something is still there."""
+    if path is None:
+        return None
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"could not remove stale {path}: {e}"
+    return None
 
 
 def _report_text(report: dict[str, Any]) -> str:
@@ -2319,7 +2693,7 @@ def _report_text(report: dict[str, Any]) -> str:
 
 
 def report_out_from_argv(argv: list[str]) -> Optional[pathlib.Path]:
-    pre = argparse.ArgumentParser(add_help=False)
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     pre.add_argument("--report-out", type=pathlib.Path, default=None)
     try:
         ns, _ = pre.parse_known_args(argv)
@@ -2328,42 +2702,132 @@ def report_out_from_argv(argv: list[str]) -> Optional[pathlib.Path]:
     return ns.report_out
 
 
+def _publication_failed(report: dict[str, Any], args: Optional[argparse.Namespace],
+                        signals: SignalCoordinator, out: pathlib.Path, err: BaseException
+                        ) -> int:
+    """The final report could not be committed: the verdict becomes FAIL (in the report
+    dict that stdout prints and in the exit code) and any file at `out` is withdrawn."""
+    signals.freeze()
+    report["report_published"] = False
+    report["passed"] = False
+    add_error(report, f"could not publish {out}: {err}")
+    left = withdraw_report(out)
+    if left:
+        add_error(report, left)
+    finalize_verdict(report, args, signals)
+    _stderr(f"[{GATE}] FAIL: could not publish {out}: {err}")
+    return int(report["exit_code"])
+
+
 def publish_final(report: dict[str, Any], args: Optional[argparse.Namespace],
                   signals: SignalCoordinator, out: Optional[pathlib.Path]) -> int:
-    """Finalizes and publishes the verdict; a signal that lands during publication is
-    applied and the report re-published, so the committed report always agrees with
-    the returned exit code."""
+    """Finalizes and COMMITS the verdict at ONE commit point.
+
+    Contract: until the commit point a SIGTERM/SIGINT is applied to the verdict
+    (`128 + signum`) and the report re-finalized; the commit point -- the last
+    pending-signal check, `os.replace` and the directory fsync (or, without
+    `--report-out`, the last check alone) -- runs with the signals blocked and freezes
+    the coordinator, after which signals are ABSORBED (never change the verdict). The
+    report dict is never modified after the commit, so the committed file, the stdout
+    JSON / status line and the returned exit code always agree. A failed publication
+    turns the verdict into FAIL (`_publication_failed`)."""
     while not signals.cleanup:
         try:
             signals.begin_cleanup()
         except SignalInterrupt:
             pass  # recorded as pending; applied below
-    committed = False
     while True:
         seen = signals.pending
         finalize_verdict(report, args, signals)
-        if out is not None:
+
+        def gate() -> bool:
+            if signals.pending != seen:
+                return False  # a signal landed before the commit point: re-finalize
+            signals.freeze()
+            return True
+
+        if out is None:
+            with signals_blocked():
+                committed = gate()
+        else:
             try:
-                publish_report(out, _report_text(report))
+                committed = publish_report(out, _report_text(report), commit_gate=gate)
             except OSError as e:
-                if committed:
-                    # An earlier verdict is on disk but no longer matches: withdraw it.
-                    with contextlib.suppress(OSError):
-                        os.unlink(out)
-                with contextlib.suppress(OSError, ValueError):
-                    print(f"[{GATE}] FAIL: could not publish {out}: {e}", file=sys.stderr,
-                          flush=True)
-                return 128 + int(signals.pending) if signals.pending is not None else 1
-            committed = True
-        if signals.pending == seen:
-            break
-    return int(report["exit_code"])
+                return _publication_failed(report, args, signals, out, e)
+        if committed:
+            return int(report["exit_code"])
+
+
+def _stderr(msg: str) -> None:
+    with contextlib.suppress(OSError, ValueError):
+        print(msg, file=sys.stderr, flush=True)
+
+
+def emit_stdout(text: str) -> None:
+    """Writes the final verdict to stdout; a closed pipe (`BrokenPipeError`) never
+    changes the exit code (stdout is redirected to /dev/null so the interpreter's
+    final flush cannot fail with status 120)."""
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+    except (OSError, ValueError):
+        pass
+
+
+def status_line(report: dict[str, Any]) -> str:
+    if report.get("passed") is True:
+        status = ("PASS" if report.get("counts_for_gate") else
+                  "PASS (diagnostic only, not gate-eligible: "
+                  + "; ".join(report.get("gate_exclusions", [])) + ")")
+    else:
+        status = f"FAIL: {report.get('error')}"
+    return f"[{GATE}] {status}\n"
+
+
+def publish_provisional(args: argparse.Namespace) -> bool:
+    """Replaces any stale `--report-out` with a provisional FAIL before anything runs, so
+    a crash / SIGKILL of the harness can never leave an old PASS behind. Fails CLOSED:
+    when the provisional report cannot be written (e.g. `ENOSPC`), the stale file is
+    removed; False when the run must not start."""
+    out = args.report_out
+    if out is None:
+        return True
+    provisional = new_report(args)
+    provisional.update({"status": "running", "verdict": "fail",
+                        "error": "run in progress (provisional verdict)"})
+    try:
+        publish_report(out, _report_text(provisional))
+        return True
+    except OSError as e:
+        left = withdraw_report(out)
+        _stderr(f"[{GATE}] FAIL: cannot write --report-out {out}: {e}"
+                + (f"; {left}" if left else "; stale report removed"))
+        return False
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    """CLI entry. Exit status, the committed `--report-out` file and the stdout verdict
+    always agree (see `publish_final` for the single commit point)."""
     argv_list = list(sys.argv[1:] if argv is None else argv)
     sig = SignalCoordinator()
+    try:
+        return _main(argv_list, sig)
+    finally:
+        # The CLI (`argv is None`) keeps the absorbing handler until the interpreter
+        # exits once the verdict is committed: a default SIGTERM disposition would kill
+        # the process with a status that contradicts the committed verdict.
+        if not (sig.frozen and argv is None):
+            sig.restore()
+
+
+def _main(argv_list: list[str], sig: SignalCoordinator) -> int:
     args: Optional[argparse.Namespace] = None
+    report: Optional[dict[str, Any]] = None
     try:
         sig.install()
         try:
@@ -2374,42 +2838,28 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if out is not None:
                     rep = new_report(None)
                     add_error(rep, "invalid command-line arguments")
-                    with contextlib.suppress(OSError):
-                        publish_final(rep, None, sig, out)
+                    publish_final(rep, None, sig, out)
             raise
-        if args.report_out is not None:
-            # A provisional FAIL replaces any stale report before anything runs, so a
-            # crash or SIGKILL of the harness can never leave an old PASS behind.
-            provisional = new_report(args)
-            provisional["status"] = "running"
-            try:
-                publish_report(args.report_out, _report_text(provisional))
-            except OSError as e:
-                print(f"[{GATE}] FAIL: cannot write --report-out {args.report_out}: {e}",
-                      file=sys.stderr, flush=True)
-                return 1
+        if not publish_provisional(args):
+            return 1
         report = run_gate(args, sig)
         code = publish_final(report, args, sig, args.report_out)
-        with contextlib.suppress(OSError, ValueError):
-            print(_report_text(report), end="", flush=True)
-            if report.get("passed") is True:
-                status = ("PASS" if report.get("counts_for_gate") else
-                          "PASS (diagnostic only, not gate-eligible: "
-                          + "; ".join(report.get("gate_exclusions", [])) + ")")
-            else:
-                status = f"FAIL: {report.get('error')}"
-            print(f"[{GATE}] {status}", flush=True)
-        return code
     except SignalInterrupt as e:
         # Cancelled before `run_gate` owned anything: still publish the verdict.
         if sig.pending is None:
             sig.pending = e.signum
-        rep = new_report(args)
-        add_error(rep, str(e))
+        report = new_report(args)
+        add_error(report, str(e))
         out = args.report_out if args is not None else report_out_from_argv(argv_list)
-        return publish_final(rep, args, sig, out)
-    finally:
-        sig.restore()
+        code = publish_final(report, args, sig, out)
+    # Post-commit (the absorbing handler is still installed): `report` is frozen and
+    # stdout prints exactly the committed verdict.
+    emit_stdout(_report_text(report))
+    emit_stdout(status_line(report))
+    if sig.absorbed:
+        _stderr(f"[{GATE}] note: {', '.join(signal_name(s) for s in sig.absorbed)} received "
+                f"after the verdict was committed; absorbed (exit {code} stands)")
+    return code
 
 
 def load_tests(loader: Any, standard_tests: Any, pattern: Any) -> Any:
