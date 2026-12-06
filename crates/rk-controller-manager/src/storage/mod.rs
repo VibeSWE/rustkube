@@ -18,6 +18,9 @@
 //!   from scheduled pods, `Node.status.volumesAttached`, safe detach
 //!   (`volumesInUse`, 6-minute unhealthy-node force detach, out-of-service
 //!   taint) and CSINode `allocatable.count` limits.
+//! * [`volume_controllers::start_volume_controllers`]: the binder and the
+//!   attach-detach controller started on their own informer factory under
+//!   a dedicated identity.
 //!
 //! Every controller is stateless across restarts (desired and actual state
 //! are rebuilt from live informer caches), and every write carries the
@@ -27,6 +30,7 @@ pub mod attach_detach;
 pub mod protection;
 pub mod pv_controller;
 pub mod vac_protection;
+pub mod volume_controllers;
 
 use rk_api_core::{Node, PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
@@ -40,6 +44,9 @@ pub use attach_detach::{
 pub use protection::{PvProtectionController, PvcProtectionController};
 pub use pv_controller::{PENDING_CLAIM_RESYNC, PersistentVolumeController, PvKey};
 pub use vac_protection::{VAC_PROTECTION_FINALIZER, VacProtectionController};
+pub use volume_controllers::{
+    VolumeControllersConfig, VolumeControllersHandle, start_volume_controllers,
+};
 
 pub(crate) type PvObj = Kube<PersistentVolume>;
 pub(crate) type PvcObj = Kube<PersistentVolumeClaim>;

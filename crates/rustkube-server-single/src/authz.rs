@@ -236,7 +236,7 @@ pub const MIGRATION_V6_CONTROLLER_IDENTITIES: &[u8] = b"v6-controller-identities
 /// ([`storage_protection_cluster_role`]) once. The ordered table of all
 /// migrations is [`crate::rbac_migration::MIGRATIONS`].
 pub const MIGRATION_V7_STORAGE_PROTECTION: &[u8] = b"v7-storage-protection";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V7_STORAGE_PROTECTION`], an **exact** v5 controller-manager
 /// `ClusterRole` ([`crate::rbac_migration::controller_manager_rules_v5`]) was
 /// upgraded in place to the role that also covers the DaemonSet,
@@ -247,6 +247,15 @@ pub const MIGRATION_V7_STORAGE_PROTECTION: &[u8] = b"v7-storage-protection";
 /// subresources, and `get` on `*/scale`). Administrator deletions and
 /// customisations are preserved, as before.
 pub const MIGRATION_V8_WORKLOAD_CONTROLLERS: &[u8] = b"v8-workload-controllers";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V8_WORKLOAD_CONTROLLERS`], the PV / PVC binder and the CSI
+/// attach-detach controller ([`crate::volume_controllers`]) were granted
+/// their own narrowly scoped, revocable role
+/// ([`volume_controllers_cluster_role`]) once — the V7 pattern: a separate
+/// identity, so the shared `system:rk-controller-manager` role is never
+/// patched for them. Administrator deletions and customisations are
+/// preserved, as before.
+pub const MIGRATION_V9_VOLUME_CONTROLLERS: &[u8] = b"v9-volume-controllers";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -409,6 +418,9 @@ pub const ROLE_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-control
 /// `ClusterRole` (and binding) of
 /// [`crate::storage_protection::STORAGE_PROTECTION_USER`].
 pub const ROLE_STORAGE_PROTECTION: &str = crate::storage_protection::STORAGE_PROTECTION_USER;
+/// `ClusterRole` (and binding) of
+/// [`crate::volume_controllers::VOLUME_CONTROLLERS_USER`].
+pub const ROLE_VOLUME_CONTROLLERS: &str = crate::volume_controllers::VOLUME_CONTROLLERS_USER;
 
 /// `CN` of the unprivileged client certificate the API server presents to kubelets
 /// (upstream kubeadm `certlist.go:320`, never in `system:masters`).
@@ -1108,6 +1120,67 @@ pub fn storage_protection_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(
         ROLE_STORAGE_PROTECTION,
         crate::storage_protection::STORAGE_PROTECTION_USER,
+    )
+}
+
+/// Narrowly scoped, revocable `ClusterRole` of the in-process PV / PVC
+/// binder and CSI attach-detach controller
+/// ([`crate::volume_controllers::VOLUME_CONTROLLERS_USER`]): exactly what
+/// the two controllers read and write, the shape of upstream's
+/// `persistent-volume-binder` / `attachdetach-controller` roles narrowed to
+/// what this server runs (no provisioning, recycling, events or secrets).
+///
+/// * PVs / PVCs: `get`, `list`, `watch`, `update` (bind, `claimRef`,
+///   annotations); their `status`: `update` (phases).
+/// * Pods, Nodes: `get`, `list`, `watch`; `nodes/status`: `patch`, `update`
+///   (`volumesAttached`).
+/// * `storage.k8s.io` StorageClasses, CSIDrivers, CSINodes: read-only;
+///   VolumeAttachments: read, `create`, `delete` (never `update`: the
+///   external attacher owns the status).
+///
+/// Nothing the storage-protection controllers' own role
+/// ([`storage_protection_cluster_role`]) holds for its finalizers
+/// (VolumeAttributesClasses, events) is granted here.
+#[must_use]
+pub fn volume_controllers_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_VOLUME_CONTROLLERS),
+        rules: Some(vec![
+            wildcard_rule(
+                &["get", "list", "update", "watch"],
+                &[""],
+                &["persistentvolumeclaims", "persistentvolumes"],
+            ),
+            wildcard_rule(
+                &["update"],
+                &[""],
+                &["persistentvolumeclaims/status", "persistentvolumes/status"],
+            ),
+            wildcard_rule(&["get", "list", "watch"], &[""], &["nodes", "pods"]),
+            wildcard_rule(&["patch", "update"], &[""], &["nodes/status"]),
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &["storage.k8s.io"],
+                &["csidrivers", "csinodes", "storageclasses"],
+            ),
+            wildcard_rule(
+                &["create", "delete", "get", "list", "watch"],
+                &["storage.k8s.io"],
+                &["volumeattachments"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`volume_controllers_cluster_role`] to
+/// [`crate::volume_controllers::VOLUME_CONTROLLERS_USER`].
+#[must_use]
+pub fn volume_controllers_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        ROLE_VOLUME_CONTROLLERS,
+        crate::volume_controllers::VOLUME_CONTROLLERS_USER,
     )
 }
 

@@ -59,6 +59,7 @@ mod proxy_owner;
 pub mod rbac_migration;
 pub mod server;
 pub mod storage_protection;
+pub mod volume_controllers;
 
 pub use audit::{
     AuditAccessReview, AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer,

@@ -62,13 +62,14 @@ use rk_raft_store::RaftStore;
 use crate::authz::{
     MIGRATION_V3_CONTROLLER_MANAGER, MIGRATION_V4_CONTROLLER_MANAGER,
     MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_IDENTITIES,
-    MIGRATION_V7_STORAGE_PROTECTION, MIGRATION_V8_WORKLOAD_CONTROLLERS, ROLE_CONTROLLER_MANAGER,
-    controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, garbage_collector_cluster_role,
-    garbage_collector_cluster_role_binding, namespace_controller_cluster_role,
-    namespace_controller_cluster_role_binding, read_rbac_migration_marker,
-    storage_protection_cluster_role, storage_protection_cluster_role_binding,
-    write_rbac_migration_marker,
+    MIGRATION_V7_STORAGE_PROTECTION, MIGRATION_V8_WORKLOAD_CONTROLLERS,
+    MIGRATION_V9_VOLUME_CONTROLLERS, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+    controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
+    garbage_collector_cluster_role, garbage_collector_cluster_role_binding,
+    namespace_controller_cluster_role, namespace_controller_cluster_role_binding,
+    read_rbac_migration_marker, storage_protection_cluster_role,
+    storage_protection_cluster_role_binding, volume_controllers_cluster_role,
+    volume_controllers_cluster_role_binding, write_rbac_migration_marker,
 };
 use crate::bootstrap::{ClusterRoleBindingObj, ClusterRoleObj};
 use crate::error::{ServerError, err_bootstrap};
@@ -179,6 +180,17 @@ pub const MIGRATIONS: &[Row] = &[
             role: ROLE_CONTROLLER_MANAGER,
             from: controller_manager_rules_v5,
             to: controller_manager_rules_v8,
+        }],
+    },
+    // The PV / PVC binder and the CSI attach-detach controller run in the
+    // server under their own identity: a separate, narrowly scoped,
+    // revocable grant (the V7 pattern) — the controller-manager role is not
+    // patched.
+    Row {
+        marker: MIGRATION_V9_VOLUME_CONTROLLERS,
+        steps: &[Step::Grant {
+            role: volume_controllers_cluster_role,
+            binding: volume_controllers_cluster_role_binding,
         }],
     },
 ];
@@ -663,9 +675,14 @@ mod tests {
                 b"v6-controller-identities",
                 b"v7-storage-protection",
                 b"v8-workload-controllers",
+                b"v9-volume-controllers",
             ]
         );
-        assert_eq!(latest_marker(), b"v8-workload-controllers");
+        assert_eq!(latest_marker(), b"v9-volume-controllers");
+        assert_eq!(
+            position(Some(b"v8-workload-controllers")),
+            Position::Next(MIGRATIONS.len() - 1)
+        );
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
         assert_eq!(position(Some(b"v5-controller-manager")), Position::Next(3));
@@ -673,7 +690,13 @@ mod tests {
             position(Some(latest_marker())),
             Position::Next(MIGRATIONS.len())
         );
-        assert_eq!(position(Some(b"v9-from-the-future")), Position::Unknown);
+        assert_eq!(position(Some(b"v10-from-the-future")), Position::Unknown);
+        // The rejected rk-csi-local draft marker (a controller-manager role
+        // patch) was never shipped: unknown, so nothing runs over it.
+        assert_eq!(
+            position(Some(b"v5-controller-manager-storage")),
+            Position::Unknown
+        );
         assert_eq!(position(Some(b"")), Position::Unknown);
 
         let mut last: std::collections::BTreeMap<&str, Vec<PolicyRule>> =
@@ -696,6 +719,106 @@ mod tests {
              from the frozen v8 rules to a new frozen literal"
         );
         assert_eq!(last.len(), 1);
+    }
+
+    /// V9 is a pure `Grant` of the volume controllers' OWN role (the V7
+    /// pattern): it never touches the controller-manager role, never
+    /// overlaps the storage-protection role's resources it does not need,
+    /// and holds no wildcard, `escalate`/`bind`, secrets or events grant.
+    #[test]
+    fn v9_grants_only_the_volume_controllers_own_role() {
+        use crate::authz::{
+            ROLE_VOLUME_CONTROLLERS, storage_protection_cluster_role,
+            volume_controllers_cluster_role,
+        };
+        let row = MIGRATIONS.last().unwrap();
+        assert_eq!(row.marker, MIGRATION_V9_VOLUME_CONTROLLERS);
+        assert_eq!(row.steps.len(), 1);
+        let Some(Step::Grant { role, binding }) = row.steps.first().copied() else {
+            panic!("V9 must be a single Grant step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_VOLUME_CONTROLLERS);
+        assert_ne!(role.metadata.name, ROLE_CONTROLLER_MANAGER);
+        assert_eq!(binding.role_ref.name, ROLE_VOLUME_CONTROLLERS);
+        assert_eq!(binding.subjects.len(), 1);
+        assert_eq!(
+            binding.subjects.first().map(|s| s.name.as_str()),
+            Some(crate::volume_controllers::VOLUME_CONTROLLERS_USER)
+        );
+        assert!(role.aggregation_rule.is_none());
+        let rules = volume_controllers_cluster_role().rules.unwrap();
+        let allows = |verb: &str, group: &str, res: &str| {
+            rules.iter().any(|r| {
+                r.verbs.iter().flatten().any(|v| v == verb)
+                    && r.api_groups.iter().any(|g| g == group)
+                    && r.resources.iter().any(|x| x == res)
+            })
+        };
+        for rule in &rules {
+            assert!(!rule.api_groups.iter().any(|g| g == "*"), "{rule:?}");
+            assert!(!rule.resources.iter().any(|r| r.contains('*')), "{rule:?}");
+            for v in rule.verbs.iter().flatten() {
+                assert!(
+                    !matches!(v.as_str(), "*" | "escalate" | "bind" | "impersonate"),
+                    "{rule:?}"
+                );
+            }
+            for r in &rule.resources {
+                assert!(
+                    !matches!(
+                        r.as_str(),
+                        "secrets" | "events" | "volumeattributesclasses" | "configmaps"
+                    ),
+                    "{rule:?}"
+                );
+            }
+        }
+        // PV binder.
+        for res in ["persistentvolumes", "persistentvolumeclaims"] {
+            for verb in ["get", "list", "watch", "update"] {
+                assert!(allows(verb, "", res), "{verb} {res}");
+            }
+            for verb in ["create", "delete", "patch", "deletecollection"] {
+                assert!(!allows(verb, "", res), "unexpected {verb} {res}");
+            }
+            assert!(allows("update", "", &format!("{res}/status")));
+        }
+        for verb in ["get", "list", "watch"] {
+            assert!(allows(verb, "storage.k8s.io", "storageclasses"));
+        }
+        // Attach-detach.
+        for verb in ["create", "delete", "get", "list", "watch"] {
+            assert!(
+                allows(verb, "storage.k8s.io", "volumeattachments"),
+                "{verb}"
+            );
+        }
+        for verb in ["update", "patch", "deletecollection"] {
+            assert!(
+                !allows(verb, "storage.k8s.io", "volumeattachments"),
+                "{verb}"
+            );
+        }
+        for res in ["csidrivers", "csinodes", "storageclasses"] {
+            for verb in ["create", "update", "patch", "delete"] {
+                assert!(!allows(verb, "storage.k8s.io", res), "{verb} {res}");
+            }
+        }
+        assert!(allows("patch", "", "nodes/status"));
+        assert!(!allows("update", "", "nodes"));
+        assert!(!allows("delete", "", "pods"));
+        // Nothing V7 grants for the protection finalizers is duplicated.
+        let v7 = storage_protection_cluster_role().rules.unwrap();
+        assert!(
+            v7.iter()
+                .all(|r| !r.resources.iter().any(|x| x == "volumeattachments"))
+        );
+        // The controller-manager default is untouched by V9.
+        assert_eq!(
+            controller_manager_cluster_role().rules,
+            Some(controller_manager_rules_v8())
+        );
     }
 
     /// The frozen literals are what the old servers derived: v4 is v5
