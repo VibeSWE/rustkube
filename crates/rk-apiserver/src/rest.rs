@@ -744,21 +744,29 @@ struct ErasedWatch<K, W> {
 }
 
 /// Lifetime of a watch stream from its `timeoutSeconds` (upstream
-/// `handlers/get.go:272-281`): a positive value is used as is; unset or `0`
-/// is the server default `minRequestTimeout * (1 + rand)`, a random value
-/// in `[30m, 60m)` with [`crate::server::DEFAULT_WATCH_TIMEOUT`] as
-/// `minRequestTimeout` (`jitter / 2^64` is the random fraction); a negative
-/// value is an already-expired `context.WithTimeout`, so the stream ends at
-/// once.
+/// `handlers/get.go:272-281`): upstream multiplies signed `int64` seconds by
+/// `1e9` (`time.Duration(*opts.TimeoutSeconds) * time.Second`), where signed
+/// 64-bit overflow wraps two's-complement (`9223372037` wraps negative and
+/// expires immediately; `-9223372037` wraps positive). When the resulting
+/// duration is `0` (unset, `0`, or a wrapping multiple of `2^64` ns), it uses
+/// `minRequestTimeout * (1 + rand)` in `[30m, 60m)` with
+/// [`crate::server::DEFAULT_WATCH_TIMEOUT`] as `minRequestTimeout` (`jitter /
+/// 2^64` is the random fraction); when negative, `context.WithTimeout` is
+/// already expired (`Duration::ZERO`).
+///
+/// Note: upstream's configurable `--min-request-timeout` flag is out of scope
+/// here; RustKube uses the upstream default 1800 s.
 pub(crate) fn watch_timeout(timeout_seconds: Option<i64>, jitter: u64) -> Duration {
-    match timeout_seconds {
-        Some(s) if s > 0 => Duration::from_secs(s.unsigned_abs()),
-        Some(s) if s < 0 => Duration::ZERO,
-        _ => {
-            let min = crate::server::DEFAULT_WATCH_TIMEOUT;
-            let extra = (min.as_nanos() * u128::from(jitter)) >> 64;
-            min + Duration::from_nanos(u64::try_from(extra).unwrap_or(0))
-        }
+    const NANOS_PER_SEC: i64 = 1_000_000_000;
+    let nanos = timeout_seconds.map_or(0_i64, |s| s.wrapping_mul(NANOS_PER_SEC));
+    if nanos > 0 {
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(0))
+    } else if nanos < 0 {
+        Duration::ZERO
+    } else {
+        let min = crate::server::DEFAULT_WATCH_TIMEOUT;
+        let extra = (min.as_nanos() * u128::from(jitter)) >> 64;
+        min + Duration::from_nanos(u64::try_from(extra).unwrap_or(0))
     }
 }
 
@@ -780,12 +788,22 @@ mod watch_timeout_tests {
             );
         }
         assert_eq!(watch_timeout(Some(-1), 7), Duration::ZERO);
-        assert_eq!(watch_timeout(Some(i64::MIN), 7), Duration::ZERO);
         assert_eq!(watch_timeout(Some(1), 7), Duration::from_secs(1));
+        // Upstream `get.go:274`: `time.Duration(s) * time.Second` wraps int64.
         assert_eq!(
-            watch_timeout(Some(i64::MAX), 7),
-            Duration::from_secs(i64::MAX.unsigned_abs())
+            watch_timeout(Some(9_223_372_036), 7),
+            Duration::from_secs(9_223_372_036)
         );
+        assert_eq!(watch_timeout(Some(9_223_372_037), 7), Duration::ZERO);
+        assert_eq!(
+            watch_timeout(Some(-9_223_372_037), 7),
+            Duration::from_nanos(
+                u64::try_from((-9_223_372_037_i64).wrapping_mul(1_000_000_000)).unwrap_or(0)
+            )
+        );
+        assert_eq!(watch_timeout(Some(i64::MAX), 7), Duration::ZERO);
+        // `i64::MIN * 1e9 == 0` mod 2^64, hitting the `timeout == 0` default.
+        assert_eq!(watch_timeout(Some(i64::MIN), 0), min);
     }
 }
 
@@ -1832,7 +1850,7 @@ where
     /// Validates negotiated `Table` query options (e.g. `includeObject`)
     /// **before** any storage read or write occurs, so invalid `Table` query
     /// parameters never mutate storage.
-    fn validate_table_opts(c: &Call<'_, '_>, n: Negotiated) -> ApiResult<()> {
+    pub(crate) fn validate_table_opts(c: &Call<'_, '_>, n: Negotiated) -> ApiResult<()> {
         if n.target == Target::Table {
             c.q()
                 .table_include_object()

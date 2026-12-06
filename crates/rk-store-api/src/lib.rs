@@ -226,6 +226,13 @@ pub enum WriteOp {
 /// single-key [`TxnRequest`].
 pub const CHECK_IN_TXN: &str = "WriteOp::Check is only valid inside batch_txn";
 
+/// [`StoreError::Transient`] message of a watch cursor terminated because its
+/// bounded live queue overflowed while its resume revision is still retained
+/// in history (upstream `cache_watcher.go:186`: close the watcher instead of
+/// synthesizing a stale-history `410` so the client reconnects from its last
+/// delivered RV without relisting).
+pub const WATCH_OVERFLOWED: &str = "watch closed: slow consumer overflow";
+
 impl WriteOp {
     /// Whether this op is a compare-only [`WriteOp::Check`].
     #[inline]

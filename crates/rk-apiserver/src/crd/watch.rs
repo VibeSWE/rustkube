@@ -379,6 +379,9 @@ pub(crate) struct CrWatch<W> {
     pending_error: Option<Box<Status>>,
     last_rev: Revision,
     min_rev: Revision,
+    /// `true` while an atomic multi-object live revision is only partially
+    /// consumed (`WatchCursor::rev_has_more()`).
+    rev_open: bool,
     target: WatchTarget,
     /// `Table` "now" source, sampled per event.
     clock: Arc<dyn Clock>,
@@ -386,13 +389,20 @@ pub(crate) struct CrWatch<W> {
     table_headers_sent: bool,
     /// The store's watch fan-out watermark, sampled per progress bookmark.
     progress: ProgressFn,
-    /// A periodic bookmark at this watermark, emitted once the cursor has
-    /// drained ([`crate::watch::KindWatch::progress_bookmark_at`]).
+    /// A periodic bookmark at this watermark, emitted in order once every
+    /// event `<= watermark` (including in-flight conversions and open
+    /// multi-object revisions) has been consumed
+    /// ([`crate::watch::KindWatch::progress_bookmark_at`]).
     progress_due: Option<Revision>,
+    /// Cursor event popped ahead of a due progress bookmark (`ev.rev() >
+    /// watermark`), held until the bookmark is emitted in order behind all
+    /// lower-RV events (`cacher.go:1004`).
+    staged: Option<(WatchEvent, bool)>,
     /// An event of a `strategy: Webhook` CRD waiting for its conversion
     /// webhook call (driven by `poll_out`, on the watch's own task;
-    /// dropping the watch cancels it): the event, the round and the call.
-    converting: Option<(WatchEvent, usize, Resolving)>,
+    /// dropping the watch cancels it): the event, its `rev_has_more()` flag,
+    /// the round and the call.
+    converting: Option<(WatchEvent, bool, usize, Resolving)>,
 }
 
 struct CrWatchOpener<S> {
@@ -421,22 +431,25 @@ impl<W: WatchCursor> CrWatch<W> {
     /// conversion context; when it needs conversions the event is parked in
     /// [`Self::converting`] until the webhook answered (`None` meanwhile).
     ///
-    /// A parked event is NOT delivered: `last_rev` stays at the last
-    /// delivered event (the run's advance is rolled back), so no progress
+    /// A parked event is NOT delivered: `last_rev` and `rev_open` stay at the
+    /// last delivered state (the run's advance is rolled back), so no progress
     /// bookmark ever claims a revision whose event the client has not
-    /// received; it advances only when the converted event is emitted.
+    /// received; they advance only when the converted event is emitted.
     fn map_converted(
         &mut self,
         ev: WatchEvent,
+        more: bool,
         cache: ConversionCache,
         round: usize,
     ) -> Option<Item> {
         let delivered = self.last_rev;
-        let (item, cache, misses) = run_sync(cache, || self.map_event(ev.clone()));
+        let was_open = self.rev_open;
+        let (item, cache, misses) = run_sync(cache, || self.map_event(ev.clone(), more));
         if misses.is_empty() {
             return item;
         }
         self.last_rev = delivered;
+        self.rev_open = was_open;
         if round >= MAX_ROUNDS {
             self.cursor = None;
             let e = ApiError::internal(
@@ -444,7 +457,7 @@ impl<W: WatchCursor> CrWatch<W> {
             );
             return Some(Item::Error(Box::new(e.into_status())));
         }
-        self.converting = Some((ev, round, resolve_owned(cache, misses)));
+        self.converting = Some((ev, more, round, resolve_owned(cache, misses)));
         None
     }
 
@@ -489,18 +502,23 @@ impl<W: WatchCursor> CrWatch<W> {
         }
     }
 
-    fn map_event(&mut self, ev: WatchEvent) -> Option<Item> {
+    fn above_floor(&self, rev: Revision) -> bool {
+        rev > self.min_rev
+    }
+
+    fn map_event(&mut self, ev: WatchEvent, more: bool) -> Option<Item> {
         let rev = ev.rev();
         if let WatchEvent::Bookmark {
             rev,
             initial_events_end,
         } = ev
         {
-            if !initial_events_end && rev < self.min_rev {
+            if !initial_events_end && !self.above_floor(rev) {
                 return None;
             }
             let show = if initial_events_end {
                 self.initial_done = true;
+                self.rev_open = false;
                 !self.hide_initial_end
             } else {
                 self.allow_bookmarks && self.initial_done
@@ -514,7 +532,10 @@ impl<W: WatchCursor> CrWatch<W> {
             });
         }
         if self.initial_done && rev <= self.min_rev {
-            self.last_rev = self.last_rev.max(rev);
+            self.rev_open = more;
+            if !more {
+                self.last_rev = self.last_rev.max(rev);
+            }
             return None;
         }
         let item = match ev {
@@ -524,7 +545,10 @@ impl<W: WatchCursor> CrWatch<W> {
             WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev),
         };
         if self.initial_done {
-            self.last_rev = self.last_rev.max(rev);
+            self.rev_open = more;
+            if !more {
+                self.last_rev = self.last_rev.max(rev);
+            }
         }
         item
     }
@@ -568,8 +592,12 @@ impl<W: WatchCursor> CrWatch<W> {
                     no_headers: core::mem::replace(&mut self.table_headers_sent, true),
                     now_unix: self.clock.now().unix_seconds(),
                 };
+                // Upstream `apiextensions-apiserver` `tableconvertor.go:97-99`
+                // sets `table.ResourceVersion = m.GetResourceVersion()` on
+                // single-object Table conversions (both bookmarks and ordinary
+                // watch events).
                 let meta = TableListMeta {
-                    resource_version: if bookmark { rv.clone() } else { String::new() },
+                    resource_version: rv.clone(),
                     ..TableListMeta::default()
                 };
                 serde_json::to_vec(&rk_crd::table::table(
@@ -638,21 +666,107 @@ fn error_out(e: &ApiError) -> WatchOut {
 }
 
 impl<W: WatchCursor> CrWatch<W> {
-    /// The custom resource cursor is drained: every event `<=` a deferred
-    /// bookmark's watermark was consumed, so emit it.
-    fn drained(&mut self) -> Poll<Option<WatchOut>> {
-        let Some(watermark) = self.progress_due.take() else {
-            return Poll::Pending;
-        };
-        if !(self.allow_bookmarks && self.initial_done) || self.converting.is_some() {
+    fn emit_due_bookmark(&mut self, watermark: Revision) -> Poll<Option<WatchOut>> {
+        if !(self.allow_bookmarks && self.initial_done)
+            || self.rev_open
+            || self.converting.is_some()
+            || self.wait_fresh.is_some()
+            || self.cursor.as_ref().is_some_and(WatchCursor::is_closed)
+        {
             return Poll::Pending;
         }
+        self.progress_due = None;
         self.last_rev = self.last_rev.max(watermark);
-        if self.last_rev < self.min_rev || self.wait_fresh.is_some() {
+        if !self.above_floor(self.last_rev) {
             return Poll::Pending;
         }
         let rev = self.last_rev;
         Poll::Ready(Some(self.encode(Item::Bookmark { rev, end: false })))
+    }
+
+    /// The custom resource cursor is drained: every event `<=` a deferred
+    /// bookmark's watermark was consumed (and no multi-object revision or
+    /// conversion is open), so emit it.
+    fn drained(&mut self) -> Poll<Option<WatchOut>> {
+        if !self.initial_done || self.rev_open || self.converting.is_some() {
+            return Poll::Pending;
+        }
+        let Some(watermark) = self.progress_due else {
+            return Poll::Pending;
+        };
+        self.emit_due_bookmark(watermark)
+    }
+}
+
+enum CrCursorStep {
+    Event(WatchEvent, bool),
+    Emit(WatchOut),
+    Closed,
+    Pending,
+}
+
+impl<W: WatchCursor> CrWatch<W> {
+    /// Pulls the next custom-resource cursor event, emitting a due bookmark in
+    /// order ahead of events with `rev > watermark` (upstream `cacher.go:1004`).
+    fn poll_cursor_step(&mut self, cx: &mut Context<'_>) -> CrCursorStep {
+        let Some(cursor) = self.cursor.as_mut() else {
+            return CrCursorStep::Closed;
+        };
+        if let Some(watermark) = self.progress_due {
+            if self.initial_done
+                && !self.rev_open
+                && self.last_rev >= watermark
+                && !cursor.is_closed()
+            {
+                return match self.emit_due_bookmark(watermark) {
+                    Poll::Ready(Some(bm)) => CrCursorStep::Emit(bm),
+                    _ => CrCursorStep::Pending,
+                };
+            }
+        }
+        if let Some((ev, more)) = self.staged.take() {
+            return CrCursorStep::Event(ev, more);
+        }
+        match cursor.poll_event(cx) {
+            Poll::Pending => match self.drained() {
+                Poll::Ready(Some(bm)) => CrCursorStep::Emit(bm),
+                _ => CrCursorStep::Pending,
+            },
+            Poll::Ready(Err(StoreError::Transient(why)))
+                if why == rk_store_api::WATCH_OVERFLOWED =>
+            {
+                self.cursor = None;
+                self.staged = None;
+                CrCursorStep::Closed
+            }
+            Poll::Ready(Err(e)) => {
+                self.pending_error = Some(error_status(&e));
+                CrCursorStep::Pending
+            }
+            Poll::Ready(Ok(ev)) => {
+                let more = cursor.rev_has_more();
+                if self.initial_done && !self.rev_open {
+                    if let Some(watermark) = self.progress_due {
+                        if !matches!(
+                            ev,
+                            WatchEvent::Bookmark {
+                                initial_events_end: true,
+                                ..
+                            }
+                        ) && ev.rev() > watermark
+                            && !cursor.is_closed()
+                        {
+                            self.staged = Some((ev, more));
+                            return match self.emit_due_bookmark(watermark) {
+                                Poll::Ready(Some(bm)) => CrCursorStep::Emit(bm),
+                                _ => CrCursorStep::Pending,
+                            };
+                        }
+                    }
+                }
+                CrCursorStep::Event(ev, more)
+            }
+        }
     }
 }
 
@@ -662,17 +776,18 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
             if let Some(e) = self.pending_error.take() {
                 self.cursor = None;
                 self.wait_fresh = None;
+                self.staged = None;
                 return Poll::Ready(Some(self.encode(Item::Error(e))));
             }
-            if let Some((_, _, call)) = self.converting.as_mut() {
+            if let Some((_, _, _, call)) = self.converting.as_mut() {
                 let Poll::Ready(done) = call.as_mut().poll(cx) else {
                     return Poll::Pending;
                 };
-                let Some((ev, round, _)) = self.converting.take() else {
+                let Some((ev, more, round, _)) = self.converting.take() else {
                     continue;
                 };
                 let item = match done {
-                    Ok(cache) => self.map_converted(ev, cache, round + 1),
+                    Ok(cache) => self.map_converted(ev, more, cache, round + 1),
                     Err(e) => {
                         self.cursor = None;
                         Some(Item::Error(Box::new(e.into_status())))
@@ -686,11 +801,6 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
             if self.cursor.is_some() || self.wait_fresh.is_some() {
                 match self.binding.poll_state(cx) {
                     Bound::Serving => {}
-                    // Re-reading the CRD after an overflow: no custom
-                    // resource event is delivered until it is confirmed,
-                    // but still poll any active `WaitFresh` deadline so a
-                    // stalled binding read never extends the 3s freshness
-                    // timeout to the 5s recovery window.
                     Bound::Recovering => {
                         if let Some(wait) = self.wait_fresh.as_mut() {
                             if let Poll::Ready(status) = wait.poll_deadline(cx) {
@@ -701,19 +811,17 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
                         }
                         return Poll::Pending;
                     }
-                    // The serving CRD is gone / recreated / unserved this
-                    // version: end the stream (clients re-list and
-                    // re-watch).
                     Bound::Ended => {
                         self.cursor = None;
                         self.wait_fresh = None;
+                        self.staged = None;
                     }
-                    // The store kept failing: report it, then end.
                     Bound::Failed => {
                         self.pending_error = self.binding.failure.take();
                         if self.pending_error.is_none() {
                             self.cursor = None;
                             self.wait_fresh = None;
+                            self.staged = None;
                         }
                         continue;
                     }
@@ -726,9 +834,7 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
                         self.wait_fresh = None;
                         self.cursor = Some(c);
                     }
-                    Poll::Ready(Ok(WatchListOpened::Dual(_))) => {
-                        self.wait_fresh = None;
-                    }
+                    Poll::Ready(Ok(WatchListOpened::Dual(_))) => self.wait_fresh = None,
                     Poll::Ready(Err(status)) => {
                         self.wait_fresh = None;
                         self.pending_error = Some(status);
@@ -736,17 +842,16 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
                 }
                 continue;
             }
-            let Some(cursor) = self.cursor.as_mut() else {
-                return Poll::Ready(None);
-            };
-            match cursor.poll_event(cx) {
-                Poll::Pending => return self.drained(),
-                Poll::Ready(Err(e)) => self.pending_error = Some(error_status(&e)),
-                Poll::Ready(Ok(ev)) => {
+            match self.poll_cursor_step(cx) {
+                CrCursorStep::Pending if self.pending_error.is_some() => continue,
+                CrCursorStep::Pending => return Poll::Pending,
+                CrCursorStep::Closed => return Poll::Ready(None),
+                CrCursorStep::Emit(bm) => return Poll::Ready(Some(bm)),
+                CrCursorStep::Event(ev, more) => {
                     let item = if self.r.crd.conversion.is_some() {
-                        self.map_converted(ev, ConversionCache::default(), 0)
+                        self.map_converted(ev, more, ConversionCache::default(), 0)
                     } else {
-                        self.map_event(ev)
+                        self.map_event(ev, more)
                     };
                     if let Some(item) = item {
                         return Poll::Ready(Some(self.encode(item)));
@@ -760,33 +865,33 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
         if !(self.allow_bookmarks && self.initial_done)
             || self.cursor.is_none()
             || self.wait_fresh.is_some()
+            || self.pending_error.is_some()
+            || self.cursor.as_ref().is_some_and(WatchCursor::is_closed)
         {
             return None;
         }
-        // `last_rev` never advances for an event still parked for
-        // conversion ([`Self::map_converted`]); and when an earlier event of
-        // the parked event's own (multi-key) revision was delivered, the
-        // bookmark stays just below that revision: it promises only events
-        // already delivered.
-        let rev = match &self.converting {
-            Some(_) if self.last_rev < self.min_rev => return None,
-            Some((ev, _, _)) => self.last_rev.min(Revision(ev.rev().0.saturating_sub(1))),
-            None => {
-                // Advance to the store's fan-out watermark once the cursor
-                // drained (upstream cacher bookmarks carry the resource-wide
-                // RV, `cacher.go:904-958`).
-                let watermark = (self.progress)();
-                if watermark > self.last_rev {
-                    self.progress_due = Some(watermark);
-                    return None;
-                }
-                if self.last_rev < self.min_rev {
-                    return None;
-                }
-                self.last_rev
-            }
-        };
-        Some(self.encode(Item::Bookmark { rev, end: false }))
+        // Advance to the store's fan-out watermark once every event `<=
+        // watermark` (including any in-flight conversion or open multi-object
+        // revision) has been consumed (upstream `cacher.go:904-958,1004`,
+        // `cache_watcher.go:423,552`, `watch_cache_history.go:240`).
+        let watermark = (self.progress)();
+        if !self.above_floor(self.last_rev.max(watermark)) {
+            return None;
+        }
+        if !self.rev_open
+            && self.converting.is_none()
+            && self.staged.is_none()
+            && watermark <= self.last_rev
+        {
+            return self.above_floor(self.last_rev).then(|| {
+                self.encode(Item::Bookmark {
+                    rev: self.last_rev,
+                    end: false,
+                })
+            });
+        }
+        self.progress_due = Some(self.progress_due.map_or(watermark, |w| w.max(watermark)));
+        None
     }
 
     fn initial_events_done(&self) -> bool {
@@ -893,25 +998,20 @@ where
                 prefix,
             });
             let wait = WaitFresh::new(x, opener, WATCH_FRESH_WAIT);
-            return Ok(CrWatch {
+            return Ok(self.new_cr_watch(
                 r,
-                cursor: None,
-                wait_fresh: Some(Box::new(wait)),
+                None,
+                Some(Box::new(wait)),
                 binding,
                 sel,
-                allow_bookmarks: p.allow_bookmarks,
-                hide_initial_end: !p.allow_bookmarks,
-                initial_done: false,
-                pending_error: None,
-                last_rev: Revision(0),
-                min_rev: Revision(0),
+                p.allow_bookmarks,
+                !p.allow_bookmarks,
+                false,
+                None,
+                Revision(0),
+                Revision(0),
                 target,
-                clock: Arc::clone(&self.clock),
-                table_headers_sent: false,
-                progress: progress_fn(&self.store),
-                progress_due: None,
-                converting: None,
-            });
+            ));
         }
         let (opened, hide_end, requested) = match (p.send_initial_events, parsed_rv) {
             (Some(true), _) => (
@@ -972,24 +1072,58 @@ where
             }
             Err(e) => return Err(ApiError::store(super::object::cr_gr(&r.crd), "", &e)),
         };
-        Ok(CrWatch {
+        Ok(self.new_cr_watch(
             r,
             cursor,
-            wait_fresh: None,
+            None,
             binding,
             sel,
-            allow_bookmarks: p.allow_bookmarks && pending_error.is_none(),
-            hide_initial_end: hide_end,
+            p.allow_bookmarks && pending_error.is_none(),
+            hide_end,
             initial_done,
             pending_error,
             last_rev,
             min_rev,
             target,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_cr_watch(
+        &self,
+        r: CrRef,
+        cursor: Option<S::Watch>,
+        wait_fresh: Option<Box<WaitFresh<S::Watch>>>,
+        binding: Binding<S::Watch>,
+        sel: CrSelectors,
+        allow_bookmarks: bool,
+        hide_initial_end: bool,
+        initial_done: bool,
+        pending_error: Option<Box<Status>>,
+        last_rev: Revision,
+        min_rev: Revision,
+        target: WatchTarget,
+    ) -> CrWatch<S::Watch> {
+        CrWatch {
+            r,
+            cursor,
+            wait_fresh,
+            binding,
+            sel,
+            allow_bookmarks,
+            hide_initial_end,
+            initial_done,
+            pending_error,
+            last_rev,
+            min_rev,
+            rev_open: false,
+            target,
             clock: Arc::clone(&self.clock),
             table_headers_sent: false,
             progress: progress_fn(&self.store),
             progress_due: None,
+            staged: None,
             converting: None,
-        })
+        }
     }
 }

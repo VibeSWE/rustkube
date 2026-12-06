@@ -776,18 +776,11 @@ fn overflow_yields_deterministic_410_without_stalling_writers() {
         "overflowed queue memory is released immediately"
     );
     let err = w.try_next().unwrap_err();
-    assert_eq!(
-        err,
-        StoreError::Compacted {
-            requested: Revision::INITIAL,
-            compacted: revs[3]
-        }
-    );
-    assert_eq!(err.http_status(), 410);
-    assert_eq!(w.try_next().unwrap_err(), err, "410 is sticky");
+    assert_eq!(err, StoreError::Transient(rk_store_api::WATCH_OVERFLOWED));
+    assert_eq!(w.try_next().unwrap_err(), err, "overflow close is sticky");
     assert!(w.is_failed());
     // No silent loss: the client resumes from its last delivered RV and receives
-    // every event exactly once from history.
+    // every event exactly once from history (no false 410 relist).
     let mut resumed = s.subscribe(b"/q/", w.position()).unwrap();
     let mut got = Vec::new();
     while let Some(ev) = resumed.try_next().unwrap() {
@@ -802,7 +795,7 @@ fn overflow_yields_deterministic_410_without_stalling_writers() {
     }
     assert_eq!(fast_got, revs[4..]);
 
-    // Partially consumed queue: delivered prefix, then 410 at the first lost event.
+    // Partially consumed queue: delivered prefix, then closed (not 410 while retained).
     let mut w2 = s
         .subscribe_with(
             b"/q/",
@@ -817,12 +810,32 @@ fn overflow_yields_deterministic_410_without_stalling_writers() {
     assert_eq!(w2.try_next().unwrap().unwrap().rev(), a);
     put(&s, "/q/b", "v");
     put(&s, "/q/c", "v");
-    let d = put(&s, "/q/d", "v");
+    let _d = put(&s, "/q/d", "v");
     assert_eq!(
         w2.try_next().unwrap_err(),
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
+    );
+    // Overflow after history has actually compacted past `pos` STILL reports 410.
+    let mut w3 = s
+        .subscribe_with(
+            b"/q/",
+            s.current_revision(),
+            WatchOptions {
+                queue_capacity: 1,
+                bookmarks: false,
+            },
+        )
+        .unwrap();
+    let e = put(&s, "/q/e", "v");
+    assert_eq!(w3.try_next().unwrap().unwrap().rev(), e);
+    put(&s, "/q/f", "v");
+    let g = put(&s, "/q/g", "v");
+    let floor = s.compact_sync(g);
+    assert_eq!(
+        w3.try_next().unwrap_err(),
         StoreError::Compacted {
-            requested: a,
-            compacted: d
+            requested: e,
+            compacted: floor,
         }
     );
 }
@@ -849,16 +862,13 @@ fn live_cursor_obeys_capacity_and_emits_nothing_after_overflow() {
     assert_eq!(w.queued(), 2);
     assert_eq!(s.stats().watch_overflows, 0);
     // Third undelivered event overflows (a capacity-2 cursor never holds 3).
-    let d = put(&s, "/q/d", "v");
+    let _d = put(&s, "/q/d", "v");
     assert_eq!(s.stats().watch_overflows, 1);
     assert_eq!(w.queued(), 0);
-    // Sticky 410 *before* anything else: no ADDED for b/c after the overflow.
+    // Sticky close *before* anything else: no ADDED for b/c after the overflow.
     assert_eq!(
         w.try_next().unwrap_err(),
-        StoreError::Compacted {
-            requested: a,
-            compacted: d
-        }
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
     );
     put(&s, "/q/e", "v");
     assert!(w.try_next().is_err());
@@ -879,7 +889,7 @@ fn watch_list_emits_no_added_after_overflow() {
             },
         )
         .unwrap();
-    let snap_rev = s.current_revision();
+    let _snap_rev = s.current_revision();
     // Consume a few initial events (prefetches one BATCH of the snapshot).
     for _ in 0..3 {
         assert!(matches!(
@@ -891,15 +901,12 @@ fn watch_list_emits_no_added_after_overflow() {
     // Three live writes while still streaming the initial snapshot: overflow.
     put(&s, "/w/x1", "v");
     put(&s, "/w/x2", "v");
-    let lost = put(&s, "/w/x3", "v");
+    let _lost = put(&s, "/w/x3", "v");
     assert_eq!(s.stats().watch_overflows, 1);
-    // Overflow is checked before the buffered initial ADDEDs: immediate 410.
+    // Overflow is checked before the buffered initial ADDEDs: immediate close.
     assert_eq!(
         w.try_next().unwrap_err(),
-        StoreError::Compacted {
-            requested: snap_rev,
-            compacted: lost
-        }
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
     );
     assert!(w.is_failed());
     assert_eq!(
@@ -1329,10 +1336,7 @@ fn overflow_racing_live_poll_keeps_position_before_undelivered_event() {
     );
     assert_eq!(
         w.try_next().unwrap_err(),
-        StoreError::Compacted {
-            requested: start,
-            compacted: b
-        }
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
     );
     assert!(w.position() < a);
     // Resuming from `position()` delivers both A and B.
@@ -1363,10 +1367,7 @@ fn zero_capacity_watch_overflows_on_first_live_event() {
     assert_eq!(s.stats().watch_overflows, 1);
     assert_eq!(
         w.try_next().unwrap_err(),
-        StoreError::Compacted {
-            requested: start,
-            compacted: r
-        }
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
     );
     assert!(w.is_failed());
     assert_eq!(w.position(), start);
@@ -1374,14 +1375,11 @@ fn zero_capacity_watch_overflows_on_first_live_event() {
     // overflows it.
     let mut c = s.subscribe_with(b"/z/", start, opts).unwrap();
     assert_eq!(drain_revs(&mut c), [r]);
-    let r2 = put(&s, "/z/b", "v");
+    let _r2 = put(&s, "/z/b", "v");
     assert_eq!(c.queued(), 0);
     assert_eq!(
         c.try_next().unwrap_err(),
-        StoreError::Compacted {
-            requested: r,
-            compacted: r2
-        }
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
     );
 }
 

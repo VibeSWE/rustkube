@@ -81,6 +81,73 @@ pub const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
 pub const DEFAULT_WATCH_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Progress-bookmark cadence for `allowWatchBookmarks=true` watches.
 pub const BOOKMARK_INTERVAL: Duration = Duration::from_secs(60);
+/// Pre-deadline bookmark lead time (upstream `cache_watcher.go:261`:
+/// `c.deadline.Add(-2 * time.Second)`), so clients receive a bookmark near head
+/// shortly before the watch expires and avoid a `410` relist
+/// (`reflector.go:588,1058`).
+pub const PRE_DEADLINE_BOOKMARK_LEAD: Duration = Duration::from_secs(2);
+/// Upper bound on finite timer durations (30 years) so wrapping/huge positive
+/// `timeoutSeconds` values never overflow `Instant::now() + timeout`.
+const MAX_WATCH_TIMER: Duration = Duration::from_secs(30 * 365 * 86_400);
+
+/// Computes a safe Tokio deadline from `start` + `timeout`, returning `None`
+/// when `timeout` exceeds [`MAX_WATCH_TIMER`] (effectively unbounded).
+#[must_use]
+pub fn watch_deadline(start: Instant, timeout: Duration) -> Option<Instant> {
+    (timeout <= MAX_WATCH_TIMER)
+        .then(|| start.checked_add(timeout))
+        .flatten()
+}
+
+/// Computes a safe `std::time::Instant` deadline from `start` + `timeout`,
+/// returning `None` when `timeout` exceeds [`MAX_WATCH_TIMER`].
+#[must_use]
+pub(crate) fn std_watch_deadline(
+    start: std::time::Instant,
+    timeout: Duration,
+) -> Option<std::time::Instant> {
+    (timeout <= MAX_WATCH_TIMER)
+        .then(|| start.checked_add(timeout))
+        .flatten()
+}
+
+/// Next scheduled periodic or pre-deadline bookmark time (upstream
+/// `cache_watcher.go:233-269`): the earlier of `now + every` and
+/// `deadline - 2s`, or `None` once that target is no longer strictly in the
+/// future.
+#[must_use]
+pub fn next_bookmark_time(
+    now: Instant,
+    deadline: Option<Instant>,
+    every: Duration,
+) -> Option<Instant> {
+    let mut target = now.checked_add(every);
+    if let Some(dl) = deadline {
+        let pretimeout = dl.checked_sub(PRE_DEADLINE_BOOKMARK_LEAD)?;
+        if target.is_none_or(|h| pretimeout < h) {
+            target = Some(pretimeout);
+        }
+    }
+    target.filter(|&at| at > now)
+}
+
+/// `std::time::Instant` variant of [`next_bookmark_time`] for
+/// executor-independent timers ([`crate::loopback::LoopbackWatch`]).
+#[must_use]
+pub(crate) fn next_bookmark_std(
+    now: std::time::Instant,
+    deadline: Option<std::time::Instant>,
+    every: Duration,
+) -> Option<std::time::Instant> {
+    let mut target = now.checked_add(every);
+    if let Some(dl) = deadline {
+        let pretimeout = dl.checked_sub(PRE_DEADLINE_BOOKMARK_LEAD)?;
+        if target.is_none_or(|h| pretimeout < h) {
+            target = Some(pretimeout);
+        }
+    }
+    target.filter(|&at| at > now)
+}
 /// Bounded graceful-shutdown drain (one deadline shared by every connection).
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// TLS handshake bound (upstream `http.Server` `TLSHandshakeTimeout`-style
@@ -1139,11 +1206,15 @@ enum Step {
 /// shuts down. Every `send` (bounded channel backpressure) races the same
 /// deadline and shutdown signal.
 ///
-/// For watches waiting on WatchList freshness (`WaitFresh`), the stream
-/// timeout starts once freshness resolves (matching upstream `get.go:283` +
-/// `watch.go:404`) so a short `timeoutSeconds` does not discard the `504
-/// ResourceVersionTooLarge` frame; client disconnect and server shutdown are
-/// still honored during the wait.
+/// For watches waiting on WatchList freshness (`WaitFresh`), the watch
+/// deadline is captured once when the watch starts (upstream `get.go:281`) and
+/// armed once freshness resolves without resetting the timeout budget, so a
+/// short `timeoutSeconds` does not discard the `504 ResourceVersionTooLarge`
+/// frame while a successful freshness wait keeps the original timeout budget.
+/// Client disconnect and server shutdown are still honored during the wait.
+///
+/// Periodic and pre-deadline (`deadline - 2s`) bookmarks follow upstream
+/// `cache_watcher.go:233-269` (`reflector.go:588,1058`).
 ///
 /// For watches carrying an initial snapshot (`sendInitialEvents=true` or
 /// unset-RV initial-snapshot watches), `init_permit` stays held until the
@@ -1151,6 +1222,25 @@ enum Step {
 /// finishes, checked before every live frame's send so a stalled live event
 /// never keeps the seat) and is released automatically if the stream
 /// terminates early.
+fn reset_bookmark_timer(
+    bm_sleep: Pin<&mut tokio::time::Sleep>,
+    now: Instant,
+    deadline_at: Option<Instant>,
+    every: Duration,
+) -> Option<Instant> {
+    let next = next_bookmark_time(now, deadline_at, every);
+    if let Some(at) = next {
+        bm_sleep.reset(at);
+    }
+    next
+}
+
+fn release_init_permit(init_permit: &mut Option<Permit>) {
+    if let Some(permit) = init_permit.take() {
+        permit.finish_watch_init();
+    }
+}
+
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
@@ -1159,21 +1249,21 @@ async fn pump(
     mut init_permit: Option<Permit>,
 ) {
     let timeout = w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT);
+    let start = Instant::now();
+    let deadline_at = watch_deadline(start, timeout);
+    let has_deadline = deadline_at.is_some();
     let mut timer_armed = !w.stream.is_waiting_fresh();
-    let deadline = tokio::time::sleep(timeout);
+    let deadline = tokio::time::sleep_until(deadline_at.unwrap_or(start));
     tokio::pin!(deadline);
-    let mut tick = tokio::time::interval_at(Instant::now() + every, every);
+    let mut next_bm = next_bookmark_time(start, deadline_at, every);
+    let bm_sleep = tokio::time::sleep_until(next_bm.unwrap_or(start));
+    tokio::pin!(bm_sleep);
     loop {
         let step = tokio::select! {
             ev = core::future::poll_fn(|cx| {
                 let p = w.stream.poll_out(cx);
-                if matches!(p, Poll::Pending)
-                    && init_permit.is_some()
-                    && w.stream.initial_events_done()
-                {
-                    if let Some(permit) = init_permit.take() {
-                        permit.finish_watch_init();
-                    }
+                if matches!(p, Poll::Pending) && w.stream.initial_events_done() {
+                    release_init_permit(&mut init_permit);
                 }
                 match p {
                     Poll::Ready(ev) => Poll::Ready(Step::Event(ev)),
@@ -1183,8 +1273,8 @@ async fn pump(
                     Poll::Pending => Poll::Pending,
                 }
             }) => ev,
-            _ = tick.tick(), if timer_armed => Step::Tick,
-            () = &mut deadline, if timer_armed => Step::Stop,
+            () = &mut bm_sleep, if timer_armed && next_bm.is_some() => Step::Tick,
+            () = &mut deadline, if timer_armed && has_deadline => Step::Stop,
             () = tx.closed() => Step::Stop,
             _ = stopped(&mut stop) => Step::Stop,
         };
@@ -1193,35 +1283,39 @@ async fn pump(
             Step::Event(Some(ev)) => {
                 if rearm && ev.event != EventType::Error {
                     timer_armed = true;
-                    deadline.set(tokio::time::sleep(timeout));
+                    next_bm =
+                        reset_bookmark_timer(bm_sleep.as_mut(), Instant::now(), deadline_at, every);
                 }
                 ev
             }
             Step::FreshReady => {
                 if rearm {
                     timer_armed = true;
-                    deadline.set(tokio::time::sleep(timeout));
+                    next_bm =
+                        reset_bookmark_timer(bm_sleep.as_mut(), Instant::now(), deadline_at, every);
                 }
                 continue;
             }
-            Step::Tick => match w.stream.progress_bookmark() {
-                Some(ev) => ev,
-                None => continue,
-            },
+            Step::Tick => {
+                let fired_at = next_bm.unwrap_or_else(Instant::now);
+                next_bm = reset_bookmark_timer(
+                    bm_sleep.as_mut(),
+                    Instant::now().max(fired_at),
+                    deadline_at,
+                    every,
+                );
+                let Some(ev) = w.stream.progress_bookmark() else {
+                    continue;
+                };
+                ev
+            }
             Step::Event(None) | Step::Stop => break,
         };
         let terminal = ev.event == EventType::Error;
         let initial_end = ev.initial_events_end;
-        // R5 P1-2: a single poll may consume a *hidden* initial-events-end
-        // bookmark and return the first live event; the snapshot is then
-        // already complete, so the watch-init seat is released BEFORE that
-        // live frame's (possibly stalled) send. A visible
-        // `k8s.io/initial-events-end` bookmark is still delivered first and
-        // releases the seat right after its send below.
-        if !initial_end && init_permit.is_some() && w.stream.initial_events_done() {
-            if let Some(permit) = init_permit.take() {
-                permit.finish_watch_init();
-            }
+        // R5 P1-2: release the watch-init seat before a stalled live frame send.
+        if !initial_end && w.stream.initial_events_done() {
+            release_init_permit(&mut init_permit);
         }
         let mut buf = Vec::with_capacity(ev.body.len() + 32);
         if !frame(w.format, &ev, &mut buf) {
@@ -1229,16 +1323,54 @@ async fn pump(
         }
         let sent = tokio::select! {
             r = tx.send(Bytes::from(buf)) => r.is_ok(),
-            () = &mut deadline, if timer_armed => false,
+            () = &mut deadline, if timer_armed && has_deadline => false,
             _ = stopped(&mut stop) => false,
         };
         if !sent || terminal {
             break;
         }
         if initial_end {
-            if let Some(permit) = init_permit.take() {
-                permit.finish_watch_init();
-            }
+            release_init_permit(&mut init_permit);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod bookmark_schedule_tests {
+    use super::{PRE_DEADLINE_BOOKMARK_LEAD, next_bookmark_time, watch_deadline};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn schedules_periodic_and_pre_deadline_bookmarks_like_upstream() {
+        let t0 = Instant::now();
+        let every = Duration::from_secs(60);
+
+        // timeoutSeconds=10 -> pre-deadline bookmark at t0 + 8s, then None.
+        let dl10 = watch_deadline(t0, Duration::from_secs(10)).unwrap();
+        let first = next_bookmark_time(t0, Some(dl10), every);
+        assert_eq!(first, Some(dl10 - PRE_DEADLINE_BOOKMARK_LEAD));
+        assert_eq!(next_bookmark_time(first.unwrap(), Some(dl10), every), None);
+
+        // timeoutSeconds=125 -> 60s, 120s, 123s (pre-deadline), then None.
+        let dl125 = watch_deadline(t0, Duration::from_secs(125)).unwrap();
+        let b1 = next_bookmark_time(t0, Some(dl125), every).unwrap();
+        assert_eq!(b1, t0 + Duration::from_secs(60));
+        let b2 = next_bookmark_time(b1, Some(dl125), every).unwrap();
+        assert_eq!(b2, t0 + Duration::from_secs(120));
+        let b3 = next_bookmark_time(b2, Some(dl125), every).unwrap();
+        assert_eq!(b3, t0 + Duration::from_secs(123));
+        assert_eq!(next_bookmark_time(b3, Some(dl125), every), None);
+
+        // timeoutSeconds <= 2s -> no pre-deadline bookmark.
+        let dl2 = watch_deadline(t0, Duration::from_secs(2)).unwrap();
+        assert_eq!(next_bookmark_time(t0, Some(dl2), every), None);
+        let dl1 = watch_deadline(t0, Duration::from_secs(1)).unwrap();
+        assert_eq!(next_bookmark_time(t0, Some(dl1), every), None);
+
+        // Huge positive timeout (> 30y) -> unbounded deadline, periodic 60s ticks.
+        assert!(watch_deadline(t0, Duration::from_secs(9_223_372_036)).is_none());
+        assert_eq!(next_bookmark_time(t0, None, every), Some(t0 + every));
     }
 }

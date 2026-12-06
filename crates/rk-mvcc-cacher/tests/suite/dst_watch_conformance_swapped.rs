@@ -203,6 +203,19 @@ async fn run_informer(
             Ok(Some(ev)) => inf.apply(&ev),
             Ok(None) if done.get() == producers => return inf,
             Ok(None) => yield_now().await,
+            Err(StoreError::Transient(why)) if why == rk_store_api::WATCH_OVERFLOWED => {
+                dst_sometimes!(true, "slow-consumer overflow closes watcher without 410");
+                match store.subscribe(PREFIX, inf.last_rev) {
+                    Ok(nw) => {
+                        w = nw;
+                        inf.segments.push((inf.last_rev, Vec::new()));
+                    }
+                    Err(StoreError::Compacted { .. }) => {
+                        w = inf.relist(&store);
+                    }
+                    Err(e) => panic!("resubscribe after overflow failed: {e}"),
+                }
+            }
             Err(StoreError::Compacted {
                 requested,
                 compacted,
