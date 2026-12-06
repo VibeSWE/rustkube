@@ -15,9 +15,9 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream as StdTcpStream};
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -38,8 +38,9 @@ use rk_kubelet_streaming::auth::{
     SUBRESOURCE_LOG, SUBRESOURCE_METRICS, SUBRESOURCE_PROXY,
 };
 use rk_kubelet_streaming::backend::{
-    BoxFuture, ConfinedLogTarget, ContainerLogState, InMemoryLogResolver, ProcessIo,
-    StreamingBackend,
+    AttemptState, BoxFuture, ConfinedLogTarget, ContainerLogState, ContainerLogStatus,
+    InMemoryLogResolver, ProcessIo, StreamingBackend, locate_cri_log_at_least,
+    locate_cri_log_confined,
 };
 use rk_kubelet_streaming::portforward::{NetnsDialer, NetnsPathDialer};
 use rk_kubelet_streaming::scm::{HelperHandler, HelperServer, ScmBackend, Spawned, dial_in_netns};
@@ -771,6 +772,8 @@ async fn https_authn_authz_routing_and_limits() {
             pod_uid: "1111-aaaa".into(),
             current_attempt: 0,
             previous_attempt: None,
+            current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
 
@@ -1162,6 +1165,8 @@ async fn container_logs_filters_and_follow_across_rotation_and_truncation() {
             pod_uid: "abcd-0001".into(),
             current_attempt: 1,
             previous_attempt: Some(0),
+            current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
 
@@ -1244,6 +1249,8 @@ async fn container_logs_filters_and_follow_across_rotation_and_truncation() {
                 pod_uid: "cafe-3333".into(),
                 current_attempt: 0,
                 previous_attempt: None,
+                current_state: AttemptState::Running,
+                previous_state: AttemptState::Terminated,
             },
         );
         std::fs::write(
@@ -1302,6 +1309,8 @@ async fn container_logs_filters_and_follow_across_rotation_and_truncation() {
             pod_uid: "beef-2222".into(),
             current_attempt: 0,
             previous_attempt: None,
+            current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
     let active_log = rot_dir.join("0.log");
@@ -1402,6 +1411,1024 @@ async fn container_logs_filters_and_follow_across_rotation_and_truncation() {
 
     drop(body);
     rig.handle.shutdown().await;
+}
+
+/// Kubelet `ReadLogs` parity: a caught-up `follow=true` stream ends with EOF once the
+/// followed container instance exits (restart to a newer attempt, or runtime state
+/// removed on pod teardown) after draining its last bytes, while a live instance keeps
+/// streaming across several state checks. `previous=true&follow=true` ends at EOF.
+/// (`stern` relies on this: it prints `- pod › container` and re-tails the restarted
+/// instance; `kubectl logs -f` returns instead of hanging on a dead attempt.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_ends_when_followed_container_exits() {
+    let rig = TestRig::start(ServerLimits {
+        log_poll_interval: Duration::from_millis(15),
+        ..ServerLimits::default()
+    })
+    .await;
+    let log_dir = rig.log_root.join("default_restarter_dead-0001").join("app");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let state = |current_attempt, previous_attempt, current_state| ContainerLogState {
+        pod_uid: "dead-0001".into(),
+        current_attempt,
+        previous_attempt,
+        current_state,
+        previous_state: AttemptState::Terminated,
+    };
+    rig.log_resolver.set(
+        "default",
+        "restarter",
+        "app",
+        state(0, None, AttemptState::Running),
+    );
+    let run0 = log_dir.join("0.log");
+    std::fs::write(&run0, "2026-01-01T00:00:01Z stdout F run0-line-0\n").unwrap();
+
+    async fn open_follow(rig: &TestRig, query: &str) -> hyper::body::Incoming {
+        let (mut sender, task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let resp = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/containerLogs/default/restarter/app?{query}"))
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(task);
+        resp.into_body()
+    }
+    async fn read_until(collected: &mut String, body: &mut hyper::body::Incoming, needle: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !collected.contains(needle) {
+                let frame = body.frame().await.expect("stream ended early").unwrap();
+                if let Ok(data) = frame.into_data() {
+                    collected.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for log line");
+    }
+    async fn read_to_eof(collected: &mut String, body: &mut hyper::body::Incoming, secs: u64) {
+        tokio::time::timeout(Duration::from_secs(secs), async {
+            while let Some(frame) = body.frame().await {
+                if let Ok(data) = frame.unwrap().into_data() {
+                    collected.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+        })
+        .await
+        .expect("follow stream did not end after the followed container exited");
+    }
+
+    // 1. A live instance keeps streaming across >2 liveness checks (no false EOF).
+    let mut body = open_follow(&rig, "follow=true").await;
+    let mut collected = String::new();
+    read_until(&mut collected, &mut body, "run0-line-0\n").await;
+    tokio::time::sleep(Duration::from_millis(2_600)).await;
+    let mut w0 = OpenOptions::new().append(true).open(&run0).unwrap();
+    writeln!(w0, "2026-01-01T00:00:02Z stdout F run0-line-1").unwrap();
+    w0.flush().unwrap();
+    read_until(&mut collected, &mut body, "run0-line-1\n").await;
+
+    // 2. Restart: the exiting instance flushes its last words, then attempt 1 starts.
+    writeln!(w0, "2026-01-01T00:00:03Z stdout F run0-last-words").unwrap();
+    w0.flush().unwrap();
+    drop(w0);
+    std::fs::write(
+        log_dir.join("1.log"),
+        "2026-01-01T00:00:04Z stdout F run1-line-0\n",
+    )
+    .unwrap();
+    rig.log_resolver.set(
+        "default",
+        "restarter",
+        "app",
+        state(1, Some(0), AttemptState::Running),
+    );
+    read_to_eof(&mut collected, &mut body, 10).await;
+    assert_eq!(
+        collected, "run0-line-0\nrun0-line-1\nrun0-last-words\n",
+        "old instance drained fully, never mixed with the new attempt, then EOF"
+    );
+
+    // 3. A new follow tails attempt 1 and ends once the runtime state is removed.
+    let mut body = open_follow(&rig, "follow=true").await;
+    let mut collected = String::new();
+    read_until(&mut collected, &mut body, "run1-line-0\n").await;
+    assert!(rig.log_resolver.remove("default", "restarter", "app"));
+    read_to_eof(&mut collected, &mut body, 10).await;
+    assert_eq!(collected, "run1-line-0\n");
+
+    // 4. `previous=true&follow=true` returns the terminated instance and ends at EOF.
+    rig.log_resolver.set(
+        "default",
+        "restarter",
+        "app",
+        state(1, Some(0), AttemptState::Running),
+    );
+    let mut body = open_follow(&rig, "previous=true&follow=true").await;
+    let mut collected = String::new();
+    read_to_eof(&mut collected, &mut body, 5).await;
+    assert_eq!(collected, "run0-line-0\nrun0-line-1\nrun0-last-words\n");
+
+    // 5. P2-1: `previous=true&follow=true&tailLines=1` includes a trailing partial record.
+    std::fs::write(&run0, b"first\nlast").unwrap();
+    let mut body = open_follow(&rig, "previous=true&follow=true&tailLines=1").await;
+    let mut collected = String::new();
+    read_to_eof(&mut collected, &mut body, 5).await;
+    assert_eq!(collected, "last\n");
+
+    rig.handle.shutdown().await;
+}
+
+/// P1-1: `follow=true` on a Job/Pod whose container terminates without restarting while
+/// its log file remains readable drains every byte (both when transitioning from
+/// `Running` -> `Terminated` mid-follow and when opened after termination) and ends
+/// cleanly with EOF instead of hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_ends_cleanly_when_completed_job_terminates() {
+    let rig = TestRig::start(ServerLimits {
+        log_poll_interval: Duration::from_millis(15),
+        ..ServerLimits::default()
+    })
+    .await;
+
+    let log_dir = rig
+        .log_root
+        .join("default_batch-job_0001-beef")
+        .join("worker");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_path = log_dir.join("0.log");
+    std::fs::write(&log_path, "2026-01-01T00:00:01Z stdout F job-started\n").unwrap();
+    rig.log_resolver.set(
+        "default",
+        "batch-job",
+        "worker",
+        ContainerLogState {
+            pod_uid: "0001-beef".into(),
+            current_attempt: 0,
+            previous_attempt: None,
+            current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
+        },
+    );
+
+    let open_job_follow = |query: &str| {
+        let uri = format!("/containerLogs/default/batch-job/worker?{query}");
+        async {
+            let (mut sender, task) = rig.connect(Some(&rig.pki.admin_client)).await;
+            let resp = sender
+                .send_request(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .body(Empty::<Bytes>::new())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            drop(task);
+            resp.into_body()
+        }
+    };
+
+    // Case A: Follow starts while Running, container writes final lines (including a
+    // trailing CRI partial) and terminates while `0.log` remains readable on disk.
+    let mut body = open_job_follow("follow=true").await;
+    let mut collected = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !collected.contains("job-started\n") {
+            let frame = body.frame().await.expect("stream ended early").unwrap();
+            if let Ok(data) = frame.into_data() {
+                collected.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for initial Job log line");
+
+    {
+        let mut w = OpenOptions::new().append(true).open(&log_path).unwrap();
+        writeln!(w, "2026-01-01T00:00:02Z stdout F job-step-2").unwrap();
+        writeln!(w, "2026-01-01T00:00:03Z stdout P job-final-partial").unwrap();
+        w.flush().unwrap();
+    }
+    rig.log_resolver.set(
+        "default",
+        "batch-job",
+        "worker",
+        ContainerLogState {
+            pod_uid: "0001-beef".into(),
+            current_attempt: 0,
+            previous_attempt: None,
+            current_state: AttemptState::Terminated,
+            previous_state: AttemptState::Terminated,
+        },
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                collected.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("follow stream hung on completed Job whose log file remained readable");
+    assert_eq!(
+        collected, "job-started\njob-step-2\njob-final-partial\n",
+        "every byte including trailing partial must drain before clean EOF"
+    );
+
+    // Case B: Opening `follow=true` AFTER the Job has already terminated drains every
+    // byte and ends immediately with EOF (and respects `tailLines=1` on trailing partial).
+    let mut body = open_job_follow("follow=true").await;
+    let mut after = String::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                after.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("follow=true on already-terminated Job did not end immediately with EOF");
+    assert_eq!(after, "job-started\njob-step-2\njob-final-partial\n");
+
+    let mut body = open_job_follow("follow=true&tailLines=1").await;
+    let mut tail = String::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                tail.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("follow=true&tailLines=1 on terminated Job did not end with EOF");
+    assert_eq!(tail, "job-final-partial\n");
+
+    rig.handle.shutdown().await;
+}
+
+/// What a [`ProbeActionBackend`] probe reports after it mutated the log directory.
+#[derive(Clone, Copy)]
+enum ProbeReport {
+    /// The same attempt (`0.log`) is reported `Terminated`.
+    SameAttemptTerminated,
+    /// Plain filesystem discovery (picks the highest `<attempt>.log`, e.g. a new `1.log`).
+    Discovered,
+}
+
+type ProbeAction = Box<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
+/// Filesystem-discovery backend whose first *armed* `log_status` probe runs `action` on the
+/// followed `0.log` path before answering.
+///
+/// The stream driver only probes after `poll_batch` returned `wait_for_more` (caught up at
+/// EOF on the open inode), so the action lands deterministically in the window between the
+/// follower's last EOF check and the report that its container instance ended.
+struct ProbeActionBackend {
+    log_root: PathBuf,
+    armed: AtomicBool,
+    fired: AtomicBool,
+    action: ProbeAction,
+    report: ProbeReport,
+}
+
+impl StreamingBackend for ProbeActionBackend {
+    fn exec<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn attach<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn dial<'a>(
+        &'a self,
+        _pod: &'a PodRef,
+        _port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn log_target(
+        &self,
+        target: &ContainerRef,
+        previous: bool,
+    ) -> Result<ConfinedLogTarget, BackendError> {
+        locate_cri_log_confined(&self.log_root, target, previous, None)
+    }
+    fn log_status(&self, target: &ContainerRef) -> Result<ContainerLogStatus, BackendError> {
+        let current = self.log_target(target, false)?;
+        if !self.armed.load(Ordering::SeqCst) {
+            return Ok(ContainerLogStatus::Active(current));
+        }
+        if !self.fired.swap(true, Ordering::SeqCst) {
+            // The follower is caught up at EOF on the old inode right now.
+            (self.action)(&current.full_path())?;
+        }
+        Ok(ContainerLogStatus::Active(match self.report {
+            ProbeReport::SameAttemptTerminated => {
+                current.with_attempt_state(AttemptState::Terminated)
+            }
+            ProbeReport::Discovered => self.log_target(target, false)?,
+        }))
+    }
+}
+
+/// Follow `default/<pod>/worker` (`0.log` seeded with `initial`) over real mTLS HTTP, wait
+/// for `first_line`, arm the probe and return the complete body once the stream ends.
+async fn follow_through_probe(
+    pod: &str,
+    initial: &str,
+    first_line: &str,
+    report: ProbeReport,
+    action: ProbeAction,
+) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let log_root = dir.path().join("pods");
+    let ctr_dir = log_root
+        .join(format!("default_{pod}_0002-beef"))
+        .join("worker");
+    std::fs::create_dir_all(&ctr_dir).unwrap();
+    std::fs::write(ctr_dir.join("0.log"), initial).unwrap();
+
+    let pki = TestPki::new();
+    let backend = Arc::new(ProbeActionBackend {
+        log_root: log_root.clone(),
+        armed: AtomicBool::new(false),
+        fired: AtomicBool::new(false),
+        action,
+        report,
+    });
+    let server = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        pki.authenticator(),
+        test_authorizer(),
+        backend.clone(),
+    )
+    .unwrap()
+    .with_limits(ServerLimits {
+        log_poll_interval: Duration::from_millis(15),
+        ..ServerLimits::default()
+    });
+    let handle = server
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+
+    let tcp = TcpStream::connect(handle.local_addr()).await.unwrap();
+    let tls = pki
+        .tls_connector(Some(&pki.admin_client))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+    let _conn_task = tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/containerLogs/default/{pod}/worker?follow=true"))
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+
+    let mut collected = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !collected.contains(first_line) {
+            let frame = body.frame().await.expect("stream ended early").unwrap();
+            if let Ok(data) = frame.into_data() {
+                collected.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the initial log line");
+
+    // Arm the probe: the next liveness check mutates the log directory and reports that
+    // the followed instance ended.
+    backend.armed.store(true, Ordering::SeqCst);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                collected.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("follow stream hung after the followed instance ended");
+    assert!(
+        backend.fired.load(Ordering::SeqCst),
+        "liveness probe never ran its action"
+    );
+
+    handle.shutdown().await;
+    collected
+}
+
+/// Rotate `0.log` away, flush one trailing line to the old inode and write the container's
+/// last line to a replacement `0.log`.
+fn rotate_with_final_line(log_path: &Path, last_line: &str) -> std::io::Result<()> {
+    let rotated = log_path.with_file_name("0.log.20260101-000002");
+    std::fs::rename(log_path, &rotated)?;
+    let mut old = OpenOptions::new().append(true).open(&rotated)?;
+    old.write_all(b"2026-01-01T00:00:02Z stdout F tail-on-old-inode\n")?;
+    old.flush()?;
+    std::fs::write(
+        log_path,
+        format!("2026-01-01T00:00:03Z stdout F {last_line}\n"),
+    )
+}
+
+/// R3 P1-2: a final CRI rotation that lands between the follower's caught-up EOF poll and
+/// the liveness probe reporting the *same* attempt `Terminated` must not lose the lines in
+/// the replacement `0.log`: `/containerLogs?follow=true` drains the old inode's tail, then
+/// the rotated replacement, and only then ends cleanly with EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_drains_final_rotation_on_same_attempt_termination() {
+    let collected = Box::pin(follow_through_probe(
+        "rot-job",
+        "2026-01-01T00:00:01Z stdout F before-final-rot\n",
+        "before-final-rot\n",
+        ProbeReport::SameAttemptTerminated,
+        Box::new(|log_path| rotate_with_final_line(log_path, "final-line-after-rotate")),
+    ))
+    .await;
+    assert_eq!(
+        collected, "before-final-rot\ntail-on-old-inode\nfinal-line-after-rotate\n",
+        "old-inode tail and rotated replacement 0.log must both be delivered before EOF"
+    );
+}
+
+/// R4 P0-1: the same final rotation, but the container then *restarts*: the probe finds a
+/// newer attempt (`1.log`) instead of a `Terminated` attempt 0. The superseded follower
+/// must still run the final confined drain of its own `0.log` (old inode tail, then the
+/// replacement's last line, exactly once) and must never read the new attempt's `1.log`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_drains_final_rotation_when_superseded_by_restart() {
+    let collected = Box::pin(follow_through_probe(
+        "rot-restart",
+        "2026-01-01T00:00:01Z stdout F before-final-rot\n",
+        "before-final-rot\n",
+        ProbeReport::Discovered,
+        Box::new(|log_path| {
+            rotate_with_final_line(log_path, "old-attempt-last-line")?;
+            std::fs::write(
+                log_path.with_file_name("1.log"),
+                "2026-01-01T00:00:04Z stdout F new-attempt-line-0\n\
+                 2026-01-01T00:00:05Z stdout F new-attempt-line-1\n",
+            )
+        }),
+    ))
+    .await;
+    assert_eq!(
+        collected, "before-final-rot\ntail-on-old-inode\nold-attempt-last-line\n",
+        "the superseded attempt's rotated last line must be delivered exactly once, with no \
+         line of the newer attempt's 1.log"
+    );
+}
+
+/// R5 P0-2: two completed rotations in the window before the followed attempt is
+/// superseded. The follower is caught up on `A`; attempt 0 rotates `A` -> `B` -> `C` the way
+/// kubelet's container log manager does (rename to `0.log.<timestamp>`, the previous
+/// rotated file compressed to `.gz` and removed), then attempt 1 starts. `B` is still on
+/// disk under its timestamp name, so the stream must be `A`'s tail, `B`, `C`, exactly once
+/// and in rotation order, with no line of `1.log` (reading only the open inode and the
+/// current `0.log` skipped every line unique to `B`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_delivers_every_generation_after_two_rotations_and_a_restart() {
+    let collected = Box::pin(follow_through_probe(
+        "rot-twice",
+        "2026-01-01T00:00:01Z stdout F a-first\n",
+        "a-first\n",
+        ProbeReport::Discovered,
+        Box::new(|log_path| {
+            // Rotation 1: A -> 0.log.<t1> (one more line lands in it), B = 0.log.
+            let a_rotated = log_path.with_file_name("0.log.20260101-000002");
+            std::fs::rename(log_path, &a_rotated)?;
+            OpenOptions::new()
+                .append(true)
+                .open(&a_rotated)?
+                .write_all(b"2026-01-01T00:00:02Z stdout F a-tail\n")?;
+            std::fs::write(log_path, "2026-01-01T00:00:03Z stdout F b-only-line\n")?;
+            // Rotation 2: A compressed (`.gz` written, plain file removed), B ->
+            // 0.log.<t2>, C = 0.log.
+            std::fs::write(
+                log_path.with_file_name("0.log.20260101-000002.gz"),
+                b"\x1f\x8b",
+            )?;
+            std::fs::remove_file(&a_rotated)?;
+            std::fs::rename(log_path, log_path.with_file_name("0.log.20260101-000003"))?;
+            std::fs::write(log_path, "2026-01-01T00:00:04Z stdout F c-last-line\n")?;
+            // The container restarts: attempt 1.
+            std::fs::write(
+                log_path.with_file_name("1.log"),
+                "2026-01-01T00:00:05Z stdout F new-attempt-line\n",
+            )
+        }),
+    ))
+    .await;
+    assert_eq!(
+        collected, "a-first\na-tail\nb-only-line\nc-last-line\n",
+        "every retained generation of the superseded attempt, once and in rotation order"
+    );
+}
+
+/// R4 P0-2: copytruncate at termination. The follower consumed `A`; in the probe window the
+/// same inode is truncated and rewritten with `B` (same byte length as `A`) followed by
+/// `C`, then the same attempt is reported `Terminated`. The stream must be `A, B, C` exactly
+/// once and in order (not `A, C, B, C`: the final drain keeps the pre-read divergence
+/// check, so it rewinds before reading from the stale offset).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_final_drain_survives_copytruncate_at_termination() {
+    const A: &str = "2026-01-01T00:00:01Z stdout F AAAA-1111\n";
+    const B: &str = "2026-01-01T00:00:02Z stdout F BBBB-2222\n";
+    const C: &str = "2026-01-01T00:00:03Z stdout F CCCC-3333\n";
+    assert_eq!(A.len(), B.len());
+    for report in [ProbeReport::SameAttemptTerminated, ProbeReport::Discovered] {
+        let superseded = matches!(report, ProbeReport::Discovered);
+        let collected = Box::pin(follow_through_probe(
+            "ct-job",
+            A,
+            "AAAA-1111\n",
+            report,
+            Box::new(move |log_path| {
+                use std::os::unix::fs::MetadataExt;
+                let ino = std::fs::metadata(log_path)?.ino();
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(log_path)?;
+                f.write_all(B.as_bytes())?;
+                f.write_all(C.as_bytes())?;
+                f.flush()?;
+                assert_eq!(std::fs::metadata(log_path)?.ino(), ino, "must be in place");
+                if superseded {
+                    std::fs::write(
+                        log_path.with_file_name("1.log"),
+                        "2026-01-01T00:00:04Z stdout F new-attempt-line\n",
+                    )?;
+                }
+                Ok(())
+            }),
+        ))
+        .await;
+        assert_eq!(
+            collected, "AAAA-1111\nBBBB-2222\nCCCC-3333\n",
+            "superseded={superseded}: A, then the rewritten B and C exactly once, in order"
+        );
+    }
+}
+
+/// P1-2: Under filesystem-only discovery (`locate_cri_log_confined(..., None)`), a slow
+/// log rotation where `0.log` is renamed away and NOT reopened until AFTER 2+ liveness
+/// check intervals (`CONTAINER_STATE_CHECK_PERIOD`) must keep the follow stream open and
+/// deliver every line written to the reopened `0.log` — while actual pod/container
+/// directory removal still ends the stream cleanly with EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_follow_survives_slow_log_rotation_under_fs_discovery() {
+    struct FsDiscoveryBackend {
+        log_root: PathBuf,
+    }
+    impl StreamingBackend for FsDiscoveryBackend {
+        fn exec<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::not_found("unused")) })
+        }
+        fn attach<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::not_found("unused")) })
+        }
+        fn dial<'a>(
+            &'a self,
+            _pod: &'a PodRef,
+            _port: u16,
+        ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+            Box::pin(async { Err(BackendError::not_found("unused")) })
+        }
+        fn log_target(
+            &self,
+            target: &ContainerRef,
+            previous: bool,
+        ) -> Result<ConfinedLogTarget, BackendError> {
+            locate_cri_log_confined(&self.log_root, target, previous, None)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_root = dir.path().join("pods");
+    let pod_dir = log_root.join("default_slowrot_cafe-0001");
+    let ctr_dir = pod_dir.join("app");
+    std::fs::create_dir_all(&ctr_dir).unwrap();
+    let log_path = ctr_dir.join("0.log");
+    std::fs::write(&log_path, "2026-01-01T00:00:01Z stdout F before-rotate\n").unwrap();
+
+    let pki = TestPki::new();
+    let backend = Arc::new(FsDiscoveryBackend {
+        log_root: log_root.clone(),
+    });
+    let server = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        pki.authenticator(),
+        test_authorizer(),
+        backend,
+    )
+    .unwrap()
+    .with_limits(ServerLimits {
+        log_poll_interval: Duration::from_millis(20),
+        ..ServerLimits::default()
+    });
+    let handle = server
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+
+    let tcp = TcpStream::connect(handle.local_addr()).await.unwrap();
+    let tls = pki
+        .tls_connector(Some(&pki.admin_client))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+    let _conn_task = tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/containerLogs/default/slowrot/app?follow=true")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+
+    let mut collected = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !collected.contains("before-rotate\n") {
+            let frame = body.frame().await.expect("stream ended early").unwrap();
+            if let Ok(data) = frame.into_data() {
+                collected.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for pre-rotation line");
+
+    // Rename `0.log` away so NO numeric `<n>.log` file exists in `ctr_dir`, and wait
+    // across >2 full `CONTAINER_STATE_CHECK_PERIOD` intervals (2.6s) before reopening!
+    let rotated = ctr_dir.join("0.log.20260101-000002");
+    std::fs::rename(&log_path, &rotated).unwrap();
+    tokio::time::sleep(Duration::from_millis(2_600)).await;
+
+    // Reopen `0.log` and write new lines; the follow stream MUST still be alive and emit them.
+    std::fs::write(
+        &log_path,
+        concat!(
+            "2026-01-01T00:00:05Z stdout F after-slow-rotate-1\n",
+            "2026-01-01T00:00:06Z stdout F after-slow-rotate-2\n",
+        ),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !collected.contains("after-slow-rotate-2\n") {
+            let frame = body
+                .frame()
+                .await
+                .expect("slow log rotation prematurely ended the follow stream!")
+                .unwrap();
+            if let Ok(data) = frame.into_data() {
+                collected.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for post-slow-rotation lines");
+    assert_eq!(
+        collected,
+        "before-rotate\nafter-slow-rotate-1\nafter-slow-rotate-2\n"
+    );
+
+    // Removing the actual pod directory still ends the follow stream cleanly with EOF.
+    std::fs::remove_dir_all(&pod_dir).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                collected.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("follow stream did not end after pod log directory removal");
+
+    handle.shutdown().await;
+}
+
+/// A backend that, like a kubelet, knows from the container's status which restart
+/// attempt is current (`attempt`), and resolves its log with
+/// [`locate_cri_log_at_least`]. `after_first_resolve` runs once, right after the first
+/// resolution: whatever happens to the container between "which attempt?" and the open.
+struct AttemptBoundBackend {
+    log_root: PathBuf,
+    attempt: AtomicU64,
+    resolves: AtomicUsize,
+    after_first_resolve: Box<dyn Fn(&AttemptBoundBackend) + Send + Sync>,
+}
+
+impl StreamingBackend for AttemptBoundBackend {
+    fn exec<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn attach<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn dial<'a>(
+        &'a self,
+        _pod: &'a PodRef,
+        _port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn log_target(
+        &self,
+        target: &ContainerRef,
+        previous: bool,
+    ) -> Result<ConfinedLogTarget, BackendError> {
+        let attempt = self.attempt.load(Ordering::SeqCst);
+        let resolved = locate_cri_log_at_least(&self.log_root, target, previous, attempt);
+        if self.resolves.fetch_add(1, Ordering::SeqCst) == 0 {
+            (self.after_first_resolve)(self);
+        }
+        resolved
+    }
+}
+
+/// R6 finding 6: a log request is bound to the container attempt that is current, not
+/// to whichever `<n>.log` happens to be the newest on disk when it arrives.
+///
+/// Over real mTLS HTTP, with a backend that knows the current attempt:
+/// * **start during a rotation** — the current attempt's `1.log` was just renamed away
+///   and the runtime has not reopened it; `0.log` (the previous attempt) is the newest
+///   numeric file. The request waits for `1.log` and serves it.
+/// * **start during a restart** — attempt 2 is current but has not created `2.log`;
+///   a follow waits for it and streams attempt 2.
+/// * **restart between "which attempt?" and the open** — the attempt named first is
+///   already replaced when its file is opened; the stream starts on the new one.
+/// * **the file never appears** — `404` after the bounded wait, never another
+///   attempt's log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_logs_start_is_bound_to_the_current_attempt() {
+    fn line(text: &str) -> String {
+        format!("2026-01-01T00:00:01Z stdout F {text}\n")
+    }
+    async fn start(pki: &TestPki, backend: Arc<AttemptBoundBackend>) -> ServerHandle {
+        KubeletServer::new(
+            NODE_NAME,
+            pki.tls_material(),
+            pki.authenticator(),
+            test_authorizer(),
+            backend,
+        )
+        .unwrap()
+        .with_limits(ServerLimits {
+            log_poll_interval: Duration::from_millis(15),
+            ..ServerLimits::default()
+        })
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap()
+    }
+    async fn get(
+        pki: &TestPki,
+        addr: SocketAddr,
+        uri: &str,
+    ) -> (StatusCode, hyper::body::Incoming) {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = pki
+            .tls_connector(Some(&pki.admin_client))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let resp = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        (resp.status(), resp.into_body())
+    }
+    async fn read_until(body: &mut hyper::body::Incoming, out: &mut String, needle: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !out.contains(needle) {
+                let frame = body.frame().await.expect("stream ended early").unwrap();
+                if let Ok(data) = frame.into_data() {
+                    out.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {needle:?}; got {out:?}"));
+    }
+    fn fixture(pod: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let log_root = dir.path().join("pods");
+        let ctr_dir = log_root
+            .join(format!("default_{pod}_0006-f00d"))
+            .join("app");
+        std::fs::create_dir_all(&ctr_dir).unwrap();
+        (dir, log_root, ctr_dir)
+    }
+    fn backend(
+        log_root: &Path,
+        attempt: u64,
+        after_first_resolve: Box<dyn Fn(&AttemptBoundBackend) + Send + Sync>,
+    ) -> Arc<AttemptBoundBackend> {
+        Arc::new(AttemptBoundBackend {
+            log_root: log_root.to_path_buf(),
+            attempt: AtomicU64::new(attempt),
+            resolves: AtomicUsize::new(0),
+            after_first_resolve,
+        })
+    }
+    let pki = Arc::new(TestPki::new());
+    // A rotated generation named as `rustkube-rt` names it.
+    let rotated_1 = format!(
+        "1.log.{}",
+        rk_crilog::RotationStamp::from_unix(1_767_225_601, 7)
+    );
+
+    // Start during a rotation of the current attempt.
+    {
+        let (_dir, log_root, ctr_dir) = fixture("rotating");
+        std::fs::write(ctr_dir.join("0.log"), line("attempt0-must-not-be-served")).unwrap();
+        std::fs::write(ctr_dir.join(&rotated_1), line("attempt1-rotated")).unwrap();
+        let handle = start(&pki, backend(&log_root, 1, Box::new(|_| {}))).await;
+        let addr = handle.local_addr();
+        let pending = {
+            let pki = Arc::clone(&pki);
+            tokio::spawn(async move {
+                let (status, body) = get(&pki, addr, "/containerLogs/default/rotating/app").await;
+                (status, body.collect().await.unwrap().to_bytes())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !pending.is_finished(),
+            "the request must wait for the current attempt's log file"
+        );
+        std::fs::write(ctr_dir.join("1.log"), line("attempt1-reopened")).unwrap();
+        let (status, body) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "attempt1-reopened\n", "during a rotation");
+        handle.shutdown().await;
+    }
+
+    // Start during a container restart: the new attempt has no log file yet.
+    {
+        let (_dir, log_root, ctr_dir) = fixture("restarting");
+        std::fs::write(ctr_dir.join("0.log"), line("attempt0-must-not-be-served")).unwrap();
+        std::fs::write(ctr_dir.join("1.log"), line("attempt1-must-not-be-served")).unwrap();
+        let handle = start(&pki, backend(&log_root, 2, Box::new(|_| {}))).await;
+        let addr = handle.local_addr();
+        let pending = {
+            let pki = Arc::clone(&pki);
+            tokio::spawn(async move {
+                get(
+                    &pki,
+                    addr,
+                    "/containerLogs/default/restarting/app?follow=true",
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !pending.is_finished(),
+            "a follow must wait for the restarted attempt's log file"
+        );
+        std::fs::write(ctr_dir.join("2.log"), line("attempt2-first")).unwrap();
+        let (status, mut body) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let mut out = String::new();
+        read_until(&mut body, &mut out, "attempt2-first\n").await;
+        let mut log2 = OpenOptions::new()
+            .append(true)
+            .open(ctr_dir.join("2.log"))
+            .unwrap();
+        log2.write_all(line("attempt2-second").as_bytes()).unwrap();
+        read_until(&mut body, &mut out, "attempt2-second\n").await;
+        assert_eq!(out, "attempt2-first\nattempt2-second\n", "during a restart");
+        // `previous` is the attempt before the current one, whether or not the
+        // current one has a file.
+        let (status, body) = get(
+            &pki,
+            addr,
+            "/containerLogs/default/restarting/app?previous=true",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.collect().await.unwrap().to_bytes(),
+            "attempt1-must-not-be-served\n"
+        );
+        handle.shutdown().await;
+    }
+
+    // The container restarts between the resolution and the open.
+    {
+        let (_dir, log_root, ctr_dir) = fixture("raced");
+        std::fs::write(ctr_dir.join("1.log"), line("attempt1-already-replaced")).unwrap();
+        let next = ctr_dir.join("2.log");
+        let restart = Box::new(move |b: &AttemptBoundBackend| {
+            std::fs::write(&next, line("attempt2-current")).unwrap();
+            b.attempt.store(2, Ordering::SeqCst);
+        });
+        let handle = start(&pki, backend(&log_root, 1, restart)).await;
+        let (status, body) = get(
+            &pki,
+            handle.local_addr(),
+            "/containerLogs/default/raced/app",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.collect().await.unwrap().to_bytes(),
+            "attempt2-current\n",
+            "a stream must not begin on an attempt that was already replaced"
+        );
+        handle.shutdown().await;
+    }
+
+    // The current attempt's file never appears: not found, never another attempt's log.
+    {
+        let (_dir, log_root, ctr_dir) = fixture("stuck");
+        std::fs::write(ctr_dir.join("0.log"), line("attempt0-must-not-be-served")).unwrap();
+        std::fs::write(ctr_dir.join(&rotated_1), line("attempt1-rotated")).unwrap();
+        let handle = start(&pki, backend(&log_root, 1, Box::new(|_| {}))).await;
+        let started = std::time::Instant::now();
+        let (status, body) = get(
+            &pki,
+            handle.local_addr(),
+            "/containerLogs/default/stuck/app",
+        )
+        .await;
+        let text = String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
+        assert!(!text.contains("attempt0"), "{text}");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(500) && waited < Duration::from_secs(10),
+            "the wait for the attempt's file must be bounded, took {waited:?}"
+        );
+        handle.shutdown().await;
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2946,6 +3973,8 @@ async fn https_confined_logs_resolver_and_linux_root_stats() {
             pod_uid: "aaaa-1111".into(),
             current_attempt: 2,
             previous_attempt: Some(0),
+            current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
     resolver.set(
@@ -2956,6 +3985,8 @@ async fn https_confined_logs_resolver_and_linux_root_stats() {
             pod_uid: "1111".into(),
             current_attempt: 0,
             previous_attempt: None,
+            current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
 
@@ -3468,6 +4499,8 @@ async fn exec_full_stdin_does_not_block_disconnect_or_pty_resize() {
                 pod_uid: "1111-aaaa".into(),
                 current_attempt: 0,
                 previous_attempt: None,
+                current_state: AttemptState::Running,
+                previous_state: AttemptState::Terminated,
             },
         );
 
@@ -3923,6 +4956,8 @@ async fn exec_ws_close_with_unread_stdin_releases_permits_promptly() {
             pod_uid: "1111-aaaa".into(),
             current_attempt: 0,
             previous_attempt: None,
+            current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
 
@@ -4031,5 +5066,111 @@ async fn exec_ws_close_with_unread_stdin_releases_permits_promptly() {
     drop(sender);
     let _ = conn_task.await;
     rig.quiet_stuck_release.store(true, Ordering::SeqCst);
+    rig.handle.shutdown().await;
+}
+
+/// R9 P2-2: `ScmBackend` + `ContainerLogResolver` MUST inspect the previous attempt's
+/// actual drain/termination state (`previous_state`) rather than unconditionally forcing
+/// `AttemptState::Terminated` on `previous=true`, keeping `--previous -f` open for
+/// trailing writes while a successor attempt runs and ending cleanly once `previous_state`
+/// transitions to `Terminated`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scm_backend_previous_follow_honors_previous_drain_state() {
+    let rig = TestRig::start(ServerLimits {
+        log_poll_interval: Duration::from_millis(20),
+        ..ServerLimits::default()
+    })
+    .await;
+
+    let log_dir = rig.log_root.join("default_prevscm_4444-aaaa").join("app");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log0 = log_dir.join("0.log");
+    let log1 = log_dir.join("1.log");
+    std::fs::write(&log0, "2026-01-01T00:00:00Z stdout F prev-scm-initial\n").unwrap();
+    std::fs::write(&log1, "2026-01-01T00:00:00Z stdout F current-scm-attempt\n").unwrap();
+
+    // Attempt 1 is running while previous attempt 0 is still draining (`previous_state = Running`).
+    rig.log_resolver.set(
+        "default",
+        "prevscm",
+        "app",
+        ContainerLogState {
+            pod_uid: "4444-aaaa".into(),
+            current_attempt: 1,
+            previous_attempt: Some(0),
+            current_state: AttemptState::Running,
+            previous_state: AttemptState::Running,
+        },
+    );
+
+    let (mut sender, task) = rig.connect(Some(&rig.pki.admin_client)).await;
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/containerLogs/default/prevscm/app?previous=true&follow=true")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+
+    let first = tokio::time::timeout(Duration::from_secs(2), body.frame())
+        .await
+        .unwrap()
+        .expect("stream ended early")
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(first.as_ref(), b"prev-scm-initial\n");
+
+    // Wait past `CONTAINER_STATE_CHECK_PERIOD` while `previous_state` is still Running:
+    // the stream MUST stay open (never prematurely ended by `current_attempt = 1` or
+    // unconditional `AttemptState::Terminated`)!
+    let premature = tokio::time::timeout(
+        rk_kubelet_streaming::logs::CONTAINER_STATE_CHECK_PERIOD + Duration::from_millis(250),
+        body.frame(),
+    )
+    .await;
+    assert!(
+        premature.is_err(),
+        "SCM --previous -f ended prematurely while previous_state was Running: {premature:?}"
+    );
+
+    // Delayed trailing write lands on attempt 0, then previous attempt finishes draining.
+    {
+        let mut w = OpenOptions::new().append(true).open(&log0).unwrap();
+        writeln!(w, "2026-01-01T00:00:01Z stdout F prev-scm-trailing").unwrap();
+        w.flush().unwrap();
+    }
+    rig.log_resolver.set(
+        "default",
+        "prevscm",
+        "app",
+        ContainerLogState {
+            pod_uid: "4444-aaaa".into(),
+            current_attempt: 1,
+            previous_attempt: Some(0),
+            current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
+        },
+    );
+
+    let mut rest = String::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                rest.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("SCM --previous -f did not end once previous_state became Terminated");
+    assert_eq!(rest, "prev-scm-trailing\n");
+
+    drop(sender);
+    let _ = task.await;
     rig.handle.shutdown().await;
 }

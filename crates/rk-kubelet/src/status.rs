@@ -661,12 +661,123 @@ pub enum StatusWrite {
 /// Max attempts per status write.
 pub const MAX_STATUS_RETRIES: usize = 5;
 
+type StaticPodMap = HashMap<(String, String), Arc<PodObj>>;
+
+#[derive(Clone, Debug)]
+enum PodLookupSource {
+    Informer(rk_informer::Lister<PodObj>),
+    Static(Arc<Mutex<StaticPodMap>>),
+}
+
+type FrozenPodMap = HashMap<(String, String), (Arc<PodObj>, v1::PodStatus)>;
+
+/// Read-only view of the kubelet's current Pod objects and cached `PodStatus`es
+/// (matching upstream `kl.GetPodByName` + `kl.statusManager.GetPodStatus`).
+#[derive(Clone, Debug)]
+pub struct KubeletPodLookup {
+    source: PodLookupSource,
+    observed: Arc<Mutex<HashMap<String, v1::PodStatus>>>,
+    frozen: Arc<Mutex<FrozenPodMap>>,
+}
+
+impl KubeletPodLookup {
+    /// Creates a lookup handle from a pod informer lister and a shared status cache.
+    #[must_use]
+    pub fn new(
+        lister: rk_informer::Lister<PodObj>,
+        observed: Arc<Mutex<HashMap<String, v1::PodStatus>>>,
+    ) -> Self {
+        Self {
+            source: PodLookupSource::Informer(lister),
+            observed,
+            frozen: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Creates an in-memory lookup handle seeded with `pods` (for tests).
+    #[must_use]
+    pub fn from_pods(pods: Vec<v1::Pod>) -> Self {
+        let mut by_name = HashMap::with_capacity(pods.len());
+        let mut observed = HashMap::with_capacity(pods.len());
+        for pod in pods {
+            let key = (pod.metadata.namespace.clone(), pod.metadata.name.clone());
+            observed.insert(pod.metadata.uid.clone(), pod.status.clone());
+            by_name.insert(key, Arc::new(crate::api::Typed(pod)));
+        }
+        Self {
+            source: PodLookupSource::Static(Arc::new(Mutex::new(by_name))),
+            observed: Arc::new(Mutex::new(observed)),
+            frozen: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Pins the currently observed `(Pod, PodStatus)` for `(namespace, name)` so later
+    /// [`Self::pod_and_status`] lookups continue seeing that stale revision even after
+    /// the informer advances (deterministic stale-informer test seam).
+    #[must_use]
+    pub fn freeze_pod(&self, namespace: &str, name: &str) -> bool {
+        let Some(current) = self.pod_and_status(namespace, name) else {
+            return false;
+        };
+        self.frozen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((namespace.to_owned(), name.to_owned()), current);
+        true
+    }
+
+    /// Releases all pinned stale pod views installed by [`Self::freeze_pod`].
+    pub fn clear_frozen(&self) {
+        self.frozen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Returns the kubelet's current Pod for `(namespace, name)` and its latest cached
+    /// `PodStatus` (falling back to `pod.status` when not yet cached, matching upstream
+    /// `pkg/kubelet/kubelet_pods.go:1633-1659`).
+    #[must_use]
+    pub fn pod_and_status(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Option<(Arc<PodObj>, v1::PodStatus)> {
+        if let Some(pinned) = self
+            .frozen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(namespace.to_owned(), name.to_owned()))
+            .cloned()
+        {
+            return Some(pinned);
+        }
+        let pod = match &self.source {
+            PodLookupSource::Informer(lister) => lister.get(namespace, name)?,
+            PodLookupSource::Static(map) => map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&(namespace.to_owned(), name.to_owned()))
+                .cloned()?,
+        };
+        let status = self
+            .observed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&pod.metadata.uid)
+            .cloned()
+            .unwrap_or_else(|| pod.0.status.clone());
+        Some((pod, status))
+    }
+}
+
 /// `pods/status` writer.
 #[derive(Debug)]
 pub struct StatusManager<C> {
     client: Arc<C>,
     ctx: RequestContext,
     last: Mutex<HashMap<String, v1::PodStatus>>,
+    observed: Arc<Mutex<HashMap<String, v1::PodStatus>>>,
     writes: std::sync::atomic::AtomicU64,
 }
 
@@ -678,8 +789,15 @@ impl<C: RkClient> StatusManager<C> {
             client,
             ctx,
             last: Mutex::new(HashMap::new()),
+            observed: Arc::new(Mutex::new(HashMap::new())),
             writes: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Shared read handle to the latest observed `PodStatus` per pod UID.
+    #[must_use]
+    pub fn observed_cache(&self) -> Arc<Mutex<HashMap<String, v1::PodStatus>>> {
+        Arc::clone(&self.observed)
     }
 
     /// Total successful writes.
@@ -701,6 +819,10 @@ impl<C: RkClient> StatusManager<C> {
     /// Forgets `uid` (worker removed).
     pub fn forget(&self, uid: &str) {
         self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(uid);
+        self.observed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(uid);
@@ -729,6 +851,10 @@ impl<C: RkClient> StatusManager<C> {
     /// API failures after [`MAX_STATUS_RETRIES`] attempts.
     pub async fn sync(&self, pod: &v1::Pod, status: &v1::PodStatus) -> Result<StatusWrite> {
         let uid = pod.metadata.uid.as_str();
+        self.observed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(uid.to_owned(), status.clone());
         if self
             .last(uid)
             .is_some_and(|prev| !status_differs(&prev, status))
@@ -853,6 +979,7 @@ mod tests {
                 reason: if c == 0 { "Completed" } else { "Error" }.to_owned(),
                 finished_ns: 3_000_000_000,
             }),
+            logs_drained: Some(state == ContainerRunState::Exited),
         }
     }
 

@@ -495,7 +495,7 @@ async fn serve_connection(
         let st = Arc::clone(&state);
         let certs = Arc::clone(&peer_certs);
         let permit = Arc::clone(&conn_permit);
-        async move { Ok::<_, Infallible>(handle_request(req, &certs, st, permit).await) }
+        async move { Ok::<_, Infallible>(Box::pin(handle_request(req, &certs, st, permit)).await) }
     });
 
     let conn = builder.serve_connection(io, svc).with_upgrades();
@@ -530,7 +530,7 @@ async fn handle_request(
         client_cert_chain: &cert_slices,
         authorization_header: auth_header,
     };
-    let identity = match state.authn.authenticate(&creds) {
+    let identity = match state.authn.authenticate_async(&creds).await {
         Ok(id) if !is_unauthenticated_identity(&id) => id,
         Ok(_) => return body::unauthorized("anonymous requests are disallowed on kubelet"),
         Err(reason) => return body::unauthorized(&reason),
@@ -584,7 +584,34 @@ async fn handle_request(
     match route {
         Route::Healthz => body::text(StatusCode::OK, "ok"),
         Route::MetricsResource => handle_metrics_resource(state).await,
-        Route::ContainerLogs(target) => handle_container_logs(target, &query, state, permit).await,
+        Route::ContainerLogs(mut target) => {
+            if let Some(val) = req.headers().get("x-rustkube-pod-uid") {
+                let Ok(uid) = val.to_str() else {
+                    return body::text(
+                        StatusCode::BAD_REQUEST,
+                        "invalid x-rustkube-pod-uid header\n",
+                    );
+                };
+                let uid = uid.trim();
+                if !route::is_uid(uid) {
+                    return body::text(
+                        StatusCode::BAD_REQUEST,
+                        "invalid x-rustkube-pod-uid header\n",
+                    );
+                }
+                if let Some(ref existing) = target.pod.uid {
+                    if existing != uid {
+                        return body::text(
+                            StatusCode::BAD_REQUEST,
+                            "conflicting pod UID in x-rustkube-pod-uid header\n",
+                        );
+                    }
+                } else {
+                    target.pod.uid = Some(uid.to_owned());
+                }
+            }
+            handle_container_logs(target, &query, state, permit).await
+        }
         Route::Exec(target) => {
             handle_exec_or_attach(req, target, &query, true, state, permit, conn_permit).await
         }

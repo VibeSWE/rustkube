@@ -640,7 +640,7 @@ pub fn container_fits(spec: &ContainerSpec) -> bool {
         kind: EventKind::ContainerCreated(Box::new(spec.clone())),
     };
     let mut buf = Vec::new();
-    if !api::encode_frame(&mut buf, &Frame::Event(ev.clone())) {
+    if !api::encode_frame_version(&mut buf, api::API_VERSION_V1, &Frame::Event(ev.clone())) {
         return false;
     }
     if !encode_record(&mut buf, &Record::Event(ev)) {
@@ -968,7 +968,7 @@ impl Journal {
     /// fits again.)
     fn push_ring(&mut self, ev: &Event) -> io::Result<()> {
         let mut buf = Vec::new();
-        if !api::encode_frame(&mut buf, &Frame::Event(ev.clone())) {
+        if !api::encode_frame_version(&mut buf, api::API_VERSION_V1, &Frame::Event(ev.clone())) {
             return Err(replay_err(ev.seq));
         }
         self.push_frame(ev.seq, buf);
@@ -1007,7 +1007,7 @@ impl Journal {
             kind,
         };
         let mut frame = Vec::new();
-        if !api::encode_frame(&mut frame, &Frame::Event(ev.clone())) {
+        if !api::encode_frame_version(&mut frame, api::API_VERSION_V1, &Frame::Event(ev.clone())) {
             return Err(too_large("event does not fit one API frame"));
         }
         let mut body = std::mem::take(&mut self.scratch);
@@ -1544,7 +1544,11 @@ mod tests {
             kind: EventKind::ContainerCreated(Box::new(ev_spec.clone())),
         };
         let mut frame = Vec::new();
-        assert!(api::encode_frame(&mut frame, &Frame::Event(ev)));
+        assert!(api::encode_frame_version(
+            &mut frame,
+            api::API_VERSION_V1,
+            &Frame::Event(ev)
+        ));
         // The API frame carries exactly the legacy event bytes (P1-5).
         assert!(frame.ends_with(ev_body.get(1..).unwrap()));
 

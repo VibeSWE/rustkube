@@ -876,6 +876,19 @@ impl ApiCatalog {
     /// [`CONNECT_SUBRESOURCES`] in legacy and aggregated discovery and
     /// OpenAPI; `false` when nothing changed.
     pub fn set_connect_subresources(&self, served: bool) -> bool {
+        self.set_connect_where(served, |_, _| true)
+    }
+
+    /// [`Self::set_connect_subresources`] for exactly one of them
+    /// (`resource/subresource`, e.g. `pods/log`), for a server that proxies
+    /// only part of the connect surface: discovery must list what is really
+    /// served, nothing more. `false` when nothing changed (also for a pair that
+    /// is not in [`CONNECT_SUBRESOURCES`]).
+    pub fn set_connect_subresource(&self, resource: &str, subresource: &str, served: bool) -> bool {
+        self.set_connect_where(served, |r, s| r == resource && s == subresource)
+    }
+
+    fn set_connect_where(&self, served: bool, pick: impl Fn(&str, &str) -> bool) -> bool {
         self.update(|st| {
             let Some(v) = st
                 .groups
@@ -887,6 +900,9 @@ impl ApiCatalog {
             };
             let mut changed = false;
             for (res, name, kind, verbs) in CONNECT_SUBRESOURCES {
+                if !pick(res, name) {
+                    continue;
+                }
                 let Some(r) = v.resources.iter_mut().find(|r| r.resource == res) else {
                     continue;
                 };
@@ -1094,6 +1110,17 @@ mod tests {
         assert!(is_connect_subresource("", "v1", "pods", "exec"));
         assert!(!is_connect_subresource("", "v1", "pods", "status"));
         assert!(!is_connect_subresource("apps", "v1", "pods", "exec"));
+
+        // One of them alone (a server that proxies only `pods/log`).
+        assert!(c.set_connect_subresource("pods", "log", true));
+        assert_eq!(subs(&c, "pods"), ["binding", "eviction", "log", "status"]);
+        assert_eq!(subs(&c, "services"), ["status"]);
+        assert_eq!(subs(&c, "nodes"), ["status"]);
+        assert!(!c.set_connect_subresource("pods", "log", true));
+        assert!(!c.set_connect_subresource("pods", "status", true));
+        assert!(!c.set_connect_subresource("pods", "nosuch", true));
+        assert!(c.set_connect_subresource("pods", "log", false));
+        assert_eq!(subs(&c, "pods"), ["binding", "eviction", "status"]);
     }
 
     #[test]
