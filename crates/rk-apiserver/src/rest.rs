@@ -138,11 +138,12 @@ pub trait RestWatch: Send {
     /// [`KvStore::watch_progress_revision`] `progress` sampled by the caller
     /// **before** this call: an event that is already queued (it may be at or
     /// below `progress`) is returned first; once the stream is drained the
-    /// `BOOKMARK` advertises `max(last delivered, progress)`, because every
-    /// event `<= progress` was queued to the cursor before `progress` was
-    /// published and has now been consumed (etcd `progress_notify` /
-    /// watch-cache bookmark semantics: an idle collection's bookmark keeps up
-    /// with the store head, so a resume after compaction does not `410`).
+    /// `BOOKMARK` advances at most to the revision the underlying cursor
+    /// explicitly confirms drained via [`WatchCursor::confirmed_progress`]
+    /// (etcd `progress_notify` / watch-cache bookmark semantics: an idle
+    /// collection's bookmark keeps up with the store head, so a resume after
+    /// compaction does not `410`, while buffering cursors that cannot confirm
+    /// progress retain event-only bookmarks).
     ///
     /// When `allowWatchBookmarks=false` or the initial snapshot is still in
     /// progress, returns `None` without consuming queued events.

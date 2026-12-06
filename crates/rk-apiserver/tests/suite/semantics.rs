@@ -3897,6 +3897,194 @@ mod events_dual_prefix {
         let names: Vec<&str> = items.iter().map(|e| e.metadata.name.as_str()).collect();
         assert_eq!(names, vec!["ev-a", "ev-late"]);
     }
+
+    /// Astra R1 P1: a buffered/reordering cursor (`ReorderWatch`) holding the
+    /// first event of a new revision `R` returns `Poll::Pending` with
+    /// `rev_has_more() == false`. Neither `KindWatch` nor `CrWatch` may emit
+    /// `BOOKMARK R` on an idle tick until the held event has been delivered.
+    #[test]
+    fn buffered_cursor_kind_watch_never_bookmarks_past_held_event() {
+        use rk_apiserver::pipeline::rv_string;
+        use rk_apiserver::rest::RestReply;
+        use rk_wire::{EventType, Method};
+        use serde_json::{Value, json};
+
+        let p = ApiPipeline::new(HookStore::new(MvccCacher::new()));
+        let cms = "/api/v1/namespaces/default/configmaps";
+        let (c, _) = crate::common::json_of(crate::common::call(
+            &p,
+            Method::Post,
+            cms,
+            &json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "seed"}}),
+        ));
+        assert_eq!(c, 201);
+        let r0 = p.store().current_revision();
+        let r0_str = rv_string(r0);
+
+        // Hold back all live events on default ConfigMaps across bookmark ticks.
+        *p.store().defer_prefix.lock().unwrap() = Some(b"/registry/configmaps/default/".to_vec());
+        p.store().release.store(false, Ordering::SeqCst);
+
+        let RestReply::Watch(mut w) = crate::common::call(
+            &p,
+            Method::Get,
+            &format!("{cms}?watch=true&resourceVersion={r0_str}&allowWatchBookmarks=true"),
+            &Value::Null,
+        ) else {
+            panic!("expected ConfigMap watch");
+        };
+
+        let (c, _) = crate::common::json_of(crate::common::call(
+            &p,
+            Method::Post,
+            cms,
+            &json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "held"}}),
+        ));
+        assert_eq!(c, 201);
+        let r1 = p.store().watch_progress_revision();
+        assert!(r1 > r0);
+
+        // First and second bookmark ticks see `Poll::Pending` + `rev_has_more() == false`
+        // while `ReorderWatch` buffers the event at `r1`: must NOT advance to `r1`.
+        for _ in 0..2 {
+            let b = w
+                .stream
+                .progress_bookmark_at(r1)
+                .expect("event-only bookmark");
+            assert_eq!(b.event, EventType::Bookmark);
+            assert_eq!(
+                b.resource_version, r0_str,
+                "buffered cursor must never emit BOOKMARK {r1:?} before delivering held event"
+            );
+        }
+
+        // Release the held event: next tick delivers it, then bookmarks reach `r1`.
+        p.store().release.store(true, Ordering::SeqCst);
+        let ev = w
+            .stream
+            .progress_bookmark_at(r1)
+            .expect("held event delivered");
+        assert_eq!(ev.event, EventType::Added);
+        assert_eq!(ev.resource_version, rv_string(r1));
+        let body: Value = serde_json::from_slice(&ev.body).unwrap();
+        assert_eq!(body["metadata"]["name"], "held");
+
+        let b_after = w
+            .stream
+            .progress_bookmark_at(r1)
+            .expect("bookmark after delivery");
+        assert_eq!(b_after.event, EventType::Bookmark);
+        assert_eq!(b_after.resource_version, rv_string(r1));
+    }
+
+    /// Astra R1 P1 (CRD watch): `CrWatch` with a buffered cursor (`ReorderWatch`)
+    /// holding the first event of revision `R` must not emit `BOOKMARK R` across
+    /// ticks until the held CR event is delivered.
+    #[test]
+    fn buffered_cursor_cr_watch_never_bookmarks_past_held_event() {
+        use rk_apiserver::pipeline::rv_string;
+        use rk_apiserver::rest::RestReply;
+        use rk_wire::{EventType, Method};
+        use serde_json::{Value, json};
+
+        let p = ApiPipeline::new(HookStore::new(MvccCacher::new())).with_crds();
+        let crd = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": "widgets.example.com"},
+            "spec": {
+                "group": "example.com",
+                "scope": "Namespaced",
+                "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                        "spec": {"type": "object", "properties": {"size": {"type": "integer"}}}
+                    }}}
+                }]
+            }
+        });
+        let (c, b) = crate::common::json_of(crate::common::call(
+            &p,
+            Method::Post,
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            &crd,
+        ));
+        assert_eq!(c, 201, "{b}");
+
+        let items = "/apis/example.com/v1/namespaces/default/widgets";
+        let widget = |name: &str| {
+            json!({
+                "apiVersion": "example.com/v1",
+                "kind": "Widget",
+                "metadata": {"name": name, "namespace": "default"},
+                "spec": {"size": 1}
+            })
+        };
+        let (c, _) = crate::common::json_of(crate::common::call(
+            &p,
+            Method::Post,
+            items,
+            &widget("seed"),
+        ));
+        assert_eq!(c, 201);
+        let r0 = p.store().current_revision();
+        let r0_str = rv_string(r0);
+
+        *p.store().defer_prefix.lock().unwrap() =
+            Some(b"/registry/crds/example.com/widgets/default/".to_vec());
+        p.store().release.store(false, Ordering::SeqCst);
+
+        let RestReply::Watch(mut w) = crate::common::call(
+            &p,
+            Method::Get,
+            &format!("{items}?watch=true&resourceVersion={r0_str}&allowWatchBookmarks=true"),
+            &Value::Null,
+        ) else {
+            panic!("expected CR watch");
+        };
+
+        let (c, _) = crate::common::json_of(crate::common::call(
+            &p,
+            Method::Post,
+            items,
+            &widget("held"),
+        ));
+        assert_eq!(c, 201);
+        let r1 = p.store().watch_progress_revision();
+        assert!(r1 > r0);
+
+        for _ in 0..2 {
+            let b = w
+                .stream
+                .progress_bookmark_at(r1)
+                .expect("event-only bookmark");
+            assert_eq!(b.event, EventType::Bookmark);
+            assert_eq!(
+                b.resource_version, r0_str,
+                "CrWatch with buffered cursor must never emit BOOKMARK {r1:?} before delivery"
+            );
+        }
+
+        p.store().release.store(true, Ordering::SeqCst);
+        let ev = w
+            .stream
+            .progress_bookmark_at(r1)
+            .expect("held CR delivered");
+        assert_eq!(ev.event, EventType::Added);
+        assert_eq!(ev.resource_version, rv_string(r1));
+        let body: Value = serde_json::from_slice(&ev.body).unwrap();
+        assert_eq!(body["metadata"]["name"], "held");
+
+        let b_after = w
+            .stream
+            .progress_bookmark_at(r1)
+            .expect("bookmark after CR delivery");
+        assert_eq!(b_after.event, EventType::Bookmark);
+        assert_eq!(b_after.resource_version, rv_string(r1));
+    }
 }
 
 mod r2_audit_batch4 {

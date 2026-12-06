@@ -786,6 +786,23 @@ impl WatchCursor for MvccWatch {
         self.slot.closed.load(Ordering::Acquire)
     }
 
+    /// Exact: in `Phase::Live` with no buffered catch-up/initial items, no open
+    /// multi-key revision, and no overflow or close, `self.pos` only advances
+    /// past a revision once its final delta has been delivered or
+    /// [`Self::poll_live`] observed an empty live queue at `core.rev`.
+    fn confirmed_progress(&self, store_progress: Revision) -> Option<Revision> {
+        if !matches!(self.phase, Phase::Live) || !self.buf.is_empty() || self.rev_has_more() {
+            return None;
+        }
+        // Load `core.rev` before checking `overflowed`/`closed` so any
+        // overflow/close that happened-before `head` is guaranteed visible.
+        let head = self.core.rev.load(Ordering::Acquire);
+        if self.slot.overflowed.load(Ordering::Acquire) || self.is_closed() {
+            return None;
+        }
+        Some(Revision(self.pos.min(head).min(store_progress.get())))
+    }
+
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
         loop {
             // Close and overflow are terminal and checked before *any* delivery

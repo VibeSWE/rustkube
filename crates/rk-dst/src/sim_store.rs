@@ -727,6 +727,20 @@ impl WatchCursor for SimWatch {
         self.more_in_rev
     }
 
+    fn confirmed_progress(&self, store_progress: Revision) -> Option<Revision> {
+        if !self.pending.is_empty() || self.more_in_rev {
+            return None;
+        }
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.after < g.compacted {
+            return None;
+        }
+        Some(Revision(self.after.min(g.rev).min(store_progress.get())))
+    }
+
     fn poll_event(&mut self, _cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
         if let Some(ev) = self.pending.pop_front() {
             let more_same_rev = self

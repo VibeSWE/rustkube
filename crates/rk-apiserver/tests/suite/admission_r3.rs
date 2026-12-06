@@ -642,6 +642,166 @@ async fn watch_never_bookmarks_past_a_parked_event() {
     assert_eq!(b.resource_version, rv2.to_string());
 }
 
+/// Astra R1 P2: when an atomic multi-key batch at revision `R` delivers one
+/// object (`ADDED R`) and parks the last object of `R` in webhook conversion
+/// (`rev_has_more() == false`), periodic bookmark ticks must suppress the
+/// bookmark rather than emitting `BOOKMARK R` (skipping the parked object) or
+/// a backwards `BOOKMARK R-1` (410 on reconnect after compaction to `R`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_batch_conversion_suppresses_backwards_bookmark() {
+    use rk_store_api::{BatchOp, BatchTxnRequest, KvStore, Revision};
+    use rk_wire::EventType;
+
+    let p = pki();
+    let slow = Arc::new(AtomicBool::new(false));
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (s, r_notify, g) = (Arc::clone(&slow), Arc::clone(&reached), Arc::clone(&gate));
+    let handler: AsyncHandler = Arc::new(move |_, review| {
+        let (s, r_notify, g) = (Arc::clone(&s), Arc::clone(&r_notify), Arc::clone(&g));
+        Box::pin(async move {
+            if s.load(Ordering::SeqCst) {
+                r_notify.notify_one();
+                g.notified().await;
+            }
+            ok(converting(&review))
+        })
+    });
+    let mock = serve_async(&p, handler).await;
+    let api = Arc::new(pipeline(&p, mock.port, true));
+    api.enable_conversion_webhooks().unwrap();
+    let crd = crd_two_versions(
+        ("example.com", "gadgets"),
+        "Gadget",
+        &conversion_spec(&mock, &ca_b64(&p)),
+    );
+    let r = req(&api, Method::Post, CRDS, &crd).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let v1 = "/apis/example.com/v1/namespaces/default/gadgets";
+    let seed = json!({"apiVersion": "example.com/v1", "kind": "Gadget",
+        "metadata": {"name": "seed", "namespace": "default"}, "spec": {"size": 1}});
+    let r = req(&api, Method::Post, v1, &seed).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let rv1 = rv_of(&r.body);
+
+    let id = Identity::new("system:admin").with_group("system:masters");
+    let target = format!(
+        "/apis/example.com/v2/namespaces/default/gadgets?watch=true&allowWatchBookmarks=true&resourceVersion={rv1}"
+    );
+    let RestReply::Watch(mut w) = api
+        .handle(&RestRequest {
+            method: Method::Get,
+            target: &target,
+            accept: "application/json",
+            content_type: "",
+            body: &[],
+            identity: &id,
+            user_agent: "",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        })
+        .await
+    else {
+        panic!("not a watch");
+    };
+
+    // Commit an atomic multi-key batch at revision `R`: `a-fast` is already in
+    // `v2` (delivered immediately at `R`) while `b-slow` is stored in `v1`
+    // (requires webhook conversion and parks with `rev_has_more() == false`).
+    slow.store(true, Ordering::SeqCst);
+    let fast_obj = json!({
+        "apiVersion": "example.com/v2",
+        "kind": "Gadget",
+        "metadata": {"name": "a-fast", "namespace": "default", "uid": "uid-fast"},
+        "spec": {"size": 1}
+    });
+    let slow_obj = json!({
+        "apiVersion": "example.com/v1",
+        "kind": "Gadget",
+        "metadata": {"name": "b-slow", "namespace": "default", "uid": "uid-slow"},
+        "spec": {"size": 2}
+    });
+    let batch_rev = api
+        .store()
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put(
+                "/registry/crds/example.com/gadgets/default/a-fast",
+                serde_json::to_vec(&fast_obj).unwrap(),
+            ),
+            BatchOp::put(
+                "/registry/crds/example.com/gadgets/default/b-slow",
+                serde_json::to_vec(&slow_obj).unwrap(),
+            ),
+        ]))
+        .unwrap()
+        .rev;
+    assert!(batch_rev.get() > rv1);
+
+    // 1. First object of the batch is delivered immediately at `batch_rev`.
+    let ev1 = tokio::time::timeout(Duration::from_secs(5), poll_fn(|cx| w.stream.poll_out(cx)))
+        .await
+        .expect("first batch object delivered")
+        .expect("stream open");
+    assert_eq!(ev1.event, EventType::Added);
+    assert_eq!(ev1.resource_version, batch_rev.get().to_string());
+    let body1: Value = serde_json::from_slice(&ev1.body).unwrap();
+    assert_eq!(body1["metadata"]["name"], "a-fast", "{body1}");
+
+    // 2. Drive the stream until the second (last) object of `batch_rev` has
+    //    been popped from the cursor (`rev_has_more() == false`) and parked in
+    //    the conversion webhook.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = poll_fn(|cx| w.stream.poll_out(cx)) => {
+                panic!("second batch object must stay parked in conversion, got {res:?}");
+            }
+            () = reached.notified() => {}
+        }
+    })
+    .await
+    .expect("parked batch object must reach conversion webhook");
+
+    // 3. Across bookmark ticks while parked, bookmarks MUST be suppressed:
+    //    never `BOOKMARK R` and never backwards `BOOKMARK R-1`.
+    let progress = api.store().watch_progress_revision();
+    assert_eq!(progress, batch_rev);
+    assert!(
+        w.stream.progress_bookmark().is_none(),
+        "must suppress bookmark while parked batch object shares last delivered RV"
+    );
+    assert!(
+        w.stream.progress_bookmark_at(progress).is_none(),
+        "tick must suppress bookmark instead of emitting backwards R-1"
+    );
+    assert!(
+        w.stream
+            .progress_bookmark_at(Revision(batch_rev.get() + 5))
+            .is_none(),
+        "tick with higher store progress must still suppress bookmark while parked"
+    );
+
+    // 4. Release the webhook: second object is delivered at `R`, then bookmarks
+    //    resume cleanly at `R`.
+    gate.notify_one();
+    let ev2 = tokio::time::timeout(Duration::from_secs(10), poll_fn(|cx| w.stream.poll_out(cx)))
+        .await
+        .expect("converted batch object delivered")
+        .expect("stream open");
+    assert_eq!(ev2.event, EventType::Added);
+    assert_eq!(ev2.resource_version, batch_rev.get().to_string());
+    let body2: Value = serde_json::from_slice(&ev2.body).unwrap();
+    assert_eq!(body2["metadata"]["name"], "b-slow", "{body2}");
+    assert_eq!(body2["apiVersion"], "example.com/v2", "{body2}");
+
+    let b = w
+        .stream
+        .progress_bookmark_at(api.store().watch_progress_revision())
+        .expect("bookmark resumes once batch conversion completes");
+    assert_eq!(b.event, EventType::Bookmark);
+    assert_eq!(b.resource_version, batch_rev.get().to_string());
+}
+
 /// P1-8: an unpaginated cross-version LIST whose converted output exceeds
 /// the webhook response limit (3 MiB) converts completely, in several
 /// bounded `ConversionReview`s.

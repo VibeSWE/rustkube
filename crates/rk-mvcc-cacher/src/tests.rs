@@ -2540,3 +2540,101 @@ fn fanout_batch_short_circuits_skipped_watchers_alongside_live_watchers() {
         ]
     );
 }
+
+#[test]
+fn mvcc_watch_confirmed_progress_respects_queue_phase_and_termination() {
+    use rk_store_api::BatchOp;
+
+    let s = MvccCacher::new();
+    let r0 = put(&s, "/a/1", "v1");
+    let mut w = s.subscribe(b"/a/", r0).unwrap();
+
+    // Unrelated write: before polling `w`, confirmed progress stays at `r0`;
+    // after `poll_live` observes an empty queue, it advances to `r1` (and
+    // never exceeds either `head` or `store_progress`).
+    let r1 = put(&s, "/b/1", "other");
+    assert_eq!(w.confirmed_progress(r1), Some(r0));
+    assert_eq!(w.try_next().unwrap(), None);
+    assert_eq!(w.confirmed_progress(r1), Some(r1));
+    assert_eq!(w.confirmed_progress(Revision(r1.get() + 50)), Some(r1));
+
+    // Unpolled queued event on `/a/` must NOT be acknowledged.
+    let r2 = put(&s, "/a/2", "v2");
+    assert_eq!(w.confirmed_progress(r2), Some(r1));
+    assert!(matches!(
+        w.try_next().unwrap(),
+        Some(WatchEvent::Added { .. })
+    ));
+    assert_eq!(w.confirmed_progress(r2), Some(r2));
+
+    // Mid-batch (`rev_has_more() == true`): confirmed_progress returns `None`.
+    let r3 = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/a/3", "v3"),
+            BatchOp::put("/a/4", "v4"),
+        ]))
+        .unwrap()
+        .rev;
+    assert!(matches!(
+        w.try_next().unwrap(),
+        Some(WatchEvent::Added { .. })
+    ));
+    assert!(w.rev_has_more());
+    assert_eq!(w.confirmed_progress(r3), None);
+    assert!(matches!(
+        w.try_next().unwrap(),
+        Some(WatchEvent::Added { .. })
+    ));
+    assert!(!w.rev_has_more());
+    assert_eq!(w.confirmed_progress(r3), Some(r3));
+}
+
+#[test]
+fn mvcc_watch_confirmed_progress_watchlist_future_overflow_and_close() {
+    let s = MvccCacher::new();
+    let r0 = put(&s, "/a/1", "v1");
+    let r3 = put(&s, "/a/2", "v2");
+    let mut w = s.subscribe(b"/a/", r3).unwrap();
+    assert_eq!(w.try_next().unwrap(), None);
+
+    // WatchList (`Phase::Initial`) and CatchUp (`Phase::CatchUp`) return `None`
+    // until they finish and enter `Phase::Live` with an empty buffer.
+    let mut wl = s.watch_list(b"/a/").unwrap();
+    assert_eq!(wl.confirmed_progress(r3), None);
+    while let Some(ev) = wl.try_next().unwrap() {
+        if matches!(
+            ev,
+            WatchEvent::Bookmark {
+                initial_events_end: true,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    assert_eq!(wl.confirmed_progress(r3), Some(r3));
+    let cu = s.subscribe(b"/a/", r0).unwrap();
+    assert_eq!(cu.confirmed_progress(r3), None);
+
+    // Future-RV subscribe clamps confirmed progress to `head.min(store_progress)`.
+    let future = Revision(r3.get() + 10);
+    let mut fw = s
+        .subscribe_prefixes_from_or_future(&[b"/a/"], future)
+        .unwrap();
+    assert_eq!(fw.try_next().unwrap(), None);
+    assert_eq!(fw.confirmed_progress(r3), Some(r3));
+    assert_eq!(fw.confirmed_progress(future), Some(r3));
+
+    // Overflowed and closed cursors must never confirm progress.
+    let s_ov = MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 1,
+        ..MvccConfig::default()
+    });
+    let ov = s_ov.subscribe(b"/a/", s_ov.current_revision()).unwrap();
+    put(&s_ov, "/a/x", "1");
+    let r_ov = put(&s_ov, "/a/y", "2");
+    assert_eq!(ov.confirmed_progress(r_ov), None);
+
+    assert!(s.close_watches() >= 1);
+    assert_eq!(w.confirmed_progress(r3), None);
+}

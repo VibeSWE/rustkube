@@ -1697,8 +1697,11 @@ mod tests {
 
     #[tokio::test]
     async fn watch_pump_opt_out_emits_no_bookmarks_and_preserves_events() {
+        use std::sync::atomic::AtomicUsize;
+
         use rk_apiserver::pipeline::rv_string;
         use serde_json::Value;
+        use tokio::sync::Notify;
 
         let pipeline = ephemeral_pipeline();
         post_test_cm(&pipeline, "/api/v1/namespaces/default/configmaps", "seed").await;
@@ -1711,18 +1714,35 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(WATCH_BUFFER);
         let (stop_tx, stop_rx) = watch::channel(None);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticked = Arc::new(Notify::new());
+        let ticks_cb = Arc::clone(&ticks);
+        let ticked_cb = Arc::clone(&ticked);
         let p_clone = Arc::clone(&pipeline);
         let pump_task = tokio::spawn(pump(
             w,
             tx,
-            move || p_clone.store().watch_progress_revision(),
+            move || {
+                ticks_cb.fetch_add(1, Ordering::SeqCst);
+                ticked_cb.notify_one();
+                p_clone.store().watch_progress_revision()
+            },
             Duration::from_millis(15),
             stop_rx,
         ));
+        // Wait until at least two ticks have invoked the progress callback: by
+        // the time tick #2 runs, tick #1's `progress_bookmark_at` (and any send
+        // it would have attempted) has completely finished.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ticks.load(Ordering::SeqCst) < 2 {
+                ticked.notified().await;
+            }
+        })
+        .await
+        .expect("pump must run progress ticks within timeout");
+        assert!(ticks.load(Ordering::SeqCst) >= 2);
         assert!(
-            tokio::time::timeout(Duration::from_millis(80), rx.recv())
-                .await
-                .is_err(),
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
             "allowWatchBookmarks=false must not emit bookmarks across ticks"
         );
         post_test_cm(
