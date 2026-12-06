@@ -37,7 +37,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use ring::rand::{SecureRandom, SystemRandom};
 use rk_admission::{AdmissionChain, AdmissionOperation};
-use rk_api_meta::validation::{ErrorList, FieldPath};
+use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
 use rk_api_meta::{DeleteOptions, GroupResource, ListMeta, Time};
 use rk_client_api::Identity;
 use rk_store_api::{
@@ -1662,6 +1662,20 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<DeleteOutcome<K>> {
         let unsafe_ignore_read_errors =
             opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true);
+        // Upstream `pkg/registry/core/namespace/storage/storage.go:153-162` and
+        // `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:99-108`
+        // pin the UID from the first read when the caller supplied no explicit
+        // UID precondition, so a CAS retry cannot terminate a replacement object
+        // recreated under the same name.
+        let pin_first_uid = matches!(
+            K::DEF.id,
+            ResourceId::Namespaces | ResourceId::CustomResourceDefinitions
+        ) && opts
+            .preconditions
+            .as_deref()
+            .and_then(|p| p.uid.as_deref())
+            .is_none();
+        let mut pinned_uid: Option<String> = None;
         for _ in 0..MAX_RETRIES {
             let (key, entry) = self
                 .fetch_entry::<K>(ns, name)
@@ -1682,6 +1696,17 @@ impl<S: KvStore> ApiPipeline<S> {
                 Err(e) => return Err(e),
             };
             check_preconditions(&obj, opts)?;
+            if let Some(uid) = pinned_uid.as_deref() {
+                if uid != obj.meta().uid {
+                    return Err(precondition_uid_conflict::<K>(
+                        &obj.meta().name,
+                        uid,
+                        &obj.meta().uid,
+                    ));
+                }
+            } else if pin_first_uid {
+                pinned_uid = Some(obj.meta().uid.clone());
+            }
             if let Some(why) = obj.delete_forbidden() {
                 return Err(ApiError::forbidden(qr::<K>(), name, &why));
             }
@@ -1877,11 +1902,17 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// DELETE on a collection: deletes every selected object (missing ones
-    /// are skipped) and returns them.
+    /// are skipped) and returns the original list snapshot
+    /// (`staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:1353,1452`).
     ///
-    /// Refuses resources without a `CollectionDeleter` (`namespaces`, upstream
-    /// `pkg/registry/core/namespace/storage/storage.go:44-308`) with
-    /// `405 MethodNotAllowed` without listing or modifying any object.
+    /// Refuses before any list:
+    /// - resources without a `CollectionDeleter` (`namespaces`, upstream
+    ///   `pkg/registry/core/namespace/storage/storage.go:44-308`) with `405`
+    /// - cluster-scoped calls (`ns == ""`) for namespaced resources (upstream
+    ///   `staging/src/k8s.io/apiserver/pkg/endpoints/installer.go:590`) with `405`
+    /// - `ignoreStoreReadErrorWithClusterBreakingPotential: true` (upstream
+    ///   `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:313-321`)
+    ///   with `422 Invalid`
     pub async fn delete_collection<K: ApiKind>(
         &self,
         ns: &str,
@@ -1889,24 +1920,21 @@ impl<S: KvStore> ApiPipeline<S> {
         opts: &DeleteOptions,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(ListMeta, Vec<K>)> {
-        if !K::DEF.allows_delete_collection() {
+        if !K::DEF.allows_delete_collection() || (K::DEF.namespaced && ns.is_empty()) {
             return Err(ApiError::method_not_allowed());
         }
-        let (meta, items) = self.list::<K>(ns, list).await?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let (ins, name) = (item.meta().namespace.clone(), item.meta().name.clone());
-            match Box::pin(self.delete::<K>(&ins, &name, opts, w)).await {
-                Ok(o) => {
-                    let mut o = o.into_inner();
-                    clear_type_meta(&mut o);
-                    out.push(o);
-                }
+        check_delete_collection_options(opts)?;
+        let (meta, mut items) = self.list::<K>(ns, list).await?;
+        for item in &items {
+            let (ins, name) = (item.meta().namespace.as_str(), item.meta().name.as_str());
+            match Box::pin(self.delete::<K>(ins, name, opts, w)).await {
+                Ok(_) => {}
                 Err(e) if e.code() == 404 => {}
                 Err(e) => return Err(e),
             }
         }
-        Ok((meta, out))
+        items.iter_mut().for_each(clear_type_meta);
+        Ok((meta, items))
     }
 
     // -----------------------------------------------------------------------
@@ -2700,52 +2728,88 @@ pub(crate) fn should_delete_during_update<K: ApiKind>(new: &K, old: &K) -> bool 
         && new.deletable_on_update()
 }
 
+/// Rejects `DeleteOptions.ignoreStoreReadErrorWithClusterBreakingPotential: true`
+/// on `DELETECOLLECTION` before listing, matching upstream
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:313-321`.
+pub(crate) fn check_delete_collection_options(opts: &DeleteOptions) -> ApiResult<()> {
+    if opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true) {
+        let mut errs = ErrorList::new();
+        errs.push(FieldError::invalid(
+            &FieldPath::new("ignoreStoreReadErrorWithClusterBreakingPotential"),
+            true,
+            "is not allowed with DELETECOLLECTION, try again after removing the option",
+        ));
+        return Err(ApiError::invalid("meta.k8s.io", "DeleteOptions", "", &errs));
+    }
+    Ok(())
+}
+
+/// Formats a DELETE UID precondition conflict for kind `K`:
+/// - `namespaces`: `pkg/registry/core/namespace/storage/storage.go:155-162`
+/// - `customresourcedefinitions`: `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:101-108`
+/// - all other kinds: `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:86`
+fn precondition_uid_conflict<K: ApiKind>(name: &str, want: &str, have: &str) -> ApiError {
+    match K::DEF.id {
+        ResourceId::Namespaces => ApiError::conflict(
+            qr::<K>(),
+            name,
+            &format!(
+                "Precondition failed: UID in precondition: {want}, UID in object meta: {have}"
+            ),
+        ),
+        ResourceId::CustomResourceDefinitions => ApiError::conflict(
+            qr::<K>(),
+            name,
+            &format!(
+                "precondition failed: UID in precondition: {want}, UID in object meta: {have}"
+            ),
+        ),
+        _ => ApiError::delete_precondition_uid(K::DEF.group, K::DEF.kind, name, want, have),
+    }
+}
+
+/// Formats a DELETE resourceVersion precondition conflict for kind `K`:
+/// - `namespaces`: `pkg/registry/core/namespace/storage/storage.go:163-170`
+/// - `customresourcedefinitions`: `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:109-116`
+/// - all other kinds: `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:88`
+fn precondition_rv_conflict<K: ApiKind>(name: &str, want: &str, have: &str) -> ApiError {
+    match K::DEF.id {
+        ResourceId::Namespaces => ApiError::conflict(
+            qr::<K>(),
+            name,
+            &format!(
+                "Precondition failed: ResourceVersion in precondition: {want}, ResourceVersion in object meta: {have}"
+            ),
+        ),
+        ResourceId::CustomResourceDefinitions => ApiError::conflict(
+            qr::<K>(),
+            name,
+            &format!(
+                "precondition failed: ResourceVersion in precondition: {want}, ResourceVersion in object meta: {have}"
+            ),
+        ),
+        _ => ApiError::precondition_rv(K::DEF.group, K::DEF.kind, name, want, have),
+    }
+}
+
 /// DELETE preconditions (`rest.BeforeDelete` at
 /// `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:84-91`;
-/// `namespaces` uses its own storage wording at
-/// `pkg/registry/core/namespace/storage/storage.go:154-170`).
+/// `namespaces` at `pkg/registry/core/namespace/storage/storage.go:154-170`;
+/// `customresourcedefinitions` at
+/// `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:99-116`).
 pub(crate) fn check_preconditions<K: ApiKind>(obj: &K, opts: &DeleteOptions) -> ApiResult<()> {
     let Some(p) = opts.preconditions.as_deref() else {
         return Ok(());
     };
     let m = obj.meta();
-    let is_ns = K::DEF.id == ResourceId::Namespaces;
     if let Some(uid) = p.uid.as_deref() {
         if uid != m.uid {
-            if is_ns {
-                return Err(ApiError::conflict(
-                    qr::<K>(),
-                    &m.name,
-                    &format!(
-                        "Precondition failed: UID in precondition: {uid}, UID in object meta: {}",
-                        m.uid
-                    ),
-                ));
-            }
-            return Err(ApiError::precondition_uid(
-                K::DEF.group,
-                K::DEF.kind,
-                &m.name,
-                uid,
-                &m.uid,
-            ));
+            return Err(precondition_uid_conflict::<K>(&m.name, uid, &m.uid));
         }
     }
     if let Some(rv) = p.resource_version.as_deref() {
         if rv != m.resource_version {
-            if is_ns {
-                return Err(ApiError::conflict(
-                    qr::<K>(),
-                    &m.name,
-                    &format!(
-                        "Precondition failed: ResourceVersion in precondition: {rv}, ResourceVersion in object meta: {}",
-                        m.resource_version
-                    ),
-                ));
-            }
-            return Err(ApiError::precondition_rv(
-                K::DEF.group,
-                K::DEF.kind,
+            return Err(precondition_rv_conflict::<K>(
                 &m.name,
                 rv,
                 &m.resource_version,

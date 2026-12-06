@@ -150,13 +150,35 @@ impl ApiError {
         ))
     }
 
+    /// Storage-level failed UID precondition (`storage.Preconditions.Check`,
+    /// `staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:159`, used by
+    /// `pods/binding` at `pkg/registry/core/pod/storage/storage.go:234`).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn precondition_uid(group: &str, kind: &str, name: &str, want: &str, have: &str) -> Self {
+        boxed(Status::conflict(
+            GroupResource::new(group, kind),
+            name,
+            &format!(
+                "Precondition failed: UID in precondition: {want}, UID in object meta: {have}"
+            ),
+        ))
+    }
+
     /// Failed DELETE `preconditions.uid` (`rest.BeforeDelete`,
     /// `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:86`): the
     /// details carry the **Kind**.
     #[cold]
     #[inline(never)]
     #[must_use]
-    pub fn precondition_uid(group: &str, kind: &str, name: &str, want: &str, have: &str) -> Self {
+    pub fn delete_precondition_uid(
+        group: &str,
+        kind: &str,
+        name: &str,
+        want: &str,
+        have: &str,
+    ) -> Self {
         boxed(Status::conflict(
             GroupResource::new(group, kind),
             name,

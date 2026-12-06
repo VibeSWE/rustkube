@@ -217,6 +217,7 @@ where
     pub(crate) async fn metrics_resource(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<rk_wire::WireError>,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
         let Some(api) = self.metrics_api.clone() else {
@@ -260,6 +261,9 @@ where
                 ));
             }
         };
+        if let Some(e) = query_err {
+            return Err(ApiError::wire(&e));
+        }
         let n = rk_wire::negotiate_output(
             req.accept,
             &NegotiationContext {

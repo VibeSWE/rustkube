@@ -2623,3 +2623,899 @@ fn pa5_ek9_patch_on_collection_returns_405() {
         assert_eq!(o["details"], json!({}));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Audit batch A2-B1 R2: Astra review fixes (P0-1..3, P1, P2a..e)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p0_1_typed_delete_collection_refuses_cross_namespace_namespaced_kind() {
+    use rk_api_core::ConfigMap;
+    use rk_api_meta::DeleteOptions;
+    use rk_apiserver::LoopbackClient;
+    use rk_apiserver::pipeline::{ListParams, WriteOpts};
+    use rk_client_api::{
+        CollectionRef, DeleteCollectionOptions, GroupVersionResource, RequestContext, RkClient,
+    };
+
+    let a = Arc::new(api());
+    for (ns, name) in [("ns-a", "cm-a"), ("ns-b", "cm-b")] {
+        assert_eq!(
+            req(
+                &a,
+                Method::Post,
+                &format!("/api/v1/namespaces/{ns}/configmaps"),
+                cm(name),
+            )
+            .0,
+            201
+        );
+    }
+
+    // 1. Direct typed ApiPipeline::delete_collection with ns="" on a namespaced
+    // kind must return 405 MethodNotAllowed before any list/delete.
+    let admin = Identity::new("system:admin").with_group("system:masters");
+    let err = block_on(a.delete_collection::<ConfigMap>(
+        "",
+        &ListParams::default(),
+        &DeleteOptions::default(),
+        &WriteOpts::new(&admin, false),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), 405, "{err:?}");
+    let status = err.status();
+    assert_eq!(status.reason, "MethodNotAllowed");
+    assert_eq!(
+        status.message,
+        "the server does not allow this method on the requested resource"
+    );
+    assert_eq!(
+        status.details.as_deref(),
+        Some(&rk_api_meta::StatusDetails::default())
+    );
+
+    // 2. Loopback client with cluster-scope CollectionRef for a namespaced kind
+    // must also refuse with 405.
+    let lb = LoopbackClient::new(Arc::clone(&a));
+    let ctx = RequestContext::new(admin);
+    let col = CollectionRef::cluster(GroupVersionResource::core("v1", "configmaps"));
+    let err = block_on(lb.delete_collection(&ctx, &col, &DeleteCollectionOptions::default()))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("405")
+            || err
+                .to_string()
+                .contains("does not allow this method on the requested resource"),
+        "{err:?}"
+    );
+
+    // Both ConfigMaps across both namespaces must still exist untouched.
+    for (ns, name) in [("ns-a", "cm-a"), ("ns-b", "cm-b")] {
+        assert_eq!(
+            req(
+                &a,
+                Method::Get,
+                &format!("/api/v1/namespaces/{ns}/configmaps/{name}"),
+                Value::Null,
+            )
+            .0,
+            200,
+            "{ns}/{name} must survive"
+        );
+    }
+}
+
+#[test]
+fn p0_2_dl9_delete_body_rejects_wrong_kind_single_and_collection() {
+    let a = api();
+    assert_eq!(req(&a, Method::Post, CMS, cm("bk")).0, 201);
+
+    // Wrong kind with ?dryRun=All must fail 400 (NOT ignore ?dryRun=All and delete).
+    for (label, body, want_msg) in [
+        (
+            "Pod",
+            json!({"apiVersion": "v1", "kind": "Pod"}),
+            "no kind \"Pod\" is registered for version \"v1\" in scheme \"pkg/apis/meta/internalversion/scheme/register.go:27\"",
+        ),
+        (
+            "ConfigMap full object",
+            cm("bk"),
+            "no kind \"ConfigMap\" is registered for version \"v1\" in scheme \"pkg/apis/meta/internalversion/scheme/register.go:27\"",
+        ),
+        (
+            "Pod without apiVersion",
+            json!({"kind": "Pod"}),
+            "no kind \"Pod\" is registered for version \"v1\" in scheme \"pkg/apis/meta/internalversion/scheme/register.go:27\"",
+        ),
+        (
+            "v1 ListOptions (unregistered in v1 meta scheme)",
+            json!({"apiVersion": "v1", "kind": "ListOptions"}),
+            "no kind \"ListOptions\" is registered for version \"v1\" in scheme \"pkg/apis/meta/internalversion/scheme/register.go:27\"",
+        ),
+        (
+            "registered non-DeleteOptions meta kind (meta.k8s.io/v1 ListOptions)",
+            json!({"apiVersion": "meta.k8s.io/v1", "kind": "ListOptions"}),
+            "decoded object cannot be converted to DeleteOptions",
+        ),
+        (
+            "registered unversioned meta kind (CreateOptions)",
+            json!({"apiVersion": "meta.k8s.io/v1", "kind": "CreateOptions"}),
+            "decoded object cannot be converted to DeleteOptions",
+        ),
+    ] {
+        let (c, o) = req(&a, Method::Delete, &format!("{CMS}/bk?dryRun=All"), body);
+        assert_eq!(c, 400, "{label}: {o}");
+        assert_eq!(o["reason"], "BadRequest", "{label}: {o}");
+        assert_eq!(msg(&o), want_msg, "{label}: {o}");
+        assert_eq!(
+            req(&a, Method::Get, &format!("{CMS}/bk"), Value::Null).0,
+            200,
+            "{label}: object must NOT be deleted"
+        );
+    }
+
+    // Missing version in apiVersion ("apps/") fails 400 and leaves object intact.
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}/bk?dryRun=All"),
+        json!({"apiVersion": "apps/", "kind": "DeleteOptions"}),
+    );
+    assert_eq!(c, 400, "{o}");
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/bk"), Value::Null).0,
+        200
+    );
+
+    // Collection DELETE with a non-matching selector + wrong kind body -> 400.
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}?labelSelector=match%3Dnone&dryRun=All"),
+        json!({"apiVersion": "v1", "kind": "Pod"}),
+    );
+    assert_eq!(c, 400, "{o}");
+    assert_eq!(o["reason"], "BadRequest");
+    assert_eq!(
+        msg(&o),
+        "no kind \"Pod\" is registered for version \"v1\" in scheme \"pkg/apis/meta/internalversion/scheme/register.go:27\""
+    );
+
+    // Valid DeleteOptions bodies still succeed (meta.k8s.io/v1, apps/v1,
+    // omitted apiVersion, empty object, unknown field).
+    for (idx, body) in [
+        json!({"apiVersion": "meta.k8s.io/v1", "kind": "DeleteOptions"}),
+        json!({"apiVersion": "apps/v1", "kind": "DeleteOptions"}),
+        json!({"kind": "DeleteOptions"}),
+        json!({}),
+        json!({"apiVersion": "v1", "kind": "DeleteOptions", "bogusField": 1}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("ok-{idx}");
+        assert_eq!(req(&a, Method::Post, CMS, cm(&name)).0, 201);
+        let (c, o) = req(&a, Method::Delete, &format!("{CMS}/{name}"), body);
+        assert_eq!(c, 200, "case {idx}: {o}");
+        assert_eq!(
+            req(&a, Method::Get, &format!("{CMS}/{name}"), Value::Null).0,
+            404
+        );
+    }
+}
+
+#[test]
+fn p0_3_delete_collection_rejects_ignore_store_read_error_body_query_and_typed() {
+    use rk_api_core::ConfigMap;
+    use rk_api_meta::DeleteOptions;
+    use rk_apiserver::pipeline::{ListParams, WriteOpts};
+
+    let a = api();
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            CMS,
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "ig1", "labels": {"ig": "y"}},
+            }),
+        )
+        .0,
+        201
+    );
+
+    let assert_422 = |label: &str, c: u16, o: &Value| {
+        assert_eq!(c, 422, "{label}: {o}");
+        assert_eq!(o["reason"], "Invalid", "{label}: {o}");
+        assert_eq!(o["details"]["group"], "meta.k8s.io", "{label}: {o}");
+        assert_eq!(o["details"]["kind"], "DeleteOptions", "{label}: {o}");
+        assert_eq!(
+            o["details"]["causes"][0]["field"], "ignoreStoreReadErrorWithClusterBreakingPotential",
+            "{label}: {o}"
+        );
+        assert!(
+            msg(o).contains(
+                "is not allowed with DELETECOLLECTION, try again after removing the option"
+            ),
+            "{label}: {o}"
+        );
+    };
+
+    // 1. Body path.
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}?labelSelector=ig%3Dy"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "DeleteOptions",
+            "ignoreStoreReadErrorWithClusterBreakingPotential": true,
+        }),
+    );
+    assert_422("body", c, &o);
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/ig1"), Value::Null).0,
+        200
+    );
+
+    // 2. Empty-body query path (plain and percent-encoded key > 32 bytes).
+    for (label, q) in [
+        (
+            "query",
+            "labelSelector=ig%3Dy&ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        ),
+        (
+            "query-encoded-key",
+            "labelSelector=ig%3Dy&%69gnoreStoreReadErrorWithClusterBreakingPotential=true",
+        ),
+    ] {
+        let (c, o) = req(&a, Method::Delete, &format!("{CMS}?{q}"), Value::Null);
+        assert_422(label, c, &o);
+        assert_eq!(
+            req(&a, Method::Get, &format!("{CMS}/ig1"), Value::Null).0,
+            200,
+            "{label}: ig1 must survive"
+        );
+    }
+
+    // 3. Typed pipeline path.
+    let admin = Identity::new("system:admin").with_group("system:masters");
+    let opts = DeleteOptions {
+        ignore_store_read_error_with_cluster_breaking_potential: Some(true),
+        ..DeleteOptions::default()
+    };
+    let err = block_on(a.delete_collection::<ConfigMap>(
+        "ns",
+        &ListParams::default(),
+        &opts,
+        &WriteOpts::new(&admin, false),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), 422, "{err:?}");
+    assert!(
+        err.status()
+            .message
+            .contains("is not allowed with DELETECOLLECTION"),
+        "{err:?}"
+    );
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/ig1"), Value::Null).0,
+        200
+    );
+
+    // 4. Explicit false is allowed on both query and body paths.
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!(
+            "{CMS}?labelSelector=ig%3Dy&ignoreStoreReadErrorWithClusterBreakingPotential=false"
+        ),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{o}");
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/ig1"), Value::Null).0,
+        404
+    );
+}
+
+#[test]
+fn p1_namespace_delete_pins_first_read_uid_across_cas_retry() {
+    use core::future::Future;
+    use rk_api_core::Namespace;
+    use rk_api_meta::DeleteOptions;
+    use rk_apiserver::pipeline::WriteOpts;
+    use rk_store_api::{
+        BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
+        TxnOutcome, TxnRequest,
+    };
+    use std::sync::Mutex;
+
+    type TxnHook = Box<dyn FnOnce(&MvccCacher) + Send>;
+    type ArmedHook = Arc<Mutex<Option<(Vec<u8>, TxnHook)>>>;
+
+    #[derive(Clone)]
+    struct NsRaceStore {
+        inner: Arc<MvccCacher>,
+        hook: ArmedHook,
+    }
+
+    impl NsRaceStore {
+        fn new(inner: Arc<MvccCacher>) -> Self {
+            Self {
+                inner,
+                hook: Arc::new(Mutex::new(None)),
+            }
+        }
+        fn arm(&self, key: &str, f: impl FnOnce(&MvccCacher) + Send + 'static) {
+            *self.hook.lock().unwrap() = Some((key.as_bytes().to_vec(), Box::new(f)));
+        }
+    }
+
+    impl KvStore for NsRaceStore {
+        type Watch = <MvccCacher as KvStore>::Watch;
+        fn current_revision(&self) -> Revision {
+            self.inner.current_revision()
+        }
+        fn compacted_revision(&self) -> Revision {
+            self.inner.compacted_revision()
+        }
+        fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+            self.inner.read_index()
+        }
+        fn get(
+            &self,
+            key: &[u8],
+            at: Option<Revision>,
+        ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+            self.inner.get(key, at)
+        }
+        fn list_page(
+            &self,
+            prefix: &[u8],
+            start_after: Option<&[u8]>,
+            limit: usize,
+            at: Option<Revision>,
+        ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+            self.inner.list_page(prefix, start_after, limit, at)
+        }
+        async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
+            let hook = {
+                let mut g = self.hook.lock().unwrap();
+                if g.as_ref()
+                    .is_some_and(|(k, _)| k.as_slice() == req.key.as_ref())
+                {
+                    g.take().map(|(_, f)| f)
+                } else {
+                    None
+                }
+            };
+            if let Some(f) = hook {
+                f(&self.inner);
+            }
+            self.inner.txn(req).await
+        }
+        fn batch_txn(
+            &self,
+            req: BatchTxnRequest,
+        ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+            self.inner.batch_txn(req)
+        }
+        fn compact(
+            &self,
+            rev: Revision,
+        ) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+            self.inner.compact(rev)
+        }
+        fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+            self.inner.subscribe(prefix, from_rev)
+        }
+        fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+            self.inner.watch_list(prefix)
+        }
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+        }
+    }
+
+    let backing = Arc::new(MvccCacher::new());
+    let race_store = NsRaceStore::new(Arc::clone(&backing));
+    let plain_store = NsRaceStore::new(Arc::clone(&backing));
+    let a = ApiPipeline::new(race_store.clone());
+    let direct = ApiPipeline::new(plain_store);
+    let admin = Identity::new("system:admin").with_group("system:masters");
+    let w = WriteOpts::new(&admin, false);
+
+    let make_ns = |name: &str| {
+        let mut ns = Namespace::default();
+        ns.metadata.name = name.to_owned();
+        ns
+    };
+
+    // 1. Delete + recreate race: replacement namespace with new UID must NOT be terminated.
+    let orig = block_on(a.create::<Namespace>("", make_ns("race-ns"), &w)).unwrap();
+    let uid1 = orig.metadata.uid.clone();
+    let uid2_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let uid2_write = Arc::clone(&uid2_slot);
+    let direct_for_hook = direct;
+    let admin_for_hook = admin.clone();
+
+    race_store.arm("/registry/namespaces/race-ns", move |store| {
+        // Delete original namespace from store and create replacement under same name.
+        let (entry, _) = block_on(store.get(b"/registry/namespaces/race-ns", None)).unwrap();
+        let rev = entry.unwrap().mod_rev;
+        let _ = block_on(store.txn(TxnRequest {
+            key: bytes::Bytes::from_static(b"/registry/namespaces/race-ns"),
+            expect: rk_store_api::ExpectRev::Exact(rev),
+            op: rk_store_api::WriteOp::Delete,
+            return_flags: rk_store_api::TxnReturnFlags {
+                return_prev: false,
+                return_current: false,
+            },
+        }))
+        .unwrap();
+        let mut ns = Namespace::default();
+        ns.metadata.name = "race-ns".to_owned();
+        let repl = block_on(direct_for_hook.create::<Namespace>(
+            "",
+            ns,
+            &WriteOpts::new(&admin_for_hook, false),
+        ))
+        .unwrap();
+        *uid2_write.lock().unwrap() = repl.metadata.uid;
+    });
+
+    let err =
+        block_on(a.delete::<Namespace>("", "race-ns", &DeleteOptions::default(), &w)).unwrap_err();
+    let uid2 = uid2_slot.lock().unwrap().clone();
+    assert_ne!(uid1, uid2);
+    assert_eq!(err.code(), 409, "{err:?}");
+    let st = err.status();
+    assert_eq!(st.reason, "Conflict");
+    assert_eq!(
+        st.details.as_deref().map(|d| d.kind.as_str()),
+        Some("namespaces")
+    );
+    assert!(
+        st.message.contains(&format!(
+            "Precondition failed: UID in precondition: {uid1}, UID in object meta: {uid2}"
+        )),
+        "{st:?}"
+    );
+
+    // Verify replacement namespace is still Active and has no deletionTimestamp.
+    let got = block_on(a.get::<Namespace>("", "race-ns", "")).unwrap();
+    assert_eq!(got.metadata.uid, uid2);
+    assert_eq!(got.status.phase, "Active");
+    assert!(got.metadata.deletion_timestamp.is_none(), "{got:?}");
+
+    // 2. Concurrent label update on the SAME namespace (same UID): CAS retry MUST succeed.
+    let ns2 = block_on(a.create::<Namespace>("", make_ns("same-uid-ns"), &w)).unwrap();
+    let same_uid = ns2.metadata.uid.clone();
+    let direct2 = ApiPipeline::new(NsRaceStore::new(Arc::clone(&backing)));
+    let admin2 = admin.clone();
+    let mut updated_ns2 = ns2;
+    updated_ns2
+        .metadata
+        .labels
+        .get_or_insert_default()
+        .insert("concurrent".to_owned(), "yes".to_owned());
+    race_store.arm("/registry/namespaces/same-uid-ns", move |_store| {
+        let _ = block_on(direct2.update::<Namespace>(
+            "",
+            "same-uid-ns",
+            updated_ns2,
+            rk_apiserver::pipeline::UpdateMode::Main,
+            &WriteOpts::new(&admin2, false),
+        ))
+        .unwrap();
+    });
+    let outcome = block_on(a.delete::<Namespace>("", "same-uid-ns", &DeleteOptions::default(), &w))
+        .expect("same-UID CAS retry must succeed");
+    let ns_out = outcome.into_inner();
+    assert_eq!(ns_out.metadata.uid, same_uid);
+    assert!(ns_out.metadata.deletion_timestamp.is_some());
+    assert_eq!(ns_out.status.phase, "Terminating");
+}
+
+#[test]
+fn p2a_crd_collection_patch_matches_upstream() {
+    let a = api().with_crds();
+    assert_eq!(req(&a, Method::Post, CRDS_PATH, widget_scale_crd()).0, 201);
+    let cluster_crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "clusterwidgets.example.com"},
+        "spec": {
+            "group": "example.com",
+            "names": {
+                "plural": "clusterwidgets",
+                "singular": "clusterwidget",
+                "kind": "ClusterWidget",
+                "listKind": "ClusterWidgetList",
+            },
+            "scope": "Cluster",
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}},
+            }],
+        },
+    });
+    assert_eq!(req(&a, Method::Post, CRDS_PATH, cluster_crd).0, 201);
+
+    let ns_col = "/apis/example.com/v1/namespaces/default/widgets";
+    let no_ns_col = "/apis/example.com/v1/widgets";
+    let cluster_col = "/apis/example.com/v1/clusterwidgets";
+
+    // Namespaced CRD collection PATCH with namespace segment:
+    // json-patch, merge-patch, apply-yaml -> 400 "name must be provided";
+    // strategic-merge -> 415.
+    for (ct, path, body) in [
+        ("application/json-patch+json", ns_col, "[]"),
+        (
+            "application/merge-patch+json",
+            ns_col,
+            r#"{"spec":{"x":1}}"#,
+        ),
+        (
+            "application/apply-patch+yaml",
+            "/apis/example.com/v1/namespaces/default/widgets?fieldManager=m",
+            "apiVersion: example.com/v1\nkind: Widget\nmetadata:\n  name: w\n",
+        ),
+        (
+            "application/apply-patch+yaml",
+            ns_col,
+            "apiVersion: example.com/v1\nkind: Widget\nmetadata:\n  name: w\n",
+        ),
+    ] {
+        let (c, o) = patch(&a, path, ct, body);
+        assert_eq!(c, 400, "{ct} {path}: {o}");
+        assert_eq!(o["reason"], "BadRequest", "{ct} {path}: {o}");
+        assert_eq!(msg(&o), "name must be provided", "{ct} {path}: {o}");
+    }
+    let (c, o) = patch(
+        &a,
+        ns_col,
+        "application/strategic-merge-patch+json",
+        r#"{"spec":{"x":1}}"#,
+    );
+    assert_eq!(c, 415, "strategic-merge on namespaced CRD collection: {o}");
+
+    // Namespaced CRD omitting the namespace segment -> 404 for all 4 content types.
+    for (ct, body) in [
+        ("application/json-patch+json", "[]"),
+        ("application/merge-patch+json", r#"{"spec":{"x":1}}"#),
+        (
+            "application/strategic-merge-patch+json",
+            r#"{"spec":{"x":1}}"#,
+        ),
+        (
+            "application/apply-patch+yaml",
+            "apiVersion: example.com/v1\nkind: Widget\nmetadata:\n  name: w\n",
+        ),
+    ] {
+        let (c, o) = patch(&a, no_ns_col, ct, body);
+        assert_eq!(c, 404, "missing ns {ct}: {o}");
+    }
+
+    // Cluster-scoped CRD collection PATCH: same 400 / 415 behavior.
+    for (ct, body) in [
+        ("application/json-patch+json", "[]"),
+        ("application/merge-patch+json", r#"{"spec":{"x":1}}"#),
+        (
+            "application/apply-patch+yaml",
+            "apiVersion: example.com/v1\nkind: ClusterWidget\nmetadata:\n  name: w\n",
+        ),
+    ] {
+        let (c, o) = patch(&a, cluster_col, ct, body);
+        assert_eq!(c, 400, "cluster CRD {ct}: {o}");
+        assert_eq!(msg(&o), "name must be provided", "cluster CRD {ct}: {o}");
+    }
+    let (c, o) = patch(
+        &a,
+        cluster_col,
+        "application/strategic-merge-patch+json",
+        r#"{"spec":{"x":1}}"#,
+    );
+    assert_eq!(c, 415, "cluster CRD strategic-merge: {o}");
+}
+
+#[test]
+fn p2b_ordering_authz_before_405_and_405_before_bad_query() {
+    use rk_store_api::KvStore;
+
+    let a = api().with_authorizer(Rules(vec![
+        ("admin", "*", "*", "*"),
+        ("reader", "get", "namespaces", "*"),
+        ("reader", "list", "namespaces", "*"),
+    ]));
+    let admin = Identity::new("admin");
+    let reader = Identity::new("reader");
+
+    // Seed a namespace so we also prove storage is never mutated.
+    assert_eq!(
+        req_as(
+            &a,
+            &admin,
+            Method::Post,
+            "/api/v1/namespaces",
+            &ns_obj("ord-ns"),
+            JSON
+        )
+        .0,
+        201
+    );
+    let rev_before = a.store().current_revision();
+
+    // 1. Authorized caller + DELETE /api/v1/namespaces?limit=bad -> 405 (not 400).
+    let (c, o) = json_of(call_as(
+        &a,
+        &admin,
+        Method::Delete,
+        "/api/v1/namespaces?limit=bad",
+        b"",
+        JSON,
+    ));
+    assert_eq!(c, 405, "{o}");
+    assert_eq!(o["reason"], "MethodNotAllowed");
+    assert_eq!(o["details"], json!({}));
+
+    // 2. Caller denied deletecollection + DELETE /api/v1/namespaces (with or without
+    // bad query) -> 403 Forbidden (not 405, not 400).
+    for path in ["/api/v1/namespaces", "/api/v1/namespaces?limit=bad"] {
+        let (c, o) = json_of(call_as(&a, &reader, Method::Delete, path, b"", JSON));
+        assert_eq!(c, 403, "{path}: {o}");
+        assert_eq!(o["reason"], "Forbidden", "{path}: {o}");
+    }
+
+    // 3. Authorized caller on a served deletecollection route with ?limit=bad -> 400.
+    let (c, o) = json_of(call_as(
+        &a,
+        &admin,
+        Method::Delete,
+        "/api/v1/namespaces/ns/configmaps?limit=bad",
+        b"",
+        JSON,
+    ));
+    assert_eq!(c, 400, "{o}");
+
+    // Storage revision never moved and namespace remains Active.
+    assert_eq!(a.store().current_revision(), rev_before);
+    let (c, got) = req_as(
+        &a,
+        &admin,
+        Method::Get,
+        "/api/v1/namespaces/ord-ns",
+        &Value::Null,
+        JSON,
+    );
+    assert_eq!(c, 200, "{got}");
+    assert_eq!(got["status"]["phase"], "Active");
+}
+
+#[test]
+fn p2c_crd_definition_delete_precondition_wording_and_details() {
+    let a = api().with_crds();
+    let (c, created) = req(&a, Method::Post, CRDS_PATH, widget_scale_crd());
+    assert_eq!(c, 201, "{created}");
+    let crd_url = format!("{CRDS_PATH}/widgets.example.com");
+    let (c, settled) = req(&a, Method::Get, &crd_url, Value::Null);
+    assert_eq!(c, 200, "{settled}");
+    let uid = settled["metadata"]["uid"].as_str().unwrap();
+    let cur_rv = rv(&settled);
+
+    // Stale UID precondition -> 409, details.kind="customresourcedefinitions",
+    // lowercase "precondition failed".
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{crd_url}?uid=stale-uid"),
+        Value::Null,
+    );
+    assert_eq!(c, 409, "{o}");
+    assert_eq!(o["reason"], "Conflict");
+    assert_eq!(o["details"]["group"], "apiextensions.k8s.io");
+    assert_eq!(o["details"]["kind"], "customresourcedefinitions");
+    assert_eq!(o["details"]["name"], "widgets.example.com");
+    assert!(
+        msg(&o).contains(&format!(
+            "precondition failed: UID in precondition: stale-uid, UID in object meta: {uid}"
+        )),
+        "{o}"
+    );
+
+    // Stale resourceVersion precondition -> 409, same details & lowercase wording.
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{crd_url}?resourceVersion=1"),
+        Value::Null,
+    );
+    assert_eq!(c, 409, "{o}");
+    assert_eq!(o["reason"], "Conflict");
+    assert_eq!(o["details"]["group"], "apiextensions.k8s.io");
+    assert_eq!(o["details"]["kind"], "customresourcedefinitions");
+    assert_eq!(o["details"]["name"], "widgets.example.com");
+    assert!(
+        msg(&o).contains(&format!(
+            "precondition failed: ResourceVersion in precondition: 1, ResourceVersion in object meta: {cur_rv}"
+        )),
+        "{o}"
+    );
+}
+
+#[test]
+fn p2d_pod_binding_uid_mismatch_keeps_storage_wording() {
+    let a = api();
+    let (c, created) = req(&a, Method::Post, PODS, pod("bind-p", ""));
+    assert_eq!(c, 201, "{created}");
+    let actual_uid = created["metadata"]["uid"].as_str().unwrap();
+
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        &format!("{PODS}/bind-p/binding"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Binding",
+            "metadata": {"name": "bind-p", "uid": "stale-uid"},
+            "target": {"kind": "Node", "name": "node-1"},
+        }),
+    );
+    assert_eq!(c, 409, "{o}");
+    assert_eq!(o["reason"], "Conflict");
+    assert!(
+        msg(&o).contains(&format!(
+            "Precondition failed: UID in precondition: stale-uid, UID in object meta: {actual_uid}"
+        )),
+        "{o}"
+    );
+    assert!(
+        !msg(&o).contains("might have been deleted and then recreated"),
+        "pod binding must not use DELETE-specific wording: {o}"
+    );
+}
+
+#[test]
+fn p2e_delete_collection_returns_original_list_snapshot() {
+    let a = api().with_crds();
+    let (c, fin_created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "cm-fin",
+                "labels": {"snap": "y"},
+                "finalizers": ["example.com/keep"],
+            },
+        }),
+    );
+    assert_eq!(c, 201, "{fin_created}");
+    let orig_fin_rv = rv(&fin_created);
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            CMS,
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "cm-plain", "labels": {"snap": "y"}},
+            }),
+        )
+        .0,
+        201
+    );
+
+    // 1. dryRun=All + propagationPolicy=Orphan must return original list snapshot
+    // (no synthetic deletionTimestamp, no "orphan" finalizer, original RV).
+    let (c, list) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}?labelSelector=snap%3Dy&dryRun=All&propagationPolicy=Orphan"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{list}");
+    assert_eq!(list["kind"], "ConfigMapList");
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{list}");
+    let fin_item = items
+        .iter()
+        .find(|i| i["metadata"]["name"] == "cm-fin")
+        .unwrap();
+    assert!(
+        fin_item["metadata"]["deletionTimestamp"].is_null(),
+        "dryRun collection delete must return original snapshot without deletionTimestamp: {fin_item}"
+    );
+    assert_eq!(
+        fin_item["metadata"]["finalizers"],
+        json!(["example.com/keep"]),
+        "dryRun collection delete must not include simulated orphan finalizer: {fin_item}"
+    );
+    assert_eq!(fin_item["metadata"]["resourceVersion"], orig_fin_rv);
+
+    // 2. Real collection DELETE also returns the ORIGINAL list snapshot while
+    // actually deleting cm-plain and marking cm-fin for deletion.
+    let (c, list) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}?labelSelector=snap%3Dy"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{list}");
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{list}");
+    let fin_item = items
+        .iter()
+        .find(|i| i["metadata"]["name"] == "cm-fin")
+        .unwrap();
+    assert!(
+        fin_item["metadata"]["deletionTimestamp"].is_null(),
+        "collection delete must return original list snapshot: {fin_item}"
+    );
+    assert_eq!(fin_item["metadata"]["resourceVersion"], orig_fin_rv);
+
+    // Storage actually mutated: cm-plain is gone, cm-fin now has deletionTimestamp.
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/cm-plain"), Value::Null).0,
+        404
+    );
+    let (c, after_fin) = req(&a, Method::Get, &format!("{CMS}/cm-fin"), Value::Null);
+    assert_eq!(c, 200, "{after_fin}");
+    assert!(after_fin["metadata"]["deletionTimestamp"].is_string());
+    assert_ne!(rv(&after_fin), orig_fin_rv);
+
+    // 3. Per-item precondition conflict still propagates (409).
+    let (c, err) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}?labelSelector=snap%3Dy&resourceVersion=0"),
+        Value::Null,
+    );
+    assert_eq!(c, 409, "{err}");
+
+    // 4. Custom resource collection DELETE also returns original list snapshot.
+    assert_eq!(req(&a, Method::Post, CRDS_PATH, widget_scale_crd()).0, 201);
+    let (c, cr_created) = req(
+        &a,
+        Method::Post,
+        WIDGETS_PATH,
+        json!({
+            "apiVersion": "example.com/v1",
+            "kind": "Widget",
+            "metadata": {
+                "name": "w-fin",
+                "labels": {"snap": "y"},
+                "finalizers": ["example.com/keep"],
+            },
+            "spec": {"replicas": 1},
+        }),
+    );
+    assert_eq!(c, 201, "{cr_created}");
+    let orig_cr_rv = rv(&cr_created);
+    let (c, cr_list) = req(
+        &a,
+        Method::Delete,
+        &format!("{WIDGETS_PATH}?labelSelector=snap%3Dy&dryRun=All&propagationPolicy=Orphan"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{cr_list}");
+    let cr_item = &cr_list["items"][0];
+    assert!(
+        cr_item["metadata"]["deletionTimestamp"].is_null(),
+        "CRD collection delete must return original snapshot: {cr_item}"
+    );
+    assert_eq!(cr_item["metadata"]["resourceVersion"], orig_cr_rv);
+}
