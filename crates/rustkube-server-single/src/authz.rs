@@ -229,13 +229,24 @@ pub const MIGRATION_V5_CONTROLLER_MANAGER: &[u8] = b"v5-controller-manager";
 /// ([`garbage_collector_cluster_role`],
 /// [`namespace_controller_cluster_role`]) once.
 pub const MIGRATION_V6_CONTROLLER_IDENTITIES: &[u8] = b"v6-controller-identities";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V6_CONTROLLER_IDENTITIES`], the storage-protection controllers
 /// (`pvc-protection`, `pv-protection`, `volumeattributesclass-protection`)
 /// were granted their own narrowly scoped, revocable role
 /// ([`storage_protection_cluster_role`]) once. The ordered table of all
 /// migrations is [`crate::rbac_migration::MIGRATIONS`].
 pub const MIGRATION_V7_STORAGE_PROTECTION: &[u8] = b"v7-storage-protection";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V7_STORAGE_PROTECTION`], an **exact** v5 controller-manager
+/// `ClusterRole` ([`crate::rbac_migration::controller_manager_rules_v5`]) was
+/// upgraded in place to the role that also covers the DaemonSet,
+/// StatefulSet, Disruption and NodeLifecycle controllers
+/// ([`crate::rbac_migration::controller_manager_rules_v8`]: `create` on
+/// `controllerrevisions` and `persistentvolumeclaims`, the `daemonsets`,
+/// `statefulsets`, `poddisruptionbudgets`, `pods` and `nodes` status
+/// subresources, and `get` on `*/scale`). Administrator deletions and
+/// customisations are preserved, as before.
+pub const MIGRATION_V8_WORKLOAD_CONTROLLERS: &[u8] = b"v8-workload-controllers";
 
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
@@ -561,7 +572,12 @@ pub fn bootstrap_cluster_role_binding() -> ClusterRoleBinding {
 /// default-ServiceAccount controller is the single owner of `default`
 /// ServiceAccounts (it applies `--no-automount-default-sa-token`
 /// consistently; two racing creators would not).
-pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 7] = [
+///
+/// When this list runs, the in-process NodeLifecycle controller owns node
+/// health (condition taints, `Unknown` marking, taint eviction) and the
+/// server's own node reconciler only assigns `spec.podCIDR` and cordons
+/// abandoned Nodes ([`crate::controllers::NodeHealthOwner`]).
+pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
     rk_controller_manager::ControllerName::ReplicaSet,
     rk_controller_manager::ControllerName::Deployment,
     rk_controller_manager::ControllerName::EndpointSlice,
@@ -569,29 +585,51 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 7] = [
     rk_controller_manager::ControllerName::RootCaPublisher,
     rk_controller_manager::ControllerName::GarbageCollector,
     rk_controller_manager::ControllerName::Job,
+    rk_controller_manager::ControllerName::DaemonSet,
+    rk_controller_manager::ControllerName::StatefulSet,
+    rk_controller_manager::ControllerName::Disruption,
+    rk_controller_manager::ControllerName::NodeLifecycle,
 ];
 
 /// `(group, resource)` objects some [`CORE_CONTROLLERS`] member **creates**
-/// (the only `create` grants): ReplicaSet / Job → pods, Deployment → replicasets,
-/// EndpointSlice → endpointslices, RootCaPublisher → `kube-root-ca.crt`
-/// configmaps, every controller → events.
+/// (the only `create` grants): ReplicaSet / Job / DaemonSet / StatefulSet →
+/// pods, Deployment → replicasets, DaemonSet / StatefulSet →
+/// controllerrevisions, StatefulSet → `volumeClaimTemplates`
+/// persistentvolumeclaims, EndpointSlice → endpointslices, RootCaPublisher →
+/// `kube-root-ca.crt` configmaps, every controller → events.
 pub const CONTROLLER_MANAGER_CREATES: &[(&str, &str)] = &[
     ("", "configmaps"),
     ("", "events"),
+    ("", "persistentvolumeclaims"),
     ("", "pods"),
+    ("apps", "controllerrevisions"),
     ("apps", "replicasets"),
     ("discovery.k8s.io", "endpointslices"),
     ("events.k8s.io", "events"),
 ];
 
-/// Status / finalize subresources [`CORE_CONTROLLERS`] write.
+/// Status / finalize subresources [`CORE_CONTROLLERS`] write: NodeLifecycle
+/// marks `nodes/status` conditions `Unknown` and, with Disruption, writes
+/// pod conditions (`Ready=False`, `DisruptionTarget`) through `pods/status`.
 pub const CONTROLLER_MANAGER_SUBRESOURCES: &[(&str, &str)] = &[
     ("", "namespaces/finalize"),
     ("", "namespaces/status"),
+    ("", "nodes/status"),
+    ("", "pods/status"),
+    ("apps", "daemonsets/status"),
     ("apps", "deployments/status"),
     ("apps", "replicasets/status"),
+    ("apps", "statefulsets/status"),
     ("batch", "jobs/status"),
+    ("policy", "poddisruptionbudgets/status"),
 ];
+
+/// Read-only `get` on every `/scale` subresource: the Disruption controller
+/// resolves the expected pod count of a budget whose pods belong to a kind
+/// it has no informer for (a custom resource serving `/scale`), exactly as
+/// upstream's `disruption-controller` role
+/// (`NewRule("get").Groups("*").Resources("*/scale")`).
+pub const CONTROLLER_MANAGER_SCALE_READ: (&str, &str) = ("*", "*/scale");
 
 fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
@@ -615,6 +653,12 @@ fn strs(v: &[&str]) -> Vec<String> {
 ///   cluster-wide `create` on jobs, networkpolicies, ...).
 /// * **Job** creates and deletes pods (covered above) and writes
 ///   `jobs/status`.
+/// * **DaemonSet** / **StatefulSet** create pods and `ControllerRevision`s
+///   (StatefulSet also claim-template PVCs) and write their `/status`.
+/// * **Disruption** writes `poddisruptionbudgets/status` (and stale
+///   `DisruptionTarget` pod conditions) and reads [`CONTROLLER_MANAGER_SCALE_READ`].
+/// * **NodeLifecycle** reads `kube-node-lease` Leases, updates node taints,
+///   `nodes/status` and `pods/status`, and deletes evicted pods.
 #[must_use]
 pub fn controller_manager_cluster_role() -> ClusterRole {
     derive_controller_manager_cluster_role(CONTROLLER_MANAGER_SUBRESOURCES)
@@ -694,6 +738,8 @@ fn derive_controller_manager_cluster_role(subresources: &[(&str, &str)]) -> Clus
     for (g, rs) in subs {
         rules.push(rule(&["patch", "update"], g, rs));
     }
+    let (scale_group, scale_resource) = CONTROLLER_MANAGER_SCALE_READ;
+    rules.push(rule(&["get"], scale_group, vec![scale_resource]));
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_CONTROLLER_MANAGER),

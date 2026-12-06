@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::*;
 
 /// One HTTPS identity (client certificate) against a running server.
-struct Https {
+pub(super) struct Https {
     addr: SocketAddr,
     ca: String,
     cert: String,
@@ -32,7 +32,7 @@ impl Https {
         }
     }
 
-    fn admin(handle: &ServerHandle) -> Self {
+    pub(super) fn admin(handle: &ServerHandle) -> Self {
         Self::new(
             handle,
             "served-r2-admin",
@@ -77,35 +77,35 @@ impl Https {
         }
     }
 
-    async fn get(&self, path: &str) -> Reply {
+    pub(super) async fn get(&self, path: &str) -> Reply {
         self.send("GET", path, None).await
     }
 
-    async fn post(&self, path: &str, body: &Value) -> Reply {
+    pub(super) async fn post(&self, path: &str, body: &Value) -> Reply {
         self.send("POST", path, Some(body)).await
     }
 
-    async fn put(&self, path: &str, body: &Value) -> Reply {
+    pub(super) async fn put(&self, path: &str, body: &Value) -> Reply {
         self.send("PUT", path, Some(body)).await
     }
 
-    async fn delete(&self, path: &str) -> Reply {
+    pub(super) async fn delete(&self, path: &str) -> Reply {
         self.send("DELETE", path, None).await
     }
 }
 
 /// A decoded HTTPS reply.
 #[derive(Debug)]
-struct Reply {
-    code: u16,
+pub(super) struct Reply {
+    pub(super) code: u16,
     warnings: Vec<String>,
-    json: Value,
-    text: String,
+    pub(super) json: Value,
+    pub(super) text: String,
 }
 
 impl Reply {
     #[track_caller]
-    fn expect(self, code: u16) -> Self {
+    pub(super) fn expect(self, code: u16) -> Self {
         assert_eq!(self.code, code, "{}", self.text);
         self
     }

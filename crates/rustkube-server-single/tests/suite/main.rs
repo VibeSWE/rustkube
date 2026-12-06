@@ -65,6 +65,7 @@ use tokio::net::TcpStream;
 mod rbac_migration;
 mod served_r2;
 mod served_surface;
+mod workloads;
 
 macro_rules! test_obj {
     ($name:ident, $inner:ty, $group:expr, $version:expr, $resource:expr, $kind:expr, $ns:expr) => {

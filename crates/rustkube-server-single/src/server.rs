@@ -1136,11 +1136,19 @@ fn spawn_node_controller(
     node_init_tx: oneshot::Sender<bool>,
     bg_signal: &ShutdownSignal,
 ) -> JoinHandle<()> {
+    // With the controller manager running, node health is the NodeLifecycle
+    // controller's (see `CORE_CONTROLLERS`).
+    let health = if config.enable_controllers {
+        crate::controllers::NodeHealthOwner::NodeLifecycle
+    } else {
+        crate::controllers::NodeHealthOwner::Server
+    };
     tokio::spawn(run_node_controller_with_join(
         loopback.clone(),
         config.node_name.clone(),
         config.pod_cidr,
         config.agent_join.as_ref().map(|j| j.node_lease_grace),
+        health,
         Some(node_init_tx),
         bg_signal.clone(),
     ))
@@ -1676,6 +1684,7 @@ async fn served_deletable_resources(
 }
 
 pub(crate) fn start_core_controllers(
+    config: &ServerConfig,
     loopback: &SingleNodeLoopback,
     root_ca_pem: &str,
 ) -> Result<ManagerHandle, ServerError> {
@@ -1710,11 +1719,26 @@ pub(crate) fn start_core_controllers(
             ),
         ],
         registry,
+        node_lifecycle: node_lifecycle_config(config),
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)
         .start()
         .map_err(|e| err_server(format!("start rk-controller-manager: {e}")))
+}
+
+/// NodeLifecycle tuning: upstream v1.37 defaults, except that in agent-join
+/// mode a joined worker is declared unreachable after the server's
+/// `node_lease_grace` (the `node-monitor-grace-period` it has always
+/// promised its agents) instead of upstream's 50s.
+fn node_lifecycle_config(
+    config: &ServerConfig,
+) -> rk_controller_manager::workloads::NodeLifecycleConfig {
+    let mut nl = rk_controller_manager::workloads::NodeLifecycleConfig::default();
+    if let Some(join) = &config.agent_join {
+        nl.grace_period = join.node_lease_grace;
+    }
+    nl
 }
 
 fn build_kubelet_config(config: &ServerConfig) -> KubeletConfig {

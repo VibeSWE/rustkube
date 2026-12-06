@@ -211,6 +211,9 @@ run_step "kubectl-top run.sh syntax check" bash -n tools/kubectl-top/run.sh
 run_step "served-surface unit tests (fixture + comparison)" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/served-surface/test_unit.py
 run_step "served-surface syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/served-surface/test_served_surface.py tools/served-surface/record_upstream.py
 run_step "served-surface run.sh syntax check" bash -n tools/served-surface/run.sh
+run_step "controllers-workloads self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/controllers-workloads/test_controllers_workloads.py --self-test
+run_step "controllers-workloads self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/controllers-workloads/test_controllers_workloads.py --self-test
+run_step "controllers-workloads run.sh syntax check" bash -n tools/controllers-workloads/run.sh
 run_step "first-pod-single-node run.sh syntax check" bash -n tools/first-pod-single-node/run.sh
 run_step "first-pod-single-node oci_registry.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/first-pod-single-node/oci_registry.py
 run_step "single-node-crash-recovery run.sh syntax check" bash -n tools/single-node-crash-recovery/run.sh
