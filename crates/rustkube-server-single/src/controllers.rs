@@ -16,6 +16,10 @@
 //!   `local_node_name` when not Ready and ALWAYS applying on abandoned former
 //!   Nodes whose name `!= local_node_name`, which are also cordoned with
 //!   `spec.unschedulable = true`) and assigns `spec.podCIDR` from `--pod-cidr`.
+//!   While the in-process `rk-controller-manager` NodeLifecycle controller
+//!   runs, it is the single owner of the condition taints (upstream
+//!   `doNoScheduleTaintingPass` / `doNoExecuteTaintingPass`) and this
+//!   reconciler leaves them alone ([`TaintOwner::NodeLifecycle`]).
 //! * **Default ServiceAccount Controller** (`system:controller:serviceaccount-controller`):
 //!   watches BOTH `Namespaces` and `ServiceAccounts` (recreating `default` if
 //!   deleted in an active namespace) and retries failed creates with bounded
@@ -425,6 +429,24 @@ async fn lease_fresh<C: RkClient>(
 /// Joined-worker lease monitoring: `Some(grace)` in agent-join mode.
 type LeaseGrace = Option<Duration>;
 
+/// Who owns the `node.kubernetes.io/not-ready` / `unreachable` NoSchedule
+/// taints.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaintOwner {
+    /// This reconciler (no NodeLifecycle controller runs, e.g.
+    /// `--no-controllers`): it applies / removes them itself.
+    Server,
+    /// `rk-controller-manager`'s NodeLifecycle controller (upstream
+    /// `node_lifecycle_controller.go`), which derives them from the node's
+    /// conditions. Writing them here too would fight it: it removes a
+    /// `not-ready` taint from a node whose `Ready` is `True` or absent and
+    /// swaps it for `unreachable` once `Ready` is `Unknown`, while this
+    /// reconciler re-adds `not-ready` to every abandoned node. Cordoning
+    /// abandoned nodes, `spec.podCIDR` and the agent-join `Unknown`
+    /// conditions stay here.
+    NodeLifecycle,
+}
+
 async fn reconcile_node<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -432,6 +454,7 @@ async fn reconcile_node<C: RkClient>(
     local_node_name: &str,
     pod_cidr: Ipv4Cidr,
     lease_grace: LeaseGrace,
+    taints: TaintOwner,
 ) -> bool {
     // A joined worker that stopped renewing its Lease (powered off,
     // partitioned) is `unreachable`.
@@ -462,7 +485,8 @@ async fn reconcile_node<C: RkClient>(
         local_node_name,
         pod_cidr,
         lease_grace.is_some(),
-        reachable,
+        // `None`: NodeLifecycle owns the condition taints.
+        (taints == TaintOwner::Server).then_some(reachable),
     ))
     .await;
     if reachable {
@@ -526,7 +550,7 @@ async fn reconcile_node_spec<C: RkClient>(
     local_node_name: &str,
     pod_cidr: Ipv4Cidr,
     agent_join: bool,
-    reachable: bool,
+    condition_taints: Option<bool>,
 ) -> bool {
     let cidr_str = pod_cidr.to_string();
     for _ in 0..5 {
@@ -549,7 +573,10 @@ async fn reconcile_node_spec<C: RkClient>(
         // An unreachable worker (expired Lease) is tainted
         // `unreachable:NoSchedule`: no new Pods are scheduled onto it.
         let mut changed = false;
-        if !reachable {
+        // `condition_taints` is `Some(reachable)` while this reconciler owns
+        // the condition taints ([`TaintOwner::Server`]); `None` while
+        // NodeLifecycle derives them, so none of these three branches runs.
+        if condition_taints == Some(false) {
             if !node
                 .0
                 .spec
@@ -565,7 +592,7 @@ async fn reconcile_node_spec<C: RkClient>(
                 });
                 changed = true;
             }
-        } else if is_member && node_is_ready(&node.0) {
+        } else if condition_taints.is_some() && is_member && node_is_ready(&node.0) {
             let before = node.0.spec.taints.len();
             node.0.spec.taints.retain(|t| {
                 !((t.key == TAINT_NOT_READY || t.key == TAINT_UNREACHABLE)
@@ -574,7 +601,7 @@ async fn reconcile_node_spec<C: RkClient>(
             if node.0.spec.taints.len() != before {
                 changed = true;
             }
-        } else if !node_has_not_ready_taint(&node.0) {
+        } else if condition_taints.is_some() && !node_has_not_ready_taint(&node.0) {
             // Bidirectional reconciliation: apply `not-ready:NoSchedule` when
             // the local node is not Ready OR when the node is an abandoned
             // former node (`node_name != local_node_name`) so `rk-scheduler`
@@ -670,6 +697,7 @@ pub async fn run_node_controller_with_ready<C>(
         local_node_name,
         pod_cidr,
         None,
+        TaintOwner::Server,
         initial_reconcile_tx,
         shutdown,
     )
@@ -686,11 +714,16 @@ pub async fn run_node_controller_with_ready<C>(
 /// (`min(5s, grace / 2)`) a worker whose `kube-node-lease` Lease is older
 /// than `grace` is tainted `node.kubernetes.io/unreachable:NoSchedule` until
 /// it renews again, so a powered-off worker stops receiving new Pods.
+///
+/// With [`TaintOwner::NodeLifecycle`] none of those taints is written here
+/// (the NodeLifecycle controller derives them from the conditions this
+/// reconciler and the kubelets post).
 pub async fn run_node_controller_with_join<C>(
     client: C,
     local_node_name: String,
     pod_cidr: Ipv4Cidr,
     lease_grace: LeaseGrace,
+    taints: TaintOwner,
     mut initial_reconcile_tx: Option<oneshot::Sender<bool>>,
     mut shutdown: ShutdownSignal,
 ) where
@@ -744,6 +777,7 @@ pub async fn run_node_controller_with_join<C>(
             &local_node_name,
             pod_cidr,
             lease_grace,
+            taints,
         )
         .await
         {
@@ -789,6 +823,7 @@ pub async fn run_node_controller_with_join<C>(
                 &local_node_name,
                 pod_cidr,
                 lease_grace,
+                taints,
             )
             .await;
         }
