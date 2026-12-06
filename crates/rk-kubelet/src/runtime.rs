@@ -342,6 +342,10 @@ pub struct ContainerConfig {
     pub resources: ResourceLimits,
     /// CRI log path (`<log_root>/<ns>_<name>_<uid>/<ctr>/<attempt>.log`).
     pub log_path: String,
+    /// `stdin`: keep container stdin open for attach sessions.
+    pub stdin: bool,
+    /// `stdinOnce`: close container stdin after the first attach session disconnects.
+    pub stdin_once: bool,
     /// `tty`.
     pub tty: bool,
 }

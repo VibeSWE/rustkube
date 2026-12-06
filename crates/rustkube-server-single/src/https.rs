@@ -23,7 +23,7 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
-use rk_apiserver::node_proxy::{ProxyKind, ProxyRoute};
+use rk_apiserver::node_proxy::ProxyRoute;
 use rk_apiserver::rest::{WatchResponse, error_response};
 use rk_apiserver::server::{
     BOOKMARK_INTERVAL, BodyError, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES,
@@ -51,8 +51,9 @@ const WATCH_BUFFER: usize = 64;
 const IMPERSONATE_PREFIX: &str = "impersonate-";
 
 /// Response body: complete buffer, streamed watch frames, or a response relayed
-/// from the node (`pods/log`; its error is the upstream connection failing
-/// mid-stream, which aborts the response).
+/// from the node or a proxied backend (`pods/log`, `*/proxy`, upgrade
+/// handshakes; its error is the upstream connection failing mid-stream, which
+/// aborts the response).
 #[derive(Debug)]
 enum ResBody {
     Full(Option<Bytes>),
@@ -100,8 +101,9 @@ struct Shared<S: KvStore> {
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
-    /// `Some` on the API listener: where `pods/log` requests are relayed to
-    /// the pod's node (see [`crate::kubelet_api`]).
+    /// `Some` on the API listener: where the connect subresources
+    /// (`pods/{log,exec,attach,portforward,proxy}`, `services/proxy`,
+    /// `nodes/proxy`) are relayed (see [`crate::node_proxy`]).
     node_proxy: Option<Arc<NodeProxy>>,
     stop: watch::Receiver<Option<Instant>>,
 }
@@ -904,18 +906,12 @@ where
         }
     }
 
-    // `pods/log` is relayed to the pod's node (`NodeProxy::serve` runs
-    // `ensure_rbac_fresh` + RBAC/Node `authorize` BEFORE touching the request
-    // body — and `PodLog` drops any incoming body — so unauthorized/anonymous
-    // callers fail closed with `403`, audit captures the single `pods/log`
-    // decision, and authorized GET / WebSocket requests stream without
-    // buffering). It is the only connect subresource routed, and the only one
-    // in discovery; other connect subresources (and percent-encoded variants
-    // that `ProxyRoute::parse` does not match) fall through to pre-body
-    // `authorize_request` and then the pipeline's `404`.
+    // Connect subresources are relayed to the node (or proxied backend) by
+    // `NodeProxy`, which authorizes the exact subresource verb (`create` too
+    // for exec / attach / portforward upgrades) before it upgrades, admits or
+    // dials anything; the request body, if any, is the proxy's to stream.
     if let Some(node_proxy) = &shared.node_proxy {
-        let route = ProxyRoute::parse(path).filter(|r| r.kind == ProxyKind::PodLog);
-        if let Some(route) = route {
+        if let Some(route) = ProxyRoute::parse(path) {
             let stop = shared.stop.clone();
             let served =
                 Box::pin(node_proxy.serve(&shared.pipeline, &identity, route, req, stop)).await;

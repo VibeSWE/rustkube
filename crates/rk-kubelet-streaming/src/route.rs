@@ -234,6 +234,27 @@ pub fn parse_route(path: &str) -> Result<Route, RouteError> {
     }
 }
 
+/// `/containerLogs` query parameter naming the exact pod UID the caller resolved.
+///
+/// Upstream's `/containerLogs/{namespace}/{pod}/{container}` path has no UID
+/// segment (unlike `/exec`, `/attach` and `/portForward`): its kubelet binds the
+/// name to the pod it currently runs. An API server that already resolved the
+/// Pod object sends that UID here so a same-name replacement can never be served
+/// the previous pod's log; an upstream kubelet ignores the unknown parameter.
+pub const LOG_POD_UID_PARAM: &str = "podUID";
+
+/// The optional [`LOG_POD_UID_PARAM`] of a `/containerLogs` query.
+///
+/// # Errors
+/// A value that is not a pod UID.
+pub fn log_pod_uid(query: &Query) -> Result<Option<String>, RouteError> {
+    match query.get(LOG_POD_UID_PARAM) {
+        None | Some("") => Ok(None),
+        Some(uid) if is_uid(uid) => Ok(Some(uid.to_owned())),
+        Some(uid) => Err(RouteError::invalid(format!("invalid pod uid {uid:?}"))),
+    }
+}
+
 /// Decoded query string (`application/x-www-form-urlencoded`), bounded by
 /// [`MAX_QUERY_LEN`] and [`MAX_QUERY_PAIRS`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -389,6 +410,20 @@ pub fn ports(query: &Query) -> Result<Vec<u16>, RouteError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R1 P1-3: `/containerLogs` carries the resolved pod UID as `podUID`.
+    #[test]
+    fn log_pod_uid_parameter() {
+        let q = |raw: &str| Query::parse(raw).unwrap();
+        assert_eq!(log_pod_uid(&q("follow=true")).unwrap(), None);
+        assert_eq!(log_pod_uid(&q("podUID=")).unwrap(), None);
+        assert_eq!(
+            log_pod_uid(&q("podUID=0a1b-2c3d&tailLines=1")).unwrap(),
+            Some("0a1b-2c3d".to_owned())
+        );
+        assert!(log_pod_uid(&q("podUID=..%2Fetc")).is_err());
+        assert!(log_pod_uid(&q("podUID=not_a_uid")).is_err());
+    }
 
     #[test]
     fn routes_and_validation() {

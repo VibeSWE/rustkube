@@ -70,6 +70,7 @@ use rustkube_rt::api::{
     ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, MountSpec, SandboxSpec,
     SandboxState, SandboxStatus,
 };
+pub use rustkube_rt::client::AttachStreams;
 use rustkube_rt::client::Client;
 use rustkube_rt::ids::{ContainerId, PodUid};
 use tokio::sync::mpsc;
@@ -311,6 +312,11 @@ fn release_pod_cgroup_at(
 
 /// Default receive timeout of a pooled request connection.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Receive timeout for launcher-backed calls (`StartContainer`, `Exec`):
+/// exceeds `rustkube_rt::rt::LAUNCH_TIMEOUT` (30 s) + `LAUNCHER_EXIT_TIMEOUT`
+/// (5 s) so a slow launch is never abandoned mid-flight by a shorter client
+/// timeout.
+pub const LAUNCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 /// Extra receive slack on top of the grace period for deferred stop replies.
 pub const STOP_SLACK: Duration = Duration::from_secs(30);
 /// Maximum exec-probe output kept (upstream `maxReadLength`).
@@ -432,6 +438,70 @@ fn tolerate(r: io::Result<()>, ok: io::ErrorKind) -> io::Result<()> {
     match r {
         Err(e) if e.kind() == ok => Ok(()),
         other => other,
+    }
+}
+
+/// A process started by [`RtPodRuntime::exec_streaming`].
+///
+/// **Kill on drop**: dropping it `SIGKILL`s the process through its pidfd (a
+/// no-op once it exited; a pidfd never names a recycled pid). Nothing started
+/// for a stream outlives it — not even when the caller gave up while the
+/// launch was still in flight, since the launching blocking job then drops it.
+#[derive(Debug)]
+pub struct StreamingExec {
+    /// `[stdin_w, stdout_r, stderr_r]`, or `[pty_master]` with a TTY.
+    pub stdio: Vec<OwnedFd>,
+    session: rustkube_rt::client::ExecSession,
+}
+
+impl Drop for StreamingExec {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+impl StreamingExec {
+    /// The process' pidfd: readable (`poll`/`epoll`) once it exited, so its exit
+    /// can be awaited asynchronously without parking a thread.
+    #[must_use]
+    pub fn pidfd(&self) -> BorrowedFd<'_> {
+        self.session.pidfd.as_fd()
+    }
+
+    /// Never blocks: the Kubernetes exit code once the kernel published it
+    /// (`PIDFD_INFO_EXIT`, `>= 6.15`), else `None` (still running, not
+    /// published yet, or unsupported).
+    #[must_use]
+    pub fn try_exit_code(&self) -> Option<i32> {
+        match rustkube_rt::exitinfo::query_exit(&self.session.pidfd) {
+            rustkube_rt::exitinfo::IoctlOutcome::Exit(raw) => {
+                Some(rustkube_rt::exitinfo::WaitStatus::from_raw(raw).k8s_exit_code())
+            }
+            _ => None,
+        }
+    }
+
+    /// Blocks until the process exits: its Kubernetes exit code (`128 +
+    /// signal` for signals), or `None` when the kernel publishes no exit
+    /// status (`< 6.15`).
+    #[must_use]
+    pub fn wait(&self) -> Option<i32> {
+        loop {
+            if let Some(code) = self.session.wait(Duration::from_secs(1)) {
+                return Some(code);
+            }
+            // `wait` also answers `None` for an exit without a published
+            // status: the pidfd is then readable at once (asked once more, in
+            // case the exit landed right after the timed-out wait).
+            if rustkube_rt::util::wait_readable(&self.session.pidfd, Duration::ZERO) {
+                return self.session.wait(Duration::ZERO);
+            }
+        }
+    }
+
+    /// `SIGKILL`s the process (best effort; it may have exited already).
+    pub fn kill(&self) {
+        rustix::process::pidfd_send_signal(&self.session.pidfd, rustix::process::Signal::KILL).ok();
     }
 }
 
@@ -576,6 +646,11 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         cpu_period_us: cfg.resources.cpu_period_us,
         log_path: cfg.log_path.clone(),
         mounts,
+        stdin: cfg.stdin,
+        stdin_once: cfg.stdin_once,
+        // R3 P1-5: a `tty: true` container runs on a real pty (attach gets
+        // the master for input + resize), never on pipes.
+        tty: cfg.tty,
     })
 }
 
@@ -1362,7 +1437,7 @@ impl Inner {
 
     fn exec(&self, id: ContainerId, cmd: Vec<String>, timeout: Duration) -> Result<ExecResult> {
         let mut session = self
-            .call(REQUEST_TIMEOUT, |c| c.exec(id, cmd, false))
+            .call(LAUNCH_REQUEST_TIMEOUT, |c| c.exec(id, cmd, false))
             .map_err(|e| rt_err("exec", &e))?;
         let mut stdio = std::mem::take(&mut session.stdio).into_iter();
         drop(stdio.next()); // stdin: EOF for the exec'd process
@@ -1455,6 +1530,55 @@ impl RtPodRuntime {
     #[must_use]
     pub fn config(&self) -> &RtRuntimeConfig {
         &self.inner.cfg
+    }
+
+    /// Starts `argv` inside running container `id` for an interactive
+    /// streaming session (kubelet `/exec`): unlike
+    /// [`PodRuntime::exec_sync`] nothing is collected, the caller owns the
+    /// process' stdio ([`StreamingExec::stdio`]) and waits for its exit.
+    ///
+    /// # Errors
+    /// An invalid id, or the runtime refusing the exec (container not
+    /// running, unreachable runtime).
+    pub async fn exec_streaming(
+        &self,
+        id: &str,
+        argv: Vec<String>,
+        tty: bool,
+    ) -> Result<StreamingExec> {
+        let id = cid(id)?;
+        self.blocking(move |i| {
+            let mut session = i
+                .call(LAUNCH_REQUEST_TIMEOUT, |c| c.exec(id, argv, tty))
+                .map_err(|e| rt_err("exec", &e))?;
+            let stdio = core::mem::take(&mut session.stdio);
+            Ok(StreamingExec { stdio, session })
+        })
+        .await
+    }
+
+    /// Attaches to running container `id`'s output (kubelet `/attach`): pipe
+    /// read ends carrying its raw stdout and stderr bytes, each on its own
+    /// pipe, from now on.
+    ///
+    /// # Errors
+    /// An invalid id, or the runtime refusing the attach.
+    pub async fn attach_output(&self, id: &str) -> Result<AttachStreams> {
+        self.attach_streams(id, false).await
+    }
+
+    /// Attaches to running container `id` (kubelet `/attach`), optionally
+    /// requesting the container's stdin pipe write end (`stdin: true`).
+    ///
+    /// # Errors
+    /// An invalid id, or the runtime refusing the attach.
+    pub async fn attach_streams(&self, id: &str, stdin: bool) -> Result<AttachStreams> {
+        let id = cid(id)?;
+        self.blocking(move |i| {
+            i.call(REQUEST_TIMEOUT, |c| c.attach_streams(id, stdin))
+                .map_err(|e| rt_err("attach", &e))
+        })
+        .await
     }
 
     async fn blocking<T: Send + 'static>(
@@ -1599,7 +1723,7 @@ impl PodRuntime for RtPodRuntime {
     async fn start_container(&self, id: &str) -> Result<()> {
         let id = cid(id)?;
         self.blocking(move |i| {
-            i.call(REQUEST_TIMEOUT, |c| c.start_container(id))
+            i.call(LAUNCH_REQUEST_TIMEOUT, |c| c.start_container(id))
                 .map_err(|e| rt_err("start container", &e))
         })
         .await
@@ -1748,6 +1872,9 @@ mod tests {
         let mut cfg = container_cfg();
         cfg.security.capabilities = 1 << 12;
         cfg.security.no_new_privs = true;
+        cfg.stdin = true;
+        cfg.stdin_once = true;
+        cfg.tty = true;
         let spec = container_spec(&cfg).expect("spec");
         assert_eq!(spec.env, vec!["A=1".to_owned(), "B=x=y".to_owned()]);
         assert_eq!(spec.id.map(|i| i.as_str().to_owned()), Some(cfg.id.clone()));
@@ -1757,6 +1884,9 @@ mod tests {
         );
         assert_eq!(spec.capabilities, 1 << 12);
         assert!(spec.no_new_privs);
+        assert!(spec.stdin);
+        assert!(spec.stdin_once);
+        assert!(spec.tty, "tty reaches the runtime's ContainerSpec");
         assert!(
             spec.rootfs.is_empty(),
             "rootfs is filled after the overlay mount"

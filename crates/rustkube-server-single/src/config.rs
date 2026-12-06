@@ -328,12 +328,17 @@ pub struct ServerConfig {
     /// certificate) still fail closed with `401 Unauthorized`.
     pub anonymous_auth: bool,
     /// Port of the node's kubelet HTTPS endpoint on [`Self::node_ip`]
-    /// (`--kubelet-port`; serves container logs to the API server, see
-    /// `kubelet_api`). `0` (default) binds an ephemeral port; either way the
-    /// port actually bound is published in the Node's
-    /// `status.daemonEndpoints.kubeletEndpoint`. Upstream's fixed port is
-    /// `10250`.
+    /// (`--kubelet-port`; serves container logs, exec, attach, port-forward
+    /// and `nodes/proxy` to the API server, see `node_proxy`). `0` (default)
+    /// binds an ephemeral port; either way the port actually bound is
+    /// published in the Node's `status.daemonEndpoints.kubeletEndpoint`.
+    /// Upstream's fixed port is `10250`.
     pub kubelet_port: u16,
+    /// Extra PEM CA bundle (`--proxy-backend-ca`) that `https:` pod / service /
+    /// non-kubelet node-port backends reached through `*/proxy` may chain to,
+    /// in addition to the cluster CA (always trusted). Backend certificates are
+    /// always verified (chain + IP / DNS SAN), never skipped.
+    pub proxy_backend_ca: Option<PathBuf>,
     /// `--service-account-issuer` values (repeatable, upstream
     /// `pkg/kubeapiserver/options/authentication.go:440`): the first is the
     /// `iss` of minted ServiceAccount tokens and of the OIDC discovery
@@ -465,6 +470,7 @@ impl ServerConfig {
             agent_join: None,
             anonymous_auth: true,
             kubelet_port: 0,
+            proxy_backend_ca: None,
             service_account_issuers: Vec::new(),
             service_account_jwks_uri: None,
         }

@@ -108,6 +108,11 @@ pub use tls::{KubeletClientConfig, NodeProxyConfig};
 pub use transport::ProxyBody;
 
 use self::options::{LogOptions, PortForwardOptions, Query, StreamOptions};
+
+/// `/containerLogs` query parameter carrying the resolved Pod's UID (see
+/// [`target::kubelet_pod_uid`]); same name as the kubelet side's
+/// `rk_kubelet_streaming::route::LOG_POD_UID_PARAM`.
+pub const LOG_POD_UID_PARAM: &str = "podUID";
 use self::route::{is_dns1123_label, is_dns1123_subdomain};
 use self::target::{Host, KubeletEndpoint, Upstream, Via};
 use self::translate::{LogFraming, PortForwardFraming};
@@ -344,7 +349,9 @@ impl NodeProxy {
     /// ([`ProxyRoute::parse`]) some or all connect subresources here instead
     /// of using [`ApiServer::with_node_proxy`](crate::ApiServer::with_node_proxy);
     /// such a server advertises exactly what it routes
-    /// ([`ApiCatalog::set_connect_subresource`](crate::catalog::ApiCatalog::set_connect_subresource)).
+    /// ([`ApiCatalog::set_connect_subresource`](crate::catalog::ApiCatalog::set_connect_subresource)
+    /// / [`ApiCatalog::set_connect_subresources`](crate::catalog::ApiCatalog::set_connect_subresources))
+    /// and must serve HTTP/1.1 connections with upgrades enabled.
     ///
     /// # Errors
     /// The `Status` to answer with (`403`, `404`, `400`, `502`, …).
@@ -373,9 +380,6 @@ impl NodeProxy {
         }
         validate_names(&route)?;
         let upgrade = upgrade_of(&req, route.kind)?;
-        if route.kind.is_streaming() && upgrade.is_none() {
-            return Err(ApiError::bad_request("Upgrade request required"));
-        }
         let mut opts = Decoded::parse(route.kind, &query, &route)?;
         if let Some(connect) = opts.to_connect(route.kind) {
             let def = match route.kind {
@@ -402,6 +406,11 @@ impl NodeProxy {
             *r.status_mut() = StatusCode::NO_CONTENT;
             return Ok(r);
         };
+        // Upstream resolves the location (`pod … does not have a host
+        // assigned`) before its upgrade-aware handler insists on an upgrade.
+        if route.kind.is_streaming() && upgrade.is_none() {
+            return Err(ApiError::bad_request("Upgrade request required"));
+        }
         let bare_root = route.kind.is_proxy() && route.rest.is_empty();
         if bare_root && upgrade.is_none() && (method == Method::GET || method == Method::HEAD) {
             let mut r = Response::new(ResBody::Empty);
@@ -806,8 +815,15 @@ impl NodeProxy {
                 }
                 let k = self.kubelet_of(p, &pod.spec.node_name).await?;
                 let path = format!("/containerLogs/{ns}/{}/{c}", snp.name);
+                let mut q = o.kubelet_query();
+                // The log path has no UID segment upstream: the resolved Pod's
+                // UID travels as `podUID` (ignored by upstream kubelets) and
+                // `x-rustkube-pod-uid`.
+                if let Some(uid) = target::kubelet_pod_uid(&pod) {
+                    options::push_param(&mut q, LOG_POD_UID_PARAM, uid);
+                }
                 let pod_uid = (!pod.metadata.uid.is_empty()).then(|| pod.metadata.uid.clone());
-                kubelet(k, with_query(path, &o.kubelet_query()), pod_uid)
+                kubelet(k, with_query(path, &q), pod_uid)
             }
             (ProxyKind::PodExec | ProxyKind::PodAttach, Decoded::Stream(o)) => {
                 let pod = target::get_pod(p, ns, snp.name).await?;
@@ -819,14 +835,22 @@ impl NodeProxy {
                 } else {
                     "attach"
                 };
-                let path = format!("/{verb}/{ns}/{}/{c}", snp.name);
+                // Upstream's `/{verb}/{ns}/{pod}/{uid}/{container}`: the kubelet
+                // serves exactly the resolved Pod, never a same-name previous one.
+                let path = match target::kubelet_pod_uid(&pod) {
+                    Some(uid) => format!("/{verb}/{ns}/{}/{uid}/{c}", snp.name),
+                    None => format!("/{verb}/{ns}/{}/{c}", snp.name),
+                };
                 kubelet(k, with_query(path, &o.kubelet_query()), None)
             }
             (ProxyKind::PodPortForward, Decoded::PortForward(o)) => {
                 let pod = target::get_pod(p, ns, snp.name).await?;
                 let node = target::node_of(&pod)?;
                 let k = self.kubelet_of(p, node).await?;
-                let path = format!("/portForward/{ns}/{}", snp.name);
+                let path = match target::kubelet_pod_uid(&pod) {
+                    Some(uid) => format!("/portForward/{ns}/{}/{uid}", snp.name),
+                    None => format!("/portForward/{ns}/{}", snp.name),
+                };
                 kubelet(k, with_query(path, &o.kubelet_query()), None)
             }
             (ProxyKind::PodProxy, Decoded::Proxy { path }) => {

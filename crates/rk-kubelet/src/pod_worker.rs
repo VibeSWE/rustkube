@@ -1665,6 +1665,8 @@ impl<E: KubeletEnv> Worker<E> {
             security: security_config(pod, c, image)?,
             resources: resource_limits(c),
             log_path: log_path(&self.sh.config.log_root, pod, &c.name, attempt),
+            stdin: c.stdin,
+            stdin_once: c.stdin_once,
             tty: c.tty,
         })
     }

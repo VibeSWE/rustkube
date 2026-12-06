@@ -35,8 +35,10 @@ Options:
   --node-name <NAME>           Kubernetes Node name (default: rustkube-node)
   --node-ip <IP>               Node InternalIP (default: 127.0.0.1)
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
-                               container logs to the API server (default: 0 = ephemeral;
-                               upstream uses 10250)
+                               logs, exec, attach, port-forward and nodes/proxy to
+                               the API server (default: 0 = ephemeral; upstream uses 10250)
+  --proxy-backend-ca <PATH>    PEM CA bundle that https pod/service/node backends of */proxy
+                               may chain to, besides the cluster CA (always verified)
   --service-cidr <CIDR[,CIDR]> Service ClusterIP range, single or dual-stack v4,v6 (default: 10.96.0.0/12)
   --service-cluster-ip-range <CIDR[,CIDR]>
                                Alias for --service-cidr (upstream kube-apiserver flag name)
@@ -107,6 +109,21 @@ fn managed(state: &mut ParseState) -> &mut ManagedRuntime {
         .get_or_insert_with(ManagedRuntime::default)
 }
 
+fn apply_service_cidr(cfg: &mut ServerConfig, flag: &str, value: &str) -> Result<(), ServerError> {
+    let (primary, secondary) = rk_apiserver::alloc::ServiceAllocConfig::parse_service_cidrs(value)
+        .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}")))?;
+    match primary {
+        rk_apiserver::alloc::IpCidr::V4 { addr, prefix } => {
+            cfg.service_cidr = Ipv4Cidr { addr, prefix };
+            cfg.secondary_service_cidr = secondary;
+            Ok(())
+        }
+        rk_apiserver::alloc::IpCidr::V6 { .. } => Err(err_config(format!(
+            "invalid {flag} {value:?}: primary Service CIDR must be IPv4 (use <v4>,<v6> for dual-stack)"
+        ))),
+    }
+}
+
 fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), ServerError> {
     match flag {
         "--data-dir" => state.cfg.data_dir = PathBuf::from(value),
@@ -133,21 +150,9 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<u16>()
                 .map_err(|e| err_config(format!("invalid --kubelet-port {value:?}: {e}")))?;
         }
+        "--proxy-backend-ca" => state.cfg.proxy_backend_ca = Some(PathBuf::from(value)),
         "--service-cidr" | "--service-cluster-ip-range" => {
-            let (primary, secondary) =
-                rk_apiserver::alloc::ServiceAllocConfig::parse_service_cidrs(&value)
-                    .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}")))?;
-            match primary {
-                rk_apiserver::alloc::IpCidr::V4 { addr, prefix } => {
-                    state.cfg.service_cidr = Ipv4Cidr { addr, prefix };
-                    state.cfg.secondary_service_cidr = secondary;
-                }
-                rk_apiserver::alloc::IpCidr::V6 { .. } => {
-                    return Err(err_config(format!(
-                        "invalid {flag} {value:?}: primary Service CIDR must be IPv4 (use <v4>,<v6> for dual-stack)"
-                    )));
-                }
-            }
+            apply_service_cidr(&mut state.cfg, flag, &value)?;
         }
         "--service-node-port-range" => {
             state.cfg.service_node_port_range = value

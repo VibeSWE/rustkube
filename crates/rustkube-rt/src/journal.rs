@@ -604,7 +604,11 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
     // P1-5: the most compact layout a released rt wrote for this record
     // (see `dec_container_snapshot_tail`), so compacting a recovered record
     // never grows it past what it was on disk.
-    if api::is_legacy_mount_table(&c.spec.mounts) {
+    if api::needs_spec_tail_v2(&c.spec) {
+        // v2 tail: `log_incomplete`, then tagged stdio flags + mounts.
+        w.bool(c.log_incomplete);
+        api::enc_spec_tail_v2(w, &c.spec);
+    } else if api::is_legacy_mount_table(&c.spec.mounts) {
         // `127db85`: the untagged legacy table *before* `log_incomplete`.
         api::enc_mounts_legacy(w, &c.spec.mounts);
         w.bool(c.log_incomplete);
@@ -750,30 +754,39 @@ fn check_snapshot_complete(snap: Option<(u64, u64)>) -> io::Result<()> {
 ///
 /// # Errors
 /// No layout matches exactly.
-pub fn dec_container_snapshot_tail(
-    tail: &[u8],
-) -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
-    let current = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
+pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail), DecodeError> {
+    let current = |tail: &[u8]| -> Result<(bool, api::SpecTail), DecodeError> {
         let Some((&flag, table)) = tail.split_first() else {
-            return Ok((false, Vec::new()));
+            return Ok((false, api::SpecTail::default()));
         };
         let flag = Reader::new(&[flag]).bool()?;
         let mut r = Reader::new(table);
-        let mounts = if table.is_empty() {
-            Vec::new()
+        let st = if table.is_empty() {
+            api::SpecTail::default()
+        } else if table.first() == Some(&api::SPEC_TAIL_WIRE_V2) {
+            api::dec_spec_tail_v2(&mut r)?
         } else {
-            api::dec_mounts(&mut r)?
+            api::SpecTail {
+                mounts: api::dec_mounts(&mut r)?,
+                ..api::SpecTail::default()
+            }
         };
         r.finish()?;
-        Ok((flag, mounts))
+        Ok((flag, st))
     };
-    let legacy = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
+    let legacy = |tail: &[u8]| -> Result<(bool, api::SpecTail), DecodeError> {
         let (&flag, table) = tail.split_last().ok_or(DecodeError("truncated"))?;
         let flag = Reader::new(&[flag]).bool()?;
         let mut r = Reader::new(table);
         let mounts = api::dec_mounts_legacy(&mut r)?;
         r.finish()?;
-        Ok((flag, mounts))
+        Ok((
+            flag,
+            api::SpecTail {
+                mounts,
+                ..api::SpecTail::default()
+            },
+        ))
     };
     match current(tail) {
         Ok(v) => Ok(v),
@@ -820,8 +833,11 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             if spec.id.is_none() || spec.pod_uid.is_none() {
                 return Err(DecodeError("container record ids"));
             }
-            let (log_incomplete, mounts) = dec_container_snapshot_tail(r.take_rest())?;
-            spec.mounts = mounts;
+            let (log_incomplete, tail) = dec_container_snapshot_tail(r.take_rest())?;
+            spec.mounts = tail.mounts;
+            spec.stdin = tail.stdin;
+            spec.stdin_once = tail.stdin_once;
+            spec.tty = tail.tty;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -2410,5 +2426,61 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
         untouched("a non-private journal file is refused, never chmod-ed or truncated");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stdin_flags_survive_compaction() {
+        let dir = tmpdir("stdin-compact");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        let mut sp = cspec("c-stdin");
+        sp.stdin = true;
+        sp.stdin_once = true;
+        j.append(EventKind::ContainerCreated(Box::new(sp.clone())), 1)
+            .unwrap();
+        j.compact().unwrap();
+        drop(j);
+        let (j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        let got = &j.state().containers.get(&cid("c-stdin")).unwrap().spec;
+        assert!(got.stdin);
+        assert!(got.stdin_once);
+        assert_eq!(*got, sp);
+        drop(j);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R3 P1-5: `tty` (alone, or with `stdin`) survives replay and compaction
+    /// through the v2 spec tail, so a recovered tty container is re-adopted
+    /// as one.
+    #[test]
+    fn tty_flag_survives_replay_and_compaction() {
+        let dir = tmpdir("tty-compact");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        let mut only_tty = cspec("c-tty");
+        only_tty.tty = true;
+        let mut tty_in = cspec("c-tty-in");
+        tty_in.tty = true;
+        tty_in.stdin = true;
+        for sp in [&only_tty, &tty_in] {
+            j.append(EventKind::ContainerCreated(Box::new(sp.clone())), 1)
+                .unwrap();
+        }
+        drop(j);
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(
+            j.state().containers.get(&cid("c-tty")).unwrap().spec,
+            only_tty
+        );
+        j.compact().unwrap();
+        drop(j);
+        let (j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        let got = &j.state().containers.get(&cid("c-tty")).unwrap().spec;
+        assert!(got.tty && !got.stdin && !got.stdin_once);
+        assert_eq!(*got, only_tty);
+        assert_eq!(
+            j.state().containers.get(&cid("c-tty-in")).unwrap().spec,
+            tty_in
+        );
+        drop(j);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
