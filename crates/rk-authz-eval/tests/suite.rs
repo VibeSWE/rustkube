@@ -640,6 +640,67 @@ fn bind_check_defaults_empty_role_ref_group_to_rbac() {
     );
 }
 
+/// RB5: upstream `ConfirmNoEscalation` (pkg/registry/rbac/validation/
+/// rule.go:69-86) lists EVERY missing permission: all atomic sub-rules
+/// (`Covers`), compacted per group/resource with the verbs in breakdown order
+/// (`CompactRules`), rendered by `CompactString`, de-duplicated and sorted;
+/// never truncated for a role of realistic size (an aggregated `edit`-like
+/// role: 20 resources x 8 verbs = 160 sub-rules).
+#[test]
+fn escalation_message_lists_every_missing_rule_like_upstream() {
+    let snap = escalation_snapshot();
+    let none: Vec<String> = Vec::new();
+    let verbs = [
+        "create",
+        "delete",
+        "deletecollection",
+        "patch",
+        "update",
+        "get",
+        "list",
+        "watch",
+    ];
+    let resources: Vec<String> = (0..20).map(|i| format!("res{i:02}")).collect();
+    let rules: &'static [Rule] = Box::leak(Box::new([
+        Rule::new(verbs).groups([""]).resources(resources.clone()),
+        Rule::new(["get"])
+            .groups(["apps"])
+            .resources(["deployments"]),
+        Rule::new(["get", "list"]).urls(["/metrics"]),
+    ]));
+    let write = RoleWrite {
+        kind: RoleKind::ClusterRole,
+        request_namespace: "",
+        request_name: "",
+        rules,
+        has_aggregation_rule: false,
+    };
+    let err = check_role_write(&snap, &snap, UserInfo::new("lead", &none), &write).unwrap_err();
+    assert_eq!(err.kind(), EscalationErrorKind::PermissionsNotHeld);
+    assert!(!err.missing_truncated());
+    assert_eq!(err.missing_rules().len(), 160 + 1 + 2);
+    let mut want: Vec<String> = resources
+        .iter()
+        .map(|r| {
+            format!(
+                "{{APIGroups:[\"\"], Resources:[\"{r}\"], Verbs:[\"create\" \"delete\" \"deletecollection\" \"patch\" \"update\" \"get\" \"list\" \"watch\"]}}"
+            )
+        })
+        .collect();
+    want.push("{APIGroups:[\"apps\"], Resources:[\"deployments\"], Verbs:[\"get\"]}".to_owned());
+    // Non-resource sub-rules are never "simple": one line per verb.
+    want.push("{NonResourceURLs:[\"/metrics\"], Verbs:[\"get\"]}".to_owned());
+    want.push("{NonResourceURLs:[\"/metrics\"], Verbs:[\"list\"]}".to_owned());
+    want.sort_unstable();
+    assert_eq!(
+        err.message(),
+        format!(
+            "user \"lead\" (groups=[]) is attempting to grant RBAC permissions not currently held:\n{}",
+            want.join("\n")
+        )
+    );
+}
+
 #[test]
 fn binding_writes_reject_invalid_role_ref_path_segments() {
     let snap = escalation_snapshot();
@@ -720,10 +781,9 @@ fn huge_compact_rules_compile_and_deny_with_bounded_memory() {
     assert_eq!(err.kind(), EscalationErrorKind::PermissionsNotHeld);
     assert_eq!(err.missing_rules().len(), MAX_REPORTED_MISSING);
     assert!(err.missing_truncated());
-    assert!(
-        err.message()
-            .contains("truncated: more than 64 missing permissions")
-    );
+    assert!(err.message().contains(&format!(
+        "truncated: more than {MAX_REPORTED_MISSING} missing permissions"
+    )));
     let write = RoleWrite {
         kind: RoleKind::ClusterRole,
         request_namespace: "",

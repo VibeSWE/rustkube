@@ -106,10 +106,11 @@ fn slice_boundaries() {
         T::Required,
         "endpoints[0].addresses",
     );
+    // Family mismatch sits on the list path (validation.go:120).
     assert_only(
         &with(|s| s.endpoints = Some(vec![endpoint("fd00::1")])),
         T::Invalid,
-        "endpoints[0].addresses[0]",
+        "endpoints[0].addresses",
     );
     assert_only(
         &with(|s| s.endpoints = Some(vec![endpoint("127.0.0.1")])),
@@ -238,4 +239,88 @@ proptest! {
         let errs = validate_endpoint_slice(&s);
         prop_assert!(errs.iter().all(|e| !e.field.is_empty()));
     }
+}
+
+/// SN9: byte-identical upstream v1.37.3 causes (handwritten
+/// pkg/apis/discovery/validation/validation.go plus the declarative
+/// validation that takes over `addresses` Required and `addressType`
+/// Immutable).
+#[test]
+fn sn9_messages_match_upstream() {
+    let causes = |errs: &ErrorList| -> Vec<(String, String)> {
+        errs.iter().map(|e| (e.field.clone(), e.body())).collect()
+    };
+    let with = |f: fn(&mut EndpointSlice)| {
+        let mut s = slice();
+        f(&mut s);
+        causes(&validate_endpoint_slice(&s))
+    };
+    let one = |f: &str, m: &str| vec![(f.to_owned(), m.to_owned())];
+    assert_eq!(
+        with(|s| s.endpoints = Some(vec![endpoint("fd00::1")])),
+        one(
+            "endpoints[0].addresses",
+            "Invalid value: \"fd00::1\": must be an IPv4 address"
+        )
+    );
+    assert_eq!(
+        with(|s| s.endpoints = Some(vec![Endpoint {
+            addresses: Some(Vec::new()),
+            ..endpoint("")
+        }])),
+        one("endpoints[0].addresses", "Required value")
+    );
+    assert_eq!(
+        with(|s| s.endpoints = Some(vec![endpoint("010.1.1.1")])),
+        one(
+            "endpoints[0].addresses[0]",
+            "Invalid value: \"010.1.1.1\": must not have leading 0s"
+        )
+    );
+    assert_eq!(
+        with(|s| s.endpoints = Some(vec![endpoint("::ffff:10.1.1.1")])),
+        one(
+            "endpoints[0].addresses[0]",
+            "Invalid value: \"::ffff:10.1.1.1\": must not be an IPv4-mapped IPv6 address"
+        )
+    );
+    let v6 = |ip: &'static str| {
+        let mut s = slice();
+        s.address_type = "IPv6".into();
+        s.endpoints = Some(vec![endpoint(ip)]);
+        causes(&validate_endpoint_slice(&s))
+    };
+    assert_eq!(
+        v6("10.1.1.1"),
+        one(
+            "endpoints[0].addresses",
+            "Invalid value: \"10.1.1.1\": must be an IPv6 address"
+        )
+    );
+    assert_eq!(
+        v6("FD00:0:0::1"),
+        one(
+            "endpoints[0].addresses[0]",
+            "Invalid value: \"FD00:0:0::1\": must be in canonical form (\"fd00::1\")"
+        )
+    );
+    assert!(v6("fd00::1").is_empty());
+    let old = slice();
+    let new = EndpointSlice {
+        address_type: "IPv6".into(),
+        ..old.clone()
+    };
+    let got = causes(&validate_endpoint_slice_update(&new, &old));
+    assert_eq!(
+        got.last(),
+        Some(&(
+            "addressType".to_owned(),
+            "Invalid value: null: field is immutable".to_owned()
+        ))
+    );
+    assert_eq!(
+        got.iter().filter(|(f, _)| f == "addressType").count(),
+        1,
+        "{got:?}"
+    );
 }

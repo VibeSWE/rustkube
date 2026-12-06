@@ -40,7 +40,14 @@ use crate::snapshot::{RbacSnapshot, aggregate_errors};
 /// Maximum number of atomic uncovered sub-rules materialised for a denial
 /// message / [`EscalationError::missing_rules`]; further ones are only
 /// reported as truncated (never enumerated).
-pub const MAX_REPORTED_MISSING: usize = 64;
+///
+/// Upstream (`pkg/registry/rbac/validation/rule.go:69-86`) enumerates EVERY
+/// missing sub-rule, compacts them (`CompactRules`) and lists all of them
+/// sorted, so the bound sits far above any real role (the aggregated `edit`
+/// role is a few hundred sub-rules) and the message is byte-identical below
+/// it; it only stops a pathological cartesian product (10^8 sub-rules) from
+/// being materialised.
+pub const MAX_REPORTED_MISSING: usize = 16_384;
 
 /// The configured authorizer consulted for the explicit `escalate` / `bind`
 /// shortcuts (upstream passes the whole authorizer chain, so an earlier

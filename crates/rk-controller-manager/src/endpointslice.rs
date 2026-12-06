@@ -688,6 +688,8 @@ pub async fn run_endpointslice_controller<C>(
             &slices,
         )
     })();
+    // Not `Option::zip`: the factory must not start when the build failed.
+    #[allow(clippy::manual_option_zip)]
     let started = built
         .ok()
         .and_then(|ctrl| factory.start().ok().map(|h| (ctrl, h)));

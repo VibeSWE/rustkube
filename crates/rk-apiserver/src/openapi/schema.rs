@@ -3,8 +3,10 @@
 //!
 //! * Structs become `{"type": "object", "properties", "required"}`; inline
 //!   (embedded) structs such as `TypeMeta` are flattened.
-//! * `required`, definition / property `description`s and property
-//!   `default`s come from the pinned upstream schemas ([`super::meta`]):
+//! * `required`, definition / property `description`s, property
+//!   `default`s and `+enum` values (on the property, its array items or its
+//!   map values, like `openapi-gen`) come from the pinned upstream schemas
+//!   ([`super::meta`]):
 //!   Kubernetes' explicit `required` lists (`DeploymentSpec`:
 //!   `selector`, `template`) cannot be inferred from serialization flags.
 //!   Only a type upstream does not define falls back to the `openapi-gen`
@@ -331,12 +333,33 @@ fn is_zero(v: &Value) -> bool {
     }
 }
 
-/// Adds upstream's `description` / `default` of property `name` to its
-/// (not yet `allOf`-wrapped) schema `s`.
+/// Sets `enum` on a scalar (`"type"`-carrying, non-`$ref`) schema.
+fn set_enum(obj: &mut Map<String, Value>, values: Option<&'static Value>) {
+    if let Some(v) = values {
+        if obj.contains_key("type") && !obj.contains_key("$ref") {
+            obj.insert("enum".to_owned(), v.clone());
+        }
+    }
+}
+
+/// Adds upstream's `description` / `default` / `enum` of property `name` to
+/// its (not yet `allOf`-wrapped) schema `s`.
 fn annotate(s: &mut Value, dm: meta::DefMeta, name: &str, flavor: Flavor) {
     let Value::Object(obj) = s else {
         return;
     };
+    // openapi-gen `Enum:` (pkg/generated/openapi/zz_generated.openapi.go,
+    // e.g. ServiceSpec.type), published in v2 and v3 alike.
+    let enums = dm.enums(name);
+    set_enum(obj, enums.value);
+    for (key, values) in [
+        ("items", enums.items),
+        ("additionalProperties", enums.map_values),
+    ] {
+        if let Some(Value::Object(sub)) = obj.get_mut(key) {
+            set_enum(sub, values);
+        }
+    }
     let (desc, default) = dm.property(name);
     if let Some(d) = desc {
         obj.insert("description".to_owned(), Value::from(d));
@@ -514,6 +537,116 @@ mod tests {
         let mut d = Definitions::new(flavor, gvks);
         d.queue_kinds();
         d.finish()
+    }
+
+    /// DO5 / EK5: every upstream `+enum` (openapi-gen `Enum:`) of every
+    /// generated definition is published, in v2 and v3, on the property,
+    /// its items or its map values, beside the full "Possible enum values"
+    /// description (`kubectl explain` prints both).
+    #[test]
+    fn enums_match_pinned_upstream() {
+        for flavor in [Flavor::V2, Flavor::V3] {
+            let defs = all_definitions(flavor);
+            let mut core = 0usize;
+            for (name, d) in &defs {
+                let Some(dm) = meta::definition(name) else {
+                    continue;
+                };
+                for p in dm.property_names() {
+                    let e = dm.enums(p);
+                    let s = &d["properties"][p];
+                    let mut n = 0;
+                    if let Some(want) = e.value {
+                        assert_eq!(&s["enum"], want, "{name}.{p} ({flavor:?})");
+                        let desc = s["description"].as_str().unwrap_or("");
+                        assert!(
+                            desc.contains("\n\nPossible enum values:\n"),
+                            "{name}.{p} ({flavor:?}): {desc}"
+                        );
+                        n += 1;
+                    } else {
+                        assert!(s.get("enum").is_none(), "{name}.{p} ({flavor:?})");
+                    }
+                    if let Some(want) = e.items {
+                        assert_eq!(&s["items"]["enum"], want, "{name}.{p}[] ({flavor:?})");
+                        n += 1;
+                    }
+                    if let Some(want) = e.map_values {
+                        assert_eq!(
+                            &s["additionalProperties"]["enum"], want,
+                            "{name}.{p}{{}} ({flavor:?})"
+                        );
+                        n += 1;
+                    }
+                    if name.starts_with("io.k8s.api.core.v1.") {
+                        core += n;
+                    }
+                }
+            }
+            // `"enum"` keys in a v1.37.3 server's /openapi/v3/api/v1.
+            assert_eq!(core, 57, "{flavor:?}");
+            let st = &defs["io.k8s.api.apps.v1.DeploymentStrategy"]["properties"]["type"];
+            assert_eq!(st["enum"], json!(["Recreate", "RollingUpdate"]));
+            assert!(
+                st["description"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("using rolling update i.e gradually scale down the old ReplicaSets and scale up the new one.")
+            );
+            let am =
+                &defs["io.k8s.api.core.v1.PersistentVolumeClaimSpec"]["properties"]["accessModes"];
+            assert_eq!(
+                am["items"]["enum"],
+                json!([
+                    "ReadOnlyMany",
+                    "ReadWriteMany",
+                    "ReadWriteOnce",
+                    "ReadWriteOncePod"
+                ])
+            );
+            assert!(am.get("enum").is_none());
+        }
+    }
+
+    /// DO6: authentication / authorization / certificates (and the root
+    /// discovery meta/v1 types) carry upstream's descriptions, defaults and
+    /// `required`.
+    #[test]
+    fn auth_and_certificates_described_like_upstream() {
+        for flavor in [Flavor::V2, Flavor::V3] {
+            let defs = all_definitions(flavor);
+            let csr = &defs["io.k8s.api.certificates.v1.CertificateSigningRequest"];
+            assert!(
+                csr["description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("CertificateSigningRequest objects provide a mechanism")
+            );
+            assert!(csr["properties"]["spec"]["description"].is_string());
+            assert_eq!(
+                defs["io.k8s.api.authentication.v1.TokenReviewSpec"]["required"],
+                json!(["token"])
+            );
+            let sar = &defs["io.k8s.api.authorization.v1.SubjectAccessReviewStatus"];
+            assert_eq!(sar["required"], json!(["allowed"]));
+            if flavor == Flavor::V3 {
+                assert_eq!(sar["properties"]["allowed"]["default"], json!(false));
+            }
+            for name in [
+                "io.k8s.api.authentication.v1.TokenReview",
+                "io.k8s.api.authorization.v1.SubjectAccessReview",
+                "io.k8s.api.authorization.v1.SelfSubjectRulesReview",
+                "io.k8s.api.certificates.v1.CertificateSigningRequestSpec",
+            ] {
+                let d = &defs[name];
+                assert!(d["description"].is_string(), "{name} ({flavor:?})");
+                for (p, s) in d["properties"].as_object().unwrap() {
+                    if p != "apiVersion" && p != "kind" && p != "metadata" {
+                        assert!(s["description"].is_string(), "{name}.{p} ({flavor:?})");
+                    }
+                }
+            }
+        }
     }
 
     /// The pinned upstream (Kubernetes 1.37.3) `required` lists, exactly.
