@@ -375,7 +375,9 @@ impl<S: KvStore> EtcdBackend<S> {
             }
             return 0;
         }
-        self.explicit_compact_rev.load(Ordering::Acquire)
+        self.explicit_compact_rev
+            .load(Ordering::Acquire)
+            .max(durable_explicit_compact_rev(self.store.inner().as_ref()))
     }
 
     /// Effective etcd compaction floor across explicit `Compact` and implicit

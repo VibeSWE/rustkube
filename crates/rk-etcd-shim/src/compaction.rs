@@ -21,7 +21,9 @@
 //! `effective_compact_rev`), so `Watch(start_revision = R)` still replays the event
 //! at `R` while `Watch(start_revision = R - 1)` is canceled with
 //! `compact_revision = R`, and the planner never re-proposes an already covered
-//! boundary.
+//! boundary. A never-compacted Raft store (durable floor `NEVER_COMPACTED`, below
+//! the revision space) is reported unchanged, so the first write (etcd revision
+//! `2`) still ages out and is compacted exactly like a client `Compact(2)`.
 
 use core::future::Future;
 use std::sync::Arc;
@@ -55,13 +57,22 @@ pub fn periodic_auto_compaction(retention: Duration) -> CompactionConfig {
 }
 
 /// Store floor `floor` as the etcd-boundary floor the planner compares targets
-/// against: `max(floor, INITIAL) + 1`. A store compacted through `F` keeps the
-/// event at `F + 1` replayable (the shim's etcd floor is `F + 1`), and the empty
-/// store revision is treated as already covered (compacting the store to it
-/// reclaims nothing), so an idle store never re-proposes the same boundary.
+/// against, mirroring the shim's `explicit_compact_rev`:
+///
+/// * A store compacted through `F >= INITIAL` keeps the event at `F + 1`
+///   replayable (the shim's etcd floor is `F + 1`), so it covers boundary
+///   `F + 1` — including `F = INITIAL` after `Compact(2)` at the first write.
+/// * A floor below the revision space (a Raft store's `NEVER_COMPACTED` = `0`:
+///   no `Compact` ever committed) is returned unchanged: nothing is covered yet,
+///   so the first write's boundary `INITIAL + 1` (etcd revision `2`) still ages
+///   out and is compacted. The planner clamps it to [`Revision::INITIAL`], so an
+///   idle empty store never compacts.
 #[inline]
 fn etcd_boundary_floor(floor: Revision) -> Revision {
-    Revision(floor.0.max(INITIAL_REVISION).saturating_add(1))
+    if floor.0 < INITIAL_REVISION {
+        return floor;
+    }
+    Revision(floor.0.saturating_add(1))
 }
 
 /// Store revision a periodic compaction to aged (raw) revision `target` compacts
@@ -266,20 +277,55 @@ mod tests {
         assert_eq!(etcd_boundary_store_target(raw(1)), raw(0));
         assert_eq!(etcd_boundary_store_target(raw(0)), raw(0));
         assert_eq!(etcd_boundary_store_target(Revision(0)), raw(0));
-        // Store floor `F` covers the etcd boundary `F + 1`; a never-compacted
-        // store (Raft `NEVER_COMPACTED` = 0, or the empty-store floor) covers the
-        // first commit's boundary, which reclaims nothing.
+        // Store floor `F` covers the etcd boundary `F + 1`, including a real
+        // compaction at the empty-store revision (`Compact(2)`: store floor
+        // `INITIAL` covers etcd revision `2`).
         assert_eq!(etcd_boundary_floor(raw(8)), raw(9));
         assert_eq!(etcd_boundary_floor(raw(0)), raw(1));
-        assert_eq!(etcd_boundary_floor(Revision(0)), raw(1));
+        // A never-compacted Raft store (`NEVER_COMPACTED` = 0) covers nothing:
+        // the first write's boundary `raw(1)` (etcd `2`) must still age out.
+        assert_eq!(
+            etcd_boundary_floor(rk_raft_store::NEVER_COMPACTED),
+            rk_raft_store::NEVER_COMPACTED
+        );
+        assert!(etcd_boundary_floor(rk_raft_store::NEVER_COMPACTED) < raw(1));
         // Round trip: compacting to `R` reports exactly `R` as covered, so the
-        // planner never re-proposes it nor compacts one revision too far.
-        for k in 2..20u64 {
+        // planner never re-proposes it nor compacts one revision too far —
+        // starting with the first write `R = raw(1)` (etcd revision `2`).
+        for k in 1..20u64 {
             assert_eq!(
                 etcd_boundary_floor(etcd_boundary_store_target(raw(k))),
                 raw(k)
             );
         }
+    }
+
+    /// Astra R3 P1 (Rule 3): on a never-compacted Raft store the planner still
+    /// compacts the first write (etcd revision `2`, raw `INITIAL + 1`) once it
+    /// aged out — through store floor `INITIAL`, like a client `Compact(2)` —
+    /// and never re-proposes it once that floor is durable.
+    #[test]
+    fn planner_compacts_the_first_write_on_a_never_compacted_store() {
+        use rk_store_api::compaction::CompactionTracker;
+        use std::time::Instant;
+
+        let retention = Duration::from_secs(60);
+        let first = Revision(INITIAL_REVISION + 1);
+        let fresh = etcd_boundary_floor(rk_raft_store::NEVER_COMPACTED);
+        let t0 = Instant::now();
+        let mut tracker = CompactionTracker::new(retention);
+        tracker.seed(t0, first, fresh);
+        let aged = t0 + retention;
+        assert_eq!(tracker.plan(aged, first, fresh), Some(first));
+        assert_eq!(etcd_boundary_store_target(first), Revision::INITIAL);
+        let covered = etcd_boundary_floor(Revision::INITIAL);
+        assert_eq!(covered, first);
+        tracker.record_compacted(covered);
+        for i in 1..=5u64 {
+            let later = aged + Duration::from_secs(60 * i);
+            assert_eq!(tracker.plan(later, first, covered), None);
+        }
+        assert_eq!(tracker.last_compacted(), first);
     }
 
     #[tokio::test]
