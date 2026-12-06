@@ -75,11 +75,21 @@ pub(crate) async fn collect_warnings<F: core::future::Future>(fut: F) -> (F::Out
         .await
 }
 
-fn push_warnings(w: Vec<String>) {
+/// Adds `w` to the request's warning sink (identical warnings are
+/// recorded once, like upstream's per-request warning recorder; a request
+/// without a sink drops them).
+pub(crate) fn push_warnings(w: Vec<String>) {
     if w.is_empty() {
         return;
     }
-    let _absent = WARNINGS.try_with(|c| c.borrow_mut().extend(w));
+    let _absent = WARNINGS.try_with(|c| {
+        let mut c = c.borrow_mut();
+        for x in w {
+            if !c.contains(&x) {
+                c.push(x);
+            }
+        }
+    });
 }
 
 /// `m` as a JSON value.

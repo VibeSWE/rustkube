@@ -51,6 +51,7 @@ use crate::alloc::{ALLOC_ATTEMPTS, Reserve, SvcPlan, alloc_exhausted};
 use crate::auth::{AlwaysAllow, Authorizer, AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{ApiKind, LifecycleDelete};
+use crate::quota::ChargeReq;
 use crate::registry::ResourceId;
 use crate::selector::Selectors;
 use crate::ssa::Tracking;
@@ -296,6 +297,10 @@ pub struct ApiPipeline<S: KvStore> {
     /// commit (fairness only: cross-pipeline safety comes from the atomic
     /// conditional `batch_txn`, see [`crate::alloc`]).
     pub(crate) svc_alloc: tokio::sync::Mutex<()>,
+    /// Serializes this pipeline's writes charging a `ResourceQuota`
+    /// (fairness only: the quota `Put`s are fenced in the write's own
+    /// conditional `batch_txn`, see [`crate::quota`]).
+    pub(crate) quota_lock: tokio::sync::Mutex<()>,
     /// Served-API catalog behind discovery and OpenAPI.
     pub(crate) catalog: crate::catalog::ApiCatalog,
     /// Out-of-tree admission plugins (after the built-in chain).
@@ -444,6 +449,7 @@ impl<S: KvStore> ApiPipeline<S> {
             rng: SystemRandom::new(),
             readiness: Readiness::new_ready(),
             svc_alloc: tokio::sync::Mutex::new(()),
+            quota_lock: tokio::sync::Mutex::new(()),
             catalog: crate::catalog::ApiCatalog::builtin(),
             admission_plugins: Vec::new(),
             token_issuer: None,
@@ -1046,7 +1052,7 @@ impl<S: KvStore> ApiPipeline<S> {
             name: &name,
             sub: "",
         };
-        self.admit_mutate::<K>(&a, &mut obj, None, w).await?;
+        Box::pin(self.admit_mutate::<K>(&a, &mut obj, None, w)).await?;
         let _alloc = if K::DEF.id == ResourceId::Services {
             Some(self.svc_alloc.lock().await)
         } else {
@@ -1073,7 +1079,29 @@ impl<S: KvStore> ApiPipeline<S> {
         let mut plan = self.allocate_and_validate(a, &mut obj, w).await?;
         let (mut renames, mut reallocs) = (0, 0);
         loop {
-            match self.store_create(&mut obj, w.dry_run, &plan).await {
+            // `ResourceQuota` (upstream's last admission step): a new quota
+            // is recounted, and the write is charged in its own batch.
+            let name = obj.meta().name.clone();
+            let key = K::DEF.key(a.ns, &name);
+            if self.quota_enabled() {
+                if let Some(q) = obj.resource_quota_mut() {
+                    Box::pin(self.quota_recount(a.ns, &key, q)).await?;
+                }
+            }
+            let req = ChargeReq {
+                ns: a.ns,
+                name: &name,
+                key: &key,
+                enforce: true,
+                dry_run: w.dry_run,
+            };
+            let charge = Box::pin(self.quota_charge::<K>(&req, Some(&obj), None)).await?;
+            let base = plan.ops.len();
+            plan.ops.extend(charge.ops.iter().cloned());
+            let res = self.store_create(&mut obj, w.dry_run, &plan).await;
+            plan.ops.truncate(base);
+            drop(charge);
+            match res {
                 Ok(Some(out)) => return Ok(out),
                 Ok(None) => {
                     reallocs += 1;
@@ -1309,7 +1337,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 self.check_rbac_write::<K>(ns, name, Some(&old), &attempt, w.identity)
                     .await?;
             }
-            let (mut new, plan) = match self.prepare_update(ns, name, &old, attempt, mode, w).await
+            let (mut new, mut plan) = match self
+                .prepare_update(ns, name, &old, attempt, mode, w)
+                .await
             {
                 Ok(v) => v,
                 // A Service allocation `422` (e.g. a requested NodePort
@@ -1340,10 +1370,30 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 Err(e) => return Err(e),
             };
-            match self
+            // `ResourceQuota`: a quota's `spec` update recounts it; a
+            // usage change is charged (released) in the update's batch.
+            if mode == UpdateMode::Main && self.quota_enabled() {
+                if let Some(q) = new.resource_quota_mut() {
+                    Box::pin(self.quota_recount(ns, &entry_key, q)).await?;
+                }
+            }
+            let removing = should_delete_during_update(&new, &old);
+            let req = ChargeReq {
+                ns,
+                name,
+                key: &entry_key,
+                enforce: mode == UpdateMode::Main && !removing,
+                dry_run: w.dry_run,
+            };
+            let charge =
+                Box::pin(self.quota_charge::<K>(&req, (!removing).then_some(&new), Some(&old)))
+                    .await?;
+            plan.ops.extend(charge.ops.iter().cloned());
+            let committed = self
                 .commit_update(ns, name, &key, &entry_key, &entry, &old, &mut new, w, &plan)
-                .await?
-            {
+                .await;
+            drop(charge);
+            match committed? {
                 Commit::Done(out) => return Ok((out, false)),
                 Commit::Changed if want.is_some() => {
                     return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
@@ -1809,10 +1859,21 @@ impl<S: KvStore> ApiPipeline<S> {
         if !w.dry_run {
             // A removed Service releases every value it still owns in the
             // same atomic batch as its own (fenced) delete.
-            let plan = match obj.service() {
+            let mut plan = match obj.service() {
                 Some(svc) => self.release_plan(svc).await?,
                 None => SvcPlan::default(),
             };
+            // A removed object releases its `ResourceQuota` usage in the
+            // same batch.
+            let req = ChargeReq {
+                ns,
+                name,
+                key,
+                enforce: false,
+                dry_run: false,
+            };
+            let charge = Box::pin(self.quota_charge::<K>(&req, None, Some(&obj))).await?;
+            plan.ops.extend(charge.ops.iter().cloned());
             let side = delete_side_ops::<K>(ns, name, key, &plan.ops);
             let out = self
                 .write_with::<K>(name, key, ExpectRev::Exact(expect), WriteOp::Delete, &side)

@@ -49,7 +49,7 @@ use serde_json::Value;
 pub use client::{
     CallError, ClientIdentity, Endpoint, MAX_RESPONSE_BYTES, WebhookClient, check_destination,
 };
-pub(crate) use dispatch::collect_warnings;
+pub(crate) use dispatch::{collect_warnings, push_warnings};
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;

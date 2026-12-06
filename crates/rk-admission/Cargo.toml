@@ -25,6 +25,7 @@ rk-api-apps = { workspace = true }
 rk-api-authentication = { workspace = true }
 rk-api-authorization = { workspace = true }
 rk-api-autoscaling = { workspace = true }
+rk-api-batch = { workspace = true }
 rk-api-certificates = { workspace = true }
 rk-api-coordination = { workspace = true }
 rk-api-policy = { workspace = true }
@@ -33,6 +34,8 @@ rk-client-api = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# JSON fixtures for the `PodSecurity` / `ResourceQuota` suite.
+rk-wire = { workspace = true }
 
 [lints]
 workspace = true

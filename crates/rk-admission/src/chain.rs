@@ -17,7 +17,13 @@
 //! * **Phase 2 — Validating (`admit_validate`):**
 //!   1. `LimitRanger` (enforce `Container`, `Pod`, and `PersistentVolumeClaim` bounds)
 //!   2. `ServiceAccount` (validate mirror pods, SA existence, mountable secrets, ephemeral containers)
-//!   3. `Priority` (enforce unique `globalDefault` on `PriorityClass` Create/Update)
+//!   3. `PodSecurity` (namespace `pod-security.kubernetes.io/*` enforce / warn / audit)
+//!   4. `Priority` (enforce unique `globalDefault` on `PriorityClass` Create/Update)
+//!
+//! `ResourceQuota` (upstream's last validating plugin) is only a
+//! configuration bit here: the API server evaluates
+//! [`crate::plugins::resource_quota::charge`] after every other admission
+//! step and commits the usage atomically with the object write.
 
 use core::fmt;
 
@@ -26,8 +32,9 @@ use crate::error::AdmissionError;
 use crate::lookup::ClusterStateLookup;
 use crate::object::{AdmissionAttributes, AdmissionObject};
 use crate::plugins::{
-    default_toleration_seconds, limit_ranger, namespace_lifecycle, node_restriction, priority,
-    service_account, storage_object_in_use_protection, taint_nodes_by_condition,
+    default_toleration_seconds, limit_ranger, namespace_lifecycle, node_restriction, pod_security,
+    priority, resource_quota, service_account, storage_object_in_use_protection,
+    taint_nodes_by_condition,
 };
 
 /// Identifiers for every built-in admission plugin and hook.
@@ -53,6 +60,11 @@ pub enum BuiltinPlugin {
     /// `StorageObjectInUseProtection` (PVC / PV protection finalizers on Create).
     /// Opt-in: not part of [`AdmissionConfig::all`].
     StorageObjectInUseProtection = 8,
+    /// `PodSecurity` (Pod Security Standards from namespace labels).
+    PodSecurity = 9,
+    /// `ResourceQuota` (namespace quota enforcement and usage accounting,
+    /// evaluated by the API server's write path).
+    ResourceQuota = 10,
 }
 
 const _: () = assert!(core::mem::size_of::<BuiltinPlugin>() == 1);
@@ -72,6 +84,8 @@ impl BuiltinPlugin {
             Self::DefaultTolerationSeconds => default_toleration_seconds::PLUGIN_NAME,
             Self::NodeRestriction => node_restriction::PLUGIN_NAME,
             Self::StorageObjectInUseProtection => storage_object_in_use_protection::PLUGIN_NAME,
+            Self::PodSecurity => pod_security::PLUGIN_NAME,
+            Self::ResourceQuota => resource_quota::PLUGIN_NAME,
         }
     }
 
@@ -90,8 +104,9 @@ impl fmt::Display for BuiltinPlugin {
 /// Configuration for [`AdmissionChain`] (zero heap allocations, `Copy`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AdmissionConfig {
-    /// Bitmask of enabled [`BuiltinPlugin`]s (the 8 Phase-1 plugins by
-    /// default; opt-in plugins start disabled).
+    /// Bitmask of enabled [`BuiltinPlugin`]s (the 8 Phase-1 plugins plus
+    /// `PodSecurity` and `ResourceQuota` by default; opt-in plugins start
+    /// disabled).
     enabled_mask: u16,
     /// Global `ServiceAccount.LimitSecretReferences` override (default `false`;
     /// individual SAs may still opt in via `kubernetes.io/enforce-mountable-secrets: "true"`).
@@ -106,8 +121,9 @@ pub struct AdmissionConfig {
 
 const _: () = assert!(core::mem::size_of::<AdmissionConfig>() <= 32);
 
-/// The 8 Phase-1 plugins [`AdmissionConfig::all`] enables.
-const PHASE1_MASK: u16 = 0x00FF;
+/// The plugins [`AdmissionConfig::all`] enables: the 8 Phase-1 plugins,
+/// `PodSecurity` and `ResourceQuota` (not `StorageObjectInUseProtection`).
+const PHASE1_MASK: u16 = 0x06FF;
 
 impl Default for AdmissionConfig {
     fn default() -> Self {
@@ -202,6 +218,9 @@ impl AdmissionConfig {
 pub struct AdmissionOutcome {
     /// Non-fatal Kubernetes `Warning` headers accumulated during admission.
     pub warnings: Vec<String>,
+    /// Audit annotations `(key, value)` (e.g. `PodSecurity`'s
+    /// `pod-security.kubernetes.io/audit-violations`).
+    pub audit_annotations: Vec<(String, String)>,
 }
 
 /// Compiled-in, zero-async, static-dispatch Kubernetes admission chain.
@@ -315,7 +334,7 @@ impl AdmissionChain {
     ) -> Result<AdmissionOutcome, AdmissionError> {
         let attrs = attrs.with_canonical_subresource();
         let attrs = attrs.as_ref();
-        let outcome = AdmissionOutcome::default();
+        let mut outcome = AdmissionOutcome::default();
 
         if self.config.is_enabled(BuiltinPlugin::LimitRanger) {
             limit_ranger::validate(attrs, obj, old_obj, state)?;
@@ -323,6 +342,12 @@ impl AdmissionChain {
 
         if self.config.is_enabled(BuiltinPlugin::ServiceAccount) {
             service_account::validate(attrs, obj, state, self.config.limit_secret_references)?;
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::PodSecurity) {
+            let r = pod_security::validate(attrs, obj, old_obj, state)?;
+            outcome.warnings.extend(r.warnings);
+            outcome.audit_annotations.extend(r.audit_annotations);
         }
 
         if self.config.is_enabled(BuiltinPlugin::Priority) {
@@ -344,6 +369,7 @@ impl AdmissionChain {
         let mut out = self.admit_mutate(attrs, obj, old_obj, state)?;
         let val = self.admit_validate(attrs, obj, old_obj, state)?;
         out.warnings.extend(val.warnings);
+        out.audit_annotations.extend(val.audit_annotations);
         Ok(out)
     }
 }

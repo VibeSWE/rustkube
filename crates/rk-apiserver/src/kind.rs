@@ -280,6 +280,12 @@ pub trait ApiKind:
         *self.meta_mut() = obj.metadata().clone();
     }
 
+    /// `Some` for a `ResourceQuota` (recounted when created or its `spec`
+    /// is updated, see [`crate::quota`]).
+    fn resource_quota_mut(&mut self) -> Option<&mut rk_api_core::ResourceQuota> {
+        None
+    }
+
     /// Server-side Table of `items`.
     fn table(
         items: &[Self],
@@ -1018,6 +1024,10 @@ api_kind!(LimitRange, rk_api_core::LimitRangeList, LIMITRANGES {
 
 api_kind!(ResourceQuota, rk_api_core::ResourceQuotaList, RESOURCEQUOTAS {
     printer_table!();
+
+    fn resource_quota_mut(&mut self) -> Option<&mut rk_api_core::ResourceQuota> {
+        Some(self)
+    }
     status_kind!(reset);
 
     /// `resourcequotaStatusStrategy`: `spec` is reset; metadata stays writable.
@@ -1066,6 +1076,7 @@ impl StatusRules {
 }
 
 api_kind!(ReplicationController, rk_api_core::ReplicationControllerList, REPLICATIONCONTROLLERS {
+    admission_variant!(ReplicationController);
     printer_table!();
     status_kind!(reset);
 
@@ -1113,6 +1124,7 @@ api_kind!(ReplicationController, rk_api_core::ReplicationControllerList, REPLICA
 });
 
 api_kind!(PodTemplate, rk_api_core::PodTemplateList, PODTEMPLATES {
+    admission_variant!(PodTemplate);
     printer_table!();
 });
 
@@ -1260,6 +1272,7 @@ api_kind!(DaemonSet, rk_api_apps::DaemonSetList, DAEMONSETS {
 });
 
 api_kind!(StatefulSet, rk_api_apps::StatefulSetList, STATEFULSETS {
+    admission_variant!(StatefulSet);
     defaults!(rk_api_apps::defaults::apply_defaults_stateful_set);
     validators!(
         rk_api_apps::validation::validate_stateful_set,

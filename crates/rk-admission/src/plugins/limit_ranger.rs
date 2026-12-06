@@ -270,7 +270,7 @@ pub fn validate(
         }
 
         if !violations.is_empty() {
-            let msg = violations.join("; ");
+            let msg = aggregate(&violations);
             return Err(AdmissionError::forbidden(
                 PLUGIN_NAME,
                 GroupResource::new("", "pods"),
@@ -302,7 +302,7 @@ pub fn validate(
         }
 
         if !violations.is_empty() {
-            let msg = violations.join("; ");
+            let msg = aggregate(&violations);
             return Err(AdmissionError::forbidden(
                 PLUGIN_NAME,
                 GroupResource::new("", "persistentvolumeclaims"),
@@ -325,7 +325,7 @@ fn validate_pvc_against_item(
         for (res, min_qty) in mins {
             match requests.and_then(|m| m.get(res)) {
                 None => violations.push(format!(
-                    "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}, but no request is specified"
+                    "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}.  No request is specified"
                 )),
                 Some(req) if req < min_qty => violations.push(format!(
                     "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}, but request is {req}"
@@ -339,7 +339,7 @@ fn validate_pvc_against_item(
         for (res, max_qty) in maxes {
             match requests.and_then(|m| m.get(res)) {
                 None => violations.push(format!(
-                    "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}, but no request is specified"
+                    "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}.  No request is specified"
                 )),
                 Some(req) if req > max_qty => violations.push(format!(
                     "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}, but request is {req}"
@@ -385,6 +385,21 @@ fn validate_pod_against_item(
     Ok(())
 }
 
+/// `utilerrors.NewAggregate(errs).Error()`: one distinct message as is,
+/// several deduplicated as `[a, b]`.
+fn aggregate(violations: &[String]) -> String {
+    let mut seen: Vec<&str> = Vec::with_capacity(violations.len());
+    for v in violations {
+        if !seen.contains(&v.as_str()) {
+            seen.push(v);
+        }
+    }
+    match seen.as_slice() {
+        [one] => (*one).to_owned(),
+        many => format!("[{}]", many.join(", ")),
+    }
+}
+
 fn verify_constraints(
     scope: &str,
     requests: Option<&BTreeMap<String, Quantity>>,
@@ -392,45 +407,45 @@ fn verify_constraints(
     item: &LimitRangeItem,
     violations: &mut Vec<String>,
 ) {
+    // Upstream `minConstraint` / `maxConstraint` report at most one error
+    // per resource: the first failing check, in this order.
     if let Some(mins) = item.min.as_ref() {
         for (res, min_qty) in mins {
-            match requests.and_then(|m| m.get(res)) {
-                None => violations.push(format!(
-                    "minimum {res} usage per {scope} is {min_qty}, but no request is specified"
+            let req = requests.and_then(|m| m.get(res));
+            let lim = limits.and_then(|m| m.get(res));
+            let msg = match (req, lim) {
+                (None, _) => Some(format!(
+                    "minimum {res} usage per {scope} is {min_qty}.  No request is specified"
                 )),
-                Some(req) if req < min_qty => violations.push(format!(
+                (Some(req), _) if req < min_qty => Some(format!(
                     "minimum {res} usage per {scope} is {min_qty}, but request is {req}"
                 )),
-                Some(_) => {}
-            }
-            if let Some(lim) = limits.and_then(|m| m.get(res)) {
-                if lim < min_qty {
-                    violations.push(format!(
-                        "minimum {res} usage per {scope} is {min_qty}, but limit is {lim}"
-                    ));
-                }
-            }
+                (_, Some(lim)) if lim < min_qty => Some(format!(
+                    "minimum {res} usage per {scope} is {min_qty}, but limit is {lim}"
+                )),
+                _ => None,
+            };
+            violations.extend(msg);
         }
     }
 
     if let Some(maxes) = item.max.as_ref() {
         for (res, max_qty) in maxes {
-            match limits.and_then(|m| m.get(res)) {
-                None => violations.push(format!(
-                    "maximum {res} usage per {scope} is {max_qty}, but no limit is specified"
+            let req = requests.and_then(|m| m.get(res));
+            let lim = limits.and_then(|m| m.get(res));
+            let msg = match (lim, req) {
+                (None, _) => Some(format!(
+                    "maximum {res} usage per {scope} is {max_qty}.  No limit is specified"
                 )),
-                Some(lim) if lim > max_qty => violations.push(format!(
+                (Some(lim), _) if lim > max_qty => Some(format!(
                     "maximum {res} usage per {scope} is {max_qty}, but limit is {lim}"
                 )),
-                Some(_) => {}
-            }
-            if let Some(req) = requests.and_then(|m| m.get(res)) {
-                if req > max_qty {
-                    violations.push(format!(
-                        "maximum {res} usage per {scope} is {max_qty}, but request is {req}"
-                    ));
-                }
-            }
+                (_, Some(req)) if req > max_qty => Some(format!(
+                    "maximum {res} usage per {scope} is {max_qty}, but request is {req}"
+                )),
+                _ => None,
+            };
+            violations.extend(msg);
         }
     }
 
@@ -450,40 +465,38 @@ fn verify_ratio(
     violations: &mut Vec<String>,
 ) {
     let zero = Quantity::default();
-    let Some(req) = requests.and_then(|m| m.get(res)) else {
+    let Some(req) = requests.and_then(|m| m.get(res)).filter(|q| *q > &zero) else {
         violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but no request is specified"
+            "{res} max limit to request ratio per {scope} is {max_ratio}, but no request is specified or request is 0"
         ));
         return;
     };
-    if req <= &zero {
+    let Some(lim) = limits.and_then(|m| m.get(res)).filter(|q| *q > &zero) else {
         violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but request is {req}"
-        ));
-        return;
-    }
-
-    let Some(lim) = limits.and_then(|m| m.get(res)) else {
-        violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but no limit is specified"
+            "{res} max limit to request ratio per {scope} is {max_ratio}, but no limit is specified or limit is 0"
         ));
         return;
     };
-    if lim <= &zero {
-        violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but limit is {lim}"
-        ));
-        return;
-    }
 
     match ratio_exceeds(req, lim, max_ratio) {
         Ok(true) => violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but provided limit {lim} / request {req} exceeds maximum"
+            "{res} max limit to request ratio per {scope} is {max_ratio}, but provided ratio is {:.6}",
+            display_ratio(lim, req)
         )),
         Ok(false) => {}
         Err(reason) => violations.push(format!(
             "{res} max limit to request ratio per {scope} is {max_ratio}, but ratio could not be verified: {reason}"
         )),
+    }
+}
+
+/// `limit / request` as upstream prints it (`%f`); display only, the
+/// verdict is [`ratio_exceeds`]'s exact comparison.
+#[allow(clippy::cast_precision_loss)]
+fn display_ratio(lim: &Quantity, req: &Quantity) -> f64 {
+    match (lim.as_nanos_i128(), req.as_nanos_i128()) {
+        (Some(l), Some(r)) if r != 0 => l as f64 / r as f64,
+        _ => f64::INFINITY,
     }
 }
 

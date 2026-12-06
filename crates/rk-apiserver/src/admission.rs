@@ -19,9 +19,12 @@
 //! building the snapshot fail the request (they are never silently treated
 //! as "no state").
 
+use std::collections::BTreeMap;
+
+use rk_admission::plugins::pod_security;
 use rk_admission::{
-    AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, ClusterStateLookup,
-    ConnectOptions, NamespaceState, PriorityClassInfo, ServiceAccountInfo,
+    AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, AdmissionOutcome,
+    ClusterStateLookup, ConnectOptions, NamespaceState, PriorityClassInfo, ServiceAccountInfo,
 };
 use rk_api_authentication::TokenRequest;
 use rk_api_core::{LimitRange, Namespace, Node, Pod, ServiceAccount};
@@ -97,6 +100,11 @@ pub(crate) struct Admit<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct Snapshot {
     namespace: Option<(String, NamespaceState)>,
+    /// `metadata.labels` of [`Self::namespace`] (`PodSecurity` policy).
+    namespace_labels: Option<BTreeMap<String, String>>,
+    /// The Pods of a namespace whose `pod-security.kubernetes.io/enforce`
+    /// level an update may tighten (`PodSecurity` warnings).
+    pods: Vec<Pod>,
     service_account: Option<(String, String, ServiceAccountInfo)>,
     pod: Option<(String, String, Pod)>,
     /// The `Node` a Pod's `kind: Node` owner reference names (mirror Pods:
@@ -121,6 +129,21 @@ impl ClusterStateLookup for Snapshot {
             .as_ref()
             .filter(|(n, _)| n == name)
             .map(|(_, s)| *s)
+    }
+
+    fn get_namespace_labels(&self, name: &str) -> Option<BTreeMap<String, String>> {
+        self.namespace
+            .as_ref()
+            .filter(|(n, _)| n == name)
+            .and(self.namespace_labels.clone())
+    }
+
+    fn list_pods(&self, namespace: &str) -> Vec<Pod> {
+        self.pods
+            .iter()
+            .filter(|p| p.metadata.namespace == namespace)
+            .cloned()
+            .collect()
     }
 
     fn get_service_account(&self, namespace: &str, name: &str) -> Option<ServiceAccountInfo> {
@@ -201,6 +224,17 @@ impl<S: KvStore> ApiPipeline<S> {
         if !ns.is_empty() {
             if let Some(n) = self.lookup::<Namespace>("", ns).await? {
                 snap.namespace = Some((ns.to_owned(), NamespaceState::from_namespace(&n)));
+                snap.namespace_labels = n.metadata.labels;
+            }
+        }
+        if let AdmissionObject::Namespace(n) = obj {
+            let enforced = n
+                .metadata
+                .labels
+                .as_ref()
+                .is_some_and(|l| l.contains_key(pod_security::ENFORCE_LEVEL_LABEL));
+            if enforced && !n.metadata.name.is_empty() {
+                snap.pods = Box::pin(self.list_all::<Pod>(&n.metadata.name)).await?;
             }
         }
         let pod = obj.as_pod();
@@ -260,6 +294,18 @@ impl<S: KvStore> ApiPipeline<S> {
             attrs = attrs.with_subresource(s);
         }
         attrs
+    }
+
+    /// Hands a built-in chain's warnings to the request's `Warning`
+    /// headers and records its audit annotations.
+    fn admission_outcome(&self, out: AdmissionOutcome) {
+        crate::webhook::push_warnings(out.warnings);
+        if !out.audit_annotations.is_empty() {
+            self.hooks.record_audit(crate::webhook::AuditRecord {
+                request_uid: self.hooks.next_uid(),
+                annotations: out.audit_annotations,
+            });
+        }
     }
 
     /// Mutating admission over an erased object of resource `def`.
@@ -330,9 +376,10 @@ impl<S: KvStore> ApiPipeline<S> {
         let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = self.cfg.admission {
             let snap = self.snapshot(a.ns, obj).await?;
-            chain
+            let out = chain
                 .admit_validate(&attrs, obj, old, &snap)
                 .map_err(|e| rejected(&e))?;
+            self.admission_outcome(out);
         }
         for p in &self.admission_plugins {
             p.validate(&attrs, obj, old).map_err(|e| rejected(&e))?;

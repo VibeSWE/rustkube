@@ -1154,7 +1154,10 @@ where
                         Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
                     }
                 }
-                if self.hooks.active() {
+                // A write admitted by the built-in chain may warn too
+                // (`PodSecurity` `warn`), so it also gets a warning sink.
+                let writes = !matches!(req.method, Method::Get | Method::Head);
+                if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
                     let (r, warnings) =
                         Box::pin(crate::webhook::collect_warnings(self.dispatch(&info, req))).await;
                     with_warnings(r, warnings)

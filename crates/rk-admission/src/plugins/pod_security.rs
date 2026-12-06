@@ -1,0 +1,1478 @@
+//! `PodSecurity` built-in admission plugin (Pod Security Standards).
+//!
+//! Mirrors upstream `k8s.io/pod-security-admission` (Kubernetes v1.37.3):
+//!
+//! * The namespace labels `pod-security.kubernetes.io/{enforce,audit,warn}`
+//!   select a level (`privileged`, `baseline`, `restricted`) and the
+//!   `…-version` labels a policy version (`latest` or `v1.<minor>`).
+//!   Missing labels default to `privileged:latest`; an invalid level fails
+//!   closed to `restricted`, an invalid version to `latest`. Like upstream
+//!   `PolicyToEvaluate`, `warn` follows an explicitly set, more restrictive
+//!   `enforce` level when no `warn` label is present.
+//! * **Pods** (`CREATE`, significant `UPDATE`s and
+//!   `pods/ephemeralcontainers`): an `enforce` violation is a `403 Forbidden`
+//!   (`violates PodSecurity "<level>:<version>": <reason> (<detail>), …`),
+//!   a `warn` violation adds a `would violate PodSecurity …` warning, an
+//!   `audit` violation adds the `pod-security.kubernetes.io/audit-violations`
+//!   audit annotation.
+//! * **Pod-template controllers** (Deployment, ReplicaSet, DaemonSet,
+//!   StatefulSet, ReplicationController, Job, CronJob) are never denied:
+//!   only `warn` / `audit` apply, on their pod template.
+//! * **Namespaces**: invalid `pod-security.kubernetes.io/*` labels are a
+//!   `403 Forbidden`; tightening `enforce` warns about existing Pods that
+//!   would violate the new level.
+//!
+//! Every check of the upstream registry is implemented with the upstream
+//! reason / detail wording and evaluation order (`check_*.go` file order),
+//! including the restricted overrides of `seccompProfile_baseline` and
+//! `capabilities_baseline`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rk_api_core::{Container, Pod, PodSpec, SecurityContext, Volume};
+use rk_api_meta::{GroupResource, ObjectMeta};
+
+use crate::error::AdmissionError;
+use crate::lookup::ClusterStateLookup;
+use crate::object::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
+
+/// Canonical upstream plugin name.
+pub const PLUGIN_NAME: &str = "PodSecurity";
+
+/// `pod-security.kubernetes.io/enforce` namespace label.
+pub const ENFORCE_LEVEL_LABEL: &str = "pod-security.kubernetes.io/enforce";
+/// `pod-security.kubernetes.io/enforce-version` namespace label.
+pub const ENFORCE_VERSION_LABEL: &str = "pod-security.kubernetes.io/enforce-version";
+/// `pod-security.kubernetes.io/audit` namespace label.
+pub const AUDIT_LEVEL_LABEL: &str = "pod-security.kubernetes.io/audit";
+/// `pod-security.kubernetes.io/audit-version` namespace label.
+pub const AUDIT_VERSION_LABEL: &str = "pod-security.kubernetes.io/audit-version";
+/// `pod-security.kubernetes.io/warn` namespace label.
+pub const WARN_LEVEL_LABEL: &str = "pod-security.kubernetes.io/warn";
+/// `pod-security.kubernetes.io/warn-version` namespace label.
+pub const WARN_VERSION_LABEL: &str = "pod-security.kubernetes.io/warn-version";
+
+/// Audit annotation carrying the evaluated enforce policy.
+pub const AUDIT_ANNOTATION_ENFORCE_POLICY: &str = "pod-security.kubernetes.io/enforce-policy";
+/// Audit annotation carrying `audit`-level violations.
+pub const AUDIT_ANNOTATION_AUDIT_VIOLATIONS: &str = "pod-security.kubernetes.io/audit-violations";
+
+/// Latest policy minor version this implementation knows (`v1.37`).
+pub const LATEST_MINOR: u16 = 37;
+
+/// Pod Security Standards level.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(u8)]
+pub enum Level {
+    /// Unrestricted.
+    Privileged = 0,
+    /// Minimally restrictive (known privilege escalations prevented).
+    Baseline = 1,
+    /// Hardened best practices.
+    Restricted = 2,
+}
+
+impl Level {
+    /// The label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Privileged => "privileged",
+            Self::Baseline => "baseline",
+            Self::Restricted => "restricted",
+        }
+    }
+
+    /// Upstream `ParseLevel`: an unknown value fails closed to `restricted`.
+    ///
+    /// # Errors
+    /// The upstream "must be one of" message when `s` is not a level.
+    pub fn parse(s: &str) -> Result<Self, (Self, String)> {
+        match s {
+            "privileged" => Ok(Self::Privileged),
+            "baseline" => Ok(Self::Baseline),
+            "restricted" => Ok(Self::Restricted),
+            _ => Err((
+                Self::Restricted,
+                "must be one of privileged, baseline, restricted".to_owned(),
+            )),
+        }
+    }
+}
+
+/// Policy version: `None` = `latest`, `Some(minor)` = `v1.<minor>`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct Version(Option<u16>);
+
+impl Version {
+    /// `latest`.
+    pub const LATEST: Self = Self(None);
+
+    /// `v1.<minor>`.
+    #[must_use]
+    pub const fn v1(minor: u16) -> Self {
+        Self(Some(minor))
+    }
+
+    /// Upstream `ParseVersion` (`latest` or `v1.<minor>`; an invalid value
+    /// evaluates as `latest`).
+    ///
+    /// # Errors
+    /// The upstream message for a malformed version.
+    pub fn parse(s: &str) -> Result<Self, (Self, String)> {
+        if s == "latest" {
+            return Ok(Self::LATEST);
+        }
+        let bad = || {
+            (
+                Self::LATEST,
+                "must be 'latest' or of the form v1.x, e.g. v1.37".to_owned(),
+            )
+        };
+        let minor = s.strip_prefix("v1.").ok_or_else(bad)?;
+        if minor.is_empty() || !minor.bytes().all(|b| b.is_ascii_digit()) || minor.len() > 4 {
+            return Err(bad());
+        }
+        if minor.len() > 1 && minor.starts_with('0') {
+            return Err(bad());
+        }
+        minor.parse::<u16>().map(Self::v1).map_err(|_e| bad())
+    }
+
+    /// The effective minor version for check selection (`latest` and
+    /// future versions evaluate with the newest checks).
+    #[must_use]
+    pub fn effective_minor(self) -> u16 {
+        self.0.map_or(LATEST_MINOR, |m| m.min(LATEST_MINOR))
+    }
+
+    fn at_least(self, minor: u16) -> bool {
+        self.effective_minor() >= minor
+    }
+}
+
+impl core::fmt::Display for Version {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            None => f.write_str("latest"),
+            Some(m) => write!(f, "v1.{m}"),
+        }
+    }
+}
+
+/// One `(level, version)` pair.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct LevelVersion {
+    /// Level.
+    pub level: Level,
+    /// Version.
+    pub version: Version,
+}
+
+impl LevelVersion {
+    const PRIVILEGED_LATEST: Self = Self {
+        level: Level::Privileged,
+        version: Version::LATEST,
+    };
+}
+
+impl core::fmt::Display for LevelVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}:{}", self.level.as_str(), self.version)
+    }
+}
+
+/// The `enforce` / `audit` / `warn` policy of a namespace.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct Policy {
+    /// Denies violating Pods.
+    pub enforce: LevelVersion,
+    /// Records violations as audit annotations.
+    pub audit: LevelVersion,
+    /// Returns violations as warnings.
+    pub warn: LevelVersion,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            enforce: LevelVersion::PRIVILEGED_LATEST,
+            audit: LevelVersion::PRIVILEGED_LATEST,
+            warn: LevelVersion::PRIVILEGED_LATEST,
+        }
+    }
+}
+
+/// Upstream `PolicyToEvaluate` over namespace `labels`: the effective
+/// policy and the label errors as `(label, value, message)`.
+#[must_use]
+pub fn policy_to_evaluate(
+    labels: Option<&BTreeMap<String, String>>,
+) -> (Policy, Vec<(&'static str, String, String)>) {
+    let mut p = Policy::default();
+    let mut errs = Vec::new();
+    let Some(labels) = labels else {
+        return (p, errs);
+    };
+    let mut level = |label: &'static str, slot: &mut Level| -> bool {
+        let Some(v) = labels.get(label) else {
+            return false;
+        };
+        match Level::parse(v) {
+            Ok(l) => {
+                *slot = l;
+                true
+            }
+            Err((l, msg)) => {
+                *slot = l;
+                errs.push((label, v.clone(), msg));
+                false
+            }
+        }
+    };
+    let has_enforce = level(ENFORCE_LEVEL_LABEL, &mut p.enforce.level);
+    level(AUDIT_LEVEL_LABEL, &mut p.audit.level);
+    let has_warn_label = labels.contains_key(WARN_LEVEL_LABEL);
+    level(WARN_LEVEL_LABEL, &mut p.warn.level);
+    let mut version = |label: &'static str, slot: &mut Version| {
+        if let Some(v) = labels.get(label) {
+            match Version::parse(v) {
+                Ok(ver) => *slot = ver,
+                Err((ver, msg)) => {
+                    *slot = ver;
+                    errs.push((label, v.clone(), msg));
+                }
+            }
+        }
+    };
+    version(ENFORCE_VERSION_LABEL, &mut p.enforce.version);
+    version(AUDIT_VERSION_LABEL, &mut p.audit.version);
+    let has_warn_version = labels.contains_key(WARN_VERSION_LABEL);
+    version(WARN_VERSION_LABEL, &mut p.warn.version);
+    // Default warn to the enforce level when explicitly set to a more
+    // restrictive level.
+    if !has_warn_label && has_enforce && p.enforce.level > p.warn.level {
+        p.warn.level = p.enforce.level;
+        if !has_warn_version {
+            p.warn.version = p.enforce.version;
+        }
+    }
+    (p, errs)
+}
+
+/// One failed check: upstream `ForbiddenReason` / `ForbiddenDetail`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Violation {
+    /// Short reason (e.g. `allowPrivilegeEscalation != false`).
+    pub reason: String,
+    /// Detail (may be empty).
+    pub detail: String,
+}
+
+fn violation(reason: impl Into<String>, detail: impl Into<String>) -> Violation {
+    Violation {
+        reason: reason.into(),
+        detail: detail.into(),
+    }
+}
+
+/// `"a", "b"` (upstream `joinQuote`).
+fn join_quote<S: AsRef<str>>(items: &[S]) -> String {
+    let mut out = String::new();
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&quote(s.as_ref()));
+    }
+    out
+}
+
+/// Go `%q` for the printable ASCII subset (escapes `"` and `\`).
+fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn pluralize<'a>(singular: &'a str, plural: &'a str, n: usize) -> &'a str {
+    if n == 1 { singular } else { plural }
+}
+
+fn containers_label(names: &[String]) -> String {
+    format!(
+        "{} {}",
+        pluralize("container", "containers", names.len()),
+        join_quote(names)
+    )
+}
+
+/// A container of any kind, visited in upstream `visitContainers` order
+/// (init, regular, ephemeral).
+struct C<'a> {
+    name: &'a str,
+    sc: Option<&'a SecurityContext>,
+    ports: &'a [rk_api_core::ContainerPort],
+    probes: [Option<&'a rk_api_core::ProbeHandler>; 3],
+    lifecycle: [Option<&'a rk_api_core::LifecycleHandler>; 2],
+}
+
+fn container_view(c: &Container) -> C<'_> {
+    let lc = c.lifecycle.as_deref();
+    C {
+        name: &c.name,
+        sc: c.security_context.as_deref(),
+        ports: &c.ports,
+        probes: [
+            c.liveness_probe.as_deref().map(|p| &p.probe_handler),
+            c.readiness_probe.as_deref().map(|p| &p.probe_handler),
+            c.startup_probe.as_deref().map(|p| &p.probe_handler),
+        ],
+        lifecycle: [
+            lc.and_then(|l| l.post_start.as_deref()),
+            lc.and_then(|l| l.pre_stop.as_deref()),
+        ],
+    }
+}
+
+fn containers(spec: &PodSpec) -> Vec<C<'_>> {
+    let mut out: Vec<C<'_>> = spec
+        .init_containers
+        .iter()
+        .chain(spec.containers.iter().flatten())
+        .map(container_view)
+        .collect();
+    for ec in &spec.ephemeral_containers {
+        let c = &ec.ephemeral_container_common;
+        let lc = c.lifecycle.as_deref();
+        out.push(C {
+            name: &c.name,
+            sc: c.security_context.as_deref(),
+            ports: &c.ports,
+            probes: [
+                c.liveness_probe.as_deref().map(|p| &p.probe_handler),
+                c.readiness_probe.as_deref().map(|p| &p.probe_handler),
+                c.startup_probe.as_deref().map(|p| &p.probe_handler),
+            ],
+            lifecycle: [
+                lc.and_then(|l| l.post_start.as_deref()),
+                lc.and_then(|l| l.pre_stop.as_deref()),
+            ],
+        });
+    }
+    out
+}
+
+fn is_windows(spec: &PodSpec) -> bool {
+    spec.os.as_deref().is_some_and(|o| o.name == "windows")
+}
+
+// ---------------------------------------------------------------------------
+// Checks (upstream `check_*.go` file order).
+// ---------------------------------------------------------------------------
+
+/// `allowPrivilegeEscalation` (restricted).
+fn check_allow_privilege_escalation(spec: &PodSpec, cs: &[C<'_>], v: Version) -> Option<Violation> {
+    if v.at_least(25) && is_windows(spec) {
+        return None;
+    }
+    let bad: Vec<String> = cs
+        .iter()
+        .filter(|c| c.sc.and_then(|s| s.allow_privilege_escalation) != Some(false))
+        .map(|c| c.name.to_owned())
+        .collect();
+    (!bad.is_empty()).then(|| {
+        violation(
+            "allowPrivilegeEscalation != false",
+            format!(
+                "{} must set securityContext.allowPrivilegeEscalation=false",
+                containers_label(&bad)
+            ),
+        )
+    })
+}
+
+const APPARMOR_ANNOTATION_PREFIX: &str = "container.apparmor.security.beta.kubernetes.io/";
+
+fn apparmor_type_ok(t: &str) -> bool {
+    matches!(t, "" | "RuntimeDefault" | "Localhost")
+}
+
+/// `appArmorProfile` (baseline).
+fn check_apparmor(meta: &ObjectMeta, spec: &PodSpec, cs: &[C<'_>]) -> Option<Violation> {
+    let mut setters = Vec::new();
+    if let Some(p) = spec
+        .security_context
+        .as_deref()
+        .and_then(|s| s.app_armor_profile.as_deref())
+        .filter(|p| !apparmor_type_ok(&p.type_))
+    {
+        setters.push(format!(
+            "pod must not set securityContext.appArmorProfile.type to {}",
+            quote(&p.type_)
+        ));
+    }
+    let mut bad = Vec::new();
+    let mut values = BTreeSet::new();
+    for c in cs {
+        if let Some(p) =
+            c.sc.and_then(|s| s.app_armor_profile.as_deref())
+                .filter(|p| !apparmor_type_ok(&p.type_))
+        {
+            bad.push(c.name.to_owned());
+            values.insert(p.type_.clone());
+        }
+    }
+    if !bad.is_empty() {
+        let values: Vec<String> = values.into_iter().collect();
+        setters.push(format!(
+            "{} must not set securityContext.appArmorProfile.type to {}",
+            containers_label(&bad),
+            join_quote(&values)
+        ));
+    }
+    let bad_annotations: Vec<String> = meta
+        .annotations
+        .iter()
+        .flatten()
+        .filter(|(k, v)| {
+            k.starts_with(APPARMOR_ANNOTATION_PREFIX)
+                && !(v.is_empty() || *v == "runtime/default" || v.starts_with("localhost/"))
+        })
+        .map(|(k, v)| format!("{k}={}", quote(v)))
+        .collect();
+    if !bad_annotations.is_empty() {
+        setters.push(format!(
+            "{} {}",
+            pluralize("annotation", "annotations", bad_annotations.len()),
+            bad_annotations.join(", ")
+        ));
+    }
+    (!setters.is_empty()).then(|| violation("forbidden AppArmor profile", setters.join(", ")))
+}
+
+const BASELINE_CAPABILITIES: &[&str] = &[
+    "AUDIT_WRITE",
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "MKNOD",
+    "NET_BIND_SERVICE",
+    "SETFCAP",
+    "SETGID",
+    "SETPCAP",
+    "SETUID",
+    "SYS_CHROOT",
+];
+
+/// `capabilities_baseline`.
+fn check_capabilities_baseline(cs: &[C<'_>]) -> Option<Violation> {
+    let mut bad = Vec::new();
+    let mut caps = BTreeSet::new();
+    for c in cs {
+        let mut found = false;
+        for cap in
+            c.sc.and_then(|s| s.capabilities.as_deref())
+                .map(|c| c.add.as_slice())
+                .unwrap_or_default()
+        {
+            if !BASELINE_CAPABILITIES.contains(&cap.as_str()) {
+                found = true;
+                caps.insert(cap.clone());
+            }
+        }
+        if found {
+            bad.push(c.name.to_owned());
+        }
+    }
+    (!bad.is_empty()).then(|| {
+        let caps: Vec<String> = caps.into_iter().collect();
+        violation(
+            "non-default capabilities",
+            format!(
+                "{} must not include {} in securityContext.capabilities.add",
+                containers_label(&bad),
+                join_quote(&caps)
+            ),
+        )
+    })
+}
+
+/// `capabilities_restricted` (overrides `capabilities_baseline`).
+fn check_capabilities_restricted(spec: &PodSpec, cs: &[C<'_>], v: Version) -> Option<Violation> {
+    if !v.at_least(22) {
+        return None;
+    }
+    if v.at_least(25) && is_windows(spec) {
+        return None;
+    }
+    let mut missing_drop = Vec::new();
+    let mut adding = Vec::new();
+    let mut forbidden = BTreeSet::new();
+    for c in cs {
+        let caps = c.sc.and_then(|s| s.capabilities.as_deref());
+        if !caps.is_some_and(|c| c.drop.iter().any(|d| d == "ALL")) {
+            missing_drop.push(c.name.to_owned());
+        }
+        let mut found = false;
+        for cap in caps.map(|c| c.add.as_slice()).unwrap_or_default() {
+            if cap != "NET_BIND_SERVICE" {
+                found = true;
+                forbidden.insert(cap.clone());
+            }
+        }
+        if found {
+            adding.push(c.name.to_owned());
+        }
+    }
+    let mut details = Vec::new();
+    if !missing_drop.is_empty() {
+        details.push(format!(
+            "{} must set securityContext.capabilities.drop=[\"ALL\"]",
+            containers_label(&missing_drop)
+        ));
+    }
+    if !adding.is_empty() {
+        let forbidden: Vec<String> = forbidden.into_iter().collect();
+        details.push(format!(
+            "{} must not include {} in securityContext.capabilities.add",
+            containers_label(&adding),
+            join_quote(&forbidden)
+        ));
+    }
+    (!details.is_empty()).then(|| violation("unrestricted capabilities", details.join("; ")))
+}
+
+/// `hostNamespaces` (baseline).
+fn check_host_namespaces(spec: &PodSpec) -> Option<Violation> {
+    let mut ns = Vec::new();
+    if spec.host_network {
+        ns.push("hostNetwork=true");
+    }
+    if spec.host_pid {
+        ns.push("hostPID=true");
+    }
+    if spec.host_ipc {
+        ns.push("hostIPC=true");
+    }
+    (!ns.is_empty()).then(|| violation("host namespaces", ns.join(", ")))
+}
+
+/// `hostPathVolumes` (baseline).
+fn check_host_path_volumes(spec: &PodSpec) -> Option<Violation> {
+    let bad: Vec<&str> = spec
+        .volumes
+        .iter()
+        .filter(|v| v.volume_source.host_path.is_some())
+        .map(|v| v.name.as_str())
+        .collect();
+    (!bad.is_empty()).then(|| {
+        violation(
+            "hostPath volumes",
+            format!(
+                "{} {}",
+                pluralize("volume", "volumes", bad.len()),
+                join_quote(&bad)
+            ),
+        )
+    })
+}
+
+/// `hostPorts` (baseline).
+fn check_host_ports(cs: &[C<'_>]) -> Option<Violation> {
+    let mut bad = Vec::new();
+    let mut ports = BTreeSet::new();
+    for c in cs {
+        let mut found = false;
+        for p in c.ports {
+            if p.host_port != 0 {
+                found = true;
+                ports.insert(p.host_port.to_string());
+            }
+        }
+        if found {
+            bad.push(c.name.to_owned());
+        }
+    }
+    (!bad.is_empty()).then(|| {
+        let ports: Vec<String> = ports.into_iter().collect();
+        violation(
+            "hostPort",
+            format!(
+                "{} {} {} {}",
+                containers_label(&bad),
+                pluralize("uses", "use", bad.len()),
+                pluralize("hostPort", "hostPorts", ports.len()),
+                ports.join(", ")
+            ),
+        )
+    })
+}
+
+/// `hostProbesAndHostLifecycle` (baseline, v1.34+).
+fn check_host_probes_and_lifecycle(cs: &[C<'_>], v: Version) -> Option<Violation> {
+    if !v.at_least(34) {
+        return None;
+    }
+    let mut bad = Vec::new();
+    let mut hosts = BTreeSet::new();
+    for c in cs {
+        let mut found = false;
+        let mut note = |h: &str| {
+            if !h.is_empty() {
+                found = true;
+                hosts.insert(h.to_owned());
+            }
+        };
+        for p in c.probes.iter().flatten() {
+            if let Some(g) = p.http_get.as_deref() {
+                note(&g.host);
+            }
+            if let Some(t) = p.tcp_socket.as_deref() {
+                note(&t.host);
+            }
+        }
+        for l in c.lifecycle.iter().flatten() {
+            if let Some(g) = l.http_get.as_deref() {
+                note(&g.host);
+            }
+            if let Some(t) = l.tcp_socket.as_deref() {
+                note(&t.host);
+            }
+        }
+        if found {
+            bad.push(c.name.to_owned());
+        }
+    }
+    (!bad.is_empty()).then(|| {
+        let hosts: Vec<String> = hosts.into_iter().collect();
+        violation(
+            "probe or lifecycle host",
+            format!(
+                "{} {} {} {}",
+                containers_label(&bad),
+                pluralize("uses", "use", bad.len()),
+                pluralize(
+                    "probe or lifecycle host",
+                    "probe or lifecycle hosts",
+                    hosts.len()
+                ),
+                join_quote(&hosts)
+            ),
+        )
+    })
+}
+
+/// `privileged` (baseline).
+fn check_privileged(cs: &[C<'_>]) -> Option<Violation> {
+    let bad: Vec<String> = cs
+        .iter()
+        .filter(|c| c.sc.and_then(|s| s.privileged) == Some(true))
+        .map(|c| c.name.to_owned())
+        .collect();
+    (!bad.is_empty()).then(|| {
+        violation(
+            "privileged",
+            format!(
+                "{} must not set securityContext.privileged=true",
+                containers_label(&bad)
+            ),
+        )
+    })
+}
+
+/// `procMount` (baseline).
+fn check_proc_mount(spec: &PodSpec, cs: &[C<'_>], v: Version) -> Option<Violation> {
+    // User-namespaced Pods may unmask /proc (upstream relaxation, v1.35+).
+    if v.at_least(35) && spec.host_users == Some(false) {
+        return None;
+    }
+    let mut bad = Vec::new();
+    let mut types = BTreeSet::new();
+    for c in cs {
+        if let Some(pm) =
+            c.sc.and_then(|s| s.proc_mount.as_deref())
+                .filter(|pm| !pm.is_empty() && *pm != "Default")
+        {
+            bad.push(c.name.to_owned());
+            types.insert(pm.to_owned());
+        }
+    }
+    (!bad.is_empty()).then(|| {
+        let types: Vec<String> = types.into_iter().collect();
+        violation(
+            "procMount",
+            format!(
+                "{} must not set securityContext.procMount to {}",
+                containers_label(&bad),
+                join_quote(&types)
+            ),
+        )
+    })
+}
+
+/// The restricted-forbidden volume type of `v`, if any.
+fn restricted_volume_type(v: &Volume) -> Option<&'static str> {
+    let s = &v.volume_source;
+    let allowed = s.config_map.is_some()
+        || s.csi.is_some()
+        || s.downward_api.is_some()
+        || s.empty_dir.is_some()
+        || s.ephemeral.is_some()
+        || s.persistent_volume_claim.is_some()
+        || s.projected.is_some()
+        || s.secret.is_some()
+        || s.image.is_some();
+    if allowed {
+        return None;
+    }
+    let named: [(bool, &'static str); 21] = [
+        (s.host_path.is_some(), "hostPath"),
+        (s.gce_persistent_disk.is_some(), "gcePersistentDisk"),
+        (s.aws_elastic_block_store.is_some(), "awsElasticBlockStore"),
+        (s.git_repo.is_some(), "gitRepo"),
+        (s.nfs.is_some(), "nfs"),
+        (s.iscsi.is_some(), "iscsi"),
+        (s.glusterfs.is_some(), "glusterfs"),
+        (s.rbd.is_some(), "rbd"),
+        (s.flex_volume.is_some(), "flexVolume"),
+        (s.cinder.is_some(), "cinder"),
+        (s.cephfs.is_some(), "cephfs"),
+        (s.flocker.is_some(), "flocker"),
+        (s.fc.is_some(), "fc"),
+        (s.azure_file.is_some(), "azureFile"),
+        (s.vsphere_volume.is_some(), "vsphereVolume"),
+        (s.quobyte.is_some(), "quobyte"),
+        (s.azure_disk.is_some(), "azureDisk"),
+        (s.portworx_volume.is_some(), "portworxVolume"),
+        (s.photon_persistent_disk.is_some(), "photonPersistentDisk"),
+        (s.scale_io.is_some(), "scaleIO"),
+        (s.storageos.is_some(), "storageos"),
+    ];
+    Some(
+        named
+            .iter()
+            .find(|(set, _)| *set)
+            .map_or("unknown", |(_, n)| *n),
+    )
+}
+
+/// `restrictedVolumes` (restricted).
+fn check_restricted_volumes(spec: &PodSpec) -> Option<Violation> {
+    let mut bad = Vec::new();
+    let mut types = BTreeSet::new();
+    for v in &spec.volumes {
+        if let Some(t) = restricted_volume_type(v) {
+            bad.push(v.name.as_str());
+            types.insert(t);
+        }
+    }
+    (!bad.is_empty()).then(|| {
+        let types: Vec<&str> = types.into_iter().collect();
+        violation(
+            "restricted volume types",
+            format!(
+                "{} {} {} {} {}",
+                pluralize("volume", "volumes", bad.len()),
+                join_quote(&bad),
+                pluralize("uses", "use", bad.len()),
+                pluralize(
+                    "restricted volume type",
+                    "restricted volume types",
+                    types.len()
+                ),
+                join_quote(&types)
+            ),
+        )
+    })
+}
+
+/// `runAsNonRoot` (restricted).
+fn check_run_as_non_root(spec: &PodSpec, cs: &[C<'_>]) -> Option<Violation> {
+    let pod = spec
+        .security_context
+        .as_deref()
+        .and_then(|s| s.run_as_non_root);
+    let mut setters = Vec::new();
+    if pod == Some(false) {
+        setters.push("pod must not set securityContext.runAsNonRoot=false".to_owned());
+    }
+    let mut explicit = Vec::new();
+    let mut implicit = Vec::new();
+    for c in cs {
+        match c.sc.and_then(|s| s.run_as_non_root) {
+            Some(false) => explicit.push(c.name.to_owned()),
+            None => implicit.push(c.name.to_owned()),
+            Some(true) => {}
+        }
+    }
+    if !explicit.is_empty() {
+        setters.push(format!(
+            "{} must not set securityContext.runAsNonRoot=false",
+            containers_label(&explicit)
+        ));
+    }
+    if pod != Some(true) && !implicit.is_empty() {
+        setters.push(format!(
+            "pod or {} must set securityContext.runAsNonRoot=true",
+            containers_label(&implicit)
+        ));
+    }
+    (!setters.is_empty()).then(|| violation("runAsNonRoot != true", setters.join("; ")))
+}
+
+/// `runAsUser` (restricted, v1.23+).
+fn check_run_as_user(spec: &PodSpec, cs: &[C<'_>], v: Version) -> Option<Violation> {
+    if !v.at_least(23) {
+        return None;
+    }
+    let mut setters = Vec::new();
+    if spec.security_context.as_deref().and_then(|s| s.run_as_user) == Some(0) {
+        setters.push("pod".to_owned());
+    }
+    let bad: Vec<String> = cs
+        .iter()
+        .filter(|c| c.sc.and_then(|s| s.run_as_user) == Some(0))
+        .map(|c| c.name.to_owned())
+        .collect();
+    if !bad.is_empty() {
+        setters.push(containers_label(&bad));
+    }
+    (!setters.is_empty()).then(|| {
+        violation(
+            "runAsUser=0",
+            format!("{} must not set runAsUser=0", setters.join(" and ")),
+        )
+    })
+}
+
+/// `seLinuxOptions` (baseline).
+fn check_selinux(spec: &PodSpec, cs: &[C<'_>], v: Version) -> Option<Violation> {
+    let mut bad_types = BTreeSet::new();
+    let (mut set_user, mut set_role) = (false, false);
+    let mut check = |o: Option<&rk_api_core::SELinuxOptions>| -> bool {
+        let Some(o) = o else {
+            return false;
+        };
+        let mut bad = false;
+        let type_ok = matches!(
+            o.type_.as_str(),
+            "" | "container_t" | "container_init_t" | "container_kvm_t"
+        ) || (v.at_least(31) && o.type_ == "container_engine_t");
+        if !type_ok {
+            bad_types.insert(o.type_.clone());
+            bad = true;
+        }
+        if !o.user.is_empty() {
+            set_user = true;
+            bad = true;
+        }
+        if !o.role.is_empty() {
+            set_role = true;
+            bad = true;
+        }
+        bad
+    };
+    let mut setters = Vec::new();
+    if check(
+        spec.security_context
+            .as_deref()
+            .and_then(|s| s.se_linux_options.as_deref()),
+    ) {
+        setters.push("pod".to_owned());
+    }
+    let bad: Vec<String> = cs
+        .iter()
+        .filter(|c| check(c.sc.and_then(|s| s.se_linux_options.as_deref())))
+        .map(|c| c.name.to_owned())
+        .collect();
+    if !bad.is_empty() {
+        setters.push(containers_label(&bad));
+    }
+    if setters.is_empty() {
+        return None;
+    }
+    let mut data = Vec::new();
+    if !bad_types.is_empty() {
+        let types: Vec<String> = bad_types.into_iter().collect();
+        data.push(format!(
+            "{} {}",
+            pluralize("type", "types", types.len()),
+            join_quote(&types)
+        ));
+    }
+    if set_user {
+        data.push("user may not be set".to_owned());
+    }
+    if set_role {
+        data.push("role may not be set".to_owned());
+    }
+    Some(violation(
+        "seLinuxOptions",
+        format!(
+            "{} set forbidden securityContext.seLinuxOptions: {}",
+            setters.join(" and "),
+            data.join("; ")
+        ),
+    ))
+}
+
+fn seccomp_type(sc: Option<&rk_api_core::SeccompProfile>) -> Option<&str> {
+    sc.map(|p| p.type_.as_str())
+}
+
+/// `seccompProfile_baseline`.
+fn check_seccomp_baseline(spec: &PodSpec, cs: &[C<'_>]) -> Option<Violation> {
+    let mut setters = Vec::new();
+    let mut values = BTreeSet::new();
+    let pod = seccomp_type(
+        spec.security_context
+            .as_deref()
+            .and_then(|s| s.seccomp_profile.as_deref()),
+    );
+    if let Some(t) = pod.filter(|t| *t == "Unconfined") {
+        setters.push("pod".to_owned());
+        values.insert(t.to_owned());
+    }
+    let mut bad = Vec::new();
+    for c in cs {
+        if let Some(t) = seccomp_type(c.sc.and_then(|s| s.seccomp_profile.as_deref()))
+            .filter(|t| *t == "Unconfined")
+        {
+            bad.push(c.name.to_owned());
+            values.insert(t.to_owned());
+        }
+    }
+    if !bad.is_empty() {
+        setters.push(containers_label(&bad));
+    }
+    (!setters.is_empty()).then(|| {
+        let values: Vec<String> = values.into_iter().collect();
+        violation(
+            "seccompProfile",
+            format!(
+                "{} must not set securityContext.seccompProfile.type to {}",
+                setters.join(" and "),
+                join_quote(&values)
+            ),
+        )
+    })
+}
+
+/// `seccompProfile_restricted` (overrides `seccompProfile_baseline`).
+fn check_seccomp_restricted(spec: &PodSpec, cs: &[C<'_>], v: Version) -> Option<Violation> {
+    if v.at_least(25) && is_windows(spec) {
+        return None;
+    }
+    let ok = |t: &str| t == "RuntimeDefault" || t == "Localhost";
+    let mut setters = Vec::new();
+    let pod = seccomp_type(
+        spec.security_context
+            .as_deref()
+            .and_then(|s| s.seccomp_profile.as_deref()),
+    );
+    let pod_set = pod.is_some_and(ok);
+    if let Some(t) = pod.filter(|t| !ok(t)) {
+        setters.push(format!(
+            "pod must not set securityContext.seccompProfile.type to {}",
+            quote(t)
+        ));
+    }
+    let mut explicit = Vec::new();
+    let mut implicit = Vec::new();
+    let mut values = BTreeSet::new();
+    for c in cs {
+        match seccomp_type(c.sc.and_then(|s| s.seccomp_profile.as_deref())) {
+            Some(t) if !ok(t) => {
+                explicit.push(c.name.to_owned());
+                values.insert(t.to_owned());
+            }
+            Some(_) => {}
+            None => implicit.push(c.name.to_owned()),
+        }
+    }
+    if !explicit.is_empty() {
+        let values: Vec<String> = values.into_iter().collect();
+        setters.push(format!(
+            "{} must not set securityContext.seccompProfile.type to {}",
+            containers_label(&explicit),
+            join_quote(&values)
+        ));
+    }
+    if !pod_set && !implicit.is_empty() {
+        setters.push(format!(
+            "pod or {} must set securityContext.seccompProfile.type to \"RuntimeDefault\" or \"Localhost\"",
+            containers_label(&implicit)
+        ));
+    }
+    (!setters.is_empty()).then(|| violation("seccompProfile", setters.join("; ")))
+}
+
+fn sysctl_allowed(name: &str, v: Version) -> bool {
+    match name {
+        "kernel.shm_rmid_forced"
+        | "net.ipv4.ip_local_port_range"
+        | "net.ipv4.ip_unprivileged_port_start"
+        | "net.ipv4.tcp_syncookies"
+        | "net.ipv4.ping_group_range" => true,
+        "net.ipv4.ip_local_reserved_ports" => v.at_least(27),
+        "net.ipv4.tcp_keepalive_time"
+        | "net.ipv4.tcp_fin_timeout"
+        | "net.ipv4.tcp_keepalive_intvl"
+        | "net.ipv4.tcp_keepalive_probes" => v.at_least(29),
+        "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" => v.at_least(32),
+        _ => false,
+    }
+}
+
+/// `sysctls` (baseline).
+fn check_sysctls(spec: &PodSpec, v: Version) -> Option<Violation> {
+    let bad: Vec<&str> = spec
+        .security_context
+        .as_deref()
+        .map(|s| s.sysctls.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter(|s| !sysctl_allowed(&s.name, v))
+        .map(|s| s.name.as_str())
+        .collect();
+    (!bad.is_empty()).then(|| violation("forbidden sysctls", bad.join(", ")))
+}
+
+/// `windowsHostProcess` (baseline).
+fn check_windows_host_process(spec: &PodSpec, cs: &[C<'_>]) -> Option<Violation> {
+    let mut setters = Vec::new();
+    if spec
+        .security_context
+        .as_deref()
+        .and_then(|s| s.windows_options.as_deref())
+        .and_then(|w| w.host_process)
+        == Some(true)
+    {
+        setters.push("pod".to_owned());
+    }
+    let bad: Vec<String> = cs
+        .iter()
+        .filter(|c| {
+            c.sc.and_then(|s| s.windows_options.as_deref())
+                .and_then(|w| w.host_process)
+                == Some(true)
+        })
+        .map(|c| c.name.to_owned())
+        .collect();
+    if !bad.is_empty() {
+        setters.push(containers_label(&bad));
+    }
+    (!setters.is_empty()).then(|| {
+        violation(
+            "hostProcess",
+            format!(
+                "{} must not set securityContext.windowsOptions.hostProcess=true",
+                setters.join(" and ")
+            ),
+        )
+    })
+}
+
+/// Evaluates `(meta, spec)` (a Pod or a pod template) against `lv`: every
+/// failed check, in upstream order (empty = allowed).
+#[must_use]
+pub fn evaluate(lv: LevelVersion, meta: &ObjectMeta, spec: &PodSpec) -> Vec<Violation> {
+    if lv.level == Level::Privileged {
+        return Vec::new();
+    }
+    let v = lv.version;
+    let cs = containers(spec);
+    let restricted = lv.level == Level::Restricted;
+    let mut out = Vec::new();
+    let mut push = |r: Option<Violation>| {
+        if let Some(r) = r {
+            out.push(r);
+        }
+    };
+    if restricted {
+        push(check_allow_privilege_escalation(spec, &cs, v));
+    }
+    push(check_apparmor(meta, spec, &cs));
+    if restricted && v.at_least(22) {
+        push(check_capabilities_restricted(spec, &cs, v));
+    } else {
+        push(check_capabilities_baseline(&cs));
+    }
+    push(check_host_namespaces(spec));
+    push(check_host_path_volumes(spec));
+    push(check_host_ports(&cs));
+    push(check_host_probes_and_lifecycle(&cs, v));
+    push(check_privileged(&cs));
+    push(check_proc_mount(spec, &cs, v));
+    if restricted {
+        push(check_restricted_volumes(spec));
+        push(check_run_as_non_root(spec, &cs));
+        push(check_run_as_user(spec, &cs, v));
+    }
+    push(check_selinux(spec, &cs, v));
+    if restricted {
+        push(check_seccomp_restricted(spec, &cs, v));
+    } else {
+        push(check_seccomp_baseline(spec, &cs));
+    }
+    push(check_sysctls(spec, v));
+    push(check_windows_host_process(spec, &cs));
+    out
+}
+
+/// `<reason> (<detail>), …` (upstream aggregate of failed checks).
+#[must_use]
+pub fn aggregate(violations: &[Violation]) -> String {
+    let mut out = String::new();
+    for (i, v) in violations.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&v.reason);
+        if !v.detail.is_empty() {
+            out.push_str(" (");
+            out.push_str(&v.detail);
+            out.push(')');
+        }
+    }
+    out
+}
+
+/// What one admission call produced besides the verdict.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PodSecurityResult {
+    /// `Warning` header texts.
+    pub warnings: Vec<String>,
+    /// Audit annotations `(key, value)`.
+    pub audit_annotations: Vec<(String, String)>,
+}
+
+/// The pod template of a pod-template-bearing controller.
+fn template_of(obj: &AdmissionObject) -> Option<(&ObjectMeta, &PodSpec)> {
+    let t = obj.pod_template()?;
+    Some((&t.metadata, &t.spec))
+}
+
+fn is_controller_resource(attrs: &AdmissionAttributes) -> bool {
+    let g = attrs.gvr.group.as_str();
+    let r = attrs.gvr.resource.as_str();
+    matches!(
+        (g, r),
+        (
+            "apps",
+            "deployments" | "replicasets" | "daemonsets" | "statefulsets"
+        ) | ("", "replicationcontrollers" | "podtemplates")
+            | ("batch", "jobs" | "cronjobs")
+    )
+}
+
+/// Upstream `isSignificantPodUpdate`.
+fn is_significant_pod_update(new: &Pod, old: &Pod) -> bool {
+    let n = &new.spec;
+    let o = &old.spec;
+    let nc = n.containers.as_deref().unwrap_or_default();
+    let oc = o.containers.as_deref().unwrap_or_default();
+    if nc.len() != oc.len()
+        || n.init_containers.len() != o.init_containers.len()
+        || n.ephemeral_containers.len() != o.ephemeral_containers.len()
+    {
+        return true;
+    }
+    let seccomp_key = |name: &str| format!("container.seccomp.security.alpha.kubernetes.io/{name}");
+    let ann = |p: &Pod, k: &str| -> Option<String> {
+        p.metadata
+            .annotations
+            .as_ref()
+            .and_then(|m| m.get(k).cloned())
+    };
+    let differs = |a: &str, b: &str, name: &str| {
+        a != b || ann(new, &seccomp_key(name)) != ann(old, &seccomp_key(name))
+    };
+    nc.iter()
+        .zip(oc)
+        .chain(n.init_containers.iter().zip(&o.init_containers))
+        .any(|(a, b)| differs(&a.image, &b.image, &a.name))
+        || n.ephemeral_containers
+            .iter()
+            .zip(&o.ephemeral_containers)
+            .any(|(a, b)| {
+                differs(
+                    &a.ephemeral_container_common.image,
+                    &b.ephemeral_container_common.image,
+                    &a.ephemeral_container_common.name,
+                )
+            })
+}
+
+fn label_errors_invalid(
+    attrs: &AdmissionAttributes,
+    obj: &AdmissionObject,
+    errs: &[(&'static str, String, String)],
+) -> AdmissionError {
+    let msg = errs
+        .iter()
+        .map(|(label, value, m)| {
+            format!(
+                "metadata.labels[{label}]: Invalid value: {}: {m}",
+                quote(value)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let msg = if errs.len() > 1 {
+        format!("[{msg}]")
+    } else {
+        msg
+    };
+    // Upstream `invalidResponse` overrides the plugin's generic forbidden
+    // status: `422 Invalid`, `namespaces "<name>" is invalid: …` (the
+    // `details` of the forbidden error are kept).
+    let name = attrs.effective_name(obj);
+    let mut status = AdmissionError::forbidden(
+        PLUGIN_NAME,
+        GroupResource::new("", "namespaces"),
+        name,
+        &msg,
+    )
+    .into_status();
+    status.code = 422;
+    "Invalid".clone_into(&mut status.reason);
+    status.message = format!("namespaces {} is invalid: {msg}", quote(name));
+    AdmissionError::from_status(PLUGIN_NAME, status)
+}
+
+/// Validating phase of `PodSecurity`.
+///
+/// # Errors
+/// `403 Forbidden` for an `enforce` violation of a Pod or invalid
+/// namespace labels.
+pub fn validate(
+    attrs: &AdmissionAttributes,
+    obj: &AdmissionObject,
+    old_obj: Option<&AdmissionObject>,
+    state: &dyn ClusterStateLookup,
+) -> Result<PodSecurityResult, AdmissionError> {
+    if !matches!(
+        attrs.operation,
+        AdmissionOperation::Create | AdmissionOperation::Update
+    ) {
+        return Ok(PodSecurityResult::default());
+    }
+    if attrs.is_core_resource("namespaces") {
+        return validate_namespace(attrs, obj, old_obj, state);
+    }
+    if attrs.is_core_resource("pods") {
+        return validate_pod(attrs, obj, old_obj, state);
+    }
+    if is_controller_resource(attrs) && !attrs.has_subresource() {
+        return Ok(validate_controller(attrs, obj, old_obj, state));
+    }
+    Ok(PodSecurityResult::default())
+}
+
+fn validate_pod(
+    attrs: &AdmissionAttributes,
+    obj: &AdmissionObject,
+    old_obj: Option<&AdmissionObject>,
+    state: &dyn ClusterStateLookup,
+) -> Result<PodSecurityResult, AdmissionError> {
+    let sub = attrs.subresource_str();
+    if !(sub.is_empty() || sub == "ephemeralcontainers") {
+        return Ok(PodSecurityResult::default());
+    }
+    let Some(pod) = obj.as_pod() else {
+        return Ok(PodSecurityResult::default());
+    };
+    if attrs.operation == AdmissionOperation::Update && sub.is_empty() {
+        if let Some(old) = old_obj.and_then(AdmissionObject::as_pod) {
+            if !is_significant_pod_update(pod, old) {
+                return Ok(PodSecurityResult::default());
+            }
+        }
+    }
+    let ns = attrs.effective_namespace(obj);
+    let labels = state.get_namespace_labels(ns);
+    let (policy, _errs) = policy_to_evaluate(labels.as_ref());
+    let mut out = PodSecurityResult::default();
+    let enforce = evaluate(policy.enforce, &pod.metadata, &pod.spec);
+    if policy.enforce.level != Level::Privileged {
+        out.audit_annotations.push((
+            AUDIT_ANNOTATION_ENFORCE_POLICY.to_owned(),
+            policy.enforce.to_string(),
+        ));
+    }
+    if !enforce.is_empty() {
+        let msg = format!(
+            "violates PodSecurity {}: {}",
+            quote(&policy.enforce.to_string()),
+            aggregate(&enforce)
+        );
+        return Err(AdmissionError::forbidden(
+            PLUGIN_NAME,
+            GroupResource::new("", "pods"),
+            attrs.effective_name(obj),
+            &msg,
+        ));
+    }
+    warn_and_audit(&policy, &pod.metadata, &pod.spec, &mut out);
+    Ok(out)
+}
+
+fn warn_and_audit(policy: &Policy, meta: &ObjectMeta, spec: &PodSpec, out: &mut PodSecurityResult) {
+    let warn = evaluate(policy.warn, meta, spec);
+    if !warn.is_empty() {
+        out.warnings.push(format!(
+            "would violate PodSecurity {}: {}",
+            quote(&policy.warn.to_string()),
+            aggregate(&warn)
+        ));
+    }
+    let audit = evaluate(policy.audit, meta, spec);
+    if !audit.is_empty() {
+        out.audit_annotations.push((
+            AUDIT_ANNOTATION_AUDIT_VIOLATIONS.to_owned(),
+            format!(
+                "would violate PodSecurity {}: {}",
+                quote(&policy.audit.to_string()),
+                aggregate(&audit)
+            ),
+        ));
+    }
+}
+
+fn validate_controller(
+    attrs: &AdmissionAttributes,
+    obj: &AdmissionObject,
+    old_obj: Option<&AdmissionObject>,
+    state: &dyn ClusterStateLookup,
+) -> PodSecurityResult {
+    let mut out = PodSecurityResult::default();
+    let Some((meta, spec)) = template_of(obj) else {
+        return out;
+    };
+    if attrs.operation == AdmissionOperation::Update {
+        if let Some((om, os)) = old_obj.and_then(template_of) {
+            if om == meta && os == spec {
+                return out;
+            }
+        }
+    }
+    let labels = state.get_namespace_labels(attrs.effective_namespace(obj));
+    let (policy, _errs) = policy_to_evaluate(labels.as_ref());
+    warn_and_audit(&policy, meta, spec, &mut out);
+    out
+}
+
+fn validate_namespace(
+    attrs: &AdmissionAttributes,
+    obj: &AdmissionObject,
+    old_obj: Option<&AdmissionObject>,
+    state: &dyn ClusterStateLookup,
+) -> Result<PodSecurityResult, AdmissionError> {
+    if attrs.has_subresource() {
+        return Ok(PodSecurityResult::default());
+    }
+    let labels = obj.metadata().labels.as_ref();
+    let (policy, errs) = policy_to_evaluate(labels);
+    if !errs.is_empty() {
+        return Err(label_errors_invalid(attrs, obj, &errs));
+    }
+    let mut out = PodSecurityResult::default();
+    if attrs.operation != AdmissionOperation::Update {
+        return Ok(out);
+    }
+    let old_policy = old_obj.map_or_else(Policy::default, |o| {
+        policy_to_evaluate(o.metadata().labels.as_ref()).0
+    });
+    if policy.enforce == old_policy.enforce || policy.enforce.level == Level::Privileged {
+        return Ok(out);
+    }
+    let name = attrs.effective_name(obj);
+    // Group the violating Pods by their (reason-only) violation summary.
+    let mut by_summary: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for pod in state.list_pods(name) {
+        let v = evaluate(policy.enforce, &pod.metadata, &pod.spec);
+        if v.is_empty() {
+            continue;
+        }
+        let summary = v
+            .iter()
+            .map(|x| x.reason.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        by_summary
+            .entry(summary)
+            .or_default()
+            .push(pod.metadata.name.clone());
+    }
+    if by_summary.is_empty() {
+        return Ok(out);
+    }
+    out.warnings.push(format!(
+        "existing pods in namespace {} violate the new PodSecurity enforce level {}",
+        quote(name),
+        quote(&policy.enforce.to_string())
+    ));
+    for (summary, mut pods) in by_summary {
+        pods.sort();
+        let first = pods.first().cloned().unwrap_or_default();
+        let w = match pods.len() {
+            1 => format!("{first}: {summary}"),
+            2 => format!("{first} (and 1 other pod): {summary}"),
+            n => format!("{first} (and {} other pods): {summary}", n - 1),
+        };
+        out.warnings.push(w);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_parse() {
+        assert_eq!(Version::parse("latest"), Ok(Version::LATEST));
+        assert_eq!(Version::parse("v1.30"), Ok(Version::v1(30)));
+        assert!(Version::parse("v1.030").is_err());
+        assert!(Version::parse("1.30").is_err());
+        assert!(Version::parse("v2.1").is_err());
+        assert_eq!(Version::v1(99).effective_minor(), LATEST_MINOR);
+        assert_eq!(Version::v1(30).to_string(), "v1.30");
+    }
+
+    #[test]
+    fn policy_defaults_warn_to_enforce() {
+        let labels = BTreeMap::from([(ENFORCE_LEVEL_LABEL.to_owned(), "baseline".to_owned())]);
+        let (p, errs) = policy_to_evaluate(Some(&labels));
+        assert!(errs.is_empty());
+        assert_eq!(p.enforce.level, Level::Baseline);
+        assert_eq!(p.warn.level, Level::Baseline);
+        assert_eq!(p.audit.level, Level::Privileged);
+
+        let bad = BTreeMap::from([(ENFORCE_LEVEL_LABEL.to_owned(), "bogus".to_owned())]);
+        let (p, errs) = policy_to_evaluate(Some(&bad));
+        assert_eq!(p.enforce.level, Level::Restricted);
+        assert_eq!(errs.len(), 1);
+    }
+
+    #[test]
+    fn quoting_and_plurals() {
+        assert_eq!(join_quote(&["a", "b"]), "\"a\", \"b\"");
+        assert_eq!(quote("x\"y"), "\"x\\\"y\"");
+        assert_eq!(containers_label(&["c".to_owned()]), "container \"c\"");
+    }
+}

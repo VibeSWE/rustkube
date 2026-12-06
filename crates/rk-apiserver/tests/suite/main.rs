@@ -2,6 +2,9 @@
 //!
 //! * [`admission_policy_webhooks`] — admission / conversion webhooks over
 //!   real mTLS mock servers and `Validating` / `MutatingAdmissionPolicy`.
+//! * [`admission_psa_quota`] — Pod Security Admission, `ResourceQuota`
+//!   (atomic accounting, no overshoot under concurrency) and `LimitRanger`
+//!   through the REST layer.
 //! * [`compat`] — all 7 upstream golden transcripts + `K8sModelOracle`
 //!   differential sweep over `MvccCacher` and `SimKvStore`.
 //! * [`semantics`] — REST-level v1.37 semantics.
@@ -94,6 +97,7 @@
 )]
 
 mod admission_policy_webhooks;
+mod admission_psa_quota;
 mod aggregation;
 mod common;
 mod compat;
