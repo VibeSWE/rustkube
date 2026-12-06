@@ -143,9 +143,17 @@ pub fn apply_defaults_stateful_set(ss: &mut StatefulSet) {
         DEFAULT_REVISION_HISTORY_LIMIT,
     );
     apply_defaults_pod_template_spec(&mut spec.template);
-    spec.volume_claim_templates
-        .iter_mut()
-        .for_each(apply_defaults_persistent_volume_claim);
+    for t in &mut spec.volume_claim_templates {
+        apply_defaults_persistent_volume_claim(t);
+        // `Convert_apps_StatefulSetSpec_To_v1_StatefulSetSpec`
+        // (`pkg/apis/apps/v1/conversion.go:149-165`): every served / stored
+        // `apps/v1` template carries `apiVersion: v1` and `kind:
+        // PersistentVolumeClaim`, whatever the request said (the inbound
+        // conversion clears them, `:128-147`). Defaulting also runs on every
+        // decode from storage, so this covers reads as well as writes.
+        "v1".clone_into(&mut t.type_meta.api_version);
+        "PersistentVolumeClaim".clone_into(&mut t.type_meta.kind);
+    }
 }
 
 #[cfg(test)]
@@ -214,5 +222,21 @@ mod tests {
             (p.when_deleted.as_str(), p.when_scaled.as_str()),
             ("Retain", "Retain")
         );
+    }
+
+    #[test]
+    fn stateful_set_claim_templates_get_v1_type_meta() {
+        let mut ss = StatefulSet::default();
+        let mut odd = rk_api_core::core_v1::PersistentVolumeClaim::default();
+        "foo/v9".clone_into(&mut odd.type_meta.api_version);
+        "Bar".clone_into(&mut odd.type_meta.kind);
+        ss.spec.volume_claim_templates = vec![odd, Default::default()];
+        apply_defaults_stateful_set(&mut ss);
+        for t in &ss.spec.volume_claim_templates {
+            assert_eq!(
+                (t.type_meta.api_version.as_str(), t.type_meta.kind.as_str()),
+                ("v1", "PersistentVolumeClaim")
+            );
+        }
     }
 }

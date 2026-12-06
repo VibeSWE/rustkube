@@ -9,7 +9,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 
 use rk_api_meta::validation::{
-    FieldPath, name_is_dns_subdomain, validate_object_meta, validate_object_meta_update,
+    FieldPath, name_is_dns_subdomain, validate_generic_object_meta,
+    validate_generic_object_meta_update,
 };
 use rk_api_meta::{ObjectMeta, Status, StatusCause};
 use rk_crd::{CompiledCrd, CompiledVersion};
@@ -795,9 +796,9 @@ pub(crate) fn validate(
     old: Option<(&Value, &ObjectMeta)>,
 ) -> ApiResult<()> {
     let mp = FieldPath::new("metadata");
-    let mut errs = validate_object_meta(meta, crd.namespaced, name_is_dns_subdomain, &mp);
+    let mut errs = validate_generic_object_meta(meta, crd.namespaced, name_is_dns_subdomain, &mp);
     if let Some((_, om)) = old {
-        errs.append(validate_object_meta_update(meta, om, &mp));
+        errs.append(validate_generic_object_meta_update(meta, om, &mp));
     }
     let mut causes: Vec<StatusCause> = errs
         .iter()
