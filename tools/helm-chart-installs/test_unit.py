@@ -3480,5 +3480,320 @@ class TestR5ReviewFindings(unittest.TestCase):
             note3.unlink(missing_ok=True)
 
 
+class TestR6ReviewFindings(unittest.TestCase):
+    """Fail-before regression tests for the 3 P1 recovery findings from Astra R5 review."""
+
+    def _make_bin_dir(self, root: pathlib.Path) -> pathlib.Path:
+        bin_dir = root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        for b in mod.cds.REQUIRED_BINS:
+            (bin_dir / b).write_text("", encoding="utf-8")
+        return bin_dir
+
+    def _extract_note_path(self, text: str) -> pathlib.Path:
+        m = re.search(r"recovery note: ([^\s)]+)", text)
+        if m is None:
+            self.fail(f"expected recovery note path in: {text!r}")
+        return pathlib.Path(m.group(1))
+
+    # --- P1-1: Fallback cleanup must NOT report success when stage or parent is missing ---
+
+    def test_r6_p1_1_fallback_missing_stage_or_parent_fails_and_writes_recovery_note(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            bin_dir = self._make_bin_dir(root)
+            real_run = subprocess.run
+
+            # Subcase A: stdout banner during staging, stage dir renamed away before fallback runs.
+            work_a = root / "missing-stage-work"
+            args_a = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            args_a.work_dir = str(work_a)
+            args_a.work_dir_explicit = False
+            calls_a: list[tuple[str, int]] = []
+            moved_stage_a = work_a / "renamed-stage-dir"
+
+            def fake_run_a(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                remote_cmd = argv[-1]
+                if not calls_a:
+                    real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    calls_a.append((remote_cmd, real.returncode))
+                    # Rename the newly created stage dir before fallback cleanup executes.
+                    stages = list(work_a.iterdir())
+                    self.assertEqual(len(stages), 1)
+                    stages[0].rename(moved_stage_a)
+                    return subprocess.CompletedProcess(argv, 0, b"Welcome banner\n" + real.stdout, real.stderr)
+                real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                calls_a.append((remote_cmd, real.returncode))
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run_a):
+                with self.assertRaises(mod.VerificationError) as ctx_a:
+                    mod.run_remote(args_a)
+
+            self.assertEqual(len(calls_a), 2, "fallback recovery cleanup must run after malformed staging stdout")
+            self.assertNotEqual(calls_a[1][1], 0, "fallback cleanup MUST fail when stage dir is missing")
+            self.assertTrue(moved_stage_a.is_dir(), "renamed stage dir must remain untouched")
+            note_a = self._extract_note_path(str(ctx_a.exception))
+            try:
+                self.assertTrue(note_a.is_file())
+                self.assertEqual(stat.S_IMODE(os.lstat(note_a).st_mode), 0o600)
+                note_text_a = note_a.read_text(encoding="utf-8")
+                self.assertIn("not found during fallback recovery", note_text_a)
+            finally:
+                note_a.unlink(missing_ok=True)
+
+            # Subcase B: stdout banner during staging, entire parent dir renamed away before fallback runs.
+            work_b = root / "missing-parent-work"
+            moved_parent_b = root / "renamed-parent-work"
+            args_b = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            args_b.work_dir = str(work_b)
+            args_b.work_dir_explicit = False
+            calls_b: list[tuple[str, int]] = []
+
+            def fake_run_b(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                remote_cmd = argv[-1]
+                if not calls_b:
+                    real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    calls_b.append((remote_cmd, real.returncode))
+                    work_b.rename(moved_parent_b)
+                    return subprocess.CompletedProcess(argv, 0, b"Welcome banner\n" + real.stdout, real.stderr)
+                real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                calls_b.append((remote_cmd, real.returncode))
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run_b):
+                with self.assertRaises(mod.VerificationError) as ctx_b:
+                    mod.run_remote(args_b)
+
+            self.assertEqual(len(calls_b), 2)
+            self.assertNotEqual(calls_b[1][1], 0, "fallback cleanup MUST fail when parent dir is missing")
+            self.assertTrue(moved_parent_b.is_dir(), "renamed parent dir must remain untouched")
+            note_b = self._extract_note_path(str(ctx_b.exception))
+            try:
+                self.assertTrue(note_b.is_file())
+                self.assertEqual(stat.S_IMODE(os.lstat(note_b).st_mode), 0o600)
+            finally:
+                note_b.unlink(missing_ok=True)
+
+    # --- P1-2: Recorded undo must finish a partially successful cleanup (stage removed, rmdir parent failed) ---
+
+    def test_r6_p1_2_recorded_undo_finishes_partial_cleanup_when_parent_rmdir_fails(self) -> None:
+        import shlex as _shlex
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            bin_dir = self._make_bin_dir(root)
+            ssh_cfg = str(root / "ssh_cfg")
+            pass_json = json.dumps({"gate": mod.GATE, "mode": mod.MODE_REAL, "status": "PASS", "failures": [], "teardown": {}})
+            real_run = subprocess.run
+
+            # Subcase A: normal cleanup removes stage dir, fails rmdir parent due to temporary sibling.
+            work_norm = root / "partial-normal-work"
+            sibling_norm = work_norm / "temp-sibling"
+            args_norm = mod.parse_args(["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir)])
+            args_norm.work_dir = str(work_norm)
+            args_norm.work_dir_explicit = False
+            staged_norm: dict[str, Any] = {}
+
+            def fake_run_norm(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                if argv[0] == "scp":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                remote_cmd = argv[-1]
+                if "trap cleanup EXIT;" in remote_cmd:
+                    real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    staged_norm["info"] = mod.parse_stage_output(real.stdout.decode("utf-8"), str(work_norm))
+                    return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+                if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, b"", b"")
+                if "--node-local" in remote_cmd:
+                    # Place a temporary sibling inside the run-created parent so rmdir fails.
+                    sibling_norm.write_text("hold-parent", encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, 0, pass_json, "")
+                unpriv = remote_cmd.replace("sudo sh -c ", "sh -c ")
+                real = real_run(["sh", "-c", unpriv], capture_output=True, check=False)
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run_norm):
+                report = mod.run_remote(args_norm)
+
+            self.assertEqual(report["status"], "FAIL", report)
+            self.assertFalse(pathlib.Path(staged_norm["info"]["stage_dir"]).exists(), "stage dir must have been removed")
+            self.assertTrue(work_norm.is_dir(), "parent dir must still exist while sibling is present")
+            rec_norm = report["teardown"]["remote_staging_cleanup"]
+            note_norm = pathlib.Path(rec_norm["recovery_note"])
+            try:
+                self.assertEqual(stat.S_IMODE(os.lstat(note_norm).st_mode), 0o600)
+                note_text_norm = note_norm.read_text(encoding="utf-8")
+            finally:
+                note_norm.unlink(missing_ok=True)
+            undo_lines_norm = [ln[len("undo: ") :] for ln in note_text_norm.splitlines() if ln.startswith("undo: ")]
+            self.assertEqual(len(undo_lines_norm), 1, note_text_norm)
+            undo_argv_norm = _shlex.split(undo_lines_norm[0])
+            self.assertEqual(undo_argv_norm[:-1], mod.cds.build_ssh_base_cmd("example-node", ssh_cfg))
+            undo_script_norm = undo_argv_norm[-1]
+
+            # Remove sibling and run the recorded parent-only undo command -> must succeed and remove parent!
+            sibling_norm.unlink()
+            res_norm = real_run(["sh", "-c", undo_script_norm], capture_output=True, text=True, check=False)
+            self.assertEqual(res_norm.returncode, 0, f"recorded undo failed: {res_norm.stderr}")
+            self.assertFalse(work_norm.exists(), "recorded undo MUST remove the run-created parent directory")
+
+            # Negative check: running parent-only undo when parent is missing must fail.
+            res_missing = real_run(["sh", "-c", undo_script_norm], capture_output=True, text=True, check=False)
+            self.assertNotEqual(res_missing.returncode, 0, "parent-only undo must fail when parent is missing")
+
+            # Negative check: creating an empty replacement dir at the same path (new dev:ino) must be refused!
+            work_norm.mkdir(mode=0o700)
+            res_repl_norm = real_run(["sh", "-c", undo_script_norm], capture_output=True, text=True, check=False)
+            self.assertNotEqual(res_repl_norm.returncode, 0, "parent-only undo MUST refuse replacement parent")
+            self.assertIn("identity changed", res_repl_norm.stderr)
+            self.assertTrue(work_norm.is_dir(), "replacement parent directory MUST NOT be removed")
+            work_norm.rmdir()
+
+            # Subcase B: fallback cleanup removes stage dir, fails rmdir parent due to temporary sibling.
+            work_fb = root / "partial-fallback-work"
+            sibling_fb = work_fb / "temp-sibling"
+            args_fb = mod.parse_args(["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir)])
+            args_fb.work_dir = str(work_fb)
+            args_fb.work_dir_explicit = False
+            calls_fb: list[str] = []
+            fb_stage_path: list[pathlib.Path] = []
+
+            def fake_run_fb(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                remote_cmd = argv[-1]
+                calls_fb.append(remote_cmd)
+                real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                if len(calls_fb) == 1:
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    stages = list(work_fb.iterdir())
+                    self.assertEqual(len(stages), 1)
+                    fb_stage_path.append(stages[0])
+                    # Place a temporary sibling inside the run-created parent before fallback runs.
+                    sibling_fb.write_text("hold-parent", encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, 0, b"MOTD banner\n" + real.stdout, real.stderr)
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run_fb):
+                with self.assertRaises(mod.VerificationError) as ctx_fb:
+                    mod.run_remote(args_fb)
+
+            self.assertEqual(len(calls_fb), 2)
+            self.assertFalse(fb_stage_path[0].exists(), "fallback cleanup must have removed the verified stage dir")
+            self.assertTrue(work_fb.is_dir(), "parent dir must still exist while sibling is present")
+            note_fb = self._extract_note_path(str(ctx_fb.exception))
+            try:
+                self.assertEqual(stat.S_IMODE(os.lstat(note_fb).st_mode), 0o600)
+                note_text_fb = note_fb.read_text(encoding="utf-8")
+            finally:
+                note_fb.unlink(missing_ok=True)
+            st_fb = os.lstat(work_fb)
+            self.assertIn(f"{st_fb.st_dev}:{st_fb.st_ino}", note_text_fb, "recovery note must record verified parent dev:ino")
+            undo_lines_fb = [ln[len("undo: ") :] for ln in note_text_fb.splitlines() if ln.startswith("undo: ")]
+            self.assertEqual(len(undo_lines_fb), 1, note_text_fb)
+            undo_argv_fb = _shlex.split(undo_lines_fb[0])
+            self.assertEqual(undo_argv_fb[:-1], mod.cds.build_ssh_base_cmd("example-node", ssh_cfg))
+            undo_script_fb = undo_argv_fb[-1]
+
+            # Remove sibling and run the recorded parent-only undo command -> must succeed and remove parent!
+            sibling_fb.unlink()
+            res_fb = real_run(["sh", "-c", undo_script_fb], capture_output=True, text=True, check=False)
+            self.assertEqual(res_fb.returncode, 0, f"recorded fallback undo failed: {res_fb.stderr}")
+            self.assertFalse(work_fb.exists(), "recorded fallback undo MUST remove the run-created parent directory")
+
+            # Negative check: empty replacement parent at the same path (new dev:ino) MUST be refused!
+            work_fb.mkdir(mode=0o700)
+            res_repl_fb = real_run(["sh", "-c", undo_script_fb], capture_output=True, text=True, check=False)
+            self.assertNotEqual(res_repl_fb.returncode, 0, "fallback parent-only undo MUST refuse replacement parent")
+            self.assertIn("identity changed", res_repl_fb.stderr)
+            self.assertTrue(work_fb.is_dir(), "replacement parent directory MUST NOT be removed")
+            work_fb.rmdir()
+
+    # --- P1-3: Fallback must record and verify acquisition-time parent (st_dev, st_ino) in marker ---
+
+    def test_r6_p1_3_fallback_refuses_genuine_stage_moved_into_replacement_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            bin_dir = self._make_bin_dir(root)
+            real_run = subprocess.run
+
+            work_dir = root / "moved-into-replacement-parent"
+            orig_parent_aside = root / "orig-parent-aside"
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            args.work_dir = str(work_dir)
+            args.work_dir_explicit = False
+            calls: list[tuple[str, int, str]] = []
+            stage_name_holder: list[str] = []
+
+            def fake_run(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                remote_cmd = argv[-1]
+                if not calls:
+                    real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
+                    calls.append((remote_cmd, real.returncode, real.stderr.decode("utf-8", "replace")))
+                    stages = list(work_dir.iterdir())
+                    self.assertEqual(len(stages), 1)
+                    sname = stages[0].name
+                    stage_name_holder.append(sname)
+                    # Move the run-created parent aside, create a fresh replacement parent at work_dir,
+                    # and move the genuine marked stage directory into that replacement parent!
+                    work_dir.rename(orig_parent_aside)
+                    work_dir.mkdir(mode=0o700)
+                    (orig_parent_aside / sname).rename(work_dir / sname)
+                    return subprocess.CompletedProcess(argv, 0, b"Banner\n" + real.stdout, real.stderr)
+                real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                calls.append((remote_cmd, real.returncode, real.stderr.decode("utf-8", "replace")))
+                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(mod.VerificationError) as ctx:
+                    mod.run_remote(args)
+
+            self.assertEqual(len(calls), 2)
+            self.assertNotEqual(calls[1][1], 0, "fallback MUST refuse when live parent dev:ino != marker parent dev:ino")
+            self.assertTrue(work_dir.is_dir(), "replacement parent directory MUST NOT be removed!")
+            self.assertTrue((work_dir / stage_name_holder[0]).is_dir(), "stage inside replacement parent MUST NOT be touched")
+            note = self._extract_note_path(str(ctx.exception))
+            try:
+                self.assertTrue(note.is_file())
+                self.assertEqual(stat.S_IMODE(os.lstat(note).st_mode), 0o600)
+            finally:
+                note.unlink(missing_ok=True)
+
+            # Also verify malformed parent_id values in the stage marker are strictly rejected.
+            bad_work = root / "bad-marker-work"
+            bad_work.mkdir(mode=0o700)
+            tok = mod.make_stage_token()
+            sname = mod.make_stage_name()
+            st_proc = real_run(
+                ["sh", "-c", mod.remote_stage_script(str(bad_work), stage_name=sname, stage_token=tok)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
+            stage_p = bad_work / sname
+            marker = stage_p / mod.STAGE_MARKER_NAME
+            rec_script = mod.remote_stage_recovery_cleanup_script(str(stage_p), str(bad_work), tok, allow_remove_parent=True)
+            for bad_content in (
+                f"{tok} 1\n",
+                f"{tok} 1 bad:id\n",
+                f"{tok} 1 10:\n",
+                f"{tok} 1 :20\n",
+                f"{tok} 1 10:20:30\n",
+                f"{tok} 1 10:20 extra\n",
+            ):
+                marker.write_text(bad_content, encoding="utf-8")
+                res = real_run(["sh", "-c", rec_script], capture_output=True, text=True, check=False)
+                self.assertNotEqual(res.returncode, 0, f"malformed marker {bad_content!r} must be rejected")
+                self.assertTrue(stage_p.is_dir(), f"stage dir must not be deleted for {bad_content!r}")
+                self.assertTrue(bad_work.is_dir(), f"parent dir must not be deleted for {bad_content!r}")
+
+
 if __name__ == "__main__":
     unittest.main()
