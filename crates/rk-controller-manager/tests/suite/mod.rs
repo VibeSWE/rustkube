@@ -593,6 +593,81 @@ async fn deployment_revision_via_status_preserves_generation_parity() {
     stop(h).await;
 }
 
+/// Regression test mirroring upstream `deploymentStatusStrategy.PrepareForUpdate`
+/// (`pkg/registry/apps/deployment/strategy.go:159-177`): a `/status` update
+/// keeps stored `spec`, `metadata.labels`, and `metadata.generation` while
+/// accepting `status` and metadata changes such as `finalizers` and `annotations`.
+#[tokio::test]
+async fn deployment_status_update_preserves_spec_labels_and_accepts_finalizers_and_annotations() {
+    let server = FakeServer::new();
+    make_ns(&server, "st").await;
+
+    let mut d = Deployment {
+        metadata: meta("st", "web"),
+        ..Deployment::default()
+    };
+    d.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert("app".to_owned(), "web".to_owned());
+    d.metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert("existing".to_owned(), "keep".to_owned());
+    d.metadata.finalizers = vec!["example.com/keep".to_owned()];
+    d.spec.replicas = Some(1);
+    d.spec.selector = selector("web");
+    d.spec.template = template("web", "v1");
+    server.create_obj(d).await;
+
+    let mut upd = server.get::<Deployment>("st", "web").unwrap();
+    upd.spec.replicas = Some(9);
+    upd.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert("app".to_owned(), "mutated".to_owned());
+    upd.metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(REVISION_ANNOTATION.to_owned(), "1".to_owned());
+    upd.metadata.finalizers.push("example.com/added".to_owned());
+    upd.status.observed_generation = 1;
+    upd.status.replicas = 1;
+
+    let stored = server.update_status_now(upd);
+    assert_eq!(
+        stored.spec.replicas,
+        Some(1),
+        "status update must keep spec"
+    );
+    assert_eq!(
+        stored
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("app"))
+            .map(String::as_str),
+        Some("web"),
+        "status update must keep labels"
+    );
+    assert_eq!(
+        stored.metadata.generation, 1,
+        "status update must not bump generation"
+    );
+    assert_eq!(stored.status.observed_generation, 1);
+    assert_eq!(stored.status.replicas, 1);
+    assert_eq!(stored.metadata.annotation(REVISION_ANNOTATION), Some("1"));
+    assert_eq!(stored.metadata.annotation("existing"), Some("keep"));
+    assert_eq!(
+        stored.metadata.finalizers,
+        vec![
+            "example.com/keep".to_owned(),
+            "example.com/added".to_owned()
+        ],
+        "status update must accept finalizer changes"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replicaset_expectations_adoption_and_scaling() {
     let server = FakeServer::new();

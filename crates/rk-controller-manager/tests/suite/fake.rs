@@ -2131,22 +2131,33 @@ impl FakeServer {
                 incoming
             }
             Some(Subresource::Status) => {
-                let mut m = old.clone_box();
-                m.take_status(incoming.as_ref());
                 // Match upstream `deploymentStatusStrategy.PrepareForUpdate`
-                // (`pkg/registry/apps/deployment/strategy.go:171-177`):
-                // `/status` persists `metadata.annotations` without bumping
-                // `metadata.generation`.
+                // (`pkg/registry/apps/deployment/strategy.go:159-177`):
+                // `/status` keeps the stored `spec` and `metadata.labels` (plus
+                // immutable server-owned metadata without bumping `generation`),
+                // while accepting status and metadata changes such as
+                // `metadata.annotations` and `metadata.finalizers`.
                 if let (Some(dst), Some(src)) = (
-                    m.as_any_mut().downcast_mut::<Kube<Deployment>>(),
-                    incoming.as_any().downcast_ref::<Kube<Deployment>>(),
+                    incoming.as_any_mut().downcast_mut::<Kube<Deployment>>(),
+                    old.as_any().downcast_ref::<Kube<Deployment>>(),
                 ) {
+                    dst.0.spec.clone_from(&src.0.spec);
+                    dst.0.metadata.labels.clone_from(&src.0.metadata.labels);
+                    dst.0.metadata.uid.clone_from(&src.0.metadata.uid);
                     dst.0
                         .metadata
-                        .annotations
-                        .clone_from(&src.0.metadata.annotations);
+                        .namespace
+                        .clone_from(&src.0.metadata.namespace);
+                    dst.0.metadata.name.clone_from(&src.0.metadata.name);
+                    dst.0.metadata.creation_timestamp = src.0.metadata.creation_timestamp;
+                    dst.0.metadata.deletion_timestamp = src.0.metadata.deletion_timestamp;
+                    dst.0.metadata.generation = src.0.metadata.generation;
+                    incoming
+                } else {
+                    let mut m = old.clone_box();
+                    m.take_status(incoming.as_ref());
+                    m
                 }
-                m
             }
             Some(Subresource::Custom(s)) if s == "approval" => {
                 let mut m = old.clone_box();
