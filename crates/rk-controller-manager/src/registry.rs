@@ -343,11 +343,14 @@ struct RegistryInner {
 impl RegistryInner {
     /// Publishes `next_gen` to [`ResourceRegistry::subscribe`] watchers.
     ///
-    /// Callers hold `state.write()` (the generation counter is bumped under
-    /// it), so publications are ordered like the counter itself; the
-    /// `send_if_modified` compare additionally makes the published value
-    /// monotonic — an older generation can NEVER replace a newer one, so a
-    /// watcher never sees the registry generation move backward.
+    /// Callers bump the generation counter under `state.write()` but call
+    /// this only AFTER dropping that lock: a subscriber may hold
+    /// `rx.borrow()` (the watch lock) while reading the registry (the state
+    /// lock), so publishing under the state lock would invert the lock order
+    /// and deadlock. Out-of-order publications are harmless: the
+    /// `send_if_modified` compare keeps the published value monotonic — an
+    /// older generation can NEVER replace a newer one, so a watcher never
+    /// sees the registry generation move backward and the newest one wins.
     fn publish_generation(&self, next_gen: u64) {
         self.generation.send_if_modified(|cur| {
             if next_gen > *cur {
@@ -404,7 +407,7 @@ impl ResourceRegistry {
     /// Every [registration hook](Self::add_register_hook) runs before this
     /// returns and before any reader can observe `info`.
     pub fn register(&self, info: ResourceInfo) {
-        {
+        let next_gen = {
             let mut st = self
                 .inner
                 .state
@@ -434,16 +437,14 @@ impl ResourceRegistry {
                     st.resources.push(ResourceEntry { id, info });
                 }
             }
-            let next_gen = self
-                .inner
+            self.inner
                 .generation_counter
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                .wrapping_add(1);
-            // Published while still holding the state write lock (and
-            // monotonically): concurrent registrations can never publish
-            // their generations out of order.
-            self.inner.publish_generation(next_gen);
-        }
+                .wrapping_add(1)
+        };
+        // Published after the state write lock is dropped (lock order: never
+        // the watch lock under the state lock), monotonically.
+        self.inner.publish_generation(next_gen);
     }
 
     /// Installs `hook`, run synchronously by every later
@@ -626,7 +627,7 @@ impl ResourceRegistry {
                     }
                     deduped.push(info);
                 }
-                {
+                let next_gen = {
                     let mut st = self
                         .inner
                         .state
@@ -654,21 +655,21 @@ impl ResourceRegistry {
                     st.resources = next;
                     st.source_error = None;
                     let changed = !added.is_empty() || !removed.is_empty();
-                    if changed {
+                    changed.then(|| {
                         st.prune_hooks();
                         for (_, info) in &added {
                             st.notify_register(info);
                         }
                         st.notify_change(&added, &removed);
-                        let next_gen = self
-                            .inner
+                        self.inner
                             .generation_counter
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                            .wrapping_add(1);
-                        // Under the state write lock, monotonically (see
-                        // `register`).
-                        self.inner.publish_generation(next_gen);
-                    }
+                            .wrapping_add(1)
+                    })
+                };
+                // After dropping the state write lock (see `register`).
+                if let Some(next_gen) = next_gen {
+                    self.inner.publish_generation(next_gen);
                 }
                 Ok(())
             }
@@ -784,10 +785,10 @@ mod tests {
         assert_eq!(reg.discovery_error().as_deref(), Some("boom"));
     }
 
-    /// R5 served P2-1: watch generations are published monotonically under
-    /// the state write lock — a stale publication never moves the watched
-    /// value backward, and concurrent `register` calls always leave the
-    /// watched generation equal to the counter (never an older value).
+    /// R5 served P2-1: watch generations are published monotonically — a
+    /// stale publication never moves the watched value backward, and
+    /// concurrent `register` calls always leave the watched generation equal
+    /// to the counter (never an older value).
     #[test]
     fn r5_served_p2_1_watch_generation_is_monotonic() {
         let reg = ResourceRegistry::empty();
@@ -843,6 +844,86 @@ mod tests {
             reg.generation(),
             "final publication is the newest"
         );
+    }
+
+    /// R6 served P2: no lock-order inversion between the watch lock and the
+    /// registry state lock. A subscriber holds `rx.borrow()` while reading
+    /// `registry.all()`; concurrent `register()` / `refresh()` publish only
+    /// after dropping the state write lock, so neither side deadlocks and
+    /// the watched generation stays monotonic.
+    #[test]
+    fn r6_served_p2_publication_has_no_lock_order_inversion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let reg = ResourceRegistry::empty();
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = Arc::clone(&n);
+        reg.set_discovery_source(Arc::new(move || {
+            // Every snapshot differs, so every refresh publishes.
+            let i = n2.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok::<_, String>(vec![ResourceInfo::new(
+                    "example.com",
+                    "v1",
+                    &format!("s{i}"),
+                    "S",
+                    true,
+                )])
+            })
+        }));
+        let (done_tx, done_rx) = mpsc::sync_channel::<Vec<u64>>(1);
+        let worker = {
+            let reg = reg.clone();
+            std::thread::spawn(move || {
+                let rx = reg.subscribe();
+                let mut seen = Vec::new();
+                for i in 0..50 {
+                    let borrowed = rx.borrow();
+                    seen.push(*borrowed);
+                    // Writer publishes while the watch lock is held here.
+                    let writer = {
+                        let reg = reg.clone();
+                        std::thread::spawn(move || {
+                            if i % 2 == 0 {
+                                reg.register(ResourceInfo::new(
+                                    "example.com",
+                                    "v1",
+                                    &format!("w{i}"),
+                                    "W",
+                                    true,
+                                ));
+                            } else {
+                                let rt = tokio::runtime::Builder::new_current_thread()
+                                    .build()
+                                    .unwrap();
+                                rt.block_on(reg.refresh()).unwrap();
+                            }
+                        })
+                    };
+                    // Let the writer reach its state write lock / publication.
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _all = reg.all();
+                    drop(borrowed);
+                    writer.join().unwrap();
+                    seen.push(*rx.borrow());
+                }
+                seen
+            })
+        };
+        std::thread::spawn(move || {
+            let _sent = done_tx.send(worker.join().unwrap());
+        });
+        let seen = done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("deadlock: rx.borrow() + registry.all() vs register()/refresh()");
+        assert!(
+            seen.windows(2).all(|w| w[0] <= w[1]),
+            "watched generation moved backward: {seen:?}"
+        );
+        assert_eq!(seen.last().copied(), Some(reg.generation()));
+        assert_eq!(reg.generation(), 50);
     }
 
     #[test]

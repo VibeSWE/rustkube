@@ -1224,9 +1224,15 @@ struct RtState {
     create_races: BTreeMap<String, Option<String>>,
 }
 
+/// Side effect of another actor run when a `create_races` sandbox appears.
+type RaceHook = Box<dyn FnOnce() + Send>;
+
 struct RtInner {
     state: Mutex<RtState>,
     clock: SharedClock,
+    /// Pod UID -> hook run right after that pod's raced sandbox appeared
+    /// (outside the state lock), e.g. the other actor attaching its network.
+    race_hooks: Mutex<HashMap<String, RaceHook>>,
 }
 
 /// Fake [`PodRuntime`] (see module docs). Share it across kubelet restarts via `Arc`.
@@ -1333,6 +1339,7 @@ impl FakeRuntime {
                     create_races: BTreeMap::new(),
                 }),
                 clock,
+                race_hooks: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -1381,6 +1388,19 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .create_races
             .insert(pod_uid.to_owned(), handler);
+    }
+
+    /// [`Self::race_sandbox_on_next_create`], and the racing actor also runs
+    /// `hook` right after its sandbox appeared (e.g. attaches the pod network
+    /// via [`FakeNetwork::attach_out_of_band`]).
+    pub fn race_sandbox_on_next_create_then(
+        &self,
+        pod_uid: &str,
+        handler: Option<String>,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        lock(&self.inner.race_hooks).insert(pod_uid.to_owned(), Box::new(hook));
+        self.race_sandbox_on_next_create(pod_uid, handler);
     }
 
     /// Fails the next `n` `start_container` calls of containers named `name`.
@@ -1623,6 +1643,12 @@ impl PodRuntime for FakeRuntime {
             st.sandboxes
                 .entry(cfg.pod_uid.clone())
                 .or_insert((raced, true, now, handler));
+            let hook = lock(&self.inner.race_hooks).remove(&cfg.pod_uid);
+            if let Some(hook) = hook {
+                drop(st);
+                hook();
+                st = lock(&self.inner.state);
+            }
         }
         RtInner::op(&mut st, format!("create_sandbox {}", cfg.pod_uid));
         let out = if st.fail_sandbox > 0 {
@@ -2439,6 +2465,18 @@ impl FakeNetwork {
     /// Default-network readiness reported by [`PodNetwork::ready`].
     pub fn set_ready(&self, ready_: bool) {
         *lock(&self.not_ready) = !ready_;
+    }
+
+    /// Attaches `pod_uid` out of band (another actor ran `ADD`): not
+    /// recorded as a kubelet `setup` / `cni_add`.
+    pub fn attach_out_of_band(&self, pod_uid: &str) {
+        let mut n = lock(&self.next);
+        *n += 1;
+        let ips = PodIps {
+            ips: vec![self.ip_for(*n)],
+        };
+        drop(n);
+        lock(&self.attached).insert(pod_uid.to_owned(), ips);
     }
 
     /// Forgets `pod_uid`'s attachment out of band (e.g. CNI state wiped).

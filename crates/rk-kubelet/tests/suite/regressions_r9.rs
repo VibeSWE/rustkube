@@ -689,3 +689,201 @@ async fn r5_served_p1_2_idempotent_create_sandbox_enforces_handler_provenance() 
 
     h.kubelet.shutdown().await;
 }
+
+// ----------------------------- R6 served P1-1 / P1-2 (running + post-create provenance)
+
+/// `gvisor` RuntimeClass (`runsc`) with `runsc` / `kata-alt` supported.
+fn gvisor_runtime(h: &Harness) {
+    let mut rc = rk_api_node::RuntimeClass::default();
+    rc.metadata.name = "gvisor".to_owned();
+    rc.handler = "runsc".to_owned();
+    h.api.create(&rc).expect("create gvisor rc");
+    h.rt.allow_runtime_handler("runsc");
+    h.rt.allow_runtime_handler("kata-alt");
+}
+
+fn has_pod_event(h: &Harness, pod: &str, reason: &str, needle: &str) -> bool {
+    h.events()
+        .iter()
+        .any(|e| e.involved_object.name == pod && e.reason == reason && e.message.contains(needle))
+}
+
+/// R6 served P1-1: once Running, every Ready sandbox observation re-checks
+/// handler provenance. A named-RuntimeClass Pod whose still-Ready sandbox
+/// is observed with `None` / a wrong (`kata-alt`) handler must NOT get its
+/// crashed container restarted in it: `FailedCreatePodSandBox`, teardown in
+/// `StopPodSandbox` order (CNI `DEL` before `remove_sandbox`), recreation
+/// with `runsc`, and only then a container start — back to Running.
+#[tokio::test(start_paused = true)]
+async fn r6_served_p1_1_running_worker_revalidates_sandbox_handler() {
+    let h = Harness::start().await;
+    h.net.log_ops_to(Arc::clone(&h.rt));
+    gvisor_runtime(&h);
+
+    for (name, drifted) in [
+        ("drift-none", None),
+        ("drift-alt", Some("kata-alt".to_owned())),
+    ] {
+        let uid = format!("uid-{name}");
+        let app = format!("app-{name}");
+        let mut p = pod(name, vec![container(&app)]);
+        p.spec.runtime_class_name = Some("gvisor".to_owned());
+        h.api.force_next_uid("pods", &uid);
+        let _created = h.create_pod(&p);
+        wait_until("pod Running on runsc", Duration::from_secs(60), || {
+            h.pod(name).is_some_and(|p| p.status.phase == "Running")
+        })
+        .await;
+        assert_eq!(
+            h.rt.sandbox_config(&uid).map(|c| c.runtime_handler),
+            Some("runsc".to_owned())
+        );
+
+        // The sandbox stays Ready but is now observed with the wrong
+        // provenance; the container crash forces a restart decision.
+        let base = h.rt.op_names().len();
+        h.rt.set_sandbox_handler_provenance(&uid, drifted);
+        let id = h.containers_named(&uid, &app).pop().expect("app").id;
+        h.rt.crash(&id, 1);
+
+        wait_until(
+            "mismatched sandbox refused, recreated with runsc, Running again",
+            Duration::from_secs(120),
+            || {
+                has_pod_event(
+                    &h,
+                    name,
+                    "FailedCreatePodSandBox",
+                    "refusing to start containers",
+                ) && h.pod(name).is_some_and(|p| p.status.phase == "Running")
+                    && h.rt
+                        .op_names()
+                        .iter()
+                        .skip(base)
+                        .any(|o| *o == format!("create_sandbox {uid}"))
+                    && h.containers_named(&uid, &app)
+                        .iter()
+                        .any(rk_kubelet::runtime::ContainerInfo::is_running)
+            },
+        )
+        .await;
+
+        let ops: Vec<String> = h.rt.op_names().into_iter().skip(base).collect();
+        let first = |prefix: String| ops.iter().position(|o| o.starts_with(&prefix));
+        let del_at = first(format!("cni_del {uid} sandbox=live"))
+            .expect("CNI DEL while the mismatched sandbox is still pinned");
+        let rm_at = first(format!("remove_sandbox {uid}")).expect("mismatched sandbox removed");
+        let create_at = first(format!("create_sandbox {uid}")).expect("sandbox recreated");
+        let start_at = first(format!("start {app}#")).expect("container restarted");
+        assert!(del_at < rm_at, "{name}: DEL before remove_sandbox: {ops:?}");
+        assert!(rm_at < create_at, "{name}: {ops:?}");
+        assert!(
+            create_at < start_at,
+            "{name}: container (re)started in the mismatched sandbox: {ops:?}"
+        );
+        let observed =
+            h.rt.list_sandboxes()
+                .await
+                .expect("list")
+                .into_iter()
+                .find(|s| s.pod_uid == uid)
+                .expect("sandbox");
+        assert!(observed.ready, "{name}");
+        assert_eq!(
+            observed.runtime_handler.as_deref(),
+            Some("runsc"),
+            "{name}: recreated with the required handler"
+        );
+    }
+
+    h.kubelet.shutdown().await;
+}
+
+/// R6 served P1-2: the post-create handler-mismatch cleanup runs through
+/// the `StopPodSandbox`-ordered teardown. The raced `kata-alt` sandbox was
+/// network-attached by the other actor and the first CNI `DEL` fails:
+/// `remove_sandbox` must NOT run while `DEL` fails (the sandbox and its
+/// netns stay pinned); once `DEL` succeeds on retry, `remove_sandbox` runs
+/// after it and the Pod is recreated with `runsc`.
+#[tokio::test(start_paused = true)]
+async fn r6_served_p1_2_post_create_mismatch_cleanup_dels_before_remove() {
+    let h = Harness::start().await;
+    h.net.log_ops_to(Arc::clone(&h.rt));
+    gvisor_runtime(&h);
+
+    let name = "race-attached";
+    let uid = format!("uid-{name}");
+    let app = format!("app-{name}");
+    let net = Arc::clone(&h.net);
+    let hook_uid = uid.clone();
+    h.rt.race_sandbox_on_next_create_then(&uid, Some("kata-alt".to_owned()), move || {
+        net.attach_out_of_band(&hook_uid);
+    });
+    h.net.fail_teardowns(1);
+    let mut p = pod(name, vec![container(&app)]);
+    p.spec.runtime_class_name = Some("gvisor".to_owned());
+    h.api.force_next_uid("pods", &uid);
+    let _created = h.create_pod(&p);
+
+    wait_until(
+        "raced sandbox released after DEL retry, recreated with runsc, Running",
+        Duration::from_secs(120),
+        || {
+            h.pod(name).is_some_and(|p| p.status.phase == "Running")
+                && h.rt.sandbox_config(&uid).map(|c| c.runtime_handler) == Some("runsc".to_owned())
+        },
+    )
+    .await;
+
+    let ops = h.rt.op_names();
+    let all = |prefix: String| -> Vec<usize> {
+        ops.iter()
+            .enumerate()
+            .filter(|(_, o)| o.starts_with(&prefix))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let raced_at = all(format!("race_sandbox {uid}"))[0];
+    let dels = all(format!("cni_del {uid}"));
+    let removes = all(format!("remove_sandbox {uid}"));
+    let adds = all(format!("cni_add {uid}"));
+    let starts = all(format!("start {app}#"));
+    assert!(dels.len() >= 2, "failed DEL retried: {ops:?}");
+    assert!(raced_at < dels[0], "{ops:?}");
+    let first_rm = *removes.first().expect("raced sandbox removed");
+    assert!(
+        dels[1] < first_rm,
+        "remove_sandbox ran before the retried DEL succeeded: {ops:?}"
+    );
+    for d in &dels[..2] {
+        assert!(
+            ops[*d].ends_with("sandbox=live"),
+            "sandbox must stay pinned while DEL is pending: {ops:?}"
+        );
+    }
+    assert!(
+        first_rm < adds[0] && first_rm < starts[0],
+        "networking / containers touched the raced sandbox: {ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .filter(|o| **o == format!("create_sandbox {uid}"))
+            .count()
+            >= 2,
+        "sandbox recreated: {ops:?}"
+    );
+    assert!(has_pod_event(
+        &h,
+        name,
+        "FailedCreatePodSandBox",
+        "refusing to adopt"
+    ));
+    assert!(has_pod_event(
+        &h,
+        name,
+        "FailedKillPod",
+        "failed to tear down pod network"
+    ));
+
+    h.kubelet.shutdown().await;
+}

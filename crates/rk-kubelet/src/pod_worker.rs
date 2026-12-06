@@ -208,6 +208,10 @@ fn find_spec<'a>(pod: &'a v1::Pod, name: &str) -> Option<(&'a v1::Container, boo
 struct PodState {
     start_time: Option<Time>,
     sandbox_ready: bool,
+    /// The Pod's resolved `RuntimeClass` handler (`""` = default), cached
+    /// when the sandbox is created / adopted and re-validated against EVERY
+    /// later Ready observation ([`Worker::reconcile_sandbox`]).
+    required_handler: Option<String>,
     sandbox_attempted: bool,
     sandbox_retry_at: Option<Instant>,
     pod_ips: Vec<String>,
@@ -597,8 +601,39 @@ impl<E: KubeletEnv> Worker<E> {
     /// removed or not-ready sandbox (runtime restart, OOM of the pause-less
     /// holder, admin action) is torn down together with its now-stale CNI
     /// attachment so the regular path recreates both.
+    ///
+    /// A Ready sandbox must ALSO still carry the Pod's required handler
+    /// provenance ([`sandbox_matches_required_handler`]) on every
+    /// observation, not only at creation / adoption: a sandbox replaced
+    /// between syncs (or whose observed handler became wrong or `None` for a
+    /// named `RuntimeClass`) is refused with `FailedCreatePodSandBox` and
+    /// torn down (CNI `DEL` before `remove_sandbox`) before any container
+    /// (re)start; the regular path then recreates it with the right handler.
     async fn reconcile_sandbox(&mut self) -> Result<()> {
-        if self.observe_sandbox().await?.is_some_and(|s| s.ready) {
+        let observed = self.observe_sandbox().await?;
+        if let Some(s) = observed.as_ref().filter(|s| s.ready) {
+            if self.st.required_handler.is_none() {
+                let pod = Arc::clone(&self.pod);
+                let Some(h) = self.resolve_runtime_handler(&pod).await else {
+                    return Err(err(
+                        ErrorKind::Runtime,
+                        "cannot verify the sandbox runtime handler (RuntimeClass unresolved)",
+                    ));
+                };
+                self.st.required_handler = Some(h);
+            }
+            let required = self.st.required_handler.clone().unwrap_or_default();
+            if sandbox_matches_required_handler(s, &required) {
+                return Ok(());
+            }
+            let msg = format!(
+                "Failed to create pod sandbox: running sandbox has runtime handler {:?} but the \
+                 Pod requires {required:?}; refusing to start containers in it",
+                s.runtime_handler
+            );
+            self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                .await;
+            self.invalidate_sandbox().await;
             return Ok(());
         }
         self.record(
@@ -924,7 +959,6 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(false);
         }
         let pod = Arc::clone(&self.pod);
-        let rt = Arc::clone(&self.sh.deps.runtime);
         let net = Arc::clone(&self.sh.deps.network);
         let observed = self.observe_sandbox().await?;
         // Resolve the Pod's required runtime handler BEFORE adopting any
@@ -935,6 +969,7 @@ impl<E: KubeletEnv> Worker<E> {
             self.retry_sandbox();
             return Ok(false);
         };
+        self.st.required_handler = Some(runtime_handler.clone());
         let handler_matches =
             |s: &SandboxInfo| sandbox_matches_required_handler(s, &runtime_handler);
         // Adoption needs a Ready sandbox whose observed handler provenance
@@ -994,35 +1029,20 @@ impl<E: KubeletEnv> Worker<E> {
             // on the post-create observation too, before any CNI `ADD` or
             // container start; a mismatch is refused (torn down below and
             // retried), never adopted.
-            let created = match rt.create_sandbox(&cfg).await {
-                Ok(()) => match self.observe_sandbox().await {
-                    Ok(Some(s))
-                        if s.ready
-                            && sandbox_matches_required_handler(&s, &cfg.runtime_handler) =>
-                    {
-                        Ok(())
-                    }
-                    Ok(Some(s)) if s.ready => Err(err(
-                        ErrorKind::Runtime,
-                        format!(
-                            "sandbox observed after creation has runtime handler {:?} but the \
-                             Pod requires {:?}; refusing to adopt it",
-                            s.runtime_handler, cfg.runtime_handler
-                        ),
-                    )),
-                    Ok(_) => Err(err(
-                        ErrorKind::Runtime,
-                        "sandbox is not ready after creation",
-                    )),
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            };
+            let created = self.create_and_verify_sandbox(&cfg).await;
             if let Err(e) = created {
                 let msg = format!("Failed to create pod sandbox: {e}");
                 self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
                     .await;
-                let _cleanup = rt.remove_sandbox(&self.uid).await.is_err();
+                // A sandbox left behind (e.g. a handler-mismatched one that
+                // another actor created and possibly network-attached) is
+                // torn down in `StopPodSandbox` order: CNI `DEL` BEFORE
+                // `remove_sandbox`. A failed `DEL` keeps it (and its netns)
+                // pinned; the retry re-observes it and repeats the teardown
+                // first. Never a bare `remove_sandbox` here.
+                if !matches!(self.observe_sandbox().await, Ok(None)) {
+                    let _released = Box::pin(self.release_stale_sandbox()).await;
+                }
                 self.retry_sandbox();
                 return Ok(false);
             }
@@ -1037,6 +1057,31 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.sandbox_retry_at = None;
         self.sh.backoff.reset(&format!("sandbox/{}/pod", self.uid));
         Ok(true)
+    }
+
+    /// Creates a sandbox and re-verifies that the observed Ready sandbox's
+    /// handler provenance matches `cfg.runtime_handler` before any CNI `ADD`
+    /// or container start.
+    async fn create_and_verify_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        rt.create_sandbox(cfg).await?;
+        match self.observe_sandbox().await? {
+            Some(s) if s.ready && sandbox_matches_required_handler(&s, &cfg.runtime_handler) => {
+                Ok(())
+            }
+            Some(s) if s.ready => Err(err(
+                ErrorKind::Runtime,
+                format!(
+                    "sandbox observed after creation has runtime handler {:?} but the \
+                     Pod requires {:?}; refusing to adopt it",
+                    s.runtime_handler, cfg.runtime_handler
+                ),
+            )),
+            _ => Err(err(
+                ErrorKind::Runtime,
+                "sandbox is not ready after creation",
+            )),
+        }
     }
 
     /// CNI `ADD` (or, for an adopted sandbox, reuse of its observed IPs);
