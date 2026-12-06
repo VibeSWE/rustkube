@@ -39,6 +39,7 @@ pub mod error;
 mod https;
 #[cfg(unix)]
 pub mod managed_rt;
+pub mod metrics_source;
 pub mod node_graph;
 pub mod pki;
 #[cfg(target_os = "linux")]

@@ -35,6 +35,14 @@ impl Error {
     pub fn message(&self) -> &str {
         &self.0.detail
     }
+
+    /// Constructs a [`ErrorKind::Scrape`] error.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn scrape(msg: impl Into<String>) -> Self {
+        err_cold(ErrorKind::Scrape, msg)
+    }
 }
 
 impl core::fmt::Display for Error {

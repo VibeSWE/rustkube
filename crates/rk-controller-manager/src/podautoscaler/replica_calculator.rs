@@ -153,28 +153,108 @@ fn group_pods(
     g
 }
 
+/// Upstream `resourcehelpers.IsSupportedPodLevelResource`.
+fn is_supported_pod_level_resource(name: &str) -> bool {
+    name == "cpu" || name == "memory" || name.starts_with("hugepages-")
+}
+
+/// Upstream `resourcehelpers.IsPodLevelRequestsSet`.
+fn is_pod_level_requests_set(pod: &Pod) -> bool {
+    pod.spec
+        .resources
+        .as_deref()
+        .and_then(|r| r.requests.as_ref())
+        .is_some_and(|reqs| reqs.keys().any(|k| is_supported_pod_level_resource(k)))
+}
+
+fn add_resource_map(
+    dst: &mut BTreeMap<String, i64>,
+    src: &BTreeMap<String, rk_api_meta::wellknown::Quantity>,
+) {
+    for (k, q) in src {
+        let v = q.as_milli_i64().unwrap_or(i64::MAX);
+        dst.entry(k.clone())
+            .and_modify(|e| *e = e.saturating_add(v))
+            .or_insert(v);
+    }
+}
+
+fn add_milli_map(dst: &mut BTreeMap<String, i64>, src: &BTreeMap<String, i64>) {
+    for (k, &v) in src {
+        dst.entry(k.clone())
+            .and_modify(|e| *e = e.saturating_add(v))
+            .or_insert(v);
+    }
+}
+
+fn max_milli_map(dst: &mut BTreeMap<String, i64>, src: &BTreeMap<String, i64>) {
+    for (k, &v) in src {
+        dst.entry(k.clone())
+            .and_modify(|e| *e = (*e).max(v))
+            .or_insert(v);
+    }
+}
+
+/// Upstream `resourcehelpers.AggregateContainerRequests` + `PodRequests`
+/// (`staging/src/k8s.io/component-helpers/resource/helpers.go:152`):
+/// aggregates container + sidecar/init requests, overlays every specified
+/// supported pod-level resource, then adds `pod.spec.overhead`.
+fn effective_pod_requests(pod: &Pod) -> BTreeMap<String, i64> {
+    let mut result = BTreeMap::new();
+    for c in pod.spec.containers.iter().flatten() {
+        if let Some(reqs) = &c.resources.requests {
+            add_resource_map(&mut result, reqs);
+        }
+    }
+    let mut restartable_init = BTreeMap::new();
+    let mut init_max = BTreeMap::new();
+    for c in &pod.spec.init_containers {
+        let mut c_reqs = BTreeMap::new();
+        if let Some(reqs) = &c.resources.requests {
+            add_resource_map(&mut c_reqs, reqs);
+        }
+        if c.restart_policy.as_deref() == Some("Always") {
+            add_milli_map(&mut result, &c_reqs);
+            add_milli_map(&mut restartable_init, &c_reqs);
+            max_milli_map(&mut init_max, &restartable_init);
+        } else {
+            add_milli_map(&mut c_reqs, &restartable_init);
+            max_milli_map(&mut init_max, &c_reqs);
+        }
+    }
+    max_milli_map(&mut result, &init_max);
+
+    if let Some(pod_reqs) = pod
+        .spec
+        .resources
+        .as_deref()
+        .and_then(|r| r.requests.as_ref())
+    {
+        for (k, q) in pod_reqs {
+            if is_supported_pod_level_resource(k) {
+                result.insert(k.clone(), q.as_milli_i64().unwrap_or(i64::MAX));
+            }
+        }
+    }
+    if let Some(overhead) = &pod.spec.overhead {
+        add_resource_map(&mut result, overhead);
+    }
+    result
+}
+
 /// `calculatePodRequestsFromContainers` / `calculatePodLevelRequests`.
 fn pod_request(pod: &Pod, container: &str, resource: &str) -> Result<i64, String> {
-    // `PodLevelResources` (beta, on): pod-level requests win for a
-    // whole-pod metric.
-    if container.is_empty() {
-        if let Some(requests) = pod
-            .spec
-            .resources
-            .as_deref()
-            .and_then(|r| r.requests.as_ref())
-            .filter(|r| !r.is_empty())
-        {
-            return requests
-                .get(resource)
-                .and_then(rk_api_meta::wellknown::Quantity::as_milli_i64)
-                .ok_or_else(|| {
-                    format!(
-                        "missing pod-level request for {resource} in Pod {}",
-                        pod.metadata.name
-                    )
-                });
-        }
+    // `PodLevelResources` (beta, on): for whole-pod metrics when any supported
+    // pod-level request is set, compute effective whole-pod requests matching
+    // upstream `resourcehelpers.PodRequests`.
+    if container.is_empty() && is_pod_level_requests_set(pod) {
+        let effective = effective_pod_requests(pod);
+        return effective.get(resource).copied().ok_or_else(|| {
+            format!(
+                "missing pod-level request for {resource} in Pod {}",
+                pod.metadata.name
+            )
+        });
     }
     let sidecars = pod
         .spec

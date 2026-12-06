@@ -2563,11 +2563,36 @@ fn status_reset_meta(
 ) -> rk_api_meta::ObjectMeta {
     meta.generation = old.generation;
     for path in reset {
-        if let ["metadata", field] = path {
-            keep_meta_field(&mut meta, old, field);
+        match *path {
+            ["metadata", field] => keep_meta_field(&mut meta, old, field),
+            ["metadata", "annotations", key] => keep_annotation_key(&mut meta, old, key),
+            _ => {}
         }
     }
     meta
+}
+
+/// Restores a single `metadata.annotations[key]` entry from the stored object.
+fn keep_annotation_key(
+    meta: &mut rk_api_meta::ObjectMeta,
+    old: &rk_api_meta::ObjectMeta,
+    key: &str,
+) {
+    match old.annotations.as_ref().and_then(|a| a.get(key)) {
+        Some(v) => {
+            meta.annotations
+                .get_or_insert_with(Default::default)
+                .insert(key.to_owned(), v.clone());
+        }
+        None => {
+            if let Some(a) = meta.annotations.as_mut() {
+                a.remove(key);
+                if a.is_empty() {
+                    meta.annotations = None;
+                }
+            }
+        }
+    }
 }
 
 /// Restores `metadata.<field>` of a `/status` write from the stored object
@@ -2906,5 +2931,79 @@ mod tests {
         assert_eq!(n.len(), 9);
         assert!(n.starts_with("web-"));
         assert_eq!(p.generate_name(&"x".repeat(80)).len(), 63);
+    }
+
+    /// R2 P2-1: a v1 HPA `/status` write preserves the two spec-carrying
+    /// annotations (`metrics`, `behavior`) from the stored object while
+    /// accepting updates to `conditions` and `current-metrics` annotations.
+    #[test]
+    fn r2_p2_1_v1_hpa_status_preserves_spec_annotations_and_accepts_status_annotations() {
+        use rk_api_autoscaling::HorizontalPodAutoscaler as HpaV1;
+        use std::collections::BTreeMap;
+
+        let mut old = HpaV1::default();
+        old.metadata.name = "web".to_owned();
+        old.metadata.namespace = "default".to_owned();
+        old.metadata.generation = 3;
+        old.metadata.annotations = Some(BTreeMap::from([
+            (
+                crate::hpa::METRIC_SPECS_ANNOTATION.to_owned(),
+                r#"[{"type":"External"}]"#.to_owned(),
+            ),
+            (
+                crate::hpa::BEHAVIOR_ANNOTATION.to_owned(),
+                r#"{"scaleDown":{"stabilizationWindowSeconds":60}}"#.to_owned(),
+            ),
+            (
+                crate::hpa::CONDITIONS_ANNOTATION.to_owned(),
+                r#"[{"type":"ScalingActive","status":"False"}]"#.to_owned(),
+            ),
+        ]));
+
+        let mut incoming = old.clone();
+        incoming.metadata.generation = 99;
+        incoming.status.desired_replicas = 4;
+        incoming.metadata.annotations = Some(BTreeMap::from([
+            (
+                crate::hpa::METRIC_SPECS_ANNOTATION.to_owned(),
+                r#"[{"type":"Tampered"}]"#.to_owned(),
+            ),
+            (
+                crate::hpa::CONDITIONS_ANNOTATION.to_owned(),
+                r#"[{"type":"ScalingActive","status":"True"}]"#.to_owned(),
+            ),
+            (
+                crate::hpa::METRIC_STATUSES_ANNOTATION.to_owned(),
+                r#"[{"type":"Resource"}]"#.to_owned(),
+            ),
+        ]));
+
+        let merged = status_base(&old, incoming);
+        let ann = merged.metadata.annotations.as_ref().unwrap();
+        assert_eq!(merged.metadata.generation, 3);
+        assert_eq!(merged.status.desired_replicas, 4);
+        assert_eq!(
+            ann.get(crate::hpa::METRIC_SPECS_ANNOTATION)
+                .map(String::as_str),
+            Some(r#"[{"type":"External"}]"#),
+            "spec-carrying metrics annotation must be preserved from stored object"
+        );
+        assert_eq!(
+            ann.get(crate::hpa::BEHAVIOR_ANNOTATION).map(String::as_str),
+            Some(r#"{"scaleDown":{"stabilizationWindowSeconds":60}}"#),
+            "spec-carrying behavior annotation must be restored even if dropped by status writer"
+        );
+        assert_eq!(
+            ann.get(crate::hpa::CONDITIONS_ANNOTATION)
+                .map(String::as_str),
+            Some(r#"[{"type":"ScalingActive","status":"True"}]"#),
+            "status conditions annotation update must be accepted"
+        );
+        assert_eq!(
+            ann.get(crate::hpa::METRIC_STATUSES_ANNOTATION)
+                .map(String::as_str),
+            Some(r#"[{"type":"Resource"}]"#),
+            "status current-metrics annotation update must be accepted"
+        );
     }
 }

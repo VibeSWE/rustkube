@@ -2098,13 +2098,15 @@ api_kind!(HorizontalPodAutoscaler, rk_api_autoscaling::HorizontalPodAutoscalerLi
         self.status.clone_from(&new.status);
     }
 
-    /// `autoscalerStatusStrategy`: `spec` is reset. The annotations are
-    /// kept from the stored object as well: on a v1 object they carry spec
-    /// (`metrics`, `behavior`), which `/status` must not change. (Deviation:
-    /// a v1 `/status` write therefore cannot change the conditions and
-    /// current metrics carried in annotations; the v2 endpoint can.)
-    const STATUS_RESET: Option<&'static [&'static [&'static str]]> =
-        Some(&[&["spec"], &["metadata", "annotations"]]);
+    /// `autoscalerStatusStrategy`: `spec` and the two spec-carrying v1
+    /// round-trip annotations (`metrics`, `behavior`) are preserved from the
+    /// stored object, while status updates (including `conditions` and
+    /// `current-metrics` annotations) are accepted through v1 `/status`.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[
+        &["spec"],
+        &["metadata", "annotations", crate::hpa::METRIC_SPECS_ANNOTATION],
+        &["metadata", "annotations", crate::hpa::BEHAVIOR_ANNOTATION],
+    ]);
 
     fn spec_eq(&self, old: &Self) -> bool {
         hpa_v1_spec_eq(self, old)

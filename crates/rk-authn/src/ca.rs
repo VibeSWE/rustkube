@@ -462,9 +462,44 @@ impl ClusterCa {
         self.issue(spec, uncompressed_point, &serial, clock, &rng)
     }
 
+    /// Signs an X.509 v3 leaf certificate carrying an EXTERNALLY held,
+    /// already-verified DER `SubjectPublicKeyInfo` (`spki_der`: e.g. RSA,
+    /// ECDSA P-256/P-384, or Ed25519 from [`crate::csr::ParsedCsr::spki_der`]).
+    ///
+    /// Uses a time-ordered serial ([`time_ordered_serial`]) and computes the
+    /// SubjectKeyIdentifier from the `subjectPublicKey` bit string bytes.
+    pub fn sign_spki(
+        &self,
+        spec: &LeafCertSpec,
+        spki_der: &[u8],
+        clock: &dyn Clock,
+    ) -> AuthResult<IssuedCertificate> {
+        validate_leaf_spec(spec)?;
+        let mut r = der::DerReader::new(spki_der);
+        let spki_body = r.expect_tag(der::TAG_SEQUENCE)?;
+        r.ensure_empty()?;
+        let pub_key_bytes = der::parse_spki_key_bytes(spki_body)?;
+        let rng = SystemRandom::new();
+        let serial = time_ordered_serial(&rng)?;
+        self.issue_spki(spec, spki_der, &pub_key_bytes, &serial, clock, &rng)
+    }
+
     fn issue(
         &self,
         spec: &LeafCertSpec,
+        leaf_pub: &[u8],
+        serial: &[u8; 16],
+        clock: &dyn Clock,
+        rng: &SystemRandom,
+    ) -> AuthResult<IssuedCertificate> {
+        let spki_der = der::encode_ec_p256_spki(leaf_pub)?;
+        self.issue_spki(spec, &spki_der, leaf_pub, serial, clock, rng)
+    }
+
+    fn issue_spki(
+        &self,
+        spec: &LeafCertSpec,
+        spki_der: &[u8],
         leaf_pub: &[u8],
         serial: &[u8; 16],
         clock: &dyn Clock,
@@ -504,13 +539,13 @@ impl ClusterCa {
             &spec.dns_names,
             &spec.ip_addresses,
         );
-        let tbs = build_tbs_certificate(
+        let tbs = build_tbs_certificate_with_spki(
             serial,
             &self.subject_der,
             not_before_unix,
             not_after_unix,
             &subject_der,
-            leaf_pub,
+            spki_der,
             &exts,
         )?;
         let cert_der = sign_tbs(&tbs, &self.key_pair, rng)?;
@@ -926,6 +961,27 @@ fn build_tbs_certificate(
     pub_key_bytes: &[u8],
     extensions_seq: &[u8],
 ) -> AuthResult<Vec<u8>> {
+    let spki_der = der::encode_ec_p256_spki(pub_key_bytes)?;
+    build_tbs_certificate_with_spki(
+        serial,
+        issuer_der,
+        not_before_unix,
+        not_after_unix,
+        subject_der,
+        &spki_der,
+        extensions_seq,
+    )
+}
+
+fn build_tbs_certificate_with_spki(
+    serial: &[u8],
+    issuer_der: &[u8],
+    not_before_unix: i64,
+    not_after_unix: i64,
+    subject_der: &[u8],
+    spki_der: &[u8],
+    extensions_seq: &[u8],
+) -> AuthResult<Vec<u8>> {
     let mut tbs_body = Vec::with_capacity(512);
     // [0] EXPLICIT Version ::= INTEGER 2 (v3)
     tbs_body.extend_from_slice(&der::encode_tlv(
@@ -946,7 +1002,7 @@ fn build_tbs_certificate(
     // subject
     tbs_body.extend_from_slice(subject_der);
     // subjectPublicKeyInfo
-    tbs_body.extend_from_slice(&der::encode_ec_p256_spki(pub_key_bytes)?);
+    tbs_body.extend_from_slice(spki_der);
     // [3] EXPLICIT Extensions
     tbs_body.extend_from_slice(&der::encode_tlv(TAG_CTX_EXPLICIT_3, extensions_seq));
     Ok(der::encode_sequence(&tbs_body))

@@ -124,11 +124,12 @@ pub(crate) trait JobControl: Send + Sync {
     ) -> impl Future<Output = Result<Job, ControllerError>> + Send;
     /// `CreateJob`.
     fn create_job(&self, job: Job) -> impl Future<Output = Result<Job, ControllerError>> + Send;
-    /// `DeleteJob` (background propagation).
+    /// `DeleteJob` (background propagation, optional UID precondition).
     fn delete_job(
         &self,
         namespace: &str,
         name: &str,
+        uid: Option<&str>,
     ) -> impl Future<Output = Result<(), ControllerError>> + Send;
     /// `GetCronJob`.
     fn get_cron_job(
@@ -373,15 +374,35 @@ fn finished_condition(job: &Job) -> Option<&str> {
 // cronjob_controllerv2.go
 // ---------------------------------------------------------------------------
 
-/// Upstream `deleteJob`: reaps a Job and its reference in the active list.
+/// `true` when `job` lives in `cj`'s namespace and has `cj` as its controller owner.
+fn job_owned_by(job: &Job, cj: &CronJob) -> bool {
+    job.metadata.namespace == cj.metadata.namespace
+        && !cj.metadata.uid.is_empty()
+        && controller_ref(&job.metadata).is_some_and(|r| r.uid == cj.metadata.uid)
+}
+
+/// Upstream `deleteJob`: verifies ownership/namespace, reaps a Job with its
+/// observed UID as a delete precondition, and removes it from the active list.
 async fn delete_job<J: JobControl>(
     control: &J,
     cj: &mut CronJob,
     job: &Job,
     events: &mut Vec<CronEvent>,
 ) -> bool {
+    if !job_owned_by(job, cj) {
+        warning(
+            events,
+            "FailedDelete",
+            format!(
+                "Refusing to delete job {}/{} not owned by CronJob {}/{}",
+                job.metadata.namespace, job.metadata.name, cj.metadata.namespace, cj.metadata.name
+            ),
+        );
+        return false;
+    }
+    let uid = (!job.metadata.uid.is_empty()).then_some(job.metadata.uid.as_str());
     if let Err(e) = control
-        .delete_job(&job.metadata.namespace, &job.metadata.name)
+        .delete_job(&cj.metadata.namespace, &job.metadata.name, uid)
         .await
     {
         warning(events, "FailedDelete", format!("Deleted job: {e}"));
@@ -574,14 +595,25 @@ pub(crate) async fn sync_cron_job<J: JobControl>(
         }
     }
 
-    // Remove any reference from the active list whose Job is gone, or the
-    // CronJob would stay "active" forever. The Job is fetched live so a
-    // slow watch cannot cause an unwanted miss.
+    // Remove any reference from the active list whose Job is gone (or was
+    // replaced by an unrelated Job under the same name), or the CronJob would
+    // stay "active" forever. Lookups are always constrained to `cj`'s own
+    // namespace.
     for reference in cj.status.active.clone() {
         if children.contains(reference.uid.as_str()) {
             continue;
         }
-        match control.get_job(&reference.namespace, &reference.name).await {
+        if !reference.namespace.is_empty() && reference.namespace != ns {
+            normal(
+                events,
+                "MissingJob",
+                format!("Active job went missing: {}", reference.name),
+            );
+            delete_from_active_list(cj, &reference.uid);
+            update_status = true;
+            continue;
+        }
+        match control.get_job(&ns, &reference.name).await {
             Err(e) if is_not_found(&e) => {
                 normal(
                     events,
@@ -592,8 +624,18 @@ pub(crate) async fn sync_cron_job<J: JobControl>(
                 update_status = true;
             }
             Err(e) => return SyncOutcome::failed(update_status, e),
-            // Missing in the lister but found in the API server.
-            Ok(_) => {}
+            // Missing in the lister but found in the API server: verify it is
+            // still the exact same Job owned by this CronJob.
+            Ok(job) if job.metadata.uid == reference.uid && job_owned_by(&job, cj) => {}
+            Ok(_) => {
+                normal(
+                    events,
+                    "MissingJob",
+                    format!("Active job went missing: {}", reference.name),
+                );
+                delete_from_active_list(cj, &reference.uid);
+                update_status = true;
+            }
         }
     }
 
@@ -708,13 +750,28 @@ pub(crate) async fn sync_cron_job<J: JobControl>(
     }
     if cj.spec.concurrency_policy == "Replace" {
         for reference in cj.status.active.clone() {
-            let job = match control.get_job(&reference.namespace, &reference.name).await {
+            if !reference.namespace.is_empty() && reference.namespace != ns {
+                delete_from_active_list(cj, &reference.uid);
+                update_status = true;
+                continue;
+            }
+            let job = match control.get_job(&ns, &reference.name).await {
                 Ok(job) => job,
+                Err(e) if is_not_found(&e) => {
+                    delete_from_active_list(cj, &reference.uid);
+                    update_status = true;
+                    continue;
+                }
                 Err(e) => {
                     warning(events, "FailedGet", format!("Get job: {e}"));
                     return SyncOutcome::failed(update_status, e);
                 }
             };
+            if job.metadata.uid != reference.uid || !job_owned_by(&job, cj) {
+                delete_from_active_list(cj, &reference.uid);
+                update_status = true;
+                continue;
+            }
             if !delete_job(control, cj, &job, events).await {
                 return SyncOutcome::failed(
                     update_status,
@@ -1024,9 +1081,20 @@ where
             .map(|j| j.0)
     }
 
-    async fn delete_job(&self, namespace: &str, name: &str) -> Result<(), ControllerError> {
+    async fn delete_job(
+        &self,
+        namespace: &str,
+        name: &str,
+        uid: Option<&str>,
+    ) -> Result<(), ControllerError> {
         let opts = DeleteOptions {
             propagation_policy: Some("Background".to_owned()),
+            preconditions: uid.filter(|u| !u.is_empty()).map(|u| {
+                Box::new(rk_api_meta::Preconditions {
+                    uid: Some(u.to_owned()),
+                    resource_version: None,
+                })
+            }),
             ..DeleteOptions::default()
         };
         self.ctx

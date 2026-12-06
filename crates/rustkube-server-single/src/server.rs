@@ -358,17 +358,19 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
-        let agg_cfg = match AggregationConfig::generate(pki.ca_cert_pem()) {
+        let agg_cfg = match AggregationConfig::from_ca(pki.front_proxy_ca(), pki.ca_cert_pem()) {
             Ok(c) => c,
             Err(e) => {
                 shutdown_store(store).await;
                 return Err(err_server(format!("init aggregation layer: {e}")));
             }
         };
+        let builtin_metrics_api = crate::metrics_source::build_builtin_metrics_api(&config, &store);
         let pipeline = Arc::new(
             new_pipeline(&store, audited_authz, config.enable_controllers)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_metrics_api(Arc::clone(&builtin_metrics_api))
                 .with_aggregation(agg_cfg),
         );
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
@@ -619,6 +621,15 @@ impl SingleNodeServer {
             node_graph,
             bg_shutdown.signal(),
         )));
+        let metrics_stop = bg_shutdown.signal();
+        bg_tasks.push(tokio::spawn(async move {
+            let mut stop = metrics_stop;
+            builtin_metrics_api
+                .run(Duration::from_secs(3), async move {
+                    stop.cancelled().await;
+                })
+                .await;
+        }));
         // The reserved control-plane node name is part of the controller's
         // config from its very first reconcile, so a bootstrap CSR for it is
         // Denied even if it was created before the local Node registers.
@@ -1470,6 +1481,97 @@ fn percent_encode_query(input: &str, out: &mut String) {
     }
 }
 
+/// Validates and decodes a Kubernetes metrics list response (`PodMetricsList`,
+/// `MetricValueList`, or `ExternalMetricValueList`) from an adapter or
+/// built-in metrics API. Never coerces arbitrary JSON objects into a single
+/// zero-valued item.
+fn decode_metrics_list_response(api: &str, bytes: &[u8]) -> Result<Vec<serde_json::Value>, String> {
+    let expected_kind = match api {
+        "resource" => "PodMetricsList",
+        "custom" => "MetricValueList",
+        "external" => "ExternalMetricValueList",
+        other => return Err(format!("unknown metrics API class {other:?}")),
+    };
+    let val: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("decode metrics JSON: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err(format!(
+            "malformed metrics response: expected JSON object with kind {expected_kind}"
+        ));
+    };
+    let kind = obj
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if kind != expected_kind {
+        return Err(format!(
+            "unexpected metrics response kind {kind:?} (expected {expected_kind:?})"
+        ));
+    }
+    match obj.get("items") {
+        Some(serde_json::Value::Array(items)) => Ok(items.clone()),
+        Some(serde_json::Value::Null) => Ok(Vec::new()),
+        _ => Err(format!(
+            "malformed {expected_kind} response: missing or non-array items field"
+        )),
+    }
+}
+
+async fn https_get_json_mtls(
+    connector: tokio_rustls::TlsConnector,
+    connect_addr: SocketAddr,
+    uri: &str,
+) -> Result<bytes::Bytes, String> {
+    use http_body_util::{BodyExt as _, Empty, Limited};
+    use rustls_pki_types::ServerName;
+
+    let tcp = tokio::net::TcpStream::connect(connect_addr)
+        .await
+        .map_err(|e| format!("connect metrics API: {e}"))?;
+    let sni = ServerName::try_from("localhost").map_err(|e| format!("metrics API SNI: {e}"))?;
+    let tls = connector
+        .connect(sni, tcp)
+        .await
+        .map_err(|e| format!("TLS handshake metrics API: {e}"))?;
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+            .await
+            .map_err(|e| format!("HTTP handshake metrics API: {e}"))?;
+    let driver = tokio::spawn(async move {
+        let _res = conn.await;
+    });
+    let req = http::Request::builder()
+        .method(http::Method::GET)
+        .uri(uri)
+        .header(http::header::HOST, "localhost")
+        .header(http::header::ACCEPT, "application/json")
+        .body(Empty::<bytes::Bytes>::new())
+        .map_err(|e| format!("build metrics request: {e}"))?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| format!("send metrics request: {e}"))?;
+    let status = resp.status();
+    let bytes = Limited::new(resp.into_body(), rk_apiserver::server::MAX_BODY_BYTES)
+        .collect()
+        .await
+        .map_err(|e| format!("read metrics response: {e}"))?
+        .to_bytes();
+    driver.abort();
+    if !status.is_success() {
+        let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| {
+                v.get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+        return Err(format!("HTTP {}: {detail}", status.as_u16()));
+    }
+    Ok(bytes)
+}
+
 /// Default HPA metrics transport for the shipped server: sends authenticated
 /// mTLS HTTPS `GET`s as `system:rk-controller-manager` to the server's own
 /// HTTPS listener so aggregated `metrics.k8s.io`, `custom.metrics.k8s.io`, and
@@ -1479,11 +1581,11 @@ fn build_hpa_metrics_fetch(
     pki: &ClusterPki,
     api_addr: SocketAddr,
 ) -> Result<rk_controller_manager::podautoscaler::metrics::MetricsFetch, ServerError> {
-    use http_body_util::{BodyExt as _, Empty, Limited};
     use rk_controller_manager::podautoscaler::metrics::{
-        MetricsFetch, MetricsFetchFuture, MetricsQuery,
+        CustomVersionFuture, MetricsFetch, MetricsFetchFuture, MetricsQuery,
+        select_custom_metrics_version,
     };
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     let leaf = pki.issue_client_cert(USER_CONTROLLER_MANAGER, Vec::new())?;
@@ -1510,6 +1612,7 @@ fn build_hpa_metrics_fetch(
         ip => ip,
     };
     let connect_addr = SocketAddr::new(connect_ip, api_addr.port());
+    let disc_connector = connector.clone();
 
     Ok(MetricsFetch::new(move |q: MetricsQuery| {
         let connector = connector.clone();
@@ -1534,63 +1637,28 @@ fn build_hpa_metrics_fetch(
                 uri.push_str("metricLabelSelector=");
                 percent_encode_query(&q.metric_label_selector, &mut uri);
             }
-            let io_fut = async move {
-                let tcp = tokio::net::TcpStream::connect(connect_addr)
-                    .await
-                    .map_err(|e| format!("connect metrics API: {e}"))?;
-                let sni = ServerName::try_from("localhost")
-                    .map_err(|e| format!("metrics API SNI: {e}"))?;
-                let tls = connector
-                    .connect(sni, tcp)
-                    .await
-                    .map_err(|e| format!("TLS handshake metrics API: {e}"))?;
-                let (mut sender, conn) =
-                    hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
-                        .await
-                        .map_err(|e| format!("HTTP handshake metrics API: {e}"))?;
-                let driver = tokio::spawn(async move {
-                    let _res = conn.await;
-                });
-                let req = http::Request::builder()
-                    .method(http::Method::GET)
-                    .uri(&uri)
-                    .header(http::header::HOST, "localhost")
-                    .header(http::header::ACCEPT, "application/json")
-                    .body(Empty::<bytes::Bytes>::new())
-                    .map_err(|e| format!("build metrics request: {e}"))?;
-                let resp = sender
-                    .send_request(req)
-                    .await
-                    .map_err(|e| format!("send metrics request: {e}"))?;
-                let status = resp.status();
-                let bytes = Limited::new(resp.into_body(), rk_apiserver::server::MAX_BODY_BYTES)
-                    .collect()
-                    .await
-                    .map_err(|e| format!("read metrics response: {e}"))?
-                    .to_bytes();
-                driver.abort();
-                if !status.is_success() {
-                    let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("message")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned)
-                        })
-                        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
-                    return Err(format!("HTTP {}: {detail}", status.as_u16()));
-                }
-                let val: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("decode metrics JSON: {e}"))?;
-                match val.get("items") {
-                    Some(serde_json::Value::Array(items)) => Ok(items.clone()),
-                    Some(serde_json::Value::Null) => Ok(Vec::new()),
-                    _ => Ok(vec![val]),
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(10), io_fut)
-                .await
-                .map_err(|e| format!("metrics API request timed out: {e}"))?
+            let bytes = tokio::time::timeout(
+                Duration::from_secs(10),
+                https_get_json_mtls(connector, connect_addr, &uri),
+            )
+            .await
+            .map_err(|e| format!("metrics API request timed out: {e}"))??;
+            decode_metrics_list_response(q.api, &bytes)
+        });
+        fut
+    })
+    .with_custom_version_discovery(move || {
+        let connector = disc_connector.clone();
+        let fut: CustomVersionFuture = Box::pin(async move {
+            let bytes = tokio::time::timeout(
+                Duration::from_secs(10),
+                https_get_json_mtls(connector, connect_addr, "/apis/custom.metrics.k8s.io"),
+            )
+            .await
+            .map_err(|e| format!("custom metrics discovery timed out: {e}"))??;
+            let doc: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("decode custom metrics discovery JSON: {e}"))?;
+            select_custom_metrics_version(&doc)
         });
         fut
     }))
@@ -1804,5 +1872,49 @@ async fn wait_node_schedulable(
             }
             () = tokio::time::sleep(sleep_for) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod metrics_decode_tests {
+    use super::decode_metrics_list_response;
+
+    #[test]
+    fn r2_p1_8_decode_metrics_list_validates_kind_and_items_shape() {
+        let valid_ext = br#"{"kind":"ExternalMetricValueList","items":[{"value":"5"}]}"#;
+        assert_eq!(
+            decode_metrics_list_response("external", valid_ext)
+                .unwrap()
+                .len(),
+            1
+        );
+        let valid_null = br#"{"kind":"PodMetricsList","items":null}"#;
+        assert!(
+            decode_metrics_list_response("resource", valid_null)
+                .unwrap()
+                .is_empty()
+        );
+        // Wrong kind (e.g. Status or PodMetricsList for external) must error, never become 1 item.
+        assert!(
+            decode_metrics_list_response(
+                "external",
+                br#"{"kind":"Status","status":"Failure","message":"oops"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            decode_metrics_list_response("external", br#"{"kind":"PodMetricsList","items":[]}"#)
+                .is_err()
+        );
+        assert!(decode_metrics_list_response("external", br#"{"foo":"bar"}"#).is_err());
+        // Non-array items field or missing items field must error.
+        assert!(
+            decode_metrics_list_response(
+                "external",
+                br#"{"kind":"ExternalMetricValueList","items":"bad"}"#
+            )
+            .is_err()
+        );
+        assert!(decode_metrics_list_response("custom", br#"{"kind":"MetricValueList"}"#).is_err());
     }
 }

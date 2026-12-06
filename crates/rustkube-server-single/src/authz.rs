@@ -610,6 +610,58 @@ pub fn controller_manager_rest_cluster_role() -> ClusterRole {
     }
 }
 
+/// Name of the revocable RBAC `ClusterRoleBinding` granting `system:nodes`
+/// `create certificatesigningrequests/selfnodeclient` (kubelet client
+/// certificate rotation).
+pub const BINDING_NODE_AUTOAPPROVE_ROTATION: &str =
+    "system:rk-node-autoapprove-certificate-rotation";
+/// Name of the revocable RBAC `ClusterRoleBinding` granting
+/// `system:bootstrappers` `create certificatesigningrequests/nodeclient`
+/// (kubelet TLS bootstrap).
+pub const BINDING_NODE_AUTOAPPROVE_BOOTSTRAP: &str = "system:rk-node-autoapprove-bootstrap";
+
+/// Returns the revocable `ClusterRoleBinding` allowing `system:nodes` to pass
+/// the CSR approver's `selfnodeclient` `SubjectAccessReview`.
+#[must_use]
+pub fn node_autoapprove_rotation_cluster_role_binding() -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: rbac_meta(BINDING_NODE_AUTOAPPROVE_ROTATION),
+        subjects: vec![Subject {
+            kind: "Group".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: "system:nodes".to_owned(),
+            namespace: String::new(),
+        }],
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: "system:certificates.k8s.io:certificatesigningrequests:selfnodeclient".to_owned(),
+        },
+    }
+}
+
+/// Returns the revocable `ClusterRoleBinding` allowing `system:bootstrappers`
+/// to pass the CSR approver's `nodeclient` `SubjectAccessReview`.
+#[must_use]
+pub fn node_autoapprove_bootstrap_cluster_role_binding() -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: rbac_meta(BINDING_NODE_AUTOAPPROVE_BOOTSTRAP),
+        subjects: vec![Subject {
+            kind: "Group".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: rk_authn::GROUP_SYSTEM_BOOTSTRAPPERS.to_owned(),
+            namespace: String::new(),
+        }],
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: "system:certificates.k8s.io:certificatesigningrequests:nodeclient".to_owned(),
+        },
+    }
+}
+
 /// Returns the `ClusterRoleBinding` of [`controller_manager_rest_cluster_role`].
 #[must_use]
 pub fn controller_manager_rest_cluster_role_binding() -> ClusterRoleBinding {
@@ -978,6 +1030,8 @@ pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBindin
     bindings.push(bootstrap_cluster_role_binding());
     bindings.push(controller_manager_cluster_role_binding());
     bindings.push(controller_manager_rest_cluster_role_binding());
+    bindings.push(node_autoapprove_rotation_cluster_role_binding());
+    bindings.push(node_autoapprove_bootstrap_cluster_role_binding());
     bindings
 }
 
@@ -1306,6 +1360,9 @@ impl AgentJoinAuthorizer {
             }
             ("certificates.k8s.io", "certificatesigningrequests", "approval" | "status") => {
                 user.name == CSR_CONTROLLER_USER && matches!(verb, "get" | "update" | "patch")
+            }
+            ("authorization.k8s.io", "subjectaccessreviews", "") => {
+                user.name == CSR_CONTROLLER_USER && verb == "create"
             }
             ("certificates.k8s.io", "signers", "") => {
                 user.name == CSR_CONTROLLER_USER

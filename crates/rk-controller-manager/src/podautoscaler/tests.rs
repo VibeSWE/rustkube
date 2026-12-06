@@ -2312,3 +2312,203 @@ fn forget_drops_all_state() {
     core.forget("test-namespace", "test-hpa");
     assert_eq!(core.tracked(), 0);
 }
+
+/// R2 P1-1: an Object metric describing a `Namespace` must always query the
+/// HPA's own namespace (`namespaces/<hpa-ns>/metrics/<metric>`), never
+/// `describedObject.name` (which could cross into another namespace).
+#[test]
+fn r2_p1_1_namespace_object_metric_uses_hpa_namespace() {
+    use super::metrics::{MetricsClient as _, MetricsFetch, MetricsQuery, RestMetricsClient};
+    use crate::registry::ResourceRegistry;
+
+    let seen = Arc::new(Mutex::new(Vec::<MetricsQuery>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let fetch = MetricsFetch::new(move |q: MetricsQuery| {
+        seen_cb.lock().unwrap().push(q.clone());
+        let val = if q.path == "namespaces/ns-a/metrics/qps" {
+            serde_json::json!({ "value": "12" })
+        } else {
+            serde_json::json!({ "value": "999" })
+        };
+        Box::pin(async move { Ok(vec![val]) })
+    });
+    let client = RestMetricsClient::new(fetch, ResourceRegistry::builtin());
+    let obj = CrossVersionObjectReference {
+        kind: "Namespace".to_owned(),
+        name: "ns-b".to_owned(),
+        api_version: "v1".to_owned(),
+    };
+    let got = block_on(client.get_object_metric("qps", "ns-a", &obj, &Selector::everything()))
+        .expect("object metric for Namespace should succeed");
+    let queries = seen.lock().unwrap();
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].namespace, "");
+    assert_eq!(
+        queries[0].path, "namespaces/ns-a/metrics/qps",
+        "HPA in ns-a must not query ns-b's namespace metric"
+    );
+    assert_eq!(got, 12_000, "must return ns-a's metric, not ns-b's");
+}
+
+/// R2 P1-8 (client decoding): malformed quantities or invalid items in
+/// external/object/raw/resource metrics must return an error (never `0`) so
+/// the HPA holds replicas rather than scaling down.
+#[test]
+fn r2_p1_8_malformed_metrics_response_errors_and_holds_replicas() {
+    use super::metrics::{MetricsClient as _, MetricsFetch, MetricsQuery, RestMetricsClient};
+    use crate::registry::ResourceRegistry;
+
+    let fetch = MetricsFetch::new(|q: MetricsQuery| {
+        let items = match q.api {
+            "external" => vec![serde_json::json!({ "value": "not-a-quantity" })],
+            "custom" if q.path.starts_with("pods/") => {
+                vec![serde_json::json!({
+                    "describedObject": { "name": "p1" },
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "value": "bogus"
+                })]
+            }
+            "custom" => vec![serde_json::json!({ "value": "bogus" })],
+            _ => vec![serde_json::json!({
+                "metadata": { "name": "p1" },
+                "timestamp": "2026-01-01T00:00:00Z",
+                "window": "30s",
+                "containers": [{ "name": "c", "usage": { "cpu": "not-a-cpu" } }]
+            })],
+        };
+        Box::pin(async move { Ok(items) })
+    });
+    let client = RestMetricsClient::new(fetch, ResourceRegistry::builtin());
+    let sel = Selector::everything();
+    assert!(
+        block_on(client.get_external_metric("q", "default", &sel)).is_err(),
+        "invalid external metric quantity must fail, not decode to 0"
+    );
+    assert!(
+        block_on(client.get_raw_metric("q", "default", &sel, &sel)).is_err(),
+        "invalid raw metric quantity must fail, not decode to 0"
+    );
+    let obj = CrossVersionObjectReference {
+        kind: "Service".to_owned(),
+        name: "svc".to_owned(),
+        api_version: "v1".to_owned(),
+    };
+    assert!(
+        block_on(client.get_object_metric("q", "default", &obj, &sel)).is_err(),
+        "invalid object metric quantity must fail, not decode to 0"
+    );
+    assert!(
+        block_on(client.get_resource_metric("cpu", "default", &sel, "")).is_err(),
+        "invalid resource metric quantity must fail"
+    );
+}
+
+/// R2 P1-9: a Pod with Pod-level memory requests and container-level CPU
+/// requests (plus optional Pod overhead) computes effective whole-Pod CPU
+/// requests matching upstream `resourcehelpers.PodRequests`.
+#[test]
+fn r2_p1_9_mixed_pod_level_memory_and_container_cpu_requests() {
+    use rk_api_core::ResourceRequirements;
+
+    let s = cpu(1, 10, 2, 50, &[500, 500], &[250, 250]);
+    let mut pods = s.pods();
+    for p in &mut pods {
+        let mut pod = (**p).clone();
+        // Pod-level memory ONLY; CPU remains on the containers (2 * 125m = 250m)
+        // plus 50m pod overhead => effective CPU request = 300m -> 500/300 = 166%.
+        pod.0.spec.resources = Some(Box::new(ResourceRequirements {
+            requests: Some(BTreeMap::from([(
+                "memory".to_owned(),
+                Quantity::parse("512Mi").unwrap(),
+            )])),
+            ..ResourceRequirements::default()
+        }));
+        pod.0.spec.overhead = Some(BTreeMap::from([(
+            "cpu".to_owned(),
+            Quantity::parse("50m").unwrap(),
+        )]));
+        *p = Arc::new(pod);
+    }
+    let calc = ReplicaCalculator {
+        metrics: FakeMetrics {
+            levels: vec![500, 500],
+            ..FakeMetrics::default()
+        },
+        pods: Arc::new(move |_, _| pods.clone()),
+        cpu_initialization_period: Duration::from_secs(300),
+        delay_of_initial_readiness_status: Duration::from_secs(30),
+    };
+    let (replicas, util, _raw) = block_on(calc.get_resource_replicas(
+        2,
+        50,
+        "cpu",
+        Tolerances {
+            scale_down: 0.1,
+            scale_up: 0.1,
+        },
+        "test-namespace",
+        &Selector::everything(),
+        "",
+        NOW,
+    ))
+    .expect("mixed pod-level memory + container-level CPU requests must succeed");
+    // Usage 500m per pod / effective request 300m = 166% utilization; target 50% -> ceil(2 * 166/50) = 7.
+    assert_eq!(util, 166);
+    assert_eq!(replicas, 7);
+}
+
+/// R2 P2-3: `RestMetricsClient` discovers a `v1beta1`-only custom metrics
+/// adapter instead of hardcoding `v1beta2`.
+#[test]
+fn r2_p2_3_custom_metrics_client_discovers_v1beta1_adapter() {
+    use super::metrics::{
+        MetricsClient as _, MetricsFetch, MetricsQuery, RestMetricsClient,
+        select_custom_metrics_version,
+    };
+    use crate::registry::ResourceRegistry;
+
+    let v1beta1_doc = serde_json::json!({
+        "kind": "APIGroup",
+        "name": "custom.metrics.k8s.io",
+        "preferredVersion": { "version": "v1beta1" },
+        "versions": [{ "version": "v1beta1" }]
+    });
+    assert_eq!(select_custom_metrics_version(&v1beta1_doc), Ok("v1beta1"));
+
+    let v1beta2_doc = serde_json::json!({
+        "kind": "APIGroup",
+        "name": "custom.metrics.k8s.io",
+        "preferredVersion": { "version": "v1beta2" },
+        "versions": [{ "version": "v1beta2" }, { "version": "v1beta1" }]
+    });
+    assert_eq!(select_custom_metrics_version(&v1beta2_doc), Ok("v1beta2"));
+
+    let seen = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let fetch = MetricsFetch::new(move |q: MetricsQuery| {
+        seen_cb.lock().unwrap().push(q.version);
+        Box::pin(async move {
+            Ok(vec![serde_json::json!({
+                "describedObject": { "name": "p1" },
+                "timestamp": "2026-01-01T00:00:00Z",
+                "value": "42"
+            })])
+        })
+    })
+    .with_custom_version_discovery(move || {
+        let doc = v1beta1_doc.clone();
+        Box::pin(async move { select_custom_metrics_version(&doc) })
+    });
+    let client = RestMetricsClient::new(fetch, ResourceRegistry::builtin());
+    let sel = Selector::everything();
+    let raw = block_on(client.get_raw_metric("rps", "default", &sel, &sel)).unwrap();
+    assert_eq!(raw["p1"].value, 42_000);
+    let obj = CrossVersionObjectReference {
+        kind: "Service".to_owned(),
+        name: "web".to_owned(),
+        api_version: "v1".to_owned(),
+    };
+    let val = block_on(client.get_object_metric("rps", "default", &obj, &sel)).unwrap();
+    assert_eq!(val, 42_000);
+    assert_eq!(*seen.lock().unwrap(), vec!["v1beta1", "v1beta1"]);
+}

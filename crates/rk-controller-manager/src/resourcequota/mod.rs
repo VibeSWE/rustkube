@@ -52,8 +52,8 @@ use rk_controller_runtime::{
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use self::evaluator::{
-    ResourceList, claim_matching_resources, claim_usage, count, counted_resource, mask,
-    pod_matches_scope, pod_matching_resources, pod_usage, scope_selectors,
+    ResourceList, claim_matches_scope, claim_matching_resources, claim_usage, count,
+    counted_resource, mask, pod_matches_scope, pod_matching_resources, pod_usage, scope_selectors,
     service_matching_resources, service_usage, usage_stats,
 };
 use crate::registry::ResourceRegistry;
@@ -171,7 +171,7 @@ pub async fn calculate_usage<U: UsageSource>(
                     &names,
                     &scopes,
                     items.iter().map(|c| &c.0),
-                    no_scope,
+                    claim_matches_scope,
                     claim_usage,
                 ));
                 matched.extend(names);

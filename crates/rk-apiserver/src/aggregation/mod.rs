@@ -240,6 +240,27 @@ impl AggregationConfig {
         }
     }
 
+    /// Signs a `front-proxy-client` client certificate from an existing (e.g.
+    /// persisted) `front_proxy_ca` and publishes its certificate as
+    /// `requestheader-client-ca-file`.
+    pub fn from_ca(
+        front_proxy_ca: &ClusterCa,
+        client_ca_pem: impl Into<String>,
+    ) -> ApiResult<Self> {
+        let leaf = front_proxy_ca
+            .sign_leaf(
+                &LeafCertSpec::client(FRONT_PROXY_CLIENT_CN, Vec::new()),
+                &SystemClock,
+            )
+            .map_err(|e| ApiError::internal(format!("front-proxy client certificate: {e}")))?;
+        Ok(Self::new(
+            vec![CertificateDer::from(leaf.cert_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_pkcs8_der.to_vec())),
+            front_proxy_ca.cert_pem(),
+            client_ca_pem,
+        ))
+    }
+
     /// Bootstraps a fresh front-proxy CA (`front-proxy-ca`) and signs a
     /// `front-proxy-client` client certificate with it.
     pub fn generate(client_ca_pem: impl Into<String>) -> ApiResult<Self> {
@@ -252,18 +273,7 @@ impl AggregationConfig {
             &SystemClock,
         )
         .map_err(|e| ApiError::internal(format!("front-proxy CA: {e}")))?;
-        let leaf = ca
-            .sign_leaf(
-                &LeafCertSpec::client(FRONT_PROXY_CLIENT_CN, Vec::new()),
-                &SystemClock,
-            )
-            .map_err(|e| ApiError::internal(format!("front-proxy client certificate: {e}")))?;
-        Ok(Self::new(
-            vec![CertificateDer::from(leaf.cert_der.clone())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_pkcs8_der.to_vec())),
-            ca.cert_pem(),
-            client_ca_pem,
-        ))
+        Self::from_ca(&ca, client_ca_pem)
     }
 
     /// Replaces the Service resolver.

@@ -361,6 +361,7 @@ fn validate_public_file(path: &Path) -> Result<(), ServerError> {
 /// Loaded / bootstrapped cluster PKI material.
 pub struct ClusterPki {
     ca: ClusterCa,
+    front_proxy_ca: Box<ClusterCa>,
     apiserver_cert_der: Vec<u8>,
     apiserver_key_pkcs8_der: Zeroizing<Vec<u8>>,
     admin_cert_pem: String,
@@ -397,6 +398,7 @@ impl ClusterPki {
         let clock = SystemClock;
 
         let ca = load_or_bootstrap_ca(config, clock)?;
+        let front_proxy_ca = Box::new(load_or_bootstrap_front_proxy_ca(&dir, clock)?);
 
         let (dns_sans, ip_sans) = apiserver_sans(config);
         let (apiserver_cert_der, apiserver_key_pkcs8_der) =
@@ -407,6 +409,7 @@ impl ClusterPki {
 
         Ok(Self {
             ca,
+            front_proxy_ca,
             apiserver_cert_der,
             apiserver_key_pkcs8_der,
             admin_cert_pem,
@@ -419,6 +422,12 @@ impl ClusterPki {
     #[must_use]
     pub fn ca_cert_pem(&self) -> &str {
         self.ca.cert_pem()
+    }
+
+    /// Persistent aggregation front-proxy CA (`front-proxy-ca`).
+    #[must_use]
+    pub fn front_proxy_ca(&self) -> &ClusterCa {
+        &self.front_proxy_ca
     }
 
     /// Cluster CA certificate DER.
@@ -726,6 +735,56 @@ fn load_or_bootstrap_ca(
         ))),
         (false, false) => ClusterCa::load_or_bootstrap(&dir, &CaBootstrapConfig::default(), &clock)
             .map_err(|e| err_pki(format!("bootstrap cluster CA: {e}"))),
+    }
+}
+
+/// Loads an existing persisted front-proxy CA (`front-proxy-ca.crt` /
+/// `front-proxy-ca.key`) or bootstraps and atomically persists a fresh one
+/// under `dir`. Fails closed if only one of the pair exists.
+fn load_or_bootstrap_front_proxy_ca(
+    dir: &Path,
+    clock: SystemClock,
+) -> Result<ClusterCa, ServerError> {
+    let cert_path = dir.join("front-proxy-ca.crt");
+    let key_path = dir.join("front-proxy-ca.key");
+    let cert_exists = path_entry_exists(&cert_path)?;
+    let key_exists = path_entry_exists(&key_path)?;
+    match (cert_exists, key_exists) {
+        (true, true) => {
+            validate_public_file(&cert_path)?;
+            validate_secret_file(&key_path)?;
+            let cert_pem = fs::read_to_string(&cert_path)
+                .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+            let key_bytes = Zeroizing::new(
+                fs::read(&key_path)
+                    .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+            );
+            let key_pem = core::str::from_utf8(&key_bytes)
+                .map_err(|e| err_pki(format!("invalid UTF-8 in {}: {e}", key_path.display())))?;
+            ClusterCa::from_pem(&cert_pem, key_pem)
+                .map_err(|e| err_pki(format!("load front-proxy CA: {e}")))
+        }
+        (false, false) => {
+            let ca = ClusterCa::generate(
+                &CaBootstrapConfig {
+                    common_name: "front-proxy-ca".to_owned(),
+                    organization: None,
+                    ..CaBootstrapConfig::default()
+                },
+                &clock,
+            )
+            .map_err(|e| err_pki(format!("generate front-proxy CA: {e}")))?;
+            write_secret_file_atomic(&key_path, ca.key_pem().as_bytes())
+                .map_err(|e| err_pki(format!("write {}: {e}", key_path.display())))?;
+            write_public_file_atomic(&cert_path, ca.cert_pem().as_bytes())
+                .map_err(|e| err_pki(format!("write {}: {e}", cert_path.display())))?;
+            sync_dir_path(dir)?;
+            Ok(ca)
+        }
+        _ => Err(err_pki(format!(
+            "incomplete front-proxy CA state in {}: expected both front-proxy-ca.crt and front-proxy-ca.key or neither",
+            dir.display()
+        ))),
     }
 }
 

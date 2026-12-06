@@ -430,20 +430,13 @@ pub fn uses_cross_namespace_pod_affinity(pod: &Pod) -> bool {
     })
 }
 
-/// `podMatchesSelector`: the requirement evaluated against the label set
-/// `{PriorityClass: <pod's priorityClassName>}` (empty without a class).
-///
-/// # Errors
-/// The requirement does not convert to a label requirement (unknown
-/// operator, values missing for `In` / `NotIn` or present for `Exists` /
-/// `DoesNotExist`).
-fn pod_matches_priority_selector(
-    pod: &Pod,
+/// Evaluates a `ScopedResourceSelectorRequirement` against a set of referenced
+/// attribute values (`PriorityClass` or `VolumeAttributesClass`), matching
+/// upstream `ScopedResourceSelectorRequirementsAsSelector` + `Matches`.
+fn matches_scope_values(
+    values: &[&str],
     selector: &ScopedResourceSelectorRequirement,
 ) -> Result<bool, String> {
-    let class = pod.spec.priority_class_name.as_str();
-    let has = !class.is_empty();
-    let listed = selector.values.iter().any(|v| v == class);
     let invalid = |why: &str| Err(format!("failed to parse and convert selector: {why}"));
     match selector.operator.as_str() {
         "In" | "NotIn" if selector.values.is_empty() => {
@@ -452,12 +445,86 @@ fn pod_matches_priority_selector(
         "Exists" | "DoesNotExist" if !selector.values.is_empty() => {
             invalid("values set must be empty for exists and does not exist")
         }
-        "In" => Ok(has && listed),
-        "NotIn" => Ok(!has || !listed),
-        "Exists" => Ok(has),
-        "DoesNotExist" => Ok(!has),
+        "In" => Ok(values
+            .iter()
+            .any(|val| selector.values.iter().any(|want| want == val))),
+        "NotIn" => Ok(values.is_empty()
+            || values
+                .iter()
+                .any(|val| !selector.values.iter().any(|want| want == val))),
+        "Exists" => Ok(!values.is_empty()),
+        "DoesNotExist" => Ok(values.is_empty()),
         other => invalid(&format!("{other:?} is not a valid scope selector operator")),
     }
+}
+
+/// `podMatchesSelector`: the requirement evaluated against the label set
+/// `{PriorityClass: <pod's priorityClassName>}` (empty without a class).
+fn pod_matches_priority_selector(
+    pod: &Pod,
+    selector: &ScopedResourceSelectorRequirement,
+) -> Result<bool, String> {
+    let class = pod.spec.priority_class_name.as_str();
+    if class.is_empty() {
+        matches_scope_values(&[], selector)
+    } else {
+        matches_scope_values(&[class], selector)
+    }
+}
+
+/// Upstream `getReferencedVolumeAttributesClassNames`
+/// (`pkg/quota/v1/evaluator/core/persistent_volume_claims.go:330`).
+fn referenced_volume_attributes_class_names(pvc: &PersistentVolumeClaim) -> Vec<&str> {
+    let mut names = Vec::with_capacity(3);
+    if let Some(s) = pvc
+        .spec
+        .volume_attributes_class_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        names.push(s);
+    }
+    if let Some(s) = pvc
+        .status
+        .current_volume_attributes_class_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        if !names.contains(&s) {
+            names.push(s);
+        }
+    }
+    if let Some(s) = pvc
+        .status
+        .modify_volume_status
+        .as_deref()
+        .map(|m| m.target_volume_attributes_class_name.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        if !names.contains(&s) {
+            names.push(s);
+        }
+    }
+    names
+}
+
+/// Upstream `pvcMatchesScopeFunc`
+/// (`pkg/quota/v1/evaluator/core/persistent_volume_claims.go:293`).
+///
+/// # Errors
+/// Invalid scope selector requirement.
+pub fn claim_matches_scope(
+    selector: &ScopedResourceSelectorRequirement,
+    pvc: &PersistentVolumeClaim,
+) -> Result<bool, String> {
+    if selector.scope_name != "VolumeAttributesClass" {
+        return Ok(false);
+    }
+    let vac_names = referenced_volume_attributes_class_names(pvc);
+    if selector.operator == "Exists" && selector.values.is_empty() {
+        return Ok(!vac_names.is_empty());
+    }
+    matches_scope_values(&vac_names, selector)
 }
 
 /// `podMatchesScopeFunc`.
