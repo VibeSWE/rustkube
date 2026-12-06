@@ -444,6 +444,7 @@ struct ProxyState {
     write_fault_hits: AtomicUsize,
     hold: Mutex<HoldState>,
     eph_fake: Mutex<Option<EphFake>>,
+    hide_ephemeral_containers: std::sync::atomic::AtomicBool,
     hide_core_events: std::sync::atomic::AtomicBool,
     get_json_overrides: Mutex<Vec<(String, Value)>>,
     hidden_crd_names: Mutex<Vec<String>>,
@@ -1030,6 +1031,12 @@ impl SourceTripwireProxy {
         self.state.hide_core_events.store(hide, Ordering::SeqCst);
     }
 
+    fn set_hide_ephemeral_containers(&self, hide: bool) {
+        self.state
+            .hide_ephemeral_containers
+            .store(hide, Ordering::SeqCst);
+    }
+
     fn set_get_json_override(&self, path: &str, body: Value) {
         lock(&self.state.get_json_overrides).push((path.to_owned(), body));
     }
@@ -1384,6 +1391,18 @@ async fn proxy_request(
         state.hooks_fired.fetch_add(1, Ordering::SeqCst);
     }
 
+    if state.hide_ephemeral_containers.load(Ordering::SeqCst)
+        && method == Method::PUT
+        && path.ends_with("/ephemeralcontainers")
+    {
+        let body = status_json(
+            404,
+            "NotFound",
+            "the server could not find the requested resource",
+        );
+        return boxed_json_response(StatusCode::NOT_FOUND, &body);
+    }
+
     let eph_fake = lock(&state.eph_fake).clone();
     if let Some(fake) = eph_fake.as_ref() {
         if method == Method::PUT && path.ends_with("/ephemeralcontainers") {
@@ -1473,15 +1492,24 @@ async fn proxy_request(
         }
     };
 
+    let hide_eph = state.hide_ephemeral_containers.load(Ordering::SeqCst);
     if method == Method::GET
         && path == "/api/v1"
-        && (eph_fake.is_some() || state.hide_core_events.load(Ordering::SeqCst))
+        && (eph_fake.is_some() || hide_eph || state.hide_core_events.load(Ordering::SeqCst))
     {
         let add_eph = eph_fake.is_some();
         let hide_events = state.hide_core_events.load(Ordering::SeqCst);
         return rewrite_json(resp, |doc| {
             if let Some(resources) = doc.get_mut("resources").and_then(Value::as_array_mut) {
-                if add_eph {
+                if hide_eph {
+                    resources.retain(|r| {
+                        r.get("name").and_then(Value::as_str) != Some("pods/ephemeralcontainers")
+                    });
+                } else if add_eph
+                    && !resources.iter().any(|r| {
+                        r.get("name").and_then(Value::as_str) == Some("pods/ephemeralcontainers")
+                    })
+                {
                     resources.push(json!({
                         "name": "pods/ephemeralcontainers", "singularName": "", "namespaced": true,
                         "kind": "Pod", "verbs": ["get", "patch", "update"]
@@ -8154,6 +8182,7 @@ async fn r9_p1_2_forget_missing_crd_live_source_replacement_mirrors_in_once() {
 async fn r9_p1_4_ephemeral_containers_pod_preserves_existing_target_pod() {
     let target = TestCluster::start().await;
     let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    tgt_proxy.set_hide_ephemeral_containers(true);
     let _ = create_ns(&target, "default").await;
     let pod_gvr = GroupVersionResource::core_v1("pods");
     let pod_res = rk_shadow_mirror::DiscoveredResource {
@@ -8684,6 +8713,7 @@ async fn r10_p1_4_ephemeral_containers_pod_get_first_on_default_prefer_update_fa
     let target = TestCluster::start().await;
     let proxy = SourceTripwireProxy::start(&source.url).await;
     let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    tgt_proxy.set_hide_ephemeral_containers(true);
     let _ = create_ns(&source, "default").await;
     let _ = create_ns(&target, "default").await;
 
@@ -10342,6 +10372,7 @@ async fn r16_p1_6_ephemeral_pod_bootstraps_as_base_pod_and_is_reported_pending()
     let target = TestCluster::start().await;
     let proxy = SourceTripwireProxy::start(&source.url).await;
     let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    tgt_proxy.set_hide_ephemeral_containers(true);
     let pods = GroupVersionResource::core_v1("pods");
     let _ = create_ns(&source, "default").await;
     let src_pod = source
@@ -12500,6 +12531,7 @@ async fn r18_p1_12_conflicting_ephemeral_container_holds_the_pod() {
     let target = TestCluster::start().await;
     let proxy = SourceTripwireProxy::start(&source.url).await;
     let tgt_proxy = SourceTripwireProxy::start_passthrough(&target.url).await;
+    tgt_proxy.set_hide_ephemeral_containers(true);
     let pods = GroupVersionResource::core_v1("pods");
     let _ = create_ns(&source, "default").await;
     let _ = create_ns(&target, "default").await;
