@@ -778,6 +778,12 @@ impl KvStore for RaftStore {
         self.shared.mvcc.compacted_revision()
     }
 
+    /// The replicated floor ([`Self::compacted_rev`]): what any recovery path
+    /// (newest checkpoint, or an older one + WAL replay) reproduces.
+    fn durable_compacted_revision(&self) -> Revision {
+        self.compacted_rev()
+    }
+
     /// Single voter + apply-before-ack: the applied head already covers every
     /// acknowledged write. Fails closed (`503`) once the writer stopped or is poisoned.
     fn read_index(
