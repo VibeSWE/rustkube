@@ -2079,11 +2079,12 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
 
     let records = handle.audit().snapshot();
     assert!(
-        records.iter().any(|r| r.username == "system:anonymous"
+        records.iter().any(|r| r.username.is_empty()
+            && r.groups.is_empty()
             && r.path == "/api/v1/nodes"
             && r.decision == AuditDecision::NotEvaluated
             && r.status_code == 401),
-        "invalid-credential 401 must be audited"
+        "invalid-credential 401 must be audited with empty user and groups"
     );
     assert!(
         records.iter().any(|r| r.username == "system:anonymous"
@@ -2109,9 +2110,9 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
         records
             .iter()
             .any(|r| r.path == "/api/v1/namespaces/default/configmaps"
-                && r.decision == AuditDecision::NotEvaluated
+                && r.decision == AuditDecision::Allow
                 && r.status_code == 413),
-        "oversized-body 413 must be audited"
+        "oversized-body 413 must be audited after route authorization"
     );
     assert!(
         records.iter().any(|r| r.username == "system:apiserver"
@@ -7469,7 +7470,9 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
 ///   `system:anonymous`; presented invalid credentials (bad/malformed/duplicate
 ///   `Authorization` header) still fail closed with `401 Unauthorized`.
 /// - Durable restart preserves admin deletion of
-///   `ClusterRoleBinding/system:public-info-viewer` (never resurrected).
+///   `ClusterRoleBinding/system:public-info-viewer` (a deliberate RustKube
+///   persistence guarantee, unlike upstream `storage_rbac.go` which reconciles
+///   missing bootstrap bindings on startup).
 /// - `anonymous_auth: false` (`--anonymous-auth=false`) rejects all
 ///   credential-less requests with `401 Unauthorized`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7577,7 +7580,9 @@ async fn n1_anonymous_auth_probes_rbac_and_flag() {
     .unwrap();
     assert_eq!(admin_code, 200);
 
-    // 5. Admin deletes ClusterRoleBinding/system:public-info-viewer; restart preserves deletion.
+    // 5. Deliberate RustKube persistence guarantee: admin deletion of
+    // ClusterRoleBinding/system:public-info-viewer stays deleted across
+    // restart (unlike upstream storage_rbac.go bootstrap reconciliation).
     let lb = handle.loopback();
     let admin_ctx = RequestContext::new(Identity::apiserver());
     lb.delete_typed::<CrbObj>(
@@ -7597,7 +7602,7 @@ async fn n1_anonymous_auth_probes_rbac_and_flag() {
         let (code, body) = raw_https_get(handle2.local_addr(), ep, &ca_pem, None).await;
         assert_eq!(
             code, 403,
-            "deleted system:public-info-viewer must stay deleted across restart ({ep}: {body})"
+            "RustKube persistence guarantee: deleted system:public-info-viewer must stay deleted across restart ({ep}: {body})"
         );
     }
     handle2.shutdown().await.unwrap();
@@ -7743,4 +7748,484 @@ async fn n1_shipped_binary_anonymous_auth_end_to_end() {
     assert_eq!(admin_code, 200, "shipped binary admin /api/v1/secrets");
 
     drop(guard);
+}
+
+/// Sends raw HTTP/1.1 bytes over TLS (keeping the write half open so the server
+/// cannot wait for an unsent/incomplete request body) and reads the response
+/// status code and raw response text within `timeout`.
+async fn raw_tls_exchange_bytes(
+    addr: SocketAddr,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    raw_request: &[u8],
+    timeout: Duration,
+    read_to_eof: bool,
+) -> Result<(u16, String), String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())?;
+    let mut roots = rustls::RootCertStore::empty();
+    for der in ca_ders {
+        roots
+            .add(CertificateDer::from(der))
+            .map_err(|e| e.to_string())?;
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots);
+    let mut tls_cfg = match client_cert_pem {
+        Some((cert_pem, key_pem)) => {
+            let certs: Vec<CertificateDer<'static>> =
+                rk_authn::decode_pem_all(cert_pem, "CERTIFICATE")
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(CertificateDer::from)
+                    .collect();
+            let key = rk_authn::decode_pem_single_secret(key_pem, "PRIVATE KEY")
+                .map_err(|e| e.to_string())?;
+            builder
+                .with_client_auth_cert(
+                    certs,
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+                )
+                .map_err(|e| e.to_string())?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let server_name = ServerName::try_from("localhost").map_err(|e| e.to_string())?;
+    let mut tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+    tls.write_all(raw_request)
+        .await
+        .map_err(|e| e.to_string())?;
+    tls.flush().await.map_err(|e| e.to_string())?;
+
+    let mut resp = Vec::new();
+    let mut buf = vec![0_u8; 4096];
+    let read_res = tokio::time::timeout(timeout, async {
+        loop {
+            match tls.read(&mut buf).await {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    resp.extend_from_slice(&buf[..n]);
+                    if !read_to_eof && resp.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break Ok(());
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    })
+    .await
+    .map_err(|_elapsed| "timed out waiting for HTTP response".to_owned())?;
+    read_res.map_err(|e| e.to_string())?;
+
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let code = text
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((code, text))
+}
+
+/// [N1 R2 P1-1 / P1-2 / P2-1] Deferred TLS client-certificate trust & expiry
+/// validation (matching Go `tls.RequestClientCert`), PKI helper fail-closed
+/// default, and empty user/groups on 401 audit records:
+/// - `ClusterPki::authenticator_chain()` defaults to fail-closed (`allow_anonymous == false`).
+/// - Expired (cluster-CA signed) and untrusted (rogue-CA signed) client certs
+///   complete TLS with CertificateVerify PoP and receive HTTP `401` (with empty
+///   user/groups in audit) when no valid bearer token is presented.
+/// - The same expired or untrusted client certs WITH a valid ServiceAccount
+///   bearer token authenticate as the bearer user (`200`/`201`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n1_r2_deferred_client_cert_tls_401_and_bearer_fallback() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // Issue a real bound ServiceAccount token for default/default via TokenRequest.
+    let (tr_code, tr_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        &ca_pem,
+        admin_creds,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(tr_code, 201, "TokenRequest failed: {tr_body}");
+    let tr_json: serde_json::Value = serde_json::from_str(&tr_body).unwrap();
+    let sa_token = tr_json["status"]["token"]
+        .as_str()
+        .expect("TokenRequest status.token")
+        .to_owned();
+    let auth_header = format!("Bearer {sa_token}");
+
+    // 1. Expired client cert (signed by cluster CA within its notBefore skew,
+    // with notAfter already in the past).
+    let cluster_ca = handle.pki().signing_ca().unwrap();
+    let now_unix = rk_authn::Clock::now_unix_secs(&rk_authn::SystemClock);
+    let past_clock = rk_authn::FixedClock::new(now_unix - 240);
+    let expired_cert = cluster_ca
+        .sign_leaf(
+            &rk_authn::LeafCertSpec::client("expired-admin", vec!["system:masters".to_owned()])
+                .with_validity_secs(60)
+                .with_not_before_skew_secs(0),
+            &past_clock,
+        )
+        .unwrap();
+    let expired_creds = Some((
+        expired_cert.cert_pem.as_str(),
+        expired_cert.key_pem.as_str(),
+    ));
+
+    // 2. Untrusted client cert (signed by an unrelated rogue CA).
+    let rogue_ca = rk_authn::ClusterCa::generate(
+        &rk_authn::CaBootstrapConfig::default(),
+        &rk_authn::SystemClock,
+    )
+    .unwrap();
+    let untrusted_cert = rogue_ca
+        .sign_leaf(
+            &rk_authn::LeafCertSpec::client("rogue-admin", vec!["system:masters".to_owned()]),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+    let untrusted_creds = Some((
+        untrusted_cert.cert_pem.as_str(),
+        untrusted_cert.key_pem.as_str(),
+    ));
+
+    for (label, creds, probe_path) in [
+        ("expired client cert", expired_creds, "/api/v1/secrets"),
+        ("untrusted client cert", untrusted_creds, "/api/v1/nodes"),
+    ] {
+        // (a) Without bearer token: TLS completes and HTTP returns 401 (not handshake abort!).
+        let (code, body) =
+            raw_https_request(handle.local_addr(), "GET", probe_path, &ca_pem, creds, &[])
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{label} must complete TLS and return HTTP 401, got: {e}")
+                });
+        assert_eq!(code, 401, "{label} without bearer must return 401: {body}");
+
+        // Also check /version (must NOT downgrade invalid client cert to anonymous!).
+        let (ver_code, ver_body) =
+            raw_https_request(handle.local_addr(), "GET", "/version", &ca_pem, creds, &[])
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{label} on /version must complete TLS and return HTTP 401, got: {e}")
+                });
+        assert_eq!(
+            ver_code, 401,
+            "{label} on /version must fail closed with 401: {ver_body}"
+        );
+
+        // Audit record for failed client-cert authn has empty username & groups (P2-1).
+        let records = handle.audit().snapshot();
+        assert!(
+            records.iter().any(|r| r.path == probe_path
+                && r.status_code == 401
+                && r.decision == AuditDecision::NotEvaluated
+                && r.username.is_empty()
+                && r.groups.is_empty()),
+            "{label} 401 must be audited with empty username & groups"
+        );
+
+        // (b) With valid ServiceAccount bearer token on the SAME invalid-cert TLS connection:
+        // authenticates cleanly as the bearer user (`system:serviceaccount:default:default`).
+        let (api_code, api_body) = raw_https_request(
+            handle.local_addr(),
+            "GET",
+            "/api",
+            &ca_pem,
+            creds,
+            &[("authorization", auth_header.as_str())],
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{label} with valid bearer must complete TLS and return 200, got: {e}")
+        });
+        assert_eq!(
+            api_code, 200,
+            "{label} with valid SA bearer must authenticate for /api: {api_body}"
+        );
+
+        // Verify exact authenticated identity via SelfSubjectReview (requires system:authenticated).
+        let ssr_body = r#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#;
+        let raw_ssr = format!(
+            "POST /apis/authentication.k8s.io/v1/selfsubjectreviews HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Accept: application/json\r\n\
+             Content-Type: application/json\r\n\
+             Authorization: {auth_header}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{ssr_body}",
+            ssr_body.len()
+        );
+        let (ssr_code, ssr_resp) = raw_tls_exchange_bytes(
+            handle.local_addr(),
+            &ca_pem,
+            creds,
+            raw_ssr.as_bytes(),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{label} SelfSubjectReview failed: {e}"));
+        assert_eq!(
+            ssr_code, 201,
+            "{label} with valid SA bearer SelfSubjectReview must return 201: {ssr_resp}"
+        );
+        assert!(
+            ssr_resp.contains("system:serviceaccount:default:default"),
+            "{label} must authenticate as the SA bearer user, got: {ssr_resp}"
+        );
+    }
+
+    // P1-1 PoP security check: presenting the valid admin certificate paired
+    // with a DIFFERENT private key MUST be rejected during TLS CertificateVerify
+    // (never accepted as admin or allowed to reach HTTP).
+    #[derive(Debug)]
+    struct MismatchedKeyResolver(Arc<rustls::sign::CertifiedKey>);
+    impl rustls::client::ResolvesClientCert for MismatchedKeyResolver {
+        fn resolve(
+            &self,
+            _root_hint_subjects: &[&[u8]],
+            _sigschemes: &[rustls::SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+    {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        for der in rk_authn::decode_pem_all(&ca_pem, "CERTIFICATE").unwrap() {
+            roots.add(CertificateDer::from(der)).unwrap();
+        }
+        let admin_chain: Vec<CertificateDer<'static>> =
+            rk_authn::decode_pem_all(&kc.client_cert_pem, "CERTIFICATE")
+                .unwrap()
+                .into_iter()
+                .map(CertificateDer::from)
+                .collect();
+        let wrong_key =
+            rk_authn::decode_pem_single_secret(&untrusted_cert.key_pem, "PRIVATE KEY").unwrap();
+        let wrong_signer = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                wrong_key.to_vec(),
+            )))
+            .unwrap();
+        let forged_ck = Arc::new(rustls::sign::CertifiedKey::new(admin_chain, wrong_signer));
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_cert_resolver(Arc::new(MismatchedKeyResolver(forged_ck)));
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let tcp = TcpStream::connect(handle.local_addr()).await.unwrap();
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let handshake = connector.connect(server_name, tcp).await;
+        // In TLS 1.3 the server rejects CertificateVerify immediately after the
+        // client's Finished flight, so either connect() errors or the first HTTP
+        // exchange fails with a TLS alert (never returns HTTP 200).
+        if let Ok(tls) = handshake {
+            let http_res: Result<u16, String> = async {
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::spawn(async move {
+                    let _ignored = conn.await;
+                });
+                let req = Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/secrets")
+                    .header("host", "localhost")
+                    .body(Empty::<Bytes>::new())
+                    .map_err(|e| e.to_string())?;
+                let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+                Ok(resp.status().as_u16())
+            }
+            .await;
+            assert!(
+                http_res.is_err(),
+                "forged CertificateVerify (admin cert + wrong key) must abort TLS, got HTTP {http_res:?}"
+            );
+        }
+    }
+
+    // P1-2: Public ClusterPki helper defaults to fail-closed (no anonymous fallback).
+    assert!(
+        !handle
+            .pki()
+            .authenticator_chain()
+            .unwrap()
+            .allows_anonymous(),
+        "ClusterPki::authenticator_chain() must default to fail-closed (allow_anonymous=false)"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [N1 R2 P1-3 / P2-2] Pre-body authorization, body-skip on public probes,
+/// and non-UTF-8 `Impersonate-*` header error ordering (never masks 401).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n1_r2_pre_body_authz_probe_skip_and_malformed_impersonate() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // P1-3 (a): Unauthenticated POST with Content-Length (1 MiB < MAX_BODY_BYTES)
+    // and NO body bytes sent must immediately return 403 Forbidden without waiting.
+    let cl_req = b"POST /api/v1/namespaces/default/secrets HTTP/1.1\r\n\
+                   Host: localhost\r\n\
+                   Content-Type: application/json\r\n\
+                   Content-Length: 1048576\r\n\r\n";
+    let (cl_code, cl_resp) = raw_tls_exchange_bytes(
+        handle.local_addr(),
+        &ca_pem,
+        None,
+        cl_req,
+        Duration::from_secs(3),
+        false,
+    )
+    .await
+    .expect("unauthenticated POST with unsent Content-Length body must not hang");
+    assert_eq!(
+        cl_code, 403,
+        "unauthenticated POST /api/v1/namespaces/default/secrets must return 403 before reading body: {cl_resp}"
+    );
+
+    // P1-3 (b): Unauthenticated POST with incomplete chunked body must return 403 immediately.
+    let chunked_req = b"POST /api/v1/namespaces/default/secrets HTTP/1.1\r\n\
+                        Host: localhost\r\n\
+                        Content-Type: application/json\r\n\
+                        Transfer-Encoding: chunked\r\n\r\n\
+                        5\r\nhello\r\n";
+    let (ch_code, ch_resp) = raw_tls_exchange_bytes(
+        handle.local_addr(),
+        &ca_pem,
+        None,
+        chunked_req,
+        Duration::from_secs(3),
+        false,
+    )
+    .await
+    .expect("unauthenticated POST with incomplete chunked body must not hang");
+    assert_eq!(
+        ch_code, 403,
+        "unauthenticated chunked POST must return 403 before reading body: {ch_resp}"
+    );
+
+    // P1-3 (c): Public probes skip body collection completely (even with unsent Content-Length).
+    for ep in ["/healthz", "/livez", "/readyz", "/version"] {
+        let probe_req =
+            format!("GET {ep} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n");
+        let (code, resp) = raw_tls_exchange_bytes(
+            handle.local_addr(),
+            &ca_pem,
+            None,
+            probe_req.as_bytes(),
+            Duration::from_secs(3),
+            false,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("public probe {ep} must skip body collection: {e}"));
+        assert_eq!(
+            code, 200,
+            "public probe {ep} must return 200 immediately: {resp}"
+        );
+    }
+
+    // P2-2: Non-UTF-8 Impersonate-* header MUST NOT mask a 401 authentication failure,
+    // and MUST still return 400 after authentication succeeds.
+    let mut bad_imp_with_bad_bearer = b"GET /version HTTP/1.1\r\n\
+        Host: localhost\r\n\
+        Authorization: Bearer invalid.token.here\r\n\
+        Impersonate-User: "
+        .to_vec();
+    bad_imp_with_bad_bearer.extend_from_slice(b"\xff\xfe\r\nConnection: close\r\n\r\n");
+    let (code_401, resp_401) = raw_tls_exchange_bytes(
+        handle.local_addr(),
+        &ca_pem,
+        None,
+        &bad_imp_with_bad_bearer,
+        Duration::from_secs(3),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code_401, 401,
+        "non-UTF-8 Impersonate-* must not mask invalid-bearer 401: {resp_401}"
+    );
+
+    let mut bad_imp_admin = b"GET /version HTTP/1.1\r\n\
+        Host: localhost\r\n\
+        Impersonate-User: "
+        .to_vec();
+    bad_imp_admin.extend_from_slice(b"\xff\xfe\r\nConnection: close\r\n\r\n");
+    let (code_400, resp_400) = raw_tls_exchange_bytes(
+        handle.local_addr(),
+        &ca_pem,
+        admin_creds,
+        &bad_imp_admin,
+        Duration::from_secs(3),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code_400, 400,
+        "authenticated non-UTF-8 Impersonate-* must still return 400: {resp_400}"
+    );
+
+    handle.shutdown().await.unwrap();
+
+    // P2-2 with anonymous_auth=false: uncredentialed + non-UTF-8 Impersonate-* -> 401.
+    let dir_off = TempDir::new().unwrap();
+    let mut cfg_off = ServerConfig::for_tests(dir_off.path());
+    cfg_off.storage = StorageMode::Ephemeral;
+    cfg_off.anonymous_auth = false;
+    let handle_off = SingleNodeServer::start(cfg_off).await.unwrap();
+    let ca_off = handle_off.pki().ca_cert_pem().to_owned();
+    let (code_off, resp_off) = raw_tls_exchange_bytes(
+        handle_off.local_addr(),
+        &ca_off,
+        None,
+        &bad_imp_admin,
+        Duration::from_secs(3),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code_off, 401,
+        "anonymous_auth=false + non-UTF-8 Impersonate-* must return 401, not 400: {resp_off}"
+    );
+    handle_off.shutdown().await.unwrap();
 }

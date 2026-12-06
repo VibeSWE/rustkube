@@ -991,6 +991,117 @@ impl<S: KvStore> ApiPipeline<S>
 where
     S::Watch: 'static,
 {
+    /// Pre-authorizes `method` + `target` for `identity` before the HTTP
+    /// listener buffers the request body, using the exact same URL router,
+    /// named-watch classification, and scope resolution as [`Self::handle`].
+    pub async fn authorize_request(
+        &self,
+        method: Method,
+        target: &str,
+        identity: &Identity,
+    ) -> ApiResult<()> {
+        self.ensure_rbac_fresh().await?;
+        let mut scratch = UrlScratch::new();
+        let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
+        let mut path_only_fallback = false;
+        let info = match rk_wire::parse_request(method, target, &mut scratch) {
+            Ok(info) => info,
+            Err(e) => {
+                let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
+                scratch.reset();
+                path_only_fallback = true;
+                match rk_wire::parse_request(method, raw_path, &mut scratch) {
+                    Ok(info) => info,
+                    Err(_) => return Err(ApiError::wire(&e)),
+                }
+            }
+        };
+        if !info.is_resource_request() {
+            return check(
+                &*self.authz,
+                &AuthzAttributes {
+                    identity,
+                    verb: info.verb.as_str(),
+                    resource_request: false,
+                    api_group: "",
+                    resource: "",
+                    subresource: "",
+                    namespace: "",
+                    name: "",
+                    path: info.path,
+                },
+            );
+        }
+
+        let mut qbuf = Vec::new();
+        let watch_info;
+        let info = match named_watch_info(&info, target, &mut qbuf) {
+            Ok(Some(w)) => {
+                watch_info = w;
+                &watch_info
+            }
+            Ok(None) | Err(_) => &info,
+        };
+        let mut verb = info.verb;
+        if path_only_fallback
+            && info.subresource.is_empty()
+            && matches!(verb, Verb::Get | Verb::List)
+            && no_frag
+                .split_once('?')
+                .is_some_and(|(_, raw_q)| query_routes_watch(raw_q))
+        {
+            verb = Verb::Watch;
+        }
+        let namespaced = if matches!(
+            info.api_group,
+            "authentication.k8s.io" | "authorization.k8s.io"
+        ) && self
+            .catalog
+            .snapshot()
+            .resource(info.api_group, info.api_version, info.resource)
+            .is_some()
+        {
+            info.resource == "localsubjectaccessreviews"
+        } else if let Some(def) = registry::lookup_opt(
+            info.api_group,
+            info.api_version,
+            info.resource,
+            self.crds.is_some(),
+            self.aggregation.is_some(),
+        ) {
+            def.namespaced
+        } else if self.serves_builtin_metrics_resource(
+            info.api_group,
+            info.api_version,
+            info.resource,
+        ) {
+            info.resource == "pods"
+        } else if let Some((crd, _)) = self.crds.as_ref().and_then(|st| {
+            st.registry
+                .load()
+                .resolve(info.api_group, info.api_version, info.resource)
+        }) {
+            crd.namespaced
+        } else {
+            !info.namespace.is_empty()
+        };
+
+        check(
+            &*self.authz,
+            &AuthzAttributes {
+                identity,
+                verb: verb.as_str(),
+                resource_request: true,
+                api_group: info.api_group,
+                resource: info.resource,
+                subresource: info.subresource,
+                namespace: if namespaced { info.namespace } else { "" },
+                name: &info.name,
+                path: info.path,
+            },
+        )
+    }
+
     /// Serves one request.
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
         let mut scratch = UrlScratch::new();

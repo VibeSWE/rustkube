@@ -26,6 +26,7 @@ use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rk_apiserver::rest::{WatchResponse, error_response};
 use rk_apiserver::server::{
     BOOKMARK_INTERVAL, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES, TLS_HANDSHAKE_TIMEOUT,
+    extract_authorization_header,
 };
 use rk_apiserver::{
     ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, Credentials, Decision,
@@ -138,6 +139,113 @@ pub(crate) async fn bind_tcp_listener(
     Ok((listener, local_addr))
 }
 
+/// TLS client-certificate verifier matching upstream Kubernetes
+/// `tls.RequestClientCert` (`secure_serving.go:81`): requests a client
+/// certificate, enforces TLS 1.2/1.3 `CertificateVerify` proof-of-possession
+/// against the presented leaf's public key, and defers CA trust-chain and
+/// validity-window checks to [`rk_authn::X509Authenticator`] inside
+/// [`rk_authn::AuthenticatorChain`].
+///
+/// This ensures an expired or untrusted client certificate completes TLS and
+/// receives an audited HTTP `401 Unauthorized` (instead of a silent TLS alert),
+/// while allowing a valid bearer token on the same connection to authenticate.
+#[derive(Debug)]
+struct RequestClientCertVerifier {
+    subjects: Vec<rustls::DistinguishedName>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for RequestClientCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &self.subjects
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        // Require a syntactically valid X.509 leaf certificate so rustls can
+        // verify CertificateVerify proof-of-possession against its public key;
+        // CA trust-chain and expiry are enforced by X509Authenticator per request.
+        webpki::EndEntityCert::try_from(end_entity).map_err(|_parse_err| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_rustls_server_config(tls: TlsConfig) -> Result<rustls::ServerConfig, ServerError> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| err_server(format!("build rustls ServerConfig: {e}")))?;
+    let builder = if tls.client_ca.is_empty() {
+        builder.with_no_client_auth()
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        for c in tls.client_ca {
+            roots
+                .add(c)
+                .map_err(|e| err_server(format!("build rustls ServerConfig: {e}")))?;
+        }
+        let verifier = Arc::new(RequestClientCertVerifier {
+            subjects: roots.subjects(),
+            provider,
+        });
+        builder.with_client_cert_verifier(verifier)
+    };
+    let mut cfg = builder
+        .with_single_cert(tls.cert_chain, tls.key)
+        .map_err(|e| err_server(format!("build rustls ServerConfig: {e}")))?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(cfg)
+}
+
 /// Starts serving HTTPS (HTTP/2 + HTTP/1.1 + mTLS) on an already-bound `listener`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_https<S>(
@@ -156,9 +264,7 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let rustls_cfg = tls
-        .into_rustls()
-        .map_err(|e| err_server(format!("build rustls ServerConfig: {e}")))?;
+    let rustls_cfg = build_rustls_server_config(tls)?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(None);
     let shared = Arc::new(Shared {
@@ -425,6 +531,10 @@ fn is_readyz_path(path: &str) -> bool {
     path == "/readyz" || path.starts_with("/readyz/")
 }
 
+fn is_public_probe_path(path: &str) -> bool {
+    is_health_path(path) || path == "/version" || path == "/version/"
+}
+
 fn method_verb(method: Method) -> &'static str {
     match method {
         Method::Get | Method::Head | Method::Options => "get",
@@ -597,21 +707,7 @@ where
         };
     }
 
-    let mut auth_headers = req.headers().get_all(http::header::AUTHORIZATION).iter();
-    let authorization = match (auth_headers.next(), auth_headers.next()) {
-        (None, _) => None,
-        (Some(v), None) => match v.to_str() {
-            Ok(s) => Some(s.to_owned()),
-            // Present non-ASCII/non-UTF-8 Authorization header MUST NOT be
-            // dropped to `None` (which would downgrade to anonymous); pass a
-            // sentinel rejected by `parse_bearer_header` so valid mTLS still
-            // wins first and otherwise the request fails closed with 401.
-            Err(_) => Some("\0".to_owned()),
-        },
-        // Multiple Authorization headers are ambiguous: fail closed with 401
-        // unless a valid client certificate already authenticates the caller.
-        (Some(_), Some(_)) => Some("\0".to_owned()),
-    };
+    let authorization = extract_authorization_header(req.headers());
     let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
     let mut imp = ImpersonationRequest::default();
     let mut imp_err: Option<ApiError> = None;
@@ -621,15 +717,12 @@ where
             continue;
         }
         let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            let err = ApiError::bad_request(format!("invalid {name} header value"));
-            let code = err.code();
-            let reason = err.status().message.clone();
-            return HandleOutcome {
-                response: full(error_response(&accept, &err)),
-                identity: None,
-                status_code: code,
-                reason,
-            };
+            if imp_err.is_none() {
+                imp_err = Some(ApiError::bad_request(format!(
+                    "invalid {name} header value"
+                )));
+            }
+            continue;
         };
         if let Err(e) = imp.add_header(name, v) {
             if imp_err.is_none() {
@@ -739,9 +832,21 @@ where
         }
     }
 
-    let body = match read_body(req).await {
-        Ok(b) => b,
-        Err(e) => {
+    let body = if is_public_probe_path(path) {
+        // Public probes (/healthz, /livez, /readyz, /version) never consume a
+        // request body: skip body collection completely so callers cannot hold
+        // body buffers or stall on unsent bodies.
+        drop(req);
+        Bytes::new()
+    } else {
+        // Authorize the route and verb BEFORE reading/buffering the request
+        // body so unauthorized (including anonymous) writes fail closed with
+        // 403 immediately without holding body buffers.
+        if let Err(e) = shared
+            .pipeline
+            .authorize_request(method, target, &identity)
+            .await
+        {
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
@@ -750,6 +855,19 @@ where
                 status_code: code,
                 reason,
             };
+        }
+        match read_body(req).await {
+            Ok(b) => b,
+            Err(e) => {
+                let code = e.code();
+                let reason = e.status().message.clone();
+                return HandleOutcome {
+                    response: full(error_response(&accept, &e)),
+                    identity: Some(identity),
+                    status_code: code,
+                    reason,
+                };
+            }
         }
     };
     let rest = RestRequest {
@@ -878,10 +996,7 @@ where
         None => {
             let (username, groups) = match outcome.identity {
                 Some(id) => (id.username, id.groups),
-                None => (
-                    "system:anonymous".to_owned(),
-                    vec!["system:unauthenticated".to_owned()],
-                ),
+                None => (String::new(), Vec::new()),
             };
             AuditCompletion {
                 username,
@@ -982,5 +1097,56 @@ async fn pump(
         if !sent || terminal {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::server::danger::ClientCertVerifier as _;
+    use rustls_pki_types::{CertificateDer, UnixTime};
+
+    #[test]
+    fn request_client_cert_verifier_checks_der_syntax_and_pop_signatures() {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = RequestClientCertVerifier {
+            subjects: Vec::new(),
+            provider,
+        };
+        assert!(verifier.offer_client_auth());
+        assert!(!verifier.client_auth_mandatory());
+
+        // Malformed DER is rejected at the TLS layer.
+        let bad_der = CertificateDer::from(vec![0x30_u8, 0x00]);
+        assert!(
+            verifier
+                .verify_client_cert(&bad_der, &[], UnixTime::now())
+                .is_err()
+        );
+
+        // Syntactically valid untrusted leaf cert is accepted at TLS, while
+        // TLS 1.2 & 1.3 CertificateVerify PoP still rejects forged signatures.
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .expect("generate test CA");
+        let leaf = ca
+            .sign_leaf(
+                &rk_authn::LeafCertSpec::client("test-client", Vec::new()),
+                &rk_authn::SystemClock,
+            )
+            .expect("sign test leaf");
+        let leaf_der = CertificateDer::from(leaf.cert_der);
+        assert!(
+            verifier
+                .verify_client_cert(&leaf_der, &[], UnixTime::now())
+                .is_ok()
+        );
+        assert!(
+            !verifier.supported_verify_schemes().is_empty(),
+            "verifier must advertise supported CertificateVerify signature schemes"
+        );
     }
 }
