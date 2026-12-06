@@ -19,13 +19,24 @@
 //! and idempotent teardown of an owner that no backend reports (`NotFound`
 //! is success) fans out to every backend.
 //!
-//! Availability: a pod worker observes its sandbox through
-//! [`PodRuntime::pod_sandbox`], which asks only the recorded owner (else the
-//! backend serving the requested handler), so an unavailable alternate
-//! never stalls pods of the default runtime; node `RuntimeReady`
-//! ([`PodRuntime::runtime_ready`]) follows the default runtime only. The
-//! whole-node inventory ([`PodRuntime::list_sandboxes`], orphan sweep) stays
-//! strict and fails while any backend cannot be listed.
+//! Cold start (one live sandbox per pod UID): the owner maps are only
+//! authoritative for a backend once it was fully inventoried (every sandbox
+//! *and* container listed) by this router. Until every backend was, a pod
+//! UID without a recorded owner is never observed through — nor created on
+//! — one backend alone: [`PodRuntime::pod_sandbox`] and
+//! [`PodRuntime::create_sandbox`] first inventory every backend not yet
+//! inventoried and fail (retried by the pod worker) while any of them
+//! cannot be listed. So a cold-started pod worker sees a live sandbox of
+//! its pod on any backend (and tears it down before creating one
+//! elsewhere) and can never create a second live sandbox for the UID.
+//!
+//! Availability: once inventoried, a pod worker observes its sandbox
+//! through [`PodRuntime::pod_sandbox`], which asks only the recorded owner
+//! (else the backend serving the requested handler), so an alternate that
+//! becomes unavailable later never stalls pods of the default runtime; node
+//! `RuntimeReady` ([`PodRuntime::runtime_ready`]) follows the default
+//! runtime only. The whole-node inventory ([`PodRuntime::list_sandboxes`],
+//! orphan sweep) stays strict and fails while any backend cannot be listed.
 
 use core::future::Future;
 use std::collections::HashMap;
@@ -64,6 +75,9 @@ pub struct RuntimeRouter<D, A> {
     pods: Mutex<HashMap<String, Backend>>,
     /// Container id → (owner, pod UID).
     containers: Mutex<HashMap<String, (Backend, String)>>,
+    /// Backends whose every sandbox / container was listed (and recorded)
+    /// by this router: for them, an unrecorded pod UID owns nothing.
+    inventoried: Mutex<Vec<Backend>>,
 }
 
 impl<D, A> core::fmt::Debug for RuntimeRouter<D, A> {
@@ -102,6 +116,7 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
             alternates: Vec::new(),
             pods: Mutex::new(HashMap::new()),
             containers: Mutex::new(HashMap::new()),
+            inventoried: Mutex::new(Vec::new()),
         }
     }
 
@@ -261,6 +276,72 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
         Ok(None)
     }
 
+    /// `true` once every backend was fully inventoried ([`Self::inventory`]).
+    #[must_use]
+    pub fn is_inventoried(&self) -> bool {
+        let done = lock(&self.inventoried);
+        self.all().all(|b| done.contains(&b))
+    }
+
+    /// Lists every sandbox and container of each backend not inventoried
+    /// yet and records their owners; from then on an unrecorded pod UID
+    /// owns nothing on that backend (every later sandbox is created through
+    /// this router, which records it first).
+    ///
+    /// # Errors
+    /// The first backend that cannot be listed (it stays un-inventoried;
+    /// the backends listed before it keep their inventory).
+    pub async fn inventory(&self) -> Result<()> {
+        for b in self.all() {
+            if lock(&self.inventoried).contains(&b) {
+                continue;
+            }
+            let sandboxes = self.list_sandboxes_of(b).await?;
+            let containers = self.list_containers_of(b, None).await?;
+            {
+                let mut pods = lock(&self.pods);
+                for s in &sandboxes {
+                    pods.entry(s.pod_uid.clone()).or_insert(b);
+                }
+                let mut ctrs = lock(&self.containers);
+                for c in &containers {
+                    pods.entry(c.pod_uid.clone()).or_insert(b);
+                    ctrs.entry(c.id.clone())
+                        .or_insert_with(|| (b, c.pod_uid.clone()));
+                }
+            }
+            let mut done = lock(&self.inventoried);
+            if !done.contains(&b) {
+                done.push(b);
+            }
+        }
+        Ok(())
+    }
+
+    /// The recorded owner of `pod_uid` — after inventorying every backend
+    /// first when none is recorded (cold start), so an unrecorded UID
+    /// really owns nothing anywhere.
+    ///
+    /// # Errors
+    /// [`Self::inventory`] failures (fail closed: the caller retries).
+    async fn settled_owner(&self, pod_uid: &str) -> Result<Option<Backend>> {
+        if let Some(b) = self.pod_backend(pod_uid) {
+            return Ok(Some(b));
+        }
+        if !self.is_inventoried() {
+            Box::pin(self.inventory()).await.map_err(|e| {
+                err(
+                    e.kind(),
+                    format!(
+                        "runtime router: cannot rule out a live sandbox of pod {pod_uid} on another runtime before the startup inventory completes: {}",
+                        e.detail()
+                    ),
+                )
+            })?;
+        }
+        Ok(self.pod_backend(pod_uid))
+    }
+
     /// Runs an idempotent teardown on the owner of `pod_uid`, or on every
     /// backend when none reports it (each treats `NotFound` as success).
     async fn on_pod_owner_or_all<F, Fut>(&self, pod_uid: &str, f: F) -> Result<()>
@@ -296,8 +377,10 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
             };
             // A pod never moves between runtimes while any state of it is
             // left in another one (its RuntimeClass changed only via
-            // delete + recreate, which is a new UID).
-            if let Some(prev) = self.pod_backend(&cfg.pod_uid) {
+            // delete + recreate, which is a new UID). Cold start: every
+            // backend is inventoried first, so a sandbox left on another
+            // backend is always found.
+            if let Some(prev) = self.settled_owner(&cfg.pod_uid).await? {
                 if prev != b {
                     return Err(err(
                         ErrorKind::Config,
@@ -463,7 +546,9 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
     /// Asks only the recorded owner of `pod_uid`, else the backend serving
     /// `runtime_handler` (else the default runtime for an unconfigured
     /// one): never every backend, so an unavailable alternate cannot stall
-    /// the pods of another runtime. The reported
+    /// the pods of another runtime once the startup inventory completed
+    /// (before that, an unrecorded pod first inventories every backend and
+    /// fails while one cannot be listed — see the module docs). The reported
     /// [`SandboxInfo::runtime_handler`] is the backend's own record, so a
     /// sandbox held by another backend than the requested one never
     /// matches ([`Self::runtime_handler_matches`]).
@@ -474,7 +559,8 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
     ) -> impl Future<Output = Result<Option<SandboxInfo>>> + Send {
         async move {
             let target = self
-                .pod_backend(pod_uid)
+                .settled_owner(pod_uid)
+                .await?
                 .or_else(|| self.resolve(runtime_handler))
                 .unwrap_or(Backend::Default);
             let found = match target {
@@ -877,6 +963,10 @@ mod tests {
             .expect("runc")
             .with_handler("kata", Arc::clone(&alt))
             .expect("kata");
+        // Startup inventory while every backend answers; afterwards an
+        // alternate going down never stalls native pods.
+        r.inventory().await.expect("inventory");
+        assert!(r.is_inventoried());
         alt.set_healthy(false);
         // Native pods create and reconcile while the alternate is down.
         r.create_sandbox(&sandbox("n", "")).await.expect("native");
@@ -919,8 +1009,65 @@ mod tests {
         assert!(fresh.runtime_handler_matches(&k.runtime_handler, "kata"));
         assert!(!fresh.runtime_handler_matches(&k.runtime_handler, ""));
         assert_eq!(fresh.pod_backend("k"), Some(Backend::Alternate(0)));
-        let n = fresh.pod_sandbox("n", "kata").await.expect("ok");
-        assert!(n.is_none(), "only the requested backend is asked");
+        // Cold start inventoried every backend: the native sandbox of `n`
+        // is reported (as the default handler), so it never matches `kata`.
+        let n = fresh
+            .pod_sandbox("n", "kata")
+            .await
+            .expect("ok")
+            .expect("n is found on its real owner");
+        assert!(!fresh.runtime_handler_matches(&n.runtime_handler, "kata"));
+        assert_eq!(fresh.pod_backend("n"), Some(Backend::Default));
         assert!(!fresh.runtime_handler_matches("", "unconfigured"));
+    }
+
+    /// Astra R2 P1-3: a cold-started router (empty owner cache) never lets
+    /// an uncached pod with a live sandbox on backend A create a second
+    /// sandbox on backend B — it fails closed while A cannot be listed and
+    /// otherwise reports A's sandbox (torn down by the worker) first.
+    #[tokio::test]
+    async fn cold_start_never_creates_a_second_live_sandbox() {
+        let def = Arc::new(FakeRuntime::default());
+        let alt = Arc::new(FakeRuntime::default());
+        alt.create_sandbox(&sandbox("p", "kata"))
+            .await
+            .expect("live sandbox on A");
+        let r: RuntimeRouter<FakeRuntime, FakeRuntime> = RuntimeRouter::new(Arc::clone(&def))
+            .with_handler("kata", Arc::clone(&alt))
+            .expect("kata");
+        let on_default = |uid: &str| def.sandbox_config(uid).is_some();
+
+        // A unreachable during the cold start: fail closed, nothing created.
+        alt.set_healthy(false);
+        assert!(r.pod_sandbox("p", "").await.is_err());
+        assert!(r.create_sandbox(&sandbox("p", "")).await.is_err());
+        assert!(!on_default("p"), "no second sandbox on B");
+        assert!(!r.is_inventoried());
+
+        // A reachable: its live sandbox is reported to the worker (and does
+        // not serve the requested default handler) and blocks creation on B.
+        alt.set_healthy(true);
+        let seen = r
+            .pod_sandbox("p", "")
+            .await
+            .expect("inventory")
+            .expect("A's sandbox");
+        assert!(seen.ready);
+        assert!(!r.runtime_handler_matches(&seen.runtime_handler, ""));
+        let e = r
+            .create_sandbox(&sandbox("p", ""))
+            .await
+            .expect_err("owned by A");
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(!on_default("p"));
+
+        // After the worker's teardown the pod is created on B; later
+        // outages of A no longer stall native pods.
+        r.remove_sandbox("p").await.expect("teardown");
+        r.create_sandbox(&sandbox("p", "")).await.expect("on B");
+        assert!(on_default("p"));
+        alt.set_healthy(false);
+        r.create_sandbox(&sandbox("q", "")).await.expect("native");
+        assert!(r.pod_sandbox("q", "").await.expect("ok").is_some());
     }
 }

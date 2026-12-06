@@ -420,13 +420,22 @@ impl CriClient {
 
     // ------------------------------------------------------------------ image
 
+    /// `ImageSpec` naming `image` for this endpoint's remote runtime
+    /// handler ([`CriEndpoint::remote_handler`], `ImageSpec.runtime_handler`):
+    /// a runtime with per-handler image stores (KEP-4216) resolves, pulls
+    /// and removes images of the handler the pods run on.
+    #[must_use]
+    pub fn image_spec(&self, image: &str) -> ImageSpec {
+        image_spec_for(image, self.endpoint.remote_handler())
+    }
+
     /// `ImageStatus`: `None` when the image is not present.
     ///
     /// # Errors
     /// See [`Self::unary`].
     pub async fn image_status(&self, image: &str) -> Result<Option<Image>, CriError> {
         let req = ImageStatusRequest {
-            image: Some(image_spec(image)),
+            image: Some(self.image_spec(image)),
             verbose: false,
         };
         let resp: ImageStatusResponse = self.call(image_service::IMAGE_STATUS, req).await?;
@@ -441,7 +450,7 @@ impl CriClient {
     pub async fn list_images(&self, filter: Option<&str>) -> Result<Vec<Image>, CriError> {
         let req = ListImagesRequest {
             filter: filter.map(|f| ImageFilter {
-                image: Some(image_spec(f)),
+                image: Some(self.image_spec(f)),
             }),
         };
         let resp: ListImagesResponse = self.call(image_service::LIST_IMAGES, req).await?;
@@ -455,13 +464,15 @@ impl CriClient {
     /// See [`Self::unary`].
     pub async fn remove_image(&self, image: &str) -> Result<(), CriError> {
         let req = RemoveImageRequest {
-            image: Some(image_spec(image)),
+            image: Some(self.image_spec(image)),
         };
         let _: RemoveImageResponse = self.call(image_service::REMOVE_IMAGE, req).await?;
         Ok(())
     }
 
     /// `PullImage` (bounded by [`CriTimeouts::pull`]): the image reference.
+    /// `auth` is sent as `PullImageRequest.auth` (never logged: its `Debug`
+    /// redacts every secret, and errors carry only the runtime's message).
     ///
     /// # Errors
     /// See [`Self::unary`].
@@ -472,7 +483,7 @@ impl CriClient {
         sandbox_config: Option<PodSandboxConfig>,
     ) -> Result<String, CriError> {
         let req = PullImageRequest {
-            image: Some(image_spec(image)),
+            image: Some(self.image_spec(image)),
             auth,
             sandbox_config,
         };
@@ -483,12 +494,19 @@ impl CriClient {
     }
 }
 
-/// `ImageSpec` naming `image`.
+/// `ImageSpec` naming `image` (the runtime's default handler).
 #[must_use]
 pub fn image_spec(image: &str) -> ImageSpec {
+    image_spec_for(image, "")
+}
+
+/// `ImageSpec` naming `image` for remote runtime handler `runtime_handler`.
+#[must_use]
+pub fn image_spec_for(image: &str, runtime_handler: &str) -> ImageSpec {
     ImageSpec {
         image: image.to_owned(),
         user_specified_image: image.to_owned(),
+        runtime_handler: runtime_handler.to_owned(),
         ..ImageSpec::default()
     }
 }

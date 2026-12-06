@@ -20,7 +20,8 @@ use rustkube_oci::{
 
 use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
-    ImageAccess, ImageRef, ImageService, NetworkAttachment, PodIps, PodNetwork, TeardownHold,
+    ImageAccess, ImageRef, ImageService, NetworkAttachment, PodIps, PodNetwork, RegistryAuth,
+    TeardownHold,
 };
 
 /// `IP/prefix` → `IP`.
@@ -1325,6 +1326,34 @@ pub fn oci_credential_ids(
     outcome_credential_ids(&PullAuthOutcome::from_selected(selected))
 }
 
+/// The credential a pull of `image` presents (the same selection as
+/// [`oci_credential_ids`]: most specific scope across the node credentials
+/// `node_auth` and the pod's `pull_secrets`, a pod Secret winning an exact
+/// tie), as a CRI-style [`RegistryAuth`]. `None` = anonymous.
+///
+/// `server_address` stays empty like upstream's keyring credentials (the
+/// runtime applies it to the image's own registry).
+#[must_use]
+pub fn oci_registry_auth(
+    node_auth: &AuthStore,
+    image: &str,
+    pull_secrets: &[Vec<u8>],
+) -> Option<RegistryAuth> {
+    let reference = ImageReference::parse(image).ok()?;
+    let cfg = RegistryConfig {
+        auth: node_auth.clone(),
+        pod_auth: merged_pull_auth(pull_secrets),
+        ..RegistryConfig::default()
+    };
+    let (creds, _source) = cfg.select_credentials(reference.registry(), reference.repository())?;
+    Some(RegistryAuth {
+        username: creds.username.clone(),
+        password: creds.password.clone(),
+        identity_token: creds.identity_token.clone().unwrap_or_default(),
+        ..RegistryAuth::default()
+    })
+}
+
 impl ImageService for OciImageService {
     async fn image_status(&self, image: &str) -> Result<Option<ImageRef>> {
         let cached = self
@@ -1407,6 +1436,10 @@ impl ImageService for OciImageService {
 
     fn credential_ids(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Vec<String> {
         oci_credential_ids(&self.base_config.auth, image, pull_secrets)
+    }
+
+    fn registry_auth(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Option<RegistryAuth> {
+        oci_registry_auth(&self.base_config.auth, image, pull_secrets)
     }
 }
 
@@ -2356,6 +2389,27 @@ exit 0
             oci_credential_ids(&none, "registry.local/app:1", &[rotated]),
             ids
         );
+    }
+
+    #[test]
+    fn registry_auth_is_the_selected_credential_and_redacted() {
+        let none = AuthStore::new();
+        let secret =
+            br#"{"auths":{"registry.local":{"username":"u","password":"s3cret"}}}"#.to_vec();
+        let other = br#"{"auths":{"ghcr.io":{"username":"x","password":"y"}}}"#.to_vec();
+        let auth = oci_registry_auth(&none, "registry.local/app:1", &[other.clone(), secret])
+            .expect("matching Secret");
+        assert_eq!(
+            (auth.username.as_str(), auth.password.as_str()),
+            ("u", "s3cret")
+        );
+        let shown = format!("{auth:?}");
+        assert!(
+            !shown.contains("s3cret") && shown.contains("<redacted>"),
+            "{shown}"
+        );
+        assert!(oci_registry_auth(&none, "registry.local/app:1", &[other]).is_none());
+        assert!(oci_registry_auth(&none, "registry.local/app:1", &[]).is_none());
     }
 
     #[test]

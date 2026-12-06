@@ -49,8 +49,8 @@ use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, ImageAccess,
     ImageRef, ImageService, LeakedRootfsInventory, NetworkAttachment, PodIps, PodNetwork,
-    PodRuntime, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo, TeardownHold, fnv1a64,
-    parse_attempt,
+    PodRuntime, RegistryAuth, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo,
+    TeardownHold, fnv1a64, parse_attempt,
 };
 use crate::volumes::{PodVolumes, VolumeManager, VolumePlan};
 
@@ -1082,6 +1082,9 @@ pub struct ContainerScript {
     pub sigterm_exit_code: i32,
     /// `create_container` fails.
     pub fail_create: bool,
+    /// `create_container` fails with this error kind (e.g. a CRI backend's
+    /// [`ErrorKind::ImageNeverPull`] from its own image check).
+    pub create_error: Option<ErrorKind>,
     /// `exec` handler (default: exit 0 immediately).
     pub exec: Option<ExecHandler>,
 }
@@ -1094,6 +1097,7 @@ impl Default for ContainerScript {
             sigterm_exit_after: Some(Duration::ZERO),
             sigterm_exit_code: 143,
             fail_create: false,
+            create_error: None,
             exec: None,
         }
     }
@@ -1106,6 +1110,7 @@ impl core::fmt::Debug for ContainerScript {
             .field("exit_codes", &self.exit_codes)
             .field("sigterm_exit_after", &self.sigterm_exit_after)
             .field("fail_create", &self.fail_create)
+            .field("create_error", &self.create_error)
             .finish_non_exhaustive()
     }
 }
@@ -1751,7 +1756,12 @@ impl PodRuntime for FakeRuntime {
         let mut st = lock(&self.inner.state);
         RtInner::op(&mut st, format!("create {}#{}", cfg.name, cfg.attempt));
         let script = st.scripts.get(&cfg.name).cloned().unwrap_or_default();
-        let out = if script.fail_create {
+        let out = if let Some(kind) = script.create_error {
+            Err(err(
+                kind,
+                format!("injected {kind:?} create failure for {:?}", cfg.name),
+            ))
+        } else if script.fail_create {
             Err(rt_err(format!(
                 "injected create failure for {:?}",
                 cfg.name
@@ -2194,6 +2204,16 @@ impl ImageService for FakeImages {
             .last()
             .map(|s| vec![Self::credential_id(s)])
             .unwrap_or_default()
+    }
+
+    /// The effective (last) Secret as the credential: username
+    /// [`Self::credential_id`] of it, password the Secret payload.
+    fn registry_auth(&self, _image: &str, pull_secrets: &[Vec<u8>]) -> Option<RegistryAuth> {
+        pull_secrets.last().map(|s| RegistryAuth {
+            username: Self::credential_id(s),
+            password: String::from_utf8_lossy(s).into_owned(),
+            ..RegistryAuth::default()
+        })
     }
 
     fn pull_image(

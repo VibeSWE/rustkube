@@ -2,17 +2,21 @@
 //! (`SandboxConfig::runtime_handler`) and runtime-owned pod networking
 //! (`PodRuntime::sandbox_ips`, e.g. a CRI runtime running CNI itself).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
 use rk_api_node::RuntimeClass;
-use rk_kubelet::fake::{FakeApiServer, FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+use rk_kubelet::error::ErrorKind;
+use rk_kubelet::fake::{
+    ContainerScript, FakeApiServer, FakeImages, FakeNetwork, FakeRuntime, FakeVolumes,
+};
 use rk_kubelet::router::RuntimeRouter;
 use rk_kubelet::runtime::ContainerInfo;
 use rk_kubelet::{Deps, Kubelet, KubeletEnv, SharedClock, TokioClock};
 
-use crate::harness::{Harness, NS, base_wall, config, container, pod, wait_until};
+use crate::harness::{Harness, NS, base_wall, config, container, pod, wait_until, waiting_reason};
 
 fn runtime_class(name: &str, handler: &str) -> RuntimeClass {
     let mut rc = RuntimeClass {
@@ -252,6 +256,11 @@ impl KubeletEnv for RouterEnv {
     type Network = FakeNetwork;
 }
 
+/// Native pods keep running and reconciling once an alternate runtime goes
+/// down after the router's startup inventory; while an alternate is
+/// unreachable during the cold start (Astra R2 P1-3), an uncached pod waits
+/// (fail closed: a live sandbox of it there cannot be ruled out) and runs
+/// as soon as the alternate answers.
 #[tokio::test(start_paused = true)]
 async fn native_pods_run_and_reconcile_while_an_alternate_runtime_is_down() {
     let clock: SharedClock = Arc::new(TokioClock::new(base_wall()));
@@ -282,20 +291,211 @@ async fn native_pods_run_and_reconcile_while_an_alternate_runtime_is_down() {
         .expect("pod")
         .metadata
         .uid;
-    wait_until("native pod running", Duration::from_secs(10), || {
+    // Cold start with the alternate down: no sandbox anywhere yet.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_ne!(phase("native"), "Running");
+    assert_eq!(native.sandbox_ready(&uid), None, "fail closed");
+    alt.set_healthy(true);
+    wait_until("native pod running", Duration::from_secs(60), || {
         phase("native") == "Running"
     })
     .await;
-    // Periodic resyncs keep reconciling it against its own backend only.
+    // The alternate goes down after the inventory: native pods are created
+    // and reconciled against their own backend only.
+    alt.set_healthy(false);
+    let uid2 = api
+        .create(&pod("native-2", vec![container("app")]))
+        .expect("pod")
+        .metadata
+        .uid;
+    wait_until("second native pod running", Duration::from_secs(10), || {
+        phase("native-2") == "Running"
+    })
+    .await;
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert_eq!(phase("native"), "Running");
-    let creates = native
-        .ops()
-        .into_iter()
-        .filter(|o| o.op == format!("create_sandbox {uid}"))
-        .count();
-    assert_eq!(creates, 1, "never torn down / re-created");
-    assert_eq!(native.sandbox_ready(&uid), Some(true));
+    assert_eq!(phase("native-2"), "Running");
+    for u in [&uid, &uid2] {
+        let creates = native
+            .ops()
+            .into_iter()
+            .filter(|o| o.op == format!("create_sandbox {u}"))
+            .count();
+        assert_eq!(creates, 1, "never torn down / re-created");
+        assert_eq!(native.sandbox_ready(u), Some(true));
+    }
     assert!(alt.sandbox_uids().is_empty());
     kubelet.shutdown().await;
+}
+
+// ------------------------------------------- CRI backend, Astra R2 (kubelet)
+
+/// P1-2: `hostUsers: false` reaches the sandbox request as a required user
+/// namespace (a backend without a valid mapping must refuse it).
+#[tokio::test(start_paused = true)]
+async fn host_users_false_requires_a_user_namespace_in_the_sandbox_config() {
+    let h = Harness::start().await;
+    let mut p = pod("userns", vec![container("app")]);
+    p.spec.host_users = Some(false);
+    let uid = h.create_pod(&p).metadata.uid;
+    let plain = h
+        .create_pod(&pod("hostusers", vec![container("app")]))
+        .metadata
+        .uid;
+    wait_until("sandboxes", Duration::from_secs(10), || {
+        h.rt.sandbox_config(&uid).is_some() && h.rt.sandbox_config(&plain).is_some()
+    })
+    .await;
+    let cfg = h.rt.sandbox_config(&uid).expect("userns sandbox");
+    assert!(cfg.user_namespace_required);
+    assert!(
+        cfg.user_namespace.is_none(),
+        "the kubelet allocates no ranges"
+    );
+    assert!(
+        !h.rt
+            .sandbox_config(&plain)
+            .expect("plain")
+            .user_namespace_required
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// P1-8: the pod's effective pull Secret reaches the container request as
+/// the registry credential (a CRI backend pulls with it), redacted in
+/// `Debug`; a pod without Secrets carries none.
+#[tokio::test(start_paused = true)]
+async fn pull_secret_credentials_reach_the_container_request_redacted() {
+    let h = Harness::start().await;
+    let image = "registry.local/private-cri:1.0";
+    h.images.make_private(image, b"s3cret-payload");
+    let mut s = v1::Secret::default();
+    s.metadata.name = "regcred".to_owned();
+    s.metadata.namespace = NS.to_owned();
+    s.type_ = "kubernetes.io/dockerconfigjson".to_owned();
+    s.data = Some(BTreeMap::from([(
+        ".dockerconfigjson".to_owned(),
+        Some(b"s3cret-payload".to_vec()),
+    )]));
+    h.api.create(&s).expect("secret");
+    let app = v1::Container {
+        image: image.to_owned(),
+        image_pull_policy: "Always".to_owned(),
+        ..container("app")
+    };
+    let mut p = pod("authed", vec![app]);
+    p.spec.image_pull_secrets = vec![v1::LocalObjectReference {
+        name: "regcred".to_owned(),
+    }];
+    let uid = h.create_pod(&p).metadata.uid;
+    let anon = h
+        .create_pod(&pod("anon", vec![container("app")]))
+        .metadata
+        .uid;
+    wait_until("both running", Duration::from_secs(30), || {
+        running(&h, "authed") && running(&h, "anon")
+    })
+    .await;
+    let id = h
+        .containers_named(&uid, "app")
+        .first()
+        .map(|c| c.id.clone())
+        .expect("app");
+    let auth =
+        h.rt.container_config(&id)
+            .and_then(|c| c.pull_auth)
+            .expect("pull auth");
+    assert_eq!(auth.username, FakeImages::credential_id(b"s3cret-payload"));
+    assert_eq!(auth.password, "s3cret-payload");
+    let shown = format!("{auth:?}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
+    let anon_id = h
+        .containers_named(&anon, "app")
+        .first()
+        .map(|c| c.id.clone())
+        .expect("anon");
+    assert!(
+        h.rt.container_config(&anon_id)
+            .and_then(|c| c.pull_auth)
+            .is_none()
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// P2-1: a backend refusing `imagePullPolicy: Never` at create time (its
+/// own image store lacks / mismatches the image) surfaces upstream's
+/// `ErrImageNeverPull`, not `CreateContainerError`.
+#[tokio::test(start_paused = true)]
+async fn backend_never_pull_refusal_is_err_image_never_pull() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "app",
+        ContainerScript {
+            create_error: Some(ErrorKind::ImageNeverPull),
+            ..ContainerScript::default()
+        },
+    );
+    let app = v1::Container {
+        image_pull_policy: "Never".to_owned(),
+        ..container("app")
+    };
+    h.images.preload(&app.image);
+    h.create_pod(&pod("never", vec![app]));
+    wait_until("ErrImageNeverPull", Duration::from_secs(10), || {
+        h.pod("never")
+            .is_some_and(|p| waiting_reason(&p, "app").as_deref() == Some("ErrImageNeverPull"))
+    })
+    .await;
+    assert!(h.has_event("ErrImageNeverPull", "ImageNeverPull"));
+    assert!(
+        !h.has_event("Failed", "injected"),
+        "no CreateContainerError event"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// P2-2: a graceful delete stops an `Unknown` (CRI `CONTAINER_UNKNOWN`)
+/// container in kill order, before the pod network is torn down.
+#[tokio::test(start_paused = true)]
+async fn graceful_delete_stops_unknown_containers_before_network_teardown() {
+    let h = Harness::start().await;
+    h.net.log_ops_to(Arc::clone(&h.rt));
+    let uid = h
+        .create_pod(&pod("unk", vec![container("app")]))
+        .metadata
+        .uid;
+    wait_until("running", Duration::from_secs(10), || running(&h, "unk")).await;
+    let id = h
+        .containers_named(&uid, "app")
+        .first()
+        .map(|c| c.id.clone())
+        .expect("app");
+    // No await in between: the kill path (not a periodic sync) must stop it.
+    h.rt.set_unknown(&id);
+    h.api.delete::<v1::Pod>(NS, "unk", Some(5)).expect("delete");
+    let from = h.rt.op_names().len();
+    let del = format!("cni_del {uid}");
+    let after = |prefix: &str| {
+        h.rt.op_names()
+            .iter()
+            .skip(from)
+            .position(|o| o.starts_with(prefix))
+    };
+    wait_until("unknown container stopped", Duration::from_secs(30), || {
+        after("stop_unknown app#0").is_some()
+    })
+    .await;
+    h.rt.resolve_unknown(&id, 137);
+    wait_until("network torn down", Duration::from_secs(60), || {
+        after(&del).is_some()
+    })
+    .await;
+    let (stop, cni) = (after("stop_unknown app#0"), after(&del));
+    assert!(
+        stop.zip(cni).is_some_and(|(s, d)| s < d),
+        "Unknown container stopped before CNI DEL: {:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
 }

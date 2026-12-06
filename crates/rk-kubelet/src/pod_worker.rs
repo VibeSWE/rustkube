@@ -53,8 +53,8 @@ use crate::lifecycle::{
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
     ContainerConfig, ContainerInfo, ContainerRunState, ImageRef, ImageService, Mount,
-    NetworkAttachment, PodNetwork, PodRuntime, SandboxConfig, SandboxInfo, TeardownHold,
-    VolumeHandle, container_id,
+    NetworkAttachment, PodNetwork, PodRuntime, RegistryAuth, SandboxConfig, SandboxInfo,
+    TeardownHold, VolumeHandle, container_id,
 };
 use crate::status::{
     ContainerView, PodStatusInput, compute_pod_status, is_sidecar, is_terminal_phase,
@@ -240,8 +240,10 @@ enum Outcome {
 
 /// Result of [`Worker::ensure_image`].
 enum ImageOutcome {
-    /// Image available to this pod.
-    Ready(ImageRef),
+    /// Image available to this pod, with the registry credential the pull
+    /// authenticates with ([`ContainerConfig::pull_auth`]).
+    /// Boxed: a credential makes it far larger than the other variants.
+    Ready(Box<(ImageRef, Option<RegistryAuth>)>),
     /// Waiting `(reason, message)` (`ErrImagePull`, `ImagePullBackOff`, …).
     Waiting(String, String),
     /// The pod was deleted / became terminal meanwhile: abort startup.
@@ -1012,6 +1014,11 @@ impl<E: KubeletEnv> Worker<E> {
                 share_pid: pod.spec.share_process_namespace.unwrap_or(false),
                 runtime_handler,
                 privileged: has_privileged_container(&pod),
+                // This kubelet allocates no user-namespace ID ranges: a
+                // `hostUsers: false` pod is refused by every backend that
+                // cannot provide one (fail closed), never run as host root.
+                user_namespace_required: pod.spec.host_users == Some(false),
+                user_namespace: None,
             };
             self.st.sandbox_attempted = true;
             let created = match rt.create_sandbox(&cfg).await {
@@ -1532,7 +1539,8 @@ impl<E: KubeletEnv> Worker<E> {
                 let msg = format!("Container image \"{image}\" already present on machine");
                 self.record(fp, EventType::Normal, reason::PULLED, &msg)
                     .await;
-                return Ok(ImageOutcome::Ready(img.clone()));
+                let auth = images.registry_auth(image, &secrets);
+                return Ok(ImageOutcome::Ready(Box::new((img.clone(), auth))));
             }
             ("Never", Some(_)) => {
                 let msg = format!(
@@ -1580,7 +1588,8 @@ impl<E: KubeletEnv> Worker<E> {
                 );
                 self.record(fp, EventType::Normal, reason::PULLED, &msg)
                     .await;
-                Ok(ImageOutcome::Ready(img))
+                let auth = images.registry_auth(image, &secrets);
+                Ok(ImageOutcome::Ready(Box::new((img, auth))))
             }
             Err(e) => {
                 let now = Instant::now();
@@ -1607,6 +1616,7 @@ impl<E: KubeletEnv> Worker<E> {
         c: &v1::Container,
         attempt: u32,
         image: &ImageRef,
+        pull_auth: Option<RegistryAuth>,
         sources: &VolumeSources,
     ) -> Result<ContainerConfig> {
         let pod = &self.pod;
@@ -1650,6 +1660,7 @@ impl<E: KubeletEnv> Worker<E> {
             id: container_id(&self.uid, &c.name, attempt),
             image: image.clone(),
             image_pull_policy: pull_policy(c).to_owned(),
+            pull_auth,
             argv,
             working_dir: if c.working_dir.is_empty() {
                 image.working_dir.clone()
@@ -1680,8 +1691,8 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(false);
         }
         let fp = field_path(c, init);
-        let image = match Box::pin(self.ensure_image(c, &fp)).await? {
-            ImageOutcome::Ready(i) => i,
+        let (image, pull_auth) = match Box::pin(self.ensure_image(c, &fp)).await? {
+            ImageOutcome::Ready(ready) => *ready,
             ImageOutcome::Waiting(why, msg) => {
                 self.set_waiting(c, &why, msg);
                 return Ok(false);
@@ -1699,7 +1710,7 @@ impl<E: KubeletEnv> Worker<E> {
         if self.aborted() {
             return Ok(false);
         }
-        let cfg = match self.build_config(c, attempt, &image, &sources) {
+        let cfg = match self.build_config(c, attempt, &image, pull_auth, &sources) {
             Ok(cfg) => cfg,
             Err(e) => {
                 let msg = e.detail().to_owned();
@@ -1719,14 +1730,24 @@ impl<E: KubeletEnv> Worker<E> {
         let rt = Arc::clone(&self.sh.deps.runtime);
         if let Err(e) = rt.create_container(&cfg).await {
             let msg = e.detail().to_owned();
-            self.record(
-                &fp,
-                EventType::Warning,
-                reason::FAILED,
-                &format!("Error: {msg}"),
-            )
-            .await;
-            self.set_waiting(c, "CreateContainerError", msg);
+            // A runtime with its own image store enforcing
+            // `imagePullPolicy: Never` (absent or mismatched local image)
+            // reports upstream's `ErrImageNeverPull`, not a create error.
+            let why = if e.kind() == ErrorKind::ImageNeverPull {
+                self.record(&fp, EventType::Warning, "ErrImageNeverPull", &msg)
+                    .await;
+                "ErrImageNeverPull"
+            } else {
+                self.record(
+                    &fp,
+                    EventType::Warning,
+                    reason::FAILED,
+                    &format!("Error: {msg}"),
+                )
+                .await;
+                "CreateContainerError"
+            };
+            self.set_waiting(c, why, msg);
             return Ok(false);
         }
         self.record(
@@ -2134,7 +2155,8 @@ async fn kill_container<E: KubeletEnv>(
         .record(&target, EventType::Normal, reason::KILLING, message)
         .await;
     let rt = &sh.deps.runtime;
-    if let Some((c, _)) = spec.filter(|_| hooks) {
+    // `preStop` needs a running container (never exec'd into an `Unknown` one).
+    if let Some((c, _)) = spec.filter(|_| hooks && info.is_running()) {
         if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.pre_stop.as_deref()) {
             let budget = deadline.saturating_duration_since(Instant::now());
             if !budget.is_zero() {
@@ -2220,9 +2242,11 @@ async fn kill_pod<E: KubeletEnv>(
         .filter(|c| is_sidecar(c))
         .map(|c| c.name.as_str())
         .collect();
+    // `Unknown` (CRI `CONTAINER_UNKNOWN`) may still run: it is stopped in
+    // the same order, before the caller releases the pod network.
     let (mut sidecars, others): (Vec<ContainerInfo>, Vec<ContainerInfo>) = list
         .into_iter()
-        .filter(ContainerInfo::is_running)
+        .filter(ContainerInfo::may_be_running)
         .partition(|c| sidecar_order.contains(&c.name.as_str()));
     let mut ok = true;
     let mut set = JoinSet::new();

@@ -97,6 +97,29 @@ pub enum NamespaceMode {
     Target = 3,
 }
 
+/// `IDMapping` (one contiguous user-namespace ID range).
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct IdMapping {
+    #[prost(uint32, tag = "1")]
+    pub host_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub container_id: u32,
+    #[prost(uint32, tag = "3")]
+    pub length: u32,
+}
+
+/// `UserNamespace` (`mode = POD` with `uids` / `gids` for a pod user
+/// namespace, `NODE` = the host user namespace).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct UserNamespace {
+    #[prost(enumeration = "NamespaceMode", tag = "1")]
+    pub mode: i32,
+    #[prost(message, repeated, tag = "2")]
+    pub uids: Vec<IdMapping>,
+    #[prost(message, repeated, tag = "3")]
+    pub gids: Vec<IdMapping>,
+}
+
 /// `NamespaceOption`.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct NamespaceOption {
@@ -108,6 +131,9 @@ pub struct NamespaceOption {
     pub ipc: i32,
     #[prost(string, tag = "4")]
     pub target_id: String,
+    /// The pod user namespace (unset = the runtime's default, the host's).
+    #[prost(message, optional, tag = "5")]
+    pub userns_options: Option<UserNamespace>,
 }
 
 /// `Int64Value`.
@@ -1001,6 +1027,74 @@ mod tests {
         let rm = RemoveImageRequest { image: Some(spec) };
         assert_eq!(round_trip(&rm), [0x0a, 0x03, 0x0a, 0x01, b'a']);
         assert!(round_trip(&RemoveImageResponse {}).is_empty());
+    }
+
+    #[test]
+    fn userns_options_image_handler_and_auth_match_upstream_tags() {
+        let ns = NamespaceOption {
+            userns_options: Some(UserNamespace {
+                mode: NamespaceMode::Pod as i32,
+                uids: vec![IdMapping {
+                    host_id: 1,
+                    container_id: 2,
+                    length: 3,
+                }],
+                gids: vec![IdMapping {
+                    host_id: 4,
+                    container_id: 0,
+                    length: 5,
+                }],
+            }),
+            ..NamespaceOption::default()
+        };
+        // userns_options = 5 (len 14): mode POD (0) is the default and
+        // omitted; uids = 2 (len 6: host_id = 1, container_id = 2,
+        // length = 3); gids = 3 (len 4: container_id 0 omitted).
+        assert_eq!(
+            round_trip(&ns),
+            [
+                0x2a, 0x0e, 0x12, 0x06, 0x08, 0x01, 0x10, 0x02, 0x18, 0x03, 0x1a, 0x04, 0x08, 0x04,
+                0x18, 0x05
+            ]
+        );
+        let node = UserNamespace {
+            mode: NamespaceMode::Node as i32,
+            ..UserNamespace::default()
+        };
+        assert_eq!(round_trip(&node), [0x08, 0x02]);
+        // ImageSpec.runtime_handler = 19 (two-byte key 0x9a 0x01).
+        let spec = ImageSpec {
+            runtime_handler: "kata".to_owned(),
+            ..ImageSpec::default()
+        };
+        assert_eq!(
+            round_trip(&spec),
+            [0x9a, 0x01, 0x04, b'k', b'a', b't', b'a']
+        );
+        // PullImageRequest.auth = 2: username = 1, password = 2,
+        // identity_token = 5, registry_token = 6; Debug redacts.
+        let pull = PullImageRequest {
+            auth: Some(AuthConfig {
+                username: "u".to_owned(),
+                password: "p".to_owned(),
+                auth: String::new(),
+                server_address: String::new(),
+                identity_token: "i".to_owned(),
+                registry_token: "r".to_owned(),
+            }),
+            ..PullImageRequest::default()
+        };
+        assert_eq!(
+            round_trip(&pull),
+            [
+                0x12, 0x0c, 0x0a, 0x01, b'u', 0x12, 0x01, b'p', 0x2a, 0x01, b'i', 0x32, 0x01, b'r'
+            ]
+        );
+        let shown = format!("{pull:?}");
+        assert!(
+            !shown.contains("\"p\"") && shown.contains("<redacted>"),
+            "{shown}"
+        );
     }
 
     #[test]
