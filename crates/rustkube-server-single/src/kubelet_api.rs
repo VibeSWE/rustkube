@@ -1,5 +1,7 @@
 //! The node's kubelet HTTPS endpoint and the API server's way to it, as far as
-//! this server serves them: **container logs** (`kubectl logs [-f]`).
+//! this server serves them: **container logs** (`kubectl logs [-f]`),
+//! **port-forwarding** (`kubectl port-forward`, `pods/portforward`) and the
+//! **proxy** subresources (`pods/proxy`, `services/proxy`, `nodes/proxy`).
 //!
 //! ```text
 //!  kubectl ── GET /api/v1/namespaces/{ns}/pods/{pod}/log ──► HTTPS API (crate::https)
@@ -14,15 +16,41 @@
 //!      NodeLogBackend: kubelet Pod UID + PodStatus containerID + runtime sandbox/attempt
 //!          ─► <data-dir>/logs/…/<attempt>.log
 //!      rk_kubelet_streaming::logs::LogFollower (tail, follow, rotation, log-drain end)
+//!
+//!  kubectl ── POST|GET-upgrade /api/v1/namespaces/{ns}/pods/{pod}/portforward ──► HTTPS API
+//!      authn (cluster chain) ─► `create pods/portforward` (+ `get` for the WebSocket
+//!      upgrade, upstream `AuthorizePodWebsocketUpgradeCreatePermission`), CONNECT admission
+//!      rk_apiserver::NodeProxy: as above; WebSocket `v2.portforward.k8s.io` and
+//!          │  `SPDY/3.1+portforward.k8s.io` clients are bridged onto one SPDY/3.1 session
+//!          │  (the Node does not declare `ExtendWebSocketsToKubelet`)
+//!          ▼
+//!  rk_kubelet_streaming::KubeletServer  POST|GET-upgrade /portForward/{ns}/{pod}
+//!      authn as above ─► `create|get nodes/proxy` on this node
+//!      NodeLogBackend::dial: kubelet Pod UID ─► runtime sandbox ─► pinned netns
+//!          ─► 127.0.0.1:<port> inside it
+//!
+//!  kubectl get --raw /api/v1/namespaces/{ns}/{pods|services}/{[scheme:]name[:port]}/proxy/…
+//!      `<method verb> pods|services/proxy` ─► pod IP / ready EndpointSlice endpoint
+//!      (global-unicast only, `hostNetwork` pods refused, caller credentials stripped)
+//!  kubectl get --raw /api/v1/nodes/{[scheme:]name[:port]}/proxy/…
+//!      `<method verb> nodes/proxy` ─► this endpoint (kubelet port, mTLS as above)
 //! ```
 //!
-//! * **One subresource.** Only `pods/log` is routed to the node proxy and only
-//!   `pods/log` is added to discovery
-//!   ([`rk_apiserver::catalog::ApiCatalog::set_connect_subresource`]). The kubelet
-//!   endpoint answers `/exec`, `/attach` and `/portForward` with an error
-//!   ([`NodeLogBackend`] has no process or network access to containers), and
-//!   the API server does not route `pods/exec|attach|portforward|proxy`,
-//!   `services/proxy` or `nodes/proxy` (they stay `404`, and unlisted).
+//! * **What is served** ([`SERVED_CONNECT`]): exactly `pods/log`,
+//!   `pods/portforward` and `pods|services|nodes/proxy` are routed to the node
+//!   proxy ([`routes`]) and added to discovery
+//!   ([`rk_apiserver::catalog::ApiCatalog::set_connect_subresource`]; upstream
+//!   verbs `pods/log` `[get]`, `pods/portforward` `[create get]`,
+//!   `*/proxy` `[create delete get patch update]`). The kubelet endpoint
+//!   answers `/exec` and `/attach` with an error ([`NodeLogBackend`] has no
+//!   process access to containers), and the API server does not route
+//!   `pods/exec|attach` (they stay `404`, and unlisted).
+//! * **Port-forward targets** are the kubelet's current Pod (by name, and by
+//!   UID when the kubelet path names one, like upstream
+//!   `pkg/kubelet/server/server.go` `getPortForward`), its sandbox in the
+//!   runtime, and that sandbox's pinned network namespace: the connection is
+//!   made to `127.0.0.1:<port>` *inside* it, like upstream's CRI streaming
+//!   server. Nothing outside the pod's namespace is dialed.
 //! * **Bound to the kubelet's Pod UID and status containerID.** A log request
 //!   first resolves the kubelet's current Pod UID and `PodStatus` (matching
 //!   upstream `pkg/kubelet/kubelet_pods.go:1559-1659`), selects the exact
@@ -52,8 +80,10 @@ use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
+use rk_apiserver::node_proxy::ProxyKind;
 use rk_apiserver::{
     Authenticator, Authorizer, AuthzAttributes, Credentials as ApiCredentials, Decision,
     KubeletClientConfig, NodeProxy, NodeProxyConfig,
@@ -85,8 +115,30 @@ use crate::pki::ClusterPki;
 /// (upstream's own default order starts with it and fails the same way).
 const KUBELET_ADDRESS_TYPES: [&str; 3] = ["InternalIP", "ExternalIP", "Hostname"];
 
-/// The connect subresource this server proxies to the node: `pods/log`.
-pub(crate) const SERVED_CONNECT: (&str, &str) = ("pods", "log");
+/// Bound on connecting to a pod port inside its network namespace.
+const NETNS_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The connect subresources this server routes to the node proxy and lists
+/// in discovery (`resource`, `subresource`).
+pub(crate) const SERVED_CONNECT: [(&str, &str); 5] = [
+    ("pods", "log"),
+    ("pods", "portforward"),
+    ("pods", "proxy"),
+    ("services", "proxy"),
+    ("nodes", "proxy"),
+];
+
+/// Whether a parsed connect route is one of [`SERVED_CONNECT`].
+pub(crate) const fn routes(kind: ProxyKind) -> bool {
+    matches!(
+        kind,
+        ProxyKind::PodLog
+            | ProxyKind::PodPortForward
+            | ProxyKind::PodProxy
+            | ProxyKind::ServiceProxy
+            | ProxyKind::NodeProxy
+    )
+}
 
 /// Reserves the kubelet endpoint's socket (`--node-ip`:`--kubelet-port`)
 /// without accepting on it, so the bound port can be published with the Node.
@@ -399,7 +451,8 @@ fn parse_followed_attempt<'a>(
 
 /// [`StreamingBackend`] of the in-process kubelet: container logs under the
 /// kubelet's log root, resolved asynchronously from the kubelet's Pod/status
-/// view and the runtime's container records.
+/// view and the runtime's container records, and port-forward connections
+/// made inside the pod sandbox's network namespace.
 struct NodeLogBackend<R> {
     runtime: Arc<R>,
     /// Kubelet's current Pods and cached `PodStatus`es.
@@ -558,6 +611,36 @@ const fn attempt_state_from_container(c: &rk_kubelet::runtime::ContainerInfo) ->
     }
 }
 
+impl<R: PodRuntime> NodeLogBackend<R> {
+    /// The pinned network namespace of `pod`'s sandbox. The pod is the
+    /// kubelet's current one by name (upstream `getPortForward`: `pod does not
+    /// exist`), it must carry the UID the kubelet path names, if any (`pod not
+    /// found`), and its sandbox must be ready in the runtime.
+    async fn sandbox_netns(&self, pod: &PodRef) -> Result<PathBuf, BackendError> {
+        let Some((current, _status)) = self.pods.pod_and_status(&pod.namespace, &pod.name) else {
+            return Err(BackendError::not_found("pod does not exist"));
+        };
+        let uid = current.metadata.uid.clone();
+        if uid.is_empty() || pod.uid.as_ref().is_some_and(|u| *u != uid) {
+            return Err(BackendError::not_found("pod not found"));
+        }
+        let ready = self
+            .runtime
+            .list_sandboxes()
+            .await
+            .map_err(runtime_unavailable)?
+            .into_iter()
+            .any(|s| s.ready && s.pod_uid == uid);
+        if !ready {
+            return Err(BackendError::not_found(format!(
+                "pod {}/{} ({uid}) has no running sandbox on this node",
+                pod.namespace, pod.name
+            )));
+        }
+        Ok(self.runtime.sandbox_netns(&uid))
+    }
+}
+
 /// A failed runtime call is not "the container is gone": a follow must not end
 /// on it (`StreamingBackend::resolve_log_status` treats only `NotFound` as gone).
 #[cold]
@@ -594,10 +677,17 @@ impl<R: PodRuntime> StreamingBackend for NodeLogBackend<R> {
 
     fn dial<'a>(
         &'a self,
-        _pod: &'a PodRef,
-        _port: u16,
+        pod: &'a PodRef,
+        port: u16,
     ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
-        Box::pin(async { Err(not_served("port-forward")) })
+        Box::pin(async move {
+            let netns = self.sandbox_netns(pod).await?;
+            tokio::task::spawn_blocking(move || {
+                rk_kubelet_streaming::scm::dial_in_netns(&netns, port, NETNS_DIAL_TIMEOUT)
+            })
+            .await
+            .map_err(|_join| BackendError::internal("netns dial task failed"))?
+        })
     }
 
     fn log_target(
@@ -1374,5 +1464,26 @@ mod tests {
                 .kind(),
             ErrorKind::BadRequest
         );
+    }
+
+    #[test]
+    fn routes_exactly_the_served_connect_subresources() {
+        for kind in [
+            ProxyKind::PodLog,
+            ProxyKind::PodExec,
+            ProxyKind::PodAttach,
+            ProxyKind::PodPortForward,
+            ProxyKind::PodProxy,
+            ProxyKind::ServiceProxy,
+            ProxyKind::NodeProxy,
+        ] {
+            let pair = (kind.resource(), kind.subresource());
+            assert_eq!(routes(kind), SERVED_CONNECT.contains(&pair), "{pair:?}");
+        }
+        for (r, s) in SERVED_CONNECT {
+            assert!(rk_apiserver::catalog::is_connect_subresource(
+                "", "v1", r, s
+            ));
+        }
     }
 }

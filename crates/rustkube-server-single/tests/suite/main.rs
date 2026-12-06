@@ -11180,14 +11180,9 @@ async fn krew_r6_pods_log_is_served_by_the_shipped_server_through_the_kubelet_en
     assert_eq!(log["kind"], "Pod");
     assert_eq!(log["namespaced"], true);
     assert_eq!(log["verbs"], serde_json::json!(["get"]));
-    for unserved in [
-        "pods/exec",
-        "pods/attach",
-        "pods/portforward",
-        "pods/proxy",
-        "services/proxy",
-        "nodes/proxy",
-    ] {
+    // `pods/portforward` and `*/proxy` are served too (audit round 2 DO2/DO3,
+    // `connect_proxy` suite); exec and attach are not.
+    for unserved in ["pods/exec", "pods/attach"] {
         assert!(
             !resources.iter().any(|r| r["name"] == unserved),
             "{unserved} is not served and must not be in discovery"
@@ -11380,8 +11375,8 @@ async fn krew_r6_pods_log_is_served_by_the_shipped_server_through_the_kubelet_en
         }
     }
 
-    // The other connect subresources are not served (and not in discovery).
-    for unserved in ["exec?command=true", "attach", "portforward", "proxy/"] {
+    // exec and attach are not served (and not in discovery).
+    for unserved in ["exec?command=true", "attach"] {
         let path = format!("/api/v1/namespaces/default/pods/logs/{unserved}");
         let (code, body) = raw_https_get(addr, &path, &ca, Some(admin)).await;
         assert_eq!(code, 404, "{path}: {body}");
@@ -12304,3 +12299,6 @@ async fn krew_n1_pods_log_anonymous_auth_403_401_pre_body_and_authorized() {
         handle.shutdown().await.unwrap();
     }
 }
+
+// Audit round 2 DO2 / DO3: port-forward and the proxy subresources.
+mod connect_proxy;

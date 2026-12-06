@@ -17,8 +17,9 @@
 //!    connect route, upstream `ConnectResource`, before even the target name
 //!    is validated), the HTTP/1.1 upgrade
 //!    (`Upgrade: websocket` with `Sec-WebSocket-Version: 13`, a 16-byte key
-//!    and a subprotocol offer, or `Upgrade: SPDY/3.1`; a non-upgrade stream
-//!    request is a `400`) and decode the options query ([`options`]).
+//!    and a subprotocol offer, or `Upgrade: SPDY/3.1`) and decode the options
+//!    query ([`options`]). A stream request that does not upgrade at all is a
+//!    `400` only once its target was resolved (step 4), as upstream.
 //! 3. **Admit** (every connect route, not `pods/log`): mutating then
 //!    validating `CONNECT` admission through the pipeline's configured chain
 //!    and plugins, with the decoded options object (`PodExecOptions` with
@@ -373,9 +374,6 @@ impl NodeProxy {
         }
         validate_names(&route)?;
         let upgrade = upgrade_of(&req, route.kind)?;
-        if route.kind.is_streaming() && upgrade.is_none() {
-            return Err(ApiError::bad_request("Upgrade request required"));
-        }
         let mut opts = Decoded::parse(route.kind, &query, &route)?;
         if let Some(connect) = opts.to_connect(route.kind) {
             let def = match route.kind {
@@ -402,6 +400,15 @@ impl NodeProxy {
             *r.status_mut() = StatusCode::NO_CONTENT;
             return Ok(r);
         };
+        // Upstream order: `ConnectResource` admits, the REST `Connect`
+        // resolves the location (`pod … does not have a host assigned`,
+        // `pkg/registry/core/pod/strategy.go` `PortForwardLocation` /
+        // `ExecLocation`), and only then does the upgrade-aware handler refuse
+        // a request that does not upgrade
+        // (`apimachinery/pkg/util/proxy/upgradeaware.go` `UpgradeRequired`).
+        if route.kind.is_streaming() && upgrade.is_none() {
+            return Err(ApiError::bad_request("Upgrade request required"));
+        }
         let bare_root = route.kind.is_proxy() && route.rest.is_empty();
         if bare_root && upgrade.is_none() && (method == Method::GET || method == Method::HEAD) {
             let mut r = Response::new(ResBody::Empty);
