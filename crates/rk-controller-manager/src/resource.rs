@@ -15,7 +15,7 @@ use rk_api_batch::{CronJob, Job};
 use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
+    ConfigMap, Endpoints, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
     ReplicationController, ResourceQuota, Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
@@ -116,6 +116,7 @@ api_kind!(
     true
 );
 api_kind!(Service, "", "v1", "v1", "Service", "services", true);
+api_kind!(Endpoints, "", "v1", "v1", "Endpoints", "endpoints", true);
 api_kind!(Namespace, "", "v1", "v1", "Namespace", "namespaces", false);
 api_kind!(Node, "", "v1", "v1", "Node", "nodes", false);
 api_kind!(ConfigMap, "", "v1", "v1", "ConfigMap", "configmaps", true);

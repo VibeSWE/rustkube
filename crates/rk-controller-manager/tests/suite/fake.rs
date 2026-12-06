@@ -26,8 +26,8 @@ use rk_api_batch::{CronJob, Job};
 use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition,
-    PodIP, ReplicationController, ResourceQuota, Secret, Service, ServiceAccount,
+    ConfigMap, Endpoints, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
+    PodCondition, PodIP, ReplicationController, ResourceQuota, Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::{
@@ -120,6 +120,7 @@ obj_impl!(Pod, status);
 obj_impl!(ReplicaSet, status);
 obj_impl!(Deployment, status);
 obj_impl!(Service, status);
+obj_impl!(Endpoints,);
 obj_impl!(Node, status);
 obj_impl!(Namespace, status);
 obj_impl!(Lease, spec);
@@ -577,6 +578,7 @@ impl FakeServer {
         };
         reg("", "pods", decode_box::<Pod>, true);
         reg("", "services", decode_box::<Service>, true);
+        reg("", "endpoints", decode_box::<Endpoints>, true);
         reg("", "nodes", decode_box::<Node>, false);
         reg("", "namespaces", decode_box::<Namespace>, false);
         reg("", "configmaps", decode_box::<ConfigMap>, true);

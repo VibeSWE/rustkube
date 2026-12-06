@@ -548,14 +548,21 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 6] = [
 ///   reaching aggregated `metrics.k8s.io`, `custom.metrics.k8s.io` and
 ///   `external.metrics.k8s.io` `APIService`s);
 /// * `ResourceQuota`: recalculates `ResourceQuota.status` (usage only —
-///   no admission plugin enforces `hard`).
-pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 6] = [
+///   no admission plugin enforces `hard`);
+/// * `ReplicationController`: reconciles `core/v1` ReplicationControllers;
+/// * `Endpoints`: reconciles selector-backed legacy `core/v1` Endpoints;
+/// * `EndpointSliceMirroring`: mirrors selector-less `core/v1` Endpoints into
+///   `discovery.k8s.io/v1` `EndpointSlice`s.
+pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 9] = [
     rk_controller_manager::ControllerName::Job,
     rk_controller_manager::ControllerName::CronJob,
     rk_controller_manager::ControllerName::HorizontalPodAutoscaler,
     rk_controller_manager::ControllerName::ResourceQuota,
     rk_controller_manager::ControllerName::PvcProtection,
     rk_controller_manager::ControllerName::PvProtection,
+    rk_controller_manager::ControllerName::ReplicationController,
+    rk_controller_manager::ControllerName::Endpoints,
+    rk_controller_manager::ControllerName::EndpointSliceMirroring,
 ];
 
 /// Returns the additive `ClusterRole` of [`REST_CONTROLLERS`] (bound to the
@@ -605,6 +612,8 @@ pub fn controller_manager_rest_cluster_role() -> ClusterRole {
             rule(&["get", "list"], "custom.metrics.k8s.io", &["*"]),
             rule(&["get", "list"], "external.metrics.k8s.io", &["*"]),
             rule(&["update"], "", &["resourcequotas/status"]),
+            rule(&["create"], "", &["endpoints"]),
+            rule(&["patch", "update"], "", &["replicationcontrollers/status"]),
         ]),
         aggregation_rule: None,
     }

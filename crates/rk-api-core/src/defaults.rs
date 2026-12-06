@@ -27,7 +27,8 @@ use crate::core_v1::{
     ClientIPConfig, ConfigMap, Container, ContainerPort, EmptyDirVolumeSource, Endpoints, EnvVar,
     EphemeralContainerCommon, HTTPGetAction, Lifecycle, LifecycleHandler, Namespace, Node,
     PersistentVolumeClaim, Pod, PodIP, PodSecurityContext, PodSpec, PodStatus, PodTemplateSpec,
-    Probe, ResourceRequirements, Secret, Service, SessionAffinityConfig, Volume, VolumeSource,
+    Probe, ReplicationController, ResourceRequirements, Secret, Service, SessionAffinityConfig,
+    Volume, VolumeSource,
 };
 
 /// `v1.DefaultSchedulerName`.
@@ -678,6 +679,28 @@ pub fn apply_defaults_node(n: &mut Node) {
 pub fn apply_defaults_endpoints(ep: &mut Endpoints) {
     for p in ep.subsets.iter_mut().flat_map(|s| s.ports.iter_mut()) {
         set_if_empty(&mut p.protocol, "TCP");
+    }
+}
+
+/// `SetDefaults_ReplicationController`: defaults `spec.replicas = 1`, copies
+/// `spec.template.metadata.labels` into `spec.selector` and `metadata.labels`
+/// when empty, and runs [`apply_defaults_pod_template_spec`] on the template.
+pub fn apply_defaults_replication_controller(rc: &mut ReplicationController) {
+    if rc.spec.replicas.is_none() {
+        rc.spec.replicas = Some(1);
+    }
+    if let Some(tmpl) = rc.spec.template.as_deref_mut() {
+        apply_defaults_pod_template_spec(tmpl);
+        if let Some(labels) = tmpl.metadata.labels.clone() {
+            if !labels.is_empty() {
+                if rc.spec.selector.as_ref().is_none_or(BTreeMap::is_empty) {
+                    rc.spec.selector = Some(labels.clone());
+                }
+                if rc.metadata.labels.as_ref().is_none_or(BTreeMap::is_empty) {
+                    rc.metadata.labels = Some(labels);
+                }
+            }
+        }
     }
 }
 

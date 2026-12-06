@@ -9,6 +9,7 @@
     clippy::indexing_slicing
 )]
 
+mod conformance_controllers;
 mod csr_pin;
 mod fake;
 mod regress;

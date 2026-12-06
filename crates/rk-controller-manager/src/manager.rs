@@ -57,8 +57,8 @@ use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, Statefu
 use rk_api_batch::{CronJob, Job};
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Event, Namespace, Node, Pod, ReplicationController, ResourceQuota, Secret, Service,
-    ServiceAccount,
+    ConfigMap, Endpoints, Event, Namespace, Node, Pod, ReplicationController, ResourceQuota,
+    Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_policy::PodDisruptionBudget;
@@ -80,7 +80,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::deployment::DeploymentController;
+use crate::endpoints::{EndpointsController, EndpointsInformers};
 use crate::endpointslice::{DEFAULT_MAX_ENDPOINTS_PER_SLICE, EndpointSliceController};
+use crate::endpointslice_mirroring::{
+    EndpointSliceMirroringController, EndpointSliceMirroringInformers,
+};
 use crate::gc::{GarbageCollector, GcKey, GcState, watch_kind};
 use crate::gc_monitor;
 use crate::namespace::{DEFAULT_CONTENT_REQUEUE, NamespaceController};
@@ -104,7 +108,8 @@ use crate::workloads::nodelifecycle::NODE_LEASE_NAMESPACE;
 use crate::workloads::{
     CronJobController, CronJobInformers, DaemonSetController, DaemonSetInformers,
     DisruptionController, DisruptionInformers, JobController, JobInformers, NodeLifecycleConfig,
-    NodeLifecycleController, NodeLifecycleInformers, StatefulSetController, StatefulSetInformers,
+    NodeLifecycleController, NodeLifecycleInformers, ReplicationControllerController,
+    ReplicationControllerInformers, StatefulSetController, StatefulSetInformers,
 };
 
 /// Controllers the manager can run (upstream `--controllers` names).
@@ -123,7 +128,9 @@ use crate::workloads::{
 /// quota admission plugin, so nothing enforces `hard`), `disruption`,
 /// `node-lifecycle`, `persistentvolume-binder`,
 /// `persistentvolumeclaim-protection`, `persistentvolume-protection`,
-/// `persistentvolume-attach-detach`.
+/// `persistentvolume-attach-detach`, `replicationcontroller`
+/// (`rk-controllers-rest`), `endpoints` (`rk-controllers-rest`),
+/// `endpointslice-mirroring` (`rk-controllers-rest`).
 ///
 /// **Covered inside another controller here:**
 /// * `ttl-after-finished` — the `job` controller deletes finished Jobs
@@ -136,8 +143,7 @@ use crate::workloads::{
 ///   `kubernetes.io/kubelet-serving`.
 ///
 /// **Not implemented (owned by this node, `rk-controllers-rest`; still to
-/// do):** `replicationcontroller`, `endpoints` and `endpointslice-mirroring`
-/// (legacy `v1` Endpoints), `pod-garbage-collector`,
+/// do):** `pod-garbage-collector`,
 /// `clusterrole-aggregation`, `ttl` (node TTL annotation),
 /// `serviceaccount-token` and `legacy-serviceaccount-token-cleaner`
 /// (legacy Secret-based tokens), `ephemeral-volume`,
@@ -205,11 +211,17 @@ pub enum ControllerName {
     Disruption,
     /// `node-lifecycle` (node health, condition taints, taint eviction).
     NodeLifecycle,
+    /// `replicationcontroller` (`core/v1` ReplicationController).
+    ReplicationController,
+    /// `endpoints` (legacy `core/v1` selector-backed Endpoints).
+    Endpoints,
+    /// `endpointslice-mirroring` (mirrors selector-less `v1` Endpoints into `EndpointSlice`s).
+    EndpointSliceMirroring,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 22] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -229,6 +241,9 @@ impl ControllerName {
         Self::PvcProtection,
         Self::PvProtection,
         Self::AttachDetach,
+        Self::ReplicationController,
+        Self::Endpoints,
+        Self::EndpointSliceMirroring,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -236,7 +251,7 @@ impl ControllerName {
     /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
     /// server without the storage group cannot serve (their caches would
     /// never sync).
-    pub const DEFAULT: [Self; 15] = [
+    pub const DEFAULT: [Self; 18] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -252,6 +267,9 @@ impl ControllerName {
         Self::ResourceQuota,
         Self::Disruption,
         Self::NodeLifecycle,
+        Self::ReplicationController,
+        Self::Endpoints,
+        Self::EndpointSliceMirroring,
     ];
 
     /// `true` for the Track 09 storage controllers.
@@ -289,6 +307,9 @@ impl ControllerName {
             Self::ResourceQuota => "resourcequota-controller",
             Self::Disruption => "disruption-controller",
             Self::NodeLifecycle => "node-lifecycle-controller",
+            Self::ReplicationController => "replicationcontroller-controller",
+            Self::Endpoints => "endpoints-controller",
+            Self::EndpointSliceMirroring => "endpointslice-mirroring-controller",
         }
     }
 
@@ -780,6 +801,7 @@ struct WorkloadInformers {
     quotas: Option<SharedIndexInformer<Kube<ResourceQuota>>>,
     pdbs: Option<SharedIndexInformer<Kube<PodDisruptionBudget>>>,
     rcs: Option<SharedIndexInformer<Kube<ReplicationController>>>,
+    endpoints: Option<SharedIndexInformer<Kube<Endpoints>>>,
     /// `kube-node-lease` Leases (NodeLifecycle heartbeats).
     node_leases: Option<SharedIndexInformer<Kube<Lease>>>,
 }
@@ -796,6 +818,8 @@ impl WorkloadInformers {
         );
         let pdb = on(ControllerName::Disruption);
         let quota = on(ControllerName::ResourceQuota);
+        let rc = on(ControllerName::ReplicationController);
+        let ep = on(ControllerName::Endpoints) || on(ControllerName::EndpointSliceMirroring);
         let opt = |want: bool| want.then_some(());
         Ok(Self {
             revisions: opt(ds || sts).map(|()| f.informer()).transpose()?,
@@ -813,7 +837,8 @@ impl WorkloadInformers {
                 .transpose()?,
             quotas: opt(quota).map(|()| f.informer()).transpose()?,
             pdbs: opt(pdb).map(|()| f.informer()).transpose()?,
-            rcs: opt(pdb || quota).map(|()| f.informer()).transpose()?,
+            rcs: opt(pdb || quota || rc).map(|()| f.informer()).transpose()?,
+            endpoints: opt(ep).map(|()| f.informer()).transpose()?,
             node_leases: opt(on(ControllerName::NodeLifecycle))
                 .map(|()| {
                     f.informer_with(
@@ -1098,6 +1123,11 @@ where
                 | ControllerName::ResourceQuota
                 | ControllerName::Disruption
                 | ControllerName::NodeLifecycle => build_workload(name, &ctx, config, inf, cfg)?,
+                ControllerName::ReplicationController
+                | ControllerName::Endpoints
+                | ControllerName::EndpointSliceMirroring => {
+                    build_conformance(name, &ctx, config, inf, cfg)?
+                }
                 storage => build_storage(storage, &ctx, config, inf, cfg)?,
             };
             out.push(e);
@@ -1395,6 +1425,56 @@ where
             };
             let r = NodeLifecycleController::new(ctx.clone(), &i, cfg.node_lifecycle.clone());
             entry_arc(name, r.into_controller(config, &i)?)
+        }
+    })
+}
+
+/// Builds one conformance controller (ReplicationController, Endpoints,
+/// EndpointSliceMirroring).
+fn build_conformance<C, F>(
+    name: ControllerName,
+    ctx: &ControllerContext<C, ManagerWriteSink<C, F>>,
+    config: ControllerConfig,
+    inf: &Informers,
+    cfg: &ControllerManagerConfig,
+) -> Result<Entry, ControllerError>
+where
+    C: RkClient + Clone + 'static,
+    F: FencedCollectionWriteClient + Clone + 'static,
+{
+    let w = &inf.workloads;
+    let missing = || missing_workload_informer(name);
+    Ok(match name {
+        ControllerName::ReplicationController => {
+            let expectations =
+                ControllerExpectations::with_ttl(DEFAULT_EXPECTATIONS_TIMEOUT, cfg.clock.clone())?;
+            let i = ReplicationControllerInformers {
+                replication_controllers: w.rcs.clone().ok_or_else(missing)?,
+                pods: inf.pods.clone(),
+            };
+            let r = ReplicationControllerController::new(ctx.clone(), &i, expectations);
+            let reset = r.term_reset_hook();
+            let mut e = entry(name, r.into_controller(config, &i)?);
+            e.pre_term = Some(Arc::new(reset));
+            e
+        }
+        ControllerName::Endpoints => {
+            let i = EndpointsInformers {
+                services: inf.svcs.clone(),
+                pods: inf.pods.clone(),
+                endpoints: w.endpoints.clone().ok_or_else(missing)?,
+            };
+            let r = EndpointsController::new(ctx.clone(), &i);
+            entry(name, r.into_controller(config, &i)?)
+        }
+        _ => {
+            let i = EndpointSliceMirroringInformers {
+                endpoints: w.endpoints.clone().ok_or_else(missing)?,
+                slices: inf.slices.clone(),
+                services: inf.svcs.clone(),
+            };
+            let r = EndpointSliceMirroringController::new(ctx.clone(), &i);
+            entry(name, r.into_controller(config, &i)?)
         }
     })
 }
