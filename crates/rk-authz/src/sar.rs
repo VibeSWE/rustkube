@@ -143,6 +143,11 @@ pub struct Attributes<'a> {
     pub label_selector: Option<&'a LabelSelectorAttributes>,
     /// Label selector parse outcome.
     pub label_selector_status: SelectorStatus,
+    /// Optional raw subresource bytes (e.g. legacy `Impersonate-Extra-*` key
+    /// whose percent-decoded bytes are not valid UTF-8, upstream
+    /// `impersonation.go:204-210`). When `Some`, RBAC compares against these
+    /// raw bytes instead of `request.target.subresource`.
+    pub raw_subresource: Option<&'a [u8]>,
 }
 
 const _: () = assert!(core::mem::size_of::<Attributes<'static>>() <= 256);
@@ -160,6 +165,7 @@ impl<'a> Attributes<'a> {
             field_selector_status: SelectorStatus::Absent,
             label_selector: None,
             label_selector_status: SelectorStatus::Absent,
+            raw_subresource: None,
         }
     }
 
@@ -377,8 +383,18 @@ impl RbacAuthorizer {
     }
 }
 
+fn rbac_decide(snapshot: &RbacSnapshot, attrs: &Attributes<'_>) -> Decision {
+    match attrs.raw_subresource {
+        Some(raw) => snapshot.authorize_raw_subresource(&attrs.request, raw),
+        None => snapshot.authorize(&attrs.request),
+    }
+}
+
 fn rbac_explain(snapshot: &RbacSnapshot, attrs: &Attributes<'_>) -> AuthorizerResult {
-    let e = snapshot.explain(&attrs.request);
+    let e = match attrs.raw_subresource {
+        Some(raw) => snapshot.explain_raw_subresource(&attrs.request, raw),
+        None => snapshot.explain(&attrs.request),
+    };
     AuthorizerResult {
         decision: e.decision,
         reason: e.reason,
@@ -398,7 +414,7 @@ fn rbac_rules_for(snapshot: &RbacSnapshot, user: &Subject<'_>, namespace: &str) 
 
 impl Authorizer for RbacAuthorizer {
     fn decide(&self, attrs: &Attributes<'_>) -> Decision {
-        self.store.load().authorize(&attrs.request)
+        rbac_decide(&self.store.load(), attrs)
     }
 
     fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
@@ -412,7 +428,7 @@ impl Authorizer for RbacAuthorizer {
 
 impl Authorizer for RbacSnapshot {
     fn decide(&self, attrs: &Attributes<'_>) -> Decision {
-        self.authorize(&attrs.request)
+        rbac_decide(self, attrs)
     }
 
     fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
@@ -794,6 +810,7 @@ pub fn resource_attributes<'a>(user: Subject<'a>, attrs: &'a ResourceAttributes)
         field_selector_status: field_selector_status(field_selector),
         label_selector,
         label_selector_status: label_selector_status(label_selector),
+        raw_subresource: None,
     }
 }
 

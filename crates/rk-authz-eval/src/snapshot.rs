@@ -876,17 +876,45 @@ impl RbacSnapshot {
     /// so a chain decides its position relative to every other authorizer.
     #[must_use]
     pub fn authorize(&self, req: &AuthzRequest<'_>) -> Decision {
-        let p = self.prepare(req);
+        self.authorize_prepared(req, &self.prepare(req, false))
+    }
+
+    /// Zero-allocation RBAC decision for a resource request whose subresource
+    /// is supplied as raw bytes (upstream `impersonation.go:204-210`: valid
+    /// percent escapes in `Impersonate-Extra-*` keys can produce non-UTF-8
+    /// bytes that must never be lossily substituted with U+FFFD before RBAC
+    /// comparison).
+    #[must_use]
+    pub fn authorize_raw_subresource(
+        &self,
+        req: &AuthzRequest<'_>,
+        subresource_bytes: &[u8],
+    ) -> Decision {
+        if let Ok(sub) = core::str::from_utf8(subresource_bytes) {
+            if let Target::Resource(mut attrs) = req.target {
+                attrs.subresource = sub;
+                let utf8_req = AuthzRequest {
+                    target: Target::Resource(attrs),
+                    ..*req
+                };
+                return self.authorize(&utf8_req);
+            }
+            return self.authorize(req);
+        }
+        self.authorize_prepared(req, &self.prepare(req, true))
+    }
+
+    fn authorize_prepared(&self, req: &AuthzRequest<'_>, p: &Prepared<'_>) -> Decision {
         let ns = if req.namespace.is_empty() {
             None
         } else {
             self.strings.get(req.namespace)
         };
-        if self.subject_allows(KIND_USER, req.user.name, ns, &p) {
+        if self.subject_allows(KIND_USER, req.user.name, ns, p) {
             return Decision::Allow;
         }
         for group in req.user.groups {
-            if self.subject_allows(KIND_GROUP, group, ns, &p) {
+            if self.subject_allows(KIND_GROUP, group, ns, p) {
                 return Decision::Allow;
             }
         }
@@ -899,7 +927,7 @@ impl RbacSnapshot {
         self.authorize(req).is_allowed()
     }
 
-    fn prepare<'r>(&self, req: &AuthzRequest<'r>) -> Prepared<'r> {
+    fn prepare<'r>(&self, req: &AuthzRequest<'r>, non_utf8_subresource: bool) -> Prepared<'r> {
         let known = VerbMask::from_verb(req.verb);
         let want = known.map_or(VerbMask::ALL, |bit| bit.union(VerbMask::ALL));
         let custom_verb = if known.is_none() {
@@ -909,7 +937,13 @@ impl RbacSnapshot {
         };
         let query = match req.target {
             Target::Resource(a) => {
-                let (combined, sub) = if a.subresource.is_empty() {
+                let (combined, sub) = if non_utf8_subresource {
+                    // Every interned rule resource in `self.strings` is valid
+                    // UTF-8, so exact `resource/sub` and `*/sub` lookups can
+                    // never match raw non-UTF-8 bytes; only `ResEntry::All`
+                    // (`resources: ["*"]`) can match.
+                    (None, None)
+                } else if a.subresource.is_empty() {
                     (self.strings.get(a.resource), None)
                 } else {
                     (
@@ -1129,6 +1163,31 @@ impl RbacSnapshot {
     /// upstream's linear `VisitRulesFor`, with upstream reason text.
     #[must_use]
     pub fn explain(&self, req: &AuthzRequest<'_>) -> Explanation {
+        self.explain_inner(req, false)
+    }
+
+    /// Cold path counterpart of [`RbacSnapshot::authorize_raw_subresource`].
+    #[must_use]
+    pub fn explain_raw_subresource(
+        &self,
+        req: &AuthzRequest<'_>,
+        subresource_bytes: &[u8],
+    ) -> Explanation {
+        if let Ok(sub) = core::str::from_utf8(subresource_bytes) {
+            if let Target::Resource(mut attrs) = req.target {
+                attrs.subresource = sub;
+                let utf8_req = AuthzRequest {
+                    target: Target::Resource(attrs),
+                    ..*req
+                };
+                return self.explain(&utf8_req);
+            }
+            return self.explain(req);
+        }
+        self.explain_inner(req, true)
+    }
+
+    fn explain_inner(&self, req: &AuthzRequest<'_>, non_utf8_subresource: bool) -> Explanation {
         let mut errors = Vec::new();
         for b in self.visit_bindings(req.namespace) {
             let Some(subject) = b.spec.applicable_subject(req.user) else {
@@ -1136,7 +1195,14 @@ impl RbacSnapshot {
             };
             match &b.target {
                 Ok(set) => {
-                    if self.set_rules(*set).iter().any(|r| r.allows(req)) {
+                    let allowed = if non_utf8_subresource {
+                        self.set_rules(*set)
+                            .iter()
+                            .any(|r| r.allows_non_utf8_subresource(req))
+                    } else {
+                        self.set_rules(*set).iter().any(|r| r.allows(req))
+                    };
+                    if allowed {
                         return Explanation {
                             decision: Decision::Allow,
                             reason: describe_binding(&b.spec, subject),

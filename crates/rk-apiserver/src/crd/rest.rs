@@ -64,8 +64,8 @@ use crate::quota::{ChargeReq, QuotaCharge};
 use crate::rest::{
     Call, RawItem, RawList, RestReply, RestRequest, RestResponse, WatchResponse, check_apply_rv,
     check_create_uid, decode_body as decode_typed, delete_options, encode_msg,
-    list_options_invalid, list_params, named_watch_info_lenient, named_watch_selector, patch_kind,
-    request_dry_run, validate_watch, with_warnings,
+    list_options_invalid, list_params, named_watch_selector, patch_kind, request_dry_run,
+    validate_watch, with_warnings,
 };
 use crate::selector::FieldSelector;
 use crate::ssa::{
@@ -1073,17 +1073,14 @@ where
         if !sub_ok || !scope_ok || !info.rest.is_empty() {
             return Err(ApiError::route_not_found());
         }
-        let mut qbuf = Vec::new();
-        let watch_info;
-        let (info, query_err) = match named_watch_info_lenient(info, req.target, &mut qbuf) {
-            Some((w, werr)) => {
-                watch_info = w;
-                (&watch_info, werr)
-            }
-            None => (info, query_err),
-        };
         let verb = info.verb;
         let ns = if c.crd.namespaced { info.namespace } else { "" };
+        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+            info.path,
+            verb.as_str(),
+            no_frag.split_once('?').map(|(_, q)| q),
+        );
         check(
             &*self.authz,
             &AuthzAttributes {
@@ -1091,11 +1088,14 @@ where
                 verb: verb.as_str(),
                 resource_request: true,
                 api_group: &c.crd.group,
+                api_version: info.api_version,
                 resource: &c.crd.names.plural,
                 subresource: info.subresource,
                 namespace: ns,
                 name: &info.name,
                 path: info.path,
+                field_selector: &field_selector,
+                label_selector: &label_selector,
             },
         )?;
         let verb_sub_ok = matches!(
@@ -1131,6 +1131,17 @@ where
         }
         if let Some(e) = query_err {
             return Err(ApiError::wire(&e));
+        }
+        if !info.name.is_empty() && !matches!(verb, Verb::List | Verb::Watch) {
+            if let Some(err) = ApiError::invalid_name_param(&info.name) {
+                return Err(err);
+            }
+        }
+        if c.crd.namespaced
+            && !ns.is_empty()
+            && (ApiError::has_dot_segment(ns) || ApiError::has_dot_segment(&info.name))
+        {
+            ApiError::validate_storage_key(&c.key(ns, &info.name))?;
         }
         let call = Call {
             info,
@@ -1453,7 +1464,8 @@ where
     }
 
     /// `create` permission for a server-side apply that would create
-    /// (checked on its own: `patch` alone never creates, dry run or not).
+    /// (checked on its own: `patch` alone never creates, dry run or not;
+    /// upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go:214-225`).
     fn authorize_cr_create(
         &self,
         r: &CrRef,
@@ -1468,11 +1480,14 @@ where
                 verb: "create",
                 resource_request: true,
                 api_group: &r.crd.group,
+                api_version: &r.ver.name,
                 resource: &r.crd.names.plural,
                 subresource: "",
                 namespace: ns,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             },
         )
     }
@@ -3248,11 +3263,14 @@ where
                 verb: "unsafe-delete-ignore-read-errors",
                 resource_request: true,
                 api_group: &r.crd.group,
+                api_version: &r.ver.name,
                 resource: &r.crd.names.plural,
                 subresource: "",
                 namespace: ns,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             },
         )
     }

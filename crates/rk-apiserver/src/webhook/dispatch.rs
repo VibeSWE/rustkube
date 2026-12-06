@@ -192,11 +192,14 @@ impl CelAuthorizer for CelAuthz<'_> {
             verb: &c.verb,
             resource_request: c.path.is_none(),
             api_group: &c.group,
+            api_version: "",
             resource: &c.resource,
             subresource: &c.subresource,
             namespace: &c.namespace,
             name: &c.name,
             path: c.path.as_deref().unwrap_or(""),
+            field_selector: "",
+            label_selector: "",
         };
         let r = self.authz.explain_authz(&attrs);
         AuthzDecision {
@@ -1014,17 +1017,13 @@ impl<S: KvStore> ApiPipeline<S> {
             // Already defaulted after the last change (`TypedRetype`).
             let mut next: K = from_value(&cur).map_err(|e| mutated_invalid(&e))?;
             next.stamp_type_meta();
-            // For `Create` (including create-via-PUT), `ApiPipeline::create_via`
-            // runs `check_rbac_write` once immediately after `admit_mutate`
-            // returns, preserving the URL request name on create-via-PUT
-            // (upstream `pkg/registry/rbac/*/policybased/storage.go:80`) and
-            // enforcing GC-only writer confinement on `gc_guarded` kinds.
-            if a.sub.is_empty()
-                && a.op == AdmissionOperation::Update
-                && crate::rbac::gc_guarded(&next)
-            {
-                Box::pin(self.check_rbac_write::<K>(a.ns, a.name, old, &next, w.identity)).await?;
-            }
+            // RBAC escalation/bind and GC-only `APIService` confinement checks
+            // run immediately after mutating admission returns in
+            // `ApiPipeline::create_admitted`, `ApiPipeline::build_update_candidate`
+            // (PUT), and `ApiPipeline::prepare_update` (PATCH / SSA) (upstream
+            // `create.go:202-209`, `update.go:180-211`), preserving the URL
+            // object name on create-via-PUT and SSA creates and avoiding
+            // duplicate checks.
             *obj = next;
         }
         Ok(())
