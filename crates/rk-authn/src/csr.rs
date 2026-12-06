@@ -2048,4 +2048,103 @@ mod tests {
         assert!(parse_csr_pem(pem.as_bytes()).is_err());
         assert!(parse_csr_pem_first(pem.as_bytes()).is_err());
     }
+
+    /// Go 1.26.11 `parseSANExtension` `GeneralName` validation (`isIA5String`
+    /// for rfc822Name / dNSName / URI, `url.Parse` + `domainNameValid` for
+    /// URI, 4- or 16-byte iPAddress), through every CSR entry point on
+    /// signed P-256 requests.
+    #[test]
+    fn san_general_name_values_validated_like_go_across_entry_points() {
+        use der::{TAG_CTX_IMPLICIT_1, TAG_CTX_IMPLICIT_2, TAG_CTX_IMPLICIT_6, TAG_CTX_IMPLICIT_7};
+        let orgs = [NODES_GROUP.to_owned()];
+        let csr_with_san = |names: &[u8], trailing: &[u8]| {
+            let mut value = der::encode_sequence(names);
+            value.extend_from_slice(trailing);
+            let ext = der::encode_extension(OID_SUBJECT_ALT_NAME, false, &value);
+            let attr = ext_request_attr(&der::encode_sequence(&ext));
+            sign_p256_csr_with_raw_attrs("system:node:node-a", &orgs, &attr)
+        };
+        let name = der::encode_tlv;
+
+        let rejected: [(u8, &[u8]); 12] = [
+            (TAG_CTX_IMPLICIT_2, "\u{e9}.example.com".as_bytes()),
+            (TAG_CTX_IMPLICIT_2, b"\x80.example.com"),
+            (TAG_CTX_IMPLICIT_1, b"a\x80@example.com"),
+            (TAG_CTX_IMPLICIT_1, "\u{e9}@example.com".as_bytes()),
+            (TAG_CTX_IMPLICIT_6, "https://\u{e9}.example.com/".as_bytes()),
+            (TAG_CTX_IMPLICIT_6, b":bad"),
+            (TAG_CTX_IMPLICIT_6, b"http://[bad"),
+            (TAG_CTX_IMPLICIT_6, b"http://host/%zz"),
+            (TAG_CTX_IMPLICIT_6, b"http://a\x01b/"),
+            (TAG_CTX_IMPLICIT_6, b"http://example.com./"),
+            (TAG_CTX_IMPLICIT_7, &[10, 0, 0, 1, 2]),
+            (TAG_CTX_IMPLICIT_7, &[10, 0, 0]),
+        ];
+        for (tag, body) in rejected {
+            let bad = name(tag, body);
+            let after_valid = [name(TAG_CTX_IMPLICIT_2, b"ok.example.com"), bad.clone()].concat();
+            for names in [bad, after_valid] {
+                let pem = csr_with_san(&names, &[]);
+                let pem = pem.as_bytes();
+                assert!(verify_pkcs10_pem(pem).is_err(), "{tag:#04x} {body:?}");
+                assert!(parse_csr_subject_pem(pem).is_err(), "{tag:#04x} {body:?}");
+                assert!(parse_csr_pem(pem).is_err(), "{tag:#04x} {body:?}");
+                assert!(parse_csr_pem_first(pem).is_err(), "{tag:#04x} {body:?}");
+            }
+        }
+
+        // Valid IA5 names, URIs, 4/16-byte IPs, and GeneralName kinds Go
+        // ignores (otherName, directoryName, registeredID); bytes after the
+        // `GeneralNames` SEQUENCE are dropped like Go `der.ReadASN1(&der, …)`.
+        let ip6: [u8; 16] = [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let names = [
+            name(TAG_CTX_IMPLICIT_2, b"node-a.example.com"),
+            name(TAG_CTX_IMPLICIT_1, b"admin@example.com"),
+            name(
+                TAG_CTX_IMPLICIT_6,
+                b"spiffe://cluster.local/ns/default/sa/node-a",
+            ),
+            name(TAG_CTX_IMPLICIT_6, b"https://[fe80::1%25eth0]:8443/p?q#f"),
+            name(TAG_CTX_IMPLICIT_6, b"urn:uuid:6e8bc430"),
+            name(TAG_CTX_IMPLICIT_7, &[10, 0, 0, 7]),
+            name(TAG_CTX_IMPLICIT_7, &ip6),
+            name(
+                0xA0,
+                &[0x06, 0x03, 0x2A, 0x03, 0x04, 0xA0, 0x02, 0x05, 0x00],
+            ),
+            name(0xA4, &der::encode_sequence(&[])),
+            name(0x88, &[0x2A, 0x03, 0x04]),
+        ]
+        .concat();
+        for trailing in [&[][..], &[TAG_NULL, 0x00, 0xFF][..]] {
+            let pem = csr_with_san(&names, trailing);
+            let pem = pem.as_bytes();
+            verify_pkcs10_pem(pem).unwrap();
+            parse_csr_subject_pem(pem).unwrap();
+            for parsed in [
+                parse_csr_pem(pem).unwrap(),
+                parse_csr_pem_first(pem).unwrap(),
+            ] {
+                assert_eq!(parsed.dns_names, ["node-a.example.com"]);
+                assert_eq!(
+                    parsed.ip_addresses,
+                    [IpAddr::from([10, 0, 0, 7]), IpAddr::from(ip6)]
+                );
+                assert!(parsed.has_other_sans);
+            }
+        }
+
+        // dNSName + iPAddress only: no "other" SANs.
+        let pem = csr_with_san(
+            &[
+                name(TAG_CTX_IMPLICIT_2, b"node-a"),
+                name(TAG_CTX_IMPLICIT_7, &[10, 0, 0, 7]),
+            ]
+            .concat(),
+            &[],
+        );
+        let parsed = parse_csr_pem(pem.as_bytes()).unwrap();
+        assert!(!parsed.has_other_sans);
+        assert_eq!(parsed.dns_names, ["node-a"]);
+    }
 }

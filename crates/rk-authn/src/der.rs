@@ -43,6 +43,7 @@ pub(crate) const TAG_CTX_EXPLICIT_3: u8 = 0xA3;
 pub(crate) const TAG_CTX_IMPLICIT_0: u8 = 0x80;
 pub(crate) const TAG_CTX_IMPLICIT_1: u8 = 0x81;
 pub(crate) const TAG_CTX_IMPLICIT_2: u8 = 0x82;
+pub(crate) const TAG_CTX_IMPLICIT_6: u8 = 0x86;
 pub(crate) const TAG_CTX_IMPLICIT_7: u8 = 0x87;
 
 /// OID `1.2.840.10045.4.3.2` (`ecdsa-with-SHA256`).
@@ -984,7 +985,9 @@ fn parse_extensions(
             OID_BASIC_CONSTRAINTS => parse_basic_constraints(val, flags)?,
             OID_KEY_USAGE => parse_key_usage(val, flags)?,
             OID_EXT_KEY_USAGE => parse_eku(val, flags)?,
-            OID_SUBJECT_ALT_NAME => parse_san(val, dns_names, ip_addresses)?,
+            OID_SUBJECT_ALT_NAME => {
+                parse_san(val, dns_names, ip_addresses)?;
+            }
             OID_SUBJECT_KEY_IDENTIFIER => {
                 let mut sr = DerReader::new(val);
                 let ski = sr.expect_tag(TAG_OCTET_STRING)?;
@@ -1066,32 +1069,44 @@ pub(crate) fn decode_directory_string_pub(tag: u8, bytes: &[u8]) -> AuthResult<S
 
 /// Parses a SAN extension value into DNS / IP entries; returns `true` when
 /// any other `GeneralName` type (e-mail, URI, directory name, …) is present.
+///
+/// Same decoding (and failure set) as [`parse_san`], Go 1.26.11
+/// `crypto/x509.parseSANExtension`.
 pub(crate) fn parse_san_pub(
     val: &[u8],
     dns_names: &mut Vec<String>,
     ip_addresses: &mut Vec<IpAddr>,
 ) -> AuthResult<bool> {
-    parse_san(val, dns_names, ip_addresses)?;
-    let mut r = DerReader::new(val);
-    let seq = r.expect_tag(TAG_SEQUENCE)?;
-    let mut sr = DerReader::new(seq);
-    let mut other = false;
-    while !sr.is_empty() {
-        let (tag, _body) = sr.read_tlv()?;
-        other |= tag != TAG_CTX_IMPLICIT_2 && tag != TAG_CTX_IMPLICIT_7;
-    }
-    Ok(other)
+    parse_san(val, dns_names, ip_addresses)
 }
 
+/// Go 1.26.11 `crypto/x509` `forEachSAN` + `parseSANExtension`
+/// (`parser.go:382-441`), line for line:
+///
+/// * `der.ReadASN1(&der, SEQUENCE)` overwrites `der` with the `GeneralNames`
+///   contents, so bytes trailing the outer `SEQUENCE` are ignored (never an
+///   error); an empty / non-`SEQUENCE` / malformed outer element fails.
+/// * each element is read with `cryptobyte.ReadAnyASN1` (DER lengths, no
+///   high-tag-number identifiers) and dispatched on `tag ^ 0x80`:
+///   `rfc822Name` [1] and `dNSName` [2] must be `isIA5String` (every byte
+///   `<= 0x7f`); `uniformResourceIdentifier` [6] must be `isIA5String`, pass
+///   `net/url.Parse`, and a non-empty `Host` must satisfy `domainNameValid`;
+///   `iPAddress` [7] must be 4 or 16 bytes. Every other tag (`otherName`,
+///   `x400Address`, `directoryName`, `ediPartyName`, `registeredID`, or any
+///   non-context tag) is skipped untouched.
+///
+/// Returns `true` when any element other than `dNSName` / `iPAddress` is
+/// present.
 fn parse_san(
     val: &[u8],
     dns_names: &mut Vec<String>,
     ip_addresses: &mut Vec<IpAddr>,
-) -> AuthResult<()> {
+) -> AuthResult<bool> {
     let mut r = DerReader::new(val);
+    // No `ensure_empty`: Go reads the SEQUENCE into `der` itself.
     let seq = r.expect_tag(TAG_SEQUENCE)?;
-    r.ensure_empty()?;
     let mut sr = DerReader::new(seq);
+    let mut other = false;
     while !sr.is_empty() {
         let (tag, body) = sr.read_tlv()?;
         // Go parses `GeneralNames` with `cryptobyte`, which refuses the
@@ -1101,36 +1116,459 @@ fn parse_san(
                 "high-tag-number DER form in subjectAltName",
             ));
         }
+        other |= tag != TAG_CTX_IMPLICIT_2 && tag != TAG_CTX_IMPLICIT_7;
         match tag {
-            TAG_CTX_IMPLICIT_2 => {
-                let dns = core::str::from_utf8(body).map_err(|_err| {
-                    AuthError::invalid_certificate("invalid UTF-8 in SAN dNSName")
-                })?;
-                dns_names.push(dns.to_owned());
-            }
-            TAG_CTX_IMPLICIT_7 => match body.len() {
-                4 => {
-                    let octets: [u8; 4] = body
-                        .try_into()
-                        .map_err(|_err| AuthError::invalid_certificate("invalid IPv4 SAN"))?;
-                    ip_addresses.push(IpAddr::V4(Ipv4Addr::from(octets)));
-                }
-                16 => {
-                    let octets: [u8; 16] = body
-                        .try_into()
-                        .map_err(|_err| AuthError::invalid_certificate("invalid IPv6 SAN"))?;
-                    ip_addresses.push(IpAddr::V6(Ipv6Addr::from(octets)));
-                }
-                _ => {
+            TAG_CTX_IMPLICIT_1 => {
+                if !is_ia5_string(body) {
                     return Err(AuthError::invalid_certificate(
-                        "SAN iPAddress must be 4 or 16 bytes",
+                        "x509: SAN rfc822Name is malformed",
                     ));
                 }
-            },
+            }
+            TAG_CTX_IMPLICIT_2 => {
+                // IA5 (all bytes `<= 0x7f`) is always valid UTF-8.
+                let dns = core::str::from_utf8(body)
+                    .ok()
+                    .filter(|_| is_ia5_string(body))
+                    .ok_or_else(|| {
+                        AuthError::invalid_certificate("x509: SAN dNSName is malformed")
+                    })?;
+                dns_names.push(dns.to_owned());
+            }
+            TAG_CTX_IMPLICIT_6 => check_san_uri(body)?,
+            TAG_CTX_IMPLICIT_7 => ip_addresses.push(san_ip_address(body)?),
             _ => {}
         }
     }
+    Ok(other)
+}
+
+/// `uniformResourceIdentifier` arm of Go `parseSANExtension`.
+fn check_san_uri(body: &[u8]) -> AuthResult<()> {
+    if !is_ia5_string(body) {
+        return Err(AuthError::invalid_certificate(
+            "x509: SAN uniformResourceIdentifier is malformed",
+        ));
+    }
+    let host = go_url_parse(body)
+        .ok_or_else(|| AuthError::invalid_certificate("x509: cannot parse SAN URI"))?;
+    if !host.is_empty() && !go_domain_name_valid(&host) {
+        return Err(AuthError::invalid_certificate(
+            "x509: cannot parse SAN URI: invalid domain",
+        ));
+    }
     Ok(())
+}
+
+/// `iPAddress` arm of Go `parseSANExtension`: `net.IPv4len` or `net.IPv6len`.
+fn san_ip_address(body: &[u8]) -> AuthResult<IpAddr> {
+    if let Ok(octets) = <[u8; 4]>::try_from(body) {
+        return Ok(IpAddr::V4(Ipv4Addr::from(octets)));
+    }
+    if let Ok(octets) = <[u8; 16]>::try_from(body) {
+        return Ok(IpAddr::V6(Ipv6Addr::from(octets)));
+    }
+    Err(AuthError::invalid_certificate(
+        "x509: cannot parse IP address: must be 4 or 16 bytes",
+    ))
+}
+
+/// Go `crypto/x509.isIA5String`: ranging over the string's runes, any rune
+/// `> unicode.MaxASCII` fails. Invalid UTF-8 decodes to `U+FFFD`, so this is
+/// exactly "every byte `<= 0x7f`".
+fn is_ia5_string(b: &[u8]) -> bool {
+    b.iter().all(|&c| c <= 0x7F)
+}
+
+/// Go `crypto/x509.domainNameValid(s, false)` (Go 1.26.11, `parser.go`):
+/// empty is valid; otherwise no trailing `.`, every byte in `33..=126`, and
+/// no empty label.
+fn go_domain_name_valid(s: &[u8]) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    if s.last() == Some(&b'.') {
+        return false;
+    }
+    s.split(|&c| c == b'.')
+        .all(|label| !label.is_empty() && label.iter().all(|&c| (33..=126).contains(&c)))
+}
+
+// ---------------------------------------------------------------------------
+// Go 1.26.11 `net/url.Parse` (success / failure only) for SAN URIs.
+// ---------------------------------------------------------------------------
+
+/// Go `net/url` `unescape` modes that change validation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UrlUnescapeMode {
+    /// `encodePath`, `encodeFragment`, `encodeUserPassword`: only `%XX`
+    /// well-formedness is checked.
+    Plain,
+    /// `encodeHost`.
+    Host,
+    /// `encodeZone`.
+    Zone,
+}
+
+/// Go `ishex` + `unhex`.
+const fn url_unhex(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `!shouldEscape(c, encodeHost)` (identical for `encodeZone`).
+const fn url_host_byte_ok(c: u8) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            b'!' | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'['
+                | b']'
+                | b'<'
+                | b'>'
+                | b'"'
+                | b'-'
+                | b'_'
+                | b'.'
+                | b'~'
+        )
+}
+
+/// Go `net/url.unescape(s, mode)` for the non-query modes.
+fn go_url_unescape(s: &[u8], mode: UrlUnescapeMode) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s;
+    while let Some((&c, after)) = rest.split_first() {
+        if c == b'%' {
+            let (Some(&h), Some(&l)) = (after.first(), after.get(1)) else {
+                return None;
+            };
+            let (hi, lo) = (url_unhex(h)?, url_unhex(l)?);
+            let pct25 = h == b'2' && l == b'5';
+            if mode == UrlUnescapeMode::Host && hi < 8 && !pct25 {
+                return None;
+            }
+            let v = (hi << 4) | lo;
+            if mode == UrlUnescapeMode::Zone && !pct25 && v != b' ' && !url_host_byte_ok(v) {
+                return None;
+            }
+            out.push(v);
+            rest = after.get(2..)?;
+        } else {
+            if mode != UrlUnescapeMode::Plain && c < 0x80 && !url_host_byte_ok(c) {
+                return None;
+            }
+            out.push(c);
+            rest = after;
+        }
+    }
+    Some(out)
+}
+
+/// Go `net/url.Parse(raw)`: `Some(u.Host)` on success, `None` on error.
+fn go_url_parse(raw: &[u8]) -> Option<Vec<u8>> {
+    // Cut off #frag; the control-byte check covers only the part before it.
+    let (u, frag) = match raw.iter().position(|&c| c == b'#') {
+        Some(p) => (raw.get(..p)?, raw.get(p + 1..)?),
+        None => (raw, &[][..]),
+    };
+    let host = go_url_parse_inner(u)?;
+    if !frag.is_empty() {
+        go_url_unescape(frag, UrlUnescapeMode::Plain)?;
+    }
+    Some(host)
+}
+
+/// Go `net/url.parse(rawURL, viaRequest=false)`.
+fn go_url_parse_inner(raw: &[u8]) -> Option<Vec<u8>> {
+    // stringContainsCTLByte
+    if raw.iter().any(|&c| c < b' ' || c == 0x7F) {
+        return None;
+    }
+    if raw == b"*" {
+        return Some(Vec::new());
+    }
+    let (scheme, rest) = go_url_get_scheme(raw)?;
+    let scheme = scheme.to_ascii_lowercase();
+    // Both the `ForceQuery` and `RawQuery` branches keep the bytes before the
+    // first `?`; the query itself is never validated.
+    let rest = match rest.iter().position(|&c| c == b'?') {
+        Some(p) => rest.get(..p)?,
+        None => rest,
+    };
+    if !rest.starts_with(b"/") {
+        if !scheme.is_empty() {
+            // Rootless paths are opaque and never validated.
+            return Some(Vec::new());
+        }
+        let segment = rest.split(|&c| c == b'/').next().unwrap_or_default();
+        if segment.contains(&b':') {
+            return None;
+        }
+    }
+    let mut host = Vec::new();
+    let mut path = rest;
+    if (!scheme.is_empty() || !rest.starts_with(b"///")) && rest.starts_with(b"//") {
+        let after = rest.get(2..)?;
+        let (authority, p) = match after.iter().position(|&c| c == b'/') {
+            Some(i) => after.split_at_checked(i)?,
+            None => (after, &[][..]),
+        };
+        host = go_url_parse_authority(&scheme, authority)?;
+        path = p;
+    }
+    // setPath
+    go_url_unescape(path, UrlUnescapeMode::Plain)?;
+    Some(host)
+}
+
+/// Go `net/url.getScheme`: `None` only for a leading `:`.
+fn go_url_get_scheme(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    for (i, &c) in raw.iter().enumerate() {
+        if c.is_ascii_alphabetic() {
+            continue;
+        }
+        if c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.') {
+            if i == 0 {
+                return Some((&[][..], raw));
+            }
+            continue;
+        }
+        if c == b':' {
+            if i == 0 {
+                return None;
+            }
+            return Some((raw.get(..i)?, raw.get(i + 1..)?));
+        }
+        return Some((&[][..], raw));
+    }
+    Some((&[][..], raw))
+}
+
+/// Go `net/url.parseAuthority`: returns the unescaped host.
+fn go_url_parse_authority(scheme: &[u8], authority: &[u8]) -> Option<Vec<u8>> {
+    let at = authority.iter().rposition(|&c| c == b'@');
+    let host_part = match at {
+        Some(i) => authority.get(i + 1..)?,
+        None => authority,
+    };
+    let host = go_url_parse_host(scheme, host_part)?;
+    if let Some(i) = at {
+        let userinfo = authority.get(..i)?;
+        if !userinfo.iter().all(|&c| url_userinfo_byte_ok(c)) {
+            return None;
+        }
+        // `UserPassword` splits at the first `:`; each half is unescaped.
+        let (user, password) = match userinfo.iter().position(|&c| c == b':') {
+            Some(p) => (userinfo.get(..p)?, userinfo.get(p + 1..)?),
+            None => (userinfo, &[][..]),
+        };
+        go_url_unescape(user, UrlUnescapeMode::Plain)?;
+        go_url_unescape(password, UrlUnescapeMode::Plain)?;
+    }
+    Some(host)
+}
+
+/// Go `net/url.validUserinfo` byte set (RFC 3986 userinfo, plus `%` / `@`).
+const fn url_userinfo_byte_ok(c: u8) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            b'-' | b'.'
+                | b'_'
+                | b':'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b'%'
+                | b'@'
+        )
+}
+
+/// Go `net/url.validOptionalPort`: empty, or `:` followed by digits only.
+fn go_url_valid_optional_port(port: &[u8]) -> bool {
+    match port.split_first() {
+        None => true,
+        Some((&b':', digits)) => digits.iter().all(u8::is_ascii_digit),
+        Some(_) => false,
+    }
+}
+
+/// Go `net/url.parseHost` with the Go 1.26 default `urlstrictcolons=1`
+/// (Kubernetes `go.mod`: `godebug default=go1.26`).
+fn go_url_parse_host(scheme: &[u8], host: &[u8]) -> Option<Vec<u8>> {
+    match host.iter().rposition(|&c| c == b'[') {
+        Some(0) => go_url_parse_ip_literal(host),
+        Some(_) => None,
+        None => {
+            if let Some(first) = host.iter().position(|&c| c == b':') {
+                let last = host.iter().rposition(|&c| c == b':').unwrap_or(first);
+                // Strict colons (Go 1.26 default) only for http / https.
+                let i = if last != first && scheme != b"http" && scheme != b"https" {
+                    last
+                } else {
+                    first
+                };
+                if !go_url_valid_optional_port(host.get(i..)?) {
+                    return None;
+                }
+            }
+            go_url_unescape(host, UrlUnescapeMode::Host)
+        }
+    }
+}
+
+/// The RFC 3986 / RFC 6874 IP-literal branch of Go `net/url.parseHost`
+/// (`host` starts with its only `[`).
+fn go_url_parse_ip_literal(host: &[u8]) -> Option<Vec<u8>> {
+    let close = host.iter().rposition(|&c| c == b']')?;
+    let colon_port = host.get(close + 1..)?;
+    if !go_url_valid_optional_port(colon_port) {
+        return None;
+    }
+    let colon_port = go_url_unescape(colon_port, UrlUnescapeMode::Host)?;
+    let hostname = host.get(1..close)?;
+    let mut unescaped = match hostname.windows(3).position(|w| w == b"%25") {
+        Some(z) => {
+            let mut h = go_url_unescape(hostname.get(..z)?, UrlUnescapeMode::Host)?;
+            h.extend(go_url_unescape(hostname.get(z..)?, UrlUnescapeMode::Zone)?);
+            h
+        }
+        None => go_url_unescape(hostname, UrlUnescapeMode::Host)?,
+    };
+    // netip.ParseAddr must succeed and not be IPv4.
+    if !go_netip_parse_addr_is_ipv6(&unescaped) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(unescaped.len() + colon_port.len() + 2);
+    out.push(b'[');
+    out.append(&mut unescaped);
+    out.push(b']');
+    out.extend_from_slice(&colon_port);
+    Some(out)
+}
+
+/// Go `net/netip.ParseAddr(s)` succeeds with a non-IPv4 (`!Is4`) address.
+/// The first of `.` / `:` / `%` decides: `.` parses IPv4 (an error or `Is4`,
+/// both rejected), `%` and "none" are errors, `:` parses IPv6.
+fn go_netip_parse_addr_is_ipv6(s: &[u8]) -> bool {
+    s.iter().find(|&&c| matches!(c, b'.' | b':' | b'%')) == Some(&b':') && go_netip_parse_ipv6(s)
+}
+
+/// Go `net/netip.parseIPv4Fields` success.
+fn go_netip_parse_ipv4_fields(s: &[u8]) -> bool {
+    let mut val: u32 = 0;
+    let mut pos = 0u8;
+    let mut dig_len = 0u8;
+    let mut prev: Option<u8> = None;
+    for (idx, &c) in s.iter().enumerate() {
+        if c.is_ascii_digit() {
+            if dig_len == 1 && val == 0 {
+                return false;
+            }
+            val = val * 10 + u32::from(c - b'0');
+            dig_len = dig_len.saturating_add(1);
+            if val > 255 {
+                return false;
+            }
+        } else if c == b'.' {
+            if idx == 0 || idx + 1 == s.len() || prev == Some(b'.') {
+                return false;
+            }
+            if pos == 3 {
+                return false;
+            }
+            pos += 1;
+            val = 0;
+            dig_len = 0;
+        } else {
+            return false;
+        }
+        prev = Some(c);
+    }
+    pos >= 3
+}
+
+/// Go `net/netip.parseIPv6` success.
+fn go_netip_parse_ipv6(input: &[u8]) -> bool {
+    let mut s = input;
+    if let Some(p) = s.iter().position(|&c| c == b'%') {
+        let (addr, zone) = s.split_at_checked(p).unwrap_or_default();
+        if zone.len() <= 1 {
+            // Empty zone after an explicit `%`.
+            return false;
+        }
+        s = addr;
+    }
+    let mut ellipsis: Option<usize> = None;
+    if let Some(rest) = s.strip_prefix(b"::") {
+        if rest.is_empty() {
+            return true;
+        }
+        ellipsis = Some(0);
+        s = rest;
+    }
+    // `i < 16` needs an ellipsis to expand; `i == 16` forbids one (it must
+    // expand to at least one zero group).
+    let complete = |i: usize, ellipsis: Option<usize>| (i < 16) == ellipsis.is_some();
+    let mut i = 0usize;
+    while i < 16 {
+        // Go fails on the fifth hex digit; four never overflow `u16`.
+        let off = s.iter().take_while(|&&c| url_unhex(c).is_some()).count();
+        if off == 0 || off > 4 {
+            return false;
+        }
+        if s.get(off) == Some(&b'.') {
+            // Embedded IPv4 replacing the final two groups.
+            return (ellipsis.is_some() || i == 12)
+                && i + 4 <= 16
+                && go_netip_parse_ipv4_fields(s)
+                && complete(i + 4, ellipsis);
+        }
+        i += 2;
+        let Some((&c, after)) = s.get(off..).unwrap_or_default().split_first() else {
+            return complete(i, ellipsis);
+        };
+        if c != b':' || after.is_empty() {
+            return false;
+        }
+        s = after;
+        if let Some(rest) = s.strip_prefix(b":") {
+            if ellipsis.is_some() {
+                return false;
+            }
+            if rest.is_empty() {
+                return complete(i, Some(i));
+            }
+            ellipsis = Some(i);
+            s = rest;
+        }
+    }
+    // 16 bytes parsed: anything left is trailing garbage.
+    s.is_empty() && complete(i, ellipsis)
 }
 
 // ============================================================================
@@ -1755,5 +2193,115 @@ mod tests {
 
         // First subidentifier (40*v1 + v2) exceeding i32::MAX is also rejected.
         assert!(validate_der_oid(&[0x88, 0x80, 0x80, 0x80, 0x00], "test OID").is_err());
+    }
+
+    /// `(GeneralName tag, body, accepted)`, each verified against Go 1.26.11
+    /// `x509.ParseCertificateRequest` (`parseSANExtension`).
+    const GO_SAN_VECTORS: &[(u8, &[u8], bool)] = &[
+        (0x86, b"spiffe://cluster.local/ns/default/sa/x", true),
+        (0x86, b"https://example.com:8443/p?q=1#frag", true),
+        (0x86, b"urn:uuid:123", true),
+        (0x86, b"http://[::1]:80/", true),
+        (0x86, b"http://[fe80::1%25eth0]/", true),
+        (0x86, b"mailto:a@b", true),
+        (0x86, b"", true),
+        (0x86, b"/relative/path", true),
+        (0x86, b"a/b:c", true),
+        (0x86, b"http://user:p%40ss@host/", true),
+        (0x86, b"x://a:1:2", true),
+        (0x86, b"http://[::ffff:1.2.3.4]/", true),
+        (0x86, b"a#\x01", true),
+        (0x86, b"a:b/c", true),
+        (0x86, b"*", true),
+        (0x86, b"http://example.com.:80/", true),
+        (0x86, b"x://h?%zz", true),
+        (0x86, b"http://[fe80::1%25en%2B0]/", true),
+        (0x86, b"http://[1:2:3:4:5:6:1.2.3.4]/", true),
+        (0x86, b"x://[::1]:", true),
+        (0x86, b"//h:1/p", true),
+        (0x86, b"///a:b", true),
+        (0x86, b"http://h?#", true),
+        (0x86, b"x://a:b:c/", false),
+        (0x86, b":bad", false),
+        (0x86, b"http://[bad", false),
+        (0x86, b"http://[1.2.3.4]/", false),
+        (0x86, b"http://[::1%25]/", false),
+        (0x86, b"http://a[b/", false),
+        (0x86, b"http://host:port/", false),
+        (0x86, b"http://a:1:2/", false),
+        (0x86, b"http://ho st/", false),
+        (0x86, b"http://host/%zz", false),
+        (0x86, b"1a:b", false),
+        (0x86, b"http://ex%C3%A9.com/", false),
+        (0x86, b"http://example.com./", false),
+        (0x86, b"http://a..b/", false),
+        (0x86, b"http://%41/", false),
+        (0x86, b"http://u^@h/", false),
+        (0x86, b"a\x7fb", false),
+        (0x86, b"x#%g0", false),
+        (0x86, b"http://[::1]x/", false),
+        (0x86, b"http://[1::2::3]/", false),
+        (0x86, b"http://[1:2:3:4:5:6:7::8]/", false),
+        (0x86, b"http://[fe80::1%25en%200]/", false),
+        (0x86, "http://\u{e9}.com/".as_bytes(), false),
+        (0x86, b"http://[12345::1]/", false),
+        (0x86, b"http://[::1.2.3.04]/", false),
+        (0x86, b"http://[1:2:3:4:5:1.2.3.4]/", false),
+        (0x86, b"http://h/#%zz", false),
+        (0x86, b"x://u%zz@h/", false),
+        (0x86, b"x://u:%zz@h/", false),
+        (0x86, b"http://[::1]%3A80/", false),
+        (0x82, b"example.com", true),
+        (0x82, "\u{e9}.example.com".as_bytes(), false),
+        (0x82, b"a\x00b", true),
+        (0x82, b"\x7f", true),
+        (0x82, b"\x80", false),
+        (0x81, b"a@example.com", true),
+        (0x81, b"a\x80@example.com", false),
+        (0x81, "\u{e9}@example.com".as_bytes(), false),
+        (0x87, &[1, 2, 3, 4, 5], false),
+        (0x87, &[1, 2, 3], false),
+        (0x87, &[1, 2, 3, 4], true),
+        (0x87, &[], false),
+        (0xA0, &[0x80], true),
+        (0xA4, &[0xFF], true),
+        (0x88, &[0xFF], true),
+        (0x30, &[0xFF], true),
+    ];
+
+    #[test]
+    fn san_general_names_match_go_parse_san_extension() {
+        for &(tag, body, accepted) in GO_SAN_VECTORS {
+            let san = encode_sequence(&encode_tlv(tag, body));
+            let (mut dns, mut ips) = (Vec::new(), Vec::new());
+            let got = parse_san_pub(&san, &mut dns, &mut ips);
+            assert_eq!(got.is_ok(), accepted, "tag {tag:#04x} body {body:?}");
+            if accepted {
+                // `has_other_sans` for everything but dNSName / iPAddress.
+                assert_eq!(
+                    got.ok(),
+                    Some(tag != TAG_CTX_IMPLICIT_2 && tag != TAG_CTX_IMPLICIT_7)
+                );
+            }
+        }
+        // Go `der.ReadASN1(&der, SEQUENCE)` drops bytes after GeneralNames.
+        let mut ip6 = [0u8; 16];
+        ip6[15] = 1;
+        let mut san = encode_sequence(
+            &[
+                encode_tlv(TAG_CTX_IMPLICIT_2, b"example.com"),
+                encode_tlv(TAG_CTX_IMPLICIT_7, &ip6),
+            ]
+            .concat(),
+        );
+        san.extend_from_slice(&[0x05, 0x00, 0xFF]);
+        let (mut dns, mut ips) = (Vec::new(), Vec::new());
+        assert_eq!(parse_san_pub(&san, &mut dns, &mut ips).ok(), Some(false));
+        assert_eq!(dns, ["example.com"]);
+        assert_eq!(ips, [IpAddr::V6(Ipv6Addr::LOCALHOST)]);
+        // Still rejected: empty, non-SEQUENCE, truncated outer element.
+        for bad in [&[][..], &[0x05, 0x00][..], &[0x30, 0x03, 0x82, 0x01][..]] {
+            assert!(parse_san_pub(bad, &mut Vec::new(), &mut Vec::new()).is_err());
+        }
     }
 }
