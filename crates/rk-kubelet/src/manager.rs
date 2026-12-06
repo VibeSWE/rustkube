@@ -955,7 +955,8 @@ fn retry_pending_releases<E: KubeletEnv>(
     for uid in retry_uids {
         let alloc_ok = sh.alloc.remove_pod(&uid).is_ok();
         let userns_ok = sh.userns.release(&uid).is_ok();
-        if alloc_ok && userns_ok {
+        let ev_ok = sh.eviction_ckpt.release(&uid).is_ok();
+        if alloc_ok && userns_ok && ev_ok {
             lock(pending_releases).remove(&uid);
         } else {
             ok = false;
@@ -1061,9 +1062,10 @@ async fn sweep_orphans<E: KubeletEnv>(
             // this UID can race the release. Failed releases stay pending.
             let alloc_ok = sh.alloc.remove_pod(uid).is_ok();
             let userns_ok = sh.userns.release(uid).is_ok();
+            let ev_ok = sh.eviction_ckpt.release(uid).is_ok();
             drop(claim);
             released_any = true;
-            if alloc_ok && userns_ok {
+            if alloc_ok && userns_ok && ev_ok {
                 lock(pending_releases).remove(uid);
                 cleaned += 1;
             } else {

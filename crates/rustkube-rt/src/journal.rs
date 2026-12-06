@@ -773,7 +773,8 @@ pub fn dec_container_snapshot_tail(
 pub fn dec_container_snapshot_tail_ext(
     tail: &[u8],
 ) -> Result<(bool, Vec<api::MountSpec>, Option<ContainerId>, u64), DecodeError> {
-    let current = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>, Option<ContainerId>, u64), DecodeError> {
+    type TailExt = (bool, Vec<api::MountSpec>, Option<ContainerId>, u64);
+    let current = |tail: &[u8]| -> Result<TailExt, DecodeError> {
         let Some((&flag, table)) = tail.split_first() else {
             return Ok((false, Vec::new(), None, 0));
         };
@@ -789,7 +790,11 @@ pub fn dec_container_snapshot_tail_ext(
                 if r.u8()? != api::CPU_SHARES_WIRE_TAG {
                     return Err(DecodeError("snapshot ext tag"));
                 }
-                r.u64()?
+                let shares = r.u64()?;
+                if shares == 0 {
+                    return Err(DecodeError("zero snapshot cpu_shares ext"));
+                }
+                shares
             } else {
                 0
             };
@@ -798,7 +803,7 @@ pub fn dec_container_snapshot_tail_ext(
         r.finish()?;
         Ok((flag, mounts, pid_target, shares))
     };
-    let legacy = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>, Option<ContainerId>, u64), DecodeError> {
+    let legacy = |tail: &[u8]| -> Result<TailExt, DecodeError> {
         let (&flag, table) = tail.split_last().ok_or(DecodeError("truncated"))?;
         let flag = Reader::new(&[flag]).bool()?;
         let mut r = Reader::new(table);
@@ -2441,6 +2446,30 @@ mod tests {
         let e = Journal::open(&dir, JournalLimits::default()).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
         untouched("a non-private journal file is refused, never chmod-ed or truncated");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn journal_compaction_preserves_pid_target_and_cpu_shares_together() {
+        let base = tmpdir("pid-target-shares");
+        let dir = base.join("journal");
+        let target = cid("app-0");
+        let mut spec = api::pre_mount_fixtures::spec();
+        spec.id = Some(cid("dbg-0"));
+        spec.pod_uid = Some(PodUid::new("pod-1").unwrap());
+        spec.pid_target = Some(target);
+        spec.cpu_shares = 256;
+
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        j.append(EventKind::ContainerCreated(Box::new(spec)), 1)
+            .unwrap();
+        j.compact().unwrap();
+        drop(j);
+
+        let (reopened, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        let rec = reopened.state().containers.get(&cid("dbg-0")).unwrap();
+        assert_eq!(rec.spec.pid_target, Some(target));
+        assert_eq!(rec.spec.cpu_shares, 256);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

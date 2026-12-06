@@ -2718,9 +2718,15 @@ mod tests {
     #[test]
     fn agent_rt_opens_durable_checkpoints_and_starts_fail_closed() {
         use rk_kubelet::runtime::PodRuntime as _;
-        let root = std::env::temp_dir().join(format!("rk-agent-rt-cap-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
-        std::fs::create_dir_all(&root).unwrap();
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("rk-agent-rt-cap-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
         let sock = root.join("missing-rt.sock");
 
         let mut cfg = AgentConfig::new(

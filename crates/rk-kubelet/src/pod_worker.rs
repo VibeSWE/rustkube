@@ -838,16 +838,7 @@ impl<E: KubeletEnv> Worker<E> {
                 Box::pin(self.sync_app(&groups)).await?;
             }
         }
-        if self.st.resize_in_progress.is_some() {
-            if let Ok(after) = self.containers().await {
-                if self.all_actuated(&after) {
-                    self.st.resize_in_progress = None;
-                    let msg = resize_message("Pod resize completed", &self.pod, "");
-                    self.record("", EventType::Normal, "ResizeCompleted", &msg)
-                        .await;
-                }
-            }
-        }
+        self.finish_completed_resize().await;
         let status = Box::pin(self.write_status(false)).await?;
         if is_terminal_phase(&status.phase)
             || (regular_containers_done(&self.pod, &status) && !self.restart_in_flight(&status))
@@ -856,6 +847,20 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(Outcome::Terminate);
         }
         Ok(Outcome::Continue)
+    }
+
+    async fn finish_completed_resize(&mut self) {
+        if self.st.resize_in_progress.is_none() {
+            return;
+        }
+        if let Ok(after) = self.containers().await {
+            if self.all_actuated(&after) {
+                self.st.resize_in_progress = None;
+                let msg = resize_message("Pod resize completed", &self.pod, "");
+                self.record("", EventType::Normal, "ResizeCompleted", &msg)
+                    .await;
+            }
+        }
     }
 
     /// A kubelet-initiated restart (spec change, or a probe kill the policy

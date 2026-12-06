@@ -377,6 +377,7 @@ class Cluster:
         self.mode: str = args.mode
         self.kubectl: str = args.kubectl
         self.data = work / f"data-{tag}"
+        self.run_dir = pathlib.Path(args.run_dir) / tag
         self.log_path = work / f"server-{tag}.log"
         self.kubeconfig = self.data / "admin.kubeconfig"
         self.proc: subprocess.Popen[bytes] | None = None
@@ -403,7 +404,7 @@ class Cluster:
         if self.mode == "fake":
             cmd += ["--fake-runtime", "--no-proxy"]
         else:
-            run_dir = pathlib.Path(args.run_dir) / tag
+            run_dir = self.run_dir
             run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             cmd += [
                 "--spawn-runtime",
@@ -677,6 +678,61 @@ def res(cpu: str, mem: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+class _RealRuntimeAdapter:
+    """Adapts a `CheckContext` to Worker D's duck-typed real-runtime check interface."""
+
+    def __init__(self, ctx: CheckContext) -> None:
+        self._ctx = ctx
+        c = ctx.cluster
+        self.namespace: str = ctx.namespace
+        self.image: str = str(c.args.image)
+        self.state_dir: pathlib.Path = c.data / "kubelet-rt"
+        self.run_dir: pathlib.Path = c.run_dir
+        self.pods_dir: pathlib.Path = c.data / "kubelet" / "pods"
+
+    def kc(
+        self, *args: str, stdin: str | None = None, check: bool = True, timeout: float = 60
+    ) -> subprocess.CompletedProcess[str]:
+        return self._ctx.cluster.kc(*args, stdin=stdin, check=check, timeout=timeout)
+
+    def pod(self, name: str) -> dict[str, Any]:
+        return self._ctx.cluster.pod(name, namespace=self.namespace)
+
+    def apply(self, manifest: dict[str, Any]) -> None:
+        self._ctx.cluster.apply(manifest)
+
+    def apply_rejected(self, manifest: dict[str, Any]) -> str:
+        return self._ctx.cluster.apply_rejected(manifest)
+
+    def wait_ready(self, name: str, timeout: float = 90.0) -> dict[str, Any]:
+        return self._ctx.cluster.wait_ready(name, timeout=timeout, namespace=self.namespace)
+
+    def delete_and_wait(self, name: str, timeout: float = 60.0) -> None:
+        self._ctx.cluster.delete_and_wait(name, timeout=timeout, namespace=self.namespace)
+
+    def events(self, reason: str | None = None) -> list[dict[str, Any]]:
+        if reason is None:
+            out = self.kc("get", "events", "-n", self.namespace, "-o", "json").stdout
+            return json.loads(out).get("items", [])
+        return self._ctx.cluster.events(reason)
+
+
+def _wrap_real_runtime_check(
+    fn: Callable[[Any], dict[str, Any]],
+    foreign_err: type[BaseException] | None,
+) -> Callable[[CheckContext], dict[str, Any]]:
+    def _wrapped(ctx: CheckContext) -> dict[str, Any]:
+        adapter = _RealRuntimeAdapter(ctx)
+        try:
+            return fn(adapter)
+        except BaseException as e:
+            if foreign_err is not None and isinstance(e, foreign_err):
+                raise CheckFailed(str(e)) from e
+            raise
+
+    return _wrapped
+
+
 def load_real_runtime_checks() -> dict[str, Callable[[CheckContext], dict[str, Any]]]:
     """Import Worker D's `real_runtime_checks.py` if present next to this script."""
     script_dir = str(pathlib.Path(__file__).resolve().parent)
@@ -688,6 +744,9 @@ def load_real_runtime_checks() -> dict[str, Callable[[CheckContext], dict[str, A
         if e.name == "real_runtime_checks":
             return {}
         raise
+    foreign_err = getattr(real_runtime_checks, "CheckFailed", None)
+    if not (isinstance(foreign_err, type) and issubclass(foreign_err, BaseException)):
+        foreign_err = None
     out: dict[str, Callable[[CheckContext], dict[str, Any]]] = {}
     table = getattr(real_runtime_checks, "CHECKS", None)
     if isinstance(table, dict):
@@ -695,14 +754,27 @@ def load_real_runtime_checks() -> dict[str, Callable[[CheckContext], dict[str, A
             if callable(v):
                 out[str(k)] = v
     aliases = {
-        "ephemeral/target-process-namespace": "check_ephemeral_target_pid",
-        "userns/id-mapped-pod": "check_userns_id_mapped_pod",
-        "composefs-erofs-image-mounts": "check_composefs_erofs_image_mounts",
+        "ephemeral/target-process-namespace": (
+            "check_ephemeral_target_pid",
+            "check_ephemeral_target_pid_namespace",
+        ),
+        "userns/id-mapped-pod": (
+            "check_userns_id_mapped_pod",
+            "check_userns_idmapped_pod",
+        ),
+        "composefs-erofs-image-mounts": (
+            "check_composefs_erofs_image_mounts",
+            "check_composefs_erofs_rootfs",
+        ),
     }
-    for check_name, attr in aliases.items():
-        fn = getattr(real_runtime_checks, attr, None)
-        if check_name not in out and callable(fn):
-            out[check_name] = fn
+    for check_name, attrs in aliases.items():
+        if check_name in out:
+            continue
+        for attr in attrs:
+            fn = getattr(real_runtime_checks, attr, None)
+            if callable(fn):
+                out[check_name] = _wrap_real_runtime_check(fn, foreign_err)
+                break
     return out
 
 
@@ -893,7 +965,7 @@ def check_resize(ctx: CheckContext) -> dict[str, Any]:
     ns = ctx.namespace
     name = "resize"
     alloc_m = c.node_allocatable_cpu_millis()
-    check(alloc_m >= 1200, f"node allocatable CPU too small for resize check: {alloc_m}m")
+    check(alloc_m >= 800, f"node allocatable CPU too small for resize check: {alloc_m}m")
 
     c.apply(c.pod_manifest(name, [c.container("app", resources=res("100m", "64Mi"))], namespace=ns))
     before = c.wait_ready(name, namespace=ns)
@@ -929,12 +1001,28 @@ def check_resize(ctx: CheckContext) -> dict[str, Any]:
         "restartCount": st1["restartCount"],
     }
 
+    # Admission (Finding #28, upstream PodResizeValidator): a resize requesting
+    # more than total node.status.allocatable.cpu (> N) MUST be rejected with
+    # 403 Forbidden (NodeCapacity) before reaching the kubelet.
+    over_m = alloc_m + 1000
+    r_cap = c.kc(
+        "patch", "pod", name, "-n", ns, "--subresource", "resize",
+        "--patch", resize_patch(f"{over_m}m", "128Mi"), check=False,
+    )
+    check(r_cap.returncode != 0, f"resize exceeding node allocatable ({over_m}m > {alloc_m}m) was accepted")
+    check(
+        "forbidden" in r_cap.stderr.lower()
+        and ("allocatable" in r_cap.stderr.lower() or "nodecapacity" in r_cap.stderr.lower()),
+        f"unexpected NodeCapacity admission error: {r_cap.stderr.strip()}",
+    )
+    detail["rejected_node_capacity"] = r_cap.stderr.strip()[:300]
+
     # Deferred resize: request fits the node's total allocatable (passes
     # upstream PodResizeValidator) but exceeds currently available capacity
-    # while `resize-blocker` occupies the rest of the node.
+    # while `resize-blocker` occupies `N - 500m` and target resizes to `N - 200m`.
     blocker_name = "resize-blocker"
-    blocker_m = alloc_m - 600
-    deferred_m = 1000
+    blocker_m = alloc_m - 500
+    deferred_m = alloc_m - 200
     c.apply(c.pod_manifest(blocker_name, [c.container("hold", resources=res(f"{blocker_m}m", "64Mi"))], namespace=ns))
     try:
         c.wait_ready(blocker_name, namespace=ns)

@@ -2247,12 +2247,47 @@ mod tests {
         );
     }
 
+    /// Exclusively created temporary directory; removes only what this
+    /// invocation created on drop and never deletes pre-existing paths.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            for attempt in 0..1024u64 {
+                let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("rk-kubelet-rt-{tag}-{pid}-{nanos}-{n}-{attempt}"));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create scratch dir {}: {e}", path.display()),
+                }
+            }
+            panic!("exhausted unique scratch directory names for {tag}");
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
     /// `pod_cgroup_usage` over a directory tree standing in for cgroupfs.
     #[test]
     fn pod_cgroup_usage_reads_only_below_the_pinned_root() {
         use rk_kubelet::runtime::container_id;
-        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-cg-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
+        let scratch = ScratchDir::new("cg");
+        let dir = scratch.path();
         let uid = "0a1b2c3d-0000-4000-8000-000000000001";
         let pod = dir.join(format!("pod-{uid}"));
         let write = |d: &Path, cur: &str, inactive: &str| {
@@ -2283,7 +2318,7 @@ mod tests {
             "0",
         );
         let root = PinnedDir::new(
-            rustix::fs::open(&dir, pinned_dir_flags(), rustix::fs::Mode::empty())
+            rustix::fs::open(dir, pinned_dir_flags(), rustix::fs::Mode::empty())
                 .expect("open root"),
         );
         let u = pod_cgroup_usage(&root, uid, &["app", "side", "never-started"]).expect("usage");
@@ -2299,7 +2334,6 @@ mod tests {
         let other = "0a1b2c3d-0000-4000-8000-000000000002";
         std::os::unix::fs::symlink(&pod, dir.join(format!("pod-{other}"))).expect("ln");
         assert!(pod_cgroup_usage(&root, other, &[]).is_none());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2935,10 +2969,8 @@ mod tests {
             AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
         };
         for expected in [false, true] {
-            let dir =
-                std::env::temp_dir().join(format!("rk-rt-probe-{expected}-{}", std::process::id()));
-            std::fs::remove_dir_all(&dir).ok();
-            std::fs::create_dir_all(&dir).expect("mkdir");
+            let scratch = ScratchDir::new(if expected { "probe-t" } else { "probe-f" });
+            let dir = scratch.path();
             let sock = dir.join("rt.sock");
             let listener = rustix::net::socket_with(
                 AddressFamily::UNIX,
@@ -2990,7 +3022,6 @@ mod tests {
             assert_eq!(negotiated, expected);
             assert_eq!(rt.supports_resource_update(), expected);
             server.join().expect("server");
-            std::fs::remove_dir_all(&dir).ok();
         }
     }
 

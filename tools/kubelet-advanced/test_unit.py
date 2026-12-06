@@ -164,6 +164,38 @@ class TestVerdictAndCheckTable(unittest.TestCase):
         self.assertEqual(res["detail"], {"fstype": "erofs"})
         self.assertEqual(called, ["real"])
 
+    def test_load_real_runtime_checks_discovers_worker_d_module_and_wraps_errors(self) -> None:
+        loaded = mod.load_real_runtime_checks()
+        self.assertEqual(
+            sorted(loaded.keys()),
+            [
+                "composefs-erofs-image-mounts",
+                "ephemeral/target-process-namespace",
+                "userns/id-mapped-pod",
+            ],
+        )
+        import real_runtime_checks  # type: ignore[import-not-found]
+
+        class _FailCluster(_DummyCluster):
+            def __init__(self) -> None:
+                super().__init__()
+                self.args = type("A", (), {"image": "busybox:test"})()
+                self.data = pathlib.Path("/tmp/data-a")
+                self.run_dir = pathlib.Path("/tmp/run-a")
+
+            def delete_and_wait(self, _name: str, timeout: float = 60.0, namespace: str = "default") -> None:
+                raise real_runtime_checks.CheckFailed("simulated real check failure")
+
+        wrapped = mod._wrap_real_runtime_check(
+            real_runtime_checks.check_composefs_erofs_rootfs,
+            real_runtime_checks.CheckFailed,
+        )
+        ctx = mod.CheckContext(_FailCluster(), "default", "real", {}, {})  # type: ignore[arg-type]
+        res = mod.execute_check(mod.CheckSpec("composefs-erofs-image-mounts", "a", True, wrapped), ctx)
+        self.assertEqual(res["status"], "failed")
+        self.assertIn("simulated real check failure", res["reason"])
+        self.assertIn("diagnostics", res)
+
     def test_ephemeral_exec_failure_names_node_proxy_dependency(self) -> None:
         cl = _DummyCluster(exec_rc=1, exec_stderr="Error from server (NotFound): pods/exec not found")
         ctx = mod.CheckContext(cl, "default", "real", {}, {"ephemeral_pod_name": "resize"})  # type: ignore[arg-type]

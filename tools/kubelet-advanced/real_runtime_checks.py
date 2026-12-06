@@ -278,7 +278,7 @@ def check_ephemeral_target_pid_namespace(ctx: Any) -> dict[str, Any]:
         _pod_manifest(
             name,
             ns,
-            [{"name": "app", "image": image, "imagePullPolicy": "Never", "command": app_cmd}],
+            [{"name": "app", "image": image, "imagePullPolicy": "IfNotPresent", "command": app_cmd}],
         )
     )
     try:
@@ -358,7 +358,7 @@ def check_userns_idmapped_pod(ctx: Any) -> dict[str, Any]:
     bad = _pod_manifest(
         "rt-userns-hostnet",
         ns,
-        [{"name": "app", "image": image, "imagePullPolicy": "Never"}],
+        [{"name": "app", "image": image, "imagePullPolicy": "IfNotPresent"}],
         hostUsers=False,
         hostNetwork=True,
     )
@@ -382,7 +382,7 @@ def check_userns_idmapped_pod(ctx: Any) -> dict[str, Any]:
                 {
                     "name": "app",
                     "image": image,
-                    "imagePullPolicy": "Never",
+                    "imagePullPolicy": "IfNotPresent",
                     "command": cmd,
                     "volumeMounts": [{"name": "work", "mountPath": "/work"}],
                 }
@@ -442,14 +442,7 @@ def check_userns_idmapped_pod(ctx: Any) -> dict[str, Any]:
         # container maps kuid (host_u + 1000) back to on-disk uid 1000:1000 via
         # VFS `mapped_fsuid`, while the container process itself runs at host
         # UID `host_u` (>= 65536) in host `/proc/<pid>/status`.
-        host_vol_file = (
-            _ctx_pods_dir(ctx)
-            / pod_uid
-            / "volumes"
-            / "kubernetes.io~empty-dir"
-            / "work"
-            / "probe.txt"
-        )
+        host_vol_file = _ctx_pods_dir(ctx) / pod_uid / "volumes" / "work" / "probe.txt"
         check(host_vol_file.exists(), f"host volume file missing at {host_vol_file}")
         st = os.stat(host_vol_file)
         check(
@@ -500,7 +493,7 @@ def check_composefs_erofs_rootfs(ctx: Any) -> dict[str, Any]:
                 {
                     "name": "app",
                     "image": image,
-                    "imagePullPolicy": "Never",
+                    "imagePullPolicy": "IfNotPresent",
                     "command": [
                         "/bin/busybox",
                         "sh",

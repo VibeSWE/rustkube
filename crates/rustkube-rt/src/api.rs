@@ -1176,7 +1176,11 @@ pub fn dec_container_tail(
             if r.u8()? != CPU_SHARES_WIRE_TAG {
                 return Err(DecodeError("container ext tag"));
             }
-            r.u64()?
+            let s = r.u64()?;
+            if s == 0 {
+                return Err(DecodeError("zero cpu_shares ext"));
+            }
+            s
         } else {
             0
         };
@@ -1210,7 +1214,11 @@ pub fn dec_container_ext_v2(
         if r.u8()? != CPU_SHARES_WIRE_TAG {
             return Err(DecodeError("container ext tag"));
         }
-        r.u64()?
+        let s = r.u64()?;
+        if s == 0 {
+            return Err(DecodeError("zero cpu_shares ext"));
+        }
+        s
     } else {
         0
     };
@@ -2162,6 +2170,37 @@ mod tests {
             let i = idx % buf.len();
             buf[i] = val;
             let _ = decode_frame(&buf);
+        }
+    }
+
+    #[test]
+    fn container_spec_roundtrips_pid_target_and_cpu_shares_together() {
+        let target = ContainerId::new("target-ctr-0").unwrap();
+        for with_mount in [false, true] {
+            let mut spec = super::pre_mount_fixtures::spec();
+            spec.pid_target = Some(target);
+            spec.cpu_shares = 512;
+            if with_mount {
+                spec.mounts = vec![MountSpec {
+                    source_root: "/var/lib/kubelet/pods/p1/volumes/v1".into(),
+                    sub_path: "sub".into(),
+                    container_path: "/data".into(),
+                    read_only: false,
+                    subpath_symlinks_beneath: false,
+                    root_identity: Some((11, 42)),
+                }];
+            }
+            let frame = Frame::Request {
+                req_id: 99,
+                req: Request::CreateContainer(Box::new(spec.clone())),
+            };
+            assert_eq!(rt(&frame), frame);
+            let ev = Frame::Event(Event {
+                seq: 3,
+                ts_ns: 1234,
+                kind: EventKind::ContainerCreated(Box::new(spec)),
+            });
+            assert_eq!(rt(&ev), ev);
         }
     }
 }
