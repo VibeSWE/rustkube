@@ -2678,3 +2678,44 @@ fn r3_p1_1_future_rv_watch_with_i64_max_timeout_returns_504_without_panic() {
         srv.shutdown().await;
     });
 }
+
+/// Audit round 2 / W2-2 R3 (P2-d): oversized body returns upstream's exact
+/// `413 RequestEntityTooLarge` message `"Request entity too large: limit is 3145728"`
+/// on every verb with a body limit (`POST`, `PUT`, `PATCH`).
+#[test]
+fn r3_p2_d_oversized_body_message_matches_upstream_across_verbs() {
+    let rt = rt();
+    rt.block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let (code, _) = c.json("POST", CMS, &cm("big")).await;
+        assert_eq!(code, 201);
+
+        let limit = rk_apiserver::server::MAX_BODY_BYTES;
+        let mut oversized_patch = Vec::with_capacity(limit + 1);
+        oversized_patch.extend_from_slice(b"[]");
+        oversized_patch.resize(limit + 1, b' ');
+
+        for (method, path, ct) in [
+            ("POST", CMS.to_owned(), "application/json"),
+            ("PUT", format!("{CMS}/big"), "application/json"),
+            ("PATCH", format!("{CMS}/big"), "application/json-patch+json"),
+        ] {
+            let (code, _, body) = c
+                .req(method, &path, &[("content-type", ct)], oversized_patch.clone())
+                .await;
+            assert_eq!(code, 413, "{method} {path}");
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["reason"], "RequestEntityTooLarge", "{method}: {v}");
+            assert_eq!(
+                v["message"], "Request entity too large: limit is 3145728",
+                "{method}: {v}"
+            );
+        }
+
+        srv.shutdown().await;
+    });
+}

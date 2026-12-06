@@ -2621,3 +2621,293 @@ fn json_patch_v4_upstream_differential_corpus() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Audit round 2 / W2-2 R3 regressions (P1-1, P2-a, P2-b, P2-c, P2-e)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r3_p1_1_test_html_escape_numeric_spelling_and_earlier_ops() {
+    // c45: original data.d = "a&b" is Go-encoded as "a\u0026b", so an
+    // unescaped "a&b" test fails 422 (v4 patch.go:189) and never writes.
+    err(
+        jp(
+            PA2_CM,
+            r#"[{"op":"test","path":"/data/d","value":"a&b"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+    // Same for `<` and `>`.
+    let html_doc = r#"{"data":{"lt":"x<y","gt":"x>y","amp":"a&b"}}"#;
+    for (k, raw, esc) in [
+        ("lt", r#""x<y""#, r#""x\u003cy""#),
+        ("gt", r#""x>y""#, r#""x\u003ey""#),
+        ("amp", r#""a&b""#, r#""a\u0026b""#),
+    ] {
+        err(
+            jp(
+                html_doc,
+                &format!(r#"[{{"op":"test","path":"/data/{k}","value":{raw}}}]"#),
+            ),
+            PatchErrorKind::Invalid,
+        );
+        ok(
+            jp(
+                html_doc,
+                &format!(r#"[{{"op":"test","path":"/data/{k}","value":{esc}}}]"#),
+            ),
+            html_doc,
+        );
+    }
+
+    // Object key-order case: key order is ignored, leaf strings still match
+    // Go HTML-escaped bytes.
+    ok(
+        jp(
+            html_doc,
+            r#"[{"op":"test","path":"/data","value":{"gt":"x\u003ey","amp":"a\u0026b","lt":"x\u003cy"}}]"#,
+        ),
+        html_doc,
+    );
+    err(
+        jp(
+            html_doc,
+            r#"[{"op":"test","path":"/data","value":{"gt":"x>y","amp":"a&b","lt":"x<y"}}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+
+    // Numeric spelling: -0 vs 0, 1.0 vs 1, exponents.
+    let zero_dp = r#"{"spec":{"replicas":0}}"#;
+    err(
+        jp(
+            zero_dp,
+            r#"[{"op":"test","path":"/spec/replicas","value":-0},{"op":"replace","path":"/spec/replicas","value":2}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+    ok(
+        jp(
+            zero_dp,
+            r#"[{"op":"test","path":"/spec/replicas","value":0},{"op":"replace","path":"/spec/replicas","value":2}]"#,
+        ),
+        r#"{"spec":{"replicas":2}}"#,
+    );
+    err(
+        jp(
+            PA2_DP,
+            r#"[{"op":"test","path":"/spec/replicas","value":1.0},{"op":"replace","path":"/spec/replicas","value":3}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+    err(
+        jp(
+            PA2_DP,
+            r#"[{"op":"test","path":"/spec/replicas","value":1e0},{"op":"replace","path":"/spec/replicas","value":3}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+
+    // Values added earlier in the same patch keep their client literal bytes.
+    ok(
+        jp(
+            "{}",
+            r#"[{"op":"add","path":"/s","value":"a&b"},{"op":"test","path":"/s","value":"a&b"}]"#,
+        ),
+        r#"{"s":"a&b"}"#,
+    );
+    err(
+        jp(
+            "{}",
+            r#"[{"op":"add","path":"/s","value":"a&b"},{"op":"test","path":"/s","value":"a\u0026b"}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+    ok(
+        jp(
+            "{}",
+            r#"[{"op":"add","path":"/n","value":-0},{"op":"test","path":"/n","value":-0}]"#,
+        ),
+        r#"{"n":0}"#,
+    );
+    err(
+        jp(
+            "{}",
+            r#"[{"op":"add","path":"/n","value":-0},{"op":"test","path":"/n","value":0}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+    ok(
+        jp(
+            "{}",
+            r#"[{"op":"add","path":"/n","value":1e0},{"op":"test","path":"/n","value":1e0}]"#,
+        ),
+        r#"{"n":1.0}"#,
+    );
+    err(
+        jp(
+            "{}",
+            r#"[{"op":"add","path":"/n","value":1e0},{"op":"test","path":"/n","value":1.0}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+    err(
+        jp(
+            "{}",
+            r#"[{"op":"add","path":"/n","value":1.00},{"op":"test","path":"/n","value":1.0}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+    // deepCopy runs json.Marshal (HTML-escaping `&` -> `\u0026`).
+    ok(
+        jp(
+            "{}",
+            r#"[{"op":"add","path":"/s","value":"a&b"},{"op":"copy","from":"/s","path":"/c"},{"op":"test","path":"/c","value":"a\u0026b"}]"#,
+        ),
+        r#"{"c":"a&b","s":"a&b"}"#,
+    );
+    err(
+        jp(
+            "{}",
+            r#"[{"op":"add","path":"/s","value":"a&b"},{"op":"copy","from":"/s","path":"/c"},{"op":"test","path":"/c","value":"a&b"}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+}
+
+#[test]
+fn r3_p2_a_explicit_null_vs_omitted_value() {
+    // Explicit `"value": null` creates a non-nil lazyNode with `raw == nil`;
+    // a subsequent `test` with omitted `value` (`nil`) fails 422 (v4 patch.go:299, :689).
+    err(
+        jp(
+            PA2_CM,
+            r#"[{"op":"add","path":"/data/x","value":null},{"op":"test","path":"/data/x"}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+    err(
+        jp(
+            PA2_CM,
+            r#"[{"op":"replace","path":"/data/a","value":null},{"op":"test","path":"/data/a"}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+    // Explicit `value: null` matches explicit `value: null`.
+    let out = jp(
+        PA2_CM,
+        r#"[{"op":"add","path":"/data/x","value":null},{"op":"test","path":"/data/x","value":null}]"#,
+    )
+    .unwrap();
+    assert_eq!(doc(&out).get_path("data.x").unwrap().is_null(), true);
+    // Omitted `value` stores nil lazyNode, matching both omitted `value` and explicit `null`.
+    let out = jp(
+        PA2_CM,
+        r#"[{"op":"add","path":"/data/x"},{"op":"test","path":"/data/x"}]"#,
+    )
+    .unwrap();
+    assert_eq!(doc(&out).get_path("data.x").unwrap().is_null(), true);
+    let out = jp(
+        PA2_CM,
+        r#"[{"op":"add","path":"/data/x"},{"op":"test","path":"/data/x","value":null}]"#,
+    )
+    .unwrap();
+    assert_eq!(doc(&out).get_path("data.x").unwrap().is_null(), true);
+}
+
+#[test]
+fn r3_p2_b_copy_limit_charges_go_html_escaped_bytes() {
+    // 200_000 '&' encode as 1_200_002 bytes in Go (each '&' -> `\u0026`, 6 bytes).
+    // Two copies charge 2_400_004 <= 3_145_728 (pass); three charge 3_600_006 > 3_145_728 (422).
+    let amps = "&".repeat(200_000);
+    let d = format!(r#"{{"data":{{"s":"{amps}"}}}}"#);
+    let two = r#"[{"op":"copy","from":"/data/s","path":"/data/t"},{"op":"copy","from":"/data/s","path":"/data/t"}]"#;
+    let three = r#"[{"op":"copy","from":"/data/s","path":"/data/t"},{"op":"copy","from":"/data/s","path":"/data/t"},{"op":"copy","from":"/data/s","path":"/data/t"}]"#;
+    jp(&d, two).unwrap();
+    let e = err(jp(&d, three), PatchErrorKind::Invalid);
+    assert!(
+        e.detail().contains("accumulated size increase"),
+        "expected copy-limit error, got: {e}"
+    );
+}
+
+#[test]
+fn r3_p2_c_decode_array_before_operation_count_check() {
+    // Under Ignore: 10_000 `{}` followed by `1` fails DecodePatch with 400,
+    // NOT 413 (apiserver endpoints/handlers/patch.go:414).
+    let mut bad = String::from("[");
+    for _ in 0..10_000 {
+        bad.push_str("{},");
+    }
+    bad.push_str("1]");
+    let e = with_fv(
+        PatchKind::JsonPatch,
+        None,
+        FieldValidation::Ignore,
+        "{}",
+        &bad,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind(), PatchErrorKind::BadRequest, "{e}");
+    assert_eq!(e.code(), 400);
+    assert!(
+        e.detail()
+            .contains("cannot unmarshal number into Go value of type jsonpatch.Operation"),
+        "{e}"
+    );
+
+    // 10_001 well-formed `{}` ops still give 413.
+    let mut many = String::from("[");
+    for i in 0..10_001 {
+        if i > 0 {
+            many.push(',');
+        }
+        many.push_str("{}");
+    }
+    many.push(']');
+    let e = with_fv(
+        PatchKind::JsonPatch,
+        None,
+        FieldValidation::Ignore,
+        "{}",
+        &many,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind(), PatchErrorKind::RequestEntityTooLarge, "{e}");
+    assert_eq!(e.code(), 413);
+}
+
+#[test]
+fn r3_p2_e_strict_op_diagnostics_include_patch_cause() {
+    let p = r#"[{"op":"test","path":"/kind","value":"ConfigMap","extra":1}]"#;
+    let e = with_fv(
+        PatchKind::JsonPatch,
+        None,
+        FieldValidation::Strict,
+        PA2_CM,
+        p,
+    )
+    .unwrap_err();
+    let s = e.to_status();
+    assert_eq!((s.code, s.reason.as_str()), (422, "Invalid"));
+    let details = s.details.as_deref().expect("details present");
+    assert_eq!(details.causes.len(), 1, "causes: {:?}", details.causes);
+    let cause = &details.causes[0];
+    assert_eq!(cause.field, "patch");
+    assert_eq!(cause.reason, "FieldValueInvalid");
+    assert!(
+        cause.message.starts_with("Invalid value: ")
+            && cause
+                .message
+                .contains(r#"strict decoding error: json patch unknown field "[0].extra""#),
+        "cause.message: {}",
+        cause.message
+    );
+    assert!(
+        s.message.starts_with(r#" "" is invalid: patch: Invalid value: "#)
+            && s.message
+                .contains(r#"strict decoding error: json patch unknown field "[0].extra""#),
+        "status.message: {}",
+        s.message
+    );
+}

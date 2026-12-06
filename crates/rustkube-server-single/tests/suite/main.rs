@@ -12665,5 +12665,34 @@ async fn audit_batch3_json_patch_root_and_limitrange_defaults_validation() {
     verify_a4_limitrange_defaults(addr, &kc.ca_cert_pem, auth).await;
     verify_w11_limitrange_validation(addr, &kc.ca_cert_pem, auth).await;
 
+    // W2-2 R3 (P2-d): oversized body returns exact upstream message on every verb.
+    let limit_plus_one = (rk_apiserver::server::MAX_BODY_BYTES + 1).to_string();
+    for (method, path) in [
+        ("POST", "/api/v1/namespaces/default/configmaps"),
+        ("PUT", "/api/v1/namespaces/default/configmaps/cm-big"),
+        ("PATCH", "/api/v1/namespaces/default/configmaps/cm-big"),
+    ] {
+        let (code_413, body_413) = raw_https_request(
+            addr,
+            method,
+            path,
+            &kc.ca_cert_pem,
+            auth,
+            &[
+                ("content-type", "application/json-patch+json"),
+                ("content-length", &limit_plus_one),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(code_413, 413, "{method}: {body_413}");
+        let v: serde_json::Value = serde_json::from_str(&body_413).unwrap();
+        assert_eq!(v["reason"], "RequestEntityTooLarge", "{method}: {v}");
+        assert_eq!(
+            v["message"], "Request entity too large: limit is 3145728",
+            "{method}: {v}"
+        );
+    }
+
     handle.shutdown().await.unwrap();
 }

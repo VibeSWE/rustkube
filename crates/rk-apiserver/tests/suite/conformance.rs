@@ -2269,3 +2269,105 @@ fn rest_json_patch_matches_upstream_evanphx_v4() {
         }
     }
 }
+
+/// Audit round 2 / W2-2 R3 REST-level regressions (P1-1, P2-a, P2-c, P2-e).
+#[test]
+fn rest_json_patch_r3_regressions() {
+    let a = api();
+
+    // P1-1 (c45): data.d = "a&b" is Go-encoded as "a\u0026b"; unescaped "a&b"
+    // must fail 422 and MUST NOT commit the subsequent `add`.
+    let cm = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "r3-c45"},
+        "data": {"d": "a&b"}
+    });
+    assert_eq!(req(&a, Method::Post, CMS, cm).0, 201);
+    let (code, body) = patch(
+        &a,
+        &format!("{CMS}/r3-c45"),
+        "application/json-patch+json",
+        r#"[{"op":"test","path":"/data/d","value":"a&b"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+    );
+    assert_eq!(code, 422, "c45 must fail 422: {body}");
+    assert_eq!(body["reason"], "Invalid", "{body}");
+    let (gcode, stored) = req(&a, Method::Get, &format!("{CMS}/r3-c45"), Value::Null);
+    assert_eq!(gcode, 200);
+    assert!(
+        stored["data"].get("t").is_none(),
+        "failed test must never commit a write: {stored}"
+    );
+
+    // P1-1 numeric spelling: Deployment replicas=0, test -0 must fail 422.
+    let dp = json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "r3-neg0"},
+        "spec": {
+            "replicas": 0,
+            "selector": {"matchLabels": {"app": "r3-neg0"}},
+            "template": {
+                "metadata": {"labels": {"app": "r3-neg0"}},
+                "spec": {"containers": [{"name": "c", "image": "busybox"}]}
+            }
+        }
+    });
+    assert_eq!(req(&a, Method::Post, DEPS, dp).0, 201);
+    let (code, body) = patch(
+        &a,
+        &format!("{DEPS}/r3-neg0"),
+        "application/json-patch+json",
+        r#"[{"op":"test","path":"/spec/replicas","value":-0},{"op":"replace","path":"/spec/replicas","value":2}]"#,
+    );
+    assert_eq!(code, 422, "-0 vs 0 must fail 422: {body}");
+    let (_, stored) = req(&a, Method::Get, &format!("{DEPS}/r3-neg0"), Value::Null);
+    assert_eq!(stored["spec"]["replicas"], 0, "replicas must stay 0: {stored}");
+
+    // P2-a: explicit null vs omitted value.
+    let (code, body) = patch(
+        &a,
+        &format!("{CMS}/r3-c45"),
+        "application/json-patch+json",
+        r#"[{"op":"add","path":"/data/x","value":null},{"op":"test","path":"/data/x"}]"#,
+    );
+    assert_eq!(code, 422, "P2-a must fail 422: {body}");
+    let (_, stored) = req(&a, Method::Get, &format!("{CMS}/r3-c45"), Value::Null);
+    assert!(stored["data"].get("x").is_none(), "P2-a must not write x: {stored}");
+
+    // P2-c: ?fieldValidation=Ignore, 10_000 {} then 1 -> 400 (not 413); 10_001 {} -> 413.
+    let mut bad_ops = String::from("[");
+    for _ in 0..10_000 {
+        bad_ops.push_str("{},");
+    }
+    bad_ops.push_str("1]");
+    let (code, body) = patch(
+        &a,
+        &format!("{CMS}/r3-c45?fieldValidation=Ignore"),
+        "application/json-patch+json",
+        &bad_ops,
+    );
+    assert_eq!(code, 400, "P2-c numeric element must be 400: {body}");
+
+    // P2-e: ?fieldValidation=Strict unknown op field includes details.causes[0].
+    let (code, body) = patch(
+        &a,
+        &format!("{CMS}/r3-c45?fieldValidation=Strict"),
+        "application/json-patch+json",
+        r#"[{"op":"test","path":"/kind","value":"ConfigMap","extra":1}]"#,
+    );
+    assert_eq!(code, 422, "P2-e strict op error must be 422: {body}");
+    assert_eq!(body["reason"], "Invalid", "{body}");
+    assert_eq!(body["details"]["causes"][0]["field"], "patch", "{body}");
+    assert_eq!(
+        body["details"]["causes"][0]["reason"],
+        "FieldValueInvalid",
+        "{body}"
+    );
+    assert!(
+        body["details"]["causes"][0]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains(r#"strict decoding error: json patch unknown field "[0].extra""#)),
+        "{body}"
+    );
+}
