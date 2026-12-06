@@ -1772,7 +1772,8 @@
   title: Helm installs, upgrades, rolls back and uninstalls a multi-pod chart
   phase: 1
   track: test
-  status: todo
+  status: done
+  owner: neon-4 + astra-6.2
   depends_on:
   - test-kubectl-apply-client
   - test-kubectl-apply-ssa
@@ -1794,6 +1795,10 @@
   - neon
   - astra
   notes: Pick a chart without Job hooks for Phase 1; hook Jobs are covered once rk-controllers-workloads lands.
+  evidence:
+  - 'Landed on t3/wave5-batch in 8eb4c3f7 (squashed from t3/helm-r16-restore-exc @ 32654341, Astra R16 APPROVED with 0 P0/P1 blockers and 96-instruction-boundary signal-deferral sweep).'
+  - 'Live real-container SSH proof on Linux 6.19 btrfs test VM: status PASS (0 failures, 2m41s), CoreDNS Ready in 6.85s, Helm 3 (v3.22.1) and Helm 4 EC1/EC2/EC3 all true, root 0700 btrfs staging cleanup verified ok.'
+  - 'CI verification: 127/127 helm-chart-installs unit tests (normal + PYTHONOPTIMIZE=1), 40/40 coredns-stock unit tests, xtask ci-fast 5/5 green.'
 - id: test-single-node-crash-recovery
   kind: test-gate
   title: Single-node durability under kill -9 and power loss
