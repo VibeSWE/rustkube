@@ -5588,11 +5588,12 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
     boot2.stop_gracefully().await;
 
     // 5. Operator repair via offline `rustkube-server-single store delete-key`.
-    // Mismatched expected geometry (default 64 MiB on this 4 MiB store) is refused.
+    // Explicit mismatched geometry (--wal-segment-mib=64 on this 4 MiB store) is refused.
     let bad_geo = std::process::Command::new(&bin)
         .args([
             "store",
             "delete-key",
+            "--wal-segment-mib=64",
             "--wal-fdatasync",
             "--allow-volatile-wal",
             "--dry-run",
@@ -5603,14 +5604,13 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
         .expect("run store delete-key with mismatched geometry");
     assert!(
         !bad_geo.status.success(),
-        "default 64 MiB geometry must be refused on a 4 MiB store"
+        "explicit --wal-segment-mib=64 must be refused on a 4 MiB store"
     );
 
     let dry = std::process::Command::new(&bin)
         .args([
             "store",
             "delete-key",
-            "--wal-segment-mib=4",
             "--wal-fdatasync",
             "--allow-volatile-wal",
             "--dry-run",
@@ -5636,7 +5636,6 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
         .args([
             "store",
             "delete-key",
-            "--wal-segment-mib=4",
             "--wal-fdatasync",
             "--allow-volatile-wal",
         ])
@@ -5808,11 +5807,13 @@ async fn r7_p0_store_delete_key_refuses_missing_final_wal_segment_without_writin
     std::fs::create_dir_all(&wal_dir).unwrap();
     std::fs::create_dir_all(&ckpt_dir).unwrap();
 
-    // Open/write/close a real 4-slot 1 MiB store 4 times (seal-on-open activates
-    // slots 0, 1, 2, 3 in order) so seg-0003.wal holds active live history.
+    // Boot 1 writes the authoritative `<data-dir>/store/wal-geometry` sidecar
+    // (4 slots x 1 MiB) and activates slot 0; 3 more opens activate slots 1, 2, 3.
     let seg_len = 1u64 << 20;
     let slots = 4u32;
-    for round in 0..4u32 {
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "slot4-node", 1, slots).await;
+    boot1.stop_gracefully().await;
+    for round in 1..4u32 {
         let mut wal_cfg = LinuxStoreConfig::new(&wal_dir);
         wal_cfg.geometry = Geometry {
             segment_len: seg_len,
@@ -5969,8 +5970,8 @@ async fn r7_p1_store_delete_key_dry_run_is_readonly_and_preserves_old_watch_revi
     let hashes_before = snapshot_tree_sha256(&store_dir);
     assert_eq!(
         hashes_before.len(),
-        4,
-        "expected exactly 4 WAL segments and 0 checkpoints initially: {hashes_before:?}"
+        5,
+        "expected 4 WAL segments + wal-geometry sidecar and 0 checkpoints initially: {hashes_before:?}"
     );
 
     for run in 0..8usize {
@@ -6112,6 +6113,434 @@ async fn r7_p1_store_delete_key_dry_run_is_readonly_and_preserves_old_watch_revi
         "watch from old rev must survive real delete without 410 Gone: {body}"
     );
     boot3.stop_gracefully().await;
+}
+
+/// [A2-B1 R8 P0] A 5-slot store whose newest slot 4 (`seg-0004.wal`) is removed
+/// must refuse repair under default CLI flags (using the persisted sidecar),
+/// leaving `store/` byte-identical.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_p0_five_slot_store_missing_slot_4_refuses_under_default_flags() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let wal_dir = store_dir.join("wal");
+    let ckpt_dir = store_dir.join("checkpoints");
+
+    // Boot 1 with 5 slots x 1 MiB (records `<data-dir>/store/wal-geometry`).
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "five-slot-node", 1, 5).await;
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"slot5-target"},"rules":[]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create slot5-target: {body}");
+    boot1.stop_gracefully().await;
+
+    // Activate slots 1, 2, 3, 4 so seg-0004.wal holds live history.
+    let seg_len = 1u64 << 20;
+    for round in 1..5u32 {
+        let mut wal_cfg = LinuxStoreConfig::new(&wal_dir);
+        wal_cfg.geometry = Geometry {
+            segment_len: seg_len,
+            slots: 5,
+        };
+        wal_cfg.sync = SyncChoice::Fixed(SyncMode::BufferedFdatasync);
+        wal_cfg.allow_volatile = true;
+        let (store, _rep) =
+            RaftStore::open_linux(wal_cfg, &ckpt_dir, RaftConfig::default()).unwrap();
+        let key = format!("/registry/clusterroles/slot5-round-{round}");
+        store
+            .txn(TxnRequest::put(
+                bytes::Bytes::from(key),
+                bytes::Bytes::from_static(b"payload"),
+            ))
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .unwrap();
+    }
+
+    let seg4_path = wal_dir.join("seg-0004.wal");
+    let seg4_bytes = std::fs::read(&seg4_path).unwrap();
+    let hdr = rk_wal::frame::decode_segment_header(seg4_bytes.get(..rk_wal::frame::BLOCK).unwrap())
+        .expect("seg-0004.wal must have an active WAL segment header");
+    assert_eq!(hdr.slot, 4);
+    assert!(hdr.epoch >= 5, "expected epoch >= 5, got {}", hdr.epoch);
+
+    // Remove newest slot 4, then invoke CLI with default flags (no --wal-slots / --wal-segment-mib)
+    // and also with only --wal-segment-mib=1 (default --wal-slots).
+    std::fs::remove_file(&seg4_path).unwrap();
+    let tree_before = snapshot_tree_sha256(&store_dir);
+
+    for extra in [&[][..], &["--wal-segment-mib=1"][..], &["--dry-run"][..]] {
+        let out = std::process::Command::new(&bin)
+            .args([
+                "store",
+                "delete-key",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+            ])
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .args(extra)
+            .arg("/registry/clusterroles/slot5-target")
+            .output()
+            .expect("run store delete-key with slot 4 missing");
+        assert!(
+            !out.status.success(),
+            "store delete-key ({extra:?}) must refuse missing seg-0004.wal; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("seg-0004.wal") && stderr.contains("missing"),
+            "expected missing seg-0004.wal error ({extra:?}): {stderr}"
+        );
+    }
+
+    assert!(!seg4_path.exists(), "seg-0004.wal must not be recreated");
+    assert_eq!(snapshot_tree_sha256(&store_dir), tree_before);
+}
+
+/// [A2-B1 R8 P0] A legacy store without `<data-dir>/store/wal-geometry` must
+/// refuse writable `store delete-key` (while allowing read-only `--dry-run`
+/// with an unverified-geometry warning), then one server start records the
+/// sidecar and writable repair succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_p0_legacy_store_without_sidecar_refuses_write_until_server_start_records_it() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let sidecar = store_dir.join(rustkube_server_single::store_repair::WAL_GEOMETRY_SIDECAR);
+
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "legacy-node", 1, 4).await;
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"legacy-target"},"rules":[]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create legacy-target: {body}");
+    boot1.stop_gracefully().await;
+
+    // Simulate a legacy pre-R8 store by removing the sidecar.
+    assert!(sidecar.exists(), "server start must write sidecar");
+    std::fs::remove_file(&sidecar).unwrap();
+    let tree_before = snapshot_tree_sha256(&store_dir);
+
+    // Writable repair MUST refuse without sidecar.
+    let refused = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-segment-mib=1",
+            "--wal-slots=4",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg("/registry/clusterroles/legacy-target")
+        .output()
+        .expect("run writable store delete-key without sidecar");
+    assert!(!refused.status.success());
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_err.contains("start the server once to record WAL geometry, then retry"),
+        "unexpected refusal message: {refused_err}"
+    );
+    assert_eq!(snapshot_tree_sha256(&store_dir), tree_before);
+
+    // Dry-run is allowed without sidecar, reports geometry is unverified, and touches nothing.
+    let dry = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-segment-mib=1",
+            "--wal-slots=4",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+            "--dry-run",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg("/registry/clusterroles/legacy-target")
+        .output()
+        .expect("run dry-run store delete-key without sidecar");
+    assert!(
+        dry.status.success(),
+        "dry-run without sidecar failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dry.stderr).contains("geometry is unverified")
+            && String::from_utf8_lossy(&dry.stdout).contains("geometry=unverified")
+    );
+    assert_eq!(snapshot_tree_sha256(&store_dir), tree_before);
+
+    // One server start records the sidecar (also verifies shipped discovery + real client GET).
+    let boot2 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "legacy-node", 1, 4).await;
+    let (disc_code, disc_body) =
+        raw_https_get(boot2.api_addr, "/api/v1", &kc.ca_cert_pem, admin_creds).await;
+    assert_eq!(disc_code, 200, "discovery /api/v1: {disc_body}");
+    assert!(disc_body.contains("\"configmaps\""));
+    let (get_code, get_body) = raw_https_get(
+        boot2.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/legacy-target",
+        &kc.ca_cert_pem,
+        admin_creds,
+    )
+    .await;
+    assert_eq!(get_code, 200, "GET legacy-target: {get_body}");
+    boot2.stop_gracefully().await;
+    assert!(
+        sidecar.exists(),
+        "server start must backfill missing sidecar"
+    );
+
+    // Now writable repair works without passing geometry flags.
+    let del = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg("/registry/clusterroles/legacy-target")
+        .output()
+        .expect("run writable store delete-key after sidecar backfill");
+    assert!(
+        del.status.success(),
+        "writable repair after sidecar backfill failed: {}",
+        String::from_utf8_lossy(&del.stderr)
+    );
+    assert!(String::from_utf8_lossy(&del.stdout).contains("deleted:"));
+}
+
+/// [A2-B1 R8 P0] Starting the server with WAL geometry flags that disagree with
+/// `<data-dir>/store/wal-geometry` must be refused before opening/mutating WAL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_p0_mismatched_sidecar_refuses_server_start() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "sidecar-node", 1, 4).await;
+    boot1.stop_gracefully().await;
+    let tree_before = snapshot_tree_sha256(&store_dir);
+
+    for bad_args in [
+        &["--wal-segment-mib=1", "--wal-slots=5"][..],
+        &["--wal-segment-mib=2", "--wal-slots=4"][..],
+    ] {
+        let out = std::process::Command::new(&bin)
+            .args([
+                "server",
+                "--single-node",
+                "--fake-runtime",
+                "--no-metrics",
+                "--no-proxy",
+                "--bind-addr=127.0.0.1:0",
+                "--advertise-host=127.0.0.1",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+                "--node-name=sidecar-node",
+            ])
+            .args(bad_args)
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .output()
+            .expect("run server with mismatched WAL geometry");
+        assert!(
+            !out.status.success(),
+            "server must refuse start with mismatched geometry {bad_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("WAL geometry sidecar") && stderr.contains("disagrees"),
+            "expected sidecar mismatch error ({bad_args:?}): {stderr}"
+        );
+    }
+
+    assert_eq!(snapshot_tree_sha256(&store_dir), tree_before);
+}
+
+/// [A2-B1 R8 P1] When all 4 WAL slots are pinned with uncheckpointed history,
+/// writable `store delete-key` must refuse in read-only preflight (avoiding a
+/// forced `RingFull` checkpoint at `raft.rs:802`), leaving `store/` hashes
+/// unchanged so an old-revision watch still returns `200` on the next boot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn r8_p1_store_delete_key_refuses_when_all_slots_pinned_preserving_old_watch() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let wal_dir = store_dir.join("wal");
+    let ckpt_dir = store_dir.join("checkpoints");
+
+    // Boot 1 (slot 0): create cm-old (capture rv_old), cm-later, and pinned-target.
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "pinned-node", 1, 4).await;
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-old","namespace":"default"},"data":{"k":"v1"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create cm-old: {body}");
+    let rv_old =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("cm-old resourceVersion")
+            .to_owned();
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-later","namespace":"default"},"data":{"k":"v2"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create cm-later: {body}");
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"pinned-target"},"rules":[]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create pinned-target: {body}");
+    boot1.stop_gracefully().await;
+
+    // Pin slots 1, 2, 3 with 3 more boots (each open seals prior slot and activates next;
+    // zero checkpoints written because entry count << checkpoint_every_entries).
+    for _ in 0..3 {
+        let b = SpawnedSingleNode::start_with_wal(&bin, data_dir, "pinned-node", 1, 4).await;
+        b.stop_gracefully().await;
+    }
+
+    // Confirm 0 checkpoints and all 4 segments active.
+    assert_eq!(
+        std::fs::read_dir(&ckpt_dir).unwrap().count(),
+        0,
+        "expected 0 checkpoints so all 4 WAL slots are pinned"
+    );
+    for slot in 0..4u32 {
+        let bytes = std::fs::read(wal_dir.join(format!("seg-{slot:04}.wal"))).unwrap();
+        let hdr = rk_wal::frame::decode_segment_header(bytes.get(..rk_wal::frame::BLOCK).unwrap())
+            .unwrap_or_else(|| panic!("seg-{slot:04}.wal must be active"));
+        assert_eq!(hdr.slot, slot);
+    }
+
+    let hashes_before = snapshot_tree_sha256(&store_dir);
+
+    // Writable `store delete-key` MUST refuse before opening RaftStore, leaving store/ untouched.
+    let refused = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg("/registry/clusterroles/pinned-target")
+        .output()
+        .expect("run store delete-key on all-slots-pinned store");
+    assert!(
+        !refused.status.success(),
+        "store delete-key must refuse when all 4 WAL slots are pinned; stdout={}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    let err_text = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        err_text.contains("start the server once so it checkpoints, then retry"),
+        "unexpected pinned-ring refusal: {err_text}"
+    );
+    assert_eq!(
+        snapshot_tree_sha256(&store_dir),
+        hashes_before,
+        "refused pinned-ring delete must leave every byte of store/ unchanged"
+    );
+
+    // Reboot server: because no checkpoint was forced by the CLI, server replays slots 0..3
+    // into MvccCacher and an old-rv watch from `rv_old` STILL returns 200 with cm-later.
+    let boot_watch = SpawnedSingleNode::start_with_wal(&bin, data_dir, "pinned-node", 1, 4).await;
+    let watch_path = format!(
+        "/api/v1/namespaces/default/configmaps?watch=true&resourceVersion={rv_old}&timeoutSeconds=1"
+    );
+    let (code, body) = raw_https_request(
+        boot_watch.api_addr,
+        "GET",
+        &watch_path,
+        &kc.ca_cert_pem,
+        admin_creds,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "watch from old rev after pinned-ring CLI refusal must return 200: {body}"
+    );
+    assert!(
+        body.contains("\"cm-later\"")
+            && !body.contains("\"code\":410")
+            && !body.contains("Expired"),
+        "watch from old rev must deliver cm-later without 410 Gone: {body}"
+    );
+    boot_watch.stop_gracefully().await;
+
+    // Now that the server boot checkpointed and freed slots, writable `store delete-key` succeeds.
+    let del = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg("/registry/clusterroles/pinned-target")
+        .output()
+        .expect("run store delete-key after server checkpoint");
+    assert!(
+        del.status.success(),
+        "store delete-key after server checkpoint failed: {}",
+        String::from_utf8_lossy(&del.stderr)
+    );
+    assert!(String::from_utf8_lossy(&del.stdout).contains("deleted:"));
 }
 
 /// Extra in-process unit test for live `degraded_bringup` polling after a

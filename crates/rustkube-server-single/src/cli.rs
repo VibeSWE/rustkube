@@ -160,7 +160,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse()
                 .map_err(|e| err_config(format!("invalid --wal-segment-mib {value:?}: {e}")))?;
             state.cfg.wal.segment_bytes = mib
-                .checked_shl(20)
+                .checked_mul(1u64 << 20)
                 .ok_or_else(|| err_config("--wal-segment-mib overflow"))?;
         }
         "--bootstrap-token" => {
@@ -360,6 +360,8 @@ fn parse_store_args(items: &[String]) -> Result<Command, ServerError> {
     let mut key: Option<String> = None;
     let mut dry_run = false;
     let mut wal = WalTuning::default();
+    let mut wal_slots_explicit = false;
+    let mut wal_segment_mib_explicit = false;
     let mut end_of_flags = false;
     let mut i = 1usize;
 
@@ -404,12 +406,14 @@ fn parse_store_args(items: &[String]) -> Result<Command, ServerError> {
                             err_config(format!("invalid --wal-segment-mib {value:?}: {e}"))
                         })?;
                         wal.segment_bytes = mib
-                            .checked_shl(20)
+                            .checked_mul(1u64 << 20)
                             .ok_or_else(|| err_config("--wal-segment-mib overflow"))?;
+                        wal_segment_mib_explicit = true;
                     } else {
                         wal.slots = value.parse::<u32>().map_err(|e| {
                             err_config(format!("invalid --wal-slots {value:?}: {e}"))
                         })?;
+                        wal_slots_explicit = true;
                     }
                 }
                 other => return Err(err_config(format!("unrecognized flag {other:?}"))),
@@ -437,6 +441,8 @@ fn parse_store_args(items: &[String]) -> Result<Command, ServerError> {
         key,
         dry_run,
         wal,
+        wal_slots_explicit,
+        wal_segment_mib_explicit,
     };
     cfg.validate()?;
     Ok(Command::StoreDeleteKey(Box::new(cfg)))
@@ -887,6 +893,15 @@ mod tests {
                 "/tmp/rk",
                 "--wal-segment-mib",
                 "0",
+                "/registry/a",
+            ],
+            &[
+                "store",
+                "delete-key",
+                "--data-dir",
+                "/tmp/rk",
+                "--wal-segment-mib",
+                "17592186044416",
                 "/registry/a",
             ],
             &[

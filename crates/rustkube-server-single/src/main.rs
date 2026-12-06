@@ -293,6 +293,14 @@ fn run_store_delete_key(cfg: &StoreDeleteKeyConfig) -> ExitCode {
                     "deleted: key={} value_bytes={} prev_mod_revision={} revision={rev}\n",
                     outcome.key, outcome.value_bytes, outcome.prev_mod_revision
                 ));
+            } else if outcome.geometry_unverified {
+                write_stderr(
+                    "warning: WAL geometry sidecar missing; geometry is unverified (read-only dry-run)\n",
+                );
+                write_stdout(&format!(
+                    "dry-run: key={} value_bytes={} mod_revision={} geometry=unverified\n",
+                    outcome.key, outcome.value_bytes, outcome.prev_mod_revision
+                ));
             } else {
                 write_stdout(&format!(
                     "dry-run: key={} value_bytes={} mod_revision={}\n",

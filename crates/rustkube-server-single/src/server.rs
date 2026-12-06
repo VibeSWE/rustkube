@@ -1150,11 +1150,27 @@ fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError
         StorageMode::Durable => {
             let wal_dir = store_dir.join("wal");
             let ckpt_dir = store_dir.join("checkpoints");
-            let mut wal_cfg = LinuxStoreConfig::new(wal_dir);
-            wal_cfg.geometry = Geometry {
+            let configured = Geometry {
                 segment_len: wal_tuning.segment_bytes,
                 slots: wal_tuning.slots,
             };
+            let existing_sidecar = crate::store_repair::read_wal_geometry_sidecar(&store_dir)?;
+            if let Some(recorded) = existing_sidecar {
+                if recorded != configured {
+                    return Err(err_storage(format!(
+                        "WAL geometry sidecar {} records {} slots x {} bytes, which disagrees with configured {} slots x {} bytes",
+                        store_dir
+                            .join(crate::store_repair::WAL_GEOMETRY_SIDECAR)
+                            .display(),
+                        recorded.slots,
+                        recorded.segment_len,
+                        configured.slots,
+                        configured.segment_len
+                    )));
+                }
+            }
+            let mut wal_cfg = LinuxStoreConfig::new(wal_dir);
+            wal_cfg.geometry = configured;
             wal_cfg.sync = match wal_tuning.sync {
                 WalSync::Probe => SyncChoice::Probe(ProbeConfig::default()),
                 WalSync::Fdatasync => SyncChoice::Fixed(SyncMode::BufferedFdatasync),
@@ -1162,6 +1178,14 @@ fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError
             wal_cfg.allow_volatile = wal_tuning.allow_volatile;
             let (store, _report) = RaftStore::open_linux(wal_cfg, ckpt_dir, RaftConfig::default())
                 .map_err(|e| err_storage(format!("open durable RaftStore: {e}")))?;
+            if existing_sidecar.is_none() {
+                if let Err(e) =
+                    crate::store_repair::write_wal_geometry_sidecar(&store_dir, configured)
+                {
+                    store.shutdown();
+                    return Err(e);
+                }
+            }
             Ok(store)
         }
         StorageMode::Ephemeral => {
