@@ -1095,3 +1095,111 @@ async fn ignored_keyless_item_on_absent_list_map_does_not_corrupt() {
         "the ignored keyless item never reached the object"
     );
 }
+
+/// B4 R6 P1 (rule 3): a CR LIST refill must decode, filter, and convert rows
+/// one at a time and stop once `items.len() >= limit`
+/// (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:1065-1079`).
+/// With `labelSelector=app=x&limit=1` over `[a (miss), b (match), c (webhook
+/// rejects)]`, the doubled refill fetches `[b, c]` but returns `200` with
+/// `[b]` and a `continue` token resuming after `b`; only page 2 reaches `c`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r6_cr_list_refill_does_not_convert_past_page_limit() {
+    let p = pki();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_h = Arc::clone(&seen);
+    let mock = serve(
+        &p,
+        Arc::new(move |_, review| {
+            let uid = review["request"]["uid"].clone();
+            for obj in review["request"]["objects"].as_array().unwrap() {
+                let name = obj["metadata"]["name"].as_str().unwrap_or("").to_owned();
+                seen_h.lock().unwrap().push(name.clone());
+                if name == "c" {
+                    return ok(json!({
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "ConversionReview",
+                        "response": {
+                            "uid": uid,
+                            "result": {"status": "Failure", "message": "webhook rejects c"}
+                        }
+                    }));
+                }
+            }
+            ok(converting(review))
+        }),
+    )
+    .await;
+    let api = Arc::new(pipeline(&p, mock.port, true));
+    api.enable_conversion_webhooks().unwrap();
+
+    let group = "b4r6.example.com";
+    let crd = crd_two_versions(
+        (group, "widgets"),
+        "Widget",
+        &conversion_spec(&mock, &ca_b64(&p)),
+    );
+    let r = req(&api, Method::Post, CRDS, &crd).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+
+    let v1 = format!("/apis/{group}/v1/namespaces/default/widgets");
+    let v2 = format!("/apis/{group}/v2/namespaces/default/widgets");
+    for (name, app) in [("a", "other"), ("b", "x"), ("c", "x")] {
+        let w = json!({
+            "apiVersion": format!("{group}/v1"),
+            "kind": "Widget",
+            "metadata": {"name": name, "namespace": "default", "labels": {"app": app}},
+            "spec": {"size": 1}
+        });
+        let r = req(&api, Method::Post, &v1, &w).await;
+        assert_eq!(r.code, 201, "create {name}: {}", r.body);
+    }
+
+    seen.lock().unwrap().clear();
+    let r1 = req(
+        &api,
+        Method::Get,
+        &format!("{v2}?labelSelector=app%3Dx&limit=1"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(
+        r1.code, 200,
+        "page 1 must not convert past limit=1 (row c): {}",
+        r1.body
+    );
+    let items = r1.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{}", r1.body);
+    assert_eq!(items[0]["metadata"]["name"], "b");
+    assert_eq!(items[0]["apiVersion"], format!("{group}/v2"));
+    let tok = r1.body["metadata"]["continue"]
+        .as_str()
+        .expect("continue token must resume after b")
+        .to_owned();
+    assert!(!tok.is_empty());
+    let seen_p1 = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen_p1,
+        vec!["b".to_owned()],
+        "only matching in-page row b should be sent to webhook, never c (or non-matching a)"
+    );
+
+    // Continuing after b reaches c and surfaces the webhook failure.
+    seen.lock().unwrap().clear();
+    let r2 = req(
+        &api,
+        Method::Get,
+        &format!("{v2}?labelSelector=app%3Dx&limit=1&continue={tok}"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(r2.code, 500, "page 2 must reach c and fail: {}", r2.body);
+    assert!(
+        r2.body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("webhook rejects c"),
+        "{}",
+        r2.body
+    );
+    assert_eq!(*seen.lock().unwrap(), vec!["c".to_owned()]);
+}

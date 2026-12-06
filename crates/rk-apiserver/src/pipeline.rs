@@ -2003,8 +2003,8 @@ impl<S: KvStore> ApiPipeline<S> {
                     }
                 };
                 pinned = Some(page.rev);
-                let last_key = collect_list_page(
-                    &page,
+                let (continue_after, last_key) = collect_list_page(
+                    page,
                     &prefix,
                     &sel,
                     limit,
@@ -2012,14 +2012,11 @@ impl<S: KvStore> ApiPipeline<S> {
                     &mut cont,
                     &mut remaining,
                 )?;
-                if cont.is_some()
-                    || page.continue_after.is_none()
-                    || (limit > 0 && items.len() >= limit)
+                if cont.is_some() || continue_after.is_none() || (limit > 0 && items.len() >= limit)
                 {
                     break;
                 }
-                cursor = page
-                    .continue_after
+                cursor = continue_after
                     .as_deref()
                     .or(last_key.as_deref())
                     .map(advance_cursor);
@@ -2104,7 +2101,11 @@ impl<S: KvStore> ApiPipeline<S> {
             let Some((rel, entry)) = next_entry else {
                 break;
             };
+            // Decode one row at a time and release raw bytes immediately;
+            // breaking once `items.len() >= limit` drops the remaining raw
+            // entries in both cursors undecoded (`etcd3/store.go:1065-1079`).
             let mut obj = decode_stored::<K>(&entry).map_err(MergedListError::Api)?;
+            drop(entry);
             if sel.matches(&obj) {
                 clear_type_meta(&mut obj);
                 items.push(obj);
@@ -2329,36 +2330,46 @@ fn advance_cursor(key: &[u8]) -> Vec<u8> {
 }
 
 fn collect_list_page<K: ApiKind>(
-    page: &ListPage,
+    page: ListPage,
     prefix: &str,
     sel: &Selectors,
     limit: usize,
     items: &mut Vec<K>,
     cont: &mut Option<String>,
     remaining: &mut Option<u64>,
-) -> ApiResult<Option<Bytes>> {
+) -> ApiResult<(Option<Bytes>, Option<Bytes>)> {
+    let ListPage {
+        entries,
+        continue_after,
+        remaining_item_count,
+        ..
+    } = page;
     let mut last_key: Option<Bytes> = None;
-    let n = page.entries.len();
-    for (i, e) in page.entries.iter().enumerate() {
-        let mut obj = decode_stored::<K>(e)?;
-        last_key = Some(e.key.clone());
+    let n = entries.len();
+    // Decode and filter one row at a time in key order, releasing each raw
+    // entry after decode and dropping the rest of the fetched rows once the
+    // page is full (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:1065-1079`).
+    for (i, e) in entries.into_iter().enumerate() {
+        let mut obj = decode_stored::<K>(&e)?;
+        let key = e.key;
+        drop(e.value);
+        last_key = Some(key.clone());
         if sel.matches(&obj) {
             clear_type_meta(&mut obj);
             items.push(obj);
             if limit > 0 && items.len() >= limit {
-                if i + 1 < n || page.continue_after.is_some() {
-                    *cont = Some(rel_key(&e.key, prefix));
+                if i + 1 < n || continue_after.is_some() {
+                    *cont = Some(rel_key(&key, prefix));
                     // Computed from the same snapshot read — no second leased read
                     // (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:843`).
-                    *remaining = page
-                        .remaining_item_count
+                    *remaining = remaining_item_count
                         .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
                 }
                 break;
             }
         }
     }
-    Ok(last_key)
+    Ok((continue_after, last_key))
 }
 
 fn list_page_error<K: ApiKind>(

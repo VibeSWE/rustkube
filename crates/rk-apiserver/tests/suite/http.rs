@@ -4422,3 +4422,336 @@ fn r5_filtered_continuation_refill_doubles_storage_chunk_size() {
         srv.shutdown().await;
     });
 }
+
+/// B4 R6 P1 (decode bound): during a filtered CR LIST refill (`a` misses,
+/// doubled fetch pulls `[b, c]` with `limit=1`), row `c` past the page
+/// boundary must be dropped without decoding (a corrupt `c` must not turn a
+/// valid page `[b]` into a `500`).
+#[test]
+fn r6_cr_list_refill_stops_decoding_at_page_limit() {
+    use rk_store_api::{BatchOp, BatchTxnRequest, ExpectRev, WriteOp};
+
+    rt().block_on(async {
+        let store = MvccCacher::new();
+        let srv = ApiServer::new(Arc::new(ApiPipeline::new(store.clone()).with_crds()))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+
+        let crd = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "widgets.r6.example.io" },
+            "spec": {
+                "group": "r6.example.io",
+                "names": { "plural": "widgets", "singular": "widget", "kind": "Widget" },
+                "scope": "Namespaced",
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": { "openAPIV3Schema": { "type": "object", "x-kubernetes-preserve-unknown-fields": true } }
+                }]
+            }
+        });
+        let (code, _, body) = c
+            .req(
+                "POST",
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+                &[
+                    ("content-type", "application/json"),
+                    ("accept", "application/json"),
+                ],
+                serde_json::to_vec(&crd).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+
+        for (name, app) in [("a", "other"), ("b", "x")] {
+            let obj = json!({
+                "apiVersion": "r6.example.io/v1",
+                "kind": "Widget",
+                "metadata": { "name": name, "namespace": "default", "labels": { "app": app } }
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/apis/r6.example.io/v1/namespaces/default/widgets",
+                    &[
+                        ("content-type", "application/json"),
+                        ("accept", "application/json"),
+                    ],
+                    serde_json::to_vec(&obj).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+        // Row `c` sits right after `b` in the doubled fetch `[b, c]` with
+        // corrupt JSON bytes; decoding it eagerly would fail page 1 with 500.
+        store
+            .batch_txn_sync(BatchTxnRequest::new(vec![BatchOp {
+                key: Bytes::from_static(b"/registry/crds/r6.example.io/widgets/default/c"),
+                op: WriteOp::Put {
+                    value: Bytes::from_static(b"{not-valid-json"),
+                    rv_offset: None,
+                    ttl_secs: None,
+                },
+                expect: ExpectRev::Any,
+            }]))
+            .unwrap();
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/apis/r6.example.io/v1/namespaces/default/widgets?labelSelector=app%3Dx&limit=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            code,
+            200,
+            "CR refill must stop decoding at limit=1 before corrupt row c: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let p1: Value = serde_json::from_slice(&body).unwrap();
+        let items = p1["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["metadata"]["name"], "b");
+        let tok = p1["metadata"]["continue"]
+            .as_str()
+            .expect("continue token must resume after b");
+
+        // Page 2 resumes strictly after `b` and hits corrupt `c`.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/apis/r6.example.io/v1/namespaces/default/widgets?labelSelector=app%3Dx&limit=1&continue={tok}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            code,
+            500,
+            "page 2 must reach corrupt row c: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        srv.shutdown().await;
+    });
+}
+
+/// B4 R6 (built-in + Events merge decode bound): during a filtered refill
+/// (`a` misses, doubled fetch pulls `[b, c]` with `limit=1`), built-in
+/// `ConfigMap` LIST and merged primary+legacy `Event` LIST stop decoding once
+/// the page is full and drop trailing raw row `c` undecoded.
+#[test]
+fn r6_builtin_list_refill_stops_decoding_at_page_limit() {
+    use rk_store_api::{BatchOp, BatchTxnRequest, ExpectRev, WriteOp};
+    use std::collections::BTreeMap;
+
+    rt().block_on(async {
+        let store = MvccCacher::new();
+        let srv = ApiServer::new(Arc::new(ApiPipeline::new(store.clone())))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+
+        // 1. Built-in ConfigMap LIST: a (miss), b (match), c (corrupt bytes).
+        for (name, app) in [("a", "other"), ("b", "x")] {
+            let cm = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": name, "namespace": "default", "labels": { "app": app } }
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/default/configmaps",
+                    &[
+                        ("content-type", "application/json"),
+                        ("accept", "application/json"),
+                    ],
+                    serde_json::to_vec(&cm).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+        store
+            .batch_txn_sync(BatchTxnRequest::new(vec![BatchOp {
+                key: Bytes::from_static(b"/registry/configmaps/default/c"),
+                op: WriteOp::Put {
+                    value: Bytes::from_static(b"{corrupt-stored-cm"),
+                    rv_offset: None,
+                    ttl_secs: None,
+                },
+                expect: ExpectRev::Any,
+            }]))
+            .unwrap();
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dx&limit=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            code,
+            200,
+            "ConfigMap refill must not decode past limit=1: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let p1: Value = serde_json::from_slice(&body).unwrap();
+        let items = p1["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["metadata"]["name"], "b");
+        let tok = p1["metadata"]["continue"]
+            .as_str()
+            .expect("continue token must resume after b");
+        let (code, _, _) = c
+            .req(
+                "GET",
+                &format!(
+                    "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dx&limit=1&continue={tok}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 500, "page 2 must reach corrupt row c");
+
+        // 2. Merged primary+legacy Events LIST: a (legacy miss), b (primary
+        //    match), c (corrupt bytes in primary) with limit=1.
+        let legacy_a = rk_api_events::Event {
+            type_meta: rk_api_meta::TypeMeta::new("events.k8s.io/v1", "Event"),
+            metadata: rk_api_meta::ObjectMeta {
+                name: "a".to_owned(),
+                namespace: "ev-r6".to_owned(),
+                uid: "uid-ev-a".to_owned(),
+                labels: Some(BTreeMap::from([("app".to_owned(), "other".to_owned())])),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            event_time: rk_api_meta::MicroTime::from_unix(1_700_000_000, 0),
+            reporting_controller: "legacy.rustkube.dev/ctrl".to_owned(),
+            reporting_instance: "inst-0".to_owned(),
+            action: "Test".to_owned(),
+            reason: "Legacy".to_owned(),
+            regarding: rk_api_core::ObjectReference {
+                api_version: "v1".to_owned(),
+                kind: "ConfigMap".to_owned(),
+                name: "cm".to_owned(),
+                namespace: "ev-r6".to_owned(),
+                ..rk_api_core::ObjectReference::default()
+            },
+            note: "legacy".to_owned(),
+            type_: "Normal".to_owned(),
+            ..rk_api_events::Event::default()
+        };
+        let mut raw_a = Vec::new();
+        rk_wire::encode_protobuf(&legacy_a, &mut raw_a).unwrap();
+
+        let primary_b = rk_api_core::Event {
+            type_meta: rk_api_meta::TypeMeta::new("v1", "Event"),
+            metadata: rk_api_meta::ObjectMeta {
+                name: "b".to_owned(),
+                namespace: "ev-r6".to_owned(),
+                uid: "uid-ev-b".to_owned(),
+                labels: Some(BTreeMap::from([("app".to_owned(), "x".to_owned())])),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            involved_object: rk_api_core::ObjectReference {
+                api_version: "v1".to_owned(),
+                kind: "ConfigMap".to_owned(),
+                name: "cm".to_owned(),
+                namespace: "ev-r6".to_owned(),
+                ..rk_api_core::ObjectReference::default()
+            },
+            reason: "Test".to_owned(),
+            message: "m".to_owned(),
+            type_: "Normal".to_owned(),
+            ..rk_api_core::Event::default()
+        };
+        let mut raw_b = Vec::new();
+        rk_wire::encode_protobuf(&primary_b, &mut raw_b).unwrap();
+
+        store
+            .batch_txn_sync(BatchTxnRequest::new(vec![
+                BatchOp {
+                    key: Bytes::from_static(b"/registry/events.k8s.io/events/ev-r6/a"),
+                    op: WriteOp::Put {
+                        value: Bytes::from(raw_a),
+                        rv_offset: None,
+                        ttl_secs: None,
+                    },
+                    expect: ExpectRev::Any,
+                },
+                BatchOp {
+                    key: Bytes::from_static(b"/registry/events/ev-r6/b"),
+                    op: WriteOp::Put {
+                        value: Bytes::from(raw_b),
+                        rv_offset: None,
+                        ttl_secs: None,
+                    },
+                    expect: ExpectRev::Any,
+                },
+                BatchOp {
+                    key: Bytes::from_static(b"/registry/events/ev-r6/c"),
+                    op: WriteOp::Put {
+                        value: Bytes::from_static(b"{corrupt-stored-event"),
+                        rv_offset: None,
+                        ttl_secs: None,
+                    },
+                    expect: ExpectRev::Any,
+                },
+            ]))
+            .unwrap();
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/apis/events.k8s.io/v1/namespaces/ev-r6/events?labelSelector=app%3Dx&limit=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            code,
+            200,
+            "merged Events refill must not decode past limit=1: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let ep1: Value = serde_json::from_slice(&body).unwrap();
+        let eitems = ep1["items"].as_array().unwrap();
+        assert_eq!(eitems.len(), 1);
+        assert_eq!(eitems[0]["metadata"]["name"], "b");
+        let etok = ep1["metadata"]["continue"]
+            .as_str()
+            .expect("continue token must resume after b");
+        let (code, _, _) = c
+            .req(
+                "GET",
+                &format!(
+                    "/apis/events.k8s.io/v1/namespaces/ev-r6/events?labelSelector=app%3Dx&limit=1&continue={etok}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 500, "Events page 2 must reach corrupt row c");
+
+        srv.shutdown().await;
+    });
+}

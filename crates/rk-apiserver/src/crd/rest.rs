@@ -514,17 +514,80 @@ impl CrSelectors {
         self.labels.is_none() && self.fields.is_empty()
     }
 
-    pub(crate) fn matches(&self, ver: &CompiledVersion, obj: &Value) -> bool {
+    /// Whether `fieldSelector` references any version-specific
+    /// `selectableFields` entry beyond `metadata.name` / `metadata.namespace`.
+    pub(crate) fn needs_target_version(&self) -> bool {
+        self.fields
+            .terms
+            .iter()
+            .any(|t| !matches!(t.field.as_str(), "metadata.name" | "metadata.namespace"))
+    }
+
+    /// Evaluates the storage-version-invariant subset (`labelSelector` plus
+    /// `metadata.name` / `metadata.namespace`).
+    pub(crate) fn matches_metadata(&self, ver: &CompiledVersion, obj: &Value) -> bool {
         let labels = obj.get("metadata").and_then(|m| m.get("labels"));
         let label_ok = self.labels.as_ref().is_none_or(|l| {
             l.matches_with(|k: &str| labels.and_then(|m| m.get(k)).and_then(Value::as_str))
         });
         label_ok
             && self.fields.terms.iter().all(|t| {
+                if !matches!(t.field.as_str(), "metadata.name" | "metadata.namespace") {
+                    return true;
+                }
                 let v = field_of(ver, obj, &t.field);
                 (v.as_deref() == Some(t.value.as_str())) != t.negate
             })
     }
+
+    /// Evaluates version-specific `selectableFields` terms on the target version.
+    pub(crate) fn matches_selectable_fields(&self, ver: &CompiledVersion, obj: &Value) -> bool {
+        self.fields.terms.iter().all(|t| {
+            if matches!(t.field.as_str(), "metadata.name" | "metadata.namespace") {
+                return true;
+            }
+            let v = field_of(ver, obj, &t.field);
+            (v.as_deref() == Some(t.value.as_str())) != t.negate
+        })
+    }
+
+    pub(crate) fn matches(&self, ver: &CompiledVersion, obj: &Value) -> bool {
+        self.matches_metadata(ver, obj) && self.matches_selectable_fields(ver, obj)
+    }
+}
+
+/// Decodes, filters, and (if needed) converts a single stored CR list row in
+/// key order (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:1065-1079`).
+///
+/// Releases `raw` immediately after JSON parsing and returns `Ok(None)` when
+/// the row does not match `sel`, avoiding unnecessary webhook conversions and
+/// keeping decoded memory bounded to one row plus the returned page.
+async fn decode_cr_list_row(
+    raw: Bytes,
+    mod_rev: Revision,
+    r: &CrRef,
+    sel: &CrSelectors,
+    sel_needs_convert: bool,
+    desired_api_version: &str,
+) -> ApiResult<Option<Value>> {
+    let stored: Value = serde_json::from_slice(&raw)
+        .map_err(|e| ApiError::internal(format!("failed to decode stored object: {e}")))?;
+    drop(raw);
+    if !sel.matches_metadata(&r.ver, &stored) {
+        return Ok(None);
+    }
+    let needs_webhook = r.crd.conversion.is_some()
+        && stored.get("apiVersion").and_then(Value::as_str) != Some(desired_api_version);
+    let mut obj = if needs_webhook {
+        with_conversions(|| convert(stored.clone(), &r.crd, &r.ver)).await?
+    } else {
+        convert(stored, &r.crd, &r.ver)?
+    };
+    set_rv(&mut obj, &rv_string(mod_rev));
+    if sel_needs_convert && !sel.matches_selectable_fields(&r.ver, &obj) {
+        return Ok(None);
+    }
+    Ok(Some(obj))
 }
 
 /// JSON-only content negotiation of a custom resource endpoint.
@@ -1388,28 +1451,40 @@ where
                 pinned = Some(page.rev);
                 let mut last_key: Option<Bytes> = None;
                 let n = page.entries.len();
-                // One conversion pass per page: a cross-version page of a
-                // `strategy: Webhook` CRD is ONE ConversionReview.
-                let objs = with_conversions(|| {
-                    page.entries
-                        .iter()
-                        .map(|e| decode_storage(&e.value, &r.crd, &r.ver, &rv_string(e.mod_rev)))
-                        .collect::<ApiResult<Vec<_>>>()
-                })
-                .await?;
-                for ((i, e), obj) in page.entries.iter().enumerate().zip(objs) {
-                    last_key = Some(e.key.clone());
-                    if sel.matches(&r.ver, &obj) {
-                        items.push(obj);
-                        if limit > 0 && items.len() >= limit {
-                            if i + 1 < n || page.continue_after.is_some() {
-                                cont = Some(rel_key(&e.key, &prefix));
-                                remaining = page
-                                    .remaining_item_count
-                                    .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
-                            }
-                            break;
+                let sel_needs_convert = sel.needs_target_version();
+                let desired_api_version = r.crd.api_version(&r.ver.name);
+                // Decode, filter, and convert rows one at a time in key order
+                // (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:1065-1079`).
+                // Breaking as soon as `items.len() >= limit` drops the remaining
+                // fetched raw rows without decoding or converting them, so a
+                // conversion failure past the page boundary never turns a valid
+                // page into a 500 and decoded memory stays bounded to the page.
+                for (i, e) in page.entries.into_iter().enumerate() {
+                    let key = e.key;
+                    let mod_rev = e.mod_rev;
+                    let raw = e.value;
+                    last_key = Some(key.clone());
+                    let Some(obj) = decode_cr_list_row(
+                        raw,
+                        mod_rev,
+                        r,
+                        &sel,
+                        sel_needs_convert,
+                        &desired_api_version,
+                    )
+                    .await?
+                    else {
+                        continue;
+                    };
+                    items.push(obj);
+                    if limit > 0 && items.len() >= limit {
+                        if i + 1 < n || page.continue_after.is_some() {
+                            cont = Some(rel_key(&key, &prefix));
+                            remaining = page
+                                .remaining_item_count
+                                .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
                         }
+                        break;
                     }
                 }
                 if cont.is_some()
