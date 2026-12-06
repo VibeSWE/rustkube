@@ -43,7 +43,14 @@ pub fn apply_object_defaults(attrs: &AdmissionAttributes, obj: &mut AdmissionObj
         AdmissionObject::Deployment(d) => rk_api_apps::defaults::apply_defaults_deployment(d),
         AdmissionObject::ReplicaSet(rs) => rk_api_apps::defaults::apply_defaults_replica_set(rs),
         AdmissionObject::DaemonSet(ds) => rk_api_apps::defaults::apply_defaults_daemon_set(ds),
-        AdmissionObject::ServiceAccount(_)
+        // Defaulted by their REST strategy (they reached this chain as
+        // metadata-only objects before carrying their pod templates).
+        AdmissionObject::StatefulSet(_)
+        | AdmissionObject::ReplicationController(_)
+        | AdmissionObject::PodTemplate(_)
+        | AdmissionObject::Job(_)
+        | AdmissionObject::CronJob(_)
+        | AdmissionObject::ServiceAccount(_)
         | AdmissionObject::Binding(_)
         | AdmissionObject::SelfSubjectReview(_)
         | AdmissionObject::TokenReview(_)

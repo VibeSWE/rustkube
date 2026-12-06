@@ -21,13 +21,20 @@
 //! * **Phase 2 — Validating (`admit_validate`):**
 //!   1. `LimitRanger` (enforce `Container`, `Pod`, and `PersistentVolumeClaim` bounds)
 //!   2. `ServiceAccount` (validate mirror pods, SA existence, mountable secrets, ephemeral containers)
-//!   3. `Priority` (enforce unique `globalDefault` on `PriorityClass` Create/Update)
-//!   4. `PersistentVolumeClaimResize` (allow expansion only on bound PVCs whose StorageClass allows it)
-//!   5. `RuntimeClass` (validate `pod.spec.overhead` matches the selected RuntimeClass)
-//!   6. `CertificateSubjectRestriction` (reject `kubernetes.io/kube-apiserver-client`
+//!   3. `PodSecurity` (namespace `pod-security.kubernetes.io/*` enforce / warn / audit)
+//!   4. `Priority` (enforce unique `globalDefault` on `PriorityClass` Create/Update)
+//!   5. `PersistentVolumeClaimResize` (allow expansion only on bound PVCs whose StorageClass allows it)
+//!   6. `RuntimeClass` (validate `pod.spec.overhead` matches the selected RuntimeClass)
+//!   7. `CertificateSubjectRestriction` (reject `kubernetes.io/kube-apiserver-client`
 //!      CSRs requesting `O=system:masters` on Create)
+//!
+//! `ResourceQuota` (upstream's last validating plugin) is only a
+//! configuration bit here: the API server evaluates
+//! [`crate::plugins::resource_quota::charge`] after every other admission
+//! step and commits the usage atomically with the object write.
 
 use core::fmt;
+use std::sync::Arc;
 
 use crate::defaults;
 use crate::error::AdmissionError;
@@ -35,9 +42,9 @@ use crate::lookup::ClusterStateLookup;
 use crate::object::{AdmissionAttributes, AdmissionObject};
 use crate::plugins::{
     certificate_subject_restriction, default_ingress_class, default_storage_class,
-    default_toleration_seconds, limit_ranger, namespace_lifecycle, node_restriction, priority,
-    pvc_resize, runtime_class, service_account, storage_object_in_use_protection,
-    taint_nodes_by_condition,
+    default_toleration_seconds, limit_ranger, namespace_lifecycle, node_restriction, pod_security,
+    priority, pvc_resize, resource_quota, runtime_class, service_account,
+    storage_object_in_use_protection, taint_nodes_by_condition,
 };
 
 /// Identifiers for every built-in admission plugin and hook.
@@ -74,6 +81,11 @@ pub enum BuiltinPlugin {
     /// `DefaultIngressClass` (default `Ingress.spec.ingressClassName` from cluster
     /// default `IngressClass`).
     DefaultIngressClass = 13,
+    /// `PodSecurity` (Pod Security Standards from namespace labels).
+    PodSecurity = 14,
+    /// `ResourceQuota` (namespace quota enforcement and usage accounting,
+    /// evaluated by the API server's write path).
+    ResourceQuota = 15,
 }
 
 const _: () = assert!(core::mem::size_of::<BuiltinPlugin>() == 1);
@@ -98,6 +110,8 @@ impl BuiltinPlugin {
             Self::RuntimeClass => runtime_class::PLUGIN_NAME,
             Self::CertificateSubjectRestriction => certificate_subject_restriction::PLUGIN_NAME,
             Self::DefaultIngressClass => default_ingress_class::PLUGIN_NAME,
+            Self::PodSecurity => pod_security::PLUGIN_NAME,
+            Self::ResourceQuota => resource_quota::PLUGIN_NAME,
         }
     }
 
@@ -113,11 +127,12 @@ impl fmt::Display for BuiltinPlugin {
     }
 }
 
-/// Configuration for [`AdmissionChain`] (zero heap allocations, `Copy`).
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+/// Configuration for [`AdmissionChain`] (zero heap allocations by default).
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdmissionConfig {
-    /// Bitmask of enabled [`BuiltinPlugin`]s (the 8 Phase-1 plugins by
-    /// default; opt-in plugins start disabled).
+    /// Bitmask of enabled [`BuiltinPlugin`]s (the 8 Phase-1 plugins plus
+    /// `PodSecurity` and `ResourceQuota` by default; opt-in plugins start
+    /// disabled).
     enabled_mask: u16,
     /// Global `ServiceAccount.LimitSecretReferences` override (default `false`;
     /// individual SAs may still opt in via `kubernetes.io/enforce-mountable-secrets: "true"`).
@@ -128,12 +143,15 @@ pub struct AdmissionConfig {
     pub default_unreachable_toleration_seconds: i64,
     /// Default `expirationSeconds` for projected `ServiceAccount` tokens (`3607`).
     pub token_expiration_seconds: i64,
+    /// Optional `PodSecurity` admission exemptions (`usernames`, `namespaces`,
+    /// `runtimeClasses`).
+    pub pod_security_exemptions: Option<Arc<pod_security::PodSecurityExemptions>>,
 }
 
-const _: () = assert!(core::mem::size_of::<AdmissionConfig>() <= 32);
+const _: () = assert!(core::mem::size_of::<AdmissionConfig>() <= 48);
 
-/// All 14 default-on built-in plugins [`AdmissionConfig::all`] enables.
-const DEFAULT_ON_MASK: u16 = 0x3FFF;
+/// All 16 default-on built-in plugins [`AdmissionConfig::all`] enables.
+const DEFAULT_ON_MASK: u16 = 0xFFFF;
 
 impl Default for AdmissionConfig {
     fn default() -> Self {
@@ -154,6 +172,7 @@ impl AdmissionConfig {
             default_unreachable_toleration_seconds:
                 default_toleration_seconds::DEFAULT_TOLERATION_SECONDS,
             token_expiration_seconds: service_account::DEFAULT_TOKEN_EXPIRATION_SECONDS,
+            pod_security_exemptions: None,
         }
     }
 
@@ -168,18 +187,19 @@ impl AdmissionConfig {
             default_unreachable_toleration_seconds:
                 default_toleration_seconds::DEFAULT_TOLERATION_SECONDS,
             token_expiration_seconds: service_account::DEFAULT_TOKEN_EXPIRATION_SECONDS,
+            pod_security_exemptions: None,
         }
     }
 
     /// Configuration enabling only a single [`BuiltinPlugin`].
     #[must_use]
-    pub const fn only(plugin: BuiltinPlugin) -> Self {
+    pub fn only(plugin: BuiltinPlugin) -> Self {
         Self::none().with_plugin(plugin, true)
     }
 
     /// Enables or disables `plugin`.
     #[must_use]
-    pub const fn with_plugin(mut self, plugin: BuiltinPlugin, enabled: bool) -> Self {
+    pub fn with_plugin(mut self, plugin: BuiltinPlugin, enabled: bool) -> Self {
         if enabled {
             self.enabled_mask |= plugin.bit();
         } else {
@@ -191,20 +211,20 @@ impl AdmissionConfig {
     /// Returns `true` if `plugin` is enabled in this configuration.
     #[inline]
     #[must_use]
-    pub const fn is_enabled(self, plugin: BuiltinPlugin) -> bool {
+    pub const fn is_enabled(&self, plugin: BuiltinPlugin) -> bool {
         (self.enabled_mask & plugin.bit()) != 0
     }
 
     /// Enables or disables global `ServiceAccount` mountable-secrets enforcement.
     #[must_use]
-    pub const fn with_limit_secret_references(mut self, limit: bool) -> Self {
+    pub fn with_limit_secret_references(mut self, limit: bool) -> Self {
         self.limit_secret_references = limit;
         self
     }
 
     /// Overrides the default `not-ready` and `unreachable` toleration durations.
     #[must_use]
-    pub const fn with_default_toleration_seconds(
+    pub fn with_default_toleration_seconds(
         mut self,
         not_ready_seconds: i64,
         unreachable_seconds: i64,
@@ -216,9 +236,27 @@ impl AdmissionConfig {
 
     /// Overrides the projected ServiceAccount token `expirationSeconds`.
     #[must_use]
-    pub const fn with_token_expiration_seconds(mut self, seconds: i64) -> Self {
+    pub fn with_token_expiration_seconds(mut self, seconds: i64) -> Self {
         self.token_expiration_seconds = seconds;
         self
+    }
+
+    /// Configures `PodSecurity` admission exemptions (`usernames`,
+    /// `namespaces`, `runtimeClasses`).
+    #[must_use]
+    pub fn with_pod_security_exemptions(
+        mut self,
+        exemptions: pod_security::PodSecurityExemptions,
+    ) -> Self {
+        self.pod_security_exemptions = Some(Arc::new(exemptions));
+        self
+    }
+
+    /// Returns the configured `PodSecurity` exemptions, if any.
+    #[inline]
+    #[must_use]
+    pub fn pod_security_exemptions(&self) -> Option<&pod_security::PodSecurityExemptions> {
+        self.pod_security_exemptions.as_deref()
     }
 }
 
@@ -227,15 +265,18 @@ impl AdmissionConfig {
 pub struct AdmissionOutcome {
     /// Non-fatal Kubernetes `Warning` headers accumulated during admission.
     pub warnings: Vec<String>,
+    /// Audit annotations `(key, value)` (e.g. `PodSecurity`'s
+    /// `pod-security.kubernetes.io/audit-violations`).
+    pub audit_annotations: Vec<(String, String)>,
 }
 
 /// Compiled-in, zero-async, static-dispatch Kubernetes admission chain.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AdmissionChain {
     config: AdmissionConfig,
 }
 
-const _: () = assert!(core::mem::size_of::<AdmissionChain>() <= 32);
+const _: () = assert!(core::mem::size_of::<AdmissionChain>() <= 48);
 
 impl AdmissionChain {
     /// Creates an [`AdmissionChain`] with all Phase-1 built-in plugins enabled.
@@ -248,15 +289,15 @@ impl AdmissionChain {
 
     /// Creates an [`AdmissionChain`] with an explicit [`AdmissionConfig`].
     #[must_use]
-    pub const fn with_config(config: AdmissionConfig) -> Self {
+    pub fn with_config(config: AdmissionConfig) -> Self {
         Self { config }
     }
 
     /// Returns the active [`AdmissionConfig`].
     #[inline]
     #[must_use]
-    pub const fn config(&self) -> AdmissionConfig {
-        self.config
+    pub const fn config(&self) -> &AdmissionConfig {
+        &self.config
     }
 
     /// Executes **Phase 1 (Mutating)** in exact upstream Kubernetes v1.37.3 order.
@@ -352,7 +393,7 @@ impl AdmissionChain {
     ) -> Result<AdmissionOutcome, AdmissionError> {
         let attrs = attrs.with_canonical_subresource();
         let attrs = attrs.as_ref();
-        let outcome = AdmissionOutcome::default();
+        let mut outcome = AdmissionOutcome::default();
 
         if self.config.is_enabled(BuiltinPlugin::LimitRanger) {
             limit_ranger::validate(attrs, obj, old_obj, state)?;
@@ -362,26 +403,54 @@ impl AdmissionChain {
             service_account::validate(attrs, obj, state, self.config.limit_secret_references)?;
         }
 
+        if self.config.is_enabled(BuiltinPlugin::PodSecurity) {
+            let r = pod_security::validate_with_exemptions(
+                attrs,
+                obj,
+                old_obj,
+                state,
+                self.config.pod_security_exemptions.as_deref(),
+            )?;
+            outcome.warnings.extend(r.warnings);
+            outcome.audit_annotations.extend(r.audit_annotations);
+        }
+
         if self.config.is_enabled(BuiltinPlugin::Priority) {
-            priority::validate(attrs, obj, state)?;
+            if let Err(err) = priority::validate(attrs, obj, state) {
+                return Err(err
+                    .with_warnings(outcome.warnings)
+                    .with_audit_annotations(outcome.audit_annotations));
+            }
         }
 
         if self
             .config
             .is_enabled(BuiltinPlugin::PersistentVolumeClaimResize)
         {
-            pvc_resize::validate(attrs, obj, old_obj, state)?;
+            if let Err(err) = pvc_resize::validate(attrs, obj, old_obj, state) {
+                return Err(err
+                    .with_warnings(outcome.warnings)
+                    .with_audit_annotations(outcome.audit_annotations));
+            }
         }
 
         if self.config.is_enabled(BuiltinPlugin::RuntimeClass) {
-            runtime_class::validate(attrs, obj, state)?;
+            if let Err(err) = runtime_class::validate(attrs, obj, state) {
+                return Err(err
+                    .with_warnings(outcome.warnings)
+                    .with_audit_annotations(outcome.audit_annotations));
+            }
         }
 
         if self
             .config
             .is_enabled(BuiltinPlugin::CertificateSubjectRestriction)
         {
-            certificate_subject_restriction::validate(attrs, obj)?;
+            if let Err(err) = certificate_subject_restriction::validate(attrs, obj) {
+                return Err(err
+                    .with_warnings(outcome.warnings)
+                    .with_audit_annotations(outcome.audit_annotations));
+            }
         }
 
         Ok(outcome)
@@ -399,6 +468,7 @@ impl AdmissionChain {
         let mut out = self.admit_mutate(attrs, obj, old_obj, state)?;
         let val = self.admit_validate(attrs, obj, old_obj, state)?;
         out.warnings.extend(val.warnings);
+        out.audit_annotations.extend(val.audit_annotations);
         Ok(out)
     }
 }

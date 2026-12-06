@@ -64,6 +64,12 @@ pub enum Backend {
 
 /// Capacity of the merged event channel ([`RuntimeRouter::take_events`]).
 const MERGED_EVENTS_CAP: usize = 1024;
+/// Default per-backend timeout for cold-start inventory probes so a wedged
+/// backend cannot block discovery or forced teardown on healthy backends.
+const DEFAULT_INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Result of one backend's cold-start inventory probe.
+type BackendInventory = (Backend, Result<(Vec<SandboxInfo>, Vec<ContainerInfo>)>);
 
 /// Static dispatcher from `RuntimeClass` handlers to runtime backends (see
 /// the module docs). `D` is the default runtime, `A` the alternate backend
@@ -79,6 +85,8 @@ pub struct RuntimeRouter<D, A> {
     /// Backends whose every sandbox / container was listed (and recorded)
     /// by this router: for them, an unrecorded pod UID owns nothing.
     inventoried: Mutex<Vec<Backend>>,
+    /// Per-backend timeout for cold-start inventory probes.
+    inventory_timeout: Duration,
 }
 
 impl<D, A> core::fmt::Debug for RuntimeRouter<D, A> {
@@ -137,7 +145,15 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
             alternates: Vec::new(),
             owners: Mutex::new(Owners::default()),
             inventoried: Mutex::new(Vec::new()),
+            inventory_timeout: DEFAULT_INVENTORY_TIMEOUT,
         }
+    }
+
+    /// Overrides the per-backend timeout for cold-start inventory probes.
+    #[must_use]
+    pub fn with_inventory_timeout(mut self, timeout: Duration) -> Self {
+        self.inventory_timeout = timeout;
+        self
     }
 
     /// Also serves `handler` (e.g. `runc`) from the default runtime.
@@ -250,15 +266,42 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
     }
 
     async fn list_sandboxes_of(&self, b: Backend) -> Result<Vec<SandboxInfo>> {
+        let timeout = self.inventory_timeout;
         match b {
             Backend::Default => {
-                let mut list = Box::pin(self.default.list_sandboxes()).await?;
+                let mut list =
+                    tokio::time::timeout(timeout, Box::pin(self.default.list_sandboxes()))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(err(
+                                ErrorKind::Runtime,
+                                format!(
+                                    "runtime router: default backend list_sandboxes timed out after {timeout:?}"
+                                ),
+                            ))
+                        })?;
                 for s in &mut list {
                     self.normalize_default_sandbox(s);
                 }
                 Ok(list)
             }
-            Backend::Alternate(i) => Box::pin(self.alt(i)?.list_sandboxes()).await,
+            Backend::Alternate(i) => {
+                let alt = self.alt(i)?;
+                tokio::time::timeout(timeout, Box::pin(alt.list_sandboxes()))
+                    .await
+                    .unwrap_or_else(|_| {
+                        let handler = self
+                            .alternates
+                            .get(i)
+                            .map_or("", |(h, _)| h.as_str());
+                        Err(err(
+                            ErrorKind::Runtime,
+                            format!(
+                                "runtime router: alternate {handler:?} list_sandboxes timed out after {timeout:?}"
+                            ),
+                        ))
+                    })
+            }
         }
     }
 
@@ -330,29 +373,161 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
     ///
     /// # Errors
     /// The first backend that cannot be listed (it stays un-inventoried;
-    /// the backends listed before it keep their inventory).
+    /// every healthy backend still keeps its inventory).
     pub async fn inventory(&self) -> Result<()> {
-        for b in self.all() {
-            if lock(&self.inventoried).contains(&b) {
-                continue;
-            }
-            let sandboxes = self.list_sandboxes_of(b).await?;
-            let containers = self.list_containers_of(b, None).await?;
-            {
-                let mut owners = lock(&self.owners);
-                for s in &sandboxes {
-                    owners.pods.entry(s.pod_uid.clone()).or_insert(b);
+        match self.inventory_available(None).await {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Best-effort concurrent inventory across every backend not yet
+    /// inventoried, with an independent per-backend timeout: a wedged or
+    /// unavailable backend cannot block probing healthy backends later in the
+    /// list. Every healthy backend that completes has its sandboxes and
+    /// containers recorded and is marked inventoried.
+    ///
+    /// When `focus_pod` is `Some(uid)`, returns immediately once any healthy
+    /// backend confirms ownership of `uid` (aborting still-pending probes for
+    /// wedged backends instead of waiting for their timeout). Otherwise waits
+    /// for every probe to finish or time out and returns the first error.
+    async fn inventory_available(&self, focus_pod: Option<&str>) -> Option<crate::error::Error> {
+        let pending: Vec<Backend> = {
+            let done = lock(&self.inventoried);
+            self.all().filter(|b| !done.contains(b)).collect()
+        };
+        if pending.is_empty() {
+            return None;
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for b in pending {
+            self.spawn_inventory_probe(&mut set, b);
+        }
+        let mut first_err = None;
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((b, Ok((sandboxes, containers)))) => {
+                    {
+                        let mut owners = lock(&self.owners);
+                        for s in &sandboxes {
+                            owners.pods.entry(s.pod_uid.clone()).or_insert(b);
+                        }
+                        for c in &containers {
+                            owners.record_container(b, &c.id, &c.pod_uid);
+                        }
+                    }
+                    let mut done = lock(&self.inventoried);
+                    if !done.contains(&b) {
+                        done.push(b);
+                    }
+                    drop(done);
+                    if let Some(uid) = focus_pod {
+                        if self.pod_backend(uid).is_some() {
+                            set.abort_all();
+                            return None;
+                        }
+                    }
                 }
-                for c in &containers {
-                    owners.record_container(b, &c.id, &c.pod_uid);
+                Ok((_b, Err(e))) => {
+                    first_err.get_or_insert(e);
                 }
-            }
-            let mut done = lock(&self.inventoried);
-            if !done.contains(&b) {
-                done.push(b);
+                Err(join_err) => {
+                    first_err.get_or_insert_with(|| {
+                        err(
+                            ErrorKind::Runtime,
+                            format!("runtime router: inventory task failed: {join_err}"),
+                        )
+                    });
+                }
             }
         }
-        Ok(())
+        first_err
+    }
+
+    fn spawn_inventory_probe(&self, set: &mut tokio::task::JoinSet<BackendInventory>, b: Backend) {
+        let timeout = self.inventory_timeout;
+        match b {
+            Backend::Default => {
+                let rt = Arc::clone(&self.default);
+                set.spawn(async move {
+                    let res = tokio::time::timeout(timeout, async {
+                        let s = Box::pin(rt.list_sandboxes()).await?;
+                        let c = Box::pin(rt.list_containers(None)).await?;
+                        Ok((s, c))
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(err(
+                            ErrorKind::Runtime,
+                            format!(
+                                "runtime router: default backend inventory timed out after {timeout:?}"
+                            ),
+                        ))
+                    });
+                    (b, res)
+                });
+            }
+            Backend::Alternate(i) => {
+                let Some((handler, rt)) = self.alternates.get(i) else {
+                    return;
+                };
+                let handler = handler.clone();
+                let rt = Arc::clone(rt);
+                set.spawn(async move {
+                    let res = tokio::time::timeout(timeout, async {
+                        let s = Box::pin(rt.list_sandboxes()).await?;
+                        let c = Box::pin(rt.list_containers(None)).await?;
+                        Ok((s, c))
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(err(
+                            ErrorKind::Runtime,
+                            format!(
+                                "runtime router: alternate {handler:?} inventory timed out after {timeout:?}"
+                            ),
+                        ))
+                    });
+                    (b, res)
+                });
+            }
+        }
+    }
+
+    /// Queries one backend's authoritative [`PodRuntime::pod_sandbox`] for
+    /// `pod_uid` and records ownership when a sandbox is returned.
+    async fn pod_sandbox_on(
+        &self,
+        target: Backend,
+        pod_uid: &str,
+        runtime_handler: &str,
+    ) -> Result<Option<SandboxInfo>> {
+        let found = match target {
+            Backend::Default => {
+                let mut s = Box::pin(self.default.pod_sandbox(pod_uid, "")).await?;
+                if let Some(s) = &mut s {
+                    self.normalize_default_sandbox(s);
+                }
+                s
+            }
+            Backend::Alternate(i) => {
+                let h = if runtime_handler.is_empty() {
+                    self.alternates
+                        .get(i)
+                        .map_or("", |(handler, _)| handler.as_str())
+                } else {
+                    runtime_handler
+                };
+                Box::pin(self.alt(i)?.pod_sandbox(pod_uid, h)).await?
+            }
+        };
+        if found.is_some() {
+            lock(&self.owners)
+                .pods
+                .entry(pod_uid.to_owned())
+                .or_insert(target);
+        }
+        Ok(found)
     }
 
     /// The recorded owner of `pod_uid` — after inventorying every backend
@@ -443,6 +618,22 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
                 }
                 Backend::Alternate(i) => Box::pin(self.alt(i)?.create_sandbox(cfg)).await,
             }
+        }
+    }
+
+    fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        let Some(b) = self.resolve(&cfg.runtime_handler) else {
+            return Err(unconfigured(&cfg.runtime_handler));
+        };
+        match b {
+            Backend::Default => {
+                let native = SandboxConfig {
+                    runtime_handler: String::new(),
+                    ..cfg.clone()
+                };
+                self.default.check_sandbox(&native)
+            }
+            Backend::Alternate(i) => self.alt(i)?.check_sandbox(cfg),
         }
     }
 
@@ -596,30 +787,33 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         runtime_handler: &str,
     ) -> impl Future<Output = Result<Option<SandboxInfo>>> + Send {
         async move {
-            let target = self
-                .settled_owner(pod_uid)
-                .await?
-                .or_else(|| self.resolve(runtime_handler))
-                .unwrap_or(Backend::Default);
-            let found = match target {
-                Backend::Default => {
-                    let mut s = Box::pin(self.default.pod_sandbox(pod_uid, "")).await?;
-                    if let Some(s) = &mut s {
-                        self.normalize_default_sandbox(s);
-                    }
-                    s
-                }
-                Backend::Alternate(i) => {
-                    Box::pin(self.alt(i)?.pod_sandbox(pod_uid, runtime_handler)).await?
-                }
-            };
-            if found.is_some() {
-                lock(&self.owners)
-                    .pods
-                    .entry(pod_uid.to_owned())
-                    .or_insert(target);
+            // Fast path: the owner is already recorded — query ONLY it so an
+            // unrelated unavailable backend never interferes.
+            if let Some(owner) = self.pod_backend(pod_uid) {
+                return self.pod_sandbox_on(owner, pod_uid, runtime_handler).await;
             }
-            Ok(found)
+            // Cold start: probe every healthy un-inventoried backend so an
+            // unrelated alternate outage cannot mask an existing sandbox on a
+            // healthy backend (e.g. forced teardown of an unisolated sandbox).
+            // If no healthy backend owns `pod_uid` and any backend errored,
+            // fail closed so no duplicate sandbox can be created.
+            if !self.is_inventoried() {
+                let first_err = Box::pin(self.inventory_available(Some(pod_uid))).await;
+                if let Some(owner) = self.pod_backend(pod_uid) {
+                    return self.pod_sandbox_on(owner, pod_uid, runtime_handler).await;
+                }
+                if let Some(e) = first_err {
+                    return Err(err(
+                        e.kind(),
+                        format!(
+                            "runtime router: cannot rule out a live sandbox of pod {pod_uid} on another runtime before the startup inventory completes: {}",
+                            e.detail()
+                        ),
+                    ));
+                }
+            }
+            let target = self.resolve(runtime_handler).unwrap_or(Backend::Default);
+            self.pod_sandbox_on(target, pod_uid, runtime_handler).await
         }
     }
 

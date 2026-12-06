@@ -1248,6 +1248,15 @@ struct RtState {
     create_races: BTreeMap<String, Option<String>>,
     /// Remaining injected transient `list_sandboxes` failures.
     fail_list_sandboxes: u32,
+    /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
+    /// `check_sandbox` / `create_sandbox` (see
+    /// [`FakeRuntime::reject_user_namespaces`]). Default `false`: the fake
+    /// establishes user namespaces when given a valid mapping.
+    reject_user_namespaces: bool,
+    /// Like `CriPodRuntime::list_sandboxes`: report `user_namespace: None`
+    /// from whole-node `list_sandboxes` and only return the actual mapping
+    /// from per-pod `pod_sandbox`.
+    omit_user_namespace_in_list: bool,
 }
 
 /// Side effect of another actor run when a `create_races` sandbox appears.
@@ -1278,6 +1287,13 @@ impl core::fmt::Debug for FakeRuntime {
 
 fn rt_err(msg: impl Into<String>) -> crate::error::Error {
     err(ErrorKind::Runtime, msg)
+}
+
+fn user_namespace_unsupported() -> crate::error::Error {
+    err(
+        ErrorKind::Config,
+        "hostUsers: false requires user-namespace isolation, which this runtime cannot establish",
+    )
 }
 
 impl RtInner {
@@ -1371,6 +1387,8 @@ impl FakeRuntime {
                     supported_handlers: BTreeSet::new(),
                     create_races: BTreeMap::new(),
                     fail_list_sandboxes: 0,
+                    reject_user_namespaces: false,
+                    omit_user_namespace_in_list: false,
                 }),
                 clock,
                 race_hooks: Mutex::new(HashMap::new()),
@@ -1381,6 +1399,22 @@ impl FakeRuntime {
     /// Scripts every container named `name`.
     pub fn script(&self, name: &str, s: ContainerScript) {
         lock(&self.inner.state).scripts.insert(name.to_owned(), s);
+    }
+
+    /// `reject = true`: the runtime cannot establish user namespaces (like
+    /// `RtPodRuntime`), so `hostUsers: false` sandboxes fail
+    /// `check_sandbox` and `create_sandbox` with [`ErrorKind::Config`].
+    /// Existing sandboxes are kept (an upgrade over a sandbox created
+    /// before the check existed).
+    pub fn reject_user_namespaces(&self, reject: bool) {
+        lock(&self.inner.state).reject_user_namespaces = reject;
+    }
+
+    /// `omit = true`: mimics `CriPodRuntime`, where whole-node
+    /// `list_sandboxes` reports `user_namespace: None` and only per-pod
+    /// `pod_sandbox` reports the verified `SandboxInfo::user_namespace`.
+    pub fn omit_user_namespace_in_list(&self, omit: bool) {
+        lock(&self.inner.state).omit_user_namespace_in_list = omit;
     }
 
     /// Fails the next `n` sandbox creations.
@@ -1467,6 +1501,19 @@ impl FakeRuntime {
     pub fn set_sandbox_handler_provenance(&self, pod_uid: &str, handler: Option<String>) {
         if let Some(sb) = lock(&self.inner.state).sandboxes.get_mut(pod_uid) {
             sb.3 = handler;
+        }
+    }
+
+    /// Overrides the observed user-namespace mapping reported by
+    /// `list_sandboxes` for `pod_uid` (`None` simulates a sandbox running in
+    /// the host user namespace).
+    pub fn set_sandbox_user_namespace(
+        &self,
+        pod_uid: &str,
+        mapping: Option<crate::runtime::UserNamespaceMapping>,
+    ) {
+        if let Some(sb) = lock(&self.inner.state).sandboxes.get_mut(pod_uid) {
+            sb.0.user_namespace = mapping;
         }
     }
 
@@ -1838,7 +1885,9 @@ impl PodRuntime for FakeRuntime {
             .as_ref()
             .is_none_or(crate::runtime::UserNamespaceMapping::is_valid)
             && (!cfg.user_namespace_required || cfg.user_namespace.is_some());
-        let out = if st.fail_sandbox > 0 {
+        let out = if st.reject_user_namespaces && cfg.user_namespace_required {
+            Err(user_namespace_unsupported())
+        } else if st.fail_sandbox > 0 {
             st.fail_sandbox -= 1;
             Err(rt_err("injected sandbox creation failure"))
         } else if !cfg.runtime_handler.is_empty()
@@ -1870,6 +1919,15 @@ impl PodRuntime for FakeRuntime {
         };
         drop(st);
         ready(out)
+    }
+
+    fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        if (cfg.user_namespace_required || cfg.user_namespace.is_some())
+            && lock(&self.inner.state).reject_user_namespaces
+        {
+            return Err(user_namespace_unsupported());
+        }
+        Ok(())
     }
 
     fn stop_sandbox(
@@ -1964,9 +2022,50 @@ impl PodRuntime for FakeRuntime {
                     ready: *ready_,
                     created_ns: *created,
                     runtime_handler: handler.clone(),
-                    user_namespace: cfg.user_namespace.clone(),
+                    user_namespace: if st.omit_user_namespace_in_list {
+                        None
+                    } else {
+                        cfg.user_namespace.clone()
+                    },
                 })
                 .collect()))
+        };
+        drop(st);
+        async move {
+            match out {
+                Some(r) => r,
+                // Wedged: never answers.
+                None => core::future::pending().await,
+            }
+        }
+    }
+
+    fn pod_sandbox(
+        &self,
+        pod_uid: &str,
+        _runtime_handler: &str,
+    ) -> impl Future<Output = Result<Option<SandboxInfo>>> + Send {
+        let mut st = lock(&self.inner.state);
+        let out = if st.wedged {
+            None
+        } else if st.unhealthy {
+            Some(Err(rt_err("runtime is down")))
+        } else if st.fail_list_sandboxes > 0 {
+            st.fail_list_sandboxes -= 1;
+            RtInner::op(&mut st, "list_sandboxes_failed".to_owned());
+            Some(Err(rt_err("injected list_sandboxes failure")))
+        } else {
+            Some(Ok(st.sandboxes.get(pod_uid).map(
+                |(cfg, ready_, created, handler)| SandboxInfo {
+                    pod_uid: cfg.pod_uid.clone(),
+                    name: cfg.name.clone(),
+                    namespace: cfg.namespace.clone(),
+                    ready: *ready_,
+                    created_ns: *created,
+                    runtime_handler: handler.clone(),
+                    user_namespace: cfg.user_namespace.clone(),
+                },
+            )))
         };
         drop(st);
         async move {

@@ -2228,6 +2228,7 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
         duration: Duration::from_micros(42),
         reason: String::new(),
         access_review: None,
+        annotations: BTreeMap::new(),
     });
     assert_eq!(
         err_sink.write_errors(),
@@ -15233,4 +15234,226 @@ async fn pod_metrics_include_native_sidecars_and_running_init_containers() {
     let names: Vec<_> = seed.containers.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["wait"]);
     assert_eq!(seed.totals().1, 8 << 20);
+}
+
+/// PodSecurity admission audit annotations (`enforce-policy` and
+/// `audit-violations`) reach the shipped `AuditRecord` and JSON-lines audit
+/// log file for BOTH allowed and denied Pod requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn psa_audit_annotations_reach_shipped_audit_log_for_allowed_and_denied_requests() {
+    let dir = TempDir::new().unwrap();
+    let audit_path = dir.path().join("psa-audit.jsonl");
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.audit_log_path = Some(audit_path.clone());
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let ns_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+            "name": "psa-audit-e2e",
+            "labels": {
+                "pod-security.kubernetes.io/enforce": "baseline",
+                "pod-security.kubernetes.io/audit": "restricted",
+                "pod-security.kubernetes.io/warn": "restricted"
+            }
+        }
+    })
+    .to_string();
+    let (st, body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces",
+        &ca_pem,
+        admin,
+        &ns_body,
+    )
+    .await;
+    assert_eq!(st, 201, "create namespace: {body}");
+
+    // Ensure `default` ServiceAccount exists before Pod creation.
+    let sa_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": {"name": "default", "namespace": "psa-audit-e2e"}
+    })
+    .to_string();
+    let (st, _) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/psa-audit-e2e/serviceaccounts",
+        &ca_pem,
+        admin,
+        &sa_body,
+    )
+    .await;
+    assert!(st == 201 || st == 409, "ensure default SA: {st}");
+
+    // 1. Allowed Pod (passes baseline, violates restricted audit).
+    let allowed_pod = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "allowed-pod"},
+        "spec": {
+            "automountServiceAccountToken": false,
+            "containers": [{"name": "c", "image": "busybox"}]
+        }
+    })
+    .to_string();
+    let (st, body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/psa-audit-e2e/pods",
+        &ca_pem,
+        admin,
+        &allowed_pod,
+    )
+    .await;
+    assert_eq!(st, 201, "allowed pod: {body}");
+
+    // 2. Denied Pod (violates baseline enforce AND restricted audit).
+    let denied_pod = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "denied-pod"},
+        "spec": {
+            "hostNetwork": true,
+            "automountServiceAccountToken": false,
+            "containers": [{"name": "c", "image": "busybox"}]
+        }
+    })
+    .to_string();
+    let (st, body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/psa-audit-e2e/pods",
+        &ca_pem,
+        admin,
+        &denied_pod,
+    )
+    .await;
+    assert_eq!(st, 403, "denied pod: {body}");
+
+    // Verify both records in the shipped JSON-lines audit log file.
+    let raw_log = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<serde_json::Value> = raw_log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for expected_code in [201u64, 403u64] {
+        let matched = events.iter().find(|e| {
+            e["namespace"] == "psa-audit-e2e"
+                && e["resource"] == "pods"
+                && e["verb"] == "create"
+                && e["statusCode"] == expected_code
+        });
+        let ev = matched.unwrap_or_else(|| {
+            panic!("missing audit event for statusCode={expected_code} in {events:?}")
+        });
+        assert_eq!(
+            ev["annotations"]["pod-security.kubernetes.io/enforce-policy"], "baseline:latest",
+            "statusCode={expected_code}: {ev}"
+        );
+        let viol = ev["annotations"]["pod-security.kubernetes.io/audit-violations"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            viol.contains("would violate PodSecurity \"restricted:latest\""),
+            "statusCode={expected_code}: {ev}"
+        );
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// Astra R2 P1-2: `--psa-exempt-namespaces` (here set via
+/// `ServerConfig::psa_exemptions`) reaches the shipped HTTPS admission chain:
+/// a privileged Pod is admitted in an exempt `enforce=restricted` namespace and
+/// denied (403) in an identical non-exempt namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn psa_namespace_exemption_applies_through_shipped_https_entry_point() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.psa_exemptions
+        .namespaces
+        .insert("psa-exempt-e2e".to_owned());
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let privileged_pod = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "privileged"},
+        "spec": {
+            "hostNetwork": true,
+            "automountServiceAccountToken": false,
+            "containers": [{
+                "name": "c",
+                "image": "busybox",
+                "securityContext": {"privileged": true}
+            }]
+        }
+    })
+    .to_string();
+
+    for (ns, want) in [("psa-exempt-e2e", 201_u16), ("psa-enforced-e2e", 403)] {
+        let ns_body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": ns,
+                "labels": {"pod-security.kubernetes.io/enforce": "restricted"}
+            }
+        })
+        .to_string();
+        let (st, body) = raw_https_post_json(
+            handle.local_addr(),
+            "/api/v1/namespaces",
+            &ca_pem,
+            admin,
+            &ns_body,
+        )
+        .await;
+        assert_eq!(st, 201, "create namespace {ns}: {body}");
+        let sa_body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {"name": "default", "namespace": ns}
+        })
+        .to_string();
+        let (st, _) = raw_https_post_json(
+            handle.local_addr(),
+            &format!("/api/v1/namespaces/{ns}/serviceaccounts"),
+            &ca_pem,
+            admin,
+            &sa_body,
+        )
+        .await;
+        assert!(st == 201 || st == 409, "ensure default SA in {ns}: {st}");
+
+        let (st, body) = raw_https_post_json(
+            handle.local_addr(),
+            &format!("/api/v1/namespaces/{ns}/pods"),
+            &ca_pem,
+            admin,
+            &privileged_pod,
+        )
+        .await;
+        assert_eq!(st, want, "privileged pod in {ns}: {body}");
+        if want == 403 {
+            assert!(
+                body.contains("violates PodSecurity") && body.contains("restricted:latest"),
+                "non-exempt denial must come from PodSecurity: {body}"
+            );
+        }
+    }
+    handle.shutdown().await.unwrap();
 }

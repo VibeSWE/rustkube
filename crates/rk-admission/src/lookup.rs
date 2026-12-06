@@ -385,6 +385,18 @@ pub trait ClusterStateLookup: Send + Sync {
     /// Looks up a namespace's lifecycle state (`None` if the namespace does not exist).
     fn get_namespace(&self, name: &str) -> Option<NamespaceState>;
 
+    /// The `metadata.labels` of namespace `name` (`None` when absent or
+    /// unknown): the `pod-security.kubernetes.io/*` policy of `PodSecurity`.
+    fn get_namespace_labels(&self, _name: &str) -> Option<BTreeMap<String, String>> {
+        None
+    }
+
+    /// Every Pod of `namespace` (`PodSecurity` warns about existing Pods
+    /// when a namespace's `enforce` level is tightened).
+    fn list_pods(&self, _namespace: &str) -> Vec<Pod> {
+        Vec::new()
+    }
+
     /// Looks up a [`ServiceAccount`] in `namespace` (`None` if absent).
     fn get_service_account(&self, namespace: &str, name: &str) -> Option<ServiceAccountInfo>;
 
@@ -467,6 +479,7 @@ pub trait ClusterStateLookup: Send + Sync {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FakeClusterState {
     namespaces: BTreeMap<String, NamespaceState>,
+    namespace_labels: BTreeMap<String, BTreeMap<String, String>>,
     service_accounts: BTreeMap<(String, String), ServiceAccountInfo>,
     priority_classes: BTreeMap<String, PriorityClassInfo>,
     limit_ranges: BTreeMap<String, Vec<LimitRange>>,
@@ -514,6 +527,16 @@ impl FakeClusterState {
     /// Inserts or updates a namespace's [`NamespaceState`].
     pub fn add_namespace(&mut self, name: impl Into<String>, state: NamespaceState) -> &mut Self {
         self.namespaces.insert(name.into(), state);
+        self
+    }
+
+    /// Sets the `metadata.labels` of namespace `name`.
+    pub fn set_namespace_labels(
+        &mut self,
+        name: impl Into<String>,
+        labels: BTreeMap<String, String>,
+    ) -> &mut Self {
+        self.namespace_labels.insert(name.into(), labels);
         self
     }
 
@@ -676,6 +699,18 @@ impl FakeClusterState {
 impl ClusterStateLookup for FakeClusterState {
     fn get_namespace(&self, name: &str) -> Option<NamespaceState> {
         self.namespaces.get(name).copied()
+    }
+
+    fn get_namespace_labels(&self, name: &str) -> Option<BTreeMap<String, String>> {
+        self.namespace_labels.get(name).cloned()
+    }
+
+    fn list_pods(&self, namespace: &str) -> Vec<Pod> {
+        self.pods
+            .iter()
+            .filter(|((ns, _), _)| ns == namespace)
+            .map(|(_, p)| p.clone())
+            .collect()
     }
 
     fn get_service_account(&self, namespace: &str, name: &str) -> Option<ServiceAccountInfo> {

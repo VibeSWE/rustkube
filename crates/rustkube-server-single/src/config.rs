@@ -412,6 +412,11 @@ pub struct ServerConfig {
     /// endpoint resolution, [`rk_apiserver::EndpointResolver`]). Tests point
     /// it at loopback extension servers, which endpoint resolution refuses.
     pub aggregation_resolver: Option<Arc<dyn rk_apiserver::ServiceResolver>>,
+    /// Pod Security Admission exemptions (upstream
+    /// `PodSecurityConfiguration.exemptions`: `--psa-exempt-usernames`,
+    /// `--psa-exempt-namespaces`, `--psa-exempt-runtime-classes`), applied
+    /// by every API pipeline of the server (none by default).
+    pub psa_exemptions: rk_admission::PodSecurityExemptions,
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -542,6 +547,7 @@ impl ServerConfig {
             compaction: rk_apiserver::CompactionConfig::default(),
             enable_aggregation: true,
             aggregation_resolver: None,
+            psa_exemptions: rk_admission::PodSecurityExemptions::default(),
         }
     }
 

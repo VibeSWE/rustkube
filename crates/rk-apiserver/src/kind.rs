@@ -352,6 +352,18 @@ pub trait ApiKind:
         *self.meta_mut() = obj.metadata().clone();
     }
 
+    /// `Some` for a `ResourceQuota` (recounted when created or its `spec`
+    /// is updated, see [`crate::quota`]).
+    fn resource_quota(&self) -> Option<&rk_api_core::ResourceQuota> {
+        None
+    }
+
+    /// `Some` for a `ResourceQuota` (recounted when created or its `spec`
+    /// is updated, see [`crate::quota`]).
+    fn resource_quota_mut(&mut self) -> Option<&mut rk_api_core::ResourceQuota> {
+        None
+    }
+
     /// Server-side Table of `items`.
     fn table(
         items: &[Self],
@@ -569,6 +581,42 @@ macro_rules! admission_variant {
 /// (init) container.
 #[must_use]
 pub fn pod_qos(spec: &rk_api_core::PodSpec) -> &'static str {
+    if let Some(pod_res) = spec.resources.as_deref() {
+        let pod_level_set = pod_res
+            .requests
+            .iter()
+            .flatten()
+            .chain(pod_res.limits.iter().flatten())
+            .any(|(k, _)| k == "cpu" || k == "memory" || k.starts_with("hugepages-"));
+        if pod_level_set {
+            let mut any = false;
+            let mut guaranteed = true;
+            for res in ["cpu", "memory"] {
+                let req = pod_res
+                    .requests
+                    .as_ref()
+                    .and_then(|m| m.get(res))
+                    .filter(|q| !q.is_zero());
+                let lim = pod_res
+                    .limits
+                    .as_ref()
+                    .and_then(|m| m.get(res))
+                    .filter(|q| !q.is_zero());
+                any |= req.is_some() || lim.is_some();
+                match (req, lim) {
+                    (Some(r), Some(l)) if quantity_eq(r, l) => {}
+                    _ => guaranteed = false,
+                }
+            }
+            return if !any {
+                "BestEffort"
+            } else if guaranteed {
+                "Guaranteed"
+            } else {
+                "Burstable"
+            };
+        }
+    }
     let mut any = false;
     let mut guaranteed = true;
     let containers = spec
@@ -695,7 +743,9 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
     /// `ValidatePodStatusUpdate`: generic `ValidateObjectMetaUpdate` plus
     /// Pod-specific annotation update validation (`pod-deletion-cost` with
     /// `pkg/api/pod/util.go:498` compatibility for pre-existing invalid values,
-    /// mirror-pod and legacy AppArmor annotation immutability).
+    /// mirror-pod and legacy AppArmor annotation immutability) and rejection
+    /// of terminal-to-active phase transitions (`Succeeded`/`Failed` ->
+    /// non-terminal).
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         let mp = FieldPath::new("metadata");
         let mut errs = validate_object_meta_update(&self.metadata, &old.metadata, &mp);
@@ -706,6 +756,15 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
                 &mp.child("annotations"),
             ),
         );
+        if matches!(old.status.phase.as_str(), "Succeeded" | "Failed")
+            && !matches!(self.status.phase.as_str(), "Succeeded" | "Failed")
+        {
+            errs.push(FieldError::invalid(
+                &FieldPath::new("status").child("phase"),
+                self.status.phase.as_str(),
+                "cannot transition from terminal phase to non-terminal phase",
+            ));
+        }
         errs
     }
 
@@ -1039,6 +1098,42 @@ fn storage_request(m: Option<&BTreeMap<String, Quantity>>) -> Option<&Quantity> 
     m.and_then(|m| m.get("storage"))
 }
 
+fn validate_non_negative_resources(
+    list: Option<&BTreeMap<String, Quantity>>,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let zero = Quantity::default();
+    for (k, q) in list.into_iter().flatten() {
+        if *q < zero {
+            errs.push(FieldError::invalid(
+                &path.key(k),
+                q.as_str(),
+                "must be greater than or equal to 0",
+            ));
+        }
+    }
+}
+
+/// Validates a `PersistentVolumeClaim` on create: metadata plus non-negative
+/// `spec.resources.{requests,limits}` quantities.
+#[must_use]
+pub fn validate_pvc_create(pvc: &PersistentVolumeClaim) -> ErrorList {
+    let mut errs = validate_meta::<PersistentVolumeClaim>(&pvc.metadata);
+    let rp = FieldPath::new("spec").child("resources");
+    validate_non_negative_resources(
+        pvc.spec.resources.requests.as_ref(),
+        &rp.child("requests"),
+        &mut errs,
+    );
+    validate_non_negative_resources(
+        pvc.spec.resources.limits.as_ref(),
+        &rp.child("limits"),
+        &mut errs,
+    );
+    errs
+}
+
 /// `ValidatePersistentVolumeClaimUpdate`: the spec is immutable except a
 /// one-time `volumeName` bind, the beta storage-class annotation upgrade and,
 /// for bound claims, `resources.requests` (expansion) and
@@ -1049,6 +1144,17 @@ fn storage_request(m: Option<&BTreeMap<String, Quantity>>) -> Option<&Quantity> 
 pub fn validate_pvc_update(new: &PersistentVolumeClaim, old: &PersistentVolumeClaim) -> ErrorList {
     let mut errs =
         validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let rp = FieldPath::new("spec").child("resources");
+    validate_non_negative_resources(
+        new.spec.resources.requests.as_ref(),
+        &rp.child("requests"),
+        &mut errs,
+    );
+    validate_non_negative_resources(
+        new.spec.resources.limits.as_ref(),
+        &rp.child("limits"),
+        &mut errs,
+    );
     let mut want = new.spec.clone();
     if old.spec.volume_name.is_empty() {
         want.volume_name.clone_from(&old.spec.volume_name);
@@ -1132,8 +1238,29 @@ api_kind!(PersistentVolumeClaim, rk_api_core::PersistentVolumeClaimList, PERSIST
     /// `persistentvolumeclaimStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 
+    fn validate(&self) -> ErrorList {
+        validate_pvc_create(self)
+    }
+
     fn validate_update(&self, old: &Self) -> ErrorList {
         validate_pvc_update(self, old)
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        let mut errs =
+            validate_object_meta_update(&self.metadata, &old.metadata, &FieldPath::new("metadata"));
+        let sp = FieldPath::new("status");
+        validate_non_negative_resources(
+            self.status.allocated_resources.as_ref(),
+            &sp.child("allocatedResources"),
+            &mut errs,
+        );
+        validate_non_negative_resources(
+            self.status.capacity.as_ref(),
+            &sp.child("capacity"),
+            &mut errs,
+        );
+        errs
     }
 
     fn prepare_for_create(&mut self) {
@@ -1220,11 +1347,441 @@ api_kind!(LimitRange, rk_api_core::LimitRangeList, LIMITRANGES {
 
 api_kind!(ResourceQuota, rk_api_core::ResourceQuotaList, RESOURCEQUOTAS {
     printer_table!();
+    validators!(quota_validation::validate, quota_validation::validate_update);
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        quota_validation::validate_status_update(self, old)
+    }
+
+    fn resource_quota(&self) -> Option<&rk_api_core::ResourceQuota> {
+        Some(self)
+    }
+
+    fn resource_quota_mut(&mut self) -> Option<&mut rk_api_core::ResourceQuota> {
+        Some(self)
+    }
     status_kind!(reset);
 
     /// `resourcequotaStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 });
+
+/// Upstream `ValidateResourceQuota` / `ValidateResourceQuotaUpdate` /
+/// `ValidateResourceQuotaStatusUpdate` (`pkg/apis/core/validation`,
+/// Kubernetes v1.37.3): resource names valid for quota, non-negative
+/// (and, for counted resources, integral) quantities in `spec.hard`,
+/// `status.hard` and `status.used`, known scopes valid for every hard
+/// resource, scope-selector operators and value counts, no conflicting
+/// scopes, and immutable `spec.scopes`.
+pub mod quota_validation {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use rk_api_core::{ResourceQuota, ResourceQuotaSpec, ScopedResourceSelectorRequirement};
+    use rk_api_meta::Quantity;
+    use rk_api_meta::validation::{
+        BadValue, ErrorList, FieldError, FieldPath, is_qualified_name, validate_object_meta_update,
+    };
+
+    use super::validate_meta;
+
+    /// `helper.standardQuotaResources`.
+    const STANDARD_QUOTA_RESOURCES: &[&str] = &[
+        "cpu",
+        "memory",
+        "ephemeral-storage",
+        "requests.cpu",
+        "requests.memory",
+        "requests.storage",
+        "requests.ephemeral-storage",
+        "limits.cpu",
+        "limits.memory",
+        "limits.ephemeral-storage",
+        "pods",
+        "resourcequotas",
+        "services",
+        "replicationcontrollers",
+        "secrets",
+        "persistentvolumeclaims",
+        "configmaps",
+        "services.nodeports",
+        "services.loadbalancers",
+    ];
+
+    /// `helper.standardResources`.
+    const STANDARD_RESOURCES: &[&str] = &[
+        "cpu",
+        "memory",
+        "ephemeral-storage",
+        "requests.cpu",
+        "requests.memory",
+        "requests.ephemeral-storage",
+        "limits.cpu",
+        "limits.memory",
+        "limits.ephemeral-storage",
+        "pods",
+        "resourcequotas",
+        "services",
+        "replicationcontrollers",
+        "secrets",
+        "configmaps",
+        "persistentvolumeclaims",
+        "storage",
+        "requests.storage",
+        "services.nodeports",
+        "services.loadbalancers",
+    ];
+
+    /// `helper.integerResources`.
+    const INTEGER_RESOURCES: &[&str] = &[
+        "pods",
+        "resourcequotas",
+        "services",
+        "replicationcontrollers",
+        "secrets",
+        "configmaps",
+        "persistentvolumeclaims",
+        "services.nodeports",
+        "services.loadbalancers",
+    ];
+
+    /// `helper.IsStandardResourceQuotaScope`.
+    pub const STANDARD_SCOPES: &[&str] = &[
+        "Terminating",
+        "NotTerminating",
+        "BestEffort",
+        "NotBestEffort",
+        "PriorityClass",
+        "VolumeAttributesClass",
+        "CrossNamespacePodAffinity",
+    ];
+
+    /// `helper.podComputeQuotaResources`.
+    const POD_COMPUTE: &[&str] = &[
+        "cpu",
+        "memory",
+        "limits.cpu",
+        "limits.memory",
+        "requests.cpu",
+        "requests.memory",
+    ];
+
+    const NEGATIVE: &str = "must be greater than or equal to 0";
+
+    fn is_quota_hugepage(name: &str) -> bool {
+        name.starts_with("hugepages-") || name.starts_with("requests.hugepages-")
+    }
+
+    fn is_standard_quota_resource(name: &str) -> bool {
+        STANDARD_QUOTA_RESOURCES.contains(&name) || is_quota_hugepage(name)
+    }
+
+    fn is_native(name: &str) -> bool {
+        !name.contains('/') || name.contains("kubernetes.io/")
+    }
+
+    /// `helper.IsExtendedResourceName`.
+    fn is_extended(name: &str) -> bool {
+        !is_native(name)
+            && !name.starts_with("requests.")
+            && is_qualified_name(&format!("requests.{name}")).is_empty()
+    }
+
+    fn is_integer_resource(name: &str) -> bool {
+        INTEGER_RESOURCES.contains(&name) || is_extended(name)
+    }
+
+    /// `helper.IsResourceQuotaScopeValidForResource`.
+    #[must_use]
+    pub fn scope_valid_for_resource(scope: &str, resource: &str) -> bool {
+        match scope {
+            "Terminating"
+            | "NotTerminating"
+            | "NotBestEffort"
+            | "PriorityClass"
+            | "CrossNamespacePodAffinity" => resource == "pods" || POD_COMPUTE.contains(&resource),
+            "BestEffort" => resource == "pods",
+            "VolumeAttributesClass" => {
+                resource == "persistentvolumeclaims" || resource == "requests.storage"
+            }
+            _ => true,
+        }
+    }
+
+    /// Go `%#v` of a `[]core.ResourceQuotaScope`.
+    fn go_scopes(scopes: &[String]) -> BadValue {
+        go_slice("[]core.ResourceQuotaScope", scopes)
+    }
+
+    fn go_slice(ty: &str, items: &[String]) -> BadValue {
+        BadValue::GoSyntax(go_slice_text(ty, items))
+    }
+
+    /// Go `%#v` of a string-typed slice (`T(nil)` when empty).
+    fn go_slice_text(ty: &str, items: &[String]) -> String {
+        if items.is_empty() {
+            return format!("{ty}(nil)");
+        }
+        let quoted: Vec<String> = items.iter().map(|s| format!("{s:?}")).collect();
+        format!("{ty}{{{}}}", quoted.join(", "))
+    }
+
+    /// Go `%#v` of a `core.ScopeSelector`.
+    fn go_selector(exprs: &[ScopedResourceSelectorRequirement]) -> BadValue {
+        let reqs: Vec<String> = exprs
+            .iter()
+            .map(|r| {
+                let values = go_slice_text("[]string", &r.values);
+                format!(
+                    "core.ScopedResourceSelectorRequirement{{ScopeName:{:?}, Operator:{:?}, Values:{values}}}",
+                    r.scope_name, r.operator
+                )
+            })
+            .collect();
+        let list = if reqs.is_empty() {
+            "[]core.ScopedResourceSelectorRequirement(nil)".to_owned()
+        } else {
+            format!(
+                "[]core.ScopedResourceSelectorRequirement{{{}}}",
+                reqs.join(", ")
+            )
+        };
+        BadValue::GoSyntax(format!("core.ScopeSelector{{MatchExpressions:{list}}}"))
+    }
+
+    /// `ValidateResourceQuotaResourceName` (`validateResourceName` plus the
+    /// standard quota name check for unqualified names).
+    fn validate_resource_name(name: &str, path: &FieldPath, errs: &mut ErrorList) {
+        let msgs = is_qualified_name(name);
+        if !msgs.is_empty() {
+            for m in msgs {
+                errs.push(FieldError::invalid(path, name, m));
+            }
+        } else if !(name.contains('/')
+            || STANDARD_RESOURCES.contains(&name)
+            || is_quota_hugepage(name))
+        {
+            errs.push(FieldError::invalid(
+                path,
+                name,
+                "must be a standard resource type or fully qualified",
+            ));
+        }
+        if !name.contains('/') && !is_standard_quota_resource(name) {
+            errs.push(FieldError::invalid(
+                path,
+                name,
+                "must be a standard resource for quota",
+            ));
+        }
+    }
+
+    /// `ValidateResourceQuantityValue`.
+    fn validate_quantity(name: &str, q: &Quantity, path: &FieldPath, errs: &mut ErrorList) {
+        if *q < Quantity::default() {
+            errs.push(FieldError::invalid(path, q.as_str(), NEGATIVE));
+        }
+        if is_integer_resource(name) && q.as_milli_i64().is_some_and(|m| m % 1000 != 0) {
+            errs.push(FieldError::invalid(path, q.as_str(), "must be an integer"));
+        }
+    }
+
+    fn validate_list(
+        list: Option<&BTreeMap<String, Quantity>>,
+        path: &FieldPath,
+        errs: &mut ErrorList,
+    ) {
+        for (k, v) in list.into_iter().flatten() {
+            let p = path.key(k);
+            validate_resource_name(k, &p, errs);
+            validate_quantity(k, v, &p, errs);
+        }
+    }
+
+    fn hard_keys(spec: &ResourceQuotaSpec) -> Vec<&str> {
+        spec.hard
+            .iter()
+            .flatten()
+            .map(|(k, _)| k.as_str())
+            .collect()
+    }
+
+    fn conflicting(scopes: &BTreeSet<&str>) -> bool {
+        (scopes.contains("BestEffort") && scopes.contains("NotBestEffort"))
+            || (scopes.contains("Terminating") && scopes.contains("NotTerminating"))
+    }
+
+    /// `validateResourceQuotaScopes`.
+    fn validate_scopes(spec: &ResourceQuotaSpec, path: &FieldPath, errs: &mut ErrorList) {
+        if spec.scopes.is_empty() {
+            return;
+        }
+        let path = path.child("scopes");
+        let hard = hard_keys(spec);
+        let mut seen = BTreeSet::new();
+        for scope in &spec.scopes {
+            if !STANDARD_SCOPES.contains(&scope.as_str()) {
+                errs.push(FieldError::invalid(
+                    &path,
+                    go_scopes(&spec.scopes),
+                    "unsupported scope",
+                ));
+            }
+            for k in &hard {
+                if is_standard_quota_resource(k) && !scope_valid_for_resource(scope, k) {
+                    errs.push(FieldError::invalid(
+                        &path,
+                        go_scopes(&spec.scopes),
+                        "unsupported scope applied to resource",
+                    ));
+                }
+            }
+            seen.insert(scope.as_str());
+        }
+        if conflicting(&seen) {
+            errs.push(FieldError::invalid(
+                &path,
+                go_scopes(&spec.scopes),
+                "conflicting scopes",
+            ));
+        }
+    }
+
+    /// `validateScopedResourceSelectorRequirement`: one requirement.
+    fn validate_requirement(
+        spec: &ResourceQuotaSpec,
+        req: &ScopedResourceSelectorRequirement,
+        path: &FieldPath,
+        errs: &mut ErrorList,
+    ) {
+        let exprs = spec
+            .scope_selector
+            .as_deref()
+            .map(|s| s.match_expressions.as_slice())
+            .unwrap_or_default();
+        if !STANDARD_SCOPES.contains(&req.scope_name.as_str()) {
+            errs.push(FieldError::invalid(
+                &path.child("scopeName"),
+                &req.scope_name,
+                "unsupported scope",
+            ));
+        }
+        for k in hard_keys(spec) {
+            if is_standard_quota_resource(k) && !scope_valid_for_resource(&req.scope_name, k) {
+                errs.push(FieldError::invalid(
+                    path,
+                    go_selector(exprs),
+                    "unsupported scope applied to resource",
+                ));
+            }
+        }
+        if matches!(
+            req.scope_name.as_str(),
+            "BestEffort"
+                | "NotBestEffort"
+                | "Terminating"
+                | "NotTerminating"
+                | "CrossNamespacePodAffinity"
+        ) && req.operator != "Exists"
+        {
+            errs.push(FieldError::invalid(
+                &path.child("operator"),
+                &req.operator,
+                "must be 'Exists' when scope is any of ResourceQuotaScopeTerminating, ResourceQuotaScopeNotTerminating, ResourceQuotaScopeBestEffort, ResourceQuotaScopeNotBestEffort or ResourceQuotaScopeCrossNamespacePodAffinity",
+            ));
+        }
+        match req.operator.as_str() {
+            "In" | "NotIn" if req.values.is_empty() => errs.push(FieldError::required(
+                &path.child("values"),
+                "must be at least one value when `operator` is 'In' or 'NotIn' for scope selector",
+            )),
+            "Exists" | "DoesNotExist" if !req.values.is_empty() => {
+                errs.push(FieldError::invalid(
+                    &path.child("values"),
+                    go_slice("[]string", &req.values),
+                    "must be no value when `operator` is 'Exist' or 'DoesNotExist' for scope selector",
+                ));
+            }
+            "In" | "NotIn" | "Exists" | "DoesNotExist" => {}
+            _ => errs.push(FieldError::invalid(
+                &path.child("operator"),
+                &req.operator,
+                "not a valid selector operator",
+            )),
+        }
+    }
+
+    /// `validateScopeSelector`.
+    fn validate_scope_selector(spec: &ResourceQuotaSpec, path: &FieldPath, errs: &mut ErrorList) {
+        let Some(sel) = spec.scope_selector.as_deref() else {
+            return;
+        };
+        let path = path.child("scopeSelector").child("matchExpressions");
+        let mut seen = BTreeSet::new();
+        for req in &sel.match_expressions {
+            validate_requirement(spec, req, &path, errs);
+            seen.insert(req.scope_name.as_str());
+        }
+        if conflicting(&seen) {
+            errs.push(FieldError::invalid(
+                &path,
+                go_scopes(&spec.scopes),
+                "conflicting scopes",
+            ));
+        }
+    }
+
+    /// `ValidateResourceQuotaSpec`.
+    #[must_use]
+    pub fn validate_spec(spec: &ResourceQuotaSpec, path: &FieldPath) -> ErrorList {
+        let mut errs = ErrorList::default();
+        validate_list(spec.hard.as_ref(), &path.child("hard"), &mut errs);
+        validate_scopes(spec, path, &mut errs);
+        validate_scope_selector(spec, path, &mut errs);
+        errs
+    }
+
+    fn validate_status(q: &ResourceQuota, errs: &mut ErrorList) {
+        let sp = FieldPath::new("status");
+        validate_list(q.status.hard.as_ref(), &sp.child("hard"), errs);
+        validate_list(q.status.used.as_ref(), &sp.child("used"), errs);
+    }
+
+    /// `ValidateResourceQuota`.
+    #[must_use]
+    pub fn validate(q: &ResourceQuota) -> ErrorList {
+        let mut errs = validate_meta::<ResourceQuota>(&q.metadata);
+        errs.append(validate_spec(&q.spec, &FieldPath::new("spec")));
+        validate_status(q, &mut errs);
+        errs
+    }
+
+    /// `ValidateResourceQuotaUpdate`.
+    #[must_use]
+    pub fn validate_update(new: &ResourceQuota, old: &ResourceQuota) -> ErrorList {
+        let mut errs =
+            validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+        errs.append(validate_spec(&new.spec, &FieldPath::new("spec")));
+        let new_scopes: BTreeSet<&str> = new.spec.scopes.iter().map(String::as_str).collect();
+        let old_scopes: BTreeSet<&str> = old.spec.scopes.iter().map(String::as_str).collect();
+        if new_scopes != old_scopes {
+            errs.push(FieldError::invalid(
+                &FieldPath::new("spec").child("scopes"),
+                go_scopes(&new.spec.scopes),
+                "field is immutable",
+            ));
+        }
+        errs
+    }
+
+    /// `ValidateResourceQuotaStatusUpdate`.
+    #[must_use]
+    pub fn validate_status_update(new: &ResourceQuota, old: &ResourceQuota) -> ErrorList {
+        let mut errs =
+            validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+        validate_status(new, &mut errs);
+        errs
+    }
+}
 
 /// Accumulates `ValidateObjectMetaUpdate` plus status count rules.
 struct StatusRules {
@@ -1268,6 +1825,7 @@ impl StatusRules {
 }
 
 api_kind!(ReplicationController, rk_api_core::ReplicationControllerList, REPLICATIONCONTROLLERS {
+    admission_variant!(ReplicationController);
     printer_table!();
     status_kind!(reset);
 
@@ -1320,6 +1878,7 @@ api_kind!(PodTemplate, rk_api_core::PodTemplateList, PODTEMPLATES {
         rk_api_core::validation::validate_pod_template,
         rk_api_core::validation::validate_pod_template_update
     );
+    admission_variant!(PodTemplate);
     printer_table!();
 
     /// `podTemplateStrategy.PrepareForCreate`
@@ -1487,6 +2046,7 @@ api_kind!(DaemonSet, rk_api_apps::DaemonSetList, DAEMONSETS {
 });
 
 api_kind!(StatefulSet, rk_api_apps::StatefulSetList, STATEFULSETS {
+    admission_variant!(StatefulSet);
     defaults!(rk_api_apps::defaults::apply_defaults_stateful_set);
     validators!(
         rk_api_apps::validation::validate_stateful_set,

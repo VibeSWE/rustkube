@@ -4,7 +4,7 @@
 //! duration, plus `rk-metrics` apiserver counters and file-write failure tracking.
 
 use core::future::Future;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::Path;
@@ -166,6 +166,10 @@ pub struct AuditRecord {
     /// Access-review subject + verdict when the request created an access
     /// review (emitted as `accessReview`; omitted otherwise).
     pub access_review: Option<AuditAccessReview>,
+    /// Admission and policy audit annotations (e.g.
+    /// `pod-security.kubernetes.io/enforce-policy`,
+    /// `pod-security.kubernetes.io/audit-violations`).
+    pub annotations: BTreeMap<String, String>,
 }
 
 impl AuditRecord {
@@ -191,6 +195,7 @@ impl AuditRecord {
             "statusCode": self.status_code,
             "durationUs": self.duration_us,
             "reason": self.reason,
+            "annotations": self.annotations,
         });
         if let (Some(review), Some(obj)) = (self.access_review.as_ref(), v.as_object_mut()) {
             obj.insert("accessReview".to_owned(), review.to_json());
@@ -232,6 +237,8 @@ pub struct AuditCompletion {
     pub reason: String,
     /// Access-review subject + verdict (see [`AuditAccessReview`]).
     pub access_review: Option<AuditAccessReview>,
+    /// Admission audit annotations captured for this request.
+    pub annotations: BTreeMap<String, String>,
 }
 
 /// Captured authorization step within a tracked HTTPS or Loopback request.
@@ -252,18 +259,33 @@ pub(crate) struct CapturedAuthz {
     pub(crate) access_review: Option<AuditAccessReview>,
 }
 
+/// Captured authorization and admission audit metadata within a tracked HTTPS
+/// or Loopback request.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CapturedAudit {
+    pub(crate) authz: Option<CapturedAuthz>,
+    pub(crate) annotations: BTreeMap<String, String>,
+}
+
 tokio::task_local! {
     static REQUEST_AUTHZ_CAPTURE: Arc<Mutex<Option<CapturedAuthz>>>;
 }
 
 /// Runs `fut` inside a per-request audit capture scope so [`AuditingAuthorizer`]
-/// attaches its authorization decision to the caller's single completion record
-/// instead of emitting a duplicate pre-outcome event.
-pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, Option<CapturedAuthz>) {
+/// attaches its authorization decision and admission plugins attach their audit
+/// annotations to the caller's single completion record instead of emitting a
+/// duplicate pre-outcome event.
+pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, CapturedAudit) {
     let slot = Arc::new(Mutex::new(None));
-    let out = REQUEST_AUTHZ_CAPTURE.scope(Arc::clone(&slot), fut).await;
-    let captured = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-    (out, captured)
+    let (out, raw_annotations) = REQUEST_AUTHZ_CAPTURE
+        .scope(
+            Arc::clone(&slot),
+            Box::pin(rk_apiserver::scope_audit_annotations(fut)),
+        )
+        .await;
+    let authz = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let annotations: BTreeMap<String, String> = raw_annotations.into_iter().collect();
+    (out, CapturedAudit { authz, annotations })
 }
 
 fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> bool {
@@ -519,6 +541,7 @@ impl AuditSink {
             duration_us,
             reason: item.reason,
             access_review: item.access_review,
+            annotations: item.annotations,
         };
 
         let mut write_err_msg: Option<String> = None;
@@ -569,6 +592,7 @@ impl AuditSink {
             duration: Duration::ZERO,
             reason,
             access_review: None,
+            annotations: BTreeMap::new(),
         });
     }
 
@@ -707,7 +731,7 @@ impl AuditingLoopback {
             ),
         };
 
-        let completion = match captured {
+        let completion = match captured.authz {
             Some(c) => {
                 let reason = if !c.reason.is_empty() {
                     c.reason
@@ -730,6 +754,7 @@ impl AuditingLoopback {
                     duration,
                     reason,
                     access_review: c.access_review,
+                    annotations: captured.annotations,
                 }
             }
             None => {
@@ -750,6 +775,7 @@ impl AuditingLoopback {
                     duration,
                     reason: err_reason,
                     access_review: None,
+                    annotations: captured.annotations,
                 }
             }
         };
@@ -851,9 +877,9 @@ impl AuditingLoopback {
         status_code: u16,
         err_reason: String,
         duration: Duration,
-        captured: Option<CapturedAuthz>,
+        captured: CapturedAudit,
     ) {
-        let completion = match captured {
+        let completion = match captured.authz {
             Some(c) => {
                 let reason = if !c.reason.is_empty() {
                     c.reason
@@ -876,6 +902,7 @@ impl AuditingLoopback {
                     duration,
                     reason,
                     access_review: c.access_review,
+                    annotations: captured.annotations,
                 }
             }
             None => {
@@ -896,6 +923,7 @@ impl AuditingLoopback {
                     duration,
                     reason: err_reason,
                     access_review: None,
+                    annotations: captured.annotations,
                 }
             }
         };
@@ -1054,7 +1082,7 @@ impl RkClient for AuditingLoopback {
                     code,
                     e.to_string(),
                     started.elapsed(),
-                    None,
+                    CapturedAudit::default(),
                 );
                 return Err(e);
             }
@@ -1154,7 +1182,7 @@ impl RkClient for AuditingLoopback {
                     code,
                     e.to_string(),
                     started.elapsed(),
-                    None,
+                    CapturedAudit::default(),
                 );
                 return Err(e);
             }
@@ -1432,6 +1460,7 @@ mod tests {
             duration: Duration::ZERO,
             reason: c.reason,
             access_review: c.access_review,
+            annotations: BTreeMap::new(),
         }
     }
 
@@ -1458,7 +1487,7 @@ mod tests {
             assert!(authz.explain_authz(&other).decision != rk_authz::Decision::Allow);
         })
         .await;
-        let captured = captured.expect("captured");
+        let captured = captured.authz.expect("captured");
         let review = captured.access_review.clone().expect("access review");
         assert_eq!(review.user, FORWARDED);
         assert_eq!(review.groups, vec!["system:authenticated".to_owned()]);
@@ -1509,6 +1538,7 @@ mod tests {
         })
         .await;
         let review = captured
+            .authz
             .expect("captured")
             .access_review
             .expect("access review");
@@ -1522,7 +1552,7 @@ mod tests {
             let _result = authz.explain_authz(&outer);
         })
         .await;
-        let captured = captured.expect("captured");
+        let captured = captured.authz.expect("captured");
         assert!(captured.access_review.is_none());
         sink.record_completion(completion(captured, 200));
         let line = sink.snapshot().first().expect("record").to_json_line();
@@ -1549,6 +1579,6 @@ mod tests {
             ));
         })
         .await;
-        assert!(captured.expect("captured").access_review.is_none());
+        assert!(captured.authz.expect("captured").access_review.is_none());
     }
 }

@@ -232,6 +232,9 @@ run_step "metrics-server-apiservice syntax check" env PYTHONPYCACHEPREFIX="$py_c
 run_step "metrics-server-apiservice unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/metrics-server-apiservice -p test_unit.py
 run_step "metrics-server-apiservice unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/metrics-server-apiservice -p test_unit.py
 run_step "metrics-server-apiservice mutation check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/metrics-server-apiservice/mutation_check.py
+run_step "admission-psa-quota self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" tools/admission-psa-quota/run.sh --self-test
+run_step "admission-psa-quota self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" tools/admission-psa-quota/run.sh --self-test
+run_step "admission-psa-quota run.sh syntax check" bash -n tools/admission-psa-quota/run.sh
 run_step "first-pod-single-node run.sh syntax check" bash -n tools/first-pod-single-node/run.sh
 run_step "first-pod-single-node oci_registry.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/first-pod-single-node/oci_registry.py
 run_step "single-node-crash-recovery run.sh syntax check" bash -n tools/single-node-crash-recovery/run.sh

@@ -791,6 +791,14 @@ impl Rt {
 
     /// Starts a graceful stop (`SIGTERM`, then `cgroup.kill` after `grace_ms`).
     /// `false` if the container is not running.
+    ///
+    /// `grace_ms == 0` is a **forced** stop: no `SIGTERM` (no handler of the
+    /// workload runs) — `cgroup.kill` + pidfd `SIGKILL` are sent right away,
+    /// before this returns, never deferred to the next loop tick. The kubelet
+    /// relies on this when it tears down a sandbox that cannot honour the
+    /// Pod's isolation (e.g. a host-user-namespace sandbox of a
+    /// `hostUsers: false` Pod): nothing may keep running there for the Pod's
+    /// `terminationGracePeriodSeconds`.
     pub(crate) fn begin_stop(&mut self, id: &ContainerId, grace_ms: u32) -> bool {
         let Some(l) = self.live_mut(id) else {
             return false;
@@ -806,9 +814,17 @@ impl Rt {
                 .map_or(l.oom_kills, |m| m.oom_kill.max(l.oom_kills));
             l.stop_oom_base = Some(now);
         }
-        let _ = rustix::process::pidfd_send_signal(&l.pidfd, Signal::TERM);
+        if grace_ms > 0 {
+            let _ = rustix::process::pidfd_send_signal(&l.pidfd, Signal::TERM);
+        }
         let d = Instant::now() + std::time::Duration::from_millis(u64::from(grace_ms));
         l.stop_deadline = Some(l.stop_deadline.map_or(d, |old| old.min(d)));
+        if grace_ms == 0 {
+            // Forced: escalate now (the deadline is already due).
+            if let Some(i) = self.live_index(id) {
+                self.stop_deadline(i);
+            }
+        }
         true
     }
 

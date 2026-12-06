@@ -116,6 +116,14 @@ Options:
   --allow-insecure-apiservice-tls[=BOOL]
                                Dial APIServices with insecureSkipTLSVerify: true, sending the
                                front-proxy client cert over unverified TLS (default: false)
+  --psa-exempt-usernames <A,B> Pod Security Admission: exempt authenticated usernames
+                               (comma-separated, repeatable)
+  --psa-exempt-namespaces <A,B>
+                               Pod Security Admission: exempt namespaces (comma-separated,
+                               repeatable)
+  --psa-exempt-runtime-classes <A,B>
+                               Pod Security Admission: exempt spec.runtimeClassName values
+                               (comma-separated, repeatable)
   -h, --help                   Show this help message
 
 HA voter options (`server --ha-voter`; durable rk-raft-store-ha replica + loopback client API):
@@ -186,7 +194,66 @@ fn apply_service_cidr(cfg: &mut ServerConfig, flag: &str, value: &str) -> Result
     }
 }
 
+/// Adds the comma-separated, non-empty entries of `value` (a
+/// `--psa-exempt-*` flag) to `set`; an empty entry is rejected.
+fn extend_csv(
+    set: &mut std::collections::BTreeSet<String>,
+    flag: &str,
+    value: &str,
+) -> Result<(), ServerError> {
+    for item in value.split(',').map(str::trim) {
+        if item.is_empty() {
+            return Err(err_config(format!("invalid {flag} {value:?}: empty entry")));
+        }
+        set.insert(item.to_owned());
+    }
+    Ok(())
+}
+
+fn apply_extra_flag(
+    cfg: &mut ServerConfig,
+    flag: &str,
+    value: &str,
+) -> Option<Result<(), ServerError>> {
+    match flag {
+        "--psa-exempt-usernames" => {
+            Some(extend_csv(&mut cfg.psa_exemptions.usernames, flag, value))
+        }
+        "--psa-exempt-namespaces" => {
+            Some(extend_csv(&mut cfg.psa_exemptions.namespaces, flag, value))
+        }
+        "--psa-exempt-runtime-classes" => Some(extend_csv(
+            &mut cfg.psa_exemptions.runtime_classes,
+            flag,
+            value,
+        )),
+        "--service-account-issuer" => {
+            if cfg.service_account_issuers.iter().any(|v| v == value) {
+                return Some(Err(err_config(format!(
+                    "service-account-issuer {value:?} is already specified"
+                ))));
+            }
+            cfg.service_account_issuers.push(value.to_owned());
+            Some(Ok(()))
+        }
+        "--service-account-jwks-uri" => {
+            cfg.service_account_jwks_uri = (!value.is_empty()).then(|| value.to_owned());
+            Some(Ok(()))
+        }
+        "--compaction-interval" => Some(parse_duration(flag, value).map(|d| {
+            cfg.compaction.interval = d;
+        })),
+        "--compaction-retention" => Some(parse_duration(flag, value).map(|d| {
+            cfg.compaction.retention = d;
+        })),
+        _ => None,
+    }
+}
+
 fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), ServerError> {
+    if let Some(res) = apply_extra_flag(&mut state.cfg, flag, &value) {
+        return res;
+    }
     match flag {
         "--data-dir" => state.cfg.data_dir = PathBuf::from(value),
         "--bind-addr" => {
@@ -285,23 +352,6 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.cfg.wal.slots = value
                 .parse::<u32>()
                 .map_err(|e| err_config(format!("invalid --wal-slots {value:?}: {e}")))?;
-        }
-        "--service-account-issuer" => {
-            if state.cfg.service_account_issuers.contains(&value) {
-                return Err(err_config(format!(
-                    "service-account-issuer {value:?} is already specified"
-                )));
-            }
-            state.cfg.service_account_issuers.push(value);
-        }
-        "--service-account-jwks-uri" => {
-            state.cfg.service_account_jwks_uri = (!value.is_empty()).then_some(value);
-        }
-        "--compaction-interval" => {
-            state.cfg.compaction.interval = parse_duration(flag, &value)?;
-        }
-        "--compaction-retention" => {
-            state.cfg.compaction.retention = parse_duration(flag, &value)?;
         }
         other => return Err(err_config(format!("unrecognized flag {other:?}"))),
     }
@@ -1139,6 +1189,49 @@ mod tests {
     fn rejects_missing_single_node_flag() {
         let err = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap_err();
         assert!(err.message().contains("--single-node"));
+    }
+
+    /// Astra R2 P1-2: PSA exemptions are operator-configurable.
+    #[test]
+    fn psa_exemption_flags_parse_comma_separated_and_repeatable() {
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--single-node",
+            "--psa-exempt-usernames",
+            "alice, system:serviceaccount:ci:deployer",
+            "--psa-exempt-usernames=bob",
+            "--psa-exempt-namespaces=kube-system,tools",
+            "--psa-exempt-runtime-classes",
+            "kata",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        let ex = &cfg.psa_exemptions;
+        assert_eq!(
+            ex.usernames.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["alice", "bob", "system:serviceaccount:ci:deployer"]
+        );
+        assert_eq!(
+            ex.namespaces.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["kube-system", "tools"]
+        );
+        assert_eq!(
+            ex.runtime_classes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["kata"]
+        );
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--single-node"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(
+            cfg.psa_exemptions,
+            rk_admission::PodSecurityExemptions::default()
+        );
+        assert!(parse_args(["server", "--single-node", "--psa-exempt-namespaces=a,,b"]).is_err());
+        assert!(parse_args(["server", "--single-node", "--psa-exempt-usernames"]).is_err());
     }
 
     #[test]

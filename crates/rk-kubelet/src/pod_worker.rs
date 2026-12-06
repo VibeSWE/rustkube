@@ -678,16 +678,13 @@ impl<E: KubeletEnv> Worker<E> {
     /// unavailable `RuntimeClass` backend never stalls this pod), else the
     /// strict whole-node listing (teardown of a pod whose handler was never
     /// resolved by this process must not miss any backend).
+    /// Authoritative per-pod sandbox observation (`PodRuntime::pod_sandbox`,
+    /// which verifies `SandboxInfo::user_namespace` on CRI backends and avoids
+    /// whole-node `list_sandboxes` failures from unrelated backends).
     async fn observe_sandbox(&self) -> Result<Option<SandboxInfo>> {
         let rt = &self.sh.deps.runtime;
-        match &self.st.runtime_handler {
-            Some(h) => rt.pod_sandbox(&self.uid, h).await,
-            None => Ok(rt
-                .list_sandboxes()
-                .await?
-                .into_iter()
-                .find(|s| s.pod_uid == self.uid)),
-        }
+        let handler = self.st.runtime_handler.as_deref().unwrap_or("");
+        rt.pod_sandbox(&self.uid, handler).await
     }
 
     /// Verifies a sandbox believed ready against the runtime: a stopped,
@@ -705,7 +702,19 @@ impl<E: KubeletEnv> Worker<E> {
     /// recreates it with the right handler.
     async fn reconcile_sandbox(&mut self) -> Result<()> {
         let observed = self.observe_sandbox().await?;
+        let userns_missing = self.pod.spec.host_users == Some(false)
+            && observed
+                .as_ref()
+                .is_some_and(|s| !sandbox_has_user_namespace(s));
         if let Some(s) = observed.as_ref().filter(|s| s.ready) {
+            if userns_missing {
+                let msg = "Failed to create pod sandbox: running sandbox has no pod user namespace \
+                           for hostUsers: false; refusing to start containers in it";
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, msg)
+                    .await;
+                self.invalidate_sandbox_with(KillMode::Forced).await;
+                return Ok(());
+            }
             if self.st.runtime_handler.is_none() {
                 match self.runtime_handler().await {
                     Ok(h) => self.st.runtime_handler = Some(h),
@@ -734,14 +743,6 @@ impl<E: KubeletEnv> Worker<E> {
                 self.invalidate_sandbox().await;
                 return Ok(());
             }
-            if self.pod.spec.host_users == Some(false) && !sandbox_has_user_namespace(s) {
-                let msg = "Failed to create pod sandbox: running sandbox has no pod user namespace \
-                           for hostUsers: false; refusing to start containers in it";
-                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, msg)
-                    .await;
-                self.invalidate_sandbox().await;
-                return Ok(());
-            }
             return Ok(());
         }
         self.record(
@@ -751,7 +752,12 @@ impl<E: KubeletEnv> Worker<E> {
             "Pod sandbox changed, it will be killed and re-created.",
         )
         .await;
-        self.invalidate_sandbox().await;
+        let mode = if userns_missing {
+            KillMode::Forced
+        } else {
+            KillMode::graceful(&self.pod)
+        };
+        self.invalidate_sandbox_with(mode).await;
         Ok(())
     }
 
@@ -762,6 +768,11 @@ impl<E: KubeletEnv> Worker<E> {
     /// (and its netns) and is retried with back-off — `ADD` never runs over
     /// a stale attachment.
     async fn invalidate_sandbox(&mut self) {
+        self.invalidate_sandbox_with(KillMode::graceful(&self.pod))
+            .await;
+    }
+
+    async fn invalidate_sandbox_with(&mut self, mode: KillMode) {
         self.st.sandbox_ready = false;
         self.st.pod_ips.clear();
         self.st.initialized = false;
@@ -772,7 +783,7 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         self.st.post_started.clear();
-        if !Box::pin(self.release_stale_sandbox()).await {
+        if !Box::pin(self.release_stale_sandbox(mode)).await {
             self.retry_sandbox();
         }
     }
@@ -791,11 +802,16 @@ impl<E: KubeletEnv> Worker<E> {
     /// while the netns is still pinned, (3) only then stop and remove the
     /// runtime sandbox. `false` (with a
     /// `FailedKillPod` event) if any step failed.
-    async fn release_stale_sandbox(&mut self) -> bool {
+    ///
+    /// `mode` is [`KillMode::Forced`] when the sandbox cannot honour the
+    /// Pod's isolation ([`Self::refuse_sandbox`]): its containers are
+    /// `SIGKILL`ed at once (zero grace, no `preStop`), never kept running
+    /// for the Pod's `terminationGracePeriodSeconds`.
+    async fn release_stale_sandbox(&mut self, mode: KillMode) -> bool {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let pod = Arc::clone(&self.pod);
         let host = self.probe_host();
-        if !kill_pod(&self.sh, &pod, pod_grace(&pod), &host, false).await {
+        if !kill_pod(&self.sh, &pod, mode, &host).await {
             self.record(
                 "",
                 EventType::Warning,
@@ -1065,6 +1081,13 @@ impl<E: KubeletEnv> Worker<E> {
     /// runtime reports it `Ready`; a not-ready leftover is removed first. A
     /// freshly created sandbox always gets a fresh CNI attachment (any
     /// cached / journaled attachment of a previous sandbox is torn down).
+    ///
+    /// Before anything is adopted or created, the runtime must confirm it
+    /// can honour the Pod's isolation ([`PodRuntime::check_sandbox`]): an
+    /// existing sandbox of a Pod it cannot isolate (e.g. `hostUsers: false`
+    /// on a runtime without user namespaces, left over from a kubelet that
+    /// did not check) is torn down — never adopted — and no container is
+    /// (re)started.
     async fn ensure_sandbox(&mut self) -> Result<bool> {
         if let Some(at) = self.st.sandbox_retry_at {
             let now = Instant::now();
@@ -1073,37 +1096,23 @@ impl<E: KubeletEnv> Worker<E> {
                 return Ok(false);
             }
         }
+        let Some(cfg) = Box::pin(self.prepare_sandbox_config()).await? else {
+            return Ok(false);
+        };
+        let pod = Arc::clone(&self.pod);
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let userns_required = cfg.user_namespace_required;
+        let runtime_handler = cfg.runtime_handler.clone();
         if !self.setup_volumes().await? {
             return Ok(false);
         }
-        let pod = Arc::clone(&self.pod);
-        let rt = Arc::clone(&self.sh.deps.runtime);
-        // The RuntimeClass handler is resolved BEFORE any existing sandbox
-        // is adopted: a sandbox (kubelet restart) is only adopted when its
-        // recorded handler provenance matches the runtime the pod asks for
-        // now (a legacy sandbox with unknown `None` provenance never survives
-        // for a named `RuntimeClass`). An unresolvable class fails closed
-        // (the sandbox is kept, retried).
-        let runtime_handler = match self.runtime_handler().await {
-            Ok(h) => h,
-            Err(e) => {
-                let msg = format!("Failed to create pod sandbox: {}", e.detail());
-                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
-                    .await;
-                self.retry_sandbox();
-                return Ok(false);
-            }
-        };
-        self.st.runtime_handler = Some(runtime_handler.clone());
         let observed = self.observe_sandbox().await?;
-        let userns_required = pod.spec.host_users == Some(false);
+        let isolation_mismatch = userns_required
+            && observed
+                .as_ref()
+                .is_some_and(|s| !sandbox_has_user_namespace(s));
         let changed = observed.as_ref().and_then(|s| {
-            if !rt.sandbox_matches_handler(s, &runtime_handler) {
-                Some(format!(
-                    "sandbox runtime handler {:?} does not serve the requested handler {runtime_handler:?}",
-                    s.runtime_handler
-                ))
-            } else if userns_required && !sandbox_has_user_namespace(s) {
+            if userns_required && !sandbox_has_user_namespace(s) {
                 // Astra R3 P1-3: a `hostUsers: false` pod is never adopted
                 // into a sandbox (e.g. one left by an older kubelet) that
                 // runs in the host user namespace.
@@ -1111,6 +1120,11 @@ impl<E: KubeletEnv> Worker<E> {
                     "the pod requires a user namespace (hostUsers: false) and the sandbox runs without one"
                         .to_owned(),
                 )
+            } else if !rt.sandbox_matches_handler(s, &runtime_handler) {
+                Some(format!(
+                    "sandbox runtime handler {:?} does not serve the requested handler {runtime_handler:?}",
+                    s.runtime_handler
+                ))
             } else {
                 None
             }
@@ -1127,29 +1141,17 @@ impl<E: KubeletEnv> Worker<E> {
             // CNI DEL of any leftover attachment state must succeed before
             // a new sandbox gets a fresh ADD.
             let stale_net = !pod.spec.host_network && self.network_attached().await;
-            if (observed.is_some() || stale_net) && !Box::pin(self.release_stale_sandbox()).await {
+            let kill_mode = if isolation_mismatch {
+                KillMode::Forced
+            } else {
+                KillMode::graceful(&pod)
+            };
+            if (observed.is_some() || stale_net)
+                && !Box::pin(self.release_stale_sandbox(kill_mode)).await
+            {
                 self.retry_sandbox();
                 return Ok(false);
             }
-            let cfg = SandboxConfig {
-                pod_uid: self.uid.clone(),
-                name: pod.metadata.name.clone(),
-                namespace: pod.metadata.namespace.clone(),
-                hostname: if pod.spec.hostname.is_empty() {
-                    pod.metadata.name.clone()
-                } else {
-                    pod.spec.hostname.clone()
-                },
-                host_network: pod.spec.host_network,
-                share_pid: pod.spec.share_process_namespace.unwrap_or(false),
-                runtime_handler,
-                privileged: has_privileged_container(&pod),
-                // This kubelet allocates no user-namespace ID ranges: a
-                // `hostUsers: false` pod is refused by every backend that
-                // cannot provide one (fail closed), never run as host root.
-                user_namespace_required: userns_required,
-                user_namespace: None,
-            };
             self.st.sandbox_attempted = true;
             // `create_sandbox` is idempotent: it also succeeds when a sandbox
             // for this UID appeared since the observation above — possibly
@@ -1182,7 +1184,14 @@ impl<E: KubeletEnv> Worker<E> {
                     cfg.user_namespace_required,
                     |s, req| rt.sandbox_matches_handler(s, req),
                 ) {
-                    let _released = Box::pin(self.release_stale_sandbox()).await;
+                    let mode = if cfg.user_namespace_required
+                        && matches!(&follow_up, Ok(Some(s)) if !sandbox_has_user_namespace(s))
+                    {
+                        KillMode::Forced
+                    } else {
+                        KillMode::graceful(&pod)
+                    };
+                    let _released = Box::pin(self.release_stale_sandbox(mode)).await;
                 }
                 self.retry_sandbox();
                 return Ok(false);
@@ -1231,6 +1240,118 @@ impl<E: KubeletEnv> Worker<E> {
                 "sandbox is not ready after creation",
             )),
         }
+    }
+
+    /// Runs the pre-adoption isolation gates before volume setup:
+    /// 1. For `hostUsers: false`, inspects any existing sandbox via
+    ///    [`PodRuntime::pod_sandbox`] and force-evicts an unisolated one
+    ///    before `RuntimeClass` resolution or volume setup can defer it.
+    /// 2. Resolves `spec.runtimeClassName` to its handler.
+    /// 3. Confirms the target backend can honour the Pod's isolation via
+    ///    [`PodRuntime::check_sandbox`].
+    async fn prepare_sandbox_config(&mut self) -> Result<Option<SandboxConfig>> {
+        let pod = Arc::clone(&self.pod);
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let evicted = if pod.spec.host_users == Some(false) {
+            match Box::pin(self.evict_unisolated_sandbox()).await? {
+                EvictOutcome::None => false,
+                EvictOutcome::Evicted => true,
+                EvictOutcome::Retry => return Ok(None),
+            }
+        } else {
+            false
+        };
+        let runtime_handler = match self.runtime_handler().await {
+            Ok(h) => h,
+            Err(e) => {
+                let msg = format!("Failed to create pod sandbox: {}", e.detail());
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                self.retry_sandbox();
+                return Ok(None);
+            }
+        };
+        self.st.runtime_handler = Some(runtime_handler.clone());
+        let cfg = sandbox_config(&self.uid, &pod, runtime_handler);
+        if let Err(e) = rt.check_sandbox(&cfg) {
+            if evicted {
+                let msg = format!("Failed to create pod sandbox: {e}");
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                self.retry_sandbox();
+            } else {
+                Box::pin(self.refuse_sandbox(&e)).await?;
+            }
+            return Ok(None);
+        }
+        Ok(Some(cfg))
+    }
+
+    /// Inspects any existing sandbox of a `hostUsers: false` pod via the
+    /// authoritative [`PodRuntime::pod_sandbox`] BEFORE `RuntimeClass`
+    /// resolution or volume setup can fail and defer teardown: a sandbox
+    /// lacking a confirmed pod user namespace is force-killed at once, never
+    /// left running while `RuntimeClass` lookup or volume mounting retries.
+    async fn evict_unisolated_sandbox(&mut self) -> Result<EvictOutcome> {
+        let Some(s) = self.observe_sandbox().await? else {
+            return Ok(EvictOutcome::None);
+        };
+        if sandbox_has_user_namespace(&s) {
+            return Ok(EvictOutcome::None);
+        }
+        let msg = "Pod sandbox changed, it will be killed and re-created: \
+                   the pod requires a user namespace (hostUsers: false) and the sandbox runs without one";
+        self.record("", EventType::Normal, reason::SANDBOX_CHANGED, msg)
+            .await;
+        self.st.sandbox_attempted = true;
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        if let Ok(list) = rt.list_containers(Some(&self.uid)).await {
+            for c in &list {
+                self.sh.probes.stop(&c.id);
+            }
+        }
+        self.st.post_started.clear();
+        if !Box::pin(self.release_stale_sandbox(KillMode::Forced)).await {
+            self.retry_sandbox();
+            return Ok(EvictOutcome::Retry);
+        }
+        Ok(EvictOutcome::Evicted)
+    }
+
+    /// The runtime cannot honour this Pod's isolation (`e` from
+    /// [`PodRuntime::check_sandbox`]): fail closed. Any existing sandbox
+    /// (and its CNI attachment) is torn down with every container in it —
+    /// it is never adopted — and sandbox creation is retried with back-off
+    /// (reporting `FailedCreatePodSandBox` each time), so no container of
+    /// the Pod ever runs.
+    async fn refuse_sandbox(&mut self, e: &Error) -> Result<()> {
+        let observed = self.observe_sandbox().await?;
+        let stale_net = !self.pod.spec.host_network && self.network_attached().await;
+        if observed.is_some() || stale_net {
+            // Containers are listed (and reported terminated) from now on.
+            self.st.sandbox_attempted = true;
+            let rt = Arc::clone(&self.sh.deps.runtime);
+            if let Ok(list) = rt.list_containers(Some(&self.uid)).await {
+                for c in &list {
+                    self.sh.probes.stop(&c.id);
+                }
+            }
+            self.st.post_started.clear();
+            // A failed teardown (`FailedKillPod`) is retried with the
+            // back-off below; the sandbox is still never adopted.
+            //
+            // Forced (Astra R4 P1): a container of a sandbox that cannot
+            // honour the Pod's isolation (e.g. running in the host user
+            // namespace while `hostUsers: false` is required) is killed at
+            // once — never left running for the Pod-selected
+            // `terminationGracePeriodSeconds`, and no `preStop` runs in it.
+            let _released = Box::pin(self.release_stale_sandbox(KillMode::Forced)).await;
+        }
+        let msg = format!("Failed to create pod sandbox: {e}");
+        self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+            .await;
+        self.retry_sandbox();
+        Ok(())
     }
 
     /// CNI `ADD` (or, for an adopted sandbox, reuse of its observed IPs);
@@ -1454,10 +1575,12 @@ impl<E: KubeletEnv> Worker<E> {
                 &self.sh,
                 &pod,
                 cur,
-                Instant::now() + grace,
+                Stop::Graceful {
+                    deadline: Instant::now() + grace,
+                    hooks: true,
+                },
                 &msg,
                 &host,
-                true,
             )
             .await;
             killed = true;
@@ -2166,7 +2289,11 @@ impl<E: KubeletEnv> Worker<E> {
         // network and volumes: tearing down the netns / projected files
         // under a live workload is never done. Cleanup is retried (and the
         // kill re-attempted) with back-off.
-        if !kill_pod(&self.sh, &pod, grace, &self.probe_host(), first).await {
+        let mode = KillMode::Graceful {
+            grace,
+            hooks: first,
+        };
+        if !kill_pod(&self.sh, &pod, mode, &self.probe_host()).await {
             return false;
         }
         let rt = Arc::clone(&self.sh.deps.runtime);
@@ -2320,17 +2447,63 @@ impl<E: KubeletEnv> Worker<E> {
     }
 }
 
-/// Stops one container: `Killing` event, `preStop` (if `hooks`) bounded by
-/// `deadline`, then `SIGTERM` → `SIGKILL` after the remaining grace (≥ 2 s).
-/// `true` once the runtime confirmed the stop.
+/// Outcome of [`Worker::evict_unisolated_sandbox`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictOutcome {
+    /// No unisolated sandbox was present (absent or validly isolated).
+    None,
+    /// An unisolated sandbox was found and force-torn down cleanly.
+    Evicted,
+    /// Forced teardown failed and a retry was scheduled.
+    Retry,
+}
+
+/// How [`kill_pod`] stops a Pod's running containers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KillMode {
+    /// `preStop` (if `hooks`) and `SIGTERM` → `SIGKILL`, all bounded by
+    /// `grace` (each container's stop grace is still at least
+    /// [`defaults::MIN_SIDECAR_GRACE`]).
+    Graceful { grace: Duration, hooks: bool },
+    /// Fail-closed teardown of a sandbox that cannot honour the Pod's
+    /// isolation: no `preStop`, zero grace — the runtime `SIGKILL`s every
+    /// container at once. The Pod's `terminationGracePeriodSeconds` /
+    /// `deletionGracePeriodSeconds` is never honoured.
+    Forced,
+}
+
+impl KillMode {
+    /// The Pod's own grace ([`pod_grace`]), no `preStop` hooks.
+    fn graceful(pod: &v1::Pod) -> Self {
+        Self::Graceful {
+            grace: pod_grace(pod),
+            hooks: false,
+        }
+    }
+}
+
+/// How [`kill_container`] stops one container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    /// `preStop` (if `hooks`) bounded by `deadline`, then `SIGTERM` →
+    /// `SIGKILL` after the remaining grace (≥
+    /// [`defaults::MIN_SIDECAR_GRACE`]).
+    Graceful { deadline: Instant, hooks: bool },
+    /// [`KillMode::Forced`]: no `preStop`, zero grace (immediate `SIGKILL`).
+    Forced,
+}
+
+/// Stops one container: `Killing` event, then per `stop` either `preStop`
+/// (if `hooks`) bounded by `deadline` and `SIGTERM` → `SIGKILL` after the
+/// remaining grace (≥ 2 s), or ([`Stop::Forced`]) an immediate `SIGKILL`
+/// (zero grace, no hook). `true` once the runtime confirmed the stop.
 async fn kill_container<E: KubeletEnv>(
     sh: &Shared<E>,
     pod: &v1::Pod,
     info: &ContainerInfo,
-    deadline: Instant,
+    stop: Stop,
     message: &str,
     host: &str,
-    hooks: bool,
 ) -> bool {
     let spec = find_spec(pod, &info.name);
     let fp = spec
@@ -2341,8 +2514,13 @@ async fn kill_container<E: KubeletEnv>(
         .record(&target, EventType::Normal, reason::KILLING, message)
         .await;
     let rt = &sh.deps.runtime;
+    let (deadline, hooks) = match stop {
+        Stop::Graceful { deadline, hooks } => (Some(deadline), hooks),
+        Stop::Forced => (None, false),
+    };
     // `preStop` needs a running container (never exec'd into an `Unknown` one).
-    if let Some((c, _)) = spec.filter(|_| hooks && info.is_running()) {
+    if let (Some((c, _)), Some(deadline)) = (spec.filter(|_| hooks && info.is_running()), deadline)
+    {
         if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.pre_stop.as_deref()) {
             let budget = deadline.saturating_duration_since(Instant::now());
             if !budget.is_zero() {
@@ -2363,9 +2541,10 @@ async fn kill_container<E: KubeletEnv>(
             }
         }
     }
-    let grace = deadline
-        .saturating_duration_since(Instant::now())
-        .max(defaults::MIN_SIDECAR_GRACE);
+    let grace = deadline.map_or(Duration::ZERO, |d| {
+        d.saturating_duration_since(Instant::now())
+            .max(defaults::MIN_SIDECAR_GRACE)
+    });
     let stopped = match rt.stop_container(&info.id, grace).await {
         Ok(()) => true,
         Err(e) => {
@@ -2412,15 +2591,20 @@ fn preserve_unobserved_container_statuses(saved: &v1::PodStatus, next: &mut v1::
 async fn kill_pod<E: KubeletEnv>(
     sh: &Arc<Shared<E>>,
     pod: &Arc<PodObj>,
-    grace: Duration,
+    mode: KillMode,
     host: &str,
-    hooks: bool,
 ) -> bool {
     let uid = pod.metadata.uid.as_str();
     let Ok(list) = sh.deps.runtime.list_containers(Some(uid)).await else {
         return false;
     };
-    let deadline = Instant::now() + grace;
+    let stop = match mode {
+        KillMode::Graceful { grace, hooks } => Stop::Graceful {
+            deadline: Instant::now() + grace,
+            hooks,
+        },
+        KillMode::Forced => Stop::Forced,
+    };
     let sidecar_order: Vec<&str> = pod
         .spec
         .init_containers
@@ -2442,7 +2626,7 @@ async fn kill_pod<E: KubeletEnv>(
         let host = host.to_owned();
         set.spawn(async move {
             let msg = format!("Stopping container {}", info.name);
-            kill_container(&sh, &pod, &info, deadline, &msg, &host, hooks).await
+            kill_container(&sh, &pod, &info, stop, &msg, &host).await
         });
     }
     while let Some(r) = set.join_next().await {
@@ -2453,7 +2637,7 @@ async fn kill_pod<E: KubeletEnv>(
     });
     for info in &sidecars {
         let msg = format!("Stopping container {}", info.name);
-        ok &= kill_container(sh, pod, info, deadline, &msg, host, hooks).await;
+        ok &= kill_container(sh, pod, info, stop, &msg, host).await;
     }
     ok
 }
@@ -2559,10 +2743,53 @@ pub(crate) async fn teardown_pod_offline<E: KubeletEnv, C: Send + Sync + 'static
     first.map_or(Ok(()), Err)
 }
 
+/// The sandbox request of `pod` (uid `uid`), carrying every isolation
+/// requirement the runtime must honour or refuse (`hostNetwork`,
+/// `shareProcessNamespace`, `runtimeClassName`, `privileged`, `hostUsers: false`).
+fn sandbox_config(uid: &str, pod: &v1::Pod, runtime_handler: String) -> SandboxConfig {
+    SandboxConfig {
+        pod_uid: uid.to_owned(),
+        name: pod.metadata.name.clone(),
+        namespace: pod.metadata.namespace.clone(),
+        hostname: if pod.spec.hostname.is_empty() {
+            pod.metadata.name.clone()
+        } else {
+            pod.spec.hostname.clone()
+        },
+        host_network: pod.spec.host_network,
+        share_pid: pod.spec.share_process_namespace.unwrap_or(false),
+        runtime_handler,
+        privileged: has_privileged_container(pod),
+        // This kubelet allocates no user-namespace ID ranges: a
+        // `hostUsers: false` pod is refused by every backend that
+        // cannot provide one (fail closed), never run as host root.
+        user_namespace_required: pod.spec.host_users == Some(false),
+        user_namespace: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::ContainerRunState;
+
+    /// Astra R2 P1-1: `hostUsers: false` reaches the runtime as a hard
+    /// user-namespace requirement (unset / `true` never does).
+    #[test]
+    fn sandbox_config_carries_user_namespace_requirement() {
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "web".to_owned();
+        pod.metadata.namespace = "ns".to_owned();
+        assert!(!sandbox_config("u", &pod, String::new()).user_namespace_required);
+        pod.spec.host_users = Some(true);
+        assert!(!sandbox_config("u", &pod, String::new()).user_namespace_required);
+        pod.spec.host_users = Some(false);
+        let cfg = sandbox_config("u", &pod, String::new());
+        assert!(cfg.user_namespace_required);
+        assert!(cfg.user_namespace.is_none());
+        assert_eq!(cfg.pod_uid, "u");
+        assert_eq!(cfg.hostname, "web");
+    }
 
     fn info(name: &str, attempt: u32) -> ContainerInfo {
         ContainerInfo {
