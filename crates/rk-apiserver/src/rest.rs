@@ -2074,7 +2074,7 @@ where
             _ => UpdateMode::Main,
         };
         let (out, created, strategy_warnings) = self
-            .update_with_warnings::<K>(ns, c.name(), obj, mode, &c.write_opts())
+            .update_put_with_warnings::<K>(ns, c.name(), obj, mode, &c.write_opts())
             .await?;
         warnings.extend(strategy_warnings);
         self.object_reply(c, n, if created { 201 } else { 200 }, &out, warnings)
