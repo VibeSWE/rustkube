@@ -759,8 +759,31 @@ async fn try_reconcile_pending_kubernetes_slice<C: RkClient>(
         return PendingSliceStep::Done;
     }
     if existing.0.address_type != desired.0.address_type {
-        // Still waiting for the terminating owned slice to finish finalization.
-        return PendingSliceStep::WaitForChange;
+        if existing.0.metadata.deletion_timestamp.is_some() {
+            // Still waiting for the terminating owned slice to finish finalization.
+            return PendingSliceStep::WaitForChange;
+        }
+        // A live owned slice with mismatched immutable `addressType` replaced
+        // the finalized one before we could recreate `IPv4`; delete it with
+        // UID + `resourceVersion` preconditions so we never delete a concurrent
+        // foreign or `IPv4` replacement.
+        let opts = observed_delete_preconditions(&existing.0.metadata);
+        return match client
+            .delete_typed::<EndpointSliceObj>(
+                ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &opts,
+            )
+            .await
+        {
+            Ok(DeleteResult::Object(obj)) if obj.0.metadata.deletion_timestamp.is_some() => {
+                PendingSliceStep::WaitForChange
+            }
+            Ok(_) => PendingSliceStep::RetryImmediately,
+            Err(e) if e.is_not_found() || e.is_conflict() => PendingSliceStep::RetryImmediately,
+            Err(_) => PendingSliceStep::RetryWithBackoff,
+        };
     }
     if !reconcile_kubernetes_slice(&mut existing.0, &desired.0) {
         return PendingSliceStep::Done;
@@ -1890,6 +1913,105 @@ mod kubernetes_slice_tests {
             .unwrap();
         assert_eq!(recreated.0.address_type, "IPv4");
         assert!(is_owned_kubernetes_slice(&recreated.0));
+
+        // 4. Live (non-terminating) replacement owned IPv6 slice without finalizers:
+        //    reconciler MUST delete it (returning RetryImmediately) rather than stalling
+        //    on WaitForChange, and then recreate the owned IPv4 slice.
+        client
+            .delete_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &DeleteOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut live_owned_v6 = desired.clone();
+        live_owned_v6.0.address_type = "IPv6".to_owned();
+        live_owned_v6.0.endpoints = Some(vec![Endpoint {
+            addresses: Some(vec!["2001:db8::42".to_owned()]),
+            ..Endpoint::default()
+        }]);
+        client
+            .create_typed(&ctx, &live_owned_v6, &CreateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            try_reconcile_pending_kubernetes_slice(&client, &ctx, &desired).await,
+            PendingSliceStep::RetryImmediately,
+            "live replacement owned IPv6 slice must be deleted instead of stalling on WaitForChange"
+        );
+        assert_eq!(
+            try_reconcile_pending_kubernetes_slice(&client, &ctx, &desired).await,
+            PendingSliceStep::Done
+        );
+        let recreated2 = client
+            .get_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recreated2.0.address_type, "IPv4");
+        assert!(is_owned_kubernetes_slice(&recreated2.0));
+
+        // 5. Live replacement owned IPv6 slice WITH a finalizer: reconciler initiates
+        //    deletion (sets deletionTimestamp) and returns WaitForChange, then recreates
+        //    IPv4 once the finalizer is removed.
+        client
+            .delete_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &DeleteOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut live_owned_v6_fin = live_owned_v6.clone();
+        live_owned_v6_fin.0.metadata.finalizers = vec!["example.com/hold-replacement".to_owned()];
+        client
+            .create_typed(&ctx, &live_owned_v6_fin, &CreateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            try_reconcile_pending_kubernetes_slice(&client, &ctx, &desired).await,
+            PendingSliceStep::WaitForChange
+        );
+        let mut term = client
+            .get_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            term.0.metadata.deletion_timestamp.is_some(),
+            "reconciler must initiate deletion on a live replacement owned IPv6 slice with finalizer"
+        );
+        term.0.metadata.finalizers.clear();
+        client
+            .update_typed(&ctx, &term, &UpdateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            try_reconcile_pending_kubernetes_slice(&client, &ctx, &desired).await,
+            PendingSliceStep::Done
+        );
+        let recreated3 = client
+            .get_typed::<EndpointSliceObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recreated3.0.address_type, "IPv4");
+        assert!(is_owned_kubernetes_slice(&recreated3.0));
         store.shutdown();
     }
 }

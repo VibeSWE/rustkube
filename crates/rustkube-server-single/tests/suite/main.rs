@@ -8625,7 +8625,7 @@ async fn audit_batch1_r2_p1_1_durable_upgrade_strips_r1_bootstrap_grants_and_pre
     let admin_key = std::fs::read_to_string(dir.path().join("pki/admin.key")).unwrap();
     let admin_auth = Some((admin_cert.as_str(), admin_key.as_str()));
 
-    // Seed an Endpoints object and a ConfigMap so HTTPS authz checks exercise real objects.
+    // Seed an Endpoints object, a Service, and a ConfigMap so HTTPS authz checks exercise real objects.
     let (st, ep_seed) = raw_https_post_json(
         h1.local_addr(),
         "/api/v1/namespaces/default/endpoints",
@@ -8635,6 +8635,15 @@ async fn audit_batch1_r2_p1_1_durable_upgrade_strips_r1_bootstrap_grants_and_pre
     )
     .await;
     assert_eq!(st, 201, "seed default/other Endpoints: {ep_seed}");
+    let (st, svc_seed) = raw_https_post_json(
+        h1.local_addr(),
+        "/api/v1/namespaces/default/services",
+        &ca_pem,
+        admin_auth,
+        r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"other-svc","namespace":"default"},"spec":{"ports":[{"port":80,"targetPort":80}]}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "seed default/other-svc Service: {svc_seed}");
     let (st, cm_seed) = raw_https_post_json(
         h1.local_addr(),
         "/api/v1/namespaces/default/configmaps",
@@ -8674,6 +8683,7 @@ async fn audit_batch1_r2_p1_1_durable_upgrade_strips_r1_bootstrap_grants_and_pre
                 "create".to_owned(),
                 "get".to_owned(),
                 "update".to_owned(),
+                "list".to_owned(),
             ]),
             api_groups: vec![String::new()],
             resources: vec!["endpoints".to_owned(), "services".to_owned()],
@@ -8692,7 +8702,12 @@ async fn audit_batch1_r2_p1_1_durable_upgrade_strips_r1_bootstrap_grants_and_pre
             non_resource_urls: Vec::new(),
         },
         PolicyRule {
-            verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
+            verbs: Some(vec![
+                "create".to_owned(),
+                "get".to_owned(),
+                "update".to_owned(),
+                "list".to_owned(),
+            ]),
             api_groups: vec!["scheduling.k8s.io".to_owned()],
             resources: vec!["priorityclasses".to_owned()],
             resource_names: Vec::new(),
@@ -8756,6 +8771,33 @@ async fn audit_batch1_r2_p1_1_durable_upgrade_strips_r1_bootstrap_grants_and_pre
             "restart {restart}: system:rk-bootstrap POST endpoints must be 403: {body}"
         );
 
+        let (st, body) = raw_https_http1_write(
+            h.local_addr(),
+            "PUT",
+            "/api/v1/namespaces/default/endpoints/other",
+            "application/json",
+            &ca_pem,
+            boot_auth,
+            r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"other","namespace":"default"}}"#,
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "restart {restart}: system:rk-bootstrap PUT endpoints must be 403: {body}"
+        );
+
+        let (st, body) = raw_https_get(
+            h.local_addr(),
+            "/api/v1/namespaces/default/endpoints",
+            &ca_pem,
+            boot_auth,
+        )
+        .await;
+        assert_eq!(
+            st, 200,
+            "restart {restart}: admin-added LIST endpoints verb must stay 200: {body}"
+        );
+
         let (st, body) = raw_https_get(
             h.local_addr(),
             "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
@@ -8781,6 +8823,59 @@ async fn audit_batch1_r2_p1_1_durable_upgrade_strips_r1_bootstrap_grants_and_pre
         assert_eq!(
             st, 403,
             "restart {restart}: system:rk-bootstrap POST priorityclasses must be 403: {body}"
+        );
+
+        let (st, body) = raw_https_http1_write(
+            h.local_addr(),
+            "PUT",
+            "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
+            "application/json",
+            &ca_pem,
+            boot_auth,
+            r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"system-cluster-critical"},"value":2000000000}"#,
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "restart {restart}: system:rk-bootstrap PUT priorityclasses must be 403: {body}"
+        );
+
+        let (st, body) = raw_https_get(
+            h.local_addr(),
+            "/apis/scheduling.k8s.io/v1/priorityclasses",
+            &ca_pem,
+            boot_auth,
+        )
+        .await;
+        assert_eq!(
+            st, 200,
+            "restart {restart}: admin-added LIST priorityclasses verb must stay 200: {body}"
+        );
+
+        let (st, svc_body) = raw_https_get(
+            h.local_addr(),
+            "/api/v1/namespaces/default/services/other-svc",
+            &ca_pem,
+            boot_auth,
+        )
+        .await;
+        assert_eq!(
+            st, 200,
+            "restart {restart}: system:rk-bootstrap GET services must stay 200: {svc_body}"
+        );
+        let (st, svc_put_body) = raw_https_http1_write(
+            h.local_addr(),
+            "PUT",
+            "/api/v1/namespaces/default/services/other-svc",
+            "application/json",
+            &ca_pem,
+            boot_auth,
+            &svc_body,
+        )
+        .await;
+        assert_eq!(
+            st, 200,
+            "restart {restart}: system:rk-bootstrap PUT services must stay 200: {svc_put_body}"
         );
 
         let (st, body) = raw_https_get(
@@ -8811,11 +8906,16 @@ async fn audit_batch1_r2_p1_1_durable_upgrade_strips_r1_bootstrap_grants_and_pre
             "restart {restart}: admin custom rule missing from ClusterRole/system:rk-bootstrap: {rules:?}"
         );
         assert!(
-            !rules.iter().any(|r| r
-                .resources
-                .iter()
-                .any(|res| res == "endpoints" || res == "priorityclasses")),
-            "restart {restart}: R1 endpoints/priorityclasses grants still present: {rules:?}"
+            !rules.iter().any(|r| {
+                r.resources
+                    .iter()
+                    .any(|res| res == "endpoints" || res == "priorityclasses")
+                    && r.verbs
+                        .iter()
+                        .flatten()
+                        .any(|v| matches!(v.as_str(), "create" | "get" | "update"))
+            }),
+            "restart {restart}: R1 create/get/update on endpoints/priorityclasses still present: {rules:?}"
         );
         assert_eq!(
             stored_value(h.store(), KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER).await,
@@ -9007,6 +9107,60 @@ async fn audit_batch1_r2_p1_2_finalizer_on_owned_ipv6_endpointslice_does_not_blo
         "slice must still be terminating before finalizer removal: {mut_body}"
     );
 
+    // Delete both `ClusterRole/system:rk-bootstrap` and its binding BEFORE finalizer
+    // removal to confirm the internal reconciler does not depend on persisted RBAC
+    // (and never recreates the deleted role or binding).
+    let (st, del_cr_body) = raw_https_request(
+        h3_local,
+        "DELETE",
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:rk-bootstrap",
+        &ca_pem,
+        auth,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st, 200,
+        "delete ClusterRole/system:rk-bootstrap: {del_cr_body}"
+    );
+    let (st, del_crb_body) = raw_https_request(
+        h3_local,
+        "DELETE",
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/system:rk-bootstrap",
+        &ca_pem,
+        auth,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st, 200,
+        "delete ClusterRoleBinding/system:rk-bootstrap: {del_crb_body}"
+    );
+    let boot_cert = h3
+        .pki()
+        .issue_client_cert(
+            "system:rk-bootstrap",
+            vec!["system:authenticated".to_owned()],
+        )
+        .unwrap();
+    let boot_auth = Some((boot_cert.cert_pem.as_str(), boot_cert.key_pem.as_str()));
+    wait_until(
+        "external RBAC snapshot revokes system:rk-bootstrap EndpointSlice access",
+        || async {
+            let (st, _) = raw_https_get(
+                h3_local,
+                "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+                &ca_pem,
+                boot_auth,
+            )
+            .await;
+            st == 403
+        },
+    )
+    .await;
+
     // Clear the finalizer over HTTPS via PUT.
     obj["metadata"]["finalizers"] = serde_json::json!([]);
     let put_payload = serde_json::to_string(&obj).unwrap();
@@ -9067,5 +9221,29 @@ async fn audit_batch1_r2_p1_2_finalizer_on_owned_ipv6_endpointslice_does_not_blo
     );
     assert_eq!(oj["endpoints"][0]["addresses"][0], "192.0.2.10");
     assert_eq!(oj["ports"][0]["port"], expected_port);
+
+    // Deleted ClusterRole/ClusterRoleBinding for `system:rk-bootstrap` must remain absent (404).
+    let (st, cr_body) = raw_https_get(
+        h3_local,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:rk-bootstrap",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(
+        st, 404,
+        "deleted ClusterRole/system:rk-bootstrap must stay 404: {cr_body}"
+    );
+    let (st, crb_body) = raw_https_get(
+        h3_local,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/system:rk-bootstrap",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(
+        st, 404,
+        "deleted ClusterRoleBinding/system:rk-bootstrap must stay 404: {crb_body}"
+    );
     h3.shutdown().await.unwrap();
 }

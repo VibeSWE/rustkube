@@ -877,58 +877,101 @@ pub fn narrow_r1_service_account_rules(rules: &mut Vec<PolicyRule>) -> bool {
     rules.len() != before
 }
 
+/// Verbs granted by R1 (`711527bc`) on `endpoints` / `priorityclasses` that the
+/// one-shot upgrade migration strips while preserving any admin-added verbs.
+const R1_BOOTSTRAP_STRIPPED_VERBS: &[&str] = &["create", "get", "update"];
+
+fn strip_r1_rule_target(
+    rules: &mut Vec<PolicyRule>,
+    target_group: &str,
+    target_resource: &str,
+    stripped_verbs: &[&str],
+) -> bool {
+    let mut changed = false;
+    let mut out = Vec::with_capacity(rules.len());
+    for rule in rules.drain(..) {
+        let matches = rule.resource_names.is_empty()
+            && rule.non_resource_urls.is_empty()
+            && rule.api_groups.iter().any(|g| g == target_group)
+            && rule.resources.iter().any(|r| r == target_resource)
+            && rule
+                .verbs
+                .as_deref()
+                .is_some_and(|vs| vs.iter().any(|v| stripped_verbs.contains(&v.as_str())));
+        if !matches {
+            out.push(rule);
+            continue;
+        }
+        changed = true;
+        let other_groups: Vec<String> = rule
+            .api_groups
+            .iter()
+            .filter(|g| g.as_str() != target_group)
+            .cloned()
+            .collect();
+        let other_resources: Vec<String> = rule
+            .resources
+            .iter()
+            .filter(|r| r.as_str() != target_resource)
+            .cloned()
+            .collect();
+        let extra_verbs: Vec<String> = rule
+            .verbs
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|v| !stripped_verbs.contains(&v.as_str()))
+            .cloned()
+            .collect();
+        if !other_groups.is_empty() {
+            out.push(PolicyRule {
+                verbs: rule.verbs.clone(),
+                api_groups: other_groups,
+                resources: rule.resources.clone(),
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            });
+        }
+        if !other_resources.is_empty() {
+            out.push(PolicyRule {
+                verbs: rule.verbs.clone(),
+                api_groups: vec![target_group.to_owned()],
+                resources: other_resources,
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            });
+        }
+        if !extra_verbs.is_empty() {
+            out.push(PolicyRule {
+                verbs: Some(extra_verbs),
+                api_groups: vec![target_group.to_owned()],
+                resources: vec![target_resource.to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            });
+        }
+    }
+    *rules = out;
+    changed
+}
+
 /// One-shot R1-to-R2 upgrade migration for `ClusterRole/system:rk-bootstrap`:
-/// strips ONLY the R1-era (`711527bc`) `endpoints` resource from the core
-/// `create`/`get`/`update` rule and the `scheduling.k8s.io/priorityclasses`
-/// resource from the `create`/`get` rule (dropping any rule left with neither
-/// `resources` nor `nonResourceURLs`), while preserving every unrelated
-/// administrator edit (custom rules, extra resources in a rule, custom verbs,
-/// or `resourceNames`-scoped rules) verbatim.
+/// strips ONLY `create`/`get`/`update` on core `endpoints` and
+/// `scheduling.k8s.io/priorityclasses` (splitting any mixed rule so unrelated
+/// `apiGroups`, other `resources` such as `services`, and extra admin-added
+/// verbs such as `list` are preserved verbatim, and leaving `resourceNames`-
+/// or `nonResourceURLs`-scoped rules untouched).
 ///
 /// Returns `true` if `rules` was modified.
 pub fn strip_r1_bootstrap_role_grants(rules: &mut Vec<PolicyRule>) -> bool {
-    let mut changed = false;
-    for rule in rules.iter_mut() {
-        if !rule.resource_names.is_empty() || !rule.non_resource_urls.is_empty() {
-            continue;
-        }
-        let Some(verbs) = rule.verbs.as_deref() else {
-            continue;
-        };
-        if verbs.is_empty() {
-            continue;
-        }
-        let is_r1_core_endpoints = rule.api_groups.len() == 1
-            && rule.api_groups.first().is_some_and(String::is_empty)
-            && verbs
-                .iter()
-                .all(|v| matches!(v.as_str(), "create" | "get" | "update"));
-        if is_r1_core_endpoints {
-            let before = rule.resources.len();
-            rule.resources.retain(|r| r != "endpoints");
-            if rule.resources.len() != before {
-                changed = true;
-            }
-            continue;
-        }
-        let is_r1_priorityclasses = rule.api_groups.len() == 1
-            && rule
-                .api_groups
-                .first()
-                .is_some_and(|g| g == "scheduling.k8s.io")
-            && verbs.iter().all(|v| matches!(v.as_str(), "create" | "get"));
-        if is_r1_priorityclasses {
-            let before = rule.resources.len();
-            rule.resources.retain(|r| r != "priorityclasses");
-            if rule.resources.len() != before {
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        rules.retain(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty());
-    }
-    changed
+    let ep_changed = strip_r1_rule_target(rules, "", "endpoints", R1_BOOTSTRAP_STRIPPED_VERBS);
+    let pc_changed = strip_r1_rule_target(
+        rules,
+        "scheduling.k8s.io",
+        "priorityclasses",
+        R1_BOOTSTRAP_STRIPPED_VERBS,
+    );
+    ep_changed || pc_changed
 }
 
 /// Returns the bootstrap `ClusterRole`s with:
@@ -1827,6 +1870,70 @@ pub fn build_authorizer_with(
     })
 }
 
+/// Narrowly scoped internal authorizer for the post-startup deferred
+/// `EndpointSlice/default/kubernetes` reconciler
+/// ([`crate::bootstrap::run_kubernetes_endpoint_slice_reconciler`]).
+///
+/// Wired ONLY into the private in-process loopback handed to that background
+/// task — never into [`AuthorizerSet::external`], any HTTPS listener, or
+/// [`crate::ServerHandle`]. Grants `system:rk-bootstrap` EXCLUSIVELY
+/// `get`/`create`/`update`/`delete` on `discovery.k8s.io/endpointslices`
+/// `default/kubernetes` (no subresources, no other namespaces or names, no
+/// RBAC, and no `system:masters`), so deferred finalizer recovery completes
+/// even if an administrator deleted `ClusterRole/system:rk-bootstrap` or its
+/// binding without ever recreating them.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct KubernetesSliceReconcilerAuthorizer;
+
+impl KubernetesSliceReconcilerAuthorizer {
+    fn allowed(attrs: &AuthzAttributes<'_>) -> bool {
+        if !attrs.resource_request
+            || attrs.identity.username != USER_BOOTSTRAP
+            || attrs.api_group != "discovery.k8s.io"
+            || attrs.resource != "endpointslices"
+            || !attrs.subresource.is_empty()
+            || attrs.namespace != "default"
+        {
+            return false;
+        }
+        match attrs.verb {
+            "create" => attrs.name.is_empty() || attrs.name == "kubernetes",
+            "get" | "update" | "delete" => attrs.name == "kubernetes",
+            _ => false,
+        }
+    }
+}
+
+impl ApiserverAuthorizer for KubernetesSliceReconcilerAuthorizer {
+    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
+        if Self::allowed(attrs) {
+            ApiDecision::Allow
+        } else {
+            ApiDecision::Deny("denied by kubernetes EndpointSlice reconciler authorizer".to_owned())
+        }
+    }
+
+    fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> AuthorizerResult {
+        if Self::allowed(attrs) {
+            AuthorizerResult {
+                decision: RbacDecision::Allow,
+                reason: "allowed by kubernetes EndpointSlice reconciler authorizer".to_owned(),
+                error: String::new(),
+            }
+        } else {
+            AuthorizerResult {
+                decision: RbacDecision::Deny,
+                reason: "denied by kubernetes EndpointSlice reconciler authorizer".to_owned(),
+                error: String::new(),
+            }
+        }
+    }
+
+    fn rules_for(&self, _identity: &Identity, _namespace: &str) -> rk_authz::RuleResolution {
+        rk_authz::RuleResolution::default()
+    }
+}
+
 /// Bridges [`rk_authz::AuthorizerChain`] to [`rk_apiserver::Authorizer`].
 #[derive(Clone, Debug)]
 pub struct ChainAuthorizerAdapter {
@@ -2182,6 +2289,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn strip_r1_bootstrap_role_grants_narrows_r1_and_preserves_admin_edits() {
         let mut r1_rules = vec![
             PolicyRule {
@@ -2251,12 +2359,18 @@ mod tests {
             resource_names: Vec::new(),
             non_resource_urls: Vec::new(),
         };
+        // Mixed admin-edited rules: adding an extra verb (`list`) to the R1
+        // `services`/`endpoints` rule or to `scheduling.k8s.io/priorityclasses`
+        // MUST split the rule so `create`/`get`/`update` on `endpoints` and
+        // `priorityclasses` are stripped while `list` on both, all verbs on
+        // `services`/`events` and other apiGroups, and unrelated rules stay intact.
         let mut mixed = vec![
             PolicyRule {
                 verbs: Some(vec![
                     "create".to_owned(),
                     "get".to_owned(),
                     "update".to_owned(),
+                    "list".to_owned(),
                 ]),
                 api_groups: vec![String::new()],
                 resources: vec![
@@ -2268,9 +2382,17 @@ mod tests {
                 non_resource_urls: Vec::new(),
             },
             PolicyRule {
-                verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
-                api_groups: vec!["scheduling.k8s.io".to_owned()],
-                resources: vec!["priorityclasses".to_owned()],
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "update".to_owned(),
+                    "list".to_owned(),
+                ]),
+                api_groups: vec!["scheduling.k8s.io".to_owned(), "policy".to_owned()],
+                resources: vec![
+                    "priorityclasses".to_owned(),
+                    "poddisruptionbudgets".to_owned(),
+                ],
                 resource_names: Vec::new(),
                 non_resource_urls: Vec::new(),
             },
@@ -2279,13 +2401,212 @@ mod tests {
             custom_pc_list.clone(),
         ];
         assert!(strip_r1_bootstrap_role_grants(&mut mixed));
-        assert_eq!(mixed.len(), 4);
-        assert_eq!(
-            mixed.first().map(|r| r.resources.as_slice()),
-            Some(["services".to_owned(), "events".to_owned()].as_slice())
+        assert!(
+            !strip_r1_bootstrap_role_grants(&mut mixed),
+            "second pass on split mixed rules must be a no-op"
         );
+        let allows = |rules: &[PolicyRule], group: &str, resource: &str, verb: &str| {
+            rules.iter().any(|r| {
+                r.resource_names.is_empty()
+                    && r.non_resource_urls.is_empty()
+                    && r.api_groups.iter().any(|g| g == group)
+                    && r.resources.iter().any(|res| res == resource)
+                    && r.verbs.iter().flatten().any(|v| v == verb)
+            })
+        };
+        for verb in ["create", "get", "update"] {
+            assert!(
+                !allows(&mixed, "", "endpoints", verb),
+                "R1 {verb} on endpoints must be stripped even when admin added list: {mixed:?}"
+            );
+            assert!(
+                !allows(&mixed, "scheduling.k8s.io", "priorityclasses", verb),
+                "R1 {verb} on priorityclasses must be stripped even when admin added list: {mixed:?}"
+            );
+        }
+        assert!(allows(&mixed, "", "endpoints", "list"));
+        assert!(allows(
+            &mixed,
+            "scheduling.k8s.io",
+            "priorityclasses",
+            "list"
+        ));
+        assert!(allows(
+            &mixed,
+            "scheduling.k8s.io",
+            "priorityclasses",
+            "watch"
+        ));
+        for verb in ["create", "get", "update", "list"] {
+            assert!(allows(&mixed, "", "services", verb));
+            assert!(allows(&mixed, "", "events", verb));
+            assert!(allows(
+                &mixed,
+                "scheduling.k8s.io",
+                "poddisruptionbudgets",
+                verb
+            ));
+            assert!(allows(&mixed, "policy", "priorityclasses", verb));
+            assert!(allows(&mixed, "policy", "poddisruptionbudgets", verb));
+        }
         assert!(mixed.contains(&custom_cm));
         assert!(mixed.contains(&custom_named_ep));
         assert!(mixed.contains(&custom_pc_list));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn kubernetes_slice_reconciler_authorizer_is_strictly_scoped() {
+        let authz = KubernetesSliceReconcilerAuthorizer;
+        let boot = bootstrap_identity();
+        let admin = Identity::default();
+        let check = |identity: &Identity,
+                     verb: &str,
+                     api_group: &str,
+                     resource: &str,
+                     subresource: &str,
+                     namespace: &str,
+                     name: &str| {
+            authz.authorize(&AuthzAttributes {
+                identity,
+                verb,
+                resource_request: true,
+                api_group,
+                resource,
+                subresource,
+                namespace,
+                name,
+                path: "",
+            })
+        };
+
+        for verb in ["get", "create", "update", "delete"] {
+            assert_eq!(
+                check(
+                    &boot,
+                    verb,
+                    "discovery.k8s.io",
+                    "endpointslices",
+                    "",
+                    "default",
+                    "kubernetes"
+                ),
+                ApiDecision::Allow,
+                "boot {verb} default/kubernetes EndpointSlice must be allowed"
+            );
+        }
+        assert_eq!(
+            check(
+                &boot,
+                "create",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                ""
+            ),
+            ApiDecision::Allow,
+            "REST create on collection (empty name) must be allowed"
+        );
+
+        let denied_cases = [
+            (
+                &boot,
+                "list",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                "",
+            ),
+            (
+                &boot,
+                "watch",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                "kubernetes",
+            ),
+            (
+                &boot,
+                "patch",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                "kubernetes",
+            ),
+            (
+                &boot,
+                "get",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                "other",
+            ),
+            (
+                &boot,
+                "get",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "kube-system",
+                "kubernetes",
+            ),
+            (
+                &boot,
+                "get",
+                "discovery.k8s.io",
+                "endpointslices",
+                "status",
+                "default",
+                "kubernetes",
+            ),
+            (&boot, "get", "", "endpoints", "", "default", "kubernetes"),
+            (
+                &boot,
+                "create",
+                "rbac.authorization.k8s.io",
+                "clusterroles",
+                "",
+                "",
+                "system:rk-bootstrap",
+            ),
+            (
+                &admin,
+                "get",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "default",
+                "kubernetes",
+            ),
+        ];
+        for (id, verb, grp, res, sub, ns, name) in denied_cases {
+            assert!(
+                matches!(
+                    check(id, verb, grp, res, sub, ns, name),
+                    ApiDecision::Deny(_)
+                ),
+                "unexpected allow for ({verb}, {grp}/{res}/{sub}, {ns}/{name})"
+            );
+        }
+        let non_resource = AuthzAttributes {
+            identity: &boot,
+            verb: "get",
+            resource_request: false,
+            api_group: "",
+            resource: "",
+            subresource: "",
+            namespace: "",
+            name: "",
+            path: "/readyz",
+        };
+        assert!(matches!(
+            authz.authorize(&non_resource),
+            ApiDecision::Deny(_)
+        ));
     }
 }

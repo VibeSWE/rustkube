@@ -34,8 +34,9 @@ use tokio::task::JoinHandle;
 use crate::addons::Addons;
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
-    AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS, MARKER_UPGRADE_PENDING,
-    StartupRbac, build_authorizer_with, controller_manager_identity, load_rbac_for_startup,
+    AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS,
+    KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, StartupRbac,
+    build_authorizer_with, controller_manager_identity, load_rbac_for_startup,
     load_rbac_snapshot_from_store, node_controller_identity, write_bootstrap_marker,
 };
 use crate::bootstrap::{
@@ -613,9 +614,10 @@ impl SingleNodeServer {
             bg_shutdown.signal(),
         )));
         if let Some(pending) = bootstrap_outcome.pending_kubernetes_slice {
+            let slice_loopback = kubernetes_slice_reconciler_loopback(&store, &audit);
             bg_tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
                 store.clone(),
-                loopback.clone(),
+                slice_loopback,
                 pending,
                 bg_shutdown.signal(),
             )));
@@ -672,6 +674,7 @@ impl SingleNodeServer {
                 DeferredBootstrap {
                     store: store.clone(),
                     loopback: bootstrap_loopback,
+                    audit: Arc::clone(&audit),
                     gate: bootstrap_gate.clone(),
                     apiserver_port: actual_addr.port(),
                     initial_plan: bootstrap_plan,
@@ -1178,6 +1181,10 @@ struct DeferredBootstrap {
     /// INTERNAL bootstrap `Loopback` (the only path whose authorizer chain
     /// contains the startup-only bootstrap authorizer).
     loopback: SingleNodeLoopback,
+    /// Shared audit sink used if deferred bootstrap needs to spawn the
+    /// narrowly scoped post-startup `default/kubernetes` EndpointSlice
+    /// reconciler.
+    audit: Arc<AuditSink>,
     /// Startup-only bootstrap authorizer switch, raised (via an RAII
     /// [`crate::authz::BootstrapActiveGuard`]) ONLY for the duration of each
     /// deferred bootstrap attempt.
@@ -1351,9 +1358,10 @@ async fn degraded_bringup(
         return (tasks, Addons::none());
     };
     if let Some(pending) = outcome.pending_kubernetes_slice {
+        let slice_loopback = kubernetes_slice_reconciler_loopback(&deferred.store, &deferred.audit);
         tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
             deferred.store.clone(),
-            loopback.clone(),
+            slice_loopback,
             pending,
             bg_signal.clone(),
         )));
@@ -1451,6 +1459,23 @@ fn new_pipeline(
             admission: Some(AdmissionChain::default()),
         })
         .with_authorizer(authz)
+}
+
+/// Private internal `Loopback` handed solely to
+/// [`run_kubernetes_endpoint_slice_reconciler`]: authorized exclusively by
+/// [`KubernetesSliceReconcilerAuthorizer`] (`get`/`create`/`update`/`delete`
+/// on `discovery.k8s.io/endpointslices` `default/kubernetes`) and never
+/// exposed to HTTPS or [`ServerHandle`].
+fn kubernetes_slice_reconciler_loopback(
+    store: &RaftStore,
+    audit: &Arc<AuditSink>,
+) -> SingleNodeLoopback {
+    let slice_pipeline = Arc::new(new_pipeline(
+        store,
+        AuditingAuthorizer::new(KubernetesSliceReconcilerAuthorizer, Arc::clone(audit)),
+    ));
+    slice_pipeline.mark_not_ready();
+    AuditingLoopback::new(LoopbackClient::new(slice_pipeline), Arc::clone(audit))
 }
 
 async fn shutdown_store(store: RaftStore) {
