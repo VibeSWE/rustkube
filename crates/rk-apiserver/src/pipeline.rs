@@ -2642,7 +2642,7 @@ pub(crate) fn before_update_with<K: ApiKind>(
             n
         }
         UpdateMode::Status => status_base(old, new, now),
-        UpdateMode::Approval => approval_base(old, new),
+        UpdateMode::Approval => approval_base(old, new, now),
         UpdateMode::EphemeralContainers => ephemeral_containers_base(old, new),
         UpdateMode::Finalize => {
             let mut n = new;
@@ -2682,11 +2682,17 @@ fn signer_forbidden(verb: &str, signer: &str) -> ApiError {
 }
 
 /// The object an `/approval` write stores: `old` with the request's
-/// approval conditions (upstream `csrApprovalStrategy.PrepareForUpdate`).
-fn approval_base<K: ApiKind>(old: &K, mut new: K) -> K {
+/// approval conditions and (under an [`ApiKind::APPROVAL_RESET`] strategy)
+/// the request's metadata minus any reset paths (upstream
+/// `csrApprovalStrategy.PrepareForUpdate`,
+/// `pkg/registry/certificates/certificates/strategy.go:282-293`).
+fn approval_base<K: ApiKind>(old: &K, mut new: K, now: rk_api_meta::Time) -> K {
     let rv = core::mem::take(&mut new.meta_mut().resource_version);
     let mut base = old.clone();
-    base.adopt_approval(&new);
+    base.adopt_approval_at(&new, now);
+    if let Some(reset) = K::APPROVAL_RESET {
+        *base.meta_mut() = status_reset_meta(core::mem::take(new.meta_mut()), old.meta(), reset);
+    }
     base.meta_mut().resource_version = rv;
     base
 }
@@ -2723,7 +2729,7 @@ fn ephemeral_containers_base<K: ApiKind>(old: &K, mut new: K) -> K {
 fn status_base<K: ApiKind>(old: &K, mut new: K, now: rk_api_meta::Time) -> K {
     let rv = core::mem::take(&mut new.meta_mut().resource_version);
     let mut base = old.clone();
-    base.adopt_status(&new);
+    base.adopt_status_at(&new, now);
     base.stamp_status_update_time(old, now);
     if let Some(reset) = K::STATUS_RESET {
         *base.meta_mut() = status_reset_meta(core::mem::take(new.meta_mut()), old.meta(), reset);

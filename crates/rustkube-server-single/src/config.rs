@@ -537,6 +537,19 @@ impl ServerConfig {
             .unwrap_or_else(|| IpAddr::V4(self.service_cidr.nth_host(10)))
     }
 
+    /// Configured Service ClusterIP CIDR(s) for the default `ServiceCIDR/kubernetes`
+    /// object, in IP family priority order (upstream
+    /// `pkg/controlplane/controller/defaultservicecidr/default_servicecidr_controller.go:65-68`).
+    #[must_use]
+    pub fn default_service_cidrs(&self) -> Vec<String> {
+        let alloc = self.service_alloc_config();
+        let mut cidrs = vec![alloc.primary_cidr.to_string()];
+        if let Some(secondary) = alloc.secondary_cidr {
+            cidrs.push(secondary.to_string());
+        }
+        cidrs
+    }
+
     /// Non-loopback IPv4 endpoint address published in `Endpoints/default/kubernetes`
     /// and `EndpointSlice/default/kubernetes`, only when reachable on the bound
     /// listener:

@@ -159,6 +159,12 @@ pub trait ApiKind:
     /// `stringData` becomes `data`.
     fn convert_incoming(&mut self) {}
 
+    /// The main resource strategy's reset fields (`GetResetFields`), when it
+    /// differs from the default (`Exclude(["status"])` for kinds with a status
+    /// subresource, else `All`). E.g. CSR resets both `spec` and `status`
+    /// (`pkg/registry/certificates/certificates/strategy.go:55-68`).
+    const MAIN_RESET: Option<&'static [&'static [&'static str]]> = None;
+
     /// The `/status` strategy's reset fields (`GetResetFields`):
     ///
     /// * `None`: `/status` writes only `status` (everything else, `metadata`
@@ -170,14 +176,28 @@ pub trait ApiKind:
     ///   labels and annotations: `service/strategy.go`).
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = None;
 
+    /// The `/approval` strategy's reset fields (`GetResetFields`):
+    ///
+    /// * `None`: `/approval` writes only `status` (stored metadata kept);
+    /// * `Some(paths)`: `/approval` adopts everything from the request except
+    ///   the listed paths (e.g. CSR resets `spec` and `status.certificate`,
+    ///   keeping request metadata: `pkg/registry/certificates/certificates/strategy.go:265-278`).
+    const APPROVAL_RESET: Option<&'static [&'static [&'static str]]> = None;
+
     /// `/status` `PrepareForUpdate`: `self` is a copy of the stored object;
     /// adopt the status of `new`.
     fn adopt_status(&mut self, _new: &Self) {}
 
     /// Clock-dependent part of `/status` `PrepareForUpdate` (run right after
-    /// [`Self::adopt_status`]), e.g. `PersistentVolume`'s
+    /// [`Self::adopt_status_at`]), e.g. `PersistentVolume`'s
     /// `status.lastPhaseTransitionTime`.
     fn stamp_status_update_time(&mut self, _old: &Self, _now: rk_api_meta::Time) {}
+
+    /// `/status` `PrepareForUpdate` with the server clock (used by kinds such
+    /// as CSR that populate condition timestamps).
+    fn adopt_status_at(&mut self, new: &Self, _now: rk_api_meta::Time) {
+        self.adopt_status(new);
+    }
 
     /// Extra `ShouldDeleteDuringUpdate` gate (namespaces also require empty
     /// `spec.finalizers`).
@@ -231,6 +251,12 @@ pub trait ApiKind:
     /// `/approval` `PrepareForUpdate`: `self` is a copy of the stored
     /// object; adopt the approval conditions of `new`.
     fn adopt_approval(&mut self, _new: &Self) {}
+
+    /// `/approval` `PrepareForUpdate` with the server clock (used by CSR to
+    /// run upstream `populateConditionTimestamps`).
+    fn adopt_approval_at(&mut self, new: &Self, _now: rk_api_meta::Time) {
+        self.adopt_approval(new);
+    }
 
     /// `/approval` `ValidateUpdate`.
     fn validate_approval_update(&self, old: &Self) -> ErrorList {
@@ -1542,57 +1568,132 @@ fn csr_conditions_of<'a>(
         .filter(move |c| c.type_ == type_)
 }
 
-/// Keeps every `type_` condition of `old` and drops any `type_` condition of
-/// `new` (upstream `preserveConditionInstances`).
-fn csr_preserve_conditions(
+/// Upstream `preserveConditionInstances`
+/// (`pkg/registry/certificates/certificates/strategy.go:188-200`): copies
+/// instances of `type_` from `old` into `new` in-place when counts match;
+/// leaves `new` untouched when instances were added or removed so
+/// `validate_csr_update` produces the `Forbidden` field error.
+fn preserve_csr_condition_instances(
     new: &mut CertificateSigningRequest,
     old: &CertificateSigningRequest,
     type_: &str,
-) {
-    new.status.conditions.retain(|c| c.type_ != type_);
-    new.status
+) -> bool {
+    let old_indices: Vec<usize> = old
+        .status
         .conditions
-        .extend(csr_conditions_of(old, type_).cloned());
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (c.type_ == type_).then_some(i))
+        .collect();
+    let new_indices: Vec<usize> = new
+        .status
+        .conditions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (c.type_ == type_).then_some(i))
+        .collect();
+    if old_indices.len() != new_indices.len() {
+        return false;
+    }
+    for (old_i, new_i) in old_indices.into_iter().zip(new_indices) {
+        if let (Some(src), Some(dst)) = (
+            old.status.conditions.get(old_i),
+            new.status.conditions.get_mut(new_i),
+        ) {
+            dst.clone_from(src);
+        }
+    }
+    true
 }
 
-/// Upstream `validateConditions` (+ `validateCertificateSigningRequestOptions`
-/// status checks shared by create, `/status` and `/approval`).
+/// Upstream `populateConditionTimestamps`
+/// (`pkg/registry/certificates/certificates/strategy.go:217-239`): fills zero
+/// `lastUpdateTime` with `now` and zero `lastTransitionTime` with the matching
+/// `(type, status)` condition's existing `lastTransitionTime` or `now`.
+fn populate_csr_condition_timestamps(
+    new: &mut CertificateSigningRequest,
+    old: &CertificateSigningRequest,
+    now: rk_api_meta::Time,
+) {
+    for c in &mut new.status.conditions {
+        if c.last_update_time.is_zero() {
+            c.last_update_time = now;
+        }
+        if c.last_transition_time.is_zero() {
+            let mut last_transition = now;
+            for old_c in &old.status.conditions {
+                if old_c.type_ == c.type_
+                    && old_c.status == c.status
+                    && !old_c.last_transition_time.is_zero()
+                {
+                    last_transition = old_c.last_transition_time;
+                    break;
+                }
+            }
+            c.last_transition_time = last_transition;
+        }
+    }
+}
+
+/// Upstream `validateConditions` (`pkg/apis/certificates/validation/validation.go:228-278`):
+/// status checks shared by create, main update, `/status` and `/approval`.
 fn validate_csr_conditions(csr: &CertificateSigningRequest) -> ErrorList {
     let mut errs = ErrorList::default();
     let path = FieldPath::new("status").child("conditions");
     let mut seen: Vec<&str> = Vec::new();
+    let mut has_approved = false;
+    let mut has_denied = false;
     for (i, c) in csr.status.conditions.iter().enumerate() {
         let p = path.index(i);
         if c.type_.is_empty() {
             errs.push(FieldError::required(&p.child("type"), ""));
         }
-        if !matches!(c.status.as_str(), "True" | "False" | "Unknown") {
-            errs.push(FieldError::not_supported(
-                &p.child("status"),
-                c.status.as_str(),
-                &["False", "True", "Unknown"],
-            ));
-        }
-        if matches!(c.type_.as_str(), CSR_APPROVED | CSR_DENIED | CSR_FAILED) {
-            if seen.contains(&c.type_.as_str()) {
-                errs.push(FieldError::duplicate(&p.child("type"), c.type_.as_str()));
-            }
-            seen.push(c.type_.as_str());
-            if matches!(c.type_.as_str(), CSR_APPROVED | CSR_DENIED) && c.status != "True" {
+        let is_true_only = matches!(c.type_.as_str(), CSR_APPROVED | CSR_DENIED | CSR_FAILED);
+        if c.status.is_empty() {
+            errs.push(FieldError::required(&p.child("status"), ""));
+        } else if is_true_only {
+            if c.status != "True" {
                 errs.push(FieldError::not_supported(
                     &p.child("status"),
                     c.status.as_str(),
                     &["True"],
                 ));
             }
+        } else if !matches!(c.status.as_str(), "True" | "False" | "Unknown") {
+            errs.push(FieldError::not_supported(
+                &p.child("status"),
+                c.status.as_str(),
+                &["False", "True", "Unknown"],
+            ));
         }
-    }
-    if seen.contains(&CSR_APPROVED) && seen.contains(&CSR_DENIED) {
-        errs.push(FieldError::invalid(
-            &path,
-            "",
-            "Approved and Denied conditions are mutually exclusive",
-        ));
+        match c.type_.as_str() {
+            CSR_APPROVED => {
+                has_approved = true;
+                if has_denied {
+                    errs.push(FieldError::invalid(
+                        &path,
+                        c.type_.as_str(),
+                        "Approved and Denied conditions are mutually exclusive",
+                    ));
+                }
+            }
+            CSR_DENIED => {
+                has_denied = true;
+                if has_approved {
+                    errs.push(FieldError::invalid(
+                        &path,
+                        c.type_.as_str(),
+                        "Approved and Denied conditions are mutually exclusive",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if seen.contains(&c.type_.as_str()) {
+            errs.push(FieldError::duplicate(&p.child("type"), c.type_.as_str()));
+        } else {
+            seen.push(c.type_.as_str());
+        }
     }
     errs
 }
@@ -1653,85 +1754,142 @@ fn validate_csr(csr: &CertificateSigningRequest) -> ErrorList {
     errs
 }
 
-/// Upstream `ValidateCertificateSigningRequestUpdate` core: metadata update
-/// rules, an immutable spec, valid conditions, an immutable certificate once
-/// issued and Approved / Denied conditions that can never be removed.
+/// Upstream `validateCertificateSigningRequestUpdate`
+/// (`pkg/apis/certificates/validation/validation.go:280-336`): object metadata
+/// and metadata update rules, valid conditions, non-removable `Approved` /
+/// `Denied` / `Failed` conditions, subresource-gated approval & certificate
+/// updates, and immutable certificate once issued.
 fn validate_csr_update(
     new: &CertificateSigningRequest,
     old: &CertificateSigningRequest,
+    allow_setting_approval_conditions: bool,
+    allow_setting_certificate: bool,
 ) -> ErrorList {
-    let mut errs =
-        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
-    if new.spec != old.spec {
-        errs.push(FieldError::invalid(
-            &FieldPath::new("spec"),
-            "",
-            "field is immutable",
-        ));
-    }
+    let mut errs = validate_meta::<CertificateSigningRequest>(&new.metadata);
     errs.append(validate_csr_conditions(new));
-    if old
-        .status
-        .certificate
-        .as_deref()
-        .is_some_and(|c| !c.is_empty())
-        && new.status.certificate != old.status.certificate
-    {
-        errs.push(FieldError::forbidden(
-            &FieldPath::new("status").child("certificate"),
-            "updates may not modify existing certificate content",
-        ));
-    }
-    for t in [CSR_APPROVED, CSR_DENIED] {
-        if csr_conditions_of(old, t).next().is_some() && csr_conditions_of(new, t).next().is_none()
-        {
+    let meta_errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let cond_path = FieldPath::new("status").child("conditions");
+    for t in [CSR_APPROVED, CSR_DENIED, CSR_FAILED] {
+        let old_count = csr_conditions_of(old, t).count();
+        let new_count = csr_conditions_of(new, t).count();
+        if new_count < old_count {
             errs.push(FieldError::forbidden(
-                &FieldPath::new("status").child("conditions"),
+                &cond_path,
                 format!("updates may not remove a condition of type {t:?}"),
             ));
         }
     }
+    if !allow_setting_approval_conditions {
+        for t in [CSR_APPROVED, CSR_DENIED] {
+            let old_conds: Vec<_> = csr_conditions_of(old, t).collect();
+            let new_conds: Vec<_> = csr_conditions_of(new, t).collect();
+            if new_conds.len() > old_conds.len() {
+                errs.push(FieldError::forbidden(
+                    &cond_path,
+                    format!("updates may not add a condition of type {t:?}"),
+                ));
+            } else if new_conds.len() == old_conds.len() && old_conds != new_conds {
+                errs.push(FieldError::forbidden(
+                    &cond_path,
+                    format!("updates may not modify a condition of type {t:?}"),
+                ));
+            }
+        }
+    }
+    if new.status.certificate != old.status.certificate {
+        let cert_path = FieldPath::new("status").child("certificate");
+        if !allow_setting_certificate {
+            errs.push(FieldError::forbidden(
+                &cert_path,
+                "updates may not set certificate content",
+            ));
+        } else if old
+            .status
+            .certificate
+            .as_deref()
+            .is_some_and(|c| !c.is_empty())
+        {
+            errs.push(FieldError::forbidden(
+                &cert_path,
+                "updates may not modify existing certificate content",
+            ));
+        }
+    }
+    errs.append(meta_errs);
     errs
 }
 
 api_kind!(CertificateSigningRequest, rk_api_certificates::CertificateSigningRequestList, CERTIFICATESIGNINGREQUESTS {
-    validators!(validate_csr, validate_csr_update);
     default_table!();
     admission_variant!(CertificateSigningRequest);
 
-    /// `csrStrategy.PrepareForCreate`: status is cleared.
+    /// Upstream `csrStrategy.GetResetFields`
+    /// (`pkg/registry/certificates/certificates/strategy.go:55-68`).
+    const MAIN_RESET: Option<&'static [&'static [&'static str]]> =
+        Some(&[&["spec"], &["status"]]);
+
+    /// Upstream `csrStatusStrategy.GetResetFields`
+    /// (`pkg/registry/certificates/certificates/strategy.go:155-168`):
+    /// `spec` and `status.conditions` are reset; `metadata` stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> =
+        Some(&[&["spec"], &["status", "conditions"]]);
+
+    /// Upstream `csrApprovalStrategy.GetResetFields`
+    /// (`pkg/registry/certificates/certificates/strategy.go:265-278`):
+    /// `spec` and `status.certificate` are reset; `metadata` stays writable.
+    const APPROVAL_RESET: Option<&'static [&'static [&'static str]]> =
+        Some(&[&["spec"], &["status", "certificate"]]);
+
+    fn validate(&self) -> ErrorList {
+        validate_csr(self)
+    }
+
+    fn validate_update(&self, old: &Self) -> ErrorList {
+        validate_csr_update(self, old, false, false)
+    }
+
+    /// `csrStrategy.PrepareForCreate`
+    /// (`pkg/registry/certificates/certificates/strategy.go:77-101`): status is cleared.
     fn prepare_for_create(&mut self) {
         self.status = Default::default();
     }
 
-    /// `csrStrategy.PrepareForUpdate`: the main endpoint never changes status.
+    /// `csrStrategy.PrepareForUpdate`
+    /// (`pkg/registry/certificates/certificates/strategy.go:105-111`):
+    /// main endpoint never changes `spec` or `status`.
     fn prepare_for_update(&mut self, old: &Self) {
+        self.spec.clone_from(&old.spec);
         self.status.clone_from(&old.status);
     }
 
-    /// `csrStatusStrategy.PrepareForUpdate`: everything but `status` is kept;
-    /// the Approved / Denied conditions can only change through `/approval`.
-    fn adopt_status(&mut self, new: &Self) {
+    /// `csrStatusStrategy.PrepareForUpdate`
+    /// (`pkg/registry/certificates/certificates/strategy.go:170-184`):
+    /// preserves `Approved` / `Denied` in-place and populates condition timestamps.
+    fn adopt_status_at(&mut self, new: &Self, now: rk_api_meta::Time) {
         let old = self.clone();
         self.status.clone_from(&new.status);
-        csr_preserve_conditions(self, &old, CSR_APPROVED);
-        csr_preserve_conditions(self, &old, CSR_DENIED);
+        preserve_csr_condition_instances(self, &old, CSR_APPROVED);
+        preserve_csr_condition_instances(self, &old, CSR_DENIED);
+        populate_csr_condition_timestamps(self, &old, now);
     }
 
-    /// `csrApprovalStrategy.PrepareForUpdate`: only the conditions change
-    /// (the certificate and the `Failed` condition are kept).
-    fn adopt_approval(&mut self, new: &Self) {
+    /// `csrApprovalStrategy.PrepareForUpdate`
+    /// (`pkg/registry/certificates/certificates/strategy.go:282-293`):
+    /// updates only `status.conditions` (preserving `spec` and `status.certificate`)
+    /// and populates condition timestamps.
+    fn adopt_approval_at(&mut self, new: &Self, now: rk_api_meta::Time) {
         let old = self.clone();
         self.status.conditions.clone_from(&new.status.conditions);
-        csr_preserve_conditions(self, &old, CSR_FAILED);
+        populate_csr_condition_timestamps(self, &old, now);
     }
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
-        validate_csr_update(self, old)
+        validate_csr_update(self, old, false, true)
     }
 
     fn validate_approval_update(&self, old: &Self) -> ErrorList {
-        validate_csr_update(self, old)
+        validate_csr_update(self, old, true, false)
     }
 
     /// Every `/approval` write needs `approve`; a `/status` write that

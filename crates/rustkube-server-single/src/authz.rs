@@ -1368,40 +1368,48 @@ impl BootstrapPhaseAuthorizer {
         let Target::Resource(res) = attrs.request.target else {
             return false;
         };
-        if !res.subresource.is_empty() {
-            return false;
-        }
-        match (res.group, res.resource, attrs.request.verb) {
-            ("", "services" | "endpoints", "create")
-            | ("discovery.k8s.io", "endpointslices", "create") => {
+        match (res.group, res.resource, res.subresource, attrs.request.verb) {
+            ("", "services" | "endpoints", "", "create")
+            | ("discovery.k8s.io", "endpointslices", "", "create") => {
                 attrs.request.namespace == "default"
                     && (res.name.is_empty() || res.name == "kubernetes")
             }
-            ("", "services" | "endpoints", "get" | "update")
-            | ("discovery.k8s.io", "endpointslices", "get" | "update" | "delete") => {
+            ("", "services" | "endpoints", "", "get" | "update")
+            | ("discovery.k8s.io", "endpointslices", "", "get" | "update" | "delete") => {
                 attrs.request.namespace == "default" && res.name == "kubernetes"
             }
+            ("networking.k8s.io", "servicecidrs", "", "create") => {
+                attrs.request.namespace.is_empty()
+                    && (res.name.is_empty() || res.name == "kubernetes")
+            }
+            ("networking.k8s.io", "servicecidrs", "", "get" | "update")
+            | ("networking.k8s.io", "servicecidrs", "status", "get" | "update" | "patch") => {
+                attrs.request.namespace.is_empty() && res.name == "kubernetes"
+            }
             // The two system PriorityClasses (created when absent).
-            ("scheduling.k8s.io", "priorityclasses", "create") => {
+            ("scheduling.k8s.io", "priorityclasses", "", "create") => {
                 attrs.request.namespace.is_empty()
                     && (res.name.is_empty()
                         || rk_api_scheduling::validation::SYSTEM_PRIORITY_CLASSES
                             .iter()
                             .any(|(n, _)| *n == res.name))
             }
-            ("scheduling.k8s.io", "priorityclasses", "get") => {
+            ("scheduling.k8s.io", "priorityclasses", "", "get") => {
                 attrs.request.namespace.is_empty()
                     && rk_api_scheduling::validation::SYSTEM_PRIORITY_CLASSES
                         .iter()
                         .any(|(n, _)| *n == res.name)
             }
-            ("", "namespaces" | "serviceaccounts", "create" | "get")
+            ("", "namespaces" | "serviceaccounts", "", "create" | "get")
             | (
                 "rbac.authorization.k8s.io",
                 "clusterroles" | "clusterrolebindings" | "roles" | "rolebindings",
+                "",
                 "create" | "get" | "list" | "update",
             )
-            | ("rbac.authorization.k8s.io", "clusterroles" | "roles", "bind" | "escalate") => true,
+            | ("rbac.authorization.k8s.io", "clusterroles" | "roles", "", "bind" | "escalate") => {
+                true
+            }
             _ => false,
         }
     }
@@ -2242,6 +2250,64 @@ impl ApiserverAuthorizer for KubernetesSliceReconcilerAuthorizer {
     }
 }
 
+/// Strictly scoped internal authorizer for the background
+/// `ServiceCIDR/kubernetes` reconciler (upstream
+/// `pkg/controlplane/controller/defaultservicecidr`): grants `USER_BOOTSTRAP`
+/// ONLY `get`/`create`/`update` on cluster-scoped `networking.k8s.io/servicecidrs`
+/// name `kubernetes` and `get`/`update`/`patch` on its `/status` subresource.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DefaultServiceCidrReconcilerAuthorizer;
+
+impl DefaultServiceCidrReconcilerAuthorizer {
+    fn allowed(attrs: &AuthzAttributes<'_>) -> bool {
+        if !attrs.resource_request
+            || attrs.identity.username != USER_BOOTSTRAP
+            || attrs.api_group != "networking.k8s.io"
+            || attrs.resource != "servicecidrs"
+            || !attrs.namespace.is_empty()
+        {
+            return false;
+        }
+        match (attrs.subresource, attrs.verb) {
+            ("", "create") => attrs.name.is_empty() || attrs.name == "kubernetes",
+            ("", "get" | "update") | ("status", "get" | "update" | "patch") => {
+                attrs.name == "kubernetes"
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ApiserverAuthorizer for DefaultServiceCidrReconcilerAuthorizer {
+    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
+        if Self::allowed(attrs) {
+            ApiDecision::Allow
+        } else {
+            ApiDecision::Deny("denied by default ServiceCIDR reconciler authorizer".to_owned())
+        }
+    }
+
+    fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> AuthorizerResult {
+        if Self::allowed(attrs) {
+            AuthorizerResult {
+                decision: RbacDecision::Allow,
+                reason: "allowed by default ServiceCIDR reconciler authorizer".to_owned(),
+                error: String::new(),
+            }
+        } else {
+            AuthorizerResult {
+                decision: RbacDecision::Deny,
+                reason: "denied by default ServiceCIDR reconciler authorizer".to_owned(),
+                error: String::new(),
+            }
+        }
+    }
+
+    fn rules_for(&self, _identity: &Identity, _namespace: &str) -> rk_authz::RuleResolution {
+        rk_authz::RuleResolution::default()
+    }
+}
+
 /// Bridges [`rk_authz::AuthorizerChain`] to [`rk_apiserver::Authorizer`].
 #[derive(Clone, Debug)]
 pub struct ChainAuthorizerAdapter {
@@ -2916,5 +2982,146 @@ mod tests {
             authz.authorize(&non_resource),
             ApiDecision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn default_service_cidr_authorizers_are_strictly_scoped() {
+        let role = bootstrap_cluster_role();
+        for verb in [
+            "create", "get", "update", "patch", "delete", "list", "watch",
+        ] {
+            assert!(
+                !role_allows(&role, "networking.k8s.io", "servicecidrs", verb),
+                "persisted system:rk-bootstrap must not grant {verb} on servicecidrs"
+            );
+        }
+
+        // Startup-only BootstrapPhaseAuthorizer: gated and scoped to `kubernetes`.
+        let gate = BootstrapPhaseGate::new();
+        let phase = BootstrapPhaseAuthorizer { gate: gate.clone() };
+        let user = UserInfo::new(USER_BOOTSTRAP, &[]);
+        let mk_phase = |verb: &'static str,
+                        subresource: &'static str,
+                        namespace: &'static str,
+                        name: &'static str| {
+            Attributes::new(AuthzRequest {
+                user,
+                verb,
+                namespace,
+                target: Target::Resource(ResourceAttrs {
+                    group: "networking.k8s.io",
+                    resource: "servicecidrs",
+                    subresource,
+                    name,
+                }),
+            })
+        };
+        assert_eq!(
+            phase.decide(&mk_phase("create", "", "", "")),
+            RbacDecision::NoOpinion
+        );
+        {
+            let _active = gate.activate();
+            assert_eq!(
+                phase.decide(&mk_phase("create", "", "", "")),
+                RbacDecision::Allow
+            );
+            assert_eq!(
+                phase.decide(&mk_phase("create", "", "", "kubernetes")),
+                RbacDecision::Allow
+            );
+            assert_eq!(
+                phase.decide(&mk_phase("get", "", "", "kubernetes")),
+                RbacDecision::Allow
+            );
+            assert_eq!(
+                phase.decide(&mk_phase("update", "", "", "kubernetes")),
+                RbacDecision::Allow
+            );
+            assert_eq!(
+                phase.decide(&mk_phase("update", "status", "", "kubernetes")),
+                RbacDecision::Allow
+            );
+            assert_eq!(
+                phase.decide(&mk_phase("patch", "status", "", "kubernetes")),
+                RbacDecision::Allow
+            );
+            assert_eq!(
+                phase.decide(&mk_phase("delete", "", "", "kubernetes")),
+                RbacDecision::NoOpinion
+            );
+            assert_eq!(
+                phase.decide(&mk_phase("create", "", "", "other")),
+                RbacDecision::NoOpinion
+            );
+            assert_eq!(
+                phase.decide(&mk_phase("update", "status", "default", "kubernetes")),
+                RbacDecision::NoOpinion
+            );
+        }
+
+        // Background DefaultServiceCidrReconcilerAuthorizer is tested below.
+    }
+
+    #[test]
+    fn default_service_cidr_reconciler_authorizer_is_strictly_scoped() {
+        let rec = DefaultServiceCidrReconcilerAuthorizer;
+        let boot = bootstrap_identity();
+        let admin = Identity::new("system:admin").with_group("system:masters");
+        let check = |identity: &Identity,
+                     verb: &'static str,
+                     subresource: &'static str,
+                     namespace: &'static str,
+                     name: &'static str| {
+            rec.authorize(&AuthzAttributes {
+                identity,
+                verb,
+                resource_request: true,
+                api_group: "networking.k8s.io",
+                resource: "servicecidrs",
+                subresource,
+                namespace,
+                name,
+                path: "",
+            })
+        };
+        assert_eq!(check(&boot, "create", "", "", ""), ApiDecision::Allow);
+        assert_eq!(
+            check(&boot, "create", "", "", "kubernetes"),
+            ApiDecision::Allow
+        );
+        assert_eq!(
+            check(&boot, "get", "", "", "kubernetes"),
+            ApiDecision::Allow
+        );
+        assert_eq!(
+            check(&boot, "update", "", "", "kubernetes"),
+            ApiDecision::Allow
+        );
+        assert_eq!(
+            check(&boot, "get", "status", "", "kubernetes"),
+            ApiDecision::Allow
+        );
+        assert_eq!(
+            check(&boot, "update", "status", "", "kubernetes"),
+            ApiDecision::Allow
+        );
+        assert_eq!(
+            check(&boot, "patch", "status", "", "kubernetes"),
+            ApiDecision::Allow
+        );
+        for (id, verb, sub, ns, name) in [
+            (&boot, "delete", "", "", "kubernetes"),
+            (&boot, "list", "", "", ""),
+            (&boot, "get", "", "", "other"),
+            (&boot, "update", "status", "", "other"),
+            (&boot, "get", "", "default", "kubernetes"),
+            (&admin, "get", "", "", "kubernetes"),
+        ] {
+            assert!(
+                matches!(check(id, verb, sub, ns, name), ApiDecision::Deny(_)),
+                "unexpected allow for ({verb}, sub={sub}, ns={ns}, name={name})"
+            );
+        }
     }
 }

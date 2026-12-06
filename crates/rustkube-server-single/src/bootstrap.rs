@@ -17,7 +17,8 @@ use rk_api_core::{
     Service, ServiceAccount, ServicePort, ServiceSpec,
 };
 use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
-use rk_api_meta::{IntOrString, ObjectMeta};
+use rk_api_meta::{Condition, IntOrString, ObjectMeta, Time};
+use rk_api_networking::{ServiceCIDR, ServiceCIDRSpec};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding, Subject};
 use rk_api_scheduling::{
     PriorityClass,
@@ -156,6 +157,15 @@ wire_object!(
     "v1",
     "priorityclasses",
     "PriorityClass",
+    false
+);
+wire_object!(
+    ServiceCidrObj,
+    ServiceCIDR,
+    "networking.k8s.io",
+    "v1",
+    "servicecidrs",
+    "ServiceCIDR",
     false
 );
 wire_object!(
@@ -889,6 +899,279 @@ pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C>(
     }
 }
 
+/// Name of the cluster's default `ServiceCIDR` object (upstream
+/// `pkg/controlplane/controller/defaultservicecidr/default_servicecidr_controller.go:47`).
+pub const DEFAULT_SERVICE_CIDR_NAME: &str = "kubernetes";
+const DEFAULT_SERVICE_CIDR_CONTROLLER_NAME: &str = "kubernetes-service-cidr-controller";
+const SERVICE_CIDR_CONDITION_READY: &str = "Ready";
+const DEFAULT_SERVICE_CIDR_READY_MESSAGE: &str = "Kubernetes default Service CIDR is ready";
+/// Storage key of `ServiceCIDR/kubernetes` watched by
+/// [`run_default_service_cidr_reconciler`].
+const KEY_DEFAULT_SERVICE_CIDR: &[u8] = b"/registry/servicecidrs/kubernetes";
+
+fn unix_now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Builds the default `ServiceCIDR/kubernetes` object for `cidrs` (upstream
+/// `pkg/controlplane/controller/defaultservicecidr/default_servicecidr_controller.go:171-178`).
+#[must_use]
+pub(crate) fn default_service_cidr(cidrs: &[String]) -> ServiceCidrObj {
+    ServiceCidrObj(ServiceCIDR {
+        type_meta: ServiceCIDR::type_meta(),
+        metadata: ObjectMeta {
+            name: DEFAULT_SERVICE_CIDR_NAME.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ServiceCIDRSpec {
+            cidrs: cidrs.to_vec(),
+        },
+        ..ServiceCIDR::default()
+    })
+}
+
+enum SyncStatusOutcome {
+    Done,
+    Conflict,
+}
+
+/// Ports upstream `defaultservicecidr.Controller.syncStatus`
+/// (`pkg/controlplane/controller/defaultservicecidr/default_servicecidr_controller.go:188-248`):
+///
+/// * skips while `deletionTimestamp` is set (deletion is handled elsewhere);
+/// * skips if `spec.cidrs` does not match the configured `cidrs`;
+/// * skips if `Ready` is already `True` or explicitly `False`;
+/// * sets `Ready=True` (reason `""`, message `"Kubernetes default Service CIDR is ready"`,
+///   `observedGeneration` unset / `0`) when `Ready` is missing or `Unknown`.
+async fn sync_default_service_cidr_status<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    mut existing: ServiceCidrObj,
+    cidrs: &[String],
+) -> Result<SyncStatusOutcome, ServerError> {
+    if existing.0.metadata.deletion_timestamp.is_some() {
+        return Ok(SyncStatusOutcome::Done);
+    }
+    if existing.0.spec.cidrs != cidrs {
+        return Ok(SyncStatusOutcome::Done);
+    }
+    let current_ready = existing
+        .0
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == SERVICE_CIDR_CONDITION_READY);
+    if let Some(c) = current_ready {
+        if c.status == "False" || c.status == "True" {
+            return Ok(SyncStatusOutcome::Done);
+        }
+    }
+    let ready = Condition {
+        type_: SERVICE_CIDR_CONDITION_READY.to_owned(),
+        status: "True".to_owned(),
+        observed_generation: 0,
+        last_transition_time: Time::from_unix_seconds(unix_now_seconds()),
+        reason: String::new(),
+        message: DEFAULT_SERVICE_CIDR_READY_MESSAGE.to_owned(),
+    };
+    if let Some(slot) = existing
+        .0
+        .status
+        .conditions
+        .iter_mut()
+        .find(|c| c.type_ == SERVICE_CIDR_CONDITION_READY)
+    {
+        *slot = ready;
+    } else {
+        existing.0.status.conditions.push(ready);
+    }
+    let opts = UpdateOptions {
+        field_manager: DEFAULT_SERVICE_CIDR_CONTROLLER_NAME.to_owned(),
+        ..UpdateOptions::default()
+    };
+    match client.update_status(ctx, &existing, &opts).await {
+        Ok(_) => Ok(SyncStatusOutcome::Done),
+        Err(e) if e.is_conflict() => Ok(SyncStatusOutcome::Conflict),
+        Err(e) => Err(err_bootstrap(format!(
+            "update default ServiceCIDR/kubernetes status: {e}"
+        ))),
+    }
+}
+
+/// Ensures the default `ServiceCIDR/kubernetes` exists with `cidrs` and
+/// `Ready=True` (upstream
+/// `pkg/controlplane/controller/defaultservicecidr/default_servicecidr_controller.go:141-186`).
+///
+/// Handles creation when absent, single-stack to dual-stack upgrade when the
+/// primary CIDR matches, and status reconciliation without overwriting
+/// inconsistent specs, deleting objects, or `Ready=False`.
+pub(crate) async fn ensure_default_service_cidr<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cidrs: &[String],
+) -> Result<(), ServerError> {
+    if cidrs.is_empty() {
+        return Ok(());
+    }
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        let existing = match client
+            .get_typed::<ServiceCidrObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                DEFAULT_SERVICE_CIDR_NAME,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(sc) => Some(sc),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "get default ServiceCIDR/kubernetes: {e}"
+                )));
+            }
+        };
+
+        let target = match existing {
+            Some(mut sc) => {
+                // Single-stack to dual-stack upgrade
+                // (`default_servicecidr_controller.go:149-157`).
+                if cidrs.len() == 2
+                    && sc.0.spec.cidrs.len() == 1
+                    && sc.0.spec.cidrs.first() == cidrs.first()
+                {
+                    sc.0.spec.cidrs = cidrs.to_vec();
+                    let opts = UpdateOptions {
+                        field_manager: DEFAULT_SERVICE_CIDR_CONTROLLER_NAME.to_owned(),
+                        ..UpdateOptions::default()
+                    };
+                    match client.update_typed(ctx, &sc, &opts).await {
+                        Ok(updated) => updated,
+                        Err(e) if e.is_conflict() => continue,
+                        Err(e) => {
+                            return Err(err_bootstrap(format!(
+                                "upgrade default ServiceCIDR/kubernetes to dual-stack: {e}"
+                            )));
+                        }
+                    }
+                } else {
+                    sc
+                }
+            }
+            None => {
+                let desired = default_service_cidr(cidrs);
+                let opts = CreateOptions {
+                    field_manager: DEFAULT_SERVICE_CIDR_CONTROLLER_NAME.to_owned(),
+                    ..CreateOptions::default()
+                };
+                match client.create_typed(ctx, &desired, &opts).await {
+                    Ok(created) => created,
+                    Err(e) if e.is_already_exists() => continue,
+                    Err(e) => {
+                        return Err(err_bootstrap(format!(
+                            "create default ServiceCIDR/kubernetes: {e}"
+                        )));
+                    }
+                }
+            }
+        };
+
+        match sync_default_service_cidr_status(client, ctx, target, cidrs).await? {
+            SyncStatusOutcome::Done => return Ok(()),
+            SyncStatusOutcome::Conflict => {}
+        }
+    }
+    Err(err_bootstrap(
+        "reconcile default ServiceCIDR/kubernetes: conflict retries exhausted",
+    ))
+}
+
+/// Waits for the next store watch event (or shutdown), draining any queued
+/// burst events. Returns `false` if the watch stream broke and must be
+/// re-anchored.
+async fn wait_for_watch_change(
+    watch: &mut <RaftStore as rk_store_api::KvStore>::Watch,
+    shutdown: &mut ShutdownSignal,
+) -> bool {
+    let ev = tokio::select! {
+        () = shutdown.cancelled() => return true,
+        r = watch.next_event() => r,
+    };
+    if ev.is_err() {
+        return false;
+    }
+    loop {
+        match watch.try_next() {
+            Ok(Some(_)) => {}
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Shutdown-cancellable background controller matching upstream
+/// `pkg/controlplane/controller/defaultservicecidr`: watches
+/// `/registry/servicecidrs/kubernetes` on `store` and recreates
+/// `ServiceCIDR/kubernetes` (with `Ready=True`) if it is deleted or its
+/// `Ready` condition is cleared.
+pub(crate) async fn run_default_service_cidr_reconciler<C>(
+    store: RaftStore,
+    client: C,
+    cidrs: Vec<String>,
+    mut shutdown: ShutdownSignal,
+) where
+    C: RkClient + Send + Sync + 'static,
+{
+    if cidrs.is_empty() {
+        return;
+    }
+    let ctx = RequestContext::new(bootstrap_identity());
+    let mut backoff = SLICE_RECONCILE_RETRY_INITIAL;
+    let mut watch: Option<<RaftStore as rk_store_api::KvStore>::Watch> = None;
+
+    while !shutdown.is_triggered() {
+        if watch.is_none() {
+            let rev_res = tokio::select! {
+                () = shutdown.cancelled() => return,
+                r = store.read_index() => r,
+            };
+            match rev_res.and_then(|rev| store.subscribe(KEY_DEFAULT_SERVICE_CIDR, rev)) {
+                Ok(w) => watch = Some(w),
+                Err(_) => {
+                    let wait = backoff;
+                    backoff = (backoff * 2).min(SLICE_RECONCILE_RETRY_MAX);
+                    tokio::select! {
+                        () = shutdown.cancelled() => return,
+                        () = tokio::time::sleep(wait) => continue,
+                    }
+                }
+            }
+        }
+
+        let res = tokio::select! {
+            () = shutdown.cancelled() => return,
+            r = ensure_default_service_cidr(&client, &ctx, &cidrs) => r,
+        };
+        if res.is_ok() {
+            backoff = SLICE_RECONCILE_RETRY_INITIAL;
+            if let Some(w) = watch.as_mut() {
+                if !wait_for_watch_change(w, &mut shutdown).await {
+                    watch = None;
+                }
+            }
+        } else {
+            let wait = backoff;
+            backoff = (backoff * 2).min(SLICE_RECONCILE_RETRY_MAX);
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+}
+
 /// One-time, idempotent R1-to-R2 upgrade migration for
 /// `ClusterRole/system:rk-bootstrap`.
 ///
@@ -1305,6 +1588,12 @@ where
             }
             Ok(())
         });
+    }
+    {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        let service_cidrs = config.default_service_cidrs();
+        wave2.spawn(async move { ensure_default_service_cidr(&c, &ctx, &service_cidrs).await });
     }
     // The system PriorityClasses, on EVERY start like upstream's
     // `AddSystemPriorityClasses` post-start hook (created only when absent;
@@ -1937,6 +2226,148 @@ mod kubernetes_slice_tests {
             .unwrap();
         assert_eq!(recreated3.0.address_type, "IPv4");
         assert!(is_owned_kubernetes_slice(&recreated3.0));
+        store.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod default_service_cidr_tests {
+    use super::*;
+    use crate::authz::DefaultServiceCidrReconcilerAuthorizer;
+    use rk_apiserver::{ApiPipeline, LoopbackClient, PipelineConfig};
+    use rk_raft_store::{MemCheckpointStore, RaftConfig};
+    use rk_wal::{Geometry, MemStore};
+
+    fn test_client() -> (RaftStore, LoopbackClient<RaftStore>, RequestContext) {
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (store, _) = RaftStore::open(
+            MemStore::new(geo).expect("open mem wal"),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .expect("open in-memory RaftStore");
+        let pipeline = Arc::new(
+            ApiPipeline::new(store.clone())
+                .with_config(PipelineConfig {
+                    elide_noop_updates: true,
+                    admission: None,
+                })
+                .with_authorizer(DefaultServiceCidrReconcilerAuthorizer),
+        );
+        (
+            store,
+            LoopbackClient::new(pipeline),
+            RequestContext::new(bootstrap_identity()),
+        )
+    }
+
+    #[tokio::test]
+    async fn creates_default_service_cidr_and_sets_ready_condition_matching_upstream() {
+        let (store, client, ctx) = test_client();
+        let cidrs = vec!["10.96.0.0/12".to_owned()];
+
+        ensure_default_service_cidr(&client, &ctx, &cidrs)
+            .await
+            .expect("ensure default ServiceCIDR");
+
+        let sc = client
+            .get_typed::<ServiceCidrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                DEFAULT_SERVICE_CIDR_NAME,
+                &GetOptions::default(),
+            )
+            .await
+            .expect("get kubernetes ServiceCIDR");
+        assert_eq!(sc.0.metadata.name, "kubernetes");
+        assert_eq!(sc.0.spec.cidrs, vec!["10.96.0.0/12"]);
+        assert_eq!(sc.0.status.conditions.len(), 1);
+        let cond = &sc.0.status.conditions[0];
+        assert_eq!(cond.type_, "Ready");
+        assert_eq!(cond.status, "True");
+        assert_eq!(cond.reason, "");
+        assert_eq!(cond.message, "Kubernetes default Service CIDR is ready");
+        assert_eq!(cond.observed_generation, 0);
+        assert!(!cond.last_transition_time.is_zero());
+
+        // Idempotent second call leaves resourceVersion unchanged.
+        let rv_before = sc.0.metadata.resource_version.clone();
+        ensure_default_service_cidr(&client, &ctx, &cidrs)
+            .await
+            .expect("second ensure is no-op");
+        let sc2 = client
+            .get_typed::<ServiceCidrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                DEFAULT_SERVICE_CIDR_NAME,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sc2.0.metadata.resource_version, rv_before);
+
+        // Single-stack to dual-stack upgrade preserves primary and appends secondary.
+        let dual = vec!["10.96.0.0/12".to_owned(), "fd00:10:96::/112".to_owned()];
+        ensure_default_service_cidr(&client, &ctx, &dual)
+            .await
+            .expect("upgrade to dual-stack");
+        let sc3 = client
+            .get_typed::<ServiceCidrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                DEFAULT_SERVICE_CIDR_NAME,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sc3.0.spec.cidrs, dual);
+        assert_eq!(sc3.0.status.conditions[0].status, "True");
+
+        // Inconsistent CIDR config does not overwrite status.
+        let other = vec!["192.168.0.0/16".to_owned()];
+        let rv_before = sc3.0.metadata.resource_version.clone();
+        ensure_default_service_cidr(&client, &ctx, &other)
+            .await
+            .expect("inconsistent cidrs is non-fatal no-op");
+        let sc4 = client
+            .get_typed::<ServiceCidrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                DEFAULT_SERVICE_CIDR_NAME,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sc4.0.metadata.resource_version, rv_before);
+
+        // Ready=False is preserved without overwriting (upstream default_servicecidr_controller.go:221).
+        let mut not_ready = sc4;
+        not_ready.0.status.conditions[0].status = "False".to_owned();
+        not_ready.0.status.conditions[0].reason = "AdminOverride".to_owned();
+        let saved = client
+            .update_status(&ctx, &not_ready, &UpdateOptions::default())
+            .await
+            .unwrap();
+        ensure_default_service_cidr(&client, &ctx, &dual)
+            .await
+            .expect("Ready=False preserved");
+        let sc5 = client
+            .get_typed::<ServiceCidrObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                DEFAULT_SERVICE_CIDR_NAME,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sc5.0.metadata.resource_version,
+            saved.0.metadata.resource_version
+        );
+        assert_eq!(sc5.0.status.conditions[0].status, "False");
         store.shutdown();
     }
 }

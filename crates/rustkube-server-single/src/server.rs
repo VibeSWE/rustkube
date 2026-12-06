@@ -37,12 +37,14 @@ use crate::addons::Addons;
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS,
-    KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, StartupRbac,
-    build_authorizer_with, controller_manager_identity, load_rbac_for_startup,
-    load_rbac_snapshot_from_store, node_controller_identity, write_bootstrap_marker,
+    DefaultServiceCidrReconcilerAuthorizer, KubernetesSliceReconcilerAuthorizer,
+    MARKER_UPGRADE_PENDING, StartupRbac, build_authorizer_with, controller_manager_identity,
+    load_rbac_for_startup, load_rbac_snapshot_from_store, node_controller_identity,
+    write_bootstrap_marker,
 };
 use crate::bootstrap::{
-    BootstrapOutcome, bootstrap_cluster_with_outcome, run_kubernetes_endpoint_slice_reconciler,
+    BootstrapOutcome, bootstrap_cluster_with_outcome, run_default_service_cidr_reconciler,
+    run_kubernetes_endpoint_slice_reconciler,
 };
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
@@ -695,6 +697,15 @@ impl SingleNodeServer {
                 store.clone(),
                 slice_loopback,
                 pending,
+                bg_shutdown.signal(),
+            )));
+        }
+        if !degraded_rbac {
+            let cidr_loopback = default_service_cidr_reconciler_loopback(&store, &audit);
+            bg_tasks.push(tokio::spawn(run_default_service_cidr_reconciler(
+                store.clone(),
+                cidr_loopback,
+                config.default_service_cidrs(),
                 bg_shutdown.signal(),
             )));
         }
@@ -1469,6 +1480,16 @@ async fn degraded_bringup(
             bg_signal.clone(),
         )));
     }
+    {
+        let cidr_loopback =
+            default_service_cidr_reconciler_loopback(&deferred.store, &deferred.audit);
+        tasks.push(tokio::spawn(run_default_service_cidr_reconciler(
+            deferred.store.clone(),
+            cidr_loopback,
+            config.default_service_cidrs(),
+            bg_signal.clone(),
+        )));
+    }
     drop(deferred);
 
     // Stage 2: controllers + initial abandoned-node reconciliation (BEFORE the scheduler).
@@ -1587,6 +1608,23 @@ fn kubernetes_slice_reconciler_loopback(
     ));
     slice_pipeline.mark_not_ready();
     AuditingLoopback::new(LoopbackClient::new(slice_pipeline), Arc::clone(audit))
+}
+
+/// Private internal `Loopback` handed solely to
+/// [`run_default_service_cidr_reconciler`]: authorized exclusively by
+/// [`DefaultServiceCidrReconcilerAuthorizer`] (`get`/`create`/`update` on
+/// `networking.k8s.io/servicecidrs` `kubernetes` and `get`/`update`/`patch` on
+/// its `/status` subresource) and never exposed to HTTPS or [`ServerHandle`].
+fn default_service_cidr_reconciler_loopback(
+    store: &RaftStore,
+    audit: &Arc<AuditSink>,
+) -> SingleNodeLoopback {
+    let cidr_pipeline = Arc::new(new_pipeline(
+        store,
+        AuditingAuthorizer::new(DefaultServiceCidrReconcilerAuthorizer, Arc::clone(audit)),
+    ));
+    cidr_pipeline.mark_not_ready();
+    AuditingLoopback::new(LoopbackClient::new(cidr_pipeline), Arc::clone(audit))
 }
 
 async fn shutdown_store(store: RaftStore) {

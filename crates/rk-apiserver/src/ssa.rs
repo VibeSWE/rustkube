@@ -162,8 +162,16 @@ fn scope<K: ApiKind>(sub: &str) -> FieldScope {
     const STATUS: &[&str] = &["status"];
     match sub {
         "status" => K::STATUS_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
-        "approval" => FieldScope::Only(STATUS),
-        "" | "finalize" if K::DEF.sub & SUB_STATUS != 0 => FieldScope::Exclude(STATUS),
+        "approval" => K::APPROVAL_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
+        "" | "finalize" => {
+            if let Some(reset) = K::MAIN_RESET {
+                FieldScope::Reset(reset)
+            } else if K::DEF.sub & SUB_STATUS != 0 {
+                FieldScope::Exclude(STATUS)
+            } else {
+                FieldScope::All
+            }
+        }
         _ => FieldScope::All,
     }
 }
