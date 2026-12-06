@@ -1010,6 +1010,14 @@ fn has_pv_reclaim_in_progress(meta: &ObjectMeta) -> bool {
 #[must_use]
 pub fn validate_pv_create(pv: &PersistentVolume) -> ErrorList {
     let mut errs = validate_meta::<PersistentVolume>(&pv.metadata);
+    errs.append(pv_reclaim_marker_create_errors(pv));
+    errs
+}
+
+/// The [`PV_RECLAIM_IN_PROGRESS_ANNOTATION`] rule of [`validate_pv_create`]
+/// alone (no metadata validation).
+fn pv_reclaim_marker_create_errors(pv: &PersistentVolume) -> ErrorList {
+    let mut errs = ErrorList::new();
     if has_pv_reclaim_in_progress(&pv.metadata) {
         errs.push(FieldError::forbidden(
             &FieldPath::new("metadata").child("annotations"),
@@ -1027,6 +1035,14 @@ pub fn validate_pv_create(pv: &PersistentVolume) -> ErrorList {
 pub fn validate_pv_update(new: &PersistentVolume, old: &PersistentVolume) -> ErrorList {
     let mut errs =
         validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    errs.append(pv_reclaim_marker_update_errors(new, old));
+    errs
+}
+
+/// The [`PV_RECLAIM_IN_PROGRESS_ANNOTATION`] rules of [`validate_pv_update`]
+/// alone (no metadata validation).
+fn pv_reclaim_marker_update_errors(new: &PersistentVolume, old: &PersistentVolume) -> ErrorList {
+    let mut errs = ErrorList::new();
     let old_reclaiming = has_pv_reclaim_in_progress(&old.metadata);
     let new_reclaiming = has_pv_reclaim_in_progress(&new.metadata);
     if !old_reclaiming && new_reclaiming {
@@ -1074,22 +1090,26 @@ pub fn validate_pv_status_update(new: &PersistentVolume, old: &PersistentVolume)
 
 api_kind!(PersistentVolume, rk_api_core::PersistentVolumeList, PERSISTENTVOLUMES {
     defaults!(rk_api_core::defaults::apply_defaults_persistent_volume);
-    validators!(
-        rk_api_core::validation::validate_persistent_volume,
-        rk_api_core::validation::validate_persistent_volume_update
-    );
     printer_table!();
     status_kind!();
 
     /// `persistentvolumeStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 
+    /// Upstream `ValidatePersistentVolume` plus the API-enforced
+    /// [`PV_RECLAIM_IN_PROGRESS_ANNOTATION`] rule ([`validate_pv_create`]).
     fn validate(&self) -> ErrorList {
-        validate_pv_create(self)
+        let mut errs = rk_api_core::validation::validate_persistent_volume(self);
+        errs.append(pv_reclaim_marker_create_errors(self));
+        errs
     }
 
+    /// Upstream `ValidatePersistentVolumeUpdate` plus the API-enforced
+    /// [`PV_RECLAIM_IN_PROGRESS_ANNOTATION`] transition ([`validate_pv_update`]).
     fn validate_update(&self, old: &Self) -> ErrorList {
-        validate_pv_update(self, old)
+        let mut errs = rk_api_core::validation::validate_persistent_volume_update(self, old);
+        errs.append(pv_reclaim_marker_update_errors(self, old));
+        errs
     }
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
