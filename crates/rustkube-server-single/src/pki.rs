@@ -457,14 +457,50 @@ impl ClusterPki {
     pub fn service_account_token_authenticator(
         &self,
     ) -> Result<Arc<ServiceAccountTokenAuthenticator>, ServerError> {
+        self.service_account_token_authenticator_for(&[], None)
+    }
+
+    /// [`Self::service_account_token_authenticator`] for the
+    /// `--service-account-issuer` values `issuers` (empty: [`SA_ISSUER`]; the
+    /// first signs, all verify and are the default API audiences, upstream
+    /// `pkg/kubeapiserver/options/authentication.go:616`) and an optional
+    /// `--service-account-jwks-uri`.
+    ///
+    /// Matches upstream `StaticPublicKeysGetter` (`pkg/serviceaccount/jwt.go:292, :366`):
+    /// only the canonical SPKI-sha256 `kid` is indexed; tokens carrying an
+    /// unknown non-empty `kid` (such as a legacy RFC 7638 thumbprint) are
+    /// rejected with `401 Unauthorized`.
+    ///
+    /// # Errors
+    /// [`ServerError`] on an invalid issuer / JWKS URI or signing key.
+    pub fn service_account_token_authenticator_for(
+        &self,
+        issuers: &[String],
+        jwks_uri: Option<&str>,
+    ) -> Result<Arc<ServiceAccountTokenAuthenticator>, ServerError> {
         let sa_key = SigningKey::from_pkcs8_der(
             Zeroizing::new(self.sa_signing_key.pkcs8_der().to_vec()),
             Some(self.sa_signing_key.kid().to_owned()),
         )
         .map_err(|e| err_pki(format!("clone SA signing key: {e}")))?;
         let ring = Arc::new(SigningKeyRing::new(sa_key));
-        let sa_auth = ServiceAccountTokenAuthenticator::new(SA_ISSUER, ring)
-            .map_err(|e| err_pki(format!("SA token authenticator: {e}")))?;
+        let (primary, extra) = match issuers.split_first() {
+            Some((first, rest)) => (first.as_str(), rest.to_vec()),
+            None => (SA_ISSUER, Vec::new()),
+        };
+        let mut sa_auth = ServiceAccountTokenAuthenticator::new(primary, ring)
+            .and_then(|a| a.with_additional_issuers(extra))
+            .map_err(|e| err_pki(format!("--service-account-issuer: {e}")))?;
+        if !issuers.is_empty() {
+            sa_auth = sa_auth
+                .with_default_audiences(issuers.to_vec())
+                .map_err(|e| err_pki(format!("--service-account-issuer: {e}")))?;
+        }
+        if let Some(uri) = jwks_uri.filter(|u| !u.is_empty()) {
+            sa_auth = sa_auth
+                .with_jwks_uri(uri)
+                .map_err(|e| err_pki(format!("--service-account-jwks-uri: {e}")))?;
+        }
         Ok(Arc::new(sa_auth))
     }
 
@@ -787,16 +823,27 @@ fn apiserver_sans(config: &ServerConfig) -> (Vec<String>, Vec<IpAddr>) {
             ips.push(ip);
         }
     }
-    if let Some(adv) = &config.advertise_host {
-        let stripped = adv.trim_start_matches('[').trim_end_matches(']');
+    let add_host_san = |raw: &str, dns: &mut Vec<String>, ips: &mut Vec<IpAddr>| {
+        let host = crate::config::strip_optional_port(raw);
+        let stripped = host.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = stripped.parse::<IpAddr>() {
-            if !ips.contains(&ip) {
+            if !ip.is_unspecified() && !ips.contains(&ip) {
                 ips.push(ip);
             }
-        } else if !stripped.is_empty() && !dns.iter().any(|d| d == stripped) {
+        } else if !stripped.is_empty()
+            && stripped
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+            && !dns.iter().any(|d| d == stripped)
+        {
             dns.push(stripped.to_owned());
         }
+    };
+    if let Some(adv) = &config.advertise_host {
+        add_host_san(adv, &mut dns, &mut ips);
     }
+    let ext = config.external_host();
+    add_host_san(&ext, &mut dns, &mut ips);
     (dns, ips)
 }
 

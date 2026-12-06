@@ -1488,6 +1488,11 @@ where
                 if let Some(r) = read_only(info, req) {
                     return Ok(r);
                 }
+                let oidc_served = self
+                    .token_issuer
+                    .as_deref()
+                    .is_some_and(|i| i.oidc_discovery().is_some());
+                self.catalog.set_oidc_discovery(oidc_served);
                 let snap = self.catalog.snapshot();
                 let r = if info.non_resource == NonResourcePath::OpenApiV2 {
                     crate::openapi::serve_v2(&snap, req)?
@@ -1495,6 +1500,10 @@ where
                     crate::openapi::serve_v3(&snap, info.path, req)?
                 };
                 return Ok(RestReply::Response(r));
+            }
+            NonResourcePath::OidcDiscovery | NonResourcePath::OidcJwks => {
+                let issuer = self.token_issuer.as_deref();
+                return crate::oidc::serve(issuer, info.non_resource, req.method, req.accept);
             }
             NonResourcePath::Healthz => (Health::Healthz, "/healthz"),
             NonResourcePath::Livez => (Health::Livez, "/livez"),

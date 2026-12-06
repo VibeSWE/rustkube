@@ -79,6 +79,14 @@ Options:
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
+  --service-account-issuer <URL>
+                               ServiceAccount token issuer, repeatable: the first signs
+                               new tokens, all are accepted (default:
+                               https://kubernetes.default.svc.cluster.local)
+  --service-account-jwks-uri <URL>
+                               jwks_uri advertised at /.well-known/openid-configuration
+                               (default: https://<external host>:<port>/openid/v1/jwks;
+                               empty derives from the external address)
   -h, --help                   Show this help message
   -V, --version                Show version
 ";
@@ -205,6 +213,17 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.cfg.wal.slots = value
                 .parse::<u32>()
                 .map_err(|e| err_config(format!("invalid --wal-slots {value:?}: {e}")))?;
+        }
+        "--service-account-issuer" => {
+            if state.cfg.service_account_issuers.contains(&value) {
+                return Err(err_config(format!(
+                    "service-account-issuer {value:?} is already specified"
+                )));
+            }
+            state.cfg.service_account_issuers.push(value);
+        }
+        "--service-account-jwks-uri" => {
+            state.cfg.service_account_jwks_uri = (!value.is_empty()).then_some(value);
         }
         other => return Err(err_config(format!("unrecognized flag {other:?}"))),
     }
@@ -726,5 +745,89 @@ mod tests {
         assert!(bare_cfg.anonymous_auth);
 
         assert!(parse(&["--anonymous-auth=maybe"]).is_err());
+    }
+
+    /// Audit round 2 DO1: upstream's `--service-account-issuer` (repeatable,
+    /// duplicates rejected) and `--service-account-jwks-uri`.
+    #[test]
+    fn service_account_issuer_and_jwks_uri_flags() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunSingleNode(cfg) = parse(&[]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.service_account_issuers.is_empty());
+        assert!(cfg.service_account_jwks_uri.is_none());
+        let Command::RunSingleNode(cfg) = parse(&[
+            "--service-account-issuer",
+            "https://a.example",
+            "--service-account-issuer=https://b.example",
+            "--service-account-jwks-uri=https://keys.example/jwks",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(
+            cfg.service_account_issuers,
+            ["https://a.example", "https://b.example"]
+        );
+        assert_eq!(
+            cfg.service_account_jwks_uri.as_deref(),
+            Some("https://keys.example/jwks")
+        );
+        let err = parse(&[
+            "--service-account-issuer=https://a.example",
+            "--service-account-issuer=https://a.example",
+        ])
+        .unwrap_err();
+        assert!(err.message().contains("already specified"));
+
+        // P1-1: non-URL issuer is accepted; unparseable additional URL issuer is rejected.
+        let Command::RunSingleNode(cfg) = parse(&["--service-account-issuer=legacy-cluster"])
+            .expect("non-URL issuer must parse and validate")
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.service_account_issuers, ["legacy-cluster"]);
+        assert!(
+            parse(&[
+                "--service-account-issuer=https://a.example",
+                "--service-account-issuer=https://old.example/%ZZ",
+            ])
+            .is_err()
+        );
+
+        // P1-2: empty --service-account-jwks-uri means derive from external address;
+        // fragment (#v1) is allowed; http:// stays rejected.
+        for empty_args in [
+            &["--service-account-jwks-uri="][..],
+            &["--service-account-jwks-uri", ""][..],
+            &[
+                "--service-account-jwks-uri=https://keys.example/jwks",
+                "--service-account-jwks-uri=",
+            ][..],
+        ] {
+            let Command::RunSingleNode(cfg) = parse(empty_args).unwrap() else {
+                panic!("expected RunSingleNode");
+            };
+            assert_eq!(
+                cfg.service_account_jwks_uri, None,
+                "empty jwks_uri must derive: {empty_args:?}"
+            );
+        }
+        let Command::RunSingleNode(cfg) =
+            parse(&["--service-account-jwks-uri=https://keys.example/keys#v1"])
+                .expect("fragment in jwks_uri must be allowed")
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(
+            cfg.service_account_jwks_uri.as_deref(),
+            Some("https://keys.example/keys#v1")
+        );
+        assert!(parse(&["--service-account-jwks-uri=http://keys.example/keys"]).is_err());
     }
 }

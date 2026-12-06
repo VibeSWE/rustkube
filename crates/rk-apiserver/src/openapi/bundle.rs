@@ -325,6 +325,7 @@ fn path_served(snap: &CatalogSnapshot, path: &str) -> bool {
             snap.version(g, v).is_some() && (rest.is_empty() || resource_served(snap, g, v, rest))
         }
         ["version"] => true,
+        [".well-known", "openid-configuration"] | ["openid", "v1", "jwks"] => snap.oidc_discovery(),
         _ => false,
     }
 }
@@ -3485,8 +3486,17 @@ mod tests {
             ("/apis/apps/v1beta1/", false),
             ("/version/", true),
             ("/.well-known/openid-configuration/", false),
+            ("/openid/v1/jwks/", false),
         ] {
             assert_eq!(path_served(&snap, p), want, "{p}");
+        }
+        // With OIDC issuer discovery installed, both endpoints are kept in OpenAPI
+        // (upstream `swagger.json:26215`, `:110353`).
+        let c_oidc = ApiCatalog::builtin();
+        c_oidc.set_oidc_discovery(true);
+        let snap_oidc = c_oidc.snapshot();
+        for p in ["/.well-known/openid-configuration/", "/openid/v1/jwks/"] {
+            assert!(path_served(&snap_oidc, p), "{p}");
         }
         // With the node proxy, the connect subresources (and their
         // `/proxy/{path}` forms) are served.

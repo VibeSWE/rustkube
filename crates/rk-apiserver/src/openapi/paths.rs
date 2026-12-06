@@ -21,6 +21,10 @@ pub(crate) struct Scope {
     pub api_root: bool,
     /// `/apis/`.
     pub apis_root: bool,
+    /// `/.well-known/openid-configuration/` (upstream `swagger.json:26215`).
+    pub oidc_discovery: bool,
+    /// `/openid/v1/jwks/` (upstream `swagger.json:110353`).
+    pub oidc_jwks: bool,
     /// `/apis/{group}/`.
     pub groups: BTreeSet<String>,
     /// `/api/v1/…`, `/apis/{group}/{version}/…`.
@@ -34,6 +38,10 @@ impl Scope {
     /// Everything served (the v2 document).
     pub(crate) fn all(snap: &CatalogSnapshot) -> Self {
         let mut s = Self::default();
+        if snap.oidc_discovery() {
+            s.oidc_discovery = true;
+            s.oidc_jwks = true;
+        }
         for g in snap.groups() {
             if g.name.is_empty() {
                 s.api_root = true;
@@ -49,7 +57,8 @@ impl Scope {
     }
 
     /// The v3 document `key` (`api`, `api/v1`, `apis`, `apis/{g}`,
-    /// `apis/{g}/{v}`); `None` when not served.
+    /// `apis/{g}/{v}`, `.well-known/openid-configuration`, `openid/v1/jwks`);
+    /// `None` when not served.
     pub(crate) fn v3(snap: &CatalogSnapshot, key: &str) -> Option<Self> {
         let mut s = Self::default();
         let mut parts = key.split('/');
@@ -74,15 +83,28 @@ impl Scope {
                 snap.version(g, v)?;
                 s.gvs.push((g.to_owned(), v.to_owned()));
             }
+            (Some(".well-known"), Some("openid-configuration"), None, _)
+                if snap.oidc_discovery() =>
+            {
+                s.oidc_discovery = true;
+            }
+            (Some("openid"), Some("v1"), Some("jwks"), None) if snap.oidc_discovery() => {
+                s.oidc_jwks = true;
+            }
             _ => return None,
         }
         Some(s)
     }
 }
 
-/// Every v3 document key of `snap`, in index order.
+/// Every v3 document key of `snap`, in index order (matching upstream
+/// `routes.OpenAPI.InstallV3`, `staging/src/k8s.io/apiserver/pkg/server/routes/openapi.go:67`).
 pub(crate) fn v3_keys(snap: &CatalogSnapshot) -> Vec<String> {
     let mut out = Vec::new();
+    if snap.oidc_discovery() {
+        out.push(".well-known/openid-configuration".to_owned());
+        out.push("openid/v1/jwks".to_owned());
+    }
     for g in snap.groups() {
         if g.name.is_empty() {
             out.push("api".to_owned());
@@ -373,8 +395,10 @@ const MT_LIST: [&str; 5] = [
     "application/vnd.kubernetes.protobuf;stream=watch",
 ];
 const MT_ANY: [&str; 1] = ["*/*"];
-/// [`ResourceInfo::json_only`] resources.
+/// [`ResourceInfo::json_only`] resources and `/.well-known/openid-configuration/`.
 const MT_JSON: [&str; 1] = ["application/json"];
+/// `/openid/v1/jwks/` (`pkg/routes/openidmetadata.go:42`).
+const MT_JWKS: [&str; 1] = ["application/jwk-set+json"];
 /// `pods/log` (upstream `LogREST.ProducesMIMETypes`).
 const MT_LOG: [&str; 4] = [
     "text/plain",
@@ -498,7 +522,9 @@ fn render_op_v2(op: &Op) -> Value {
         responses.insert((*code).to_owned(), Value::Object(r));
     }
     let mut o = Map::new();
-    o.insert("consumes".to_owned(), json!(op.consumes));
+    if !op.consumes.is_empty() {
+        o.insert("consumes".to_owned(), json!(op.consumes));
+    }
     o.insert("description".to_owned(), Value::from(op.desc.as_str()));
     o.insert("operationId".to_owned(), Value::from(op.id.as_str()));
     if !params.is_empty() {
@@ -1531,6 +1557,31 @@ fn build(
 ) -> (Map<String, Value>, BTreeMap<String, Value>) {
     let mut defs = Definitions::new(flavor, gvk_map(snap, scope));
     let mut specs = Vec::new();
+    if scope.oidc_discovery {
+        // Upstream `api/openapi-spec/swagger.json:26215` and
+        // `api/openapi-spec/v3/.well-known__openid-configuration_openapi.json`.
+        specs.push(PathSpec {
+            path: "/.well-known/openid-configuration/".to_owned(),
+            path_params: Vec::new(),
+            pretty: false,
+            ops: vec![Op {
+                method: "get",
+                id: "getServiceAccountIssuerOpenIDConfiguration".to_owned(),
+                desc: "get service account issuer OpenID configuration, also known as the 'OIDC discovery doc'".to_owned(),
+                tag: "WellKnown".to_owned(),
+                action: None,
+                gvk: None,
+                query: &[],
+                body: Body::None,
+                responses: vec![
+                    ("200", Some(json!({ "type": "string" }))),
+                    ("401", None),
+                ],
+                produces: &MT_JSON,
+                consumes: &[],
+            }],
+        });
+    }
     if scope.api_root {
         let r = meta_ref(&mut defs, "APIVersions");
         specs.push(discovery_path(
@@ -1575,6 +1626,31 @@ fn build(
         let only = scope.only.get(&(g.clone(), v.clone()));
         gv_paths(&mut defs, gi, vi, only, &mut specs);
     }
+    if scope.oidc_jwks {
+        // Upstream `api/openapi-spec/swagger.json:110353` and
+        // `api/openapi-spec/v3/openid__v1__jwks_openapi.json`.
+        specs.push(PathSpec {
+            path: "/openid/v1/jwks/".to_owned(),
+            path_params: Vec::new(),
+            pretty: false,
+            ops: vec![Op {
+                method: "get",
+                id: "getServiceAccountIssuerOpenIDKeyset".to_owned(),
+                desc: "get service account issuer OpenID JSON Web Key Set (contains public token verification keys)".to_owned(),
+                tag: "openid".to_owned(),
+                action: None,
+                gvk: None,
+                query: &[],
+                body: Body::None,
+                responses: vec![
+                    ("200", Some(json!({ "type": "string" }))),
+                    ("401", None),
+                ],
+                produces: &MT_JWKS,
+                consumes: &[],
+            }],
+        });
+    }
     defs.queue_kinds();
     let paths = render_paths(flavor, specs);
     (paths, defs.finish())
@@ -1605,11 +1681,16 @@ pub(crate) fn build_v2(snap: &CatalogSnapshot, scope: &Scope) -> Value {
 /// The OpenAPI 3.0 document of `scope`.
 pub(crate) fn build_v3(snap: &CatalogSnapshot, scope: &Scope) -> Value {
     let (paths, defs) = build(snap, Flavor::V3, scope);
+    let mut components = Map::new();
+    if !defs.is_empty() {
+        components.insert("schemas".to_owned(), json!(defs));
+    }
+    components.insert(
+        "securitySchemes".to_owned(),
+        json!({ "BearerToken": bearer() }),
+    );
     json!({
-        "components": {
-            "schemas": defs,
-            "securitySchemes": { "BearerToken": bearer() }
-        },
+        "components": components,
         "info": { "title": "Kubernetes", "version": KUBE_VERSION },
         "openapi": "3.0.0",
         "paths": paths,

@@ -198,6 +198,13 @@ pub enum NonResourcePath {
     OpenApiV2,
     /// `/openapi/v3[/...]`.
     OpenApiV3,
+    /// `/.well-known/openid-configuration[/]`: the ServiceAccount issuer's
+    /// OIDC discovery document (upstream `serviceaccount.OpenIDConfigPath`,
+    /// `pkg/serviceaccount/openidmetadata.go:42`).
+    OidcDiscovery,
+    /// `/openid/v1/jwks[/]`: the ServiceAccount issuer's JSON Web Key Set
+    /// (upstream `serviceaccount.JWKSPath`, `pkg/serviceaccount/openidmetadata.go:47`).
+    OidcJwks,
     /// Anything else.
     Other,
 }
@@ -683,6 +690,10 @@ fn classify_non_resource(s: &Segs<'_>) -> NonResourcePath {
         ("metrics", _) => NonResourcePath::Metrics,
         ("openapi", "v2") if s.n == 2 => NonResourcePath::OpenApiV2,
         ("openapi", "v3") => NonResourcePath::OpenApiV3,
+        // go-restful serves the web-service root and its `/`-suffixed form
+        // only (`jsr311.go` `selectRoutes`); `Segs` already folds the slash.
+        (".well-known", "openid-configuration") if s.n == 2 => NonResourcePath::OidcDiscovery,
+        ("openid", "v1") if s.n == 3 && s.get(2) == "jwks" => NonResourcePath::OidcJwks,
         _ => NonResourcePath::Other,
     }
 }
@@ -1511,6 +1522,40 @@ mod tests {
             parse(Method::Get, "/").unwrap().non_resource,
             NonResourcePath::Other
         );
+    }
+
+    /// Audit round 2 DO1: the ServiceAccount issuer discovery paths are
+    /// classified (exact path or trailing `/` only), so the apiserver can
+    /// route them instead of answering `404`.
+    #[test]
+    fn oidc_issuer_discovery_paths() {
+        for (p, want) in [
+            (
+                "/.well-known/openid-configuration",
+                NonResourcePath::OidcDiscovery,
+            ),
+            (
+                "/.well-known/openid-configuration/",
+                NonResourcePath::OidcDiscovery,
+            ),
+            ("/openid/v1/jwks", NonResourcePath::OidcJwks),
+            ("/openid/v1/jwks/", NonResourcePath::OidcJwks),
+            ("/openid/v1/jwks/x", NonResourcePath::Other),
+            ("/openid/v1", NonResourcePath::Other),
+            ("/openid/v2/jwks", NonResourcePath::Other),
+            (
+                "/.well-known/openid-configuration/x",
+                NonResourcePath::Other,
+            ),
+            ("/.well-known", NonResourcePath::Other),
+        ] {
+            let r = parse(Method::Get, p).unwrap();
+            assert_eq!(
+                (r.kind, r.non_resource, r.verb),
+                (RequestKind::NonResource, want, Verb::Get),
+                "{p}"
+            );
+        }
     }
 
     #[test]

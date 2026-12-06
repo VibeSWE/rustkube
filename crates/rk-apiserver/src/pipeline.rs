@@ -572,9 +572,11 @@ impl<S: KvStore> ApiPipeline<S> {
         mut self,
         issuer: Arc<rk_authn::ServiceAccountTokenAuthenticator>,
     ) -> Self {
+        let oidc_served = issuer.oidc_discovery().is_some();
         self.token_issuer = Some(issuer);
         self.catalog.set_auth_apis(true);
         self.catalog.set_service_account_token(true);
+        self.catalog.set_oidc_discovery(oidc_served);
         self
     }
 

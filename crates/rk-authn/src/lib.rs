@@ -76,11 +76,14 @@ pub use jwt::{
     IssueTokenParams, IssuedToken, JwsAlgorithm, KubernetesClaims, MAX_TOKEN_EXPIRATION_SECS,
     MIN_TOKEN_EXPIRATION_SECS, NodeRef, ObjectRef, ServiceAccountClaims,
     ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, VerificationKey, VerifiedToken,
-    identity_to_user_info,
+    identity_to_user_info, key_id_from_spki_der,
 };
 pub use kubeconfig::{
     AdminKubeconfig, AdminKubeconfigOptions, DEFAULT_ADMIN_CN, DEFAULT_CLUSTER_NAME,
     DEFAULT_CONTEXT_NAME,
 };
-pub use oidc::{Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument};
+pub use oidc::{
+    Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument,
+    validate_jwks_uri, validate_service_account_issuer,
+};
 pub use x509::{CaBundle, X509Authenticator};

@@ -212,7 +212,16 @@ fn build_v2(snap: &CatalogSnapshot) -> Value {
             missing.gvs.push(gv);
         }
     }
-    if !missing.gvs.is_empty() {
+    if snap.oidc_discovery() {
+        let paths_obj = doc.get("paths").and_then(Value::as_object);
+        if paths_obj.is_none_or(|p| !p.contains_key("/.well-known/openid-configuration/")) {
+            missing.oidc_discovery = true;
+        }
+        if paths_obj.is_none_or(|p| !p.contains_key("/openid/v1/jwks/")) {
+            missing.oidc_jwks = true;
+        }
+    }
+    if !missing.gvs.is_empty() || missing.oidc_discovery || missing.oidc_jwks {
         bundle::merge_v2(&mut doc, &paths::build_v2(snap, &missing), &owned);
     }
     doc

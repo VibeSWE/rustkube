@@ -61,6 +61,7 @@ pub mod legacy_core;
 pub mod loopback;
 pub mod metrics_api;
 pub mod node_proxy;
+pub(crate) mod oidc;
 pub mod openapi;
 pub mod patch;
 pub mod pipeline;

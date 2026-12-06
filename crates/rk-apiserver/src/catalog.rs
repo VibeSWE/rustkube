@@ -574,6 +574,9 @@ struct State {
     overridden: BTreeSet<(String, String)>,
     /// The aggregation overlay ([`ApiCatalog::set_remote`]).
     remote: RemoteVersions,
+    /// Whether ServiceAccount issuer OIDC discovery (`/.well-known/openid-configuration`
+    /// and `/openid/v1/jwks`) is installed (upstream `routes.NewOpenIDMetadataServer`).
+    oidc_discovery: bool,
 }
 
 /// An immutable view of the served APIs.
@@ -587,6 +590,7 @@ pub struct CatalogSnapshot {
     remote: RemoteVersions,
     bundle: Option<Arc<OpenApiBundle>>,
     overridden: BTreeSet<(String, String)>,
+    oidc_discovery: bool,
     pub(crate) caches: SnapshotCaches,
 }
 
@@ -600,6 +604,7 @@ impl CatalogSnapshot {
             remote: st.remote,
             bundle: st.bundle,
             overridden: st.overridden,
+            oidc_discovery: st.oidc_discovery,
             caches: SnapshotCaches::default(),
         }
     }
@@ -610,7 +615,15 @@ impl CatalogSnapshot {
             bundle: self.bundle.clone(),
             overridden: self.overridden.clone(),
             remote: self.remote.clone(),
+            oidc_discovery: self.oidc_discovery,
         }
+    }
+
+    /// Whether ServiceAccount issuer OIDC discovery (`/.well-known/openid-configuration`
+    /// and `/openid/v1/jwks`) is served and advertised in OpenAPI v2/v3.
+    #[must_use]
+    pub const fn oidc_discovery(&self) -> bool {
+        self.oidc_discovery
     }
 
     /// Every group discovery serves (local groups merged with the remote
@@ -925,6 +938,23 @@ impl ApiCatalog {
                 }
             }
             changed
+        })
+    }
+
+    /// Serves (`true`) or withdraws (`false`) the ServiceAccount issuer OIDC
+    /// discovery operations (`/.well-known/openid-configuration/` and
+    /// `/openid/v1/jwks/`) in `/openapi/v2` and `/openapi/v3`; `false` when
+    /// nothing changed.
+    pub fn set_oidc_discovery(&self, served: bool) -> bool {
+        if self.snapshot().oidc_discovery == served {
+            return false;
+        }
+        self.update(|st| {
+            if st.oidc_discovery == served {
+                return false;
+            }
+            st.oidc_discovery = served;
+            true
         })
     }
 

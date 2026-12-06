@@ -7160,6 +7160,421 @@ async fn auth_and_authz_review_endpoints_return_201_on_single_node_server() {
     );
 }
 
+/// Fetches an `https://<host>:<port><path>` URL directly by connecting to the
+/// advertised `<host>:<port>` and verifying the server TLS certificate against
+/// `<host>` (IP or DNS SAN) and `ca_pem`.
+async fn raw_https_fetch_url(
+    url: &str,
+    ca_pem: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, hyper::HeaderMap, Bytes), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("expected https:// URL, got {url:?}"))?;
+    let (authority, path) = rest.find('/').map_or((rest, "/"), |idx| rest.split_at(idx));
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (v6, tail) = after_open
+            .split_once(']')
+            .ok_or_else(|| format!("unclosed IPv6 host in {url:?}"))?;
+        let port = tail
+            .strip_prefix(':')
+            .ok_or_else(|| format!("missing port in {url:?}"))?;
+        (v6, port)
+    } else {
+        authority
+            .rsplit_once(':')
+            .ok_or_else(|| format!("missing port in {url:?}"))?
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|e| format!("invalid port in {url:?}: {e}"))?;
+    let ip: std::net::IpAddr = host
+        .parse()
+        .map_err(|e| format!("expected IP host in {url:?}: {e}"))?;
+
+    let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())?;
+    let mut roots = rustls::RootCertStore::empty();
+    for der in ca_ders {
+        roots
+            .add(CertificateDer::from(der))
+            .map_err(|e| e.to_string())?;
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(SocketAddr::new(ip, port))
+        .await
+        .map_err(|e| format!("connect {ip}:{port} for {url}: {e}"))?;
+    let server_name =
+        ServerName::try_from(host.to_owned()).map_err(|e| format!("server_name {host:?}: {e}"))?;
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| format!("TLS handshake to {url}: {e}"))?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ignored = conn.await;
+    });
+    let mut req_b = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", authority);
+    for (k, v) in extra_headers {
+        req_b = req_b.header(*k, *v);
+    }
+    let req = req_b
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| e.to_string())?;
+    let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?
+        .to_bytes();
+    Ok((status, headers, body))
+}
+
+/// Audit round 2 DO1: the shipped server serves ServiceAccount issuer
+/// discovery (upstream `pkg/routes/openidmetadata.go`) to a ServiceAccount
+/// token holder over HTTPS, honours `--service-account-issuer` /
+/// `--service-account-jwks-uri`, advertises a reachable TLS-verifiable
+/// `jwks_uri` (P1-4), publishes the operations in `/openapi/v2` and
+/// `/openapi/v3` (P1-5), verifies tokens minted with its SPKI-sha256 `kid`
+/// (and second accepted issuer), and rejects tokens with an unknown legacy
+/// RFC 7638 thumbprint `kid` with 401 (P0-1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn do1_service_account_issuer_discovery_over_https() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = durable_cfg(dir.path(), "do1-oidc-node");
+    cfg.service_account_issuers = vec![
+        "https://kubernetes.default.svc".to_owned(),
+        "https://old-issuer.example".to_owned(),
+    ];
+    let external_host = cfg.external_host();
+    assert_eq!(
+        external_host, "127.0.0.1",
+        "loopback bind must advertise 127.0.0.1, never an unbound host IP"
+    );
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let addr = handle.local_addr();
+
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        &kc.ca_cert_pem,
+        creds,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "TokenRequest: {body}");
+    let tr: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = tr["status"]["token"].as_str().unwrap().to_owned();
+    let bearer = format!("Bearer {token}");
+    let auth = [("authorization", bearer.as_str())];
+
+    // Discovery document, as the ServiceAccount.
+    let (code, hdrs, body) = raw_https_exchange(
+        addr,
+        "GET",
+        "/.well-known/openid-configuration",
+        &kc.ca_cert_pem,
+        None,
+        &auth,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(hdrs["content-type"], "application/json");
+    assert_eq!(hdrs["cache-control"], "public, max-age=3600");
+    let disc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let expected_jwks_uri = format!("https://{external_host}:{}/openid/v1/jwks", addr.port());
+    assert_eq!(
+        disc,
+        serde_json::json!({
+            "issuer": "https://kubernetes.default.svc",
+            "jwks_uri": expected_jwks_uri,
+            "response_types_supported": ["id_token"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["ES256"],
+        })
+    );
+
+    // P1-4: Fetch the advertised `jwks_uri` itself over TLS (validating host + IP SAN).
+    let advertised_jwks_uri = disc["jwks_uri"].as_str().unwrap();
+    let (code, hdrs, body) = raw_https_fetch_url(advertised_jwks_uri, &kc.ca_cert_pem, &auth)
+        .await
+        .unwrap_or_else(|e| panic!("fetching advertised jwks_uri {advertised_jwks_uri}: {e}"));
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(hdrs["content-type"], "application/jwk-set+json");
+    assert_eq!(hdrs["cache-control"], "public, max-age=3600");
+    let jwks = rk_authn::JwksDocument::from_json(std::str::from_utf8(&body).unwrap()).unwrap();
+    assert_eq!(jwks.keys.len(), 1);
+    let sa_pem = std::fs::read_to_string(dir.path().join("pki").join("sa.key")).unwrap();
+    let on_disk = rk_authn::SigningKey::from_pem(&sa_pem, None).unwrap();
+    assert_eq!(jwks.keys[0].kid, on_disk.kid());
+    let verifier = rk_authn::ServiceAccountTokenAuthenticator::new(
+        "https://kubernetes.default.svc",
+        Arc::new(rk_authn::SigningKeyRing::new(
+            rk_authn::SigningKey::generate().unwrap(),
+        )),
+    )
+    .unwrap();
+    for k in jwks.to_verification_keys().unwrap() {
+        verifier.key_ring().add_verification_key(k).unwrap();
+    }
+    let verified = verifier
+        .verify_token(
+            &token,
+            &[],
+            &rk_authn::AllowAllBoundObjects,
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+    // The minted token's `kid` is the published one.
+    assert_eq!(verified.kid, jwks.keys[0].kid);
+    assert_eq!(verified.claims.iss, "https://kubernetes.default.svc");
+
+    // P1-5: OpenAPI v2 and v3 expose both OIDC operations on the shipped server.
+    let (code, v2_body) = raw_https_get(addr, "/openapi/v2", &kc.ca_cert_pem, creds).await;
+    assert_eq!(code, 200);
+    let v2: serde_json::Value = serde_json::from_str(&v2_body).unwrap();
+    assert_eq!(
+        v2["paths"]["/.well-known/openid-configuration/"]["get"]["operationId"],
+        "getServiceAccountIssuerOpenIDConfiguration"
+    );
+    assert_eq!(
+        v2["paths"]["/openid/v1/jwks/"]["get"]["operationId"],
+        "getServiceAccountIssuerOpenIDKeyset"
+    );
+    let (code, v3_body) = raw_https_get(addr, "/openapi/v3", &kc.ca_cert_pem, creds).await;
+    assert_eq!(code, 200);
+    let v3_idx: serde_json::Value = serde_json::from_str(&v3_body).unwrap();
+    assert!(
+        v3_idx["paths"]
+            .get(".well-known/openid-configuration")
+            .is_some()
+    );
+    assert!(v3_idx["paths"].get("openid/v1/jwks").is_some());
+    let (code, v3_jwks_body) =
+        raw_https_get(addr, "/openapi/v3/openid/v1/jwks", &kc.ca_cert_pem, creds).await;
+    assert_eq!(code, 200);
+    let v3_jwks: serde_json::Value = serde_json::from_str(&v3_jwks_body).unwrap();
+    assert_eq!(
+        v3_jwks["paths"]["/openid/v1/jwks/"]["get"]["operationId"],
+        "getServiceAccountIssuerOpenIDKeyset"
+    );
+
+    // Anonymous is not bound to system:service-account-issuer-discovery.
+    let (code, _) = raw_https_get(addr, "/openid/v1/jwks", &kc.ca_cert_pem, None).await;
+    assert_eq!(code, 403);
+
+    // P0-1: A token carrying the old RFC 7638 thumbprint `kid` MUST be
+    // rejected with 401 (upstream indexes only SPKI-sha256 key IDs).
+    let sa_uid = verified.claims.kubernetes.serviceaccount.uid.as_str();
+    let legacy_kid = on_disk.verification_key().jwk_thumbprint();
+    let relabeled = rk_authn::SigningKey::from_pem(&sa_pem, Some(legacy_kid.clone())).unwrap();
+    let legacy_issuer = rk_authn::ServiceAccountTokenAuthenticator::new(
+        "https://old-issuer.example",
+        Arc::new(rk_authn::SigningKeyRing::new(relabeled)),
+    )
+    .unwrap();
+    let legacy = legacy_issuer
+        .issue_token(
+            &rk_authn::IssueTokenParams::new("default", "default", sa_uid),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+    assert_eq!(legacy.kid, legacy_kid);
+    let legacy_bearer = format!("Bearer {}", legacy.token);
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/.well-known/openid-configuration",
+        &kc.ca_cert_pem,
+        None,
+        &[("authorization", legacy_bearer.as_str())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 401,
+        "legacy RFC 7638 kid must be rejected with 401 like upstream: {body}"
+    );
+
+    // A token with the canonical SPKI-sha256 `kid` and the second accepted
+    // issuer still authenticates cleanly (200).
+    let alt_key = rk_authn::SigningKey::from_pem(&sa_pem, None).unwrap();
+    let alt_issuer = rk_authn::ServiceAccountTokenAuthenticator::new(
+        "https://old-issuer.example",
+        Arc::new(rk_authn::SigningKeyRing::new(alt_key)),
+    )
+    .unwrap();
+    let alt_tok = alt_issuer
+        .issue_token(
+            &rk_authn::IssueTokenParams::new("default", "default", sa_uid),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+    let alt_bearer = format!("Bearer {}", alt_tok.token);
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/.well-known/openid-configuration",
+        &kc.ca_cert_pem,
+        None,
+        &[("authorization", alt_bearer.as_str())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "second accepted issuer with canonical kid must succeed: {body}"
+    );
+    handle.shutdown().await.unwrap();
+}
+
+/// Audit round 2 DO1 review P1-1..P1-3: non-URL issuer starts and disables
+/// OIDC discovery (404 + omitted from OpenAPI); `--advertise-host host:port`
+/// preserves the port; explicit `--service-account-jwks-uri` with fragment
+/// bypasses external-address validation; invalid derived external address
+/// skips OIDC routes without aborting startup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn do1_review_p1_1_to_p1_3_issuer_and_external_address_over_https() {
+    // 1. P1-1: Non-URL issuer (`legacy-cluster`) starts, mints & verifies tokens,
+    //    returns 404 on OIDC endpoints, and omits them from OpenAPI.
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = durable_cfg(dir.path(), "do1-legacy-iss");
+        cfg.service_account_issuers = vec!["legacy-cluster".to_owned()];
+        let handle = SingleNodeServer::start(cfg).await.unwrap();
+        let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+        let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+        let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+        let addr = handle.local_addr();
+
+        let (code, body) = raw_https_post_json(
+            addr,
+            "/api/v1/namespaces/default/serviceaccounts/default/token",
+            &kc.ca_cert_pem,
+            creds,
+            r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600}}"#,
+        )
+        .await;
+        assert_eq!(code, 201, "TokenRequest: {body}");
+        let tr: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let token = tr["status"]["token"].as_str().unwrap().to_owned();
+        let bearer = format!("Bearer {token}");
+        let auth = [("authorization", bearer.as_str())];
+
+        // Token authenticates against the API server.
+        let (code, _) = raw_https_request(addr, "GET", "/version", &kc.ca_cert_pem, None, &auth)
+            .await
+            .unwrap();
+        assert_eq!(code, 200);
+        // OIDC discovery endpoints are not installed (404).
+        for p in ["/.well-known/openid-configuration", "/openid/v1/jwks"] {
+            let (code, _) = raw_https_request(addr, "GET", p, &kc.ca_cert_pem, None, &auth)
+                .await
+                .unwrap();
+            assert_eq!(code, 404, "{p} must be 404 for non-URL issuer");
+        }
+        let (code, v3_body) = raw_https_get(addr, "/openapi/v3", &kc.ca_cert_pem, creds).await;
+        assert_eq!(code, 200);
+        let v3: serde_json::Value = serde_json::from_str(&v3_body).unwrap();
+        assert!(
+            v3["paths"]
+                .get(".well-known/openid-configuration")
+                .is_none()
+        );
+        assert!(v3["paths"].get("openid/v1/jwks").is_none());
+        handle.shutdown().await.unwrap();
+    }
+
+    // 2. P1-3: `--advertise-host api.example:9443` keeps `:9443` without appending listen port.
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = durable_cfg(dir.path(), "do1-adv-port");
+        cfg.advertise_host = Some("api.example:9443".to_owned());
+        let handle = SingleNodeServer::start(cfg).await.unwrap();
+        let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+        let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+        let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+        let addr = handle.local_addr();
+        let (code, body) = raw_https_get(
+            addr,
+            "/.well-known/openid-configuration",
+            &kc.ca_cert_pem,
+            creds,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let disc: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(disc["jwks_uri"], "https://api.example:9443/openid/v1/jwks");
+        handle.shutdown().await.unwrap();
+    }
+
+    // 3. P1-2 & P1-3: valid explicit jwks_uri with fragment ignores bad derived address.
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = durable_cfg(dir.path(), "do1-explicit-jwks");
+        cfg.advertise_host = Some("bad/host".to_owned());
+        cfg.service_account_jwks_uri = Some("https://keys.example/keys#v1".to_owned());
+        let handle = SingleNodeServer::start(cfg).await.unwrap();
+        let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+        let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+        let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+        let addr = handle.local_addr();
+        let (code, body) = raw_https_get(
+            addr,
+            "/.well-known/openid-configuration",
+            &kc.ca_cert_pem,
+            creds,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let disc: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(disc["jwks_uri"], "https://keys.example/keys#v1");
+        handle.shutdown().await.unwrap();
+    }
+
+    // 4. P1-3: invalid derived external address without explicit jwks_uri skips
+    //    OIDC routes (404) without aborting server startup.
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = durable_cfg(dir.path(), "do1-bad-ext");
+        cfg.advertise_host = Some("bad/host".to_owned());
+        let handle = SingleNodeServer::start(cfg).await.unwrap();
+        let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+        let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+        let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+        let addr = handle.local_addr();
+        let (code, _) = raw_https_get(addr, "/version", &kc.ca_cert_pem, creds).await;
+        assert_eq!(code, 200, "API server must still serve /version");
+        for p in ["/.well-known/openid-configuration", "/openid/v1/jwks"] {
+            let (code, _) = raw_https_get(addr, p, &kc.ca_cert_pem, creds).await;
+            assert_eq!(
+                code, 404,
+                "{p} must be 404 when default jwks_uri cannot be built"
+            );
+        }
+        handle.shutdown().await.unwrap();
+    }
+}
+
 /// coredns-stock R1 P1-4: a cluster bootstrapped by an older server
 /// (`v2-complete`, no `system:rk-controller-manager` RBAC, no migration
 /// marker) receives the controller-manager ClusterRole + ClusterRoleBinding

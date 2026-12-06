@@ -3,7 +3,7 @@
 
 use core::fmt;
 use core::str::FromStr;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -334,6 +334,16 @@ pub struct ServerConfig {
     /// `status.daemonEndpoints.kubeletEndpoint`. Upstream's fixed port is
     /// `10250`.
     pub kubelet_port: u16,
+    /// `--service-account-issuer` values (repeatable, upstream
+    /// `pkg/kubeapiserver/options/authentication.go:440`): the first is the
+    /// `iss` of minted ServiceAccount tokens and of the OIDC discovery
+    /// document, every one is accepted on verification and is a default API
+    /// audience. Empty means [`crate::pki::SA_ISSUER`].
+    pub service_account_issuers: Vec<String>,
+    /// `--service-account-jwks-uri`: overrides the discovery document's
+    /// `jwks_uri` (default `https://<external host>:<port>/openid/v1/jwks`,
+    /// see [`Self::external_host`]).
+    pub service_account_jwks_uri: Option<String>,
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -448,6 +458,8 @@ impl ServerConfig {
             agent_join: None,
             anonymous_auth: true,
             kubelet_port: 0,
+            service_account_issuers: Vec::new(),
+            service_account_jwks_uri: None,
         }
     }
 
@@ -521,6 +533,67 @@ impl ServerConfig {
             secondary_cidr: self.secondary_service_cidr,
             node_port_range: self.service_node_port_range,
         }
+    }
+
+    /// Host of upstream's `ExternalAddress` (`ExternalHost`), the default
+    /// `jwks_uri` authority of ServiceAccount issuer discovery:
+    ///
+    /// * Explicit `--advertise-host` (upstream `--external-hostname` /
+    ///   `--advertise-address`), preserving any explicit `:port` and bracketing
+    ///   bare IPv6 literals.
+    /// * Wildcard binds (`0.0.0.0` / `[::]`): resolves the host interface IP
+    ///   per upstream `ResolveBindAddress` / `ChooseHostInterface`
+    ///   (`staging/src/k8s.io/apimachinery/pkg/util/net/interface.go:490`):
+    ///   `0.0.0.0` picks a non-loopback IPv4 (fallback `127.0.0.1`); `[::]`
+    ///   prefers a global unicast IPv6, falling back to IPv4 on dual-stack
+    ///   sockets (`!bindv6only`) or `[::1]` otherwise.
+    /// * Loopback-only binds (`127.0.0.1` / `[::1]`): advertises that loopback
+    ///   address so discovery never points clients at an interface the server
+    ///   is not listening on.
+    /// * Any other specific bind IP: advertises itself.
+    #[must_use]
+    pub fn external_host(&self) -> String {
+        if let Some(h) = &self.advertise_host {
+            if has_explicit_port(h) {
+                return h.clone();
+            }
+            let stripped = h.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(IpAddr::V6(v6)) = stripped.parse::<IpAddr>() {
+                return format!("[{v6}]");
+            }
+            return h.clone();
+        }
+        let bind = self.bind_addr.ip();
+        if bind.is_unspecified() {
+            let v6 = if bind.is_ipv6() {
+                choose_host_ipv6()
+            } else {
+                None
+            };
+            let v4 = choose_host_ipv4();
+            let v6_only = bind.is_ipv6() && ipv6_bindv6only();
+            return resolve_wildcard_external_host(bind, v6, v4, v6_only);
+        }
+        match bind {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        }
+    }
+
+    /// Upstream `c.Generic.ExternalAddress` (`host:port`,
+    /// `staging/src/k8s.io/apiserver/pkg/server/config.go:730-740`): appends
+    /// `listen_port` only when [`Self::external_host`] does not already carry
+    /// a port.
+    #[must_use]
+    pub fn external_address(&self, listen_port: u16) -> String {
+        join_host_port_if_missing(&self.external_host(), listen_port)
+    }
+
+    /// Kubeconfig `server:` authority (`host:port`), appending `listen_port`
+    /// only when [`Self::advertise_host`] does not already carry a port.
+    #[must_use]
+    pub fn server_authority(&self, listen_port: u16) -> String {
+        join_host_port_if_missing(&self.advertise_host(), listen_port)
     }
 
     /// The `kubernetes` Service ClusterIP (first host of the service CIDR).
@@ -659,7 +732,210 @@ impl ServerConfig {
                 "WAL ring needs >= 2 segments of >= 1 MiB (--wal-segment-mib)",
             ));
         }
+        let mut seen_issuers: Vec<&str> = Vec::with_capacity(self.service_account_issuers.len());
+        for iss in &self.service_account_issuers {
+            rk_authn::validate_service_account_issuer(iss)
+                .map_err(|e| err_config(format!("--service-account-issuer: {e}")))?;
+            if seen_issuers.contains(&iss.as_str()) {
+                return Err(err_config(format!(
+                    "service-account-issuer {iss:?} is already specified"
+                )));
+            }
+            seen_issuers.push(iss.as_str());
+        }
+        if let Some(uri) = self
+            .service_account_jwks_uri
+            .as_deref()
+            .filter(|u| !u.is_empty())
+        {
+            rk_authn::validate_jwks_uri(uri)
+                .map_err(|e| err_config(format!("--service-account-jwks-uri: {e}")))?;
+        }
         Ok(())
+    }
+}
+
+/// Returns `true` when `host_or_addr` already includes a `:port` suffix
+/// (matching Go `net.SplitHostPort` in `k8s.io/apiserver/pkg/server/config.go:731`).
+#[must_use]
+pub(crate) fn has_explicit_port(host_or_addr: &str) -> bool {
+    if let Some(after_open) = host_or_addr.strip_prefix('[') {
+        return after_open
+            .split_once(']')
+            .is_some_and(|(_, tail)| tail.starts_with(':'));
+    }
+    if host_or_addr.parse::<Ipv6Addr>().is_ok() {
+        return false;
+    }
+    host_or_addr.contains(':')
+}
+
+/// Strips an optional `:port` suffix from a host or `host:port` authority.
+#[must_use]
+pub(crate) fn strip_optional_port(host_or_addr: &str) -> &str {
+    if let Some(bracketed) = host_or_addr
+        .strip_prefix('[')
+        .and_then(|after_open| after_open.find(']'))
+        .and_then(|close_rel| host_or_addr.get(..=close_rel + 1))
+    {
+        return bracketed;
+    }
+    if host_or_addr.parse::<Ipv6Addr>().is_ok() {
+        return host_or_addr;
+    }
+    match host_or_addr.rsplit_once(':') {
+        Some((host, _)) => host,
+        None => host_or_addr,
+    }
+}
+
+/// Appends `:port` to `host` unless `host` already carries an explicit port
+/// (matching upstream `k8s.io/apiserver/pkg/server/config.go:731-740`).
+#[must_use]
+pub(crate) fn join_host_port_if_missing(host: &str, port: u16) -> String {
+    if has_explicit_port(host) {
+        return host.to_owned();
+    }
+    if let Ok(v6) = host.parse::<Ipv6Addr>() {
+        return format!("[{v6}]:{port}");
+    }
+    format!("{host}:{port}")
+}
+
+/// Pure host-selection policy for wildcard binds (`0.0.0.0` / `[::]`),
+/// matching upstream `utilnet.ResolveBindAddress` / `chooseHostInterface`
+/// (`staging/src/k8s.io/apimachinery/pkg/util/net/interface.go:490-504`).
+#[must_use]
+fn resolve_wildcard_external_host(
+    bind: IpAddr,
+    host_v6: Option<Ipv6Addr>,
+    host_v4: Option<Ipv4Addr>,
+    v6_only: bool,
+) -> String {
+    match bind {
+        IpAddr::V6(_) => {
+            if let Some(v6) = host_v6 {
+                format!("[{v6}]")
+            } else if !v6_only {
+                host_v4.map_or_else(|| "[::1]".to_owned(), |v4| v4.to_string())
+            } else {
+                "[::1]".to_owned()
+            }
+        }
+        IpAddr::V4(_) => host_v4.map_or_else(|| "127.0.0.1".to_owned(), |v4| v4.to_string()),
+    }
+}
+
+/// Returns `Some(v6)` when `ip` is a global unicast IPv6 address (matching Go
+/// `net.IP.IsGlobalUnicast`: not unspecified, loopback, multicast, or
+/// link-local `fe80::/10`, and not an IPv4-mapped address).
+#[must_use]
+fn usable_global_ipv6(ip: Ipv6Addr) -> Option<Ipv6Addr> {
+    let [seg0, ..] = ip.segments();
+    let is_unicast_link_local = (seg0 & 0xffc0) == 0xfe80;
+    if !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !is_unicast_link_local
+        && ip.to_ipv4_mapped().is_none()
+    {
+        Some(ip)
+    } else {
+        None
+    }
+}
+
+/// Resolves the host's primary global unicast IPv6 address without sending any
+/// packets, matching upstream `chooseHostInterface(preferIPv6)`
+/// (`staging/src/k8s.io/apimachinery/pkg/util/net/interface.go:144-179, :441-472`).
+#[must_use]
+fn choose_host_ipv6() -> Option<Ipv6Addr> {
+    let routed = (|| -> Option<Ipv6Addr> {
+        let sock = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+        sock.connect((Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 80))
+            .ok()?;
+        let IpAddr::V6(v6) = sock.local_addr().ok()?.ip() else {
+            return None;
+        };
+        usable_global_ipv6(v6)
+    })();
+    if routed.is_some() {
+        return routed;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(if_inet6) = std::fs::read_to_string("/proc/net/if_inet6") {
+        let default_ifaces: Vec<String> = std::fs::read_to_string("/proc/net/ipv6_route")
+            .ok()
+            .map(|routes| {
+                routes
+                    .lines()
+                    .filter_map(|line| {
+                        let fields: Vec<&str> = line.split_whitespace().collect();
+                        let dest = *fields.first()?;
+                        let gw = *fields.get(4)?;
+                        let iface = *fields.get(9)?;
+                        // Default route: dest == :: and gw != :: (skip loopback routes).
+                        if dest == "00000000000000000000000000000000"
+                            && gw != "00000000000000000000000000000000"
+                        {
+                            Some(iface.to_owned())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let entries: Vec<(Ipv6Addr, &str)> = if_inet6
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let hex = fields.next()?;
+                let iface = fields.nth(4)?;
+                let addr = parse_proc_ipv6_hex(hex)?;
+                usable_global_ipv6(addr).map(|ip| (ip, iface))
+            })
+            .collect();
+
+        for iface in &default_ifaces {
+            if let Some((ip, _)) = entries.iter().find(|(_, name)| *name == iface.as_str()) {
+                return Some(*ip);
+            }
+        }
+        if let Some((ip, _)) = entries.iter().find(|(_, name)| *name != "lo") {
+            return Some(*ip);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_ipv6_hex(hex: &str) -> Option<Ipv6Addr> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut octets = [0u8; 16];
+    for (i, slot) in octets.iter_mut().enumerate() {
+        let pair = hex.get(i * 2..i * 2 + 2)?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(Ipv6Addr::from(octets))
+}
+
+/// Returns `true` when Linux `net.ipv6.bindv6only` disables IPv4 connections
+/// on a `[::]` wildcard socket.
+#[must_use]
+fn ipv6_bindv6only() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only")
+            .ok()
+            .is_some_and(|s| s.trim() == "1")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
     }
 }
 
@@ -871,6 +1147,79 @@ mod tests {
             c.cluster_domain = bad.into();
             assert!(c.validate().is_err(), "{bad:?}");
         }
+    }
+
+    /// Audit round 2 DO1 / P1-3 / P1-4: external host & address selection:
+    /// loopback binds stay loopback (never advertising an address the listener
+    /// does not bind), wildcard `[::]` prefers IPv6 over IPv4 like upstream
+    /// `ResolveBindAddress(::)`, and an explicit port on `--advertise-host` is
+    /// never doubled.
+    #[test]
+    fn external_host_resolves_bind_like_upstream() {
+        let mut c = ServerConfig::new("/x");
+        // Loopback-only binds must advertise loopback, never a non-loopback host IP.
+        c.bind_addr = "127.0.0.1:6443".parse().unwrap();
+        assert_eq!(c.external_host(), "127.0.0.1");
+        assert_eq!(c.external_address(6443), "127.0.0.1:6443");
+        c.bind_addr = "[::1]:6443".parse().unwrap();
+        assert_eq!(c.external_host(), "[::1]");
+        assert_eq!(c.external_address(6443), "[::1]:6443");
+
+        // Wildcard IPv4 resolves to host IPv4 (or 127.0.0.1 fallback).
+        let want_v4 =
+            choose_host_ipv4().map_or_else(|| "127.0.0.1".to_owned(), |ip| ip.to_string());
+        c.bind_addr = "0.0.0.0:6443".parse().unwrap();
+        assert_eq!(c.external_host(), want_v4);
+
+        // Pure wildcard selection rules for `[::]` (upstream preferIPv6) and `0.0.0.0`.
+        let v6 = Some(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x42));
+        let v4 = Some(Ipv4Addr::new(10, 0, 0, 5));
+        assert_eq!(
+            resolve_wildcard_external_host(IpAddr::V6(Ipv6Addr::UNSPECIFIED), v6, v4, false),
+            "[2001:db8::42]"
+        );
+        assert_eq!(
+            resolve_wildcard_external_host(IpAddr::V6(Ipv6Addr::UNSPECIFIED), None, v4, false),
+            "10.0.0.5"
+        );
+        assert_eq!(
+            resolve_wildcard_external_host(IpAddr::V6(Ipv6Addr::UNSPECIFIED), None, v4, true),
+            "[::1]"
+        );
+        assert_eq!(
+            resolve_wildcard_external_host(IpAddr::V6(Ipv6Addr::UNSPECIFIED), None, None, false),
+            "[::1]"
+        );
+        assert_eq!(
+            resolve_wildcard_external_host(IpAddr::V4(Ipv4Addr::UNSPECIFIED), v6, v4, false),
+            "10.0.0.5"
+        );
+        assert_eq!(
+            resolve_wildcard_external_host(IpAddr::V4(Ipv4Addr::UNSPECIFIED), v6, None, false),
+            "127.0.0.1"
+        );
+
+        // Specific non-loopback binds advertise themselves.
+        c.bind_addr = "10.9.8.7:6443".parse().unwrap();
+        assert_eq!(c.external_host(), "10.9.8.7");
+        c.bind_addr = "[2001:db8::5]:6443".parse().unwrap();
+        assert_eq!(c.external_host(), "[2001:db8::5]");
+
+        // Explicit --advertise-host without port gets listener port appended;
+        // with port preserves that port without doubling.
+        c.bind_addr = "127.0.0.1:6443".parse().unwrap();
+        c.advertise_host = Some("api.example.test".into());
+        assert_eq!(c.external_host(), "api.example.test");
+        assert_eq!(c.external_address(6443), "api.example.test:6443");
+        c.advertise_host = Some("api.example.test:9443".into());
+        assert_eq!(c.external_host(), "api.example.test:9443");
+        assert_eq!(c.external_address(6443), "api.example.test:9443");
+        c.advertise_host = Some("[2001:db8::9]:9443".into());
+        assert_eq!(c.external_host(), "[2001:db8::9]:9443");
+        assert_eq!(c.external_address(6443), "[2001:db8::9]:9443");
+        c.advertise_host = Some("2001:db8::9".into());
+        assert_eq!(c.external_host(), "[2001:db8::9]");
+        assert_eq!(c.external_address(6443), "[2001:db8::9]:6443");
     }
 
     #[test]

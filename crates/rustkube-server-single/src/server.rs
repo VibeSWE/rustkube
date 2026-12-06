@@ -361,7 +361,10 @@ impl SingleNodeServer {
         // EXTERNAL pipeline: HTTPS listeners (requests + impersonation checks)
         // and every long-running in-process component. Its authorizer chain
         // NEVER contains the startup-only bootstrap authorizer.
-        let sa_issuer = match pki.service_account_token_authenticator() {
+        let sa_issuer = match pki.service_account_token_authenticator_for(
+            &config.service_account_issuers,
+            config.service_account_jwks_uri.as_deref(),
+        ) {
             Ok(i) => i,
             Err(e) => {
                 shutdown_store(store).await;
@@ -456,6 +459,27 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
+        // Upstream builds the ServiceAccount issuer discovery `jwks_uri` from
+        // `c.Generic.ExternalAddress` (`pkg/controlplane/apiserver/server.go:103`,
+        // `staging/src/k8s.io/apiserver/pkg/server/config.go:730-740`) only when
+        // `--service-account-jwks-uri` is unset (`openidmetadata.go:143-182`).
+        // If building the default JWKS URL fails, upstream logs the error and
+        // skips installing the OIDC endpoints without aborting startup
+        // (`pkg/controlplane/apiserver/server.go:109-129`).
+        if !sa_issuer.has_explicit_jwks_uri() {
+            let external_address = config.external_address(actual_addr.port());
+            if let Err(e) = sa_issuer.set_external_address(&external_address) {
+                let msg = format!(
+                    "warning: could not construct ServiceAccountIssuerDiscovery default jwks_uri \
+                     from external address {external_address:?} (OIDC endpoints disabled): {e}\n"
+                );
+                let _ignored =
+                    std::io::Write::write_all(&mut std::io::stderr().lock(), msg.as_bytes());
+            }
+        }
+        pipeline
+            .catalog()
+            .set_oidc_discovery(sa_issuer.oidc_discovery().is_some());
         let metrics_listener = match config.metrics_bind_addr {
             Some(maddr) => match bind_tcp_listener(maddr).await {
                 Ok(v) => Some(v),
@@ -545,7 +569,7 @@ impl SingleNodeServer {
         let rbac_authoritative = Arc::new(AtomicBool::new(true));
 
         // 7. Write admin.kubeconfig (0600, validated) and ONLY NOW start accepting external HTTPS.
-        let server_url = format!("https://{}:{}", config.advertise_host(), actual_addr.port());
+        let server_url = format!("https://{}", config.server_authority(actual_addr.port()));
         let kubeconfig_path = config.kubeconfig_path();
         if let Err(e) = pki.write_admin_kubeconfig(&kubeconfig_path, &server_url) {
             shutdown_store(store).await;

@@ -1003,6 +1003,296 @@ fn non_resource_rbac_guards_discovery_and_openapi() {
     assert_eq!(get_as(&api, &anon, &g).code, 200);
 }
 
+/// Audit round 2 DO1: `/.well-known/openid-configuration` and
+/// `/openid/v1/jwks` are served from the pipeline's ServiceAccount issuer
+/// (upstream `pkg/routes/openidmetadata.go`): bootstrap RBAC lets every
+/// ServiceAccount `get` them, the documents carry upstream's media types and
+/// `Cache-Control`, and the key set verifies a token the issuer minted.
+#[test]
+fn do1_service_account_issuer_discovery_served() {
+    use rk_authn::{
+        AllowAllBoundObjects, IssueTokenParams, JwksDocument, ServiceAccountTokenAuthenticator,
+        SigningKey, SigningKeyRing, SystemClock,
+    };
+    let key = SigningKey::generate().unwrap();
+    let kid = key.kid().to_owned();
+    let issuer = Arc::new(
+        ServiceAccountTokenAuthenticator::new(
+            "https://kubernetes.default.svc",
+            Arc::new(SigningKeyRing::new(key)),
+        )
+        .unwrap(),
+    );
+    let sa = Identity::new("system:serviceaccount:ns:lowpriv")
+        .with_group("system:serviceaccounts")
+        .with_group("system:serviceaccounts:ns")
+        .with_group("system:authenticated");
+    let anon = Identity::new("system:anonymous").with_group("system:unauthenticated");
+    let g = |target| Get {
+        target,
+        accept: "*/*",
+        inm: "",
+        ae: "",
+    };
+
+    // No issuer: the routes are not installed.
+    let bare = api().with_authorizer(BootstrapRbac::new());
+    assert_eq!(get_as(&bare, &sa, &g("/openid/v1/jwks")).code, 404);
+    // An issuer without an external address / JWKS URI cannot render the
+    // document: upstream skips installing the endpoints.
+    let api = api()
+        .with_authorizer(BootstrapRbac::new())
+        .with_token_issuer(Arc::clone(&issuer));
+    assert_eq!(
+        get_as(&api, &sa, &g("/.well-known/openid-configuration")).code,
+        404
+    );
+    issuer.set_external_address("10.1.2.3:6443").unwrap();
+
+    for p in [
+        "/.well-known/openid-configuration",
+        "/.well-known/openid-configuration/",
+    ] {
+        let r = get_as(&api, &sa, &g(p));
+        assert_eq!(r.code, 200, "{p}");
+        assert_eq!(r.content_type, "application/json");
+        assert_eq!(header(&r, "Cache-Control"), Some("public, max-age=3600"));
+        assert_eq!(
+            body_json(&r),
+            json!({
+                "issuer": "https://kubernetes.default.svc",
+                "jwks_uri": "https://10.1.2.3:6443/openid/v1/jwks",
+                "response_types_supported": ["id_token"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["ES256"],
+            })
+        );
+        // Bootstrap RBAC binds the role to system:serviceaccounts only.
+        assert_eq!(get_as(&api, &anon, &g(p)).code, 403, "{p}");
+    }
+    let r = get_as(&api, &sa, &g("/openid/v1/jwks/"));
+    assert_eq!(r.code, 200);
+    assert_eq!(r.content_type, "application/jwk-set+json");
+    assert_eq!(header(&r, "Cache-Control"), Some("public, max-age=3600"));
+    let jwks = JwksDocument::from_json(core::str::from_utf8(&r.body).unwrap()).unwrap();
+    assert_eq!(jwks.keys.len(), 1);
+    assert_eq!(jwks.keys[0].kid, kid);
+    let verifier = ServiceAccountTokenAuthenticator::new(
+        "https://kubernetes.default.svc",
+        Arc::new(SigningKeyRing::new(SigningKey::generate().unwrap())),
+    )
+    .unwrap();
+    for k in jwks.to_verification_keys().unwrap() {
+        verifier.key_ring().add_verification_key(k).unwrap();
+    }
+    let tok = issuer
+        .issue_token(&IssueTokenParams::new("ns", "lowpriv", "uid"), &SystemClock)
+        .unwrap();
+    verifier
+        .verify_token(&tok.token, &[], &AllowAllBoundObjects, &SystemClock)
+        .unwrap();
+    assert_eq!(get_as(&api, &anon, &g("/openid/v1/jwks")).code, 403);
+    // Authorization precedes routing: a sub-path is outside the role (403),
+    // and unrouted for an admin (404), like upstream.
+    let admin = Identity::new("system:admin").with_group("system:masters");
+    assert_eq!(get_as(&api, &sa, &g("/openid/v1/jwks/extra")).code, 403);
+    assert_eq!(get_as(&api, &admin, &g("/openid/v1/jwks/extra")).code, 404);
+
+    // go-restful route semantics: GET only, exact `Accept` matching; errors
+    // are the apiserver's generic `Status` objects.
+    let mut req = RestRequest {
+        method: Method::Post,
+        target: "/openid/v1/jwks",
+        accept: "*/*",
+        content_type: "",
+        body: &[],
+        identity: &admin,
+        user_agent: "",
+        raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
+    };
+    let RestReply::Response(r) = block_on(api.handle(&req)) else {
+        panic!("stream")
+    };
+    assert_eq!(r.code, 405);
+    assert_eq!(
+        body_json(&r),
+        json!({
+            "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+            "message": "the server does not allow this method on the requested resource",
+            "reason": "MethodNotAllowed", "details": {}, "code": 405,
+        })
+    );
+    // The ServiceAccount may only `get`: a POST is forbidden first.
+    req.identity = &sa;
+    let RestReply::Response(r) = block_on(api.handle(&req)) else {
+        panic!("stream")
+    };
+    assert_eq!(r.code, 403);
+    let wrong = Get {
+        target: "/openid/v1/jwks",
+        accept: "application/json",
+        inm: "",
+        ae: "",
+    };
+    let r = get_as(&api, &sa, &wrong);
+    assert_eq!(r.code, 406);
+    let st = body_json(&r);
+    assert_eq!(
+        (&st["reason"], &st["code"]),
+        (&json!("NotAcceptable"), &json!(406))
+    );
+    assert_eq!(
+        st["message"],
+        "406: Not Acceptable\n\nAvailable representations: application/jwk-set+json"
+    );
+
+    // P1-5: OpenAPI v2 and v3 advertise both OIDC endpoints when installed.
+    let v2 = body_json(&get_as(&api, &admin, &g("/openapi/v2")));
+    assert_eq!(
+        v2["paths"]["/.well-known/openid-configuration/"],
+        json!({
+            "get": {
+                "description": "get service account issuer OpenID configuration, also known as the 'OIDC discovery doc'",
+                "operationId": "getServiceAccountIssuerOpenIDConfiguration",
+                "produces": ["application/json"],
+                "responses": {
+                    "200": { "description": "OK", "schema": { "type": "string" } },
+                    "401": { "description": "Unauthorized" }
+                },
+                "schemes": ["https"],
+                "tags": ["WellKnown"]
+            }
+        })
+    );
+    assert_eq!(
+        v2["paths"]["/openid/v1/jwks/"],
+        json!({
+            "get": {
+                "description": "get service account issuer OpenID JSON Web Key Set (contains public token verification keys)",
+                "operationId": "getServiceAccountIssuerOpenIDKeyset",
+                "produces": ["application/jwk-set+json"],
+                "responses": {
+                    "200": { "description": "OK", "schema": { "type": "string" } },
+                    "401": { "description": "Unauthorized" }
+                },
+                "schemes": ["https"],
+                "tags": ["openid"]
+            }
+        })
+    );
+    assert_eq!(
+        get_as(
+            &api,
+            &admin,
+            &Get {
+                target: "/openapi/v2",
+                accept: MIME_V2_PB,
+                inm: "",
+                ae: "",
+            }
+        )
+        .code,
+        200
+    );
+
+    let v3_idx = body_json(&get_as(&api, &admin, &g("/openapi/v3")));
+    let wk_url = v3_idx["paths"][".well-known/openid-configuration"]["serverRelativeURL"]
+        .as_str()
+        .expect(".well-known/openid-configuration in /openapi/v3");
+    assert!(
+        wk_url.starts_with("/openapi/v3/.well-known/openid-configuration?hash="),
+        "{wk_url}"
+    );
+    let jwks_url = v3_idx["paths"]["openid/v1/jwks"]["serverRelativeURL"]
+        .as_str()
+        .expect("openid/v1/jwks in /openapi/v3");
+    assert!(
+        jwks_url.starts_with("/openapi/v3/openid/v1/jwks?hash="),
+        "{jwks_url}"
+    );
+
+    let wk_doc = body_json(&get_as(&api, &admin, &g(wk_url)));
+    assert_eq!(wk_doc["openapi"], "3.0.0");
+    assert!(wk_doc["components"].get("schemas").is_none());
+    assert_eq!(
+        wk_doc["paths"]["/.well-known/openid-configuration/"],
+        json!({
+            "get": {
+                "description": "get service account issuer OpenID configuration, also known as the 'OIDC discovery doc'",
+                "operationId": "getServiceAccountIssuerOpenIDConfiguration",
+                "responses": {
+                    "200": {
+                        "content": { "application/json": { "schema": { "type": "string" } } },
+                        "description": "OK"
+                    },
+                    "401": { "description": "Unauthorized" }
+                },
+                "tags": ["WellKnown"]
+            }
+        })
+    );
+    let jwks_doc = body_json(&get_as(&api, &admin, &g(jwks_url)));
+    assert_eq!(jwks_doc["openapi"], "3.0.0");
+    assert!(jwks_doc["components"].get("schemas").is_none());
+    assert_eq!(
+        jwks_doc["paths"]["/openid/v1/jwks/"],
+        json!({
+            "get": {
+                "description": "get service account issuer OpenID JSON Web Key Set (contains public token verification keys)",
+                "operationId": "getServiceAccountIssuerOpenIDKeyset",
+                "responses": {
+                    "200": {
+                        "content": { "application/jwk-set+json": { "schema": { "type": "string" } } },
+                        "description": "OK"
+                    },
+                    "401": { "description": "Unauthorized" }
+                },
+                "tags": ["openid"]
+            }
+        })
+    );
+    // Both v3 OIDC group documents encode cleanly as gnostic v3 protobuf too.
+    for v3_path in [
+        "/openapi/v3/.well-known/openid-configuration",
+        "/openapi/v3/openid/v1/jwks",
+    ] {
+        let pb = get_as(
+            &api,
+            &admin,
+            &Get {
+                target: v3_path,
+                accept: V3_PB,
+                inm: "",
+                ae: "",
+            },
+        );
+        assert_eq!(pb.code, 200, "v3 protobuf {v3_path}");
+    }
+
+    // Without OIDC discovery installed (bare pipeline or non-URL issuer),
+    // OpenAPI v2 and v3 omit both OIDC operations.
+    let bare_v2 = body_json(&get_as(&bare, &admin, &g("/openapi/v2")));
+    assert!(
+        bare_v2["paths"]
+            .get("/.well-known/openid-configuration/")
+            .is_none()
+    );
+    assert!(bare_v2["paths"].get("/openid/v1/jwks/").is_none());
+    let bare_v3 = body_json(&get_as(&bare, &admin, &g("/openapi/v3")));
+    assert!(
+        bare_v3["paths"]
+            .get(".well-known/openid-configuration")
+            .is_none()
+    );
+    assert!(bare_v3["paths"].get("openid/v1/jwks").is_none());
+    assert_eq!(
+        get_as(&bare, &admin, &g("/openapi/v3/openid/v1/jwks")).code,
+        404
+    );
+}
+
 // ---------------------------------------------------------------------------
 // HTTP end-to-end (headers survive hyper)
 // ---------------------------------------------------------------------------
