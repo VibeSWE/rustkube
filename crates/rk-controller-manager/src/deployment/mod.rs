@@ -330,33 +330,32 @@ where
         Ok(out)
     }
 
-    async fn set_deployment_revision(
-        &self,
-        d: &mut DObj,
-        rev: &str,
-    ) -> Result<(), ControllerError> {
-        if d.metadata.annotation(REVISION_ANNOTATION) == Some(rev) {
-            return Ok(());
+    /// Upstream `deploymentutil.SetDeploymentRevision`
+    /// (`pkg/controller/deployment/util/deployment_util.go:172-184`): updates
+    /// `deployment.kubernetes.io/revision` in-memory and returns whether it
+    /// changed. Callers persist it via `UpdateStatus` (per
+    /// `pkg/controller/deployment/sync.go:171-188,289-298` and
+    /// `pkg/registry/apps/deployment/strategy.go:170-177`) so
+    /// `metadata.generation` is not bumped.
+    fn set_deployment_revision(d: &mut Deployment, rev: &str) -> bool {
+        if d.metadata
+            .annotation(REVISION_ANNOTATION)
+            .unwrap_or_default()
+            == rev
+        {
+            return false;
         }
-        let mut copy = d.clone();
-        copy.metadata
+        d.metadata
             .annotations
             .get_or_insert_with(BTreeMap::new)
             .insert(REVISION_ANNOTATION.to_owned(), rev.to_owned());
-        let mut updated: DObj = self
-            .ctx
-            .sink
-            .update_typed(&self.ctx.request, &copy, &UpdateOptions::default())
-            .await?;
-        // Main-resource updates never change status; keep our in-flight status.
-        updated.status = d.status.clone();
-        *d = updated;
-        Ok(())
+        true
     }
 
-    /// Existing-new-RS branch of upstream `getNewReplicaSet`: syncs
-    /// revision/replica annotations and `minReadySeconds`, then the
-    /// Deployment's revision and `FoundNewReplicaSet` condition.
+    /// Existing-new-RS branch of upstream `getNewReplicaSet`
+    /// (`pkg/controller/deployment/sync.go:159-190`): syncs revision/replica
+    /// annotations and `minReadySeconds`, then persists the Deployment's
+    /// revision annotation and `FoundNewReplicaSet` condition via `/status`.
     async fn sync_existing_new_rs(
         &self,
         d: &mut DObj,
@@ -374,7 +373,7 @@ where
             .annotation(REVISION_ANNOTATION)
             .unwrap_or_default()
             .to_owned();
-        self.set_deployment_revision(d, &rev).await?;
+        let mut needs_update = Self::set_deployment_revision(d, &rev);
         if progress_deadline(d).is_some() && get_condition(&d.status, cond::PROGRESSING).is_none() {
             let msg = format!("Found new replica set {:?}", copy.metadata.name);
             let now = self.ctx.now();
@@ -382,6 +381,9 @@ where
                 &mut d.status,
                 new_condition(cond::PROGRESSING, "True", reason::FOUND_NEW_RS, msg, now),
             );
+            needs_update = true;
+        }
+        if needs_update {
             *d = self.update_status(d).await?;
         }
         Ok(copy)
@@ -476,14 +478,16 @@ where
                 ),
             );
         }
-        self.set_deployment_revision(d, &new_revision.to_string())
-            .await?;
+        let mut needs_update = Self::set_deployment_revision(d, &new_revision.to_string());
         if !already_exists && progress_deadline(d).is_some() {
             let msg = format!("Created new replica set {:?}", created.metadata.name);
             set_condition(
                 &mut d.status,
                 new_condition(cond::PROGRESSING, "True", reason::NEW_RS, msg, now),
             );
+            needs_update = true;
+        }
+        if needs_update {
             *d = self.update_status(d).await?;
         }
         Ok(Some(created))

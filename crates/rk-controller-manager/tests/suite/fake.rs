@@ -92,6 +92,25 @@ macro_rules! obj_impl {
             obj_impl!(@status $t, $($mode)?);
         }
     };
+    (@status $t:ty, deployment) => {
+        fn take_status(&mut self, from: &dyn Obj) {
+            if let Some(o) = from.as_any().downcast_ref::<Self>() {
+                self.0.status = o.0.status.clone();
+            }
+        }
+        fn spec_eq(&self, other: &dyn Obj) -> bool {
+            other.as_any().downcast_ref::<Self>().is_some_and(|o| {
+                o.0.spec == self.0.spec
+                    && o.0.metadata.annotations.as_ref().filter(|a| !a.is_empty())
+                        == self
+                            .0
+                            .metadata
+                            .annotations
+                            .as_ref()
+                            .filter(|a| !a.is_empty())
+            })
+        }
+    };
     (@status $t:ty, status) => {
         fn take_status(&mut self, from: &dyn Obj) {
             if let Some(o) = from.as_any().downcast_ref::<Self>() {
@@ -118,7 +137,7 @@ macro_rules! obj_impl {
 
 obj_impl!(Pod, status);
 obj_impl!(ReplicaSet, status);
-obj_impl!(Deployment, status);
+obj_impl!(Deployment, deployment);
 obj_impl!(Service, status);
 obj_impl!(Node, status);
 obj_impl!(Namespace, status);
@@ -2112,9 +2131,33 @@ impl FakeServer {
                 incoming
             }
             Some(Subresource::Status) => {
-                let mut m = old.clone_box();
-                m.take_status(incoming.as_ref());
-                m
+                // Match upstream `deploymentStatusStrategy.PrepareForUpdate`
+                // (`pkg/registry/apps/deployment/strategy.go:159-177`):
+                // `/status` keeps the stored `spec` and `metadata.labels` (plus
+                // immutable server-owned metadata without bumping `generation`),
+                // while accepting status and metadata changes such as
+                // `metadata.annotations` and `metadata.finalizers`.
+                if let (Some(dst), Some(src)) = (
+                    incoming.as_any_mut().downcast_mut::<Kube<Deployment>>(),
+                    old.as_any().downcast_ref::<Kube<Deployment>>(),
+                ) {
+                    dst.0.spec.clone_from(&src.0.spec);
+                    dst.0.metadata.labels.clone_from(&src.0.metadata.labels);
+                    dst.0.metadata.uid.clone_from(&src.0.metadata.uid);
+                    dst.0
+                        .metadata
+                        .namespace
+                        .clone_from(&src.0.metadata.namespace);
+                    dst.0.metadata.name.clone_from(&src.0.metadata.name);
+                    dst.0.metadata.creation_timestamp = src.0.metadata.creation_timestamp;
+                    dst.0.metadata.deletion_timestamp = src.0.metadata.deletion_timestamp;
+                    dst.0.metadata.generation = src.0.metadata.generation;
+                    incoming
+                } else {
+                    let mut m = old.clone_box();
+                    m.take_status(incoming.as_ref());
+                    m
+                }
             }
             Some(Subresource::Custom(s)) if s == "approval" => {
                 let mut m = old.clone_box();

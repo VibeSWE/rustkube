@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rk_client_api::{GetOptions, Identity, NamespaceScope, RequestContext, RkClient};
+use rk_client_api::{
+    GetOptions, Identity, NamespaceScope, RequestContext, RkClient, USER_AGENT_KUBELET,
+};
 use rk_informer::{InformerConfig, InformerEvent, SharedIndexInformer, ShutdownController};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -155,7 +157,8 @@ impl<E: KubeletEnv> Kubelet<E> {
     pub fn new(deps: Deps<E>, config: KubeletConfig) -> Result<Self> {
         let ctx = RequestContext::new(
             Identity::node(&config.node_name).map_err(|e| Error::api("node identity", e))?,
-        );
+        )
+        .with_user_agent(USER_AGENT_KUBELET);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (probe_tx, probe_rx) = mpsc::channel(PROBE_QUEUE);
         let mut icfg = InformerConfig::new()

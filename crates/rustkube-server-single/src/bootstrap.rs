@@ -28,7 +28,8 @@ use rk_authz::{RbacObjectCache, SnapshotStore, bootstrap as rbac_bootstrap};
 use rk_client_api::{
     ClientError, ContentFormat, CreateOptions, DeleteOptions, DeleteResult, EncodedBody,
     GetOptions, GroupVersionKind, GroupVersionResource, ListOptions, NODE_USER_PREFIX,
-    NamespaceScope, Preconditions, RequestContext, ResourceObject, RkClient, UpdateOptions,
+    NamespaceScope, Preconditions, RequestContext, ResourceObject, RkClient,
+    USER_AGENT_KUBE_APISERVER, USER_AGENT_KUBE_CONTROLLER_MANAGER, UpdateOptions,
 };
 use rk_informer::ShutdownSignal;
 use rk_raft_store::RaftStore;
@@ -817,7 +818,7 @@ pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C>(
 ) where
     C: RkClient + Send + Sync + 'static,
 {
-    let ctx = RequestContext::new(bootstrap_identity());
+    let ctx = RequestContext::new(bootstrap_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
     let desired = kubernetes_endpoint_slice(pending.endpoint_ip, pending.apiserver_port);
     let mut backoff = SLICE_RECONCILE_RETRY_INITIAL;
     let mut watch: Option<<RaftStore as rk_store_api::KvStore>::Watch> = None;
@@ -1381,7 +1382,7 @@ pub(crate) async fn bootstrap_cluster_with_outcome<C>(
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let ctx = RequestContext::new(bootstrap_identity());
+    let ctx = RequestContext::new(bootstrap_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
     let needs_full_bootstrap = plan == BootstrapPlan::Full;
     let endpoint_ip = config.kubernetes_endpoint_ip();
     let slice_pending = Arc::new(AtomicBool::new(false));
@@ -1415,9 +1416,17 @@ where
     // Wave 2: default ServiceAccounts, `kubernetes` Service, and (on first boot /
     // interrupted recovery / upgrade) ClusterRoles & Roles.
     let mut wave2 = JoinSet::new();
+    // Upstream creates `default` ServiceAccounts only through the ServiceAccount
+    // controller (`pkg/controller/serviceaccount/serviceaccounts_controller.go:223`),
+    // never from `kube-apiserver` bootstrap. Keep `bootstrap_identity()` so the
+    // startup `BootstrapPhaseAuthorizer` authorises Wave 2 without widening RBAC,
+    // while stamping `USER_AGENT_KUBE_CONTROLLER_MANAGER` so first-boot and
+    // controller-recreated default ServiceAccounts have identical ownership.
+    let sa_ctx = RequestContext::new(bootstrap_identity())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     for ns_name in BOOTSTRAP_NAMESPACES {
         let c = client.clone();
-        let ctx = ctx.clone();
+        let ctx = sa_ctx.clone();
         let automount = config.automount_default_sa_token;
         wave2.spawn(async move {
             let sa = default_service_account(ns_name, automount);
@@ -1591,7 +1600,8 @@ pub async fn refresh_rbac_snapshot<C: RkClient>(
     client: &C,
     snapshot_store: &SnapshotStore,
 ) -> Result<RbacObjectCache, ServerError> {
-    let ctx = RequestContext::new(rbac_syncer_identity());
+    let ctx =
+        RequestContext::new(rbac_syncer_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
     refresh_rbac_snapshot_with_ctx(client, &ctx, snapshot_store).await
 }
 

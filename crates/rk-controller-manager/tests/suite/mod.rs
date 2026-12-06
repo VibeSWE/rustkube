@@ -525,6 +525,149 @@ async fn deployment_recreate_rollback_and_history_limit() {
     stop(h).await;
 }
 
+/// Regression test for PA-1 / WV7 / DL5 / CD5: the Deployment controller
+/// persists `deployment.kubernetes.io/revision` through `/status` (matching
+/// upstream `pkg/controller/deployment/sync.go:171-188,289-298`), so a fresh
+/// Deployment stays at `generation = 1` / `observedGeneration = 1` and each
+/// rollout advances generation by 1 (`1 -> 2 -> 3`, never `2 -> 4 -> 6`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deployment_revision_via_status_preserves_generation_parity() {
+    assert!(
+        ControllerManagerConfig::default()
+            .request
+            .user_agent
+            .starts_with("kube-controller-manager/"),
+        "default ControllerManagerConfig must set kube-controller-manager User-Agent"
+    );
+    let server = FakeServer::new();
+    make_ns(&server, "gen").await;
+    let h = start(
+        &server,
+        base_config(&[ControllerName::Deployment, ControllerName::ReplicaSet]),
+    )
+    .await;
+
+    let mut d = Deployment {
+        metadata: meta("gen", "web"),
+        ..Deployment::default()
+    };
+    d.spec.replicas = Some(2);
+    d.spec.selector = selector("web");
+    d.spec.template = template("web", "v1");
+    server.create_obj(d).await;
+    eventually(&server, "gen", "initial rollout", || {
+        deployment_done(&server, "gen", "web", 2, "v1")
+    })
+    .await;
+    let d1 = server.get::<Deployment>("gen", "web").unwrap();
+    assert_eq!(d1.metadata.generation, 1);
+    assert_eq!(d1.status.observed_generation, 1);
+    assert_eq!(d1.metadata.annotation(REVISION_ANNOTATION), Some("1"));
+
+    // Template change -> generation 2 (not 4).
+    let mut upd = d1.clone();
+    upd.spec.template = template("web", "v2");
+    server.update_obj(upd).await.unwrap();
+    eventually(&server, "gen", "v2 rollout", || {
+        deployment_done(&server, "gen", "web", 2, "v2")
+    })
+    .await;
+    let d2 = server.get::<Deployment>("gen", "web").unwrap();
+    assert_eq!(d2.metadata.generation, 2);
+    assert_eq!(d2.status.observed_generation, 2);
+    assert_eq!(d2.metadata.annotation(REVISION_ANNOTATION), Some("2"));
+
+    // Template back to v1 (exercises existing-new-RS branch) -> generation 3 (not 6).
+    let mut upd2 = d2.clone();
+    upd2.spec.template = template("web", "v1");
+    server.update_obj(upd2).await.unwrap();
+    eventually(&server, "gen", "back to v1", || {
+        deployment_done(&server, "gen", "web", 2, "v1")
+    })
+    .await;
+    let d3 = server.get::<Deployment>("gen", "web").unwrap();
+    assert_eq!(d3.metadata.generation, 3);
+    assert_eq!(d3.status.observed_generation, 3);
+    assert_eq!(d3.metadata.annotation(REVISION_ANNOTATION), Some("3"));
+
+    stop(h).await;
+}
+
+/// Regression test mirroring upstream `deploymentStatusStrategy.PrepareForUpdate`
+/// (`pkg/registry/apps/deployment/strategy.go:159-177`): a `/status` update
+/// keeps stored `spec`, `metadata.labels`, and `metadata.generation` while
+/// accepting `status` and metadata changes such as `finalizers` and `annotations`.
+#[tokio::test]
+async fn deployment_status_update_preserves_spec_labels_and_accepts_finalizers_and_annotations() {
+    let server = FakeServer::new();
+    make_ns(&server, "st").await;
+
+    let mut d = Deployment {
+        metadata: meta("st", "web"),
+        ..Deployment::default()
+    };
+    d.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert("app".to_owned(), "web".to_owned());
+    d.metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert("existing".to_owned(), "keep".to_owned());
+    d.metadata.finalizers = vec!["example.com/keep".to_owned()];
+    d.spec.replicas = Some(1);
+    d.spec.selector = selector("web");
+    d.spec.template = template("web", "v1");
+    server.create_obj(d).await;
+
+    let mut upd = server.get::<Deployment>("st", "web").unwrap();
+    upd.spec.replicas = Some(9);
+    upd.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert("app".to_owned(), "mutated".to_owned());
+    upd.metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(REVISION_ANNOTATION.to_owned(), "1".to_owned());
+    upd.metadata.finalizers.push("example.com/added".to_owned());
+    upd.status.observed_generation = 1;
+    upd.status.replicas = 1;
+
+    let stored = server.update_status_now(upd);
+    assert_eq!(
+        stored.spec.replicas,
+        Some(1),
+        "status update must keep spec"
+    );
+    assert_eq!(
+        stored
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("app"))
+            .map(String::as_str),
+        Some("web"),
+        "status update must keep labels"
+    );
+    assert_eq!(
+        stored.metadata.generation, 1,
+        "status update must not bump generation"
+    );
+    assert_eq!(stored.status.observed_generation, 1);
+    assert_eq!(stored.status.replicas, 1);
+    assert_eq!(stored.metadata.annotation(REVISION_ANNOTATION), Some("1"));
+    assert_eq!(stored.metadata.annotation("existing"), Some("keep"));
+    assert_eq!(
+        stored.metadata.finalizers,
+        vec![
+            "example.com/keep".to_owned(),
+            "example.com/added".to_owned()
+        ],
+        "status update must accept finalizer changes"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replicaset_expectations_adoption_and_scaling() {
     let server = FakeServer::new();

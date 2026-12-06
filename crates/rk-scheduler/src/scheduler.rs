@@ -55,7 +55,7 @@ use rk_api_core::core_v1::Pod;
 use rk_api_meta::Status;
 use rk_client_api::{
     ClientError, CreateOptions, GetOptions, NamespaceScope, ObjectRef, PatchBody, PatchOptions,
-    RequestContext, ResourceObject, RkClient, Subresource,
+    RequestContext, ResourceObject, RkClient, Subresource, USER_AGENT_KUBE_SCHEDULER,
 };
 use rk_informer::{
     EventSubscription, InformerConfig, InformerError, InformerEvent, Lister, OverflowPolicy,
@@ -1854,7 +1854,8 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         options.validate()?;
         Ok(Self {
             client,
-            ctx: RequestContext::new(rk_client_api::Identity::kube_scheduler()),
+            ctx: RequestContext::new(rk_client_api::Identity::kube_scheduler())
+                .with_user_agent(USER_AGENT_KUBE_SCHEDULER),
             options,
             observer: None,
         })
