@@ -243,6 +243,9 @@ async fn reclaim_node_disk<E: KubeletEnv>(
     // 2. Reclaim unused cached images (upstream `DeleteUnusedImages`).
     let in_use = active_image_refs(sh, active);
     let _gc = sh.deps.images.reclaim_unused(&in_use).await.is_err();
+    // 3. Reclaim runtime-side rootfs cache artifacts (ComposeFS EROFS images
+    //    and blobs) no longer referenced by any live container.
+    let _cfs_gc = sh.deps.runtime.reclaim_rootfs_cache().await.is_err();
     true
 }
 
@@ -937,32 +940,46 @@ impl Drop for SweepPending<'_> {
 /// UID claimed by a sibling, and then overwrite the `pending = true` that
 /// sibling set when that UID's teardown failed. A UID still claimed by
 /// someone else (never expected while serialised) is left `pending` too.
-/// Retains active allocations/userns ranges and retries previously failed
-/// per-UID releases that are no longer owned by any known pod, live worker,
-/// or active teardown candidate. Returns `true` when every release persisted.
-fn retry_pending_releases<E: KubeletEnv>(
-    sh: &Shared<E>,
-    keep: &HashSet<String>,
-    pending_releases: &Mutex<HashSet<String>>,
-) -> bool {
-    let mut ok = sh.alloc.retain(keep).is_ok();
-    sh.userns.retain(keep);
-    let retry_uids: Vec<String> = lock(pending_releases)
-        .iter()
-        .filter(|u| !keep.contains(*u))
-        .cloned()
+async fn collect_orphan_inventory<E: KubeletEnv>(
+    sh: &Arc<Shared<E>>,
+) -> Result<(BTreeMap<String, Option<(String, String)>>, bool)> {
+    let mut inventory_incomplete = false;
+    let sandboxes = sh.deps.runtime.list_sandboxes().await?;
+    let mut candidates: BTreeMap<String, Option<(String, String)>> = sandboxes
+        .into_iter()
+        .map(|s| (s.pod_uid, Some((s.namespace, s.name))))
         .collect();
-    for uid in retry_uids {
-        let alloc_ok = sh.alloc.remove_pod(&uid).is_ok();
-        let userns_ok = sh.userns.release(&uid).is_ok();
-        let ev_ok = sh.eviction_ckpt.release(&uid).is_ok();
-        if alloc_ok && userns_ok && ev_ok {
-            lock(pending_releases).remove(&uid);
-        } else {
-            ok = false;
+    // Runtime leftovers without a sandbox record (a leaked overlay rootfs
+    // whose `pod-uid` marker outlived the sandbox and the volumes). An
+    // unreadable inventory is surfaced as pending (retried), never treated
+    // as "nothing leaked".
+    // An unreadable marker never hides the readable orphans: they are all
+    // released by this pass while the sweep stays pending for the rest.
+    match sh.deps.runtime.list_leaked_pod_uids().await {
+        Ok(inv) => {
+            if inv.unreadable_markers > 0 {
+                inventory_incomplete = true;
+            }
+            for uid in inv.pod_uids {
+                candidates.entry(uid).or_insert(None);
+            }
         }
+        Err(_) => inventory_incomplete = true,
     }
-    ok
+    let vols = Arc::clone(&sh.deps.volumes);
+    let vol_pods = tokio::task::spawn_blocking(move || vols.list_pods())
+        .await
+        .map_err(|e| err(ErrorKind::Volume, e.to_string()))
+        .and_then(|r| r);
+    match vol_pods {
+        Ok(uids) => {
+            for uid in uids {
+                candidates.entry(uid).or_insert(None);
+            }
+        }
+        Err(_) => inventory_incomplete = true,
+    }
+    Ok((candidates, inventory_incomplete))
 }
 
 async fn sweep_orphans<E: KubeletEnv>(
@@ -981,49 +998,14 @@ async fn sweep_orphans<E: KubeletEnv>(
         .wait_for_sync()
         .await
         .map_err(|e| err(ErrorKind::Api, format!("pod informer sync: {e}")))?;
-    let mut incomplete = false;
     // 1. Inventories first.
-    let sandboxes = match sh.deps.runtime.list_sandboxes().await {
-        Ok(s) => s,
+    let (mut candidates, inventory_incomplete) = match collect_orphan_inventory(sh).await {
+        Ok(v) => v,
         Err(e) => {
             pending.store(true, Ordering::Release);
             return Err(e);
         }
     };
-    let mut candidates: BTreeMap<String, Option<(String, String)>> = sandboxes
-        .into_iter()
-        .map(|s| (s.pod_uid, Some((s.namespace, s.name))))
-        .collect();
-    // Runtime leftovers without a sandbox record (a leaked overlay rootfs
-    // whose `pod-uid` marker outlived the sandbox and the volumes). An
-    // unreadable inventory is surfaced as pending (retried), never treated
-    // as "nothing leaked".
-    // An unreadable marker never hides the readable orphans: they are all
-    // released by this pass while the sweep stays pending for the rest.
-    match sh.deps.runtime.list_leaked_pod_uids().await {
-        Ok(inv) => {
-            if inv.unreadable_markers > 0 {
-                incomplete = true;
-            }
-            for uid in inv.pod_uids {
-                candidates.entry(uid).or_insert(None);
-            }
-        }
-        Err(_) => incomplete = true,
-    }
-    let vols = Arc::clone(&sh.deps.volumes);
-    let vol_pods = tokio::task::spawn_blocking(move || vols.list_pods())
-        .await
-        .map_err(|e| err(ErrorKind::Volume, e.to_string()))
-        .and_then(|r| r);
-    match vol_pods {
-        Ok(uids) => {
-            for uid in uids {
-                candidates.entry(uid).or_insert(None);
-            }
-        }
-        Err(_) => incomplete = true,
-    }
     // 2. Then what the API (cache) knows.
     let known: HashSet<String> = informer
         .lister()
@@ -1032,18 +1014,24 @@ async fn sweep_orphans<E: KubeletEnv>(
         .map(|p| p.metadata.uid.clone())
         .collect();
     candidates.retain(|u, _| !known.contains(u));
-    // Upstream `RemoveOrphanedPods` / `CleanupOrphanedPodUsernsAllocations`:
-    // checkpointed allocations and ID ranges of pods that no longer exist
-    // are released. A pod with a live worker, or with leftovers still to be
-    // torn down below, keeps its range until that teardown finished.
-    {
-        let mut keep = known.clone();
-        keep.extend(sh.registry.stages().into_keys());
-        keep.extend(candidates.keys().cloned());
-        if !retry_pending_releases(sh, &keep, pending_releases) {
-            incomplete = true;
+    // Never bulk-prune `userns` or `alloc` against a stale worker snapshot,
+    // and never release checkpointed user-ID ranges while volume or rootfs
+    // inventory is incomplete. Only when the full node inventory succeeded,
+    // queue individual checkpoint-only UIDs for per-UID reap claim +
+    // confirmed teardown + release below.
+    let mut checkpoint_only: HashSet<String> = HashSet::new();
+    if !inventory_incomplete {
+        let mut stale_ckpts: Vec<String> = sh.userns.uids();
+        stale_ckpts.extend(sh.alloc.uids());
+        stale_ckpts.extend(lock(pending_releases).iter().cloned());
+        for uid in stale_ckpts {
+            if !known.contains(&uid) && !candidates.contains_key(&uid) {
+                checkpoint_only.insert(uid.clone());
+                candidates.insert(uid, None);
+            }
         }
     }
+    let mut incomplete = inventory_incomplete;
     let mut cleaned = 0usize;
     let mut released_any = false;
     for (uid, named) in &candidates {
@@ -1057,20 +1045,38 @@ async fn sweep_orphans<E: KubeletEnv>(
         };
         let res = cleanup_orphan(sh, uid, Arc::clone(&claim)).await;
         if res.is_ok() {
-            // Confirmed teardown: release the orphan's allocation and user-ID
-            // range WHILE still holding the reap claim, so no new worker for
-            // this UID can race the release. Failed releases stay pending.
-            let alloc_ok = sh.alloc.remove_pod(uid).is_ok();
-            let userns_ok = sh.userns.release(uid).is_ok();
-            let ev_ok = sh.eviction_ckpt.release(uid).is_ok();
-            drop(claim);
-            released_any = true;
-            if alloc_ok && userns_ok && ev_ok {
-                lock(pending_releases).remove(uid);
-                cleaned += 1;
-            } else {
-                lock(pending_releases).insert(uid.clone());
+            if inventory_incomplete {
+                // Volume or rootfs inventory was incomplete: the readable
+                // leftovers for `uid` were torn down, but NEVER release
+                // user-ID ranges or allocations until a complete inventory
+                // confirms no hidden leftovers remain for this pod.
+                if sh.userns.get(uid).is_some() || sh.alloc.allocated(uid).is_some() {
+                    lock(pending_releases).insert(uid.clone());
+                }
+                drop(claim);
+                released_any = true;
+                if !checkpoint_only.contains(uid) {
+                    cleaned += 1;
+                }
                 incomplete = true;
+            } else {
+                // Confirmed teardown with complete inventory: release the
+                // orphan's allocation and user-ID range WHILE still holding
+                // the reap claim, so no concurrent worker can race the release.
+                let alloc_ok = sh.alloc.remove_pod(uid).is_ok();
+                let userns_ok = sh.userns.release(uid).is_ok();
+                let ev_ok = sh.eviction_ckpt.release(uid).is_ok();
+                drop(claim);
+                released_any = true;
+                if alloc_ok && userns_ok && ev_ok {
+                    lock(pending_releases).remove(uid);
+                    if !checkpoint_only.contains(uid) {
+                        cleaned += 1;
+                    }
+                } else {
+                    lock(pending_releases).insert(uid.clone());
+                    incomplete = true;
+                }
             }
         } else {
             drop(claim);

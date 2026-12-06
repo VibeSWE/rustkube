@@ -191,6 +191,17 @@ impl UserNsManager {
             .len()
     }
 
+    /// Snapshot of pod UIDs that currently hold an allocated range.
+    #[must_use]
+    pub fn uids(&self) -> Vec<String> {
+        self.used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Heap bytes held for the allocated ranges (pod UIDs plus map
     /// entries); see [`crate::allocation::AllocationManager::heap_bytes`].
     #[must_use]

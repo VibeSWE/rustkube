@@ -266,6 +266,11 @@ pub fn launch_spec(
         argv: spec.argv.iter().map(OsString::from).collect(),
         userns: None,
         pid_target: spec.pid_target.is_some() && full,
+        seccomp_runtime_default: full
+            && matches!(
+                spec.seccomp_profile,
+                crate::api::SeccompProfile::RuntimeDefault
+            ),
     }
 }
 

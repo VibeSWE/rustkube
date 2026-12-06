@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use crate::config::defaults;
 use crate::downward::{PodRuntimeFacts, expand, field_ref_value, resource_field_value};
 use crate::error::{ErrorKind, Result, err};
-use crate::runtime::{ImageRef, ResourceLimits, SecurityConfig};
+use crate::runtime::{ImageRef, ResourceLimits, SeccompProfile, SecurityConfig};
 use crate::volumes::VolumeSources;
 
 #[derive(Clone, Copy, Debug)]
@@ -721,6 +721,7 @@ pub fn security_config(
             }
         }
     }
+    let seccomp_profile = resolve_seccomp_profile(&c.name, psc, csc)?;
     Ok(SecurityConfig {
         uid,
         gid,
@@ -731,7 +732,51 @@ pub fn security_config(
         no_new_privs: !privileged && csc.and_then(|s| s.allow_privilege_escalation) == Some(false),
         privileged,
         capabilities: caps,
+        seccomp_profile,
     })
+}
+
+fn resolve_seccomp_profile(
+    container_name: &str,
+    psc: Option<&v1::PodSecurityContext>,
+    csc: Option<&v1::SecurityContext>,
+) -> Result<SeccompProfile> {
+    let effective = csc
+        .and_then(|s| s.seccomp_profile.as_deref())
+        .or_else(|| psc.and_then(|s| s.seccomp_profile.as_deref()));
+    let Some(sp) = effective else {
+        return Ok(SeccompProfile::Unconfined);
+    };
+    match sp.type_.as_str() {
+        "Unconfined" => Ok(SeccompProfile::Unconfined),
+        "RuntimeDefault" => Ok(SeccompProfile::RuntimeDefault),
+        "Localhost" => {
+            let Some(path) = sp.localhost_profile.as_deref().filter(|p| !p.is_empty()) else {
+                return Err(err(
+                    ErrorKind::Config,
+                    format!(
+                        "container {container_name:?}: seccompProfile.type Localhost requires non-empty localhostProfile"
+                    ),
+                ));
+            };
+            if path.starts_with('/')
+                || path.contains('\0')
+                || path.split('/').any(|seg| seg == "..")
+            {
+                return Err(err(
+                    ErrorKind::Config,
+                    format!(
+                        "container {container_name:?}: invalid seccompProfile.localhostProfile {path:?}"
+                    ),
+                ));
+            }
+            Ok(SeccompProfile::Localhost(path.to_owned()))
+        }
+        other => Err(err(
+            ErrorKind::Config,
+            format!("container {container_name:?}: unsupported seccompProfile.type {other:?}"),
+        )),
+    }
 }
 
 /// Minimum cgroup v1-scale CPU shares (upstream `cm.MinShares`).
@@ -1273,5 +1318,67 @@ mod tests {
             rk_api_meta::Quantity::parse("99999999999999999999").unwrap(),
         )]));
         assert!(resource_limits(&c).is_err());
+    }
+
+    #[test]
+    fn security_config_propagates_explicit_and_inherited_seccomp_for_ephemeral_containers() {
+        let img = ImageRef::default();
+        let mut pod = v1::Pod::default();
+        pod.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+            seccomp_profile: Some(Box::new(v1::SeccompProfile {
+                type_: "RuntimeDefault".to_owned(),
+                localhost_profile: None,
+            })),
+            ..v1::PodSecurityContext::default()
+        }));
+        // Ephemeral container without its own seccompProfile inherits pod RuntimeDefault.
+        let ec_inherit = v1::EphemeralContainer {
+            ephemeral_container_common: v1::EphemeralContainerCommon {
+                name: "dbg-inherit".to_owned(),
+                image: "busybox".to_owned(),
+                ..v1::EphemeralContainerCommon::default()
+            },
+            target_container_name: "app".to_owned(),
+        };
+        let as_ctr =
+            rk_api_core::validation::ephemeral_as_container(&ec_inherit.ephemeral_container_common);
+        let sec = security_config(&pod, &as_ctr, &img).unwrap();
+        assert_eq!(sec.seccomp_profile, SeccompProfile::RuntimeDefault);
+
+        // Explicit container Localhost overrides pod RuntimeDefault.
+        let ec_local = v1::EphemeralContainer {
+            ephemeral_container_common: v1::EphemeralContainerCommon {
+                name: "dbg-local".to_owned(),
+                image: "busybox".to_owned(),
+                security_context: Some(Box::new(v1::SecurityContext {
+                    seccomp_profile: Some(Box::new(v1::SeccompProfile {
+                        type_: "Localhost".to_owned(),
+                        localhost_profile: Some("profiles/audit.json".to_owned()),
+                    })),
+                    ..v1::SecurityContext::default()
+                })),
+                ..v1::EphemeralContainerCommon::default()
+            },
+            target_container_name: "app".to_owned(),
+        };
+        let as_ctr_local =
+            rk_api_core::validation::ephemeral_as_container(&ec_local.ephemeral_container_common);
+        let sec_local = security_config(&pod, &as_ctr_local, &img).unwrap();
+        assert_eq!(
+            sec_local.seccomp_profile,
+            SeccompProfile::Localhost("profiles/audit.json".to_owned())
+        );
+
+        // Traversal or empty localhostProfile fails closed.
+        let mut bad_ctr = as_ctr_local;
+        bad_ctr
+            .security_context
+            .as_deref_mut()
+            .unwrap()
+            .seccomp_profile = Some(Box::new(v1::SeccompProfile {
+            type_: "Localhost".to_owned(),
+            localhost_profile: Some("../escape.json".to_owned()),
+        }));
+        assert!(security_config(&pod, &bad_ctr, &img).is_err());
     }
 }

@@ -29,7 +29,7 @@
 //!   if the kernel or backing filesystem cannot mount it.
 //! * [`RootfsBackend::Overlay`]: uses standard multi-layer overlayfs directly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::CString;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -38,7 +38,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
+use rustix::fs::{FlockOperation, Mode, OFlags, StatVfsMountFlags};
 use rustix::mount::{
     FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, OpenTreeFlags, UnmountFlags,
 };
@@ -48,6 +48,9 @@ pub const ROOTFS_BACKEND_ENV: &str = "RK_ROOTFS_BACKEND";
 /// File inside `<state_dir>/containers/<id>/` recording which backend mounted
 /// the container rootfs (`composefs-erofs` or `overlay`).
 pub const ROOTFS_BACKEND_MARKER: &str = "rootfs-backend";
+/// File inside `<state_dir>/containers/<id>/` recording the SHA-256 hex of the
+/// ComposeFS EROFS image pinned by this container.
+pub const COMPOSEFS_IMAGE_MARKER: &str = "composefs-image";
 /// Backend label written when ComposeFS/EROFS is active.
 pub const BACKEND_LABEL_COMPOSEFS: &str = "composefs-erofs";
 /// Backend label written when standard overlayfs is active.
@@ -1225,9 +1228,90 @@ fn build_erofs_image(nodes: &[FsNode]) -> io::Result<Vec<u8>> {
     Ok(img)
 }
 
-/// Builds (or reuses) the ComposeFS/EROFS metadata image and populates the
-/// content-addressed object store `<state_dir>/objects` from `layers`
-/// (topmost first).
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn collect_object_hexes(nodes: &[FsNode]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for node in nodes {
+        for x in &node.xattrs {
+            if x.prefix_idx == EROFS_XATTR_INDEX_TRUSTED && x.suffix == b"overlay.redirect" {
+                if let Ok(s) = std::str::from_utf8(&x.value) {
+                    if let Some(hex) = s.rsplit('/').next().filter(|h| is_sha256_hex(h)) {
+                        out.insert(hex.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn store_blobs_manifest(
+    images_dir: &Path,
+    img_hex: &str,
+    objects: &BTreeSet<String>,
+) -> io::Result<()> {
+    let final_path = images_dir.join(format!("{img_hex}.blobs"));
+    if final_path.exists() {
+        return Ok(());
+    }
+    let mut body = String::with_capacity(objects.len() * 65);
+    for hex in objects {
+        body.push_str(hex);
+        body.push('\n');
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = images_dir.join(format!(".tmp-{}-{seq}.blobs", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut out = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        out.write_all(body.as_bytes())?;
+        out.set_permissions(std::fs::Permissions::from_mode(0o444))?;
+        drop(out);
+        if final_path.exists() {
+            std::fs::remove_file(&tmp_path).ok();
+        } else if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+            if !final_path.exists() {
+                return Err(e);
+            }
+            std::fs::remove_file(&tmp_path).ok();
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        std::fs::remove_file(&tmp_path).ok();
+    }
+    write_res
+}
+
+fn acquire_gc_lock(state_dir: &Path) -> io::Result<OwnedFd> {
+    std::fs::create_dir_all(state_dir)?;
+    let lock_path = state_dir.join(".composefs-gc.lock");
+    let fd = rustix::fs::open(
+        &lock_path,
+        OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(io::Error::from)?;
+    rustix::fs::flock(&fd, FlockOperation::LockExclusive).map_err(io::Error::from)?;
+    Ok(fd)
+}
+
+fn image_hex_of(image_path: &Path) -> Option<&str> {
+    image_path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(|n| n.strip_suffix(".erofs"))
+        .filter(|h| is_sha256_hex(h))
+}
+
+/// Builds (or reuses) the ComposeFS/EROFS metadata image, writes its companion
+/// `.blobs` manifest, and populates the content-addressed object store
+/// `<state_dir>/objects` from `layers` (topmost first).
 ///
 /// # Errors
 /// Returns an I/O error if a layer directory is unreadable or an object /
@@ -1237,8 +1321,169 @@ pub fn build_image_from_layers(state_dir: &Path, layers: &[PathBuf]) -> io::Resu
     let images_dir = state_dir.join("images");
     std::fs::create_dir_all(&objects_dir)?;
     let nodes = flatten_layers(layers, &objects_dir)?;
+    let objects = collect_object_hexes(&nodes);
     let bytes = build_erofs_image(&nodes)?;
-    store_erofs_image(&images_dir, &bytes)
+    let image_path = store_erofs_image(&images_dir, &bytes)?;
+    if let Some(hex) = image_hex_of(&image_path) {
+        store_blobs_manifest(&images_dir, hex, &objects)?;
+    }
+    Ok(image_path)
+}
+
+/// Scans `<state_dir>/containers/*` to collect live ComposeFS EROFS image
+/// digests; returns `(live_images, conservative)` where `conservative == true`
+/// means a live ComposeFS container lacks a readable `composefs-image` marker.
+fn scan_live_composefs_images(state_dir: &Path) -> io::Result<(HashSet<String>, bool)> {
+    let containers_dir = state_dir.join("containers");
+    let entries = match std::fs::read_dir(&containers_dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((HashSet::new(), false)),
+        Err(e) => return Err(e),
+    };
+    let mut live = HashSet::new();
+    let mut conservative = false;
+    for ent in entries {
+        let Ok(ent) = ent else {
+            conservative = true;
+            continue;
+        };
+        let cdir = ent.path();
+        if !cdir.is_dir() {
+            continue;
+        }
+        let marker = cdir.join(COMPOSEFS_IMAGE_MARKER);
+        match std::fs::read_to_string(&marker) {
+            Ok(text) => {
+                let hex = text.trim();
+                if is_sha256_hex(hex) {
+                    live.insert(hex.to_owned());
+                } else {
+                    conservative = true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let is_legacy_cfs = std::fs::read_to_string(cdir.join(ROOTFS_BACKEND_MARKER))
+                    .is_ok_and(|s| s.trim() == BACKEND_LABEL_COMPOSEFS)
+                    || is_mount_point(&cdir.join("erofs"));
+                if is_legacy_cfs {
+                    conservative = true;
+                }
+            }
+            Err(_) => {
+                conservative = true;
+            }
+        }
+    }
+    Ok((live, conservative))
+}
+
+fn collect_live_objects(
+    images_dir: &Path,
+    live_images: &HashSet<String>,
+) -> (HashSet<String>, bool) {
+    let mut live_objects = HashSet::new();
+    let mut objects_conservative = false;
+    for hex in live_images {
+        let blobs_path = images_dir.join(format!("{hex}.blobs"));
+        match std::fs::read_to_string(&blobs_path) {
+            Ok(text) => {
+                for line in text.lines() {
+                    let h = line.trim();
+                    if is_sha256_hex(h) {
+                        live_objects.insert(h.to_owned());
+                    }
+                }
+            }
+            Err(_) => {
+                objects_conservative = true;
+            }
+        }
+    }
+    (live_objects, objects_conservative)
+}
+
+fn sweep_unused_objects(objects_dir: &Path, live_objects: &HashSet<String>) -> usize {
+    let Ok(buckets) = std::fs::read_dir(objects_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for bucket in buckets.flatten() {
+        let bpath = bucket.path();
+        if !bpath.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&bpath) else {
+            continue;
+        };
+        let mut remaining = 0usize;
+        for f in files.flatten() {
+            let fpath = f.path();
+            let name = f.file_name();
+            let Some(name_str) = name.to_str() else {
+                remaining += 1;
+                continue;
+            };
+            if name_str.starts_with(".tmp-") || live_objects.contains(name_str) {
+                remaining += 1;
+                continue;
+            }
+            if std::fs::remove_file(&fpath).is_ok() {
+                removed += 1;
+            } else {
+                remaining += 1;
+            }
+        }
+        if remaining == 0 {
+            std::fs::remove_dir(&bpath).ok();
+        }
+    }
+    removed
+}
+
+/// Reclaims ComposeFS EROFS images, `.blobs` manifests, and content-addressed
+/// object files under `<state_dir>/{images,objects}` that are not referenced by
+/// any live container's `composefs-image` marker.
+///
+/// Serialized against concurrent [`mount_rootfs`] builds via an exclusive
+/// `flock` on `<state_dir>/.composefs-gc.lock`. Returns the number of files
+/// deleted.
+///
+/// # Errors
+/// Returns an I/O error if the GC lock or container state directory cannot be
+/// opened.
+pub fn gc_unused_artifacts(state_dir: &Path) -> io::Result<usize> {
+    let _lock = acquire_gc_lock(state_dir)?;
+    let (live_images, conservative) = scan_live_composefs_images(state_dir)?;
+    if conservative {
+        return Ok(0);
+    }
+    let images_dir = state_dir.join("images");
+    let (live_objects, objects_conservative) = collect_live_objects(&images_dir, &live_images);
+    let mut removed = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&images_dir) {
+        for ent in entries.flatten() {
+            let path = ent.path();
+            let Some(name) = ent.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with(".tmp-") {
+                continue;
+            }
+            let hex = name
+                .strip_suffix(".erofs")
+                .or_else(|| name.strip_suffix(".blobs"));
+            let Some(hex) = hex.filter(|h| is_sha256_hex(h)) else {
+                continue;
+            };
+            if !live_images.contains(hex) && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    if !objects_conservative {
+        removed += sweep_unused_objects(&state_dir.join("objects"), &live_objects);
+    }
+    Ok(removed)
 }
 
 // ============================================================================
@@ -1658,6 +1903,14 @@ fn prepare_upper_work(
     Ok((upper, work))
 }
 
+fn cleanup_failed_composefs_attempt(state_dir: &Path, container_dir: &Path, rollback: &[PathBuf]) {
+    rollback_mounts(rollback);
+    std::fs::remove_file(container_dir.join(COMPOSEFS_IMAGE_MARKER)).ok();
+    std::fs::remove_dir(container_dir.join("erofs")).ok();
+    std::fs::remove_dir(container_dir.join("objects-idmap")).ok();
+    gc_unused_artifacts(state_dir).ok();
+}
+
 /// Prepares a ComposeFS/EROFS container rootfs under `container_dir`.
 ///
 /// When `userns_pin` is `Some` (a `hostUsers: false` pod), the read-only EROFS
@@ -1683,23 +1936,36 @@ pub fn mount_rootfs(
 ) -> io::Result<ComposeFsOutcome> {
     let userns = userns_pin.map(open_userns_pin).transpose()?;
     let host_start = userns.as_ref().map(|u| u.host_start);
-    let image_path = build_image_from_layers(state_dir, layers)?;
-    let objects_dir = state_dir.join("objects");
     let erofs_dir = container_dir.join("erofs");
     let merged = container_dir.join("merged");
     std::fs::create_dir_all(&erofs_dir)?;
     std::fs::create_dir_all(&merged)?;
+    // Build the EROFS image + blobs and pin its digest in `<container_dir>/composefs-image`
+    // atomically under the GC lock so a concurrent GC pass can never delete
+    // newly written artifacts before this container finishes mounting.
+    let image_path = {
+        let _lock = acquire_gc_lock(state_dir)?;
+        let path = build_image_from_layers(state_dir, layers)?;
+        if let Some(hex) = image_hex_of(&path) {
+            std::fs::write(container_dir.join(COMPOSEFS_IMAGE_MARKER), hex)?;
+        }
+        path
+    };
+    let objects_dir = state_dir.join("objects");
 
     let mut rollback: Vec<PathBuf> = Vec::new();
     let data_dir = if let Some(u) = userns.as_ref() {
         let obj_idmap = container_dir.join("objects-idmap");
         if !is_mount_point(&obj_idmap) {
-            bind_idmapped_dir(
+            if let Err(e) = bind_idmapped_dir(
                 &objects_dir,
                 &obj_idmap,
                 u.fd.as_fd(),
                 rustkube_rt::sys::MOUNT_ATTR_RDONLY | rustkube_rt::sys::MOUNT_ATTR_NODEV,
-            )?;
+            ) {
+                cleanup_failed_composefs_attempt(state_dir, container_dir, &rollback);
+                return Err(e);
+            }
             rollback.push(obj_idmap.clone());
         }
         obj_idmap
@@ -1709,7 +1975,7 @@ pub fn mount_rootfs(
     let (upper, work) = match prepare_upper_work(container_dir, host_start) {
         Ok(pair) => pair,
         Err(e) => {
-            rollback_mounts(&rollback);
+            cleanup_failed_composefs_attempt(state_dir, container_dir, &rollback);
             return Err(e);
         }
     };
@@ -1722,25 +1988,25 @@ pub fn mount_rootfs(
         ) {
             Ok(()) => rollback.push(erofs_dir.clone()),
             Err((msg, errno)) if is_feature_unavailable(errno) => {
-                rollback_mounts(&rollback);
+                cleanup_failed_composefs_attempt(state_dir, container_dir, &rollback);
                 return Ok(ComposeFsOutcome::Unavailable(msg));
             }
             Err((msg, errno)) => {
-                rollback_mounts(&rollback);
+                cleanup_failed_composefs_attempt(state_dir, container_dir, &rollback);
                 return Err(io::Error::new(io::Error::from(errno).kind(), msg));
             }
         }
     }
 
     if let Err(e) = verify_erofs_mount(&erofs_dir) {
-        rollback_mounts(&rollback);
+        cleanup_failed_composefs_attempt(state_dir, container_dir, &rollback);
         return Err(e);
     }
 
     if let Err((msg, errno)) =
         mount_composefs_overlay(&erofs_dir, &data_dir, &upper, &work, &merged)
     {
-        rollback_mounts(&rollback);
+        cleanup_failed_composefs_attempt(state_dir, container_dir, &rollback);
         if is_feature_unavailable(errno) {
             return Ok(ComposeFsOutcome::Unavailable(msg));
         }
@@ -1749,7 +2015,7 @@ pub fn mount_rootfs(
     rollback.push(merged.clone());
 
     if let Err(e) = verify_overlay_mount(&merged, host_start) {
-        rollback_mounts(&rollback);
+        cleanup_failed_composefs_attempt(state_dir, container_dir, &rollback);
         return Err(e);
     }
 
@@ -1757,7 +2023,7 @@ pub fn mount_rootfs(
         container_dir.join(ROOTFS_BACKEND_MARKER),
         BACKEND_LABEL_COMPOSEFS,
     ) {
-        rollback_mounts(&rollback);
+        cleanup_failed_composefs_attempt(state_dir, container_dir, &rollback);
         return Err(e);
     }
     Ok(ComposeFsOutcome::Mounted { image_path })
@@ -2336,6 +2602,97 @@ mod tests {
         assert!(upper.is_dir());
         assert!(work.is_dir());
         assert!(!cdir.join("rw").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn dir_bytes(dir: &Path) -> u64 {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                total += dir_bytes(&p);
+            } else if let Ok(m) = ent.metadata() {
+                total += m.len();
+            }
+        }
+        total
+    }
+
+    /// Blocker 8 regression: ComposeFS blobs and EROFS images are reclaimed by
+    /// `gc_unused_artifacts` (keeping live containers' images and shared blobs
+    /// intact) and cleaned up immediately on overlay fallback / teardown.
+    #[test]
+    fn composefs_gc_reclaims_unused_blobs_images_and_overlay_fallback_artifacts() {
+        let root = scratch("composefs-gc");
+        let state = root.join("state");
+        let layer_shared = root.join("layer-shared");
+        let layer_a = root.join("layer-a");
+        let layer_b = root.join("layer-b");
+        std::fs::create_dir_all(&layer_shared).unwrap();
+        std::fs::create_dir_all(&layer_a).unwrap();
+        std::fs::create_dir_all(&layer_b).unwrap();
+        std::fs::write(layer_shared.join("shared.bin"), [0x11u8; 4096]).unwrap();
+        std::fs::write(layer_a.join("only-a.bin"), [0x22u8; 8192]).unwrap();
+        std::fs::write(layer_b.join("only-b.bin"), [0x33u8; 12288]).unwrap();
+
+        let img_a = build_image_from_layers(&state, &[layer_a, layer_shared.clone()]).unwrap();
+        let img_b = build_image_from_layers(&state, &[layer_b, layer_shared]).unwrap();
+        let hex_a = image_hex_of(&img_a).unwrap().to_owned();
+        let hex_b = image_hex_of(&img_b).unwrap().to_owned();
+
+        // Pin container A to `img_a`; leave `img_b` unreferenced (like an unused
+        // or torn-down container / overlay fallback).
+        let ctr_a = state.join("containers/ctr-a");
+        std::fs::create_dir_all(&ctr_a).unwrap();
+        std::fs::write(ctr_a.join(COMPOSEFS_IMAGE_MARKER), &hex_a).unwrap();
+
+        let before_bytes = dir_bytes(&state.join("objects")) + dir_bytes(&state.join("images"));
+        let removed = gc_unused_artifacts(&state).unwrap();
+        assert!(
+            removed >= 3,
+            "expected img_b .erofs + .blobs + only-b blob removed, got {removed}"
+        );
+        assert!(img_a.exists(), "live container image must survive GC");
+        assert!(
+            !img_b.exists(),
+            "unreferenced EROFS image must be reclaimed"
+        );
+        assert!(
+            !state.join("images").join(format!("{hex_b}.blobs")).exists(),
+            "unreferenced .blobs manifest must be reclaimed"
+        );
+        let after_partial = dir_bytes(&state.join("objects")) + dir_bytes(&state.join("images"));
+        assert!(
+            after_partial < before_bytes,
+            "state bytes must shrink after reclaiming unused image ({after_partial} vs {before_bytes})"
+        );
+        // Shared blob referenced by live container A must remain intact.
+        let shared_hex = hex_encode(&sha256_bytes(&[0x11u8; 4096]));
+        assert!(
+            state
+                .join("objects")
+                .join(shared_hex.get(..2).unwrap())
+                .join(&shared_hex)
+                .exists(),
+            "shared blob still referenced by live container A must survive GC"
+        );
+
+        // Simulate overlay fallback / teardown of container A: cleanup removes
+        // its marker and reclaims ALL remaining ComposeFS images and blobs.
+        cleanup_failed_composefs_attempt(&state, &ctr_a, &[]);
+        assert_eq!(
+            dir_bytes(&state.join("objects")),
+            0,
+            "all ComposeFS objects must be reclaimed when no ComposeFS container remains"
+        );
+        assert_eq!(
+            dir_bytes(&state.join("images")),
+            0,
+            "all ComposeFS EROFS images must be reclaimed when no ComposeFS container remains"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }

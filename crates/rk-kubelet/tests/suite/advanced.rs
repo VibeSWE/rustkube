@@ -1030,7 +1030,7 @@ async fn host_users_false_fails_closed_without_runtime_support() {
             .all(|o| !o.starts_with("create_sandbox"))
     );
     assert!(h.rt.containers().is_empty());
-    let needle = "user namespaces are not supported by the container runtime";
+    let needle = "user namespaces are not supported by runtime handler";
     assert!(
         h.has_event("FailedCreatePodSandBox", needle),
         "{:?}",
@@ -1734,6 +1734,10 @@ async fn finding_18_disk_pressure_reclaims_unused_images_and_dead_containers_bef
             .any(|i| i == "registry.local/app:1.0"),
         "in-use image must not be reclaimed"
     );
+    assert!(
+        h.rt.rootfs_cache_reclaims() >= 1,
+        "disk-pressure image GC must also reclaim runtime ComposeFS rootfs cache"
+    );
     h.kubelet.shutdown().await;
 }
 
@@ -2278,6 +2282,7 @@ async fn host_users_false_replaces_mismatched_host_id_sandbox_on_adoption() {
         host_network: false,
         share_pid: false,
         user_ns: None,
+        runtime_handler: String::new(),
     };
     h.rt.create_sandbox(&old_sb).await.unwrap();
     let old_cid = container_id(&uid, "app", 0);
@@ -2340,6 +2345,7 @@ async fn host_users_false_tears_down_host_id_sandbox_when_runtime_lacks_userns()
         host_network: false,
         share_pid: false,
         user_ns: None,
+        runtime_handler: String::new(),
     })
     .await
     .unwrap();
@@ -2428,4 +2434,367 @@ async fn fake_runtime_enforces_live_pid_target_at_create_and_start() {
         .await
         .expect_err("target container exited before start");
     assert!(err_gone.detail().contains("not running"), "{err_gone}");
+}
+
+/// Blocker 2 regression:
+/// 1. A worker registering and allocating a user-ID range concurrently with an
+///    in-flight orphan sweep never has its range pruned by a stale snapshot, so
+///    a second pod can never be handed the same host ID range.
+/// 2. Incomplete rootfs/volume inventory never prunes checkpointed user-ID
+///    ranges; once inventory recovers, truly orphaned ranges are released under
+///    a reap claim.
+#[tokio::test(start_paused = true)]
+async fn orphan_sweep_protects_concurrent_worker_userns_and_incomplete_inventory() {
+    let h = Harness::start().await;
+    h.rt.set_user_namespaces(true);
+
+    // Pause an orphan sweep mid-pass (inside `list_leaked_pod_uids`) while a
+    // brand-new `hostUsers: false` pod registers and allocates its ID range.
+    let (entered, release) = h.rt.arm_list_leaked_barrier();
+    let (sweep_res, (uid1, m1)) = tokio::join!(h.kubelet.recover_existing_pods(), async {
+        entered.notified().await;
+        let p1 = h.create_pod(&userns_pod("concurrent-1"));
+        let uid1 = p1.metadata.uid.clone();
+        ready(&h, "concurrent-1").await;
+        let m1 = h
+            .kubelet
+            .userns()
+            .get(&uid1)
+            .expect("concurrent worker must hold an allocated userns range");
+        release.notify_one();
+        (uid1, m1)
+    });
+    sweep_res.expect("sweep");
+    assert_eq!(
+        h.kubelet.userns().get(&uid1),
+        Some(m1),
+        "orphan sweep must never release a concurrently registered live pod's user-ID range"
+    );
+
+    // A second pod must receive a strictly disjoint host ID range.
+    let p2 = h.create_pod(&userns_pod("concurrent-2"));
+    let uid2 = p2.metadata.uid.clone();
+    ready(&h, "concurrent-2").await;
+    let m2 = h
+        .kubelet
+        .userns()
+        .get(&uid2)
+        .expect("second pod must have a userns range");
+    assert_ne!(
+        m1.host_start, m2.host_start,
+        "two live pods must never collide on host user-ID ranges"
+    );
+
+    // Incomplete inventory (unreadable rootfs markers or failed listing) must
+    // NEVER prune checkpointed userns ranges.
+    let stale_uid = "stale-orphan-userns-uid";
+    let stale_map = h.kubelet.userns().get_or_create(stale_uid).unwrap();
+    h.rt.set_unreadable_markers(1);
+    h.kubelet.recover_existing_pods().await.expect("sweep 1");
+    assert_eq!(
+        h.kubelet.userns().get(stale_uid),
+        Some(stale_map),
+        "incomplete rootfs inventory (unreadable marker) must not prune userns ranges"
+    );
+    h.rt.set_unreadable_markers(0);
+    h.rt.fail_leaked_listing(1);
+    h.kubelet.recover_existing_pods().await.expect("sweep 2");
+    assert_eq!(
+        h.kubelet.userns().get(stale_uid),
+        Some(stale_map),
+        "failed leaked-rootfs inventory must not prune userns ranges"
+    );
+
+    // Once inventory is complete, the truly orphaned checkpoint range is
+    // claimed and released while live pods keep theirs.
+    h.kubelet.recover_existing_pods().await.expect("sweep 3");
+    assert!(
+        h.kubelet.userns().get(stale_uid).is_none(),
+        "stale orphan range should be released once inventory is complete"
+    );
+    assert_eq!(h.kubelet.userns().get(&uid1), Some(m1));
+    assert_eq!(h.kubelet.userns().get(&uid2), Some(m2));
+    h.kubelet.shutdown().await;
+}
+
+/// Blocker 3 regression: `spec.runtimeClassName` is resolved and enforced on
+/// BOTH sandbox creation and restart adoption, including per-handler user
+/// namespace capability checks.
+#[tokio::test(start_paused = true)]
+async fn runtime_class_enforced_on_userns_creation_and_adoption() {
+    use rk_kubelet::runtime::{NetworkAttachment, PodNetwork, PodRuntime, SandboxConfig};
+
+    let cp = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&cp));
+    let mut h = Harness::start_with(cfg).await;
+    // Default runtime supports userns; `kata` does NOT; `isolated` DOES.
+    h.rt.set_user_namespaces(true);
+    h.rt.set_runtime_handler("kata", false);
+    h.rt.set_runtime_handler("isolated", true);
+
+    let mk_rc = |name: &str, handler: &str| rk_api_node::RuntimeClass {
+        metadata: rk_api_meta::ObjectMeta {
+            name: name.to_owned(),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        handler: handler.to_owned(),
+        ..rk_api_node::RuntimeClass::default()
+    };
+    h.api
+        .create(&mk_rc("rc-no-userns", "kata"))
+        .expect("create rc-no-userns");
+    h.api
+        .create(&mk_rc("rc-userns", "isolated"))
+        .expect("create rc-userns");
+
+    // 1. Unknown RuntimeClass fails closed (never starts on default runtime).
+    let mut p_unknown = userns_pod("rc-unknown-pod");
+    p_unknown.spec.runtime_class_name = Some("does-not-exist".to_owned());
+    let u_unknown = h.create_pod(&p_unknown).metadata.uid;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(h.rt.sandbox_config(&u_unknown).is_none());
+    assert!(h.kubelet.userns().get(&u_unknown).is_none());
+    assert!(h.has_event("FailedCreatePodSandBox", "not found"));
+
+    // 2. RuntimeClass whose handler lacks userns fails closed even though the
+    //    default handler supports userns.
+    let mut p_no_userns = userns_pod("rc-kata-pod");
+    p_no_userns.spec.runtime_class_name = Some("rc-no-userns".to_owned());
+    let u_no_userns = h.create_pod(&p_no_userns).metadata.uid;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(
+        h.rt.sandbox_config(&u_no_userns).is_none(),
+        "pod requesting handler without userns must not start on default runtime"
+    );
+    assert!(h.kubelet.userns().get(&u_no_userns).is_none());
+
+    // 3. RuntimeClass whose handler supports userns succeeds and receives the
+    //    resolved handler in `SandboxConfig`.
+    let mut p_ok = userns_pod("rc-ok-pod");
+    p_ok.spec.runtime_class_name = Some("rc-userns".to_owned());
+    let u_ok = h.create_pod(&p_ok).metadata.uid;
+    ready(&h, "rc-ok-pod").await;
+    let cfg_ok = h.rt.sandbox_config(&u_ok).expect("sandbox created");
+    assert_eq!(cfg_ok.runtime_handler, "isolated");
+    assert!(cfg_ok.user_ns.is_some());
+
+    // 4. Adoption: an existing Ready sandbox created on the default runtime
+    //    (`runtime_handler == ""`) MUST NOT be adopted by a pod requesting
+    //    `rc-userns` (`handler: "isolated"`); it must be torn down and
+    //    recreated with handler `"isolated"`.
+    h.kubelet.shutdown().await;
+    let mut p_adopt = userns_pod("rc-adopt-pod");
+    p_adopt.spec.runtime_class_name = Some("rc-userns".to_owned());
+    let u_adopt = h.create_pod(&p_adopt).metadata.uid;
+    let preexisting_userns = rk_kubelet::userns::UserNsManager::new(110, Arc::clone(&cp))
+        .unwrap()
+        .get_or_create(&u_adopt)
+        .unwrap();
+    h.rt.create_sandbox(&SandboxConfig {
+        pod_uid: u_adopt.clone(),
+        name: "rc-adopt-pod".to_owned(),
+        namespace: NS.to_owned(),
+        hostname: "rc-adopt-pod".to_owned(),
+        host_network: false,
+        share_pid: false,
+        user_ns: Some(preexisting_userns),
+        runtime_handler: String::new(),
+    })
+    .await
+    .unwrap();
+    h.net
+        .setup(&NetworkAttachment {
+            pod_uid: u_adopt.clone(),
+            name: "rc-adopt-pod".to_owned(),
+            namespace: NS.to_owned(),
+            netns: h.rt.sandbox_netns(&u_adopt),
+        })
+        .await
+        .unwrap();
+
+    h.restart_kubelet().await;
+    ready(&h, "rc-adopt-pod").await;
+    let adopted_cfg = h.rt.sandbox_config(&u_adopt).expect("recreated sandbox");
+    assert_eq!(
+        adopted_cfg.runtime_handler, "isolated",
+        "mismatched default-runtime sandbox must be replaced with requested handler"
+    );
+    assert!(
+        h.op_index(&format!("remove_sandbox {u_adopt}")).is_some(),
+        "stale mismatched sandbox must have been removed before recreation"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Blocker 4 integration regression: ephemeral containers propagate effective
+/// (pod-inherited or explicit) seccomp profiles into `ContainerConfig`, and
+/// fail container creation explicitly when the runtime cannot enforce the
+/// requested profile.
+#[tokio::test(start_paused = true)]
+async fn ephemeral_container_propagates_seccomp_and_fails_unsupported_profile() {
+    use rk_kubelet::runtime::{SeccompProfile, container_id};
+
+    let h = Harness::start().await;
+    let mut p = pod("sec-pod", vec![container("app")]);
+    p.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+        seccomp_profile: Some(Box::new(v1::SeccompProfile {
+            type_: "RuntimeDefault".to_owned(),
+            localhost_profile: None,
+        })),
+        ..v1::PodSecurityContext::default()
+    }));
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    ready(&h, "sec-pod").await;
+
+    // 1. Ephemeral container without its own seccompProfile inherits RuntimeDefault.
+    let mut updated = h.pod("sec-pod").unwrap();
+    updated
+        .spec
+        .ephemeral_containers
+        .push(v1::EphemeralContainer {
+            ephemeral_container_common: v1::EphemeralContainerCommon {
+                name: "dbg-inherit".to_owned(),
+                image: "busybox:latest".to_owned(),
+                ..v1::EphemeralContainerCommon::default()
+            },
+            target_container_name: "app".to_owned(),
+        });
+    h.api.force_update(&updated).expect("add dbg-inherit");
+    let dbg_id = container_id(&uid, "dbg-inherit", 0);
+    wait_until("dbg-inherit running", Duration::from_secs(30), || {
+        h.rt.container_config(&dbg_id).is_some()
+    })
+    .await;
+    let cfg = h.rt.container_config(&dbg_id).unwrap();
+    assert_eq!(
+        cfg.security.seccomp_profile,
+        SeccompProfile::RuntimeDefault,
+        "ephemeral container must inherit pod RuntimeDefault seccomp profile"
+    );
+
+    // 2. Ephemeral container with unsupported Localhost profile fails closed
+    //    explicitly (never silently launched unconfined).
+    let mut updated2 = h.pod("sec-pod").unwrap();
+    updated2
+        .spec
+        .ephemeral_containers
+        .push(v1::EphemeralContainer {
+            ephemeral_container_common: v1::EphemeralContainerCommon {
+                name: "dbg-local".to_owned(),
+                image: "busybox:latest".to_owned(),
+                security_context: Some(Box::new(v1::SecurityContext {
+                    seccomp_profile: Some(Box::new(v1::SeccompProfile {
+                        type_: "Localhost".to_owned(),
+                        localhost_profile: Some("profiles/audit.json".to_owned()),
+                    })),
+                    ..v1::SecurityContext::default()
+                })),
+                ..v1::EphemeralContainerCommon::default()
+            },
+            target_container_name: "app".to_owned(),
+        });
+    h.api.force_update(&updated2).expect("add dbg-local");
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let dbg_local_id = container_id(&uid, "dbg-local", 0);
+    assert!(
+        h.rt.container_config(&dbg_local_id).is_none(),
+        "unsupported Localhost seccomp profile must fail container creation explicitly"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Blocker 5 regression: if initial pod-level parent cgroup setup fails,
+/// containers MUST NOT start until the required parent cgroup limits succeed.
+#[tokio::test(start_paused = true)]
+async fn initial_pod_cgroup_failure_gates_container_startup() {
+    let h = Harness::start().await;
+    h.rt.fail_pod_resource_updates(2);
+
+    let mut p = pod("pod-cg-gate", vec![sized("app", "500m", "128Mi")]);
+    p.spec.resources = Some(Box::new(v1::ResourceRequirements {
+        requests: list("500m", "256Mi"),
+        limits: list("1", "256Mi"),
+        ..v1::ResourceRequirements::default()
+    }));
+    let uid = h.create_pod(&p).metadata.uid;
+
+    // While the first failure hits, no container may have been created/started.
+    wait_until("failed sync recorded", Duration::from_secs(10), || {
+        h.has_event("FailedSync", "initial pod cgroup setup failed")
+    })
+    .await;
+    assert!(
+        h.rt.containers().is_empty(),
+        "containers must not start while initial pod cgroup setup is failing: {:?}",
+        h.rt.op_names()
+    );
+    assert!(h.rt.pod_resources(&uid).is_none());
+
+    // Once retries clear the injected failures, pod cgroup limits are applied
+    // first and only then does the container start.
+    ready(&h, "pod-cg-gate").await;
+    let applied =
+        h.rt.pod_resources(&uid)
+            .expect("pod cgroup limits applied before containers");
+    assert_eq!(applied.memory_max, u64::try_from(256 * MI).unwrap());
+    let pod_update_idx = h
+        .op_index(&format!("update-pod {uid}"))
+        .expect("update-pod op");
+    let start_idx = h.op_index("start app#0").expect("start app#0 op");
+    assert!(
+        pod_update_idx < start_idx,
+        "pod cgroup update must precede container start: {:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Blocker 6 regression: a deferred (`Pending`) first pod-level resize when
+/// prior pod-level allocation was `None` MUST NOT leak into the projected pod
+/// or issue any `update_pod_resources` call to the runtime.
+#[tokio::test(start_paused = true)]
+async fn deferred_first_pod_level_resize_never_reaches_runtime() {
+    let mut cfg = config();
+    cfg.resources.cpu_millis = 2000;
+    cfg.resources.memory_bytes = 2 * GI;
+    cfg.resources.reserved_cpu_millis = 0;
+    cfg.resources.reserved_memory_bytes = 0;
+    let h = Harness::start_with(cfg).await;
+
+    // Start pod with NO pod-level `spec.resources`.
+    let p = pod("defer-pod-lvl", vec![sized("app", "500m", "512Mi")]);
+    let uid = h.create_pod(&p).metadata.uid;
+    ready(&h, "defer-pod-lvl").await;
+    assert!(h.rt.pod_resources(&uid).is_none());
+
+    // Request a first pod-level resize exceeding node capacity -> Deferred/Pending.
+    let mut updated = h.pod("defer-pod-lvl").unwrap();
+    updated.spec.resources = Some(Box::new(v1::ResourceRequirements {
+        requests: list("4", "4Gi"),
+        limits: list("4", "4Gi"),
+        ..v1::ResourceRequirements::default()
+    }));
+    h.api
+        .force_update(&updated)
+        .expect("request pod-level resize");
+
+    wait_until("PodResizePending", Duration::from_secs(30), || {
+        h.pod("defer-pod-lvl")
+            .is_some_and(|p| condition(&p, "PodResizePending").as_deref() == Some("True"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+
+    assert!(
+        h.rt.pod_resources(&uid).is_none(),
+        "deferred first pod-level resize must NEVER be applied to runtime"
+    );
+    assert!(
+        h.ops_matching(&format!("update-pod {uid}")).is_empty(),
+        "no update-pod call may be issued for a deferred first pod-level resize: {:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
 }

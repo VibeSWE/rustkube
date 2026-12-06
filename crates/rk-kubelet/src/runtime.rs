@@ -38,6 +38,8 @@ pub struct SandboxConfig {
     /// `spec.hostUsers: false`: the pod runs in its own user namespace with
     /// this ID mapping (KEP-127). `None` = the host user namespace.
     pub user_ns: Option<UserNsMapping>,
+    /// Resolved `RuntimeClass.handler` (`""` = default runtime handler).
+    pub runtime_handler: String,
 }
 
 /// One pod's user-namespace ID mapping: container IDs `0..length` map to
@@ -67,6 +69,8 @@ pub struct SandboxInfo {
     /// Verified active user-namespace ID mapping of this sandbox (`None` =
     /// host user namespace or unverified pin).
     pub user_ns: Option<UserNsMapping>,
+    /// Active runtime handler of this sandbox (`""` = default runtime handler).
+    pub runtime_handler: String,
 }
 
 /// Runtime container state.
@@ -227,6 +231,18 @@ impl Mount {
     }
 }
 
+/// Effective seccomp profile resolved from container + pod `securityContext`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum SeccompProfile {
+    /// No seccomp confinement (`Unconfined` or unset).
+    #[default]
+    Unconfined,
+    /// Runtime's default seccomp profile (`RuntimeDefault`).
+    RuntimeDefault,
+    /// Node-local seccomp profile path (`Localhost`).
+    Localhost(String),
+}
+
 /// Process security settings (resolved from pod + container `securityContext`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SecurityConfig {
@@ -244,6 +260,8 @@ pub struct SecurityConfig {
     pub privileged: bool,
     /// Effective capability bitmask (`bit n = CAP_n`).
     pub capabilities: u64,
+    /// Effective seccomp profile (container-or-pod-inherited).
+    pub seccomp_profile: SeccompProfile,
 }
 
 /// cgroup limits.
@@ -513,9 +531,30 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn supports_user_namespaces(&self) -> bool {
         false
     }
+    /// `true` if `runtime_handler` (`""` = default handler) is configured and
+    /// supported by this runtime. Default: only the default handler (`""`).
+    fn supports_runtime_handler(&self, runtime_handler: &str) -> bool {
+        runtime_handler.is_empty()
+    }
+    /// `true` if `runtime_handler` (`""` = default handler) supports running a
+    /// pod in its own user namespace (`hostUsers: false`). Default: delegates to
+    /// [`Self::supports_user_namespaces`] for the default handler only.
+    fn supports_user_namespaces_for_handler(&self, runtime_handler: &str) -> bool {
+        runtime_handler.is_empty() && self.supports_user_namespaces()
+    }
+    /// `true` if this runtime can enforce `profile` on containers.
+    /// Default: only [`SeccompProfile::Unconfined`].
+    fn supports_seccomp_profile(&self, profile: &SeccompProfile) -> bool {
+        matches!(profile, SeccompProfile::Unconfined)
+    }
     /// `true` if [`ContainerConfig::pid_target`] is honoured.
     fn supports_pid_target(&self) -> bool {
         false
+    }
+    /// Reclaims runtime-side rootfs cache artifacts (e.g. ComposeFS EROFS images
+    /// and blobs) no longer referenced by any live container. Default: no-op.
+    fn reclaim_rootfs_cache(&self) -> impl Future<Output = Result<usize>> + Send {
+        core::future::ready(Ok(0))
     }
     /// Lists containers (all pods when `pod_uid` is `None`).
     fn list_containers(

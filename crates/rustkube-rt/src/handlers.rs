@@ -49,6 +49,7 @@ pub fn isolation_violation(s: &ContainerSpec, iso: Isolation) -> Option<&'static
         (!s.groups.is_empty(), "supplementary groups"),
         (s.capabilities != 0, "capability set"),
         (s.pid_target.is_some(), "pid_target"),
+        (!s.seccomp_profile.is_unconfined(), "seccompProfile"),
     ]
     .into_iter()
     .find_map(|(set, field)| set.then_some(field))
@@ -151,6 +152,12 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
     }
     if s.pid_target.is_some() && s.pid_target == s.id {
         return bad("pid_target cannot reference the container itself");
+    }
+    if let crate::api::SeccompProfile::Localhost(ref path) = s.seccomp_profile {
+        return Err(api_err(
+            ErrorCode::Unsupported,
+            format!("seccompProfile Localhost({path:?}) is not supported by rustkube-rt"),
+        ));
     }
     if !crate::journal::container_fits(s) {
         return bad(
@@ -368,6 +375,17 @@ impl Rt {
                 );
                 self.reply_raw(i, frames);
             }
+            Request::ListSandboxesV2 => {
+                let list = self.sandbox_statuses();
+                let mut frames = Vec::new();
+                chunk_frames(
+                    req_id,
+                    &list,
+                    &|list, last| Response::SandboxesV2 { list, more: !last },
+                    &mut frames,
+                );
+                self.reply_raw(i, frames);
+            }
             Request::CreateContainer(spec) => {
                 let r = self.create_container(*spec).map(|()| Response::Ok);
                 self.reply_result(i, req_id, r);
@@ -454,7 +472,8 @@ impl Rt {
                 self.reply_result(i, req_id, r);
             }
             Request::SubscribeEvents { from_seq } => self.subscribe(i, req_id, from_seq),
-            Request::Snapshot => self.snapshot(i, req_id),
+            Request::Snapshot => self.snapshot(i, req_id, false),
+            Request::SnapshotV2 => self.snapshot(i, req_id, true),
             Request::Reexec => {
                 self.reply(i, req_id, Response::Ok, Vec::new());
                 if let Some(c) = self.conns.get_mut(i) {
@@ -498,29 +517,52 @@ impl Rt {
         self.after_flow(i, flow);
     }
 
-    fn snapshot(&mut self, i: usize, req_id: u32) {
+    fn snapshot(&mut self, i: usize, req_id: u32, v2: bool) {
         let sb = self.sandbox_statuses();
         let cs = self.container_statuses(None);
         let mut frames = Vec::new();
-        chunk_frames(
-            req_id,
-            &sb,
-            &|sandboxes, _| Response::SnapshotChunk {
-                sandboxes,
-                containers: Vec::new(),
-            },
-            &mut frames,
-        );
-        if !cs.is_empty() {
+        if v2 {
             chunk_frames(
                 req_id,
-                &cs,
-                &|containers, _| Response::SnapshotChunk {
-                    sandboxes: Vec::new(),
-                    containers,
+                &sb,
+                &|sandboxes, _| Response::SnapshotChunkV2 {
+                    sandboxes,
+                    containers: Vec::new(),
                 },
                 &mut frames,
             );
+            if !cs.is_empty() {
+                chunk_frames(
+                    req_id,
+                    &cs,
+                    &|containers, _| Response::SnapshotChunkV2 {
+                        sandboxes: Vec::new(),
+                        containers,
+                    },
+                    &mut frames,
+                );
+            }
+        } else {
+            chunk_frames(
+                req_id,
+                &sb,
+                &|sandboxes, _| Response::SnapshotChunk {
+                    sandboxes,
+                    containers: Vec::new(),
+                },
+                &mut frames,
+            );
+            if !cs.is_empty() {
+                chunk_frames(
+                    req_id,
+                    &cs,
+                    &|containers, _| Response::SnapshotChunk {
+                        sandboxes: Vec::new(),
+                        containers,
+                    },
+                    &mut frames,
+                );
+            }
         }
         let mut end = Vec::new();
         api::encode_frame(

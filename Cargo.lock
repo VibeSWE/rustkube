@@ -1978,6 +1978,7 @@ dependencies = [
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-meta",
+ "rk-api-node",
  "rk-client-api",
  "rk-cni",
  "rk-informer",

@@ -1396,15 +1396,31 @@ fn reclaim_oci_store_unused(
         .filter_map(|r| ImageReference::parse(r).ok().map(|p| p.canonical()))
         .collect();
     let manifests_dir = store_root.join("manifests");
+    if !manifests_dir.exists() {
+        return Ok((0, Vec::new()));
+    }
+    // Acquire the store-wide GC coordination lock and scan live in-flight pull
+    // pins BEFORE scanning `manifests/*.json`: any layer/blob pinned by a
+    // concurrent pull (even one reusing a layer from a retiring image whose
+    // manifest we are about to remove) is added to `referenced_hex` and can
+    // never be unlinked before that pull publishes its manifest.
+    let store = ImageStore::open(store_root).map_err(|e| oci_err("open store for gc", &e))?;
+    let gc_lock = store
+        .acquire_gc_lock()
+        .map_err(|e| oci_err("acquire gc lock", &e))?;
+    let mut referenced_hex: HashSet<String> = HashSet::new();
+    let mut any_unparseable = false;
+    match gc_lock.collect_pinned_hex() {
+        Ok(pinned) => referenced_hex.extend(pinned),
+        Err(_) => any_unparseable = true,
+    }
     let entries = match std::fs::read_dir(&manifests_dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
         Err(e) => return Err(err(ErrorKind::Image, format!("read manifests dir: {e}"))),
     };
-    let mut referenced_hex: HashSet<String> = HashSet::new();
     let mut candidate_hex: HashSet<String> = HashSet::new();
     let mut removed_refs: Vec<String> = Vec::new();
-    let mut any_unparseable = false;
     for ent in entries {
         let Ok(ent) = ent else {
             any_unparseable = true;
@@ -2619,6 +2635,153 @@ exit 0
             root.join("blobs/sha256").join(&inflight_blob).exists(),
             "in-flight pull blob with no manifest yet must not be deleted"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Blocker 9 regression: when a retiring image shares a layer with a
+    /// concurrent in-flight pull (whose manifest is not yet published), image
+    /// GC removes the retiring image and its exclusive layers while keeping
+    /// the pinned shared layer intact through manifest publication.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn oci_reclaim_unused_preserves_shared_layer_pinned_by_concurrent_pull() {
+        use rustkube_oci::{
+            Digest, LayerCompression, MANIFEST_RECORD_VERSION, Platform, StoredManifestRecord,
+            VerifiedLayerDescriptor, platform_record_key,
+        };
+        use std::collections::HashSet;
+
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("rk-oci-reclaim-pin-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        let store = ImageStore::open(&root).expect("open store");
+        let shared_blob = Digest::sha256(b"shared-layer-compressed");
+        let shared_diff = Digest::sha256(b"shared-layer-uncompressed");
+        let old_blob = Digest::sha256(b"old-only-compressed");
+        let old_diff = Digest::sha256(b"old-only-uncompressed");
+        let old_cfg = Digest::sha256(b"old-config");
+        let old_manifest = Digest::sha256(b"old-manifest");
+        let new_cfg = Digest::sha256(b"new-config");
+        let new_manifest = Digest::sha256(b"new-manifest");
+
+        // Populate retiring image A sharing `shared_blob` / `shared_diff`.
+        for d in [shared_blob, old_blob, old_cfg, new_cfg] {
+            std::fs::write(store.blob_path(d), b"blob-bytes").unwrap();
+        }
+        for d in [shared_diff, old_diff] {
+            std::fs::create_dir_all(store.layer_rootfs_dir(d)).unwrap();
+            std::fs::write(store.layer_rootfs_dir(d).join("file.txt"), b"layer").unwrap();
+        }
+        for (blob, diff) in [(shared_blob, shared_diff), (old_blob, old_diff)] {
+            std::fs::write(store.blob_diff_link_path(blob), diff.hex().as_bytes()).unwrap();
+        }
+        let old_ref = ImageReference::parse("registry.local/retiring:1").unwrap();
+        let old_key = platform_record_key(&old_ref, &Platform::host_linux());
+        store
+            .write_manifest_record(
+                &old_key,
+                &StoredManifestRecord {
+                    record_version: MANIFEST_RECORD_VERSION,
+                    reference: old_ref.canonical(),
+                    platform: Some(Platform::host_linux()),
+                    manifest_digest: old_manifest,
+                    config_digest: old_cfg,
+                    diff_ids: vec![shared_diff, old_diff],
+                    verified_layers: vec![
+                        VerifiedLayerDescriptor {
+                            blob_digest: shared_blob,
+                            diff_id: shared_diff,
+                            compression: LayerCompression::Gzip,
+                            compressed_size: 10,
+                        },
+                        VerifiedLayerDescriptor {
+                            blob_digest: old_blob,
+                            diff_id: old_diff,
+                            compression: LayerCompression::Gzip,
+                            compressed_size: 10,
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+
+        // Concurrent in-flight pull of image B reuses `shared_blob` / `shared_diff`
+        // and pins them BEFORE its manifest is published.
+        let mut pull_pin = store.begin_pull_pin().unwrap();
+        pull_pin
+            .pin_digests(&[new_manifest, new_cfg, shared_blob, shared_diff])
+            .unwrap();
+
+        // Image GC runs concurrently while image A is retiring (not in `in_use`)
+        // and image B's manifest is not yet on disk.
+        let svc = OciImageService::new(&root, RegistryConfig::default()).unwrap();
+        let removed = svc.reclaim_unused(&HashSet::new()).await.unwrap();
+        assert_eq!(removed, 1, "retiring image manifest must be removed");
+        // Retiring image's exclusive content is deleted.
+        assert!(!store.layer_dir(old_diff).exists());
+        assert!(!store.blob_path(old_blob).exists());
+        assert!(!store.blob_diff_link_path(old_blob).exists());
+        // Shared layer + blob pinned by the in-flight pull MUST survive GC!
+        assert!(
+            store
+                .layer_rootfs_dir(shared_diff)
+                .join("file.txt")
+                .exists(),
+            "shared unpacked layer must survive concurrent GC while pinned"
+        );
+        assert!(
+            store.blob_path(shared_blob).exists(),
+            "shared compressed blob must survive concurrent GC while pinned"
+        );
+        assert!(
+            store.blob_diff_link_path(shared_blob).exists(),
+            "shared blob_diff_link must survive concurrent GC while pinned"
+        );
+
+        // Image B publishes its manifest, then drops its pull pin.
+        let new_ref = ImageReference::parse("registry.local/incoming:2").unwrap();
+        let new_key = platform_record_key(&new_ref, &Platform::host_linux());
+        store
+            .write_manifest_record(
+                &new_key,
+                &StoredManifestRecord {
+                    record_version: MANIFEST_RECORD_VERSION,
+                    reference: new_ref.canonical(),
+                    platform: Some(Platform::host_linux()),
+                    manifest_digest: new_manifest,
+                    config_digest: new_cfg,
+                    diff_ids: vec![shared_diff],
+                    verified_layers: vec![VerifiedLayerDescriptor {
+                        blob_digest: shared_blob,
+                        diff_id: shared_diff,
+                        compression: LayerCompression::Gzip,
+                        compressed_size: 10,
+                    }],
+                },
+            )
+            .unwrap();
+        drop(pull_pin);
+
+        // Subsequent GC keeping incoming:2 preserves shared layer; GC with
+        // empty in_use removes incoming:2 and finally reclaims shared layer.
+        let keep_new = HashSet::from(["registry.local/incoming:2".to_owned()]);
+        assert_eq!(svc.reclaim_unused(&keep_new).await.unwrap(), 0);
+        assert!(
+            store
+                .layer_rootfs_dir(shared_diff)
+                .join("file.txt")
+                .exists()
+        );
+        assert_eq!(svc.reclaim_unused(&HashSet::new()).await.unwrap(), 1);
+        assert!(!store.layer_dir(shared_diff).exists());
+        assert!(!store.blob_path(shared_blob).exists());
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

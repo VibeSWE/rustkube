@@ -28,7 +28,7 @@
 //!   from a newer, not yet admitted spec;
 //! * [`AllocationManager::retain`] drops every pod that no longer exists.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -269,14 +269,17 @@ fn same_opt_alloc(a: Option<&ContainerAlloc>, b: Option<&ContainerAlloc>) -> boo
 
 /// Upstream `UpdatePodFromAllocation`: `pod` with every container's
 /// resizable resources replaced by the allocation (the same `Arc` when
-/// nothing differs).
+/// nothing differs). Preserves any existing pod-level `spec.resources`.
 #[must_use]
 pub fn update_pod_from_allocation(pod: &Arc<PodObj>, alloc: &PodAlloc) -> Arc<PodObj> {
-    update_pod_from_allocation_with_pod_level(pod, alloc, None)
+    let existing_pod_alloc = pod_level_alloc_of(pod);
+    update_pod_from_allocation_with_pod_level(pod, alloc, existing_pod_alloc.as_ref())
 }
 
-/// Like [`update_pod_from_allocation`], also replacing pod-level
-/// `spec.resources` when `pod_alloc` is `Some`.
+/// Like [`update_pod_from_allocation`], also projecting pod-level
+/// `spec.resources` strictly from the accepted `pod_alloc` — including an
+/// explicitly absent (`None`) pod-level allocation, so an unaccepted/deferred
+/// first pod-level resize never leaks into the projected pod.
 #[must_use]
 pub fn update_pod_from_allocation_with_pod_level(
     pod: &Arc<PodObj>,
@@ -284,8 +287,7 @@ pub fn update_pod_from_allocation_with_pod_level(
     pod_alloc: Option<&ContainerAlloc>,
 ) -> Arc<PodObj> {
     let containers_same = same_alloc(&pod_alloc_of(pod), alloc);
-    let pod_same =
-        pod_alloc.is_none() || same_opt_alloc(pod_level_alloc_of(pod).as_ref(), pod_alloc);
+    let pod_same = same_opt_alloc(pod_level_alloc_of(pod).as_ref(), pod_alloc);
     if containers_same && pod_same {
         return Arc::clone(pod);
     }
@@ -300,11 +302,23 @@ pub fn update_pod_from_allocation_with_pod_level(
             a.apply(&mut c.resources);
         }
     }
-    if let Some(pa) = pod_alloc {
-        let r = spec
-            .resources
-            .get_or_insert_with(|| Box::new(v1::ResourceRequirements::default()));
-        pa.apply(r);
+    match pod_alloc {
+        Some(pa) => {
+            let r = spec
+                .resources
+                .get_or_insert_with(|| Box::new(v1::ResourceRequirements::default()));
+            pa.apply(r);
+        }
+        None => {
+            if let Some(r) = spec.resources.as_deref_mut() {
+                ContainerAlloc::default().apply(r);
+                if r.requests.as_ref().is_none_or(BTreeMap::is_empty)
+                    && r.limits.as_ref().is_none_or(BTreeMap::is_empty)
+                {
+                    spec.resources = None;
+                }
+            }
+        }
     }
     Arc::new(p)
 }
@@ -897,6 +911,18 @@ impl AllocationManager {
             return ResizeDecision::Error(e.to_string());
         }
         ResizeDecision::Accepted
+    }
+
+    /// Snapshot of pod UIDs that currently hold any allocation/actuation record.
+    #[must_use]
+    pub fn uids(&self) -> Vec<String> {
+        let st = self.lock();
+        let mut out: BTreeSet<String> = st.allocated.keys().cloned().collect();
+        out.extend(st.pod_allocated.keys().cloned());
+        out.extend(st.admitted.keys().cloned());
+        out.extend(st.actuated.keys().cloned());
+        out.extend(st.pod_actuated.keys().cloned());
+        out.into_iter().collect()
     }
 
     /// The container allocation of pod `uid`.
@@ -1707,6 +1733,41 @@ mod tests {
         // Nothing to change: the very same object is returned.
         let same = update_pod_from_allocation(&got, &allocated);
         assert!(Arc::ptr_eq(&same, &got));
+    }
+
+    /// Blocker 6 unit regression: when the accepted pod-level allocation is
+    /// explicitly absent (`None`), projection strips unaccepted/deferred API
+    /// pod-level cpu/memory resources while preserving non-resizable resources.
+    #[test]
+    fn update_pod_from_allocation_clears_unaccepted_first_pod_level_resize() {
+        let mut desired = (*pod("p", vec![container("c1", "500m", "512Mi")])).clone();
+        let mut reqs = BTreeMap::new();
+        reqs.insert("cpu".to_owned(), q("4"));
+        reqs.insert("memory".to_owned(), q("4Gi"));
+        let mut lims = BTreeMap::new();
+        lims.insert("memory".to_owned(), q("4Gi"));
+        lims.insert("hugepages-2Mi".to_owned(), q("16Mi"));
+        desired.spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: Some(reqs),
+            limits: Some(lims),
+            ..v1::ResourceRequirements::default()
+        }));
+        let desired = Arc::new(desired);
+        let allocated = pod_alloc_of(&desired);
+        let projected = update_pod_from_allocation_with_pod_level(&desired, &allocated, None);
+        assert!(
+            pod_level_alloc_of(&projected).is_none(),
+            "deferred first pod-level resize must not leak into projected pod"
+        );
+        assert!(
+            projected
+                .spec
+                .resources
+                .as_deref()
+                .and_then(|r| r.limits.as_ref())
+                .is_some_and(|m| m.contains_key("hugepages-2Mi")),
+            "non-resizable pod-level resource must be preserved"
+        );
     }
 
     /// Behaviour across a kubelet restart: the checkpointed allocation (not

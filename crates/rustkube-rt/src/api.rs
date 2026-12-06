@@ -163,6 +163,26 @@ impl MountSpec {
     }
 }
 
+/// Container seccomp profile (`securityContext.seccompProfile`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum SeccompProfile {
+    /// No seccomp filter (`Unconfined` or unset).
+    #[default]
+    Unconfined,
+    /// Built-in runtime default seccomp BPF filter (`RuntimeDefault`).
+    RuntimeDefault,
+    /// Node-local seccomp profile path (`Localhost`).
+    Localhost(String),
+}
+
+impl SeccompProfile {
+    /// `true` when no seccomp profile is requested (`Unconfined`).
+    #[must_use]
+    pub const fn is_unconfined(&self) -> bool {
+        matches!(self, Self::Unconfined)
+    }
+}
+
 /// Container spec (OCI-process subset the launcher applies).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContainerSpec {
@@ -210,6 +230,8 @@ pub struct ContainerSpec {
     /// Target container whose PID namespace this container joins (ephemeral
     /// `targetContainerName`; `None` = fresh PID namespace).
     pub pid_target: Option<ContainerId>,
+    /// Effective seccomp profile (container-or-pod-inherited).
+    pub seccomp_profile: SeccompProfile,
 }
 
 /// Container lifecycle state.
@@ -474,6 +496,14 @@ pub enum Request {
         /// CPU shares (`2..=262144`, 0 = unset) converted to `cpu.weight`.
         cpu_shares: u64,
     },
+    /// Extended sandbox list carrying per-sandbox `user_ns` metadata (answered
+    /// with [`Response::SandboxesV2`]; v1 [`Self::ListSandboxes`] stays wire-identical
+    /// for mixed-version upgrades).
+    ListSandboxesV2,
+    /// Extended snapshot carrying per-sandbox `user_ns` metadata (answered with
+    /// [`Response::SnapshotChunkV2`] + [`Response::SnapshotEnd`]; v1
+    /// [`Self::Snapshot`] stays wire-identical for mixed-version upgrades).
+    SnapshotV2,
 }
 
 /// rt response.
@@ -552,6 +582,22 @@ pub enum Response {
     SnapshotEnd {
         /// Head seq at snapshot time.
         head_seq: u64,
+    },
+    /// Extended sandbox list chunk carrying per-sandbox `user_ns` metadata
+    /// (reply to [`Request::ListSandboxesV2`]).
+    SandboxesV2 {
+        /// Items.
+        list: Vec<SandboxStatus>,
+        /// More chunks follow.
+        more: bool,
+    },
+    /// Extended snapshot chunk carrying per-sandbox `user_ns` metadata
+    /// (reply to [`Request::SnapshotV2`]).
+    SnapshotChunkV2 {
+        /// Sandboxes in this chunk.
+        sandboxes: Vec<SandboxStatus>,
+        /// Containers in this chunk.
+        containers: Vec<ContainerStatus>,
     },
 }
 
@@ -646,6 +692,61 @@ fn enc_sandbox_spec_base(w: &mut Writer<'_>, s: &SandboxSpec) {
 
 /// Optional trailing extension tag for `ContainerSpec::cpu_shares`.
 pub const CPU_SHARES_WIRE_TAG: u8 = 0xC1;
+/// Optional trailing extension tag for `ContainerSpec::seccomp_profile`.
+pub const SECCOMP_WIRE_TAG: u8 = 0xC2;
+
+/// Encodes optional trailing container extension tags (`cpu_shares`, `seccomp_profile`).
+pub fn enc_container_ext_tags(w: &mut Writer<'_>, cpu_shares: u64, seccomp: &SeccompProfile) {
+    if cpu_shares > 0 {
+        w.u8(CPU_SHARES_WIRE_TAG);
+        w.u64(cpu_shares);
+    }
+    match seccomp {
+        SeccompProfile::Unconfined => {}
+        SeccompProfile::RuntimeDefault => {
+            w.u8(SECCOMP_WIRE_TAG);
+            w.u8(1);
+        }
+        SeccompProfile::Localhost(p) => {
+            w.u8(SECCOMP_WIRE_TAG);
+            w.u8(2);
+            w.str(p);
+        }
+    }
+}
+
+/// Decodes optional trailing container extension tags (`cpu_shares`, `seccomp_profile`).
+///
+/// # Errors
+/// Malformed or duplicated/out-of-order extension tags.
+pub fn dec_container_ext_tags(r: &mut Reader<'_>) -> Result<(u64, SeccompProfile), DecodeError> {
+    let mut shares = 0u64;
+    let mut seccomp = SeccompProfile::Unconfined;
+    let mut saw_shares = false;
+    let mut saw_seccomp = false;
+    while r.remaining() > 0 {
+        match r.u8()? {
+            CPU_SHARES_WIRE_TAG if !saw_shares && !saw_seccomp => {
+                let s = r.u64()?;
+                if s == 0 {
+                    return Err(DecodeError("zero cpu_shares ext"));
+                }
+                shares = s;
+                saw_shares = true;
+            }
+            SECCOMP_WIRE_TAG if !saw_seccomp => {
+                seccomp = match r.u8()? {
+                    1 => SeccompProfile::RuntimeDefault,
+                    2 => SeccompProfile::Localhost(r.string()?),
+                    _ => return Err(DecodeError("seccomp profile kind")),
+                };
+                saw_seccomp = true;
+            }
+            _ => return Err(DecodeError("container ext tag")),
+        }
+    }
+    Ok((shares, seccomp))
+}
 
 fn enc_sandbox_spec_tail(w: &mut Writer<'_>, s: &SandboxSpec) {
     enc_sandbox_spec_base(w, s);
@@ -660,7 +761,7 @@ fn enc_sandbox_spec_tail(w: &mut Writer<'_>, s: &SandboxSpec) {
 /// ([`enc_container_tail`]).
 pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
     enc_container_spec_fields(w, s);
-    enc_container_tail(w, &s.mounts, s.pid_target, s.cpu_shares);
+    enc_container_tail_full(w, &s.mounts, s.pid_target, s.cpu_shares, &s.seccomp_profile);
 }
 
 /// P1-5: `true` for a **non-empty** mount table made only of path-only
@@ -723,12 +824,28 @@ pub fn enc_container_tail(
     pid_target: Option<ContainerId>,
     cpu_shares: u64,
 ) {
+    enc_container_tail_full(
+        w,
+        mounts,
+        pid_target,
+        cpu_shares,
+        &SeccompProfile::Unconfined,
+    );
+}
+
+/// Like [`enc_container_tail`], also encoding a non-default [`SeccompProfile`].
+pub fn enc_container_tail_full(
+    w: &mut Writer<'_>,
+    mounts: &[MountSpec],
+    pid_target: Option<ContainerId>,
+    cpu_shares: u64,
+    seccomp: &SeccompProfile,
+) {
     if let Some(target) = pid_target {
-        enc_container_ext_v2(w, mounts, Some(target), cpu_shares);
-    } else if cpu_shares > 0 {
+        enc_container_ext_v2_full(w, mounts, Some(target), cpu_shares, seccomp);
+    } else if cpu_shares > 0 || !seccomp.is_unconfined() {
         enc_mounts(w, mounts);
-        w.u8(CPU_SHARES_WIRE_TAG);
-        w.u64(cpu_shares);
+        enc_container_ext_tags(w, cpu_shares, seccomp);
     } else {
         enc_mounts_tail(w, mounts);
     }
@@ -742,13 +859,27 @@ pub fn enc_container_ext_v2(
     pid_target: Option<ContainerId>,
     cpu_shares: u64,
 ) {
+    enc_container_ext_v2_full(
+        w,
+        mounts,
+        pid_target,
+        cpu_shares,
+        &SeccompProfile::Unconfined,
+    );
+}
+
+/// Like [`enc_container_ext_v2`], also encoding a non-default [`SeccompProfile`].
+pub fn enc_container_ext_v2_full(
+    w: &mut Writer<'_>,
+    mounts: &[MountSpec],
+    pid_target: Option<ContainerId>,
+    cpu_shares: u64,
+    seccomp: &SeccompProfile,
+) {
     w.u8(CONTAINER_EXT_WIRE_V2);
     enc_mounts_body(w, mounts);
     w.opt(pid_target.as_ref(), enc_id);
-    if cpu_shares > 0 {
-        w.u8(CPU_SHARES_WIRE_TAG);
-        w.u64(cpu_shares);
-    }
+    enc_container_ext_tags(w, cpu_shares, seccomp);
 }
 
 /// Container spec fields up to `log_path` (the pre-mount wire format, still
@@ -826,11 +957,19 @@ pub fn enc_status(w: &mut Writer<'_>, s: &ContainerStatus) {
     w.bool(s.log_incomplete);
 }
 
-fn enc_sandbox_status(w: &mut Writer<'_>, s: &SandboxStatus) {
+/// Pure v1 `SandboxStatus` encoding (no `user_ns` field): preserves wire
+/// compatibility with pre-userns kubelets on `ListSandboxes` / `Snapshot`.
+fn enc_sandbox_status_v1(w: &mut Writer<'_>, s: &SandboxStatus) {
     enc_sandbox_spec_base(w, &s.spec);
-    w.opt(s.spec.user_ns.as_ref(), |w, u| enc_user_ns(w, *u));
     w.u8(s.state as u8);
     w.u64(s.created_ns);
+}
+
+/// Extended v2 `SandboxStatus` encoding (`ListSandboxesV2` / `SnapshotV2`):
+/// v1 fields followed by optional `user_ns` mapping.
+fn enc_sandbox_status_v2(w: &mut Writer<'_>, s: &SandboxStatus) {
+    enc_sandbox_status_v1(w, s);
+    w.opt(s.spec.user_ns.as_ref(), |w, u| enc_user_ns(w, *u));
 }
 
 /// Encodes an event body (also used by the journal).
@@ -961,6 +1100,8 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
             w.u32(*cpu_period_us);
             w.u64(*cpu_shares);
         }
+        Request::ListSandboxesV2 => w.u8(19),
+        Request::SnapshotV2 => w.u8(20),
     }
 }
 
@@ -992,7 +1133,7 @@ fn enc_response(w: &mut Writer<'_>, r: &Response) {
             w.u8(4);
             let n = w.len(list.len());
             for s in list.iter().take(n) {
-                enc_sandbox_status(w, s);
+                enc_sandbox_status_v1(w, s);
             }
             w.bool(*more);
         }
@@ -1033,7 +1174,7 @@ fn enc_response(w: &mut Writer<'_>, r: &Response) {
             w.u8(10);
             let n = w.len(sandboxes.len());
             for s in sandboxes.iter().take(n) {
-                enc_sandbox_status(w, s);
+                enc_sandbox_status_v1(w, s);
             }
             let n = w.len(containers.len());
             for s in containers.iter().take(n) {
@@ -1043,6 +1184,28 @@ fn enc_response(w: &mut Writer<'_>, r: &Response) {
         Response::SnapshotEnd { head_seq } => {
             w.u8(11);
             w.u64(*head_seq);
+        }
+        Response::SandboxesV2 { list, more } => {
+            w.u8(12);
+            let n = w.len(list.len());
+            for s in list.iter().take(n) {
+                enc_sandbox_status_v2(w, s);
+            }
+            w.bool(*more);
+        }
+        Response::SnapshotChunkV2 {
+            sandboxes,
+            containers,
+        } => {
+            w.u8(13);
+            let n = w.len(sandboxes.len());
+            for s in sandboxes.iter().take(n) {
+                enc_sandbox_status_v2(w, s);
+            }
+            let n = w.len(containers.len());
+            for s in containers.iter().take(n) {
+                enc_status(w, s);
+            }
         }
     }
 }
@@ -1146,10 +1309,11 @@ fn dec_sandbox_spec_tail(r: &mut Reader<'_>) -> Result<SandboxSpec, DecodeError>
 /// Malformed input or an unknown mount/extension version.
 pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeError> {
     let mut spec = dec_container_spec_base(r)?;
-    let (mounts, pid_target, cpu_shares) = dec_container_tail(r.take_rest())?;
+    let (mounts, pid_target, cpu_shares, seccomp_profile) = dec_container_tail_full(r.take_rest())?;
     spec.mounts = mounts;
     spec.pid_target = pid_target;
     spec.cpu_shares = cpu_shares;
+    spec.seccomp_profile = seccomp_profile;
     Ok(spec)
 }
 
@@ -1162,34 +1326,33 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
 pub fn dec_container_tail(
     tail: &[u8],
 ) -> Result<(Vec<MountSpec>, Option<ContainerId>, u64), DecodeError> {
+    dec_container_tail_full(tail).map(|(m, p, s, _)| (m, p, s))
+}
+
+/// Like [`dec_container_tail`], also returning any trailing [`SeccompProfile`].
+///
+/// # Errors
+/// No layout matches `tail` exactly.
+pub fn dec_container_tail_full(
+    tail: &[u8],
+) -> Result<(Vec<MountSpec>, Option<ContainerId>, u64, SeccompProfile), DecodeError> {
     if tail.is_empty() {
-        return Ok((Vec::new(), None, 0));
+        return Ok((Vec::new(), None, 0, SeccompProfile::Unconfined));
     }
     if tail.first() == Some(&CONTAINER_EXT_WIRE_V2) {
-        if let Ok(v) = dec_exact(tail, dec_container_ext_v2) {
+        if let Ok(v) = dec_exact(tail, dec_container_ext_v2_full) {
             return Ok(v);
         }
     }
     let tagged = dec_exact(tail, |r| {
         let mounts = dec_mounts(r)?;
-        let shares = if r.remaining() > 0 {
-            if r.u8()? != CPU_SHARES_WIRE_TAG {
-                return Err(DecodeError("container ext tag"));
-            }
-            let s = r.u64()?;
-            if s == 0 {
-                return Err(DecodeError("zero cpu_shares ext"));
-            }
-            s
-        } else {
-            0
-        };
-        Ok((mounts, None, shares))
+        let (shares, seccomp) = dec_container_ext_tags(r)?;
+        Ok((mounts, None, shares, seccomp))
     });
     match tagged {
         Ok(v) => Ok(v),
         Err(e) => dec_exact(tail, dec_mounts_legacy)
-            .map(|m| (m, None, 0))
+            .map(|m| (m, None, 0, SeccompProfile::Unconfined))
             .map_err(|_| e),
     }
 }
@@ -1202,6 +1365,16 @@ pub fn dec_container_tail(
 pub fn dec_container_ext_v2(
     r: &mut Reader<'_>,
 ) -> Result<(Vec<MountSpec>, Option<ContainerId>, u64), DecodeError> {
+    dec_container_ext_v2_full(r).map(|(m, p, s, _)| (m, p, s))
+}
+
+/// Like [`dec_container_ext_v2`], also returning any trailing [`SeccompProfile`].
+///
+/// # Errors
+/// Malformed input or wrong tag.
+pub fn dec_container_ext_v2_full(
+    r: &mut Reader<'_>,
+) -> Result<(Vec<MountSpec>, Option<ContainerId>, u64, SeccompProfile), DecodeError> {
     if r.u8()? != CONTAINER_EXT_WIRE_V2 {
         return Err(DecodeError("container ext version"));
     }
@@ -1210,19 +1383,8 @@ pub fn dec_container_ext_v2(
     if pid_target.is_none() {
         return Err(DecodeError("container ext v2 requires pid_target"));
     }
-    let shares = if r.remaining() > 0 {
-        if r.u8()? != CPU_SHARES_WIRE_TAG {
-            return Err(DecodeError("container ext tag"));
-        }
-        let s = r.u64()?;
-        if s == 0 {
-            return Err(DecodeError("zero cpu_shares ext"));
-        }
-        s
-    } else {
-        0
-    };
-    Ok((mounts, pid_target, shares))
+    let (shares, seccomp) = dec_container_ext_tags(r)?;
+    Ok((mounts, pid_target, shares, seccomp))
 }
 
 /// Runs `f` over `tail` and requires it to consume **every** byte.
@@ -1315,6 +1477,7 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         mounts: Vec::new(),
         cpu_shares: 0,
         pid_target: None,
+        seccomp_profile: SeccompProfile::Unconfined,
     })
 }
 
@@ -1405,9 +1568,8 @@ pub fn dec_status(r: &mut Reader<'_>) -> Result<ContainerStatus, DecodeError> {
     })
 }
 
-fn dec_sandbox_status(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeError> {
-    let mut spec = dec_sandbox_spec_base(r)?;
-    spec.user_ns = r.opt(dec_user_ns)?;
+fn dec_sandbox_status_v1(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeError> {
+    let spec = dec_sandbox_spec_base(r)?;
     let state = match r.u8()? {
         1 => SandboxState::Ready,
         2 => SandboxState::NotReady,
@@ -1418,6 +1580,12 @@ fn dec_sandbox_status(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeError> 
         state,
         created_ns: r.u64()?,
     })
+}
+
+fn dec_sandbox_status_v2(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeError> {
+    let mut st = dec_sandbox_status_v1(r)?;
+    st.spec.user_ns = r.opt(dec_user_ns)?;
+    Ok(st)
 }
 
 /// Decodes an event body.
@@ -1489,6 +1657,8 @@ fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
             cpu_period_us: r.u32()?,
             cpu_shares: r.u64()?,
         },
+        19 => Request::ListSandboxesV2,
+        20 => Request::SnapshotV2,
         _ => return Err(DecodeError("request op")),
     })
 }
@@ -1521,7 +1691,7 @@ fn dec_response(r: &mut Reader<'_>) -> Result<Response, DecodeError> {
             resource_update: if r.remaining() > 0 { r.bool()? } else { false },
         },
         4 => Response::Sandboxes {
-            list: dec_list(r, dec_sandbox_status)?,
+            list: dec_list(r, dec_sandbox_status_v1)?,
             more: r.bool()?,
         },
         5 => Response::Containers {
@@ -1542,10 +1712,18 @@ fn dec_response(r: &mut Reader<'_>) -> Result<Response, DecodeError> {
             head_seq: r.u64()?,
         },
         10 => Response::SnapshotChunk {
-            sandboxes: dec_list(r, dec_sandbox_status)?,
+            sandboxes: dec_list(r, dec_sandbox_status_v1)?,
             containers: dec_list(r, dec_status)?,
         },
         11 => Response::SnapshotEnd { head_seq: r.u64()? },
+        12 => Response::SandboxesV2 {
+            list: dec_list(r, dec_sandbox_status_v2)?,
+            more: r.bool()?,
+        },
+        13 => Response::SnapshotChunkV2 {
+            sandboxes: dec_list(r, dec_sandbox_status_v2)?,
+            containers: dec_list(r, dec_status)?,
+        },
         _ => return Err(DecodeError("response op")),
     })
 }
@@ -1627,6 +1805,7 @@ pub(crate) mod strategies {
                 mounts: Vec::new(),
                 cpu_shares: 0,
                 pid_target: None,
+                seccomp_profile: SeccompProfile::Unconfined,
             })
     }
 
@@ -1695,7 +1874,9 @@ pub(crate) mod strategies {
         prop_oneof![
             Just(Request::Version),
             Just(Request::ListSandboxes),
+            Just(Request::ListSandboxesV2),
             Just(Request::Snapshot),
+            Just(Request::SnapshotV2),
             Just(Request::Reexec),
             spec().prop_map(|s| Request::CreateContainer(Box::new(s))),
             id().prop_map(Request::StartContainer),
@@ -1775,7 +1956,7 @@ pub(crate) mod strategies {
 /// decode after the upgrade.
 #[cfg(test)]
 pub(crate) mod pre_mount_fixtures {
-    use super::ContainerSpec;
+    use super::{ContainerSpec, SeccompProfile};
     use crate::ids::{ContainerId, PodUid};
 
     /// `encode_record(Record::Event(seq 7, ContainerCreated(spec())))`.
@@ -1925,6 +2106,7 @@ pub(crate) mod pre_mount_fixtures {
             mounts: Vec::new(),
             cpu_shares: 0,
             pid_target: None,
+            seccomp_profile: SeccompProfile::Unconfined,
         }
     }
 }
@@ -2089,18 +2271,31 @@ mod tests {
             req: Request::CreateSandbox(Box::new(sb.clone())),
         };
         assert_eq!(rt(&req), req);
-        let resp = Frame::Response {
+        let resp_v2 = Frame::Response {
             req_id: 2,
-            resp: Response::Sandboxes {
+            resp: Response::SandboxesV2 {
                 list: vec![SandboxStatus {
-                    spec: sb,
+                    spec: sb.clone(),
                     state: SandboxState::Ready,
                     created_ns: 99,
                 }],
                 more: false,
             },
         };
-        assert_eq!(rt(&resp), resp);
+        assert_eq!(rt(&resp_v2), resp_v2);
+
+        let snap_v2 = Frame::Response {
+            req_id: 22,
+            resp: Response::SnapshotChunkV2 {
+                sandboxes: vec![SandboxStatus {
+                    spec: sb,
+                    state: SandboxState::Ready,
+                    created_ns: 99,
+                }],
+                containers: Vec::new(),
+            },
+        };
+        assert_eq!(rt(&snap_v2), snap_v2);
 
         let mut ctr = pre_mount_fixtures::spec();
         ctr.pid_target = Some(ContainerId::new("target-0").unwrap());
@@ -2201,6 +2396,163 @@ mod tests {
                 kind: EventKind::ContainerCreated(Box::new(spec)),
             });
             assert_eq!(rt(&ev), ev);
+        }
+    }
+
+    /// Blocker 7 regression: v1 `Response::Sandboxes` and `Response::SnapshotChunk`
+    /// preserve the exact pre-userns v1 wire layout (no userns option byte before
+    /// `state`) so mixed-version kubelet <-> runtime upgrades work in BOTH
+    /// directions (old->new and new->old).
+    #[test]
+    fn mixed_version_v1_sandbox_list_and_snapshot_wire_compat() {
+        let sb_spec = SandboxSpec {
+            pod_uid: PodUid::new("pod-v1-compat").unwrap(),
+            name: "web".into(),
+            namespace: "default".into(),
+            hostname: "web-host".into(),
+            share_pid: true,
+            user_ns: None,
+        };
+        let sb_status = SandboxStatus {
+            spec: sb_spec.clone(),
+            state: SandboxState::Ready,
+            created_ns: 123_456_789,
+        };
+
+        // Hand-construct the EXACT pre-userns v1 wire bytes for Response::Sandboxes
+        // (`op=4`, `len=1`, `pod_uid`, `name`, `namespace`, `hostname`, `share_pid`,
+        // `state=1 (Ready)`, `created_ns`, `more=false`) — NO user_ns byte!
+        let mut old_v1_list = Vec::new();
+        old_v1_list.extend_from_slice(&FRAME_MAGIC);
+        {
+            let mut w = Writer::new(&mut old_v1_list);
+            w.u8(API_VERSION);
+            w.u8(FrameKind::Response as u8);
+            w.u32(7);
+            w.u8(4); // Response::Sandboxes
+            w.u32(1); // 1 sandbox
+            w.str(sb_spec.pod_uid.as_str());
+            w.str(&sb_spec.name);
+            w.str(&sb_spec.namespace);
+            w.str(&sb_spec.hostname);
+            w.bool(sb_spec.share_pid);
+            w.u8(1); // SandboxState::Ready directly after share_pid (no option tag)
+            w.u64(123_456_789);
+            w.bool(false); // more = false
+        }
+        // Old -> New: new decoder accepts exact old v1 Response::Sandboxes bytes.
+        let decoded = decode_frame(&old_v1_list).expect("old v1 Sandboxes must decode");
+        assert_eq!(
+            decoded,
+            Frame::Response {
+                req_id: 7,
+                resp: Response::Sandboxes {
+                    list: vec![sb_status.clone()],
+                    more: false,
+                },
+            }
+        );
+        // New -> Old: new encoder produces byte-for-byte identical v1 bytes
+        // even if the in-memory SandboxStatus carries user_ns metadata.
+        let mut with_userns = sb_status.clone();
+        with_userns.spec.user_ns = Some(UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        });
+        let mut new_v1_list = Vec::new();
+        assert!(encode_frame(
+            &mut new_v1_list,
+            &Frame::Response {
+                req_id: 7,
+                resp: Response::Sandboxes {
+                    list: vec![with_userns.clone()],
+                    more: false,
+                },
+            }
+        ));
+        assert_eq!(
+            new_v1_list, old_v1_list,
+            "v1 Response::Sandboxes must stay byte-identical"
+        );
+
+        // Same bidirectional v1 check for Response::SnapshotChunk (`op=10`).
+        let mut old_v1_snap = Vec::new();
+        old_v1_snap.extend_from_slice(&FRAME_MAGIC);
+        {
+            let mut w = Writer::new(&mut old_v1_snap);
+            w.u8(API_VERSION);
+            w.u8(FrameKind::Response as u8);
+            w.u32(8);
+            w.u8(10); // Response::SnapshotChunk
+            w.u32(1); // 1 sandbox
+            w.str(sb_spec.pod_uid.as_str());
+            w.str(&sb_spec.name);
+            w.str(&sb_spec.namespace);
+            w.str(&sb_spec.hostname);
+            w.bool(sb_spec.share_pid);
+            w.u8(1); // SandboxState::Ready directly after share_pid
+            w.u64(123_456_789);
+            w.u32(0); // 0 containers
+        }
+        let decoded_snap = decode_frame(&old_v1_snap).expect("old v1 SnapshotChunk must decode");
+        assert_eq!(
+            decoded_snap,
+            Frame::Response {
+                req_id: 8,
+                resp: Response::SnapshotChunk {
+                    sandboxes: vec![sb_status],
+                    containers: Vec::new(),
+                },
+            }
+        );
+        let mut new_v1_snap = Vec::new();
+        assert!(encode_frame(
+            &mut new_v1_snap,
+            &Frame::Response {
+                req_id: 8,
+                resp: Response::SnapshotChunk {
+                    sandboxes: vec![with_userns],
+                    containers: Vec::new(),
+                },
+            }
+        ));
+        assert_eq!(
+            new_v1_snap, old_v1_snap,
+            "v1 Response::SnapshotChunk must stay byte-identical"
+        );
+    }
+
+    /// Blocker 4 wire regression: `SeccompProfile` round-trips cleanly across
+    /// `CreateContainer` and `ContainerCreated` alongside `pid_target`,
+    /// `cpu_shares`, and `mounts`, while `Unconfined` emits zero extra bytes.
+    #[test]
+    fn container_spec_roundtrips_seccomp_profile_variants() {
+        let target = ContainerId::new("target-0").unwrap();
+        let profiles = [
+            SeccompProfile::Unconfined,
+            SeccompProfile::RuntimeDefault,
+            SeccompProfile::Localhost("profiles/audit.json".into()),
+        ];
+        for profile in profiles {
+            for with_target in [false, true] {
+                for shares in [0u64, 512u64] {
+                    let mut spec = super::pre_mount_fixtures::spec();
+                    spec.pid_target = with_target.then_some(target);
+                    spec.cpu_shares = shares;
+                    spec.seccomp_profile = profile.clone();
+                    let req = Frame::Request {
+                        req_id: 41,
+                        req: Request::CreateContainer(Box::new(spec.clone())),
+                    };
+                    assert_eq!(rt(&req), req);
+                    let ev = Frame::Event(Event {
+                        seq: 9,
+                        ts_ns: 42,
+                        kind: EventKind::ContainerCreated(Box::new(spec)),
+                    });
+                    assert_eq!(rt(&ev), ev);
+                }
+            }
         }
     }
 }

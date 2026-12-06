@@ -21,7 +21,7 @@ use crate::manifest::{
 use crate::reference::ImageReference;
 use crate::registry::RegistryClient;
 use crate::store::{
-    ImageStore, LayerMeta, MANIFEST_RECORD_VERSION, PulledImage, StoredManifestRecord,
+    ImageStore, LayerMeta, MANIFEST_RECORD_VERSION, PullPin, PulledImage, StoredManifestRecord,
     VerifiedLayerDescriptor, check_blob_len,
 };
 use crate::unpack::{UnpackOptions, UnpackPrivilegeMode, unpack_layer_file};
@@ -316,22 +316,21 @@ impl ImagePuller {
             .await
     }
 
-    async fn pull_inner(
+    async fn resolve_target_manifest(
         &self,
-        reference: ImageReference,
-        platform: Platform,
-    ) -> Result<(PulledImage, PullAuthOutcome)> {
-        // 1. Fetch top-level manifest or multi-arch image index.
-        let top = self.client.fetch_manifest(&reference, None).await?;
+        reference: &ImageReference,
+        platform: &Platform,
+    ) -> Result<(crate::manifest::ImageManifest, Digest, PullAuthOutcome)> {
+        let top = self.client.fetch_manifest(reference, None).await?;
         let mut auth = top.auth;
         let (manifest, manifest_digest) = match top.document {
             ManifestDocument::Manifest(m) => (m, top.digest),
             ManifestDocument::Index(idx) => {
-                let selected = idx.select_platform(&platform)?;
+                let selected = idx.select_platform(platform)?;
                 let child_digest = selected.digest;
                 let child = self
                     .client
-                    .fetch_manifest(&reference, Some(child_digest))
+                    .fetch_manifest(reference, Some(child_digest))
                     .await?;
                 auth = auth.strongest(child.auth);
                 match child.document {
@@ -352,9 +351,29 @@ impl ImagePuller {
                 manifest.layers.len() as u64,
             ));
         }
+        Ok((manifest, manifest_digest, auth))
+    }
+
+    async fn pull_inner(
+        &self,
+        reference: ImageReference,
+        platform: Platform,
+    ) -> Result<(PulledImage, PullAuthOutcome)> {
+        // 1. Fetch top-level manifest or multi-arch image index.
+        let (manifest, manifest_digest, auth) =
+            self.resolve_target_manifest(&reference, &platform).await?;
+
+        // Pin every digest this pull will create or reuse (config, layer blobs,
+        // layer diff_ids) under the store GC lock BEFORE touching cached layers
+        // and keep the pin alive until AFTER `write_manifest_record` commits.
+        let store_pin = self.store.clone();
+        let pull_pin = tokio::task::spawn_blocking(move || store_pin.begin_pull_pin())
+            .await
+            .map_err(|err| Error::http("begin pull pin join", err.to_string()))??;
 
         // 2. Fetch and verify image configuration blob.
         let config_digest = manifest.config.digest;
+        let pull_pin = pin_digests_blocking(pull_pin, vec![manifest_digest, config_digest]).await?;
         let max_config = self.client.config().max_config_bytes;
         let mut prov = Provenance {
             auth,
@@ -396,6 +415,9 @@ impl ImagePuller {
                 config.rootfs.diff_ids.len()
             )));
         }
+
+        let pull_pin =
+            pin_layer_digests(pull_pin, &manifest.layers, &config.rootfs.diff_ids).await?;
 
         // 3. Download and unpack each layer (deduplicated by blob digest & diff_id)
         //    while enforcing total unpacked bytes across the entire image.
@@ -447,6 +469,8 @@ impl ImagePuller {
         tokio::task::spawn_blocking(move || store_rec.write_manifest_record(&record_key, &record))
             .await
             .map_err(|err| Error::http("write manifest record join", err.to_string()))??;
+        // Release the pull pin ONLY after the manifest record is durably published.
+        drop(pull_pin);
 
         Ok((
             PulledImage {
@@ -701,6 +725,28 @@ impl Provenance {
             None => self.unverified.push(digest),
         }
     }
+}
+
+async fn pin_digests_blocking(mut pin: PullPin, digests: Vec<Digest>) -> Result<PullPin> {
+    tokio::task::spawn_blocking(move || {
+        pin.pin_digests(&digests)?;
+        Ok(pin)
+    })
+    .await
+    .map_err(|err| Error::http("pin pull digests join", err.to_string()))?
+}
+
+async fn pin_layer_digests(
+    pin: PullPin,
+    layers: &[crate::manifest::Descriptor],
+    diff_ids: &[Digest],
+) -> Result<PullPin> {
+    let mut digests = Vec::with_capacity(layers.len() * 2);
+    for (layer_desc, &diff_id) in layers.iter().zip(diff_ids.iter()) {
+        digests.push(layer_desc.digest);
+        digests.push(diff_id);
+    }
+    pin_digests_blocking(pin, digests).await
 }
 
 /// Builds the canonical `(reference, platform)` cache key used by both

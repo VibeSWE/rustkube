@@ -141,11 +141,13 @@ pub mod applied {
     pub const USER: u32 = 1 << 13;
     /// Joined a target container's PID namespace (ephemeral `targetContainerName`).
     pub const PID_TARGET: u32 = 1 << 14;
+    /// Installed `RuntimeDefault` seccomp BPF filter.
+    pub const SECCOMP: u32 = 1 << 15;
 
     /// Human-readable list of all applied bits.
     #[must_use]
     pub fn describe(f: u32) -> String {
-        const NAMES: [(u32, &str); 14] = [
+        const NAMES: [(u32, &str); 15] = [
             (NET, "net"),
             (UTS, "uts"),
             (IPC, "ipc"),
@@ -160,6 +162,7 @@ pub mod applied {
             (READONLY, "readonly"),
             (USER, "user"),
             (PID_TARGET, "pid-target"),
+            (SECCOMP, "seccomp"),
         ];
         let v: Vec<&str> = NAMES
             .iter()
@@ -250,6 +253,8 @@ pub struct LaunchSpec {
     /// Container joins a target container's PID namespace (target `pidfd` handed
     /// over via [`PID_TARGET_HANDOFF`]).
     pub pid_target: bool,
+    /// Install the built-in `RuntimeDefault` seccomp BPF filter.
+    pub seccomp_runtime_default: bool,
 }
 
 /// One bind mount as the launcher receives it: the confinement contract of
@@ -415,6 +420,7 @@ impl LaunchSpec {
                 u.length = len;
             }
             "--pid-target" => self.pid_target = true,
+            "--seccomp-runtime-default" => self.seccomp_runtime_default = true,
             _ => return Err(bad("unknown launcher argument")),
         }
         Ok(())
@@ -513,6 +519,7 @@ impl LaunchSpec {
             ("--no-new-privs", self.no_new_privs),
             ("--tty", self.tty),
             ("--pid-target", self.pid_target),
+            ("--seccomp-runtime-default", self.seccomp_runtime_default),
         ] {
             if on {
                 a.push(k.into());
@@ -944,10 +951,21 @@ fn receive_pid_target(sock: BorrowedFd<'_>, id: ContainerId) -> io::Result<(i32,
     }
 }
 
-/// Joins the live target container's PID namespace (affects spawned children,
-/// i.e. `init`). Proves via `target_pidfd` both before and after opening
-/// `/proc/<target_pid>/ns/pid` that `target_pid` was not recycled.
-fn join_target_pid_ns(target_pid: i32, target_pidfd: BorrowedFd<'_>) -> io::Result<()> {
+fn take2(fds: &mut wire::Fds) -> Option<[OwnedFd; 2]> {
+    match &mut fds.0 {
+        [a @ Some(_), b @ Some(_), None, None] => Some([a.take()?, b.take()?]),
+        _ => None,
+    }
+}
+
+/// Opens the live target container's `(pid_ns, mnt_ns)` fds race-free: proves
+/// via `target_pidfd` both before and after opening `/proc/<target_pid>/ns/*`
+/// that `target_pid` was not recycled. Never joins `target_pid_ns` in the
+/// caller — all privileged setup runs outside the target PID namespace.
+fn open_target_pid_and_mnt_ns(
+    target_pid: i32,
+    target_pidfd: BorrowedFd<'_>,
+) -> io::Result<(OwnedFd, OwnedFd)> {
     use rustix::fs::{Mode, OFlags};
     if target_pid <= 0 {
         return Err(bad("invalid target container pid"));
@@ -981,19 +999,293 @@ fn join_target_pid_ns(target_pid: i32, target_pidfd: BorrowedFd<'_>) -> io::Resu
             format!("join target pid ns: open /proc/{target_pid}/ns/pid: {e}"),
         )
     })?;
+    let mnt_ns = rustix::fs::openat(
+        &dir,
+        "ns/mnt",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("join target pid ns: open /proc/{target_pid}/ns/mnt: {e}"),
+        )
+    })?;
     if wait_readable(Some(target_pidfd), 0) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("join target pid ns: target container pid {target_pid} exited during attach"),
         ));
     }
-    rustix::thread::move_into_link_name_space(pid_ns.as_fd(), Some(LinkNameSpaceType::ProcessID))
-        .map_err(|e| {
-            io::Error::new(
-                io::Error::from(e).kind(),
-                format!("join target pid ns: setns(/proc/{target_pid}/ns/pid, CLONE_NEWPID): {e}"),
-            )
-        })
+    Ok((pid_ns, mnt_ns))
+}
+
+/// Root inode number of Linux procfs (`PROC_ROOT_INO`).
+pub const PROC_ROOT_INO: u64 = 1;
+
+/// Verifies that `proc_fd` is the root of a genuine `procfs` superblock
+/// belonging to `target_pid_ns` (never a bind-mounted procfs subdirectory,
+/// foreign PID namespace, or non-proc filesystem).
+///
+/// # Errors
+/// Any filesystem type, root-inode, or PID-namespace mismatch.
+pub fn validate_cloned_proc(
+    proc_fd: BorrowedFd<'_>,
+    target_pid_ns: BorrowedFd<'_>,
+) -> io::Result<()> {
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let f_type = rustix::fs::fstatfs(proc_fd)?.f_type as i64;
+    if f_type != PROC_SUPER_MAGIC {
+        return Err(bad("target /proc is not PROC_SUPER_MAGIC"));
+    }
+    let st = rustix::fs::fstat(proc_fd)?;
+    if st.st_ino != PROC_ROOT_INO {
+        return Err(bad("target /proc is not a procfs root inode"));
+    }
+    let p1_pid_ns = rustix::fs::openat(
+        proc_fd,
+        "1/ns/pid",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("target /proc/1/ns/pid: {e}"),
+        )
+    })?;
+    if fd_ident(p1_pid_ns.as_fd())? != fd_ident(target_pid_ns)? {
+        return Err(bad(
+            "target /proc does not match target container PID namespace",
+        ));
+    }
+    Ok(())
+}
+
+/// Runs in the **host** PID namespace (invisible to the target container) to
+/// clone the target container's `proc` superblock as a private, non-recursive
+/// detached mount tree (`open_tree(OPEN_TREE_CLONE)`). That lets `init`
+/// mount a genuine `target_pid_ns` `/proc` while staying outside
+/// `target_pid_ns` until every mount, credential, capability, dumpable, and
+/// seccomp confinement step is complete.
+fn clone_target_proc_mount(
+    target_mnt_ns: BorrowedFd<'_>,
+    target_pid_ns: BorrowedFd<'_>,
+    id: ContainerId,
+) -> io::Result<OwnedFd> {
+    let (ours, theirs) = rustix::net::socketpair(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::SEQPACKET,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg("clone-proc")
+        .env_clear()
+        .stdin(Stdio::from(theirs))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    drop(cmd);
+    let res = (|| -> io::Result<OwnedFd> {
+        let req = Msg::for_id(PID_TARGET_HANDOFF, id, 0);
+        wire::send(&ours, &req, &[target_mnt_ns, target_pid_ns])?;
+        if !wait_readable(Some(ours.as_fd()), INIT_STATUS_TIMEOUT_SECS * 1000) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "clone-proc helper timed out",
+            ));
+        }
+        let tree = match recv_launcher_record(ours.as_fd())? {
+            Some(LauncherRecord::Msg(m, mut fds))
+                if m.op == Op::Launched && m.id == id && fds.count() == 1 =>
+            {
+                fds.take1()
+                    .ok_or_else(|| bad("cloned /proc fd missing from helper"))?
+            }
+            Some(LauncherRecord::Error(msg)) => return Err(io::Error::other(msg)),
+            Some(_) => return Err(bad("unexpected record from clone-proc helper")),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "clone-proc helper exited without returning /proc mount",
+                ));
+            }
+        };
+        let st = child.wait()?;
+        if !st.success() {
+            return Err(io::Error::other(format!("clone-proc exited with {st}")));
+        }
+        Ok(tree)
+    })();
+    if let Err(e) = res {
+        return Err(kill_child(&mut child, e));
+    }
+    res
+}
+
+/// Child half of [`clone_target_proc_mount`] (`clone-proc` mode): joins the
+/// target mount namespace while remaining in the **host** PID namespace,
+/// validates `/proc`, clones a single non-recursive private detached mount,
+/// and hands it back over `sock`.
+fn run_clone_proc(sock: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::mount::OpenTreeFlags;
+    if !wait_readable(Some(sock), INIT_STATUS_TIMEOUT_SECS * 1000) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "clone-proc timed out waiting for target namespace fds",
+        ));
+    }
+    let (id, target_mnt_ns, target_pid_ns) = match wire::recv(sock)? {
+        Some((m, mut fds)) if m.op == PID_TARGET_HANDOFF && fds.count() == 2 => {
+            let [mnt, pid] =
+                take2(&mut fds).ok_or_else(|| bad("clone-proc missing namespace fds"))?;
+            (m.id, mnt, pid)
+        }
+        Some(_) => return Err(bad("unexpected record in clone-proc")),
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "clone-proc control socket closed",
+            ));
+        }
+    };
+    step(
+        "clone-proc setns(mnt)",
+        rustix::thread::move_into_link_name_space(
+            target_mnt_ns.as_fd(),
+            Some(LinkNameSpaceType::Mount),
+        ),
+    )?;
+    drop(target_mnt_ns);
+    let proc_fd = step(
+        "clone-proc open /proc",
+        rustix::fs::open(
+            "/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ),
+    )?;
+    validate_cloned_proc(proc_fd.as_fd(), target_pid_ns.as_fd())?;
+    let tree = step(
+        "clone-proc open_tree(/proc)",
+        rustix::mount::open_tree(
+            &proc_fd,
+            "",
+            OpenTreeFlags::AT_EMPTY_PATH
+                | OpenTreeFlags::OPEN_TREE_CLONE
+                | OpenTreeFlags::OPEN_TREE_CLOEXEC,
+        ),
+    )?;
+    step(
+        "clone-proc make detached /proc private",
+        rustix::mount::mount_change(
+            proc_fd_path(tree.as_fd()),
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        ),
+    )?;
+    wire::send(sock, &Msg::for_id(Op::Launched, id, 0), &[tree.as_fd()])
+}
+
+/// Receives the confined payload `(raw_pid, pidfd)` handed back by `init` in
+/// `pid_target` mode after `init` completed all privileged setup outside the
+/// target PID namespace and forked the already-confined payload into it.
+fn recv_pid_target_payload_handoff(
+    st_r: BorrowedFd<'_>,
+    id: ContainerId,
+) -> io::Result<(i32, OwnedFd)> {
+    if !wait_readable(Some(st_r), INIT_STATUS_TIMEOUT_SECS * 1000) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "init setup timed out",
+        ));
+    }
+    match recv_launcher_record(st_r)? {
+        Some(LauncherRecord::Msg(m, mut fds))
+            if m.op == Op::Launched && m.id == id && fds.count() == 1 =>
+        {
+            let pidfd = fds
+                .take1()
+                .ok_or_else(|| bad("confined payload pidfd missing"))?;
+            Ok((m.pid, pidfd))
+        }
+        Some(LauncherRecord::Error(msg)) => Err(io::Error::other(msg)),
+        Some(_) => Err(bad("unexpected record from pid-target init")),
+        None => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "init exited before handing off confined payload",
+        )),
+    }
+}
+
+fn handoff_pid_target_payload(
+    sock: BorrowedFd<'_>,
+    st_r: OwnedFd,
+    child: &mut Child,
+    id: ContainerId,
+    f: u32,
+    stdio_r: (OwnedFd, OwnedFd),
+    target_fds: (OwnedFd, OwnedFd),
+) -> io::Result<()> {
+    let (out_r, err_r) = stdio_r;
+    let (target_pid_ns, proc_tree) = target_fds;
+    let handoff = Msg::for_id(PID_TARGET_HANDOFF, id, 0);
+    if let Err(e) = wire::send(&st_r, &handoff, &[target_pid_ns.as_fd(), proc_tree.as_fd()]) {
+        return Err(kill_child(child, e));
+    }
+    drop((target_pid_ns, proc_tree));
+    let (raw_pid, pidfd) = match recv_pid_target_payload_handoff(st_r.as_fd(), id) {
+        Ok(p) => p,
+        Err(e) => return Err(kill_child(child, e)),
+    };
+    let msg = Msg {
+        aux: f,
+        ..Msg::for_id(Op::Launched, id, raw_pid)
+    };
+    if let Err(e) = wire::send(sock, &msg, &[pidfd.as_fd(), out_r.as_fd(), err_r.as_fd()]) {
+        rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).ok();
+        drop(st_r);
+        return Err(kill_child(child, e));
+    }
+    drop((out_r, err_r)); // rt owns the read ends now
+    if let Err(e) = await_commit(sock, id, raw_pid) {
+        rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).ok();
+        drop(st_r);
+        return Err(kill_child(child, e));
+    }
+    // Tell host-PID-ns `init` to detach the committed payload (reparenting
+    // it to the subreaper anchor) and exit cleanly.
+    wire::send(&st_r, &Msg::for_id(COMMIT, id, raw_pid), &[]).ok();
+    drop(st_r);
+    child.wait().ok();
+    Ok(())
+}
+
+/// Receives `(target_pid_ns, proc_tree)` from the launcher inside `run_init`
+/// for a targeted ephemeral container.
+fn receive_pid_target_init_handoff(
+    st: BorrowedFd<'_>,
+    id: ContainerId,
+) -> io::Result<(OwnedFd, OwnedFd)> {
+    if !wait_readable(Some(st), INIT_STATUS_TIMEOUT_SECS * 1000) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "init timed out waiting for target pid namespace handoff",
+        ));
+    }
+    match wire::recv(st)? {
+        Some((m, mut fds)) if m.op == PID_TARGET_HANDOFF && m.id == id && fds.count() == 2 => {
+            let [pid_ns, proc_tree] =
+                take2(&mut fds).ok_or_else(|| bad("pid-target handoff missing fds"))?;
+            Ok((pid_ns, proc_tree))
+        }
+        Some(_) => Err(bad("unexpected record instead of pid-target init handoff")),
+        None => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "launcher closed status channel before pid-target handoff",
+        )),
+    }
 }
 
 fn launch_payload(
@@ -1008,19 +1300,29 @@ fn launch_payload(
     if spec.readonly_rootfs && spec.rootfs.is_none() {
         return Err(bad("readonly_rootfs requires a rootfs"));
     }
+    let mut pid_target_handoff: Option<(OwnedFd, OwnedFd)> = None;
     if full {
         if let Some(dir) = &spec.sandbox {
             f |= join_sandbox(dir)?;
         }
         if let Some((tpid, tpidfd)) = pid_target {
-            join_target_pid_ns(*tpid, tpidfd.as_fd())?;
+            // P0: NEVER enter the populated target PID namespace before spawning
+            // `init`! Open the target's PID + mount namespace fds and clone a
+            // verified detached `/proc` while staying in the host PID namespace.
+            // `init` runs all privileged setup outside `target_pid_ns` and forks
+            // the payload into `target_pid_ns` ONLY after full confinement.
+            let (target_pid_ns, target_mnt_ns) = open_target_pid_and_mnt_ns(*tpid, tpidfd.as_fd())?;
+            let proc_tree =
+                clone_target_proc_mount(target_mnt_ns.as_fd(), target_pid_ns.as_fd(), id)?;
+            drop(target_mnt_ns);
+            pid_target_handoff = Some((target_pid_ns, proc_tree));
             f |= applied::PID | applied::PID_TARGET;
         } else {
             sys::unshare_namespaces(UnshareFlags::NEWPID)?;
             f |= applied::PID;
         }
-        // Reported only because `init` succeeding (status EOF) proves it ran exactly
-        // these steps: `build_mounts` fails the launch otherwise.
+        // Reported only because `init` succeeding proves it ran exactly
+        // these steps: `build_mounts` / `IdentityPlan::apply` fails otherwise.
         f |= applied::MNT;
         if spec.cgroup.is_some() {
             f |= applied::CGROUPNS;
@@ -1034,13 +1336,16 @@ fn launch_payload(
         if spec.userns.is_some() {
             f |= applied::USER;
         }
+        if spec.seccomp_runtime_default {
+            f |= applied::SECCOMP;
+        }
     }
     let cloexec = rustix::pipe::PipeFlags::CLOEXEC;
     let (out_r, out_w) = rustix::pipe::pipe_with(cloexec)?;
     let (err_r, err_w) = rustix::pipe::pipe_with(cloexec)?;
-    // `init`'s status channel: a `SOCK_SEQPACKET` pair (EOF exactly when the
-    // payload `execve` closed init's `CLOEXEC` end), which also carries the
-    // pinned `--volume-root` fd to `init` (`SCM_RIGHTS`).
+    // `init`'s status channel: a `SOCK_SEQPACKET` pair carrying `--volume-root`
+    // (and, for `pid_target`, the target PID ns + cloned `/proc` + confined
+    // payload handoff & commit ACK).
     let (st_r, st_w) = rustix::net::socketpair(
         rustix::net::AddressFamily::UNIX,
         rustix::net::SocketType::SEQPACKET,
@@ -1056,17 +1361,28 @@ fn launch_payload(
         .stderr(Stdio::from(err_w));
     let mut child = cmd.spawn()?;
     drop(cmd); // closes our copies of every write end
-    let pid = Pid::from_child(&child);
-    let pidfd = match rustix::process::pidfd_open(pid, PidfdFlags::empty()) {
-        Ok(fd) => fd,
-        Err(e) => return Err(kill_child(&mut child, e.into())),
-    };
     if let Some(v) = vroot {
         let handoff = Msg::for_id(VOLUME_ROOT_HANDOFF, id, 0);
         if let Err(e) = wire::send(&st_r, &handoff, &[v.fd()]) {
             return Err(kill_child(&mut child, e));
         }
     }
+    if let Some(target_fds) = pid_target_handoff {
+        return handoff_pid_target_payload(
+            sock,
+            st_r,
+            &mut child,
+            id,
+            f,
+            (out_r, err_r),
+            target_fds,
+        );
+    }
+    let pid = Pid::from_child(&child);
+    let pidfd = match rustix::process::pidfd_open(pid, PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(e) => return Err(kill_child(&mut child, e.into())),
+    };
     if let Err(e) = read_init_status(&st_r) {
         return Err(kill_child(&mut child, e));
     }
@@ -2175,12 +2491,38 @@ struct RootfsSetup {
     proc_mount_id: u64,
 }
 
+/// Attaches a pre-cloned private detached `proc` mount onto `target` and
+/// tightens its per-mount flags to `nosuid,nodev,noexec`.
+fn attach_proc_mount(proc_tree: &OwnedFd, target: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::mount::MoveMountFlags;
+    step(
+        "move_mount cloned /proc",
+        rustix::mount::move_mount(
+            proc_tree.as_fd(),
+            "",
+            target,
+            "",
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+        ),
+    )?;
+    step(
+        "harden cloned /proc flags",
+        rustix::mount::mount_remount(
+            proc_fd_path(proc_tree.as_fd()),
+            MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            "",
+        ),
+    )?;
+    Ok(())
+}
+
 fn setup_rootfs(
     spec: &LaunchSpec,
     root: &Path,
     staged: &mut [Option<StagedMount>],
     idmapped_rootfs: Option<OwnedFd>,
     mountinfo: &OwnedFd,
+    proc_tree: Option<OwnedFd>,
 ) -> io::Result<RootfsSetup> {
     use rustix::fs::Mode;
     use rustix::mount::MoveMountFlags;
@@ -2216,16 +2558,20 @@ fn setup_rootfs(
         "pin /proc",
         pin_rootfs_dir_for(rootfd.as_fd(), "proc", spec.userns),
     )?;
-    step(
-        "mount /proc",
-        mount_on(
-            &proc_target,
-            "proc",
-            "proc",
-            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-            None,
-        ),
-    )?;
+    if let Some(proc_tree) = proc_tree {
+        attach_proc_mount(&proc_tree, proc_target.as_fd())?;
+    } else {
+        step(
+            "mount /proc",
+            mount_on(
+                &proc_target,
+                "proc",
+                "proc",
+                MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+                None,
+            ),
+        )?;
+    }
     let (_, proc_mount_id) = step(
         "verify /proc",
         reopen_mounted(rootfd.as_fd(), "proc", PROC_SUPER_MAGIC),
@@ -2299,10 +2645,32 @@ pub fn check_userns_overlay_rootfs(
     Ok(())
 }
 
+fn mount_host_proc(proc_tree: Option<OwnedFd>) -> io::Result<()> {
+    if let Some(proc_tree) = proc_tree {
+        let proc_target = step(
+            "open /proc target",
+            rustix::fs::open("/proc", PIN_DIR, rustix::fs::Mode::empty()),
+        )?;
+        attach_proc_mount(&proc_tree, proc_target.as_fd())
+    } else {
+        step(
+            "mount /proc",
+            rustix::mount::mount(
+                "proc",
+                "/proc",
+                "proc",
+                MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+                None,
+            ),
+        )
+    }
+}
+
 fn build_mounts(
     spec: &LaunchSpec,
     vroot: Option<&PinnedVolumeRoot>,
     userns_fd: Option<BorrowedFd<'_>>,
+    proc_tree: Option<OwnedFd>,
 ) -> io::Result<()> {
     use rustix::fs::Mode;
     if spec.readonly_rootfs && spec.rootfs.is_none() {
@@ -2373,19 +2741,11 @@ fn build_mounts(
                 &mut staged,
                 idmapped_rootfs,
                 &mountinfo,
+                proc_tree,
             )?)
         }
         None => {
-            step(
-                "mount /proc",
-                rustix::mount::mount(
-                    "proc",
-                    "/proc",
-                    "proc",
-                    MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-                    None,
-                ),
-            )?;
+            mount_host_proc(proc_tree)?;
             None
         }
     };
@@ -2599,10 +2959,12 @@ pub enum ChildStage {
     SetnsUser = 19,
     /// `PR_SET_DUMPABLE = 0` + `PR_GET_DUMPABLE == 0` after `setns(user)`.
     AfterSetnsUser = 20,
+    /// `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)` (`RuntimeDefault`).
+    Seccomp = 21,
 }
 
 impl ChildStage {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::AfterFork,
         Self::SetnsMnt,
         Self::AfterSetnsMnt,
@@ -2623,6 +2985,7 @@ impl ChildStage {
         Self::BeforeExec,
         Self::SetnsUser,
         Self::AfterSetnsUser,
+        Self::Seccomp,
     ];
 
     /// Stable name (used in error text).
@@ -2649,6 +3012,7 @@ impl ChildStage {
             Self::BeforeExec => "non-dumpable before execve",
             Self::SetnsUser => "setns user",
             Self::AfterSetnsUser => "non-dumpable after setns(user)",
+            Self::Seccomp => "seccomp",
         }
     }
 
@@ -2750,6 +3114,7 @@ pub struct IdentityPlan {
     keep: Option<CapabilitySet>,
     last_cap: u32,
     no_new_privs: bool,
+    seccomp_runtime_default: bool,
 }
 
 /// `true` when `/proc/self/setgroups` says `deny` (unprivileged user namespace).
@@ -2885,6 +3250,7 @@ impl IdentityPlan {
                 0
             },
             no_new_privs: spec.no_new_privs,
+            seccomp_runtime_default: spec.seccomp_runtime_default,
         })
     }
 
@@ -2906,6 +3272,9 @@ impl IdentityPlan {
                     )?;
                 }
             }
+        }
+        if self.seccomp_runtime_default && !self.no_new_privs {
+            ck(ChildStage::Seccomp, sys::install_runtime_default_seccomp())?;
         }
         if self.privileged {
             if self.switching {
@@ -2959,6 +3328,9 @@ impl IdentityPlan {
                 ChildStage::NoNewPrivs,
                 rustix::thread::set_no_new_privs(true),
             )?;
+            if self.seccomp_runtime_default {
+                ck(ChildStage::Seccomp, sys::install_runtime_default_seccomp())?;
+            }
         }
         if nondumpable {
             reassert_nondumpable(ChildStage::BeforeExec)?;
@@ -3031,83 +3403,176 @@ fn open_sandbox_userns(
     })
 }
 
-/// `init` mode (pid 1 of the container). Only returns on failure.
+/// Forks the already-confined ephemeral payload into `target_pid_ns` (which
+/// `init` set as `pid_ns_for_children` while staying in the host PID namespace),
+/// hands `(raw_pid, pidfd)` back to the launcher, and waits for commit ACK.
+fn spawn_confined_pid_target_payload(
+    st: BorrowedFd<'_>,
+    id: ContainerId,
+    mut cmd: Command,
+) -> io::Result<()> {
+    let status_raw = std::os::fd::AsRawFd::as_raw_fd(&st);
+    let mut child = sys::spawn_forked(&mut cmd, move || {
+        sys::close_raw_fd_in_child(status_raw);
+        check_nondumpable(ChildStage::BeforeExec).map_err(|e| io::Error::from_raw_os_error(e.errno))
+    })?;
+    let pid = Pid::from_child(&child);
+    let raw_pid = pid.as_raw_nonzero().get();
+    let pidfd = match rustix::process::pidfd_open(pid, PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(e) => return Err(kill_child(&mut child, e.into())),
+    };
+    if let Err(e) = wire::send(
+        st,
+        &Msg::for_id(Op::Launched, id, raw_pid),
+        &[pidfd.as_fd()],
+    ) {
+        return Err(kill_child(&mut child, e));
+    }
+    if let Err(e) = await_commit(st, id, raw_pid) {
+        return Err(kill_child(&mut child, e));
+    }
+    drop(child); // committed: reparents to the subreaper anchor when init exits
+    Ok(())
+}
+
+fn prepare_init(
+    spec: &LaunchSpec,
+    status: Option<&OwnedFd>,
+) -> io::Result<(IdentityPlan, Command)> {
+    let userns_fd = match spec.userns {
+        Some(m) => {
+            if spec.iso() != Isolation::Full {
+                return Err(bad("user namespaces require --isolation full"));
+            }
+            Some((m, open_sandbox_userns(spec.sandbox.as_deref(), m)?))
+        }
+        None => None,
+    };
+    let mut target_pid_ns: Option<OwnedFd> = None;
+    if spec.iso() == Isolation::Full {
+        // P1-1: the launcher hands over rt's pinned `--volume-root` fd
+        // (`SCM_RIGHTS`, `CLOEXEC`: it never reaches the payload).
+        let vroot = if spec.mounts.is_empty() {
+            None
+        } else {
+            let id = spec.id.ok_or_else(|| bad("missing --id"))?;
+            let st = status.ok_or_else(|| bad("no launcher status channel"))?;
+            Some(receive_volume_root(st.as_fd(), spec, id)?)
+        };
+        let proc_tree = if spec.pid_target {
+            let id = spec.id.ok_or_else(|| bad("missing --id"))?;
+            let st = status.ok_or_else(|| bad("no launcher status channel"))?;
+            let (pid_ns, ptree) = receive_pid_target_init_handoff(st.as_fd(), id)?;
+            target_pid_ns = Some(pid_ns);
+            Some(ptree)
+        } else {
+            None
+        };
+        build_mounts(
+            spec,
+            vroot.as_ref(),
+            userns_fd.as_ref().map(|(_, fd)| fd.as_fd()),
+            proc_tree,
+        )?;
+    }
+    if let Some(pid_ns) = target_pid_ns {
+        // Affects future children only: `init` remains in the host PID
+        // namespace (invisible to the target container) while finishing
+        // userns, workdir, non-dumpable, credentials, caps, and seccomp.
+        step(
+            "setns(CLONE_NEWPID) target",
+            rustix::thread::move_into_link_name_space(
+                pid_ns.as_fd(),
+                Some(LinkNameSpaceType::ProcessID),
+            ),
+        )?;
+        drop(pid_ns);
+    }
+    if let Some((m, ufd)) = userns_fd {
+        step(
+            "setns(CLONE_NEWUSER)",
+            rustix::thread::move_into_link_name_space(ufd.as_fd(), Some(LinkNameSpaceType::User)),
+        )?;
+        drop(ufd);
+        crate::userns::verify_self_maps(m)?;
+        // Transition from unmapped host UID 0 to mapped container 0:0
+        // (`kuid = m.host_start`) so IdentityPlan sees euid=0 and applies
+        // requested in-namespace uid/gid/groups/caps.
+        step(
+            "userns setgroups([])",
+            rustix::thread::set_thread_groups(&[]),
+        )?;
+        step(
+            "userns setgid(0)",
+            rustix::thread::set_thread_gid(rustix::process::Gid::ROOT),
+        )?;
+        step(
+            "userns setuid(0)",
+            rustix::thread::set_thread_uid(rustix::process::Uid::ROOT),
+        )?;
+    }
+    let identity = IdentityPlan::new(spec)?;
+    let devnull = step(
+        "open /dev/null",
+        rustix::fs::open(
+            "/dev/null",
+            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ),
+    )?;
+    step("stdin=/dev/null", rustix::stdio::dup2_stdin(&devnull))?;
+    if let Some(w) = &spec.workdir {
+        step("chdir workdir", rustix::process::chdir(w))?;
+    }
+    let cmd = payload_command(spec)?;
+    Ok((identity, cmd))
+}
+
+/// `init` mode (pid 1 of the container, or host-PID-ns confined setup stage
+/// for `pid_target` ephemeral containers). Only returns on failure (or on
+/// clean exit after `pid_target` commit).
 #[must_use]
 pub fn run_init(spec: &LaunchSpec) -> u8 {
     // fd 0 is the status socket: keep a CLOEXEC dup (vanishes on successful execve).
     let status = rustix::io::fcntl_dupfd_cloexec(io::stdin(), 3).ok();
-    let res = (|| -> io::Result<Command> {
-        let userns_fd = match spec.userns {
-            Some(m) => {
-                if spec.iso() != Isolation::Full {
-                    return Err(bad("user namespaces require --isolation full"));
-                }
-                Some((m, open_sandbox_userns(spec.sandbox.as_deref(), m)?))
-            }
-            None => None,
-        };
-        if spec.iso() == Isolation::Full {
-            // P1-1: the launcher hands over rt's pinned `--volume-root` fd
-            // (`SCM_RIGHTS`, `CLOEXEC`: it never reaches the payload).
-            let vroot = if spec.mounts.is_empty() {
-                None
-            } else {
+    let confined_pid_target = spec.pid_target && spec.iso() == Isolation::Full;
+    match prepare_init(spec, status.as_ref()) {
+        Ok((identity, cmd)) if confined_pid_target => {
+            let spawn_res = (|| -> io::Result<()> {
                 let id = spec.id.ok_or_else(|| bad("missing --id"))?;
                 let st = status
                     .as_ref()
                     .ok_or_else(|| bad("no launcher status channel"))?;
-                Some(receive_volume_root(st.as_fd(), spec, id)?)
-            };
-            build_mounts(
-                spec,
-                vroot.as_ref(),
-                userns_fd.as_ref().map(|(_, fd)| fd.as_fd()),
-            )?;
+                step(
+                    "set non-dumpable",
+                    rustix::process::set_dumpable_behavior(
+                        rustix::process::DumpableBehavior::NotDumpable,
+                    ),
+                )?;
+                expect_nondumpable("before pid-target identity drop")?;
+                identity.apply(true).map_err(ChildErr::into_io)?;
+                spawn_confined_pid_target_payload(st.as_fd(), id, cmd)
+            })();
+            match spawn_res {
+                Ok(()) => 0,
+                Err(e) => {
+                    if let Some(st) = status.as_ref() {
+                        report_launch_error(st.as_fd(), &e);
+                    }
+                    if e.kind() == io::ErrorKind::NotFound {
+                        EXEC_NOT_FOUND_EXIT
+                    } else {
+                        SETUP_FAILED_EXIT
+                    }
+                }
+            }
         }
-        if let Some((m, ufd)) = userns_fd {
-            step(
-                "setns(CLONE_NEWUSER)",
-                rustix::thread::move_into_link_name_space(
-                    ufd.as_fd(),
-                    Some(LinkNameSpaceType::User),
-                ),
-            )?;
-            drop(ufd);
-            crate::userns::verify_self_maps(m)?;
-            // Transition from unmapped host UID 0 to mapped container 0:0
-            // (`kuid = m.host_start`) so IdentityPlan sees euid=0 and applies
-            // requested in-namespace uid/gid/groups/caps.
-            step(
-                "userns setgroups([])",
-                rustix::thread::set_thread_groups(&[]),
-            )?;
-            step(
-                "userns setgid(0)",
-                rustix::thread::set_thread_gid(rustix::process::Gid::ROOT),
-            )?;
-            step(
-                "userns setuid(0)",
-                rustix::thread::set_thread_uid(rustix::process::Uid::ROOT),
-            )?;
-        }
-        let identity = IdentityPlan::new(spec)?;
-        let devnull = step(
-            "open /dev/null",
-            rustix::fs::open(
-                "/dev/null",
-                rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            ),
-        )?;
-        step("stdin=/dev/null", rustix::stdio::dup2_stdin(&devnull))?;
-        if let Some(w) = &spec.workdir {
-            step("chdir workdir", rustix::process::chdir(w))?;
-        }
-        identity.apply(false).map_err(ChildErr::into_io)?;
-        payload_command(spec)
-    })();
-    match res {
-        Ok(mut cmd) => {
+        Ok((identity, mut cmd)) => {
+            if let Err(e) = identity.apply(false).map_err(ChildErr::into_io) {
+                report(status.as_ref(), &format!("container setup failed: {e}"));
+                return SETUP_FAILED_EXIT;
+            }
             let e = cmd.exec();
             report(
                 status.as_ref(),
@@ -3120,7 +3585,13 @@ pub fn run_init(spec: &LaunchSpec) -> u8 {
             }
         }
         Err(e) => {
-            report(status.as_ref(), &format!("container setup failed: {e}"));
+            if confined_pid_target {
+                if let Some(st) = status.as_ref() {
+                    report_launch_error(st.as_fd(), &e);
+                }
+            } else {
+                report(status.as_ref(), &format!("container setup failed: {e}"));
+            }
             SETUP_FAILED_EXIT
         }
     }
@@ -3845,6 +4316,7 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
             io::stdin().as_fd(),
             spec.hostname.as_deref().unwrap_or("pod"),
         ),
+        Some("clone-proc") => run_clone_proc(io::stdin().as_fd()),
         _ => Err(bad(
             "usage: rustkube-launch container|exec|sandbox [FLAGS] [-- ARGV]",
         )),
@@ -3853,7 +4325,7 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
         Ok(()) => 0,
         Err(e) => {
             // P1-7: rt reads this structured report instead of a bare EOF.
-            if matches!(mode.to_str(), Some("container" | "exec")) {
+            if matches!(mode.to_str(), Some("container" | "exec" | "clone-proc")) {
                 report_launch_error(io::stdin().as_fd(), &e);
             }
             let _ = writeln!(io::stderr(), "rustkube-launch: {e}");
@@ -4692,7 +5164,7 @@ mod tests {
             mounts: vec![m],
             ..LaunchSpec::default()
         };
-        let e = build_mounts(&spec, None, None).unwrap_err();
+        let e = build_mounts(&spec, None, None, None).unwrap_err();
         assert!(e.to_string().contains("mounts require a rootfs"), "{e}");
     }
 
@@ -4894,5 +5366,70 @@ mod tests {
             };
             prop_assert_eq!(LaunchSpec::parse(s.to_args()).unwrap(), s);
         }
+    }
+
+    #[test]
+    fn validate_cloned_proc_rejects_non_proc_and_proc_subdir() {
+        use rustix::fs::{Mode, OFlags};
+        let self_pid_ns = rustix::fs::open(
+            "/proc/self/ns/pid",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let proc_root = rustix::fs::open(
+            "/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        // Genuine /proc root matches /proc/self/ns/pid (when PID 1 is readable).
+        if rustix::fs::openat(
+            &proc_root,
+            "1/ns/pid",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .is_ok()
+        {
+            validate_cloned_proc(proc_root.as_fd(), self_pid_ns.as_fd()).unwrap();
+        }
+        // Non-procfs directory must fail closed.
+        let tmp = rustix::fs::open(
+            "/tmp",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let err = validate_cloned_proc(tmp.as_fd(), self_pid_ns.as_fd()).unwrap_err();
+        assert!(err.to_string().contains("PROC_SUPER_MAGIC"), "{err}");
+        // Procfs subdirectory (/proc/self) has st_ino != PROC_ROOT_INO and must fail closed.
+        let proc_self = rustix::fs::open(
+            "/proc/self",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let err = validate_cloned_proc(proc_self.as_fd(), self_pid_ns.as_fd()).unwrap_err();
+        assert!(err.to_string().contains("procfs root inode"), "{err}");
+    }
+
+    #[test]
+    fn seccomp_flag_and_child_stage_roundtrip() {
+        let s = LaunchSpec {
+            id: ContainerId::new("sec1"),
+            seccomp_runtime_default: true,
+            pid_target: true,
+            argv: vec![OsString::from("/bin/true")],
+            ..LaunchSpec::default()
+        };
+        let parsed = LaunchSpec::parse(s.to_args()).unwrap();
+        assert_eq!(parsed, s);
+        assert!(applied::describe(applied::SECCOMP).contains("seccomp"));
+        assert_eq!(
+            ChildStage::from_u32(ChildStage::Seccomp as u32),
+            Some(ChildStage::Seccomp)
+        );
+        assert_eq!(ChildStage::Seccomp.as_str(), "seccomp");
     }
 }

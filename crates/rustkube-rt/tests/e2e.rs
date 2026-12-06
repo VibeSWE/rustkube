@@ -1410,6 +1410,103 @@ fn ephemeral_target_pid_namespace() {
     println!("RK e2e ephemeral_target_pid_namespace ok");
 }
 
+/// Blockers 1 & 4 E2E regression:
+/// 1. Targeted ephemeral container startup never exposes a privileged host-view
+///    `rustkube-launch` / UID-0 setup process inside the target PID namespace.
+/// 2. `SeccompProfile::RuntimeDefault` reaches the launcher and activates
+///    `Seccomp: 2` (filter mode) on both targeted ephemeral containers and
+///    ordinary containers, while unsupported `Localhost` fails closed explicitly.
+fn ephemeral_target_confinement_and_seccomp() {
+    let mut s = stack("ephem-confine", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "ec1", "ec-host");
+
+    // Target continuously samples every visible process in its PID namespace
+    // (cmdline + Uid line), checking whether any `rustkube-launch` or UID-0
+    // foreign process ever appears during ephemeral container startup.
+    let watcher_script = concat!(
+        "trap 'exit 0' TERM; ",
+        "for i in $(seq 1 400); do ",
+        "  for p in /proc/[0-9]*; do ",
+        "    pid=${p#/proc/}; ",
+        "    [ \"$pid\" = \"1\" ] || [ \"$pid\" = \"$$\" ] && continue; ",
+        "    ppid=$(awk '/^PPid:/{print $2}' \"$p/status\" 2>/dev/null || true); ",
+        "    [ \"$ppid\" = \"1\" ] || [ \"$ppid\" = \"$$\" ] && continue; ",
+        "    cmd=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null || true); ",
+        "    uid=$(awk '/^Uid:/{print $2}' \"$p/status\" 2>/dev/null || true); ",
+        "    case \"$cmd\" in *rustkube-launch*) echo \"LEAK_LAUNCHER pid=$pid uid=$uid cmd=$cmd\" ;; esac; ",
+        "    if [ \"$uid\" = \"0\" ]; then echo \"LEAK_ROOT pid=$pid cmd=$cmd\"; fi; ",
+        "  done; ",
+        "  sleep 0.01; ",
+        "done; ",
+        "echo WATCH_DONE"
+    );
+    let target = s.run_sh(&mut c, &pod, "target", watcher_script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+    });
+
+    // Launch a non-root targeted ephemeral container with dropped caps and
+    // RuntimeDefault seccomp; verify it runs confined with Seccomp: 2.
+    let probe = "awk '/^(Uid|Seccomp|CapEff):/{print}' /proc/self/status; exit 0";
+    let dbg_id = s.run_sh(&mut c, &pod, "debugger", probe, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.uid = 1000;
+        sp.gid = 1000;
+        sp.capabilities = 0;
+        sp.no_new_privs = true;
+        sp.pid_target = Some(target);
+        sp.seccomp_profile = rustkube_rt::api::SeccompProfile::RuntimeDefault;
+    });
+    let ex = wait_exit(&mut ev, dbg_id, Duration::from_secs(15));
+    assert_eq!(exit_of(&ex).code, 0, "debugger exited {ex:?}");
+    let dbg_log = c.container_status(dbg_id).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&dbg_log).is_ok_and(|t| t.contains("Seccomp:"))
+        }),
+        "timed out waiting for debugger seccomp status"
+    );
+    let log = std::fs::read_to_string(&dbg_log).unwrap();
+    assert!(
+        log.contains("Seccomp:\t2"),
+        "expected Seccomp: 2 (filter mode) in ephemeral container: {log}"
+    );
+    assert!(
+        log.contains("Uid:\t1000\t"),
+        "expected non-root uid 1000 in ephemeral container: {log}"
+    );
+
+    c.stop_container(target, 2000).unwrap();
+    wait_exit(&mut ev, target, Duration::from_secs(10));
+    let target_log = c.container_status(target).unwrap().log_path;
+    let tlog = std::fs::read_to_string(&target_log).unwrap_or_default();
+    assert!(
+        !tlog.contains("LEAK_LAUNCHER") && !tlog.contains("LEAK_ROOT"),
+        "target observed privileged setup process in its PID namespace: {tlog}"
+    );
+
+    // Unsupported Localhost seccomp profile must fail container creation explicitly.
+    let bad = ContainerId::new("bad-seccomp").unwrap();
+    let err = c
+        .create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(bad),
+            pod_uid: Some(pod),
+            name: "bad-seccomp".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            seccomp_profile: rustkube_rt::api::SeccompProfile::Localhost("custom.json".into()),
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+    println!("RK e2e ephemeral_target_confinement_and_seccomp ok");
+}
+
 /// Findings 24 & 25: `hostUsers: false` sandbox runs containers and `exec`
 /// sessions inside the pod's 65536-ID user namespace with idmapped rootfs and
 /// volumes, reports real nsfs pin status, and cleans up userns pins on removal.
@@ -1572,6 +1669,10 @@ fn main() -> ExitCode {
         (
             "ephemeral_target_pid_namespace",
             ephemeral_target_pid_namespace,
+        ),
+        (
+            "ephemeral_target_confinement_and_seccomp",
+            ephemeral_target_confinement_and_seccomp,
         ),
         (
             "userns_idmapped_rootfs_and_volume",

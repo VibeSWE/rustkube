@@ -19,13 +19,14 @@
 //!   treated as absent (fail closed: re-verify).
 //! * `tmp/` — `0o700` staging directory with `getrandom` nonces for atomic write + `fsync` + `rename` commits
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{Mode, OFlags, fsync, openat};
+use rustix::fs::{FlockOperation, Mode, OFlags, fsync, openat};
 use serde::{Deserialize, Serialize};
 
 use crate::digest::{Digest, Sha256Hasher};
@@ -861,6 +862,7 @@ impl ImageStore {
             self.root.join("manifests"),
             self.root.join("blob_diff_links"),
             self.root.join("blob_diff_links/sha256"),
+            self.pins_dir(),
             self.tmp_dir(),
         ];
         for dir in &dirs {
@@ -878,12 +880,212 @@ impl ImageStore {
         Ok(())
     }
 
+    fn pins_dir(&self) -> PathBuf {
+        self.root.join("pins")
+    }
+
+    fn gc_lock_path(&self) -> PathBuf {
+        self.pins_dir().join("gc.lock")
+    }
+
+    /// Acquires the exclusive store-wide GC coordination lock (`<root>/pins/gc.lock`).
+    ///
+    /// Serializes GC manifest/pin scanning + unlinking against in-flight pull
+    /// pin registration so GC can never unlink a shared layer or blob that a
+    /// concurrent pull has begun reusing before publishing its manifest.
+    pub fn acquire_gc_lock(&self) -> Result<GcLockGuard> {
+        let pins = self.pins_dir();
+        if !pins.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&pins)
+                .map_err(|err| Error::io(format!("create pins dir {}", pins.display()), err))?;
+        }
+        let lock_path = self.gc_lock_path();
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|err| Error::io(format!("open gc lock {}", lock_path.display()), err))?;
+        rustix::fs::flock(&file, FlockOperation::LockExclusive).map_err(|e| {
+            Error::io(
+                format!("flock gc lock {}", lock_path.display()),
+                io::Error::from(e),
+            )
+        })?;
+        Ok(GcLockGuard {
+            pins_dir: pins,
+            _file: file,
+        })
+    }
+
+    /// Opens a live RAII [`PullPin`] under `<root>/pins/` holding an exclusive
+    /// `flock` until the pull completes (after manifest publication) or aborts.
+    pub fn begin_pull_pin(&self) -> Result<PullPin> {
+        let pins = self.pins_dir();
+        if !pins.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&pins)
+                .map_err(|err| Error::io(format!("create pins dir {}", pins.display()), err))?;
+        }
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = random_nonce_u64();
+        let path = pins.join(format!("pull-{pid}-{seq}-{nonce:016x}.pin"));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|err| Error::io(format!("create pull pin {}", path.display()), err))?;
+        if let Err(e) = rustix::fs::flock(&file, FlockOperation::LockExclusive) {
+            fs::remove_file(&path).ok();
+            return Err(Error::io(
+                format!("flock pull pin {}", path.display()),
+                io::Error::from(e),
+            ));
+        }
+        Ok(PullPin {
+            store: self.clone(),
+            path,
+            file,
+        })
+    }
+
     fn unique_tmp_path(&self, prefix: &str) -> PathBuf {
         let pid = std::process::id();
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let nonce = random_nonce_u64();
         self.tmp_dir()
             .join(format!("{prefix}-{pid}-{seq}-{nonce:016x}"))
+    }
+}
+
+/// Exclusive store-wide GC coordination lock (`<root>/pins/gc.lock`).
+#[derive(Debug)]
+pub struct GcLockGuard {
+    pins_dir: PathBuf,
+    _file: File,
+}
+
+impl GcLockGuard {
+    /// Collects all 64-char SHA-256 hex digests pinned by **live** in-flight
+    /// pulls (each live `.pin` file holds an exclusive `flock`). Stale `.pin`
+    /// files left behind by crashed processes (whose `NonBlockingLockExclusive`
+    /// probe succeeds) are removed automatically.
+    ///
+    /// Must be called BEFORE scanning `manifests/*.json` while holding this
+    /// lock, ensuring no race window between pull pin release and manifest
+    /// publication.
+    pub fn collect_pinned_hex(&self) -> Result<HashSet<String>> {
+        let entries = match fs::read_dir(&self.pins_dir) {
+            Ok(it) => it,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+            Err(err) => {
+                return Err(Error::io(
+                    format!("read pins dir {}", self.pins_dir.display()),
+                    err,
+                ));
+            }
+        };
+        let mut pinned = HashSet::new();
+        for ent in entries {
+            let ent = ent.map_err(|err| {
+                Error::io(
+                    format!("read pins dir entry {}", self.pins_dir.display()),
+                    err,
+                )
+            })?;
+            let path = ent.path();
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("pin") {
+                continue;
+            }
+            let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(f) => f,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(Error::io(format!("open pull pin {}", path.display()), err));
+                }
+            };
+            match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    // Live in-flight pull: every digest listed in this file is pinned.
+                    let mut text = String::new();
+                    file.read_to_string(&mut text).map_err(|err| {
+                        Error::io(format!("read live pull pin {}", path.display()), err)
+                    })?;
+                    for line in text.lines() {
+                        let hex = line.trim();
+                        if hex.is_empty() {
+                            continue;
+                        }
+                        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            pinned.insert(hex.to_ascii_lowercase());
+                        } else {
+                            return Err(Error::store(
+                                Some(path),
+                                format!("malformed digest in live pull pin: {hex:?}"),
+                            ));
+                        }
+                    }
+                }
+                Ok(()) => {
+                    // Stale pin from an exited/crashed pull: clean up while locked.
+                    fs::remove_file(&path).ok();
+                }
+                Err(e) => {
+                    return Err(Error::io(
+                        format!("probe flock on pull pin {}", path.display()),
+                        io::Error::from(e),
+                    ));
+                }
+            }
+        }
+        Ok(pinned)
+    }
+}
+
+/// RAII pin protecting blobs and layers referenced by an in-flight OCI pull
+/// against concurrent image GC until after manifest publication.
+#[derive(Debug)]
+pub struct PullPin {
+    store: ImageStore,
+    path: PathBuf,
+    file: File,
+}
+
+impl PullPin {
+    /// Registers `digests` as pinned under the store-wide GC coordination lock
+    /// so no concurrent GC pass can unlink any of them before this pin drops.
+    pub fn pin_digests(&mut self, digests: &[Digest]) -> Result<()> {
+        if digests.is_empty() {
+            return Ok(());
+        }
+        let _gc_lock = self.store.acquire_gc_lock()?;
+        for d in digests {
+            let hex = d.hex();
+            self.file
+                .write_all(hex.as_bytes())
+                .and_then(|()| self.file.write_all(b"\n"))
+                .map_err(|err| Error::io(format!("write pull pin {}", self.path.display()), err))?;
+        }
+        self.file
+            .flush()
+            .map_err(|err| Error::io(format!("flush pull pin {}", self.path.display()), err))?;
+        Ok(())
+    }
+}
+
+impl Drop for PullPin {
+    fn drop(&mut self) {
+        fs::remove_file(&self.path).ok();
     }
 }
 

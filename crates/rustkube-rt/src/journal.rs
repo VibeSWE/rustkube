@@ -606,13 +606,18 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
     // never grows it past what it was on disk.
     if c.spec.pid_target.is_some() {
         w.bool(c.log_incomplete);
-        api::enc_container_ext_v2(w, &c.spec.mounts, c.spec.pid_target, c.spec.cpu_shares);
-    } else if c.spec.cpu_shares > 0 {
-        // Tagged mounts + trailing cpu_shares extension.
+        api::enc_container_ext_v2_full(
+            w,
+            &c.spec.mounts,
+            c.spec.pid_target,
+            c.spec.cpu_shares,
+            &c.spec.seccomp_profile,
+        );
+    } else if c.spec.cpu_shares > 0 || !c.spec.seccomp_profile.is_unconfined() {
+        // Tagged mounts + trailing cpu_shares / seccomp extensions.
         w.bool(c.log_incomplete);
         api::enc_mounts(w, &c.spec.mounts);
-        w.u8(api::CPU_SHARES_WIRE_TAG);
-        w.u64(c.spec.cpu_shares);
+        api::enc_container_ext_tags(w, c.spec.cpu_shares, &c.spec.seccomp_profile);
     } else if api::is_legacy_mount_table(&c.spec.mounts) {
         // `127db85`: the untagged legacy table *before* `log_incomplete`.
         api::enc_mounts_legacy(w, &c.spec.mounts);
@@ -773,35 +778,44 @@ pub fn dec_container_snapshot_tail(
 pub fn dec_container_snapshot_tail_ext(
     tail: &[u8],
 ) -> Result<(bool, Vec<api::MountSpec>, Option<ContainerId>, u64), DecodeError> {
-    type TailExt = (bool, Vec<api::MountSpec>, Option<ContainerId>, u64);
+    dec_container_snapshot_tail_ext_full(tail).map(|(f, m, p, s, _)| (f, m, p, s))
+}
+
+/// Decoded extended container snapshot tail fields.
+pub type ContainerSnapshotTailExt = (
+    bool,
+    Vec<api::MountSpec>,
+    Option<ContainerId>,
+    u64,
+    api::SeccompProfile,
+);
+
+/// Like [`dec_container_snapshot_tail_ext`], also returning any trailing
+/// [`api::SeccompProfile`].
+///
+/// # Errors
+/// No layout matches exactly.
+pub fn dec_container_snapshot_tail_ext_full(
+    tail: &[u8],
+) -> Result<ContainerSnapshotTailExt, DecodeError> {
+    type TailExt = ContainerSnapshotTailExt;
     let current = |tail: &[u8]| -> Result<TailExt, DecodeError> {
         let Some((&flag, table)) = tail.split_first() else {
-            return Ok((false, Vec::new(), None, 0));
+            return Ok((false, Vec::new(), None, 0, api::SeccompProfile::Unconfined));
         };
         let flag = Reader::new(&[flag]).bool()?;
         let mut r = Reader::new(table);
-        let (mounts, pid_target, shares) = if table.is_empty() {
-            (Vec::new(), None, 0)
+        let (mounts, pid_target, shares, seccomp) = if table.is_empty() {
+            (Vec::new(), None, 0, api::SeccompProfile::Unconfined)
         } else if table.first() == Some(&api::CONTAINER_EXT_WIRE_V2) {
-            api::dec_container_ext_v2(&mut r)?
+            api::dec_container_ext_v2_full(&mut r)?
         } else {
             let m = api::dec_mounts(&mut r)?;
-            let s = if r.remaining() > 0 {
-                if r.u8()? != api::CPU_SHARES_WIRE_TAG {
-                    return Err(DecodeError("snapshot ext tag"));
-                }
-                let shares = r.u64()?;
-                if shares == 0 {
-                    return Err(DecodeError("zero snapshot cpu_shares ext"));
-                }
-                shares
-            } else {
-                0
-            };
-            (m, None, s)
+            let (shares, seccomp) = api::dec_container_ext_tags(&mut r)?;
+            (m, None, shares, seccomp)
         };
         r.finish()?;
-        Ok((flag, mounts, pid_target, shares))
+        Ok((flag, mounts, pid_target, shares, seccomp))
     };
     let legacy = |tail: &[u8]| -> Result<TailExt, DecodeError> {
         let (&flag, table) = tail.split_last().ok_or(DecodeError("truncated"))?;
@@ -809,7 +823,7 @@ pub fn dec_container_snapshot_tail_ext(
         let mut r = Reader::new(table);
         let mounts = api::dec_mounts_legacy(&mut r)?;
         r.finish()?;
-        Ok((flag, mounts, None, 0))
+        Ok((flag, mounts, None, 0, api::SeccompProfile::Unconfined))
     };
     match current(tail) {
         Ok(v) => Ok(v),
@@ -856,11 +870,12 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             if spec.id.is_none() || spec.pod_uid.is_none() {
                 return Err(DecodeError("container record ids"));
             }
-            let (log_incomplete, mounts, pid_target, cpu_shares) =
-                dec_container_snapshot_tail_ext(r.take_rest())?;
+            let (log_incomplete, mounts, pid_target, cpu_shares, seccomp_profile) =
+                dec_container_snapshot_tail_ext_full(r.take_rest())?;
             spec.mounts = mounts;
             spec.pid_target = pid_target;
             spec.cpu_shares = cpu_shares;
+            spec.seccomp_profile = seccomp_profile;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,

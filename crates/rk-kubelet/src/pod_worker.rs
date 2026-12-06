@@ -39,10 +39,10 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::allocation::{
-    AdmitError, ContainerAlloc, PodAlloc, REASON_INFEASIBLE, ResizeDecision, pod_level_alloc_of,
+    AdmitError, ContainerAlloc, PodAlloc, REASON_INFEASIBLE, ResizeDecision,
     update_pod_from_allocation_with_pod_level,
 };
-use crate::api::{PodObj, SecretObj, system_time_ns, time_to_system, to_time};
+use crate::api::{PodObj, RuntimeClassObj, SecretObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::dns::{read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_resolv_conf};
@@ -390,6 +390,12 @@ enum ImageOutcome {
     Waiting(String, String),
     /// The pod was deleted / became terminal meanwhile: abort startup.
     Aborted,
+}
+
+#[derive(Default)]
+struct ResizeSync {
+    killed: bool,
+    initial_pod_cgroup_error: Option<String>,
 }
 
 /// The worker for one pod UID.
@@ -826,8 +832,15 @@ impl<E: KubeletEnv> Worker<E> {
         if !self.st.adopted {
             self.adopt(&groups);
         }
-        let resized = Box::pin(self.sync_resize(&groups)).await;
-        if Box::pin(self.kill_for_restart(&groups)).await || resized {
+        let resize = Box::pin(self.sync_resize(&groups)).await;
+        if let Some(reason) = resize.initial_pod_cgroup_error {
+            Box::pin(self.write_status(false)).await.ok();
+            return Err(err(
+                ErrorKind::Runtime,
+                format!("initial pod cgroup setup failed: {reason}"),
+            ));
+        }
+        if Box::pin(self.kill_for_restart(&groups)).await || resize.killed {
             groups = self.containers().await?;
         }
         if !self.pod_work_done(&groups) {
@@ -890,15 +903,78 @@ impl<E: KubeletEnv> Worker<E> {
             .find(|s| s.pod_uid == self.uid))
     }
 
-    /// Verifies that an observed sandbox has the exact user-namespace isolation
-    /// required by this pod (`hostUsers: false` ⇒ runtime supports userns, pod
-    /// passes KEP-127 validation, and sandbox's active mapping matches the
-    /// pod's checkpointed range; host-users pod ⇒ sandbox has no userns).
-    fn sandbox_user_ns_matches(&self, s: &SandboxInfo) -> bool {
+    /// Resolves `spec.runtimeClassName` (via `node.k8s.io/v1` `RuntimeClass`)
+    /// into the runtime handler string (`""` when no `RuntimeClass` is
+    /// requested) and verifies that the runtime supports that handler.
+    async fn resolve_runtime_handler(&self) -> Result<String> {
+        let Some(rc_name) = self
+            .pod
+            .spec
+            .runtime_class_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(String::new());
+        };
+        let rc = self
+            .sh
+            .deps
+            .client
+            .get_typed::<RuntimeClassObj>(
+                &self.sh.ctx,
+                NamespaceScope::Cluster,
+                rc_name,
+                &GetOptions::default(),
+            )
+            .await
+            .map_err(|e| {
+                if e.is_not_found() {
+                    err(
+                        ErrorKind::NotFound,
+                        format!("RuntimeClass {rc_name:?} not found"),
+                    )
+                } else {
+                    err(
+                        ErrorKind::Api,
+                        format!("lookup RuntimeClass {rc_name:?}: {e}"),
+                    )
+                }
+            })?;
+        if rc.handler.is_empty() {
+            return Err(err(
+                ErrorKind::Config,
+                format!("RuntimeClass {rc_name:?} has an empty handler"),
+            ));
+        }
+        if !self.sh.deps.runtime.supports_runtime_handler(&rc.handler) {
+            return Err(err(
+                ErrorKind::Unsupported,
+                format!(
+                    "RuntimeClass {rc_name:?} handler {:?} is not supported by the container runtime",
+                    rc.handler
+                ),
+            ));
+        }
+        Ok(rc.handler.clone())
+    }
+
+    /// Verifies that an observed sandbox has the exact runtime handler and
+    /// user-namespace isolation required by this pod (`hostUsers: false` ⇒
+    /// requested handler supports userns, pod passes KEP-127 validation, and
+    /// sandbox's active mapping matches the pod's checkpointed range;
+    /// host-users pod ⇒ sandbox has no userns).
+    fn sandbox_user_ns_matches(&self, s: &SandboxInfo, runtime_handler: &str) -> bool {
+        if s.runtime_handler != runtime_handler {
+            return false;
+        }
         if self.pod.spec.host_users != Some(false) {
             return s.user_ns.is_none();
         }
-        if !self.sh.deps.runtime.supports_user_namespaces()
+        if !self
+            .sh
+            .deps
+            .runtime
+            .supports_user_namespaces_for_handler(runtime_handler)
             || crate::userns::validate_pod_userns(&self.pod).is_err()
         {
             return false;
@@ -910,17 +986,25 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     /// Verifies a sandbox believed ready against the runtime: a stopped,
-    /// removed, not-ready, or user-namespace-mismatched sandbox (runtime
-    /// restart, OOM of the pause-less holder, admin action) is torn down
-    /// together with its now-stale CNI attachment so the regular path
-    /// recreates both.
+    /// removed, not-ready, runtime-handler-mismatched, or user-namespace-
+    /// mismatched sandbox (runtime restart, OOM of the pause-less holder,
+    /// admin action) is torn down together with its now-stale CNI attachment
+    /// so the regular path recreates both.
     async fn reconcile_sandbox(&mut self) -> Result<()> {
-        if self
-            .observe_sandbox()
-            .await?
-            .is_some_and(|s| s.ready && self.sandbox_user_ns_matches(&s))
-        {
-            return Ok(());
+        let handler = match self.resolve_runtime_handler().await {
+            Ok(h) => Some(h),
+            // Transient API error: never destroy a healthy running sandbox on doubt.
+            Err(e) if e.kind() == ErrorKind::Api => return Err(e),
+            Err(_) => None,
+        };
+        if let Some(h) = handler.as_deref() {
+            if self
+                .observe_sandbox()
+                .await?
+                .is_some_and(|s| s.ready && self.sandbox_user_ns_matches(&s, h))
+            {
+                return Ok(());
+            }
         }
         self.record(
             "",
@@ -1194,19 +1278,29 @@ impl<E: KubeletEnv> Worker<E> {
     /// for a host-users pod, or `None` when the pod must not be started —
     /// the runtime has no user namespaces, or no range could be allocated
     /// and checkpointed (an event says why, once).
-    async fn sandbox_user_ns(&mut self) -> Option<Option<crate::runtime::UserNsMapping>> {
+    async fn sandbox_user_ns(
+        &mut self,
+        runtime_handler: &str,
+    ) -> Option<Option<crate::runtime::UserNsMapping>> {
         if self.pod.spec.host_users != Some(false) {
             return Some(None);
         }
         let mapping = if let Err(e) = crate::userns::validate_pod_userns(&self.pod) {
             Err(e)
-        } else if self.sh.deps.runtime.supports_user_namespaces() {
+        } else if self
+            .sh
+            .deps
+            .runtime
+            .supports_user_namespaces_for_handler(runtime_handler)
+        {
             self.sh.userns.get_or_create(&self.uid)
         } else {
             Err(err(
                 ErrorKind::Runtime,
-                "user namespaces are not supported by the container runtime \
-                 (pod has hostUsers: false)",
+                format!(
+                    "user namespaces are not supported by runtime handler {runtime_handler:?} \
+                     (pod has hostUsers: false)"
+                ),
             ))
         };
         match mapping {
@@ -1238,22 +1332,23 @@ impl<E: KubeletEnv> Worker<E> {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let net = Arc::clone(&self.sh.deps.network);
         let observed = self.observe_sandbox().await?;
-        // Adoption needs a Ready sandbox *and* (unless hostNetwork) its
-        // observed pod IPs; a Ready but IP-less sandbox is stale and is
-        // recreated rather than re-`ADD`ed.
-        //
-        // `status` distinguishes a confirmed missing / unready attachment
-        // (`Ok(None)`: e.g. no committed result, or an interrupted `DEL` in
-        // progress — torn down and re-`ADD`ed) from an inconclusive
-        // observation (`Err`: e.g. a transient journal read error): the
-        // latter never destroys a healthy Ready sandbox and its running
-        // containers — the sync fails transiently and observation is retried.
-        let user_ns_ok = observed
+        let runtime_handler = match self.resolve_runtime_handler().await {
+            Ok(h) => h,
+            Err(e) if e.kind() == ErrorKind::Api && observed.is_some() => return Err(e),
+            Err(e) => {
+                let msg = format!("Failed to create pod sandbox: {e}");
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                self.retry_sandbox();
+                return Ok(false);
+            }
+        };
+        let sandbox_ok = observed
             .as_ref()
-            .is_some_and(|s| self.sandbox_user_ns_matches(s));
+            .is_some_and(|s| self.sandbox_user_ns_matches(s, &runtime_handler));
         let adopted: Option<Vec<String>> = match &observed {
-            Some(s) if s.ready && user_ns_ok && pod.spec.host_network => Some(Vec::new()),
-            Some(s) if s.ready && user_ns_ok => match net.status(&self.uid).await {
+            Some(s) if s.ready && sandbox_ok && pod.spec.host_network => Some(Vec::new()),
+            Some(s) if s.ready && sandbox_ok => match net.status(&self.uid).await {
                 Ok(Some(ips)) if !ips.ips.is_empty() => Some(ips.ips),
                 Ok(_) => None,
                 Err(e) => {
@@ -1269,18 +1364,12 @@ impl<E: KubeletEnv> Worker<E> {
             _ => None,
         };
         if adopted.is_none() {
-            // CNI DEL of any leftover attachment state must succeed before
-            // a new sandbox gets a fresh ADD.
             let stale_net = !pod.spec.host_network && self.network_attached().await;
             if (observed.is_some() || stale_net) && !Box::pin(self.release_stale_sandbox()).await {
                 self.retry_sandbox();
                 return Ok(false);
             }
-            // KEP-127 (`hostUsers: false`): the pod gets its own ID range,
-            // or — on a runtime without user namespaces — is never started
-            // (running it on host IDs would silently drop the isolation it
-            // asked for). Upstream fails sandbox creation the same way.
-            let Some(user_ns) = self.sandbox_user_ns().await else {
+            let Some(user_ns) = self.sandbox_user_ns(&runtime_handler).await else {
                 self.retry_sandbox();
                 return Ok(false);
             };
@@ -1296,14 +1385,21 @@ impl<E: KubeletEnv> Worker<E> {
                 host_network: pod.spec.host_network,
                 share_pid: pod.spec.share_process_namespace.unwrap_or(false),
                 user_ns,
+                runtime_handler: runtime_handler.clone(),
             };
             self.st.sandbox_attempted = true;
             let created = match rt.create_sandbox(&cfg).await {
                 Ok(()) => match self.observe_sandbox().await {
-                    Ok(Some(s)) if s.ready && s.user_ns == cfg.user_ns => Ok(()),
+                    Ok(Some(s))
+                        if s.ready
+                            && s.user_ns == cfg.user_ns
+                            && s.runtime_handler == cfg.runtime_handler =>
+                    {
+                        Ok(())
+                    }
                     Ok(Some(s)) if s.ready => Err(err(
                         ErrorKind::Runtime,
-                        "sandbox user namespace mapping does not match requested isolation",
+                        "sandbox runtime handler or user namespace does not match requested isolation",
                     )),
                     Ok(_) => Err(err(
                         ErrorKind::Runtime,
@@ -1677,16 +1773,19 @@ impl<E: KubeletEnv> Worker<E> {
     ///    `Error` once everything converged).
     ///
     /// `true` if a container was killed (the caller re-lists).
-    async fn sync_resize(&mut self, groups: &HashMap<String, Incarnations>) -> bool {
+    async fn sync_resize(&mut self, groups: &HashMap<String, Incarnations>) -> ResizeSync {
         if self.st.alloc.is_none() {
-            return false;
+            return ResizeSync::default();
         }
         let rt = Arc::clone(&self.sh.deps.runtime);
         let supported = rt.supports_resource_update();
         let accepted = self.allocate_resize(supported).await;
 
         let pod = Arc::clone(&self.pod);
-        let pod_desired = pod_level_alloc_of(&pod);
+        // Compute pod-level actuation target strictly from the accepted
+        // allocation (including an explicitly absent `None` allocation), never
+        // falling back to unaccepted/deferred API requests.
+        let pod_desired = self.st.pod_alloc.clone();
         let pod_actuated = self.sh.alloc.pod_level_actuated(&self.uid);
         let pod_dirty = self.sh.alloc.is_pod_actuation_dirty(&self.uid);
         let pod_needs_actuation = supported
@@ -1713,7 +1812,7 @@ impl<E: KubeletEnv> Worker<E> {
             // runtime RPC or container kill so clients observe in-flight resizes.
             Box::pin(self.write_status(false)).await.ok();
             if self.removed {
-                return false;
+                return ResizeSync::default();
             }
         }
 
@@ -1739,9 +1838,27 @@ impl<E: KubeletEnv> Worker<E> {
                 .await;
         }
 
+        // Gate initial container startup if required pod-level parent cgroup
+        // limits have never been successfully applied to the runtime.
+        let initial_pod_cgroup_error = if supported
+            && pod_desired.is_some()
+            && self.sh.alloc.pod_level_actuated(&self.uid).is_none()
+        {
+            Some(
+                error
+                    .clone()
+                    .unwrap_or_else(|| "pod-level cgroup limits not applied".to_owned()),
+            )
+        } else {
+            None
+        };
+
         self.finalize_resize_status(&pod, groups, killed, error)
             .await;
-        killed
+        ResizeSync {
+            killed,
+            initial_pod_cgroup_error,
+        }
     }
 
     fn collect_resize_containers(
@@ -1979,13 +2096,13 @@ impl<E: KubeletEnv> Worker<E> {
             return false;
         }
         let pod = &self.pod;
-        if let Some(pd) = pod_level_alloc_of(pod) {
+        if let Some(pd) = self.st.pod_alloc.as_ref() {
             if self.sh.alloc.is_pod_actuation_dirty(&self.uid)
                 || self
                     .sh
                     .alloc
                     .pod_level_actuated(&self.uid)
-                    .is_none_or(|a| !a.same(&pd))
+                    .is_none_or(|a| !a.same(pd))
             {
                 return false;
             }
@@ -2502,7 +2619,24 @@ impl<E: KubeletEnv> Worker<E> {
             },
             env,
             mounts,
-            security: security_config(pod, c, image)?,
+            security: {
+                let sec = security_config(pod, c, image)?;
+                if !self
+                    .sh
+                    .deps
+                    .runtime
+                    .supports_seccomp_profile(&sec.seccomp_profile)
+                {
+                    return Err(err(
+                        ErrorKind::Unsupported,
+                        format!(
+                            "container {:?}: seccomp profile {:?} is not supported by the container runtime",
+                            c.name, sec.seccomp_profile
+                        ),
+                    ));
+                }
+                sec
+            },
             resources: resource_limits(c)?,
             log_path: log_path(&self.sh.config.log_root, pod, &c.name, attempt),
             tty: c.tty,

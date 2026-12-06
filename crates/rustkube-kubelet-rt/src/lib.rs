@@ -771,6 +771,16 @@ pub fn grace_ms(grace: Duration) -> u32 {
 /// a UID `rustkube-rt` cannot use as a path component or an invalid user
 /// namespace range.
 pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
+    if !cfg.runtime_handler.is_empty() {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "runtimeHandler",
+            &format!(
+                "unsupported runtime handler {:?} (rustkube-rt only supports the default handler)",
+                cfg.runtime_handler
+            ),
+        ));
+    }
     if cfg.host_network {
         return Err(err(
             ErrorKind::Unsupported,
@@ -887,6 +897,21 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
     } else {
         s.capabilities
     };
+    let seccomp_profile = match &s.seccomp_profile {
+        rk_kubelet::runtime::SeccompProfile::Unconfined => {
+            rustkube_rt::api::SeccompProfile::Unconfined
+        }
+        rk_kubelet::runtime::SeccompProfile::RuntimeDefault => {
+            rustkube_rt::api::SeccompProfile::RuntimeDefault
+        }
+        rk_kubelet::runtime::SeccompProfile::Localhost(p) => {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "seccompProfile",
+                &format!("Localhost seccomp profile {p:?} is not supported by rustkube-rt"),
+            ));
+        }
+    };
     Ok(ContainerSpec {
         id: Some(id),
         pod_uid: Some(pod_uid(&cfg.pod_uid)?),
@@ -909,6 +934,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         mounts,
         cpu_shares: cfg.resources.cpu_shares,
         pid_target,
+        seccomp_profile,
     })
 }
 
@@ -955,6 +981,7 @@ pub fn sandbox_info(s: &SandboxStatus) -> SandboxInfo {
             host_start: u.host_start,
             length: u.length,
         }),
+        runtime_handler: String::new(),
     }
 }
 
@@ -1447,7 +1474,9 @@ impl Inner {
     fn release_rootfs(&self, id: &ContainerId) -> Result<()> {
         let dir = self.container_dir(id);
         composefs::release_rootfs_with(&dir, &mut composefs::RealMountTable)
-            .map_err(|e| rt_err("release rootfs", &e))
+            .map_err(|e| rt_err("release rootfs", &e))?;
+        composefs::gc_unused_artifacts(&self.cfg.state_dir).ok();
+        Ok(())
     }
 
     fn create_container(&self, mut spec: ContainerSpec, layers: &[PathBuf]) -> Result<()> {
@@ -2032,6 +2061,22 @@ impl PodRuntime for RtPodRuntime {
 
     fn supports_pid_target(&self) -> bool {
         true
+    }
+
+    fn supports_seccomp_profile(&self, profile: &rk_kubelet::runtime::SeccompProfile) -> bool {
+        matches!(
+            profile,
+            rk_kubelet::runtime::SeccompProfile::Unconfined
+                | rk_kubelet::runtime::SeccompProfile::RuntimeDefault
+        )
+    }
+
+    async fn reclaim_rootfs_cache(&self) -> Result<usize> {
+        self.blocking(|i| {
+            composefs::gc_unused_artifacts(&i.cfg.state_dir)
+                .map_err(|e| rt_err("reclaim composefs rootfs cache", &e))
+        })
+        .await
     }
 
     /// In-place resize: `memory.max` / `cpu.max` / `cpu.weight` of the
@@ -3155,5 +3200,38 @@ mod tests {
         assert_eq!(full.inodes, Some(inodes));
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sandbox_spec_rejects_unsupported_runtime_handler_and_container_spec_maps_seccomp() {
+        let sb_bad = SandboxConfig {
+            pod_uid: "pod-1".to_owned(),
+            name: "p".to_owned(),
+            namespace: "default".to_owned(),
+            hostname: "p".to_owned(),
+            runtime_handler: "kata".to_owned(),
+            ..SandboxConfig::default()
+        };
+        let err = sandbox_spec(&sb_bad).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+
+        let mut ctr = ContainerConfig {
+            id: "ctr-sec-0".to_owned(),
+            pod_uid: "pod-1".to_owned(),
+            name: "dbg".to_owned(),
+            argv: vec!["/bin/sh".to_owned()],
+            ..ContainerConfig::default()
+        };
+        ctr.security.seccomp_profile = rk_kubelet::runtime::SeccompProfile::RuntimeDefault;
+        let mapped = container_spec(&ctr).expect("RuntimeDefault maps");
+        assert_eq!(
+            mapped.seccomp_profile,
+            rustkube_rt::api::SeccompProfile::RuntimeDefault
+        );
+
+        ctr.security.seccomp_profile =
+            rk_kubelet::runtime::SeccompProfile::Localhost("profiles/audit.json".to_owned());
+        let err_local = container_spec(&ctr).unwrap_err();
+        assert_eq!(err_local.kind(), ErrorKind::Unsupported, "{err_local}");
     }
 }
