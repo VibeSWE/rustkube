@@ -2755,7 +2755,7 @@
   title: Confirm nftables netlink batch commit via NFT_MSG_GETGEN (kernels < 6.10)
   phase: 2
   track: '08'
-  status: todo
+  status: done
   depends_on:
   - rk-proxy
   soft_after: []
@@ -3012,7 +3012,7 @@
   title: Optional CRI v1 client backend for RuntimeClass cri:<socket>
   phase: 3
   track: '07'
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-core
   soft_after: []
