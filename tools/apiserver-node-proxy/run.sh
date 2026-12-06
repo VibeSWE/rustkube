@@ -4,12 +4,28 @@
 # attach,portforward,proxy}, nodes/proxy and services/proxy to the real
 # pinned kubectl v1.37.3 (WebSocket and SPDY/3.1), kubelet TLS verified
 # against the cluster CA, RBAC on the exact subresource verb before any
-# upgrade. See test_apiserver_node_proxy.py for the full check list.
+# upgrade; then the same release server with `--spawn-runtime` (real
+# rustkube-anchor + rustkube-rt + rustkube-launch, never the fake runtime) in
+# fresh namespaces, where the real `kubectl attach -it` to a `tty: true` pod
+# must deliver typed input and a terminal resize to the container payload.
+# The real-runtime phase is part of the gate: it is never skipped (missing
+# privileges, binaries, busybox or CNI plugins FAIL the run). See
+# test_apiserver_node_proxy.py for the full check list.
 #
 # Environment knobs:
 #   RK_SERVER_BIN=<path>      Use a pre-built release rustkube-server-single
 #                             (default: `cargo build --locked --release`)
+#   RK_RT_BIN_DIR=<dir>       Dir of release rustkube-anchor/-rt/-launch
+#                             (default: the RK_SERVER_BIN dir)
 #   SKEW_HARNESS_CACHE=<dir>  Pinned kubectl cache (tools/kubectl-skew-harness)
+#   BUSYBOX=<path>            Static busybox for the tty pod image (default: PATH)
+#   CNI_BIN_DIR=<dir>         Explicit (unverified) CNI plugins instead of the
+#                             pinned, sha256-verified containernetworking/plugins
+#   RK_NP_CACHE=<dir>         Download cache (default: ~/.cache/rustkube/apiserver-node-proxy)
+#   RK_NP_REPORT=<path>       JSON verdict report (default: <repo>/target/apiserver-node-proxy/report.json)
+#   RK_NP_RT_ISOLATION=root|rootless-auto|rootless-root
+#                             Real-runtime namespaces (default: detected; rootless
+#                             re-executes inside a delegated systemd --user scope)
 #
 # The suite never relies on Python `assert`; it is also run with
 # `PYTHONOPTIMIZE=1` / `2`. Offline unit tests: `test_apiserver_node_proxy.py --self-test`.
@@ -20,17 +36,82 @@
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
+self="$script_dir/$(basename "$0")"
 repo_root=$(git -C "$script_dir/../.." rev-parse --show-toplevel 2>/dev/null || (cd "$script_dir/../.." && pwd))
 
-server_bin="${RK_SERVER_BIN:-}"
-if [[ -z "$server_bin" ]]; then
-    echo "==> [apiserver-node-proxy] cargo build --locked --release -p rustkube-server-single" >&2
-    (cd "$repo_root" && cargo build --locked --release -p rustkube-server-single)
-    server_bin="$repo_root/target/release/rustkube-server-single"
+# Same pin as tools/first-pod-single-node (also checked by the Python harness).
+CNI_PLUGINS_VERSION="v1.9.0"
+CNI_PLUGINS_SHA256_AMD64="58c03705426e929658f45a851df15a86d06ef680cacbf3f2dc127731ca265c28"
+
+log() { printf '==> [apiserver-node-proxy] %s\n' "$*" >&2; }
+die() { printf 'ERROR: [apiserver-node-proxy] %s\n' "$*" >&2; exit 1; }
+
+# ---- isolation of the real-runtime TTY phase (required, never skipped) ----
+isolation="${RK_NP_RT_ISOLATION:-}"
+if [[ -z "$isolation" ]]; then
+    if [[ "$(id -u)" == 0 ]]; then
+        isolation=root
+    elif unshare --user --map-auto --map-root-user --net --mount \
+            sh -c '[ "$(cat /proc/self/setgroups)" = allow ]' 2>/dev/null; then
+        isolation=rootless-auto
+    elif [[ -z "$(awk '/^Groups:/{ $1=""; print }' /proc/self/status | xargs)" ]] \
+            && unshare --user --map-root-user --net --mount true 2>/dev/null; then
+        isolation=rootless-root
+    else
+        die "the real-runtime TTY attach phase needs root, or unprivileged user namespaces with newuidmap/newgidmap (/etc/subuid,subgid) when the user has supplementary groups; it is never skipped"
+    fi
 fi
-if [[ ! -x "$server_bin" ]]; then
-    echo "ERROR: server binary not found or not executable: $server_bin" >&2
-    exit 1
+case "$isolation" in
+    root|rootless-auto|rootless-root) ;;
+    *) die "RK_NP_RT_ISOLATION=$isolation: want root, rootless-auto or rootless-root" ;;
+esac
+if [[ "$isolation" != root && -z "${RK_NP_IN_SCOPE:-}" ]]; then
+    command -v systemd-run >/dev/null || die "rootless real-runtime phase needs systemd-run --user (cgroup delegation)"
+    log "rootless: re-executing inside a delegated systemd --user scope"
+    exec systemd-run --user --scope --quiet --collect -p Delegate=yes \
+        env RK_NP_IN_SCOPE=1 RK_NP_RT_ISOLATION="$isolation" "$self" "$@"
 fi
 
-exec python3 "$script_dir/test_apiserver_node_proxy.py" --server-bin "$server_bin" "$@"
+# ---- release binaries ----
+server_bin="${RK_SERVER_BIN:-}"
+if [[ -z "$server_bin" ]]; then
+    log "cargo build --locked --release -p rustkube-server-single -p rustkube-anchor -p rustkube-rt"
+    (cd "$repo_root" && cargo build --locked --release -p rustkube-server-single -p rustkube-anchor -p rustkube-rt)
+    server_bin="$repo_root/target/release/rustkube-server-single"
+fi
+[[ -x "$server_bin" ]] || die "server binary not found or not executable: $server_bin"
+rt_bin_dir="${RK_RT_BIN_DIR:-$(dirname "$server_bin")}"
+for b in rustkube-anchor rustkube-rt rustkube-launch; do
+    [[ -x "$rt_bin_dir/$b" ]] || die "missing real-runtime binary $rt_bin_dir/$b (set RK_RT_BIN_DIR)"
+done
+
+# ---- stock CNI plugins: pinned + sha256-verified unless CNI_BIN_DIR ----
+fetch_pinned() { # url sha256 dest
+    local url=$1 sum=$2 dest=$3
+    if [[ -f "$dest" ]] && echo "$sum  $dest" | sha256sum -c --status; then return 0; fi
+    log "downloading $url"
+    curl -fsSL --retry 3 -o "$dest.tmp" "$url"
+    echo "$sum  $dest.tmp" | sha256sum -c --status || { rm -f "$dest.tmp"; die "sha256 mismatch for $url"; }
+    mv "$dest.tmp" "$dest"
+}
+if [[ -n "${CNI_BIN_DIR:-}" ]]; then
+    log "note: using unverified CNI plugins from CNI_BIN_DIR=$CNI_BIN_DIR (explicit override)"
+    cni_args=(--cni-bin-dir "$CNI_BIN_DIR")
+else
+    [[ "$(uname -m)" == x86_64 ]] || die "set CNI_BIN_DIR (pinned plugin download is amd64-only)"
+    cache="${RK_NP_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/rustkube/apiserver-node-proxy}"
+    mkdir -p "$cache"
+    cni_tgz="$cache/cni-plugins-linux-amd64-$CNI_PLUGINS_VERSION.tgz"
+    fetch_pinned "https://github.com/containernetworking/plugins/releases/download/$CNI_PLUGINS_VERSION/cni-plugins-linux-amd64-$CNI_PLUGINS_VERSION.tgz" \
+        "$CNI_PLUGINS_SHA256_AMD64" "$cni_tgz"
+    cni_args=(--cni-tgz "$cni_tgz")
+fi
+
+busybox="${BUSYBOX:-$(command -v busybox || true)}"
+[[ -n "$busybox" ]] || die "static busybox required for the tty pod image (set BUSYBOX=)"
+
+report="${RK_NP_REPORT:-$repo_root/target/apiserver-node-proxy/report.json}"
+
+exec python3 "$script_dir/test_apiserver_node_proxy.py" --server-bin "$server_bin" \
+    --runtime-bin-dir "$rt_bin_dir" "${cni_args[@]}" --busybox "$busybox" \
+    --rt-isolation "$isolation" --report "$report" "$@"

@@ -34,10 +34,26 @@ subresource with the real pinned `kubectl` v1.37.3:
     no backend request); `get pods/exec` alone still cannot exec (`create`
     is required); after granting the subresources everything succeeds.
   * clean SIGTERM shutdown (exit 0) of a server that was still running.
+  * real-runtime TTY attach (R4 P1, never skipped): the same release
+    `rustkube-server-single` with `--spawn-runtime` (real `rustkube-anchor` +
+    `rustkube-rt` + `rustkube-launch`, never `--fake-runtime`), inside fresh
+    net+mount+pid namespaces (root, or a delegated rootless user namespace)
+    with a stock CNI bridge and a hermetic busybox image. A `tty: true,
+    stdin: true` Pod echoes every typed line together with the
+    `stty size` of its own PTY; the real pinned `kubectl attach -it` runs on
+    a PTY of this harness (WebSocket and SPDY/3.1), the harness types input
+    and resizes its terminal 43x132 -> 31x105 (`TIOCSWINSZ`: kubectl gets
+    SIGWINCH and sends the resize), and the typed lines and the new size must
+    come back from the payload; the container's PTY is also read from the
+    host side (`TIOCGWINSZ` on `/proc/<payload>/fd/0`).
 
 The run passes only when it recorded exactly `EXPECTED_CHECKS`. The default
 temp work dir is removed on exit (a `--work-dir` is kept). Verdicts never rely
-on Python `assert` (the gate is also run with `PYTHONOPTIMIZE=1/2`).
+on Python `assert` (the gate is also run with `PYTHONOPTIMIZE=1/2`). A
+`--report` is replaced atomically (tmp + fsync + rename): a termination signal
+that lands at any point before the PASS report is committed and printed --
+including during its JSON serialization, write, fsync or rename -- turns the
+run into an interrupted FAIL report and exit `128 + signum`.
 `--self-test` runs the offline unit tests.
 """
 
@@ -46,6 +62,8 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import fcntl
+import hashlib
 import http.server
 import io
 import json
@@ -56,10 +74,13 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
+import termios
 import threading
 import time
 import traceback
@@ -92,6 +113,42 @@ EXPECTED_SUBRESOURCES: dict[str, set[str]] = {
 }
 
 
+# Real-runtime TTY attach phase (R4 P1): recorded by the namespaced inner run
+# (`--rt-tty-inner`) in exactly this order and required for a PASS.
+RT_CHECKS: tuple[str, ...] = (
+    "rt-server-start",
+    "rt-tty-pod",
+    "rt-tty-attach-websocket",
+    "rt-tty-attach-spdy",
+    "rt-sigterm-exit-0",
+)
+FIRST_POD_DIR = SCRIPT_DIR.parent / "first-pod-single-node"  # hermetic busybox OCI image + registry
+RT_BINS = ("rustkube-anchor", "rustkube-rt", "rustkube-launch")
+RT_TOOLS = ("unshare", "setsid", "ip", "mount")
+RT_NODE_NAME = "rk-np-rt"
+RT_POD = "tty-echo"
+RT_POD_CIDR = "10.244.0.0/16"
+RT_CNI_SUBNET = "10.244.0.0/24"
+RT_CNI_GATEWAY = "10.244.0.1"
+RT_CNI_BRIDGE = "rknp0"
+RT_CNI_NET = "rk-np-gate"
+RT_RUN_DIR = Path("/run/rustkube")  # private tmpfs /run of the inner mount namespace
+RT_TIMEOUT = 900.0
+# Terminal size kubectl starts with, then the resize the harness performs.
+RT_TTY_SIZES: tuple[tuple[int, int], tuple[int, int]] = ((43, 132), (31, 105))
+# The container payload: echoes every typed line with the size of its own PTY.
+TTY_PAYLOAD = (
+    "/bin/busybox stty -echo 2>/dev/null\n"
+    "echo RK-TTY-READY\n"
+    "while IFS= read -r l; do printf 'RK-GOT[%s] size=%s\\n' \"$l\" \"$(/bin/busybox stty size)\"; done\n"
+    "echo RK-TTY-EOF\n"
+)
+ISOLATIONS = ("root", "rootless-auto", "rootless-root")
+# Stock containernetworking/plugins (the same pin as tools/first-pod-single-node).
+CNI_PLUGINS_VERSION = "v1.9.0"
+CNI_PLUGINS_SHA256_AMD64 = "58c03705426e929658f45a851df15a86d06ef680cacbf3f2dc127731ca265c28"
+UNIX98_PTY_MAJORS = range(136, 144)
+
 # Stable check IDs: a run passes only when it recorded each exactly once.
 EXPECTED_CHECKS: tuple[str, ...] = (
     "server-start",
@@ -115,6 +172,7 @@ EXPECTED_CHECKS: tuple[str, ...] = (
     "rbac-get-exec-only",
     "rbac-granted",
     "sigterm-exit-0",
+    *RT_CHECKS,
 )
 MODES = ("websocket", "spdy")
 
@@ -393,6 +451,497 @@ def transport_problems(stderr: str, mode: str, sub: str) -> list[str]:
     return problems
 
 
+# ------------------------------------------------- durable report (R4 P1)
+
+
+def write_report_atomic(path: Path, doc: dict[str, Any], proceed: Callable[[], bool] | None = None) -> bool:
+    """Durably replaces `path` with the JSON `doc`: a temp file next to it is
+    written and fsynced, `proceed()` (if given) is asked right before the
+    rename -- False abandons the write, `path` untouched -- then the temp file
+    is renamed over `path` and the directory fsynced. Returns whether `path`
+    now holds `doc`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        data = json.dumps(doc, indent=1, sort_keys=True) + "\n"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if proceed is not None and not proceed():
+            tmp.unlink()
+            return False
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return True
+
+
+# --------------------------------------------- real-runtime TTY attach (R4 P1)
+
+TTY_REPLY_RE = re.compile(r"RK-GOT\[([^\]\r\n]*)\] size=(\d+) (\d+)")
+
+
+def tty_replies(transcript: str) -> list[tuple[str, tuple[int, int]]]:
+    """`(typed line, (rows, cols))` of every payload reply in a transcript."""
+    return [(m.group(1), (int(m.group(2)), int(m.group(3)))) for m in TTY_REPLY_RE.finditer(transcript)]
+
+
+def tty_session_problems(transcript: str, typed: list[tuple[str, str]], initial: tuple[int, int],
+                         resized: tuple[int, int]) -> list[str]:
+    """Why an attach transcript does not prove that typed input and the
+    terminal resize reached the payload. `typed` is `(line, phase)` in the
+    order typed, phase `initial` (before the resize) or `resized`. Required:
+    a line typed before the resize answered with the `initial` size, one
+    typed after it answered with `resized`; every reply echoes a line that
+    was typed, at most once; once the resize was seen it never reverts."""
+    replies = tty_replies(transcript)
+    phase_of = dict(typed)
+    problems = []
+    if not replies:
+        problems.append("the payload echoed no typed input")
+    seen: dict[str, int] = {}
+    for line, _ in replies:
+        seen[line] = seen.get(line, 0) + 1
+        if line not in phase_of:
+            problems.append(f"the payload echoed {line!r}, which was never typed (input lost or mangled)")
+    problems += [f"{line!r} echoed {n} times" for line, n in seen.items() if n > 1]
+    if not any(phase_of.get(line) == "initial" and size == initial for line, size in replies):
+        problems.append(f"no line typed before the resize came back with the initial size {initial[0]}x{initial[1]}")
+    if not any(phase_of.get(line) == "resized" and size == resized for line, size in replies):
+        problems.append(f"no line typed after the resize came back with the new size {resized[0]}x{resized[1]}")
+    after = False
+    for line, size in replies:
+        if phase_of.get(line) == "resized" and size == resized:
+            after = True
+        elif after:
+            problems.append(f"after the resize reached the payload, {line!r} saw {size[0]}x{size[1]}")
+    return problems
+
+
+def set_winsize(fd: int, rows: int, cols: int) -> None:
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def get_winsize(fd: int) -> tuple[int, int]:
+    rows, cols, _, _ = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))
+    return rows, cols
+
+
+class TtySession:
+    """`argv` (a terminal client such as `kubectl attach -it`) on a fresh PTY
+    of this harness whose slave is its stdin, stdout and controlling
+    terminal (`setsid --ctty`), so a `TIOCSWINSZ` on the master delivers
+    SIGWINCH to it like a real terminal resize. stderr goes to a file; the
+    master is drained by a thread into `transcript()`."""
+
+    def __init__(self, argv: list[str], env: dict[str, str], size: tuple[int, int], stderr_path: Path) -> None:
+        self.master, slave = os.openpty()
+        self.err = stderr_path.open("wb")
+        self.buf = bytearray()
+        self.lock = threading.Lock()
+        try:
+            set_winsize(slave, *size)
+            self.proc = subprocess.Popen(["setsid", "--ctty", *argv], stdin=slave, stdout=slave,
+                                         stderr=self.err, env=env, close_fds=True)
+        except BaseException:
+            os.close(self.master)
+            self.err.close()
+            raise
+        finally:
+            os.close(slave)
+        self.reader = threading.Thread(target=self._drain, daemon=True)
+        self.reader.start()
+
+    def _drain(self) -> None:
+        while True:
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError:  # EIO: every slave fd is closed
+                return
+            if not chunk:
+                return
+            with self.lock:
+                self.buf += chunk
+
+    def transcript(self) -> str:
+        with self.lock:
+            return self.buf.decode("utf-8", errors="replace")
+
+    def type(self, text: str) -> None:
+        os.write(self.master, text.encode())
+
+    def resize(self, rows: int, cols: int) -> None:
+        set_winsize(self.master, rows, cols)
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def close(self) -> None:
+        """Idempotent: stops the client, drains the master, closes the fds."""
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.reader.join(timeout=5)
+        if self.master >= 0:
+            os.close(self.master)
+            self.master = -1
+        self.err.close()
+
+
+def drive_tty_session(sess: TtySession, initial: tuple[int, int], resized: tuple[int, int], nonce: str,
+                      timeout: float = 60.0, interval: float = 0.5) -> list[tuple[str, str]]:
+    """Types probe lines until the payload answers one with the `initial`
+    size, resizes the terminal to `resized`, types probe lines until one is
+    answered with `resized`. Returns the `(line, phase)` typed; raises
+    `GateFailure` when a phase is not confirmed within `timeout`."""
+    typed: list[tuple[str, str]] = []
+
+    def probe(phase: str, want: tuple[int, int]) -> None:
+        deadline = time.monotonic() + timeout
+        n = 0
+        while time.monotonic() < deadline:
+            check(sess.alive(), f"terminal client exited ({sess.proc.returncode}) during the {phase} probe; "
+                                f"transcript tail {sess.transcript()[-400:]!r}")
+            line = f"rk-{nonce}-{phase}-{n}"
+            n += 1
+            sess.type(line + "\r")
+            typed.append((line, phase))
+            end = min(deadline, time.monotonic() + interval)
+            while True:
+                replies = dict(tty_replies(sess.transcript()))
+                if any(replies.get(t) == want for t, p in typed if p == phase):
+                    return
+                if line in replies or time.monotonic() >= end:
+                    break
+                time.sleep(0.02)
+        replies = [(t, s) for t, s in tty_replies(sess.transcript()) if dict(typed).get(t) == phase]
+        raise GateFailure(f"the payload never answered a line typed in the {phase} phase with its PTY size "
+                          f"{want[0]}x{want[1]} within {timeout:.0f}s (replies {replies[-3:]}); "
+                          f"transcript tail {sess.transcript()[-400:]!r}")
+
+    probe("initial", initial)
+    sess.resize(*resized)
+    probe("resized", resized)
+    return typed
+
+
+def proc_table(root: Path = Path("/proc")) -> list[dict[str, Any]]:
+    """`pid`, `ppid`, `comm`, `state` and `argv` of every process."""
+    out = []
+    for d in root.iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            st = (d / "stat").read_text()
+            comm = (d / "comm").read_text().strip()
+            argv = [a.decode(errors="replace") for a in (d / "cmdline").read_bytes().split(b"\0") if a]
+        except OSError:
+            continue
+        rest = st[st.rfind(")") + 2:].split()
+        if len(rest) < 2:
+            continue
+        out.append({"pid": int(d.name), "ppid": int(rest[1]), "comm": comm, "state": rest[0], "argv": argv})
+    return out
+
+
+def find_payload(procs: list[dict[str, Any]], marker: str) -> int | None:
+    """The payload shell: the live process whose argv carries `marker` and
+    whose parent does not (its `$(...)` subshells do)."""
+    hits = {p["pid"]: p for p in procs if p["state"] != "Z" and marker in p["argv"]}
+    roots = sorted(pid for pid, p in hits.items() if p["ppid"] not in hits)
+    return roots[0] if roots else None
+
+
+CGROUP_POD_CTR_RE = re.compile(r"/pod-([0-9A-Za-z_-]+)/ctr-[^/\s]+$")
+
+
+def payload_problems(cgroup_text: str, pod_uid: str, managed_prefix: str, fd0_mode: int, fd0_rdev: int) -> list[str]:
+    """Why the payload process is not a real `tty: true` container of this
+    runtime: its cgroup v2 leaf must be `<managed_prefix>.../pod-<uid>/ctr-*`
+    and its stdin a Unix98 PTY slave."""
+    problems = []
+    path = next((line[3:] for line in cgroup_text.splitlines() if line.startswith("0::")), "")
+    m = CGROUP_POD_CTR_RE.search(path)
+    if not m or m.group(1) not in (pod_uid, pod_uid.replace("-", "_")):
+        problems.append(f"payload cgroup {path!r} is not a container cgroup of pod {pod_uid}")
+    if not path.startswith(managed_prefix):
+        problems.append(f"payload cgroup {path!r} is outside the server-owned runtime subtree {managed_prefix}*")
+    if not stat.S_ISCHR(fd0_mode) or os.major(fd0_rdev) not in UNIX98_PTY_MAJORS:
+        problems.append(f"payload stdin is not a PTY slave (mode {fd0_mode:o}, rdev {os.major(fd0_rdev)}:"
+                        f"{os.minor(fd0_rdev)})")
+    return problems
+
+
+RUNTIME_READY_RE = re.compile(r"runtime ready: rustkube-anchor pid=(\d+) rustkube-rt pid=(\d+) cgroup=(\S+)")
+
+
+def runtime_ready_problems(server_log: str, cg_parent: Path,
+                           comm_of: Callable[[int], str | None]) -> list[str]:
+    """Why the server log does not prove a live managed real runtime: the
+    `runtime ready` line names live `rustkube-anchor` / `rustkube-rt`
+    processes and a server-owned cgroup `<cg_parent>/rk-managed-*`."""
+    m = RUNTIME_READY_RE.search(server_log)
+    if not m:
+        return ["server log has no `runtime ready: rustkube-anchor pid=.. rustkube-rt pid=.. cgroup=..` line"]
+    problems = []
+    for pid, name in ((int(m.group(1)), "rustkube-anchor"), (int(m.group(2)), "rustkube-rt")):
+        got = comm_of(pid)
+        if got != name:
+            problems.append(f"{name} pid {pid} is {got!r}, not a live {name}")
+    if not m.group(3).startswith(f"{cg_parent}/rk-managed-"):
+        problems.append(f"runtime cgroup {m.group(3)} is not an owned subtree {cg_parent}/rk-managed-*")
+    return problems
+
+
+def live_comm(pid: int, root: Path = Path("/proc")) -> str | None:
+    try:
+        st = (root / str(pid) / "stat").read_text()
+        if st[st.rfind(")") + 2:].split()[0] == "Z":
+            return None
+        return (root / str(pid) / "comm").read_text().strip()
+    except (OSError, IndexError):
+        return None
+
+
+def mounts_under(mountinfo: str, prefixes: list[Path]) -> list[str]:
+    """Mount points (field 5 of `/proc/self/mountinfo`) strictly below one of
+    `prefixes`."""
+    out = []
+    for line in mountinfo.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+        if any(mp.startswith(f"{p}/") for p in prefixes):
+            out.append(mp)
+    return out
+
+
+def leftover_problems(procs: list[dict[str, Any]], marker: str, mounts: list[str], cgroups: list[str]) -> list[str]:
+    """What survived a real-runtime server's SIGTERM exit: runtime or payload
+    processes, mounts under its data / runtime dirs, cgroups under its rt
+    parent."""
+    problems = [f"leaked process {p['pid']} {p['comm']} ({' '.join(p['argv'])[:80]})" for p in procs
+                if p["state"] != "Z" and (p["comm"] in RT_BINS or marker in p["argv"])]
+    problems += [f"leaked mount {m}" for m in mounts]
+    problems += [f"leaked cgroup {c}" for c in cgroups]
+    return problems
+
+
+def rt_server_cmd(server_bin: str, data: Path, api_port: int, kubeconfig: Path, bin_dir: Path, cg_parent: Path,
+                  cni_conf: Path, cni_bin: Path, registry_port: int) -> list[str]:
+    """The real-runtime server: the release binary owning `rustkube-anchor` +
+    `rustkube-rt` (`--spawn-runtime`), never the fake runtime."""
+    return [server_bin, "server", "--single-node", "--spawn-runtime", "--ephemeral",
+            "--data-dir", str(data), "--bind-addr", f"127.0.0.1:{api_port}", "--no-metrics", "--no-proxy",
+            "--node-name", RT_NODE_NAME, "--node-ip", "127.0.0.1", "--kubeconfig", str(kubeconfig),
+            "--pod-cidr", RT_POD_CIDR, "--runtime-socket", str(RT_RUN_DIR / "rt.sock"),
+            "--runtime-bin-dir", str(bin_dir), "--rt-cgroup-parent", str(cg_parent),
+            "--cni-conf-dir", str(cni_conf), "--cni-bin-dir", str(cni_bin),
+            "--insecure-registry", f"127.0.0.1:{registry_port}"]
+
+
+def rt_server_cmd_problems(cmd: list[str]) -> list[str]:
+    """Why `cmd` is not a real-runtime server command line."""
+    problems = []
+    if any(a == "--fake-runtime" or a.startswith("--fake-runtime=") for a in cmd):
+        problems.append("--fake-runtime is not allowed in the real-runtime TTY attach phase")
+    if "--spawn-runtime" not in cmd:
+        problems.append("--spawn-runtime (real rustkube-anchor + rustkube-rt) missing")
+    for flag in ("--runtime-bin-dir", "--rt-cgroup-parent", "--cni-conf-dir", "--cni-bin-dir"):
+        if flag not in cmd:
+            problems.append(f"{flag} missing")
+    return problems
+
+
+def unshare_args(isolation: str) -> list[str]:
+    """`unshare` options for the inner run: fresh net + mount + pid
+    namespaces (killed with the harness), plus a user namespace when
+    rootless (the same mappings as tools/first-pod-single-node)."""
+    ns = ["--net", "--mount", "--pid", "--fork", "--mount-proc", "--propagation", "private", "--kill-child"]
+    if isolation == "root":
+        return ns
+    if isolation == "rootless-auto":
+        return ["--user", "--map-auto", "--map-root-user", *ns]
+    if isolation == "rootless-root":
+        return ["--user", "--map-root-user", *ns]
+    raise GateFailure(f"unknown isolation {isolation!r}, want one of {ISOLATIONS}")
+
+
+def userns_map(isolation: str) -> list[str]:
+    return {"rootless-auto": ["--map-auto", "--map-root-user"], "rootless-root": ["--map-root-user"]}.get(isolation, [])
+
+
+def rt_plan(args: argparse.Namespace) -> dict[str, Any]:
+    """Validates everything the real-runtime phase needs. It is part of the
+    gate: a missing prerequisite FAILS the run, it is never skipped."""
+    problems = []
+    bin_dir = Path(args.runtime_bin_dir) if args.runtime_bin_dir else Path(args.server_bin).resolve().parent
+    problems += [f"{bin_dir / b} missing or not executable" for b in RT_BINS if not os.access(bin_dir / b, os.X_OK)]
+    busybox = args.busybox or shutil.which("busybox")
+    if not busybox or not Path(busybox).is_file():
+        problems.append("a static busybox is required for the hermetic image (--busybox)")
+    if not args.cni_tgz and not args.cni_bin_dir:
+        problems.append("stock CNI plugins required: --cni-tgz (pinned archive) or --cni-bin-dir")
+    isolation = args.rt_isolation
+    if isolation == "auto":
+        isolation = "root" if os.geteuid() == 0 else ""
+        if not isolation:
+            problems.append("not root: run via run.sh (rootless user namespace in a delegated systemd scope) "
+                            "or pass --rt-isolation")
+    problems += [f"missing tool {t}" for t in RT_TOOLS if shutil.which(t) is None]
+    check(not problems, "the real-runtime TTY attach phase cannot run (it is required, never skipped): "
+                        + "; ".join(problems))
+    return {"bin_dir": bin_dir, "busybox": str(Path(busybox or "").resolve()), "isolation": isolation,
+            "unshare": shutil.which("unshare") or "unshare"}
+
+
+def prepare_cni(args: argparse.Namespace, rt_dir: Path, sha256: str = CNI_PLUGINS_SHA256_AMD64) -> Path:
+    """The CNI plugin dir: an explicit `--cni-bin-dir`, or `bridge`,
+    `host-local` and `loopback` extracted into this run from the pinned
+    `--cni-tgz` after its sha256 is re-verified."""
+    if args.cni_bin_dir:
+        d = Path(args.cni_bin_dir)
+    else:
+        tgz = Path(args.cni_tgz)
+        h = hashlib.sha256()
+        with tgz.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        check(h.hexdigest() == sha256, f"sha256 mismatch for {tgz}: {h.hexdigest()} != pinned {sha256}")
+        d = rt_dir / "cni-bin"
+        d.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tgz, "r:gz") as tf:
+            names = {m.name.removeprefix("./"): m for m in tf.getmembers()}
+            for name in ("bridge", "host-local", "loopback"):
+                member = names.get(name)
+                check(member is not None and member.isfile(), f"{tgz} has no regular file ./{name}")
+                src = tf.extractfile(member) if member is not None else None
+                check(src is not None, f"cannot read ./{name} from {tgz}")
+                if src is not None:
+                    with src, open(d / name, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                os.chmod(d / name, 0o755)
+    for p in ("bridge", "host-local"):
+        check(os.access(d / p, os.X_OK), f"missing CNI plugin {d / p}")
+    return d
+
+
+def write_cni_conf(net_d: Path, ipam_dir: Path) -> None:
+    net_d.mkdir(parents=True, exist_ok=True)
+    ipam_dir.mkdir(parents=True, exist_ok=True)
+    conf = {"cniVersion": "1.0.0", "name": RT_CNI_NET, "plugins": [{
+        "type": "bridge", "bridge": RT_CNI_BRIDGE, "isGateway": True, "ipMasq": False, "hairpinMode": False,
+        "ipam": {"type": "host-local", "dataDir": str(ipam_dir),
+                 "ranges": [[{"subnet": RT_CNI_SUBNET, "gateway": RT_CNI_GATEWAY}]],
+                 "routes": [{"dst": "0.0.0.0/0"}]}}]}
+    (net_d / "10-rk-np-gate.conflist").write_text(json.dumps(conf, indent=1))
+
+
+def rt_result_problems(rc: int | None, result: dict[str, Any] | None) -> list[str]:
+    """Why the inner real-runtime run did not pass: exit 0 and a result
+    with exactly `RT_CHECKS`, in order, each with a detail, and no error."""
+    problems = []
+    if rc != 0:
+        problems.append(f"real-runtime phase exited {rc}")
+    if not isinstance(result, dict):
+        return problems + ["real-runtime phase wrote no result"]
+    if result.get("error"):
+        problems.append(f"real-runtime phase failed: {result['error']}")
+    checks = result.get("checks")
+    if checks != list(RT_CHECKS):
+        problems.append(f"real-runtime checks {checks} != {list(RT_CHECKS)}")
+    details = result.get("details") if isinstance(result.get("details"), dict) else {}
+    problems += [f"no detail for {c}" for c in RT_CHECKS if not details.get(c)]
+    return problems
+
+
+class RtCgroup:
+    """The cgroup v2 base of the real-runtime phase (as in
+    tools/first-pod-single-node): root creates `/sys/fs/cgroup/rk-np-gate-<pid>`;
+    rootless uses the delegated `systemd-run --user --scope` run.sh re-executed
+    in. The harness moves into `<base>/harness`, memory + pids (+ cpu) are
+    delegated, and the server owns `<base>/rustkube/rk-managed-*`."""
+
+    def __init__(self, isolation: str, root: Path = Path("/sys/fs/cgroup")) -> None:
+        self.isolation = isolation
+        self.root = root
+        self.base: Path | None = None
+        self.orig: Path | None = None
+        self.torn_down = False
+
+    @property
+    def parent(self) -> Path:
+        check(self.base is not None, "cgroup base not set up")
+        return (self.base or self.root) / "rustkube"
+
+    def setup(self, self_cgroup: str | None = None) -> None:
+        check((self.root / "cgroup.controllers").exists(), f"cgroup v2 required at {self.root}")
+        text = self_cgroup if self_cgroup is not None else Path("/proc/self/cgroup").read_text()
+        rel = next((line[3:] for line in text.splitlines() if line.startswith("0::")), None)
+        check(rel is not None, f"no cgroup v2 entry in /proc/self/cgroup: {text!r}")
+        self.orig = self.root / (rel or "/").lstrip("/")
+        if self.isolation == "root":
+            base = self.root / f"rk-np-gate-{os.getpid()}"
+            base.mkdir()
+        else:
+            check(os.environ.get("RK_NP_IN_SCOPE") == "1",
+                  "rootless real-runtime phase must run inside the delegated `systemd-run --user --scope "
+                  "-p Delegate=yes` that run.sh re-executes in (RK_NP_IN_SCOPE=1)")
+            base = self.orig
+        self.base = base
+        (base / "harness").mkdir(exist_ok=True)
+        (base / "harness" / "cgroup.procs").write_text(str(os.getpid()))
+        for c in ("memory", "pids", "cpu"):
+            with contextlib.suppress(OSError):
+                (base / "cgroup.subtree_control").write_text(f"+{c}")
+        ctl = (base / "cgroup.subtree_control").read_text().split()
+        check("memory" in ctl and "pids" in ctl, f"cannot delegate memory+pids controllers under {base}")
+
+    def teardown(self, errors: list[str]) -> None:
+        """Idempotent: removes every cgroup below the base (deepest first,
+        waiting for killed processes to leave), and in root mode moves the
+        harness back and removes the base."""
+        if self.torn_down or self.base is None:
+            return
+        self.torn_down = True
+        base = self.base
+        harness = base / "harness"
+        deadline = time.monotonic() + 15
+        left: list[Path] = []
+        while True:
+            left = sorted((d for d in base.rglob("*") if d.is_dir() and d != harness),
+                          key=lambda d: len(d.parts), reverse=True)
+            for d in left:
+                with contextlib.suppress(OSError):
+                    d.rmdir()
+            left = [d for d in left if d.exists()]
+            if not left or time.monotonic() > deadline:
+                break
+            time.sleep(0.1)
+        errors += [f"leaked cgroup {d}" for d in left]
+        if self.isolation == "root":
+            try:
+                if self.orig is not None:
+                    (self.orig / "cgroup.procs").write_text(str(os.getpid()))
+                harness.rmdir()
+                base.rmdir()
+            except OSError as e:
+                errors.append(f"could not remove cgroup base {base}: {e}")
+
+
 def stop_process(proc: subprocess.Popen[Any], what: str, timeout: float = 60, group: bool = False) -> None:
     """SIGTERMs a still-running `proc` and requires exit 0. A process that
     already exited fails: the shutdown being verified must be observed."""
@@ -419,6 +968,9 @@ class WorkDir:
     def __init__(self, path: str | None) -> None:
         self.owned = path is None
         self.path = Path(tempfile.mkdtemp(prefix="rk-np-gate-")) if path is None else Path(path)
+        # Rootless real-runtime runs: `unshare --user <map>` prefix that can
+        # remove files the namespaced runtime created (as first-pod does).
+        self.rm_fallback: list[str] | None = None
 
     def enter(self) -> Path:
         self.path.mkdir(parents=True, exist_ok=True)
@@ -436,7 +988,12 @@ class WorkDir:
             try:
                 shutil.rmtree(self.path)
             except OSError as e:
-                raise GateFailure(f"could not remove owned work dir {self.path}: {e}") from e
+                if self.rm_fallback:
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        subprocess.run([*self.rm_fallback, "rm", "-rf", "--", str(self.path)],
+                                       capture_output=True, timeout=120)
+                if self.path.exists():
+                    raise GateFailure(f"could not remove owned work dir {self.path}: {e}") from e
             if self.path.exists():
                 raise GateFailure(f"owned work dir still exists after removal: {self.path}")
 
@@ -605,6 +1162,9 @@ class Gate:
         self.listeners: list[TlsListener] = []
         self.backend_ca: tuple[Path, Path] | None = None
         self.server_group_killed = False
+        self.rt_cgroup: RtCgroup | None = None
+        self.rm_fallback: list[str] | None = None
+        self.teardown_errors: list[str] = []
 
     # -- infrastructure
 
@@ -714,6 +1274,10 @@ class Gate:
             self.backend = None
         while self.listeners:
             self.listeners.pop().close()
+        if self.rt_cgroup is not None:
+            # The inner run (its unshare was killed above, --kill-child takes
+            # its whole pid namespace down) leaves no cgroup behind.
+            self.rt_cgroup.teardown(self.teardown_errors)
 
     # -- raw HTTPS / upgrade probes
 
@@ -1200,6 +1764,51 @@ class Gate:
         self.step_raw_proxies(kc)
         self.passed("rbac-granted", "after granting the subresources the same SA succeeds on all of them")
 
+    # -- real-runtime TTY attach (R4 P1)
+
+    def step_real_runtime_tty(self) -> None:
+        """Runs the real-runtime TTY attach phase (`RtTtyGate`) in fresh
+        namespaces under a cgroup base of this run and records its checks."""
+        plan = rt_plan(self.args)
+        rt_dir = self.work / "rt"
+        rt_dir.mkdir(exist_ok=True)
+        if plan["isolation"] != "root":
+            self.rm_fallback = ["unshare", "--user", *userns_map(plan["isolation"])]
+        cni_bin = prepare_cni(self.args, rt_dir)
+        cg = RtCgroup(plan["isolation"])
+        self.rt_cgroup = cg
+        cg.setup()
+        self.run_rt_inner(plan, rt_dir, cni_bin, cg.parent)
+
+    def run_rt_inner(self, plan: dict[str, Any], rt_dir: Path, cni_bin: Path, cg_parent: Path) -> None:
+        cfg = {"server_bin": str(Path(self.args.server_bin).resolve()), "bin_dir": str(plan["bin_dir"]),
+               "kubectl": self.kubectl_bin, "busybox": plan["busybox"], "work": str(rt_dir),
+               "cni_bin": str(cni_bin), "cg_parent": str(cg_parent), "isolation": plan["isolation"],
+               "result": str(rt_dir / "result.json")}
+        (rt_dir / "config.json").write_text(json.dumps(cfg, indent=1))
+        argv = [plan["unshare"], *unshare_args(plan["isolation"]), sys.executable,
+                str(Path(__file__).resolve()), "--rt-tty-inner", str(rt_dir / "config.json")]
+        log(f"real-runtime TTY phase: {' '.join(argv)}")
+        inner_log = rt_dir / "inner.log"
+        with inner_log.open("wb") as fp:
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fp, stderr=subprocess.STDOUT)
+        self.children.append(p)
+        try:
+            rc: int | None = p.wait(timeout=RT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            rc = None
+        result = None
+        with contextlib.suppress(OSError, ValueError):
+            result = json.loads((rt_dir / "result.json").read_text())
+        problems = rt_result_problems(rc, result)
+        if problems:
+            tail = inner_log.read_text(errors="replace")[-6000:] if inner_log.exists() else ""
+            log(f"real-runtime phase log tail:\n{tail}")
+        check(rc is not None, f"real-runtime TTY phase did not finish within {RT_TIMEOUT:.0f}s")
+        check(not problems, f"real-runtime TTY phase: {problems}")
+        for c in RT_CHECKS:
+            self.passed(c, str(result["details"][c]) if result else "")
+
     def run(self, guard: SignalGuard | None = None) -> None:
         try:
             self.start_server()
@@ -1224,12 +1833,263 @@ class Gate:
             self.step_raw_upgrades()
             self.step_rbac()
             self.stop_server()
+            self.step_real_runtime_tty()
         except BaseException:
             tail = self.server_log.read_text(errors="replace")[-4000:] if self.server_log.exists() else ""
             log(f"server log tail:\n{tail}")
             raise
         finally:
             shielded(guard, self.cleanup)
+
+
+class RtTtyGate(Gate):
+    """The real-runtime TTY attach phase (R4 P1), run as `--rt-tty-inner`
+    inside fresh net+mount+pid namespaces: the release server with
+    `--spawn-runtime` (real `rustkube-anchor` + `rustkube-rt`), a `tty: true`
+    Pod from a hermetic busybox image, and the real `kubectl attach -it` on a
+    PTY of this harness that types input and resizes the terminal."""
+
+    def __init__(self, cfg: dict[str, Any]) -> None:  # noqa: D107 -- no Gate.__init__: no host IP, no download
+        self.cfg = cfg
+        self.work = Path(cfg["work"])
+        self.server_bin = cfg["server_bin"]
+        self.bin_dir = Path(cfg["bin_dir"])
+        self.kubectl_bin = cfg["kubectl"]
+        self.cg_parent = Path(cfg["cg_parent"])
+        self.kubeconfig = self.work / "admin.kubeconfig"
+        self.server: subprocess.Popen[bytes] | None = None
+        self.server_log = self.work / "server.log"
+        self.checks: list[str] = []
+        self.details: dict[str, str] = {}
+        self.children: list[subprocess.Popen[str]] = []
+        self.backend: Backend | None = None
+        self.listeners: list[TlsListener] = []
+        self.server_group_killed = False
+        self.rt_cgroup: RtCgroup | None = None
+        self.rm_fallback: list[str] | None = None
+        self.teardown_errors: list[str] = []
+        self.sessions: list[TtySession] = []
+        self.registry: Any = None
+        self.registry_port = 0
+        self.image = ""
+        self.marker = f"rk-np-tty-{secrets.token_hex(4)}"
+        self.payload_pid: int | None = None
+        self.pod_uid = ""
+        self.tty_timeout = 60.0
+
+    @property
+    def data_dir(self) -> Path:
+        return self.work / "data"
+
+    def ns_setup(self) -> None:
+        """Loopback up, a private sysfs for this netns (best effort, as in
+        first-pod), and a private tmpfs `/run` for the short rt socket path."""
+        subprocess.run(["ip", "link", "set", "lo", "up"], check=True, capture_output=True, timeout=30)
+        cgfs = self.work / ".cgroupfs"
+        cgfs.mkdir(exist_ok=True)
+        ok = all(subprocess.run(c, capture_output=True, timeout=30).returncode == 0 for c in (
+            ["mount", "--rbind", "/sys/fs/cgroup", str(cgfs)],
+            ["mount", "-t", "sysfs", "sysfs", "/sys"],
+            ["mount", "--move", str(cgfs), "/sys/fs/cgroup"]))
+        if not ok:
+            log("note: could not remount /sys for the private netns (continuing with the host sysfs view)")
+        subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev", "tmpfs", "/run"],
+                       check=True, capture_output=True, timeout=30)
+        RT_RUN_DIR.mkdir(mode=0o700)
+        write_cni_conf(self.work / "cni" / "net.d", self.work / "cni" / "ipam")
+
+    def start_registry(self) -> None:
+        sys.path.insert(0, str(FIRST_POD_DIR))
+        import oci_registry  # noqa: PLC0415
+
+        image_dir = self.work / "image"
+        oci_registry.build(Path(self.cfg["busybox"]), image_dir, "rustkube-np-gate")
+        ready = self.work / "registry.ready"
+        threading.Thread(target=oci_registry.serve, args=(image_dir, 0, ready), daemon=True).start()
+        port = wait_until("local OCI registry", 15, lambda: ready.exists() and ready.read_text().strip(), 0.05)
+        self.registry_port = int(port)
+        self.image = f"127.0.0.1:{self.registry_port}/{oci_registry.REPO}:{oci_registry.TAG}"
+
+    def server_cmd(self) -> list[str]:
+        return rt_server_cmd(self.server_bin, self.data_dir, self.api_port, self.kubeconfig, self.bin_dir,
+                             self.cg_parent, self.work / "cni" / "net.d", Path(self.cfg["cni_bin"]),
+                             self.registry_port)
+
+    def start_server(self) -> None:
+        self.api_port = free_port()
+        cmd = self.server_cmd()
+        problems = rt_server_cmd_problems(cmd)
+        check(not problems, f"real-runtime server command line: {problems}")
+        log(f"starting {' '.join(cmd)}")
+        with self.server_log.open("wb") as log_fp:
+            self.server = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT, start_new_session=True)
+
+        def ready() -> bool:
+            check(self.server is not None and self.server.poll() is None, "server exited during start-up")
+            if not self.kubeconfig.exists():
+                return False
+            return self.kubectl("get", "--raw", "/readyz", timeout=10).returncode == 0
+
+        wait_until("API /readyz", 120, ready, 0.5)
+
+        def node_ready() -> bool:
+            r = self.kubectl("get", "node", RT_NODE_NAME, "-o", "json", timeout=10)
+            if r.returncode != 0:
+                return False
+            conds = json.loads(r.stdout).get("status", {}).get("conditions", [])
+            return any(c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
+
+        wait_until(f"Node {RT_NODE_NAME} Ready", 120, node_ready, 0.5)
+
+        def runtime_ready() -> bool:
+            problems = runtime_ready_problems(self.server_log.read_text(errors="replace"), self.cg_parent, live_comm)
+            check(not problems, f"{problems}")
+            return True
+
+        wait_until("managed real runtime ready", 30, runtime_ready, 0.25)
+        m = RUNTIME_READY_RE.search(self.server_log.read_text(errors="replace"))
+        self.passed("rt-server-start", "release server --spawn-runtime (no --fake-runtime): Node Ready; "
+                                       f"live rustkube-anchor + rustkube-rt, owned cgroup {m.group(3) if m else '?'}")
+
+    def pod_manifest_tty(self) -> dict[str, Any]:
+        return {
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": RT_POD, "namespace": NS},
+            "spec": {"restartPolicy": "Never", "terminationGracePeriodSeconds": 1,
+                     "containers": [{"name": "app", "image": self.image, "imagePullPolicy": "IfNotPresent",
+                                     "command": ["/bin/sh", "-c", TTY_PAYLOAD, self.marker],
+                                     "stdin": True, "tty": True}]},
+        }
+
+    def pod_status(self) -> dict[str, Any]:
+        return json.loads(self.ok("get", "pod", RT_POD, "-o", "json"))
+
+    def require_pod_running(self) -> None:
+        pod = self.pod_status()
+        cs = (pod.get("status", {}).get("containerStatuses") or [{}])[0]
+        check(pod.get("status", {}).get("phase") == "Running" and "running" in cs.get("state", {})
+              and cs.get("restartCount", 0) == 0, f"pod {RT_POD} not running: {pod.get('status')}")
+        check(self.payload_pid is not None and live_comm(self.payload_pid) is not None,
+              f"payload process {self.payload_pid} is gone")
+
+    def step_pod(self) -> None:
+        self.ok("create", "-f", "-", stdin=json.dumps(self.pod_manifest_tty()))
+
+        def running() -> bool:
+            pod = self.pod_status()
+            cs = (pod.get("status", {}).get("containerStatuses") or [{}])[0]
+            return pod.get("status", {}).get("phase") == "Running" and bool(cs.get("ready"))
+
+        wait_until(f"pod {RT_POD} Running", 180, running, 0.5)
+        self.pod_uid = self.pod_status()["metadata"]["uid"]
+        pid = wait_until("payload process", 30, lambda: find_payload(proc_table(), self.marker), 0.1)
+        self.payload_pid = pid
+        st = os.stat(f"/proc/{pid}/fd/0")
+        cgroup_text = Path(f"/proc/{pid}/cgroup").read_text()
+        prefix = "/" + str(self.cg_parent.relative_to("/sys/fs/cgroup")) + "/rk-managed-"
+        problems = payload_problems(cgroup_text, self.pod_uid, prefix, st.st_mode, st.st_rdev)
+        check(not problems, f"tty payload: {problems}")
+        self.passed("rt-tty-pod", f"tty: true, stdin: true pod Running from the local registry image; payload pid "
+                                  f"{pid} in pod-{self.pod_uid} cgroup, stdin a PTY slave "
+                                  f"({os.major(st.st_rdev)}:{os.minor(st.st_rdev)})")
+
+    def host_winsize(self) -> tuple[int, int]:
+        """The container PTY's size, read on the host side through the
+        payload's stdin (`/proc/<pid>/fd/0`)."""
+        try:
+            fd = os.open(f"/proc/{self.payload_pid}/fd/0", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as e:
+            raise GateFailure(f"cannot open the payload's PTY: {e}") from e
+        try:
+            return get_winsize(fd)
+        finally:
+            os.close(fd)
+
+    def step_tty_attach(self, mode: str) -> None:
+        """Real `kubectl attach -it` over `mode` on a harness PTY: typed lines
+        and the 43x132 -> 31x105 resize must reach the payload."""
+        self.require_pod_running()
+        initial, resized = RT_TTY_SIZES
+        err = self.work / f"attach-{mode}.log"
+        argv = [self.kubectl_bin, f"--kubeconfig={self.kubeconfig}", f"--cache-dir={self.work / 'kcache'}",
+                "-v=7", "attach", "-it", RT_POD, "-c", "app"]
+        env = {**os.environ, "HOME": str(self.work), **self.remote_command_env(mode)}
+        sess = TtySession(argv, env, initial, err)
+        self.sessions.append(sess)
+        try:
+            typed = drive_tty_session(sess, initial, resized, f"{mode[:2]}{secrets.token_hex(3)}",
+                                      timeout=self.tty_timeout)
+            host = self.host_winsize()
+            transcript = sess.transcript()
+        finally:
+            sess.close()
+        problems = tty_session_problems(transcript, typed, initial, resized)
+        if host != resized:
+            problems.append(f"container PTY (host TIOCGWINSZ) is {host[0]}x{host[1]}, want {resized[0]}x{resized[1]}")
+        problems += transport_problems(err.read_text(errors="replace"), mode, "attach")
+        check(not problems, f"tty attach ({mode}): {problems}; transcript tail {transcript[-400:]!r}")
+        replies = tty_replies(transcript)
+        self.passed(f"rt-tty-attach-{mode}", f"kubectl attach -it over {mode} only: {len(replies)} typed lines "
+                                             f"echoed by the payload; PTY {initial[0]}x{initial[1]} -> resized "
+                                             f"{resized[0]}x{resized[1]} seen by `stty size` in the container and "
+                                             "by host TIOCGWINSZ")
+
+    def stop_server(self) -> None:
+        check(self.server is not None, "server never started")
+        if self.server is not None:
+            stop_process(self.server, "real-runtime server", group=True)
+        with contextlib.suppress(ChildProcessError):
+            while os.waitpid(-1, os.WNOHANG)[0] > 0:  # pid 1 of the namespace: reap orphans
+                pass
+
+        def nothing_left() -> bool:
+            cgroups = [str(d) for d in self.cg_parent.rglob("*") if d.is_dir()] if self.cg_parent.exists() else []
+            problems = leftover_problems(proc_table(), self.marker,
+                                         mounts_under(Path("/proc/self/mountinfo").read_text(),
+                                                      [self.data_dir, RT_RUN_DIR]), cgroups)
+            check(not problems, f"{problems}")
+            return True
+
+        wait_until("real runtime fully torn down", 30, nothing_left, 0.25)
+        self.passed("rt-sigterm-exit-0", "SIGTERM: real-runtime server exited 0 with no rustkube-anchor/-rt/-launch, "
+                                         "payload, mount or cgroup left")
+
+    def cleanup(self) -> None:
+        for sess in self.sessions:
+            sess.close()
+        super().cleanup()
+
+    def run(self, guard: SignalGuard | None = None) -> None:
+        try:
+            self.ns_setup()
+            self.start_registry()
+            self.start_server()
+            self.step_pod()
+            for mode in MODES:
+                self.step_tty_attach(mode)
+            self.stop_server()
+        except BaseException:
+            tail = self.server_log.read_text(errors="replace")[-4000:] if self.server_log.exists() else ""
+            log(f"real-runtime server log tail:\n{tail}")
+            raise
+        finally:
+            self.cleanup()
+
+
+def rt_inner_main(config: Path) -> int:
+    """`--rt-tty-inner`: pid 1 of the fresh namespaces; writes the result
+    the outer gate verifies (`rt_result_problems`)."""
+    cfg = json.loads(config.read_text())
+    gate = RtTtyGate(cfg)
+    error: str | None = None
+    try:
+        gate.run()
+    except Exception as e:  # noqa: BLE001 -- reported through the result file
+        error = f"{type(e).__name__}: {e}"
+        log("real-runtime phase failed:\n" + "".join(traceback.format_exception(e)))
+    if not mounts_under(Path("/proc/self/mountinfo").read_text(), [gate.data_dir]):
+        shutil.rmtree(gate.data_dir, ignore_errors=True)  # namespaced files, removable only in here
+    write_report_atomic(Path(cfg["result"]), {"checks": gate.checks, "details": gate.details, "error": error})
+    return 0 if error is None else 1
 
 
 # ------------------------------------------------------------------- self-test
@@ -1653,6 +2513,518 @@ class SelfTest(unittest.TestCase):
                 shutil.rmtree(work_dir, ignore_errors=True)
             shutil.rmtree(helper_dir, ignore_errors=True)
 
+    # ---------------------------------------- R4 P1 (Rule 5): signal vs PASS
+
+    @staticmethod
+    def passing_run(report: Path | None) -> tuple[GateRun, SignalGuard]:
+        """A `GateRun` whose gate recorded every check (no server needed)."""
+        guard = SignalGuard()
+        args = argparse.Namespace(work_dir=None, report=str(report) if report else None)
+        run = GateRun(args, guard)
+        run.work = WorkDir(None)
+        run.work.enter()
+        run.gate = mock.Mock(checks=list(EXPECTED_CHECKS), details={c: "ok" for c in EXPECTED_CHECKS},
+                             node_ip="127.0.0.1", teardown_errors=[], rm_fallback=None)
+        run.execute = lambda: None  # type: ignore[method-assign]
+        return run, guard
+
+    class SignallingStdout(io.StringIO):
+        """stdout that delivers SIGTERM to this process on the first write
+        containing `trigger`."""
+
+        def __init__(self, trigger: str | None) -> None:
+            super().__init__()
+            self.trigger = trigger
+
+        def write(self, text: str) -> int:
+            n = super().write(text)
+            if self.trigger is not None and self.trigger in text:
+                self.trigger = None
+                os.kill(os.getpid(), signal.SIGTERM)
+            return n
+
+    def drive_with_signal(self, report: Path | None, stdout_trigger: str | None = None,
+                          patches: tuple[Any, ...] = ()) -> tuple[int, str, SignalGuard, GateRun]:
+        run, guard = self.passing_run(report)
+        out = self.SignallingStdout(stdout_trigger)
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            with install_signal_handlers(guard):
+                rc = drive(run, guard, time.monotonic())
+        return rc, out.getvalue(), guard, run
+
+    @staticmethod
+    def first_call_signals(target: Any, name: str) -> Any:
+        real = getattr(target, name)
+        fired: list[bool] = []
+
+        def hooked(*a: Any, **k: Any) -> Any:
+            if not fired:
+                fired.append(True)
+                os.kill(os.getpid(), signal.SIGTERM)
+            return real(*a, **k)
+
+        return mock.patch.object(target, name, hooked)
+
+    def assert_interrupted_fail(self, rc: int, out: str, report: Path | None, what: str) -> None:
+        self.assertEqual(rc, 128 + signal.SIGTERM, f"{what}: {out}")
+        lines = [line for line in out.splitlines() if line.startswith("apiserver-node-proxy gate:")]
+        self.assertTrue(lines, f"{what}: no summary in {out!r}")
+        self.assertTrue(lines[-1].startswith("apiserver-node-proxy gate: FAIL"), f"{what}: {lines}")
+        self.assertIn("interrupted by SIGTERM", lines[-1], what)
+        if report is not None:
+            doc = json.loads(report.read_text())
+            self.assertEqual((doc["verdict"], doc["exit_code"]), ("FAIL", 128 + signal.SIGTERM), what)
+            self.assertIn("interrupted by SIGTERM", doc["summary"], what)
+            self.assertEqual([p.name for p in report.parent.iterdir()], [report.name], f"{what}: temp file left")
+
+    def test_sigterm_during_pass_report_is_never_a_pass(self) -> None:
+        """R4 P1 (Astra's repro): SIGTERM delivered on the first JSON write of
+        `GateRun.finish` -- and at every later step of publishing the PASS
+        (temp-file fsync, rename, the details JSON on stdout, the PASS line)
+        -- yields an interrupted FAIL report on disk, a FAIL summary and exit
+        143, never `PASS` / 0. A stale PASS report from an earlier run is
+        replaced."""
+        cases: list[tuple[str, str | None, Callable[[], tuple[Any, ...]], bool]] = [
+            ("first JSON write (report serialization)", None, lambda: (self.first_call_signals(json, "dumps"),), True),
+            ("first JSON write (stdout, no --report)", None, lambda: (self.first_call_signals(json, "dumps"),), False),
+            ("temp report fsync", None, lambda: (self.first_call_signals(os, "fsync"),), True),
+            ("report rename", None, lambda: (self.first_call_signals(os, "replace"),), True),
+            ("details JSON on stdout", '"checks"', lambda: (), True),
+            ("PASS summary line", "PASS (", lambda: (), True),
+        ]
+        for what, trigger, patches, with_report in cases:
+            with self.subTest(what), tempfile.TemporaryDirectory(prefix="rk-np-report-") as d:
+                report = Path(d) / "report.json" if with_report else None
+                if report is not None:
+                    report.write_text(json.dumps({"verdict": "PASS", "exit_code": 0}))  # stale PASS
+                rc, out, guard, run = self.drive_with_signal(report, trigger, patches())
+                self.assertEqual(guard.received, signal.SIGTERM, what)
+                self.assert_interrupted_fail(rc, out, report, what)
+                if trigger != "PASS (":
+                    self.assertNotIn("PASS (", out, what)
+                self.assertFalse(run.work is not None and run.work.path.exists(), f"{what}: work dir leaked")
+
+    def test_sigterm_after_finish_inside_the_shield_revokes_the_pass(self) -> None:
+        """`shielded` swallows the interruption raised when its shield comes
+        down after `finish` returned 0: `drive` must not return that 0."""
+        with tempfile.TemporaryDirectory(prefix="rk-np-report-") as d:
+            report = Path(d) / "report.json"
+            run, guard = self.passing_run(report)
+            real_finish = run.finish
+            calls: list[int] = []
+
+            def finish_then_signal(started: float) -> int:
+                rc = real_finish(started)
+                calls.append(rc)
+                if len(calls) == 1:
+                    os.kill(os.getpid(), signal.SIGTERM)  # deferred: lands as the shield comes down
+                return rc
+
+            run.finish = finish_then_signal  # type: ignore[method-assign]
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                with install_signal_handlers(guard):
+                    rc = drive(run, guard, time.monotonic())
+            self.assertEqual(calls[0], 0)
+            self.assert_interrupted_fail(rc, out.getvalue(), report, "signal after finish")
+
+    def test_unsignalled_pass_and_ordinary_failure_reports(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-np-report-") as d:
+            report = Path(d) / "sub" / "report.json"
+            rc, out, guard, _ = self.drive_with_signal(report)
+            self.assertIsNone(guard.received)
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"apiserver-node-proxy gate: PASS ({len(EXPECTED_CHECKS)} checks", out)
+            doc = json.loads(report.read_text())
+            self.assertEqual((doc["verdict"], doc["exit_code"], sorted(doc["checks"])),
+                             ("PASS", 0, sorted(EXPECTED_CHECKS)))
+            # A run without the real-runtime checks is an incomplete FAIL.
+            run, guard = self.passing_run(report)
+            run.gate.checks = [c for c in EXPECTED_CHECKS if c not in RT_CHECKS]
+            with contextlib.redirect_stdout(io.StringIO()) as o:
+                self.assertEqual(drive(run, guard, time.monotonic()), 1)
+            self.assertIn("check rt-tty-attach-websocket missing", o.getvalue())
+            self.assertEqual(json.loads(report.read_text())["verdict"], "FAIL")
+            # Teardown leaks (e.g. a cgroup) fail an otherwise complete run.
+            run, guard = self.passing_run(report)
+            run.gate.teardown_errors = ["leaked cgroup /sys/fs/cgroup/x"]
+            with contextlib.redirect_stdout(io.StringIO()) as o:
+                self.assertEqual(drive(run, guard, time.monotonic()), 1)
+            self.assertIn("teardown", o.getvalue())
+
+    # ------------------------------ R4 P1 (Rule 4): real-runtime TTY attach
+
+    def test_real_runtime_checks_are_required(self) -> None:
+        self.assertTrue(set(RT_CHECKS) <= set(EXPECTED_CHECKS))
+        self.assertEqual([c for c in RT_CHECKS if c.startswith("rt-tty-attach-")],
+                         [f"rt-tty-attach-{m}" for m in MODES])
+        fake_only = [c for c in EXPECTED_CHECKS if c not in RT_CHECKS]
+        self.assertEqual(verdict_problems(fake_only), [f"check {c} missing" for c in RT_CHECKS])
+
+    def test_tty_session_verdict(self) -> None:
+        init, new = RT_TTY_SIZES
+        typed = [("a0", "initial"), ("a1", "initial"), ("b0", "resized"), ("b1", "resized")]
+        good = ("a0\r\nRK-GOT[a0] size=0 0\r\nRK-GOT[a1] size=43 132\r\n"
+                "RK-GOT[b0] size=43 132\r\nRK-GOT[b1] size=31 105\r\n")
+        self.assertEqual(tty_replies(good)[-1], ("b1", (31, 105)))
+        self.assertEqual(tty_session_problems(good, typed, init, new), [])
+        # The resize never reached the payload (wrong size).
+        stuck = good.replace("RK-GOT[b1] size=31 105", "RK-GOT[b1] size=43 132")
+        self.assertEqual(tty_session_problems(stuck, typed, init, new),
+                         ["no line typed after the resize came back with the new size 31x105"])
+        wrong = good.replace("RK-GOT[b1] size=31 105", "RK-GOT[b1] size=24 80")
+        self.assertIn("no line typed after the resize came back with the new size 31x105",
+                      tty_session_problems(wrong, typed, init, new))
+        # The initial terminal size never arrived.
+        self.assertIn("no line typed before the resize came back with the initial size 43x132",
+                      tty_session_problems(good.replace("size=43 132", "size=24 80"), typed, init, new))
+        # Typed input missing / mangled: nothing (or something else) echoed.
+        self.assertEqual(tty_session_problems("b1\r\n", typed, init, new)[0], "the payload echoed no typed input")
+        mangled = good.replace("RK-GOT[b1]", "RK-GOT[B1]")
+        self.assertIn("the payload echoed 'B1', which was never typed (input lost or mangled)",
+                      tty_session_problems(mangled, typed, init, new))
+        # A size that reverts after the resize was seen, and duplicated input.
+        flap = good + "RK-GOT[b0] size=43 132\r\n"
+        problems = tty_session_problems(flap, typed, init, new)
+        self.assertIn("'b0' echoed 2 times", problems)
+        self.assertIn("after the resize reached the payload, 'b0' saw 43x132", problems)
+
+    @staticmethod
+    def fake_attach_client(helper: Path) -> Path:
+        """A stand-in for `kubectl -v=7 attach -it` + the container payload:
+        logs the upgrade request kubectl would (per transport), then answers
+        every line of its terminal with `RK-GOT[<line>] size=<rows> <cols>`
+        of that terminal. FAKE_TTY=stuck ignores resizes, =drop loses input,
+        =exit dies at once."""
+        script = helper / "fake-kubectl"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import fcntl, os, struct, sys, termios\n"
+            "behaviour = os.environ.get('FAKE_TTY', 'ok')\n"
+            "if behaviour == 'exit':\n"
+            "    sys.exit(7)\n"
+            "ws = os.environ.get('KUBECTL_REMOTE_COMMAND_WEBSOCKETS') == 'true'\n"
+            "verb, hdr = ('GET', 'Sec-Websocket-Protocol: v5.channel.k8s.io') if ws else \\\n"
+            "    ('POST', 'X-Stream-Protocol-Version: v5.channel.k8s.io')\n"
+            "sys.stderr.write(f'I1206 round_trippers.go:527] \"Request\" verb=\"{verb}\" url=\"https://h/api/v1/'\n"
+            "                 f'namespaces/default/pods/tty-echo/attach?container=app&stdin=true&stdout=true&tty=true\" '\n"
+            "                 f'headers=<\\n\\t{hdr}\\n >\\nI1206 round_trippers.go:632] \"Response\" '\n"
+            "                 f'status=\"101 Switching Protocols\" milliseconds=3\\n')\n"
+            "sys.stderr.flush()\n"
+            "while True:\n"
+            "    line = sys.stdin.readline()\n"
+            "    if not line:\n"
+            "        break\n"
+            "    tok = line.strip()\n"
+            "    rows, cols = struct.unpack('HHHH', fcntl.ioctl(0, termios.TIOCGWINSZ, b'\\0' * 8))[:2]\n"
+            "    if behaviour == 'stuck':\n"
+            "        rows, cols = 43, 132\n"
+            "    if behaviour == 'drop':\n"
+            "        tok = 'lost'\n"
+            "    print(f'RK-GOT[{tok}] size={rows} {cols}', flush=True)\n"
+        )
+        os.chmod(script, 0o700)
+        return script
+
+    def rt_gate_with_fake_kubectl(self, work: Path) -> RtTtyGate:
+        gate = RtTtyGate({"work": str(work), "server_bin": "/nonexistent/rustkube-server-single",
+                          "bin_dir": "/nonexistent", "kubectl": str(self.fake_attach_client(work)),
+                          "cg_parent": "/sys/fs/cgroup/rk-np-gate-0/rustkube", "busybox": "/nonexistent",
+                          "cni_bin": "/nonexistent", "result": str(work / "result.json")})
+        gate.tty_timeout = 4.0
+        gate.require_pod_running = lambda: None  # type: ignore[method-assign]
+        # The fake payload's terminal is the session PTY itself.
+        gate.host_winsize = lambda: get_winsize(gate.sessions[-1].master)  # type: ignore[method-assign]
+        return gate
+
+    @unittest.skipUnless(shutil.which("setsid"), "util-linux setsid not installed")
+    def test_tty_attach_orchestration_types_input_and_resizes(self) -> None:
+        """`RtTtyGate.step_tty_attach` end to end on a real PTY: the client
+        starts at 43x132, typed lines come back, the TIOCSWINSZ resize to
+        31x105 reaches the program behind the terminal, and the -v=7 log must
+        show the requested transport."""
+        with tempfile.TemporaryDirectory(prefix="rk-np-tty-") as d:
+            gate = self.rt_gate_with_fake_kubectl(Path(d))
+            for mode in MODES:
+                gate.step_tty_attach(mode)
+            self.assertEqual(gate.checks, ["rt-tty-attach-websocket", "rt-tty-attach-spdy"])
+            self.assertIn("31x105", gate.details["rt-tty-attach-spdy"])
+            self.assertFalse(any(s.alive() for s in gate.sessions))
+            self.assertTrue(all(s.master == -1 for s in gate.sessions))
+
+    @unittest.skipUnless(shutil.which("setsid"), "util-linux setsid not installed")
+    def test_tty_attach_detects_ignored_resize_lost_input_and_wrong_transport(self) -> None:
+        cases = (("stuck", "websocket", "with its PTY size 31x105"),
+                 ("drop", "websocket", "with its PTY size 43x132"),
+                 ("exit", "spdy", "terminal client exited (7)"))
+        for behaviour, mode, want in cases:
+            with self.subTest(behaviour), tempfile.TemporaryDirectory(prefix="rk-np-tty-") as d, \
+                    mock.patch.dict(os.environ, {"FAKE_TTY": behaviour}):
+                gate = self.rt_gate_with_fake_kubectl(Path(d))
+                with self.assertRaises(GateFailure) as e:
+                    gate.step_tty_attach(mode)
+                self.assertIn(want, str(e.exception))
+                self.assertEqual(gate.checks, [])
+        # Right session, wrong transport: SPDY was requested, the log shows WebSocket.
+        with tempfile.TemporaryDirectory(prefix="rk-np-tty-") as d:
+            gate = self.rt_gate_with_fake_kubectl(Path(d))
+            with mock.patch.object(Gate, "remote_command_env",
+                                   staticmethod(lambda mode: {"KUBECTL_REMOTE_COMMAND_WEBSOCKETS": "true"})):
+                with self.assertRaises(GateFailure) as e:
+                    gate.step_tty_attach("spdy")
+            self.assertIn("want exactly one POST spdy upgrade", str(e.exception))
+
+    def test_real_runtime_server_never_uses_the_fake_runtime(self) -> None:
+        gate = RtTtyGate({"work": "/w", "server_bin": "/bin/rss", "bin_dir": "/b", "kubectl": "k",
+                          "cg_parent": "/sys/fs/cgroup/x/rustkube", "busybox": "/bb", "cni_bin": "/cni",
+                          "result": "/w/r"})
+        gate.api_port, gate.registry_port = 6443, 5000
+        cmd = gate.server_cmd()
+        self.assertEqual(rt_server_cmd_problems(cmd), [])
+        self.assertNotIn("--fake-runtime", cmd)
+        self.assertEqual(cmd[cmd.index("--rt-cgroup-parent") + 1], "/sys/fs/cgroup/x/rustkube")
+        self.assertEqual(cmd[cmd.index("--runtime-socket") + 1], str(RT_RUN_DIR / "rt.sock"))
+        self.assertIn("--fake-runtime is not allowed in the real-runtime TTY attach phase",
+                      rt_server_cmd_problems([*cmd, "--fake-runtime"]))
+        self.assertIn("--fake-runtime is not allowed in the real-runtime TTY attach phase",
+                      rt_server_cmd_problems([*cmd, "--fake-runtime=true"]))
+        self.assertIn("--spawn-runtime (real rustkube-anchor + rustkube-rt) missing",
+                      rt_server_cmd_problems([a for a in cmd if a != "--spawn-runtime"]))
+        # start_server refuses a fake-runtime command line before spawning anything.
+        gate.server_cmd = lambda: [*cmd, "--fake-runtime"]  # type: ignore[method-assign]
+        with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("spawned")), \
+                mock.patch(f"{__name__}.free_port", return_value=1):
+            with self.assertRaises(GateFailure) as e:
+                gate.start_server()
+        self.assertIn("--fake-runtime is not allowed", str(e.exception))
+        pod = gate.pod_manifest_tty()["spec"]["containers"][0]
+        self.assertEqual((pod["tty"], pod["stdin"]), (True, True))
+        self.assertEqual(pod["command"][:3], ["/bin/sh", "-c", TTY_PAYLOAD])
+        self.assertIn("stty size", TTY_PAYLOAD)
+
+    def test_runtime_and_payload_evidence(self) -> None:
+        cg = Path("/sys/fs/cgroup/rk-np-gate-9/rustkube")
+        line = f"rustkube-server-single runtime ready: rustkube-anchor pid=11 rustkube-rt pid=12 cgroup={cg}/rk-managed-1-ab\n"
+        comms = {11: "rustkube-anchor", 12: "rustkube-rt"}
+        self.assertEqual(runtime_ready_problems(line, cg, comms.get), [])
+        self.assertEqual(runtime_ready_problems("", cg, comms.get)[0][:31], "server log has no `runtime read")
+        self.assertEqual(runtime_ready_problems(line, cg, {11: "rustkube-anchor"}.get),
+                         ["rustkube-rt pid 12 is None, not a live rustkube-rt"])
+        self.assertIn("is not an owned subtree", runtime_ready_problems(line.replace(str(cg), "/elsewhere"),
+                                                                         cg, comms.get)[0])
+        uid = "0f6c8a1e-1111-2222-3333-444455556666"
+        prefix = "/rk-np-gate-9/rustkube/rk-managed-"
+        cgt = f"0::{prefix}1-ab/pod-{uid}/ctr-app\n"
+        pty = os.makedev(136, 3)
+        self.assertEqual(payload_problems(cgt, uid, prefix, stat.S_IFCHR | 0o620, pty), [])
+        self.assertEqual(len(payload_problems(cgt, "other-uid", prefix, stat.S_IFCHR | 0o620, pty)), 1)
+        self.assertIn("outside the server-owned runtime subtree",
+                      payload_problems(cgt.replace("rk-managed-1-ab", "x"), uid, prefix, stat.S_IFCHR, pty)[0])
+        self.assertIn("not a PTY slave", payload_problems(cgt, uid, prefix, stat.S_IFIFO | 0o600, 0)[0])
+        self.assertIn("not a PTY slave", payload_problems(cgt, uid, prefix, stat.S_IFCHR, os.makedev(1, 3))[0])
+
+    def test_proc_scan_payload_and_leftovers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-np-proc-") as d:
+            root = Path(d)
+
+            def proc(pid: int, ppid: int, comm: str, argv: list[str], state: str = "S") -> None:
+                (root / str(pid)).mkdir()
+                (root / str(pid) / "stat").write_text(f"{pid} ({comm} x) {state} {ppid} 0 0\n")
+                (root / str(pid) / "comm").write_text(comm + "\n")
+                (root / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+
+            proc(1, 0, "python3", ["python3", "gate"])
+            proc(40, 1, "sh", ["/bin/sh", "-c", "script", "mark"])
+            proc(41, 40, "sh", ["/bin/sh", "-c", "script", "mark"])  # its $(stty size) subshell
+            proc(50, 1, "rustkube-rt", ["rustkube-rt"], "Z")
+            (root / "self").mkdir()
+            procs = proc_table(root)
+            self.assertEqual(sorted(p["pid"] for p in procs), [1, 40, 41, 50])
+            self.assertEqual(find_payload(procs, "mark"), 40)
+            self.assertIsNone(find_payload(procs, "absent"))
+            self.assertEqual(live_comm(40, root), "sh")
+            self.assertIsNone(live_comm(50, root))  # zombie
+            self.assertEqual(len(leftover_problems(procs, "mark", [], [])), 2)
+            self.assertEqual(leftover_problems([p for p in procs if p["pid"] in (1, 50)], "mark", [], []), [])
+        mi = ("1 0 0:1 / / rw - ext4 /dev/sda rw\n"
+              "2 1 0:2 / /w/data/rootfs\\040x rw - overlay overlay rw\n"
+              "3 1 0:3 / /run/rustkube/sandboxes/p rw - nsfs nsfs rw\n4 1 0:4 / /w/database rw - tmpfs t rw\n")
+        self.assertEqual(mounts_under(mi, [Path("/w/data"), RT_RUN_DIR]),
+                         ["/w/data/rootfs x", "/run/rustkube/sandboxes/p"])
+        self.assertEqual(leftover_problems([], "m", ["/w/data/x"], ["/cg/rk-managed-1"]),
+                         ["leaked mount /w/data/x", "leaked cgroup /cg/rk-managed-1"])
+
+    def test_rt_plan_cni_isolation_and_result(self) -> None:
+        self.assertEqual(unshare_args("root")[-1], "--kill-child")
+        self.assertEqual(unshare_args("rootless-auto")[:3], ["--user", "--map-auto", "--map-root-user"])
+        self.assertEqual(unshare_args("rootless-root")[:2], ["--user", "--map-root-user"])
+        with self.assertRaises(GateFailure):
+            unshare_args("none")
+        self.assertEqual(userns_map("root"), [])
+        with tempfile.TemporaryDirectory(prefix="rk-np-plan-") as d:
+            w = Path(d)
+            (w / "bin").mkdir()
+            server = w / "bin" / "rustkube-server-single"
+            for b in ("rustkube-server-single", *RT_BINS[:2]):
+                (w / "bin" / b).write_text("#!/bin/sh\n")
+                os.chmod(w / "bin" / b, 0o755)
+            args = argparse.Namespace(server_bin=str(server), runtime_bin_dir=None, busybox=None, cni_tgz=None,
+                                      cni_bin_dir=None, rt_isolation="root")
+            with mock.patch.object(shutil, "which", return_value=None):
+                with self.assertRaises(GateFailure) as e:
+                    rt_plan(args)
+            msg = str(e.exception)
+            for want in ("never skipped", "rustkube-launch missing", "static busybox", "--cni-tgz",
+                         "missing tool setsid"):
+                self.assertIn(want, msg)
+            (w / "bin" / "rustkube-launch").write_text("#!/bin/sh\n")
+            os.chmod(w / "bin" / "rustkube-launch", 0o755)
+            args.busybox, args.cni_bin_dir = str(server), str(w / "bin")
+            plan = rt_plan(args)
+            self.assertEqual((plan["bin_dir"], plan["isolation"]), (w / "bin", "root"))
+            if os.geteuid() != 0:
+                args.rt_isolation = "auto"
+                with self.assertRaises(GateFailure) as e:
+                    rt_plan(args)
+                self.assertIn("not root", str(e.exception))
+            # CNI: pinned archive re-verified, then extracted; mismatch and gaps fail.
+            tgz = w / "cni.tgz"
+            with tarfile.open(tgz, "w:gz") as tf:
+                for name in ("bridge", "host-local", "loopback", "dhcp"):
+                    data = b"#!/bin/sh\n"
+                    ti = tarfile.TarInfo(f"./{name}")
+                    ti.size, ti.mode = len(data), 0o755
+                    tf.addfile(ti, io.BytesIO(data))
+            digest = hashlib.sha256(tgz.read_bytes()).hexdigest()
+            cargs = argparse.Namespace(cni_bin_dir=None, cni_tgz=str(tgz))
+            out = prepare_cni(cargs, w / "rt", digest)
+            self.assertEqual(sorted(p.name for p in out.iterdir()), ["bridge", "host-local", "loopback"])
+            with self.assertRaises(GateFailure) as e:
+                prepare_cni(cargs, w / "rt2")
+            self.assertIn("sha256 mismatch", str(e.exception))
+            with self.assertRaises(GateFailure):
+                prepare_cni(argparse.Namespace(cni_bin_dir=str(w), cni_tgz=None), w / "rt3")
+            write_cni_conf(w / "net.d", w / "ipam")
+            conf = json.loads((w / "net.d" / "10-rk-np-gate.conflist").read_text())
+            self.assertEqual(conf["plugins"][0]["ipam"]["dataDir"], str(w / "ipam"))
+            # cgroup base: v2 required; rootless only inside run.sh's delegated scope.
+            with self.assertRaises(GateFailure):
+                RtCgroup("root", root=w).setup("0::/user.slice\n")
+            (w / "cgroup.controllers").write_text("memory pids\n")
+            with mock.patch.dict(os.environ, {"RK_NP_IN_SCOPE": ""}), self.assertRaises(GateFailure) as e:
+                RtCgroup("rootless-auto", root=w).setup("0::/user.slice\n")
+            self.assertIn("delegated", str(e.exception))
+        full = {"checks": list(RT_CHECKS), "details": {c: "ok" for c in RT_CHECKS}, "error": None}
+        self.assertEqual(rt_result_problems(0, full), [])
+        self.assertEqual(rt_result_problems(1, None), ["real-runtime phase exited 1", "real-runtime phase wrote no result"])
+        partial = {**full, "checks": list(RT_CHECKS[:2]), "error": "GateFailure: boom"}
+        self.assertEqual(len(rt_result_problems(1, partial)), 3)
+        self.assertEqual(rt_result_problems(0, {**full, "details": {}}), [f"no detail for {c}" for c in RT_CHECKS])
+
+    def test_outer_runs_the_inner_phase_and_requires_its_result(self) -> None:
+        """`Gate.run_rt_inner`: the namespaced re-invocation (`unshare ...
+        <this script> --rt-tty-inner <config>`) gets a real-runtime config,
+        and only a complete result records `RT_CHECKS`."""
+        with tempfile.TemporaryDirectory(prefix="rk-np-outer-") as d:
+            w = Path(d)
+            shim = w / "unshare"
+            shim.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "argv = sys.argv[1:]\n"
+                "cfg_path = argv[argv.index('--rt-tty-inner') + 1]\n"
+                "cfg = json.load(open(cfg_path))\n"
+                "open(os.path.join(cfg['work'], 'argv.json'), 'w').write(json.dumps(argv))\n"
+                "checks = ['rt-server-start', 'rt-tty-pod', 'rt-tty-attach-websocket', 'rt-tty-attach-spdy',\n"
+                "          'rt-sigterm-exit-0']\n"
+                "if os.environ.get('FAKE_INNER') == 'partial':\n"
+                "    checks = checks[:3]\n"
+                "json.dump({'checks': checks, 'details': {c: 'ok ' + c for c in checks}, 'error': None},\n"
+                "          open(cfg['result'], 'w'))\n"
+                "sys.exit(0)\n")
+            os.chmod(shim, 0o700)
+            gate = Gate.__new__(Gate)
+            gate.args = argparse.Namespace(server_bin=str(w / "rss"))
+            gate.work, gate.kubectl_bin, gate.children, gate.checks, gate.details = w, "kubectl", [], [], {}
+            plan = {"unshare": str(shim), "isolation": "root", "bin_dir": w, "busybox": "/bb"}
+            rt = w / "rt"
+            rt.mkdir()
+            with contextlib.redirect_stderr(io.StringIO()):
+                gate.run_rt_inner(plan, rt, w / "cni", Path("/sys/fs/cgroup/rk-np-gate-1/rustkube"))
+            self.assertEqual(gate.checks, list(RT_CHECKS))
+            argv = json.loads((rt / "argv.json").read_text())
+            self.assertEqual(argv[:len(unshare_args("root"))], unshare_args("root"))
+            self.assertEqual(argv[-2], "--rt-tty-inner")
+            cfg = json.loads((rt / "config.json").read_text())
+            self.assertEqual((cfg["cg_parent"], cfg["isolation"]), ("/sys/fs/cgroup/rk-np-gate-1/rustkube", "root"))
+            gate.checks = []
+            with mock.patch.dict(os.environ, {"FAKE_INNER": "partial"}), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(GateFailure) as e:
+                    gate.run_rt_inner(plan, rt, w / "cni", Path("/x"))
+            self.assertIn("real-runtime checks", str(e.exception))
+            self.assertEqual(gate.checks, [])
+
+    def run_sh(self, env: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], Path]:
+        """Runs run.sh with stub binaries and `python3` / `systemd-run` shims
+        that record their argv instead of running the gate."""
+        d = Path(tempfile.mkdtemp(prefix="rk-np-runsh-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "shims").mkdir()
+        (d / "bin").mkdir()
+        for name in ("python3", "systemd-run"):
+            (d / "shims" / name).write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {d}/{name}.argv\n")
+            os.chmod(d / "shims" / name, 0o755)
+        for b in ("rustkube-server-single", *RT_BINS):
+            (d / "bin" / b).write_text("#!/bin/sh\n")
+            os.chmod(d / "bin" / b, 0o755)
+        base = {"PATH": f"{d / 'shims'}:{os.environ.get('PATH', '/usr/bin:/bin')}", "HOME": str(d),
+                "RK_SERVER_BIN": str(d / "bin" / "rustkube-server-single"), "CNI_BIN_DIR": str(d / "cni"),
+                "BUSYBOX": "/opt/busybox", "RK_NP_REPORT": str(d / "report.json"), "RK_NP_RT_ISOLATION": "root"}
+        r = subprocess.run(["bash", str(SCRIPT_DIR / "run.sh"), "--work-dir", str(d / "w")], capture_output=True,
+                           text=True, timeout=60, env={**base, **env})
+        return r, d
+
+    def test_run_sh_wires_the_real_runtime_phase(self) -> None:
+        r, d = self.run_sh({})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = (d / "python3.argv").read_text().splitlines()
+        self.assertTrue(argv[0].endswith("test_apiserver_node_proxy.py"))
+        pairs = {argv[i]: argv[i + 1] for i in range(1, len(argv) - 1) if argv[i].startswith("--")}
+        self.assertEqual(pairs["--server-bin"], str(d / "bin" / "rustkube-server-single"))
+        self.assertEqual(pairs["--runtime-bin-dir"], str(d / "bin"))
+        self.assertEqual(pairs["--cni-bin-dir"], str(d / "cni"))
+        self.assertEqual(pairs["--busybox"], "/opt/busybox")
+        self.assertEqual(pairs["--rt-isolation"], "root")
+        self.assertEqual(pairs["--report"], str(d / "report.json"))
+        self.assertEqual(argv[-2:], ["--work-dir", str(d / "w")])
+        self.assertNotIn("--fake-runtime", argv)  # the harness adds it to the first server only
+        text = (SCRIPT_DIR / "run.sh").read_text()
+        self.assertIn("-p rustkube-server-single -p rustkube-anchor -p rustkube-rt", text)
+        self.assertIn(f'CNI_PLUGINS_SHA256_AMD64="{CNI_PLUGINS_SHA256_AMD64}"', text)
+        self.assertIn(f'CNI_PLUGINS_VERSION="{CNI_PLUGINS_VERSION}"', text)
+        # Rootless: re-executed inside a delegated systemd --user scope first.
+        r, d = self.run_sh({"RK_NP_RT_ISOLATION": "rootless-auto"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((d / "python3.argv").exists())
+        scope = (d / "systemd-run.argv").read_text().splitlines()
+        self.assertEqual(scope[:6], ["--user", "--scope", "--quiet", "--collect", "-p", "Delegate=yes"])
+        self.assertIn("RK_NP_IN_SCOPE=1", scope)
+        self.assertIn("RK_NP_RT_ISOLATION=rootless-auto", scope)
+        r, d = self.run_sh({"RK_NP_RT_ISOLATION": "rootless-root", "RK_NP_IN_SCOPE": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("rootless-root", (d / "python3.argv").read_text().splitlines())
+        # Never silently skipped: missing runtime binaries / bad isolation fail.
+        r, d = self.run_sh({"RK_RT_BIN_DIR": "/nonexistent"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("missing real-runtime binary /nonexistent/rustkube-anchor", r.stderr)
+        self.assertFalse((d / "python3.argv").exists())
+        r, _ = self.run_sh({"RK_NP_RT_ISOLATION": "skip"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("want root, rootless-auto or rootless-root", r.stderr)
+
 
 class GateRun:
     """One gate run: `execute` does the work (and may be interrupted once);
@@ -1684,40 +3056,122 @@ class GateRun:
             self.error = e
 
     def finish(self, started: float) -> int:
-        if self.result is not None:
-            return self.result
+        """Teardown + verdict + report, idempotent, run with signals deferred.
+        R4 P1: a PASS is final only if no termination signal was recorded by
+        the time it is committed -- a signal landing while the PASS report is
+        serialized, written, fsynced, renamed or printed (or when the shield
+        comes down) revokes it on the next call: the report is replaced by an
+        interrupted FAIL and the result becomes `128 + signum`."""
+        if self.result is None:
+            self.result = self._verdict(started)
+        if self.result == 0 and self.guard.received is not None:
+            self.result = self._revoke_pass()
+        return self.result
+
+    def _done(self) -> int:
+        return len(self.gate.checks) if self.gate is not None else 0
+
+    def _verdict(self, started: float) -> int:
         removal: GateFailure | None = None
         if self.gate is not None:
             self.gate.cleanup()
         if self.work is not None:
+            if self.gate is not None:
+                self.work.rm_fallback = self.gate.rm_fallback
             try:
                 self.work.remove()
             except GateFailure as e:
                 removal = e
-        done = len(self.gate.checks) if self.gate is not None else 0
+        done = self._done()
+        teardown = list(self.gate.teardown_errors) if self.gate is not None else []
         extra = f"; {removal}" if removal is not None and self.error is not None else ""
+        extra += f"; teardown: {teardown}" if teardown and (self.error is not None or removal is not None) else ""
+        prefix = "apiserver-node-proxy gate: FAIL"
         if self.guard.received is not None:
             why = GateInterrupted(self.guard.received)
-            print(f"apiserver-node-proxy gate: FAIL after {done} checks: {why}{extra}")
-            self.result = 128 + self.guard.received
-        elif self.error is not None or removal is not None:
-            print(f"apiserver-node-proxy gate: FAIL after {done} checks: {self.error or removal}{extra}")
-            self.result = 1
-        elif self.gate is None:
-            print("apiserver-node-proxy gate: FAIL, gate never initialized")
-            self.result = 1
-        elif problems := verdict_problems(self.gate.checks):
-            print(f"apiserver-node-proxy gate: FAIL, incomplete run: {problems}")
-            self.result = 1
-        else:
-            gate = self.gate
-            print(json.dumps({"kubectl": KUBECTL_VERSION, "node_ip": gate.node_ip, "checks": gate.details},
-                             indent=1))
-            print(f"apiserver-node-proxy gate: PASS ({len(gate.checks)} checks, "
-                  f"{time.monotonic() - started:.1f}s)")
-            self.result = 0
+            return self._publish_fail(f"{prefix} after {done} checks: {why}{extra}", 128 + self.guard.received)
+        if self.error is not None or removal is not None:
+            return self._publish_fail(f"{prefix} after {done} checks: {self.error or removal}{extra}", 1)
+        if teardown:
+            return self._publish_fail(f"{prefix} after {done} checks: teardown: {teardown}", 1)
+        if self.gate is None:
+            return self._publish_fail(f"{prefix}, gate never initialized", 1)
+        if problems := verdict_problems(self.gate.checks):
+            return self._publish_fail(f"{prefix}, incomplete run: {problems}", 1)
+        return self._publish_pass(started)
+
+    def _report_doc(self, verdict: str, summary: str, exit_code: int) -> dict[str, Any]:
+        gate = self.gate
+        return {"gate": "apiserver-node-proxy", "verdict": verdict, "exit_code": exit_code, "summary": summary,
+                "kubectl": KUBECTL_VERSION, "node_ip": getattr(gate, "node_ip", None),
+                "checks": dict(gate.details) if gate is not None else {}}
+
+    def _write_report(self, doc: dict[str, Any], unless_signalled: bool = False) -> bool:
+        if not getattr(self.args, "report", None):
+            return True
+        proceed = (lambda: self.guard.received is None) if unless_signalled else None
+        return write_report_atomic(Path(self.args.report), doc, proceed)
+
+    def _publish_fail(self, summary: str, code: int) -> int:
+        print(summary)
+        try:
+            self._write_report(self._report_doc("FAIL", summary, code))
+        except OSError as e:
+            print(f"apiserver-node-proxy gate: could not write report {self.args.report}: {e}")
         sys.stdout.flush()
-        return self.result
+        return code
+
+    def _publish_pass(self, started: float) -> int:
+        """Commits the PASS: report (abandoned before its rename if a signal
+        arrived), then stdout. Returns 0; `finish` revokes it when a signal
+        was recorded at any point up to the end of the shielded call."""
+        gate = self.gate
+        check(gate is not None, "no gate")
+        if gate is None:
+            return 1
+        summary = (f"apiserver-node-proxy gate: PASS ({len(gate.checks)} checks, "
+                   f"{time.monotonic() - started:.1f}s)")
+        try:
+            if not self._write_report(self._report_doc("PASS", summary, 0), unless_signalled=True):
+                return 0  # signalled before the rename: no PASS on disk; `finish` revokes
+        except OSError as e:
+            return self._publish_fail(f"apiserver-node-proxy gate: FAIL, could not write report "
+                                      f"{self.args.report}: {e}", 1)
+        if self.guard.received is not None:
+            return 0
+        print(json.dumps({"kubectl": KUBECTL_VERSION, "node_ip": gate.node_ip, "checks": gate.details}, indent=1))
+        if self.guard.received is not None:
+            return 0
+        print(summary)
+        sys.stdout.flush()
+        return 0
+
+    def _revoke_pass(self) -> int:
+        sig = self.guard.received or signal.SIGTERM
+        summary = (f"apiserver-node-proxy gate: FAIL after {self._done()} checks: {GateInterrupted(sig)} "
+                   "while the PASS report was being published")
+        return self._publish_fail(summary, 128 + sig)
+
+
+def drive(run: GateRun, guard: SignalGuard, started: float) -> int:
+    """Runs the gate and its report. The one interruption may land anywhere --
+    in the gate, at the edge of a teardown shield, just before `finish`, or
+    while `finish` publishes a PASS -- and is caught here; `finish`
+    (idempotent, signals deferred) always runs to completion and applies the
+    recorded signal. A deferred signal swallowed by `shielded` after a
+    successful `finish` never yields 0: `finish` runs again and revokes."""
+    pending = True
+    while True:
+        try:
+            if pending:
+                pending = False
+                run.execute()
+            result = shielded(guard, lambda: run.finish(started))
+            if result == 0 and guard.received is not None:
+                continue
+            return result
+        except GateInterrupted as e:
+            guard.note(e.signum)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1726,6 +3180,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kubectl", help=f"kubectl {KUBECTL_VERSION} (default: the pinned skew-harness download)")
     ap.add_argument("--node-ip", help="node IP (default: this host's routable IPv4 address)")
     ap.add_argument("--work-dir", help="work directory (default: a fresh temp dir)")
+    ap.add_argument("--report", help="JSON verdict report, replaced atomically (never a PASS once signalled)")
+    ap.add_argument("--runtime-bin-dir", help="dir of rustkube-anchor/-rt/-launch for the real-runtime TTY phase "
+                                              "(default: the --server-bin dir)")
+    ap.add_argument("--busybox", help="static busybox for the hermetic tty pod image (default: busybox on PATH)")
+    ap.add_argument("--cni-tgz", help=f"pinned containernetworking/plugins {CNI_PLUGINS_VERSION} amd64 archive "
+                                      "(sha256-verified)")
+    ap.add_argument("--cni-bin-dir", help="explicit (unverified) CNI plugin dir instead of --cni-tgz")
+    ap.add_argument("--rt-isolation", choices=("auto", *ISOLATIONS), default="auto",
+                    help="namespaces of the real-runtime phase (auto: root if uid 0; run.sh detects rootless)")
+    ap.add_argument("--rt-tty-inner", help=argparse.SUPPRESS)
     ap.add_argument("--self-test", action="store_true", help="run the offline unit tests and exit")
     args = ap.parse_args(argv)
     if args.self_test:
@@ -1733,25 +3197,15 @@ def main(argv: list[str] | None = None) -> int:
         ok = unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
         print(f"apiserver-node-proxy self-test: {'PASS' if ok else 'FAIL'}")
         return 0 if ok else 1
+    if args.rt_tty_inner:
+        return rt_inner_main(Path(args.rt_tty_inner))
     if not args.server_bin:
         ap.error("--server-bin is required")
     started = time.monotonic()
     guard = SignalGuard()
     run = GateRun(args, guard)
     with install_signal_handlers(guard):
-        # The one interruption may land anywhere -- in the gate, at the edge
-        # of a teardown shield, or just before `finish` -- and is caught here;
-        # `finish` (idempotent, signals deferred) always runs to completion
-        # and applies the recorded signal to the report and exit status.
-        pending = True
-        while True:
-            try:
-                if pending:
-                    pending = False
-                    run.execute()
-                return shielded(guard, lambda: run.finish(started))
-            except GateInterrupted as e:
-                guard.note(e.signum)
+        return drive(run, guard, started)
 
 
 if __name__ == "__main__":
