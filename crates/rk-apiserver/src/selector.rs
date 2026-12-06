@@ -31,6 +31,9 @@ impl FieldSelector {
     /// field label is taken verbatim up to the first `!=` / `==` / `=` (no
     /// trimming, no escapes) and the value is unescaped (`\\`, `\,`, `\=`).
     pub fn parse(raw: &str) -> ApiResult<Self> {
+        if raw.is_empty() {
+            return Ok(Self { terms: Vec::new() });
+        }
         let mut parts = split_terms(raw);
         parts.sort_unstable();
         let mut terms = Vec::with_capacity(parts.len());
@@ -192,24 +195,45 @@ pub struct Selectors {
     pub fields: FieldSelector,
 }
 
+/// Parses a `labelSelector` once:
+///
+/// * empty / Kubernetes-whitespace-only selectors (`' '`, `'\t'`, `'\r'`,
+///   `'\n'`) return `Ok(None)` with zero heap allocations (`v1/conversion.go:226`);
+/// * non-empty valid selectors are parsed once by [`LabelSelector::parse`];
+/// * invalid selectors compute upstream's exact `labels.Parse` message on the
+///   cold error path via [`rk_meta_soa::label_parse_error`].
+pub(crate) fn parse_label_selector(label: &str) -> ApiResult<Option<LabelSelector>> {
+    if label.is_empty()
+        || label
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return Ok(None);
+    }
+    // Guard against non-ASCII / vertical-tab / form-feed whitespace that
+    // `str::trim()` would swallow but upstream `labels.isWhitespace` rejects.
+    if !label.is_ascii() || label.bytes().any(|b| matches!(b, 0x0b | 0x0c)) {
+        if let Some(msg) = rk_meta_soa::label_parse_error(label) {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
+    let sel = LabelSelector::parse(label).map_err(|e| label_parse_err_cold(label, &e))?;
+    Ok((!sel.is_everything()).then_some(sel))
+}
+
+#[cold]
+#[inline(never)]
+fn label_parse_err_cold(label: &str, err: &rk_meta_soa::SelectorParseError) -> ApiError {
+    ApiError::bad_request(
+        rk_meta_soa::label_parse_error(label)
+            .unwrap_or_else(|| format!("unable to parse requirement: {}", err.0)),
+    )
+}
+
 impl Selectors {
     /// Parses both selectors for kind `K`.
     pub fn parse<K: ApiKind>(label: &str, field: &str) -> ApiResult<Self> {
-        let labels = if label.is_empty() {
-            None
-        } else {
-            // Upstream's exact `labels.Parse` error text (`400 BadRequest`).
-            if let Some(msg) = rk_meta_soa::label_parse_error(label) {
-                return Err(ApiError::bad_request(msg));
-            }
-            // Upstream `Parser.parse` (`staging/src/k8s.io/apimachinery/pkg/labels/selector.go:702`)
-            // wraps `parseRequirement` errors with `"unable to parse requirement: %v"` directly
-            // (no extra `"invalid label selector:"` prefix).
-            let sel = LabelSelector::parse(label).map_err(|e| {
-                ApiError::bad_request(format!("unable to parse requirement: {}", e.0))
-            })?;
-            (!sel.is_everything()).then_some(sel)
-        };
+        let labels = parse_label_selector(label)?;
         let mut fields = FieldSelector::parse(field)?;
         fields.convert_and_check::<K>()?;
         Ok(Self { labels, fields })

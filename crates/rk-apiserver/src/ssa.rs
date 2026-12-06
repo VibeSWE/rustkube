@@ -290,32 +290,8 @@ fn tracked(
         new_managed,
     };
     match smd::track_update(t, &input) {
-        Tracked::Managed(mut m) => {
-            if t.subresource == "scale" {
-                untime_scale_update_entries(&mut m, t.api_version, t.now);
-            }
-            Some(m)
-        }
+        Tracked::Managed(m) => Some(m),
         Tracked::Untouched => None,
-    }
-}
-
-/// `ScaleHandler.ToParent` (`staging/src/k8s.io/apimachinery/pkg/util/managedfields/scalehandler.go:94-160`):
-/// an `Update` through `/scale` is tracked in `autoscaling/v1` space and its
-/// entry is mapped back onto the parent with
-/// `t[manager] = decodedParentEntries.Times()[manager]`, keyed by the
-/// `autoscaling/v1` identity no parent entry carries, so the parent entry
-/// written by this request has no `time`. Entries kept as they were (their
-/// time predates this request) are untouched.
-fn untime_scale_update_entries(m: &mut [ManagedFieldsEntry], parent_api_version: &str, now: Time) {
-    for e in m {
-        if e.subresource == "scale"
-            && e.operation == "Update"
-            && e.api_version == parent_api_version
-            && e.time == Some(now)
-        {
-            e.time = None;
-        }
     }
 }
 
@@ -623,6 +599,85 @@ pub(crate) struct ScaleApplied {
     pub scale: Scale,
     /// The parent's new managed fields.
     pub parent_managed: Vec<ManagedFieldsEntry>,
+}
+
+/// `ScaleHandler` + `FieldManager.UpdateNoErrors` for a non-apply `/scale`
+/// write (PUT or JSON/merge/strategic PATCH):
+///
+/// * `ScaleHandler.ToSubresource`
+///   (`staging/src/k8s.io/apimachinery/pkg/util/managedfields/scalehandler.go:62-90`)
+///   projects only parent entries owning `spec.replicas` into `autoscaling/v1.Scale`.
+/// * `skipNonAppliedManager.Update`
+///   (`staging/src/k8s.io/apimachinery/pkg/util/managedfields/internal/skipnonapplied.go:60-71`)
+///   skips update tracking when the projected `Scale` has no managed fields and
+///   a non-empty UID, so `/scale` never acquires an unowned `spec.replicas`.
+/// * `ScaleHandler.ToParent` (`scalehandler.go:94-162`) maps ownership back to
+///   the parent with `time = None` for a newly recorded `Update` entry and
+///   sorts via `encodeManagedFields` (`managedfields.go:202`), placing timeless
+///   entries ahead of timestamped entries of the same operation.
+pub(crate) fn track_scale<K: ApiKind>(
+    parent: &K,
+    old_scale: &Scale,
+    new_scale: &Scale,
+    manager: &str,
+    now: Time,
+) -> Option<Vec<ManagedFieldsEntry>> {
+    track_scale_at(
+        K::DEF.api_version(),
+        &parent.meta().managed_fields,
+        old_scale,
+        new_scale,
+        manager,
+        now,
+        PARENT_REPLICAS,
+    )
+}
+
+/// [`track_scale`] for any parent (including custom resources with an
+/// arbitrary `specReplicasPath` segment slice `replicas`).
+pub(crate) fn track_scale_at(
+    parent_version: &str,
+    parent_managed: &[ManagedFieldsEntry],
+    old_scale: &Scale,
+    new_scale: &Scale,
+    manager: &str,
+    now: Time,
+    replicas: &[&str],
+) -> Option<Vec<ManagedFieldsEntry>> {
+    let descriptor = crate::patch::descriptor::<Scale>()?;
+    let scale_managed = smd::scale_to_subresource(parent_managed, parent_version, replicas).ok()?;
+    let (Ok(lv), Ok(nv)) = (to_value(old_scale), to_value(new_scale)) else {
+        return None;
+    };
+    let t = Target {
+        descriptor,
+        api_version: smd::SCALE_API_VERSION,
+        kind: "Scale",
+        manager,
+        subresource: "scale",
+        scope: FieldScope::All,
+        now,
+        empty: None,
+        registry: None,
+    };
+    let input = UpdateInput {
+        live: &lv,
+        live_managed: &scale_managed,
+        live_uid: &old_scale.metadata.uid,
+        new: &nv,
+        new_managed: &[],
+    };
+    let updated_scale_managed = match smd::track_update(&t, &input) {
+        Tracked::Managed(m) => m,
+        Tracked::Untouched => return None,
+    };
+    smd::scale_from_subresource(
+        parent_managed,
+        &updated_scale_managed,
+        parent_version,
+        replicas,
+    )
+    .ok()
 }
 
 /// Server-side apply of an `autoscaling/v1.Scale` configuration through
