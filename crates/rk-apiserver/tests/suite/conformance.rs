@@ -4175,3 +4175,212 @@ fn r4_p2b_subresource_405_before_bad_query_and_crd_cluster_delete_404() {
     assert_eq!(c, 404, "{o}");
     assert_eq!(o["reason"], "NotFound", "{o}");
 }
+
+/// R5 P0-3: unsafe delete (`ignoreStoreReadErrorWithClusterBreakingPotential=true`)
+/// is allowed only for kinds whose upstream REST storage implements
+/// `rest.CorruptObjectDeleterProvider` (`endpoints/handlers/delete.go:147`).
+/// `Namespace` (`pkg/registry/core/namespace/storage/storage.go:44`) and the
+/// four RBAC policybased storages (`Role`, `RoleBinding`, `ClusterRole`,
+/// `ClusterRoleBinding`, `pkg/registry/rbac/*/policybased/storage.go`) must
+/// return upstream's `500 InternalError` BEFORE authorization and BEFORE any
+/// storage read, with no physical removal (even for corrupt bytes).
+#[test]
+fn r5_p0_3_unsafe_delete_rejected_500_for_kinds_without_corrupt_deleter() {
+    use rk_store_api::{KvStore as _, TxnRequest};
+
+    let a = api().with_authorizer(Rules(vec![
+        ("admin", "*", "*", "*"),
+        ("bob", "delete", "*", "*"),
+    ]));
+    let admin = Identity::new("admin");
+    let bob = Identity::new("bob");
+
+    // Seed one healthy object of every kind lacking CorruptObjectDeleterProvider.
+    assert_eq!(
+        req_as(
+            &a,
+            &admin,
+            Method::Post,
+            "/api/v1/namespaces",
+            &ns_obj("ns-u"),
+            JSON
+        )
+        .0,
+        201
+    );
+    assert_eq!(
+        req_as(
+            &a,
+            &admin,
+            Method::Post,
+            ROLES,
+            &role("r-u", "configmaps"),
+            JSON
+        )
+        .0,
+        201
+    );
+    assert_eq!(
+        req_as(
+            &a,
+            &admin,
+            Method::Post,
+            RBS,
+            &binding("RoleBinding", "rb-u", "Role", "r-u", "bob"),
+            JSON,
+        )
+        .0,
+        201
+    );
+    let mut cr_u = role("cr-u", "configmaps");
+    cr_u["kind"] = json!("ClusterRole");
+    assert_eq!(req_as(&a, &admin, Method::Post, CROLES, &cr_u, JSON).0, 201);
+    assert_eq!(
+        req_as(
+            &a,
+            &admin,
+            Method::Post,
+            CRBS,
+            &binding("ClusterRoleBinding", "crb-u", "ClusterRole", "cr-u", "bob"),
+            JSON,
+        )
+        .0,
+        201
+    );
+
+    // Plant corrupt bytes for a Namespace and a Role to prove storage is never
+    // read or physically removed.
+    block_on(a.store().txn(TxnRequest::put(
+        b"/registry/namespaces/ns-corrupt".as_slice(),
+        b"{not-valid-json".as_slice(),
+    )))
+    .unwrap();
+    block_on(a.store().txn(TxnRequest::put(
+        b"/registry/roles/ns/r-corrupt".as_slice(),
+        b"{not-valid-json".as_slice(),
+    )))
+    .unwrap();
+
+    let want_msg = "Internal error occurred: no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential";
+    for path in [
+        "/api/v1/namespaces/ns-u",
+        "/api/v1/namespaces/ns-missing",
+        "/api/v1/namespaces/ns-corrupt",
+        &format!("{ROLES}/r-u"),
+        &format!("{ROLES}/r-corrupt"),
+        &format!("{RBS}/rb-u"),
+        &format!("{CROLES}/cr-u"),
+        &format!("{CRBS}/crb-u"),
+    ] {
+        let u_path = format!("{path}?ignoreStoreReadErrorWithClusterBreakingPotential=true");
+        // Both admin and ordinary deleter get 500 BEFORE unsafe-delete authz
+        // and BEFORE storage lookup (`handlers/delete.go:147` before `:157`).
+        for id in [&admin, &bob] {
+            let (c, o) = json_of(call_as(&a, id, Method::Delete, &u_path, b"", JSON));
+            assert_eq!(c, 500, "{path} as {}: {o}", id.username);
+            assert_eq!(o["reason"], "InternalError", "{path}: {o}");
+            assert_eq!(msg(&o), want_msg, "{path}: {o}");
+        }
+        // JSON body form must also return 500 before storage.
+        let body = json!({"ignoreStoreReadErrorWithClusterBreakingPotential": true});
+        let (c, o) = req_as(&a, &admin, Method::Delete, path, &body, JSON);
+        assert_eq!(c, 500, "{path} body: {o}");
+        assert_eq!(o["reason"], "InternalError", "{path} body: {o}");
+        assert_eq!(msg(&o), want_msg, "{path} body: {o}");
+    }
+
+    // ValidateDeleteOptions still runs BEFORE the 500 check (`delete.go:131` before `:147`).
+    let (c, o) = json_of(call_as(
+        &a,
+        &admin,
+        Method::Delete,
+        "/api/v1/namespaces/ns-u?ignoreStoreReadErrorWithClusterBreakingPotential=true&gracePeriodSeconds=0",
+        b"",
+        JSON,
+    ));
+    assert_eq!(c, 422, "{o}");
+
+    // Healthy objects and corrupt bytes must all survive untouched.
+    let (c, ns_after) = req_as(
+        &a,
+        &admin,
+        Method::Get,
+        "/api/v1/namespaces/ns-u",
+        &Value::Null,
+        JSON,
+    );
+    assert_eq!(c, 200, "{ns_after}");
+    assert!(
+        ns_after["metadata"]["deletionTimestamp"].is_null(),
+        "Namespace must not be terminating: {ns_after}"
+    );
+    for key in [
+        b"/registry/namespaces/ns-corrupt".as_slice(),
+        b"/registry/roles/ns/r-corrupt".as_slice(),
+    ] {
+        assert!(
+            block_on(a.store().get(key, None)).unwrap().0.is_some(),
+            "corrupt entry {} must not be physically deleted",
+            String::from_utf8_lossy(key)
+        );
+    }
+
+    // Contrast: Pod, Node, Service, and ConfigMap embed `*genericregistry.Store`
+    // and DO provide CorruptObjectDeleterProvider -> 409 Conflict on healthy objects.
+    assert_eq!(
+        req_as(&a, &admin, Method::Post, CMS, &cm("cm-u"), JSON).0,
+        201
+    );
+    assert_eq!(
+        req_as(&a, &admin, Method::Post, PODS, &pod("p-u", ""), JSON).0,
+        201
+    );
+    assert_eq!(
+        req_as(
+            &a,
+            &admin,
+            Method::Post,
+            "/api/v1/nodes",
+            &json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n-u"}}),
+            JSON,
+        )
+        .0,
+        201
+    );
+    assert_eq!(
+        req_as(
+            &a,
+            &admin,
+            Method::Post,
+            "/api/v1/namespaces/ns/services",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "s-u"},
+                "spec": {"ports": [{"port": 80}]}
+            }),
+            JSON,
+        )
+        .0,
+        201
+    );
+    for path in [
+        format!("{CMS}/cm-u"),
+        format!("{PODS}/p-u"),
+        "/api/v1/nodes/n-u".to_owned(),
+        "/api/v1/namespaces/ns/services/s-u".to_owned(),
+    ] {
+        let (c, o) = json_of(call_as(
+            &a,
+            &admin,
+            Method::Delete,
+            &format!("{path}?ignoreStoreReadErrorWithClusterBreakingPotential=true"),
+            b"",
+            JSON,
+        ));
+        assert_eq!(
+            c, 409,
+            "{path} must provide corrupt deleter (409 on healthy): {o}"
+        );
+    }
+}

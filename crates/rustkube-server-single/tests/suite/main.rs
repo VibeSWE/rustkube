@@ -3543,9 +3543,12 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
     assert_eq!(carol_during_fault.status_code(), Some(403));
     assert!(format!("{carol_during_fault:?}").contains(RBAC_UNHEALTHY_DENY_REASON));
 
-    // `system:masters` repairs the fault over HTTPS: a plain DELETE cannot decode the
-    // corrupt object, the upstream break-glass
-    // `ignoreStoreReadErrorWithClusterBreakingPotential` DELETE removes it.
+    // Upstream v1.37.3 (`pkg/registry/rbac/clusterrole/policybased/storage.go`
+    // + `endpoints/handlers/delete.go:147`): neither plain DELETE nor
+    // `ignoreStoreReadErrorWithClusterBreakingPotential` removes a corrupt
+    // ClusterRole over HTTP (the policybased RBAC wrapper does not implement
+    // `CorruptObjectDeleterProvider`, so unsafe delete returns 500 before
+    // touching storage); repairing a corrupt RBAC key uses direct store removal.
     assert!(
         remote
             .delete_typed::<CrObj>(
@@ -3558,7 +3561,7 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
             .is_err(),
         "plain DELETE of an undecodable object must fail"
     );
-    remote
+    let unsafe_err = remote
         .delete_typed::<CrObj>(
             &admin_ctx,
             NamespaceScope::Cluster,
@@ -3569,7 +3572,28 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
             },
         )
         .await
-        .expect("system:masters must be able to break-glass delete the corrupt RBAC object during the fault");
+        .expect_err("ClusterRole lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(unsafe_err.status_code(), Some(500));
+    assert!(
+        format!("{unsafe_err:?}")
+            .contains("no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential"),
+        "{unsafe_err:?}"
+    );
+    assert!(
+        handle
+            .store()
+            .get(corrupt_key.as_slice(), None)
+            .await
+            .unwrap()
+            .0
+            .is_some(),
+        "corrupt ClusterRole entry must remain untouched by API unsafe delete"
+    );
+    handle
+        .store()
+        .txn(TxnRequest::delete(corrupt_key.as_slice(), None))
+        .await
+        .unwrap();
     assert!(
         handle
             .store()
@@ -5287,7 +5311,9 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
     assert!(format!("{denied:?}").contains(RBAC_UNHEALTHY_DENY_REASON));
 
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
-    remote
+    // Upstream v1.37.3: ClusterRole lacks `CorruptObjectDeleterProvider`, so API
+    // unsafe delete returns 500 before storage; remove the corrupt RBAC key directly.
+    let err = remote
         .delete_typed::<CrObj>(
             &admin_ctx,
             NamespaceScope::Cluster,
@@ -5298,7 +5324,13 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
             },
         )
         .await
-        .expect("system:masters must break-glass delete the corrupt entry over HTTPS");
+        .expect_err("ClusterRole lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(err.status_code(), Some(500), "{err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(corrupt_key.as_slice(), None))
+        .await
+        .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -5411,18 +5443,23 @@ async fn degraded_recovery_through_missing_system_node(node: &str, corrupt_bindi
         ..DeleteOptions::default()
     };
     let scope = NamespaceScope::Cluster;
-    let deleted = if corrupt_binding {
+    let api_err = if corrupt_binding {
         remote
             .delete_typed::<CrbObj>(&admin, scope, "system:node", &break_glass)
             .await
-            .map(drop)
+            .expect_err("ClusterRoleBinding lacks upstream CorruptObjectDeleterProvider")
     } else {
         remote
             .delete_typed::<CrObj>(&admin, scope, "system:node", &break_glass)
             .await
-            .map(drop)
+            .expect_err("ClusterRole lacks upstream CorruptObjectDeleterProvider")
     };
-    deleted.expect("system:masters must break-glass delete the corrupt entry");
+    assert_eq!(api_err.status_code(), Some(500), "{api_err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(key, None))
+        .await
+        .unwrap();
 
     // Clean snapshot WITHOUT the object -> deferred bootstrap succeeds, but the
     // kubelet's Node registration is denied: bringup must keep retrying.
@@ -5970,7 +6007,7 @@ async fn r7_p1_2_renamed_node_with_corrupt_rbac_stays_denied_until_bootstrap_rec
     assert_eq!(code, 403, "old node denied while RBAC is corrupt");
 
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
-    remote
+    let err = remote
         .delete_typed::<CrObj>(
             &admin,
             NamespaceScope::Cluster,
@@ -5978,7 +6015,16 @@ async fn r7_p1_2_renamed_node_with_corrupt_rbac_stays_denied_until_bootstrap_rec
             &break_glass(),
         )
         .await
-        .expect("system:masters must break-glass delete the corrupt entry");
+        .expect_err("ClusterRole lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(err.status_code(), Some(500), "{err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(
+            b"/registry/clusterroles/r7-corrupt-unrelated".as_slice(),
+            None,
+        ))
+        .await
+        .unwrap();
     let healthy = Arc::clone(handle.rbac_syncer_healthy());
     wait_until("RBAC syncer publishes the repaired snapshot", || {
         let healthy = Arc::clone(&healthy);
@@ -6135,7 +6181,7 @@ async fn r7_p1_3_pre_marker_corrupt_last_rbac_delete_keeps_upgrade_plan_not_full
     assert!(!handle.is_ready() && !handle.bootstrap_reconciled());
     let admin = RequestContext::new(Identity::default());
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
-    remote
+    let err = remote
         .delete_typed::<CrbObj>(
             &admin,
             NamespaceScope::Cluster,
@@ -6143,7 +6189,16 @@ async fn r7_p1_3_pre_marker_corrupt_last_rbac_delete_keeps_upgrade_plan_not_full
             &break_glass(),
         )
         .await
-        .expect("break-glass delete of the only RBAC entry");
+        .expect_err("ClusterRoleBinding lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(err.status_code(), Some(500), "{err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(
+            b"/registry/clusterrolebindings/r7-only-corrupt".as_slice(),
+            None,
+        ))
+        .await
+        .unwrap();
 
     let store = handle.store().clone();
     wait_until(
@@ -6305,7 +6360,7 @@ async fn r8_p1_3_pre_marker_restart_after_deleting_last_corrupt_rbac_before_v2_c
         "UpgradePreMarker plan must be persisted before HTTPS accepts"
     );
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
-    remote
+    let err = remote
         .delete_typed::<CrbObj>(
             &admin,
             NamespaceScope::Cluster,
@@ -6313,7 +6368,16 @@ async fn r8_p1_3_pre_marker_restart_after_deleting_last_corrupt_rbac_before_v2_c
             &break_glass(),
         )
         .await
-        .expect("break-glass delete of the only RBAC entry");
+        .expect_err("ClusterRoleBinding lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(err.status_code(), Some(500), "{err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(
+            b"/registry/clusterrolebindings/r8-only-corrupt".as_slice(),
+            None,
+        ))
+        .await
+        .unwrap();
     let healthy = Arc::clone(handle.rbac_syncer_healthy());
     wait_until(
         "RBAC syncer publishes the repaired (empty) snapshot",
@@ -6440,13 +6504,22 @@ async fn r7_p1_4_shutdown_readiness_is_terminal_against_concurrent_bringup() {
     handle.pipeline().begin_shutdown();
     let admin = RequestContext::new(Identity::default());
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
-    remote
+    let err = remote
         .delete_typed::<CrObj>(
             &admin,
             NamespaceScope::Cluster,
             "r7-drain-corrupt",
             &break_glass(),
         )
+        .await
+        .expect_err("ClusterRole lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(err.status_code(), Some(500), "{err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(
+            b"/registry/clusterroles/r7-drain-corrupt".as_slice(),
+            None,
+        ))
         .await
         .unwrap();
 
@@ -13567,6 +13640,177 @@ async fn a2_b1_delete_patch_verb_safety_over_https() {
     )
     .await;
     assert_eq!(st, 405, "{o}");
+
+    // R5 P0-3: unsafe delete on Namespace and RBAC policybased kinds lacks
+    // upstream's CorruptObjectDeleterProvider -> 500 InternalError before
+    // storage read (`endpoints/handlers/delete.go:147`).
+    let (st, o) = https_send(
+        addr,
+        "POST",
+        "/api/v1/namespaces",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"r5-ns"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201, "{o}");
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/r5-ns?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 500, "{o}");
+    assert_eq!(o["reason"], "InternalError", "{o}");
+    assert_eq!(
+        o["message"],
+        "Internal error occurred: no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential",
+        "{o}"
+    );
+    let (st, o) = https_send(
+        addr,
+        "GET",
+        "/api/v1/namespaces/r5-ns",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{o}");
+    assert!(
+        o["metadata"]["deletionTimestamp"].is_null(),
+        "namespace must survive untouched: {o}"
+    );
+
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles/missing-role?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 500, "{o}");
+    assert_eq!(o["reason"], "InternalError", "{o}");
+    assert_eq!(
+        o["message"],
+        "Internal error occurred: no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential",
+        "{o}"
+    );
+
+    // PR #7 (.with_crds()) landed: prove CR DELETE + unsafe-delete on shipped server.
+    let crd_body = r#"{
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {
+            "group": "example.com",
+            "names": {"kind": "Widget", "listKind": "WidgetList", "plural": "widgets", "singular": "widget"},
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object", "properties": {"spec": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}}}}
+            }]
+        }
+    }"#;
+    let (st, o) = https_send(
+        addr,
+        "POST",
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(crd_body),
+    )
+    .await;
+    assert_eq!(st, 201, "create CRD: {o}");
+
+    // Wait for discovery to advertise example.com/v1 widgets.
+    let mut discovered = false;
+    for _ in 0..40 {
+        let (st, disc) = https_send(
+            addr,
+            "GET",
+            "/apis/example.com/v1",
+            &ca_pem,
+            cert,
+            None,
+            None,
+        )
+        .await;
+        if st == 200
+            && disc["resources"]
+                .as_array()
+                .is_some_and(|rs| rs.iter().any(|r| r["name"] == "widgets"))
+        {
+            discovered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        discovered,
+        "example.com/v1 discovery did not publish widgets"
+    );
+
+    let (st, o) = https_send(
+        addr,
+        "POST",
+        "/apis/example.com/v1/namespaces/default/widgets",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"w-shipped"},"spec":{"size":1}}"#),
+    )
+    .await;
+    assert_eq!(st, 201, "create CR: {o}");
+
+    // Healthy CR unsafe-delete -> 409 Conflict (CRs provide CorruptObjectDeleterProvider).
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/apis/example.com/v1/namespaces/default/widgets/w-shipped?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 409, "healthy CR unsafe-delete: {o}");
+
+    // Normal CR DELETE -> 200 and removed.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/apis/example.com/v1/namespaces/default/widgets/w-shipped",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "CR delete: {o}");
+    let (st, _) = https_send(
+        addr,
+        "GET",
+        "/apis/example.com/v1/namespaces/default/widgets/w-shipped",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 404, "CR must be deleted");
 
     handle.shutdown().await.unwrap();
 }

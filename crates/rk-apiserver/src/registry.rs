@@ -178,6 +178,32 @@ impl ResourceDef {
         !matches!(self.id, ResourceId::Namespaces)
     }
 
+    /// Whether the upstream REST storage implements
+    /// `rest.CorruptObjectDeleterProvider`
+    /// (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:147`).
+    ///
+    /// Upstream deletable storages that do NOT implement it (and therefore
+    /// fail `ignoreStoreReadErrorWithClusterBreakingPotential=true` with
+    /// `500 InternalError` before authorization and before reading storage):
+    /// - `namespaces`: `pkg/registry/core/namespace/storage/storage.go:44` holds
+    ///   `store *genericregistry.Store` as a named field rather than embedding it.
+    /// - `roles`, `rolebindings`, `clusterroles`, `clusterrolebindings`: wrapped
+    ///   in `pkg/registry/rbac/*/policybased/storage.go` (wired at
+    ///   `pkg/registry/rbac/rest/storage_rbac.go:110-125`), which embeds the
+    ///   `rest.StandardStorage` interface (omitting `CorruptObjectDeleterProvider`)
+    ///   and does not forward `GetCorruptObjDeleter`.
+    #[must_use]
+    pub const fn allows_unsafe_delete(&self) -> bool {
+        !matches!(
+            self.id,
+            ResourceId::Namespaces
+                | ResourceId::Roles
+                | ResourceId::RoleBindings
+                | ResourceId::ClusterRoles
+                | ResourceId::ClusterRoleBindings
+        )
+    }
+
     /// Storage key of one object.
     #[must_use]
     pub fn key(&self, namespace: &str, name: &str) -> String {

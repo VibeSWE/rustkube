@@ -1020,6 +1020,42 @@ fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>, has_token_issuer: bool) -
     sub_ok && scope_ok
 }
 
+/// Route-level 405s matching upstream `endpoints/installer.go` +
+/// `server/handler.go:176-184` (`serviceErrorHandler`):
+/// - unsupported `(verb, subresource)` pairs (e.g. `DELETE .../status`)
+/// - POST on a named main resource (`installer.go:539`)
+/// - PUT / PATCH on a collection URL (`installer.go:538-539,582-583`)
+/// - DELETECOLLECTION on a namespaced resource without a namespace, or
+///   on a resource with no `CollectionDeleter` (`namespaces`,
+///   `pkg/registry/core/namespace/storage/storage.go:44-308`)
+fn is_method_not_allowed(def: &ResourceDef, verb: Verb, info: &RequestInfo<'_>) -> bool {
+    let verb_sub_ok = matches!(
+        (verb, info.subresource),
+        (
+            Verb::Get | Verb::Patch,
+            "" | "status" | "approval" | "scale"
+        ) | (
+            Verb::List | Verb::Watch | Verb::Delete | Verb::DeleteCollection,
+            ""
+        ) | (Verb::Create, "" | "binding" | "eviction")
+            | (
+                Verb::Update,
+                "" | "status" | "finalize" | "approval" | "scale"
+            )
+    ) || (verb == Verb::Create
+        && info.subresource == "token"
+        && def.id == ResourceId::ServiceAccounts);
+    !verb_sub_ok
+        || match verb {
+            Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
+            Verb::Patch | Verb::Update => info.name.is_empty(),
+            Verb::DeleteCollection => {
+                !def.allows_delete_collection() || (def.namespaced && info.namespace.is_empty())
+            }
+            _ => false,
+        }
+}
+
 /// Percent-decodes a short query component (`%XX`, `+` → space) into
 /// `tmp`, mirroring the `rk_wire::url` query-key decoder; `None` when it is
 /// malformed or longer than `tmp`.
@@ -1767,40 +1803,7 @@ where
                 path: info.path,
             },
         )?;
-        // Route-level 405s matching upstream `endpoints/installer.go` +
-        // `server/handler.go:176-184` (`serviceErrorHandler`):
-        // - unsupported `(verb, subresource)` pairs (e.g. `DELETE .../status`)
-        // - POST on a named main resource (`installer.go:539`)
-        // - PUT / PATCH on a collection URL (`installer.go:538-539,582-583`)
-        // - DELETECOLLECTION on a namespaced resource without a namespace, or
-        //   on a resource with no `CollectionDeleter` (`namespaces`,
-        //   `pkg/registry/core/namespace/storage/storage.go:44-308`)
-        let verb_sub_ok = matches!(
-            (verb, info.subresource),
-            (
-                Verb::Get | Verb::Patch,
-                "" | "status" | "approval" | "scale"
-            ) | (
-                Verb::List | Verb::Watch | Verb::Delete | Verb::DeleteCollection,
-                ""
-            ) | (Verb::Create, "" | "binding" | "eviction")
-                | (
-                    Verb::Update,
-                    "" | "status" | "finalize" | "approval" | "scale"
-                )
-        ) || (verb == Verb::Create
-            && info.subresource == "token"
-            && def.id == ResourceId::ServiceAccounts);
-        let method_not_allowed = !verb_sub_ok
-            || match verb {
-                Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
-                Verb::Patch | Verb::Update => info.name.is_empty(),
-                Verb::DeleteCollection => {
-                    !def.allows_delete_collection() || (def.namespaced && info.namespace.is_empty())
-                }
-                _ => false,
-            };
-        if method_not_allowed {
+        if is_method_not_allowed(def, verb, info) {
             return Err(ApiError::method_not_allowed());
         }
         // Upstream `endpoints/handlers/patch.go:86`: reject unsupported PATCH

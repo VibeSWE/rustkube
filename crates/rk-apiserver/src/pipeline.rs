@@ -1675,11 +1675,18 @@ impl<S: KvStore> ApiPipeline<S> {
         validate_delete_options(opts)?;
         let unsafe_ignore_read_errors =
             opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true);
-        // Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:157`:
-        // authorize the extra `unsafe-delete-ignore-read-errors` verb up front
-        // before touching storage, regardless of whether the object is corrupt,
-        // healthy, or missing.
+        // Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:147-160`:
+        // verify the resource's REST storage provides `CorruptObjectDeleterProvider`
+        // (returning 500 InternalError before authz/storage if not), then authorize
+        // the extra `unsafe-delete-ignore-read-errors` verb up front before
+        // touching storage, regardless of whether the object is corrupt, healthy,
+        // or missing.
         if unsafe_ignore_read_errors {
+            if !K::DEF.allows_unsafe_delete() {
+                return Err(ApiError::internal(
+                    "no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential",
+                ));
+            }
             self.ensure_rbac_fresh().await?;
             check(
                 &*self.authz,
