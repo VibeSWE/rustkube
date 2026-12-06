@@ -111,14 +111,15 @@ MODE_REAL = "real"
 MODE_FAKE = "fake-runtime"
 RUN_DIR_PREFIX = "rk-helm-run-"
 DEFAULT_WORK_DIR = "/tmp/rk-helm-chart-installs"
-DEFAULT_SSH_STAGE_PARENT = "/tmp"
+DEFAULT_SSH_STAGE_BASE = "/var/lib/rustkube-helm-chart-installs-stage"
+REMOTE_STAGE_RUN_PREFIX = "run-"
+ARTIFACT_FRAME_PREFIX = "__RK_HELM_ARTIFACT_"
+ALLOWED_ARTIFACT_KINDS = frozenset({"meta", "report", "evidence"})
 # Real mode: runtime socket directory and cgroup parent, `<prefix><random>`
 # (never derived from the PID), created under these parents.
 NODE_DIR_PREFIX = "rkhc-"
 NODE_LOCK_NAME = "rk-helm-chart-installs.lock"
 RECOVERY_NOTE_PREFIX = "rk-helm-chart-installs-recovery-"
-STAGE_XATTR_NAME = "user.rk_helm_stage"
-STAGE_IDENTITY_RE = re.compile(r"\d+:\d+:\d+:-?\d+:[0-9a-f]{2,256}")
 NODE_NAME = "rk-helm-node"
 INSTALL_TIMEOUT_S = 180
 # Kinds watched around every `--wait` command (one watch stream each).
@@ -3912,7 +3913,7 @@ def run_local(args: argparse.Namespace, node: Node | None = None, guard: SignalG
 
 
 # ---------------------------------------------------------------------------
-# Remote run over SSH (stages binaries + this harness, runs --node-local via sudo)
+# Remote run over SSH (single-process root 0700 stage under /var/lib)
 # ---------------------------------------------------------------------------
 
 
@@ -3931,15 +3932,21 @@ def stage_members() -> list[pathlib.Path]:
     return files
 
 
-def build_stage_tar(bin_dir: pathlib.Path | None = None) -> bytes:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+def stream_stage_tar(fileobj: Any, bin_dir: pathlib.Path | None = None) -> None:
+    """Stream a gzip-compressed tar archive containing `tools/` and `bin/`."""
+    with tarfile.open(fileobj=fileobj, mode="w|gz", compresslevel=1) as tf:
         for path in stage_members():
-            info = tf.gettarinfo(str(path), arcname=str(pathlib.PurePosixPath("tools") / path.relative_to(TOOLS).as_posix()))
-            info.uid = info.gid = 0
-            info.uname = info.gname = ""
-            info.mode = 0o700 if path.suffix in (".py", ".sh") else 0o600
+            rel = str(pathlib.PurePosixPath("tools") / path.relative_to(TOOLS).as_posix())
             with open(path, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                check(stat.S_ISREG(st.st_mode), f"stage file {path} is not a regular file")
+                info = tarfile.TarInfo(name=rel)
+                info.type = tarfile.REGTYPE
+                info.size = st.st_size
+                info.mtime = int(st.st_mtime)
+                info.uid = info.gid = 0
+                info.uname = info.gname = ""
+                info.mode = 0o600
                 tf.addfile(info, fh)
         if bin_dir is not None:
             for b in cds.REQUIRED_BINS:
@@ -3955,1655 +3962,535 @@ def build_stage_tar(bin_dir: pathlib.Path | None = None) -> bytes:
                     info.uname = info.gname = ""
                     info.mode = 0o700
                     tf.addfile(info, fh)
+
+
+def build_stage_tar(bin_dir: pathlib.Path | None = None) -> bytes:
+    buf = io.BytesIO()
+    stream_stage_tar(buf, bin_dir)
     return buf.getvalue()
 
 
-def make_stage_name() -> str:
-    """Deterministic per-run stage directory name known to the caller before
-    invoking `remote_stage_script`."""
-    return f"{RUN_DIR_PREFIX}stage-{secrets.token_hex(12)}"
+def make_run_name() -> str:
+    """Exclusive per-run staging directory name `run-<24-hex>` inside the root stage base."""
+    return f"{REMOTE_STAGE_RUN_PREFIX}{secrets.token_hex(12)}"
 
 
-def make_stage_token() -> str:
-    """Per-run unguessable 128-bit marker token written inside the stage
-    directory so cleanup and undo only ever remove this invocation's stage."""
+def make_artifact_nonce() -> str:
+    """Per-run 128-bit hex nonce authenticating framed report/evidence output."""
     return secrets.token_hex(16)
 
 
-def _validate_stage_parent(parent: str) -> str:
-    clean = parent.rstrip("/")
-    if not clean.startswith("/") or os.path.normpath(clean) != clean or any(ch in clean for ch in "\r\n\0"):
-        raise VerificationError(f"refusing unsafe --work-dir {parent!r}")
+def _validate_stage_base(stage_base: str) -> str:
+    clean = stage_base.rstrip("/")
+    if (
+        not clean
+        or not clean.startswith("/")
+        or clean == "/"
+        or os.path.normpath(clean) != clean
+        or any(ch in clean for ch in "\r\n\0")
+    ):
+        raise VerificationError(f"invalid remote stage base directory {stage_base!r}")
+    parts = [p for p in clean.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise VerificationError(f"invalid remote stage base directory {stage_base!r}")
     return clean
 
 
-def _validate_stage_name(stage_name: str) -> str:
-    if re.fullmatch(rf"{re.escape(RUN_DIR_PREFIX)}stage-[0-9A-Za-z_-]+", stage_name) is None:
-        raise VerificationError(f"invalid stage directory name {stage_name!r}")
-    return stage_name
+def _validate_run_name(run_name: str) -> str:
+    if re.fullmatch(rf"{re.escape(REMOTE_STAGE_RUN_PREFIX)}[0-9a-f]{{24}}", run_name) is None:
+        raise VerificationError(f"invalid remote stage run directory name {run_name!r}")
+    return run_name
 
 
-def _validate_stage_token(token: str) -> str:
-    if re.fullmatch(r"[0-9a-fA-F]{16,128}", token) is None:
-        raise VerificationError(f"invalid stage token {token!r}")
-    return token
+def _validate_artifact_nonce(nonce: str) -> str:
+    if re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
+        raise VerificationError(f"invalid artifact nonce {nonce!r}")
+    return nonce
 
 
-_REMOTE_STAGE_PY = textwrap.dedent(
+_REMOTE_RUN_PY = textwrap.dedent(
     r"""
-    import ctypes, errno, os, stat, sys
+    import base64, errno, json, os, re, signal, stat, subprocess, sys, tarfile
 
-    parent_dir, stage_name, stage_token, xattr_name_arg, create_flag = sys.argv[1:6]
-    xattr_name = xattr_name_arg.encode("ascii")
-    create_parent = create_flag == "1"
     DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    AT_EMPTY_PATH = 0x1000
-    RENAME_NOREPLACE = 1
-    me = os.geteuid()
-    os.umask(0o077)
+    ALLOWED_TOP_DIRS = ("tools", "chart", "bin")
+    RUN_NAME_RE = re.compile(r"run-[0-9a-f]{24}")
+    NONCE_RE = re.compile(r"[0-9a-f]{32}")
 
 
-    class FileHandle(ctypes.Structure):
-        _fields_ = [
-            ("handle_bytes", ctypes.c_uint),
-            ("handle_type", ctypes.c_int),
-            ("f_handle", ctypes.c_ubyte * 128),
-        ]
-
-
-    _libc = ctypes.CDLL(None, use_errno=True)
-    if not hasattr(_libc, "name_to_handle_at") or not hasattr(_libc, "renameat2"):
-        _libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    _name_to_handle_at = _libc.name_to_handle_at
-    _name_to_handle_at.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.POINTER(FileHandle),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.c_int,
-    ]
-    _name_to_handle_at.restype = ctypes.c_int
-    _renameat2 = _libc.renameat2
-    _renameat2.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    ]
-    _renameat2.restype = ctypes.c_int
-
-
-    def renameat2_noreplace(old_dir_fd, old_name, new_dir_fd, new_name):
-        ctypes.set_errno(0)
-        rc = _renameat2(old_dir_fd, os.fsencode(old_name), new_dir_fd, os.fsencode(new_name), RENAME_NOREPLACE)
-        if rc != 0:
-            err = ctypes.get_errno() or errno.EIO
-            raise OSError(err, os.strerror(err), old_name, None, new_name)
+    class _Interrupted(BaseException):
+        def __init__(self, signum):
+            super().__init__(f"interrupted by signal {signum}")
+            self.signum = signum
 
 
     def fail(msg):
         sys.stderr.write(msg + "\n")
-        sys.exit(1)
+        sys.stderr.flush()
+        raise SystemExit(1)
 
 
-    def fdinfo_mnt_id(fd):
-        try:
-            with open("/proc/self/fdinfo/%d" % (fd,), "r", encoding="ascii") as fh:
-                for line in fh:
-                    if line.startswith("mnt_id:"):
-                        return int(line.split(":", 1)[1].strip())
-        except (OSError, ValueError):
-            return None
-        return None
-
-
-    def fd_identity(fd):
-        fh = FileHandle()
-        fh.handle_bytes = 128
-        mnt_id = ctypes.c_int(0)
-        ctypes.set_errno(0)
-        rc = _name_to_handle_at(fd, b"", ctypes.byref(fh), ctypes.byref(mnt_id), AT_EMPTY_PATH)
-        if rc != 0:
-            err = ctypes.get_errno() or errno.EOPNOTSUPP
-            raise OSError(err, "name_to_handle_at failed: %s" % (os.strerror(err),))
-        if fh.handle_bytes <= 0 or fh.handle_bytes > 128:
-            raise OSError(errno.EIO, "invalid file handle length %d" % (fh.handle_bytes,))
-        mid = int(mnt_id.value)
-        proc_mid = fdinfo_mnt_id(fd)
-        if proc_mid is not None and proc_mid != mid:
-            raise OSError(errno.EXDEV, "mount id mismatch (%d != %d)" % (mid, proc_mid))
-        handle_str = "%d:%s" % (int(fh.handle_type), bytes(fh.f_handle[:fh.handle_bytes]).hex())
-        return mid, handle_str
-
-
-    def fd_mnt_id(fd):
-        fh = FileHandle()
-        fh.handle_bytes = 128
-        mnt_id = ctypes.c_int(0)
-        ctypes.set_errno(0)
-        rc = _name_to_handle_at(fd, b"", ctypes.byref(fh), ctypes.byref(mnt_id), AT_EMPTY_PATH)
-        if rc == 0:
-            mid = int(mnt_id.value)
-            proc_mid = fdinfo_mnt_id(fd)
-            if proc_mid is not None and proc_mid != mid:
-                raise OSError(errno.EXDEV, "mount id mismatch (%d != %d)" % (mid, proc_mid))
-            return mid
-        err = ctypes.get_errno()
-        if err == errno.EOPNOTSUPP:
-            proc_mid = fdinfo_mnt_id(fd)
-            if proc_mid is not None:
-                return proc_mid
-        raise OSError(err or errno.EOPNOTSUPP, "unable to verify mount id: %s" % (os.strerror(err) if err else "unsupported",))
-
-
-    def make_id(st, mnt_id, handle_str):
-        return "%d:%d:%d:%s" % (st.st_dev, st.st_ino, mnt_id, handle_str)
-
-
-    def check_dir_trust(st, label):
+    def check_ancestor(fd, label):
+        st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode):
-            fail("stage path component %s is not a real directory" % (label,))
-        if st.st_uid not in (0, me):
-            fail("stage path component %s is owned by uid %d" % (label, st.st_uid))
-        if st.st_mode & 0o022:
-            if st.st_uid != 0 or not (st.st_mode & stat.S_ISVTX):
-                fail("stage path component %s is group/world-writable (%o)" % (label, stat.S_IMODE(st.st_mode)))
+            fail(f"stage ancestor {label} is not a directory")
+        if st.st_uid != 0:
+            fail(f"stage ancestor {label} is owned by uid {st.st_uid}, expected 0")
+        if (st.st_mode & 0o022) != 0:
+            fail(f"stage ancestor {label} is group/world-writable (mode {oct(st.st_mode & 0o7777)})")
+        return st
 
 
-    def walk_parent_from_root(path, allow_create):
-        parts = [c for c in path.split("/") if c]
-        if not path.startswith("/") or not parts or os.path.normpath(path) != path:
-            fail("unsafe parent_dir %r" % (path,))
+    def open_verified_ancestors(stage_base_dir):
+        if (
+            not stage_base_dir
+            or not stage_base_dir.startswith("/")
+            or stage_base_dir == "/"
+            or os.path.normpath(stage_base_dir) != stage_base_dir
+            or any(ch in stage_base_dir for ch in "\r\n\0")
+        ):
+            fail(f"invalid stage base directory {stage_base_dir!r}")
+        parts = [p for p in stage_base_dir.split("/") if p]
+        if not parts or any(p in (".", "..") for p in parts):
+            fail(f"invalid stage base directory {stage_base_dir!r}")
+        ancestors, base_name = parts[:-1], parts[-1]
         cur_fd = os.open("/", DIR_FLAGS)
+        cur_path = "/"
         try:
-            check_dir_trust(os.fstat(cur_fd), "/")
-            cur_path = ""
-            for idx, comp in enumerate(parts):
-                is_last = idx == len(parts) - 1
-                next_path = cur_path + "/" + comp
+            check_ancestor(cur_fd, cur_path)
+            for comp in ancestors:
+                cur_path = f"/{comp}" if cur_path == "/" else f"{cur_path}/{comp}"
                 try:
                     nxt_fd = os.open(comp, DIR_FLAGS, dir_fd=cur_fd)
-                except FileNotFoundError:
-                    if is_last and allow_create:
-                        try:
-                            os.mkdir(comp, 0o700, dir_fd=cur_fd)
-                        except FileExistsError:
-                            pass
-                        nxt_fd = os.open(comp, DIR_FLAGS, dir_fd=cur_fd)
-                    else:
-                        fail("stage path component %s does not exist" % (next_path,))
                 except OSError as exc:
-                    fail("stage path component %s is not a real directory: %s" % (next_path, exc.strerror or exc))
-                try:
-                    check_dir_trust(os.fstat(nxt_fd), next_path)
-                except BaseException:
-                    os.close(nxt_fd)
-                    raise
+                    fail(f"cannot open stage ancestor {cur_path}: {exc}")
                 os.close(cur_fd)
                 cur_fd = nxt_fd
-                cur_path = next_path
-            res = cur_fd
-            cur_fd = None
-            return res
-        finally:
-            if cur_fd is not None:
-                os.close(cur_fd)
-
-
-    def rollback_verified_stage(pfd, sfd, sname, sst, smnt_id, shandle, expected_bytes):
-        try:
-            if os.getxattr(sfd, xattr_name) != expected_bytes:
-                return
-        except OSError:
-            return
-        expected_sid = make_id(sst, smnt_id, shandle)
-        seq_counter = [0]
-
-        def purge(cur_fd, depth):
-            if depth > 64:
-                raise OSError(errno.ELOOP, "nesting too deep")
-            entries = sorted(os.listdir(cur_fd))
-            existing = set(entries)
-            for entry in entries:
-                est = os.stat(entry, dir_fd=cur_fd, follow_symlinks=False)
-                if est.st_dev != sst.st_dev:
-                    raise OSError(errno.EXDEV, "refusing cross-device removal")
-                if stat.S_ISDIR(est.st_mode):
-                    sub_fd = os.open(entry, DIR_FLAGS, dir_fd=cur_fd)
-                    try:
-                        sub_st = os.fstat(sub_fd)
-                        if sub_st.st_dev != sst.st_dev:
-                            raise OSError(errno.EXDEV, "refusing cross-device removal")
-                        if fd_mnt_id(sub_fd) != smnt_id:
-                            raise OSError(errno.EXDEV, "refusing cross-mount removal")
-                        sub_mid, sub_hdl = fd_identity(sub_fd)
-                        if sub_mid != smnt_id:
-                            raise OSError(errno.EXDEV, "refusing cross-mount removal")
-                        sub_id = make_id(sub_st, sub_mid, sub_hdl)
-                        purge(sub_fd, depth + 1)
-                        if os.listdir(sub_fd) != []:
-                            raise OSError(errno.ENOTEMPTY, "subdir not empty after purge")
-                        while True:
-                            seq = seq_counter[0]
-                            seq_counter[0] += 1
-                            qname = ".rk-rm-%s-%d" % (stage_token[:12], seq)
-                            if qname not in existing:
-                                break
-                        existing.add(qname)
-                        renameat2_noreplace(cur_fd, entry, cur_fd, qname)
-                        q_ok = False
-                        q_fd = None
-                        try:
-                            q_fd = os.open(qname, DIR_FLAGS, dir_fd=cur_fd)
-                            q_st = os.fstat(q_fd)
-                            q_mid = fd_mnt_id(q_fd)
-                            q_id_mid, q_hdl = fd_identity(q_fd)
-                            if (
-                                q_st.st_dev == sst.st_dev
-                                and q_mid == smnt_id
-                                and q_id_mid == smnt_id
-                                and make_id(q_st, q_id_mid, q_hdl) == sub_id
-                                and os.listdir(q_fd) == []
-                            ):
-                                q_ok = True
-                        except OSError:
-                            q_ok = False
-                        finally:
-                            if q_fd is not None:
-                                os.close(q_fd)
-                        if not q_ok:
-                            try:
-                                renameat2_noreplace(cur_fd, qname, cur_fd, entry)
-                            except OSError:
-                                pass
-                            raise OSError(errno.EINVAL, "concurrent replacement detected before removal; replacement preserved")
-                        os.rmdir(qname, dir_fd=cur_fd)
-                        if os.fstat(sub_fd).st_nlink != 0:
-                            raise OSError(errno.EBUSY, "subdir survived rmdir")
-                    finally:
-                        os.close(sub_fd)
-                else:
-                    os.unlink(entry, dir_fd=cur_fd)
-
-        purge(sfd, 0)
-        if os.listdir(sfd) != []:
-            return
-        if os.getxattr(sfd, xattr_name) != expected_bytes:
-            return
-        qstage = ".rk-helm-rm-%s" % (stage_token[:16],)
-        renameat2_noreplace(pfd, sname, pfd, qstage)
-        q_ok = False
-        q_fd = None
-        try:
-            q_fd = os.open(qstage, DIR_FLAGS, dir_fd=pfd)
-            q_st = os.fstat(q_fd)
-            q_mid = fd_mnt_id(q_fd)
-            q_id_mid, q_hdl = fd_identity(q_fd)
-            if (
-                q_st.st_dev == sst.st_dev
-                and q_mid == smnt_id
-                and q_id_mid == smnt_id
-                and make_id(q_st, q_id_mid, q_hdl) == expected_sid
-                and os.getxattr(q_fd, xattr_name) == expected_bytes
-                and os.listdir(q_fd) == []
-            ):
-                q_ok = True
-        except OSError:
-            q_ok = False
-        finally:
-            if q_fd is not None:
-                os.close(q_fd)
-        if not q_ok:
-            try:
-                renameat2_noreplace(pfd, qstage, pfd, sname)
-            except OSError:
-                pass
-            return
-        os.rmdir(qstage, dir_fd=pfd)
-
-
-    parent_fd = None
-    parent_st = None
-    parent_mnt_id = None
-    stage_fd = None
-    stage_st = None
-    stage_mnt_id = None
-    stage_handle = None
-    stage_id = None
-    stage_mount_verified = False
-    xattr_bytes = None
-    xattr_written = False
-    printed = False
-
-    try:
-        parent_fd = walk_parent_from_root(parent_dir, create_parent)
-        parent_st = os.fstat(parent_fd)
-        parent_mnt_id, parent_handle = fd_identity(parent_fd)
-        parent_id = make_id(parent_st, parent_mnt_id, parent_handle)
-
-        os.mkdir(stage_name, 0o700, dir_fd=parent_fd)
-        stage_fd = os.open(stage_name, DIR_FLAGS, dir_fd=parent_fd)
-        stage_st = os.fstat(stage_fd)
-        if stage_st.st_dev != parent_st.st_dev:
-            fail("stage dir crosses filesystem mount (dev %d != %d; not touched)" % (stage_st.st_dev, parent_st.st_dev))
-        try:
-            stage_mnt_check = fd_mnt_id(stage_fd)
-        except OSError as exc:
-            fail("stage dir crosses filesystem mount: %s (not touched)" % (exc.strerror or exc))
-        if stage_mnt_check != parent_mnt_id:
-            fail("stage dir crosses filesystem mount (mnt_id %d != %d; not touched)" % (stage_mnt_check, parent_mnt_id))
-        stage_mnt_id, stage_handle = fd_identity(stage_fd)
-        if stage_mnt_id != parent_mnt_id:
-            fail("stage dir crosses filesystem mount (mnt_id %d != %d; not touched)" % (stage_mnt_id, parent_mnt_id))
-        if stage_st.st_uid != me:
-            fail("stage dir owned by uid %d (expected %d)" % (stage_st.st_uid, me))
-        if (stage_st.st_mode & 0o077) != 0:
-            fail("stage dir mode is %o (group/world perms disallowed)" % (stat.S_IMODE(stage_st.st_mode),))
-        stage_mount_verified = True
-        os.fchmod(stage_fd, 0o700)
-        stage_st = os.fstat(stage_fd)
-        if stage_st.st_dev != parent_st.st_dev or fd_mnt_id(stage_fd) != parent_mnt_id:
-            fail("stage dir crossed filesystem mount during staging")
-        if (stage_st.st_mode & 0o7777) != 0o700:
-            fail("stage dir mode is %o (expected 700)" % (stage_st.st_mode & 0o7777,))
-        if os.listdir(stage_fd) != []:
-            fail("newly created stage dir is not empty")
-
-        stage_id = make_id(stage_st, stage_mnt_id, stage_handle)
-        xattr_bytes = ("%s %s %s" % (stage_token, parent_id, stage_id)).encode("ascii")
-        try:
-            os.setxattr(stage_fd, xattr_name, xattr_bytes)
-        except OSError as exc:
-            if exc.errno in (errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)):
-                fail(
-                    "staging filesystem at %s does not support user.* extended attributes (%s: %s; "
-                    "tmpfs requires Linux 6.6+): pass --work-dir <dir> on a filesystem with user.* xattr support (e.g. ext4/btrfs/xfs)"
-                    % (parent_dir, xattr_name_arg, exc.strerror or exc)
-                )
+                check_ancestor(cur_fd, cur_path)
+        except BaseException:
+            os.close(cur_fd)
             raise
-        if os.getxattr(stage_fd, xattr_name) != xattr_bytes:
-            fail("stage xattr marker failed creation verification")
-        xattr_written = True
+        return cur_fd, base_name
 
-        os.mkdir("bin", 0o700, dir_fd=stage_fd)
-        bin_fd = os.open("bin", DIR_FLAGS, dir_fd=stage_fd)
+
+    def open_or_create_stage_base(parent_fd, base_name, stage_base_dir):
+        created = False
         try:
-            bst = os.fstat(bin_fd)
-            if bst.st_dev != stage_st.st_dev or fd_mnt_id(bin_fd) != stage_mnt_id:
-                fail("stage bin dir crosses filesystem mount")
-            if bst.st_uid != me or (bst.st_mode & 0o077) != 0:
-                fail("stage bin dir failed creation verification")
-            if (bst.st_mode & 0o7777) != 0o700:
-                os.fchmod(bin_fd, 0o700)
-                bst = os.fstat(bin_fd)
-            if (bst.st_mode & 0o7777) != 0o700 or bst.st_dev != stage_st.st_dev or fd_mnt_id(bin_fd) != stage_mnt_id:
-                fail("stage bin dir failed creation verification")
-        finally:
-            os.close(bin_fd)
-
-        # Fresh FD-pinned re-walk from `/` right before printing stdout handoff
-        # so a concurrent rename/swap of `parent_dir` or `stage_name` fails closed.
-        verify_pfd = walk_parent_from_root(parent_dir, False)
+            os.mkdir(base_name, 0o700, dir_fd=parent_fd)
+            created = True
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            fail(f"cannot create stage base {stage_base_dir}: {exc}")
         try:
-            vp_st = os.fstat(verify_pfd)
-            vp_mnt_id, vp_handle = fd_identity(verify_pfd)
-            if (vp_st.st_dev, vp_st.st_ino) != (parent_st.st_dev, parent_st.st_ino) or (vp_mnt_id, vp_handle) != (parent_mnt_id, parent_handle):
-                fail("parent dir identity changed during staging")
-            try:
-                verify_sfd = os.open(stage_name, DIR_FLAGS, dir_fd=verify_pfd)
-            except OSError as exc:
-                fail("stage dir %s disappeared during staging: %s" % (parent_dir + "/" + stage_name, exc.strerror or exc))
-            try:
-                vs_st = os.fstat(verify_sfd)
-                vs_mnt_id, vs_handle = fd_identity(verify_sfd)
-                if (vs_st.st_dev, vs_st.st_ino) != (stage_st.st_dev, stage_st.st_ino) or (vs_mnt_id, vs_handle) != (stage_mnt_id, stage_handle):
-                    fail("stage dir identity changed during staging")
-                if os.getxattr(verify_sfd, xattr_name) != xattr_bytes:
-                    fail("stage dir xattr marker changed during staging")
-            finally:
-                os.close(verify_sfd)
-        finally:
-            os.close(verify_pfd)
-
-        chk_parent = os.fstat(parent_fd)
-        chk_pmnt, chk_phdl = fd_identity(parent_fd)
-        if (chk_parent.st_dev, chk_parent.st_ino) != (parent_st.st_dev, parent_st.st_ino) or (chk_pmnt, chk_phdl) != (parent_mnt_id, parent_handle):
-            fail("parent dir identity changed during staging")
-
-        stage_path = parent_dir + "/" + stage_name
-        sys.stdout.write("%s %s %s\n" % (stage_path, stage_id, parent_id))
-        sys.stdout.flush()
-        printed = True
-    except SystemExit:
-        raise
-    except BaseException as exc:
-        sys.stderr.write("remote staging failed: %s\n" % (exc,))
-        sys.exit(1)
-    finally:
-        if not printed and parent_fd is not None and stage_fd is not None and stage_st is not None:
-            try:
-                if xattr_written and xattr_bytes is not None and stage_mnt_id is not None and stage_handle is not None:
-                    rollback_verified_stage(parent_fd, stage_fd, stage_name, stage_st, stage_mnt_id, stage_handle, xattr_bytes)
-                elif (
-                    stage_mount_verified
-                    and parent_st is not None
-                    and parent_mnt_id is not None
-                    and stage_mnt_id == parent_mnt_id
-                    and stage_handle is not None
-                    and stage_st.st_dev == parent_st.st_dev
-                    and stage_st.st_uid == me
-                    and (stage_st.st_mode & 0o077) == 0
-                    and os.listdir(stage_fd) == []
-                ):
-                    exp_sid = make_id(stage_st, stage_mnt_id, stage_handle)
-                    qstage = ".rk-helm-rm-%s" % (stage_token[:16],)
-                    renameat2_noreplace(parent_fd, stage_name, parent_fd, qstage)
-                    q_ok = False
-                    q_fd = None
-                    try:
-                        q_fd = os.open(qstage, DIR_FLAGS, dir_fd=parent_fd)
-                        q_st = os.fstat(q_fd)
-                        q_mid = fd_mnt_id(q_fd)
-                        q_id_mid, q_hdl = fd_identity(q_fd)
-                        if (
-                            q_st.st_dev == parent_st.st_dev
-                            and q_mid == parent_mnt_id
-                            and q_id_mid == parent_mnt_id
-                            and make_id(q_st, q_id_mid, q_hdl) == exp_sid
-                            and os.listdir(q_fd) == []
-                        ):
-                            q_ok = True
-                    except OSError:
-                        q_ok = False
-                    finally:
-                        if q_fd is not None:
-                            os.close(q_fd)
-                    if q_ok:
-                        os.rmdir(qstage, dir_fd=parent_fd)
-                    else:
-                        try:
-                            renameat2_noreplace(parent_fd, qstage, parent_fd, stage_name)
-                        except OSError:
-                            pass
-            except BaseException:
-                pass
-        if stage_fd is not None:
-            os.close(stage_fd)
-        if parent_fd is not None:
-            os.close(parent_fd)
-    """
-)
-
-
-_REMOTE_EXTRACT_PY = textwrap.dedent(
-    r"""
-    import ctypes, errno, os, stat, sys, tarfile
-
-    parent_dir, stage_name, stage_token, xattr_name_arg, exp_parent_id, exp_stage_id = sys.argv[1:7]
-    xattr_name = xattr_name_arg.encode("ascii")
-    DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    AT_EMPTY_PATH = 0x1000
-    me = os.geteuid()
-    os.umask(0o077)
-
-
-    class FileHandle(ctypes.Structure):
-        _fields_ = [
-            ("handle_bytes", ctypes.c_uint),
-            ("handle_type", ctypes.c_int),
-            ("f_handle", ctypes.c_ubyte * 128),
-        ]
-
-
-    _libc = ctypes.CDLL(None, use_errno=True)
-    if not hasattr(_libc, "name_to_handle_at"):
-        _libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    _name_to_handle_at = _libc.name_to_handle_at
-    _name_to_handle_at.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.POINTER(FileHandle),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.c_int,
-    ]
-    _name_to_handle_at.restype = ctypes.c_int
-
-
-    def fail(msg):
-        sys.stderr.write(msg + "\n")
-        sys.exit(1)
-
-
-    def fdinfo_mnt_id(fd):
+            base_fd = os.open(base_name, DIR_FLAGS, dir_fd=parent_fd)
+        except OSError as exc:
+            fail(f"cannot open stage base {stage_base_dir}: {exc}")
         try:
-            with open("/proc/self/fdinfo/%d" % (fd,), "r", encoding="ascii") as fh:
-                for line in fh:
-                    if line.startswith("mnt_id:"):
-                        return int(line.split(":", 1)[1].strip())
-        except (OSError, ValueError):
-            return None
-        return None
+            st = os.fstat(base_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                fail(f"stage base {stage_base_dir} is not a directory")
+            if created:
+                if st.st_uid != 0:
+                    fail(f"newly created stage base {stage_base_dir} owned by uid {st.st_uid}")
+                if st.st_gid != 0:
+                    os.fchown(base_fd, 0, 0)
+                if (st.st_mode & 0o7777) != 0o700:
+                    os.fchmod(base_fd, 0o700)
+                st = os.fstat(base_fd)
+            if st.st_uid != 0 or st.st_gid != 0:
+                fail(f"stage base {stage_base_dir} must be owned by 0:0 (got {st.st_uid}:{st.st_gid})")
+            if (st.st_mode & 0o7777) != 0o700:
+                fail(f"stage base {stage_base_dir} must have mode 0700 (got {oct(st.st_mode & 0o7777)})")
+            return base_fd, st
+        except BaseException:
+            os.close(base_fd)
+            raise
 
 
-    def fd_identity(fd):
-        fh = FileHandle()
-        fh.handle_bytes = 128
-        mnt_id = ctypes.c_int(0)
-        ctypes.set_errno(0)
-        rc = _name_to_handle_at(fd, b"", ctypes.byref(fh), ctypes.byref(mnt_id), AT_EMPTY_PATH)
-        if rc != 0:
-            err = ctypes.get_errno() or errno.EOPNOTSUPP
-            raise OSError(err, "name_to_handle_at failed: %s" % (os.strerror(err),))
-        if fh.handle_bytes <= 0 or fh.handle_bytes > 128:
-            raise OSError(errno.EIO, "invalid file handle length %d" % (fh.handle_bytes,))
-        mid = int(mnt_id.value)
-        proc_mid = fdinfo_mnt_id(fd)
-        if proc_mid is not None and proc_mid != mid:
-            raise OSError(errno.EXDEV, "mount id mismatch (%d != %d)" % (mid, proc_mid))
-        handle_str = "%d:%s" % (int(fh.handle_type), bytes(fh.f_handle[:fh.handle_bytes]).hex())
-        return mid, handle_str
-
-
-    def fd_mnt_id(fd):
-        fh = FileHandle()
-        fh.handle_bytes = 128
-        mnt_id = ctypes.c_int(0)
-        ctypes.set_errno(0)
-        rc = _name_to_handle_at(fd, b"", ctypes.byref(fh), ctypes.byref(mnt_id), AT_EMPTY_PATH)
-        if rc == 0:
-            mid = int(mnt_id.value)
-            proc_mid = fdinfo_mnt_id(fd)
-            if proc_mid is not None and proc_mid != mid:
-                raise OSError(errno.EXDEV, "mount id mismatch (%d != %d)" % (mid, proc_mid))
-            return mid
-        err = ctypes.get_errno()
-        if err == errno.EOPNOTSUPP:
-            proc_mid = fdinfo_mnt_id(fd)
-            if proc_mid is not None:
-                return proc_mid
-        raise OSError(err or errno.EOPNOTSUPP, "unable to verify mount id: %s" % (os.strerror(err) if err else "unsupported",))
-
-
-    def make_id(st, mnt_id, handle_str):
-        return "%d:%d:%d:%s" % (st.st_dev, st.st_ino, mnt_id, handle_str)
-
-
-    def check_dir_trust(st, label):
-        if not stat.S_ISDIR(st.st_mode):
-            fail("stage path component %s is not a real directory" % (label,))
-        if st.st_uid not in (0, me):
-            fail("stage path component %s is owned by uid %d" % (label, st.st_uid))
-        if st.st_mode & 0o022:
-            if st.st_uid != 0 or not (st.st_mode & stat.S_ISVTX):
-                fail("stage path component %s is group/world-writable (%o)" % (label, stat.S_IMODE(st.st_mode)))
-
-
-    def walk_parent_from_root(path):
-        parts = [c for c in path.split("/") if c]
-        if not path.startswith("/") or not parts or os.path.normpath(path) != path:
-            fail("unsafe parent_dir %r" % (path,))
-        cur_fd = os.open("/", DIR_FLAGS)
+    def ensure_subdir(stage_fd, expected_dev, parts):
+        cur_fd = os.dup(stage_fd)
         try:
-            check_dir_trust(os.fstat(cur_fd), "/")
-            cur_path = ""
             for comp in parts:
-                next_path = cur_path + "/" + comp
-                try:
-                    nxt_fd = os.open(comp, DIR_FLAGS, dir_fd=cur_fd)
-                except OSError as exc:
-                    fail("stage path component %s is not a real directory: %s" % (next_path, exc.strerror or exc))
-                try:
-                    check_dir_trust(os.fstat(nxt_fd), next_path)
-                except BaseException:
-                    os.close(nxt_fd)
-                    raise
-                os.close(cur_fd)
-                cur_fd = nxt_fd
-                cur_path = next_path
-            res = cur_fd
-            cur_fd = None
-            return res
-        finally:
-            if cur_fd is not None:
-                os.close(cur_fd)
-
-
-    def ensure_dir_chain(root_fd, comps, root_dev, root_mnt_id):
-        cur_fd = os.dup(root_fd)
-        try:
-            for comp in comps:
                 try:
                     os.mkdir(comp, 0o700, dir_fd=cur_fd)
                 except FileExistsError:
                     pass
                 nxt_fd = os.open(comp, DIR_FLAGS, dir_fd=cur_fd)
-                try:
-                    nst = os.fstat(nxt_fd)
-                    if nst.st_dev != root_dev or fd_mnt_id(nxt_fd) != root_mnt_id:
-                        fail("upload subdir %s crosses filesystem mount" % (comp,))
-                    if nst.st_uid != me or (nst.st_mode & 0o077) != 0:
-                        fail("upload subdir %s has unsafe ownership/mode" % (comp,))
-                    if (nst.st_mode & 0o7777) != 0o700:
-                        os.fchmod(nxt_fd, 0o700)
-                        nst = os.fstat(nxt_fd)
-                        if (nst.st_mode & 0o7777) != 0o700:
-                            fail("upload subdir %s failed mode enforcement" % (comp,))
-                except BaseException:
-                    os.close(nxt_fd)
-                    raise
                 os.close(cur_fd)
                 cur_fd = nxt_fd
-            res = cur_fd
-            cur_fd = None
-            return res
-        finally:
-            if cur_fd is not None:
-                os.close(cur_fd)
+                st = os.fstat(cur_fd)
+                if (
+                    not stat.S_ISDIR(st.st_mode)
+                    or st.st_uid != 0
+                    or (st.st_mode & 0o7777) != 0o700
+                    or st.st_dev != expected_dev
+                ):
+                    fail(f"unexpected stage subdirectory state at {comp!r}")
+            return cur_fd
+        except BaseException:
+            os.close(cur_fd)
+            raise
 
 
-    def extract_stage_tar(stage_fd, stage_st, stage_mnt_id):
-        count = 0
-        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tf:
-            for member in tf:
-                if not (member.isfile() or member.isdir()):
-                    fail("refusing non-regular tar member %r (type=%r)" % (member.name, member.type))
-                raw_name = member.name
-                if not raw_name or "\0" in raw_name or "\\" in raw_name or raw_name.startswith("/"):
-                    fail("refusing unsafe tar member path %r" % (raw_name,))
-                trimmed = raw_name.rstrip("/") if member.isdir() else raw_name
-                if not trimmed:
-                    fail("refusing unsafe tar member path %r" % (raw_name,))
-                comps = trimmed.split("/")
-                if any(c in ("", ".", "..") for c in comps):
-                    fail("refusing unsafe tar member path %r" % (raw_name,))
-                if member.isdir():
-                    dfd = ensure_dir_chain(stage_fd, comps, stage_st.st_dev, stage_mnt_id)
-                    os.close(dfd)
-                    continue
-                parent_comps = comps[:-1]
-                leaf = comps[-1]
-                dfd = ensure_dir_chain(stage_fd, parent_comps, stage_st.st_dev, stage_mnt_id)
-                try:
-                    fmode = 0o700 if (member.mode & 0o100) else 0o600
-                    out_fd = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, fmode, dir_fd=dfd)
+    def validate_member_parts(member):
+        raw_name = member.name
+        if not raw_name or "\0" in raw_name or "\\" in raw_name or raw_name.startswith("/"):
+            fail(f"refusing unsafe tar member path {raw_name!r}")
+        if member.issym() or member.islnk() or member.isfifo() or member.ischr() or member.isblk() or member.isdev():
+            fail(f"refusing forbidden tar member type for {raw_name!r}")
+        if not (member.isreg() or member.isdir()):
+            fail(f"refusing unknown tar member type for {raw_name!r}")
+        if member.linkname:
+            fail(f"refusing tar member with linkname for {raw_name!r}")
+        if (member.mode & 0o7000) != 0:
+            fail(f"refusing tar member with special mode bits {oct(member.mode)} for {raw_name!r}")
+        name = raw_name[:-1] if (member.isdir() and raw_name.endswith("/")) else raw_name
+        parts = name.split("/")
+        if not parts or any(p in ("", ".", "..") for p in parts):
+            fail(f"refusing unsafe tar member path {raw_name!r}")
+        if parts[0] not in ALLOWED_TOP_DIRS:
+            fail(f"refusing tar member outside {ALLOWED_TOP_DIRS}: {raw_name!r}")
+        if member.isreg() and member.size < 0:
+            fail(f"refusing tar member with negative size {raw_name!r}")
+        return parts
+
+
+    def write_all_fd(fd, data):
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short write extracting stage file")
+            written += n
+
+
+    def extract_tar_stream(stage_fd, expected_dev, stream):
+        try:
+            with tarfile.open(fileobj=stream, mode="r|gz") as tf:
+                for member in tf:
+                    parts = validate_member_parts(member)
+                    if member.isdir():
+                        dir_fd = ensure_subdir(stage_fd, expected_dev, parts)
+                        os.close(dir_fd)
+                        continue
+                    parent_fd = ensure_subdir(stage_fd, expected_dev, parts[:-1])
+                    file_mode = 0o700 if parts[0] == "bin" else 0o600
+                    out_fd = None
                     try:
-                        fst = os.fstat(out_fd)
-                        if not stat.S_ISREG(fst.st_mode) or fst.st_dev != stage_st.st_dev or fst.st_uid != me:
-                            fail("extracted file %r failed fstat verification" % (raw_name,))
-                        os.fchmod(out_fd, fmode)
+                        out_fd = os.open(
+                            parts[-1],
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            file_mode,
+                            dir_fd=parent_fd,
+                        )
+                        st = os.fstat(out_fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_dev != expected_dev:
+                            fail(f"extracted file {member.name!r} failed verification")
+                        os.fchmod(out_fd, file_mode)
                         src = tf.extractfile(member)
                         if src is None:
-                            fail("missing data stream for tar member %r" % (raw_name,))
+                            fail(f"tar member {member.name!r} has no readable payload")
                         while True:
                             chunk = src.read(65536)
                             if not chunk:
                                 break
-                            view = memoryview(chunk)
-                            off = 0
-                            while off < len(view):
-                                off += os.write(out_fd, view[off:])
+                            write_all_fd(out_fd, chunk)
                     finally:
-                        os.close(out_fd)
-                    count += 1
-                finally:
-                    os.close(dfd)
-        if count == 0:
-            fail("tar stream contained no regular files")
+                        if out_fd is not None:
+                            os.close(out_fd)
+                        os.close(parent_fd)
+            while stream.read(65536):
+                pass
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            fail(f"failed extracting stage tar stream: {exc}")
 
 
-    parent_fd = None
-    stage_fd = None
-    stage_path = parent_dir + "/" + stage_name
-    try:
-        parent_fd = walk_parent_from_root(parent_dir)
-        parent_st = os.fstat(parent_fd)
-        parent_mnt_id, parent_handle = fd_identity(parent_fd)
-        parent_id = make_id(parent_st, parent_mnt_id, parent_handle)
-        if parent_id != exp_parent_id:
-            fail("work dir %s identity changed before upload (%s != %s; not touched)" % (parent_dir, parent_id, exp_parent_id))
-
-        try:
-            stage_fd = os.open(stage_name, DIR_FLAGS, dir_fd=parent_fd)
-        except OSError as exc:
-            fail("stage dir %s unavailable for upload: %s" % (stage_path, exc.strerror or exc))
-
-        stage_st = os.fstat(stage_fd)
-        if stage_st.st_dev != parent_st.st_dev or fd_mnt_id(stage_fd) != parent_mnt_id:
-            fail("stage dir %s crosses filesystem mount before upload (not touched)" % (stage_path,))
-        stage_mnt_id, stage_handle = fd_identity(stage_fd)
-        if stage_mnt_id != parent_mnt_id:
-            fail("stage dir %s crosses filesystem mount before upload (not touched)" % (stage_path,))
-        stage_id = make_id(stage_st, stage_mnt_id, stage_handle)
-        if stage_id != exp_stage_id:
-            fail("stage dir %s identity changed before upload (%s != %s; not touched)" % (stage_path, stage_id, exp_stage_id))
-        if stage_st.st_uid != me:
-            fail("stage dir %s owned by uid %d (expected %d; not touched)" % (stage_path, stage_st.st_uid, me))
-        if (stage_st.st_mode & 0o7777) != 0o700:
-            fail("stage dir %s mode is %o (expected 700; not touched)" % (stage_path, stage_st.st_mode & 0o7777))
-
-        expected_xattr = ("%s %s %s" % (stage_token, parent_id, stage_id)).encode("ascii")
-        try:
-            got_xattr = os.getxattr(stage_fd, xattr_name)
-        except OSError as exc:
-            fail("stage dir %s missing verified xattr marker before upload: %s" % (stage_path, exc.strerror or exc))
-        if got_xattr != expected_xattr:
-            fail("stage dir %s xattr marker mismatch before upload (not touched)" % (stage_path,))
-
-        os.fchdir(stage_fd)
-        extract_stage_tar(stage_fd, stage_st, stage_mnt_id)
-
-        post_st = os.fstat(stage_fd)
-        post_mnt_id, post_handle = fd_identity(stage_fd)
-        if (
-            (post_st.st_dev, post_st.st_ino) != (stage_st.st_dev, stage_st.st_ino)
-            or (post_mnt_id, post_handle) != (stage_mnt_id, stage_handle)
-            or post_st.st_uid != me
-            or (post_st.st_mode & 0o7777) != 0o700
-            or post_st.st_nlink < 2
-            or os.getxattr(stage_fd, xattr_name) != expected_xattr
-        ):
-            fail("stage dir %s identity/state changed during upload" % (stage_path,))
-    except SystemExit:
-        raise
-    except BaseException as exc:
-        sys.stderr.write("remote staging upload failed: %s\n" % (exc,))
-        sys.exit(1)
-    finally:
-        if stage_fd is not None:
-            os.close(stage_fd)
-        if parent_fd is not None:
-            os.close(parent_fd)
-    """
-)
-
-
-_REMOTE_EXEC_PY = textwrap.dedent(
-    r"""
-    import ctypes, errno, os, stat, sys, types
-
-    if "--" not in sys.argv[1:]:
-        sys.stderr.write("remote exec launcher: missing '--' separator\n")
-        sys.exit(1)
-    sep_idx = sys.argv.index("--", 1)
-    hdr = sys.argv[1:sep_idx]
-    child_argv = sys.argv[sep_idx + 1:]
-    if len(hdr) != 8:
-        sys.stderr.write("remote exec launcher: invalid header arg count %d\n" % (len(hdr),))
-        sys.exit(1)
-    parent_dir, stage_name, stage_token, xattr_name_arg, exp_uid_arg, exp_parent_id, exp_stage_id, rel_script = hdr
-    xattr_name = xattr_name_arg.encode("ascii")
-    DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    AT_EMPTY_PATH = 0x1000
-    os.umask(0o077)
-
-
-    class FileHandle(ctypes.Structure):
-        _fields_ = [
-            ("handle_bytes", ctypes.c_uint),
-            ("handle_type", ctypes.c_int),
-            ("f_handle", ctypes.c_ubyte * 128),
-        ]
-
-
-    _libc = ctypes.CDLL(None, use_errno=True)
-    if not hasattr(_libc, "name_to_handle_at"):
-        _libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    _name_to_handle_at = _libc.name_to_handle_at
-    _name_to_handle_at.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.POINTER(FileHandle),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.c_int,
-    ]
-    _name_to_handle_at.restype = ctypes.c_int
-
-
-    def fail(msg):
-        sys.stderr.write(msg + "\n")
-        sys.exit(1)
-
-
-    def fdinfo_mnt_id(fd):
-        try:
-            with open("/proc/self/fdinfo/%d" % (fd,), "r", encoding="ascii") as fh:
-                for line in fh:
-                    if line.startswith("mnt_id:"):
-                        return int(line.split(":", 1)[1].strip())
-        except (OSError, ValueError):
-            return None
-        return None
-
-
-    def fd_identity(fd):
-        fh = FileHandle()
-        fh.handle_bytes = 128
-        mnt_id = ctypes.c_int(0)
-        ctypes.set_errno(0)
-        rc = _name_to_handle_at(fd, b"", ctypes.byref(fh), ctypes.byref(mnt_id), AT_EMPTY_PATH)
-        if rc != 0:
-            err = ctypes.get_errno() or errno.EOPNOTSUPP
-            raise OSError(err, "name_to_handle_at failed: %s" % (os.strerror(err),))
-        if fh.handle_bytes <= 0 or fh.handle_bytes > 128:
-            raise OSError(errno.EIO, "invalid file handle length %d" % (fh.handle_bytes,))
-        mid = int(mnt_id.value)
-        proc_mid = fdinfo_mnt_id(fd)
-        if proc_mid is not None and proc_mid != mid:
-            raise OSError(errno.EXDEV, "mount id mismatch (%d != %d)" % (mid, proc_mid))
-        handle_str = "%d:%s" % (int(fh.handle_type), bytes(fh.f_handle[:fh.handle_bytes]).hex())
-        return mid, handle_str
-
-
-    def fd_mnt_id(fd):
-        fh = FileHandle()
-        fh.handle_bytes = 128
-        mnt_id = ctypes.c_int(0)
-        ctypes.set_errno(0)
-        rc = _name_to_handle_at(fd, b"", ctypes.byref(fh), ctypes.byref(mnt_id), AT_EMPTY_PATH)
-        if rc == 0:
-            mid = int(mnt_id.value)
-            proc_mid = fdinfo_mnt_id(fd)
-            if proc_mid is not None and proc_mid != mid:
-                raise OSError(errno.EXDEV, "mount id mismatch (%d != %d)" % (mid, proc_mid))
-            return mid
-        err = ctypes.get_errno()
-        if err == errno.EOPNOTSUPP:
-            proc_mid = fdinfo_mnt_id(fd)
-            if proc_mid is not None:
-                return proc_mid
-        raise OSError(err or errno.EOPNOTSUPP, "unable to verify mount id: %s" % (os.strerror(err) if err else "unsupported",))
-
-
-    def make_id(st, mnt_id, handle_str):
-        return "%d:%d:%d:%s" % (st.st_dev, st.st_ino, mnt_id, handle_str)
-
-
-    try:
-        expected_uid = os.geteuid() if exp_uid_arg == "" else int(exp_uid_arg)
-    except ValueError:
-        fail("invalid expected_uid %r" % (exp_uid_arg,))
-    if expected_uid < 0:
-        fail("invalid expected_uid %d" % (expected_uid,))
-
-
-    def check_dir_trust(st, label):
-        if not stat.S_ISDIR(st.st_mode):
-            fail("stage path component %s is not a real directory" % (label,))
-        if st.st_uid not in (0, expected_uid):
-            fail("stage path component %s is owned by uid %d" % (label, st.st_uid))
-        if st.st_mode & 0o022:
-            if st.st_uid != 0 or not (st.st_mode & stat.S_ISVTX):
-                fail("stage path component %s is group/world-writable (%o)" % (label, stat.S_IMODE(st.st_mode)))
-
-
-    def walk_parent_from_root(path):
-        parts = [c for c in path.split("/") if c]
-        if not path.startswith("/") or not parts or os.path.normpath(path) != path:
-            fail("unsafe parent_dir %r" % (path,))
-        cur_fd = os.open("/", DIR_FLAGS)
-        try:
-            check_dir_trust(os.fstat(cur_fd), "/")
-            cur_path = ""
-            for comp in parts:
-                next_path = cur_path + "/" + comp
-                try:
-                    nxt_fd = os.open(comp, DIR_FLAGS, dir_fd=cur_fd)
-                except OSError as exc:
-                    fail("stage path component %s is not a real directory: %s" % (next_path, exc.strerror or exc))
-                try:
-                    check_dir_trust(os.fstat(nxt_fd), next_path)
-                except BaseException:
-                    os.close(nxt_fd)
-                    raise
-                os.close(cur_fd)
-                cur_fd = nxt_fd
-                cur_path = next_path
-            res = cur_fd
-            cur_fd = None
-            return res
-        finally:
-            if cur_fd is not None:
-                os.close(cur_fd)
-
-
-    def check_stage_inner_dir(fd, label, root_dev, root_mnt_id):
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode):
-            fail("stage inner path %s is not a real directory" % (label,))
-        if st.st_dev != root_dev or fd_mnt_id(fd) != root_mnt_id:
-            fail("stage inner path %s crosses filesystem mount" % (label,))
-        if st.st_uid != expected_uid:
-            fail("stage inner path %s owned by uid %d (expected %d)" % (label, st.st_uid, expected_uid))
-        if (st.st_mode & 0o022) != 0:
-            fail("stage inner path %s is group/world-writable (%o)" % (label, stat.S_IMODE(st.st_mode)))
-
-
-    parent_fd = None
-    stage_fd = None
-    script_fd = None
-    script_bytes = None
-    script_path = None
-    stage_path = parent_dir + "/" + stage_name
-    try:
-        if not rel_script or "\0" in rel_script or "\\" in rel_script or rel_script.startswith("/"):
-            fail("unsafe relative script path %r" % (rel_script,))
-        rel_comps = rel_script.split("/")
-        if any(c in ("", ".", "..") for c in rel_comps):
-            fail("unsafe relative script path %r" % (rel_script,))
-
-        parent_fd = walk_parent_from_root(parent_dir)
-        parent_st = os.fstat(parent_fd)
-        parent_mnt_id, parent_handle = fd_identity(parent_fd)
-        parent_id = make_id(parent_st, parent_mnt_id, parent_handle)
-        if parent_id != exp_parent_id:
-            fail("work dir %s identity changed before exec (%s != %s; refusing launch)" % (parent_dir, parent_id, exp_parent_id))
-
-        try:
-            stage_fd = os.open(stage_name, DIR_FLAGS, dir_fd=parent_fd)
-        except OSError as exc:
-            fail("stage dir %s unavailable before exec: %s" % (stage_path, exc.strerror or exc))
-
-        stage_st = os.fstat(stage_fd)
-        if stage_st.st_dev != parent_st.st_dev or fd_mnt_id(stage_fd) != parent_mnt_id:
-            fail("stage dir %s crosses filesystem mount before exec (refusing launch)" % (stage_path,))
-        stage_mnt_id, stage_handle = fd_identity(stage_fd)
-        if stage_mnt_id != parent_mnt_id:
-            fail("stage dir %s crosses filesystem mount before exec (refusing launch)" % (stage_path,))
-        stage_id = make_id(stage_st, stage_mnt_id, stage_handle)
-        if stage_id != exp_stage_id:
-            fail("stage dir %s identity changed before exec (%s != %s; refusing launch)" % (stage_path, stage_id, exp_stage_id))
-        if stage_st.st_uid != expected_uid:
-            fail("stage dir %s owned by uid %d (expected %d; refusing launch)" % (stage_path, stage_st.st_uid, expected_uid))
-        if (stage_st.st_mode & 0o7777) != 0o700:
-            fail("stage dir %s mode is %o (expected 700; refusing launch)" % (stage_path, stage_st.st_mode & 0o7777))
-
-        expected_xattr = ("%s %s %s" % (stage_token, parent_id, stage_id)).encode("ascii")
-        try:
-            got_xattr = os.getxattr(stage_fd, xattr_name)
-        except OSError as exc:
-            fail("stage dir %s missing verified xattr marker before exec: %s" % (stage_path, exc.strerror or exc))
-        if got_xattr != expected_xattr:
-            fail("stage dir %s xattr marker mismatch before exec (refusing launch)" % (stage_path,))
-
-        # Verify `./bin` directory inside stage_fd before handing control to the harness.
-        try:
-            bin_fd = os.open("bin", DIR_FLAGS, dir_fd=stage_fd)
-        except OSError as exc:
-            fail("stage bin dir unavailable before exec: %s" % (exc.strerror or exc))
-        try:
-            check_stage_inner_dir(bin_fd, "bin", stage_st.st_dev, stage_mnt_id)
-        finally:
-            os.close(bin_fd)
-
-        # Walk intermediate directories and open target script strictly via dir_fd + O_NOFOLLOW.
+    def verify_staged_script(stage_fd, expected_dev, rel_script):
+        if not rel_script or rel_script.startswith("/") or "\\" in rel_script or "\0" in rel_script:
+            fail(f"invalid relative script path {rel_script!r}")
+        parts = rel_script.split("/")
+        if len(parts) < 2 or any(p in ("", ".", "..") for p in parts) or parts[0] not in ALLOWED_TOP_DIRS:
+            fail(f"invalid relative script path {rel_script!r}")
         cur_fd = os.dup(stage_fd)
         try:
-            walked = ""
-            for comp in rel_comps[:-1]:
-                walked = comp if not walked else walked + "/" + comp
-                try:
-                    nxt_fd = os.open(comp, DIR_FLAGS, dir_fd=cur_fd)
-                except OSError as exc:
-                    fail("stage script dir %s unavailable: %s" % (walked, exc.strerror or exc))
-                try:
-                    check_stage_inner_dir(nxt_fd, walked, stage_st.st_dev, stage_mnt_id)
-                except BaseException:
-                    os.close(nxt_fd)
-                    raise
+            for comp in parts[:-1]:
+                nxt_fd = os.open(comp, DIR_FLAGS, dir_fd=cur_fd)
                 os.close(cur_fd)
                 cur_fd = nxt_fd
-            leaf = rel_comps[-1]
+                st = os.fstat(cur_fd)
+                if (
+                    not stat.S_ISDIR(st.st_mode)
+                    or st.st_uid != 0
+                    or (st.st_mode & 0o7777) != 0o700
+                    or st.st_dev != expected_dev
+                ):
+                    fail(f"unexpected script parent directory {comp!r}")
+            sfd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=cur_fd)
             try:
-                script_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=cur_fd)
-            except OSError as exc:
-                fail("stage script %s unavailable: %s" % (rel_script, exc.strerror or exc))
+                sst = os.fstat(sfd)
+                if not stat.S_ISREG(sst.st_mode) or sst.st_uid != 0 or sst.st_dev != expected_dev:
+                    fail(f"staged script {rel_script!r} failed verification")
+            finally:
+                os.close(sfd)
+        except OSError as exc:
+            fail(f"cannot verify staged script {rel_script!r}: {exc}")
         finally:
             os.close(cur_fd)
 
-        fst = os.fstat(script_fd)
-        if not stat.S_ISREG(fst.st_mode):
-            fail("stage script %s is not a regular file" % (rel_script,))
-        if fst.st_dev != stage_st.st_dev or fd_mnt_id(script_fd) != stage_mnt_id:
-            fail("stage script %s crosses filesystem mount" % (rel_script,))
-        if fst.st_uid != expected_uid:
-            fail("stage script %s owned by uid %d (expected %d)" % (rel_script, fst.st_uid, expected_uid))
-        if (fst.st_mode & 0o022) != 0:
-            fail("stage script %s is group/world-writable (%o)" % (rel_script, stat.S_IMODE(fst.st_mode)))
 
-        chunks = []
-        while True:
-            buf = os.read(script_fd, 65536)
-            if not buf:
-                break
-            chunks.append(buf)
-        script_bytes = b"".join(chunks)
-
-        os.fchdir(stage_fd)
-        post_st = os.fstat(stage_fd)
-        post_mnt_id, post_handle = fd_identity(stage_fd)
-        if (
-            (post_st.st_dev, post_st.st_ino) != (stage_st.st_dev, stage_st.st_ino)
-            or (post_mnt_id, post_handle) != (stage_mnt_id, stage_handle)
-            or os.getxattr(stage_fd, xattr_name) != expected_xattr
-        ):
-            fail("stage dir %s identity changed during exec preparation" % (stage_path,))
-        script_path = os.path.abspath(rel_script)
-    except SystemExit:
-        raise
-    except BaseException as exc:
-        sys.stderr.write("remote exec launch failed: %s\n" % (exc,))
-        sys.exit(1)
-    finally:
-        if script_fd is not None:
-            os.close(script_fd)
-        if stage_fd is not None:
-            os.close(stage_fd)
-        if parent_fd is not None:
-            os.close(parent_fd)
-
-    main_mod = types.ModuleType("__main__")
-    main_mod.__file__ = script_path
-    main_mod.__package__ = None
-    main_mod.__cached__ = None
-    sys.modules["__main__"] = main_mod
-    sys.argv = [script_path] + child_argv
-    script_dir = os.path.dirname(script_path)
-    if sys.path and sys.path[0] == "":
-        sys.path[0] = script_dir
-    else:
-        sys.path.insert(0, script_dir)
-    exec(compile(script_bytes, script_path, "exec"), main_mod.__dict__)
-    """
-)
-
-
-_REMOTE_CLEANUP_PY = textwrap.dedent(
-    r"""
-    import ctypes, errno, os, stat, sys
-
-    parent_dir, stage_name, stage_token, xattr_name_arg, exp_uid_arg, exp_parent_id, exp_stage_id = sys.argv[1:8]
-    xattr_name = xattr_name_arg.encode("ascii")
-    DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    AT_EMPTY_PATH = 0x1000
-    RENAME_NOREPLACE = 1
-    os.umask(0o077)
-
-
-    class FileHandle(ctypes.Structure):
-        _fields_ = [
-            ("handle_bytes", ctypes.c_uint),
-            ("handle_type", ctypes.c_int),
-            ("f_handle", ctypes.c_ubyte * 128),
-        ]
-
-
-    _libc = ctypes.CDLL(None, use_errno=True)
-    if not hasattr(_libc, "name_to_handle_at") or not hasattr(_libc, "renameat2"):
-        _libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    _name_to_handle_at = _libc.name_to_handle_at
-    _name_to_handle_at.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.POINTER(FileHandle),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.c_int,
-    ]
-    _name_to_handle_at.restype = ctypes.c_int
-    _renameat2 = _libc.renameat2
-    _renameat2.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    ]
-    _renameat2.restype = ctypes.c_int
-
-
-    def renameat2_noreplace(old_dir_fd, old_name, new_dir_fd, new_name):
-        ctypes.set_errno(0)
-        rc = _renameat2(old_dir_fd, os.fsencode(old_name), new_dir_fd, os.fsencode(new_name), RENAME_NOREPLACE)
-        if rc != 0:
-            err = ctypes.get_errno() or errno.EIO
-            raise OSError(err, os.strerror(err), old_name, None, new_name)
-
-
-    def fail(msg):
-        sys.stderr.write(msg + "\n")
-        sys.exit(1)
-
-
-    def fdinfo_mnt_id(fd):
+    def read_stage_artifact(stage_fd, expected_dev, filename):
         try:
-            with open("/proc/self/fdinfo/%d" % (fd,), "r", encoding="ascii") as fh:
-                for line in fh:
-                    if line.startswith("mnt_id:"):
-                        return int(line.split(":", 1)[1].strip())
-        except (OSError, ValueError):
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=stage_fd)
+        except FileNotFoundError:
             return None
-        return None
-
-
-    def fd_identity(fd):
-        fh = FileHandle()
-        fh.handle_bytes = 128
-        mnt_id = ctypes.c_int(0)
-        ctypes.set_errno(0)
-        rc = _name_to_handle_at(fd, b"", ctypes.byref(fh), ctypes.byref(mnt_id), AT_EMPTY_PATH)
-        if rc != 0:
-            err = ctypes.get_errno() or errno.EOPNOTSUPP
-            raise OSError(err, "name_to_handle_at failed: %s" % (os.strerror(err),))
-        if fh.handle_bytes <= 0 or fh.handle_bytes > 128:
-            raise OSError(errno.EIO, "invalid file handle length %d" % (fh.handle_bytes,))
-        mid = int(mnt_id.value)
-        proc_mid = fdinfo_mnt_id(fd)
-        if proc_mid is not None and proc_mid != mid:
-            raise OSError(errno.EXDEV, "mount id mismatch (%d != %d)" % (mid, proc_mid))
-        handle_str = "%d:%s" % (int(fh.handle_type), bytes(fh.f_handle[:fh.handle_bytes]).hex())
-        return mid, handle_str
-
-
-    def fd_mnt_id(fd):
-        fh = FileHandle()
-        fh.handle_bytes = 128
-        mnt_id = ctypes.c_int(0)
-        ctypes.set_errno(0)
-        rc = _name_to_handle_at(fd, b"", ctypes.byref(fh), ctypes.byref(mnt_id), AT_EMPTY_PATH)
-        if rc == 0:
-            mid = int(mnt_id.value)
-            proc_mid = fdinfo_mnt_id(fd)
-            if proc_mid is not None and proc_mid != mid:
-                raise OSError(errno.EXDEV, "mount id mismatch (%d != %d)" % (mid, proc_mid))
-            return mid
-        err = ctypes.get_errno()
-        if err == errno.EOPNOTSUPP:
-            proc_mid = fdinfo_mnt_id(fd)
-            if proc_mid is not None:
-                return proc_mid
-        raise OSError(err or errno.EOPNOTSUPP, "unable to verify mount id: %s" % (os.strerror(err) if err else "unsupported",))
-
-
-    def make_id(st, mnt_id, handle_str):
-        return "%d:%d:%d:%s" % (st.st_dev, st.st_ino, mnt_id, handle_str)
-
-
-    try:
-        expected_uid = os.geteuid() if exp_uid_arg == "" else int(exp_uid_arg)
-    except ValueError:
-        fail("invalid expected_uid %r" % (exp_uid_arg,))
-    if expected_uid < 0:
-        fail("invalid expected_uid %d" % (expected_uid,))
-
-
-    def check_dir_trust(st, label):
-        if not stat.S_ISDIR(st.st_mode):
-            fail("stage path component %s is not a real directory (not touched)" % (label,))
-        if st.st_uid not in (0, expected_uid):
-            fail("stage path component %s is owned by uid %d (not touched)" % (label, st.st_uid))
-        if st.st_mode & 0o022:
-            if st.st_uid != 0 or not (st.st_mode & stat.S_ISVTX):
-                fail("stage path component %s is group/world-writable (%o; not touched)" % (label, stat.S_IMODE(st.st_mode)))
-
-
-    parent_fd = None
-    stage_fd = None
-    stage_path = parent_dir + "/" + stage_name
-
-    try:
-        parts = [c for c in parent_dir.split("/") if c]
-        if not parent_dir.startswith("/") or not parts or os.path.normpath(parent_dir) != parent_dir:
-            fail("unsafe parent_dir %r (not touched)" % (parent_dir,))
-
-        cur_fd = os.open("/", DIR_FLAGS)
         try:
-            check_dir_trust(os.fstat(cur_fd), "/")
-            cur_path = ""
-            for comp in parts:
-                next_path = cur_path + "/" + comp
-                try:
-                    nxt_fd = os.open(comp, DIR_FLAGS, dir_fd=cur_fd)
-                except FileNotFoundError:
-                    fail("work dir %s is missing; cannot confirm cleanup of %s" % (next_path, stage_path))
-                except OSError as exc:
-                    fail("stage path component %s is not a real directory: %s (not touched)" % (next_path, exc.strerror or exc))
-                try:
-                    check_dir_trust(os.fstat(nxt_fd), next_path)
-                except BaseException:
-                    os.close(nxt_fd)
-                    raise
-                os.close(cur_fd)
-                cur_fd = nxt_fd
-                cur_path = next_path
-            parent_fd = cur_fd
-            cur_fd = None
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_dev != expected_dev:
+                fail(f"artifact {filename!r} is not a regular file in stage dir")
+            chunks = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
         finally:
-            if cur_fd is not None:
-                os.close(cur_fd)
-
-        parent_st = os.fstat(parent_fd)
-        parent_mnt_id, parent_handle = fd_identity(parent_fd)
-        parent_id = make_id(parent_st, parent_mnt_id, parent_handle)
-        if exp_parent_id and parent_id != exp_parent_id:
-            fail("work dir %s identity changed (%s != %s; not touched)" % (parent_dir, parent_id, exp_parent_id))
-
-        stage_quarantine = ".rk-helm-rm-%s" % (stage_token[:16],)
-        already_quarantined = False
-        try:
-            stage_fd = os.open(stage_name, DIR_FLAGS, dir_fd=parent_fd)
-        except FileNotFoundError:
-            try:
-                stage_fd = os.open(stage_quarantine, DIR_FLAGS, dir_fd=parent_fd)
-            except FileNotFoundError:
-                extra = " (expected identity %s)" % (exp_stage_id,) if exp_stage_id else ""
-                fail("stage dir %s missing; cannot confirm cleanup%s" % (stage_path, extra))
-            except OSError as exc:
-                fail("quarantined stage dir %s/%s is not a real directory: %s (not touched)" % (parent_dir, stage_quarantine, exc.strerror or exc))
-            already_quarantined = True
-        except OSError as exc:
-            fail("stage dir %s is not a real directory: %s (not touched)" % (stage_path, exc.strerror or exc))
-
-        stage_st = os.fstat(stage_fd)
-        if stage_st.st_dev != parent_st.st_dev:
-            fail("stage dir %s crosses filesystem mount (dev %d != %d; not touched)" % (stage_path, stage_st.st_dev, parent_st.st_dev))
-        try:
-            stage_mnt_check = fd_mnt_id(stage_fd)
-        except OSError as exc:
-            fail("stage dir %s crosses filesystem mount: %s (not touched)" % (stage_path, exc.strerror or exc))
-        if stage_mnt_check != parent_mnt_id:
-            fail("stage dir %s crosses filesystem mount (mnt_id %d != %d; not touched)" % (stage_path, stage_mnt_check, parent_mnt_id))
-        stage_mnt_id, stage_handle = fd_identity(stage_fd)
-        if stage_mnt_id != parent_mnt_id:
-            fail("stage dir %s crosses filesystem mount (mnt_id %d != %d; not touched)" % (stage_path, stage_mnt_id, parent_mnt_id))
-        stage_id = make_id(stage_st, stage_mnt_id, stage_handle)
-        if stage_st.st_uid != expected_uid:
-            fail("stage dir %s is owned by uid %d (expected %d; not touched)" % (stage_path, stage_st.st_uid, expected_uid))
-        if (stage_st.st_mode & 0o077) != 0:
-            fail("stage dir %s has unsafe permissions (%o; not touched)" % (stage_path, stat.S_IMODE(stage_st.st_mode)))
-        if exp_stage_id and stage_id != exp_stage_id:
-            fail("stage dir %s identity changed (%s != %s; not touched)" % (stage_path, stage_id, exp_stage_id))
-
-        expected_xattr = ("%s %s %s" % (stage_token, parent_id, stage_id)).encode("ascii")
-        try:
-            got_xattr = os.getxattr(stage_fd, xattr_name)
-        except OSError as exc:
-            fail("stage dir %s is missing verified xattr marker %s: %s (not touched)" % (stage_path, xattr_name_arg, exc.strerror or exc))
-        if got_xattr != expected_xattr:
-            fail("stage dir %s xattr marker token/identity mismatch (not touched)" % (stage_path,))
-
-        root_dev = parent_st.st_dev
-        root_mnt_id = parent_mnt_id
-        seq_counter = [0]
+            os.close(fd)
 
 
-        def purge(cur_fd, rel_prefix, depth):
-            if depth > 128:
-                fail("stage dir %s nesting exceeds limit at %s" % (stage_path, rel_prefix))
-            entries = sorted(os.listdir(cur_fd))
-            existing = set(entries)
-            for entry in entries:
-                rel = entry if not rel_prefix else rel_prefix + "/" + entry
-                est = os.stat(entry, dir_fd=cur_fd, follow_symlinks=False)
-                if est.st_dev != root_dev:
-                    fail("refusing to cross filesystem mount at %s/%s (dev %d != %d)" % (stage_path, rel, est.st_dev, root_dev))
-                if stat.S_ISDIR(est.st_mode):
-                    sub_fd = os.open(entry, DIR_FLAGS, dir_fd=cur_fd)
-                    try:
-                        sub_st = os.fstat(sub_fd)
-                        if sub_st.st_dev != root_dev:
-                            fail("refusing to cross filesystem mount at %s/%s (dev %d != %d)" % (stage_path, rel, sub_st.st_dev, root_dev))
-                        try:
-                            sub_mnt_id = fd_mnt_id(sub_fd)
-                        except OSError as exc:
-                            fail("refusing to cross filesystem mount at %s/%s: %s" % (stage_path, rel, exc.strerror or exc))
-                        if sub_mnt_id != root_mnt_id:
-                            fail("refusing to cross filesystem mount at %s/%s (mnt_id %d != %d)" % (stage_path, rel, sub_mnt_id, root_mnt_id))
-                        sub_id_mnt, sub_handle = fd_identity(sub_fd)
-                        if sub_id_mnt != root_mnt_id:
-                            fail("refusing to cross filesystem mount at %s/%s (mnt_id %d != %d)" % (stage_path, rel, sub_id_mnt, root_mnt_id))
-                        sub_id = make_id(sub_st, sub_id_mnt, sub_handle)
-
-                        purge(sub_fd, rel, depth + 1)
-                        rem_sub = os.listdir(sub_fd)
-                        if rem_sub != []:
-                            fail("subdir %s/%s still has unexpected entries after purge: %r" % (stage_path, rel, rem_sub))
-
-                        while True:
-                            seq = seq_counter[0]
-                            seq_counter[0] += 1
-                            qname = ".rk-rm-%s-%d" % (stage_token[:12], seq)
-                            if qname not in existing:
-                                break
-                        existing.add(qname)
-
-                        try:
-                            renameat2_noreplace(cur_fd, entry, cur_fd, qname)
-                        except OSError as exc:
-                            fail("failed to quarantine subdir %s/%s before removal: %s" % (stage_path, rel, exc.strerror or exc))
-
-                        q_ok = False
-                        q_fd = None
-                        try:
-                            q_fd = os.open(qname, DIR_FLAGS, dir_fd=cur_fd)
-                            q_st = os.fstat(q_fd)
-                            q_mid = fd_mnt_id(q_fd)
-                            q_id_mnt, q_handle = fd_identity(q_fd)
-                            if (
-                                q_st.st_dev == root_dev
-                                and q_mid == root_mnt_id
-                                and q_id_mnt == root_mnt_id
-                                and make_id(q_st, q_id_mnt, q_handle) == sub_id
-                                and os.listdir(q_fd) == []
-                            ):
-                                q_ok = True
-                        except OSError:
-                            q_ok = False
-                        finally:
-                            if q_fd is not None:
-                                os.close(q_fd)
-
-                        if not q_ok:
-                            try:
-                                renameat2_noreplace(cur_fd, qname, cur_fd, entry)
-                            except OSError as exc:
-                                fail("subdir %s/%s: concurrent replacement detected before removal (restore failed: %s)" % (stage_path, rel, exc.strerror or exc))
-                            fail("subdir %s/%s: concurrent replacement detected before removal; replacement preserved" % (stage_path, rel))
-
-                        try:
-                            os.rmdir(qname, dir_fd=cur_fd)
-                        except OSError as exc:
-                            fail("failed to rmdir quarantined subdir %s/%s: %s" % (stage_path, rel, exc.strerror or exc))
-                        post_sub = os.fstat(sub_fd)
-                        if post_sub.st_nlink != 0:
-                            fail("subdir %s/%s survived rmdir (concurrent rename detected; st_nlink=%d)" % (stage_path, rel, post_sub.st_nlink))
-                    finally:
-                        os.close(sub_fd)
-                else:
-                    os.unlink(entry, dir_fd=cur_fd)
-
-
-        purge(stage_fd, "", 0)
-
-        rem = os.listdir(stage_fd)
-        if rem != []:
-            fail("stage dir %s still has unexpected entries after purge: %r" % (stage_path, rem))
-        try:
-            got_xattr_pre = os.getxattr(stage_fd, xattr_name)
-        except OSError as exc:
-            fail("stage dir %s lost verified xattr marker %s before rmdir: %s" % (stage_path, xattr_name_arg, exc.strerror or exc))
-        if got_xattr_pre != expected_xattr:
-            fail("stage dir %s xattr marker changed before final rmdir" % (stage_path,))
-
-        chk_parent = os.fstat(parent_fd)
-        chk_pmnt, chk_phdl = fd_identity(parent_fd)
-        if (chk_parent.st_dev, chk_parent.st_ino) != (parent_st.st_dev, parent_st.st_ino) or (chk_pmnt, chk_phdl) != (parent_mnt_id, parent_handle):
-            fail("work dir %s identity changed before final rmdir" % (parent_dir,))
-
-        if not already_quarantined:
-            try:
-                renameat2_noreplace(parent_fd, stage_name, parent_fd, stage_quarantine)
-            except OSError as exc:
-                fail("failed to quarantine stage dir %s before removal: %s" % (stage_path, exc.strerror or exc))
-
-        q_ok = False
-        q_fd = None
-        try:
-            q_fd = os.open(stage_quarantine, DIR_FLAGS, dir_fd=parent_fd)
-            q_st = os.fstat(q_fd)
-            q_mid = fd_mnt_id(q_fd)
-            q_id_mnt, q_handle = fd_identity(q_fd)
-            if (
-                q_st.st_dev == root_dev
-                and q_mid == root_mnt_id
-                and q_id_mnt == root_mnt_id
-                and make_id(q_st, q_id_mnt, q_handle) == stage_id
-                and os.getxattr(q_fd, xattr_name) == expected_xattr
-                and os.listdir(q_fd) == []
-            ):
-                q_ok = True
-        except OSError:
-            q_ok = False
-        finally:
-            if q_fd is not None:
-                os.close(q_fd)
-
-        if not q_ok:
-            if not already_quarantined:
+    def purge_dir_fd(dir_fd, expected_dev):
+        for name in os.listdir(dir_fd):
+            st = os.lstat(name, dir_fd=dir_fd)
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_dev != expected_dev:
+                    fail(f"refusing to cross filesystem boundary during cleanup at {name!r}")
+                sub_fd = os.open(name, DIR_FLAGS, dir_fd=dir_fd)
                 try:
-                    renameat2_noreplace(parent_fd, stage_quarantine, parent_fd, stage_name)
-                except OSError as exc:
-                    fail("stage dir %s: concurrent replacement detected before removal (restore failed: %s)" % (stage_path, exc.strerror or exc))
-            fail("stage dir %s: concurrent replacement detected before removal; replacement preserved" % (stage_path,))
-
-        # Keep `stage_fd` open across `os.rmdir` on the isolated quarantine name
-        # and verify `st_nlink == 0` immediately afterward.
-        try:
-            os.rmdir(stage_quarantine, dir_fd=parent_fd)
-        except OSError as exc:
-            fail("failed to rmdir stage dir %s: %s" % (stage_path, exc.strerror or exc))
-
-        post_st = os.fstat(stage_fd)
-        if post_st.st_nlink != 0:
-            fail("stage dir %s survived rmdir (concurrent rename detected; st_nlink=%d)" % (stage_path, post_st.st_nlink))
-
-        try:
-            os.stat(stage_quarantine, dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            fail("quarantined stage dir %s/%s still exists after removal" % (parent_dir, stage_quarantine))
-        if not already_quarantined:
-            try:
-                os.stat(stage_name, dir_fd=parent_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
+                    sub_st = os.fstat(sub_fd)
+                    if not stat.S_ISDIR(sub_st.st_mode) or sub_st.st_dev != expected_dev:
+                        fail(f"refusing to clean unexpected directory {name!r}")
+                    purge_dir_fd(sub_fd, expected_dev)
+                finally:
+                    os.close(sub_fd)
+                os.rmdir(name, dir_fd=dir_fd)
             else:
-                fail("stage dir %s still exists after removal" % (stage_path,))
-    except SystemExit:
-        raise
-    except BaseException as exc:
-        sys.stderr.write("remote staging cleanup failed: %s\n" % (exc,))
-        sys.exit(1)
-    finally:
-        if stage_fd is not None:
-            os.close(stage_fd)
-        if parent_fd is not None:
-            os.close(parent_fd)
+                os.unlink(name, dir_fd=dir_fd)
+
+
+    def terminate_child_pg(child, grace_s=5.0):
+        if child.poll() is not None:
+            return
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            child.wait(timeout=grace_s)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait()
+
+
+    def emit_frame(nonce, kind, payload):
+        encoded = base64.b64encode(payload).decode("ascii")
+        sys.stdout.write(
+            f"\n__RK_HELM_ARTIFACT_BEGIN_{nonce}_{kind}__\n"
+            f"{encoded}\n"
+            f"__RK_HELM_ARTIFACT_END_{nonce}_{kind}__\n"
+        )
+        sys.stdout.flush()
+
+
+    def main():
+        if os.geteuid() != 0:
+            fail(f"remote stage runner must run as root (euid=0), got euid={os.geteuid()}")
+        os.umask(0o077)
+        if len(sys.argv) < 7 or sys.argv[6] != "--":
+            fail("usage: <stage_base_dir> <run_name> <artifact_nonce> <want_evidence> <rel_script> -- <child_args...>")
+        stage_base_dir, run_name, artifact_nonce, want_ev_flag, rel_script = sys.argv[1:6]
+        child_extra = sys.argv[7:]
+        if RUN_NAME_RE.fullmatch(run_name) is None:
+            fail(f"invalid run directory name {run_name!r}")
+        if NONCE_RE.fullmatch(artifact_nonce) is None:
+            fail(f"invalid artifact nonce {artifact_nonce!r}")
+        if want_ev_flag not in ("0", "1"):
+            fail(f"invalid want_evidence flag {want_ev_flag!r}")
+        want_evidence = want_ev_flag == "1"
+
+        in_cleanup = False
+        interrupted_sig = None
+        handled_sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+        def on_signal(signum, _frame):
+            nonlocal interrupted_sig
+            if interrupted_sig is None:
+                interrupted_sig = signum
+            if not in_cleanup:
+                raise _Interrupted(signum)
+
+        for sig in handled_sigs:
+            signal.signal(sig, on_signal)
+
+        base_fd = None
+        stage_fd = None
+        base_st = None
+        stage_st = None
+        run_created = False
+        child_rc = None
+        report_bytes = None
+        evidence_bytes = None
+        cleanup_error = None
+        stage_path = f"{stage_base_dir}/{run_name}"
+
+        try:
+            parent_fd, base_name = open_verified_ancestors(stage_base_dir)
+            try:
+                base_fd, base_st = open_or_create_stage_base(parent_fd, base_name, stage_base_dir)
+            finally:
+                os.close(parent_fd)
+
+            try:
+                os.mkdir(run_name, 0o700, dir_fd=base_fd)
+            except OSError as exc:
+                fail(f"cannot create exclusive stage run dir {stage_path}: {exc}")
+            run_created = True
+            stage_fd = os.open(run_name, DIR_FLAGS, dir_fd=base_fd)
+            stage_st = os.fstat(stage_fd)
+            if not stat.S_ISDIR(stage_st.st_mode):
+                fail(f"stage run dir {stage_path} is not a directory")
+            if stage_st.st_uid != 0:
+                fail(f"stage run dir {stage_path} owned by uid {stage_st.st_uid}, expected 0")
+            if stage_st.st_gid != 0:
+                os.fchown(stage_fd, 0, 0)
+                stage_st = os.fstat(stage_fd)
+            if stage_st.st_gid != 0:
+                fail(f"stage run dir {stage_path} owned by gid {stage_st.st_gid}, expected 0")
+            if (stage_st.st_mode & 0o7777) != 0o700:
+                fail(f"stage run dir {stage_path} must have mode 0700 (got {oct(stage_st.st_mode & 0o7777)})")
+            if stage_st.st_dev != base_st.st_dev:
+                fail(f"stage run dir {stage_path} crossed filesystem boundary")
+
+            extract_tar_stream(stage_fd, stage_st.st_dev, sys.stdin.buffer)
+            verify_staged_script(stage_fd, stage_st.st_dev, rel_script)
+
+            child_cmd = [
+                sys.executable,
+                "-B",
+                f"{stage_path}/{rel_script}",
+                "--node-local",
+                "--bin-dir",
+                f"{stage_path}/bin",
+                "--report-out",
+                f"{stage_path}/report.json",
+            ]
+            if want_evidence:
+                child_cmd += ["--evidence-out", f"{stage_path}/evidence.json"]
+            child_cmd += child_extra
+
+            child_env = dict(os.environ)
+            child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            sys.stdout.flush()
+            sys.stderr.flush()
+            child = subprocess.Popen(
+                child_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=sys.stdout,
+                stderr=sys.stderr,
+                cwd=stage_path,
+                env=child_env,
+                start_new_session=True,
+                close_fds=True,
+                umask=0o022,
+            )
+            try:
+                child_rc = child.wait()
+            except _Interrupted:
+                in_cleanup = True
+                for sig in handled_sigs:
+                    signal.signal(sig, signal.SIG_IGN)
+                terminate_child_pg(child)
+                raise
+
+            report_bytes = read_stage_artifact(stage_fd, stage_st.st_dev, "report.json")
+            if want_evidence:
+                evidence_bytes = read_stage_artifact(stage_fd, stage_st.st_dev, "evidence.json")
+        finally:
+            in_cleanup = True
+            for sig in handled_sigs:
+                signal.signal(sig, signal.SIG_IGN)
+            try:
+                if run_created and base_fd is not None and base_st is not None:
+                    if stage_fd is None:
+                        stage_fd = os.open(run_name, DIR_FLAGS, dir_fd=base_fd)
+                        stage_st = os.fstat(stage_fd)
+                        if not stat.S_ISDIR(stage_st.st_mode) or stage_st.st_uid != 0 or stage_st.st_dev != base_st.st_dev:
+                            raise OSError(errno.EPERM, f"refusing to clean unexpected stage dir {stage_path}")
+                    purge_dir_fd(stage_fd, stage_st.st_dev)
+                    os.rmdir(run_name, dir_fd=base_fd)
+                    if os.fstat(stage_fd).st_nlink != 0:
+                        raise OSError(errno.EBUSY, f"stage dir {stage_path} still linked after rmdir")
+            except BaseException as exc:
+                cleanup_error = str(exc)
+                sys.stderr.write(f"remote stage cleanup failed for {stage_path}: {cleanup_error}\n")
+                sys.stderr.flush()
+            finally:
+                if stage_fd is not None:
+                    os.close(stage_fd)
+                if base_fd is not None:
+                    os.close(base_fd)
+
+        if child_rc is not None:
+            exit_rc = (128 - child_rc) if child_rc < 0 else (child_rc & 0xFF)
+            if child_rc != 0 and exit_rc == 0:
+                exit_rc = 1
+            meta = {
+                "child_rc": exit_rc,
+                "cleanup_ok": cleanup_error is None,
+                "cleanup_error": cleanup_error,
+                "stage_path": stage_path,
+            }
+            emit_frame(artifact_nonce, "meta", json.dumps(meta).encode("utf-8"))
+            if report_bytes is not None:
+                emit_frame(artifact_nonce, "report", report_bytes)
+            if evidence_bytes is not None:
+                emit_frame(artifact_nonce, "evidence", evidence_bytes)
+            if cleanup_error is not None:
+                raise SystemExit(1)
+            raise SystemExit(exit_rc)
+
+        if interrupted_sig is not None:
+            raise SystemExit(128 + interrupted_sig)
+        raise SystemExit(1)
+
+
+    if __name__ == "__main__":
+        try:
+            main()
+        except _Interrupted as exc:
+            sys.stderr.write(f"remote stage runner interrupted by signal {exc.signum}\n")
+            sys.stderr.flush()
+            raise SystemExit(128 + exc.signum)
     """
 )
 
 
 def _single_line_python_code(src: str) -> str:
     """Wrap a multi-line Python script into a single-line `exec(...)` snippet
-    with zero embedded newlines so SSH commands and recovery-note `undo:` lines
-    stay strictly single-line while remaining plain-text auditable."""
+    with zero embedded newlines so SSH commands stay strictly single-line."""
     return f"exec({json.dumps(src, ensure_ascii=True)})"
 
 
-def remote_stage_script(
-    parent: str,
-    stage_name: str | None = None,
-    stage_token: str | None = None,
-    work_dir_explicit: bool = False,
-) -> str:
-    """FD-pinned Python 3 command (run as the SSH user) that walks every
-    ancestor of `parent` from `/` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`,
-    verifies trust (owned by root or SSH user, not group/world-writable unless
-    root-owned sticky like `/tmp`), atomically creates one exclusive `0700`
-    staging directory `parent/stage_name` (clearing any inherited setgid bit
-    via `fchmod`), binds kernel `name_to_handle_at` (`mnt_id` + `f_handle` with
-    `i_generation`) identities for both parent and stage into the
-    `STAGE_XATTR_NAME` (`user.rk_helm_stage`) extended attribute directly on
-    `stage_fd`, creates `bin/` (`0700`), re-walks `parent` from `/` right before
-    printing stdout, and prints `<stage_path> <stage_id> <parent_id>`.
-
-    When `work_dir_explicit=True` and the final component of `parent` does not
-    exist yet, it is created `0700` via `dir_fd` — and SSH staging NEVER claims
-    ownership to `rmdir` any parent directory."""
-    clean = _validate_stage_parent(parent)
-    sname = _validate_stage_name(make_stage_name() if stage_name is None else stage_name)
-    validate_run_dir_under_base(f"{clean}/{sname}", clean)
-    tok = _validate_stage_token(make_stage_token() if stage_token is None else stage_token)
-    return (
-        f"PYTHONDONTWRITEBYTECODE=1 python3 -B -c {shlex.quote(_single_line_python_code(_REMOTE_STAGE_PY))} "
-        f"{shlex.quote(clean)} {shlex.quote(sname)} {shlex.quote(tok)} "
-        f"{shlex.quote(STAGE_XATTR_NAME)} {'1' if work_dir_explicit else '0'}"
-    )
-
-
-def parse_stage_output(out: str, work_dir: str, expected_stage_dir: str | None = None) -> dict[str, Any]:
-    """`<stage_path> <stage_id> <parent_id>` of `remote_stage_script` ->
-    verified staging metadata, where each identity is
-    `<st_dev>:<st_ino>:<mnt_id>:<handle_type>:<f_handle_hex>` from
-    `name_to_handle_at`. Parses the two identities from the right
-    (`rsplit(" ", 2)`) so paths containing spaces parse cleanly."""
-    line = out.rstrip("\r\n")
-    if not line or "\n" in line or "\r" in line:
-        raise VerificationError(f"unexpected output of the remote staging script: {out!r}")
-    parts = line.rsplit(" ", 2)
-    if len(parts) != 3:
-        raise VerificationError(f"unexpected output of the remote staging script: {out!r}")
-    stage_dir, stage_id, parent_id = parts
-    if not stage_dir:
-        raise VerificationError(f"unexpected output of the remote staging script: {out!r}")
-    if STAGE_IDENTITY_RE.fullmatch(stage_id) is None or STAGE_IDENTITY_RE.fullmatch(parent_id) is None:
-        raise VerificationError(f"invalid kernel identity in remote staging output: {out!r}")
-    validated_stage_dir = validate_run_dir_under_base(stage_dir, work_dir)
-    if expected_stage_dir is not None and validated_stage_dir != expected_stage_dir:
-        raise VerificationError(
-            f"remote staging script returned unexpected stage dir {validated_stage_dir!r} (expected {expected_stage_dir!r})"
-        )
-    return {
-        "stage_dir": validated_stage_dir,
-        "stage_id": stage_id,
-        "parent_id": parent_id,
-    }
-
-
-def remote_cleanup_script(
-    parent_dir: str,
-    stage_name: str,
-    stage_token: str,
-    expected_uid: int | None = None,
-    expected_parent_id: str | None = None,
-    expected_stage_id: str | None = None,
-    use_sudo: bool = True,
-) -> str:
-    """Unified FD-pinned Python 3 command for normal teardown, fallback
-    recovery, and recorded `undo`.
-
-    Walks `parent_dir` from `/` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`,
-    verifies ancestor trust, kernel `name_to_handle_at` (`mnt_id` + `f_handle`
-    with `i_generation`) identities, stage ownership/mode, and ALWAYS verifies
-    the `STAGE_XATTR_NAME` (`user.rk_helm_stage`) extended attribute directly on
-    `stage_fd` BEFORE deleting any file. Recursively removes entries inside
-    `stage_fd` verifying BOTH `st_dev` and `mnt_id` before descending into any
-    subdirectory, keeps `stage_fd` open across `os.rmdir(stage_name, dir_fd=parent_fd)`,
-    and requires `os.fstat(stage_fd).st_nlink == 0` afterward. Never removes
-    `parent_dir`."""
-    clean_parent = _validate_stage_parent(parent_dir)
-    sname = _validate_stage_name(stage_name)
-    validate_run_dir_under_base(f"{clean_parent}/{sname}", clean_parent)
-    tok = _validate_stage_token(stage_token)
-    if expected_uid is not None:
-        check(
-            isinstance(expected_uid, int) and not isinstance(expected_uid, bool) and expected_uid >= 0,
-            f"invalid expected_uid {expected_uid!r}",
-        )
-    if expected_parent_id is not None:
-        check(STAGE_IDENTITY_RE.fullmatch(expected_parent_id) is not None, f"invalid parent identity {expected_parent_id!r}")
-    if expected_stage_id is not None:
-        check(STAGE_IDENTITY_RE.fullmatch(expected_stage_id) is not None, f"invalid stage identity {expected_stage_id!r}")
-    qcode = shlex.quote(_single_line_python_code(_REMOTE_CLEANUP_PY))
-    qparent = shlex.quote(clean_parent)
-    qsname = shlex.quote(sname)
-    qtok = shlex.quote(tok)
-    qxattr = shlex.quote(STAGE_XATTR_NAME)
-    qpid = shlex.quote(expected_parent_id or "")
-    qsid = shlex.quote(expected_stage_id or "")
-    if use_sudo:
-        if expected_uid is None:
-            return (
-                "u=$(id -u) && [ -n \"$u\" ] || exit 1; "
-                f"sudo env PYTHONDONTWRITEBYTECODE=1 python3 -B -c {qcode} "
-                f'{qparent} {qsname} {qtok} {qxattr} "$u" {qpid} {qsid}'
-            )
-        return (
-            f"sudo env PYTHONDONTWRITEBYTECODE=1 python3 -B -c {qcode} "
-            f"{qparent} {qsname} {qtok} {qxattr} {shlex.quote(str(expected_uid))} {qpid} {qsid}"
-        )
-    uid_arg = str(expected_uid) if expected_uid is not None else ""
-    return (
-        f"PYTHONDONTWRITEBYTECODE=1 python3 -B -c {qcode} "
-        f"{qparent} {qsname} {qtok} {qxattr} {shlex.quote(uid_arg)} {qpid} {qsid}"
-    )
-
-
-def remote_cleanup_undo_command(ssh_cmd: list[str], cleanup_script: str) -> str:
-    """Shell-safe recovery command using the exact same SSH options/config and
-    FD-pinned token-verified cleanup script as automatic cleanup."""
-    return " ".join(shlex.quote(part) for part in [*ssh_cmd, cleanup_script])
-
-
-def write_remote_recovery_note(record: dict[str, Any]) -> str:
-    """Write a local 0600 recovery record when remote staging cleanup fails."""
-    stage_meta = f" (id={record['stage_id']})" if record.get("stage_id") else ""
-    lines = [
-        f"# {GATE}: remote staging cleanup failed on {record['host']} (pid {os.getpid()}).",
-        f"host: {record['host']}",
-        f"stage_dir: {record['stage_dir']}{stage_meta}",
-    ]
-    if record.get("stage_token"):
-        lines.append(f"stage_token: {record['stage_token']}")
-    if record.get("parent_dir"):
-        parent_meta = f" (id={record['parent_id']})" if record.get("parent_id") else ""
-        lines.append(f"parent_dir: {record['parent_dir']}{parent_meta}")
-    lines.append(f"error: {record['error']}")
-    for cmd_str in record.get("undo") or []:
-        lines.append(f"undo: {cmd_str}")
-    fd, path = tempfile.mkstemp(prefix=RECOVERY_NOTE_PREFIX, suffix=".txt")
-    try:
-        os.fchmod(fd, 0o600)
-        os.pwrite(fd, ("\n".join(lines) + "\n").encode("utf-8"), 0)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    return path
-
-
-def remote_extract_script(
-    parent_dir: str,
-    stage_name: str,
-    stage_token: str,
-    expected_parent_id: str,
-    expected_stage_id: str,
-) -> str:
-    """FD-pinned Python 3 command (run as the SSH user) that walks `parent_dir`
-    from `/` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, verifies `parent_id`,
-    `stage_id`, `stage_mnt_id == parent_mnt_id`, ownership, `0700` mode, and
-    the `STAGE_XATTR_NAME` xattr on `stage_fd`, calls `os.fchdir(stage_fd)`,
-    and extracts the gzipped tar stream from stdin strictly relative to the
-    pinned `stage_fd` (rejecting symlinks, hardlinks, absolute/`..` paths)."""
-    clean_parent = _validate_stage_parent(parent_dir)
-    sname = _validate_stage_name(stage_name)
-    validate_run_dir_under_base(f"{clean_parent}/{sname}", clean_parent)
-    tok = _validate_stage_token(stage_token)
-    check(STAGE_IDENTITY_RE.fullmatch(expected_parent_id) is not None, f"invalid parent identity {expected_parent_id!r}")
-    check(STAGE_IDENTITY_RE.fullmatch(expected_stage_id) is not None, f"invalid stage identity {expected_stage_id!r}")
-    qcode = shlex.quote(_single_line_python_code(_REMOTE_EXTRACT_PY))
-    return (
-        f"PYTHONDONTWRITEBYTECODE=1 python3 -B -c {qcode} "
-        f"{shlex.quote(clean_parent)} {shlex.quote(sname)} {shlex.quote(tok)} "
-        f"{shlex.quote(STAGE_XATTR_NAME)} {shlex.quote(expected_parent_id)} {shlex.quote(expected_stage_id)}"
-    )
-
-
 def remote_argv(args: argparse.Namespace) -> list[str]:
-    """Node-local harness arguments passed to the FD-pinned remote launcher
-    (with `--bin-dir ./bin` relative to the verified `stage_fd` cwd)."""
+    """Forwarded node-local harness flags passed after `--node-local`,
+    `--bin-dir`, and `--report-out` by the single-process root remote runner."""
     argv = [
-        "--node-local",
-        "--bin-dir", "./bin",
         "--cache-dir", args.cache_dir or REMOTE_CACHE_DIR,
         "--coredns-image", args.coredns_image,
         "--cluster-dns", args.cluster_dns,
@@ -5619,69 +4506,96 @@ def remote_argv(args: argparse.Namespace) -> list[str]:
     return argv
 
 
-def remote_exec_script(
+def remote_run_script(
     args: argparse.Namespace,
-    parent_dir: str,
-    stage_name: str,
-    stage_token: str,
-    expected_parent_id: str,
-    expected_stage_id: str,
-    expected_uid: int | None = None,
-    use_sudo: bool = True,
+    stage_base: str = DEFAULT_SSH_STAGE_BASE,
+    run_name: str | None = None,
+    artifact_nonce: str | None = None,
     rel_script: str | None = None,
+    use_sudo: bool = True,
 ) -> str:
-    """FD-pinned privileged Python 3 launcher (run under `sudo -n`) that walks
-    `parent_dir` from `/` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, verifies
-    `parent_id`, `stage_id`, `stage_mnt_id == parent_mnt_id`, ownership, `0700`
-    mode, and `STAGE_XATTR_NAME` xattr on `stage_fd`, opens the harness script
-    strictly via `dir_fd` + `O_NOFOLLOW` verifying every intermediate dir, calls
-    `os.fchdir(stage_fd)`, and executes the pinned script bytes with
-    `--bin-dir ./bin`."""
-    clean_parent = _validate_stage_parent(parent_dir)
-    sname = _validate_stage_name(stage_name)
-    validate_run_dir_under_base(f"{clean_parent}/{sname}", clean_parent)
-    tok = _validate_stage_token(stage_token)
-    if expected_uid is not None:
-        check(
-            isinstance(expected_uid, int) and not isinstance(expected_uid, bool) and expected_uid >= 0,
-            f"invalid expected_uid {expected_uid!r}",
-        )
-    check(STAGE_IDENTITY_RE.fullmatch(expected_parent_id) is not None, f"invalid parent identity {expected_parent_id!r}")
-    check(STAGE_IDENTITY_RE.fullmatch(expected_stage_id) is not None, f"invalid stage identity {expected_stage_id!r}")
+    """Single-SSH root Python 3 command that verifies root-owned ancestors and
+    `0700` `stage_base`, creates an exclusive `0700` `run-<24-hex>` dir,
+    safely extracts the gzip tar streamed on stdin, spawns `--node-local` with
+    `umask=0o022`, cleans up `run-<24-hex>` deterministically in `finally:`,
+    and returns framed report/evidence artifacts over stdout."""
+    clean_base = _validate_stage_base(stage_base)
+    rname = _validate_run_name(make_run_name() if run_name is None else run_name)
+    nonce = _validate_artifact_nonce(make_artifact_nonce() if artifact_nonce is None else artifact_nonce)
     target_rel = f"tools/{HERE.name}/test_helm_chart_installs.py" if rel_script is None else rel_script
     check(
         bool(target_rel)
         and not target_rel.startswith("/")
         and "\\" not in target_rel
         and "\0" not in target_rel
-        and all(c not in ("", ".", "..") for c in target_rel.split("/")),
+        and len(target_rel.split("/")) >= 2
+        and all(c not in ("", ".", "..") for c in target_rel.split("/"))
+        and target_rel.split("/")[0] in ("tools", "chart", "bin"),
         f"invalid relative script path {target_rel!r}",
     )
-    qcode = shlex.quote(_single_line_python_code(_REMOTE_EXEC_PY))
-    qparent = shlex.quote(clean_parent)
-    qsname = shlex.quote(sname)
-    qtok = shlex.quote(tok)
-    qxattr = shlex.quote(STAGE_XATTR_NAME)
-    qpid = shlex.quote(expected_parent_id)
-    qsid = shlex.quote(expected_stage_id)
+    qcode = shlex.quote(_single_line_python_code(_REMOTE_RUN_PY))
+    qbase = shlex.quote(clean_base)
+    qrun = shlex.quote(rname)
+    qnonce = shlex.quote(nonce)
+    qev = "1" if args.evidence_out else "0"
     qrel = shlex.quote(target_rel)
     qchild = " ".join(shlex.quote(x) for x in remote_argv(args))
-    if use_sudo:
-        if expected_uid is None:
-            return (
-                "u=$(id -u) && [ -n \"$u\" ] || exit 1; "
-                f"sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B -c {qcode} "
-                f'{qparent} {qsname} {qtok} {qxattr} "$u" {qpid} {qsid} {qrel} -- {qchild}'
-            )
-        return (
-            f"sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B -c {qcode} "
-            f"{qparent} {qsname} {qtok} {qxattr} {shlex.quote(str(expected_uid))} {qpid} {qsid} {qrel} -- {qchild}"
-        )
-    uid_arg = str(expected_uid) if expected_uid is not None else ""
+    prefix = "sudo -n env " if use_sudo else ""
     return (
-        f"PYTHONDONTWRITEBYTECODE=1 python3 -B -c {qcode} "
-        f"{qparent} {qsname} {qtok} {qxattr} {shlex.quote(uid_arg)} {qpid} {qsid} {qrel} -- {qchild}"
+        f"{prefix}PYTHONDONTWRITEBYTECODE=1 python3 -B -c {qcode} "
+        f"{qbase} {qrun} {qnonce} {qev} {qrel} -- {qchild}"
     )
+
+
+def extract_framed_artifacts(stdout: str, nonce: str) -> tuple[str, dict[str, bytes]]:
+    """Strip and base64-decode nonce-authenticated artifact frames from remote
+    stdout. Rejects duplicated, nested, malformed, truncated, or invalid-base64
+    frames."""
+    _validate_artifact_nonce(nonce)
+    begin_prefix = f"{ARTIFACT_FRAME_PREFIX}BEGIN_{nonce}_"
+    end_prefix = f"{ARTIFACT_FRAME_PREFIX}END_{nonce}_"
+    begin_re = re.compile(rf"^{re.escape(begin_prefix)}([a-z0-9_]+)__$")
+    end_re = re.compile(rf"^{re.escape(end_prefix)}([a-z0-9_]+)__$")
+
+    kept_lines: list[str] = []
+    artifacts: dict[str, bytes] = {}
+    active_kind: str | None = None
+    payload_lines: list[str] = []
+
+    for raw_line in stdout.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        m_begin = begin_re.match(line)
+        m_end = end_re.match(line)
+        if m_begin:
+            kind = m_begin.group(1)
+            check(active_kind is None, f"nested artifact frame {kind!r} inside {active_kind!r}")
+            check(kind in ALLOWED_ARTIFACT_KINDS, f"unknown artifact frame kind {kind!r}")
+            check(kind not in artifacts, f"duplicate artifact frame for {kind!r}")
+            active_kind = kind
+            payload_lines = []
+            continue
+        if m_end:
+            kind = m_end.group(1)
+            check(active_kind is not None, f"unexpected artifact frame end for {kind!r}")
+            check(kind == active_kind, f"mismatched artifact frame end {kind!r} (expected {active_kind!r})")
+            b64_text = "".join(payload_lines)
+            try:
+                decoded = base64.b64decode(b64_text.encode("ascii"), validate=True)
+            except (ValueError, UnicodeEncodeError) as exc:
+                raise VerificationError(f"invalid base64 payload in artifact frame {kind!r}: {exc}") from exc
+            artifacts[kind] = decoded
+            active_kind = None
+            payload_lines = []
+            continue
+        if begin_prefix in line or end_prefix in line:
+            raise VerificationError(f"malformed artifact frame marker in remote output: {line!r}")
+        if active_kind is not None:
+            payload_lines.append(line)
+        else:
+            kept_lines.append(raw_line)
+
+    check(active_kind is None, f"unterminated artifact frame for {active_kind!r}")
+    return "".join(kept_lines), artifacts
 
 
 def remote_report(returncode: int, stdout: str) -> dict[str, Any]:
@@ -5693,133 +4607,199 @@ def remote_report(returncode: int, stdout: str) -> dict[str, Any]:
         raise VerificationError(f"remote {GATE} produced no JSON report (rc={returncode})") from exc
     check(isinstance(report, dict) and "status" in report, f"remote {GATE} report is malformed")
     if (returncode == 0) != (report["status"] == "PASS"):
-        report["failures"] = [f"remote exit status {returncode} contradicts reported status {report['status']!r}", *(report.get("failures") or [])]
+        report["failures"] = [
+            f"remote exit status {returncode} contradicts reported status {report['status']!r}",
+            *(report.get("failures") or []),
+        ]
         report["status"] = "FAIL"
     return report
 
 
-def run_remote(args: argparse.Namespace) -> dict[str, Any]:
+def run_remote(args: argparse.Namespace, stage_base: str = DEFAULT_SSH_STAGE_BASE) -> dict[str, Any]:
     ssh_host = cds.validate_ssh_host(args.ssh_host)
     bin_dir = pathlib.Path(args.bin_dir).resolve()
     for b in cds.REQUIRED_BINS:
         check((bin_dir / b).is_file(), f"missing local binary {bin_dir / b}")
+    clean_base = _validate_stage_base(stage_base)
     ssh_cmd = cds.build_ssh_base_cmd(ssh_host, args.ssh_config)
-    stage_parent = _validate_stage_parent(args.work_dir if args.work_dir_explicit else DEFAULT_SSH_STAGE_PARENT)
-    stage_name = make_stage_name()
-    stage_token = make_stage_token()
-    expected_stage_dir = validate_run_dir_under_base(f"{stage_parent}/{stage_name}", stage_parent)
-    staging_attempted = False
-    remote_sudo_attempted = False
-    stage_info: dict[str, Any] | None = None
-    report: dict[str, Any] | None = None
-    cleanup_failures: list[str] = []
-    cleanup_record: dict[str, Any] | None = None
-    run_exc: VerificationError | None = None
-
-    def ssh_run(remote_cmd: str, data: bytes | None = None, must: bool = True) -> subprocess.CompletedProcess[bytes]:
-        try:
-            proc = subprocess.run([*ssh_cmd, remote_cmd], input=data, capture_output=True, check=False)
-        except OSError as exc:
-            if must:
-                raise VerificationError(f"failed to invoke ssh: {exc}") from exc
-            return subprocess.CompletedProcess([*ssh_cmd, remote_cmd], 1, b"", f"failed to invoke ssh: {exc}\n".encode("utf-8"))
-        if must and proc.returncode != 0:
-            raise VerificationError(f"remote command failed (rc={proc.returncode}): {remote_cmd}\n{proc.stderr.decode('utf-8', 'replace')[-2000:]}")
-        return proc
+    run_name = make_run_name()
+    nonce = make_artifact_nonce()
+    remote_cmd = remote_run_script(
+        args,
+        stage_base=clean_base,
+        run_name=run_name,
+        artifact_nonce=nonce,
+    )
+    log(f"streaming binaries, chart and harness onto {ssh_host}:{clean_base}/{run_name} (single root 0700 SSH session)")
 
     try:
-        stage_script = remote_stage_script(
-            stage_parent,
-            stage_name=stage_name,
-            stage_token=stage_token,
-            work_dir_explicit=args.work_dir_explicit,
+        proc = subprocess.Popen(
+            [*ssh_cmd, remote_cmd],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        staging_attempted = True
-        out = ssh_run(stage_script).stdout.decode("utf-8", "replace")
-        stage_info = parse_stage_output(out, stage_parent, expected_stage_dir=expected_stage_dir)
-        stage_dir = stage_info["stage_dir"]
-        log(f"staging binaries, chart and harness onto {ssh_host}:{stage_dir} (exclusive 0700)")
-        extract_cmd = remote_extract_script(
-            stage_parent,
-            stage_name,
-            stage_token,
-            expected_parent_id=stage_info["parent_id"],
-            expected_stage_id=stage_info["stage_id"],
-        )
-        ssh_run(extract_cmd, data=build_stage_tar(bin_dir))
-        log(f"executing {GATE} on {ssh_host}")
-        remote_sudo_attempted = True
-        exec_cmd = remote_exec_script(
-            args,
-            stage_parent,
-            stage_name,
-            stage_token,
-            expected_parent_id=stage_info["parent_id"],
-            expected_stage_id=stage_info["stage_id"],
-        )
-        run_proc = subprocess.run(
-            [*ssh_cmd, exec_cmd],
-            stdout=subprocess.PIPE, stderr=sys.stderr, text=True, check=False,
-        )  # fmt: skip
-        report = remote_report(run_proc.returncode, run_proc.stdout)
-    except VerificationError as exc:
-        run_exc = exc
-    finally:
-        # Single-level FD-pinned cleanup: removes ONLY this invocation's
-        # marker-verified `stage_name` inside `stage_parent` (never any parent).
-        if not args.keep_workdir and staging_attempted:
-            expected_parent_id = stage_info["parent_id"] if stage_info is not None else None
-            expected_stage_id = stage_info["stage_id"] if stage_info is not None else None
-            stage_dir = stage_info["stage_dir"] if stage_info is not None else expected_stage_dir
-            use_sudo = bool(stage_info is not None and remote_sudo_attempted)
-            cleanup_cmd = remote_cleanup_script(
-                stage_parent,
-                stage_name,
-                stage_token,
-                expected_parent_id=expected_parent_id,
-                expected_stage_id=expected_stage_id,
-                use_sudo=use_sudo,
-            )
-            cproc = ssh_run(cleanup_cmd, must=False)
-            if cproc.returncode != 0:
-                detail = (cproc.stderr or cproc.stdout).decode("utf-8", "replace").strip() or f"cleanup exited rc={cproc.returncode}"
-                undo = [remote_cleanup_undo_command(ssh_cmd, cleanup_cmd)]
-                cleanup_record = {
-                    "ok": False,
-                    "host": ssh_host,
-                    "stage_dir": stage_dir,
-                    "stage_id": expected_stage_id,
-                    "stage_token": stage_token,
-                    "parent_dir": stage_parent,
-                    "parent_id": expected_parent_id,
-                    "error": detail,
-                    "undo": undo,
-                }
-                cleanup_record["recovery_note"] = write_remote_recovery_note(cleanup_record)
-                msg = f"remote staging cleanup failed on {ssh_host}: {detail} (recovery note: {cleanup_record['recovery_note']})"
-                cleanup_failures.append(msg)
-                log(f"TEARDOWN FAILED: {msg}")
-            else:
-                cleanup_record = {
-                    "ok": True,
-                    "stage_dir": stage_dir,
-                    "stage_id": expected_stage_id,
-                    "stage_token": stage_token,
-                    "parent_dir": stage_parent,
-                    "parent_id": expected_parent_id,
-                }
-    if run_exc is not None:
-        if cleanup_failures:
-            raise VerificationError(f"{run_exc}; {'; '.join(cleanup_failures)}") from run_exc
-        raise run_exc
-    if report is None:
-        raise VerificationError("remote run produced no report")
-    if cleanup_record is not None:
-        report.setdefault("teardown", {})["remote_staging_cleanup"] = cleanup_record
-    if cleanup_failures:
+    except OSError as exc:
+        raise VerificationError(f"failed to invoke ssh: {exc}") from exc
+
+    stdin_pipe_err: OSError | None = None
+    stdin_fatal_exc: BaseException | None = None
+    stderr_tail = bytearray()
+    stdout_chunks: list[bytes] = []
+
+    def pump_stdin() -> None:
+        nonlocal stdin_pipe_err, stdin_fatal_exc
+        stream = proc.stdin
+        if stream is None:
+            return
+        try:
+            stream_stage_tar(stream, bin_dir)
+        except (BrokenPipeError, OSError) as exc:
+            stdin_pipe_err = exc
+        except BaseException as exc:
+            stdin_fatal_exc = exc
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def drain_stderr() -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                stderr_tail.extend(chunk)
+                if len(stderr_tail) > 16384:
+                    del stderr_tail[:-16384]
+                out = sys.stderr
+                if out is not None:
+                    try:
+                        out.write(chunk.decode("utf-8", "replace"))
+                        out.flush()
+                    except (OSError, ValueError, AttributeError):
+                        pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    writer = threading.Thread(target=pump_stdin, name="rk-ssh-tar-writer", daemon=True)
+    err_reader = threading.Thread(target=drain_stderr, name="rk-ssh-stderr-reader", daemon=True)
+    writer.start()
+    err_reader.start()
+
+    try:
+        if proc.stdout is not None:
+            try:
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    stdout_chunks.append(chunk)
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+        rc = proc.wait()
+    except BaseException:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        writer.join(timeout=2.0)
+        err_reader.join(timeout=2.0)
+        raise
+    else:
+        writer.join()
+        err_reader.join()
+
+    if stdin_fatal_exc is not None:
+        if isinstance(stdin_fatal_exc, VerificationError):
+            raise stdin_fatal_exc
+        raise VerificationError(f"failed streaming stage archive to {ssh_host}: {stdin_fatal_exc}") from stdin_fatal_exc
+
+    stdout_text = b"".join(stdout_chunks).decode("utf-8", "replace")
+    stderr_text = bytes(stderr_tail).decode("utf-8", "replace").strip()
+    _, artifacts = extract_framed_artifacts(stdout_text, nonce)
+
+    if "meta" not in artifacts:
+        detail = f"\n{stderr_text[-2000:]}" if stderr_text else ""
+        raise VerificationError(f"remote {GATE} failed before completion on {ssh_host} (rc={rc}){detail}")
+
+    try:
+        meta = json.loads(artifacts["meta"].decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise VerificationError(f"remote {GATE} returned malformed metadata frame: {exc}") from exc
+    check(
+        isinstance(meta, dict)
+        and isinstance(meta.get("child_rc"), int)
+        and not isinstance(meta.get("child_rc"), bool)
+        and isinstance(meta.get("cleanup_ok"), bool),
+        f"remote {GATE} metadata frame missing required fields",
+    )
+
+    child_rc = int(meta["child_rc"])
+    cleanup_ok = bool(meta["cleanup_ok"])
+    cleanup_error = meta.get("cleanup_error")
+    cleanup_record: dict[str, Any] = {
+        "ok": cleanup_ok,
+        "host": ssh_host,
+        "stage_dir": meta.get("stage_path") or f"{clean_base}/{run_name}",
+    }
+    if cleanup_error:
+        cleanup_record["error"] = str(cleanup_error)
+
+    if "report" not in artifacts:
+        detail = f"\n{stderr_text[-2000:]}" if stderr_text else ""
+        extra = f"; remote staging cleanup failed: {cleanup_error}" if not cleanup_ok else ""
+        raise VerificationError(f"remote {GATE} produced no JSON report (rc={child_rc}){extra}{detail}")
+
+    if stdin_pipe_err is not None and rc == 0:
+        raise VerificationError(f"stage tar stream write failed despite exit 0: {stdin_pipe_err}") from stdin_pipe_err
+
+    report = remote_report(child_rc, artifacts["report"].decode("utf-8", "replace"))
+    report.setdefault("teardown", {})["remote_staging_cleanup"] = cleanup_record
+
+    extra_failures: list[str] = []
+    if not cleanup_ok:
+        msg = f"remote staging cleanup failed on {ssh_host}: {cleanup_error or 'unknown error'}"
+        extra_failures.append(msg)
+        log(f"TEARDOWN FAILED: {msg}")
+    elif rc != child_rc:
+        extra_failures.append(f"remote SSH exit status {rc} contradicts child exit status {child_rc}")
+
+    if args.evidence_out:
+        if "evidence" in artifacts:
+            pathlib.Path(args.evidence_out).write_bytes(artifacts["evidence"])
+        elif child_rc == 0:
+            extra_failures.append("remote run did not return requested --evidence-out artifact")
+    else:
+        check("evidence" not in artifacts, "remote run returned unexpected evidence artifact")
+
+    if extra_failures:
         report["status"] = "FAIL"
-        report["failures"] = [*cleanup_failures, *(report.get("failures") or [])]
+        report["failures"] = [*extra_failures, *(report.get("failures") or [])]
+
+    if args.report_out:
+        pathlib.Path(args.report_out).write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
+
     return report
+
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -5845,7 +4825,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--helm", default=",".join(HELM_SLOTS), help="Comma separated Helm majors to run (a PASS needs all pinned ones)")
     p.add_argument("--keep-workdir", action="store_true", help="Preserve the work directory after exit")
     p.add_argument("--report-out", default="", help="Optional path to write the JSON report")
-    p.add_argument("--evidence-out", default="", help="Optional path for the full recorded evidence (local runs)")
+    p.add_argument("--evidence-out", default="", help="Optional path for the full recorded evidence")
     args = p.parse_args(argv)
     args.work_dir_explicit = args.work_dir is not None
     if args.work_dir is None:
