@@ -7497,6 +7497,9 @@ async fn verify_p1_json_patch_root(addr: SocketAddr, ca_pem: &str, auth: Option<
     )
     .await;
     assert_eq!(status, 201, "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let orig_uid = created["metadata"]["uid"].as_str().unwrap().to_owned();
+    assert!(!orig_uid.is_empty(), "{body}");
 
     let (status, body) = raw_https_method_body(
         addr,
@@ -7512,6 +7515,42 @@ async fn verify_p1_json_patch_root(addr: SocketAddr, ca_pem: &str, auth: Option<
     let patch_err: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(patch_err["reason"], "Invalid", "{body}");
 
+    // Root replace with invalid kind -> 422 Invalid; stored ConfigMap untouched.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/json-patch+json",
+        r#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"NoSuchKind","metadata":{"name":"jp-root"}}}]"#,
+    )
+    .await;
+    assert_eq!(
+        status, 422,
+        "P1 bad kind expected 422, got {status}: {body}"
+    );
+    let patch_err: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patch_err["reason"], "Invalid", "{body}");
+
+    // Root replace with JSON array `[]` -> 422 Invalid; stored ConfigMap untouched.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/json-patch+json",
+        r#"[{"op":"replace","path":"","value":[]}]"#,
+    )
+    .await;
+    assert_eq!(
+        status, 422,
+        "P1 array replace expected 422, got {status}: {body}"
+    );
+    let patch_err: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patch_err["reason"], "Invalid", "{body}");
+
     let (status, body) = raw_https_get(
         addr,
         "/api/v1/namespaces/default/configmaps/jp-root",
@@ -7523,6 +7562,26 @@ async fn verify_p1_json_patch_root(addr: SocketAddr, ca_pem: &str, auth: Option<
     let cm: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(cm["data"]["a"], "1", "P1 object must remain intact: {body}");
     assert!(cm["data"].get("b").is_none(), "{body}");
+
+    // Valid root replace with matching GVK -> 200 OK retaining original metadata.uid.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/json-patch+json",
+        r#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp-root"},"data":{"k":"v2"}}}]"#,
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "P1 valid root replace expected 200, got {status}: {body}"
+    );
+    let replaced: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(replaced["data"]["k"], "v2", "{body}");
+    assert!(replaced["data"].get("a").is_none(), "{body}");
+    assert_eq!(replaced["metadata"]["uid"], orig_uid, "{body}");
 }
 
 async fn verify_a4_limitrange_defaults(addr: SocketAddr, ca_pem: &str, auth: Option<(&str, &str)>) {

@@ -367,6 +367,61 @@ fn check_type_meta(tm: &TypeMeta, def: &ResourceDef) -> ApiResult<()> {
     Ok(())
 }
 
+/// `errors.NewInvalid(schema.GroupKind{}, "", field.ErrorList{field.Invalid("patch", raw, detail)})`
+/// (upstream `jsonPatcher.applyPatchToCurrentObject` in `patch.go:349`).
+#[cold]
+#[inline(never)]
+fn patch_decode_invalid(raw: &[u8], detail: impl Into<String>) -> ApiError {
+    let mut errs = ErrorList::new();
+    errs.push(FieldError::invalid(
+        &FieldPath::new("patch"),
+        String::from_utf8_lossy(raw).into_owned(),
+        detail,
+    ));
+    ApiError::invalid("", "", "", &errs)
+}
+
+/// Decodes the JSON document produced by applying a JSON / merge / strategic
+/// merge patch, validates any non-empty `apiVersion` / `kind` against the
+/// target GVK, and maps patched-object decode failures to `422 Invalid`
+/// (upstream `patch.go:349`).
+pub(crate) fn decode_patched_typed<M: Message>(
+    raw: &[u8],
+    opts: &DecodeOptions,
+    warnings: &mut Vec<String>,
+    type_meta: impl FnOnce(&mut M) -> &TypeMeta,
+    expected_api_version: &str,
+    expected_kind: &str,
+) -> ApiResult<M> {
+    let mut obj: M = rk_wire::decode_json(raw, opts, warnings).map_err(|e| {
+        if e.kind() == rk_wire::WireErrorKind::TooLarge {
+            ApiError::wire(&e)
+        } else {
+            patch_decode_invalid(raw, e.detail())
+        }
+    })?;
+    let tm = type_meta(&mut obj);
+    if !tm.api_version.is_empty() && tm.api_version != expected_api_version {
+        return Err(patch_decode_invalid(
+            raw,
+            format!(
+                "the API version in the data ({}) does not match the expected API version ({expected_api_version})",
+                tm.api_version
+            ),
+        ));
+    }
+    if !tm.kind.is_empty() && tm.kind != expected_kind {
+        return Err(patch_decode_invalid(
+            raw,
+            format!(
+                "the kind in the data ({}) does not match the expected kind ({expected_kind})",
+                tm.kind
+            ),
+        ));
+    }
+    Ok(obj)
+}
+
 fn query_verbose(target: &str) -> bool {
     target.split_once('?').is_some_and(|(_, q)| {
         q.split('&')
@@ -1434,8 +1489,14 @@ where
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (raw, mut warnings) =
                 patch::apply::<rk_api_autoscaling::Scale>(kind, &cur_json, c.req.body, fv)?;
-            let mut scale: rk_api_autoscaling::Scale =
-                rk_wire::decode_json(&raw, &opts, &mut warnings).map_err(|e| ApiError::wire(&e))?;
+            let mut scale: rk_api_autoscaling::Scale = decode_patched_typed(
+                &raw,
+                &opts,
+                &mut warnings,
+                |s: &mut rk_api_autoscaling::Scale| &s.type_meta,
+                "autoscaling/v1",
+                "Scale",
+            )?;
             let patched_rv = scale.metadata.resource_version.as_str();
             if !patched_rv.is_empty() {
                 check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
@@ -1708,8 +1769,14 @@ where
             let read_rev = entry.mod_rev;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (raw, mut warnings) = patch::apply::<K>(kind, &cur_json, c.req.body, fv)?;
-            let mut new: K =
-                rk_wire::decode_json(&raw, &opts, &mut warnings).map_err(|e| ApiError::wire(&e))?;
+            let mut new: K = decode_patched_typed(
+                &raw,
+                &opts,
+                &mut warnings,
+                |o: &mut K| &*o.type_meta_mut(),
+                K::DEF.api_version(),
+                K::DEF.kind,
+            )?;
             new.apply_defaults();
             mark_managed_fields_reset(&mut new, &raw);
             let patched_rv = new.meta().resource_version.as_str();

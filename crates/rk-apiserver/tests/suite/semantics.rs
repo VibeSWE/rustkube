@@ -523,6 +523,79 @@ fn status_scale_and_patch() {
 }
 
 #[test]
+fn json_patch_root_replace_validates_type_meta_and_decode_as_422() {
+    let a = api();
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "jp"}, "data": {"k": "v1"}}),
+    );
+    assert_eq!(c, 201, "{created}");
+    let orig_uid = created["metadata"]["uid"].as_str().unwrap().to_owned();
+    assert!(!orig_uid.is_empty());
+
+    let path = format!("{CMS}/jp");
+    let json_patch = |body: &[u8]| {
+        json_of(call_raw(
+            &a,
+            Method::Patch,
+            &path,
+            body,
+            "application/json-patch+json",
+            "application/json",
+        ))
+    };
+
+    // Root replace with mismatched kind -> 422 Invalid; stored data untouched.
+    let (c, err) = json_patch(
+        br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"NoSuchKind","metadata":{"name":"jp"}}}]"#,
+    );
+    assert_eq!(c, 422, "{err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+    let (c, cur) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(c, 200);
+    assert_eq!(cur["data"]["k"], "v1", "{cur}");
+
+    // Root replace with mismatched apiVersion -> 422 Invalid; stored data untouched.
+    let (c, err) = json_patch(
+        br#"[{"op":"replace","path":"","value":{"apiVersion":"apps/v1","kind":"ConfigMap","metadata":{"name":"jp"}}}]"#,
+    );
+    assert_eq!(c, 422, "{err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+
+    // Root replace with JSON array `[]` -> 422 Invalid (not 400); stored data untouched.
+    let (c, err) = json_patch(br#"[{"op":"replace","path":"","value":[]}]"#);
+    assert_eq!(c, 422, "{err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+    let (c, cur) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(c, 200);
+    assert_eq!(cur["data"]["k"], "v1", "{cur}");
+
+    // Patched field with wrong JSON type -> 422 Invalid (matching upstream patch.go:349).
+    let (c, err) = json_patch(br#"[{"op":"replace","path":"/data","value":123}]"#);
+    assert_eq!(c, 422, "{err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+
+    // Malformed patch syntax itself stays 400 BadRequest.
+    let (c, err) = json_patch(b"{bad");
+    assert_eq!(c, 400, "{err}");
+    assert_eq!(err["reason"], "BadRequest", "{err}");
+
+    // Valid root replace with matching GVK -> 200 OK, retains original metadata.uid.
+    let (c, replaced) = json_patch(
+        br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"jp"},"data":{"k":"v2"}}}]"#,
+    );
+    assert_eq!(c, 200, "{replaced}");
+    assert_eq!(replaced["data"]["k"], "v2", "{replaced}");
+    assert_eq!(replaced["metadata"]["uid"], orig_uid, "{replaced}");
+    let (c, cur) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(c, 200);
+    assert_eq!(cur["data"]["k"], "v2", "{cur}");
+    assert_eq!(cur["metadata"]["uid"], orig_uid, "{cur}");
+}
+
+#[test]
 fn negotiation_tables_partials_and_protobuf() {
     let a = api();
     assert_eq!(req(&a, Method::Post, CMS, cm("a", "fe")).0, 201);

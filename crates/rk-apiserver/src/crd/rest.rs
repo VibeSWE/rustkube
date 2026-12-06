@@ -1953,9 +1953,14 @@ where
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (patched, warnings) = patch::apply::<Scale>(kind, &cur_json, c.req.body, fv)?;
             let mut ignored = Vec::new();
-            let mut scale: Scale =
-                rk_wire::decode_json(&patched, &rk_wire::DecodeOptions::default(), &mut ignored)
-                    .map_err(|e| ApiError::wire(&e))?;
+            let mut scale: Scale = crate::rest::decode_patched_typed(
+                &patched,
+                &rk_wire::DecodeOptions::default(),
+                &mut ignored,
+                |s: &mut Scale| &s.type_meta,
+                "autoscaling/v1",
+                "Scale",
+            )?;
             if !pinned {
                 scale.metadata.resource_version.clear();
             }
