@@ -1,0 +1,49 @@
+[package]
+name = "rk-shadow-mirror"
+description = "Phase-2 one-way K3s-to-RustKube shadow mirror (strictly read-only source, phased CRD/Namespace/GVR sync, live watch + 410 Gone orphan pruning, equality verifier)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rk_shadow_mirror"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rk-shadow-mirror"
+path = "src/main.rs"
+
+[dependencies]
+bytes = { workspace = true }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
+rk-api-apiextensions = { workspace = true }
+rk-api-meta = { workspace = true }
+rk-client-api = { workspace = true }
+rk-client-remote = { workspace = true }
+rk-crd = { workspace = true }
+rk-informer = { workspace = true }
+rk-metrics = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+http-body = "1"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
+rk-admission = { workspace = true }
+rk-api-core = { workspace = true }
+rk-apiserver = { workspace = true }
+rk-mvcc-cacher = { workspace = true }
+rk-store-api = { workspace = true }
+rk-wire = { workspace = true }
+tempfile = "3.27"
+tokio = { workspace = true, features = ["fs", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

@@ -2220,6 +2220,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-shadow-mirror"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rk-admission",
+ "rk-api-apiextensions",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-apiserver",
+ "rk-client-api",
+ "rk-client-remote",
+ "rk-crd",
+ "rk-informer",
+ "rk-metrics",
+ "rk-mvcc-cacher",
+ "rk-store-api",
+ "rk-wire",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "rk-ssa"
 version = "0.0.1"
 dependencies = [

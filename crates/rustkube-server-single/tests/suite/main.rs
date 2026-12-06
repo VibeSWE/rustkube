@@ -2230,6 +2230,402 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
     handle.shutdown().await.unwrap();
 }
 
+/// `--service-cidr` selects the range the API server's ClusterIP allocator
+/// serves: `default/kubernetes` takes its first host, auto-allocation and
+/// explicit ClusterIPs follow the configured range, and an address of the
+/// default `10.96.0.0/12` range is rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_cidr_flag_configures_the_cluster_ip_allocator() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.service_cidr = "10.43.0.0/16".parse().unwrap();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let default_ns = || NamespaceScope::Namespaced("default".to_owned());
+
+    let kubernetes = remote
+        .get_typed::<SvcObj>(&ctx, default_ns(), "kubernetes", &GetOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(kubernetes.0.spec.cluster_ip, "10.43.0.1");
+
+    let svc = |name: &str, ip: &str| {
+        let mut s = kubernetes.clone();
+        s.0.metadata = ObjectMeta {
+            name: name.to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        };
+        s.0.spec.cluster_ip = ip.to_owned();
+        s.0.spec.cluster_ips = if ip.is_empty() {
+            Vec::new()
+        } else {
+            vec![ip.to_owned()]
+        };
+        s
+    };
+    let dns = remote
+        .create_typed(&ctx, &svc("dns", "10.43.0.10"), &CreateOptions::default())
+        .await
+        .expect("an explicit ClusterIP of the configured range is accepted");
+    assert_eq!(dns.0.spec.cluster_ip, "10.43.0.10");
+    let auto = remote
+        .create_typed(&ctx, &svc("auto", ""), &CreateOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        auto.0.spec.cluster_ip.starts_with("10.43."),
+        "auto-allocated from the configured range: {}",
+        auto.0.spec.cluster_ip
+    );
+    let err = remote
+        .create_typed(&ctx, &svc("other", "10.96.0.10"), &CreateOptions::default())
+        .await
+        .expect_err("an address of the default range is outside the configured one");
+    assert!(err.is_invalid(), "{err}");
+    assert!(
+        err.to_string()
+            .contains("The range of valid IPs is 10.43.0.0/16"),
+        "{err}"
+    );
+    handle.shutdown().await.unwrap();
+}
+
+/// The `--service-cidr` ARGUMENT of the shipped entry point reaches the
+/// ClusterIP allocator (shadow-mirror R18 P1-15): a `rustkube-server-single`
+/// SUBPROCESS started with `--service-cidr 10.43.0.0/16` allocates and
+/// accepts addresses of that range only. (The in-process test above assigns
+/// `ServerConfig::service_cidr` directly and would stay green without the
+/// argument-parser arm.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_cidr_argument_of_the_server_binary_configures_the_allocator() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Command, Stdio};
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl ChildGuard {
+        fn kill_and_reap(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                drop(child.kill());
+                drop(child.wait());
+            }
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            self.kill_and_reap();
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+        .args([
+            "server",
+            "--single-node",
+            "--fake-runtime",
+            "--ephemeral",
+            "--no-metrics",
+            "--bind-addr=127.0.0.1:0",
+            "--service-cidr",
+            "10.43.0.0/16",
+        ])
+        .arg(format!("--data-dir={}", dir.path().join("data").display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut guard = ChildGuard(Some(child));
+    let ready = match tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || {
+            let mut out = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if out.read_line(&mut line).unwrap() == 0 {
+                    return None;
+                }
+                if line.contains("kubeconfig=") {
+                    return Some(line);
+                }
+            }
+        }),
+    )
+    .await
+    {
+        Ok(joined) => joined.unwrap(),
+        Err(_elapsed) => {
+            guard.kill_and_reap();
+            panic!("rustkube-server-single did not print readiness line within 30s");
+        }
+    };
+    let Some(ready) = ready else {
+        let mut child = guard.0.take().unwrap();
+        child.kill().ok();
+        panic!(
+            "server exited before it was ready: {:?}",
+            child.wait_with_output()
+        );
+    };
+    let kubeconfig = ready
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("kubeconfig="))
+        .unwrap_or_else(|| panic!("kubeconfig= missing in {ready:?}"))
+        .to_owned();
+    let remote = RemoteClient::from_kubeconfig_file(&kubeconfig).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let default_ns = || NamespaceScope::Namespaced("default".to_owned());
+
+    let kubernetes = remote
+        .get_typed::<SvcObj>(&ctx, default_ns(), "kubernetes", &GetOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(kubernetes.0.spec.cluster_ip, "10.43.0.1");
+    let svc = |name: &str, ip: &str| {
+        let mut s = kubernetes.clone();
+        s.0.metadata = ObjectMeta {
+            name: name.to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        };
+        s.0.spec.cluster_ip = ip.to_owned();
+        s.0.spec.cluster_ips = if ip.is_empty() {
+            Vec::new()
+        } else {
+            vec![ip.to_owned()]
+        };
+        s
+    };
+    let auto = remote
+        .create_typed(&ctx, &svc("auto", ""), &CreateOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        auto.0.spec.cluster_ip.starts_with("10.43."),
+        "auto-allocated from the --service-cidr range: {}",
+        auto.0.spec.cluster_ip
+    );
+    let explicit = remote
+        .create_typed(&ctx, &svc("dns", "10.43.0.10"), &CreateOptions::default())
+        .await
+        .expect("an explicit ClusterIP of the --service-cidr range is accepted");
+    assert_eq!(explicit.0.spec.cluster_ip, "10.43.0.10");
+    let err = remote
+        .create_typed(&ctx, &svc("other", "10.96.0.10"), &CreateOptions::default())
+        .await
+        .expect_err("an address of the default range is outside --service-cidr");
+    assert!(err.is_invalid(), "{err}");
+    assert!(
+        err.to_string()
+            .contains("The range of valid IPs is 10.43.0.0/16"),
+        "{err}"
+    );
+    guard.kill_and_reap();
+}
+
+/// A restart with a `--service-cidr` that no longer contains a persisted
+/// Service ClusterIP is refused, naming the Service and the range — also
+/// when the narrower range keeps the same first host, so the
+/// `default/kubernetes` check alone would pass (shadow-mirror R18 P1-8).
+/// The previous range still starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persisted_service_outside_a_narrowed_service_cidr_refuses_startup() {
+    let dir = TempDir::new().unwrap();
+    let durable = |cidr: &str| {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg.service_cidr = cidr.parse().unwrap();
+        cfg
+    };
+    let ctx = RequestContext::new(Identity::default());
+    let default_ns = || NamespaceScope::Namespaced("default".to_owned());
+
+    let handle = SingleNodeServer::start(durable("10.96.0.0/12"))
+        .await
+        .unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let mut wide = remote
+        .get_typed::<SvcObj>(&ctx, default_ns(), "kubernetes", &GetOptions::default())
+        .await
+        .unwrap();
+    wide.0.metadata = ObjectMeta {
+        name: "wide".to_owned(),
+        namespace: "default".to_owned(),
+        ..ObjectMeta::default()
+    };
+    wide.0.spec.cluster_ip = "10.100.0.10".to_owned();
+    wide.0.spec.cluster_ips = vec!["10.100.0.10".to_owned()];
+    let _created = remote
+        .create_typed(&ctx, &wide, &CreateOptions::default())
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+
+    // Same first host (10.96.0.1): only the new check can refuse it.
+    let Err(err) = SingleNodeServer::start(durable("10.96.0.0/16")).await else {
+        panic!("a range that excludes a persisted ClusterIP must refuse startup");
+    };
+    let text = err.to_string();
+    assert!(
+        text.contains("default/wide")
+            && text.contains("10.100.0.10")
+            && text.contains("outside --service-cidr 10.96.0.0/16"),
+        "{text}"
+    );
+
+    let handle = SingleNodeServer::start(durable("10.96.0.0/12"))
+        .await
+        .unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let kept = remote
+        .get_typed::<SvcObj>(&ctx, default_ns(), "wide", &GetOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(kept.0.spec.cluster_ip, "10.100.0.10");
+
+    // R19 P2-1: remove `wide` and create a Service at `10.96.255.255`, which is
+    // a valid host in `10.96.0.0/12` but becomes the broadcast address of the
+    // narrowed `10.96.0.0/16`. Restart under `/16` MUST refuse it, while `/12`
+    // recovers cleanly.
+    remote
+        .delete_typed::<SvcObj>(&ctx, default_ns(), "wide", &DeleteOptions::default())
+        .await
+        .unwrap();
+    let mut bcast = kept;
+    bcast.0.metadata = ObjectMeta {
+        name: "bcast".to_owned(),
+        namespace: "default".to_owned(),
+        ..ObjectMeta::default()
+    };
+    bcast.0.spec.cluster_ip = "10.96.255.255".to_owned();
+    bcast.0.spec.cluster_ips = vec!["10.96.255.255".to_owned()];
+    let _created = remote
+        .create_typed(&ctx, &bcast, &CreateOptions::default())
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+
+    let Err(err) = SingleNodeServer::start(durable("10.96.0.0/16")).await else {
+        panic!("a host that becomes the narrowed CIDR's broadcast address must refuse startup");
+    };
+    let text = err.to_string();
+    assert!(
+        text.contains("default/bcast")
+            && text.contains("10.96.255.255")
+            && text.contains("outside --service-cidr 10.96.0.0/16"),
+        "{text}"
+    );
+
+    let handle = SingleNodeServer::start(durable("10.96.0.0/12"))
+        .await
+        .unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let kept_bcast = remote
+        .get_typed::<SvcObj>(&ctx, default_ns(), "bcast", &GetOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(kept_bcast.0.spec.cluster_ip, "10.96.255.255");
+    handle.shutdown().await.unwrap();
+}
+
+/// A restart that replaces or removes the secondary IPv6 `--service-cidr`
+/// while a persisted dual-stack (`RequireDualStack`) Service holds an IPv6
+/// ClusterIP is refused on startup, while restoring the original IPv6 range
+/// starts cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persisted_dual_stack_ipv6_service_outside_or_missing_secondary_cidr_refuses_startup() {
+    use rk_api_core::{ServicePort, ServiceSpec};
+    use rk_api_meta::IntOrString;
+
+    let dir = TempDir::new().unwrap();
+    let durable = |v6: Option<&str>| {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg.service_cidr = "10.96.0.0/12".parse().unwrap();
+        cfg.secondary_service_cidr = v6.map(|c| c.parse().unwrap());
+        cfg
+    };
+    let ctx = RequestContext::new(Identity::default());
+    let default_ns = || NamespaceScope::Namespaced("default".to_owned());
+
+    let handle = SingleNodeServer::start(durable(Some("fd00:10:100::/112")))
+        .await
+        .unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let dual = SvcObj(Service {
+        type_meta: Service::type_meta(),
+        metadata: ObjectMeta {
+            name: "dual".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            ip_family_policy: Some("RequireDualStack".to_owned()),
+            ports: vec![ServicePort {
+                port: 80,
+                protocol: "TCP".to_owned(),
+                target_port: IntOrString::from_int(80),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+        ..Service::default()
+    });
+    let created = remote
+        .create_typed(&ctx, &dual, &CreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(created.0.spec.cluster_ips.len(), 2, "{:?}", created.0.spec);
+    let v6_ip = created.0.spec.cluster_ips[1].clone();
+    assert!(
+        v6_ip.starts_with("fd00:10:100::"),
+        "expected allocated IPv6 address in fd00:10:100::/112, got {v6_ip}"
+    );
+    handle.shutdown().await.unwrap();
+
+    // Case 1: same IPv4 CIDR, replaced secondary IPv6 CIDR -> startup refused.
+    let Err(err) = SingleNodeServer::start(durable(Some("fd00:10:200::/112"))).await else {
+        panic!("a replaced secondary IPv6 CIDR must refuse startup for persisted IPv6 ClusterIPs");
+    };
+    let text = err.to_string();
+    assert!(
+        text.contains("default/dual")
+            && text.contains(&v6_ip)
+            && text.contains("outside --service-cidr fd00:10:200::/112"),
+        "{text}"
+    );
+
+    // Case 2: same IPv4 CIDR, removed secondary IPv6 CIDR -> startup refused.
+    let Err(err) = SingleNodeServer::start(durable(None)).await else {
+        panic!(
+            "removing the secondary IPv6 CIDR must refuse startup for persisted IPv6 ClusterIPs"
+        );
+    };
+    let text = err.to_string();
+    assert!(
+        text.contains("default/dual")
+            && text.contains(&v6_ip)
+            && text.contains("no IPv6 Service CIDR is configured"),
+        "{text}"
+    );
+
+    // Restoring the original IPv4 + IPv6 ranges recovers cleanly.
+    let handle = SingleNodeServer::start(durable(Some("fd00:10:100::/112")))
+        .await
+        .unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let kept = remote
+        .get_typed::<SvcObj>(&ctx, default_ns(), "dual", &GetOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(kept.0.spec.cluster_ips, created.0.spec.cluster_ips);
+    handle.shutdown().await.unwrap();
+}
+
 /// [P2-5 / P1-4] `--service-cidr` validates upstream CIDR size rules (`>= 8`
 /// addresses), and persisted `default/kubernetes` Service `clusterIP`, `port`,
 /// `targetPort`, and `protocol` are validated/reconciled on restart.

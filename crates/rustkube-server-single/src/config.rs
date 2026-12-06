@@ -683,6 +683,8 @@ impl ServerConfig {
         // Validate primary/secondary Service ClusterIP CIDRs and NodePort range
         // per upstream `cmd/kube-apiserver/app/options/options.go:123-129`,
         // `validation.go:36-84`, and `pkg/controlplane/apiserver/options/options.go:364-384`.
+        rk_apiserver::alloc::IpCidr::v4(self.service_cidr.addr, self.service_cidr.prefix)
+            .map_err(|e| err_config(format!("--service-cidr: {e}")))?;
         self.service_alloc_config()
             .validate()
             .map_err(|e| err_config(format!("--service-cidr: {e}")))?;
@@ -1039,10 +1041,10 @@ mod tests {
         assert!(c.validate().is_err());
         c.node_name = "n1".into();
         // Upstream accepts arbitrary valid CIDRs with >= 8 addresses (e.g. /16, /28, /29).
-        c.service_cidr = "192.168.0.0/16".parse().unwrap();
-        assert!(c.validate().is_ok());
-        c.service_cidr = "10.100.0.0/28".parse().unwrap();
-        assert!(c.validate().is_ok());
+        for ok in ["192.168.0.0/16", "10.100.0.0/28", "10.43.0.0/16"] {
+            c.service_cidr = ok.parse().unwrap();
+            assert!(c.validate().is_ok(), "{ok}");
+        }
         // Dual-stack v4,v6 is accepted; same-family v4,v4 is rejected.
         c.secondary_service_cidr = Some("fd00:10:100::/112".parse().unwrap());
         assert!(c.validate().is_ok());
@@ -1051,9 +1053,16 @@ mod tests {
         c.secondary_service_cidr = Some("fd00::/48".parse().unwrap());
         assert!(c.validate().is_err());
         c.secondary_service_cidr = None;
-        // Smaller than /29 (< 8 addresses) is rejected per upstream ServiceIPRange.
+        // Smaller than /29 (< 8 addresses) or non-zero host bits are rejected.
         c.service_cidr = "10.100.0.0/30".parse().unwrap();
         assert!(c.validate().is_err());
+        c.service_cidr = "10.43.0.0/31".parse().unwrap();
+        assert!(c.validate().is_err());
+        c.service_cidr = Ipv4Cidr {
+            addr: Ipv4Addr::new(10, 43, 0, 1),
+            prefix: 16,
+        };
+        assert!(c.validate().is_err(), "host bits set");
     }
 
     #[test]

@@ -474,6 +474,17 @@ impl<S: KvStore> ApiPipeline<S> {
         }
     }
 
+    /// Allocates and validates Service ClusterIPs against `cidr` instead of
+    /// [`crate::alloc::DEFAULT_SERVICE_CIDR`] (upstream
+    /// `--service-cluster-ip-range`, single-stack IPv4 shorthand for
+    /// [`Self::with_service_alloc`]).
+    #[must_use]
+    pub fn with_service_cidr(mut self, cidr: crate::alloc::ServiceCidr) -> Self {
+        self.service_alloc.primary_cidr = cidr.to_ip_cidr();
+        self.service_alloc.secondary_cidr = None;
+        self
+    }
+
     /// Serves OpenAPI from an external `openapi.gz` bundle (pruned to the
     /// served catalog).
     #[must_use]

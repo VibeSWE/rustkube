@@ -40,7 +40,7 @@ use crate::tls::{
 };
 use crate::url::{
     build_create_uri, build_delete_collection_uri, build_delete_uri, build_get_uri, build_list_uri,
-    build_patch_uri, build_update_uri, build_watch_uri,
+    build_patch_uri, build_raw_path_uri, build_update_uri, build_watch_uri,
 };
 use crate::watch::RemoteWatch;
 
@@ -243,6 +243,42 @@ impl RemoteClient {
         self.inner.wire_format
     }
 
+    /// Issues a strict HTTP `GET` request against a validated server path such
+    /// as `/api`, `/api/v1`, `/apis`, or `/apis/<group>/<version>`.
+    pub async fn get_path(
+        &self,
+        ctx: &RequestContext,
+        api_path: &str,
+    ) -> Result<(ContentFormat, Bytes), ClientError> {
+        let uri = build_raw_path_uri(&self.inner.base_url, api_path)?;
+        self.send_unary(Method::GET, uri, None, Bytes::new(), ctx)
+            .await
+    }
+
+    /// Lists a collection requesting `PartialObjectMetadataList` (metadata
+    /// only, falling back to full JSON when the server does not negotiate
+    /// metadata-only encoding).
+    pub async fn list_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> Result<ListResult<RawObject>, ClientError> {
+        const METADATA_ACCEPT: &str = "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json;q=0.5";
+        let uri = build_list_uri(&self.inner.base_url, collection, opts)?;
+        let (fmt, bytes) = self
+            .send_unary_with_accept(
+                Method::GET,
+                uri,
+                None,
+                Some(METADATA_ACCEPT),
+                Bytes::new(),
+                ctx,
+            )
+            .await?;
+        decode_list_response(fmt, &bytes)
+    }
+
     /// Returns the active pooled `hyper` client, transparently rebuilding the
     /// TLS connector and connection pool when watched mTLS client certificate
     /// or private key files rotate on disk.
@@ -332,11 +368,13 @@ impl RemoteClient {
         (age < reload_interval).then(|| guard.client.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_request(
         &self,
         method: Method,
         uri: Uri,
         content_type: Option<&'static str>,
+        accept_override: Option<&'static str>,
         body: Bytes,
         ctx: &RequestContext,
         auth_header: Option<HeaderValue>,
@@ -345,9 +383,10 @@ impl RemoteClient {
         let headers = builder
             .headers_mut()
             .ok_or_else(|| ClientError::invalid_argument("failed to construct HTTP headers"))?;
+        let accept = accept_override.unwrap_or_else(|| self.inner.wire_format.accept_header());
         apply_request_headers(
             headers,
-            self.inner.wire_format.accept_header(),
+            accept,
             &self.inner.default_user_agent,
             self.inner.default_impersonate.as_ref(),
             ctx,
@@ -367,6 +406,7 @@ impl RemoteClient {
         method: Method,
         uri: Uri,
         content_type: Option<&'static str>,
+        accept_override: Option<&'static str>,
         body: Bytes,
         ctx: &RequestContext,
         deadline: Instant,
@@ -380,7 +420,15 @@ impl RemoteClient {
                     "request timed out loading bearer token after {total_timeout:?}"
                 ))
             })??;
-        let req = self.build_request(method, uri, content_type, body, ctx, auth_header)?;
+        let req = self.build_request(
+            method,
+            uri,
+            content_type,
+            accept_override,
+            body,
+            ctx,
+            auth_header,
+        )?;
 
         let rem_tls = remaining_budget(deadline, total_timeout, "TLS credential load")?;
         let client = tokio::time::timeout(rem_tls, self.active_http_client())
@@ -411,6 +459,19 @@ impl RemoteClient {
         body: Bytes,
         ctx: &RequestContext,
     ) -> Result<(ContentFormat, Bytes), ClientError> {
+        self.send_unary_with_accept(method, uri, content_type, None, body, ctx)
+            .await
+    }
+
+    async fn send_unary_with_accept(
+        &self,
+        method: Method,
+        uri: Uri,
+        content_type: Option<&'static str>,
+        accept_override: Option<&'static str>,
+        body: Bytes,
+        ctx: &RequestContext,
+    ) -> Result<(ContentFormat, Bytes), ClientError> {
         let total_timeout = ctx.timeout.unwrap_or(self.inner.timeouts.request_timeout);
         let deadline = Instant::now() + total_timeout;
         let (status, headers, incoming) = self
@@ -418,6 +479,7 @@ impl RemoteClient {
                 method,
                 uri,
                 content_type,
+                accept_override,
                 body,
                 ctx,
                 deadline,
@@ -627,6 +689,7 @@ impl RkClient for RemoteClient {
             .send_raw(
                 Method::GET,
                 uri,
+                None,
                 None,
                 Bytes::new(),
                 ctx,

@@ -1378,6 +1378,9 @@ impl BootstrapPhaseAuthorizer {
             | ("discovery.k8s.io", "endpointslices", "", "get" | "update" | "delete") => {
                 attrs.request.namespace == "default" && res.name == "kubernetes"
             }
+            // Read-only: start-up validation of persisted ClusterIPs against
+            // `--service-cidr` (`bootstrap::validate_persisted_service_ips`).
+            ("", "services", "", "list") => res.name.is_empty(),
             ("networking.k8s.io", "servicecidrs", "", "create") => {
                 attrs.request.namespace.is_empty()
                     && (res.name.is_empty() || res.name == "kubernetes")

@@ -375,6 +375,86 @@ impl IpCidr {
     }
 }
 
+/// IPv4 Service ClusterIP CIDR shorthand for single-stack IPv4 callers
+/// (converted to [`IpCidr::V4`] by [`ApiPipeline::with_service_cidr`]).
+///
+/// Always network-aligned with at least two host addresses, so the
+/// allocatable bounds never wrap.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ServiceCidr {
+    base: u32,
+    bits: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<ServiceCidr>() <= 8);
+
+impl ServiceCidr {
+    /// [`DEFAULT_SERVICE_CIDR`].
+    pub const DEFAULT: Self = match Self::new(DEFAULT_SERVICE_CIDR.0, DEFAULT_SERVICE_CIDR.1) {
+        Some(cidr) => cidr,
+        None => panic!("DEFAULT_SERVICE_CIDR is a valid service range"),
+    };
+
+    /// `addr/prefix`, or `None` unless `prefix <= 30` (two hosts besides the
+    /// network and broadcast addresses) and `addr` is the network address.
+    #[must_use]
+    pub const fn new(addr: Ipv4Addr, prefix: u8) -> Option<Self> {
+        if prefix > 30 {
+            return None;
+        }
+        let base = addr.to_bits();
+        let host_mask = if prefix == 0 {
+            u32::MAX
+        } else {
+            (1_u32 << (32 - prefix as u32)) - 1
+        };
+        if base & host_mask != 0 {
+            return None;
+        }
+        Some(Self { base, bits: prefix })
+    }
+
+    /// Converts this IPv4 CIDR into [`IpCidr::V4`].
+    #[must_use]
+    pub const fn to_ip_cidr(self) -> IpCidr {
+        IpCidr::V4 {
+            addr: Ipv4Addr::from_bits(self.base),
+            prefix: self.bits,
+        }
+    }
+
+    /// First and last allocatable address (network and broadcast skipped).
+    #[cfg(test)]
+    fn bounds(self) -> (u32, u32) {
+        let host_mask = if self.bits == 0 {
+            u32::MAX
+        } else {
+            (1_u32 << (32 - u32::from(self.bits))) - 1
+        };
+        (self.base + 1, (self.base | host_mask) - 1)
+    }
+
+    /// `ip` as an allocatable address of this range.
+    #[cfg(test)]
+    fn member(self, ip: &str) -> Option<u32> {
+        let v = u32::from(ip.parse::<Ipv4Addr>().ok()?);
+        let (lo, hi) = self.bounds();
+        (lo..=hi).contains(&v).then_some(v)
+    }
+}
+
+impl Default for ServiceCidr {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl core::fmt::Display for ServiceCidr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}/{}", Ipv4Addr::from(self.base), self.bits)
+    }
+}
+
 impl core::fmt::Display for IpCidr {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -2376,6 +2456,32 @@ mod tests {
             find_free_with_offset(100, 109, 3, &mut rng, |c| used.contains(&c)),
             None
         );
+    }
+
+    #[test]
+    fn configured_service_cidr_bounds_membership_and_allocation() {
+        let k3s = ServiceCidr::new(Ipv4Addr::new(10, 43, 0, 0), 16).unwrap();
+        assert_eq!(k3s.to_string(), "10.43.0.0/16");
+        let (lo, hi) = k3s.bounds();
+        assert_eq!(Ipv4Addr::from(lo), Ipv4Addr::new(10, 43, 0, 1));
+        assert_eq!(Ipv4Addr::from(hi), Ipv4Addr::new(10, 43, 255, 254));
+        assert!(k3s.member("10.43.0.10").is_some());
+        // Network / broadcast addresses and the default range are outside.
+        assert!(k3s.member("10.43.0.0").is_none());
+        assert!(k3s.member("10.43.255.255").is_none());
+        assert!(k3s.member("10.96.0.10").is_none());
+        let mut u = InUse::default();
+        let mut rng = AllocRng::from_seed(42);
+        let ip = u.next_ip_for_cidr(k3s.to_ip_cidr(), &mut rng).unwrap();
+        assert!(k3s.to_ip_cidr().contains_usable(ip));
+        // Not network-aligned, or fewer than two hosts.
+        assert!(ServiceCidr::new(Ipv4Addr::new(10, 43, 0, 1), 16).is_none());
+        assert!(ServiceCidr::new(Ipv4Addr::new(10, 43, 0, 0), 31).is_none());
+        let tiny = ServiceCidr::new(Ipv4Addr::new(10, 43, 0, 0), 30).unwrap();
+        assert_eq!(tiny.bounds().1 - tiny.bounds().0, 1);
+        let all = ServiceCidr::new(Ipv4Addr::UNSPECIFIED, 0).unwrap();
+        assert_eq!(all.bounds(), (1, u32::MAX - 1));
+        assert_eq!(ServiceCidr::default(), ServiceCidr::DEFAULT);
     }
 
     #[test]

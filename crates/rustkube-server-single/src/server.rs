@@ -1602,6 +1602,8 @@ fn parse_bootstrap_tokens(
         .collect()
 }
 
+/// Every pipeline over the shared store allocates Service ClusterIPs from
+/// the SAME `--service-cidr` / `--service-node-port-range` configuration.
 fn new_pipeline(
     store: &RaftStore,
     service_alloc: rk_apiserver::alloc::ServiceAllocConfig,

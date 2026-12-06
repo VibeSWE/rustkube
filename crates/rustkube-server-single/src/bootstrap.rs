@@ -492,6 +492,76 @@ async fn ensure_kubernetes_endpoints<C: RkClient>(
     Ok(())
 }
 
+/// Refuses to start on a `--service-cidr` configuration that does not contain
+/// every persisted Service ClusterIP (both IPv4 and IPv6).
+///
+/// The allocator only hands out (and only accepts) addresses of the active
+/// primary/secondary CIDR(s), so a Service persisted under an earlier range —
+/// e.g. a narrowed IPv4 range, a replaced secondary IPv6 range, or a removed
+/// dual-stack IPv6 family — would stay outside it for ever: unreachable for
+/// the proxy's range-scoped rules and impossible to re-create. The `kubernetes`
+/// Service has its own, stricter check ([`ensure_kubernetes_service`]); this
+/// one covers narrower or changed ranges that keep the same first IPv4 host as
+/// well as dual-stack IPv6 addresses. Headless (`"None"`) and ExternalName
+/// (`""`) Services have no ClusterIP and are skipped.
+const SERVICE_VALIDATE_PAGE_LIMIT: i64 = 500;
+
+async fn validate_persisted_service_ips<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    config: &ServerConfig,
+) -> Result<(), ServerError> {
+    let alloc = config.service_alloc_config();
+    // Page the scan to bound peak startup memory on clusters with many Services (R19 P2-1).
+    let mut continue_token = String::new();
+    loop {
+        let opts = ListOptions {
+            limit: SERVICE_VALIDATE_PAGE_LIMIT,
+            continue_: continue_token,
+            ..ListOptions::default()
+        };
+        let listed = client
+            .list_typed::<ServiceObj>(ctx, NamespaceScope::Cluster, &opts)
+            .await
+            .map_err(|e| err_bootstrap(format!("list persisted Services: {e}")))?;
+        for svc in listed.items {
+            let spec = &svc.0.spec;
+            for ip in core::iter::once(&spec.cluster_ip).chain(spec.cluster_ips.iter()) {
+                if ip.is_empty() || ip == "None" {
+                    continue;
+                }
+                let Ok(addr) = ip.parse::<std::net::IpAddr>() else {
+                    continue;
+                };
+                let family = match addr {
+                    std::net::IpAddr::V4(_) => "IPv4",
+                    std::net::IpAddr::V6(_) => "IPv6",
+                };
+                match alloc.cidr_for_family(family) {
+                    None => {
+                        return Err(err_bootstrap(format!(
+                            "persisted Service {}/{} has {family} clusterIP {addr}, which is outside --service-cidr (no {family} Service CIDR is configured): start the server with a --service-cidr that includes a {family} range containing every persisted Service ClusterIP, or delete the Service before removing that IP family",
+                            svc.0.metadata.namespace, svc.0.metadata.name
+                        )));
+                    }
+                    Some(cidr) if !cidr.contains_usable(addr) => {
+                        return Err(err_bootstrap(format!(
+                            "persisted Service {}/{} has clusterIP {addr}, which is outside --service-cidr {cidr}: the Service range was changed after that address was allocated. Start the server with a --service-cidr that contains every persisted Service ClusterIP (the previous range), or delete the Service before narrowing or changing the range",
+                            svc.0.metadata.namespace, svc.0.metadata.name
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if listed.metadata.continue_.is_empty() {
+            break;
+        }
+        continue_token = listed.metadata.continue_;
+    }
+    Ok(())
+}
+
 fn kubernetes_endpoint_slice(
     endpoint_ip: Option<std::net::Ipv4Addr>,
     apiserver_port: u16,
@@ -1649,6 +1719,9 @@ where
         }
     }
     drain_wave(wave2).await?;
+    // After the `kubernetes` Service check: a `--service-cidr` that no longer
+    // contains a persisted ClusterIP is refused with the Service named.
+    validate_persisted_service_ips(client, &ctx, config).await?;
 
     // Wave 3: ClusterRoleBindings and RoleBindings (on steady-state restart or
     // pre-marker upgrade, reconcile only the `system:node` subject if the binding

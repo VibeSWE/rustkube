@@ -165,6 +165,7 @@ members = [
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
     "crates/rk-csi-local",
+    "crates/rk-shadow-mirror",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
 # (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
@@ -251,6 +252,7 @@ default-members = [
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
     "crates/rk-csi-local",
+    "crates/rk-shadow-mirror",
 ]
 
 [workspace.package]

@@ -558,6 +558,51 @@ fn reserved<S: KvStore>(a: &ApiPipeline<S>, key: &str) -> bool {
         .is_some()
 }
 
+/// `ApiPipeline::with_service_cidr`: ClusterIPs are allocated from, and
+/// explicit ones validated against, the configured range instead of the
+/// default one (upstream `--service-cluster-ip-range`).
+#[test]
+fn configured_service_cidr_drives_allocation_and_validation() {
+    use core::net::{IpAddr, Ipv4Addr};
+
+    use rk_apiserver::alloc::{IpCidr, ServiceCidr};
+
+    let cidr = ServiceCidr::new(Ipv4Addr::new(10, 43, 0, 0), 16).unwrap();
+    let a = ApiPipeline::new(MvccCacher::new()).with_service_cidr(cidr);
+    let (c, o) = req(&a, Method::Post, SVCS, svc("auto", "ClusterIP"));
+    assert_eq!(c, 201, "{o}");
+    let auto_ip: IpAddr = o["spec"]["clusterIP"].as_str().unwrap().parse().unwrap();
+    assert!(cidr.to_ip_cidr().contains_usable(auto_ip), "{o}");
+    let mut s = svc("dns", "ClusterIP");
+    s["spec"]["clusterIP"] = json!("10.43.0.10");
+    let (c, o) = req(&a, Method::Post, SVCS, s);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["clusterIP"], "10.43.0.10", "{o}");
+    // An address of the DEFAULT range is outside the configured one.
+    let mut s = svc("default-range", "ClusterIP");
+    s["spec"]["clusterIP"] = json!("10.96.0.10");
+    let (c, o) = req(&a, Method::Post, SVCS, s);
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o).contains("The range of valid IPs is 10.43.0.0/16"),
+        "{o}"
+    );
+    // A pipeline without the setting keeps the default range.
+    let d = ApiPipeline::new(MvccCacher::new());
+    let mut s = svc("k3s", "ClusterIP");
+    s["spec"]["clusterIP"] = json!("10.43.0.10");
+    let (c, o) = req(&d, Method::Post, SVCS, s);
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o).contains("The range of valid IPs is 10.96.0.0/12"),
+        "{o}"
+    );
+    let (c, o) = req(&d, Method::Post, SVCS, svc("auto", "ClusterIP"));
+    assert_eq!(c, 201, "{o}");
+    let default_ip: IpAddr = o["spec"]["clusterIP"].as_str().unwrap().parse().unwrap();
+    assert!(IpCidr::default_v4().contains_usable(default_ip), "{o}");
+}
+
 #[test]
 fn two_pipelines_sharing_a_store_never_allocate_duplicates() {
     use rk_apiserver::alloc::{NODE_PORT_RESERVATIONS, SERVICE_IP_RESERVATIONS};
