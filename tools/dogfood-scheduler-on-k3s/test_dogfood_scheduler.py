@@ -41,14 +41,30 @@ read-only SHADOW of `default-scheduler`. Exit criteria checked here:
 Isolation: each run creates a fresh, uniquely named, run-labelled namespace
 `rk-sched-dogfood-<run_id>` (create-only, UID recorded), run-named read-only
 cluster RBAC, and a namespace-scoped write Role; the secondary runs as
-`--scheduler-name rk-dogfood-<run_id>`. Cleanup deletes only objects whose
-create returned a UID and whose live copy carries this run's label and that
-UID, with a raw API DELETE whose `DeleteOptions.preconditions` carry that UID
-and the checked `resourceVersion` (a replacement made between the check and
-the DELETE gets a 409 Conflict and survives); nothing pre-existing is touched.
-A namespace whose tracked child is kept (replaced, relabelled, no recorded
-UID, unverifiable, failed DELETE) is retained too — its deletion would
-cascade onto that child — and the cleanup fails.
+`--scheduler-name rk-dogfood-<run_id>`. Every fixture Pod and Deployment is
+created through the same run-labelled, create-only ledger. Cleanup deletes
+only objects whose create returned a UID and whose live copy carries this
+run's label and that UID, with a raw API DELETE whose
+`DeleteOptions.preconditions` carry that UID and the checked
+`resourceVersion` (a replacement made between the check and the DELETE gets
+a 409 Conflict and survives); nothing pre-existing is touched. Workloads go
+first (a Deployment with `propagationPolicy: Background`: the garbage
+collector removes only its own ReplicaSets / Pods, by owner UID), then the
+RBAC objects and ServiceAccounts (invalidating their bound tokens).
+
+Namespaces: a namespace DELETE cascades onto EVERY child, and its
+preconditions check only the Namespace's own UID / resourceVersion, which a
+child created by another actor leaves unchanged. So:
+  * external mode (`--kubeconfig`): NO DELETE is ever sent for a Namespace.
+    The run's namespace is retained (empty of run objects) with an
+    informational note; the cleanup passes iff every other run object was
+    cleanly handled.
+  * sandbox mode (the harness's own ephemeral loopback server): the
+    namespace is deleted only when every tracked child was proven gone AND a
+    re-check right before the namespace DELETE finds no replacement under
+    any tracked child's name. A kept child (replaced, relabelled, no recorded
+    UID, unverifiable, failed / 409-exhausted DELETE) or a replacement
+    retains the namespace, and the cleanup fails.
 
 Modes
 -----
@@ -1117,6 +1133,8 @@ _RESOURCE = {
     "RoleBinding": "rolebinding.rbac.authorization.k8s.io",
     "ClusterRole": "clusterrole.rbac.authorization.k8s.io",
     "ClusterRoleBinding": "clusterrolebinding.rbac.authorization.k8s.io",
+    "Pod": "pod",
+    "Deployment": "deployment.apps",
 }
 _READ = ["get", "list", "watch"]
 READ_RULES = [
@@ -1204,8 +1222,22 @@ _API_PATH = {
     "RoleBinding": ("/apis/rbac.authorization.k8s.io/v1", "rolebindings", True),
     "ClusterRole": ("/apis/rbac.authorization.k8s.io/v1", "clusterroles", False),
     "ClusterRoleBinding": ("/apis/rbac.authorization.k8s.io/v1", "clusterrolebindings", False),
+    "Pod": ("/api/v1", "pods", True),
+    "Deployment": ("/apis/apps/v1", "deployments", True),
 }
 DELETE_ATTEMPTS = 3
+# Kinds whose DELETE must also remove their dependents (by owner UID only).
+_PROPAGATE_BACKGROUND = {"Deployment"}
+EXTERNAL_NS_NOTE = "retained in external mode (cascade-free cleanup; concurrent child creation cannot be excluded)"
+
+
+def with_run_label(obj: dict, run_id: str) -> dict:
+    """A copy of `obj` carrying this run's label (workload manifests are
+    created through `OwnedObjects` like every other run object)."""
+    out = json.loads(json.dumps(obj))
+    md = out.setdefault("metadata", {})
+    md["labels"] = {**(md.get("labels") or {}), RUN_LABEL: run_id}
+    return out
 
 
 def object_path(kind: str, name: str, namespace: str | None) -> str:
@@ -1216,14 +1248,19 @@ def object_path(kind: str, name: str, namespace: str | None) -> str:
     return f"{prefix}/namespaces/{q(namespace or '')}/{plural}/{q(name)}" if namespaced else f"{prefix}/{plural}/{q(name)}"
 
 
-def delete_options(uid: str, resource_version: str) -> dict:
+def delete_options(uid: str, resource_version: str, propagation: str | None = None) -> dict:
     """`DeleteOptions` whose preconditions make the API server refuse (409
     Conflict) the DELETE unless the object still has exactly this UID AND
     this resourceVersion (`metav1.Preconditions`, enforced atomically by the
-    storage layer, Namespaces included). `kubectl delete` has no flag for
-    them, hence `kubectl delete --raw <path> -f -` with this body."""
+    storage layer). `kubectl delete` has no flag for them, hence
+    `kubectl delete --raw <path> -f -` with this body. `propagation` (e.g.
+    `Background` for a Deployment) lets the garbage collector remove the
+    object's dependents, matched by owner UID (never by name)."""
     expect(bool(uid) and bool(resource_version), "delete preconditions need a uid and a resourceVersion")
-    return {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid, "resourceVersion": resource_version}}
+    body = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid, "resourceVersion": resource_version}}
+    if propagation:
+        body["propagationPolicy"] = propagation
+    return body
 
 
 class OwnedObjects:
@@ -1235,12 +1272,16 @@ class OwnedObjects:
     that UID and the checked `resourceVersion` as preconditions, so an object
     deleted and recreated (or modified) between the check and the DELETE is
     refused by the API server (409) and left alone. Everything else
-    (pre-existing, replaced, no recorded UID, unknown) is left untouched, and
-    so is the Namespace holding any such namespaced object (its deletion
-    would cascade onto it)."""
+    (pre-existing, replaced, no recorded UID, unknown) is left untouched.
 
-    def __init__(self, kube: Kube, run_id: str) -> None:
+    `delete_namespaces` (required, no default) decides whether a Namespace
+    DELETE may be sent at all: `False` in external mode (never: its cascade
+    cannot be confined to this run's children, see `cleanup`), `True` only
+    in the sandbox, whose ephemeral API server the harness owns."""
+
+    def __init__(self, kube: Kube, run_id: str, *, delete_namespaces: bool) -> None:
         self.kube, self.run_id = kube, run_id
+        self.delete_namespaces = bool(delete_namespaces)
         self.entries: list[dict] = []
 
     def create(self, obj: dict) -> dict:
@@ -1285,7 +1326,8 @@ class OwnedObjects:
             rv = md.get("resourceVersion")
             if not isinstance(rv, str) or not rv:
                 return False, f"{what}: live copy has no resourceVersion, NOT deleted", True
-            rm = self.kube.run("delete", "--raw", path, "-f", "-", stdin=json.dumps(delete_options(uid, rv)), check=False)
+            body = delete_options(uid, rv, "Background" if e["kind"] in _PROPAGATE_BACKGROUND else None)
+            rm = self.kube.run("delete", "--raw", path, "-f", "-", stdin=json.dumps(body), check=False)
             if rm.returncode == 0:
                 return True, f"{what}: deleted (preconditions uid={uid} resourceVersion={rv})", False
             err = rm.stderr.strip()
@@ -1297,18 +1339,53 @@ class OwnedObjects:
             # (a replacement now fails it and is kept) and retry once more.
         return False, f"{what}: preconditions conflicted {DELETE_ATTEMPTS} times, NOT deleted", True
 
+    def _replacements(self, ns: str) -> list[str]:
+        """Sandbox only, right before a Namespace DELETE: re-GETs every
+        tracked child of `ns` by name. Anything there now that is not our own
+        (recorded-UID) object already being deleted — a replacement created
+        after our child DELETE, or an unreadable lookup — is reported, and
+        the namespace must be retained."""
+        found = []
+        for e in self.entries:
+            if e["kind"] == "Namespace" or e.get("namespace") != ns:
+                continue
+            what = f"{e['kind']}/{e['name']}"
+            ns_args = ["-n", ns]
+            got = self.kube.run("get", _RESOURCE[e["kind"]], e["name"], *ns_args, "-o", "json", "--ignore-not-found", check=False)
+            if got.returncode != 0:
+                found.append(f"{what} (re-check lookup failed)")
+                continue
+            if not got.stdout.strip():
+                continue
+            try:
+                md = json.loads(got.stdout).get("metadata") or {}
+            except (ValueError, AttributeError):
+                found.append(f"{what} (re-check unreadable)")
+                continue
+            if not (e.get("uid") and md.get("uid") == e["uid"] and md.get("deletionTimestamp")):
+                found.append(f"{what} (uid {md.get('uid')!r}, recreated after our DELETE)")
+        return found
+
     def cleanup(self) -> tuple[bool, str]:
         """(all clean, detail); never raises for one object, so a failure
         never skips another. Signals stay deferred across the whole pass.
 
-        Every non-Namespace entry is handled first (reverse creation order),
-        then the Namespaces. Namespace termination cascade-deletes EVERYTHING
-        inside it, so a Namespace that still holds (or may hold) a tracked
-        child this pass did not prove gone — kept because replaced,
-        relabelled, created without a recorded UID, unverifiable, or a
-        failed / 409-exhausted DELETE — is RETAINED: no DELETE is sent for
-        it, and the cleanup fails (the retained namespace is a leak to
-        inspect, never a silently cascaded preserved object)."""
+        Every non-Namespace entry is handled first (reverse creation order:
+        workloads, then RBAC, then ServiceAccounts), then the Namespaces.
+        Namespace termination cascade-deletes EVERYTHING inside it, and its
+        DELETE preconditions cover only the Namespace's own UID /
+        resourceVersion — a child another actor creates (even under a
+        deleted child's name) leaves both unchanged. Hence:
+
+        * `delete_namespaces=False` (external mode): no DELETE is ever sent
+          for a Namespace; it is retained with an informational note, and
+          `ok` reflects only the non-Namespace objects.
+        * `delete_namespaces=True` (sandbox): a Namespace that still holds
+          (or may hold) a tracked child this pass did not prove gone — kept
+          because replaced, relabelled, created without a recorded UID,
+          unverifiable, or a failed / 409-exhausted DELETE — or that holds a
+          replacement found by the pre-DELETE re-check (`_replacements`) is
+          RETAINED: no DELETE is sent for it, and the cleanup fails."""
         ok, notes = True, []
         survivors: dict[str, list[str]] = {}
         order = [e for e in reversed(self.entries) if e["kind"] != "Namespace"]
@@ -1317,8 +1394,14 @@ class OwnedObjects:
             for e in order:
                 what = f"{e['kind']}/{e['name']}"
                 kept = survivors.get(e["name"]) if e["kind"] == "Namespace" else None
-                if kept:
+                if e["kind"] == "Namespace" and not self.delete_namespaces:
+                    one_ok, note = True, f"{what}: {EXTERNAL_NS_NOTE}"
+                    if kept:
+                        note += f"; still holds preserved child(ren) {', '.join(kept)}"
+                elif kept:
                     one_ok, note = False, f"{what}: RETAINED, NOT deleted (namespace deletion would cascade onto preserved child(ren) {', '.join(kept)})"
+                elif e["kind"] == "Namespace" and (fresh := self._replacements(e["name"])):
+                    one_ok, note = False, f"{what}: RETAINED, NOT deleted (namespace deletion would cascade onto child(ren) found by the pre-DELETE re-check: {', '.join(fresh)})"
                 else:
                     try:
                         one_ok, note, survives = self._delete_one(e)
@@ -1441,7 +1524,7 @@ class Gate:
         self.sched_extra = list(sched_extra)
         self.results: list[tuple[str, bool, str]] = []
         self.unverified: list[tuple[str, str]] = []
-        self.owned = OwnedObjects(kube, run_id)
+        self.owned = OwnedObjects(kube, run_id, delete_namespaces=sandbox)
         self.audit_since_ms = 0
 
     def user(self, sa: str) -> str:
@@ -1471,7 +1554,8 @@ class Gate:
 
     def cleanup(self) -> None:
         ok, detail = self.owned.cleanup()
-        self.results.append(("cleanup: only objects this run created (recorded UID + run label, uid+resourceVersion DELETE preconditions)", ok, detail))
+        how = "namespace deleted only after a replacement re-check" if self.sandbox else "namespace retained, never cascade-deleted"
+        self.results.append((f"cleanup: only objects this run created (recorded UID + run label, uid+resourceVersion DELETE preconditions; {how})", ok, detail))
         log(f"{'PASS' if ok else 'FAIL'} cleanup: {detail}")
 
     # -- setup -------------------------------------------------------------
@@ -1567,13 +1651,16 @@ class Gate:
                 p.wait_synced()
             log("both schedulers synced")
             pods = sandbox_default_pods(self.ns, cp) if sandbox else external_default_pods(self.ns)
+            # Every workload goes through the run ledger (run label + recorded
+            # UID), so cleanup deletes it by UID without a namespace cascade.
             for _, (manifest, _) in pods.items():
-                self.kube.create(manifest)
+                self.owned.create(with_run_label(manifest, self.run_id))
             if sandbox:
-                self.kube.create(rustkube_deployment(self.ns, cp or "", replicas=2, sched=self.sched_name))
+                deployment = rustkube_deployment(self.ns, cp or "", replicas=2, sched=self.sched_name)
             else:
-                self.kube.create(external_deployment(self.ns, self.sched_name))
-            self.kube.create(rustkube_unschedulable_pod(self.ns, self.sched_name))
+                deployment = external_deployment(self.ns, self.sched_name)
+            self.owned.create(with_run_label(deployment, self.run_id))
+            self.owned.create(with_run_label(rustkube_unschedulable_pod(self.ns, self.sched_name), self.run_id))
 
             # Default pods settle (bound by default-scheduler, or reported
             # unschedulable by it).
@@ -2480,7 +2567,7 @@ with open(LOG, "a") as f:
 st = json.load(open(STATE))
 for f in ("ops", "deleted", "conflicts", "cascaded"):
     st.setdefault(f, [])
-for f in ("races", "commit_then_fail", "fail_get", "fail_delete"):
+for f in ("races", "commit_then_fail", "fail_get", "fail_delete", "always_touch", "after_delete"):
     st.setdefault(f, {{}})
 kinds = {{v: k for k, v in RES.items()}}
 def save():
@@ -2492,6 +2579,8 @@ def bump(md):
 def race(k):
     # A concurrent actor changes the object right AFTER the gate's GET.
     act = st["races"].pop(k, None)
+    if act is None and st["always_touch"].get(k):  # touched after EVERY GET
+        act = "touch"
     o = st["objects"].get(k)
     if act is None or o is None:
         return
@@ -2558,6 +2647,11 @@ if rest[:2] == ["delete", "--raw"] and rest[3:] == ["-f", "-"] and ns is None:
         op["result"] = 500; save()
         print("Error from server (InternalError): etcdserver: request timed out", file=sys.stderr); sys.exit(1)
     op["result"] = 200; st["objects"].pop(k); st["deleted"].append(k)
+    rep = st["after_delete"].pop(k, None)
+    if rep is not None:
+        # A second actor recreates the name right after our DELETE: new UID.
+        st["n"] += 1; rep["metadata"]["uid"] = "replacement-%d" % st["n"]; bump(rep["metadata"]); st["objects"][k] = rep
+        st["ops"].append({{"op": "race", "key": k, "act": "recreate", "uid": rep["metadata"]["uid"]}})
     if plural == "namespaces":
         # Namespace termination cascade-deletes everything inside it.
         for ck in [c for c in st["objects"] if c.split("/", 2)[1] == name]:
@@ -2616,7 +2710,7 @@ def _self_test_pinned_owned_cleanup() -> None:
             st["current"] = "prod"
             state.write_text(json.dumps(st), encoding="utf-8")
             n_before = len(calls.read_text(encoding="utf-8").splitlines())
-            owned = OwnedObjects(kube, run)
+            owned = OwnedObjects(kube, run, delete_namespaces=False)
             created = 0
             try:
                 for obj in run_objects(ns, run):
@@ -2636,9 +2730,11 @@ def _self_test_pinned_owned_cleanup() -> None:
         expect("Namespace//rustkube-system" in st["objects"], "pre-existing rustkube-system touched")
         expect(st["objects"].get(f"ClusterRole//{cr}", {}).get("metadata", {}).get("uid") == "pre-2", "pre-existing ClusterRole deleted")
         expect(
-            sorted(st["deleted"]) == sorted([f"Namespace//{ns}", f"ServiceAccount/{ns}/{SA_SECONDARY}", f"ServiceAccount/{ns}/{SA_SHADOW}"]),
+            sorted(st["deleted"]) == sorted([f"ServiceAccount/{ns}/{SA_SECONDARY}", f"ServiceAccount/{ns}/{SA_SHADOW}"]),
             f"deleted {st['deleted']}",
         )
+        # External mode: the run's namespace is retained, never DELETEd.
+        expect(f"Namespace//{ns}" in st["objects"] and not any(o["op"] == "delete" and o["key"] == f"Namespace//{ns}" for o in st["ops"]), "external namespace DELETE")
         for line in calls.read_text(encoding="utf-8").splitlines()[n_before:]:
             c = json.loads(line)
             expect(c["flags"].get("--kubeconfig") == str(pinned) and c["flags"].get("--context") == "test-vm", f"unpinned call {c}")
@@ -2659,7 +2755,7 @@ def _self_test_cleanup_preconditions() -> None:
         fake, state, _ = _fake_kubectl(wd.path, {}, commit_then_fail={sa_key: True})
         kc = wd.path / "kc"
         kc.write_text("unused by the fake\n", encoding="utf-8")
-        owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run)
+        owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run, delete_namespaces=True)
         try:
             for obj in run_objects(ns, run):
                 owned.create(obj)
@@ -2691,7 +2787,7 @@ def _self_test_cleanup_preconditions() -> None:
         fake, state, _ = _fake_kubectl(wd.path, {})
         kc = wd.path / "kc"
         kc.write_text("unused by the fake\n", encoding="utf-8")
-        owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run)
+        owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run, delete_namespaces=True)
         for obj in run_objects(ns, run):
             owned.create(obj)
         uids = {f"{e['kind']}/{e['namespace'] or ''}/{e['name']}": e["uid"] for e in owned.entries}
@@ -2730,20 +2826,23 @@ def _self_test_cleanup_preconditions() -> None:
 
 
 def _self_test_namespace_retained() -> None:
-    """Astra R3 (Rule 1): namespace termination cascade-deletes everything
-    inside it (the fake kubectl models that), so whenever a tracked
-    ServiceAccount / Role / RoleBinding is preserved — replaced, relabelled,
-    created with a lost response (no recorded UID), unverifiable or a failed
-    DELETE — its namespace is retained (no DELETE sent), the preserved child
-    survives, and the cleanup fails. With every child gone, the namespace is
-    deleted and its untracked contents cascade with it."""
+    """Astra R3 (Rule 1), sandbox (`delete_namespaces=True`): namespace
+    termination cascade-deletes everything inside it (the fake kubectl
+    models that), so whenever a tracked ServiceAccount / Role / RoleBinding
+    is preserved — replaced, relabelled, created with a lost response (no
+    recorded UID), unverifiable, a failed DELETE or a 409-exhausted DELETE —
+    its namespace is retained (no DELETE sent), the preserved child
+    survives, and the cleanup fails. External mode (`delete_namespaces=False`)
+    never sends a namespace DELETE in any of these cases either. With every
+    child gone, the sandbox namespace is deleted and its untracked contents
+    cascade with it."""
     children = {
         "ServiceAccount": SA_SECONDARY,
         "Role": "rk-sched-dogfood-bind",
         "RoleBinding": "rk-sched-dogfood-bind",
     }
 
-    def scenario(tag: str, kind: str, **inject) -> None:
+    def scenario(tag: str, kind: str, *, sandbox: bool = True, want_ok: bool | None = None, **inject) -> None:
         with Workdir(prefix="rk-dogfood-selftest-nsr-") as wd:
             run = new_run_id()
             ns, _ = run_names(run)
@@ -2752,7 +2851,7 @@ def _self_test_namespace_retained() -> None:
             fake, state, _ = _fake_kubectl(wd.path, {}, commit_then_fail={k_child: True} if lost else {})
             kc = wd.path / "kc"
             kc.write_text("unused by the fake\n", encoding="utf-8")
-            owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run)
+            owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run, delete_namespaces=sandbox)
             try:
                 for obj in run_objects(ns, run):
                     owned.create(obj)
@@ -2765,30 +2864,45 @@ def _self_test_namespace_retained() -> None:
             state.write_text(json.dumps(st), encoding="utf-8")
             ok, detail = owned.cleanup()
             st = json.loads(state.read_text(encoding="utf-8"))
-            expect(not ok and f"Namespace/{ns}: RETAINED" in detail and f"{kind}/{children[kind]}" in detail, f"{tag}: {detail}")
+            expect(f"{kind}/{children[kind]}" in detail, f"{tag}: {detail}")
+            if sandbox:
+                expect(not ok and f"Namespace/{ns}: RETAINED" in detail, f"{tag}: {detail}")
+            else:
+                expect(f"Namespace/{ns}: {EXTERNAL_NS_NOTE}" in detail, f"{tag}: {detail}")
+                if want_ok is not None:
+                    expect(ok == want_ok, f"{tag}: ok={ok}: {detail}")
             expect((st["objects"].get(k_ns) or {}).get("metadata", {}).get("uid") == ns_uid, f"{tag}: namespace deleted under a preserved child")
             expect(not any(o["op"] == "delete" and o["key"] == k_ns for o in st["ops"]), f"{tag}: DELETE sent for the namespace")
             expect(k_child in st["objects"] and st["cascaded"] == [], f"{tag}: preserved child lost: cascaded {st['cascaded']}")
             # Every other run object (none of them a preserved child) is deleted.
             created = {f"{e['kind']}/{e['namespace'] or ''}/{e['name']}" for e in owned.entries}
             expect(sorted(st["deleted"]) == sorted(created - {k_ns, k_child}), f"{tag}: deleted {st['deleted']}")
+            if inject.get("always_touch"):
+                expect(f"preconditions conflicted {DELETE_ATTEMPTS} times" in detail, f"{tag}: {detail}")
+                expect(st["conflicts"] == [k_child] * DELETE_ATTEMPTS, f"{tag}: 409s {st['conflicts']}")
 
-    for kind in children:
-        scenario(f"{kind} replaced", kind, races="replace")
-        scenario(f"{kind} relabelled", kind, races="relabel")
-        scenario(f"{kind} lost create response", kind, lost=True)
-    scenario("ServiceAccount unverifiable", "ServiceAccount", fail_get=True)
-    scenario("RoleBinding delete failed", "RoleBinding", fail_delete=True)
+    for sandbox in (True, False):
+        m = "sandbox" if sandbox else "external"
+        for kind in children:
+            # A replaced / relabelled child is not ours any more: kept, and
+            # (external) the cleanup itself is clean.
+            scenario(f"{m}: {kind} replaced", kind, sandbox=sandbox, want_ok=True, races="replace")
+            scenario(f"{m}: {kind} relabelled", kind, sandbox=sandbox, want_ok=True, races="relabel")
+            scenario(f"{m}: {kind} lost create response", kind, sandbox=sandbox, want_ok=False, lost=True)
+            # Astra R4 (P2 scope): every retry hits 409 (touched after each GET).
+            scenario(f"{m}: {kind} 409 exhausted", kind, sandbox=sandbox, want_ok=False, always_touch=True)
+        scenario(f"{m}: ServiceAccount unverifiable", "ServiceAccount", sandbox=sandbox, want_ok=False, fail_get=True)
+        scenario(f"{m}: RoleBinding delete failed", "RoleBinding", sandbox=sandbox, want_ok=False, fail_delete=True)
 
     # Control: every tracked child deleted -> the namespace is deleted, and
-    # its untracked contents (fixture pods, ...) cascade with it.
+    # its untracked contents (controller-made pods, ...) cascade with it.
     with Workdir(prefix="rk-dogfood-selftest-nsr-ok-") as wd:
         run = new_run_id()
         ns, _ = run_names(run)
         fake, state, _ = _fake_kubectl(wd.path, {})
         kc = wd.path / "kc"
         kc.write_text("unused by the fake\n", encoding="utf-8")
-        owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run)
+        owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run, delete_namespaces=True)
         for obj in run_objects(ns, run):
             owned.create(obj)
         st = json.loads(state.read_text(encoding="utf-8"))
@@ -2800,6 +2914,106 @@ def _self_test_namespace_retained() -> None:
         expect(ok and "RETAINED" not in detail, detail)
         expect(st["deleted"][-1] == f"Namespace//{ns}" and len(st["deleted"]) == 7, f"deleted {st['deleted']}")
         expect(st["cascaded"] == [f"Pod/{ns}/fixture"] and "Pod/other-ns/fixture" in st["objects"], f"cascade {st['cascaded']}")
+
+
+def _self_test_replacement_after_delete() -> None:
+    """Astra R4 (Rule 1), exact reproduction: cleanup deletes the run's Role,
+    then a second actor at once creates a Role with the SAME name, a new UID
+    and a different label. The namespace DELETE's preconditions (its own UID
+    + resourceVersion) cannot see that, so:
+
+    * external mode: NO namespace DELETE is ever sent; the replacement Role
+      survives untouched; every run object (workloads, RBAC, SAs,
+      cluster-scoped RBAC) is deleted by UID; the cleanup passes and reports
+      the retained namespace.
+    * sandbox mode: the pre-DELETE re-check finds the replacement, the
+      namespace is retained (no DELETE), the replacement survives, and the
+      cleanup fails."""
+    for sandbox in (False, True):
+        m = "sandbox" if sandbox else "external"
+        with Workdir(prefix="rk-dogfood-selftest-rad-") as wd:
+            run = new_run_id()
+            ns, sched = run_names(run)
+            k_ns, k_role = f"Namespace//{ns}", f"Role/{ns}/rk-sched-dogfood-bind"
+            fake, state, _ = _fake_kubectl(wd.path, {})
+            kc = wd.path / "kc"
+            kc.write_text("unused by the fake\n", encoding="utf-8")
+            owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run, delete_namespaces=sandbox)
+            for obj in run_objects(ns, run):
+                owned.create(obj)
+            # The workloads, created exactly as `Gate.run_main` does.
+            pods = sandbox_default_pods(ns, CP_NODE) if sandbox else external_default_pods(ns)
+            for manifest, _ in pods.values():
+                owned.create(with_run_label(manifest, run))
+            dep = rustkube_deployment(ns, CP_NODE, sched=sched) if sandbox else external_deployment(ns, sched)
+            owned.create(with_run_label(dep, run))
+            owned.create(with_run_label(rustkube_unschedulable_pod(ns, sched), run))
+            created = {f"{e['kind']}/{e['namespace'] or ''}/{e['name']}" for e in owned.entries}
+            expect(len(created) == 7 + len(pods) + 2 and all(e["uid"] for e in owned.entries), f"{m}: ledger {owned.entries}")
+            replacement = {
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "Role",
+                "metadata": {"name": "rk-sched-dogfood-bind", "namespace": ns, "labels": {"team": "someone-else"}},
+                "rules": [],
+            }
+            st = json.loads(state.read_text(encoding="utf-8"))
+            st["after_delete"] = {k_role: replacement}
+            state.write_text(json.dumps(st), encoding="utf-8")
+            ok, detail = owned.cleanup()
+            st = json.loads(state.read_text(encoding="utf-8"))
+            races = [o for o in st["ops"] if o["op"] == "race"]
+            expect(len(races) == 1 and races[0]["key"] == k_role, f"{m}: fixture race not fired: {races}")
+            role = (st["objects"].get(k_role) or {}).get("metadata") or {}
+            expect(role.get("uid") == races[0]["uid"] and role.get("labels") == {"team": "someone-else"}, f"{m}: replacement Role lost: {role}")
+            expect(not any(o["op"] == "delete" and o["key"] == k_ns for o in st["ops"]), f"{m}: namespace DELETE sent")
+            expect(k_ns in st["objects"] and st["cascaded"] == [], f"{m}: cascaded {st['cascaded']}")
+            # Every run object except the namespace was deleted (the Role
+            # once: ours, before the replacement appeared).
+            expect(sorted(st["deleted"]) == sorted(created - {k_ns}), f"{m}: deleted {st['deleted']}")
+            left = sorted(k for k in st["objects"] if k != k_ns and k != k_role)
+            expect(left == [], f"{m}: run objects left behind: {left}")
+            deletes = [o for o in st["ops"] if o["op"] == "delete"]
+            expect(all(o["result"] == 200 for o in deletes), f"{m}: {deletes}")
+            dep_del = [o for o in deletes if o["key"].startswith("Deployment/")]
+            expect(len(dep_del) == 1 and dep_del[0]["body"].get("propagationPolicy") == "Background", f"{m}: deployment DELETE {dep_del}")
+            expect(all("propagationPolicy" not in o["body"] for o in deletes if not o["key"].startswith("Deployment/")), f"{m}: propagation")
+            # Workloads go first, then RBAC / SAs.
+            order = [o["key"].split("/", 1)[0] for o in deletes]
+            expect(order.index("Role") > max(i for i, k in enumerate(order) if k in ("Pod", "Deployment")), f"{m}: order {order}")
+            if sandbox:
+                expect(not ok and f"Namespace/{ns}: RETAINED" in detail and "pre-DELETE re-check" in detail and "Role/rk-sched-dogfood-bind" in detail, f"{m}: {detail}")
+            else:
+                expect(ok and f"Namespace/{ns}: {EXTERNAL_NS_NOTE}" in detail and "RETAINED" not in detail, f"{m}: {detail}")
+
+    # Sandbox re-check: our own Pod still terminating (same UID,
+    # deletionTimestamp set) is not a replacement; the namespace is deleted.
+    with Workdir(prefix="rk-dogfood-selftest-rad-term-") as wd:
+        run = new_run_id()
+        ns, _ = run_names(run)
+        fake, state, _ = _fake_kubectl(wd.path, {})
+        kc = wd.path / "kc"
+        kc.write_text("unused by the fake\n", encoding="utf-8")
+        owned = OwnedObjects(Kube(str(fake), kc, "test-vm"), run, delete_namespaces=True)
+        for obj in run_objects(ns, run):
+            owned.create(obj)
+        pod = owned.create(with_run_label(default_pod("d-any", ns), run))
+        k_pod = f"Pod/{ns}/d-any"
+        st = json.loads(state.read_text(encoding="utf-8"))
+        terminating = json.loads(json.dumps(st["objects"][k_pod]))
+        terminating["metadata"]["deletionTimestamp"] = "2026-12-06T00:00:00Z"
+        st["after_delete"] = {k_pod: terminating}
+        state.write_text(json.dumps(st), encoding="utf-8")
+        ok, detail = owned.cleanup()
+        st = json.loads(state.read_text(encoding="utf-8"))
+        # The fake gives the re-added copy a new UID: fix it up to model a
+        # graceful deletion, then re-run only the re-check.
+        st["objects"][k_pod]["metadata"]["uid"] = pod["uid"]
+        state.write_text(json.dumps(st), encoding="utf-8")
+        expect(not ok and "pre-DELETE re-check" in detail, f"new-UID copy not flagged: {detail}")
+        expect(owned._replacements(ns) == [], "own terminating pod (same UID + deletionTimestamp) flagged as a replacement")
+        st["objects"][k_pod]["metadata"].pop("deletionTimestamp")
+        state.write_text(json.dumps(st), encoding="utf-8")
+        expect(len(owned._replacements(ns)) == 1, "same-UID object without deletionTimestamp not flagged")
 
 
 def _self_test_group_lifecycle() -> None:
@@ -3030,6 +3244,7 @@ def self_test() -> int:
     _self_test_pinned_owned_cleanup()
     _self_test_cleanup_preconditions()
     _self_test_namespace_retained()
+    _self_test_replacement_after_delete()
     _self_test_group_lifecycle()
     _self_test_as_pending()
     _self_test_kubeconfig_yaml()
@@ -3055,7 +3270,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--bin-dir", help="dir with release rustkube (+ rustkube-server-single)")
     ap.add_argument("--kubeconfig", help="EXISTING test cluster (requires --confirm-context)")
     ap.add_argument("--confirm-context", help="must equal the kubeconfig's current-context")
-    ap.add_argument("--keep-rbac", action="store_true", help="external mode: keep this run's namespace + RBAC objects")
+    ap.add_argument("--keep-rbac", action="store_true", help="external mode: keep this run's workloads + RBAC objects (its namespace is always retained)")
     ap.add_argument(
         "--audit-log",
         help="external mode: the test cluster's API audit log (JSON lines, read locally); "
