@@ -54,8 +54,8 @@ pub use self::pod::{
 };
 pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,
-    validate_service, validate_service_update, validate_service_update_with_options,
-    validate_service_with_options,
+    validate_service, validate_service_cluster_ips_related_fields, validate_service_update,
+    validate_service_update_with_options, validate_service_with_options,
 };
 
 use rk_api_meta::IntOrString;

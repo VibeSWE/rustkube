@@ -296,6 +296,8 @@ pub struct ApiPipeline<S: KvStore> {
     /// commit (fairness only: cross-pipeline safety comes from the atomic
     /// conditional `batch_txn`, see [`crate::alloc`]).
     pub(crate) svc_alloc: tokio::sync::Mutex<()>,
+    /// Cluster-configured Service IP families (single-stack IPv4 by default).
+    pub(crate) service_ip_families: crate::alloc::ClusterIpFamilies,
     /// Served-API catalog behind discovery and OpenAPI.
     pub(crate) catalog: crate::catalog::ApiCatalog,
     /// Out-of-tree admission plugins (after the built-in chain).
@@ -448,6 +450,7 @@ impl<S: KvStore> ApiPipeline<S> {
             rng: SystemRandom::new(),
             readiness: Readiness::new_ready(),
             svc_alloc: tokio::sync::Mutex::new(()),
+            service_ip_families: crate::alloc::ClusterIpFamilies::SingleV4,
             catalog: crate::catalog::ApiCatalog::builtin(),
             admission_plugins: Vec::new(),
             token_issuer: None,
@@ -480,6 +483,14 @@ impl<S: KvStore> ApiPipeline<S> {
     #[must_use]
     pub fn with_config(mut self, cfg: PipelineConfig) -> Self {
         self.cfg = cfg;
+        self
+    }
+
+    /// Configures the cluster's supported Service IP families (default:
+    /// single-stack IPv4, matching upstream single-CIDR `--service-cluster-ip-range`).
+    #[must_use]
+    pub fn with_service_ip_families(mut self, families: crate::alloc::ClusterIpFamilies) -> Self {
+        self.service_ip_families = families;
         self
     }
 

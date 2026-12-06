@@ -1251,20 +1251,30 @@ fn services_get_deterministic_cluster_ips_and_node_ports() {
     let a = api();
     let (c, s1) = req(&a, Method::Post, SVCS, svc("a", "ClusterIP"));
     assert_eq!(c, 201, "{s1}");
-    assert_eq!(s1["spec"]["clusterIP"], "10.96.0.1");
-    assert_eq!(s1["spec"]["clusterIPs"], json!(["10.96.0.1"]));
+    let ip1 = s1["spec"]["clusterIP"].as_str().unwrap().to_owned();
+    assert_eq!(s1["spec"]["clusterIPs"], json!([ip1]));
     assert_eq!(s1["spec"]["ipFamilies"], json!(["IPv4"]));
+    let ip1_addr: std::net::Ipv4Addr = ip1.parse().unwrap();
+    assert!(
+        u32::from(ip1_addr) >= u32::from(std::net::Ipv4Addr::new(10, 96, 1, 1)),
+        "dynamic IP should be in upper band: {ip1}"
+    );
     let (_, s2) = req(&a, Method::Post, SVCS, svc("b", "NodePort"));
-    assert_eq!(s2["spec"]["clusterIP"], "10.96.0.2");
-    assert_eq!(s2["spec"]["ports"][0]["nodePort"], 30000);
+    let ip2 = s2["spec"]["clusterIP"].as_str().unwrap().to_owned();
+    let np2 = s2["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+    assert_ne!(ip2, ip1);
+    assert!(
+        (30086..=32767).contains(&np2),
+        "dynamic NP in upper band: {np2}"
+    );
     // Explicit duplicates are rejected.
     let mut dup = svc("c", "ClusterIP");
-    dup["spec"]["clusterIP"] = json!("10.96.0.1");
+    dup["spec"]["clusterIP"] = json!(ip1);
     let (c, o) = req(&a, Method::Post, SVCS, dup);
     assert_eq!(c, 422, "{o}");
     assert!(msg(&o).contains("provided IP is already allocated"), "{o}");
     let mut dup = svc("d", "NodePort");
-    dup["spec"]["ports"][0]["nodePort"] = json!(30000);
+    dup["spec"]["ports"][0]["nodePort"] = json!(np2);
     let (c, o) = req(&a, Method::Post, SVCS, dup);
     assert_eq!(c, 422, "{o}");
     let mut out = svc("e", "ClusterIP");
@@ -1275,25 +1285,275 @@ fn services_get_deterministic_cluster_ips_and_node_ports() {
     u["metadata"]["resourceVersion"] = json!(rv(&s2));
     let (c, o) = req(&a, Method::Put, &format!("{SVCS}/b"), u);
     assert_eq!(c, 200, "{o}");
-    assert_eq!(o["spec"]["clusterIP"], "10.96.0.2");
-    assert_eq!(o["spec"]["ports"][0]["nodePort"], 30000);
+    assert_eq!(o["spec"]["clusterIP"], ip2);
+    assert_eq!(o["spec"]["ports"][0]["nodePort"], np2);
     let mut u = o.clone();
     u["spec"]["clusterIP"] = json!("10.96.0.9");
     u["spec"]["clusterIPs"] = json!(["10.96.0.9"]);
     assert_eq!(req(&a, Method::Put, &format!("{SVCS}/b"), u).0, 422);
-    // Freed addresses are reused deterministically.
+    // Freed addresses can be explicitly re-allocated.
     assert_eq!(
         req(&a, Method::Delete, &format!("{SVCS}/a"), Value::Null).0,
         200
     );
-    let (_, s3) = req(&a, Method::Post, SVCS, svc("f", "ClusterIP"));
-    assert_eq!(s3["spec"]["clusterIP"], "10.96.0.1");
-    // Headless services get none.
+    let mut reuse = svc("f", "ClusterIP");
+    reuse["spec"]["clusterIP"] = json!(ip1);
+    let (c, s3) = req(&a, Method::Post, SVCS, reuse);
+    assert_eq!(c, 201, "{s3}");
+    assert_eq!(s3["spec"]["clusterIP"], ip1);
+    // Headless services with selector get clusterIP=None and ipFamilies=[IPv4].
     let mut h = svc("h", "ClusterIP");
     h["spec"]["clusterIP"] = json!("None");
     let (c, o) = req(&a, Method::Post, SVCS, h);
     assert_eq!(c, 201, "{o}");
     assert_eq!(o["spec"]["clusterIP"], "None");
+    assert_eq!(o["spec"]["ipFamilies"], json!(["IPv4"]));
+    assert_eq!(o["spec"]["ipFamilyPolicy"], "SingleStack");
+}
+
+#[test]
+fn sn2_service_type_change_drops_type_dependent_fields_and_releases_allocations() {
+    let a = api();
+    // 1. ClusterIP -> ExternalName echoing old clusterIP (scalar only, like u4):
+    //    succeeds 200, clears clusterIP(s)/ipFamilies/ipFamilyPolicy, releases IP.
+    let (c, s) = req(&a, Method::Post, SVCS, svc("sn2-ext", "ClusterIP"));
+    assert_eq!(c, 201, "{s}");
+    let old_ip = s["spec"]["clusterIP"].as_str().unwrap().to_owned();
+    let upd = json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "sn2-ext", "resourceVersion": rv(&s)},
+        "spec": {
+            "type": "ExternalName",
+            "externalName": "a.b",
+            "clusterIP": old_ip,
+            "ports": [{"port": 80}]
+        }
+    });
+    let (c, o) = req(&a, Method::Put, &format!("{SVCS}/sn2-ext"), upd);
+    assert_eq!(c, 200, "{o}");
+    assert!(o["spec"].get("clusterIP").is_none(), "{o}");
+    assert!(o["spec"].get("clusterIPs").is_none(), "{o}");
+    assert!(o["spec"].get("ipFamilies").is_none(), "{o}");
+    assert!(o["spec"].get("ipFamilyPolicy").is_none(), "{o}");
+    // Released IP is immediately allocatable by another Service.
+    let mut grab = svc("sn2-reclaim", "ClusterIP");
+    grab["spec"]["clusterIP"] = json!(old_ip);
+    assert_eq!(req(&a, Method::Post, SVCS, grab).0, 201);
+
+    // 2. ClusterIP -> ExternalName with a CHANGED clusterIP must fail 422.
+    let (c, s) = req(&a, Method::Post, SVCS, svc("sn2-ext-bad", "ClusterIP"));
+    assert_eq!(c, 201, "{s}");
+    let mut bad = s.clone();
+    bad["spec"]["type"] = json!("ExternalName");
+    bad["spec"]["externalName"] = json!("a.b");
+    bad["spec"]["clusterIP"] = json!("10.96.0.99");
+    bad["spec"]["clusterIPs"] = json!(["10.96.0.99"]);
+    assert_eq!(
+        req(&a, Method::Put, &format!("{SVCS}/sn2-ext-bad"), bad).0,
+        422
+    );
+
+    // 3. NodePort -> ClusterIP echoing old nodePort (like u8): clears & releases nodePort.
+    let mut np_svc = svc("sn2-np", "NodePort");
+    np_svc["spec"]["ports"][0]["nodePort"] = json!(31801);
+    let (c, s) = req(&a, Method::Post, SVCS, np_svc);
+    assert_eq!(c, 201, "{s}");
+    let mut upd = s.clone();
+    upd["spec"]["type"] = json!("ClusterIP");
+    let (c, o) = req(&a, Method::Put, &format!("{SVCS}/sn2-np"), upd);
+    assert_eq!(c, 200, "{o}");
+    assert!(o["spec"]["ports"][0].get("nodePort").is_none(), "{o}");
+    assert!(o["spec"].get("externalTrafficPolicy").is_none(), "{o}");
+    // NodePort 31801 was released and can be claimed by a new Service.
+    let mut grab_np = svc("sn2-np-reclaim", "NodePort");
+    grab_np["spec"]["ports"][0]["nodePort"] = json!(31801);
+    assert_eq!(req(&a, Method::Post, SVCS, grab_np).0, 201);
+
+    // 4. NodePort -> ClusterIP with a CHANGED nodePort must fail 422.
+    let mut np_bad = svc("sn2-np-bad", "NodePort");
+    np_bad["spec"]["ports"][0]["nodePort"] = json!(31802);
+    let (c, s) = req(&a, Method::Post, SVCS, np_bad);
+    assert_eq!(c, 201, "{s}");
+    let mut upd = s.clone();
+    upd["spec"]["type"] = json!("ClusterIP");
+    upd["spec"]["ports"][0]["nodePort"] = json!(31803);
+    assert_eq!(
+        req(&a, Method::Put, &format!("{SVCS}/sn2-np-bad"), upd).0,
+        422
+    );
+
+    // 5. LoadBalancer (Local -> Cluster) echoing healthCheckNodePort (like u9):
+    //    clears & releases healthCheckNodePort.
+    let mut lb = svc("sn2-lb", "LoadBalancer");
+    lb["spec"]["externalTrafficPolicy"] = json!("Local");
+    lb["spec"]["healthCheckNodePort"] = json!(31901);
+    let (c, s) = req(&a, Method::Post, SVCS, lb);
+    assert_eq!(c, 201, "{s}");
+    let mut upd = s.clone();
+    upd["spec"]["externalTrafficPolicy"] = json!("Cluster");
+    let (c, o) = req(&a, Method::Put, &format!("{SVCS}/sn2-lb"), upd);
+    assert_eq!(c, 200, "{o}");
+    assert!(o["spec"].get("healthCheckNodePort").is_none(), "{o}");
+    let mut grab_hc = svc("sn2-hc-reclaim", "NodePort");
+    grab_hc["spec"]["ports"][0]["nodePort"] = json!(31901);
+    assert_eq!(req(&a, Method::Post, SVCS, grab_hc).0, 201);
+
+    // 6. LoadBalancer -> ClusterIP drops allocateLoadBalancerNodePorts,
+    //    loadBalancerClass, externalTrafficPolicy, nodePort, and status.loadBalancer.
+    let mut lb2 = svc("sn2-lb2", "LoadBalancer");
+    lb2["spec"]["loadBalancerClass"] = json!("example.com/lb");
+    let (c, s) = req(&a, Method::Post, SVCS, lb2);
+    assert_eq!(c, 201, "{s}");
+    let mut st = s.clone();
+    st["status"] = json!({"loadBalancer": {"ingress": [{"ip": "203.0.113.10"}]}});
+    let (c, s) = req(&a, Method::Put, &format!("{SVCS}/sn2-lb2/status"), st);
+    assert_eq!(c, 200, "{s}");
+    let mut upd = s.clone();
+    upd["spec"]["type"] = json!("ClusterIP");
+    let (c, o) = req(&a, Method::Put, &format!("{SVCS}/sn2-lb2"), upd);
+    assert_eq!(c, 200, "{o}");
+    assert!(
+        o["spec"].get("allocateLoadBalancerNodePorts").is_none(),
+        "{o}"
+    );
+    assert!(o["spec"].get("loadBalancerClass").is_none(), "{o}");
+    assert!(o["spec"].get("externalTrafficPolicy").is_none(), "{o}");
+    assert!(o["status"]["loadBalancer"].get("ingress").is_none(), "{o}");
+
+    // 7. Headless PUT omitting clusterIP (like u11) preserves clusterIP: None.
+    let hl = json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "sn2-hl"},
+        "spec": {"clusterIP": "None", "ports": [{"port": 80}]}
+    });
+    let (c, s) = req(&a, Method::Post, SVCS, hl);
+    assert_eq!(c, 201, "{s}");
+    let upd = json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "sn2-hl", "resourceVersion": rv(&s)},
+        "spec": {"clusterIP": "", "ports": [{"port": 80}]}
+    });
+    let (c, o) = req(&a, Method::Put, &format!("{SVCS}/sn2-hl"), upd);
+    assert_eq!(c, 200, "{o}");
+    assert_eq!(o["spec"]["clusterIP"], "None");
+    assert_eq!(o["spec"]["clusterIPs"], json!(["None"]));
+    assert_eq!(o["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
+    assert_eq!(o["spec"]["ipFamilyPolicy"], "RequireDualStack");
+}
+
+#[test]
+fn sn3_static_low_band_stays_free_for_explicit_cluster_ip_and_node_port() {
+    let a = api();
+    // Create 15 dynamic NodePort services (enough to have taken 10.96.0.10 and
+    // 30000 under the old sequential allocator).
+    for i in 0..15 {
+        let (c, o) = req(&a, Method::Post, SVCS, svc(&format!("dyn-{i}"), "NodePort"));
+        assert_eq!(c, 201, "{o}");
+        let ip: std::net::Ipv4Addr = o["spec"]["clusterIP"].as_str().unwrap().parse().unwrap();
+        assert!(
+            u32::from(ip) >= u32::from(std::net::Ipv4Addr::new(10, 96, 1, 1)),
+            "dynamic IP leaked into static band: {ip}"
+        );
+        let np = o["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+        assert!(
+            np >= 30086,
+            "dynamic NodePort leaked into static band: {np}"
+        );
+    }
+    // Explicit kube-dns IP 10.96.0.10 and low NodePort 30000 must succeed.
+    let mut dns = svc("kube-dns", "ClusterIP");
+    dns["spec"]["clusterIP"] = json!("10.96.0.10");
+    let (c, o) = req(&a, Method::Post, SVCS, dns);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["clusterIP"], "10.96.0.10");
+
+    let mut np = svc("np30000", "NodePort");
+    np["spec"]["ports"][0]["nodePort"] = json!(30000);
+    let (c, o) = req(&a, Method::Post, SVCS, np);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["ports"][0]["nodePort"], 30000);
+}
+
+#[test]
+fn sn5_headless_services_default_ip_families_for_selector_and_selectorless() {
+    let a = api();
+    // Headless with selector -> SingleStack, [IPv4].
+    let hl_sel = json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "hl-sel"},
+        "spec": {"clusterIP": "None", "selector": {"app": "web"}, "ports": [{"port": 80}]}
+    });
+    let (c, o) = req(&a, Method::Post, SVCS, hl_sel);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["ipFamilyPolicy"], "SingleStack");
+    assert_eq!(o["spec"]["ipFamilies"], json!(["IPv4"]));
+
+    // Headless without selector -> RequireDualStack, [IPv4, IPv6] (even on single-stack).
+    let hl_nosel = json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "hl-nosel"},
+        "spec": {"clusterIP": "None", "ports": [{"port": 80}]}
+    });
+    let (c, o) = req(&a, Method::Post, SVCS, hl_nosel);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["ipFamilyPolicy"], "RequireDualStack");
+    assert_eq!(o["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
+
+    // Headless without selector + explicit ipFamilies: [IPv6] -> RequireDualStack, [IPv6, IPv4].
+    let hl_v6 = json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "hl-v6"},
+        "spec": {"clusterIP": "None", "ipFamilies": ["IPv6"], "ports": [{"port": 80}]}
+    });
+    let (c, o) = req(&a, Method::Post, SVCS, hl_v6);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["ipFamilyPolicy"], "RequireDualStack");
+    assert_eq!(o["spec"]["ipFamilies"], json!(["IPv6", "IPv4"]));
+}
+
+#[test]
+fn sn6_single_stack_cluster_rejects_require_dual_stack_and_unconfigured_family() {
+    let a = api();
+    // RequireDualStack on single-stack cluster -> 422.
+    let mut req_dual = svc("e1", "ClusterIP");
+    req_dual["spec"]["ipFamilyPolicy"] = json!("RequireDualStack");
+    let (c, o) = req(&a, Method::Post, SVCS, req_dual);
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o).contains("this cluster is not configured for dual-stack services"),
+        "{o}"
+    );
+    assert!(msg(&o).contains("spec.ipFamilyPolicy"), "{o}");
+
+    // Explicit IPv6 family on IPv4-only cluster -> 422 on spec.ipFamilies[0].
+    let mut v6 = svc("e2", "ClusterIP");
+    v6["spec"]["ipFamilies"] = json!(["IPv6"]);
+    let (c, o) = req(&a, Method::Post, SVCS, v6);
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("spec.ipFamilies[0]"), "{o}");
+    assert!(msg(&o).contains("not configured on this cluster"), "{o}");
+
+    // Explicit second family [IPv4, IPv6] with PreferDualStack on single-stack -> 422 on spec.ipFamilies[1].
+    let mut second = svc("e3", "ClusterIP");
+    second["spec"]["ipFamilyPolicy"] = json!("PreferDualStack");
+    second["spec"]["ipFamilies"] = json!(["IPv4", "IPv6"]);
+    let (c, o) = req(&a, Method::Post, SVCS, second);
+    assert_eq!(c, 422, "{o}");
+    assert!(msg(&o).contains("spec.ipFamilies[1]"), "{o}");
+    assert!(msg(&o).contains("not configured on this cluster"), "{o}");
+
+    // PreferDualStack without explicit IPv6 still succeeds on single-stack with [IPv4].
+    let mut pref = svc("ok-pref", "ClusterIP");
+    pref["spec"]["ipFamilyPolicy"] = json!("PreferDualStack");
+    let (c, o) = req(&a, Method::Post, SVCS, pref);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["ipFamilies"], json!(["IPv4"]));
 }
 
 const PCS: &str = "/apis/scheduling.k8s.io/v1/priorityclasses";

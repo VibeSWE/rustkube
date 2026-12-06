@@ -303,6 +303,15 @@ fn is_v6(ip: &str) -> bool {
     matches!(ip.parse::<IpAddr>(), Ok(IpAddr::V6(_)))
 }
 
+/// Upstream `pkg/apis/core/validation/validation.go:9395`
+/// (`ValidateServiceClusterIPsRelatedFields`): loose pre-validation of
+/// `clusterIP`, `clusterIPs`, `ipFamilies` and `ipFamilyPolicy` run by the
+/// Service allocator's `initIPFamilyFields` before IP allocation.
+#[must_use]
+pub fn validate_service_cluster_ips_related_fields(svc: &Service) -> ErrorList {
+    validate_cluster_ips(&svc.spec)
+}
+
 /// `ValidateServiceClusterIPsRelatedFields`.
 fn validate_cluster_ips(spec: &ServiceSpec) -> ErrorList {
     if spec.type_ == "ExternalName" {
