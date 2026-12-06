@@ -136,6 +136,22 @@ impl FieldScope {
     }
 }
 
+/// Default manager name when `fieldManager` and `User-Agent` both yield an
+/// empty prefix (upstream
+/// `staging/src/k8s.io/apimachinery/pkg/util/managedfields/internal/buildmanagerinfo.go:63-74`).
+const UNKNOWN_MANAGER: &str = "unknown";
+
+/// Normalizes a request's manager name the same way upstream
+/// `buildManagerInfoManager.buildManagerInfo` does (`""` → `"unknown"`).
+#[inline]
+const fn effective_manager(manager: &str) -> &str {
+    if manager.is_empty() {
+        UNKNOWN_MANAGER
+    } else {
+        manager
+    }
+}
+
 /// `BuildManagerIdentifier` fields (the time and field set excluded; the
 /// `apiVersion` only for `Update` operations).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -727,7 +743,12 @@ fn apply_inner(
         before_first_apply(t, live, &mut managed);
     }
     let (reg, ty) = (t.reg(), t.ty());
-    let me = ManagerId::new(t.manager, OPERATION_APPLY, t.api_version, t.subresource);
+    let me = ManagerId::new(
+        effective_manager(t.manager),
+        OPERATION_APPLY,
+        t.api_version,
+        t.subresource,
+    );
     let merged = merge(reg, ty, Some(live), Some(config)).unwrap_or_default();
     let last = managed.get(&me).cloned();
     let time = last.as_ref().and_then(|o| o.time);
@@ -1200,7 +1221,12 @@ pub fn track_update(t: &Target<'_>, input: &UpdateInput<'_>) -> Tracked {
     let mut took = t.scope.filter(&cmp.modified.union(&cmp.added));
     took = strip_meta(&took);
     if !took.is_empty() {
-        let me = ManagerId::new(t.manager, OPERATION_UPDATE, t.api_version, t.subresource);
+        let me = ManagerId::new(
+            effective_manager(t.manager),
+            OPERATION_UPDATE,
+            t.api_version,
+            t.subresource,
+        );
         let prev = managed.get(&me).map(|o| o.set.clone()).unwrap_or_default();
         managed.insert(
             me,

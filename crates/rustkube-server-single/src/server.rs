@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use rk_admission::AdmissionChain;
 use rk_apiserver::{ApiPipeline, ChainAuthenticator, LoopbackClient, PipelineConfig};
-use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
+use rk_client_api::{
+    GetOptions, NamespaceScope, RequestContext, RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER,
+};
 use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::{ControllerManager, ControllerManagerConfig, ManagerHandle};
 use rk_informer::{ShutdownController, ShutdownSignal};
@@ -680,7 +682,8 @@ impl SingleNodeServer {
         if config.agent_join.is_some() {
             bg_tasks.push(tokio::spawn(run_endpointslice_controller(
                 loopback.clone(),
-                RequestContext::new(endpointslice_controller_identity()),
+                RequestContext::new(endpointslice_controller_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
                 ENDPOINTSLICE_WORKERS,
                 None,
                 bg_shutdown.signal(),
@@ -1548,7 +1551,8 @@ pub(crate) fn start_core_controllers(
         // owner of `default` ServiceAccounts (see `CORE_CONTROLLERS`).
         controllers: CORE_CONTROLLERS.to_vec(),
         root_ca_pem: Some(root_ca_pem.to_owned()),
-        request: RequestContext::new(controller_manager_identity()),
+        request: RequestContext::new(controller_manager_identity())
+            .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)
@@ -1670,7 +1674,8 @@ async fn wait_node_schedulable(
     timeout: Duration,
     shutdown: &mut ShutdownSignal,
 ) -> Result<(), ServerError> {
-    let ctx = RequestContext::new(node_controller_identity());
+    let ctx = RequestContext::new(node_controller_identity())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let deadline = Instant::now() + timeout;
     loop {
         if shutdown.is_triggered() {

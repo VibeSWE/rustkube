@@ -42,7 +42,7 @@ use rk_api_meta::{MicroTime, ObjectMeta, TypeMeta};
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, EncodedBody, GetOptions,
     GroupVersionKind, GroupVersionResource, Identity, NamespaceScope, ObjectRef, RawObject,
-    RequestContext, ResourceObject, RkClient, UpdateOptions,
+    RequestContext, ResourceObject, RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER, UpdateOptions,
 };
 use rk_informer::{ShutdownController, ShutdownSignal};
 use rk_wire::{DecodeOptions, ScratchBuf, WireFormat};
@@ -197,7 +197,8 @@ impl LeaderElectionConfig {
             retry_period: DEFAULT_RETRY_PERIOD,
             release_on_cancel: false,
             clock: RuntimeClock::System,
-            request_context: RequestContext::new(Identity::kube_controller_manager()),
+            request_context: RequestContext::new(Identity::kube_controller_manager())
+                .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
             jitter_seed: 0x9e37_79b9_7f4a_7c15,
         }
     }

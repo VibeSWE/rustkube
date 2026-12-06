@@ -141,7 +141,8 @@ use rk_authn::{
 };
 use rk_client_api::{
     CreateOptions, DeleteOptions, GetOptions, Identity, ListOptions, NamespaceScope, ObjectRef,
-    Preconditions, RequestContext, RkClient, Subresource, UpdateOptions,
+    Preconditions, RequestContext, RkClient, Subresource, USER_AGENT_KUBE_CONTROLLER_MANAGER,
+    UpdateOptions,
 };
 use rk_informer::{
     InformerConfig, InformerEvent, OverflowPolicy, SharedInformerFactory, ShutdownSignal,
@@ -2353,7 +2354,8 @@ pub async fn run_csr_controller<C>(
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let ctx = RequestContext::new(csr_controller_identity());
+    let ctx = RequestContext::new(csr_controller_identity())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
         InformerConfig::new().with_request_context(ctx.clone()),

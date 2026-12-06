@@ -64,7 +64,7 @@ use rk_api_policy::PodDisruptionBudget;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
 use rk_client_api::{
     CreateOptions, GroupVersionResource, Identity, NamespaceScope, RequestContext, ResourceObject,
-    RkClient,
+    RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER,
 };
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ControllerStats,
@@ -287,7 +287,8 @@ impl Default for ControllerManagerConfig {
             max_endpoints_per_slice: DEFAULT_MAX_ENDPOINTS_PER_SLICE,
             namespace_requeue: DEFAULT_CONTENT_REQUEUE,
             clock: RuntimeClock::System,
-            request: RequestContext::new(Identity::kube_controller_manager()),
+            request: RequestContext::new(Identity::kube_controller_manager())
+                .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
             registry: ResourceRegistry::builtin(),
             lease_shutdown_grace: DEFAULT_LEASE_SHUTDOWN_GRACE,
             max_wait_for_unmount: DEFAULT_MAX_WAIT_FOR_UNMOUNT,

@@ -30,7 +30,8 @@ use std::time::Duration;
 use rk_api_core::{Node, Taint};
 use rk_authz::{RbacObjectCache, SnapshotStore};
 use rk_client_api::{
-    CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
+    CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient,
+    USER_AGENT_KUBE_CONTROLLER_MANAGER, UpdateOptions,
 };
 use rk_informer::{
     InformerConfig, InformerEvent, OverflowPolicy, SharedInformerFactory, ShutdownSignal,
@@ -696,7 +697,8 @@ pub async fn run_node_controller_with_join<C>(
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let ctx = RequestContext::new(node_controller_identity());
+    let ctx = RequestContext::new(node_controller_identity())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
         InformerConfig::new().with_request_context(ctx.clone()),
@@ -804,7 +806,8 @@ pub async fn run_default_sa_controller<C>(client: C, automount: bool, mut shutdo
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let ctx = RequestContext::new(serviceaccount_controller_identity());
+    let ctx = RequestContext::new(serviceaccount_controller_identity())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
         InformerConfig::new().with_request_context(ctx.clone()),
