@@ -943,11 +943,14 @@ fn authorize<S: KvStore>(
         verb,
         resource_request: true,
         api_group: "",
+        api_version: "v1",
         resource: route.kind.resource(),
         subresource: route.kind.subresource(),
         namespace: &route.namespace,
         name: &route.id,
         path,
+        field_selector: "",
+        label_selector: "",
     };
     let verb = verb_for(method);
     check(&*p.authz, &attrs(verb))?;

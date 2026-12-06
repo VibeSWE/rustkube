@@ -1418,6 +1418,9 @@ impl<S: KvStore> ApiPipeline<S> {
         p: &WatchParams,
     ) -> ApiResult<KindWatch<K, S::Watch>> {
         crate::pipeline::check_cluster_scope::<K>(ns)?;
+        if ApiError::has_dot_segment(ns) {
+            ApiError::validate_storage_key(&K::DEF.collection_prefix(ns))?;
+        }
         let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
             Some(
                 self.store

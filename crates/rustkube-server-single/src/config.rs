@@ -521,7 +521,9 @@ pub struct ServerConfig {
     pub proxy_bpf_pin_root: PathBuf,
     /// Kubelet container runtime.
     pub runtime: RuntimeMode,
-    /// Optional JSON-lines audit log file (in addition to the in-memory ring).
+    /// Optional audit log file (in addition to the in-memory ring). Writes
+    /// RustKube's native JSON-lines audit schema (`AuditRecord::to_json_line`),
+    /// not Kubernetes `audit.k8s.io/v1` `Event`.
     pub audit_log_path: Option<PathBuf>,
     /// In-memory audit ring capacity (most recent events).
     pub audit_capacity: usize,

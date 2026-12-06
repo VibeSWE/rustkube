@@ -113,6 +113,27 @@ impl Rule {
             Target::NonResource { path } => non_resource_url_matches(self, path),
         }
     }
+    /// Upstream `rbac.RuleAllows` for a resource request whose subresource
+    /// contains non-UTF-8 raw bytes (e.g. a legacy `Impersonate-Extra-*` key
+    /// decoded from `%ff`, upstream `impersonation.go:204-210`).
+    ///
+    /// Every stored RBAC `PolicyRule.resources` entry is valid UTF-8, so exact
+    /// `resource/subresource` and `*/subresource` comparisons against non-UTF-8
+    /// bytes can never match; only wildcard `resources: ["*"]` matches.
+    #[must_use]
+    pub fn allows_non_utf8_subresource(&self, req: &AuthzRequest<'_>) -> bool {
+        if !verb_matches(self, req.verb) {
+            return false;
+        }
+        match req.target {
+            Target::Resource(attrs) => {
+                api_group_matches(self, attrs.group)
+                    && self.resources.iter().any(|r| r == "*")
+                    && resource_name_matches(self, attrs.name)
+            }
+            Target::NonResource { path } => non_resource_url_matches(self, path),
+        }
+    }
 }
 
 /// Upstream `rbacv1helpers.VerbMatches`.

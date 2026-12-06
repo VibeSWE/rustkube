@@ -58,7 +58,6 @@ use crate::error::{ServerError, err_server};
 use crate::ha_server::RbacFreshness;
 
 const WATCH_BUFFER: usize = 64;
-const IMPERSONATE_PREFIX: &str = "impersonate-";
 
 /// Response body: complete buffer, streamed watch frames, or a response relayed
 /// from a node/proxied backend (`pods/log`, `*/proxy`, upgrade handshakes) or
@@ -650,17 +649,6 @@ fn is_readyz_path(path: &str) -> bool {
     path == "/readyz" || path.starts_with("/readyz/")
 }
 
-fn method_verb(method: Method) -> &'static str {
-    match method {
-        Method::Get | Method::Head | Method::Options => "get",
-        Method::Post => "create",
-        Method::Put => "update",
-        Method::Patch => "patch",
-        Method::Delete => "delete",
-        Method::Other => "other",
-    }
-}
-
 struct HandleOutcome {
     response: Response<ResBody>,
     identity: Option<Identity>,
@@ -668,52 +656,79 @@ struct HandleOutcome {
     reason: String,
 }
 
-fn handle_metrics(
+fn authorize_non_resource(
     authz: &dyn Authorizer,
     identity: &Identity,
-    method: Method,
+    raw_method: &str,
+    path: &str,
     accept: &str,
-) -> (Response<ResBody>, u16, String) {
-    if method != Method::Get {
-        let msg = "only GET is allowed on /metrics".to_owned();
-        let resp = full(error_response(
-            accept,
-            &ApiError::from_status(rk_api_meta::Status::failure(
-                405,
-                "MethodNotAllowed",
-                msg.clone(),
-            )),
-        ));
-        return (resp, 405, msg);
-    }
+) -> Option<Box<(Response<ResBody>, u16, String)>> {
+    let verb = rk_wire::non_resource_verb(raw_method);
     let attrs = AuthzAttributes {
         identity,
-        verb: "get",
+        verb: &verb,
         resource_request: false,
         api_group: "",
+        api_version: "",
         resource: "",
         subresource: "",
         namespace: "",
         name: "",
-        path: "/metrics",
+        path,
+        field_selector: "",
+        label_selector: "",
     };
     if let Decision::Deny(reason) = authz.authorize(&attrs) {
         let msg = if reason.is_empty() {
             format!(
-                "forbidden: User {:?} cannot get path \"/metrics\"",
-                identity.username
+                "forbidden: User {:?} cannot {} path {:?}",
+                identity.username, attrs.verb, path
             )
         } else {
             format!(
-                "forbidden: User {:?} cannot get path \"/metrics\": {reason}",
-                identity.username
+                "forbidden: User {:?} cannot {} path {:?}: {reason}",
+                identity.username, attrs.verb, path
             )
         };
         let resp = full(error_response(
             accept,
             &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg.clone())),
         ));
-        return (resp, 403, msg);
+        return Some(Box::new((resp, 403, msg)));
+    }
+    None
+}
+
+fn handle_metrics(
+    authz: &dyn Authorizer,
+    identity: &Identity,
+    raw_method: &str,
+    accept: &str,
+) -> (Response<ResBody>, u16, String) {
+    // Upstream `filters/authorization.go:70` + `apiserver/pkg/server/config.go:1138`
+    // + `component-base/metrics/http.go:79-85`: authorize the lowercased raw
+    // HTTP method token first (`delete`, `propfind`, `post`, `get`, `head`, …),
+    // returning 403 when denied. Dispatch on the EXACT same normalized verb
+    // (`rk_wire::non_resource_verb`) that authorization evaluated, so a
+    // `delete`-only identity can never receive the scrape via a case variant
+    // (`delete`, `Delete`, …). On `delete` (profiling is enabled by default
+    // upstream and `rustkube-server-single` has no `--profiling` flag to
+    // disable it), reset the metrics registry and return `"metrics reset\n"`.
+    // Any other authorized method serves the Prometheus/OpenMetrics scrape
+    // (`HEAD` body is stripped by `strip_head_body` in `handle`).
+    let verb = rk_wire::non_resource_verb(raw_method);
+    if let Some(denied) = authorize_non_resource(authz, identity, raw_method, "/metrics", accept) {
+        return *denied;
+    }
+    if verb == "delete" {
+        rk_metrics::global().reset();
+        let resp = full(RestResponse {
+            code: 200,
+            content_type: "text/plain; charset=utf-8",
+            body: b"metrics reset\n".to_vec(),
+            ..RestResponse::default()
+        });
+        return (resp, 200, String::new());
     }
     let format = if accept.contains("application/openmetrics-text") {
         Format::OpenMetrics100
@@ -761,11 +776,14 @@ async fn handle_raft_status(
         verb: "get",
         resource_request: false,
         api_group: "",
+        api_version: "",
         resource: "",
         subresource: "",
         namespace: "",
         name: "",
         path: "/raft/status",
+        field_selector: "",
+        label_selector: "",
     };
     if let Decision::Deny(reason) = authz.authorize(&attrs) {
         let msg = if reason.is_empty() {
@@ -853,39 +871,13 @@ pub(crate) fn raft_unready_reason(ha: &HaRaftStore) -> Option<&'static str> {
 fn handle_readyz_not_ready(
     authz: &dyn Authorizer,
     identity: &Identity,
-    method: Method,
+    raw_method: &str,
     path: &str,
     accept: &str,
     reason_detail: &str,
 ) -> (Response<ResBody>, u16, String) {
-    let attrs = AuthzAttributes {
-        identity,
-        verb: method_verb(method),
-        resource_request: false,
-        api_group: "",
-        resource: "",
-        subresource: "",
-        namespace: "",
-        name: "",
-        path,
-    };
-    if let Decision::Deny(reason) = authz.authorize(&attrs) {
-        let msg = if reason.is_empty() {
-            format!(
-                "forbidden: User {:?} cannot {} path {:?}",
-                identity.username, attrs.verb, path
-            )
-        } else {
-            format!(
-                "forbidden: User {:?} cannot {} path {:?}: {reason}",
-                identity.username, attrs.verb, path
-            )
-        };
-        let resp = full(error_response(
-            accept,
-            &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg.clone())),
-        ));
-        return (resp, 403, msg);
+    if let Some(denied) = authorize_non_resource(authz, identity, raw_method, path, accept) {
+        return *denied;
     }
     let body = format!("[-]{reason_detail}\nreadyz check failed\n");
     let resp = full(RestResponse {
@@ -911,6 +903,7 @@ async fn handle_inner<S>(
     shared: &Arc<Shared<S>>,
     certs: &Arc<[Vec<u8>]>,
     req: Request<Incoming>,
+    raw_method: &str,
     method: Method,
     target: &str,
     path: &str,
@@ -949,27 +942,10 @@ where
 
     let authorization = extract_authorization_header(req.headers());
     let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
-    let mut imp = ImpersonationRequest::default();
-    let mut imp_err: Option<ApiError> = None;
-    for (name, value) in req.headers() {
-        let name = name.as_str();
-        if !name.starts_with(IMPERSONATE_PREFIX) {
-            continue;
-        }
-        let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            if imp_err.is_none() {
-                imp_err = Some(ApiError::bad_request(format!(
-                    "invalid {name} header value"
-                )));
-            }
-            continue;
-        };
-        if let Err(e) = imp.add_header(name, v) {
-            if imp_err.is_none() {
-                imp_err = Some(e);
-            }
-        }
-    }
+    let (imp, imp_err) = match ImpersonationRequest::from_http_headers(req.headers()) {
+        Ok(i) => (i, None),
+        Err(e) => (ImpersonationRequest::default(), Some(e)),
+    };
     let creds = Credentials {
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
@@ -1012,8 +988,12 @@ where
             if imp.is_empty() {
                 caller
             } else {
-                match shared.pipeline.impersonate_fresh(&caller, &imp).await {
-                    Ok(i) => i,
+                match shared
+                    .pipeline
+                    .impersonate_for_request_with_method(&caller, &imp, raw_method, target)
+                    .await
+                {
+                    Ok(o) => o.identity,
                     Err(e) => {
                         let code = e.code();
                         let reason = e.status().message.clone();
@@ -1089,6 +1069,7 @@ where
     let mut outcome = Box::pin(handle_admitted(
         shared,
         req,
+        raw_method,
         method,
         target,
         path,
@@ -1340,6 +1321,7 @@ fn rbac_not_fresh(accept: &str, identity: Identity, why: &'static str) -> Handle
 async fn handle_admitted<S>(
     shared: &Arc<Shared<S>>,
     req: Request<Incoming>,
+    raw_method: &str,
     method: Method,
     target: &str,
     path: &str,
@@ -1354,11 +1336,11 @@ where
 {
     let accept = hdrs.accept.as_str();
     let mut decoded_path_buf = Vec::new();
-    let decoded_path = rk_wire::url::decode_path(path, &mut decoded_path_buf).unwrap_or(path);
+    let decoded_path = rk_wire::decode_path_allow_dots(path, &mut decoded_path_buf).unwrap_or(path);
 
     if decoded_path == "/metrics" {
         let (response, status_code, reason) =
-            handle_metrics(&*shared.authz, &identity, method, accept);
+            handle_metrics(&*shared.authz, &identity, raw_method, accept);
         return HandleOutcome {
             response,
             identity: Some(identity),
@@ -1400,7 +1382,7 @@ where
             let (response, status_code, reason) = handle_readyz_not_ready(
                 &*shared.authz,
                 &identity,
-                method,
+                raw_method,
                 decoded_path,
                 accept,
                 detail,
@@ -1416,7 +1398,7 @@ where
             let (response, status_code, reason) = handle_readyz_not_ready(
                 &*shared.authz,
                 &identity,
-                method,
+                raw_method,
                 decoded_path,
                 accept,
                 "admission-syncer failed: admission configuration snapshot degraded",
@@ -1455,7 +1437,7 @@ where
     // body collection completely.
     let body = match shared
         .pipeline
-        .authorize_request(method, target, &identity)
+        .authorize_request_with_method(raw_method, target, &identity)
         .await
     {
         Ok(PreBodyDecision::SkipBody) => {
@@ -1510,7 +1492,11 @@ where
         if_none_match: &hdrs.if_none_match,
         accept_encoding: &hdrs.accept_encoding,
     };
-    match shared.pipeline.handle(&rest).await {
+    match shared
+        .pipeline
+        .handle_preauthorized_with_method(raw_method, &rest)
+        .await
+    {
         RestReply::Response(r) => {
             let code = r.code;
             let reason = if code >= 400 && r.is_status {
@@ -1665,6 +1651,136 @@ fn extract_status_message(r: &RestResponse) -> String {
     .unwrap_or_default()
 }
 
+fn build_audit_completion(
+    captured: crate::audit::AuditCapture,
+    outcome: &mut HandleOutcome,
+    raw_method: &str,
+    target: &str,
+    path: String,
+    duration: std::time::Duration,
+) -> AuditCompletion {
+    let outcome_identity = outcome.identity.take();
+    let outcome_status_code = outcome.status_code;
+    let outcome_reason = core::mem::take(&mut outcome.reason);
+    let (imp_caller, impersonated_user, impersonation_constraint) = match captured.impersonation {
+        Some(imp) => (
+            Some((
+                imp.caller.username,
+                imp.caller.uid,
+                imp.caller.groups,
+                imp.caller.extra,
+            )),
+            Some(imp.impersonated),
+            imp.constraint.to_owned(),
+        ),
+        None => (None, None, String::new()),
+    };
+    let annotations = captured.annotations;
+    match captured.authz {
+        Some(c) if !crate::audit::is_impersonation_verb(&c.verb) => {
+            // Preserve the authentic caller's UID and extras (including bound
+            // ServiceAccount extras) on both impersonated and non-impersonated
+            // requests (upstream `pkg/audit/request.go:61-69`).
+            let (username, uid, groups, extra) =
+                imp_caller.unwrap_or_else(|| match outcome_identity {
+                    Some(id) if id.username == c.username => {
+                        (id.username, id.uid, id.groups, id.extra)
+                    }
+                    _ => (c.username, c.uid, c.groups, c.extra),
+                });
+            let reason = if !c.reason.is_empty() {
+                c.reason
+            } else {
+                outcome_reason
+            };
+            AuditCompletion {
+                username,
+                uid,
+                groups,
+                extra,
+                verb: c.verb,
+                resource_request: c.resource_request,
+                api_group: c.api_group,
+                api_version: c.api_version,
+                resource: c.resource,
+                subresource: c.subresource,
+                namespace: c.namespace,
+                name: c.name,
+                path: c.path,
+                field_selector: c.field_selector,
+                label_selector: c.label_selector,
+                decision: c.decision,
+                status_code: outcome_status_code,
+                duration,
+                reason,
+                access_review: c.access_review,
+                annotations,
+                impersonated_user,
+                impersonation_constraint,
+            }
+        }
+        maybe_imp_authz => {
+            // Either no authorization ran (e.g. 401/400) or the request was
+            // rejected during impersonation (`impersonate*` check denied).
+            // Upstream `staging/src/k8s.io/apiserver/pkg/audit/request.go:49`
+            // and `test/integration/auth/impersonation_test.go` (auth_test.go:1324)
+            // ALWAYS record the REQUESTED target attributes (verb, group,
+            // resource, namespace, selectors) on the audit event and place the
+            // impersonation denial in `responseStatus.message`.
+            let (username, uid, groups, extra) =
+                imp_caller.unwrap_or_else(|| match outcome_identity {
+                    Some(id) => (id.username, id.uid, id.groups, id.extra),
+                    None => (
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                        std::collections::BTreeMap::new(),
+                    ),
+                });
+            let fallback_target =
+                rk_apiserver::auth::request_target_from_http_method(raw_method, target);
+            let decision = maybe_imp_authz
+                .as_ref()
+                .map_or(AuditDecision::NotEvaluated, |c| c.decision);
+            let reason = if !outcome_reason.is_empty() {
+                outcome_reason
+            } else {
+                maybe_imp_authz.map_or_else(String::new, |c| c.reason)
+            };
+            let recorded_path = if fallback_target.path.is_empty() {
+                path
+            } else {
+                fallback_target.path
+            };
+            AuditCompletion {
+                username,
+                uid,
+                groups,
+                extra,
+                verb: fallback_target.verb,
+                resource_request: fallback_target.resource_request,
+                api_group: fallback_target.api_group,
+                api_version: fallback_target.api_version,
+                resource: fallback_target.resource,
+                subresource: fallback_target.subresource,
+                namespace: fallback_target.namespace,
+                name: fallback_target.name,
+                path: recorded_path,
+                field_selector: fallback_target.field_selector,
+                label_selector: fallback_target.label_selector,
+                decision,
+                status_code: outcome_status_code,
+                duration,
+                reason,
+                access_review: None,
+                annotations,
+                impersonated_user,
+                impersonation_constraint,
+            }
+        }
+    }
+}
+
 async fn handle<S>(
     shared: Arc<Shared<S>>,
     certs: Arc<[Vec<u8>]>,
@@ -1675,69 +1791,29 @@ where
     S::Watch: 'static,
 {
     let started = StdInstant::now();
+    let raw_method = req.method().as_str().to_owned();
     let is_head = req.method() == http::Method::HEAD;
-    let method = Method::parse(req.method().as_str());
+    let method = Method::parse(&raw_method);
     let target = req
         .uri()
         .path_and_query()
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let path = req.uri().path().to_owned();
 
-    let (outcome, captured) =
-        scope_audit_capture(handle_inner(&shared, &certs, req, method, &target, &path)).await;
+    let (mut outcome, captured) = scope_audit_capture(handle_inner(
+        &shared,
+        &certs,
+        req,
+        &raw_method,
+        method,
+        &target,
+        &path,
+    ))
+    .await;
     let duration = started.elapsed();
 
-    let completion = match captured.authz {
-        Some(c) => {
-            let reason = if !c.reason.is_empty() {
-                c.reason
-            } else {
-                outcome.reason
-            };
-            AuditCompletion {
-                username: c.username,
-                groups: c.groups,
-                verb: c.verb,
-                resource_request: c.resource_request,
-                api_group: c.api_group,
-                resource: c.resource,
-                subresource: c.subresource,
-                namespace: c.namespace,
-                name: c.name,
-                path: c.path,
-                decision: c.decision,
-                status_code: outcome.status_code,
-                duration,
-                reason,
-                access_review: c.access_review,
-                annotations: captured.annotations,
-            }
-        }
-        None => {
-            let (username, groups) = match outcome.identity {
-                Some(id) => (id.username, id.groups),
-                None => (String::new(), Vec::new()),
-            };
-            AuditCompletion {
-                username,
-                groups,
-                verb: method_verb(method).to_owned(),
-                resource_request: false,
-                api_group: String::new(),
-                resource: String::new(),
-                subresource: String::new(),
-                namespace: String::new(),
-                name: String::new(),
-                path,
-                decision: AuditDecision::NotEvaluated,
-                status_code: outcome.status_code,
-                duration,
-                reason: outcome.reason,
-                access_review: None,
-                annotations: captured.annotations,
-            }
-        }
-    };
+    let completion =
+        build_audit_completion(captured, &mut outcome, &raw_method, &target, path, duration);
     shared.audit.record_completion(completion);
     if is_head {
         strip_head_body(outcome.response)
