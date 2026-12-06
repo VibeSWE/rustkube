@@ -45,7 +45,8 @@ use crate::bootstrap::{
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
     RbacSnapshotPublisher, RbacSnapshotSource, TaintOwner, node_has_not_ready_taint, node_is_ready,
-    run_default_sa_controller, run_node_controller_with_join, run_rbac_syncer_with_source,
+    run_clusterrole_aggregation_controller, run_default_sa_controller,
+    run_node_controller_with_join, run_rbac_syncer_with_source,
 };
 use crate::error::{
     ServerError, err_cancelled, err_kubelet, err_scheduler, err_server, err_storage,
@@ -1207,17 +1208,31 @@ fn spawn_sa_controller(
     ))
 }
 
-/// Spawns the node-lifecycle and default-ServiceAccount controllers (started
-/// only after the RBAC syncer's initial healthy snapshot).
+/// Spawns the long-running clusterrole-aggregation controller (upstream
+/// `clusterrole-aggregation`, on by default in `kube-controller-manager`).
+fn spawn_clusterrole_aggregation_controller(
+    loopback: &SingleNodeLoopback,
+    bg_signal: &ShutdownSignal,
+) -> JoinHandle<()> {
+    tokio::spawn(run_clusterrole_aggregation_controller(
+        loopback.clone(),
+        bg_signal.clone(),
+    ))
+}
+
+/// Spawns the node-lifecycle, default-ServiceAccount and
+/// clusterrole-aggregation controllers (started only after the RBAC syncer's
+/// initial healthy snapshot).
 fn spawn_controllers(
     config: &ServerConfig,
     loopback: &SingleNodeLoopback,
     node_init_tx: oneshot::Sender<bool>,
     bg_signal: &ShutdownSignal,
-) -> [JoinHandle<()>; 2] {
+) -> [JoinHandle<()>; 3] {
     [
         spawn_node_controller(config, loopback, node_init_tx, bg_signal),
         spawn_sa_controller(config, loopback, bg_signal),
+        spawn_clusterrole_aggregation_controller(loopback, bg_signal),
     ]
 }
 
@@ -1437,6 +1452,9 @@ async fn degraded_bringup(
 
     // Stage 2: controllers + initial abandoned-node reconciliation (BEFORE the scheduler).
     tasks.push(spawn_sa_controller(&config, &loopback, &bg_signal));
+    tasks.push(spawn_clusterrole_aggregation_controller(
+        &loopback, &bg_signal,
+    ));
     if !reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks).await {
         return (tasks, Addons::none());
     }
