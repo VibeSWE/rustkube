@@ -293,9 +293,10 @@ fn ensure_dir_beneath_strict_creates_nested_and_refuses_all_symlinks() {
 }
 
 /// `ensure_dir_beneath` creates every directory with a single umask-free
-/// `mkdirat` (thread-private umask, no `fchmod`), so the process umask
-/// cannot strip bits; setgid is inherited from the `setgid` volume root by
-/// every created component.
+/// `mkdirat` (thread-private umask), so the process umask cannot strip
+/// bits; setgid is inherited from the `setgid` volume root by every created
+/// component, and is restored (add-only) below an existing non-`setgid`
+/// prefix (Astra R3 P1), which itself is never re-moded.
 #[test]
 fn ensure_dir_beneath_is_umask_proof() {
     let t = fixture();
@@ -321,10 +322,25 @@ fn ensure_dir_beneath_is_umask_proof() {
     )
     .unwrap();
     ensure_dir_beneath(&vol, "pre/new", Mode::from_raw_mode(0o755)).unwrap();
-    let m = std::os::unix::fs::PermissionsExt::mode(
-        &std::fs::metadata(t.join("vol/pre")).unwrap().permissions(),
-    ) & 0o7777;
-    assert_eq!(m, 0o700);
+    let mode_of = |p: &str| {
+        std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(t.join(p)).unwrap().permissions(),
+        ) & 0o7777
+    };
+    assert_eq!(mode_of("vol/pre"), 0o700);
+    // An existing non-setgid prefix below the setgid root: `mkdirat` alone
+    // would create `00777` children; the missing setgid is added.
+    std::fs::create_dir(t.join("vol/plain")).unwrap();
+    std::fs::set_permissions(
+        t.join("vol/plain"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o775),
+    )
+    .unwrap();
+    rk_mount::ensure_dir_beneath_strict(&vol, "plain/n/m", Mode::from_raw_mode(want)).unwrap();
+    assert_eq!(mode_of("vol/plain"), 0o775, "existing prefix untouched");
+    for p in ["vol/plain/n", "vol/plain/n/m"] {
+        assert_eq!(mode_of(p), want, "{p}");
+    }
 }
 
 #[test]

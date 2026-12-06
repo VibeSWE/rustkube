@@ -6,8 +6,9 @@
 //! The only thing that can make the result differ from `mode` is the umask,
 //! which lives in the `fs_struct` every thread of the process shares.
 //!
-//! Neither "fix it up afterwards" option is safe (upstream
-//! `doSafeMakeDir`'s `mkdirat` + `openat(O_NOFOLLOW)` + `fchmod` included):
+//! Neither generic "fix it up afterwards" option is safe (upstream
+//! `doSafeMakeDir`'s unconditional `mkdirat` + `openat(O_NOFOLLOW)` +
+//! `fchmod` included):
 //! * changing the process umask races every other thread's file creation;
 //! * `fchmod` after creation needs the new inode re-resolved by a name that
 //!   any writer of `parent` (another container on a shared volume) can swap
@@ -25,6 +26,12 @@
 //! no `fchmod`, no rename. `S_ISGID` is inherited from a `setgid` parent by
 //! the kernel (`mkdir(2)` never takes it from `mode`). Ownership is whatever
 //! the filesystem assigns (e.g. the anonymous UID of a root-squashed export).
+//!
+//! The two things the umask is *not* responsible for — `S_ISGID` below a
+//! non-`setgid` parent, and bits masked by the parent's POSIX default ACL
+//! (which replaces the umask at creation, `acl(5)`) — are restored only by
+//! the add-only, proof-gated follow-up in `crate::resolve`
+//! (`settle_created_mode`), and only for a `Mkdir::Created` result.
 //!
 //! It is the only `unsafe` in the crate (`unsafe_code = "deny"` at package
 //! level, `#![forbid(unsafe_code)]` in every other module).
@@ -45,7 +52,8 @@ const PERM_BITS: u32 = 0o777;
 /// Outcome of [`mkdirat_exact`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mkdir {
-    /// `name` was created by this call, with exactly the requested bits.
+    /// `name` was created by this call, with the requested permission and
+    /// sticky bits as masked only by a default ACL of `parent` (if any).
     Created,
     /// `name` already existed (`EEXIST`); nothing was changed.
     Exists,
