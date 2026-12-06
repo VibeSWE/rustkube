@@ -4848,19 +4848,23 @@ class _defer_local_signals:
         self._pending.append((signum, frame))
 
     def _restore(self) -> None:
+        """Restore every saved handler, innermost first.
+
+        Every `(sig, prev)` pair was produced by a successful `signal.signal()`
+        call in `__enter__` on the main thread, so restoring it cannot
+        legitimately fail. Any exception seen here (e.g. `InterruptedError` or
+        `SystemExit` raised by an already-restored handler, which CPython runs
+        inside the next `signal.signal()` call) MUST propagate, never be
+        swallowed. An entry is popped only once its handler is back in place,
+        and `finally:` restores whatever is left before the exception escapes.
+        """
         if not self._saved:
             return
+        sig, prev = self._saved[-1]
         try:
-            sig, prev = self._saved[-1]
-            try:
-                if signal.getsignal(sig) != prev:
-                    signal.signal(sig, prev)
-            except (OSError, ValueError):
-                pass
-            if self._saved and self._saved[-1][0] == sig:
-                self._saved.pop()
-            if self._saved:
-                self._restore()
+            if signal.getsignal(sig) != prev:
+                signal.signal(sig, prev)
+            self._saved.pop()
         finally:
             if self._saved:
                 self._restore()

@@ -5140,8 +5140,11 @@ class TestR14LocalSignalAtomicity(_RemoteStageHelpers, unittest.TestCase):
 
 
 class TestR15RestoreUnwind(unittest.TestCase):
-    """Fail-before regression test for Astra R14 P1 in
-    _defer_local_signals._restore()."""
+    """Fail-before regression tests for Astra R14 and R15 P1s in
+    _defer_local_signals._restore(): an exception raised by an
+    already-restored handler (SystemExit, or InterruptedError which is an
+    OSError) MUST propagate and MUST NOT leave any handler bound to the
+    temporary deferring handler."""
 
     def test_r15_signal_during_restore_still_restores_all_remaining_handlers(self) -> None:
         """Real SIGHUP delivered immediately after SIGHUP's original handler is
@@ -5170,97 +5173,137 @@ class TestR15RestoreUnwind(unittest.TestCase):
             raise SystemExit(128 + signum)
 
         try:
-            # 1. Intercept the first restore of SIGHUP via signal.signal wrapper
-            #    and deliver a real SIGHUP immediately after SIGHUP's original
-            #    handler is restored.
-            with self.subTest(mode="signal-wrapper"):
-                signal.signal(signal.SIGINT, custom_int)
-                signal.signal(signal.SIGTERM, custom_term)
-                signal.signal(signal.SIGHUP, custom_hup)
-                real_signal = signal.signal
-                hup_restore_calls = 0
+            # Each SIGHUP handler variant raises an exception that _restore()
+            # MUST propagate: SystemExit (BaseException) and InterruptedError
+            # (an OSError subclass, which an `except OSError` would swallow,
+            # leaving SIGTERM bound to the temporary deferring handler).
+            def hup_exit(signum: int, _frame: Any) -> None:
+                raise SystemExit(128 + signum)
 
-                def wrapping_signal(sig: int, handler: Any) -> Any:
-                    nonlocal hup_restore_calls
-                    prev = real_signal(sig, handler)
-                    if sig == signal.SIGHUP and handler is custom_hup:
-                        hup_restore_calls += 1
-                        os.kill(os.getpid(), signal.SIGHUP)
-                    return prev
+            def hup_eintr(_signum: int, _frame: Any) -> None:
+                raise InterruptedError("sighup")
 
-                with mock.patch.object(signal, "signal", side_effect=wrapping_signal):
-                    with self.assertRaises(SystemExit) as ctx:
-                        with mod._defer_local_signals():
-                            pass
-                self.assertEqual(ctx.exception.code, 128 + int(signal.SIGHUP))
-                self.assertEqual(hup_restore_calls, 1)
-                self.assertIs(signal.getsignal(signal.SIGINT), custom_int)
-                self.assertIs(signal.getsignal(signal.SIGTERM), custom_term)
-                self.assertIs(signal.getsignal(signal.SIGHUP), custom_hup)
-                with self.assertRaises(KeyboardInterrupt):
+            hup_variants: tuple[tuple[str, Any, type[BaseException]], ...] = (
+                ("SystemExit", hup_exit, SystemExit),
+                ("InterruptedError", hup_eintr, InterruptedError),
+            )
+
+            def check_raised(name: str, exc: BaseException | None, where: str) -> None:
+                self.assertIsNotNone(exc, f"{where}: {name} raised by restored SIGHUP handler was swallowed")
+                assert exc is not None
+                if name == "SystemExit":
+                    self.assertIsInstance(exc, SystemExit, where)
+                    assert isinstance(exc, SystemExit)
+                    self.assertEqual(exc.code, 128 + int(signal.SIGHUP), where)
+                else:
+                    self.assertIsInstance(exc, InterruptedError, where)
+                    self.assertEqual(str(exc), "sighup", where)
+
+            def check_all_restored(hup_handler: Any, where: str) -> None:
+                self.assertIs(
+                    signal.getsignal(signal.SIGINT),
+                    custom_int,
+                    f"{where}: SIGINT still pointing to temporary deferring handler",
+                )
+                self.assertIs(
+                    signal.getsignal(signal.SIGTERM),
+                    custom_term,
+                    f"{where}: SIGTERM still pointing to temporary deferring handler",
+                )
+                self.assertIs(
+                    signal.getsignal(signal.SIGHUP),
+                    hup_handler,
+                    f"{where}: SIGHUP handler not restored",
+                )
+                with self.assertRaises(KeyboardInterrupt, msg=f"{where}: real SIGINT not delivered"):
                     os.kill(os.getpid(), signal.SIGINT)
 
-            # 2. Deliver a real SIGHUP at every Python bytecode/line boundary
-            #    inside _restore() immediately after SIGHUP's original handler
-            #    is restored (reproduces the loop-header unwind window where a
-            #    plain `for` loop aborts before restoring SIGTERM and SIGINT).
-            fired_points = 0
-            for target_step in range(32):
-                signal.signal(signal.SIGINT, custom_int)
-                signal.signal(signal.SIGTERM, custom_term)
-                signal.signal(signal.SIGHUP, custom_hup)
-                seen = 0
-                fired = False
+            for name, hup_handler, exc_type in hup_variants:
+                # 1. Intercept the first restore of SIGHUP via signal.signal
+                #    wrapper and deliver a real SIGHUP immediately after
+                #    SIGHUP's original handler is restored.
+                with self.subTest(mode="signal-wrapper", exc=name):
+                    signal.signal(signal.SIGINT, custom_int)
+                    signal.signal(signal.SIGTERM, custom_term)
+                    signal.signal(signal.SIGHUP, hup_handler)
+                    real_signal = signal.signal
+                    hup_restore_calls = 0
 
-                def trace_restore(frame: Any, event: str, _arg: Any) -> Any:
-                    nonlocal seen, fired
-                    if frame.f_code.co_name == "_restore" and not fired:
-                        if signal.getsignal(signal.SIGHUP) is custom_hup:
+                    def wrapping_signal(sig: int, handler: Any) -> Any:
+                        nonlocal hup_restore_calls
+                        prev = real_signal(sig, handler)
+                        if sig == signal.SIGHUP and handler is hup_handler:
+                            hup_restore_calls += 1
+                            os.kill(os.getpid(), signal.SIGHUP)
+                        return prev
+
+                    caught: BaseException | None = None
+                    with mock.patch.object(signal, "signal", side_effect=wrapping_signal):
+                        try:
+                            with mod._defer_local_signals():
+                                pass
+                        except exc_type as exc:
+                            caught = exc
+                    self.assertEqual(hup_restore_calls, 1)
+                    check_all_restored(hup_handler, "signal-wrapper")
+                    check_raised(name, caught, "signal-wrapper")
+
+                # 2. Deliver a real SIGHUP at EVERY opcode/line/return event
+                #    inside _restore() (including recursive frames) once
+                #    SIGHUP's original handler is back in place. os.kill()
+                #    runs the handler synchronously, so the handler's
+                #    exception is injected at exactly that opcode, e.g. just
+                #    before `signal.signal(SIGTERM, prev)` executes.
+                fired_points = 0
+                target_step = 0
+                while True:
+                    self.assertLess(target_step, 4096, "opcode sweep failed to terminate")
+                    signal.signal(signal.SIGINT, custom_int)
+                    signal.signal(signal.SIGTERM, custom_term)
+                    signal.signal(signal.SIGHUP, hup_handler)
+                    seen = 0
+                    fired = False
+
+                    def trace_restore(frame: Any, event: str, _arg: Any) -> Any:
+                        nonlocal seen, fired
+                        if frame.f_code.co_name != "_restore":
+                            return None
+                        if event == "call":
+                            frame.f_trace_opcodes = True
+                        if not fired and signal.getsignal(signal.SIGHUP) is hup_handler:
                             if seen == target_step:
                                 fired = True
                                 os.kill(os.getpid(), signal.SIGHUP)
                             seen += 1
-                    return trace_restore
+                        return trace_restore
 
-                with self.subTest(mode="post-restore-boundary", step=target_step):
-                    caught_exit: SystemExit | None = None
-                    sys.settrace(trace_restore)
-                    try:
-                        with mod._defer_local_signals():
-                            pass
-                    except SystemExit as exc:
-                        caught_exit = exc
-                    finally:
-                        sys.settrace(None)
+                    where = f"{name} opcode step {target_step}"
+                    with self.subTest(mode="post-restore-opcode", exc=name, step=target_step):
+                        caught = None
+                        sys.settrace(trace_restore)
+                        try:
+                            with mod._defer_local_signals():
+                                pass
+                        except exc_type as exc:
+                            caught = exc
+                        finally:
+                            sys.settrace(None)
+                        if fired:
+                            fired_points += 1
+                        check_all_restored(hup_handler, where)
+                        if fired:
+                            check_raised(name, caught, where)
+                        else:
+                            self.assertIsNone(caught, where)
+                    if not fired:
+                        break
+                    target_step += 1
 
-                    self.assertIs(
-                        signal.getsignal(signal.SIGINT),
-                        custom_int,
-                        f"step {target_step}: SIGINT still pointing to temporary deferring handler",
-                    )
-                    self.assertIs(
-                        signal.getsignal(signal.SIGTERM),
-                        custom_term,
-                        f"step {target_step}: SIGTERM still pointing to temporary deferring handler",
-                    )
-                    self.assertIs(
-                        signal.getsignal(signal.SIGHUP),
-                        custom_hup,
-                        f"step {target_step}: SIGHUP handler not restored",
-                    )
-                    if fired:
-                        fired_points += 1
-                        self.assertIsNotNone(caught_exit)
-                        assert caught_exit is not None
-                        self.assertEqual(caught_exit.code, 128 + int(signal.SIGHUP))
-                    with self.assertRaises(KeyboardInterrupt):
-                        os.kill(os.getpid(), signal.SIGINT)
-
-            self.assertGreater(
-                fired_points,
-                0,
-                "expected at least one post-SIGHUP-restore boundary inside _restore()",
-            )
+                self.assertGreater(
+                    fired_points,
+                    8,
+                    f"{name}: expected many post-SIGHUP-restore opcode boundaries inside _restore()",
+                )
 
             # 3. Verify __enter__ restores any already-installed handlers via
             #    _restore() when a real SIGHUP interrupts __enter__ mid-install.
