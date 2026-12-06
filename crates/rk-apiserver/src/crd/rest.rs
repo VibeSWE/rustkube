@@ -60,8 +60,8 @@ use crate::pipeline::{
 use crate::rest::{
     Call, RawItem, RawList, RestReply, RestRequest, RestResponse, WatchResponse, check_apply_rv,
     check_create_uid, decode_body as decode_typed, delete_options, encode_msg,
-    list_options_invalid, list_params, named_watch_info, named_watch_selector, patch_kind,
-    request_dry_run, validate_watch, with_warnings,
+    list_options_invalid, list_params, named_watch_selector, patch_kind, request_dry_run,
+    validate_watch, with_warnings,
 };
 use crate::selector::FieldSelector;
 use crate::ssa::{
@@ -717,15 +717,6 @@ where
         if !sub_ok || !scope_ok {
             return Err(ApiError::route_not_found());
         }
-        let mut qbuf = Vec::new();
-        let watch_info;
-        let info = match named_watch_info(info, req.target, &mut qbuf)? {
-            Some(w) => {
-                watch_info = w;
-                &watch_info
-            }
-            None => info,
-        };
         let verb = info.verb;
         let not_allowed = match verb {
             Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
@@ -736,6 +727,12 @@ where
             return Err(ApiError::method_not_supported(c.gr(), verb.as_str()));
         }
         let ns = if c.crd.namespaced { info.namespace } else { "" };
+        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+            info.path,
+            verb.as_str(),
+            no_frag.split_once('?').map(|(_, q)| q),
+        );
         check(
             &*self.authz,
             &AuthzAttributes {
@@ -743,11 +740,14 @@ where
                 verb: verb.as_str(),
                 resource_request: true,
                 api_group: &c.crd.group,
+                api_version: info.api_version,
                 resource: &c.crd.names.plural,
                 subresource: info.subresource,
                 namespace: ns,
                 name: &info.name,
                 path: info.path,
+                field_selector: &field_selector,
+                label_selector: &label_selector,
             },
         )?;
         let call = Call {
@@ -996,11 +996,14 @@ where
                 verb: "create",
                 resource_request: true,
                 api_group: &r.crd.group,
+                api_version: "",
                 resource: &r.crd.names.plural,
                 subresource: "",
                 namespace: ns,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             },
         )
     }

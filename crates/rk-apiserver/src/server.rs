@@ -872,32 +872,10 @@ where
 {
     let authorization = extract_authorization_header(req.headers());
     let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
-    let mut imp = ImpersonationRequest::default();
-    let mut imp_err: Option<ApiError> = None;
-    for (name, value) in req.headers() {
-        let name = name.as_str();
-        if !name.starts_with(IMPERSONATE_PREFIX) {
-            continue;
-        }
-        // A malformed (non-UTF-8) `Impersonate-*` value must never be
-        // skipped: that would run the request as the original caller. Save
-        // the parse error in `imp_err` so it is returned after authentication
-        // succeeds (never masking a 401). Valid non-ASCII UTF-8 (`Renée`) is
-        // accepted like Go's string headers; `HeaderValue::to_str` would reject it.
-        let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            if imp_err.is_none() {
-                imp_err = Some(ApiError::bad_request(format!(
-                    "invalid {name} header value"
-                )));
-            }
-            continue;
-        };
-        if let Err(e) = imp.add_header(name, v) {
-            if imp_err.is_none() {
-                imp_err = Some(e);
-            }
-        }
-    }
+    let (imp, imp_err) = match ImpersonationRequest::from_http_headers(req.headers()) {
+        Ok(i) => (i, None),
+        Err(e) => (ImpersonationRequest::default(), Some(e)),
+    };
     let creds = Credentials {
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),

@@ -3020,6 +3020,7 @@ impl RbacChainAdapter {
         let mut full = Attributes::new(req);
         full.uid = &attrs.identity.uid;
         full.extra = rk_authz::sar::Extra::Identity(&attrs.identity.extra);
+        full.api_version = attrs.api_version;
         full
     }
 }
@@ -3031,7 +3032,10 @@ impl Authorizer for RbacChainAdapter {
             RbacDecision::Allow => Decision::Allow,
             RbacDecision::Deny | RbacDecision::NoOpinion => {
                 let res = self.chain.explain(&full);
-                Decision::Deny(res.reason)
+                Decision::Deny(rk_apiserver::auth::format_authz_denial_reason(
+                    &res.reason,
+                    &res.error,
+                ))
             }
         }
     }

@@ -129,11 +129,14 @@ impl CelAuthorizer for CelAuthz<'_> {
             verb: &c.verb,
             resource_request: c.path.is_none(),
             api_group: &c.group,
+            api_version: "",
             resource: &c.resource,
             subresource: &c.subresource,
             namespace: &c.namespace,
             name: &c.name,
             path: c.path.as_deref().unwrap_or(""),
+            field_selector: "",
+            label_selector: "",
         };
         let r = self.authz.explain_authz(&attrs);
         AuthzDecision {

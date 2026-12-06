@@ -97,6 +97,11 @@ pub struct AuditRecord {
     pub duration_us: u64,
     /// Optional denial or failure reason.
     pub reason: String,
+    /// Effective impersonated identity (`audit.Event.ImpersonatedUser`,
+    /// upstream `staging/src/k8s.io/apiserver/pkg/audit/context.go:135-148`),
+    /// `None` when the request was not impersonated. `username` / `groups`
+    /// always hold the authenticated caller (`audit.Event.User`).
+    pub impersonated_user: Option<Identity>,
     /// KEP-5284 constrained impersonation verb (`"impersonate:user-info"`,
     /// `"impersonate:serviceaccount"`, `"impersonate:arbitrary-node"`,
     /// `"impersonate:associated-node"`, or `""` for non-impersonated / legacy).
@@ -127,8 +132,25 @@ impl AuditRecord {
             "durationUs": self.duration_us,
             "reason": self.reason,
         });
-        if !self.impersonation_constraint.is_empty() {
-            if let Some(obj) = v.as_object_mut() {
+        if let Some(obj) = v.as_object_mut() {
+            if let Some(imp) = &self.impersonated_user {
+                let mut iu = serde_json::Map::new();
+                iu.insert(
+                    "username".to_owned(),
+                    serde_json::Value::String(imp.username.clone()),
+                );
+                if !imp.uid.is_empty() {
+                    iu.insert("uid".to_owned(), serde_json::Value::String(imp.uid.clone()));
+                }
+                if !imp.groups.is_empty() {
+                    iu.insert("groups".to_owned(), serde_json::json!(imp.groups));
+                }
+                if !imp.extra.is_empty() {
+                    iu.insert("extra".to_owned(), serde_json::json!(imp.extra));
+                }
+                obj.insert("impersonatedUser".to_owned(), serde_json::Value::Object(iu));
+            }
+            if !self.impersonation_constraint.is_empty() {
                 obj.insert(
                     "authenticationMetadata".to_owned(),
                     serde_json::json!({
@@ -144,9 +166,9 @@ impl AuditRecord {
 /// Completed request metadata handed to [`AuditSink::record_completion`].
 #[derive(Clone, Debug)]
 pub struct AuditCompletion {
-    /// Caller username.
+    /// Authenticated caller username (`audit.Event.User.Username`).
     pub username: String,
-    /// Caller groups.
+    /// Authenticated caller groups (`audit.Event.User.Groups`).
     pub groups: Vec<String>,
     /// Kubernetes or HTTP verb.
     pub verb: String,
@@ -172,6 +194,8 @@ pub struct AuditCompletion {
     pub duration: Duration,
     /// Denial / error detail.
     pub reason: String,
+    /// Effective impersonated identity (`audit.Event.ImpersonatedUser`), if any.
+    pub impersonated_user: Option<Identity>,
     /// KEP-5284 `AuthenticationMetadata.ImpersonationConstraint` (`""` if none).
     pub impersonation_constraint: String,
 }
@@ -191,26 +215,18 @@ pub(crate) struct CapturedAuthz {
     pub(crate) path: String,
     pub(crate) decision: AuditDecision,
     pub(crate) reason: String,
-    pub(crate) impersonation_constraint: String,
+}
+
+/// Combined authorization + impersonation attribution captured over one
+/// tracked HTTPS or Loopback request.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AuditCapture {
+    pub(crate) authz: Option<CapturedAuthz>,
+    pub(crate) impersonation: Option<rk_apiserver::ImpersonationAudit>,
 }
 
 fn is_impersonation_verb(verb: &str) -> bool {
     verb == "impersonate" || verb.starts_with("impersonate:") || verb.starts_with("impersonate-on:")
-}
-
-/// Records the KEP-5284 `impersonationConstraint` (`"impersonate:<mode>"` or
-/// `""`) on the active per-request audit capture scope.
-pub(crate) fn record_impersonation_constraint(constraint: &str) {
-    if constraint.is_empty() {
-        return;
-    }
-    let _captured = REQUEST_AUTHZ_CAPTURE
-        .try_with(|slot| {
-            if let Some(existing) = slot.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-                constraint.clone_into(&mut existing.impersonation_constraint);
-            }
-        })
-        .is_ok();
 }
 
 tokio::task_local! {
@@ -218,13 +234,25 @@ tokio::task_local! {
 }
 
 /// Runs `fut` inside a per-request audit capture scope so [`AuditingAuthorizer`]
-/// attaches its authorization decision to the caller's single completion record
-/// instead of emitting a duplicate pre-outcome event.
-pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, Option<CapturedAuthz>) {
+/// attaches its authorization decision and [`rk_apiserver::ApiPipeline::impersonate_for_request`]
+/// attaches impersonation attribution (`user`, `impersonatedUser`,
+/// `impersonationConstraint`) to the caller's single completion record.
+pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, AuditCapture) {
     let slot = Arc::new(Mutex::new(None));
-    let out = REQUEST_AUTHZ_CAPTURE.scope(Arc::clone(&slot), fut).await;
-    let captured = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-    (out, captured)
+    let (out, impersonation) = REQUEST_AUTHZ_CAPTURE
+        .scope(
+            Arc::clone(&slot),
+            rk_apiserver::scope_impersonation_audit(fut),
+        )
+        .await;
+    let authz = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    (
+        out,
+        AuditCapture {
+            authz,
+            impersonation,
+        },
+    )
 }
 
 fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> bool {
@@ -250,7 +278,6 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                         path: attrs.path.to_owned(),
                         decision: dec,
                         reason,
-                        impersonation_constraint: String::new(),
                     });
                 }
                 Some(existing) if is_impersonation_verb(&existing.verb) => {
@@ -266,7 +293,6 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                         existing.decision == AuditDecision::Allow
                     };
                     if replace {
-                        let constraint = core::mem::take(&mut existing.impersonation_constraint);
                         *existing = CapturedAuthz {
                             username: attrs.identity.username.clone(),
                             groups: attrs.identity.groups.clone(),
@@ -280,7 +306,6 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                             path: attrs.path.to_owned(),
                             decision: dec,
                             reason,
-                            impersonation_constraint: constraint,
                         };
                     }
                 }
@@ -456,6 +481,7 @@ impl AuditSink {
             status_code: item.status_code,
             duration_us,
             reason: item.reason,
+            impersonated_user: item.impersonated_user,
             impersonation_constraint: item.impersonation_constraint,
         };
 
@@ -506,6 +532,7 @@ impl AuditSink {
             status_code,
             duration: Duration::ZERO,
             reason,
+            impersonated_user: None,
             impersonation_constraint: String::new(),
         });
     }
@@ -643,16 +670,57 @@ impl AuditingLoopback {
             ),
         };
 
-        let completion = match captured {
+        let completion = Self::build_completion(
+            ctx,
+            verb,
+            api_group,
+            resource,
+            subresource,
+            namespace,
+            name,
+            status_code,
+            err_reason,
+            duration,
+            captured,
+        );
+        self.sink.record_completion(completion);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_completion(
+        ctx: &RequestContext,
+        verb: &str,
+        api_group: &str,
+        resource: &str,
+        subresource: &str,
+        namespace: &str,
+        name: &str,
+        status_code: u16,
+        err_reason: String,
+        duration: Duration,
+        captured: AuditCapture,
+    ) -> AuditCompletion {
+        let (imp_caller, impersonated_user, impersonation_constraint) = match captured.impersonation
+        {
+            Some(imp) => (
+                Some((imp.caller.username, imp.caller.groups)),
+                Some(imp.impersonated),
+                imp.constraint.to_owned(),
+            ),
+            None => (None, None, String::new()),
+        };
+        match captured.authz {
             Some(c) => {
+                let (username, groups) = imp_caller.unwrap_or((c.username, c.groups));
                 let reason = if !c.reason.is_empty() {
                     c.reason
                 } else {
                     err_reason
                 };
                 AuditCompletion {
-                    username: c.username,
-                    groups: c.groups,
+                    username,
+                    groups,
                     verb: c.verb,
                     resource_request: c.resource_request,
                     api_group: c.api_group,
@@ -665,14 +733,17 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason,
-                    impersonation_constraint: c.impersonation_constraint,
+                    impersonated_user,
+                    impersonation_constraint,
                 }
             }
             None => {
-                let id = ctx.impersonate.as_ref().unwrap_or(&ctx.identity);
+                let (username, groups) = imp_caller.unwrap_or_else(|| {
+                    (ctx.identity.username.clone(), ctx.identity.groups.clone())
+                });
                 AuditCompletion {
-                    username: id.username.clone(),
-                    groups: id.groups.clone(),
+                    username,
+                    groups,
                     verb: verb.to_owned(),
                     resource_request: true,
                     api_group: api_group.to_owned(),
@@ -685,12 +756,11 @@ impl AuditingLoopback {
                     status_code,
                     duration,
                     reason: err_reason,
-                    impersonation_constraint: String::new(),
+                    impersonated_user,
+                    impersonation_constraint,
                 }
             }
-        };
-        self.sink.record_completion(completion);
-        res
+        }
     }
 
     fn wire_format(&self) -> WireFormat {
@@ -739,7 +809,6 @@ impl AuditingLoopback {
                     .await
                 {
                     Ok(o) => {
-                        record_impersonation_constraint(o.constraint);
                         impersonated = o.identity;
                         &impersonated
                     }
@@ -775,54 +844,21 @@ impl AuditingLoopback {
         status_code: u16,
         err_reason: String,
         duration: Duration,
-        captured: Option<CapturedAuthz>,
+        captured: AuditCapture,
     ) {
-        let completion = match captured {
-            Some(c) => {
-                let reason = if !c.reason.is_empty() {
-                    c.reason
-                } else {
-                    err_reason
-                };
-                AuditCompletion {
-                    username: c.username,
-                    groups: c.groups,
-                    verb: c.verb,
-                    resource_request: c.resource_request,
-                    api_group: c.api_group,
-                    resource: c.resource,
-                    subresource: c.subresource,
-                    namespace: c.namespace,
-                    name: c.name,
-                    path: c.path,
-                    decision: c.decision,
-                    status_code,
-                    duration,
-                    reason,
-                    impersonation_constraint: c.impersonation_constraint,
-                }
-            }
-            None => {
-                let id = ctx.impersonate.as_ref().unwrap_or(&ctx.identity);
-                AuditCompletion {
-                    username: id.username.clone(),
-                    groups: id.groups.clone(),
-                    verb: verb.to_owned(),
-                    resource_request: true,
-                    api_group: api_group.to_owned(),
-                    resource: resource.to_owned(),
-                    subresource: subresource.to_owned(),
-                    namespace: namespace.to_owned(),
-                    name: name.to_owned(),
-                    path: String::new(),
-                    decision: AuditDecision::NotEvaluated,
-                    status_code,
-                    duration,
-                    reason: err_reason,
-                    impersonation_constraint: String::new(),
-                }
-            }
-        };
+        let completion = Self::build_completion(
+            ctx,
+            verb,
+            api_group,
+            resource,
+            subresource,
+            namespace,
+            name,
+            status_code,
+            err_reason,
+            duration,
+            captured,
+        );
         self.sink.record_completion(completion);
     }
 }
@@ -978,7 +1014,7 @@ impl RkClient for AuditingLoopback {
                     code,
                     e.to_string(),
                     started.elapsed(),
-                    None,
+                    AuditCapture::default(),
                 );
                 return Err(e);
             }
@@ -1078,7 +1114,7 @@ impl RkClient for AuditingLoopback {
                     code,
                     e.to_string(),
                     started.elapsed(),
-                    None,
+                    AuditCapture::default(),
                 );
                 return Err(e);
             }

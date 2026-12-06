@@ -1473,6 +1473,207 @@ async fn mutating_webhook_cannot_escalate_rbac() {
     assert_eq!(r.code, 403, "{}", r.body);
 }
 
+/// P1-2: mutating admission runs BEFORE the RBAC binding escalation/bind check
+/// on CREATE, UPDATE, and PATCH (upstream `handlers/create.go:182-209`,
+/// `handlers/update.go:180-211`, `policybased/storage.go:107-143`):
+/// * A mutating webhook rewriting a missing `roleRef` to an existing Role the
+///   caller holds succeeds (`201`/`200`) instead of failing `404` before the
+///   webhook runs.
+/// * A mutating webhook rewriting `roleRef` to an escalating Role the caller
+///   does not hold is still rejected (`403`) post-mutation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_2_mutating_webhook_runs_before_binding_escalation_check() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|path, review| match path {
+            "/fix-roleref" => ok(patch(
+                review,
+                &json!([
+                    {"op": "replace", "path": "/roleRef/name", "value": "cm-reader"}
+                ]),
+            )),
+            "/escalate-roleref" => ok(patch(
+                review,
+                &json!([
+                    {"op": "replace", "path": "/roleRef/name", "value": "secret-reader"}
+                ]),
+            )),
+            _ => panic!("unexpected path {path}"),
+        }),
+    )
+    .await;
+    struct AdminAndAliceBindings;
+    impl Authorizer for AdminAndAliceBindings {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            let user = a.identity.username.as_str();
+            if user == "system:admin"
+                || (user == "alice"
+                    && matches!(a.verb, "create" | "update" | "patch")
+                    && a.resource == "rolebindings")
+            {
+                Decision::Allow
+            } else {
+                Decision::Deny(String::new())
+            }
+        }
+    }
+    let api = pipeline(&p, mock.port, true).with_authorizer(AdminAndAliceBindings);
+    // Seed ClusterRoles `cm-reader` (held by alice) and `secret-reader` (not held).
+    for (name, res) in [("cm-reader", "configmaps"), ("secret-reader", "secrets")] {
+        let r = req(
+            &api,
+            Method::Post,
+            &format!("{RBAC}/clusterroles"),
+            &json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "ClusterRole",
+                "metadata": {"name": name},
+                "rules": [{"apiGroups": [""], "resources": [res], "verbs": ["get"]}]
+            }),
+        )
+        .await;
+        assert_eq!(r.code, 201, "{name}: {}", r.body);
+    }
+    let rbs = format!("{RBAC}/namespaces/default/rolebindings");
+    let r = req(
+        &api,
+        Method::Post,
+        &rbs,
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "alice-cm", "namespace": "default"},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "cm-reader"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "alice"}]
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+
+    let rule = json!([{
+        "operations": ["CREATE", "UPDATE"],
+        "apiGroups": ["rbac.authorization.k8s.io"],
+        "apiVersions": ["v1"],
+        "resources": ["rolebindings"]
+    }]);
+    api.set_mutating_webhook_configurations(&[mutating(
+        "fix-rb",
+        vec![webhook(
+            "fix-rb.example.com",
+            url_client(&mock, "/fix-roleref", &ca_b64(&p)),
+            &json!({"rules": rule}),
+        )],
+    )])
+    .unwrap();
+
+    let alice = Identity::new("alice");
+    // 1. CREATE: submitted roleRef points to nonexistent `missing-role`, webhook
+    // rewrites to `cm-reader` (held by alice) -> 201 Created!
+    let r = req_as(
+        &api,
+        &alice,
+        Method::Post,
+        &rbs,
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "fixed-on-create", "namespace": "default"},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "missing-role"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "bob"}]
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.code, 201,
+        "webhook must rewrite roleRef before bind check: {}",
+        r.body
+    );
+    assert_eq!(r.body["roleRef"]["name"], "cm-reader");
+    assert_eq!(mock.count("/fix-roleref"), 1);
+
+    // 2. UPDATE: submitted body alters roleRef to `missing-role`, webhook rewrites
+    // back to `cm-reader` -> 200 OK (mutating admission runs before escalation check)!
+    let mut upd = r.body.clone();
+    upd["roleRef"]["name"] = json!("missing-role");
+    upd["metadata"]["labels"] = json!({"step": "update"});
+    let r = req_as(
+        &api,
+        &alice,
+        Method::Put,
+        &format!("{rbs}/fixed-on-create"),
+        &upd,
+    )
+    .await;
+    assert_eq!(
+        r.code, 200,
+        "UPDATE webhook must run before bind check: {}",
+        r.body
+    );
+    assert_eq!(r.body["roleRef"]["name"], "cm-reader");
+    assert_eq!(r.body["metadata"]["labels"]["step"], "update");
+
+    // 3. PATCH: submitted merge-patch sets roleRef to `missing-role`, webhook
+    // rewrites back to `cm-reader` -> 200 OK!
+    let r = req_as(
+        &api,
+        &alice,
+        Method::Patch,
+        &format!("{rbs}/fixed-on-create"),
+        &json!({"roleRef": {"name": "missing-role"}, "metadata": {"labels": {"step": "patch"}}}),
+    )
+    .await;
+    assert_eq!(
+        r.code, 200,
+        "PATCH webhook must run before bind check: {}",
+        r.body
+    );
+    assert_eq!(r.body["roleRef"]["name"], "cm-reader");
+    assert_eq!(r.body["metadata"]["labels"]["step"], "patch");
+
+    // 4. Post-mutation escalation enforcement: webhook rewriting to unheld
+    // `secret-reader` MUST fail 403 on CREATE and never store the binding.
+    api.set_mutating_webhook_configurations(&[mutating(
+        "esc-rb",
+        vec![webhook(
+            "esc-rb.example.com",
+            url_client(&mock, "/escalate-roleref", &ca_b64(&p)),
+            &json!({"rules": rule}),
+        )],
+    )])
+    .unwrap();
+    let r = req_as(
+        &api,
+        &alice,
+        Method::Post,
+        &rbs,
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "escalated-on-create", "namespace": "default"},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "cm-reader"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "alice"}]
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.code, 403,
+        "post-mutation bind check must reject escalation: {}",
+        r.body
+    );
+    let check_stored = req(
+        &api,
+        Method::Get,
+        &format!("{rbs}/escalated-on-create"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(
+        check_stored.code, 404,
+        "escalated binding must never be stored"
+    );
+}
+
 fn deployment(name: &str) -> Value {
     json!({"apiVersion": "apps/v1", "kind": "Deployment",
            "metadata": {"name": name, "namespace": "default"},
