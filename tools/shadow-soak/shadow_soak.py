@@ -199,6 +199,12 @@ TARGET_STORAGE_METRICS = (
     "apiserver_storage_size_bytes",
     "apiserver_storage_objects",
 )
+#: `verify --json` diff kinds (verify.rs `ObjectDiffKind`) meaning a group or
+#: GVR could not be compared at all (incomplete coverage, never "zero drift").
+VERIFY_INCOMPLETE_DIFF_KINDS = frozenset((
+    "target_gvr_unavailable",
+    "source_discovery_failed",
+))
 
 #: Mutating verbs the SOURCE credentials must be denied cluster-wide on
 #: `*.*` (`kubectl auth can-i <verb> '*.*' --all-namespaces`). This is only
@@ -391,6 +397,7 @@ class Env:
     proc_root: str = "/proc"
     disk_usage: Callable[[str], Any] = shutil.disk_usage
     execv: Callable[[str, list[str]], Any] = os.execv
+    kill: Optional[Callable[[int, int], Any]] = None
     stdout: Any = None
     stderr: Any = None
 
@@ -469,21 +476,27 @@ class ReadOnlyKubectl:
         return self.env.run(self.argv(args, status_log), timeout or self.timeout + 5)
 
     def get_raw(self, path: str) -> tuple[bool, str]:
-        """HTTP GET through `kubectl get --raw`, successful ONLY on HTTP 200.
+        """HTTP GET through `kubectl get --raw`, successful ONLY when every
+        observed HTTP response for `path` is exactly ``200``.
 
-        kubectl exits 0 for every 2xx (a `206 Partial Content` or `204 No
-        Content` body would otherwise pass as a complete answer), so the
-        response status is read from kubectl's own ``-v=6`` round-tripper
-        log and must be exactly ``200``; a missing status line fails closed."""
+        kubectl exits 0 for every 2xx and silently follows 3xx redirects, so
+        every response status is read in sequence from kubectl's ``-v=6``
+        round-tripper log; any redirect (3xx), non-200 status or missing
+        status line fails closed."""
         rc, out, err = self.run(["get", "--raw", path], status_log=True)
-        status = kubectl_response_status(err, path)
+        statuses = kubectl_response_statuses(err, path)
         detail = strip_klog(err)
         if rc != 0:
-            return False, detail or out or f"kubectl exited {rc} (HTTP {status if status is not None else '?'})"
-        if status != 200:
-            return False, (f"GET {path}: HTTP status {status} is not 200" if status is not None else
-                           f"GET {path}: no HTTP response status in kubectl {KUBECTL_STATUS_VERBOSITY} output; "
+            last = statuses[-1] if statuses else None
+            return False, detail or out or f"kubectl exited {rc} (HTTP {last if last is not None else '?'})"
+        if not statuses:
+            return False, (f"GET {path}: no HTTP response status in kubectl {KUBECTL_STATUS_VERBOSITY} output; "
                            "refusing an unverified response")
+        bad = [s for s in statuses if s != 200]
+        if bad:
+            if any(300 <= s < 400 for s in bad):
+                return False, f"GET {path}: refusing redirected HTTP response sequence {statuses}"
+            return False, f"GET {path}: HTTP status sequence {statuses} contains non-200 ({bad})"
         return True, out
 
     def get_raw_json(self, path: str) -> tuple[bool, Any]:
@@ -492,7 +505,7 @@ class ReadOnlyKubectl:
             return False, body
         try:
             return True, json.loads(body)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError) as exc:
             return False, f"invalid JSON from {path}: {exc}"
 
     def server_url(self) -> tuple[bool, str]:
@@ -540,14 +553,14 @@ _KLOG_RESPONSE_LEGACY = re.compile(r"\]\s+GET\s+(\S+)\s+(\d{3})(?:\s+[A-Za-z][^\
 _KLOG_LINE = re.compile(r"^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\S+:\d+\]")
 
 
-def kubectl_response_status(stderr: str, path: str) -> Optional[int]:
-    """HTTP status of the LAST GET response for `path` in kubectl's ``-v=6``
-    stderr (either log format), or None when no such line exists. The logged
-    URL carries the server prefix and `?timeout=`; its path must end with the
-    requested path and every requested query parameter must be present."""
+def kubectl_response_statuses(stderr: str, path: str) -> list[int]:
+    """Every HTTP status observed in sequence for GET `path` in kubectl's
+    ``-v=6`` stderr (either log format). The logged URL carries the server
+    prefix and `?timeout=`; its path must end with the requested path and
+    every requested query parameter must be present."""
     want = urllib.parse.urlsplit(path)
     want_q = urllib.parse.parse_qs(want.query, keep_blank_values=True)
-    status: Optional[int] = None
+    statuses: list[int] = []
     for line in (stderr or "").splitlines():
         m = _KLOG_RESPONSE_STRUCTURED.search(line) or _KLOG_RESPONSE_LEGACY.search(line)
         if not m:
@@ -559,8 +572,8 @@ def kubectl_response_status(stderr: str, path: str) -> Optional[int]:
         got_q = urllib.parse.parse_qs(got.query, keep_blank_values=True)
         if any(got_q.get(k) != v for k, v in want_q.items()):
             continue
-        status = int(m.group(2))
-    return status
+        statuses.append(int(m.group(2)))
+    return statuses
 
 
 def strip_klog(stderr: str) -> str:
@@ -569,15 +582,32 @@ def strip_klog(stderr: str) -> str:
 
 
 def is_finite_number(value: Any) -> bool:
-    """A real JSON number: int/float, never bool, never NaN/+-Inf."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A real JSON number representable as a finite IEEE-754 float: int/float,
+    never bool, never NaN/+-Inf, never an int overflowing float."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def is_valid_timestamp(value: Any) -> bool:
+    """A finite JSON number representable as a UTC ISO-8601 timestamp."""
+    if not is_finite_number(value):
+        return False
+    try:
+        iso(float(value))
+    except (OverflowError, OSError, ValueError):
+        return False
+    return True
 
 
 def non_negative_finite_float(raw: str) -> float:
     """argparse `type=` for seconds/timeouts: rejects `nan`, `inf`, negatives."""
     try:
         value = float(raw)
-    except ValueError:
+    except (ValueError, OverflowError):
         raise argparse.ArgumentTypeError(f"invalid number {raw!r}") from None
     if not math.isfinite(value) or value < 0:
         raise argparse.ArgumentTypeError(f"{raw!r} must be a finite number >= 0")
@@ -643,7 +673,7 @@ def parse_prometheus(text: str) -> PromText:
             continue
         try:
             value = float(m.group("value"))
-        except ValueError:
+        except (ValueError, OverflowError):
             bad += 1
             continue
         labels = dict(_PROM_LABEL.findall(m.group("labels") or ""))
@@ -891,15 +921,15 @@ def merge_slo(base: dict[str, Any], overrides: Optional[dict[str, Any]], kv: Ite
             raise SoakError(f"invalid --slo {item!r} (expected known_key=value)")
         try:
             slo[key] = json.loads(raw)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError):
             raise SoakError(f"invalid --slo value for {key!r}: {raw!r}") from None
     for key, value in slo.items():
         expected = type(base[key])
         if expected is bool:
             ok = isinstance(value, bool)
         elif expected is int:
-            # Counts/bytes: a JSON integer only (`1.5`, `true`, `1e999` = inf refused).
-            ok = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            # Counts/bytes: a finite JSON integer only (`1.5`, `true`, `1e999`, `10**309` refused).
+            ok = isinstance(value, int) and is_finite_number(value) and value >= 0
         else:
             # Seconds/ratios: a FINITE JSON number (`1e999` decodes to inf and
             # would e.g. disable future-sample rejection; NaN compares False).
@@ -933,16 +963,30 @@ def _finite_json_float(text: str) -> float:
     return value
 
 
+def _finite_json_int(text: str) -> int:
+    value = int(text)
+    if not is_finite_number(value):
+        raise ValueError(f"unrepresentable JSON integer {text[:40]!r}")
+    return value
+
+
 def strict_json_loads(raw: Any) -> Any:
     """`json.loads` that refuses `NaN`, `Infinity` and overflowing numbers
-    such as `1e999` (Python would otherwise decode them to nan/inf)."""
-    return json.loads(raw, parse_constant=_reject_json_constant, parse_float=_finite_json_float)
+    such as `1e999` or `10**309` (Python would otherwise decode them to
+    nan/inf or later raise OverflowError on float conversion)."""
+    return json.loads(
+        raw,
+        parse_constant=_reject_json_constant,
+        parse_float=_finite_json_float,
+        parse_int=_finite_json_int,
+    )
 
 
 def read_ledger(path: str) -> Ledger:
     """Tolerant JSONL reader. A final line without `\\n` is a torn append
     (crash mid-write): reported, not fatal. Any other bad line is malformed,
-    including any non-finite number and a non-numeric/boolean `ts`."""
+    including any non-finite/overflowing number and a non-numeric/boolean or
+    unrepresentable `ts`."""
     if not path or not os.path.exists(path):
         return Ledger([], 0, False)
     with open(path, "rb") as fh:
@@ -956,10 +1000,10 @@ def read_ledger(path: str) -> Ledger:
             continue
         try:
             rec = strict_json_loads(raw)
-        except ValueError:  # JSONDecodeError, UnicodeDecodeError, non-finite numbers
+        except (ValueError, OverflowError):  # JSONDecodeError, UnicodeDecodeError, non-finite/overflowing numbers
             malformed += 1
             continue
-        if not isinstance(rec, dict) or rec.get("schema") != LEDGER_SCHEMA or not is_finite_number(rec.get("ts")):
+        if not isinstance(rec, dict) or rec.get("schema") != LEDGER_SCHEMA or not is_valid_timestamp(rec.get("ts")):
             malformed += 1
             continue
         records.append(rec)
@@ -1004,7 +1048,7 @@ def load_config(path: Optional[str]) -> dict[str, Any]:
     try:
         with open(path, encoding="utf-8") as fh:
             cfg = json.load(fh)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise SoakError(f"cannot load --config {path!r}: {exc}") from None
     if not isinstance(cfg, dict):
         raise SoakError("--config must hold a JSON object")
@@ -1065,6 +1109,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_state(pf)
     _add_allow_writable(pf)
     pf.add_argument("--run-as-user", default="rk-shadow")
+    pf.add_argument("--target-metrics-path", default="/metrics")
 
     sv = sub.add_parser("start-verified",
                         help="(systemd ExecStart) re-verify clusters + credentials, then exec rk-shadow-mirror")
@@ -1179,7 +1224,7 @@ def validate_config_types(parser: argparse.ArgumentParser, cfg: dict[str, Any]) 
         elif isinstance(a, argparse._AppendAction):  # noqa: SLF001
             ok, want = isinstance(val, list) and all(isinstance(x, str) for x in val), "a list of strings"
         elif a.type is int:
-            ok, want = isinstance(val, int) and not isinstance(val, bool), "a JSON integer"
+            ok, want = isinstance(val, int) and not isinstance(val, bool) and is_finite_number(val), "a finite JSON integer"
         elif a.type in (float, non_negative_finite_float):
             ok, want = is_finite_number(val) and (a.type is float or val >= 0), "a finite non-negative JSON number"
         else:
@@ -1337,20 +1382,43 @@ def check_distinct_clusters(src: ReadOnlyKubectl, tgt: ReadOnlyKubectl) -> list[
     return checks
 
 
+def _read_version_doc(kc: ReadOnlyKubectl) -> tuple[bool, bool, Any]:
+    """``(http_200, valid_json, doc_or_detail)`` for ``GET /version``.
+
+    Distinguishes an unreachable/non-200 probe (``http_200=False``, retryable)
+    from an HTTP 200 endpoint answering with non-JSON / HTML (``http_200=True,
+    valid_json=False``, definite non-Kubernetes server -> exit 2)."""
+    ok, raw = kc.get_raw("/version")
+    if not ok:
+        return False, False, raw
+    try:
+        return True, True, strict_json_loads(raw)
+    except (ValueError, OverflowError) as exc:
+        return True, False, f"HTTP 200 non-JSON payload ({exc}): {raw.strip()[:200]}"
+
+
 def check_identities(src: ReadOnlyKubectl, tgt: ReadOnlyKubectl) -> list[Check]:
     checks = []
-    ok, doc = tgt.get_raw_json("/version")
+    ok, valid_json, doc = _read_version_doc(tgt)
     if not ok:
         checks.append(Check("target_is_rustkube", False, f"target /version failed: {doc}"))
+    elif not valid_json:
+        checks.append(Check("target_is_rustkube", False,
+                            f"target /version returned non-JSON payload ({doc}); refusing a non-RustKube target",
+                            fatal=True))
     elif not is_rustkube_version(doc):
         checks.append(Check("target_is_rustkube", False,
                             f"target /version is not RustKube (need a Kubernetes version.Info with "
                             f"{RUSTKUBE_IDENTITY}, got {_version_identity(doc)})", fatal=True))
     else:
         checks.append(Check("target_is_rustkube", True, json.dumps(_version_identity(doc), sort_keys=True)))
-    ok, doc = src.get_raw_json("/version")
+    ok, valid_json, doc = _read_version_doc(src)
     if not ok:
         checks.append(Check("source_not_rustkube", False, f"source /version failed: {doc}"))
+    elif not valid_json:
+        checks.append(Check("source_not_rustkube", False,
+                            f"source /version returned non-JSON payload ({doc}); refusing a non-Kubernetes source",
+                            fatal=True))
     elif looks_like_rustkube(doc):
         checks.append(Check("source_not_rustkube", False,
                             "source /version identifies as RustKube - source/target swapped? refusing", fatal=True))
@@ -1393,12 +1461,17 @@ def effective_source_grants(src: ReadOnlyKubectl) -> tuple[list[str], list[str],
         if rc != 0:
             unverifiable.append(f"{ns}: `auth can-i --list` exited {rc}: {(err or out).strip()[:200]}")
             continue
+        incomplete = False
         if "incomplete" in (err or "").lower():
+            incomplete = True
             unverifiable.append(f"{ns}: rules evaluation incomplete: {err.strip()[:200]}")
-            continue
+        # Always inspect any rules table printed even when marked incomplete so
+        # a disclosed write/dangerous grant still triggers a definite (exit 2)
+        # refusal rather than being misclassified as a transient failure.
         rows, perr = parse_can_i_list(out)
         if rows is None:
-            unverifiable.append(f"{ns}: {perr}")
+            if not incomplete:
+                unverifiable.append(f"{ns}: {perr}")
             continue
         for resource, urls, rnames, verbs in rows:
             bad = disallowed_verbs(resource, urls, verbs)
@@ -1414,7 +1487,9 @@ def effective_source_grants(src: ReadOnlyKubectl) -> tuple[list[str], list[str],
 def list_all_items(kc: ReadOnlyKubectl, path: str) -> tuple[Optional[list[Any]], str]:
     """Every item of a collection, following `metadata.continue` pages
     (``?limit=LIST_PAGE_LIMIT``). Fail-closed: a failed page, a page without
-    an `items` list, a malformed `metadata`/`continue`, a repeated continue
+    an `items` list, a malformed `metadata`/`continue` (including JSON `null`:
+    only absent key or ``""`` is terminal), a terminal page with present
+    non-zero or non-integer `metadata.remainingItemCount`, a repeated continue
     token (cycle) or more than ``LIST_MAX_PAGES`` pages -> ``(None, reason)``,
     never a truncated list."""
     items: list[Any] = []
@@ -1433,13 +1508,15 @@ def list_all_items(kc: ReadOnlyKubectl, path: str) -> tuple[Optional[list[Any]],
         md = doc.get("metadata", {})
         if not isinstance(md, dict):
             return None, f"{path}: LIST page has malformed metadata {md!r:.80}"
-        nxt = md.get("continue", "")
-        if nxt is None:
-            nxt = ""
+        nxt = md["continue"] if "continue" in md else ""
         if not isinstance(nxt, str):
             return None, f"{path}: malformed metadata.continue {nxt!r:.80}"
         items.extend(page)
         if not nxt:
+            if "remainingItemCount" in md:
+                rem = md["remainingItemCount"]
+                if not isinstance(rem, int) or isinstance(rem, bool) or rem != 0:
+                    return None, f"{path}: terminal LIST page has invalid metadata.remainingItemCount {rem!r:.80}"
             return items, ""
         if nxt in seen:
             return None, f"{path}: metadata.continue token repeated (pagination cycle)"
@@ -1498,11 +1575,25 @@ def check_source_readonly(src: ReadOnlyKubectl, allow_writable: bool) -> list[Ch
         checks.append(Check("source_credentials_readonly", True,
                             f"only get/list/watch granted, no dangerous subresource "
                             f"(cluster-wide + {n_ns} namespaces)"))
-    missing = [f"{v} {r}" for r in SOURCE_REQUIRED_READ_RESOURCES for v in SOURCE_REQUIRED_VERBS
-               if src.can_i(v, r)[0] is not True]
-    checks.append(Check("source_credentials_can_read", not missing,
-                        f"missing {missing}" if missing else
-                        f"get/list/watch allowed on {len(SOURCE_REQUIRED_READ_RESOURCES)} probe resources"))
+    denied_read: list[str] = []
+    unknown_read: list[str] = []
+    for r in SOURCE_REQUIRED_READ_RESOURCES:
+        for v in SOURCE_REQUIRED_VERBS:
+            ans, detail = src.can_i(v, r)
+            if ans is False:
+                denied_read.append(f"{v} {r}")
+            elif ans is None:
+                unknown_read.append(f"{v} {r}: {detail[:100]}" if detail else f"{v} {r}")
+    if denied_read or unknown_read:
+        parts = []
+        if denied_read:
+            parts.append(f"denied {denied_read}")
+        if unknown_read:
+            parts.append(f"unverifiable {unknown_read[:10]}")
+        checks.append(Check("source_credentials_can_read", False, "; ".join(parts), fatal=bool(denied_read)))
+    else:
+        checks.append(Check("source_credentials_can_read", True,
+                            f"get/list/watch allowed on {len(SOURCE_REQUIRED_READ_RESOURCES)} probe resources"))
     return checks
 
 
@@ -1645,6 +1736,9 @@ def cluster_gate(ns: argparse.Namespace, env: Env) -> tuple[list[Check], Optiona
     distinct = check_distinct_clusters(src, tgt)
     checks += distinct
     if not all(c.ok for c in distinct):
+        if all(c.ok for c in distinct if c.name in ("distinct_kubeconfig", "distinct_endpoints")) \
+                and not any(not c.ok and c.fatal for c in distinct):
+            checks += check_identities(src, tgt)
         return checks, None
     checks += check_identities(src, tgt)
     checks += check_source_readonly(src, _strict_bool(ns, "allow_writable_source_credentials"))
@@ -1683,6 +1777,25 @@ def cmd_preflight(ns: argparse.Namespace, env: Env) -> int:
             size, serr = dir_size(ns.target_wal_dir)
             checks.append(Check("target_wal_size", size is not None and size <= slo["max_wal_bytes"],
                                 f"{size} bytes" if size is not None else serr))
+    elif slo["require_wal_probe"] and ident is not None:
+        tgt = ReadOnlyKubectl(env, ns.kubectl, ns.target_kubeconfig, ns.target_context)
+        metrics_path = getattr(ns, "target_metrics_path", "/metrics")
+        mok, mbody = tgt.get_raw(metrics_path)
+        if not mok:
+            checks.append(Check("target_wal_size", False,
+                                f"no --target-wal-dir and target {metrics_path} unreadable: {mbody.strip()[:200]}"))
+        else:
+            metric = parse_prometheus(mbody).value("apiserver_storage_db_total_size_in_bytes")
+            if is_finite_number(metric) and metric >= 0:
+                wal_bytes = int(metric)
+                checks.append(Check("target_wal_size", wal_bytes <= slo["max_wal_bytes"],
+                                    f"{wal_bytes} bytes via apiserver_storage_db_total_size_in_bytes"
+                                    + (f" (> max_wal_bytes {slo['max_wal_bytes']})"
+                                       if wal_bytes > slo["max_wal_bytes"] else "")))
+            else:
+                checks.append(Check("target_wal_size", False,
+                                    f"no --target-wal-dir and target {metrics_path} lacks a valid non-negative "
+                                    f"apiserver_storage_db_total_size_in_bytes (got {metric!r})"))
     ok = all(c.ok for c in checks)
     pin_path = None
     if ok and ident is not None:
@@ -1997,6 +2110,50 @@ def systemd_show(env: Env, scope: str, unit: str, props: Iterable[str]) -> tuple
     return res, ""
 
 
+def check_pid_alive(env: Env, pid: int) -> tuple[bool, str]:
+    """Verify `pid` exists and is alive (not missing/dead/zombie).
+
+    Checks `os.kill(pid, 0)` (via `env.kill` or real `os.kill` when
+    `env.proc_root == "/proc"`) and `/proc/<pid>/stat` so an explicit
+    `--mirror-pid` pointing at an exited, invalid or zombie process is ALWAYS
+    caught regardless of `require_rss_probe`."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False, f"invalid PID {pid!r} (must be > 0)"
+    kill_fn = env.kill if env.kill is not None else (os.kill if env.proc_root == "/proc" else None)
+    other_user = False
+    if kill_fn is not None:
+        try:
+            kill_fn(pid, 0)
+        except ProcessLookupError:
+            return False, f"pid {pid} is not running (ESRCH)"
+        except PermissionError:
+            other_user = True
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                return False, f"pid {pid} is not running (ESRCH)"
+            if exc.errno == errno.EPERM:
+                other_user = True
+            else:
+                return False, f"cannot probe pid {pid}: {exc}"
+    stat_path = os.path.join(env.proc_root, str(pid), "stat")
+    try:
+        with open(stat_path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as exc:
+        if exc.errno in VANISHED_PID_ERRNOS:
+            if kill_fn is not None and other_user:
+                return True, f"pid {pid} exists (EPERM; {env.proc_root} hidden)"
+            return False, f"pid {pid} does not exist in {env.proc_root} ({exc.strerror or exc})"
+        if kill_fn is not None:
+            return True, f"pid {pid} exists ({stat_path} unreadable: {exc.strerror or exc})"
+        return False, f"pid {pid} stat unreadable: {exc.strerror or exc}"
+    after = text.rpartition(")")[2].strip().split()
+    state = after[0] if after else ""
+    if not state or state in ("Z", "X", "x"):
+        return False, f"pid {pid} is not alive (state={state or '?'!r})"
+    return True, f"pid {pid} alive (state={state})"
+
+
 def read_proc_stats(env: Env, pid: int) -> tuple[Optional[int], Optional[int], str]:
     rss = None
     fds = None
@@ -2014,6 +2171,24 @@ def read_proc_stats(env: Env, pid: int) -> tuple[Optional[int], Optional[int], s
     except OSError as exc:
         note = (note + "; " if note else "") + f"fds unreadable: {exc}"
     return rss, fds, note
+
+
+def incomplete_verify_diffs(report: Any) -> list[str]:
+    """Coverage-failure diffs in a `verify --json` report
+    (`target_gvr_unavailable`, `source_discovery_failed`). Any such diff means
+    that pass did not compare every resource and must NEVER certify zero drift
+    or clear a prior pass's drift."""
+    hits: list[str] = []
+    for d in (report or {}).get("diffs", []) if isinstance(report, dict) else []:
+        if not isinstance(d, dict):
+            continue
+        detail = d.get("detail") or {}
+        kind = detail.get("kind") if isinstance(detail, dict) else None
+        if kind in VERIFY_INCOMPLETE_DIFF_KINDS:
+            gvr = d.get("gvr") or "?"
+            reason = detail.get("reason") or ""
+            hits.append(f"{kind} on {gvr}" + (f": {reason}" if reason else ""))
+    return hits
 
 
 def drift_keys(report: Any) -> dict[str, set[str]]:
@@ -2202,8 +2377,14 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
                 violate("mirror_unit_inactive", f"{ns.mirror_unit} ActiveState={props['ActiveState']!r}")
     elif pid is None:
         violate("mirror_process_unmonitored", "neither --mirror-unit nor --mirror-pid: mirror liveness unmeasured")
+    if ns.mirror_pid is not None:
+        alive, alive_detail = check_pid_alive(env, ns.mirror_pid)
+        rec["process"]["pid"] = ns.mirror_pid
+        rec["process"]["pid_alive"] = alive
+        if not alive:
+            violate("mirror_pid_dead", alive_detail)
     rss = fds = None
-    if pid:
+    if pid is not None and pid > 0:
         rss, fds, note = read_proc_stats(env, pid)
         rec["process"].update({"pid": pid, "rss_bytes": rss, "open_fds": fds})
         if note:
@@ -2237,7 +2418,7 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
             violate("wal_dir_missing", f"{ns.target_wal_dir} missing")
     if wal_bytes is None:
         metric = (rec["target"].get("storage") or {}).get("apiserver_storage_db_total_size_in_bytes")
-        if isinstance(metric, (int, float)) and not isinstance(metric, bool) and math.isfinite(metric) \
+        if is_finite_number(metric) \
                 and metric >= 0:
             wal_bytes, wal_source = int(metric), "apiserver_storage_db_total_size_in_bytes"
     rec["storage"].update({"wal_bytes": wal_bytes, "wal_source": wal_source})
@@ -2269,36 +2450,49 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
                 violate("drift_verify", err)
                 rec["drift"] = {"checked": False, "error": err}
             else:
-                k1 = drift_keys(first)
-                k2: dict[str, set[str]] = {}
-                second: Optional[dict[str, Any]] = None
-                if k1:
-                    # Persistence is ONLY ever the intersection of two complete
-                    # passes: any pass-1 difference forces pass 2, whatever the
-                    # threshold. A clean pass 1 needs no pass 2 (empty ∩ x = ∅).
-                    env.sleep(float(slo["verify_retry_secs"]))
-                    second, err = run_verify(env, ns, slo["verify_timeout_secs"])
-                if k1 and second is None:
-                    violate("drift_verify", f"second verify pass failed: {err}")
-                    rec["drift"] = {"checked": False, "passes": 1, "pass1_objects": len(k1),
-                                    "error": f"second verify pass failed: {err}"}
+                inc1 = incomplete_verify_diffs(first)
+                if inc1:
+                    msg = f"first verify pass incomplete drift coverage: {'; '.join(inc1[:10])}"
+                    violate("drift_verify", msg)
+                    rec["drift"] = {"checked": False, "passes": 1, "incomplete_coverage": inc1[:20], "error": msg}
                 else:
-                    if second is not None:
-                        k2 = drift_keys(second)
-                    persistent = set(k1) & set(k2)
-                    rec["drift"] = {
-                        "checked": True,
-                        "passes": 2 if second is not None else 1,
-                        "checked_gvrs": first.get("checked_gvrs"),
-                        "checked_source_objects": first.get("checked_source_objects"),
-                        "transient_objects": len(set(k1) - persistent),
-                        "persistent_objects": len(persistent),
-                        "persistent_sample": [
-                            {"object": obj, "pass1_kinds": sorted(k1[obj]), "pass2_kinds": sorted(k2[obj])}
-                            for obj in sorted(persistent)[:20]],
-                    }
-                    if len(persistent) > slo["max_persistent_drift_objects"]:
-                        violate("persistent_drift", f"{len(persistent)} objects differ across two verify passes")
+                    k1 = drift_keys(first)
+                    k2: dict[str, set[str]] = {}
+                    second: Optional[dict[str, Any]] = None
+                    if k1:
+                        # Persistence is ONLY ever the intersection of two complete
+                        # passes: any pass-1 difference forces pass 2, whatever the
+                        # threshold. A clean pass 1 needs no pass 2 (empty ∩ x = ∅).
+                        env.sleep(float(slo["verify_retry_secs"]))
+                        second, err = run_verify(env, ns, slo["verify_timeout_secs"])
+                    if k1 and second is None:
+                        violate("drift_verify", f"second verify pass failed: {err}")
+                        rec["drift"] = {"checked": False, "passes": 1, "pass1_objects": len(k1),
+                                        "error": f"second verify pass failed: {err}"}
+                    else:
+                        inc2 = incomplete_verify_diffs(second) if second is not None else []
+                        if inc2:
+                            msg = f"second verify pass incomplete drift coverage: {'; '.join(inc2[:10])}"
+                            violate("drift_verify", msg)
+                            rec["drift"] = {"checked": False, "passes": 2, "pass1_objects": len(k1),
+                                            "incomplete_coverage": inc2[:20], "error": msg}
+                        else:
+                            if second is not None:
+                                k2 = drift_keys(second)
+                            persistent = set(k1) & set(k2)
+                            rec["drift"] = {
+                                "checked": True,
+                                "passes": 2 if second is not None else 1,
+                                "checked_gvrs": first.get("checked_gvrs"),
+                                "checked_source_objects": first.get("checked_source_objects"),
+                                "transient_objects": len(set(k1) - persistent),
+                                "persistent_objects": len(persistent),
+                                "persistent_sample": [
+                                    {"object": obj, "pass1_kinds": sorted(k1[obj]), "pass2_kinds": sorted(k2[obj])}
+                                    for obj in sorted(persistent)[:20]],
+                            }
+                            if len(persistent) > slo["max_persistent_drift_objects"]:
+                                violate("persistent_drift", f"{len(persistent)} objects differ across two verify passes")
 
     # -- derived from the previous sample: restarts, error rate, stall, leak
     prev = _last_with_metrics(prior)
@@ -2344,7 +2538,7 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
             if (p.get("derived") or {}).get("restart_detected"):
                 incarnation = []
             r = (p.get("process") or {}).get("rss_bytes")
-            if isinstance(r, int) and not isinstance(r, bool) and r >= 0:
+            if isinstance(r, int) and not isinstance(r, bool) and is_finite_number(r) and r >= 0:
                 incarnation.append(r)
         n = int(slo["rss_baseline_samples"])
         if n and len(incarnation) >= n:
@@ -2631,11 +2825,21 @@ def target_fingerprint(tgt: ReadOnlyKubectl, paths: Iterable[str]) -> tuple[Opti
         items = doc.get("items")
         if not isinstance(items, list):
             return None, f"{path}: LIST response has no items list"
-        crv = (doc.get("metadata") or {}).get("resourceVersion") if isinstance(doc.get("metadata"), dict) else None
+        md = doc.get("metadata")
+        if not isinstance(md, dict):
+            return None, f"{path}: LIST response has no collection metadata.resourceVersion"
+        crv = md.get("resourceVersion")
         if not isinstance(crv, str) or not crv:
             return None, f"{path}: LIST response has no collection metadata.resourceVersion"
-        if (doc.get("metadata") or {}).get("continue"):
+        nxt = md["continue"] if "continue" in md else ""
+        if not isinstance(nxt, str):
+            return None, f"{path}: LIST response has malformed metadata.continue {nxt!r:.80}"
+        if nxt:
             return None, f"{path}: LIST response is a truncated page (metadata.continue set)"
+        if "remainingItemCount" in md:
+            rem = md["remainingItemCount"]
+            if not isinstance(rem, int) or isinstance(rem, bool) or rem != 0:
+                return None, f"{path}: LIST response has invalid metadata.remainingItemCount {rem!r:.80}"
         h.update(f"{path}|collection-rv|{crv}\n".encode())
         for item in items:
             if not isinstance(item, dict):
@@ -2678,6 +2882,7 @@ def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
         " ".join(sysctl + ["stop", ns.mirror_unit]),
         *([" ".join(sysctl + ["disable", ns.mirror_unit])] if ns.disable else []),
         "verify unit inactive, no mutating rk-shadow-mirror process, status port closed",
+        "re-verify live target endpoint and anchor namespace UIDs against preflight identity pin",
         f"verify target quiescent over {ns.quiesce_secs:g}s (read-only object fingerprint)",
         f"preserve ledger, scrape, journal{'' if ns.skip_wal_copy or not ns.target_wal_dir else ', target WAL'} in {fdir}",
         "the source cluster is never contacted",
@@ -2712,15 +2917,35 @@ def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
     host, port = url_hostport(readyz_url)
     port_open = env.tcp_open(host, port, 2.0)
     steps.append(Check("status_port_closed", not port_open, f"{host}:{port} {'open' if port_open else 'closed'}"))
-    # 4. target quiescence (read-only GET lists via the TARGET kubeconfig only)
+    # 4. target identity re-verification + quiescence (read-only GETs via the TARGET kubeconfig only)
     tgt = ReadOnlyKubectl(env, ns.kubectl, ns.target_kubeconfig, ns.target_context)
-    paths = ns.quiesce_path or list(DEFAULT_QUIESCE_PATHS)
-    fp1, d1 = target_fingerprint(tgt, paths)
-    env.sleep(ns.quiesce_secs)
-    fp2, d2 = target_fingerprint(tgt, paths)
-    quiet = fp1 is not None and fp1 == fp2
-    steps.append(Check("target_quiescent", quiet,
-                       f"fingerprint {'unchanged' if quiet else 'changed or unreadable'} ({d1}; {d2})"))
+    pin, pin_err = read_identity_pin(ns.state_dir)
+    t_id, t_err = cluster_identity(tgt)
+    if pin is None:
+        id_ok, id_detail = False, pin_err
+    elif t_id is None:
+        id_ok, id_detail = False, f"live target identity unreadable: {t_err}"
+    else:
+        pinned_tgt = pin["target"]
+        id_ok = (t_id == pinned_tgt)
+        id_detail = (
+            f"live target identity matches preflight pin ({t_id['endpoint']})"
+            if id_ok else
+            f"live target identity {json.dumps(t_id, sort_keys=True)} != pinned target "
+            f"{json.dumps(pinned_tgt, sort_keys=True)}; refusing to certify quiescence"
+        )
+    steps.append(Check("target_identity_match", id_ok, id_detail))
+    if not id_ok:
+        steps.append(Check("target_quiescent", False,
+                           "skipped: live target identity did not match preflight pin"))
+    else:
+        paths = ns.quiesce_path or list(DEFAULT_QUIESCE_PATHS)
+        fp1, d1 = target_fingerprint(tgt, paths)
+        env.sleep(ns.quiesce_secs)
+        fp2, d2 = target_fingerprint(tgt, paths)
+        quiet = fp1 is not None and fp1 == fp2
+        steps.append(Check("target_quiescent", quiet,
+                           f"fingerprint {'unchanged' if quiet else 'changed or unreadable'} ({d1}; {d2})"))
     # 5. forensics
     manifest: dict[str, Any] = {}
     ledger_path = ns.ledger_out or os.path.join(ns.state_dir, "soak-ledger.jsonl")

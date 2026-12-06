@@ -56,8 +56,9 @@ MUTATING_KUBECTL = {"apply", "create", "delete", "patch", "replace", "edit", "sc
 
 
 def ss_reason(status: int) -> str:
-    return {200: "OK", 204: "No Content", 206: "Partial Content", 301: "Moved Permanently", 403: "Forbidden",
-            404: "Not Found", 500: "Internal Server Error"}.get(status, "Unknown")
+    return {200: "OK", 204: "No Content", 206: "Partial Content", 301: "Moved Permanently", 302: "Found",
+            303: "See Other", 307: "Temporary Redirect", 308: "Permanent Redirect", 403: "Forbidden",
+            404: "Not Found", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "Unknown")
 
 
 def metrics_text(**overrides: float) -> str:
@@ -77,9 +78,13 @@ class Cluster:
                  can_i: Optional[dict[str, bool]] = None) -> None:
         self.server = server
         self.version = version
+        #: When set, `/version` returns this raw string verbatim (e.g. HTML).
+        self.raw_version: Optional[str] = None
         self.uids = uids
-        self.can_i = can_i if can_i is not None else {v: v in ("get", "list", "watch")
-                                                     for v in ("get", "list", "watch", *ss.SOURCE_FORBIDDEN_VERBS)}
+        self.can_i: dict[str, Optional[bool]] = (
+            dict(can_i) if can_i is not None else {v: v in ("get", "list", "watch")
+                                                   for v in ("get", "list", "watch", *ss.SOURCE_FORBIDDEN_VERBS)}
+        )
         self.readyz = (True, "ok")
         self.metrics = "apiserver_storage_db_total_size_in_bytes{cluster=\"a\"} 1048576\napiserver_storage_objects{resource=\"pods\"} 12\n"
         self.items: dict[str, list[dict[str, Any]]] = {p: [] for p in ss.DEFAULT_QUIESCE_PATHS}
@@ -103,9 +108,10 @@ class Cluster:
         #: emit the read grant as one `*.*` rule (covers nodes/proxy) instead
         #: of explicit resources.
         self.star_read_rule = False
-        #: HTTP status kubectl logs for a `get --raw` path (default: 200 when
-        #: the body is served, else 404); `None` = no status line logged.
-        self.http_status: dict[str, Optional[int]] = {}
+        #: HTTP status (or status sequence for redirects/retries) kubectl logs
+        #: for a `get --raw` path (default: 200 when served, else 404); `None`
+        #: = no status line logged.
+        self.http_status: dict[str, Any] = {}
         #: namespace LIST page size (`?limit=` is honoured down to this) and
         #: pagination faults: "cycle" repeats a token, "malformed" returns a
         #: non-string continue, "endless" never stops.
@@ -178,7 +184,7 @@ class Cluster:
                 return 1, "", "Error from server (Forbidden): namespaces is forbidden"
             return self.namespaces_page(query)
         if path == "/version":
-            return 0, json.dumps(self.version), ""
+            return 0, (self.raw_version if self.raw_version is not None else json.dumps(self.version)), ""
         if path == "/readyz":
             ok, body = self.readyz
             return (0, body, "") if ok else (1, "", body)
@@ -228,12 +234,14 @@ class World:
         self.out = io.StringIO()
         self.err = io.StringIO()
 
-    def set_proc(self, pid: int, rss_kib: int, fds: int, argv: list[str]) -> None:
+    def set_proc(self, pid: int, rss_kib: int, fds: int, argv: list[str], state: str = "S") -> None:
         d = os.path.join(self.proc_root, str(pid))
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(os.path.join(d, "fd"))
         with open(os.path.join(d, "status"), "w") as fh:
             fh.write(f"Name:\trk-shadow-mirro\nVmPeak:\t 999999 kB\nVmRSS:\t {rss_kib} kB\n")
+        with open(os.path.join(d, "stat"), "w") as fh:
+            fh.write(f"{pid} (rk-shadow-mirro) {state} 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n")
         for i in range(fds):
             open(os.path.join(d, "fd", str(i)), "w").close()
         with open(os.path.join(d, "cmdline"), "wb") as fh:
@@ -268,9 +276,11 @@ class World:
                 status = cl.http_status.get(rest[2].partition("?")[0], 200 if rc == 0 else 404)
                 log = "I1205 00:00:00.000000   4242 loader.go:402] Config loaded from file:  x\n"
                 if status is not None:
+                    seq = list(status) if isinstance(status, (list, tuple)) else [status]
                     url = cl.server.rstrip("/") + rest[2] + ("&" if "?" in rest[2] else "?") + "timeout=30s"
-                    log += (f'I1205 00:00:00.000100   4242 round_trippers.go:632] "Response" verb="GET" '
-                            f'url="{url}" status="{status} {ss_reason(status)}" milliseconds=3\n')
+                    for st_code in seq:
+                        log += (f'I1205 00:00:00.000100   4242 round_trippers.go:632] "Response" verb="GET" '
+                                f'url="{url}" status="{st_code} {ss_reason(st_code)}" milliseconds=3\n')
                 return rc, out, log + err
             if rest[:2] == ["config", "view"]:
                 return 0, json.dumps({"clusters": [{"name": "c", "cluster": {"server": cl.server}}]}), ""
@@ -279,9 +289,12 @@ class World:
                 return cl.can_i_list(ns)
             if rest[:2] == ["auth", "can-i"]:
                 sub = next((a.split("=", 1)[1] for a in rest if a.startswith("--subresource=")), "")
-                if sub and cl.sub_can_i.get((rest[2], rest[3], sub), False) is None:
+                if sub:
+                    ans = cl.sub_can_i.get((rest[2], rest[3], sub), False)
+                else:
+                    ans = cl.can_i.get(rest[2], False)
+                if ans is None:
                     return 1, "", "Error from server (InternalError): subjectaccessreviews failed"
-                ans = cl.sub_can_i.get((rest[2], rest[3], sub), False) if sub else cl.can_i.get(rest[2], False)
                 return (0 if ans else 1), ("yes\n" if ans else "no\n"), ""
             return 1, "", "unsupported"
         if prog == "systemctl":
@@ -443,6 +456,14 @@ class ContractTests(Base):
             text = read(disc)
             self.assertIn('"gitCommit": "rustkube"', text)
             self.assertIn('"compiler": "rustc"', text)
+
+    def test_verify_incomplete_diff_kinds_match_crate_when_available(self) -> None:
+        vrs = _crate_source("verify.rs")
+        if vrs is None:
+            self.skipTest("rk-shadow-mirror sources not reachable")
+        self.assertIn("TargetGvrUnavailable", vrs)
+        self.assertIn("SourceDiscoveryFailed", vrs)
+        self.assertEqual(ss.VERIFY_INCOMPLETE_DIFF_KINDS, frozenset(("target_gvr_unavailable", "source_discovery_failed")))
 
     def test_metrics_fixture_parses_all_eighteen(self) -> None:
         values, problems = ss.mirror_metrics(ss.parse_prometheus(METRICS))
@@ -1778,6 +1799,15 @@ class P1RollbackTests(RollbackHelpers):
         rc, rep = self.rollback()
         self.assertEqual(rc, 1)
         self.assertIn("resourceVersion", self.steps(rep)["target_quiescent"]["detail"])
+        # Also when metadata is a dict with missing or empty resourceVersion
+        kc = ss.ReadOnlyKubectl(self.w.env(), "kubectl", self.tgt_kc)
+        orig = self.tgt.collection
+        for md in ({}, {"resourceVersion": ""}):
+            self.tgt.collection = lambda p, items, m=md: json.dumps({"kind": "List", "items": items, "metadata": m})  # type: ignore[method-assign]
+            fp, err = ss.target_fingerprint(kc, ["/api/v1/pods"])
+            self.assertIsNone(fp, md)
+            self.assertIn("resourceVersion", err)
+        self.tgt.collection = orig  # type: ignore[method-assign]
 
 
 
@@ -2274,12 +2304,15 @@ class R2HttpStatusTests(RollbackHelpers):
                       'url="https://h:6443/api/v1/pods?timeout=32s" status="206 Partial Content" milliseconds=0\n')
         legacy = ("I1205 23:34:53.057028  523478 round_trippers.go:553] GET "
                   "https://h:6443/prefix/api/v1/pods?timeout=32s 200 OK in 4 milliseconds\n")
-        self.assertEqual(ss.kubectl_response_status(structured, "/api/v1/pods"), 206)
-        self.assertEqual(ss.kubectl_response_status(legacy, "/api/v1/pods"), 200)
-        self.assertEqual(ss.kubectl_response_status(legacy + structured, "/api/v1/pods"), 206, "last response wins")
-        self.assertIsNone(ss.kubectl_response_status(structured, "/api/v1/services"))
-        self.assertIsNone(ss.kubectl_response_status("", "/api/v1/pods"))
-        self.assertIsNone(ss.kubectl_response_status(legacy, "/api/v1/pods?limit=5"), "query must match")
+        redirect = ('I1205 23:34:53.057000  523478 round_trippers.go:632] "Response" verb="GET" '
+                    'url="https://h:6443/api/v1/pods?timeout=32s" status="302 Found" milliseconds=0\n')
+        self.assertEqual(ss.kubectl_response_statuses(structured, "/api/v1/pods"), [206])
+        self.assertEqual(ss.kubectl_response_statuses(legacy, "/api/v1/pods"), [200])
+        self.assertEqual(ss.kubectl_response_statuses(legacy + structured, "/api/v1/pods"), [200, 206])
+        self.assertEqual(ss.kubectl_response_statuses(redirect + legacy, "/api/v1/pods"), [302, 200])
+        self.assertEqual(ss.kubectl_response_statuses(structured, "/api/v1/services"), [])
+        self.assertEqual(ss.kubectl_response_statuses("", "/api/v1/pods"), [])
+        self.assertEqual(ss.kubectl_response_statuses(legacy, "/api/v1/pods?limit=5"), [], "query must match")
         self.assertEqual(ss.strip_klog(structured + "error: boom\n"), "error: boom")
 
     def test_get_raw_accepts_only_200(self) -> None:
@@ -2340,6 +2373,16 @@ class R2LiveKubectlStatusTests(unittest.TestCase):
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
+                if self.path.startswith("/api/v1/redirect-self") and "done=1" not in self.path:
+                    self.send_response(302)
+                    self.send_header("Location", "/api/v1/redirect-self?done=1")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/api/v1/redirect-other"):
+                    self.send_response(302)
+                    self.send_header("Location", "/api/v1/configmaps")
+                    self.end_headers()
+                    return
                 code = 206 if "partial" in self.path else 204 if "nocontent" in self.path else 200
                 body = b"" if code == 204 else b'{"kind":"List","items":[],"metadata":{"resourceVersion":"5"}}'
                 self.send_response(code)
@@ -2374,8 +2417,433 @@ class R2LiveKubectlStatusTests(unittest.TestCase):
         self.assertEqual((ok, "206" in detail), (False, True), detail)
         ok, detail = kc.get_raw("/api/v1/nocontent")
         self.assertEqual((ok, "204" in detail), (False, True), detail)
+        ok, detail = kc.get_raw("/api/v1/redirect-self")
+        self.assertEqual((ok, "302" in detail), (False, True), detail)
+        ok, detail = kc.get_raw("/api/v1/redirect-other")
+        self.assertEqual((ok, "302" in detail), (False, True), detail)
         self.assertEqual(ss.target_fingerprint(kc, ["/api/v1/partial"])[0], None)
+        self.assertEqual(ss.target_fingerprint(kc, ["/api/v1/redirect-self"])[0], None)
         self.assertIsNotNone(ss.target_fingerprint(kc, ["/api/v1/configmaps"])[0])
+
+
+# ---------------------------------------------------------------------------
+# Astra R3 P1 blockers (one class per blocker; each is also a mutant target)
+# ---------------------------------------------------------------------------
+
+
+class R3PaginationTests(Base):
+    """R3 P1-1: only absent or empty string metadata.continue is terminal
+    (JSON null is malformed); terminal pages with remainingItemCount != 0 or
+    non-int are rejected."""
+
+    def test_null_and_malformed_continue_rejected(self) -> None:
+        kc = ss.ReadOnlyKubectl(self.w.env(), "kubectl", self.src_kc)
+        for bad in (None, False, True, 0, 7, {}, []):
+            with self.subTest(bad=bad):
+                doc = {"items": [], "metadata": {"continue": bad}}
+                self.src.namespaces_page = lambda q, d=doc: (0, json.dumps(d), "")  # type: ignore[method-assign]
+                items, err = ss.list_all_items(kc, "/api/v1/namespaces")
+                self.assertIsNone(items, bad)
+                self.assertIn("malformed metadata.continue", err)
+        for ok_md in ({}, {"continue": ""}):
+            doc = {"items": [{"metadata": {"name": "default"}}], "metadata": ok_md}
+            self.src.namespaces_page = lambda q, d=doc: (0, json.dumps(d), "")  # type: ignore[method-assign]
+            items, err = ss.list_all_items(kc, "/api/v1/namespaces")
+            self.assertEqual((len(items or []), err), (1, ""), ok_md)
+
+    def test_terminal_remaining_item_count_rejected(self) -> None:
+        kc = ss.ReadOnlyKubectl(self.w.env(), "kubectl", self.src_kc)
+        for bad in (1, 42, -1, None, True, False, 0.0, 1.5, "0", "5", {}, []):
+            with self.subTest(bad=bad):
+                doc = {"items": [], "metadata": {"remainingItemCount": bad}}
+                self.src.namespaces_page = lambda q, d=doc: (0, json.dumps(d), "")  # type: ignore[method-assign]
+                items, err = ss.list_all_items(kc, "/api/v1/namespaces")
+                self.assertIsNone(items, bad)
+                self.assertIn("remainingItemCount", err)
+        # Terminal remainingItemCount == 0 is allowed, as is positive remainingItemCount on non-terminal pages.
+        pages = [
+            {"items": [{"metadata": {"name": "a"}}], "metadata": {"continue": "tok-1", "remainingItemCount": 1}},
+            {"items": [{"metadata": {"name": "b"}}], "metadata": {"continue": "", "remainingItemCount": 0}},
+        ]
+        idx = {"i": 0}
+
+        def two_pages(_q: str) -> tuple[int, str, str]:
+            d = pages[idx["i"]]
+            idx["i"] += 1
+            return 0, json.dumps(d), ""
+
+        self.src.namespaces_page = two_pages  # type: ignore[method-assign]
+        items, err = ss.list_all_items(kc, "/api/v1/namespaces")
+        self.assertEqual((len(items or []), err), (2, ""))
+
+    def test_preflight_refuses_null_continue_and_nonzero_remaining(self) -> None:
+        for md in ({"continue": None}, {"remainingItemCount": 3}, {"continue": "", "remainingItemCount": "0"}):
+            with self.subTest(md=md):
+                doc = {"items": [{"metadata": {"name": "default"}}], "metadata": md}
+                self.src.namespaces_page = lambda q, d=doc: (0, json.dumps(d), "")  # type: ignore[method-assign]
+                rc, out, _ = self.run_main(["preflight", *self.common()])
+                checks = {c["name"]: c for c in json.loads(out)["checks"]}
+                self.assertEqual(rc, 1)
+                self.assertFalse(checks["source_credentials_readonly"]["ok"])
+
+    def test_target_fingerprint_rejects_null_continue_and_remaining(self) -> None:
+        kc = ss.ReadOnlyKubectl(self.w.env(), "kubectl", self.tgt_kc)
+        for extra_md in ({"continue": None}, {"remainingItemCount": 2}, {"remainingItemCount": None},
+                         {"remainingItemCount": True}, {"remainingItemCount": "0"}):
+            with self.subTest(extra_md=extra_md):
+                orig = self.tgt.collection
+
+                def bad_col(path: str, items: list[dict[str, Any]], em: dict[str, Any] = extra_md,
+                            fn: Any = orig) -> str:
+                    doc = json.loads(fn(path, items))
+                    if path == "/api/v1/pods":
+                        doc["metadata"].update(em)
+                    return json.dumps(doc)
+
+                self.tgt.collection = bad_col  # type: ignore[method-assign]
+                fp, err = ss.target_fingerprint(kc, ["/api/v1/pods"])
+                self.tgt.collection = orig  # type: ignore[method-assign]
+                self.assertIsNone(fp, extra_md)
+                self.assertTrue("continue" in err or "remainingItemCount" in err, err)
+
+
+class R3HttpRedirectStatusTests(RollbackHelpers):
+    """R3 P1-2: every observed HTTP status in sequence is checked; any 3xx
+    redirect or non-200 status is refused even when followed by 200."""
+
+    def test_redirect_or_non_200_followed_by_200_refused(self) -> None:
+        kc = ss.ReadOnlyKubectl(self.w.env(), "kubectl", self.tgt_kc)
+        for seq in ([301, 200], [302, 200], [303, 200], [307, 200], [308, 200],
+                    [200, 206], [206, 200], [503, 200], [302]):
+            with self.subTest(seq=seq):
+                self.tgt.http_status["/version"] = seq
+                ok, detail = kc.get_raw("/version")
+                self.assertFalse(ok, seq)
+                self.assertIn(str(seq[0] if seq[0] != 200 else seq[1]), detail)
+                if any(300 <= s < 400 for s in seq):
+                    self.assertIn("redirect", detail.lower())
+        self.tgt.http_status["/version"] = [200]
+        self.assertTrue(kc.get_raw("/version")[0])
+
+    def test_redirect_to_200_fails_preflight_and_rollback(self) -> None:
+        self.tgt.http_status["/version"] = [302, 200]
+        rc, out, _ = self.run_main(["preflight", *self.common()])
+        checks = {c["name"]: c for c in json.loads(out)["checks"]}
+        self.assertEqual(rc, 1)
+        self.assertFalse(checks["target_is_rustkube"]["ok"])
+        self.assertIn("302", checks["target_is_rustkube"]["detail"])
+        self.tgt.http_status = {"/api/v1/pods": [302, 200]}
+        rc, rep = self.rollback()
+        steps = {s["name"]: s for s in rep["steps"]}
+        self.assertEqual(rc, 1)
+        self.assertFalse(steps["target_quiescent"]["ok"])
+        self.assertIn("302", steps["target_quiescent"]["detail"])
+
+
+class R3DriftCoverageTests(HealthHelpers):
+    """R3 P1-3: target_gvr_unavailable and source_discovery_failed on EITHER
+    pass 1 or pass 2 mean incomplete coverage (checked: false + drift_verify),
+    never clearing pass-1 drift."""
+
+    @staticmethod
+    def diff_report(*diffs: dict[str, Any]) -> tuple[int, str]:
+        return (1 if diffs else 0), json.dumps({"checked_gvrs": 3, "checked_source_objects": 9, "diffs": list(diffs)})
+
+    def test_pass1_incomplete_coverage_never_certifies(self) -> None:
+        for kind in ("target_gvr_unavailable", "source_discovery_failed"):
+            with self.subTest(kind=kind):
+                inc = {"gvr": "v1/configmaps", "namespace": "", "name": "",
+                       "detail": {"kind": kind, "reason": "503 unavailable"}}
+                # Even if pass 2 would be clean, pass 1 already lacked coverage.
+                self.w.verify_results = [self.diff_report(inc), self.diff_report()]
+                rc, rec = self.sample("--verify-drift", "--verify-every-secs", "0",
+                                      **self.progress(len(ss.read_ledger(self.ledger).records) + 1))
+                self.assertEqual(rc, 1)
+                self.assertIn("drift_verify", self.slos(rec))
+                self.assertIs(rec["drift"]["checked"], False)
+                self.assertNotIn("persistent_objects", rec["drift"])
+                self.assertIn(kind, rec["drift"]["error"])
+
+    def test_pass2_incomplete_coverage_never_clears_pass1_drift(self) -> None:
+        real_drift = {"gvr": "v1/configmaps", "namespace": "d", "name": "a",
+                      "detail": {"kind": "content_mismatch", "paths": ["/data"]}}
+        for kind in ("target_gvr_unavailable", "source_discovery_failed"):
+            with self.subTest(kind=kind):
+                inc = {"gvr": "v1/configmaps", "namespace": "", "name": "",
+                       "detail": {"kind": kind, "reason": "timeout"}}
+                self.w.verify_results = [self.diff_report(real_drift), self.diff_report(inc)]
+                rc, rec = self.sample("--verify-drift", "--verify-every-secs", "0",
+                                      **self.progress(len(ss.read_ledger(self.ledger).records) + 1))
+                self.assertEqual(rc, 1)
+                self.assertIn("drift_verify", self.slos(rec))
+                self.assertNotIn("persistent_drift", self.slos(rec))
+                self.assertIs(rec["drift"]["checked"], False)
+                self.assertNotIn("persistent_objects", rec["drift"])
+                self.assertEqual(rec["drift"]["pass1_objects"], 1)
+                self.assertIn(kind, rec["drift"]["error"])
+
+
+class R3RollbackIdentityPinTests(RollbackHelpers):
+    """R3 P1-4: rollback always stops the local mirror unconditionally, then
+    re-verifies live target endpoint + anchor UIDs against the preflight pin
+    before certifying quiescence."""
+
+    def steps(self, rep: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        return {s["name"]: s for s in rep["steps"]}
+
+    def _reset_rollback(self) -> None:
+        self.w.now += 5
+        self.w.unit.update({"ActiveState": "active", "MainPID": "4242"})
+        self.w.set_proc(4242, rss_kib=200 * 1024, fds=40, argv=["/opt/rk/bin/rk-shadow-mirror", "mirror"])
+        self.w.calls.clear()
+
+    def test_rollback_stops_mirror_unconditionally_and_refuses_pin_mismatches(self) -> None:
+        # 1. Rebuilt target (same endpoint, different anchor UID)
+        self.tgt.uids = {"kube-system": "uid-tgt-REBUILT", "default": "uid-tgt-def"}
+        rc, rep = self.rollback()
+        st = self.steps(rep)
+        self.assertEqual(rc, 1)
+        self.assertFalse(rep["ok"])
+        self.assertTrue(st["systemctl_stop"]["ok"], "mirror stop MUST remain unconditional")
+        self.assertTrue(st["unit_inactive"]["ok"])
+        self.assertTrue(st["ledger_preserved"]["ok"])
+        self.assertFalse(st["target_identity_match"]["ok"])
+        self.assertFalse(st["target_quiescent"]["ok"])
+        self.assert_source_untouched()
+
+        # 2. Different target endpoint (even with identical anchor UIDs)
+        self._reset_rollback()
+        self.tgt.uids = {"kube-system": "uid-tgt-ks", "default": "uid-tgt-def"}
+        self.tgt.server = "https://other-tgt.cluster.invalid:6443"
+        rc, rep = self.rollback()
+        st = self.steps(rep)
+        self.assertEqual(rc, 1)
+        self.assertTrue(st["systemctl_stop"]["ok"])
+        self.assertFalse(st["target_identity_match"]["ok"])
+        self.assertFalse(st["target_quiescent"]["ok"])
+        self.assert_source_untouched()
+
+        # 3. Missing identity pin
+        self._reset_rollback()
+        self.tgt.server = "https://tgt.cluster.invalid:6443"
+        os.unlink(ss.identity_pin_path(self.state))
+        rc, rep = self.rollback()
+        st = self.steps(rep)
+        self.assertEqual(rc, 1)
+        self.assertTrue(st["systemctl_stop"]["ok"])
+        self.assertFalse(st["target_identity_match"]["ok"])
+        self.assertFalse(st["target_quiescent"]["ok"])
+        self.assert_source_untouched()
+
+        # 4. Unreachable target identity (no anchors)
+        self._reset_rollback()
+        ss.write_identity_pin(self.state, self.live_identity(), self.w.now)
+        self.tgt.uids = {}
+        rc, rep = self.rollback()
+        st = self.steps(rep)
+        self.assertEqual(rc, 1)
+        self.assertTrue(st["systemctl_stop"]["ok"])
+        self.assertFalse(st["target_identity_match"]["ok"])
+        self.assertFalse(st["target_quiescent"]["ok"])
+        self.assert_source_untouched()
+
+
+class R3MirrorPidLivenessTests(HealthHelpers):
+    """R3 P1-5: explicit --mirror-pid mode always verifies the PID exists and
+    is alive regardless of require_rss_probe."""
+
+    def sample_pid(self, pid: int, *extra: str) -> tuple[int, dict[str, Any]]:
+        self.w.now += 300
+        i = len(ss.read_ledger(self.ledger).records) + 1
+        self.w.http[self.metrics_url] = (200, metrics_text(**self.progress(i)))
+        rc, out, _ = self.run_main(["check-health", *self.common(), "--target-wal-dir", self.wal,
+                                    "--mirror-pid", str(pid), *extra])
+        return rc, json.loads(out)
+
+    def test_dead_invalid_and_zombie_pid_fail_even_with_require_rss_probe_false(self) -> None:
+        # Missing PID
+        rc, rec = self.sample_pid(999999, "--slo", "require_rss_probe=false")
+        self.assertEqual(rc, 1)
+        self.assertIn("mirror_pid_dead", self.slos(rec))
+        self.assertIs(rec["process"]["pid_alive"], False)
+        # Non-positive PIDs
+        for bad_pid in (0, -5):
+            rc, rec = self.sample_pid(bad_pid, "--slo", "require_rss_probe=false")
+            self.assertEqual(rc, 1, bad_pid)
+            self.assertIn("mirror_pid_dead", self.slos(rec), bad_pid)
+        # Zombie / dead process state in /proc/<pid>/stat
+        for state in ("Z", "X"):
+            self.w.set_proc(4242, rss_kib=200 * 1024, fds=40, argv=["rk-shadow-mirror"], state=state)
+            rc, rec = self.sample_pid(4242, "--slo", "require_rss_probe=false")
+            self.assertEqual(rc, 1, state)
+            self.assertIn("mirror_pid_dead", self.slos(rec), state)
+        # Alive PID whose /proc/<pid>/status is absent still passes when require_rss_probe=false
+        self.w.set_proc(4242, rss_kib=200 * 1024, fds=40, argv=["rk-shadow-mirror"], state="S")
+        os.unlink(os.path.join(self.w.proc_root, "4242", "status"))
+        rc, rec = self.sample_pid(4242, "--slo", "require_rss_probe=false")
+        self.assertEqual(rc, 0, rec["violations"])
+        self.assertIs(rec["process"]["pid_alive"], True)
+
+    def test_check_pid_alive_kill_semantics(self) -> None:
+        def raise_esrch(_pid: int, _sig: int) -> None:
+            raise ProcessLookupError(3, "No such process")
+
+        def raise_eperm(_pid: int, _sig: int) -> None:
+            raise PermissionError(1, "Operation not permitted")
+
+        env_esrch = ss.Env(proc_root=self.w.proc_root, kill=raise_esrch)
+        self.assertFalse(ss.check_pid_alive(env_esrch, 4242)[0])
+        # EPERM means the kernel confirms PID exists even if /proc/<pid> is hidden
+        env_eperm = ss.Env(proc_root=self.w.proc_root, kill=raise_eperm)
+        self.assertTrue(ss.check_pid_alive(env_eperm, 999999)[0])
+        # Real current process on host OS
+        self.assertTrue(ss.check_pid_alive(ss.Env(), os.getpid())[0])
+
+
+class R3FatalExitClassificationTests(RenderHelpers):
+    """R3 P1-6: definite safety/config failures return exit 2 (RestartPreventExitStatus=2)
+    while transient probe failures return exit 1."""
+
+    def unit(self) -> str:
+        rc, unit, err = self.render()
+        self.assertEqual(rc, 0, err)
+        return unit
+
+    def test_explicit_no_on_required_read_exits_2_transient_exits_1(self) -> None:
+        unit = self.unit()
+        self.src.can_i["watch"] = False
+        self.assertEqual(self.exec_via_wrapper(unit), (2, []), "explicit no on watch -> exit 2")
+        self.src.can_i["watch"] = None
+        self.assertEqual(self.exec_via_wrapper(unit), (1, []), "transient SSAR error -> exit 1")
+        self.src.can_i["watch"] = True
+        self.assertEqual(self.exec_via_wrapper(unit)[0], 0)
+
+    def test_disclosed_write_in_incomplete_review_exits_2_clean_incomplete_exits_1(self) -> None:
+        unit = self.unit()
+        # Incomplete review WITH no disclosed write -> transient/unverifiable -> exit 1
+        self.src.list_incomplete.add("default")
+        self.assertEqual(self.exec_via_wrapper(unit), (1, []), "clean incomplete review -> exit 1")
+        # Incomplete review WITH a disclosed namespaced patch -> definite unsafe grant -> exit 2
+        self.src.ns_rules["default"] = [("configmaps", "[]", "[]", "[get patch]")]
+        self.assertEqual(self.exec_via_wrapper(unit), (2, []), "disclosed patch inside incomplete review -> exit 2")
+        # Incomplete review WITH a disclosed dangerous subresource -> exit 2
+        self.src.ns_rules["default"] = [("nodes/proxy", "[]", "[]", "[get]")]
+        self.assertEqual(self.exec_via_wrapper(unit), (2, []), "disclosed nodes/proxy inside incomplete review -> exit 2")
+
+    def test_http_200_non_json_or_html_version_exits_2_transient_exits_1(self) -> None:
+        unit = self.unit()
+        for body in ("<html><body>Sign in</body></html>", "plain text ok", "{not-json"):
+            with self.subTest(side="target", body=body):
+                self.tgt.raw_version = body
+                self.assertEqual(self.exec_via_wrapper(unit), (2, []))
+            with self.subTest(side="target-no-anchors", body=body):
+                orig_uids = self.tgt.uids
+                self.tgt.uids = {}
+                self.assertEqual(self.exec_via_wrapper(unit), (2, []))
+                self.tgt.uids = orig_uids
+            self.tgt.raw_version = None
+            with self.subTest(side="source", body=body):
+                self.src.raw_version = body
+                self.assertEqual(self.exec_via_wrapper(unit), (2, []))
+            self.src.raw_version = None
+        # Transient HTTP 500 on /version remains retryable (exit 1)
+        self.tgt.http_status["/version"] = 500
+        self.assertEqual(self.exec_via_wrapper(unit), (1, []))
+
+
+class R3PreflightWalMetricTests(Base):
+    """R3 P1-7: when require_wal_probe is true and target_wal_dir is unset,
+    preflight verifies the target storage metric fallback is measurable."""
+
+    def preflight(self, *extra: str) -> tuple[int, dict[str, Any]]:
+        rc, out, _ = self.run_main(["preflight", *self.common(), *extra])
+        self.assert_never_mutates_clusters()
+        return rc, {c["name"]: c for c in json.loads(out)["checks"]}
+
+    def test_missing_or_invalid_storage_metric_fails_preflight(self) -> None:
+        # Default cluster exposes apiserver_storage_db_total_size_in_bytes = 1048576
+        rc, checks = self.preflight()
+        self.assertEqual(rc, 0, checks)
+        self.assertTrue(checks["target_wal_size"]["ok"])
+        self.assertIn("apiserver_storage_db_total_size_in_bytes", checks["target_wal_size"]["detail"])
+        # Missing metric
+        self.tgt.metrics = "apiserver_storage_objects 12\n"
+        rc, checks = self.preflight()
+        self.assertEqual(rc, 1)
+        self.assertFalse(checks["target_wal_size"]["ok"])
+        # Non-finite or negative metric values
+        for bad in ("NaN", "+Inf", "-5"):
+            self.tgt.metrics = f"apiserver_storage_db_total_size_in_bytes {bad}\n"
+            rc, checks = self.preflight()
+            self.assertEqual(rc, 1, bad)
+            self.assertFalse(checks["target_wal_size"]["ok"], bad)
+        # /metrics unreachable or non-200
+        self.tgt.metrics = "apiserver_storage_db_total_size_in_bytes 1024\n"
+        self.tgt.http_status["/metrics"] = 206
+        rc, checks = self.preflight()
+        self.assertEqual(rc, 1)
+        self.assertFalse(checks["target_wal_size"]["ok"])
+        self.tgt.http_status.clear()
+        # Metric exceeds max_wal_bytes
+        self.tgt.metrics = "apiserver_storage_db_total_size_in_bytes 2048\n"
+        rc, checks = self.preflight("--slo", "max_wal_bytes=1024")
+        self.assertEqual(rc, 1)
+        self.assertFalse(checks["target_wal_size"]["ok"])
+        # Explicit opt-out require_wal_probe=false allows unset dir and absent metric
+        self.tgt.metrics = ""
+        rc, checks = self.preflight("--slo", "require_wal_probe=false")
+        self.assertEqual(rc, 0, checks)
+        self.assertNotIn("target_wal_size", checks)
+
+
+class R3NumericOverflowTests(HealthHelpers):
+    """R3 P1-8: OverflowError on huge integers (e.g. 10**309) and unrepresentable
+    ledger timestamps/numbers are rejected/classified as malformed rather than crashing."""
+
+    def test_huge_integers_rejected_without_overflow_crash(self) -> None:
+        huge = 10 ** 309
+        self.assertFalse(ss.is_finite_number(huge))
+        self.assertFalse(ss.is_finite_number(-huge))
+        self.assertFalse(ss.is_valid_timestamp(huge))
+        self.assertFalse(ss.is_valid_timestamp(1e30))
+        self.assertFalse(ss.is_valid_timestamp(-1e20))
+        self.assertTrue(ss.is_valid_timestamp(1_800_000_000.0))
+        huge_str = str(huge)
+        for key in ("max_clock_skew_secs", "max_open_fds"):
+            with self.subTest(key=key), self.assertRaises(ss.SoakError):
+                ss.merge_slo(ss.DEFAULT_SLO, None, [f"{key}={huge_str}"])
+            with self.subTest(key=key, dict_val=True), self.assertRaises(ss.SoakError):
+                ss.merge_slo(ss.DEFAULT_SLO, {key: huge})
+        cfg = self._file("huge.json", f'{{"verify_every_secs": {huge_str}}}')
+        self.assertEqual(self.run_main(["check-health", "--config", cfg])[0], 2)
+        cfg2 = self._file("huge_int.json", f'{{"max_concurrency": {huge_str}}}')
+        self.assertEqual(self.run_main(["check-health", "--config", cfg2])[0], 2)
+
+    def test_ledger_overflowing_numbers_and_timestamps_are_malformed_not_crash(self) -> None:
+        huge_str = str(10 ** 309)
+        good = json.dumps(synth_record(self.w.now - 300, identity=self.live_identity()))
+        lines = [
+            good,
+            good.replace(f'"ts": {self.w.now - 300}', f'"ts": {huge_str}'),
+            good.replace(f'"ts": {self.w.now - 300}', '"ts": 1e30'),
+            good.replace(f'"ts": {self.w.now - 300}', '"ts": -1e20'),
+            good.replace('"open_fds": 40', f'"open_fds": {huge_str}'),
+            good.replace(f'"rss_bytes": {200 * ss.MIB}', f'"rss_bytes": {huge_str}'),
+        ]
+        with open(self.ledger, "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+        ledger = ss.read_ledger(self.ledger)
+        self.assertEqual((len(ledger.records), ledger.malformed_lines), (1, 5))
+        # check-health must NOT crash before append when prior ledger has unrepresentable lines
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 0, rec["violations"])
+        ledger2 = ss.read_ledger(self.ledger)
+        self.assertEqual((len(ledger2.records), ledger2.malformed_lines), (2, 5))
+        # soak-report must NOT crash with OverflowError; reports FAIL due to malformed lines
+        rc_rep, out_rep, _ = self.run_main(["soak-report", "--state-dir", self.state])
+        rep = json.loads(out_rep)
+        self.assertEqual((rc_rep, rep["verdict"]), (1, "FAIL"))
+        self.assertEqual(rep["malformed_lines"], 5)
 
 
 if __name__ == "__main__":
