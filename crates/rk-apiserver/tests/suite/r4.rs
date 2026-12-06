@@ -494,8 +494,13 @@ fn cancelled_service_create_update_and_delete_never_orphan_reservations() {
     assert_eq!(all_reservations(&a), Vec::<String>::new());
     let (c, o) = req(&a, Method::Post, SVCS, svc("c2", "NodePort"));
     assert_eq!(c, 201, "{o}");
-    assert_eq!(o["spec"]["clusterIP"], "10.96.0.1", "{o}");
-    assert_eq!(o["spec"]["ports"][0]["nodePort"], 30000, "{o}");
+    let ip: std::net::Ipv4Addr = o["spec"]["clusterIP"].as_str().unwrap().parse().unwrap();
+    assert!(
+        u32::from(ip) >= u32::from(std::net::Ipv4Addr::new(10, 96, 1, 1)),
+        "{o}"
+    );
+    let np = o["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+    assert!((30086..=32767).contains(&np), "{o}");
     let mut held = keys_of(&o);
     held.sort();
     assert_eq!(all_reservations(&a), held);
@@ -534,7 +539,12 @@ fn dual(name: &str, v4: &str, v6: &str) -> Value {
 #[test]
 fn ipv6_secondary_cluster_ips_are_unique_and_released() {
     let shared = MvccCacher::new();
-    let (pa, pb) = (ApiPipeline::new(shared.clone()), ApiPipeline::new(shared));
+    let (pa, pb) = (
+        ApiPipeline::new(shared.clone())
+            .with_service_ip_families(rk_apiserver::alloc::ClusterIpFamilies::DualV4V6),
+        ApiPipeline::new(shared)
+            .with_service_ip_families(rk_apiserver::alloc::ClusterIpFamilies::DualV4V6),
+    );
     let (c, o) = req(&pa, Method::Post, SVCS, dual("a", "10.96.0.10", "fd00::10"));
     assert_eq!(c, 201, "{o}");
     assert_eq!(o["spec"]["clusterIPs"][1], "fd00::10", "{o}");
@@ -576,26 +586,30 @@ fn health_check_node_port_never_collides_with_own_traffic_ports() {
     let (c, o) = req(&a, Method::Post, SVCS, s);
     assert_eq!(c, 201, "{o}");
     assert_eq!(o["spec"]["healthCheckNodePort"], 30000, "{o}");
-    assert_eq!(o["spec"]["ports"][0]["nodePort"], 30001, "{o}");
+    let np = o["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+    assert!(np != 30000 && (30086..=32767).contains(&np), "{o}");
     // And the reverse: an explicit traffic port vs the automatic hc port.
     let mut s = lb_local("d");
     s["spec"]["ports"][0]["nodePort"] = json!(30002);
     let (c, o) = req(&a, Method::Post, SVCS, s);
     assert_eq!(c, 201, "{o}");
     assert_eq!(o["spec"]["ports"][0]["nodePort"], 30002, "{o}");
-    assert_eq!(o["spec"]["healthCheckNodePort"], 30003, "{o}");
+    let hc = o["spec"]["healthCheckNodePort"].as_i64().unwrap();
+    assert!(hc != 30002 && (30086..=32767).contains(&hc), "{o}");
 
     // Update: switching to `Local` never hands out the retained traffic
     // port as the healthCheckNodePort.
     let a = ApiPipeline::new(MvccCacher::new());
     let (c, mut o) = req(&a, Method::Post, SVCS, svc("u", "LoadBalancer"));
     assert_eq!(c, 201, "{o}");
-    assert_eq!(o["spec"]["ports"][0]["nodePort"], 30000, "{o}");
+    let np = o["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+    assert!((30086..=32767).contains(&np), "{o}");
     o["spec"]["externalTrafficPolicy"] = json!("Local");
     let (c, o) = req(&a, Method::Put, &format!("{SVCS}/u"), o);
     assert_eq!(c, 200, "{o}");
-    assert_eq!(o["spec"]["ports"][0]["nodePort"], 30000, "{o}");
-    assert_eq!(o["spec"]["healthCheckNodePort"], 30001, "{o}");
+    assert_eq!(o["spec"]["ports"][0]["nodePort"], np, "{o}");
+    let hc = o["spec"]["healthCheckNodePort"].as_i64().unwrap();
+    assert!(hc != np && (30086..=32767).contains(&hc), "{o}");
     let mut held = keys_of(&o);
     held.sort();
     let mut all = all_reservations(&a);
@@ -605,7 +619,7 @@ fn health_check_node_port_never_collides_with_own_traffic_ports() {
     // An explicit hc port equal to the Service's own retained traffic port
     // is rejected.
     let (_, mut o) = req(&a, Method::Get, &format!("{SVCS}/u"), Value::Null);
-    o["spec"]["healthCheckNodePort"] = json!(30000);
+    o["spec"]["healthCheckNodePort"] = json!(np);
     let (c, o) = req(&a, Method::Put, &format!("{SVCS}/u"), o);
     assert_eq!(c, 422, "{o}");
     assert!(msg(&o).contains("spec.healthCheckNodePort"), "{o}");

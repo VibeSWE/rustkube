@@ -919,4 +919,18 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|d| d.endpoints.is_empty()));
     }
+
+    #[test]
+    fn sn5_headless_with_defaulted_ipv4_family_creates_only_ipv4_slice() {
+        let mut s = svc(&[("app", "web")]);
+        s.spec.cluster_ip = "None".to_owned();
+        s.spec.cluster_ips = vec!["None".to_owned()];
+        s.spec.ip_families = vec!["IPv4".to_owned()];
+        s.spec.ip_family_policy = Some("SingleStack".to_owned());
+        assert_eq!(address_types(&s), ["IPv4"]);
+        let none = |_: &str| None;
+        let out = desired_slices(&s, &[], &none, 100);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].address_type, "IPv4");
+    }
 }

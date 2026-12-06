@@ -613,7 +613,24 @@ api_kind!(Service, rk_api_core::ServiceList, SERVICES {
     );
     printer_table!();
     admission_variant!(Service);
-    status_kind!(reset);
+
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+    }
+
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        // Upstream `pkg/registry/core/service/strategy.go:319-321`
+        // (`dropTypeDependentFields`): clear load-balancer status once the
+        // Service is no longer of type `LoadBalancer`.
+        if self.spec.type_ != "LoadBalancer" {
+            self.status.load_balancer = Default::default();
+        }
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
 
     /// `serviceStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
