@@ -20,9 +20,12 @@
 //! with `CAP_SYS_ADMIN` alone the volume is staged but the un-chrooted peer
 //! legitimately resolves it in the server's root, so `CreateContainer` is
 //! issued and the Pod runs (then is torn down without a leaked mount);
-//! without `CAP_SYS_ADMIN` the bind staging itself is refused (still before
-//! `CreateContainer`). `RK_CRI_GATE_REQUIRE_PRIVILEGED=1` makes both a
-//! failure (the chroot-refusal gate must run).
+//! without a working bind mount (no `CAP_SYS_ADMIN`, or an LSM / seccomp
+//! policy denying `mount(2)` despite it, as Docker's default `AppArmor`
+//! profile does: a real bind-mount probe decides, Astra R8 P1) the bind
+//! staging itself is refused (still before `CreateContainer`).
+//! `RK_CRI_GATE_REQUIRE_PRIVILEGED=1` makes both a failure (the
+//! chroot-refusal gate must run).
 
 // The mock `tonic` server's futures are test-only.
 #![allow(clippy::large_futures)]
@@ -32,9 +35,11 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -805,22 +810,41 @@ enum CapMode {
     /// the peer stays in the server's root and legitimately resolves the
     /// staged inode, so `CreateContainer` is correctly issued.
     StageOnly,
-    /// No `CAP_SYS_ADMIN`: the bind staging itself is refused before
-    /// `CreateContainer`.
+    /// No working bind mount (no `CAP_SYS_ADMIN`, or an LSM / seccomp
+    /// policy denies `mount(2)` despite it): the bind staging itself is
+    /// refused before `CreateContainer`.
     NoStage,
 }
 
 impl CapMode {
-    const fn of(sys_admin: bool, sys_chroot: bool) -> Self {
-        match (sys_admin, sys_chroot) {
+    /// Staging needs both the capability and a bind mount the kernel / LSM
+    /// actually permits (Astra R8 P1: Docker's default `AppArmor` profile
+    /// denies `mount` even with `CAP_SYS_ADMIN`).
+    const fn classify(sys_admin: bool, sys_chroot: bool, mount_probe_ok: bool) -> Self {
+        match (sys_admin && mount_probe_ok, sys_chroot) {
             (true, true) => Self::Chroot,
             (true, false) => Self::StageOnly,
             (false, _) => Self::NoStage,
         }
     }
 
-    fn detect() -> Self {
-        Self::of(has_cap(CAP_SYS_ADMIN), has_cap(CAP_SYS_CHROOT))
+    /// The host's mode, with a one-line account of why. `probe_dir` (inside
+    /// the gate's temporary directory) hosts a self-contained bind-mount
+    /// probe and is removed again.
+    fn detect(probe_dir: &Path) -> (Self, String) {
+        let (sys_admin, sys_chroot) = (has_cap(CAP_SYS_ADMIN), has_cap(CAP_SYS_CHROOT));
+        let probe = bind_mount_probe(probe_dir);
+        let mode = Self::classify(sys_admin, sys_chroot, probe.is_ok());
+        let why = match probe {
+            Err(e) if sys_admin => format!(
+                "bind mount(2) is blocked by the kernel/LSM despite CAP_SYS_ADMIN (e.g. an \
+                 AppArmor or seccomp `deny mount` policy): {e}"
+            ),
+            probe => format!(
+                "CAP_SYS_ADMIN={sys_admin} CAP_SYS_CHROOT={sys_chroot} bind-mount probe={probe:?}"
+            ),
+        };
+        (mode, why)
     }
 
     /// Why `RK_CRI_GATE_REQUIRE_PRIVILEGED=1` fails this mode (`None`: the
@@ -833,19 +857,48 @@ impl CapMode {
                  stages the volume, but the peer stays in the server's root and resolves it)",
             ),
             Self::NoStage => Some(
-                "CAP_SYS_ADMIN (bind staging) and CAP_SYS_CHROOT (peer chroot) are required for \
-                 the chroot-refusal gate",
+                "CAP_SYS_ADMIN with a bind mount the kernel/LSM permits (bind staging) and \
+                 CAP_SYS_CHROOT (peer chroot) are required for the chroot-refusal gate",
             ),
         }
     }
 }
 
+/// Bind-mounts `dir/probe-src` onto `dir/probe-dst` and detaches it again;
+/// `EPERM` / `EACCES` (no `CAP_SYS_ADMIN`, or an LSM / seccomp denial) is
+/// the probe's answer, any other failure is a broken host. `dir` and both
+/// subdirectories are removed again.
+fn bind_mount_probe(dir: &Path) -> rustix::io::Result<()> {
+    let (src, dst) = (dir.join("probe-src"), dir.join("probe-dst"));
+    private_dir(&src);
+    private_dir(&dst);
+    let mounted = rustix::mount::mount_bind(&src, &dst);
+    if mounted.is_ok() {
+        rustix::mount::unmount(&dst, rustix::mount::UnmountFlags::DETACH)
+            .expect("detach the bind-mount probe");
+    }
+    for d in [src.as_path(), dst.as_path(), dir] {
+        std::fs::remove_dir(d).unwrap();
+    }
+    if let Err(e) = mounted {
+        assert!(
+            e == rustix::io::Errno::PERM || e == rustix::io::Errno::ACCESS,
+            "unexpected bind-mount probe failure: {e}"
+        );
+    }
+    mounted
+}
+
 #[test]
 fn cap_mode_classifies_the_three_host_outcomes() {
-    assert_eq!(CapMode::of(true, true), CapMode::Chroot);
-    assert_eq!(CapMode::of(true, false), CapMode::StageOnly);
-    assert_eq!(CapMode::of(false, true), CapMode::NoStage);
-    assert_eq!(CapMode::of(false, false), CapMode::NoStage);
+    assert_eq!(CapMode::classify(true, true, true), CapMode::Chroot);
+    assert_eq!(CapMode::classify(true, false, true), CapMode::StageOnly);
+    assert_eq!(CapMode::classify(false, true, false), CapMode::NoStage);
+    assert_eq!(CapMode::classify(false, false, false), CapMode::NoStage);
+    // Astra R8 P1: an LSM / seccomp `deny mount` despite CAP_SYS_ADMIN
+    // cannot stage, whatever the chroot capability.
+    assert_eq!(CapMode::classify(true, false, false), CapMode::NoStage);
+    assert_eq!(CapMode::classify(true, true, false), CapMode::NoStage);
     assert!(CapMode::Chroot.privileged_gap().is_none());
     assert!(
         CapMode::StageOnly
@@ -855,15 +908,72 @@ fn cap_mode_classifies_the_three_host_outcomes() {
     assert!(CapMode::NoStage.privileged_gap().is_some());
 }
 
-/// Lines of `/proc/self/mountinfo` naming `staging_root`.
-fn staged_mounts(staging_root: &Path) -> Vec<String> {
-    let staged = staging_root.display().to_string();
-    std::fs::read_to_string("/proc/self/mountinfo")
-        .unwrap()
+/// Decodes a `mountinfo` path field: the kernel's `mangle_path` writes
+/// space, tab, newline and backslash as 3-digit octal escapes (`\040`,
+/// `\011`, `\012`, `\134`); any other byte is literal.
+fn unmangle(field: &str) -> PathBuf {
+    let mut out = Vec::with_capacity(field.len());
+    let oct = |d: &u8| (b'0'..=b'7').contains(d);
+    let mut rest = field.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = match (b, tail) {
+            (b'\\', [h @ b'0'..=b'3', m, l, after @ ..]) if oct(m) && oct(l) => {
+                out.push(((h - b'0') << 6) | ((m - b'0') << 3) | (l - b'0'));
+                after
+            }
+            _ => {
+                out.push(b);
+                tail
+            }
+        };
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+/// Lines of `mountinfo` whose (decoded) mount point lies beneath
+/// `staging_root` (Astra R8 P1: a raw-line search misses escaped paths).
+fn parse_staged_mounts(mountinfo: &str, staging_root: &Path) -> Vec<String> {
+    mountinfo
         .lines()
-        .filter(|l| l.contains(&staged))
+        .filter(|l| {
+            l.split(' ')
+                .nth(4)
+                .is_some_and(|mp| unmangle(mp).starts_with(staging_root))
+        })
         .map(str::to_owned)
         .collect()
+}
+
+/// [`parse_staged_mounts`] of this process's `/proc/self/mountinfo`.
+fn staged_mounts(staging_root: &Path) -> Vec<String> {
+    parse_staged_mounts(
+        &std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        staging_root,
+    )
+}
+
+#[test]
+fn staged_mounts_decode_escaped_mount_points() {
+    let staged = "36 25 0:32 /host-data /var/tmp/cri\\040gate/stage/pod-1/vol rw,relatime \
+                  shared:1 - ext4 /dev/sda1 rw";
+    let mountinfo = [
+        staged,
+        // A sibling whose name only shares a string prefix.
+        "37 25 0:33 / /var/tmp/cri\\040gate/stagex rw - tmpfs tmpfs rw",
+        // The staging root named only in the root field, mounted elsewhere.
+        "38 25 0:32 /var/tmp/cri\\040gate/stage /mnt rw - ext4 /dev/sda1 rw",
+        "39 25 0:34 / /proc rw - proc proc rw",
+    ]
+    .join("\n");
+    assert_eq!(
+        parse_staged_mounts(&mountinfo, Path::new("/var/tmp/cri gate/stage")),
+        [staged]
+    );
+    assert!(parse_staged_mounts(&mountinfo, Path::new("/var/tmp/cri\\040gate/stage")).is_empty());
+    assert_eq!(
+        unmangle("/a\\011b\\012c\\134d\\9e\\04"),
+        Path::new("/a\tb\nc\\d\\9e\\04")
+    );
 }
 
 /// Astra R6 P1 (rule 4): the shipped server, built `--features cri` and
@@ -873,16 +983,15 @@ fn staged_mounts(staging_root: &Path) -> Vec<String> {
 /// possible, peer not chrooted), the same server creates the container.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cri_staging_gate_refuses_before_create_container_through_the_server() {
-    let mode = CapMode::detect();
+    let dir = tempfile::TempDir::new().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (mode, why) = CapMode::detect(&base.join("mount-probe"));
     if let Some(gap) = mode.privileged_gap() {
         assert!(
             !require_privileged(),
-            "RK_CRI_GATE_REQUIRE_PRIVILEGED=1 ({mode:?}): {gap}"
+            "RK_CRI_GATE_REQUIRE_PRIVILEGED=1 ({mode:?}; {why}): {gap}"
         );
     }
-
-    let dir = tempfile::TempDir::new().unwrap();
-    let base = std::fs::canonicalize(dir.path()).unwrap();
     let socket = base.join("cri.sock");
     let staging_root = base.join("kubelet-private").join("cri-staging");
     private_dir(&staging_root);
