@@ -1333,3 +1333,195 @@ fn crd_patch_copy_from_stored_field_never_leaks_in_422_status() {
         );
     }
 }
+
+// Astra R5 P1-1: a CR `/status` PATCH whose patched `apiVersion` is not a
+// declared group/version of the CRD (undeclared version, wrong group,
+// group-less) is a `422 Invalid` decode error (upstream `converter.go`
+// `request to convert CR from an invalid group/version`), never a `200`
+// that falls back to the endpoint schema; the stored object is untouched.
+#[test]
+fn crd_status_patch_rejects_undeclared_api_version() {
+    let api = api();
+    let mut c = crd();
+    // A declared-but-unserved version is still a valid conversion source
+    // upstream (`validVersions` holds every `spec.versions[*]`).
+    c["spec"]["versions"][1]["served"] = json!(false);
+    assert_eq!(post(&api, CRDS, &c).0, 201);
+    let mut w_obj = widget("w-undeclared", 2);
+    w_obj["spec"]["color"] = json!("sentinel-undeclared-stored-color");
+    assert_eq!(post(&api, WIDGETS, &w_obj).0, 201);
+    let w = format!("{WIDGETS}/w-undeclared");
+    let w_status = format!("{w}/status");
+    let jp = "application/json-patch+json";
+    let mp = "application/merge-patch+json";
+    let (code, before) = get_json(&api, &w, JSON);
+    assert_eq!(code, 200, "{before}");
+
+    let cases: &[(&str, &str, &[u8])] = &[
+        (
+            "mp-undeclared-version",
+            mp,
+            br#"{"apiVersion":"example.com/v99","status":{"phase":"ShouldReject"}}"#,
+        ),
+        (
+            "mp-wrong-group",
+            mp,
+            br#"{"apiVersion":"other.example.com/v1","status":{"phase":"ShouldReject"}}"#,
+        ),
+        (
+            "mp-group-less",
+            mp,
+            br#"{"apiVersion":"v1","status":{"phase":"ShouldReject"}}"#,
+        ),
+        (
+            "jp-undeclared-version",
+            jp,
+            br#"[{"op":"replace","path":"/apiVersion","value":"example.com/v99"},{"op":"add","path":"/status","value":{"phase":"ShouldReject"}}]"#,
+        ),
+        (
+            "jp-wrong-group",
+            jp,
+            br#"[{"op":"replace","path":"/apiVersion","value":"other.example.com/v1"},{"op":"add","path":"/status","value":{"phase":"ShouldReject"}}]"#,
+        ),
+        (
+            "jp-copy-stored-field-into-apiVersion",
+            jp,
+            br#"[{"op":"copy","from":"/spec/color","path":"/apiVersion"},{"op":"add","path":"/status","value":{"phase":"ShouldReject"}}]"#,
+        ),
+    ];
+    for (label, ct, body) in cases {
+        let (code, err) = json_of(call_raw(&api, Method::Patch, &w_status, body, ct, JSON));
+        assert_eq!(
+            code, 422,
+            "CR /status {label} expected 422 Invalid, got {code}: {err}"
+        );
+        assert_eq!(err["reason"], "Invalid", "CR /status {label}: {err}");
+        assert!(
+            !err.to_string().contains("sentinel-undeclared-stored-color"),
+            "CR /status {label} leaked a stored CR field: {err}"
+        );
+        let (code, cur) = get_json(&api, &w, JSON);
+        assert_eq!(code, 200, "{cur}");
+        assert_eq!(
+            cur, before,
+            "CR /status {label} must not change the stored object"
+        );
+    }
+
+    // The declared-but-unserved v1beta1 is accepted as a source version.
+    let (code, out) = json_of(call_raw(
+        &api,
+        Method::Patch,
+        &w_status,
+        br#"{"apiVersion":"example.com/v1beta1","status":{"phase":"FromUnserved"}}"#,
+        mp,
+        JSON,
+    ));
+    assert_eq!(code, 200, "declared-but-unserved source version: {out}");
+    assert_eq!(out["apiVersion"], "example.com/v1", "{out}");
+    assert_eq!(out["status"]["phase"], "FromUnserved", "{out}");
+}
+
+const STORED_SECRET_CANARY: &str = "STORED_SECRET_CANARY_999";
+
+async fn handle_async(
+    api: &ApiPipeline<MvccCacher>,
+    method: Method,
+    target: &str,
+    body: &[u8],
+    content_type: &str,
+) -> (u16, Value) {
+    let id = rk_client_api::Identity::new("system:admin").with_group("system:masters");
+    let reply = api
+        .handle(&rk_apiserver::rest::RestRequest {
+            method,
+            target,
+            accept: JSON,
+            content_type,
+            body,
+            identity: &id,
+            user_agent: "",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        })
+        .await;
+    let r = reply.into_response().unwrap();
+    (
+        r.code,
+        serde_json::from_slice(&r.body).unwrap_or(Value::Null),
+    )
+}
+
+// Astra R5 P1-2: a failing conversion webhook during a cross-version CR
+// `/status` PATCH is part of PATCH decoding upstream (`patch.go`), so it is
+// a sanitized `422 Invalid` citing only the submitted patch — never a `500`
+// and never the webhook's message (which here quotes a stored field value).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crd_status_cross_version_patch_conversion_failure_is_sanitized_422() {
+    use crate::admission_policy_webhooks::{ca_b64, conversion_spec, ok, pipeline, pki, serve};
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|_, review: &Value| {
+            let objs = review["request"]["objects"].to_string();
+            ok(json!({
+                "apiVersion": "apiextensions.k8s.io/v1", "kind": "ConversionReview",
+                "response": {"uid": review["request"]["uid"], "result": {
+                    "status": "Failure",
+                    "message": format!("refusing {STORED_SECRET_CANARY} conversion of {objs}")
+                }}
+            }))
+        }),
+    )
+    .await;
+    let api = Arc::new(pipeline(&p, mock.port, true));
+    api.enable_conversion_webhooks().unwrap();
+    let mut c = crd();
+    c["spec"]["conversion"] = conversion_spec(&mock, &ca_b64(&p))["conversion"].clone();
+    let raw = serde_json::to_vec(&c).unwrap();
+    let (code, b) = handle_async(&api, Method::Post, CRDS, &raw, JSON).await;
+    assert_eq!(code, 201, "{b}");
+    // Created and read at the storage version (v1): no conversion needed.
+    let mut w_obj = widget("w-conv-fail", 2);
+    w_obj["spec"]["color"] = json!(STORED_SECRET_CANARY);
+    let raw = serde_json::to_vec(&w_obj).unwrap();
+    let (code, b) = handle_async(&api, Method::Post, WIDGETS, &raw, JSON).await;
+    assert_eq!(code, 201, "{b}");
+    let w = format!("{WIDGETS}/w-conv-fail");
+    let w_status = format!("{w}/status");
+    let (code, before) = handle_async(&api, Method::Get, &w, b"", "").await;
+    assert_eq!(code, 200, "{before}");
+
+    let cases: &[(&str, &str, &[u8])] = &[
+        (
+            "merge-patch",
+            "application/merge-patch+json",
+            br#"{"apiVersion":"example.com/v1beta1","status":{"phase":"ShouldReject"}}"#,
+        ),
+        (
+            "json-patch",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"/apiVersion","value":"example.com/v1beta1"},{"op":"add","path":"/status","value":{"phase":"ShouldReject"}}]"#,
+        ),
+    ];
+    for (label, ct, body) in cases {
+        let (code, err) = handle_async(&api, Method::Patch, &w_status, body, ct).await;
+        assert_eq!(
+            code, 422,
+            "{label}: failed cross-version /status conversion must be 422 Invalid: {err}"
+        );
+        assert_eq!(err["reason"], "Invalid", "{label}: {err}");
+        assert!(
+            !err.to_string().contains(STORED_SECRET_CANARY),
+            "{label}: 422 leaked webhook text / stored field: {err}"
+        );
+        let (code, cur) = handle_async(&api, Method::Get, &w, b"", "").await;
+        assert_eq!(code, 200, "{cur}");
+        assert_eq!(cur, before, "{label}: stored object must be unchanged");
+    }
+    assert!(
+        mock.count("/convert") >= 2,
+        "the conversion webhook must have been consulted"
+    );
+}

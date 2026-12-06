@@ -1812,7 +1812,7 @@ where
             let (patched, mut warnings) = patch::apply_untyped(kind, &cur_json, c.req.body, fv)?;
             let (submitted_av, submitted_kind) = inspect_cr_patch_type_meta(&patched, c.req.body)?;
             let decode_ver = if c.info.subresource == "status" {
-                resolve_status_patch_version(&r.crd, &r.ver, &submitted_av)
+                resolve_status_patch_version(&r.crd, &submitted_av, c.req.body)?
             } else {
                 r.ver.as_ref()
             };
@@ -1824,11 +1824,23 @@ where
                 map_cr_patch_decode_err(c.req.body, "failed to decode patched object metadata", e)
             })?;
             if c.info.subresource == "status" {
-                if !core::ptr::eq(decode_ver, r.ver.as_ref()) {
+                if decode_ver.name != r.ver.name {
                     if let Some(map) = obj.as_object_mut() {
                         map.insert("kind".to_owned(), Value::from(r.crd.names.kind.clone()));
                     }
-                    obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver)).await?;
+                    // Upstream `patch.go` converts the patched object while
+                    // decoding it, so any conversion failure is a `422`
+                    // decode error citing only the submitted patch bytes —
+                    // never a `500`, and never webhook-returned text (which
+                    // may quote stored field values).
+                    obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver))
+                        .await
+                        .map_err(|_conversion_err| {
+                            crate::rest::patch_decode_invalid(
+                                c.req.body,
+                                STATUS_PATCH_CONVERT_FAILED,
+                            )
+                        })?;
                 } else {
                     stamp_cr_gvk(&mut obj, &r.crd, &r.ver);
                 }
@@ -2452,22 +2464,38 @@ fn inspect_cr_patch_type_meta(
     Ok((api_version, kind))
 }
 
-/// Resolves the served CRD version schema matching `submitted_av` for
-/// `/status` PATCH decoding/defaulting, falling back to `endpoint_ver` when
-/// `submitted_av` does not match a served version of `crd`.
+/// Fixed `422` detail for a `/status` PATCH whose patched `apiVersion` is
+/// not a declared group/version of the CRD (upstream `converter.go`
+/// `request to convert CR from an invalid group/version`). The submitted
+/// `apiVersion` is deliberately not quoted: a JSON patch may have copied it
+/// from a stored field.
+const STATUS_PATCH_UNDECLARED_VERSION: &str =
+    "failed to decode patched object: request to convert CR from an invalid group/version";
+
+/// Fixed `422` detail for a failed cross-version `/status` PATCH conversion
+/// (never echoes the conversion webhook's message).
+const STATUS_PATCH_CONVERT_FAILED: &str =
+    "failed to decode patched object: conversion to the requested version failed";
+
+/// Resolves the declared CRD version matching the patched `apiVersion` for
+/// `/status` PATCH decoding/defaulting. Like upstream's CR converter
+/// (`validVersions` holds every `spec.versions[*]`, served or not), any
+/// declared version of the CRD's own group is accepted; any other
+/// group/version (wrong group, undeclared version, group-less) is a
+/// `422 Invalid` decode error raised before anything is written.
 fn resolve_status_patch_version<'a>(
     crd: &'a CompiledCrd,
-    endpoint_ver: &'a CompiledVersion,
     submitted_av: &str,
-) -> &'a CompiledVersion {
-    if let Some((group, ver_name)) = submitted_av.split_once('/') {
-        if group == crd.group {
-            if let Some(served) = crd.served_version(ver_name) {
-                return served;
-            }
-        }
-    }
-    endpoint_ver
+    submitted_patch: &[u8],
+) -> ApiResult<&'a CompiledVersion> {
+    submitted_av
+        .split_once('/')
+        .filter(|(group, _)| *group == crd.group)
+        .and_then(|(_, ver_name)| crd.version(ver_name))
+        .map(AsRef::as_ref)
+        .ok_or_else(|| {
+            crate::rest::patch_decode_invalid(submitted_patch, STATUS_PATCH_UNDECLARED_VERSION)
+        })
 }
 
 /// Stamps the endpoint's canonical `apiVersion` / `kind` onto a patched CR
