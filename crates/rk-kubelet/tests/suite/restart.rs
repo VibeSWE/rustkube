@@ -2,14 +2,23 @@
 //! not re-run, readiness not flapped), crashed-while-down containers are
 //! restarted, and orphaned runtime pods are cleaned up.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
-use rk_kubelet::fake::ContainerScript;
-use rk_kubelet::runtime::{ContainerConfig, PodRuntime, SandboxConfig, container_id};
+use rk_api_node::RuntimeClass;
+use rk_kubelet::fake::{
+    ContainerScript, FakeApiServer, FakeImages, FakeNetwork, FakeRuntime, FakeVolumes,
+};
+use rk_kubelet::router::RuntimeRouter;
+use rk_kubelet::runtime::{
+    ContainerConfig, IdMapping, PodRuntime, SandboxConfig, UserNamespaceMapping, container_id,
+};
+use rk_kubelet::{Deps, Kubelet, KubeletEnv, SharedClock, TokioClock};
 
 use crate::harness::{
-    Harness, condition, container, exec_handler, exec_probe, pod, status_of, wait_until,
+    Harness, NS, base_wall, condition, config, container, exec_handler, exec_probe, pod, status_of,
+    wait_until,
 };
 
 fn probed_app() -> v1::Container {
@@ -155,4 +164,821 @@ async fn pods_deleted_while_the_kubelet_was_down_are_torn_down() {
     assert!(h.vols.teardowns().contains(&uid));
     assert!(h.net.teardowns().contains(&uid));
     h.kubelet.shutdown().await;
+}
+
+/// Astra R3 P1-1: a Ready sandbox of a `hostUsers: false` Pod left behind
+/// by a kubelet that never checked isolation (running in the host user
+/// namespace) is NOT adopted after the upgrade to a runtime that refuses
+/// `hostUsers: false`: it is torn down with its containers and CNI
+/// attachment, `FailedCreatePodSandBox` is reported, and no container is
+/// ever started again (no new sandbox is created either).
+#[tokio::test(start_paused = true)]
+async fn upgrade_never_adopts_a_host_userns_sandbox_of_a_host_users_false_pod() {
+    let mut h = Harness::start().await;
+    h.rt.script("app", ContainerScript::default());
+    // Simulate a Pod left running in the host user namespace by an older
+    // kubelet that never checked `hostUsers: false`.
+    let p = pod("web", vec![container("app")]);
+    let mut created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    wait_until(
+        "running before the upgrade",
+        Duration::from_secs(10),
+        || h.pod("web").is_some_and(|p| p.status.phase == "Running"),
+    )
+    .await;
+    assert_eq!(h.rt.sandbox_ready(&uid), Some(true));
+    assert!(h.net.attached().contains(&uid), "pod network attached");
+    h.kubelet.shutdown().await;
+
+    // Upgrade: Pod requires `hostUsers: false` and the node runtime cannot
+    // establish user namespaces.
+    created.spec.host_users = Some(false);
+    h.api.force_update(&created).expect("set hostUsers: false");
+    h.rt.reject_user_namespaces(true);
+    let starts = h.ops_matching("start ").len();
+    let creates = h.ops_matching("create_sandbox").len();
+    h.restart_kubelet().await;
+    wait_until("adoption refused", Duration::from_secs(30), || {
+        h.has_event("FailedCreatePodSandBox", "hostUsers")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+
+    assert_eq!(
+        h.ops_matching("start ").len(),
+        starts,
+        "zero containers (re)started in the incompatible sandbox"
+    );
+    assert_eq!(
+        h.ops_matching("create_sandbox").len(),
+        creates,
+        "no replacement sandbox is ever created"
+    );
+    assert_eq!(h.rt.sandbox_ready(&uid), None, "sandbox torn down");
+    assert!(
+        h.rt.containers()
+            .iter()
+            .all(|c| c.pod_uid != uid || !c.is_running()),
+        "every container of the adopted-candidate sandbox stopped"
+    );
+    assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+    assert!(!h.net.attached().contains(&uid));
+    h.kubelet.shutdown().await;
+}
+
+/// Astra R4 P1 (Rule 2): the fail-closed teardown of an incompatible
+/// sandbox (a host-user-namespace sandbox of a `hostUsers: false` Pod) is a
+/// **forced** stop. A Pod-selected `terminationGracePeriodSeconds: 300`
+/// and a container that ignores `SIGTERM` never keep it running in the host
+/// user namespace: the runtime gets zero grace (immediate `SIGKILL`) and no
+/// `preStop` hook runs in the refused sandbox.
+#[tokio::test(start_paused = true)]
+async fn isolation_refusal_force_kills_ignoring_termination_grace() {
+    let mut h = Harness::start().await;
+    // Ignores SIGTERM: only SIGKILL stops it.
+    let script = ContainerScript {
+        sigterm_exit_after: None,
+        ..ContainerScript::default()
+    };
+    h.rt.script("app", script);
+    let mut app = container("app");
+    app.lifecycle = Some(Box::new(v1::Lifecycle {
+        pre_stop: Some(Box::new(v1::LifecycleHandler {
+            exec: exec_handler(&["drain"]),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    let mut p = pod("web", vec![app]);
+    p.spec.termination_grace_period_seconds = Some(300);
+    let mut created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    wait_until(
+        "running before the upgrade",
+        Duration::from_secs(10),
+        || h.pod("web").is_some_and(|p| p.status.phase == "Running"),
+    )
+    .await;
+    h.kubelet.shutdown().await;
+
+    // Upgrade: Pod requires `hostUsers: false` and the node runtime cannot
+    // establish user namespaces.
+    created.spec.host_users = Some(false);
+    h.api.force_update(&created).expect("set hostUsers: false");
+    h.rt.reject_user_namespaces(true);
+    let t0 = tokio::time::Instant::now();
+    h.restart_kubelet().await;
+    wait_until("adoption refused", Duration::from_secs(30), || {
+        h.has_event("FailedCreatePodSandBox", "hostUsers")
+    })
+    .await;
+    wait_until("app killed", Duration::from_secs(30), || {
+        h.rt.containers()
+            .iter()
+            .all(|c| c.pod_uid != uid || !c.is_running())
+    })
+    .await;
+
+    let stops: Vec<String> = h
+        .ops_matching("stop app#")
+        .into_iter()
+        .map(|o| o.op)
+        .collect();
+    assert_eq!(
+        stops,
+        vec!["stop app#0 grace=0s".to_owned()],
+        "forced stop: zero grace, never the Pod's 300s terminationGracePeriodSeconds \
+         (nor the 2s graceful minimum)"
+    );
+    let killed = h.ops_matching("sigkill ");
+    assert_eq!(killed.len(), 1, "the TERM-ignoring container was SIGKILLed");
+    let killed_at = killed.first().map(|o| o.at).expect("sigkill op");
+    assert!(
+        killed_at.saturating_duration_since(t0) < Duration::from_secs(30),
+        "killed right after the refusal, not after the Pod's grace: {:?}",
+        killed_at.saturating_duration_since(t0)
+    );
+    assert!(
+        h.ops_matching("exec app drain").is_empty(),
+        "no preStop hook runs in the refused sandbox"
+    );
+    assert_eq!(h.rt.sandbox_ready(&uid), None, "sandbox torn down");
+    assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+    h.kubelet.shutdown().await;
+}
+
+fn runtime_class(name: &str, handler: &str) -> RuntimeClass {
+    let mut rc = RuntimeClass {
+        handler: handler.to_owned(),
+        ..RuntimeClass::default()
+    };
+    rc.metadata.name = name.to_owned();
+    rc
+}
+
+fn term_ignoring_prestop_app() -> v1::Container {
+    let mut app = container("app");
+    app.lifecycle = Some(Box::new(v1::Lifecycle {
+        pre_stop: Some(Box::new(v1::LifecycleHandler {
+            exec: exec_handler(&["drain"]),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    app
+}
+
+fn valid_userns_mapping() -> UserNamespaceMapping {
+    UserNamespaceMapping {
+        uids: vec![IdMapping {
+            host_id: 100_000,
+            container_id: 0,
+            length: 65_536,
+        }],
+        gids: vec![IdMapping {
+            host_id: 100_000,
+            container_id: 0,
+            length: 65_536,
+        }],
+    }
+}
+
+/// P1 #1 (restart adoption): when a `hostUsers: false` pod's existing sandbox
+/// lacks a confirmed user namespace AND ALSO has a mismatched runtime handler,
+/// teardown MUST still be `KillMode::Forced` (zero grace, no `preStop`), never
+/// downgraded to graceful teardown by the handler-mismatch branch.
+#[tokio::test(start_paused = true)]
+async fn missing_userns_with_handler_mismatch_force_kills_on_restart() {
+    let mut h = Harness::start().await;
+    h.rt.allow_runtime_handler("h1");
+    h.rt.allow_runtime_handler("h2");
+    h.api
+        .create(&runtime_class("rc", "h1"))
+        .expect("runtimeclass");
+    h.rt.script(
+        "app",
+        ContainerScript {
+            sigterm_exit_after: None,
+            ..ContainerScript::default()
+        },
+    );
+    let mut p = pod("web", vec![term_ignoring_prestop_app()]);
+    p.spec.runtime_class_name = Some("rc".to_owned());
+    p.spec.termination_grace_period_seconds = Some(300);
+    let mut created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    wait_until("running", Duration::from_secs(10), || {
+        h.pod("web").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+
+    // Both handler mismatch (h1 != h2) and missing required user namespace.
+    h.api
+        .force_update(&runtime_class("rc", "h2"))
+        .expect("re-point class");
+    created.spec.host_users = Some(false);
+    h.api.force_update(&created).expect("set hostUsers: false");
+
+    h.restart_kubelet().await;
+    wait_until("app force-killed", Duration::from_secs(30), || {
+        h.rt.containers()
+            .iter()
+            .all(|c| c.pod_uid != uid || !c.is_running())
+            && h.rt.sandbox_ready(&uid).is_none()
+    })
+    .await;
+
+    let stops: Vec<String> = h
+        .ops_matching("stop app#")
+        .into_iter()
+        .map(|o| o.op)
+        .collect();
+    assert_eq!(stops, vec!["stop app#0 grace=0s".to_owned()]);
+    assert_eq!(h.ops_matching("sigkill ").len(), 1);
+    assert!(h.ops_matching("exec app drain").is_empty());
+    assert!(h.net.teardowns().contains(&uid));
+    h.kubelet.shutdown().await;
+}
+
+/// P1 #1 (steady-state reconciliation): when a running `hostUsers: false`
+/// pod's sandbox loses its confirmed user namespace AND its runtime handler
+/// also mismatches, `reconcile_sandbox` MUST force-kill (`grace=0s`, no
+/// `preStop`), never graceful teardown.
+#[tokio::test(start_paused = true)]
+async fn missing_userns_with_handler_mismatch_force_kills_in_steady_state() {
+    let h = Harness::start().await;
+    h.rt.allow_runtime_handler("h1");
+    h.rt.manage_network(Some(vec!["10.244.0.8".to_owned()]));
+    h.api
+        .create(&runtime_class("rc", "h1"))
+        .expect("runtimeclass");
+    h.rt.script(
+        "app",
+        ContainerScript {
+            sigterm_exit_after: None,
+            ..ContainerScript::default()
+        },
+    );
+    let mut p = pod("steady", vec![term_ignoring_prestop_app()]);
+    p.spec.runtime_class_name = Some("rc".to_owned());
+    p.spec.host_users = Some(false);
+    p.spec.termination_grace_period_seconds = Some(300);
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    // Pre-create a valid isolated sandbox so the pod adopts and reaches Running.
+    h.rt.create_sandbox(&SandboxConfig {
+        pod_uid: uid.clone(),
+        name: "steady".to_owned(),
+        namespace: NS.to_owned(),
+        hostname: "steady".to_owned(),
+        runtime_handler: "h1".to_owned(),
+        user_namespace_required: true,
+        user_namespace: Some(valid_userns_mapping()),
+        ..SandboxConfig::default()
+    })
+    .await
+    .expect("valid userns sandbox");
+    wait_until("running", Duration::from_secs(30), || {
+        h.pod("steady").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+
+    // Steady-state drift: sandbox loses user namespace AND handler mismatches.
+    h.rt.set_sandbox_handler_provenance(&uid, Some("other".to_owned()));
+    h.rt.set_sandbox_user_namespace(&uid, None);
+
+    wait_until("app force-killed", Duration::from_secs(60), || {
+        h.rt.containers()
+            .iter()
+            .all(|c| c.pod_uid != uid || !c.is_running())
+            && h.rt.sandbox_ready(&uid).is_none()
+    })
+    .await;
+
+    let stops: Vec<String> = h
+        .ops_matching("stop app#")
+        .into_iter()
+        .map(|o| o.op)
+        .collect();
+    assert_eq!(stops, vec!["stop app#0 grace=0s".to_owned()]);
+    assert_eq!(h.ops_matching("sigkill ").len(), 1);
+    assert!(h.ops_matching("exec app drain").is_empty());
+    h.kubelet.shutdown().await;
+}
+
+/// P1 #2 (deleted `RuntimeClass`): on restart of a `hostUsers: false` pod,
+/// an existing unisolated sandbox MUST be force-killed immediately even when
+/// `RuntimeClass` lookup fails (deleted `RuntimeClass`).
+#[tokio::test(start_paused = true)]
+async fn deleted_runtime_class_does_not_defer_forced_teardown_of_unisolated_sandbox() {
+    let mut h = Harness::start().await;
+    h.rt.allow_runtime_handler("h1");
+    h.api
+        .create(&runtime_class("rc", "h1"))
+        .expect("runtimeclass");
+    h.rt.script(
+        "app",
+        ContainerScript {
+            sigterm_exit_after: None,
+            ..ContainerScript::default()
+        },
+    );
+    let mut p = pod("web", vec![term_ignoring_prestop_app()]);
+    p.spec.runtime_class_name = Some("rc".to_owned());
+    p.spec.termination_grace_period_seconds = Some(300);
+    let mut created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    wait_until("running", Duration::from_secs(10), || {
+        h.pod("web").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+
+    // Delete the RuntimeClass while the kubelet is down and require hostUsers: false.
+    h.api
+        .delete::<RuntimeClass>("", "rc", None)
+        .expect("delete rc");
+    created.spec.host_users = Some(false);
+    h.api.force_update(&created).expect("set hostUsers: false");
+
+    h.restart_kubelet().await;
+    wait_until(
+        "app force-killed despite deleted RuntimeClass",
+        Duration::from_secs(30),
+        || {
+            h.rt.containers()
+                .iter()
+                .all(|c| c.pod_uid != uid || !c.is_running())
+                && h.rt.sandbox_ready(&uid).is_none()
+                && h.has_event("FailedCreatePodSandBox", "runtimeClass \"rc\" not found")
+        },
+    )
+    .await;
+
+    let stops: Vec<String> = h
+        .ops_matching("stop app#")
+        .into_iter()
+        .map(|o| o.op)
+        .collect();
+    assert_eq!(stops, vec!["stop app#0 grace=0s".to_owned()]);
+    assert_eq!(h.ops_matching("sigkill ").len(), 1);
+    assert!(h.ops_matching("exec app drain").is_empty());
+    assert!(h.net.teardowns().contains(&uid));
+    h.kubelet.shutdown().await;
+}
+
+/// P1 #2 (failing volume setup): on restart of a `hostUsers: false` pod, an
+/// existing unisolated sandbox MUST be force-killed immediately even when
+/// volume setup fails.
+#[tokio::test(start_paused = true)]
+async fn failing_volume_setup_does_not_defer_forced_teardown_of_unisolated_sandbox() {
+    let mut h = Harness::start().await;
+    h.rt.script(
+        "app",
+        ContainerScript {
+            sigterm_exit_after: None,
+            ..ContainerScript::default()
+        },
+    );
+    let mut p = pod("web", vec![term_ignoring_prestop_app()]);
+    p.spec.termination_grace_period_seconds = Some(300);
+    let mut created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    wait_until("running", Duration::from_secs(10), || {
+        h.pod("web").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+
+    // Make volume setup fail on restart and require hostUsers: false.
+    h.vols.fail_setups(10);
+    created.spec.host_users = Some(false);
+    h.api.force_update(&created).expect("set hostUsers: false");
+
+    h.restart_kubelet().await;
+    wait_until(
+        "app force-killed despite volume setup failure",
+        Duration::from_secs(30),
+        || {
+            h.rt.containers()
+                .iter()
+                .all(|c| c.pod_uid != uid || !c.is_running())
+                && h.rt.sandbox_ready(&uid).is_none()
+        },
+    )
+    .await;
+
+    let stops: Vec<String> = h
+        .ops_matching("stop app#")
+        .into_iter()
+        .map(|o| o.op)
+        .collect();
+    assert_eq!(stops, vec!["stop app#0 grace=0s".to_owned()]);
+    assert_eq!(h.ops_matching("sigkill ").len(), 1);
+    assert!(h.ops_matching("exec app drain").is_empty());
+    assert!(h.net.teardowns().contains(&uid));
+    h.kubelet.shutdown().await;
+}
+
+struct RouterEnv;
+
+impl KubeletEnv for RouterEnv {
+    type Client = FakeApiServer;
+    type Runtime = RuntimeRouter<FakeRuntime, FakeRuntime>;
+    type Images = FakeImages;
+    type Volumes = FakeVolumes;
+    type Network = FakeNetwork;
+}
+
+/// P1 (CRI restart adoption): `CriPodRuntime::list_sandboxes()` reports
+/// `user_namespace: None` and only `pod_sandbox()` verifies the actual mapping.
+/// Restarting a kubelet with a correctly isolated `hostUsers: false` pod MUST
+/// consult `pod_sandbox()` and adopt the sandbox — never force-kill it based on
+/// `list_sandboxes()`.
+#[tokio::test(start_paused = true)]
+async fn isolated_cri_pod_not_force_killed_when_list_sandboxes_omits_user_namespace() {
+    let mut h = Harness::start().await;
+    h.rt.manage_network(Some(vec!["10.244.0.11".to_owned()]));
+    h.rt.omit_user_namespace_in_list(true);
+    let mut p = pod("cri-userns", vec![container("app")]);
+    p.spec.host_users = Some(false);
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    h.rt.create_sandbox(&SandboxConfig {
+        pod_uid: uid.clone(),
+        name: "cri-userns".to_owned(),
+        namespace: NS.to_owned(),
+        hostname: "cri-userns".to_owned(),
+        user_namespace_required: true,
+        user_namespace: Some(valid_userns_mapping()),
+        ..SandboxConfig::default()
+    })
+    .await
+    .expect("valid userns sandbox");
+    wait_until("running before restart", Duration::from_secs(30), || {
+        h.pod("cri-userns")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let starts_before = h.ops_matching("start ").len();
+    h.kubelet.shutdown().await;
+
+    let listed = h.rt.list_sandboxes().await.expect("list");
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].user_namespace.is_none());
+    let per_pod =
+        h.rt.pod_sandbox(&uid, "")
+            .await
+            .expect("pod_sandbox")
+            .expect("sandbox");
+    assert!(per_pod.user_namespace.is_some());
+
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        h.pod("cri-userns").map(|p| p.status.phase),
+        Some("Running".to_owned())
+    );
+    assert!(h.ops_matching("stop app#").is_empty());
+    assert!(h.ops_matching("sigkill ").is_empty());
+    assert!(h.ops_matching(&format!("remove_sandbox {uid}")).is_empty());
+    assert_eq!(h.ops_matching("start ").len(), starts_before);
+    h.kubelet.shutdown().await;
+}
+
+/// P1 (CRI restart adoption through `RuntimeRouter`): cold-start restart with
+/// an isolated `hostUsers: false` pod owned by an alternate CRI backend whose
+/// `list_sandboxes()` returns `user_namespace: None` MUST call the owning
+/// backend's `pod_sandbox()` and adopt the sandbox cleanly.
+#[tokio::test(start_paused = true)]
+async fn isolated_cri_pod_on_router_not_force_killed_when_list_sandboxes_omits_user_namespace() {
+    let clock: SharedClock = Arc::new(TokioClock::new(base_wall()));
+    let api = FakeApiServer::new(Arc::clone(&clock));
+    api.create(&runtime_class("kata-rc", "kata"))
+        .expect("runtimeclass");
+    let native = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+    let alt = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+    alt.allow_runtime_handler("kata");
+    alt.manage_network(Some(vec!["10.244.0.12".to_owned()]));
+    alt.omit_user_namespace_in_list(true);
+    let mut qp = pod("cri-router", vec![container("app")]);
+    qp.spec.host_users = Some(false);
+    qp.spec.runtime_class_name = Some("kata-rc".to_owned());
+    let q_uid = api.create(&qp).expect("pod").metadata.uid;
+    alt.create_sandbox(&SandboxConfig {
+        pod_uid: q_uid.clone(),
+        name: "cri-router".to_owned(),
+        namespace: NS.to_owned(),
+        hostname: "cri-router".to_owned(),
+        runtime_handler: "kata".to_owned(),
+        user_namespace_required: true,
+        user_namespace: Some(valid_userns_mapping()),
+        ..SandboxConfig::default()
+    })
+    .await
+    .expect("valid userns sandbox on alt");
+
+    let make_kubelet = || {
+        let router = RuntimeRouter::new(Arc::clone(&native))
+            .with_handler("kata", Arc::clone(&alt))
+            .expect("kata");
+        let deps = Deps::<RouterEnv> {
+            client: Arc::new(api.clone()),
+            runtime: Arc::new(router),
+            images: Arc::new(FakeImages::default()),
+            volumes: Arc::new(FakeVolumes::default()),
+            network: Arc::new(FakeNetwork::default()),
+            clock: Arc::clone(&clock),
+        };
+        Kubelet::new(deps, config()).expect("kubelet")
+    };
+
+    let k1 = make_kubelet();
+    k1.start().await.expect("start 1");
+    wait_until("router cri pod running", Duration::from_secs(30), || {
+        api.get::<v1::Pod>(NS, "cri-router")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let alt_starts = alt
+        .ops()
+        .into_iter()
+        .filter(|o| o.op.starts_with("start "))
+        .count();
+    k1.shutdown().await;
+
+    let k2 = make_kubelet();
+    k2.start().await.expect("start 2");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        api.get::<v1::Pod>(NS, "cri-router").map(|p| p.status.phase),
+        Some("Running".to_owned())
+    );
+    assert!(
+        alt.ops()
+            .into_iter()
+            .all(|o| !o.op.starts_with("stop ") && !o.op.starts_with("sigkill ")),
+        "isolated CRI pod on alternate backend must never be killed on restart"
+    );
+    assert_eq!(
+        alt.ops()
+            .into_iter()
+            .filter(|o| o.op.starts_with("start "))
+            .count(),
+        alt_starts
+    );
+    k2.shutdown().await;
+}
+
+/// P1 (RuntimeRouter outage isolation): an unrelated alternate backend being
+/// unavailable during cold-start restart MUST NOT prevent forced teardown of
+/// an unisolated `hostUsers: false` sandbox owned by a healthy backend
+/// (whether `Default` or another healthy `Alternate`).
+#[tokio::test(start_paused = true)]
+async fn unrelated_alternate_outage_does_not_prevent_forced_teardown_of_unisolated_sandbox() {
+    let clock: SharedClock = Arc::new(TokioClock::new(base_wall()));
+    let api = FakeApiServer::new(Arc::clone(&clock));
+    api.create(&runtime_class("gvisor-rc", "gvisor"))
+        .expect("gvisor rc");
+    let native = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+    let alt_down = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+    let alt_healthy = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+    alt_down.allow_runtime_handler("kata");
+    alt_healthy.allow_runtime_handler("gvisor");
+    for rt in [&native, &alt_healthy] {
+        rt.script(
+            "app",
+            ContainerScript {
+                sigterm_exit_after: None,
+                ..ContainerScript::default()
+            },
+        );
+    }
+    let net = Arc::new(FakeNetwork::default());
+    let vols = Arc::new(FakeVolumes::default());
+    let images = Arc::new(FakeImages::default());
+
+    let make_kubelet = || {
+        let router = RuntimeRouter::new(Arc::clone(&native))
+            .with_handler("kata", Arc::clone(&alt_down))
+            .expect("kata")
+            .with_handler("gvisor", Arc::clone(&alt_healthy))
+            .expect("gvisor");
+        Kubelet::new(
+            Deps::<RouterEnv> {
+                client: Arc::new(api.clone()),
+                runtime: Arc::new(router),
+                images: Arc::clone(&images),
+                volumes: Arc::clone(&vols),
+                network: Arc::clone(&net),
+                clock: Arc::clone(&clock),
+            },
+            config(),
+        )
+        .expect("kubelet")
+    };
+
+    let mut p_def = pod("on-default", vec![term_ignoring_prestop_app()]);
+    p_def.spec.termination_grace_period_seconds = Some(300);
+    let mut c_def = api.create(&p_def).expect("default pod");
+    let uid_def = c_def.metadata.uid.clone();
+
+    let mut p_alt = pod("on-gvisor", vec![term_ignoring_prestop_app()]);
+    p_alt.spec.runtime_class_name = Some("gvisor-rc".to_owned());
+    p_alt.spec.termination_grace_period_seconds = Some(300);
+    let mut c_alt = api.create(&p_alt).expect("alt pod");
+    let uid_alt = c_alt.metadata.uid.clone();
+
+    let k1 = make_kubelet();
+    k1.start().await.expect("start 1");
+    wait_until("both pods running", Duration::from_secs(30), || {
+        api.get::<v1::Pod>(NS, "on-default")
+            .is_some_and(|p| p.status.phase == "Running")
+            && api
+                .get::<v1::Pod>(NS, "on-gvisor")
+                .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    k1.shutdown().await;
+
+    // Require `hostUsers: false` on both pods while unrelated `kata` is DOWN.
+    c_def.spec.host_users = Some(false);
+    api.force_update(&c_def).expect("default hostUsers: false");
+    c_alt.spec.host_users = Some(false);
+    api.force_update(&c_alt).expect("alt hostUsers: false");
+    alt_down.set_healthy(false);
+
+    let k2 = make_kubelet();
+    k2.start().await.expect("start 2");
+    wait_until("both force-killed", Duration::from_secs(30), || {
+        native.sandbox_ready(&uid_def).is_none()
+            && native
+                .containers()
+                .iter()
+                .all(|c| c.pod_uid != uid_def || !c.is_running())
+            && alt_healthy.sandbox_ready(&uid_alt).is_none()
+            && alt_healthy
+                .containers()
+                .iter()
+                .all(|c| c.pod_uid != uid_alt || !c.is_running())
+    })
+    .await;
+
+    for (label, rt, uid) in [
+        ("default", &native, &uid_def),
+        ("gvisor", &alt_healthy, &uid_alt),
+    ] {
+        let stops: Vec<String> = rt
+            .ops()
+            .into_iter()
+            .filter(|o| o.op.starts_with("stop app#"))
+            .map(|o| o.op)
+            .collect();
+        assert_eq!(stops, vec!["stop app#0 grace=0s".to_owned()], "{label}");
+        assert_eq!(
+            rt.ops()
+                .into_iter()
+                .filter(|o| o.op.starts_with("sigkill "))
+                .count(),
+            1,
+            "{label}"
+        );
+        assert!(
+            rt.ops()
+                .into_iter()
+                .all(|o| !o.op.starts_with("exec app drain")),
+            "{label}"
+        );
+        assert!(net.teardowns().contains(uid), "{label}");
+    }
+    k2.shutdown().await;
+}
+
+/// P1 (RuntimeRouter wedged alternate): an earlier alternate backend whose
+/// `list_sandboxes()` stays pending (`set_wedged(true)`) MUST NOT block cold-
+/// start discovery and forced teardown of an unisolated `hostUsers: false`
+/// sandbox owned by a healthy alternate later in the list; meanwhile an
+/// unknown pod (owned by no healthy backend) still fails closed on timeout.
+#[tokio::test(start_paused = true)]
+async fn wedged_earlier_alternate_does_not_block_forced_teardown_on_later_healthy_alternate() {
+    let clock: SharedClock = Arc::new(TokioClock::new(base_wall()));
+    let api = FakeApiServer::new(Arc::clone(&clock));
+    api.create(&runtime_class("gvisor-rc", "gvisor"))
+        .expect("gvisor rc");
+    let native = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+    let alt_wedged = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+    let alt_healthy = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+    alt_wedged.allow_runtime_handler("kata");
+    alt_healthy.allow_runtime_handler("gvisor");
+    alt_healthy.script(
+        "app",
+        ContainerScript {
+            sigterm_exit_after: None,
+            ..ContainerScript::default()
+        },
+    );
+    let net = Arc::new(FakeNetwork::default());
+    let vols = Arc::new(FakeVolumes::default());
+    let images = Arc::new(FakeImages::default());
+
+    let make_router = || {
+        RuntimeRouter::new(Arc::clone(&native))
+            .with_inventory_timeout(Duration::from_secs(2))
+            .with_handler("kata", Arc::clone(&alt_wedged))
+            .expect("kata")
+            .with_handler("gvisor", Arc::clone(&alt_healthy))
+            .expect("gvisor")
+    };
+    let make_kubelet = || {
+        Kubelet::new(
+            Deps::<RouterEnv> {
+                client: Arc::new(api.clone()),
+                runtime: Arc::new(make_router()),
+                images: Arc::clone(&images),
+                volumes: Arc::clone(&vols),
+                network: Arc::clone(&net),
+                clock: Arc::clone(&clock),
+            },
+            config(),
+        )
+        .expect("kubelet")
+    };
+
+    // Start a pod on the LATER healthy alternate (`gvisor`) in the host userns.
+    let mut p = pod("on-gvisor", vec![term_ignoring_prestop_app()]);
+    p.spec.runtime_class_name = Some("gvisor-rc".to_owned());
+    p.spec.termination_grace_period_seconds = Some(300);
+    let mut created = api.create(&p).expect("pod");
+    let uid = created.metadata.uid.clone();
+
+    let k1 = make_kubelet();
+    k1.start().await.expect("start 1");
+    wait_until("running on gvisor", Duration::from_secs(30), || {
+        api.get::<v1::Pod>(NS, "on-gvisor")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    k1.shutdown().await;
+
+    // Require `hostUsers: false` and WEDGE the EARLIER alternate (`kata`).
+    created.spec.host_users = Some(false);
+    api.force_update(&created).expect("set hostUsers: false");
+    alt_wedged.set_wedged(true);
+
+    // Direct router check: an unknown pod still fails closed once the wedged
+    // backend's probe times out.
+    let probe_router = make_router();
+    let unknown_err = probe_router
+        .pod_sandbox("unknown-uid", "")
+        .await
+        .expect_err("unknown pod fails closed while earlier alternate is wedged");
+    assert!(
+        unknown_err.detail().contains("timed out"),
+        "expected timeout error, got: {unknown_err}"
+    );
+    // And the healthy later alternate's inventory was already recorded.
+    assert!(probe_router.pod_backend(&uid).is_some());
+
+    // Cold-start kubelet restart with fresh un-inventoried router: forced
+    // teardown on `gvisor` completes promptly despite wedged `kata`.
+    let k2 = make_kubelet();
+    k2.start().await.expect("start 2");
+    wait_until(
+        "unisolated gvisor sandbox force-killed despite wedged kata",
+        Duration::from_secs(10),
+        || {
+            alt_healthy.sandbox_ready(&uid).is_none()
+                && alt_healthy
+                    .containers()
+                    .iter()
+                    .all(|c| c.pod_uid != uid || !c.is_running())
+        },
+    )
+    .await;
+
+    let stops: Vec<String> = alt_healthy
+        .ops()
+        .into_iter()
+        .filter(|o| o.op.starts_with("stop app#"))
+        .map(|o| o.op)
+        .collect();
+    assert_eq!(stops, vec!["stop app#0 grace=0s".to_owned()]);
+    assert_eq!(
+        alt_healthy
+            .ops()
+            .into_iter()
+            .filter(|o| o.op.starts_with("sigkill "))
+            .count(),
+        1
+    );
+    assert!(
+        alt_healthy
+            .ops()
+            .into_iter()
+            .all(|o| !o.op.starts_with("exec app drain"))
+    );
+    assert!(net.teardowns().contains(&uid));
+    k2.shutdown().await;
 }

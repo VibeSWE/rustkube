@@ -30,6 +30,11 @@
 //! * `SandboxSpec` has no host-network flag: `hostNetwork` pods are rejected
 //!   with [`ErrorKind::Unsupported`] (the kubelet reports
 //!   `FailedCreatePodSandBox` and backs off).
+//! * `SandboxSpec` cannot request a user namespace: `hostUsers: false` pods
+//!   (which Pod Security Admission admits with root UIDs on the premise of
+//!   user-namespace isolation) are refused with [`ErrorKind::Config`] before
+//!   any sandbox is launched — never silently run in the host user
+//!   namespace.
 //! * Bind mounts (`ContainerConfig::mounts`) are verified fd-only through
 //!   [`rk_kubelet::runtime::Mount::open_source`] and forwarded as the
 //!   [`MountSpec`] confinement contract (`source_root`, relative `sub_path`
@@ -1687,6 +1692,13 @@ impl PodRuntime for RtPodRuntime {
         .await
     }
 
+    /// Exactly the isolation checks of [`Self::create_sandbox`]
+    /// ([`sandbox_spec`]): a `hostUsers: false` Pod's existing sandbox is
+    /// never adopted (Astra R3 P1-1).
+    fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        sandbox_spec(cfg).map(drop)
+    }
+
     async fn stop_sandbox(&self, pod: &str, grace: Duration) -> Result<()> {
         self.blocking(Self::stop_sandbox_job(pod, grace)?).await
     }
@@ -1970,6 +1982,23 @@ mod tests {
         assert_eq!(
             sandbox_spec(&sb).expect_err("uid").kind(),
             ErrorKind::Invalid
+        );
+        // Astra R2 P1-1: `hostUsers: false` fails closed before any launch.
+        let sb = SandboxConfig {
+            pod_uid: "uid-1".to_owned(),
+            user_namespace_required: true,
+            ..SandboxConfig::default()
+        };
+        let e = sandbox_spec(&sb).expect_err("hostUsers: false");
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.to_string().contains("hostUsers"), "{e}");
+        let sb = SandboxConfig {
+            pod_uid: "uid-1".to_owned(),
+            ..SandboxConfig::default()
+        };
+        assert!(
+            sandbox_spec(&sb).is_ok(),
+            "host user namespace pods still run"
         );
     }
 

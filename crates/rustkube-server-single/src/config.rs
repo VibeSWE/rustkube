@@ -389,6 +389,11 @@ pub struct ServerConfig {
     /// interval and `5m` retention; setting `interval = 0` disables periodic
     /// compaction.
     pub compaction: rk_apiserver::CompactionConfig,
+    /// Pod Security Admission exemptions (upstream
+    /// `PodSecurityConfiguration.exemptions`: `--psa-exempt-usernames`,
+    /// `--psa-exempt-namespaces`, `--psa-exempt-runtime-classes`), applied
+    /// by every API pipeline of the server (none by default).
+    pub psa_exemptions: rk_admission::PodSecurityExemptions,
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -515,6 +520,7 @@ impl ServerConfig {
             service_account_jwks_uri: None,
             allow_insecure_apiservice_tls: false,
             compaction: rk_apiserver::CompactionConfig::default(),
+            psa_exemptions: rk_admission::PodSecurityExemptions::default(),
         }
     }
 

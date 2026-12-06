@@ -61,6 +61,33 @@ use crate::pipeline::{ApiPipeline, WriteOpts};
 
 tokio::task_local! {
     static WARNINGS: RefCell<Vec<String>>;
+    static AUDIT_ANNOTATIONS: RefCell<Vec<(String, String)>>;
+}
+
+/// Runs `fut` with a per-request admission audit-annotation sink; returns its
+/// output together with every `(key, value)` audit annotation recorded during
+/// admission (both allowed and denied requests).
+pub async fn scope_audit_annotations<F: core::future::Future>(
+    fut: F,
+) -> (F::Output, Vec<(String, String)>) {
+    AUDIT_ANNOTATIONS
+        .scope(RefCell::new(Vec::new()), async move {
+            let out = fut.await;
+            let annotations = AUDIT_ANNOTATIONS.with(RefCell::take);
+            (out, annotations)
+        })
+        .await
+}
+
+/// Records `annotations` into the active per-request admission audit sink, if
+/// any.
+pub(crate) fn push_audit_annotations(annotations: &[(String, String)]) {
+    if annotations.is_empty() {
+        return;
+    }
+    let _absent = AUDIT_ANNOTATIONS.try_with(|c| {
+        c.borrow_mut().extend(annotations.iter().cloned());
+    });
 }
 
 /// Runs `fut` with an admission warning sink; returns its output and the
@@ -75,11 +102,21 @@ pub(crate) async fn collect_warnings<F: core::future::Future>(fut: F) -> (F::Out
         .await
 }
 
-fn push_warnings(w: Vec<String>) {
+/// Adds `w` to the request's warning sink (identical warnings are
+/// recorded once, like upstream's per-request warning recorder; a request
+/// without a sink drops them).
+pub(crate) fn push_warnings(w: Vec<String>) {
     if w.is_empty() {
         return;
     }
-    let _absent = WARNINGS.try_with(|c| c.borrow_mut().extend(w));
+    let _absent = WARNINGS.try_with(|c| {
+        let mut c = c.borrow_mut();
+        for x in w {
+            if !c.contains(&x) {
+                c.push(x);
+            }
+        }
+    });
 }
 
 /// `m` as a JSON value.

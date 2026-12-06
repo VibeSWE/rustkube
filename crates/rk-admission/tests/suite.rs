@@ -6,7 +6,9 @@
 //! 2-phase chain ordering, HTTP `Status` error fidelity, and `proptest`
 //! idempotence / panic-freedom invariants, plus [`policy`]: dynamic
 //! admission (ValidatingAdmissionPolicy / MutatingAdmissionPolicy engines,
-//! webhook configuration validation and the AdmissionReview codec).
+//! webhook configuration validation and the AdmissionReview codec), and
+//! [`psa_quota`]: `PodSecurity` fixtures per upstream check and the
+//! `ResourceQuota` evaluator.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,6 +20,8 @@
 mod cert_and_ingress;
 #[path = "suite/policy.rs"]
 mod policy;
+#[path = "suite/psa_quota.rs"]
+mod psa_quota;
 
 use std::collections::BTreeMap;
 

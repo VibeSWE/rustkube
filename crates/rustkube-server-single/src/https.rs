@@ -1140,7 +1140,7 @@ where
         scope_audit_capture(handle_inner(&shared, &certs, req, method, &target, &path)).await;
     let duration = started.elapsed();
 
-    let completion = match captured {
+    let completion = match captured.authz {
         Some(c) => {
             let reason = if !c.reason.is_empty() {
                 c.reason
@@ -1163,6 +1163,7 @@ where
                 duration,
                 reason,
                 access_review: c.access_review,
+                annotations: captured.annotations,
             }
         }
         None => {
@@ -1186,6 +1187,7 @@ where
                 duration,
                 reason: outcome.reason,
                 access_review: None,
+                annotations: captured.annotations,
             }
         }
     };

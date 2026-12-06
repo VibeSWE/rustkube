@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rk_admission::AdmissionChain;
+use rk_admission::{AdmissionChain, AdmissionConfig, PodSecurityExemptions};
 use rk_apiserver::{
     ApiPipeline, ChainAuthenticator, CompactionConfig, CompactionEvent, CompactionMetrics,
     CompactionStats, LoopbackClient, PeriodicCompactor, PipelineConfig,
@@ -430,7 +430,7 @@ impl SingleNodeServer {
         let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<RaftStore>>| {
             let this = this.clone();
             let health = Arc::clone(&component_health);
-            new_pipeline(&store, service_alloc, audited_authz)
+            new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
                 .with_crds()
@@ -470,6 +470,7 @@ impl SingleNodeServer {
             &store,
             service_alloc,
             AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
+            &config.psa_exemptions,
         ));
         bootstrap_pipeline.mark_not_ready();
         let bootstrap_loopback =
@@ -619,6 +620,19 @@ impl SingleNodeServer {
         rbac_syncer_healthy.store(!degraded_rbac, Ordering::Release);
         bootstrap_reconciled.store(!degraded_rbac, Ordering::Release);
         let rbac_authoritative = Arc::new(AtomicBool::new(true));
+
+        // 6b. Initialize any pre-existing ResourceQuotas whose `spec.hard` is
+        //     populated while `status.hard` is empty (e.g. after an upgrade or
+        //     restart) before accepting external HTTPS traffic. On-demand
+        //     reconciliation inside `ApiPipeline::quota_charge` also enforces
+        //     any quota that failed or arrived later.
+        if let Err(e) = Box::pin(pipeline.reconcile_uninitialized_quotas()).await {
+            let mut stderr = std::io::stderr().lock();
+            let _ignored = std::io::Write::write_fmt(
+                &mut stderr,
+                format_args!("warning: startup ResourceQuota reconciliation failed: {e}\n"),
+            );
+        }
 
         // 7. Write admin.kubeconfig (0600, validated) and ONLY NOW start accepting external HTTPS.
         let server_url = format!("https://{}", config.server_authority(actual_addr.port()));
@@ -1851,17 +1865,24 @@ fn spawn_aggregation_controller(
     })
 }
 
-/// Every pipeline over the shared store allocates Service ClusterIPs from
-/// the SAME `--service-cidr` / `--service-node-port-range` configuration.
+/// An API pipeline over `store` with the default admission chain plus the
+/// operator's Pod Security Admission exemptions (`psa`); every pipeline over
+/// the shared store allocates Service ClusterIPs from the SAME
+/// `--service-cidr` / `--service-node-port-range` configuration.
 fn new_pipeline(
     store: &RaftStore,
     service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
     authz: impl rk_apiserver::Authorizer + 'static,
+    psa: &PodSecurityExemptions,
 ) -> ApiPipeline<RaftStore> {
+    let mut admission = AdmissionConfig::default();
+    if *psa != PodSecurityExemptions::default() {
+        admission = admission.with_pod_security_exemptions(psa.clone());
+    }
     ApiPipeline::new(store.clone())
         .with_config(PipelineConfig {
             elide_noop_updates: true,
-            admission: Some(AdmissionChain::default()),
+            admission: Some(AdmissionChain::with_config(admission)),
         })
         .with_service_alloc(service_alloc)
         .with_authorizer(authz)
@@ -1880,6 +1901,8 @@ fn kubernetes_slice_reconciler_loopback(
         store,
         rk_apiserver::alloc::ServiceAllocConfig::default(),
         AuditingAuthorizer::new(KubernetesSliceReconcilerAuthorizer, Arc::clone(audit)),
+        // Only ever writes `default/kubernetes` EndpointSlices.
+        &PodSecurityExemptions::default(),
     ));
     slice_pipeline.mark_not_ready();
     AuditingLoopback::new(LoopbackClient::new(slice_pipeline), Arc::clone(audit))
@@ -1898,6 +1921,8 @@ fn default_service_cidr_reconciler_loopback(
         store,
         rk_apiserver::alloc::ServiceAllocConfig::default(),
         AuditingAuthorizer::new(DefaultServiceCidrReconcilerAuthorizer, Arc::clone(audit)),
+        // Only ever writes the cluster-scoped `kubernetes` ServiceCIDR.
+        &PodSecurityExemptions::default(),
     ));
     cidr_pipeline.mark_not_ready();
     AuditingLoopback::new(LoopbackClient::new(cidr_pipeline), Arc::clone(audit))

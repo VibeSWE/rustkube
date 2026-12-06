@@ -106,6 +106,51 @@ pub fn mutate(
     }
 }
 
+/// Upstream `SetDefaults_LimitRangeItem` (`pkg/apis/core/v1/defaults.go`):
+/// for a `Container` item, `default` falls back to `max`, then
+/// `defaultRequest` to `default`, then to `min` (per resource, never
+/// overriding a stated value). Idempotent.
+pub fn set_defaults_limit_range_item(item: &mut LimitRangeItem) {
+    if item.type_ != LIMIT_TYPE_CONTAINER {
+        return;
+    }
+    let mut default = item.default.take().unwrap_or_default();
+    let mut default_request = item.default_request.take().unwrap_or_default();
+    for (k, v) in item.max.iter().flatten() {
+        default.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    for (k, v) in &default {
+        default_request
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
+    for (k, v) in item.min.iter().flatten() {
+        default_request
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
+    // Go's empty (`omitempty`) maps serialize like absent ones.
+    item.default = (!default.is_empty()).then_some(default);
+    item.default_request = (!default_request.is_empty()).then_some(default_request);
+}
+
+/// Upstream `SetObjectDefaults_LimitRange`: [`set_defaults_limit_range_item`]
+/// plus the milli round-up of every resource list of every item.
+pub fn apply_defaults_limit_range(lr: &mut LimitRange) {
+    for item in lr.spec.limits.iter_mut().flatten() {
+        set_defaults_limit_range_item(item);
+        for list in [
+            item.max.as_mut(),
+            item.min.as_mut(),
+            item.default.as_mut(),
+            item.default_request.as_mut(),
+            item.max_limit_request_ratio.as_mut(),
+        ] {
+            rk_api_core::defaults::apply_defaults_resource_list(list);
+        }
+    }
+}
+
 fn apply_limit_range_defaults_to_pod(
     pod: &mut Pod,
     lr: &LimitRange,
@@ -114,8 +159,13 @@ fn apply_limit_range_defaults_to_pod(
     let mut default_limits: BTreeMap<String, Quantity> = BTreeMap::new();
     let mut default_requests: BTreeMap<String, Quantity> = BTreeMap::new();
 
-    for item in lr.spec.limits.iter().flatten() {
-        if item.type_ == LIMIT_TYPE_CONTAINER {
+    for stored in lr.spec.limits.iter().flatten() {
+        if stored.type_ == LIMIT_TYPE_CONTAINER {
+            // A `LimitRange` stored before scheme defaulting (or evaluated
+            // directly) still derives `default` / `defaultRequest` from
+            // `max` / `min` exactly like the API server would have.
+            let mut item = stored.clone();
+            set_defaults_limit_range_item(&mut item);
             if let Some(reqs) = item.default_request.as_ref() {
                 for (k, v) in reqs {
                     default_requests.insert(k.clone(), v.clone());
@@ -270,7 +320,7 @@ pub fn validate(
         }
 
         if !violations.is_empty() {
-            let msg = violations.join("; ");
+            let msg = aggregate(&violations);
             return Err(AdmissionError::forbidden(
                 PLUGIN_NAME,
                 GroupResource::new("", "pods"),
@@ -302,7 +352,7 @@ pub fn validate(
         }
 
         if !violations.is_empty() {
-            let msg = violations.join("; ");
+            let msg = aggregate(&violations);
             return Err(AdmissionError::forbidden(
                 PLUGIN_NAME,
                 GroupResource::new("", "persistentvolumeclaims"),
@@ -325,7 +375,7 @@ fn validate_pvc_against_item(
         for (res, min_qty) in mins {
             match requests.and_then(|m| m.get(res)) {
                 None => violations.push(format!(
-                    "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}, but no request is specified"
+                    "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}.  No request is specified"
                 )),
                 Some(req) if req < min_qty => violations.push(format!(
                     "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}, but request is {req}"
@@ -339,7 +389,7 @@ fn validate_pvc_against_item(
         for (res, max_qty) in maxes {
             match requests.and_then(|m| m.get(res)) {
                 None => violations.push(format!(
-                    "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}, but no request is specified"
+                    "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}.  No request is specified"
                 )),
                 Some(req) if req > max_qty => violations.push(format!(
                     "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}, but request is {req}"
@@ -385,6 +435,21 @@ fn validate_pod_against_item(
     Ok(())
 }
 
+/// `utilerrors.NewAggregate(errs).Error()`: one distinct message as is,
+/// several deduplicated as `[a, b]`.
+fn aggregate(violations: &[String]) -> String {
+    let mut seen: Vec<&str> = Vec::with_capacity(violations.len());
+    for v in violations {
+        if !seen.contains(&v.as_str()) {
+            seen.push(v);
+        }
+    }
+    match seen.as_slice() {
+        [one] => (*one).to_owned(),
+        many => format!("[{}]", many.join(", ")),
+    }
+}
+
 fn verify_constraints(
     scope: &str,
     requests: Option<&BTreeMap<String, Quantity>>,
@@ -392,45 +457,45 @@ fn verify_constraints(
     item: &LimitRangeItem,
     violations: &mut Vec<String>,
 ) {
+    // Upstream `minConstraint` / `maxConstraint` report at most one error
+    // per resource: the first failing check, in this order.
     if let Some(mins) = item.min.as_ref() {
         for (res, min_qty) in mins {
-            match requests.and_then(|m| m.get(res)) {
-                None => violations.push(format!(
-                    "minimum {res} usage per {scope} is {min_qty}, but no request is specified"
+            let req = requests.and_then(|m| m.get(res));
+            let lim = limits.and_then(|m| m.get(res));
+            let msg = match (req, lim) {
+                (None, _) => Some(format!(
+                    "minimum {res} usage per {scope} is {min_qty}.  No request is specified"
                 )),
-                Some(req) if req < min_qty => violations.push(format!(
+                (Some(req), _) if req < min_qty => Some(format!(
                     "minimum {res} usage per {scope} is {min_qty}, but request is {req}"
                 )),
-                Some(_) => {}
-            }
-            if let Some(lim) = limits.and_then(|m| m.get(res)) {
-                if lim < min_qty {
-                    violations.push(format!(
-                        "minimum {res} usage per {scope} is {min_qty}, but limit is {lim}"
-                    ));
-                }
-            }
+                (_, Some(lim)) if lim < min_qty => Some(format!(
+                    "minimum {res} usage per {scope} is {min_qty}, but limit is {lim}"
+                )),
+                _ => None,
+            };
+            violations.extend(msg);
         }
     }
 
     if let Some(maxes) = item.max.as_ref() {
         for (res, max_qty) in maxes {
-            match limits.and_then(|m| m.get(res)) {
-                None => violations.push(format!(
-                    "maximum {res} usage per {scope} is {max_qty}, but no limit is specified"
+            let req = requests.and_then(|m| m.get(res));
+            let lim = limits.and_then(|m| m.get(res));
+            let msg = match (lim, req) {
+                (None, _) => Some(format!(
+                    "maximum {res} usage per {scope} is {max_qty}.  No limit is specified"
                 )),
-                Some(lim) if lim > max_qty => violations.push(format!(
+                (Some(lim), _) if lim > max_qty => Some(format!(
                     "maximum {res} usage per {scope} is {max_qty}, but limit is {lim}"
                 )),
-                Some(_) => {}
-            }
-            if let Some(req) = requests.and_then(|m| m.get(res)) {
-                if req > max_qty {
-                    violations.push(format!(
-                        "maximum {res} usage per {scope} is {max_qty}, but request is {req}"
-                    ));
-                }
-            }
+                (_, Some(req)) if req > max_qty => Some(format!(
+                    "maximum {res} usage per {scope} is {max_qty}, but request is {req}"
+                )),
+                _ => None,
+            };
+            violations.extend(msg);
         }
     }
 
@@ -450,40 +515,38 @@ fn verify_ratio(
     violations: &mut Vec<String>,
 ) {
     let zero = Quantity::default();
-    let Some(req) = requests.and_then(|m| m.get(res)) else {
+    let Some(req) = requests.and_then(|m| m.get(res)).filter(|q| *q > &zero) else {
         violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but no request is specified"
+            "{res} max limit to request ratio per {scope} is {max_ratio}, but no request is specified or request is 0"
         ));
         return;
     };
-    if req <= &zero {
+    let Some(lim) = limits.and_then(|m| m.get(res)).filter(|q| *q > &zero) else {
         violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but request is {req}"
-        ));
-        return;
-    }
-
-    let Some(lim) = limits.and_then(|m| m.get(res)) else {
-        violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but no limit is specified"
+            "{res} max limit to request ratio per {scope} is {max_ratio}, but no limit is specified or limit is 0"
         ));
         return;
     };
-    if lim <= &zero {
-        violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but limit is {lim}"
-        ));
-        return;
-    }
 
     match ratio_exceeds(req, lim, max_ratio) {
         Ok(true) => violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but provided limit {lim} / request {req} exceeds maximum"
+            "{res} max limit to request ratio per {scope} is {max_ratio}, but provided ratio is {:.6}",
+            display_ratio(lim, req)
         )),
         Ok(false) => {}
         Err(reason) => violations.push(format!(
             "{res} max limit to request ratio per {scope} is {max_ratio}, but ratio could not be verified: {reason}"
         )),
+    }
+}
+
+/// `limit / request` as upstream prints it (`%f`); display only, the
+/// verdict is [`ratio_exceeds`]'s exact comparison.
+#[allow(clippy::cast_precision_loss)]
+fn display_ratio(lim: &Quantity, req: &Quantity) -> f64 {
+    match (lim.as_nanos_i128(), req.as_nanos_i128()) {
+        (Some(l), Some(r)) if r != 0 => l as f64 / r as f64,
+        _ => f64::INFINITY,
     }
 }
 

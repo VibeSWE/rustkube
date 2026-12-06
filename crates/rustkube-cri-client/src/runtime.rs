@@ -2081,6 +2081,22 @@ impl PodRuntime for CriPodRuntime {
         Box::pin(self.create_sandbox_impl(cfg))
     }
 
+    fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        self.check_handler(&cfg.runtime_handler)?;
+        if let Some(m) = &cfg.user_namespace {
+            if !m.is_valid() {
+                return Err(kerr(
+                    ErrorKind::Config,
+                    format!(
+                        "pod {}: invalid user-namespace mapping (empty, overflowing or mapping host root)",
+                        cfg.pod_uid
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn stop_sandbox(
         &self,
         pod_uid: &str,

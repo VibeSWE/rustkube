@@ -120,6 +120,11 @@ fn lifecycle_exit_codes_logs_stop_exec() {
         Some((137, 9))
     );
 
+    // Forced stop (grace 0): SIGKILL at once — the TERM handler never runs,
+    // even though it would exit cooperatively (Astra R4 P1: isolation-refusal
+    // teardown never honours a workload's grace / TERM handling).
+    let f = assert_forced_stop_skips_term_handler(&mut s, &mut c, &pod);
+
     // Exec into a running container (pipes) and read the exit code via PIDFD_INFO_EXIT.
     let l = s.run_sh(&mut c, &pod, "l", "while :; do sleep 0.05; done", |_| {});
     let mut x = c
@@ -160,7 +165,7 @@ fn lifecycle_exit_codes_logs_stop_exec() {
     c.stop_container(m, 0).unwrap();
 
     // Remove + idempotence + list.
-    for id in [a, b, k, l, m] {
+    for id in [a, b, k, f, l, m] {
         c.remove_container(id).unwrap();
         c.remove_container(id).unwrap();
     }
@@ -172,6 +177,33 @@ fn lifecycle_exit_codes_logs_stop_exec() {
         c.create_container(rustkube_rt::api::ContainerSpec::default())
             .is_err()
     );
+}
+
+/// Forced stop (grace 0): `SIGKILL` at once — the `TERM` handler never runs,
+/// even though it would exit cooperatively (Astra R4 P1).
+fn assert_forced_stop_skips_term_handler(
+    s: &mut Stack,
+    c: &mut rustkube_rt::client::Client,
+    pod: &rustkube_rt::ids::PodUid,
+) -> ContainerId {
+    let f = s.run_sh(
+        c,
+        pod,
+        "f",
+        "trap 'exit 42' TERM; echo trap-ready; while :; do :; done",
+        |_| {},
+    );
+    Stack::wait_log(c, f, "trap-ready");
+    c.stop_container(f, 0).unwrap();
+    assert_eq!(
+        c.container_status(f)
+            .unwrap()
+            .exit
+            .map(|e| (e.code, e.signal)),
+        Some((137, 9)),
+        "grace-0 stop is a SIGKILL, never a SIGTERM"
+    );
+    f
 }
 
 /// Attach (R1 P1-4): stdout and stderr each arrive on their own pipe, never
