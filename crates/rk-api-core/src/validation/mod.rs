@@ -33,6 +33,7 @@
 
 mod misc;
 mod pod;
+mod rc;
 mod service;
 
 pub use rk_api_meta::validation::*;
@@ -53,6 +54,7 @@ pub use self::pod::{
     validate_pod_template_spec_with_options, validate_pod_update, validate_probe,
     validate_resource_requirements, validate_volume_devices, validate_volumes,
 };
+pub use self::rc::{validate_replication_controller, validate_replication_controller_update};
 pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,
     validate_service, validate_service_update, validate_service_update_with_options,

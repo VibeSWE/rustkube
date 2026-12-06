@@ -66,7 +66,9 @@
 
 pub mod csr;
 pub mod deployment;
+pub mod endpoints;
 pub mod endpointslice;
+pub mod endpointslice_mirroring;
 pub mod gc;
 mod gc_monitor;
 pub mod manager;
@@ -84,7 +86,11 @@ pub mod util;
 pub mod workloads;
 
 pub use deployment::DeploymentController;
+pub use endpoints::{EndpointsController, EndpointsInformers};
 pub use endpointslice::EndpointSliceController;
+pub use endpointslice_mirroring::{
+    EndpointSliceMirroringController, EndpointSliceMirroringInformers,
+};
 pub use gc::{DependencyGraph, GarbageCollector, GcKey, GcState, GcStats};
 pub use manager::{
     ControllerManager, ControllerManagerConfig, ControllerName, ManagerHandle, ShutdownReport,

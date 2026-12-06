@@ -1082,6 +1082,11 @@ impl StatusRules {
 }
 
 api_kind!(ReplicationController, rk_api_core::ReplicationControllerList, REPLICATIONCONTROLLERS {
+    defaults!(rk_api_core::defaults::apply_defaults_replication_controller);
+    validators!(
+        rk_api_core::validation::validate_replication_controller,
+        rk_api_core::validation::validate_replication_controller_update
+    );
     printer_table!();
     status_kind!(reset);
 
