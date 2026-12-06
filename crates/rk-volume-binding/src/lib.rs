@@ -57,10 +57,10 @@ pub use binder::{
 pub use claims::{
     PodClaimName, access_modes_satisfied, annotation, attributes_class_matches,
     bind_claim_to_volume, bind_volume_to_claim, claim_class, claim_is_for_pod, claim_reference,
-    claim_request_nanos, has_annotation, has_finalizer, is_claim_fully_bound,
-    is_delay_binding_mode, is_volume_bound_to_claim, pod_claim_names, pod_is_terminal,
-    pod_references_claim, pv_capacity_nanos, pv_class, remove_annotation, set_annotation,
-    volume_mode_mismatch,
+    claim_request_nanos, claim_wants_default_class, default_storage_class, has_annotation,
+    has_finalizer, is_claim_fully_bound, is_default_storage_class, is_delay_binding_mode,
+    is_volume_bound_to_claim, pod_claim_names, pod_is_terminal, pod_references_claim,
+    pv_capacity_nanos, pv_class, remove_annotation, set_annotation, volume_mode_mismatch,
 };
 pub use consts::*;
 pub use matching::{MatchNode, find_best_match_for_claim, find_matching_volume};

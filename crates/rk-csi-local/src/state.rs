@@ -30,6 +30,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,7 +39,7 @@ use rk_mount::rustix::fs::{self as rfs, Mode, OFlags};
 use rk_mount::rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
-use crate::confine::{InodeId, TargetRootIdentity};
+use crate::confine::{ConfinedRoot, InodeId, TargetRootIdentity, ensure_dir_no_follow};
 use crate::error;
 use crate::storage::CloneMethod;
 
@@ -146,6 +147,24 @@ pub struct VolumeRecord {
     /// never the UUID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subvol_uuid: Option<String>,
+    /// UID of the PersistentVolumeClaim this volume was provisioned for
+    /// (`PARAM_CLAIM_UID`), persisted so a replacement PV for a different
+    /// claim can never delete this volume's data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_uid: Option<String>,
+    /// UID of the PersistentVolume object bound to this volume once published
+    /// by the provisioner, persisted so deleting a `Retain` PV and creating a
+    /// replacement PV with the same name/handle (and a fresh API UID) can
+    /// never delete the retained backing data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pv_uid: Option<String>,
+    /// `true` while the provisioner created the volume but has not yet
+    /// committed the corresponding PersistentVolume object (cleared once
+    /// `pv_uid` is bound). Never set on established, adopted, or retained
+    /// volumes; enables safe rollback on PV creation failure or restart
+    /// recovery.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub uncommitted: bool,
 }
 
 impl VolumeRecord {
@@ -528,29 +547,47 @@ pub fn read_publications(state_dir: &Path) -> Result<Vec<PublicationRecord>, Sta
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 impl StateStore {
-    /// Store rooted at `dir` (created if missing).
+    /// Store rooted at `dir` (created if missing, refusing symlinks on `dir`
+    /// and its subdirectories).
     ///
     /// # Errors
-    /// I/O failures.
+    /// I/O failures or `FAILED_PRECONDITION` when a component is a symlink.
     pub fn open(dir: &Path) -> Result<Self, Status> {
-        let s = Self {
-            dir: dir.to_path_buf(),
+        let root = ConfinedRoot::open_no_follow(dir, None, true)?;
+        Self::open_pinned(root.fd())
+    }
+
+    /// Store rooted at single-component subdirectory `name` beneath `parent`,
+    /// opened and created strictly with `O_PATH | O_DIRECTORY | O_NOFOLLOW`.
+    ///
+    /// # Errors
+    /// I/O failures or `FAILED_PRECONDITION` when `name` or any subdirectory
+    /// is a symlink.
+    pub fn open_at(parent: BorrowedFd<'_>, name: &str) -> Result<Self, Status> {
+        let state_fd = ensure_dir_no_follow(parent, name, Mode::from_raw_mode(0o755))?;
+        Self::open_pinned(state_fd.as_fd())
+    }
+
+    fn open_pinned(state_fd: BorrowedFd<'_>) -> Result<Self, Status> {
+        let mode = Mode::from_raw_mode(0o755);
+        for sub in [
+            "volumes",
+            "snapshots",
+            "retained",
+            "quarantine",
+            "conflicts",
+        ] {
+            drop(ensure_dir_no_follow(state_fd, sub, mode)?);
+        }
+        let dir = crate::confine::real_path_unhooked(state_fd)?;
+        Ok(Self {
             volumes: dir.join("volumes"),
             snapshots: dir.join("snapshots"),
             retained: dir.join("retained"),
             quarantine: dir.join("quarantine"),
             conflicts: dir.join("conflicts"),
-        };
-        for d in [
-            &s.volumes,
-            &s.snapshots,
-            &s.retained,
-            &s.quarantine,
-            &s.conflicts,
-        ] {
-            std::fs::create_dir_all(d).map_err(|e| error::io("create state dir", &e))?;
-        }
-        Ok(s)
+            dir,
+        })
     }
 
     /// `write tmp → fsync → rename → fsync dir`. The temporary starts with
@@ -818,6 +855,9 @@ mod tests {
             created_unix: 7,
             staging: None,
             subvol_uuid: None,
+            claim_uid: None,
+            pv_uid: None,
+            uncommitted: false,
         }
     }
 

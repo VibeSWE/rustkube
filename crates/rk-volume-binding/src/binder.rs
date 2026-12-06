@@ -39,14 +39,14 @@ use crate::assume::{AssumeCache, AssumeOwner};
 use crate::attach::volume_attachment_name;
 use crate::claims::{
     annotation, bind_volume_to_claim, claim_class, claim_is_for_pod, claim_request_nanos,
-    is_claim_fully_bound, is_delay_binding_mode, pod_claim_names, pv_capacity_nanos, pv_class,
-    set_annotation,
+    claim_wants_default_class, is_claim_fully_bound, is_default_storage_class,
+    is_delay_binding_mode, pod_claim_names, pv_capacity_nanos, pv_class, set_annotation,
 };
 use crate::consts::{
     ANN_SELECTED_NODE, CLAIM_BOUND, CLAIM_LOST, ERR_REASON_BIND_CONFLICT,
     ERR_REASON_MAX_VOLUME_COUNT, ERR_REASON_NODE_CONFLICT, ERR_REASON_NOT_ENOUGH_SPACE,
-    ERR_REASON_PV_NOT_EXIST, ERR_UNBOUND_IMMEDIATE, NOT_SUPPORTED_PROVISIONER, RESOURCE_STORAGE,
-    VOLUME_BOUND,
+    ERR_REASON_PV_NOT_EXIST, ERR_UNBOUND_IMMEDIATE, LOCAL_CSI_DRIVER, LOCAL_PATH_PROVISIONER,
+    NOT_SUPPORTED_PROVISIONER, RESOURCE_STORAGE, VOLUME_BOUND,
 };
 use crate::matching::{MatchNode, find_matching_volume};
 use crate::topology::{pv_node_affinity_matches, topology_terms_match};
@@ -553,7 +553,7 @@ impl VolumeBinder {
             if is_claim_fully_bound(pvc) {
                 out.bound.push(Arc::clone(pvc));
             } else if pvc.spec.volume_name.is_empty()
-                && is_delay_binding_mode(self.classes.get(claim_class(pvc)).map(|c| &**c))
+                && is_delay_binding_mode(self.resolve_class(pvc).map(|c| &**c))
             {
                 out.delay.push(Arc::clone(pvc));
             } else {
@@ -634,14 +634,27 @@ impl VolumeBinder {
         to_match.sort_by_key(|c| claim_request_nanos(c));
         let mut chosen: BTreeSet<String> = BTreeSet::new();
         for pvc in to_match.iter() {
-            let class = claim_class(pvc);
+            let effective_claim;
+            let match_pvc = if claim_wants_default_class(pvc) {
+                if let Some(sc) = self.resolve_class(pvc) {
+                    let mut c = PersistentVolumeClaim::clone(pvc);
+                    c.spec.storage_class_name = Some(sc.metadata.name.clone());
+                    effective_claim = c;
+                    &effective_claim
+                } else {
+                    &**pvc
+                }
+            } else {
+                &**pvc
+            };
+            let class = claim_class(match_pvc);
             let candidates = self
                 .pvs
                 .values()
                 .map(|a| &**a)
                 .filter(|pv| pv_class(pv) == class);
             let hit = find_matching_volume(
-                pvc,
+                match_pvc,
                 candidates,
                 Some(node.as_match()),
                 &|n| chosen.contains(n),
@@ -661,6 +674,38 @@ impl VolumeBinder {
         }
     }
 
+    /// StorageClass of `pvc`: explicit class name, or the unique cluster
+    /// default StorageClass when `spec.storageClassName` is `None` (omitted).
+    fn resolve_class(&self, pvc: &PersistentVolumeClaim) -> Option<&Arc<StorageClass>> {
+        if claim_wants_default_class(pvc) {
+            let mut found: Option<&Arc<StorageClass>> = None;
+            for sc in self.classes.values() {
+                if is_default_storage_class(sc) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(sc);
+                }
+            }
+            found
+        } else {
+            self.classes.get(claim_class(pvc))
+        }
+    }
+
+    /// Maps a shimmed provisioner (`rancher.io/local-path`) onto the built-in
+    /// CSI driver (`local.csi.rustkube.io`) when that `CSIDriver` is present,
+    /// so nodes without the local driver in their `CSINode` are never selected
+    /// for `local-path` `WaitForFirstConsumer` claims.
+    fn effective_csi_driver<'a>(&self, provisioner: &'a str) -> &'a str {
+        if provisioner == LOCAL_PATH_PROVISIONER && self.csi_drivers.contains_key(LOCAL_CSI_DRIVER)
+        {
+            LOCAL_CSI_DRIVER
+        } else {
+            provisioner
+        }
+    }
+
     /// `checkVolumeProvisions` → `(satisfied, sufficient_storage)`.
     fn check_provisions(
         &self,
@@ -668,19 +713,20 @@ impl VolumeBinder {
         node: NodeView<'_>,
     ) -> (bool, bool) {
         for pvc in claims {
-            let Some(class) = self.classes.get(claim_class(pvc)) else {
+            let Some(class) = self.resolve_class(pvc) else {
                 return (false, true);
             };
             let prov = class.provisioner.as_str();
             if prov.is_empty() || prov == NOT_SUPPORTED_PROVISIONER {
                 return (false, true);
             }
+            let effective = self.effective_csi_driver(prov);
             if !topology_terms_match(&class.allowed_topologies, node.labels)
-                || !self.csi_driver_on_node(prov, node)
+                || !self.csi_driver_on_node(effective, node)
             {
                 return (false, true);
             }
-            if !self.has_enough_capacity(prov, pvc, class, node) {
+            if !self.has_enough_capacity(effective, pvc, class, node) {
                 return (true, false);
             }
         }
@@ -691,6 +737,7 @@ impl VolumeBinder {
     /// the node (`CSINode.spec.drivers[]`) with every topology key it
     /// reports present in the node labels.
     fn csi_driver_on_node(&self, driver: &str, node: NodeView<'_>) -> bool {
+        let driver = self.effective_csi_driver(driver);
         if !self.csi_drivers.contains_key(driver) {
             return true;
         }
@@ -749,13 +796,14 @@ impl VolumeBinder {
         ns: &str,
         pvc: &PersistentVolumeClaim,
     ) -> Option<(String, String)> {
-        let class = self.classes.get(claim_class(pvc))?;
+        let class = self.resolve_class(pvc)?;
         let prov = class.provisioner.as_str();
         if prov.is_empty() || prov == NOT_SUPPORTED_PROVISIONER {
             return None;
         }
+        let driver = self.effective_csi_driver(prov);
         Some((
-            prov.to_owned(),
+            driver.to_owned(),
             format!("unbound-{}", pvc_key(ns, &pvc.metadata.name)),
         ))
     }

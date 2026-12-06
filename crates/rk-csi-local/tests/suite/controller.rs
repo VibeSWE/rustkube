@@ -1151,3 +1151,101 @@ fn expansion_refuses_unproven_subvolumes_and_limits_through_the_pinned_fd() {
     assert_eq!(fake.limit(&py), Some(MIB));
     assert_eq!(d.volume("y").unwrap().capacity_bytes, MIB);
 }
+
+/// Astra R1 P1-1 & P1-10: `claim_uid` / `pv_uid` ownership binding prevents a
+/// replacement PV reusing the same volume id from deleting retained data, and
+/// `delete_uncommitted_volume` only removes uncommitted volumes (never
+/// committed / established ones).
+#[test]
+fn volume_owner_binding_protects_retained_data_and_uncommitted_cleanup_is_scoped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    let mut params = BTreeMap::new();
+    params.insert(
+        rk_csi_local::local_path::PARAM_CLAIM_UID.to_owned(),
+        "claim-uid-1".to_owned(),
+    );
+    params.insert(
+        rk_csi_local::local_path::PARAM_UNCOMMITTED.to_owned(),
+        "true".to_owned(),
+    );
+    d.create_volume(&CreateVolumeRequest {
+        name: "pvc-1".to_owned(),
+        capacity_range: Some(CapacityRange {
+            required_bytes: 1 << 20,
+            limit_bytes: 0,
+        }),
+        volume_capabilities: vec![VolumeCapability::mount(
+            "",
+            Vec::new(),
+            AccessModeKind::SingleNodeWriter,
+        )],
+        parameters: params.clone(),
+        ..CreateVolumeRequest::default()
+    })
+    .unwrap();
+    let rec = d.volume("pvc-1").unwrap();
+    assert!(rec.uncommitted);
+    assert_eq!(rec.claim_uid.as_deref(), Some("claim-uid-1"));
+    assert_eq!(d.uncommitted_volumes().len(), 1);
+    std::fs::write(rec.path.join("data.txt"), b"keep").unwrap();
+
+    // Commit ownership to PV UID `pv-uid-1`.
+    d.commit_volume_owner("pvc-1", "pv-uid-1", "claim-uid-1")
+        .unwrap();
+    assert!(d.uncommitted_volumes().is_empty());
+    // Committed volume is never deleted by uncommitted cleanup.
+    assert!(!d.delete_uncommitted_volume("pvc-1", "claim-uid-1").unwrap());
+    assert!(rec.path.join("data.txt").is_file());
+
+    // A replacement PV with a different PV UID (even copying the claim UID!) is refused.
+    let del_req = DeleteVolumeRequest {
+        volume_id: "pvc-1".to_owned(),
+        ..DeleteVolumeRequest::default()
+    };
+    let e = d
+        .delete_volume_owned(&del_req, "pv-uid-replacement", Some("claim-uid-1"))
+        .unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied, "{e}");
+    assert!(rec.path.join("data.txt").is_file());
+
+    // A replacement PV with a different claim UID is also refused.
+    let e2 = d
+        .delete_volume_owned(&del_req, "pv-uid-1", Some("claim-uid-other"))
+        .unwrap_err();
+    assert_eq!(e2.code(), Code::PermissionDenied, "{e2}");
+    assert!(rec.path.join("data.txt").is_file());
+
+    // Original owner succeeds.
+    d.delete_volume_owned(&del_req, "pv-uid-1", Some("claim-uid-1"))
+        .unwrap();
+    assert!(!rec.path.exists());
+
+    // Uncommitted volume with matching claim UID is cleanly removed on rollback.
+    d.create_volume(&CreateVolumeRequest {
+        name: "pvc-uncommitted".to_owned(),
+        capacity_range: Some(CapacityRange {
+            required_bytes: 1 << 20,
+            limit_bytes: 0,
+        }),
+        volume_capabilities: vec![VolumeCapability::mount(
+            "",
+            Vec::new(),
+            AccessModeKind::SingleNodeWriter,
+        )],
+        parameters: params,
+        ..CreateVolumeRequest::default()
+    })
+    .unwrap();
+    let urec = d.volume("pvc-uncommitted").unwrap();
+    assert!(
+        !d.delete_uncommitted_volume("pvc-uncommitted", "wrong-claim")
+            .unwrap()
+    );
+    assert!(urec.path.is_dir());
+    assert!(
+        d.delete_uncommitted_volume("pvc-uncommitted", "claim-uid-1")
+            .unwrap()
+    );
+    assert!(!urec.path.exists());
+}

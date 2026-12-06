@@ -49,8 +49,9 @@ use rk_volume_binding::{
     NOT_SUPPORTED_PROVISIONER, RECLAIM_DELETE, RECLAIM_RECYCLE, VOLUME_AVAILABLE, VOLUME_BOUND,
     VOLUME_FAILED, VOLUME_RELEASED, access_modes_satisfied, annotation, attributes_class_matches,
     bind_claim_to_volume, bind_volume_to_claim, claim_class, claim_request_nanos,
-    find_best_match_for_claim, has_annotation, is_delay_binding_mode, is_volume_bound_to_claim,
-    pv_capacity_nanos, pv_class, remove_annotation, set_annotation, volume_mode_mismatch,
+    claim_wants_default_class, find_best_match_for_claim, has_annotation, is_default_storage_class,
+    is_delay_binding_mode, is_volume_bound_to_claim, pv_capacity_nanos, pv_class,
+    remove_annotation, set_annotation, volume_mode_mismatch,
 };
 
 use super::{ClassObj, PvObj, PvcObj};
@@ -190,8 +191,29 @@ where
         Ok(ctrl)
     }
 
-    /// The claim's class (if cached) and its binding mode.
+    /// The claim's class (if cached) and its binding mode. When
+    /// `spec.storageClassName` is `None` (omitted, and no beta annotation),
+    /// resolves to the unique default `StorageClass` (`is-default-class: "true"`);
+    /// an explicit `Some("")` opts out and resolves to no class.
     fn class_of(&self, pvc: &PersistentVolumeClaim) -> (Option<Arc<ClassObj>>, ClassMode) {
+        if claim_wants_default_class(pvc) {
+            let mut found: Option<Arc<ClassObj>> = None;
+            for c in self.classes.list_all() {
+                if is_default_storage_class(&c) {
+                    if found.is_some() {
+                        return (None, ClassMode::Immediate);
+                    }
+                    found = Some(c);
+                }
+            }
+            return match found {
+                Some(c) => {
+                    let mode = mode_of(&c);
+                    (Some(c), mode)
+                }
+                None => (None, ClassMode::Immediate),
+            };
+        }
         let name = claim_class(pvc);
         if name.is_empty() {
             return (None, ClassMode::Immediate);
@@ -249,6 +271,28 @@ where
                 self.set_claim_phase(pvc, CLAIM_PENDING).await?;
                 return Ok(ReconcileAction::RequeueAfter(PENDING_CLAIM_RESYNC));
             }
+            // RetroactiveDefaultStorageClass: persist the resolved unique
+            // default StorageClass onto claims created with omitted
+            // `spec.storageClassName` so matching, scheduling and provisioning
+            // all agree on the class name.
+            let assigned;
+            let pvc = if claim_wants_default_class(pvc) {
+                if let Some(sc) = class.as_deref() {
+                    let mut c = pvc.clone();
+                    c.spec.storage_class_name = Some(sc.metadata.name.clone());
+                    assigned = self
+                        .ctx
+                        .sink
+                        .update_typed(&self.ctx.request, &Kube::new(c), &UpdateOptions::default())
+                        .await?
+                        .0;
+                    &assigned
+                } else {
+                    pvc
+                }
+            } else {
+                pvc
+            };
             let delay = mode == ClassMode::Delay;
             debug_assert_eq!(delay, is_delay_binding_mode(class.as_deref().map(|c| &c.0)));
             let pvs = self.pvs.list_all();

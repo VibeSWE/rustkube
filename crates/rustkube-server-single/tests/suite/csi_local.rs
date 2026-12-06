@@ -528,5 +528,343 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
     assert!(md.is_dir() && !md.file_type().is_symlink());
     assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
 
+    // Astra R1 P1-1: deleting a Retain PV and creating a replacement Delete PV
+    // with the EXACT same name, handle and nodeAffinity (different PV UID) must
+    // NEVER delete the retained backing data.
+    delete::<LcPvObj>(r, &kept).await;
+    let k = kept.clone();
+    eventually("Retain PV object deleted", move || {
+        let n = k.clone();
+        async move { get::<LcPvObj>(r, &n).await.is_none().then_some(()) }
+    })
+    .await;
+    assert_eq!(
+        std::fs::read(kept_dir.join("keep.txt")).unwrap(),
+        b"retained",
+        "retained data stays after Retain PV object deletion"
+    );
+    let mut reuse_ann = BTreeMap::new();
+    reuse_ann.insert(
+        "pv.kubernetes.io/provisioned-by".to_owned(),
+        DRIVER.to_owned(),
+    );
+    let mut reuse_cap = BTreeMap::new();
+    reuse_cap.insert(
+        "storage".to_owned(),
+        Quantity::new(16 << 20, Format::BinarySI),
+    );
+    create(
+        r,
+        &LcPvObj(PersistentVolume {
+            type_meta: PersistentVolume::type_meta(),
+            metadata: ObjectMeta {
+                name: kept.clone(),
+                annotations: Some(reuse_ann),
+                ..ObjectMeta::default()
+            },
+            spec: PersistentVolumeSpec {
+                capacity: Some(reuse_cap),
+                persistent_volume_source: PersistentVolumeSource {
+                    csi: Some(Box::new(CSIPersistentVolumeSource {
+                        driver: DRIVER.to_owned(),
+                        volume_handle: kept.clone(),
+                        ..CSIPersistentVolumeSource::default()
+                    })),
+                    ..PersistentVolumeSource::default()
+                },
+                access_modes: vec!["ReadWriteOnce".to_owned()],
+                persistent_volume_reclaim_policy: "Delete".to_owned(),
+                claim_ref: Some(Box::new(ObjectReference {
+                    kind: "PersistentVolumeClaim".to_owned(),
+                    namespace: NS.to_owned(),
+                    name: "never-existed-reuse".to_owned(),
+                    uid: "11111111-1111-1111-1111-111111111111".to_owned(),
+                    ..ObjectReference::default()
+                })),
+                node_affinity: Some(Box::new(rk_api_core::VolumeNodeAffinity {
+                    required: Some(Box::new(rk_api_core::NodeSelector {
+                        node_selector_terms: Some(vec![rk_api_core::NodeSelectorTerm {
+                            match_expressions: vec![rk_api_core::NodeSelectorRequirement {
+                                key: "kubernetes.io/hostname".to_owned(),
+                                operator: "In".to_owned(),
+                                values: vec![NODE.to_owned()],
+                            }],
+                            match_fields: Vec::new(),
+                        }]),
+                    })),
+                })),
+                ..PersistentVolumeSpec::default()
+            },
+            ..PersistentVolume::default()
+        }),
+    )
+    .await;
+    let k = kept.clone();
+    eventually("same-name replacement PV VolumeFailedDelete", move || {
+        let n = k.clone();
+        async move {
+            events_for(r, &n)
+                .await
+                .into_iter()
+                .find(|e| e.reason == "VolumeFailedDelete")
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        std::fs::read(kept_dir.join("keep.txt")).unwrap(),
+        b"retained",
+        "same-name replacement PV must never delete retained data"
+    );
+    assert!(driver.volume(&kept).is_some());
+
+    // Astra R1 P1-3: a Released/Delete PV pinned to another node is NEVER
+    // deleted or touched by this node's provisioner.
+    let mut other_ann = BTreeMap::new();
+    other_ann.insert(
+        "pv.kubernetes.io/provisioned-by".to_owned(),
+        DRIVER.to_owned(),
+    );
+    let mut other_cap = BTreeMap::new();
+    other_cap.insert(
+        "storage".to_owned(),
+        Quantity::new(16 << 20, Format::BinarySI),
+    );
+    create(
+        r,
+        &LcPvObj(PersistentVolume {
+            type_meta: PersistentVolume::type_meta(),
+            metadata: ObjectMeta {
+                name: "pv-other-node".to_owned(),
+                annotations: Some(other_ann),
+                ..ObjectMeta::default()
+            },
+            spec: PersistentVolumeSpec {
+                capacity: Some(other_cap),
+                persistent_volume_source: PersistentVolumeSource {
+                    csi: Some(Box::new(CSIPersistentVolumeSource {
+                        driver: DRIVER.to_owned(),
+                        volume_handle: "pv-other-node".to_owned(),
+                        ..CSIPersistentVolumeSource::default()
+                    })),
+                    ..PersistentVolumeSource::default()
+                },
+                access_modes: vec!["ReadWriteOnce".to_owned()],
+                persistent_volume_reclaim_policy: "Delete".to_owned(),
+                claim_ref: Some(Box::new(ObjectReference {
+                    kind: "PersistentVolumeClaim".to_owned(),
+                    namespace: NS.to_owned(),
+                    name: "gone-elsewhere".to_owned(),
+                    uid: "22222222-2222-2222-2222-222222222222".to_owned(),
+                    ..ObjectReference::default()
+                })),
+                node_affinity: Some(Box::new(rk_api_core::VolumeNodeAffinity {
+                    required: Some(Box::new(rk_api_core::NodeSelector {
+                        node_selector_terms: Some(vec![rk_api_core::NodeSelectorTerm {
+                            match_expressions: vec![rk_api_core::NodeSelectorRequirement {
+                                key: "kubernetes.io/hostname".to_owned(),
+                                operator: "In".to_owned(),
+                                values: vec!["remote-node-b".to_owned()],
+                            }],
+                            match_fields: Vec::new(),
+                        }]),
+                    })),
+                })),
+                ..PersistentVolumeSpec::default()
+            },
+            ..PersistentVolume::default()
+        }),
+    )
+    .await;
+    eventually("pv-other-node Released", move || async move {
+        get::<LcPvObj>(r, "pv-other-node")
+            .await
+            .filter(|v| v.0.status.phase == "Released")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        get::<LcPvObj>(r, "pv-other-node").await.is_some(),
+        "PV pinned to remote-node-b must never be deleted by {NODE}"
+    );
+
+    // Astra R1 P1-5: omitted storageClassName resolves to default `local-path`
+    // while explicit `Some("")` stays opted out.
+    let mut omitted = claim("c-default-omitted", "local-path");
+    omitted.0.spec.storage_class_name = None;
+    create(r, &omitted).await;
+    let mut optout = claim("c-optout-empty", "");
+    optout.0.spec.storage_class_name = Some(String::new());
+    create(r, &optout).await;
+    create(r, &consumer("default-sc-pod", "c-default-omitted")).await;
+    let bound_default = bound(r, "c-default-omitted").await;
+    assert_eq!(
+        bound_default.0.spec.storage_class_name.as_deref(),
+        Some("local-path")
+    );
+    let optout_now = get::<PvcObj>(r, "c-optout-empty").await.unwrap();
+    assert_eq!(optout_now.0.status.phase, "Pending");
+    assert!(optout_now.0.spec.volume_name.is_empty());
+
+    // Astra R1 P1-7: claims with dataSource or selector are rejected with
+    // ProvisioningFailed and stay unbound (no empty volume bound).
+    let mut ds_claim = claim("c-datasource", "imm-delete");
+    ds_claim.0.spec.data_source = Some(Box::new(rk_api_core::TypedLocalObjectReference {
+        api_group: None,
+        kind: "PersistentVolumeClaim".to_owned(),
+        name: "missing-src".to_owned(),
+    }));
+    create(r, &ds_claim).await;
+    let mut sel_claim = claim("c-selector", "imm-delete");
+    sel_claim.0.spec.selector = Some(Box::new(rk_api_meta::LabelSelector {
+        match_labels: Some(BTreeMap::from([("tier".to_owned(), "gold".to_owned())])),
+        match_expressions: Vec::new(),
+    }));
+    create(r, &sel_claim).await;
+    for bad_name in ["c-datasource", "c-selector"] {
+        eventually(
+            "ProvisioningFailed for unsupported claim",
+            move || async move {
+                events_for(r, bad_name)
+                    .await
+                    .into_iter()
+                    .find(|e| e.reason == "ProvisioningFailed")
+            },
+        )
+        .await;
+        let bad = get::<PvcObj>(r, bad_name).await.unwrap();
+        assert_eq!(bad.0.status.phase, "Pending");
+        assert!(bad.0.spec.volume_name.is_empty());
+    }
+
+    // Astra R1 P1-12: deleting CSINode while running is automatically healed
+    // without restarting the server.
+    delete::<LcCsiNodeObj>(r, NODE).await;
+    eventually("CSINode auto-healed after deletion", move || async move {
+        get::<LcCsiNodeObj>(r, NODE).await.filter(|n| {
+            n.0.spec
+                .drivers
+                .iter()
+                .flatten()
+                .any(|d| d.name == DRIVER && d.node_id == NODE)
+        })
+    })
+    .await;
+
+    handle.shutdown().await.unwrap();
+}
+
+/// Astra R1 P1-6: an existing bound Rancher `local-path` (`hostPath` / `local`)
+/// PV/PVC pair is adopted in place and mounted without copy (same inode)
+/// through shipped `rk-kubelet` + `SingleNodeServer`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubelet() {
+    use rk_kubelet::downward::PodRuntimeFacts;
+    use rk_kubelet::volumes::{fetch_volume_sources, plan_volumes};
+
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().to_path_buf();
+    let lp_root = data.join("local-path-provisioner");
+    let legacy_dir = lp_root.join("pvc-legacy-rancher_default_legacy-claim");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("restored.txt"), b"pre-existing k3s data").unwrap();
+
+    let mut cfg = ServerConfig::for_tests(&data);
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let driver = handle
+        .local_csi_driver()
+        .expect("built-in driver open")
+        .clone();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+
+    // Create existing bound Rancher `local-path` hostPath PV + PVC pair.
+    let mut pvc = claim("legacy-claim", "local-path");
+    pvc.0.spec.volume_name = "pvc-legacy-rancher".to_owned();
+    create(&remote, &pvc).await;
+    let live_pvc = get::<PvcObj>(&remote, "legacy-claim").await.unwrap();
+
+    let mut ann = BTreeMap::new();
+    ann.insert(
+        "pv.kubernetes.io/provisioned-by".to_owned(),
+        "rancher.io/local-path".to_owned(),
+    );
+    let mut cap = BTreeMap::new();
+    cap.insert(
+        "storage".to_owned(),
+        Quantity::new(16 << 20, Format::BinarySI),
+    );
+    create(
+        &remote,
+        &LcPvObj(PersistentVolume {
+            type_meta: PersistentVolume::type_meta(),
+            metadata: ObjectMeta {
+                name: "pvc-legacy-rancher".to_owned(),
+                annotations: Some(ann),
+                ..ObjectMeta::default()
+            },
+            spec: PersistentVolumeSpec {
+                capacity: Some(cap),
+                persistent_volume_source: PersistentVolumeSource {
+                    host_path: Some(Box::new(rk_api_core::HostPathVolumeSource {
+                        path: legacy_dir.to_string_lossy().into_owned(),
+                        type_: Some("DirectoryOrCreate".to_owned()),
+                    })),
+                    ..PersistentVolumeSource::default()
+                },
+                access_modes: vec!["ReadWriteOnce".to_owned()],
+                persistent_volume_reclaim_policy: "Retain".to_owned(),
+                storage_class_name: "local-path".to_owned(),
+                claim_ref: Some(Box::new(ObjectReference {
+                    kind: "PersistentVolumeClaim".to_owned(),
+                    api_version: "v1".to_owned(),
+                    namespace: NS.to_owned(),
+                    name: "legacy-claim".to_owned(),
+                    uid: live_pvc.0.metadata.uid.clone(),
+                    ..ObjectReference::default()
+                })),
+                ..PersistentVolumeSpec::default()
+            },
+            ..PersistentVolume::default()
+        }),
+    )
+    .await;
+    let _ = bound(&remote, "legacy-claim").await;
+
+    // Resolve and mount through shipped `rk-kubelet` volume pipeline + `NodeCsi`.
+    let pod = consumer("legacy-reader", "legacy-claim").0;
+    let sources = fetch_volume_sources(&remote, &admin(), &pod, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch_volume_sources");
+    let plans = plan_volumes(&pod, &sources, &PodRuntimeFacts::default()).expect("plan_volumes");
+
+    let kubelet_root = data.join("kubelet");
+    let (host, node_csi) =
+        node_csi_host_with(&LocalCsi::Ready(driver.clone()), &kubelet_root, NODE);
+    let node_csi = node_csi.expect("node CSI");
+    let mgr = Arc::new(HostVolumeManager::new(&kubelet_root, false).with_csi(host));
+    let m = Arc::clone(&mgr);
+    let vols = tokio::task::spawn_blocking(move || m.setup("pod-legacy-uid", &plans))
+        .await
+        .unwrap()
+        .expect("mount existing local-path PV without copy");
+    let mounted = vols.paths.get("data").cloned().expect("published path");
+    assert_eq!(
+        ino(&mounted),
+        ino(&legacy_dir),
+        "restored local-path PV must mount the exact same inode (zero copy)"
+    );
+    assert_eq!(
+        std::fs::read(mounted.join("restored.txt")).unwrap(),
+        b"pre-existing k3s data"
+    );
+    let m = Arc::clone(&mgr);
+    tokio::task::spawn_blocking(move || m.teardown("pod-legacy-uid"))
+        .await
+        .unwrap()
+        .expect("teardown");
+    node_csi.shutdown();
     handle.shutdown().await.unwrap();
 }
