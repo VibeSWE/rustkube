@@ -580,17 +580,6 @@ fn validate_der_elements(bytes: &[u8], depth: u8) -> AuthResult<()> {
     Ok(())
 }
 
-/// Exactly one well-formed DER element.
-fn validate_single_der(bytes: &[u8], what: &str) -> AuthResult<()> {
-    let check = || -> AuthResult<()> {
-        let mut r = DerReader::new(bytes);
-        let _element = r.read_tlv()?;
-        r.ensure_empty()?;
-        validate_der_elements(bytes, MAX_NESTED_DER_DEPTH)
-    };
-    check().map_err(|e| AuthError::invalid_certificate(format!("malformed DER in CSR {what}: {e}")))
-}
-
 /// Attempts to parse a single raw attribute TLV as a PKCS#10 `Attribute`
 /// (`SEQUENCE { OID, SET OF RawValue, ... }` with a valid DER OID and at least
 /// one DER element in the `SET`), mirroring Go `crypto/x509.parseCSRExtensions`
@@ -621,12 +610,21 @@ fn parse_pkcs10_attribute(tag: u8, attr: &[u8]) -> Option<(&[u8], &[u8])> {
 /// `[]asn1.RawValue` unmarshal of `RawAttributes`), unrecognized or malformed
 /// individual attributes are skipped (matching Go `crypto/x509.parseCSRExtensions`),
 /// and every `extensionRequest` attribute's first `SET` value (`Values[0]`) is
-/// strictly decoded as `[]pkix.Extension` (see [`parse_csr_extension`]) with
-/// well-formed `extnValue` DER. Like Go `crypto/x509.parseCSRExtensions`, an
-/// extension OID requested twice (within one or across several
-/// `extensionRequest` attributes) fails the whole request.
+/// strictly decoded as `[]pkix.Extension` (see [`parse_csr_extension`]). Like
+/// Go `crypto/x509.parseCSRExtensions`, an extension OID requested twice
+/// (within one or across several `extensionRequest` attributes) fails the
+/// whole request.
+///
+/// `extnValue` handling dispatches on the OID exactly like Go 1.26.11
+/// `ParseCertificateRequest` (`x509.go`, the `for _, extension := range
+/// out.Extensions` loop): `subjectAltName` is decoded as `GeneralNames`
+/// (Go `parseSANExtension`) and any decode failure rejects the request; every
+/// other OID is kept as opaque `OCTET STRING` bytes and never inspected, so
+/// non-DER or high-tag-number payloads under unknown OIDs are accepted.
 fn validate_attributes(body: &[u8]) -> AuthResult<()> {
     let mut seen: Vec<&[u8]> = Vec::new();
+    let mut san_dns: Vec<String> = Vec::new();
+    let mut san_ips: Vec<IpAddr> = Vec::new();
     let mut r = DerReader::new(body);
     while !r.is_empty() {
         let (tag, attr) = r.read_tlv()?;
@@ -645,7 +643,11 @@ fn validate_attributes(body: &[u8]) -> AuthResult<()> {
                 ));
             }
             seen.push(ext_oid);
-            validate_single_der(value, "extension value")?;
+            if ext_oid == OID_SUBJECT_ALT_NAME {
+                der::parse_san_pub(value, &mut san_dns, &mut san_ips)?;
+                san_dns.clear();
+                san_ips.clear();
+            }
         }
     }
     Ok(())
@@ -1056,24 +1058,30 @@ mod tests {
     #[test]
     fn rejects_malformed_nested_attribute_and_algorithm_der() {
         let orgs = ["system:nodes".to_owned()];
-        // A well-formed unknown extension is fine.
-        let ok_ext = der::encode_extension(&[0x2A, 0x03, 0x04], false, &der::encode_sequence(&[]));
-        let g = generate_csr_with_extensions("system:node:x", &orgs, &[ok_ext]).unwrap();
-        verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap();
-        parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
-        // extnValue `30 05 02 01` claims 5 body bytes but carries 2.
-        for bad_value in [
-            &[0x30, 0x05, 0x02, 0x01][..],
+        // Go 1.26.11 `ParseCertificateRequest` never inspects the `extnValue`
+        // of an unknown OID: well-formed or not, it is opaque.
+        for value in [
+            &der::encode_sequence(&[])[..],
+            &[0x30, 0x05, 0x02, 0x01][..],       // truncated
             &[0x30, 0x03, 0x05, 0x01, 0x00][..], // NULL with a body
             &[0x30, 0x00, 0x30, 0x00][..],       // two elements
             &[0x30, 0x80, 0x00, 0x00][..],       // indefinite length
         ] {
-            let bad_ext = der::encode_extension(&[0x2A, 0x03, 0x04], false, bad_value);
+            let ext = der::encode_extension(&[0x2A, 0x03, 0x04], false, value);
+            let g = generate_csr_with_extensions("system:node:x", &orgs, &[ext]).unwrap();
+            verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap();
+            parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        }
+        // A `subjectAltName` value is decoded (Go `parseSANExtension`).
+        for bad_value in [
+            &[0x30, 0x05, 0x02, 0x01][..], // truncated
+            &[0x30, 0x80, 0x00, 0x00][..], // indefinite length
+        ] {
+            let bad_ext = der::encode_extension(OID_SUBJECT_ALT_NAME, false, bad_value);
             let g = generate_csr_with_extensions("system:node:x", &orgs, &[bad_ext]).unwrap();
-            let err = verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap_err();
             assert!(
-                err.to_string().contains("DER") || err.to_string().contains("NULL"),
-                "{bad_value:?}: {err}"
+                verify_pkcs10_pem(g.csr_pem.as_bytes()).is_err(),
+                "{bad_value:?}"
             );
             assert!(
                 parse_csr_pem(g.csr_pem.as_bytes()).is_err(),
@@ -1999,5 +2007,45 @@ mod tests {
         verify_pkcs10_pem(pem.as_bytes()).unwrap();
         let parsed = parse_csr_pem(pem.as_bytes()).unwrap();
         assert_eq!(parsed.dns_names, vec!["a.example.com"]);
+    }
+    /// Go 1.26.11 `ParseCertificateRequest` dispatches requested extensions
+    /// by OID: only `subjectAltName` is decoded, everything else is opaque.
+    /// All three CSR entry points must agree.
+    #[test]
+    fn requested_extension_values_dispatch_by_oid_like_go() {
+        let orgs = [NODES_GROUP.to_owned()];
+        let unknown_oid = der::encode_oid(&[0x2A, 0x03, 0x04]); // 1.2.3.4
+        let ext_with = |oid: &[u8], value: &[u8]| {
+            let ext =
+                der::encode_sequence(&[oid, der::encode_octet_string(value).as_slice()].concat());
+            ext_request_attr(&der::encode_sequence(&ext))
+        };
+
+        // 1. Unknown OID with a context-specific tag-31 (high-tag-number)
+        //    value, or arbitrary non-DER bytes: accepted everywhere.
+        for value in [&[0x9F, 0x1F, 0x00][..], &[0xFF, 0x00][..]] {
+            let attr = ext_with(&unknown_oid, value);
+            let pem = sign_p256_csr_with_raw_attrs("system:node:node-a", &orgs, &attr);
+            verify_pkcs10_pem(pem.as_bytes()).unwrap();
+            parse_csr_subject_pem(pem.as_bytes()).unwrap();
+            let parsed = parse_csr_pem(pem.as_bytes()).unwrap();
+            assert!(parsed.dns_names.is_empty() && parsed.ip_addresses.is_empty());
+            assert!(!parsed.has_other_sans && !parsed.requests_ca);
+            parse_csr_pem_first(pem.as_bytes()).unwrap();
+            assert_eq!(
+                validate_kubelet_client_csr(&parsed, &client_usages()),
+                Ok("node-a")
+            );
+        }
+
+        // 2. `subjectAltName` whose value is DER `NULL` instead of
+        //    `GeneralNames`: rejected everywhere.
+        let san_oid = der::encode_oid(OID_SUBJECT_ALT_NAME);
+        let attr = ext_with(&san_oid, &[TAG_NULL, 0x00]);
+        let pem = sign_p256_csr_with_raw_attrs("system:node:node-a", &orgs, &attr);
+        assert!(verify_pkcs10_pem(pem.as_bytes()).is_err());
+        assert!(parse_csr_subject_pem(pem.as_bytes()).is_err());
+        assert!(parse_csr_pem(pem.as_bytes()).is_err());
+        assert!(parse_csr_pem_first(pem.as_bytes()).is_err());
     }
 }
