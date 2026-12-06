@@ -4346,5 +4346,453 @@ class TestR12AstraP1Blockers(_RemoteStageHelpers, unittest.TestCase):
             timer.cancel()
 
 
+class TestR13FinalBlockers(_RemoteStageHelpers, unittest.TestCase):
+    """Fail-before regression tests for the 2 remaining Astra R12 P1 blockers."""
+
+    def test_r13_p1_1_final_cleanup_fstat_rechecks_mode_and_gid_before_purge_or_rmdir(self) -> None:
+        """P1-1: If stage_fd's mode (e.g. 0o755) or st_gid (non-zero) changes
+        after initial verification, finally: MUST skip BOTH purge_dir_fd AND
+        os.rmdir and report cleanup failure."""
+        for case in ("mode_0755", "gid_mismatch"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                vroot = self._make_vroot(td)
+                base_real = vroot / "var" / "lib" / "rustkube-helm-chart-installs-stage"
+                base_real.mkdir(mode=0o700)
+                rname = mod.make_run_name()
+                nonce = mod.make_artifact_nonce()
+                ops_log = pathlib.Path(td) / f"ops-{case}.json"
+                gid_flip_flag = pathlib.Path(td) / f"flip-gid-{case}.flag"
+
+                if case == "mode_0755":
+                    tamper_stmt = "os.chmod(stage_dir, 0o755)\n"
+                else:
+                    tamper_stmt = f"pathlib.Path({str(gid_flip_flag)!r}).write_text('1', encoding='utf-8')\n"
+
+                child_script = (
+                    "import json, os, pathlib, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "rep = pathlib.Path(args[args.index('--report-out') + 1])\n"
+                    "stage_dir = rep.parent\n"
+                    "(stage_dir / 'keep-me.txt').write_bytes(b'preserve-on-tamper')\n"
+                    "rep.write_text(json.dumps({'status': 'PASS', 'failures': [], 'mode': 'real'}), encoding='utf-8')\n"
+                    + tamper_stmt
+                ).encode("utf-8")
+                tar_ok = self._make_tar_gz([
+                    ("tools/helm-chart-installs/test_helm_chart_installs.py", child_script, {}),
+                ])
+
+                extra_shim = (
+                    "import json as _r13_json\n"
+                    f"_R13_CASE = {case!r}\n"
+                    f"_R13_RUN_NAME = {rname!r}\n"
+                    f"_R13_OPS_LOG = {str(ops_log)!r}\n"
+                    f"_R13_GID_FLAG = {str(gid_flip_flag)!r}\n"
+                    "_r13_ops = {'listdir': 0, 'unlink': 0, 'rmdir': 0}\n"
+                    "_r13_stage_ino = [None]\n"
+                    "_r13_orig_mkdir = os.mkdir\n"
+                    "_r13_orig_listdir = os.listdir\n"
+                    "_r13_orig_unlink = os.unlink\n"
+                    "_r13_orig_rmdir = os.rmdir\n"
+                    "_r13_orig_fstat = os.fstat\n"
+                    "def _r13_flush():\n"
+                    "    with open(_R13_OPS_LOG, 'w', encoding='utf-8') as _fh:\n"
+                    "        _r13_json.dump(_r13_ops, _fh)\n"
+                    "def _r13_mkdir(path, mode=0o777, *, dir_fd=None):\n"
+                    "    res = _r13_orig_mkdir(path, mode, dir_fd=dir_fd)\n"
+                    "    if path == _R13_RUN_NAME and dir_fd is not None:\n"
+                    "        _r13_stage_ino[0] = _orig_lstat(path, dir_fd=dir_fd).st_ino\n"
+                    "        _r13_flush()\n"
+                    "    return res\n"
+                    "def _r13_fstat(fd):\n"
+                    "    st = _r13_orig_fstat(fd)\n"
+                    "    if (\n"
+                    "        _R13_CASE == 'gid_mismatch'\n"
+                    "        and _r13_stage_ino[0] is not None\n"
+                    "        and st.st_ino == _r13_stage_ino[0]\n"
+                    "        and os.path.exists(_R13_GID_FLAG)\n"
+                    "    ):\n"
+                    "        return os.stat_result((\n"
+                    "            st.st_mode, st.st_ino, st.st_dev, st.st_nlink,\n"
+                    "            st.st_uid, 1000, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,\n"
+                    "        ))\n"
+                    "    return st\n"
+                    "def _r13_listdir(path='.'):\n"
+                    "    if isinstance(path, int) and _r13_stage_ino[0] is not None and _orig_fstat(path).st_ino == _r13_stage_ino[0]:\n"
+                    "        _r13_ops['listdir'] += 1\n"
+                    "        _r13_flush()\n"
+                    "    return _r13_orig_listdir(path)\n"
+                    "def _r13_unlink(path, *, dir_fd=None):\n"
+                    "    _r13_ops['unlink'] += 1\n"
+                    "    _r13_flush()\n"
+                    "    return _r13_orig_unlink(path, dir_fd=dir_fd)\n"
+                    "def _r13_rmdir(path, *, dir_fd=None):\n"
+                    "    if path == _R13_RUN_NAME:\n"
+                    "        _r13_ops['rmdir'] += 1\n"
+                    "        _r13_flush()\n"
+                    "    return _r13_orig_rmdir(path, dir_fd=dir_fd)\n"
+                    "os.mkdir = _r13_mkdir\n"
+                    "os.fstat = _r13_fstat\n"
+                    "os.listdir = _r13_listdir\n"
+                    "os.unlink = _r13_unlink\n"
+                    "os.rmdir = _r13_rmdir\n"
+                )
+                env = dict(os.environ)
+                env["_RK_TEST_VROOT"] = str(vroot)
+                env["_RK_TEST_STAGE_BASE"] = mod.DEFAULT_SSH_STAGE_BASE
+                code = self._VIRTUAL_ROOT_SHIM + "\n" + extra_shim + "\n" + mod._single_line_python_code(mod._REMOTE_RUN_PY)
+                proc = subprocess.run(
+                    [
+                        sys.executable, "-I", "-B", "-c", code,
+                        mod.DEFAULT_SSH_STAGE_BASE, rname, nonce, "0",
+                        "tools/helm-chart-installs/test_helm_chart_installs.py", "--",
+                    ],
+                    input=tar_ok,
+                    capture_output=True,
+                    env=env,
+                    timeout=15.0,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr.decode("utf-8", "replace"))
+                stderr_txt = proc.stderr.decode("utf-8", "replace")
+                self.assertIn("refusing to clean unexpected stage dir", stderr_txt)
+                _, arts = mod.extract_framed_artifacts(proc.stdout.decode("utf-8", "replace"), nonce)
+                self.assertIn("meta", arts)
+                meta = json.loads(arts["meta"].decode("utf-8"))
+                self.assertIs(meta["cleanup_ok"], False)
+                self.assertIn("refusing to clean unexpected stage dir", str(meta.get("cleanup_error") or ""))
+                ops = json.loads(ops_log.read_text(encoding="utf-8"))
+                self.assertEqual(ops["listdir"], 0, f"{case}: purge_dir_fd must NOT inspect tampered stage dir")
+                self.assertEqual(ops["unlink"], 0, f"{case}: purge_dir_fd must NOT unlink inside tampered stage dir")
+                self.assertEqual(ops["rmdir"], 0, f"{case}: finally must NOT rmdir tampered stage dir")
+                stage_real = base_real / rname
+                self.assertTrue(stage_real.is_dir(), f"{case}: tampered stage dir was removed")
+                sentinel = stage_real / "keep-me.txt"
+                self.assertTrue(sentinel.is_file(), f"{case}: keep-me.txt was deleted")
+                self.assertEqual(sentinel.read_bytes(), b"preserve-on-tamper")
+                if case == "mode_0755":
+                    self.assertEqual(stat.S_IMODE(os.lstat(stage_real).st_mode), 0o755)
+
+    def test_r13_p1_4_interrupt_during_writer_start_cancels_reaps_ssh_and_closes_pipes(self) -> None:
+        """P1-4a: KeyboardInterrupt / RuntimeError during writer.start() MUST set
+        cancel_event, terminate & reap SSH, close proc pipes cleanly (including
+        proc.stdin when writer never started), and not fail on unstarted joins."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            bin_dir = self._make_bin_dir(root)
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            real_popen = subprocess.Popen
+            real_event = threading.Event
+            real_start = threading.Thread.start
+
+            for exc_cls in (KeyboardInterrupt, RuntimeError):
+                for started_before_exc in (False, True):
+                    label = f"{exc_cls.__name__}-started_{started_before_exc}"
+                    with self.subTest(case=label):
+                        events: list[threading.Event] = []
+                        spawned: list[subprocess.Popen[Any]] = []
+                        threads_seen: dict[str, threading.Thread] = {}
+                        stdin_close_threads: list[str] = []
+                        writer_entered = real_event()
+
+                        class TrackingPipe:
+                            def __init__(self, real_pipe: Any) -> None:
+                                self._real = real_pipe
+
+                            @property
+                            def closed(self) -> bool:
+                                return bool(self._real.closed)
+
+                            def write(self, data: bytes) -> int:
+                                return int(self._real.write(data))
+
+                            def flush(self) -> None:
+                                self._real.flush()
+
+                            def close(self) -> None:
+                                stdin_close_threads.append(threading.current_thread().name)
+                                self._real.close()
+
+                        def capture_event(*a: Any, **kw: Any) -> threading.Event:
+                            ev = real_event(*a, **kw)
+                            events.append(ev)
+                            return ev
+
+                        def fake_popen(argv: list[str], **kw: Any) -> subprocess.Popen[Any]:
+                            p = real_popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)"], **kw)
+                            p.stdin = TrackingPipe(p.stdin)  # type: ignore[assignment]
+                            spawned.append(p)
+                            return p
+
+                        def failing_start(self_t: threading.Thread) -> None:
+                            threads_seen[self_t.name] = self_t
+                            if self_t.name == "rk-ssh-tar-writer":
+                                if started_before_exc:
+                                    real_start(self_t)
+                                    writer_entered.wait(timeout=3.0)
+                                raise exc_cls(f"boom in writer.start ({label})")
+                            real_start(self_t)
+
+                        def paced_tar(fileobj: Any, _bdir: pathlib.Path | None = None) -> None:
+                            writer_entered.set()
+                            fileobj.write(b"X" * (256 * 1024))
+
+                        result: dict[str, Any] = {}
+
+                        def runner() -> None:
+                            t0 = time.monotonic()
+                            with (
+                                mock.patch.object(threading, "Event", side_effect=capture_event),
+                                mock.patch.object(subprocess, "Popen", side_effect=fake_popen),
+                                mock.patch.object(threading.Thread, "start", failing_start),
+                                mock.patch.object(mod, "stream_stage_tar", side_effect=paced_tar),
+                                mock.patch.object(sys, "stderr", io.StringIO()),
+                            ):
+                                try:
+                                    mod.run_remote(args, upload_kbps=16)
+                                except BaseException as exc:
+                                    result["exc"] = exc
+                            result["elapsed"] = time.monotonic() - t0
+                            result["reaped"] = [p.poll() is not None for p in spawned]
+
+                        t = threading.Thread(target=runner, name="test-runner-writer-start", daemon=True)
+                        t.start()
+                        t.join(timeout=4.0)
+                        stuck = t.is_alive()
+                        for p in spawned:
+                            if p.poll() is None:
+                                p.kill()
+                                p.wait(timeout=2.0)
+                        if stuck:
+                            t.join(timeout=2.0)
+                            self.fail(f"{label}: run_remote hung on writer.start() failure")
+
+                        self.assertIsInstance(result.get("exc"), exc_cls)
+                        self.assertLess(result["elapsed"], 2.5)
+                        self.assertTrue(events, "expected run_remote cancel_event to be created")
+                        self.assertTrue(events[0].is_set(), f"{label}: cancel_event MUST be set")
+                        self.assertEqual(len(spawned), 1)
+                        self.assertEqual(
+                            result.get("reaped"),
+                            [True],
+                            f"{label}: SSH child process MUST be terminated and reaped by run_remote",
+                        )
+                        p0 = spawned[0]
+                        self.assertIsNotNone(p0.poll(), f"{label}: SSH child process MUST be terminated and reaped")
+                        self.assertTrue(p0.stdin.closed, f"{label}: proc.stdin must be closed")
+                        self.assertTrue(p0.stdout.closed, f"{label}: proc.stdout must be closed")
+                        self.assertTrue(p0.stderr.closed, f"{label}: proc.stderr must be closed")
+                        writer_t = threads_seen.get("rk-ssh-tar-writer")
+                        self.assertIsNotNone(writer_t)
+                        assert writer_t is not None
+                        self.assertIsNot(events[0], writer_t._started)  # type: ignore[attr-defined]
+                        self.assertFalse(writer_t.is_alive(), f"{label}: writer thread must not be left running")
+                        if started_before_exc:
+                            self.assertEqual(
+                                stdin_close_threads,
+                                ["rk-ssh-tar-writer"],
+                                f"{label}: started writer thread owns closing proc.stdin (must not race from main thread)",
+                            )
+                        else:
+                            self.assertEqual(
+                                stdin_close_threads,
+                                ["test-runner-writer-start"],
+                                f"{label}: unstarted writer requires main thread to close proc.stdin",
+                            )
+
+    def test_r13_p1_4_interrupt_during_err_reader_start_cancels_reaps_ssh_and_joins_writer(self) -> None:
+        """P1-4b: KeyboardInterrupt / RuntimeError during err_reader.start() MUST
+        set cancel_event, terminate & reap SSH, NOT close proc.stdin from the
+        main thread while writer owns it, and join the already-started writer
+        thread cleanly without hanging."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            bin_dir = self._make_bin_dir(root)
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            real_popen = subprocess.Popen
+            real_event = threading.Event
+            real_start = threading.Thread.start
+
+            for exc_cls in (KeyboardInterrupt, RuntimeError):
+                with self.subTest(exc=exc_cls.__name__):
+                    events: list[threading.Event] = []
+                    spawned: list[subprocess.Popen[Any]] = []
+                    threads_seen: dict[str, threading.Thread] = {}
+                    stdin_close_threads: list[str] = []
+                    writer_entered = real_event()
+
+                    class TrackingPipe:
+                        def __init__(self, real_pipe: Any) -> None:
+                            self._real = real_pipe
+
+                        @property
+                        def closed(self) -> bool:
+                            return bool(self._real.closed)
+
+                        def write(self, data: bytes) -> int:
+                            return int(self._real.write(data))
+
+                        def flush(self) -> None:
+                            self._real.flush()
+
+                        def close(self) -> None:
+                            stdin_close_threads.append(threading.current_thread().name)
+                            self._real.close()
+
+                    def capture_event(*a: Any, **kw: Any) -> threading.Event:
+                        ev = real_event(*a, **kw)
+                        events.append(ev)
+                        return ev
+
+                    def fake_popen(argv: list[str], **kw: Any) -> subprocess.Popen[Any]:
+                        p = real_popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)"], **kw)
+                        p.stdin = TrackingPipe(p.stdin)  # type: ignore[assignment]
+                        spawned.append(p)
+                        return p
+
+                    def failing_err_start(self_t: threading.Thread) -> None:
+                        threads_seen[self_t.name] = self_t
+                        if self_t.name == "rk-ssh-stderr-reader":
+                            # Ensure writer is actively inside paced upload before err_reader.start() fails.
+                            writer_entered.wait(timeout=3.0)
+                            raise exc_cls(f"boom in err_reader.start ({exc_cls.__name__})")
+                        real_start(self_t)
+
+                    def slow_stream(fileobj: Any, _bdir: pathlib.Path | None = None) -> None:
+                        writer_entered.set()
+                        fileobj.write(b"X" * (256 * 1024))
+
+                    result: dict[str, Any] = {}
+
+                    def runner() -> None:
+                        t0 = time.monotonic()
+                        with (
+                            mock.patch.object(threading, "Event", side_effect=capture_event),
+                            mock.patch.object(subprocess, "Popen", side_effect=fake_popen),
+                            mock.patch.object(threading.Thread, "start", failing_err_start),
+                            mock.patch.object(mod, "stream_stage_tar", side_effect=slow_stream),
+                            mock.patch.object(sys, "stderr", io.StringIO()),
+                        ):
+                            try:
+                                mod.run_remote(args, upload_kbps=16)
+                            except BaseException as exc:
+                                result["exc"] = exc
+                        result["elapsed"] = time.monotonic() - t0
+                        result["reaped"] = [p.poll() is not None for p in spawned]
+
+                    t = threading.Thread(target=runner, name="test-runner-err-start", daemon=True)
+                    t.start()
+                    t.join(timeout=4.0)
+                    stuck = t.is_alive()
+                    for p in spawned:
+                        if p.poll() is None:
+                            p.kill()
+                            p.wait(timeout=2.0)
+                    if stuck:
+                        t.join(timeout=2.0)
+                        self.fail(f"{exc_cls.__name__}: run_remote hung on err_reader.start() failure")
+
+                    self.assertIsInstance(result.get("exc"), exc_cls)
+                    self.assertLess(result["elapsed"], 2.5, "cancel + join must complete promptly")
+                    self.assertTrue(events, "expected run_remote cancel_event to be created")
+                    self.assertTrue(events[0].is_set(), "cancel_event MUST be set")
+                    self.assertEqual(len(spawned), 1)
+                    self.assertEqual(
+                        result.get("reaped"),
+                        [True],
+                        "SSH child process MUST be terminated and reaped by run_remote",
+                    )
+                    p0 = spawned[0]
+                    self.assertIsNotNone(p0.poll(), "SSH child process MUST be terminated and reaped")
+                    writer_t = threads_seen.get("rk-ssh-tar-writer")
+                    self.assertIsNotNone(writer_t)
+                    assert writer_t is not None
+                    self.assertIsNot(events[0], writer_t._started)  # type: ignore[attr-defined]
+                    self.assertFalse(writer_t.is_alive(), "already-started writer thread MUST be joined cleanly")
+                    self.assertTrue(p0.stdin.closed, "writer thread must close proc.stdin")
+                    self.assertTrue(p0.stdout.closed, "proc.stdout must be closed")
+                    self.assertTrue(p0.stderr.closed, "proc.stderr must be closed")
+                    self.assertEqual(
+                        stdin_close_threads,
+                        ["rk-ssh-tar-writer"],
+                        "main thread must NEVER close proc.stdin when writer thread was started",
+                    )
+
+    def test_r13_btrfs_stale_dir_fd_purge_reopens_fresh_dir_fd(self) -> None:
+        """Live btrfs regression: stage_fd is opened when run-<hex> is empty,
+        so on Linux btrfs (btrfs_opendir last_index / readdir f_pos=INT64_MAX)
+        calling os.listdir(stage_fd) directly returns [] and os.rmdir fails with
+        ENOTEMPTY. purge_dir_fd MUST list via a fresh open('.', dir_fd=dir_fd)
+        or rewind with lseek(dir_fd, 0, SEEK_SET) before listing."""
+        tar_ok = self._make_tar_gz([
+            ("tools/helm-chart-installs/test_helm_chart_installs.py", self._simple_pass_script(), {}),
+            ("bin/rustkube", b"#!/bin/sh\nexit 0\n", {"mode": 0o700}),
+            ("chart/Chart.yaml", b"apiVersion: v2\nname: rk\n", {"mode": 0o600}),
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            vroot = self._make_vroot(td)
+            base_real = vroot / "var" / "lib" / "rustkube-helm-chart-installs-stage"
+            base_real.mkdir(mode=0o700)
+            rname = mod.make_run_name()
+            nonce = mod.make_artifact_nonce()
+
+            # Simulate Linux btrfs: any directory FD opened before files were
+            # added (or already read to EOF) yields [] from os.listdir(fd)
+            # unless rewound with os.lseek(fd, 0, SEEK_SET) or reopened via
+            # os.open('.', ..., dir_fd=fd).
+            btrfs_shim = (
+                f"_BTRFS_RUN_NAME = {rname!r}\n"
+                "_btrfs_stale_fds = set()\n"
+                "_btrfs_orig_open = os.open\n"
+                "_btrfs_orig_close = os.close\n"
+                "_btrfs_orig_lseek = os.lseek\n"
+                "_btrfs_orig_listdir = os.listdir\n"
+                "def _btrfs_open(path, flags, mode=0o777, *, dir_fd=None):\n"
+                "    fd = _btrfs_orig_open(path, flags, mode) if dir_fd is None else _btrfs_orig_open(path, flags, mode, dir_fd=dir_fd)\n"
+                "    if path == _BTRFS_RUN_NAME and dir_fd is not None:\n"
+                "        _btrfs_stale_fds.add(fd)\n"
+                "    return fd\n"
+                "def _btrfs_close(fd):\n"
+                "    _btrfs_stale_fds.discard(fd)\n"
+                "    return _btrfs_orig_close(fd)\n"
+                "def _btrfs_lseek(fd, pos, how):\n"
+                "    res = _btrfs_orig_lseek(fd, pos, how)\n"
+                "    if pos == 0 and how == os.SEEK_SET:\n"
+                "        _btrfs_stale_fds.discard(fd)\n"
+                "    return res\n"
+                "def _btrfs_listdir(path='.'):\n"
+                "    if isinstance(path, int) and path in _btrfs_stale_fds:\n"
+                "        return []\n"
+                "    return _btrfs_orig_listdir(path)\n"
+                "os.open = _btrfs_open\n"
+                "os.close = _btrfs_close\n"
+                "os.lseek = _btrfs_lseek\n"
+                "os.listdir = _btrfs_listdir\n"
+            )
+            env = dict(os.environ)
+            env["_RK_TEST_VROOT"] = str(vroot)
+            env["_RK_TEST_STAGE_BASE"] = mod.DEFAULT_SSH_STAGE_BASE
+            code = self._VIRTUAL_ROOT_SHIM + "\n" + btrfs_shim + "\n" + mod._single_line_python_code(mod._REMOTE_RUN_PY)
+            proc = subprocess.run(
+                [
+                    sys.executable, "-I", "-B", "-c", code,
+                    mod.DEFAULT_SSH_STAGE_BASE, rname, nonce, "0",
+                    "tools/helm-chart-installs/test_helm_chart_installs.py", "--",
+                ],
+                input=tar_ok,
+                capture_output=True,
+                env=env,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+            _, arts = mod.extract_framed_artifacts(proc.stdout.decode("utf-8", "replace"), nonce)
+            self.assertIn("meta", arts)
+            meta = json.loads(arts["meta"].decode("utf-8"))
+            self.assertIs(meta["cleanup_ok"], True, meta)
+            self.assertIsNone(meta.get("cleanup_error"))
+            self.assertFalse((base_real / rname).exists(), "stage dir must be completely purged and removed on btrfs")
+            self.assertEqual(list(base_real.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

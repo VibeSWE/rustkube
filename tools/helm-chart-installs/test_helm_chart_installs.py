@@ -4367,7 +4367,12 @@ _REMOTE_RUN_PY = textwrap.dedent(
 
 
     def purge_dir_fd(dir_fd, expected_dev):
-        for name in os.listdir(dir_fd):
+        list_fd = os.open(".", DIR_FLAGS, dir_fd=dir_fd)
+        try:
+            names = os.listdir(list_fd)
+        finally:
+            os.close(list_fd)
+        for name in names:
             st = os.lstat(name, dir_fd=dir_fd)
             if stat.S_ISDIR(st.st_mode):
                 if st.st_dev != expected_dev:
@@ -4622,7 +4627,13 @@ _REMOTE_RUN_PY = textwrap.dedent(
                     and base_st is not None
                 ):
                     cur_st = os.fstat(stage_fd)
-                    if not stat.S_ISDIR(cur_st.st_mode) or cur_st.st_uid != 0 or cur_st.st_dev != base_st.st_dev:
+                    if (
+                        not stat.S_ISDIR(cur_st.st_mode)
+                        or cur_st.st_dev != base_st.st_dev
+                        or cur_st.st_uid != 0
+                        or cur_st.st_gid != 0
+                        or stat.S_IMODE(cur_st.st_mode) != 0o700
+                    ):
                         raise OSError(errno.EPERM, f"refusing to clean unexpected stage dir {stage_path}")
                     purge_dir_fd(stage_fd, base_st.st_dev)
                     os.rmdir(run_name, dir_fd=base_fd)
@@ -4832,98 +4843,141 @@ def run_remote(
     )
     log(f"streaming binaries, chart and harness onto {ssh_host}:{clean_base}/{run_name} (single root 0700 SSH session)")
 
-    try:
-        proc = subprocess.Popen(
-            [*ssh_cmd, remote_cmd],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except OSError as exc:
-        raise VerificationError(f"failed to invoke ssh: {exc}") from exc
-
     stdin_pipe_err: OSError | None = None
     stdin_fatal_exc: BaseException | None = None
     stderr_tail = bytearray()
     stdout_chunks: list[bytes] = []
     cancel_event = threading.Event()
-
-    def pump_stdin() -> None:
-        nonlocal stdin_pipe_err, stdin_fatal_exc
-        stream = proc.stdin
-        if stream is None:
-            return
-        paced = _PacedWriter(stream, upload_bps, cancel_event=cancel_event)
-        try:
-            stream_stage_tar(paced, bin_dir)
-            paced.flush()
-        except _UploadCancelled:
-            pass
-        except (BrokenPipeError, OSError) as exc:
-            stdin_pipe_err = exc
-        except BaseException as exc:
-            stdin_fatal_exc = exc
-        finally:
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
-
-    def drain_stderr() -> None:
-        stream = proc.stderr
-        if stream is None:
-            return
-        try:
-            while True:
-                chunk = stream.read(8192)
-                if not chunk:
-                    break
-                stderr_tail.extend(chunk)
-                if len(stderr_tail) > 16384:
-                    del stderr_tail[:-16384]
-                out = sys.stderr
-                if out is not None:
-                    try:
-                        out.write(chunk.decode("utf-8", "replace"))
-                        out.flush()
-                    except (OSError, ValueError, AttributeError):
-                        pass
-        finally:
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
-
-    writer = threading.Thread(target=pump_stdin, name="rk-ssh-tar-writer", daemon=True)
-    err_reader = threading.Thread(target=drain_stderr, name="rk-ssh-stderr-reader", daemon=True)
-    writer.start()
-    err_reader.start()
+    writer_started = False
+    err_started = False
+    writer: threading.Thread | None = None
+    err_reader: threading.Thread | None = None
+    proc: subprocess.Popen[bytes] | None = None
 
     try:
-        if proc.stdout is not None:
+        try:
+            proc = subprocess.Popen(
+                [*ssh_cmd, remote_cmd],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            raise VerificationError(f"failed to invoke ssh: {exc}") from exc
+
+        ssh_proc = proc
+
+        def pump_stdin() -> None:
+            nonlocal stdin_pipe_err, stdin_fatal_exc
+            stream = ssh_proc.stdin
+            if stream is None:
+                return
+            paced = _PacedWriter(stream, upload_bps, cancel_event=cancel_event)
+            try:
+                if cancel_event.is_set():
+                    return
+                stream_stage_tar(paced, bin_dir)
+                paced.flush()
+            except _UploadCancelled:
+                pass
+            except (BrokenPipeError, OSError) as exc:
+                stdin_pipe_err = exc
+            except BaseException as exc:
+                stdin_fatal_exc = exc
+            finally:
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+
+        def drain_stderr() -> None:
+            stream = ssh_proc.stderr
+            if stream is None:
+                return
             try:
                 while True:
-                    chunk = proc.stdout.read(65536)
+                    chunk = stream.read(8192)
+                    if not chunk:
+                        break
+                    stderr_tail.extend(chunk)
+                    if len(stderr_tail) > 16384:
+                        del stderr_tail[:-16384]
+                    out = sys.stderr
+                    if out is not None:
+                        try:
+                            out.write(chunk.decode("utf-8", "replace"))
+                            out.flush()
+                        except (OSError, ValueError, AttributeError):
+                            pass
+            finally:
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+
+        writer = threading.Thread(target=pump_stdin, name="rk-ssh-tar-writer", daemon=True)
+        err_reader = threading.Thread(target=drain_stderr, name="rk-ssh-stderr-reader", daemon=True)
+        writer.start()
+        writer_started = True
+        err_reader.start()
+        err_started = True
+
+        if ssh_proc.stdout is not None:
+            try:
+                while True:
+                    chunk = ssh_proc.stdout.read(65536)
                     if not chunk:
                         break
                     stdout_chunks.append(chunk)
             finally:
                 try:
+                    ssh_proc.stdout.close()
+                except (OSError, ValueError):
+                    pass
+        rc = ssh_proc.wait()
+    except BaseException:
+        cancel_event.set()
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            if proc.stdout is not None:
+                try:
                     proc.stdout.close()
                 except (OSError, ValueError):
                     pass
-        rc = proc.wait()
-    except BaseException:
-        cancel_event.set()
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        writer.join(timeout=2.0)
-        err_reader.join(timeout=2.0)
+            writer_active = writer is not None and (
+                writer_started or writer.is_alive() or writer.ident is not None
+            )
+            err_active = err_reader is not None and (
+                err_started or err_reader.is_alive() or err_reader.ident is not None
+            )
+            if not writer_active and proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+            if writer_active and writer is not None:
+                try:
+                    writer.join(timeout=2.0)
+                except RuntimeError:
+                    pass
+            if err_active and err_reader is not None:
+                try:
+                    err_reader.join(timeout=2.0)
+                except RuntimeError:
+                    pass
+            if proc.stderr is not None and (
+                not err_active or (err_reader is not None and not err_reader.is_alive())
+            ):
+                try:
+                    proc.stderr.close()
+                except (OSError, ValueError):
+                    pass
         raise
     else:
         if rc != 0:
