@@ -1000,10 +1000,14 @@ impl<S: KvStore> ApiPipeline<S> {
         ops.extend_from_slice(side);
         if let Some(f) = &fence {
             ops.push(f.check_op());
+            // Expiry with an UNCHANGED Lease revision: re-check the term right
+            // before this (and every retried) batch is proposed.
+            f.ensure_live(qr::<K>(), name)?;
         }
         let res = self.commit_batch::<K>(name, ops).await?;
         if res.is_none() {
             if let Some(f) = &fence {
+                f.ensure_live(qr::<K>(), name)?;
                 if self.fence_lost(f).await? {
                     return Err(crate::fence::fence_conflict(qr::<K>(), name));
                 }

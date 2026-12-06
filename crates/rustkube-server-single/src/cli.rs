@@ -23,6 +23,10 @@ use crate::store::{
 pub enum Command {
     /// Run `server --single-node`.
     RunSingleNode(Box<ServerConfig>),
+    /// `server <normal flags> --reseal-encryption-marker`: re-seal the durable
+    /// cluster KMS canary under the current KMS write key, then exit without
+    /// serving (`crate::reseal`).
+    ResealEncryptionMarker(Box<ServerConfig>),
     /// Run `server --ha-voter`: one voter of a multi-voter `rk-raft-store-ha` cluster.
     RunHaVoter(Box<HaVoterConfig>),
     /// `ha-pki --out <DIR> --voters <IDS>`: mint the cluster's peer mTLS and shared cluster PKI.
@@ -75,7 +79,11 @@ Options:
   --kms-provider-name <NAME>   KMS v2 envelope provider name (default: local-kms / kmsv2)
   --kms-key-id <ID>            KMS KEK key_id for --kms-key-file (default: key-1)
   --kms-socket <PATH>          Encrypt Secrets at rest via external KMS v2 gRPC Unix socket
-  --kms-config <PATH>          JSON KMS encryption-at-rest config file
+  --kms-config <PATH>          JSON KMS encryption-at-rest config file (local keyFile/keyId may
+                               list decrypt-only `previousKeys` for a KEK rotation)
+  --reseal-encryption-marker   KMS key rotation: open the store with the same flags, re-seal the
+                               cluster KMS canary under the CURRENT KMS write key, then exit
+                               without serving (HA: stop every voter, run each once with this)
   --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock); with
                                --spawn-runtime its directory must be a dedicated 0700 dir
   --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
@@ -385,6 +393,7 @@ where
     };
     let mut spawn_runtime = false;
     let mut no_metrics = false;
+    let mut reseal = false;
     let mut i = 1usize;
 
     while let Some(arg) = items.get(i) {
@@ -398,6 +407,7 @@ where
             "-V" | "--version" => return Ok(Command::Version),
             "--single-node" => state.single_node = switch()?,
             "--disable-agent" => state.cfg.disable_agent = switch()?,
+            "--reseal-encryption-marker" => reseal = switch()?,
             "--ha-cluster" => {
                 let on = switch()?;
                 state.ha_cluster = on;
@@ -453,7 +463,23 @@ where
         i += 1;
     }
 
-    finalize_server_state(state, no_metrics, spawn_runtime)
+    let cmd = finalize_server_state(state, no_metrics, spawn_runtime)?;
+    match cmd {
+        Command::RunSingleNode(cfg) if reseal => {
+            if cfg.kms.is_none() {
+                return Err(err_config(
+                    "--reseal-encryption-marker requires the cluster's KMS configuration (--kms-key-file / --kms-socket / --kms-config) with the NEW write key",
+                ));
+            }
+            if spawn_runtime {
+                return Err(err_config(
+                    "--reseal-encryption-marker never starts a runtime; drop --spawn-runtime",
+                ));
+            }
+            Ok(Command::ResealEncryptionMarker(cfg))
+        }
+        other => Ok(other),
+    }
 }
 
 fn finalize_server_state(
@@ -501,6 +527,7 @@ fn finalize_server_state(
                 .kms_key_id
                 .take()
                 .unwrap_or_else(|| DEFAULT_LOCAL_KMS_KEY_ID.to_owned()),
+            previous_keys: Vec::new(),
         });
     } else if let Some(sock_path) = state.kms_socket.take() {
         if state.kms_key_id.is_some() {
@@ -1203,6 +1230,35 @@ mod tests {
     }
 
     #[test]
+    fn reseal_encryption_marker_flag_selects_the_offline_rotation_command() {
+        let Command::ResealEncryptionMarker(cfg) = parse_args([
+            "server",
+            "--disable-agent",
+            "--kms-key-file",
+            "/etc/rk/kms.key",
+            "--reseal-encryption-marker",
+        ])
+        .unwrap() else {
+            panic!("expected ResealEncryptionMarker");
+        };
+        assert!(cfg.kms.is_some());
+        let err =
+            parse_args(["server", "--disable-agent", "--reseal-encryption-marker"]).unwrap_err();
+        assert!(err.to_string().contains("--kms"), "{err}");
+        assert!(matches!(
+            parse_args([
+                "server",
+                "--disable-agent",
+                "--kms-key-file",
+                "/k",
+                "--reseal-encryption-marker=false",
+            ])
+            .unwrap(),
+            Command::RunSingleNode(_)
+        ));
+    }
+
+    #[test]
     fn disable_agent_kms_and_ha_cluster_flags() {
         let Command::RunSingleNode(cfg) = parse_args(["server", "--disable-agent"]).unwrap() else {
             panic!("expected RunSingleNode");
@@ -1234,6 +1290,7 @@ mod tests {
                 path: PathBuf::from("/etc/rk/kms.key"),
                 provider_name: "my-local".to_owned(),
                 key_id: "k9".to_owned(),
+                previous_keys: Vec::new(),
             })
         );
 

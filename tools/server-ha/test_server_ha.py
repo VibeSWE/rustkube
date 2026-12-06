@@ -134,8 +134,13 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def zstd_decompress(frame: bytes) -> bytes:
-    """Decompresses ONE complete zstd frame (trailing bytes ignored), failing closed."""
+def zstd_decompress(frame: bytes, *, exact: bool = False) -> bytes:
+    """Decompresses ONE complete zstd frame, failing closed.
+
+    With `exact=True` trailing bytes after the frame are an error (an `RKHS`
+    payload is exactly `z_len` bytes of compressed checkpoint); otherwise they
+    are ignored.
+    """
     try:
         from compression import zstd as stdlib_zstd  # Python >= 3.14
     except ImportError:
@@ -147,6 +152,7 @@ def zstd_decompress(frame: bytes) -> bytes:
         except stdlib_zstd.ZstdError as e:
             raise GateError(f"zstd decode failed: {e}") from e
         check(dec.eof, "zstd frame is truncated")
+        check(not exact or not dec.unused_data, "trailing bytes after the zstd frame")
         return out
     try:
         import zstandard  # type: ignore[import-not-found]
@@ -159,6 +165,7 @@ def zstd_decompress(frame: bytes) -> bytes:
         except zstandard.ZstdError as e:
             raise GateError(f"zstd decode failed: {e}") from e
         check(dobj.eof, "zstd frame is truncated")
+        check(not exact or not dobj.unused_data, "trailing bytes after the zstd frame")
         return out
     zstd_bin = shutil.which("zstd")
     check(zstd_bin is not None, "no zstd decoder available (need Python >= 3.14, `zstandard`, or `zstd`)")
@@ -189,21 +196,14 @@ def zstd_compress(data: bytes) -> bytes:
 
 
 def decode_checkpoint_payload(blob: bytes) -> bytes:
-    """Decodes the zstd payload of an HA checkpoint (`RKHS` envelope or bare frame).
+    """Decodes a NON-canonically named compressed blob for plaintext scanning.
 
-    The `RKHS` header is variable-length (optional fields + membership), so every
-    zstd frame-magic offset is tried; the payload is the frame that decodes. Fails
-    closed when none does.
+    An `RKHS` envelope is verified exactly like a published checkpoint
+    (`decode_rkhs_snapshot`); a bare zstd frame is decompressed. Fails closed.
     """
-    errors: list[str] = []
-    offset = blob.find(ZSTD_FRAME_MAGIC)
-    while offset != -1:
-        try:
-            return zstd_decompress(blob[offset:])
-        except GateError as e:
-            errors.append(f"@{offset}: {e}")
-        offset = blob.find(ZSTD_FRAME_MAGIC, offset + 1)
-    raise GateError(f"compressed checkpoint has no decodable zstd payload ({'; '.join(errors) or 'no zstd frame'})")
+    if blob.startswith(SNAPSHOT_MAGIC):
+        return decode_rkhs_snapshot(blob)
+    return zstd_decompress(blob)
 
 
 # `rk-raft-store` checkpoint store naming (`checkpoint_file_name`):
@@ -271,27 +271,195 @@ def verify_hard_state_sidecar(path: Path, data: bytes) -> None:
     check(crc32c(body) == crc, f"hard-state sidecar {path} fails its CRC32C")
 
 
+# `rk_raft_store::ha::snapshot` envelope (`envelope` / `decode_snapshot_meta`),
+# all integers little-endian:
+#   "RKHS" | version u16 (=1) | flags u16 | cluster_id u64 | index u64 | term u64
+#   | wal_floor u64 | [min_replay_lsn u64 != 0 if flags & 2]
+#   | [lineage_id u64 != 0 if flags & 4] | raw_len u64 | z_len u64
+#   | membership (n_voters u32 | n_learners u32 | ids u64...) | payload_crc u32
+#   | header_crc u32 (crc32c of every byte before it) | z_len bytes of zstd
+# and nothing after the payload; crc32c(payload) == payload_crc; the payload
+# decompresses to EXACTLY raw_len bytes of an `RKCK` checkpoint whose
+# (applied_index, term) equal the header's (index, term).
+SNAPSHOT_VERSION = 1
+SNAPSHOT_FLAG_REQUIRES_RESET = 1
+SNAPSHOT_FLAG_MIN_REPLAY = 2
+SNAPSHOT_FLAG_LINEAGE = 4
+SNAPSHOT_FLAG_AUTHORITATIVE_MEMBERSHIP = 8
+SNAPSHOT_KNOWN_FLAGS = 15
+MAX_MEMBERS = 64  # `ha::conf::MAX_MEMBERS`
+MAX_SNAPSHOT_RAW_BYTES = 8 << 30  # `checkpoint::DEFAULT_MAX_CHECKPOINT_BYTES`
+# `rk_raft_store::checkpoint` (`decode_checkpoint`), all little-endian:
+#   "RKCK" | version u16 (1|2) | flags u16 (=0) | term u64 | applied_index u64
+#   | current_rev u64 | compacted_rev u64 | entry_count u64
+#   | entry_count x (key: len u32 + bytes, value: len u32 + bytes,
+#                    create_rev u64, mod_rev u64, version u64)
+#   | crc32c u32 (of every byte before it)
+CHECKPOINT_VERSIONS = (1, 2)
+INITIAL_REVISION = 1_000_000_000_000  # `rk_store_api::INITIAL_REVISION`
+MAX_REVISION = 9_999_999_999_999  # `rk_store_api::MAX_REVISION`
+MAX_KEY_VERSION = 2**64 - 2  # `rk_mvcc_cacher::MAX_KEY_VERSION`
+
+
+class _Rd:
+    """Bounds-checked little-endian reader (mirrors `codec::Reader` / `wire::Rd`)."""
+
+    def __init__(self, buf: bytes, what: str) -> None:
+        self.buf, self.pos, self.what = buf, 0, what
+
+    def take(self, n: int) -> bytes:
+        check(0 <= n <= len(self.buf) - self.pos, f"{self.what} is truncated")
+        out = self.buf[self.pos : self.pos + n]
+        self.pos += n
+        return out
+
+    def u16(self) -> int:
+        return int.from_bytes(self.take(2), "little")
+
+    def u32(self) -> int:
+        return int.from_bytes(self.take(4), "little")
+
+    def u64(self) -> int:
+        return int.from_bytes(self.take(8), "little")
+
+    def finish(self) -> None:
+        check(self.pos == len(self.buf), f"{self.what} has trailing bytes")
+
+
+def decode_rkck_checkpoint(raw: bytes) -> tuple[int, int]:
+    """Fully verifies an `RKCK` checkpoint; returns `(term, applied_index)`."""
+    check(len(raw) >= 4, "RKCK checkpoint is truncated")
+    body, crc = raw[:-4], int.from_bytes(raw[-4:], "little")
+    check(crc32c(body) == crc, "RKCK checkpoint fails its CRC32C")
+    r = _Rd(body, "RKCK checkpoint")
+    check(r.take(4) == INNER_CHECKPOINT_MAGIC, "RKCK checkpoint has a bad magic")
+    version = r.u16()
+    check(version in CHECKPOINT_VERSIONS, f"RKCK checkpoint has unknown version {version}")
+    check(r.u16() == 0, "RKCK checkpoint has unknown flags")
+    term, applied_index, current_rev, compacted_rev = r.u64(), r.u64(), r.u64(), r.u64()
+    check(
+        INITIAL_REVISION <= current_rev <= MAX_REVISION and compacted_rev <= current_rev,
+        "RKCK checkpoint revisions are invalid",
+    )
+    count = r.u64()
+    prev_key: bytes | None = None
+    for _ in range(count):
+        key = r.take(r.u32())
+        r.take(r.u32())  # value
+        create_rev, mod_rev, kv_version = r.u64(), r.u64(), r.u64()
+        check(
+            INITIAL_REVISION < create_rev <= mod_rev <= current_rev and 1 <= kv_version <= MAX_KEY_VERSION,
+            "RKCK checkpoint entry revisions are invalid",
+        )
+        check(prev_key is None or prev_key < key, "RKCK checkpoint keys are not strictly ascending")
+        prev_key = key
+    r.finish()
+    return term, applied_index
+
+
+def decode_rkhs_snapshot(data: bytes) -> bytes:
+    """Fully verifies an `RKHS` HA snapshot exactly as `ha::snapshot::decode_snapshot`
+    does and returns the decompressed `RKCK` checkpoint bytes. Fails closed."""
+    r = _Rd(data, "RKHS snapshot")
+    check(r.take(4) == SNAPSHOT_MAGIC, "RKHS snapshot has a bad magic")
+    version = r.u16()
+    check(version == SNAPSHOT_VERSION, f"RKHS snapshot has unknown version {version}")
+    flags = r.u16()
+    check(flags & ~SNAPSHOT_KNOWN_FLAGS == 0, f"RKHS snapshot has unknown flags {flags:#x}")
+    _cluster_id, index, term, _wal_floor = r.u64(), r.u64(), r.u64(), r.u64()
+    if flags & SNAPSHOT_FLAG_MIN_REPLAY:
+        check(r.u64() != 0, "RKHS snapshot min_replay_lsn is 0")
+    if flags & SNAPSHOT_FLAG_LINEAGE:
+        check(r.u64() != 0, "RKHS snapshot lineage_id is 0")
+    raw_len, z_len = r.u64(), r.u64()
+    n_voters, n_learners = r.u32(), r.u32()
+    check(n_voters + n_learners <= MAX_MEMBERS, "RKHS snapshot membership too large")
+    voters = [r.u64() for _ in range(n_voters)]
+    learners = [r.u64() for _ in range(n_learners)]
+    for ids in (voters, learners):
+        check(all(a < b for a, b in zip(ids, ids[1:])), "RKHS snapshot membership not sorted")
+    check(0 not in voters and 0 not in learners, "RKHS snapshot membership has id 0")
+    check(not set(voters) & set(learners), "RKHS snapshot member is both voter and learner")
+    payload_crc = r.u32()
+    header_len = r.pos
+    header_crc = r.u32()
+    check(crc32c(data[:header_len]) == header_crc, "RKHS snapshot header fails its CRC32C")
+    payload = r.take(z_len)
+    r.finish()
+    check(crc32c(payload) == payload_crc, "RKHS snapshot payload fails its CRC32C")
+    check(raw_len <= MAX_SNAPSHOT_RAW_BYTES, f"RKHS snapshot raw_len {raw_len} exceeds the cap")
+    raw = zstd_decompress(payload, exact=True)
+    check(len(raw) == raw_len, f"RKHS snapshot raw length {len(raw)} != header raw_len {raw_len}")
+    ck_term, ck_index = decode_rkck_checkpoint(raw)
+    check(
+        (ck_index, ck_term) == (index, term),
+        "RKHS snapshot header differs from its checkpoint",
+    )
+    return raw
+
+
+def encode_rkck_checkpoint(term: int, applied_index: int, entries: list[tuple[bytes, bytes]]) -> bytes:
+    """Self-test helper: a genuine `RKCK` checkpoint (`encode_checkpoint`) of
+    `entries` (ascending keys), each at its own revision above `INITIAL_REVISION`."""
+    current_rev = INITIAL_REVISION + len(entries)
+    out = bytearray(INNER_CHECKPOINT_MAGIC)
+    out += (2).to_bytes(2, "little") + (0).to_bytes(2, "little")
+    for v in (term, applied_index, current_rev, 0, len(entries)):
+        out += v.to_bytes(8, "little")
+    for i, (key, value) in enumerate(entries, start=1):
+        out += len(key).to_bytes(4, "little") + key + len(value).to_bytes(4, "little") + value
+        for v in (INITIAL_REVISION + i, INITIAL_REVISION + i, 1):
+            out += v.to_bytes(8, "little")
+    return bytes(out) + crc32c(bytes(out)).to_bytes(4, "little")
+
+
+def encode_rkhs_snapshot(
+    raw: bytes,
+    index: int,
+    term: int,
+    *,
+    version: int = SNAPSHOT_VERSION,
+    lineage_id: int = 0x5EED,
+    z: bytes | None = None,
+    raw_len: int | None = None,
+) -> bytes:
+    """Self-test helper: a genuine `RKHS` envelope (`ha::snapshot::envelope`)
+    around zstd(`raw`); the keyword overrides forge malformed ones."""
+    z = zstd_compress(raw) if z is None else z
+    flags = SNAPSHOT_FLAG_MIN_REPLAY | (SNAPSHOT_FLAG_LINEAGE if lineage_id else 0)
+    out = bytearray(SNAPSHOT_MAGIC)
+    out += version.to_bytes(2, "little") + flags.to_bytes(2, "little")
+    for v in (0xC1C1, index, term, 3, 1):  # cluster_id, index, term, wal_floor, min_replay_lsn
+        out += v.to_bytes(8, "little")
+    if lineage_id:
+        out += lineage_id.to_bytes(8, "little")
+    out += (len(raw) if raw_len is None else raw_len).to_bytes(8, "little") + len(z).to_bytes(8, "little")
+    out += (3).to_bytes(4, "little") + (0).to_bytes(4, "little")
+    for voter in VOTER_IDS:
+        out += voter.to_bytes(8, "little")
+    out += crc32c(z).to_bytes(4, "little")
+    out += crc32c(bytes(out)).to_bytes(4, "little")
+    return bytes(out) + z
+
+
 def decode_published_checkpoint(path: Path, data: bytes) -> bytes:
     """Decodes a PUBLISHED `checkpoint-<index>.chk` snapshot or fails closed.
 
     Identification is by canonical file name, never by content: a truncated,
     garbage or otherwise unreadable published checkpoint is a gate FAILURE, not
-    a skipped file. HA snapshots are always the zstd-compressed `RKHS` envelope
-    around an `RKCK` checkpoint.
+    a skipped file. HA snapshots are always the `RKHS` envelope around a
+    zstd-compressed `RKCK` checkpoint, verified field-for-field as Raft does
+    (`decode_rkhs_snapshot`): header + payload CRC32C, version, flags, exact
+    lengths, membership, and the inner checkpoint's CRC and structure.
     """
     check(
         data.startswith(SNAPSHOT_MAGIC),
         f"published checkpoint {path} is not an {SNAPSHOT_MAGIC.decode()} HA snapshot ({len(data)} bytes, starts {data[:8]!r})",
     )
     try:
-        payload = decode_checkpoint_payload(data)
+        return decode_rkhs_snapshot(data)
     except GateError as e:
         raise GateError(f"published checkpoint {path} cannot be decoded: {e}") from e
-    check(
-        payload.startswith(INNER_CHECKPOINT_MAGIC),
-        f"published checkpoint {path} decoded to a non-{INNER_CHECKPOINT_MAGIC.decode()} payload",
-    )
-    return payload
 
 
 def envelope_near_key(blob: bytes, key: bytes) -> bool:
@@ -978,6 +1146,63 @@ def _wait_child_ready(proc: subprocess.Popen[bytes], marker: Path) -> None:
     check(marker.exists(), "self-test child never installed its SIGTERM handler")
 
 
+def self_test_rkhs_decoder(tmp: Path, envelope_record: bytes, expect_fail: Any) -> None:
+    """Astra R3 P1 (Rule 5): the gate's `RKHS` decoder accepts exactly what Raft's
+    `ha::snapshot::decode_snapshot` accepts."""
+    key = SECRET_STORAGE_KEY
+    value = KMS_ENVELOPE_PREFIX + b"local-kms:" + os.urandom(48)
+    rkck = encode_rkck_checkpoint(5, 42, [(b"/registry/configmaps/default/a", b"x"), (key, value)])
+    z = zstd_compress(rkck)
+    genuine = encode_rkhs_snapshot(rkck, 42, 5, z=z)
+    check(decode_rkhs_snapshot(genuine) == rkck, "genuine RKHS snapshot must decode to its RKCK checkpoint")
+    hdr_end = len(genuine) - len(z)
+
+    def reseal(blob: bytes, at: int, new: bytes) -> bytes:
+        # Overwrites header bytes and re-computes the header CRC32C (so only the
+        # targeted check can reject the result).
+        body = bytearray(blob[: hdr_end - 4])
+        body[at : at + len(new)] = new
+        return bytes(body) + crc32c(bytes(body)).to_bytes(4, "little") + blob[hdr_end:]
+
+    def flip(blob: bytes, at: int) -> bytes:
+        return blob[:at] + bytes([blob[at] ^ 0x01]) + blob[at + 1 :]
+
+    check(reseal(genuine, 0, b"") == genuine, "reseal helper must round-trip")
+    forged = {
+        # Astra's exact case: `RKHS` followed by a zstd frame holding only `RKCK`.
+        "astra-rkhs-plus-zstd-rkck": SNAPSHOT_MAGIC + zstd_compress(INNER_CHECKPOINT_MAGIC),
+        "header-crc-damaged": flip(genuine, hdr_end - 1),
+        "header-field-damaged": flip(genuine, 12),
+        "payload-crc-damaged": reseal(genuine, hdr_end - 8, (crc32c(z) ^ 1).to_bytes(4, "little")),
+        "payload-byte-damaged": flip(genuine, len(genuine) - 1),
+        "wrong-version": encode_rkhs_snapshot(rkck, 42, 5, version=2),
+        "unknown-flag": reseal(genuine, 6, (0x10 | SNAPSHOT_FLAG_MIN_REPLAY | SNAPSHOT_FLAG_LINEAGE).to_bytes(2, "little")),
+        "wrong-raw-len": encode_rkhs_snapshot(rkck, 42, 5, raw_len=len(rkck) + 1),
+        "payload-truncated": genuine[:-1],
+        "trailing-bytes": genuine + b"\x00",
+        "zstd-trailing-garbage": encode_rkhs_snapshot(rkck, 42, 5, z=zstd_compress(rkck) + b"junk"),
+        "truncated-inner-rkck": encode_rkhs_snapshot(rkck[:-9], 42, 5),
+        "inner-rkck-crc-damaged": encode_rkhs_snapshot(flip(rkck, 20), 42, 5),
+        "inner-rkck-only-magic": encode_rkhs_snapshot(INNER_CHECKPOINT_MAGIC, 42, 5),
+        "header-index-mismatch": encode_rkhs_snapshot(rkck, 43, 5),
+        "header-term-mismatch": encode_rkhs_snapshot(rkck, 42, 6),
+    }
+    for label, blob in forged.items():
+        try:
+            decode_rkhs_snapshot(blob)
+        except GateError:
+            pass
+        else:
+            raise GateError(f"forged RKHS snapshot unexpectedly decoded: {label}")
+    for label in ("astra-rkhs-plus-zstd-rkck", "header-crc-damaged", "payload-crc-damaged", "truncated-inner-rkck"):
+        bad = tmp / f"forged-{label}"
+        (bad / "wal").mkdir(parents=True)
+        (bad / "checkpoints").mkdir()
+        (bad / "wal" / "seg-0").write_bytes(envelope_record)
+        (bad / "checkpoints" / f"{CHECKPOINT_NAME_PREFIX}{7:020}{CHECKPOINT_SUFFIX}").write_bytes(forged[label])
+        expect_fail(bad, f"forged published checkpoint ({label})")
+
+
 def self_test_store_inspection(tmp: Path) -> None:
     sentinel = b"rk-self-test-sentinel-123"
     sentinels = [sentinel, base64.b64encode(sentinel)]
@@ -990,10 +1215,9 @@ def self_test_store_inspection(tmp: Path) -> None:
             return
         raise GateError(f"store inspection unexpectedly PASSED: {why}")
 
-    def checkpoint(payload: bytes) -> bytes:
-        # `RKHS` envelope: magic + version/flags + header words + zstd(`RKCK` ...).
-        header = SNAPSHOT_MAGIC + b"\x01\x00\x04\x00" + os.urandom(48)
-        return header + zstd_compress(INNER_CHECKPOINT_MAGIC + b"\x01\x00" + payload)
+    def checkpoint(value: bytes) -> bytes:
+        # Genuine `RKHS` envelope around zstd(`RKCK` holding `key` -> `value`).
+        return encode_rkhs_snapshot(encode_rkck_checkpoint(5, 42, [(key, value)]), 42, 5)
 
     def sidecar() -> bytes:
         body = HARD_STATE_MAGIC + os.urandom(40)
@@ -1002,7 +1226,8 @@ def self_test_store_inspection(tmp: Path) -> None:
     def published(index: int) -> str:
         return f"{CHECKPOINT_NAME_PREFIX}{index:020}{CHECKPOINT_SUFFIX}"
 
-    envelope_record = b"\x0a" + key + b"\x12\x40" + KMS_ENVELOPE_PREFIX + b"local-kms:" + os.urandom(48)
+    envelope_value = KMS_ENVELOPE_PREFIX + b"local-kms:" + os.urandom(48)
+    envelope_record = b"\x0a" + key + b"\x12\x40" + envelope_value
 
     # (a) Missing store dir / missing or empty WAL -> FAIL.
     expect_fail(tmp / "absent", "missing store dir")
@@ -1016,7 +1241,7 @@ def self_test_store_inspection(tmp: Path) -> None:
     (leaky / "wal").mkdir(parents=True)
     (leaky / "checkpoints").mkdir()
     (leaky / "wal" / "seg-0").write_bytes(envelope_record)
-    leaky_ckpt = checkpoint(b"\x0a" + key + b"\x12\x20" + sentinel + b"-plaintext-secret")
+    leaky_ckpt = checkpoint(sentinel + b"-plaintext-secret")
     check(sentinel not in leaky_ckpt, "self-test fixture must hide the sentinel behind zstd")
     (leaky / "checkpoints" / published(1)).write_bytes(leaky_ckpt)
     expect_fail(leaky, "compressed checkpoint with plaintext sentinel")
@@ -1099,12 +1324,14 @@ def self_test_store_inspection(tmp: Path) -> None:
         (side_bad / "checkpoints" / published(HARD_STATE_INDEX)).write_bytes(blob)
         expect_fail(side_bad, f"corrupt hard-state sidecar ({label})")
 
+    self_test_rkhs_decoder(tmp, envelope_record, expect_fail)
+
     # (c) zstd-compressed checkpoint holding ONLY the KMS envelope -> PASS.
     good = tmp / "good"
     (good / "wal").mkdir(parents=True)
     (good / "checkpoints").mkdir()
     (good / "wal" / "seg-0").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
-    (good / "checkpoints" / published(1)).write_bytes(checkpoint(envelope_record))
+    (good / "checkpoints" / published(1)).write_bytes(checkpoint(envelope_value))
     (good / "checkpoints" / published(HARD_STATE_INDEX)).write_bytes(sidecar())
     (good / "checkpoints" / "checkpoint-00000000000000000002.tmp").write_bytes(b"RK")
     summary = inspect_encrypted_store(good, sentinels, key)

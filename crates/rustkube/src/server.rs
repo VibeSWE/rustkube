@@ -167,6 +167,18 @@ mod tests {
             server_args(&os(&["--single-node", "--spawn-runtime"])),
             os(&["server", "--single-node", "--spawn-runtime"])
         );
+        // `rustkube server ... --reseal-encryption-marker` (KMS key rotation)
+        // reaches the server binary unchanged.
+        let reseal = os(&[
+            "server",
+            "--ha-cluster",
+            "--disable-agent",
+            "--kms-config",
+            "/etc/rk/kms.json",
+            "--reseal-encryption-marker",
+        ]);
+        assert!(is_server_invocation(&reseal));
+        assert_eq!(server_args(&reseal), reseal);
     }
 
     #[test]

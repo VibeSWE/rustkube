@@ -403,9 +403,11 @@ async fn kms_encrypts_secrets_at_rest_in_raft_store_and_wal() {
 }
 
 struct HaCluster {
-    _root: TempDir,
+    root: TempDir,
     pki_dir: PathBuf,
     kms_key: PathBuf,
+    /// The `--kms-*` flags every voter is started with.
+    kms_args: Vec<std::ffi::OsString>,
     raft_addrs: BTreeMap<u64, SocketAddr>,
     api_addrs: BTreeMap<u64, SocketAddr>,
     data_dirs: BTreeMap<u64, PathBuf>,
@@ -414,6 +416,12 @@ struct HaCluster {
 
 impl HaCluster {
     fn start() -> Self {
+        Self::start_with(|_root, key| vec!["--kms-key-file".into(), key.into()])
+    }
+
+    /// Starts the 3 voters with the `--kms-*` flags `kms(root, default_key)`
+    /// returns.
+    fn start_with(kms: impl FnOnce(&Path, &Path) -> Vec<std::ffi::OsString>) -> Self {
         let root = TempDir::new().unwrap();
         let pki_dir = root.path().join("pki");
         let out = Command::new(BIN)
@@ -428,6 +436,7 @@ impl HaCluster {
             String::from_utf8_lossy(&out.stderr)
         );
         let kms_key = write_kms_key(root.path(), "cluster-kms.key", [0xC3u8; 32]);
+        let kms_args = kms(root.path(), &kms_key);
 
         let mut raft_addrs = BTreeMap::new();
         let mut api_addrs = BTreeMap::new();
@@ -439,9 +448,10 @@ impl HaCluster {
         }
 
         let mut cluster = Self {
-            _root: root,
+            root,
             pki_dir,
             kms_key,
+            kms_args,
             raft_addrs,
             api_addrs,
             data_dirs,
@@ -457,50 +467,78 @@ impl HaCluster {
     /// Spawns voter `id` with the cluster's fixed flags, addresses and dirs
     /// (a restart reuses the same `--data-dir`).
     fn spawn_voter(&self, id: u64) -> Child {
+        self.voter_command(id, &self.kms_args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Spawns voter `id` with `kms_args` plus `extra` flags, its stdout and
+    /// stderr captured to `<root>/<log>.{out,err}`.
+    fn spawn_voter_logged(
+        &self,
+        id: u64,
+        kms_args: &[std::ffi::OsString],
+        extra: &[&str],
+        log: &str,
+    ) -> Child {
+        let out = std::fs::File::create(self.root.path().join(format!("{log}.out"))).unwrap();
+        let err = std::fs::File::create(self.root.path().join(format!("{log}.err"))).unwrap();
+        self.voter_command(id, kms_args)
+            .args(extra)
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .unwrap()
+    }
+
+    /// Captured `<root>/<log>.<ext>` of [`Self::spawn_voter_logged`].
+    fn log(&self, log: &str, ext: &str) -> String {
+        std::fs::read_to_string(self.root.path().join(format!("{log}.{ext}"))).unwrap_or_default()
+    }
+
+    fn voter_command(&self, id: u64, kms_args: &[std::ffi::OsString]) -> Command {
         let initial_cluster = [1u64, 2, 3]
             .iter()
             .map(|id| format!("{id}={}", self.raft_addrs[id]))
             .collect::<Vec<_>>()
             .join(",");
-        Command::new(BIN)
-            .args([
-                "server",
-                "--ha-cluster",
-                "--disable-agent",
-                "--no-metrics",
-                "--wal-fdatasync",
-                "--wal-segment-mib",
-                "4",
-                "--wal-slots",
-                "4",
-                "--allow-volatile-wal",
-                "--raft-tick-ms",
-                "50",
-                "--leader-elect-lease-duration-ms",
-                "2000",
-                "--leader-elect-renew-deadline-ms",
-                "1500",
-                "--leader-elect-retry-period-ms",
-                "400",
-                "--node-id",
-                &id.to_string(),
-                "--node-name",
-                &format!("cp-{id}"),
-                "--initial-cluster",
-                &initial_cluster,
-                "--bind-addr",
-                &self.api_addrs[&id].to_string(),
-            ])
-            .arg("--data-dir")
-            .arg(&self.data_dirs[&id])
-            .arg("--pki-dir")
-            .arg(&self.pki_dir)
-            .arg("--kms-key-file")
-            .arg(&self.kms_key)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
+        let mut cmd = Command::new(BIN);
+        cmd.args([
+            "server",
+            "--ha-cluster",
+            "--disable-agent",
+            "--no-metrics",
+            "--wal-fdatasync",
+            "--wal-segment-mib",
+            "4",
+            "--wal-slots",
+            "4",
+            "--allow-volatile-wal",
+            "--raft-tick-ms",
+            "50",
+            "--leader-elect-lease-duration-ms",
+            "2000",
+            "--leader-elect-renew-deadline-ms",
+            "1500",
+            "--leader-elect-retry-period-ms",
+            "400",
+            "--node-id",
+            &id.to_string(),
+            "--node-name",
+            &format!("cp-{id}"),
+            "--initial-cluster",
+            &initial_cluster,
+            "--bind-addr",
+            &self.api_addrs[&id].to_string(),
+        ])
+        .arg("--data-dir")
+        .arg(&self.data_dirs[&id])
+        .arg("--pki-dir")
+        .arg(&self.pki_dir)
+        .args(kms_args);
+        cmd
     }
 
     /// SIGKILLs every voter, then restarts all of them on their existing stores.
@@ -1186,4 +1224,216 @@ async fn ha_steady_restart_strips_retired_node_subject_before_readiness() {
         let crb: Value = serde_json::from_str(&body).unwrap();
         assert!(node_user_subjects(&crb).is_empty(), "voter {id}: {crb}");
     }
+}
+
+/// Polls `child` until it exits or `within` passes.
+async fn wait_exit(child: &mut Child, within: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            return Some(st);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Writes a `--kms-config` local keyring: `primary` writes, `previous` are
+/// decrypt-only.
+fn kms_keyring_config(
+    root: &Path,
+    name: &str,
+    primary: (&str, &Path),
+    previous: &[(&str, &Path)],
+) -> PathBuf {
+    let prev: Vec<Value> = previous
+        .iter()
+        .map(|(id, file)| json!({ "keyId": id, "keyFile": file }))
+        .collect();
+    let cfg = json!({
+        "provider": "local",
+        "keyId": primary.0,
+        "keyFile": primary.1,
+        "previousKeys": prev,
+    });
+    let path = root.join(name);
+    std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    path
+}
+
+/// Astra R3 P1 (Rule 4): a KMS write-key rotation is completed with the
+/// SHIPPED binary. Boot a 3-voter cluster with key A -> restart every voter on
+/// a keyring writing with B (still decrypting A): normal start fails closed
+/// and names `--reseal-encryption-marker` -> run every voter once with
+/// `--reseal-encryption-marker` (exit 0, no serving) -> normal start with
+/// primary B succeeds and the Secret written under A is still served -> a
+/// voter still WRITING with key A is now rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn ha_kms_rotation_reseals_canary_via_shipped_reseal_flag() {
+    let mut cluster = HaCluster::start_with(|root, _| {
+        let key_a = write_kms_key(root, "key-a.key", [0xA1u8; 32]);
+        let cfg = kms_keyring_config(root, "kms-a.json", ("key-a", &key_a), &[]);
+        vec!["--kms-config".into(), cfg.into()]
+    });
+    let root = cluster.root.path().to_path_buf();
+    let key_a = root.join("key-a.key");
+    let key_b = write_kms_key(&root, "key-b.key", [0xB2u8; 32]);
+    let rotated = kms_keyring_config(&root, "kms-b.json", ("key-b", &key_b), &[("key-a", &key_a)]);
+    let stale = kms_keyring_config(
+        &root,
+        "kms-a-stale.json",
+        ("key-a", &key_a),
+        &[("key-b", &key_b)],
+    );
+    let rotated_args: Vec<std::ffi::OsString> = vec!["--kms-config".into(), rotated.into()];
+    let stale_args: Vec<std::ffi::OsString> = vec!["--kms-config".into(), stale.into()];
+
+    // 1. Key-A cluster up; a Secret sealed under key A.
+    let kc_deadline = Instant::now() + Duration::from_secs(15);
+    while !cluster.data_dirs[&1].join("admin.kubeconfig").exists() {
+        assert!(
+            Instant::now() < kc_deadline,
+            "node-1 admin.kubeconfig not written"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kc = cluster.load_admin_kubeconfig(1);
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let leader = Box::pin(wait_ha_ready(&cluster, &kc, |_| async {})).await;
+    let secret = serde_json::to_vec(&json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": { "name": "rotated-secret", "namespace": "default" },
+        "type": "Opaque",
+        "stringData": { "pw": "sealed-under-key-a" }
+    }))
+    .unwrap();
+    let (code, _, body) = https_call(
+        cluster.api_addrs[&leader],
+        "POST",
+        "/api/v1/namespaces/default/secrets",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(&secret),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "create Secret under key A: {body}");
+
+    // 2. Rotate every voter's keyring to write with key B: a normal start
+    //    fails closed (stale canary) and names the shipped re-seal flag.
+    for id in [1u64, 2, 3] {
+        cluster.kill_node(id);
+    }
+    let mut starts: BTreeMap<u64, Child> = [1u64, 2, 3]
+        .into_iter()
+        .map(|id| {
+            (
+                id,
+                cluster.spawn_voter_logged(id, &rotated_args, &[], &format!("rotated-{id}")),
+            )
+        })
+        .collect();
+    let mut failed = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while failed.is_empty() && Instant::now() < deadline {
+        for (id, child) in &mut starts {
+            if let Some(st) = child.try_wait().unwrap() {
+                assert!(!st.success(), "voter {id} started on a stale KMS canary");
+                failed.push(*id);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!failed.is_empty(), "no rotated voter failed closed");
+    for (_, mut child) in starts {
+        child.kill().ok();
+        child.wait().ok();
+    }
+    for id in &failed {
+        let err = cluster.log(&format!("rotated-{id}"), "err");
+        assert!(
+            err.contains("--reseal-encryption-marker"),
+            "voter {id}: {err}"
+        );
+        assert!(err.contains("ACTIVE WRITE"), "voter {id}: {err}");
+    }
+
+    // 3. Re-seal: every voter runs ONCE with `--reseal-encryption-marker`;
+    //    all exit 0 without serving, and the Raft leader re-sealed the canary.
+    let mut reseals: BTreeMap<u64, Child> = [1u64, 2, 3]
+        .into_iter()
+        .map(|id| {
+            let child = cluster.spawn_voter_logged(
+                id,
+                &rotated_args,
+                &["--reseal-encryption-marker"],
+                &format!("reseal-{id}"),
+            );
+            (id, child)
+        })
+        .collect();
+    let mut resealed = 0;
+    for (id, child) in &mut reseals {
+        let st = wait_exit(child, Duration::from_secs(150)).await;
+        let (out, err) = (
+            cluster.log(&format!("reseal-{id}"), "out"),
+            cluster.log(&format!("reseal-{id}"), "err"),
+        );
+        assert!(
+            st.is_some_and(|s| s.success()),
+            "reseal voter {id}: {st:?}\n{out}\n{err}"
+        );
+        assert!(
+            out.contains("reseal-encryption-marker: RESEALED")
+                || out.contains("reseal-encryption-marker: VERIFIED"),
+            "{out}"
+        );
+        resealed += usize::from(out.contains("RESEALED"));
+        assert!(!out.contains(" listening"), "reseal never serves: {out}");
+    }
+    // Only the Raft leader writes (an uncertain swap is confirmed as VERIFIED
+    // on retry); step 4 proves the canary moved to key B.
+    assert!(resealed <= 1, "only the Raft leader re-seals ({resealed})");
+
+    // 4. Normal start with primary B: the cluster converges and still serves
+    //    the Secret sealed under key A (decrypted through the keyring).
+    cluster.kms_args.clone_from(&rotated_args);
+    cluster.restart_all();
+    let leader = Box::pin(wait_ha_ready(&cluster, &kc, |_| async {})).await;
+    let (code, _, body) = https_call(
+        cluster.api_addrs[&leader],
+        "GET",
+        "/api/v1/namespaces/default/secrets/rotated-secret",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "Secret sealed under key A after rotation: {body}"
+    );
+
+    // 5. A voter still WRITING with key A (keyring A+B) is now the stale one.
+    let laggard = [1u64, 2, 3].into_iter().find(|&id| id != leader).unwrap();
+    cluster.kill_node(laggard);
+    let mut child = cluster.spawn_voter_logged(laggard, &stale_args, &[], "stale");
+    let st = wait_exit(&mut child, Duration::from_secs(60)).await;
+    if st.is_none() {
+        child.kill().ok();
+        child.wait().ok();
+    }
+    let err = cluster.log("stale", "err");
+    assert!(
+        st.is_some_and(|s| !s.success()),
+        "a key-A writer must be rejected: {st:?}\n{err}"
+    );
+    assert!(err.contains("ACTIVE WRITE"), "{err}");
 }

@@ -55,6 +55,11 @@ pub enum KmsConfig {
         provider_name: String,
         /// KEK `key_id` reported by `LocalKms::status`.
         key_id: String,
+        /// Decrypt-only previous KEKs `(key_id, 0600 key file)` kept in the
+        /// keyring during a KEK rotation (`--kms-config` `previousKeys`):
+        /// Secrets and the cluster canary sealed under them stay readable
+        /// while new writes use `key_id`.
+        previous_keys: Vec<(String, PathBuf)>,
     },
     /// External upstream Kubernetes KMS v2 gRPC plugin over a Unix domain socket.
     #[cfg(unix)]
@@ -76,6 +81,7 @@ impl KmsConfig {
             path: path.into(),
             provider_name: DEFAULT_LOCAL_KMS_PROVIDER.to_owned(),
             key_id: DEFAULT_LOCAL_KMS_KEY_ID.to_owned(),
+            previous_keys: Vec::new(),
         }
     }
 
@@ -100,6 +106,7 @@ impl KmsConfig {
                 path,
                 provider_name,
                 key_id,
+                previous_keys,
             } => {
                 if path.as_os_str().is_empty() {
                     return Err(err_config("--kms-key-file path must not be empty"));
@@ -107,6 +114,20 @@ impl KmsConfig {
                 validate_provider_name(provider_name)?;
                 if key_id.is_empty() || key_id.len() > 1024 {
                     return Err(err_config("--kms-key-id must be 1..=1024 bytes"));
+                }
+                let mut ids = vec![key_id.as_str()];
+                for (id, file) in previous_keys {
+                    if id.is_empty() || id.len() > 1024 || file.as_os_str().is_empty() {
+                        return Err(err_config(
+                            "--kms-config previousKeys entries need a 1..=1024 byte keyId and a keyFile",
+                        ));
+                    }
+                    if ids.contains(&id.as_str()) {
+                        return Err(err_config(format!(
+                            "--kms-config key id {id:?} appears more than once"
+                        )));
+                    }
+                    ids.push(id.as_str());
                 }
             }
             #[cfg(unix)]
@@ -146,6 +167,8 @@ fn validate_provider_name(name: &str) -> Result<(), ServerError> {
 ///
 /// Supported JSON shapes:
 /// - `{"provider": "local", "keyFile": "/path/to/kms.key", "name": "local-kms", "keyId": "key-1"}`
+///   (optionally `"previousKeys": [{"keyFile": "old.key", "keyId": "key-0"}]`:
+///   decrypt-only KEKs kept in the keyring while rotating to `keyId`)
 /// - `{"provider": "kmsv2", "endpoint": "unix:///run/kms.sock", "name": "kmsv2", "timeoutSecs": 3}`
 ///
 /// # Errors
@@ -183,10 +206,34 @@ pub fn parse_kms_config_file(path: &Path) -> Result<KmsConfig, ServerError> {
                 .unwrap_or(DEFAULT_LOCAL_KMS_KEY_ID)
                 .to_owned();
             let key_path = resolve_relative_to(path, Path::new(key_file));
+            let mut previous_keys = Vec::new();
+            if let Some(prev) = obj.get("previousKeys").or_else(|| obj.get("previous_keys")) {
+                let prev = prev
+                    .as_array()
+                    .ok_or_else(|| err_config("--kms-config `previousKeys` must be an array"))?;
+                for entry in prev {
+                    let field = |k: &str, alt: &str| {
+                        entry
+                            .get(k)
+                            .or_else(|| entry.get(alt))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    };
+                    let (Some(id), Some(file)) =
+                        (field("keyId", "key_id"), field("keyFile", "key_file"))
+                    else {
+                        return Err(err_config(
+                            "--kms-config `previousKeys` entries require `keyId` and `keyFile` strings",
+                        ));
+                    };
+                    previous_keys.push((id, resolve_relative_to(path, Path::new(&file))));
+                }
+            }
             let cfg = KmsConfig::KeyFile {
                 path: key_path,
                 provider_name,
                 key_id,
+                previous_keys,
             };
             cfg.validate()?;
             Ok(cfg)
@@ -345,11 +392,18 @@ pub fn build_encryption_config(kms: &KmsConfig) -> Result<EncryptionConfig, Serv
                 path,
                 provider_name,
                 key_id,
+                previous_keys,
             } => {
                 let raw = read_regular_file(path, MAX_KEY_FILE_BYTES, true, "--kms-key-file")?;
                 let key = decode_secret_key(&raw)?;
                 let local = LocalKms::new(key_id.clone(), key, AeadAlgorithm::Aes256Gcm)
                     .map_err(|e| err_storage(format!("init LocalKms: {e}")))?;
+                for (id, file) in previous_keys {
+                    let raw = read_regular_file(file, MAX_KEY_FILE_BYTES, true, "previousKeys")?;
+                    local
+                        .add_key(id.clone(), decode_secret_key(&raw)?)
+                        .map_err(|e| err_config(format!("add previous KMS key {id:?}: {e}")))?;
+                }
                 (
                     provider_name.as_str(),
                     Arc::new(local),
@@ -510,7 +564,7 @@ fn verify_canary_envelope(envelope: &[u8], enc: &EncryptionConfig) -> Result<(),
     }
     if decrypted.stale {
         return Err(err_config(
-            "Secrets encryption drift: this voter's KMS ACTIVE WRITE key differs from the durable cluster KMS canary's key (stale canary: the plugin can read the cluster key but writes with another); refusing to admit the voter (as leader it would commit Secrets that peers on the cluster key cannot read; re-seal the canary with an explicit, coordinated key rotation first)",
+            "Secrets encryption drift: this voter's KMS ACTIVE WRITE key differs from the durable cluster KMS canary's key (stale canary: the plugin can read the cluster key but writes with another); refusing to admit the voter (as leader it would commit Secrets that peers on the cluster key cannot read). If this is an intentional KMS key rotation, stop every voter and re-run each one ONCE with its same flags plus `--reseal-encryption-marker` (`rustkube-server-single server ... --reseal-encryption-marker`) to re-seal the cluster canary under the new write key, then restart normally",
         ));
     }
     Ok(())
@@ -624,6 +678,19 @@ fn audit_existing_secret(
     Ok(())
 }
 
+/// Bound on EACH individual store call of the encryption-marker admission
+/// (`read_index`, marker read, ONE Secret audit page, the marker CAS). Never
+/// applied to the whole multi-page audit: a large healthy store whose pages
+/// take longer IN AGGREGATE still makes forward progress page by page.
+pub(crate) const MARKER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Attempts of ONE audit page (same cursor, same snapshot revision) before the
+/// audit attempt is abandoned as transient.
+const SECRETS_SCAN_PAGE_ATTEMPTS: u32 = 4;
+
+/// Pause between attempts of one audit page.
+const SECRETS_SCAN_PAGE_RETRY: Duration = Duration::from_millis(200);
+
 /// Pre-marker upgrade audit: scans EVERY persisted `/registry/secrets/` value
 /// on the RAW store at one snapshot revision and verifies that the marker this
 /// voter would stamp from its startup flags agrees with the data already at
@@ -635,10 +702,33 @@ fn audit_existing_secret(
 /// [`crate::ErrorKind::Config`] (fail closed) on an encrypted Secret without
 /// KMS, a plaintext Secret with KMS, or an encrypted Secret this voter's KMS
 /// cannot decrypt or would not write (stale key).
+#[cfg(test)]
 pub(crate) async fn audit_existing_secrets(
     store: &ServerStore,
     encryption: Option<&EncryptionConfig>,
 ) -> Result<Option<(ExistingSecrets, Revision)>, ServerError> {
+    let prefix = rk_crypto_kms::DEFAULT_SECRETS_PREFIX.as_bytes();
+    audit_secret_pages(encryption, MARKER_RPC_TIMEOUT, |start, at| async move {
+        Box::pin(store.raw_list_page(prefix, start.as_deref(), SECRETS_SCAN_PAGE, at)).await
+    })
+    .await
+}
+
+/// [`audit_existing_secrets`] over an arbitrary page source `list(start_after,
+/// at)`. `rpc_timeout` bounds EACH page read; a page that times out or fails
+/// transiently is retried IN PLACE (same cursor, same snapshot revision) up to
+/// [`SECRETS_SCAN_PAGE_ATTEMPTS`] times, so the scan's progress survives slow
+/// pages. Only a compacted snapshot revision or a persistently failing page
+/// abandons the attempt (`Ok(None)`).
+pub(crate) async fn audit_secret_pages<F, Fut>(
+    encryption: Option<&EncryptionConfig>,
+    rpc_timeout: Duration,
+    list: F,
+) -> Result<Option<(ExistingSecrets, Revision)>, ServerError>
+where
+    F: Fn(Option<bytes::Bytes>, Option<Revision>) -> Fut,
+    Fut: Future<Output = Result<ListPage, StoreError>>,
+{
     if let Some(enc) = encryption {
         enc.refresh_status().map_err(|e| {
             err_config(format!(
@@ -646,16 +736,26 @@ pub(crate) async fn audit_existing_secrets(
             ))
         })?;
     }
-    let prefix = rk_crypto_kms::DEFAULT_SECRETS_PREFIX.as_bytes();
     let mut seen = ExistingSecrets::default();
     let mut start_after: Option<bytes::Bytes> = None;
     let mut at: Option<Revision> = None;
     loop {
-        let Ok(page) =
-            Box::pin(store.raw_list_page(prefix, start_after.as_deref(), SECRETS_SCAN_PAGE, at))
-                .await
-        else {
-            return Ok(None);
+        let mut attempt = 0;
+        let page = loop {
+            attempt += 1;
+            let res =
+                tokio::time::timeout(rpc_timeout, Box::pin(list(start_after.clone(), at))).await;
+            // A compacted snapshot revision restarts the scan; any other
+            // failure / timeout retries THIS page (same cursor, same revision).
+            let compacted = match res {
+                Ok(Ok(page)) => break page,
+                Ok(Err(StoreError::Compacted { .. })) => true,
+                Ok(Err(_)) | Err(_) => false,
+            };
+            if compacted || attempt >= SECRETS_SCAN_PAGE_ATTEMPTS {
+                return Ok(None);
+            }
+            tokio::time::sleep(SECRETS_SCAN_PAGE_RETRY).await;
         };
         at = Some(page.rev);
         for entry in &page.entries {
@@ -676,12 +776,17 @@ pub(crate) enum EncryptionMarkerCheck {
     /// Not yet decidable (no quorum / not leader while absent / transient
     /// storage error): retry.
     Pending,
+    /// The full pre-marker audit completed, but the head-fenced marker create
+    /// lost to a concurrent write (or its outcome is uncertain): retry, which
+    /// re-reads the marker and re-audits if it is still absent.
+    Raced,
 }
 
 /// Reads (linearizably) and verifies [`KEY_SECRETS_ENCRYPTION_MARKER`] on the
 /// RAW replicated store; when absent and `may_create` (this voter is the Raft
 /// leader), creates it from this voter's configuration via compare-and-create
-/// and verifies the winner on a concurrent-create conflict.
+/// and verifies the winner on a concurrent-create conflict. Every store call
+/// is bounded by [`MARKER_RPC_TIMEOUT`] individually.
 ///
 /// # Errors
 /// [`ServerError`] (fatal, fail closed) when the durable marker does not match.
@@ -689,11 +794,40 @@ pub(crate) async fn check_or_init_encryption_marker(
     store: &ServerStore,
     may_create: bool,
 ) -> Result<EncryptionMarkerCheck, ServerError> {
+    let prefix = rk_crypto_kms::DEFAULT_SECRETS_PREFIX.as_bytes();
+    check_or_init_encryption_marker_with(
+        store,
+        may_create,
+        MARKER_RPC_TIMEOUT,
+        |start, at| async move {
+            Box::pin(store.raw_list_page(prefix, start.as_deref(), SECRETS_SCAN_PAGE, at)).await
+        },
+    )
+    .await
+}
+
+/// [`check_or_init_encryption_marker`] with an explicit per-call timeout and
+/// Secret page source (`list`, see [`audit_secret_pages`]).
+pub(crate) async fn check_or_init_encryption_marker_with<F, Fut>(
+    store: &ServerStore,
+    may_create: bool,
+    rpc_timeout: Duration,
+    list: F,
+) -> Result<EncryptionMarkerCheck, ServerError>
+where
+    F: Fn(Option<bytes::Bytes>, Option<Revision>) -> Fut,
+    Fut: Future<Output = Result<ListPage, StoreError>>,
+{
     let enc = store.encryption_config();
-    let Ok(_rev) = store.read_index().await else {
+    let Ok(Ok(_rev)) = tokio::time::timeout(rpc_timeout, store.read_index()).await else {
         return Ok(EncryptionMarkerCheck::Pending);
     };
-    let Ok((entry, _)) = store.raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None).await else {
+    let Ok(Ok((entry, _))) = tokio::time::timeout(
+        rpc_timeout,
+        Box::pin(store.raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)),
+    )
+    .await
+    else {
         return Ok(EncryptionMarkerCheck::Pending);
     };
     if let Some(entry) = entry {
@@ -706,9 +840,10 @@ pub(crate) async fn check_or_init_encryption_marker(
     // An absent marker on a POPULATED store is an R1 store being upgraded: the
     // marker must describe the Secrets already at rest, never just this voter's
     // startup flags (an encrypted cluster restarted without KMS would otherwise
-    // stamp `plaintext` and start committing plaintext Secrets).
+    // stamp `plaintext` and start committing plaintext Secrets). Each page is
+    // individually bounded; the whole scan is not.
     let Some((existing, scan_rev)) =
-        Box::pin(audit_existing_secrets(store, enc.as_deref())).await?
+        Box::pin(audit_secret_pages(enc.as_deref(), rpc_timeout, list)).await?
     else {
         return Ok(EncryptionMarkerCheck::Pending);
     };
@@ -731,11 +866,12 @@ pub(crate) async fn check_or_init_encryption_marker(
             .with_expect(rk_store_api::ExpectRev::Absent),
     ])
     .with_expect_head(scan_rev);
-    match Box::pin(store.raw_batch_txn(req)).await {
-        Ok(_) => Ok(EncryptionMarkerCheck::Verified),
-        // Lost the race (marker created by a peer, or the head moved): the next
-        // attempt reads and verifies the winner / re-audits.
-        Err(_) => Ok(EncryptionMarkerCheck::Pending),
+    match tokio::time::timeout(rpc_timeout, Box::pin(store.raw_batch_txn(req))).await {
+        Ok(Ok(_)) => Ok(EncryptionMarkerCheck::Verified),
+        // Lost the race (marker created by a peer, or the head moved) or an
+        // uncertain outcome: the next attempt reads and verifies the winner /
+        // re-audits.
+        Ok(Err(_)) | Err(_) => Ok(EncryptionMarkerCheck::Raced),
     }
 }
 
@@ -1414,6 +1550,7 @@ mod tests {
                 path: dir.path().join("kek.hex"),
                 provider_name: "my-kms".to_owned(),
                 key_id: "k2".to_owned(),
+                previous_keys: Vec::new(),
             }
         );
     }
@@ -1773,6 +1910,87 @@ mod tests {
         );
         assert_eq!(
             check_or_init_encryption_marker(&fresh, true).await.unwrap(),
+            EncryptionMarkerCheck::Verified
+        );
+    }
+
+    /// Astra R3 P1 (Rule 6): the R1 upgrade Secret audit is bounded PER PAGE,
+    /// never in aggregate. A multi-page encrypted-Secret store whose every page
+    /// read (injected latency) fits the per-call timeout, but whose WHOLE scan
+    /// exceeds it, completes the audit and stamps the marker; the same scan
+    /// under an aggregate bound of that size would restart from page 1 forever.
+    #[tokio::test]
+    async fn r1_secret_audit_is_bounded_per_page_not_in_aggregate() {
+        const PAGE: usize = 2;
+        const SECRETS: usize = 9; // 5 pages
+        const PAGE_DELAY: Duration = Duration::from_millis(120);
+        const RPC_TIMEOUT: Duration = Duration::from_millis(400);
+        let dir = tempfile::tempdir().unwrap();
+        let raft = mem_raft();
+        let r1 = ServerStore::single(raft.clone(), Some(kms_with_key(dir.path(), "k.key", 0x5A)));
+        for i in 0..SECRETS {
+            let key = format!("/registry/secrets/default/s-{i:02}");
+            let body = format!(
+                r#"{{"kind":"Secret","apiVersion":"v1","metadata":{{"name":"s-{i:02}"}}}}"#
+            );
+            r1.txn(TxnRequest::create(key.into_bytes(), body.into_bytes()))
+                .await
+                .unwrap();
+        }
+        let upgraded =
+            ServerStore::single(raft.clone(), Some(kms_with_key(dir.path(), "k2.key", 0x5A)));
+        let prefix = rk_crypto_kms::DEFAULT_SECRETS_PREFIX.as_bytes();
+        let pages = std::sync::atomic::AtomicUsize::new(0);
+        let slow = |start: Option<bytes::Bytes>, at: Option<Revision>| {
+            let (store, pages) = (&upgraded, &pages);
+            async move {
+                pages.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(PAGE_DELAY).await;
+                store
+                    .raw_list_page(prefix, start.as_deref(), PAGE, at)
+                    .await
+            }
+        };
+
+        // The scenario is real: the whole scan does NOT fit one RPC timeout.
+        let enc = upgraded.encryption_config();
+        assert!(
+            tokio::time::timeout(
+                RPC_TIMEOUT,
+                audit_secret_pages(enc.as_deref(), RPC_TIMEOUT, &slow),
+            )
+            .await
+            .is_err(),
+            "an aggregate bound must not fit the multi-page scan"
+        );
+        assert!(marker_absent(&upgraded).await);
+
+        // Per-page bounds: the audit completes and the marker is stamped.
+        pages.store(0, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            check_or_init_encryption_marker_with(&upgraded, true, RPC_TIMEOUT, &slow)
+                .await
+                .unwrap(),
+            EncryptionMarkerCheck::Verified
+        );
+        assert!(started.elapsed() > RPC_TIMEOUT, "{:?}", started.elapsed());
+        assert_eq!(
+            pages.load(std::sync::atomic::Ordering::Relaxed),
+            SECRETS.div_ceil(PAGE),
+            "every page read exactly once: no restart from page 1"
+        );
+        let (m, _) = upgraded
+            .raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)
+            .await
+            .unwrap();
+        let marker = m.unwrap().value;
+        assert!(marker.starts_with(ENCRYPTION_MARKER_KMS_PREFIX));
+        verify_encryption_marker(&marker, upgraded.encryption_config().as_deref()).unwrap();
+        assert_eq!(
+            check_or_init_encryption_marker(&upgraded, true)
+                .await
+                .unwrap(),
             EncryptionMarkerCheck::Verified
         );
     }

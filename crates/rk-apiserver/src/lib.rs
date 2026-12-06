@@ -91,7 +91,7 @@ pub use catalog::{
 };
 pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};
-pub use fence::{StorageFence, current_storage_fence, with_storage_fence};
+pub use fence::{FenceLiveness, StorageFence, current_storage_fence, with_storage_fence};
 pub use kind::ApiKind;
 pub use loopback::{LoopbackClient, LoopbackWatch};
 pub use node_proxy::{KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig};

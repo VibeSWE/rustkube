@@ -885,6 +885,10 @@ where
             ];
             if let Some(f) = &lease_fence {
                 ops.push(f.check_op());
+                // Re-checked before EVERY attempt (CRD-race retries too): an
+                // expired / revoked term never proposes, even when the Lease
+                // revision is unchanged.
+                f.ensure_live(r.gr(), name)?;
             }
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
             match self.store.batch_txn(req).await {
@@ -898,6 +902,7 @@ where
                 Err(e) => return Err(ApiError::store(r.gr(), name, &e)),
             }
             if let Some(f) = &lease_fence {
+                f.ensure_live(r.gr(), name)?;
                 if self.fence_lost(f).await? {
                     return Err(crate::fence::fence_conflict(r.gr(), name));
                 }

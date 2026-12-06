@@ -53,7 +53,7 @@ use crate::controllers::{
     RbacSnapshotPublisher, run_default_sa_controller, run_node_controller_with_join,
     run_rbac_syncer_with_source,
 };
-use crate::error::{ServerError, err_cancelled, err_config};
+use crate::error::{ServerError, err_cancelled, err_config, err_storage};
 use crate::lease_fence::LeaseFencedClient;
 use crate::server::{
     ENDPOINTSLICE_WORKERS, kubernetes_service_endpoints_loopback, start_core_controllers,
@@ -70,10 +70,10 @@ const LEASE_NAMESPACE: &str = "kube-system";
 
 const HA_BOOTSTRAP_POLL: Duration = Duration::from_millis(100);
 const HA_BOOTSTRAP_RETRY_MAX: Duration = Duration::from_millis(500);
-/// Upper bound of one encryption-marker attempt (a ReadIndex without quorum, or
-/// the one-time pre-marker `/registry/secrets/` upgrade audit of an R1 store,
-/// which decrypts every existing KMS envelope).
-const HA_MARKER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Consecutive completed pre-marker audits whose head-fenced marker create
+/// lost to a concurrent write before admission fails closed (each one already
+/// scanned every Secret; a store that never stops moving needs an operator).
+const HA_MARKER_MAX_REAUDITS: u32 = 8;
 /// Backoff ceiling of the per-term `default/kubernetes` endpoint reconciler.
 const ENDPOINTS_RETRY_MAX: Duration = Duration::from_secs(2);
 
@@ -92,6 +92,7 @@ pub(crate) async fn admit_encryption_marker(
     shutdown: &mut ShutdownSignal,
 ) -> Result<(), ServerError> {
     let mut backoff = HA_BOOTSTRAP_POLL;
+    let mut reaudits = 0_u32;
     loop {
         if shutdown.is_triggered() {
             return Err(err_cancelled(
@@ -99,20 +100,27 @@ pub(crate) async fn admit_encryption_marker(
             ));
         }
         let is_leader = ha_store.leader_hint() == ha_store.id();
+        // Every store call inside the attempt (each Secret audit page included)
+        // is individually bounded by `MARKER_RPC_TIMEOUT`; the multi-page
+        // audit as a whole is NOT, so a large healthy R1 store always finishes.
         let attempt = tokio::select! {
             () = shutdown.cancelled() => {
                 return Err(err_cancelled(
                     "startup cancelled while verifying the cluster Secrets encryption marker",
                 ));
             }
-            r = tokio::time::timeout(
-                HA_MARKER_ATTEMPT_TIMEOUT,
-                check_or_init_encryption_marker(store, is_leader),
-            ) => r,
+            r = Box::pin(check_or_init_encryption_marker(store, is_leader)) => r?,
         };
-        if let Ok(res) = attempt {
-            if res? == EncryptionMarkerCheck::Verified {
-                return Ok(());
+        match attempt {
+            EncryptionMarkerCheck::Verified => return Ok(()),
+            EncryptionMarkerCheck::Pending => reaudits = 0,
+            EncryptionMarkerCheck::Raced => {
+                reaudits += 1;
+                if reaudits >= HA_MARKER_MAX_REAUDITS {
+                    return Err(err_storage(format!(
+                        "Secrets encryption upgrade: {reaudits} consecutive pre-marker Secret audits completed but every head-fenced marker create lost to a concurrent store write; refusing to start (stop writers to the store, then restart)"
+                    )));
+                }
             }
         }
         tokio::select! {

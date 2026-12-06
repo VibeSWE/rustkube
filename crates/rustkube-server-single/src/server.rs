@@ -1587,7 +1587,7 @@ async fn prepare_pki_and_storage(
     }
 }
 
-fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError> {
+pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError> {
     let store_dir = config.store_dir();
     let wal_tuning = config.wal;
     match config.storage {
@@ -2071,7 +2071,7 @@ where
     AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))
 }
 
-async fn shutdown_store<S>(store: S)
+pub(crate) async fn shutdown_store<S>(store: S)
 where
     S: ControlPlaneStore,
     S::Watch: 'static,

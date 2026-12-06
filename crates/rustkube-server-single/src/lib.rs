@@ -47,6 +47,7 @@ pub mod node_graph;
 pub mod pki;
 #[cfg(target_os = "linux")]
 mod proxy_owner;
+pub mod reseal;
 pub mod server;
 pub mod store;
 

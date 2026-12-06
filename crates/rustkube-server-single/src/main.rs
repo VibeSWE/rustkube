@@ -316,6 +316,45 @@ async fn run_ha_voter(cfg: Box<rustkube_server_single::HaVoterConfig>) -> ExitCo
     ExitCode::SUCCESS
 }
 
+/// `server ... --reseal-encryption-marker`: re-seal the durable cluster KMS
+/// canary under the current KMS write key, then exit WITHOUT serving
+/// (`rustkube_server_single::reseal`).
+async fn run_reseal(cfg: &rustkube_server_single::ServerConfig) -> ExitCode {
+    use rustkube_server_single::reseal::{ResealOutcome, reseal_encryption_marker_offline};
+
+    let ctl = ShutdownController::new();
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let signal_ctl = ctl.clone();
+    let signal_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        wait_for_signal(sigterm).await;
+        #[cfg(not(unix))]
+        wait_for_signal().await;
+        signal_ctl.shutdown();
+    });
+    let res = Box::pin(reseal_encryption_marker_offline(cfg, ctl.signal())).await;
+    signal_task.abort();
+    match res {
+        Ok(ResealOutcome::Resealed) => {
+            write_stdout(
+                "rustkube-server-single reseal-encryption-marker: RESEALED the cluster KMS canary under the current KMS write key; restart every voter normally with this KMS configuration\n",
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(ResealOutcome::Verified) => {
+            write_stdout(
+                "rustkube-server-single reseal-encryption-marker: VERIFIED the cluster KMS canary is sealed under the current KMS write key (nothing left to re-seal); restart every voter normally with this KMS configuration\n",
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            write_stderr(&format!("error: reseal-encryption-marker: {e}\n"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -364,6 +403,10 @@ fn main() -> ExitCode {
                 Err(code) => code,
             }
         }
+        Command::ResealEncryptionMarker(cfg) => match build_runtime(2) {
+            Ok(rt) => rt.block_on(run_reseal(&cfg)),
+            Err(code) => code,
+        },
         Command::RunHaVoter(cfg) => match build_runtime(2) {
             Ok(rt) => rt.block_on(run_ha_voter(cfg)),
             Err(code) => code,

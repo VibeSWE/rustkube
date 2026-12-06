@@ -21,6 +21,14 @@
 //!    with zero mutations and `409 Conflict`, even though the dispatch gate
 //!    passed.
 //!
+//! 3. **Live-term re-check at every store batch.** The fence also carries
+//!    the term's liveness probe (`TermLiveness`): the pipeline re-runs the monotonic
+//!    deadline / revoked check right before EVERY fenced `batch_txn`
+//!    (including CAS and CRD-race retries). A term that merely EXPIRED (no
+//!    other holder wrote the Lease, so its `mod_rev` is unchanged) while the
+//!    mutation sat in admission or a retry loop fails `409 Conflict` with
+//!    nothing proposed.
+//!
 //! A renewal by THIS term between dispatch and commit also moves the Lease
 //! `mod_rev`; the affected mutation then fails with `409` and the controller
 //! retries it under the refreshed token (never a false commit). Reads, lists,
@@ -28,11 +36,12 @@
 
 use core::fmt;
 use core::future::Future;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rk_api_meta::Status;
 use rk_api_meta::status::reason;
-use rk_apiserver::{StorageFence, with_storage_fence};
+use rk_apiserver::{FenceLiveness, StorageFence, with_storage_fence};
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
     DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody, GetOptions, ListOptions,
@@ -50,6 +59,21 @@ pub(crate) struct LeaseFencedClient<C> {
     term: LeaseTerm,
     /// Storage key of the fencing `Lease` object.
     lease_key: Bytes,
+    /// `term`'s liveness probe, shared by every fence this client issues.
+    live: Arc<dyn FenceLiveness>,
+}
+
+/// [`FenceLiveness`] of one [`LeaseTerm`]: its monotonic write gate
+/// ([`LeaseTerm::check_write_gate`], which also revokes an expired term).
+struct TermLiveness(LeaseTerm);
+
+impl FenceLiveness for TermLiveness {
+    fn check_live(&self) -> Result<(), String> {
+        self.0
+            .check_write_gate()
+            .map(drop)
+            .map_err(|e| ToString::to_string(&e))
+    }
 }
 
 impl<C> fmt::Debug for LeaseFencedClient<C> {
@@ -69,10 +93,12 @@ impl<C> LeaseFencedClient<C> {
     pub(crate) fn new(inner: C, term: LeaseTerm, lease_namespace: &str, lease_name: &str) -> Self {
         let lease_key =
             Bytes::from(rk_apiserver::registry::LEASES.key(lease_namespace, lease_name));
+        let live: Arc<dyn FenceLiveness> = Arc::new(TermLiveness(term.clone()));
         Self {
             inner,
             term,
             lease_key,
+            live,
         }
     }
 
@@ -91,7 +117,8 @@ impl<C> LeaseFencedClient<C> {
                 &format!("the term's Lease resourceVersion is not a store revision: {e}"),
             )
         })?;
-        Ok(StorageFence::new(self.lease_key.clone(), Revision(mod_rev)))
+        Ok(StorageFence::new(self.lease_key.clone(), Revision(mod_rev))
+            .with_liveness(Arc::clone(&self.live)))
     }
 }
 
@@ -472,6 +499,8 @@ mod tests {
     }
 
     type PauseSlot = Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>;
+    /// Pauses the next `get` of the given storage key.
+    type GetPauseSlot = Option<(Vec<u8>, oneshot::Sender<()>, oneshot::Receiver<()>)>;
 
     /// [`RaftStore`] whose NEXT fenced `batch_txn` (one carrying a
     /// compare-only op) pauses right before the store executes it: the
@@ -481,6 +510,7 @@ mod tests {
     struct PausingStore {
         inner: RaftStore,
         pause: Arc<StdMutex<PauseSlot>>,
+        get_pause: Arc<StdMutex<GetPauseSlot>>,
     }
 
     impl KvStore for PausingStore {
@@ -503,7 +533,26 @@ mod tests {
             key: &[u8],
             at: Option<Revision>,
         ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
-            self.inner.get(key, at)
+            let this = self.clone();
+            let key = key.to_vec();
+            async move {
+                let slot = {
+                    let mut armed = this
+                        .get_pause
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if armed.as_ref().is_some_and(|(k, ..)| *k == key) {
+                        armed.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((_, reached, release)) = slot {
+                    let _sent = reached.send(());
+                    let _released = release.await;
+                }
+                this.inner.get(&key, at).await
+            }
         }
 
         fn list_page(
@@ -594,6 +643,7 @@ mod tests {
         let store = PausingStore {
             inner: raft,
             pause: Arc::clone(&pause),
+            get_pause: Arc::default(),
         };
         let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
         let ctx = RequestContext::new(Identity::kube_controller_manager());
@@ -703,5 +753,186 @@ mod tests {
                 .unwrap_err()
                 .is_not_found()
         );
+    }
+
+    /// Astra R3 P1 (Rule 1): the term EXPIRES while the Lease revision stays
+    /// UNCHANGED (no other holder writes it, e.g. a quorum stall). The
+    /// `mod_rev` fence alone would still match, so the live-term probe the
+    /// fence carries must refuse the delayed write right before its store
+    /// batch — both (A) on the first attempt (paused in the pipeline's read
+    /// after the dispatch gate passed) and (B) on a CAS-conflict retry
+    /// (paused inside the first batch while a concurrent writer bumps the
+    /// object) — with `409 Conflict` and ZERO mutation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn delayed_mutation_after_term_expiry_with_unchanged_lease_revision_is_refused() {
+        use core::time::Duration;
+
+        const POD_KEY: &str = "/registry/pods/default/fenced-pod";
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (raft, _) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let pause: Arc<StdMutex<PauseSlot>> = Arc::new(StdMutex::new(None));
+        let get_pause: Arc<StdMutex<GetPauseSlot>> = Arc::new(StdMutex::new(None));
+        let store = PausingStore {
+            inner: raft.clone(),
+            pause: Arc::clone(&pause),
+            get_pause: Arc::clone(&get_pause),
+        };
+        let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
+        let ctx = RequestContext::new(Identity::kube_controller_manager());
+        client
+            .create_typed(&ctx, &namespace("default"), &CreateOptions::default())
+            .await
+            .unwrap();
+        let pods = CollectionRef::new(
+            GroupVersionResource::core_v1("pods"),
+            NamespaceScope::Namespaced("default".to_owned()),
+        );
+        client
+            .create(
+                &ctx,
+                &pods,
+                EncodedBody::new(ContentFormat::Json, Bytes::from_static(FENCED_POD)),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+        let pod = ObjectRef::new(
+            GroupVersionResource::core_v1("pods"),
+            NamespaceScope::Namespaced("default".to_owned()),
+            "fenced-pod",
+        );
+        let mod_rev = |key: Vec<u8>| {
+            let raft = raft.clone();
+            async move {
+                let (e, _) = raft.get(&key, None).await.unwrap();
+                e.expect("key present").mod_rev
+            }
+        };
+        let labels = |v: &'static [u8]| PatchBody::merge_patch(Bytes::from_static(v));
+        // Short terms: the monotonic write gate closes ~500 ms after acquire.
+        let acquire = |lease: &'static str| {
+            let client = client.clone();
+            async move {
+                let elector = LeaseElector::new(
+                    client.clone(),
+                    LeaderElectionConfig::kube_system(lease, "node-1-test").with_timings(
+                        Duration::from_secs(1),
+                        Duration::from_millis(500),
+                        Duration::from_millis(300),
+                    ),
+                )
+                .unwrap();
+                let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
+                    panic!("expected to acquire the {lease} Lease");
+                };
+                let fenced = LeaseFencedClient::new(client, term.clone(), "kube-system", lease);
+                (
+                    term,
+                    fenced,
+                    rk_apiserver::registry::LEASES.key("kube-system", lease),
+                )
+            }
+        };
+
+        // (A) First attempt: the dispatch gate passes, then the pipeline's
+        //     read of the Pod stalls past the term deadline.
+        let (term, fenced, lease_key) = acquire("kube-controller-manager").await;
+        let lease_rev = mod_rev(lease_key.clone().into_bytes()).await;
+        let pod_rev = mod_rev(POD_KEY.as_bytes().to_vec()).await;
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *get_pause.lock().unwrap() = Some((POD_KEY.as_bytes().to_vec(), reached_tx, release_rx));
+        let delayed = tokio::spawn({
+            let (fenced, ctx, pod) = (fenced.clone(), ctx.clone(), pod.clone());
+            async move {
+                fenced
+                    .patch(
+                        &ctx,
+                        &pod,
+                        labels(br#"{"metadata":{"labels":{"fenced":"a"}}}"#),
+                        &PatchOptions::default(),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), reached_rx)
+            .await
+            .expect("the fenced patch must reach the pipeline read")
+            .unwrap();
+        tokio::time::sleep(term.remaining() + Duration::from_millis(100)).await;
+        assert!(!term.is_valid(), "the term expired");
+        assert_eq!(
+            mod_rev(lease_key.clone().into_bytes()).await,
+            lease_rev,
+            "no other holder touched the Lease: the revision fence alone still matches"
+        );
+        release_tx.send(()).unwrap();
+        let err = delayed.await.unwrap().unwrap_err();
+        assert!(err.is_conflict(), "{err}");
+        assert!(err.to_string().contains("no longer live"), "{err}");
+        assert_eq!(
+            mod_rev(POD_KEY.as_bytes().to_vec()).await,
+            pod_rev,
+            "zero mutation"
+        );
+        assert_eq!(mod_rev(lease_key.into_bytes()).await, lease_rev);
+
+        // (B) CAS retry: the first fenced batch is paused inside the store
+        //     while a concurrent (unfenced) writer bumps the Pod and the term
+        //     expires with the Lease untouched; the batch then fails its
+        //     object precondition and the retry must NOT be proposed.
+        let (term, fenced, lease_key) = acquire("kube-scheduler").await;
+        let lease_rev = mod_rev(lease_key.clone().into_bytes()).await;
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *pause.lock().unwrap() = Some((reached_tx, release_rx));
+        let delayed = tokio::spawn({
+            let (fenced, ctx, pod) = (fenced.clone(), ctx.clone(), pod.clone());
+            async move {
+                fenced
+                    .patch(
+                        &ctx,
+                        &pod,
+                        labels(br#"{"metadata":{"labels":{"fenced":"b"}}}"#),
+                        &PatchOptions::default(),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), reached_rx)
+            .await
+            .expect("the fenced patch must reach the store")
+            .unwrap();
+        client
+            .patch(
+                &ctx,
+                &pod,
+                labels(br#"{"metadata":{"labels":{"other":"writer"}}}"#),
+                &PatchOptions::default(),
+            )
+            .await
+            .unwrap();
+        let pod_rev = mod_rev(POD_KEY.as_bytes().to_vec()).await;
+        tokio::time::sleep(term.remaining() + Duration::from_millis(100)).await;
+        assert!(!term.is_valid(), "the term expired");
+        release_tx.send(()).unwrap();
+        let err = delayed.await.unwrap().unwrap_err();
+        assert!(err.is_conflict(), "{err}");
+        assert!(err.to_string().contains("no longer live"), "{err}");
+        assert_eq!(
+            mod_rev(POD_KEY.as_bytes().to_vec()).await,
+            pod_rev,
+            "zero mutation"
+        );
+        assert_eq!(mod_rev(lease_key.into_bytes()).await, lease_rev);
     }
 }
