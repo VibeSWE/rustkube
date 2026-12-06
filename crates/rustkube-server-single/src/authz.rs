@@ -244,6 +244,53 @@ pub async fn write_rbac_migration_marker(
     }
 }
 
+/// Server-private key recording one-time upgrade migrations of
+/// `ClusterRole/system:rk-bootstrap` (outside all Kubernetes API prefixes).
+pub const KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER: &[u8] =
+    b"/registry/rustkube.internal/single-node-bootstrap-rbac-migration";
+/// Migration marker: R1-era (`711527bc`) `endpoints` and
+/// `scheduling.k8s.io/priorityclasses` grants were stripped once from
+/// `ClusterRole/system:rk-bootstrap` (while preserving unrelated administrator
+/// edits and deletions). Present ⇒ never re-applied on subsequent restarts.
+pub const MIGRATION_V1_BOOTSTRAP_ROLE_NARROW: &[u8] = b"v1-narrow-endpoints-priorityclasses";
+
+/// Reads [`KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER`] (`None` when never written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_bootstrap_rbac_migration_marker(
+    store: &RaftStore,
+) -> Result<Option<Vec<u8>>, ServerError> {
+    store
+        .get(KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER, None)
+        .await
+        .map(|(entry, _)| entry.map(|e| e.value.to_vec()))
+        .map_err(|e| err_storage(format!("read bootstrap RBAC migration marker: {e}")))
+}
+
+/// Persists `payload` under [`KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER`].
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn write_bootstrap_rbac_migration_marker(
+    store: &RaftStore,
+    payload: &[u8],
+) -> Result<(), ServerError> {
+    match store
+        .txn(TxnRequest::put(
+            KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER,
+            payload.to_vec(),
+        ))
+        .await
+        .map_err(|e| err_storage(format!("write bootstrap RBAC migration marker: {e}")))?
+    {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing bootstrap RBAC migration marker",
+        )),
+    }
+}
+
 /// Username of the in-process single-node lifecycle/taint controller.
 pub const USER_NODE_CONTROLLER: &str = "system:controller:node-controller";
 /// ClusterRole / ClusterRoleBinding name for the node lifecycle controller.
@@ -828,6 +875,60 @@ pub fn narrow_r1_service_account_rules(rules: &mut Vec<PolicyRule>) -> bool {
     let before = rules.len();
     rules.retain(|r| !r1.contains(r));
     rules.len() != before
+}
+
+/// One-shot R1-to-R2 upgrade migration for `ClusterRole/system:rk-bootstrap`:
+/// strips ONLY the R1-era (`711527bc`) `endpoints` resource from the core
+/// `create`/`get`/`update` rule and the `scheduling.k8s.io/priorityclasses`
+/// resource from the `create`/`get` rule (dropping any rule left with neither
+/// `resources` nor `nonResourceURLs`), while preserving every unrelated
+/// administrator edit (custom rules, extra resources in a rule, custom verbs,
+/// or `resourceNames`-scoped rules) verbatim.
+///
+/// Returns `true` if `rules` was modified.
+pub fn strip_r1_bootstrap_role_grants(rules: &mut Vec<PolicyRule>) -> bool {
+    let mut changed = false;
+    for rule in rules.iter_mut() {
+        if !rule.resource_names.is_empty() || !rule.non_resource_urls.is_empty() {
+            continue;
+        }
+        let Some(verbs) = rule.verbs.as_deref() else {
+            continue;
+        };
+        if verbs.is_empty() {
+            continue;
+        }
+        let is_r1_core_endpoints = rule.api_groups.len() == 1
+            && rule.api_groups.first().is_some_and(String::is_empty)
+            && verbs
+                .iter()
+                .all(|v| matches!(v.as_str(), "create" | "get" | "update"));
+        if is_r1_core_endpoints {
+            let before = rule.resources.len();
+            rule.resources.retain(|r| r != "endpoints");
+            if rule.resources.len() != before {
+                changed = true;
+            }
+            continue;
+        }
+        let is_r1_priorityclasses = rule.api_groups.len() == 1
+            && rule
+                .api_groups
+                .first()
+                .is_some_and(|g| g == "scheduling.k8s.io")
+            && verbs.iter().all(|v| matches!(v.as_str(), "create" | "get"));
+        if is_r1_priorityclasses {
+            let before = rule.resources.len();
+            rule.resources.retain(|r| r != "priorityclasses");
+            if rule.resources.len() != before {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        rules.retain(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty());
+    }
+    changed
 }
 
 /// Returns the bootstrap `ClusterRole`s with:
@@ -2078,5 +2179,113 @@ mod tests {
                 "unexpected allow for {denied:?}"
             );
         }
+    }
+
+    #[test]
+    fn strip_r1_bootstrap_role_grants_narrows_r1_and_preserves_admin_edits() {
+        let mut r1_rules = vec![
+            PolicyRule {
+                verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["namespaces".to_owned(), "serviceaccounts".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "update".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec!["endpoints".to_owned(), "services".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "update".to_owned(),
+                ]),
+                api_groups: vec!["discovery.k8s.io".to_owned()],
+                resources: vec!["endpointslices".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
+                api_groups: vec!["scheduling.k8s.io".to_owned()],
+                resources: vec!["priorityclasses".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ];
+        assert!(strip_r1_bootstrap_role_grants(&mut r1_rules));
+        assert_eq!(Some(r1_rules.clone()), bootstrap_cluster_role().rules);
+        assert!(
+            !strip_r1_bootstrap_role_grants(&mut r1_rules),
+            "second pass must be a no-op"
+        );
+
+        // Admin-added custom rule, extra resource in R1 rule, and named/custom-verb rules
+        // are all preserved while ONLY R1 endpoints & priorityclasses are stripped.
+        let custom_cm = PolicyRule {
+            verbs: Some(vec!["get".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["configmaps".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        };
+        let custom_named_ep = PolicyRule {
+            verbs: Some(vec!["get".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["endpoints".to_owned()],
+            resource_names: vec!["custom-ep".to_owned()],
+            non_resource_urls: Vec::new(),
+        };
+        let custom_pc_list = PolicyRule {
+            verbs: Some(vec!["list".to_owned(), "watch".to_owned()]),
+            api_groups: vec!["scheduling.k8s.io".to_owned()],
+            resources: vec!["priorityclasses".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        };
+        let mut mixed = vec![
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "update".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec![
+                    "endpoints".to_owned(),
+                    "services".to_owned(),
+                    "events".to_owned(),
+                ],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
+                api_groups: vec!["scheduling.k8s.io".to_owned()],
+                resources: vec!["priorityclasses".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            custom_cm.clone(),
+            custom_named_ep.clone(),
+            custom_pc_list.clone(),
+        ];
+        assert!(strip_r1_bootstrap_role_grants(&mut mixed));
+        assert_eq!(mixed.len(), 4);
+        assert_eq!(
+            mixed.first().map(|r| r.resources.as_slice()),
+            Some(["services".to_owned(), "events".to_owned()].as_slice())
+        );
+        assert!(mixed.contains(&custom_cm));
+        assert!(mixed.contains(&custom_named_ep));
+        assert!(mixed.contains(&custom_pc_list));
     }
 }
