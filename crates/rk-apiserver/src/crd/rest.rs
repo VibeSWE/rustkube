@@ -778,6 +778,7 @@ where
         match (c.verb, c.info.subresource) {
             (Verb::Get, "" | "status") => {
                 let n = negotiate(c.req.accept, EndpointKind::Get)?;
+                Self::validate_table_opts(c, n)?;
                 self.read_barrier(c.q().resource_version).await?;
                 let (_, obj) = self.cr_fetch(r, ns, c.name()).await?;
                 self.cr_object_reply(c, r, n, 200, &obj, Vec::new())
@@ -1203,13 +1204,22 @@ where
     // Replies
     // -----------------------------------------------------------------------
 
-    fn cr_table_opts<'m>(&self, c: &Call<'_, '_>, n: Negotiated) -> TableOpts<'m> {
-        TableOpts {
+    /// Validates negotiated `Table` query options (upstream
+    /// `handlers/response.go:288`: invalid `includeObject` -> `400 BadRequest`).
+    fn cr_table_opts<'m>(&self, c: &Call<'_, '_>, n: Negotiated) -> ApiResult<TableOpts<'m>> {
+        let include_object = if n.target == Target::Table {
+            c.q()
+                .table_include_object()
+                .map_err(|e| ApiError::wire(&e))?
+        } else {
+            c.q().include_object
+        };
+        Ok(TableOpts {
             meta_api_version: n.meta_version.api_version(),
-            include_object: c.q().include_object,
+            include_object,
             no_headers: false,
             now_unix: self.now().unix_seconds(),
-        }
+        })
     }
 
     fn cr_object_reply(
@@ -1225,12 +1235,12 @@ where
         let body = match n.target {
             Target::Object => json(obj, pretty)?,
             Target::Table => {
-                let t = rk_crd::table::table(
-                    &r.ver,
-                    core::iter::once(obj),
-                    &TableListMeta::default(),
-                    &self.cr_table_opts(c, n),
-                );
+                let opts = self.cr_table_opts(c, n)?;
+                let meta = TableListMeta {
+                    resource_version: rv_of(obj),
+                    ..TableListMeta::default()
+                };
+                let t = rk_crd::table::table(&r.ver, core::iter::once(obj), &meta, &opts);
                 json(&t, pretty)?
             }
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
@@ -1289,7 +1299,8 @@ where
                 json(&Value::Object(l), pretty)?
             }
             Target::Table => {
-                let t = rk_crd::table::table(&r.ver, &items, meta, &self.cr_table_opts(c, n));
+                let opts = self.cr_table_opts(c, n)?;
+                let t = rk_crd::table::table(&r.ver, &items, meta, &opts);
                 json(&t, pretty)?
             }
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
@@ -1400,6 +1411,7 @@ where
 
     async fn cr_list_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
+        Self::validate_table_opts(c, n)?;
         if c.q().send_initial_events().is_some() {
             let mut errs = ErrorList::new();
             errs.push(FieldError::forbidden(
@@ -1427,7 +1439,7 @@ where
         let target = match n.target {
             Target::Object => WatchTarget::Object,
             Target::Table => WatchTarget::Table(
-                self.cr_table_opts(c, n).include_object,
+                self.cr_table_opts(c, n)?.include_object,
                 n.meta_version.api_version(),
             ),
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
@@ -2242,6 +2254,7 @@ where
         r: &CrRef,
     ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
+        Self::validate_table_opts(c, n)?;
         let opts = delete_options(c.req, c.q())?;
         let dry_run = !opts.dry_run.is_empty();
         let (meta, items) = self.cr_list(r, c.ns, &list_params(c.q())).await?;

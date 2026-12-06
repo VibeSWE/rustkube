@@ -106,9 +106,15 @@ pub struct KindWatch<K, W> {
     /// Some, not all, transitions of a live dual revision were delivered:
     /// a progress bookmark now would trail an already-delivered event.
     rev_open: bool,
-    /// A periodic bookmark at this store fan-out watermark, emitted once the
-    /// cursor has drained ([`Self::progress_bookmark_at`]).
+    /// A periodic bookmark at this store fan-out watermark, enqueued to be
+    /// emitted once every event `<= watermark` (including in-flight dual
+    /// companion reads and open multi-object revisions) has been consumed
+    /// ([`Self::progress_bookmark_at`]).
     progress_due: Option<Revision>,
+    /// Single-cursor event popped ahead of a due progress bookmark (`ev.rev() >
+    /// watermark`): held until the bookmark is emitted in order behind all
+    /// lower-RV events (upstream `cacher.go:1004`).
+    staged: Option<(WatchEvent, bool)>,
     _kind: PhantomData<fn() -> K>,
 }
 
@@ -514,6 +520,11 @@ enum DualStep {
     /// Every transition of revision `rev` has been emitted: progress may
     /// advance to it.
     Progress(Revision),
+    /// A periodic bookmark watermark reached in order (either the cursor is
+    /// drained with no in-flight companion read / open revision, or the next
+    /// queued cursor event has `rev > watermark`, matching upstream
+    /// `cacher.go:942,1004` and `cache_watcher.go:423`).
+    ProgressWatermark(Revision),
 }
 
 /// Owned, revision-pinned point read of one key.
@@ -692,13 +703,37 @@ impl<W: WatchCursor> DualWatch<W> {
         Bytes::from(out)
     }
 
-    fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<Result<DualStep, StoreError>> {
+    /// Whether any lower-RV state is still buffered or in flight (pending
+    /// companion-key point read, open multi-key revision, closing transitions,
+    /// carried event, ready steps, or initial snapshot merge).
+    fn has_pending_work(&self) -> bool {
+        self.inflight.is_some()
+            || self.open.is_some()
+            || self.closing.is_some()
+            || self.carry.is_some()
+            || !self.ready.is_empty()
+            || self.initial.is_some()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.cursor.is_closed()
+    }
+
+    fn poll_step(
+        &mut self,
+        cx: &mut Context<'_>,
+        progress_due: Option<Revision>,
+    ) -> Poll<Result<DualStep, StoreError>> {
         loop {
             if let Some(step) = self.ready.pop_front() {
                 return Poll::Ready(Ok(step));
             }
             if let Some(inflight) = self.inflight.as_mut() {
                 let found = match inflight.fut.as_mut().poll(cx) {
+                    // Never treat an in-flight companion-key read as drained:
+                    // a bookmark must not acknowledge any RV while a lower-RV
+                    // event is still resolving (upstream `cacher.go:942`,
+                    // `cache_watcher.go:423`).
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(e)) => {
                         self.inflight = None;
@@ -722,6 +757,21 @@ impl<W: WatchCursor> DualWatch<W> {
                 }
                 continue;
             }
+            if self.open.is_none() && self.initial.is_none() {
+                if let (Some(watermark), Some((ev, _))) = (progress_due, self.carry.as_ref()) {
+                    if !matches!(
+                        ev,
+                        WatchEvent::Bookmark {
+                            initial_events_end: true,
+                            ..
+                        }
+                    ) && ev.rev() > watermark
+                        && !self.cursor.is_closed()
+                    {
+                        return Poll::Ready(Ok(DualStep::ProgressWatermark(watermark)));
+                    }
+                }
+            }
             if let Some((ev, more)) = self.carry.take() {
                 self.on_live(ev, more);
                 continue;
@@ -744,7 +794,16 @@ impl<W: WatchCursor> DualWatch<W> {
                 continue;
             }
             let ev = match self.cursor.poll_event(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if !self.has_pending_work() {
+                        if let Some(watermark) = progress_due {
+                            if !self.cursor.is_closed() {
+                                return Poll::Ready(Ok(DualStep::ProgressWatermark(watermark)));
+                            }
+                        }
+                    }
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(ev)) => ev,
             };
@@ -752,6 +811,22 @@ impl<W: WatchCursor> DualWatch<W> {
                 self.on_initial(ev);
             } else {
                 let more = self.cursor.rev_has_more();
+                if self.open.is_none() {
+                    if let Some(watermark) = progress_due {
+                        if !matches!(
+                            ev,
+                            WatchEvent::Bookmark {
+                                initial_events_end: true,
+                                ..
+                            }
+                        ) && ev.rev() > watermark
+                            && !self.cursor.is_closed()
+                        {
+                            self.carry = Some((ev, more));
+                            return Poll::Ready(Ok(DualStep::ProgressWatermark(watermark)));
+                        }
+                    }
+                }
                 self.on_live(ev, more);
             }
         }
@@ -1025,6 +1100,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             min_rev,
             rev_open: false,
             progress_due: None,
+            staged: None,
             _kind: PhantomData,
         }
     }
@@ -1050,6 +1126,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             min_rev,
             rev_open: false,
             progress_due: None,
+            staged: None,
             _kind: PhantomData,
         }
     }
@@ -1068,6 +1145,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             min_rev: Revision(0),
             rev_open: false,
             progress_due: None,
+            staged: None,
             _kind: PhantomData,
         }
     }
@@ -1086,6 +1164,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             min_rev: Revision(0),
             rev_open: false,
             progress_due: None,
+            staged: None,
             _kind: PhantomData,
         }
     }
@@ -1095,16 +1174,32 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         self.last_rev
     }
 
+    /// Whether `rev` is eligible for a periodic bookmark: strictly above the
+    /// starting floor `min_rev` of an ordinary watch (upstream
+    /// `cache_watcher.go:552`: `event.ResourceVersion > resourceVersion`), and
+    /// non-zero (`cacher.go:912`).
+    fn above_floor(&self, rev: Revision) -> bool {
+        rev > self.min_rev
+    }
+
+    fn cursor_is_closed(&self) -> bool {
+        self.cursor.as_ref().is_some_and(WatchCursor::is_closed)
+            || self.dual.as_ref().is_some_and(|d| d.is_closed())
+    }
+
     /// Whether a periodic progress bookmark may be sent now: requested, the
-    /// initial snapshot (if any) fully delivered, the store has reached any
-    /// requested future `resourceVersion`, and no revision is partially
-    /// delivered.
+    /// initial snapshot (if any) fully delivered, past the ordinary watch's
+    /// starting floor (or any requested future `resourceVersion`), no atomic
+    /// revision is partially delivered, and no dual companion read is pending.
     pub fn bookmarks_allowed(&self) -> bool {
         self.allow_bookmarks
             && self.initial_done
             && !self.rev_open
-            && self.last_rev >= self.min_rev
+            && self.above_floor(self.last_rev)
             && self.wait_fresh.is_none()
+            && self.staged.is_none()
+            && self.dual.as_ref().is_none_or(|d| !d.has_pending_work())
+            && !self.cursor_is_closed()
     }
 
     /// The initial snapshot (if any) has been delivered.
@@ -1123,51 +1218,148 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
     ///
     /// Upstream's cacher dispatches a bookmark every second carrying its
     /// `lastProcessedResourceVersion` (the resource-wide head, not the
-    /// watcher's last matching event; `cacher.go:904-958`) and each
-    /// `cacheWatcher` forwards it about once a minute (`cache_watcher.go:233`).
-    /// Advertising `watermark` is only sound once every event `<=
-    /// watermark` already queued in this watch's cursor was consumed, so:
-    /// when `watermark <= last_rev` the bookmark is returned at once;
-    /// otherwise it is deferred and [`Self::poll_item`] emits it at
-    /// `max(last_rev, watermark)` as soon as the cursor reports `Pending`
-    /// (drained). `None` when bookmarks are not allowed or deferred. A watch
-    /// from a future `resourceVersion` gets its first bookmark once the
-    /// drained watermark reaches it ([`Self::bookmarks_allowed`] is checked
-    /// again after advancing).
+    /// watcher's last matching event; `cacher.go:904-958`) and enqueues it in
+    /// order behind already-queued events (`cacher.go:1004`), while each
+    /// `cacheWatcher` forwards it about once a minute (`cache_watcher.go:233`)
+    /// and suppresses periodic bookmarks at or below an ordinary watch's
+    /// starting floor (`cache_watcher.go:552`).
+    ///
+    /// Advertising `watermark` is only sound once every event `<= watermark`
+    /// already queued in this watch's cursor (including every object of an
+    /// atomic multi-object revision, `watch_cache_history.go:240`, and every
+    /// in-flight dual companion read, `cacher.go:942`, `cache_watcher.go:423`)
+    /// has been consumed:
+    /// - When `watermark <= last_rev` and no revision or companion read is open,
+    ///   the bookmark is returned at once (if strictly above the starting floor).
+    /// - Otherwise it is enqueued in `progress_due` and [`Self::poll_item`]
+    ///   emits it at `max(last_rev, watermark)` in order right after every event
+    ///   `<= watermark` (either as soon as the cursor drains, or immediately
+    ///   before processing the first queued event with `rev > watermark`,
+    ///   without waiting for the queue to fully empty).
     pub fn progress_bookmark_at(&mut self, watermark: Revision) -> Option<Revision> {
-        if !(self.allow_bookmarks
-            && self.initial_done
-            && !self.rev_open
-            && self.wait_fresh.is_none())
+        if !(self.allow_bookmarks && self.initial_done && self.wait_fresh.is_none())
+            || (self.cursor.is_none() && self.dual.is_none())
+            || self.pending_error.is_some()
+            || self.cursor_is_closed()
         {
             return None;
         }
-        if watermark <= self.last_rev {
-            return self.bookmarks_allowed().then_some(self.last_rev);
+        if !self.above_floor(self.last_rev.max(watermark)) {
+            return None;
         }
-        self.progress_due = Some(watermark);
+        if watermark <= self.last_rev && self.bookmarks_allowed() {
+            return Some(self.last_rev);
+        }
+        self.progress_due = Some(self.progress_due.map_or(watermark, |w| w.max(watermark)));
         None
     }
 
-    /// The cursor is drained: emit a deferred periodic bookmark, if any.
-    fn drained(&mut self) -> Poll<Option<WatchItem<K>>> {
-        let Some(watermark) = self.progress_due.take() else {
-            return Poll::Pending;
-        };
-        if !self.initial_done || self.rev_open {
+    /// Emit a deferred periodic bookmark once every event `<= watermark` has
+    /// been consumed (single-cursor path drained or reached `watermark`).
+    fn emit_due_bookmark(&mut self, watermark: Revision) -> Poll<Option<WatchItem<K>>> {
+        if !self.initial_done || self.rev_open || self.cursor_is_closed() {
             return Poll::Pending;
         }
-        // Every event `<= watermark` was queued before it was sampled and the
-        // cursor is now empty: all of them were consumed (delivered or
-        // filtered by the selector).
+        self.progress_due = None;
+        // Every event `<= watermark` was queued before it was sampled and has
+        // now been consumed (delivered or filtered by the selector).
         self.last_rev = self.last_rev.max(watermark);
-        if !self.bookmarks_allowed() {
+        if !(self.allow_bookmarks && self.above_floor(self.last_rev)) {
             return Poll::Pending;
         }
         Poll::Ready(Some(WatchItem::Bookmark {
             rev: self.last_rev,
             initial_events_end: false,
         }))
+    }
+
+    /// The single-cursor watch is drained: emit a deferred periodic bookmark,
+    /// if any, without discarding it when an atomic revision is still open.
+    fn drained(&mut self) -> Poll<Option<WatchItem<K>>> {
+        if !self.initial_done || self.rev_open || self.cursor_is_closed() {
+            return Poll::Pending;
+        }
+        let Some(watermark) = self.progress_due else {
+            return Poll::Pending;
+        };
+        self.emit_due_bookmark(watermark)
+    }
+}
+
+/// Outcome of one single-cursor poll step in [`KindWatch`].
+enum SingleStep<K> {
+    Event(WatchEvent, bool),
+    Emit(WatchItem<K>),
+    Closed,
+    Pending,
+}
+
+impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
+    /// Pulls the next single-cursor event, emitting a due bookmark first when
+    /// `last_rev >= watermark` or when the next queued event has `rev >
+    /// watermark` (staging it in `self.staged`, upstream `cacher.go:1004`).
+    fn poll_single_step(&mut self, cx: &mut Context<'_>) -> SingleStep<K> {
+        let Some(cursor) = self.cursor.as_mut() else {
+            return SingleStep::Closed;
+        };
+        if let Some(watermark) = self.progress_due {
+            if self.initial_done
+                && !self.rev_open
+                && self.last_rev >= watermark
+                && !cursor.is_closed()
+            {
+                return match self.emit_due_bookmark(watermark) {
+                    Poll::Ready(Some(bm)) => SingleStep::Emit(bm),
+                    _ => SingleStep::Pending,
+                };
+            }
+        }
+        if let Some((ev, more)) = self.staged.take() {
+            return SingleStep::Event(ev, more);
+        }
+        match cursor.poll_event(cx) {
+            Poll::Pending => match self.drained() {
+                Poll::Ready(Some(bm)) => SingleStep::Emit(bm),
+                _ => SingleStep::Pending,
+            },
+            Poll::Ready(Err(StoreError::Transient(why)))
+                if why == rk_store_api::WATCH_OVERFLOWED =>
+            {
+                // Slow-consumer overflow while history is still retained:
+                // close the watch cleanly without an in-stream 410 ERROR
+                // (upstream `cache_watcher.go:186`).
+                self.cursor = None;
+                self.staged = None;
+                SingleStep::Closed
+            }
+            Poll::Ready(Err(e)) => {
+                self.pending_error = Some(error_status(&e));
+                SingleStep::Pending
+            }
+            Poll::Ready(Ok(ev)) => {
+                let more = cursor.rev_has_more();
+                if self.initial_done && !self.rev_open {
+                    if let Some(watermark) = self.progress_due {
+                        if !matches!(
+                            ev,
+                            WatchEvent::Bookmark {
+                                initial_events_end: true,
+                                ..
+                            }
+                        ) && ev.rev() > watermark
+                            && !cursor.is_closed()
+                        {
+                            self.staged = Some((ev, more));
+                            return match self.emit_due_bookmark(watermark) {
+                                Poll::Ready(Some(bm)) => SingleStep::Emit(bm),
+                                _ => SingleStep::Pending,
+                            };
+                        }
+                    }
+                }
+                SingleStep::Event(ev, more)
+            }
+        }
     }
 
     /// Polls the next event; `Ready(None)` once the watch has terminated.
@@ -1177,6 +1369,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 self.cursor = None;
                 self.dual = None;
                 self.wait_fresh = None;
+                self.staged = None;
                 return Poll::Ready(Some(WatchItem::Error(e)));
             }
             if let Some(wait) = self.wait_fresh.as_mut() {
@@ -1198,8 +1391,31 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 continue;
             }
             if let Some(dual) = self.dual.as_mut() {
-                match dual.poll_step(cx) {
-                    Poll::Pending => return self.drained(),
+                if let Some(watermark) = self.progress_due {
+                    if self.initial_done
+                        && !self.rev_open
+                        && self.last_rev >= watermark
+                        && !dual.has_pending_work()
+                        && !dual.is_closed()
+                    {
+                        if let Poll::Ready(item) = self.emit_due_bookmark(watermark) {
+                            return Poll::Ready(item);
+                        }
+                        continue;
+                    }
+                }
+                let due = (self.initial_done && !self.rev_open)
+                    .then_some(self.progress_due)
+                    .flatten();
+                match dual.poll_step(cx, due) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(StoreError::Transient(why)))
+                        if why == rk_store_api::WATCH_OVERFLOWED =>
+                    {
+                        self.dual = None;
+                        self.staged = None;
+                        return Poll::Ready(None);
+                    }
                     Poll::Ready(Err(e)) => {
                         self.pending_error = Some(error_status(&e));
                         self.dual = None;
@@ -1212,14 +1428,13 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 }
                 continue;
             }
-            let Some(cursor) = self.cursor.as_mut() else {
-                return Poll::Ready(None);
-            };
-            match cursor.poll_event(cx) {
-                Poll::Pending => return self.drained(),
-                Poll::Ready(Err(e)) => self.pending_error = Some(error_status(&e)),
-                Poll::Ready(Ok(ev)) => {
-                    if let Some(item) = self.map_event(ev) {
+            match self.poll_single_step(cx) {
+                SingleStep::Pending if self.pending_error.is_some() => continue,
+                SingleStep::Pending => return Poll::Pending,
+                SingleStep::Closed => return Poll::Ready(None),
+                SingleStep::Emit(bm) => return Poll::Ready(Some(bm)),
+                SingleStep::Event(ev, more) => {
+                    if let Some(item) = self.map_event(ev, more) {
                         return Poll::Ready(Some(item));
                     }
                 }
@@ -1233,7 +1448,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 rev,
                 initial_events_end,
             } => {
-                if !initial_events_end && rev < self.min_rev {
+                if !initial_events_end && !self.above_floor(rev) {
                     return None;
                 }
                 let show = if initial_events_end {
@@ -1266,6 +1481,19 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 }
                 None
             }
+            DualStep::ProgressWatermark(watermark) => {
+                if !self.initial_done || self.rev_open {
+                    return None;
+                }
+                self.progress_due = None;
+                self.last_rev = self.last_rev.max(watermark);
+                (self.allow_bookmarks && self.above_floor(self.last_rev)).then_some(
+                    WatchItem::Bookmark {
+                        rev: self.last_rev,
+                        initial_events_end: false,
+                    },
+                )
+            }
         }
     }
 
@@ -1293,18 +1521,19 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         }
     }
 
-    fn map_event(&mut self, ev: WatchEvent) -> Option<WatchItem<K>> {
+    fn map_event(&mut self, ev: WatchEvent, more: bool) -> Option<WatchItem<K>> {
         let rev = ev.rev();
         if let WatchEvent::Bookmark {
             rev,
             initial_events_end,
         } = ev
         {
-            if !initial_events_end && rev < self.min_rev {
+            if !initial_events_end && !self.above_floor(rev) {
                 return None;
             }
             let show = if initial_events_end {
                 self.initial_done = true;
+                self.rev_open = false;
                 !self.hide_initial_end
             } else {
                 self.allow_bookmarks && self.initial_done
@@ -1318,7 +1547,10 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             });
         }
         if self.initial_done && rev <= self.min_rev {
-            self.last_rev = self.last_rev.max(rev);
+            self.rev_open = more;
+            if !more {
+                self.last_rev = self.last_rev.max(rev);
+            }
             return None;
         }
         let item = match ev {
@@ -1327,11 +1559,16 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             WatchEvent::Modified { entry, prev } => self.transition(Some(&prev), Some(&entry), rev),
             WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev),
         };
-        // Every consumed (delivered or filtered) event advances progress,
-        // but only after the snapshot: snapshot events are not ordered by
+        // Every consumed (delivered or filtered) event advances progress only
+        // once its whole atomic revision has been consumed (`!more`, honouring
+        // `WatchCursor::rev_has_more`, upstream `watch_cache_history.go:240`),
+        // and only after the snapshot: snapshot events are not ordered by
         // revision.
         if self.initial_done {
-            self.last_rev = self.last_rev.max(rev);
+            self.rev_open = more;
+            if !more {
+                self.last_rev = self.last_rev.max(rev);
+            }
         }
         item
     }

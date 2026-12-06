@@ -630,11 +630,15 @@ impl Model {
         }
         // Overflow is checked before every delivery; a catch-up cursor finds its
         // history compacted on its first fill (first poll).
-        let err = if let Some(lost) = w.overflow {
-            Some(StoreError::Compacted {
-                requested: Revision(w.pos),
-                compacted: Revision(lost),
-            })
+        let err = if w.overflow.is_some() {
+            if w.pos < floor {
+                Some(StoreError::Compacted {
+                    requested: Revision(w.pos),
+                    compacted: Revision(floor),
+                })
+            } else {
+                Some(StoreError::Transient(rk_store_api::WATCH_OVERFLOWED))
+            }
         } else if !w.first_polled {
             w.first_polled = true;
             match w.kind {
@@ -1189,29 +1193,33 @@ impl Run {
         }
     }
 
-    /// After an overflow `410`, a fresh watch from `position()` must replay exactly the
-    /// undelivered suffix, starting with the first lost event or earlier (nothing at
-    /// or before `position()` was skipped).
+    /// After an overflow close (or `410` if history compacted past `pos`), a
+    /// fresh watch from `position()` must replay exactly the undelivered
+    /// suffix when `pos >= floor`, starting with the first lost event or
+    /// earlier (nothing at or before `position()` was skipped).
     fn check_resume(&mut self, i: usize, err: &StoreError) {
         let w = &self.m.watchers[i];
-        let StoreError::Compacted {
-            requested,
-            compacted,
-        } = err
-        else {
-            panic!("watch failed with {err:?}");
-        };
         let Some(lost) = w.overflow else {
+            assert!(
+                matches!(err, StoreError::Compacted { .. }),
+                "watch failed with {err:?}"
+            );
             return;
         };
         let pos = w.pos;
-        assert_eq!(requested.get(), pos);
-        assert_eq!(compacted.get(), lost);
         // The first lost event is strictly after the position.
         assert!(lost > pos, "position {pos} past lost event {lost}");
         if pos < self.m.floor {
+            assert!(
+                matches!(
+                    err,
+                    StoreError::Compacted { requested, .. } if requested.get() == pos
+                ) || *err == StoreError::Transient(rk_store_api::WATCH_OVERFLOWED),
+                "unexpected overflow error after compaction: {err:?}"
+            );
             return;
         }
+        assert_eq!(*err, StoreError::Transient(rk_store_api::WATCH_OVERFLOWED));
         let prefix = w.prefix.clone();
         let opts = WatchOptions {
             queue_capacity: 1024,
@@ -1486,6 +1494,12 @@ proptest! {
                     match w.try_next() {
                         Ok(Some(ev)) => seen.push(ev),
                         Ok(None) => break,
+                        Err(StoreError::Transient(why))
+                            if why == rk_store_api::WATCH_OVERFLOWED =>
+                        {
+                            *dead = true;
+                            break;
+                        }
                         Err(StoreError::Compacted { requested, compacted }) => {
                             prop_assert_eq!(requested, w.position());
                             prop_assert!(compacted > requested);
@@ -1502,6 +1516,9 @@ proptest! {
                 match w.try_next() {
                     Ok(Some(ev)) => seen.push(ev),
                     Ok(None) => break,
+                    Err(StoreError::Transient(why)) if why == rk_store_api::WATCH_OVERFLOWED => {
+                        *dead = true;
+                    }
                     Err(StoreError::Compacted {
                         requested,
                         compacted,

@@ -5,16 +5,30 @@
 //! `handlers/get.go`, and an expired watch reports the cacher's
 //! `too old resource version: X (Y)`.
 
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use http_body_util::BodyExt;
 use rk_api_meta::Time;
+use rk_apiserver::loopback::LoopbackClient;
 use rk_apiserver::rest::{RestReply, WatchOut, WatchResponse};
+use rk_apiserver::server::ApiServer;
 use rk_apiserver::{ApiPipeline, Clock};
-use rk_mvcc_cacher::MvccCacher;
-use rk_store_api::{KvStore, Revision};
+use rk_client_api::{
+    ClientWatchEvent, CollectionRef, GroupVersionResource, Identity, NamespaceScope,
+    RequestContext, RkClient, WatchOptions, WatchStream,
+};
+use rk_dst::block_on;
+use rk_mvcc_cacher::{MvccCacher, MvccConfig};
+use rk_store_api::{
+    BatchOp, BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
+    TxnOutcome, TxnRequest,
+};
 use rk_wire::{EventType, Method};
 use serde_json::{Value, json};
 
@@ -329,5 +343,840 @@ fn watch_timeout_seconds_follow_upstream() {
         let t = |q: &str| open(&a, &format!("{base}?watch=true&timeoutSeconds={q}"), JSON).timeout;
         assert_eq!(t("-1"), Some(Duration::ZERO), "{base}");
         assert_eq!(t("2"), Some(Duration::from_secs(2)), "{base}");
+    }
+}
+
+// ===========================================================================
+// Round-2 (R2) audit regression tests: P0-1, P0-2, P1-1, P1-2, P1-3, P2-a..e
+// ===========================================================================
+
+/// Test store wrapping [`MvccCacher`] that holds point reads (`get` with
+/// `at = Some(_)`) on a matching prefix pending until `released` flips true,
+/// deterministically reproducing an async HA linearizable store companion read.
+struct GatedGetStore {
+    inner: MvccCacher,
+    gate_prefix: &'static [u8],
+    released: Arc<AtomicBool>,
+    blocked_calls: Arc<AtomicUsize>,
+}
+
+struct GatedGetFuture {
+    key: Vec<u8>,
+    at: Option<Revision>,
+    inner: MvccCacher,
+    gate: bool,
+    released: Arc<AtomicBool>,
+    blocked_calls: Arc<AtomicUsize>,
+    counted: bool,
+}
+
+impl Future for GatedGetFuture {
+    type Output = Result<(Option<KvEntry>, Revision), StoreError>;
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.gate && !self.released.load(Ordering::SeqCst) {
+            if !self.counted {
+                self.counted = true;
+                self.blocked_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            return Poll::Pending;
+        }
+        Poll::Ready(self.inner.get_sync(&self.key, self.at))
+    }
+}
+
+impl KvStore for GatedGetStore {
+    type Watch = <MvccCacher as KvStore>::Watch;
+
+    fn current_revision(&self) -> Revision {
+        self.inner.current_revision()
+    }
+
+    fn watch_progress_revision(&self) -> Revision {
+        self.inner.watch_progress_revision()
+    }
+
+    fn compacted_revision(&self) -> Revision {
+        self.inner.compacted_revision()
+    }
+
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.read_index()
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+        GatedGetFuture {
+            key: key.to_vec(),
+            at,
+            inner: self.inner.clone(),
+            gate: at.is_some() && key.starts_with(self.gate_prefix),
+            released: Arc::clone(&self.released),
+            blocked_calls: Arc::clone(&self.blocked_calls),
+            counted: false,
+        }
+    }
+
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        self.inner.list_page(prefix, start_after, limit, at)
+    }
+
+    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+        self.inner.txn(req)
+    }
+
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        self.inner.batch_txn(req)
+    }
+
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.compact(rev)
+    }
+
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.inner.subscribe(prefix, from_rev)
+    }
+
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.inner.watch_list(prefix)
+    }
+
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        self.inner.subscribe_prefixes(prefixes, from_rev)
+    }
+
+    fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
+        self.inner.watch_list_prefixes(prefixes)
+    }
+
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        self.inner
+            .subscribe_prefixes_from_or_future(prefixes, from_rev)
+    }
+}
+
+/// P0-1: a bookmark must NEVER be emitted while an Events dual-prefix watch's
+/// legacy companion-key read is still pending (upstream `cacher.go:942`,
+/// `cache_watcher.go:423`).
+#[test]
+fn p0_1_dual_watch_no_bookmark_while_companion_read_pending() {
+    let released = Arc::new(AtomicBool::new(false));
+    let blocked_calls = Arc::new(AtomicUsize::new(0));
+    let store = GatedGetStore {
+        inner: MvccCacher::new(),
+        gate_prefix: b"/registry/events.k8s.io/events/",
+        released: Arc::clone(&released),
+        blocked_calls: Arc::clone(&blocked_calls),
+    };
+    let a = ApiPipeline::new(store);
+    let rv0 = a.store().current_revision().get();
+
+    // Open a namespaced Events watch (dual-prefix: events.k8s.io + legacy /registry/events/).
+    let RestReply::Watch(mut w) = call_raw(
+        &a,
+        Method::Get,
+        &format!(
+            "/apis/events.k8s.io/v1/namespaces/ns/events?watch=true&allowWatchBookmarks=true&resourceVersion={rv0}"
+        ),
+        &[],
+        "",
+        JSON,
+    ) else {
+        panic!("expected Events watch");
+    };
+
+    // Commit a primary Event at rv1, then an unrelated ConfigMap at rv2 > rv1.
+    let ev_body = json!({
+        "apiVersion": "events.k8s.io/v1",
+        "kind": "Event",
+        "metadata": {"name": "ev1", "namespace": "ns"},
+        "eventTime": "2026-01-01T00:00:00.000000Z",
+        "reportingController": "test-ctrl",
+        "reportingInstance": "test-inst",
+        "action": "Test",
+        "reason": "Testing",
+        "regarding": {"kind": "Pod", "name": "p1", "namespace": "ns"},
+        "type": "Normal"
+    });
+    let (code, created) = json_of(call(
+        &a,
+        Method::Post,
+        "/apis/events.k8s.io/v1/namespaces/ns/events",
+        &ev_body,
+    ));
+    assert_eq!(code, 201, "{created}");
+    let rv1: u64 = created["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let (code2, cm_created) = json_of(call(&a, Method::Post, BUSY, &cm("unrelated")));
+    assert_eq!(code2, 201, "{cm_created}");
+    let rv2: u64 = cm_created["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(rv2 > rv1);
+
+    // First poll pops rv1 and parks on the async legacy companion-key read.
+    assert!(
+        poll(&mut w).is_pending(),
+        "companion-key read should be parked pending"
+    );
+    assert_eq!(
+        blocked_calls.load(Ordering::SeqCst),
+        1,
+        "legacy companion read must have been started and held"
+    );
+
+    // Bookmark tick arrives while companion read for rv1 is still pending.
+    assert!(
+        w.stream.progress_bookmark().is_none(),
+        "must not emit immediate bookmark while companion read is pending"
+    );
+    // Polling again while companion read is STILL pending must NOT emit BOOKMARK rv2!
+    assert!(
+        poll(&mut w).is_pending(),
+        "P0-1 regression: BOOKMARK {rv2} emitted ahead of pending companion read at {rv1}"
+    );
+
+    // Release the companion read: ADDED rv1 MUST arrive BEFORE BOOKMARK rv2.
+    released.store(true, Ordering::SeqCst);
+    let ev = next(&mut w);
+    assert_eq!(
+        (ev.event, ev.resource_version.as_str()),
+        (EventType::Added, rv1.to_string().as_str())
+    );
+    let bm = next(&mut w);
+    assert_eq!(
+        (bm.event, bm.resource_version.as_str()),
+        (EventType::Bookmark, rv2.to_string().as_str())
+    );
+    assert!(poll(&mut w).is_pending());
+}
+
+/// P0-2: an atomic multi-object revision must NEVER be split by a bookmark on
+/// either built-in (`KindWatch`) or custom resource (`CrWatch`) watches
+/// (`WatchCursor::rev_has_more`, upstream `watch_cache_history.go:240`).
+#[test]
+fn p0_2_multi_object_revision_never_split_by_bookmark() {
+    let a = ApiPipeline::new(MvccCacher::new()).with_crds();
+    create_crd(&a);
+
+    // 1. Built-in KindWatch (ConfigMap): seed two ConfigMaps so we obtain valid
+    //    storage-envelope bytes, then commit both keys in ONE atomic revision.
+    post(&a, CMS, &cm("a"));
+    post(&a, CMS, &cm("b"));
+    let raw_a = a
+        .store()
+        .get_sync(b"/registry/configmaps/ns/a", None)
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+    let raw_b = a
+        .store()
+        .get_sync(b"/registry/configmaps/ns/b", None)
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+    let rv_before_cm = a.store().current_revision().get();
+    let mut w_cm = open(
+        &a,
+        &format!("{CMS}?watch=true&allowWatchBookmarks=true&resourceVersion={rv_before_cm}"),
+        JSON,
+    );
+    let batch_cm = block_on(a.store().batch_txn(BatchTxnRequest::new(vec![
+        BatchOp::put(Bytes::from_static(b"/registry/configmaps/ns/a"), raw_a),
+        BatchOp::put(Bytes::from_static(b"/registry/configmaps/ns/b"), raw_b),
+    ])))
+    .unwrap();
+    let rv_cm = batch_cm.rev.get();
+
+    // Deliver the first object of rv_cm (rev_has_more() == true).
+    let ev1 = next(&mut w_cm);
+    assert_eq!(ev1.event, EventType::Modified);
+    assert_eq!(ev1.resource_version, rv_cm.to_string());
+    // Tick at watermark == rv_cm must NOT return an immediate BOOKMARK rv_cm!
+    assert!(
+        w_cm.stream.progress_bookmark().is_none(),
+        "P0-2: immediate bookmark split atomic ConfigMap revision {rv_cm}"
+    );
+    // Deliver the second object of rv_cm, THEN the deferred bookmark at rv_cm.
+    let ev2 = next(&mut w_cm);
+    assert_eq!(ev2.event, EventType::Modified);
+    assert_eq!(ev2.resource_version, rv_cm.to_string());
+    let bm = next(&mut w_cm);
+    assert_eq!(bm.event, EventType::Bookmark);
+    assert_eq!(bm.resource_version, rv_cm.to_string());
+    assert!(poll(&mut w_cm).is_pending());
+
+    // 2. Custom resource CrWatch (Widget).
+    post(&a, WIDGETS, &widget("w1", 1));
+    post(&a, WIDGETS, &widget("w2", 1));
+    let raw_w1 = a
+        .store()
+        .get_sync(b"/registry/crds/example.com/widgets/default/w1", None)
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+    let raw_w2 = a
+        .store()
+        .get_sync(b"/registry/crds/example.com/widgets/default/w2", None)
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+    let rv_before_cr = a.store().current_revision().get();
+    let mut w_cr = open(
+        &a,
+        &format!("{WIDGETS}?watch=true&allowWatchBookmarks=true&resourceVersion={rv_before_cr}"),
+        JSON,
+    );
+    let batch_cr = block_on(a.store().batch_txn(BatchTxnRequest::new(vec![
+        BatchOp::put(
+            Bytes::from_static(b"/registry/crds/example.com/widgets/default/w1"),
+            raw_w1,
+        ),
+        BatchOp::put(
+            Bytes::from_static(b"/registry/crds/example.com/widgets/default/w2"),
+            raw_w2,
+        ),
+    ])))
+    .unwrap();
+    let rv_cr = batch_cr.rev.get();
+
+    let cr1 = next(&mut w_cr);
+    assert_eq!(cr1.event, EventType::Modified);
+    assert_eq!(cr1.resource_version, rv_cr.to_string());
+    assert!(
+        w_cr.stream.progress_bookmark().is_none(),
+        "P0-2: immediate bookmark split atomic CRD revision {rv_cr}"
+    );
+    let cr2 = next(&mut w_cr);
+    assert_eq!(cr2.event, EventType::Modified);
+    assert_eq!(cr2.resource_version, rv_cr.to_string());
+    let cr_bm = next(&mut w_cr);
+    assert_eq!(cr_bm.event, EventType::Bookmark);
+    assert_eq!(cr_bm.resource_version, rv_cr.to_string());
+    assert!(poll(&mut w_cr).is_pending());
+}
+
+/// P1-1: HTTP watch pump (`rk-apiserver/src/server.rs`) sends a pre-deadline
+/// bookmark shortly before `timeoutSeconds=10` expires while another namespace
+/// churns (upstream `cache_watcher.go:261`, `reflector.go:588,1058`).
+#[test]
+fn p1_1_http_pump_emits_pre_deadline_bookmark() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let pipe = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let rv0 = post(&pipe, QUIET, &cm("seed"));
+        let srv = ApiServer::new(Arc::clone(&pipe))
+            .bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+
+        // Churn in another namespace so head advances past rv0.
+        for i in 0..5 {
+            post(&pipe, BUSY, &cm(&format!("b{i}")));
+        }
+        let head = pipe.store().current_revision().get();
+        assert!(head > rv0);
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ignored = conn.await;
+        });
+
+        let started = Instant::now();
+        let uri = format!(
+            "{QUIET}?watch=true&allowWatchBookmarks=true&resourceVersion={rv0}&timeoutSeconds=10"
+        );
+        let req = http::Request::builder()
+            .method("GET")
+            .uri(&uri)
+            .header("host", format!("127.0.0.1:{}", addr.port()))
+            .header("accept", JSON)
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+
+        let mut body = resp.into_body();
+        let mut bookmarks = Vec::new();
+        let mut first_bm_at = None;
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(14), body.frame())
+            .await
+            .expect("watch did not close at timeoutSeconds=10")
+        {
+            if let Ok(data) = frame.unwrap().into_data() {
+                for line in String::from_utf8_lossy(&data).lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let v: Value = serde_json::from_str(line).unwrap();
+                    if v["type"] == "BOOKMARK" {
+                        if first_bm_at.is_none() {
+                            first_bm_at = Some(started.elapsed());
+                        }
+                        bookmarks.push(v);
+                    }
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            !bookmarks.is_empty(),
+            "P1-1: expected pre-deadline BOOKMARK before timeoutSeconds=10 (elapsed {elapsed:?})"
+        );
+        assert_eq!(
+            bookmarks[0]["object"]["metadata"]["resourceVersion"],
+            head.to_string(),
+            "{bookmarks:?}"
+        );
+        let bm_at = first_bm_at.unwrap();
+        assert!(
+            bm_at >= Duration::from_secs(6) && bm_at <= Duration::from_millis(9500),
+            "pre-deadline bookmark arrived at {bm_at:?}, expected ~8s (2s before 10s deadline)"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(9500),
+            "stream closed too early: {elapsed:?}"
+        );
+
+        srv.shutdown().await;
+    });
+}
+
+/// P1-2: `LoopbackWatch` emits periodic progress bookmarks (and pre-deadline
+/// bookmarks) with the same semantics as HTTP so idle in-process controllers
+/// advance their RV while other namespaces churn.
+#[test]
+fn p1_2_loopback_watch_emits_periodic_bookmarks() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let pipe = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let rv0 = post(&pipe, QUIET, &cm("q"));
+        let client = LoopbackClient::new(Arc::clone(&pipe))
+            .with_bookmark_interval(Duration::from_millis(120));
+        let ctx = RequestContext::new(Identity::new("system:admin"));
+        let gvr = GroupVersionResource::new("", "v1", "configmaps");
+        let mut w = client
+            .watch(
+                &ctx,
+                &CollectionRef::new(gvr, NamespaceScope::Namespaced("quiet".to_owned())),
+                &WatchOptions {
+                    resource_version: rv0.to_string(),
+                    allow_watch_bookmarks: true,
+                    timeout_seconds: Some(30),
+                    ..WatchOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        for i in 0..5 {
+            post(&pipe, BUSY, &cm(&format!("b{i}")));
+        }
+        let head = pipe.store().current_revision().get();
+        assert!(head > rv0);
+
+        let ev = tokio::time::timeout(
+            Duration::from_secs(3),
+            core::future::poll_fn(|cx| Pin::new(&mut w).poll_next_event(cx)),
+        )
+        .await
+        .expect("LoopbackWatch did not emit periodic bookmark")
+        .expect("stream open")
+        .unwrap();
+        match ev {
+            ClientWatchEvent::Bookmark {
+                resource_version,
+                initial_events_end,
+            } => {
+                assert!(!initial_events_end);
+                assert_eq!(resource_version, head.to_string());
+            }
+            other => panic!("expected periodic Bookmark, got {other:?}"),
+        }
+    });
+}
+
+/// P1-3: non-bookmark CRD Table watch events (and single-GET Table replies)
+/// set top-level `Table.metadata.resourceVersion` to the object's RV
+/// (upstream `tableconvertor.go:97-99`).
+#[test]
+fn p1_3_crd_table_watch_events_carry_top_level_rv() {
+    let a = ApiPipeline::new(MvccCacher::new()).with_crds();
+    create_crd(&a);
+    let rv0 = a.store().current_revision().get();
+    let mut w = open(
+        &a,
+        &format!("{WIDGETS}?watch=true&resourceVersion={rv0}"),
+        TABLE,
+    );
+
+    let rv1 = post(&a, WIDGETS, &widget("w1", 2));
+    let ev1 = body(&next(&mut w));
+    assert_eq!(
+        ev1["metadata"]["resourceVersion"],
+        rv1.to_string(),
+        "P1-3: ADDED CRD Table missing top-level RV: {ev1}"
+    );
+
+    let (code, patched) = json_of(call(
+        &a,
+        Method::Patch,
+        &format!("{WIDGETS}/w1"),
+        &json!({"spec": {"size": 5}}),
+    ));
+    assert_eq!(code, 200, "{patched}");
+    let rv2 = patched["metadata"]["resourceVersion"].as_str().unwrap();
+    let ev2 = body(&next(&mut w));
+    assert_eq!(
+        ev2["metadata"]["resourceVersion"], rv2,
+        "P1-3: MODIFIED CRD Table missing top-level RV: {ev2}"
+    );
+
+    let (code, deleted) = json_of(call(
+        &a,
+        Method::Delete,
+        &format!("{WIDGETS}/w1"),
+        &Value::Null,
+    ));
+    assert_eq!(code, 200, "{deleted}");
+    let ev3_out = next(&mut w);
+    let ev3 = body(&ev3_out);
+    assert_eq!(
+        ev3["metadata"]["resourceVersion"], ev3_out.resource_version,
+        "P1-3: DELETED CRD Table missing top-level RV: {ev3}"
+    );
+    assert!(!ev3_out.resource_version.is_empty());
+}
+
+/// P2-a: `timeoutSeconds` mirrors Go's signed int64 `time.Duration(s) *
+/// time.Second` wrapping semantics (upstream `handlers/get.go:274`).
+#[test]
+fn p2_a_watch_timeout_wrapping_i64_parity() {
+    let a = ApiPipeline::new(MvccCacher::new());
+    let t = |q: &str| open(&a, &format!("{CMS}?watch=true&timeoutSeconds={q}"), JSON).timeout;
+    // 9223372037 * 1e9 wraps negative in signed i64 -> expires immediately.
+    assert_eq!(t("9223372037"), Some(Duration::ZERO));
+    // -9223372037 * 1e9 wraps positive in signed i64 (~292 years).
+    let neg_wrap = t("-9223372037").unwrap();
+    assert_eq!(
+        neg_wrap,
+        Duration::from_nanos(
+            u64::try_from((-9_223_372_037_i64).wrapping_mul(1_000_000_000)).unwrap()
+        )
+    );
+    // Max non-overflowing positive seconds.
+    assert_eq!(t("9223372036"), Some(Duration::from_secs(9_223_372_036)));
+    // i64::MAX * 1e9 == -1e9 -> expires immediately.
+    assert_eq!(t(&i64::MAX.to_string()), Some(Duration::ZERO));
+    // i64::MIN * 1e9 == 0 mod 2^64 -> randomized [30m, 60m) default.
+    let min_wrap = t(&i64::MIN.to_string()).unwrap();
+    assert!((1800..3600).contains(&min_wrap.as_secs()), "{min_wrap:?}");
+}
+
+/// P2-b: a future-RV WatchList keeps its original timeout budget instead of
+/// re-arming a fresh full timeout after freshness resolves (upstream `get.go:281`).
+#[test]
+fn p2_b_future_rv_watchlist_keeps_original_timeout_budget() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let pipe = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let rv0 = post(&pipe, CMS, &cm("seed"));
+        let target = rv0 + 1;
+        let srv = ApiServer::new(Arc::clone(&pipe))
+            .bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ignored = conn.await;
+        });
+
+        let started = Instant::now();
+        let uri = format!(
+            "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={target}&timeoutSeconds=3"
+        );
+        let req = http::Request::builder()
+            .method("GET")
+            .uri(&uri)
+            .header("host", format!("127.0.0.1:{}", addr.port()))
+            .header("accept", JSON)
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+
+        // Wait 1.5s, then satisfy the future RV.
+        let pipe_w = Arc::clone(&pipe);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            post(&pipe_w, CMS, &cm("fresh"));
+        });
+
+        let body = tokio::time::timeout(Duration::from_secs(6), resp.into_body().collect())
+            .await
+            .expect("watch did not close")
+            .unwrap()
+            .to_bytes();
+        let elapsed = started.elapsed();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("k8s.io/initial-events-end"),
+            "WatchList should deliver initial-events-end bookmark: {text}"
+        );
+        // Must close near the original 3s deadline (~3.0s), NOT re-armed at 1.5s + 3s = 4.5s.
+        assert!(
+            elapsed >= Duration::from_millis(2700) && elapsed < Duration::from_millis(3800),
+            "P2-b: WatchList re-armed timeout instead of keeping 3s budget: closed after {elapsed:?}"
+        );
+
+        srv.shutdown().await;
+    });
+}
+
+/// P2-c: (1) suppress a periodic bookmark whose RV equals the ordinary watch's
+/// starting floor (`cache_watcher.go:552`); (2) enqueue bookmarks in order
+/// behind queued events without waiting for the queue to fully drain
+/// (`cacher.go:1004`).
+#[test]
+fn p2_c_starting_floor_suppressed_and_inorder_without_full_drain() {
+    let a = ApiPipeline::new(MvccCacher::new()).with_crds();
+    create_crd(&a);
+    let rv0 = post(&a, CMS, &cm("seed"));
+
+    // 1. Ordinary watch at rv0 with no newer writes -> starting-floor bookmark suppressed.
+    let mut w_cm = open(
+        &a,
+        &format!("{CMS}?watch=true&allowWatchBookmarks=true&resourceVersion={rv0}"),
+        JSON,
+    );
+    assert!(
+        w_cm.stream.progress_bookmark().is_none(),
+        "P2-c: ordinary watch must suppress bookmark at starting floor {rv0}"
+    );
+    assert!(poll(&mut w_cm).is_pending());
+
+    let rv_cr0 = post(&a, WIDGETS, &widget("w0", 1));
+    let mut w_cr = open(
+        &a,
+        &format!("{WIDGETS}?watch=true&allowWatchBookmarks=true&resourceVersion={rv_cr0}"),
+        JSON,
+    );
+    assert!(
+        w_cr.stream.progress_bookmark().is_none(),
+        "P2-c: ordinary CRD watch must suppress bookmark at starting floor {rv_cr0}"
+    );
+    assert!(poll(&mut w_cr).is_pending());
+
+    // 2. In-order bookmark enqueued behind queued events without draining the whole queue:
+    //    Write a@rv1, tick (watermark=rv1), then write b@rv2 and c@rv3 BEFORE polling!
+    //    Order must be: ADDED a@rv1, BOOKMARK@rv1, ADDED b@rv2, ADDED c@rv3.
+    let rv1 = post(&a, CMS, &cm("a"));
+    assert!(w_cm.stream.progress_bookmark().is_none());
+    let rv2 = post(&a, CMS, &cm("b"));
+    let rv3 = post(&a, CMS, &cm("c"));
+
+    let e1 = next(&mut w_cm);
+    assert_eq!(
+        (e1.event, e1.resource_version),
+        (EventType::Added, rv1.to_string())
+    );
+    let b1 = next(&mut w_cm);
+    assert_eq!(
+        (b1.event, b1.resource_version),
+        (EventType::Bookmark, rv1.to_string()),
+        "P2-c: bookmark at {rv1} should be emitted in order before {rv2} without draining queue"
+    );
+    let e2 = next(&mut w_cm);
+    assert_eq!(
+        (e2.event, e2.resource_version),
+        (EventType::Added, rv2.to_string())
+    );
+    let e3 = next(&mut w_cm);
+    assert_eq!(
+        (e3.event, e3.resource_version),
+        (EventType::Added, rv3.to_string())
+    );
+    assert!(poll(&mut w_cm).is_pending());
+
+    // Also verify unrelated-write watermark on built-in KindWatch:
+    // write in another namespace at rv_cm_mid, tick, then write matching d@rv4 before polling.
+    // Because last_rev (rv3) < rv_cm_mid < rv4, BOOKMARK@rv_cm_mid must arrive BEFORE ADDED d@rv4
+    // via the ev.rev() > watermark staging path without draining the queue.
+    let rv_cm_mid = post(&a, BUSY, &cm("other-cm"));
+    assert!(w_cm.stream.progress_bookmark().is_none());
+    let rv4 = post(&a, CMS, &cm("d"));
+    let bm_cm = next(&mut w_cm);
+    assert_eq!(
+        (bm_cm.event, bm_cm.resource_version),
+        (EventType::Bookmark, rv_cm_mid.to_string()),
+        "P2-c: built-in bookmark at {rv_cm_mid} should arrive ahead of later queued event {rv4}"
+    );
+    let e4 = next(&mut w_cm);
+    assert_eq!(
+        (e4.event, e4.resource_version),
+        (EventType::Added, rv4.to_string())
+    );
+    assert!(poll(&mut w_cm).is_pending());
+
+    // Same for CRD watch with an unrelated write at rv_mid, tick at rv_mid, then matching write at rv_next:
+    // BOOKMARK@rv_mid arrives BEFORE ADDED@rv_next!
+    let rv_mid = post(&a, BUSY, &cm("other"));
+    assert!(w_cr.stream.progress_bookmark().is_none());
+    let rv_next = post(&a, WIDGETS, &widget("w1", 2));
+    let bm = next(&mut w_cr);
+    assert_eq!(
+        (bm.event, bm.resource_version),
+        (EventType::Bookmark, rv_mid.to_string()),
+        "P2-c: CRD bookmark at {rv_mid} should arrive ahead of later queued event {rv_next}"
+    );
+    let added = next(&mut w_cr);
+    assert_eq!(
+        (added.event, added.resource_version),
+        (EventType::Added, rv_next.to_string())
+    );
+    assert!(poll(&mut w_cr).is_pending());
+}
+
+/// P2-d: CRD Table validates `includeObject=bogus` -> 400 (`response.go:288`),
+/// and `includeObject=None` serialises explicit `columnDefinitions: null` on
+/// later frames and row `object: null` (`rk-crd/src/table.rs`).
+#[test]
+fn p2_d_crd_table_option_validation_and_null_shape() {
+    let a = ApiPipeline::new(MvccCacher::new()).with_crds();
+    create_crd(&a);
+    post(&a, WIDGETS, &widget("w1", 1));
+
+    // Invalid includeObject -> 400 BadRequest on LIST, GET, and WATCH.
+    for path in [
+        format!("{WIDGETS}?includeObject=bogus"),
+        format!("{WIDGETS}/w1?includeObject=bogus"),
+        format!("{WIDGETS}?watch=true&includeObject=bogus"),
+    ] {
+        let (code, st) = json_of(call_raw(&a, Method::Get, &path, &[], "", TABLE));
+        assert_eq!(code, 400, "{path}: expected 400, got {code}: {st}");
+        assert_eq!(st["reason"], "BadRequest", "{st}");
+    }
+
+    // includeObject=None on a CRD Table watch: explicit nulls.
+    let mut w = open(
+        &a,
+        &format!("{WIDGETS}?watch=true&includeObject=None"),
+        TABLE,
+    );
+    let f1 = body(&next(&mut w));
+    assert!(has_headers(&f1), "{f1}");
+    assert_eq!(
+        f1["rows"][0].as_object().unwrap().get("object"),
+        Some(&Value::Null),
+        "P2-d: row object must be explicit null: {f1}"
+    );
+
+    post(&a, WIDGETS, &widget("w2", 2));
+    let f2 = body(&next(&mut w));
+    assert_eq!(
+        f2.as_object().unwrap().get("columnDefinitions"),
+        Some(&Value::Null),
+        "P2-d: later frame must serialise columnDefinitions: null: {f2}"
+    );
+    assert_eq!(
+        f2["rows"][0].as_object().unwrap().get("object"),
+        Some(&Value::Null),
+        "P2-d: later frame row object must be explicit null: {f2}"
+    );
+}
+
+/// P2-e: slow-consumer queue overflow closes the watch cleanly without
+/// emitting a stale-history `410` ERROR when the watcher's RV is still
+/// retained in history (upstream `cache_watcher.go:186`).
+#[test]
+fn p2_e_slow_consumer_overflow_closes_without_410_when_retained() {
+    let a = ApiPipeline::new(MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 2,
+        ..MvccConfig::default()
+    }))
+    .with_crds();
+    create_crd(&a);
+    let rv0 = post(&a, CMS, &cm("seed"));
+
+    let mut w_cm = open(&a, &format!("{CMS}?watch=true&resourceVersion={rv0}"), JSON);
+    let mut w_cr = open(
+        &a,
+        &format!("{WIDGETS}?watch=true&resourceVersion={rv0}"),
+        JSON,
+    );
+
+    // Burst 5 matching writes (> watch_queue_capacity = 2) while history retains rv0.
+    for i in 0..5 {
+        post(&a, CMS, &cm(&format!("cm{i}")));
+        post(&a, WIDGETS, &widget(&format!("w{i}"), 1));
+    }
+    assert!(a.store().compacted_revision().get() <= rv0);
+
+    // Both watches must close cleanly (Ready(None)), NOT emit a 410 ERROR frame!
+    assert!(
+        matches!(poll(&mut w_cm), Poll::Ready(None)),
+        "P2-e: slow ConfigMap watch should close cleanly instead of 410"
+    );
+    assert!(
+        matches!(poll(&mut w_cr), Poll::Ready(None)),
+        "P2-e: slow CRD watch should close cleanly instead of 410"
+    );
+
+    // Resuming from rv0 succeeds without 410 and delivers all 5 events!
+    let mut resumed = open(&a, &format!("{CMS}?watch=true&resourceVersion={rv0}"), JSON);
+    for i in 0..5 {
+        let ev = next(&mut resumed);
+        assert_eq!(ev.event, EventType::Added);
+        assert_eq!(body(&ev)["metadata"]["name"], format!("cm{i}"));
     }
 }

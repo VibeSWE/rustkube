@@ -170,9 +170,12 @@ pub fn row(v: &CompiledVersion, obj: &Value, opts: &TableOpts<'_>) -> Value {
     }
     let mut r = Map::new();
     r.insert("cells".into(), Value::Array(cells));
-    if let Some(o) = row_object(obj, opts) {
-        r.insert("object".into(), o);
-    }
+    // Go `metav1.TableRow.Object` is a value `runtime.RawExtension`, which
+    // always serialises `"object": null` when empty (`includeObject=None`).
+    r.insert(
+        "object".into(),
+        row_object(obj, opts).unwrap_or(Value::Null),
+    );
     Value::Object(r)
 }
 
@@ -203,9 +206,16 @@ pub fn table<'a>(
     t.insert("kind".into(), Value::from("Table"));
     t.insert("apiVersion".into(), Value::from(opts.meta_api_version));
     t.insert("metadata".into(), Value::Object(lm));
-    if !opts.no_headers {
-        t.insert("columnDefinitions".into(), Value::Array(column_defs(v)));
-    }
+    // Go `metav1.Table.ColumnDefinitions` has no `omitempty` tag, so later
+    // watch frames (`noHeaders=true`) serialise `"columnDefinitions": null`.
+    t.insert(
+        "columnDefinitions".into(),
+        if opts.no_headers {
+            Value::Null
+        } else {
+            Value::Array(column_defs(v))
+        },
+    );
     t.insert("rows".into(), Value::Array(rows));
     Value::Object(t)
 }
@@ -228,5 +238,57 @@ mod tests {
             json!("3s")
         );
         assert_eq!(cell_for("date", &json!("bogus"), now), json!("<invalid>"));
+    }
+
+    #[test]
+    fn no_headers_and_include_object_none_serialise_explicit_nulls() {
+        use super::{TableListMeta, TableOpts, table};
+        use crate::compile::compile_version;
+        use rk_api_meta::validation::{ErrorList, FieldPath};
+        use rk_wire::url::IncludeObject;
+
+        let raw = serde_json::to_vec(&json!({
+            "name": "v1",
+            "served": true,
+            "storage": true,
+            "schema": {"openAPIV3Schema": {"type": "object"}}
+        }))
+        .unwrap();
+        let mut warnings = Vec::new();
+        let ver_spec =
+            rk_wire::decode_json(&raw, &rk_wire::DecodeOptions::default(), &mut warnings).unwrap();
+        let mut errs = ErrorList::new();
+        let ver = compile_version(
+            &ver_spec,
+            &FieldPath::new("spec").child("versions").index(0),
+            &mut errs,
+        )
+        .unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
+        let obj = json!({
+            "apiVersion": "example.com/v1",
+            "kind": "Widget",
+            "metadata": {
+                "name": "w1",
+                "resourceVersion": "42",
+                "creationTimestamp": "2023-11-14T22:13:17Z"
+            }
+        });
+        let meta = TableListMeta {
+            resource_version: "42".to_owned(),
+            ..TableListMeta::default()
+        };
+        let opts = TableOpts {
+            meta_api_version: "meta.k8s.io/v1",
+            include_object: IncludeObject::None,
+            no_headers: true,
+            now_unix: 1_700_000_000,
+        };
+        let out = table(&ver, core::iter::once(&obj), &meta, &opts);
+        let map = out.as_object().unwrap();
+        assert_eq!(map.get("columnDefinitions"), Some(&Value::Null), "{out}");
+        assert_eq!(out["metadata"]["resourceVersion"], json!("42"), "{out}");
+        let row = out["rows"][0].as_object().unwrap();
+        assert_eq!(row.get("object"), Some(&Value::Null), "{out}");
     }
 }

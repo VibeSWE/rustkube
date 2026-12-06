@@ -10798,11 +10798,11 @@ async fn shipped_server_watch_and_rv_semantics_s2_s3_w3() {
         .parse::<u64>()
         .unwrap()
         + 1;
+    let max_positive_secs: i64 = i64::MAX / 1_000_000_000;
     let reachable_watch = {
         let connector = tls_connector.clone();
         let uri = format!(
-            "{cms}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={max_target}&timeoutSeconds={}",
-            i64::MAX
+            "{cms}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={max_target}&timeoutSeconds={max_positive_secs}"
         );
         async move {
             let tcp = TcpStream::connect(addr).await.unwrap();
@@ -12303,4 +12303,248 @@ async fn krew_n1_pods_log_anonymous_auth_403_401_pre_body_and_authorized() {
 
         handle.shutdown().await.unwrap();
     }
+}
+
+/// Audit2 Watch R2 P1-1 + P2-b on the shipped `rustkube-server-single` HTTPS
+/// pump (`https.rs`):
+/// 1. A watch with `timeoutSeconds=10` and churn in another namespace emits
+///    a pre-deadline `BOOKMARK` (~2 s before deadline) carrying the head RV
+///    (`cache_watcher.go:261`, `reflector.go:588,1058`).
+/// 2. A future-RV WatchList keeps its original `timeoutSeconds` budget
+///    instead of re-arming a full timeout after freshness resolves
+///    (`get.go:281`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_r2_https_pre_deadline_bookmark_and_watchlist_budget() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "watch-r2-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+
+    let quiet_ns = "watch-r2-quiet";
+    let busy_ns = "watch-r2-busy";
+    for ns in [quiet_ns, busy_ns] {
+        let mut n = Namespace::default();
+        n.metadata.name = ns.to_owned();
+        remote
+            .create_typed(&ctx, &NsObj(n), &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    let mk_cm = |ns: &str, name: &str| {
+        let mut c = ConfigMap::default();
+        c.metadata.namespace = ns.to_owned();
+        c.metadata.name = name.to_owned();
+        CmObj(c)
+    };
+    let seed = remote
+        .create_typed(&ctx, &mk_cm(quiet_ns, "seed"), &CreateOptions::default())
+        .await
+        .unwrap();
+    let rv0 = seed.0.metadata.resource_version.clone();
+
+    // Churn in busy_ns so the store head advances past rv0.
+    let mut head = rv0.clone();
+    for i in 0..5 {
+        let created = remote
+            .create_typed(
+                &ctx,
+                &mk_cm(busy_ns, &format!("b{i}")),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+        head = created.0.metadata.resource_version;
+    }
+    assert_ne!(head, rv0);
+
+    // 1. P1-1: pre-deadline bookmark on timeoutSeconds=10 over real HTTPS.
+    let started = Instant::now();
+    let path = format!(
+        "/api/v1/namespaces/{quiet_ns}/configmaps?watch=true&allowWatchBookmarks=true&resourceVersion={rv0}&timeoutSeconds=10"
+    );
+    let (code, body) = raw_https_get(
+        addr,
+        &path,
+        &ca,
+        Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str())),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(code, 200, "{body}");
+    let evs: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let bm = evs
+        .iter()
+        .find(|e| e["type"] == "BOOKMARK")
+        .unwrap_or_else(|| panic!("P1-1: expected pre-deadline BOOKMARK in {evs:?}"));
+    let bm_rv: u64 = bm["object"]["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let head_u64: u64 = head.parse().unwrap();
+    assert!(
+        bm_rv >= head_u64,
+        "pre-deadline bookmark RV {bm_rv} < head {head_u64}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(9500) && elapsed < Duration::from_secs(14),
+        "expected ~10s watch lifetime, got {elapsed:?}"
+    );
+
+    // 2. P2-b: future-RV WatchList keeps original 3s budget after 1.5s wait.
+    let cur_cm = remote
+        .create_typed(&ctx, &mk_cm(busy_ns, "wl-seed"), &CreateOptions::default())
+        .await
+        .unwrap();
+    let cur_rv: u64 = cur_cm.0.metadata.resource_version.parse().unwrap();
+    let target = cur_rv + 1;
+
+    let remote_w = remote.clone();
+    let ctx_w = ctx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ignored = remote_w
+            .create_typed(
+                &ctx_w,
+                &mk_cm(busy_ns, "wl-bump"),
+                &CreateOptions::default(),
+            )
+            .await;
+    });
+
+    let wl_started = Instant::now();
+    let wl_path = format!(
+        "/api/v1/namespaces/{busy_ns}/configmaps?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={target}&timeoutSeconds=3"
+    );
+    let (wl_code, wl_body) = raw_https_get(
+        addr,
+        &wl_path,
+        &ca,
+        Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str())),
+    )
+    .await;
+    let wl_elapsed = wl_started.elapsed();
+    assert_eq!(wl_code, 200, "{wl_body}");
+    assert!(
+        wl_body.contains("k8s.io/initial-events-end"),
+        "WatchList should emit initial-events-end: {wl_body}"
+    );
+    assert!(
+        wl_elapsed >= Duration::from_millis(2700) && wl_elapsed < Duration::from_millis(3900),
+        "P2-b: HTTPS WatchList re-armed timeout instead of keeping 3s budget ({wl_elapsed:?})"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// Audit2 Watch R2 P1-2: an idle namespace-scoped `rk-informer` running over
+/// the shipped `SingleNodeServer`'s in-process `Loopback` transport receives
+/// progress bookmarks while other namespaces churn and reconnects cleanly
+/// without relisting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_r2_loopback_informer_advances_rv_via_periodic_bookmarks() {
+    use rk_informer::{InformerConfig, SharedIndexInformer, ShutdownController};
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "watch-r2-lb-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let client = handle.loopback();
+    let ctx = RequestContext::new(Identity::apiserver());
+
+    for ns in ["lb-quiet", "lb-busy"] {
+        let mut n = Namespace::default();
+        n.metadata.name = ns.to_owned();
+        client
+            .create_typed(&ctx, &NsObj(n), &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    let mk_cm = |ns: &str, name: &str| {
+        let mut c = ConfigMap::default();
+        c.metadata.namespace = ns.to_owned();
+        c.metadata.name = name.to_owned();
+        CmObj(c)
+    };
+    client
+        .create_typed(&ctx, &mk_cm("lb-quiet", "seed"), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let inf_cfg = InformerConfig::new()
+        .with_scope(NamespaceScope::Namespaced("lb-quiet".to_owned()))
+        .with_watch_timeout_seconds(5)
+        .with_request_context(ctx.clone());
+    let informer = SharedIndexInformer::<CmObj>::new(inf_cfg).unwrap();
+    let stop = ShutdownController::new();
+    let inf_task = {
+        let informer = informer.clone();
+        let client = client.clone();
+        let signal = stop.signal();
+        tokio::spawn(async move { Box::pin(informer.run(&client, signal)).await })
+    };
+
+    let sync_deadline = Instant::now() + Duration::from_secs(5);
+    while !informer.has_synced() && Instant::now() < sync_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(informer.has_synced(), "informer failed to sync");
+
+    // Churn in lb-busy so the store head advances well past the informer's
+    // initial list RV while lb-quiet stays completely idle.
+    for i in 0..10 {
+        client
+            .create_typed(
+                &ctx,
+                &mk_cm("lb-busy", &format!("b{i}")),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Wait for the loopback watch bookmark (~3s pre-deadline on 5s timeout)
+    // and clean watch reconnect (~5s) with zero relists.
+    let bm_deadline = Instant::now() + Duration::from_secs(8);
+    while informer.stats().bookmarks_received == 0 && Instant::now() < bm_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        informer.stats().bookmarks_received >= 1,
+        "P1-2: idle loopback informer received no bookmarks: {:?}",
+        informer.stats()
+    );
+    let reconn_deadline = Instant::now() + Duration::from_secs(6);
+    while informer.stats().watches < 2 && Instant::now() < reconn_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let st = informer.stats();
+    assert!(st.watches >= 2, "expected watch reconnect: {st:?}");
+    assert_eq!(st.relists, 0, "expected zero relists: {st:?}");
+
+    client
+        .create_typed(&ctx, &mk_cm("lb-quiet", "after"), &CreateOptions::default())
+        .await
+        .unwrap();
+    let lister = informer.lister();
+    let live_deadline = Instant::now() + Duration::from_secs(5);
+    while lister.get("lb-quiet", "after").is_none() && Instant::now() < live_deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(lister.get("lb-quiet", "after").is_some());
+
+    stop.shutdown();
+    let _ignored = inf_task.await;
+    handle.shutdown().await.unwrap();
 }

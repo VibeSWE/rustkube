@@ -30,7 +30,10 @@ use rk_wire::{EventType, Method, WireFormat};
 use crate::auth::ImpersonationRequest;
 use crate::pipeline::ApiPipeline;
 use crate::rest::{
-    RawList, RestReply, RestRequest, RestResponse, RestWatch, encode_msg, error_response,
+    RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut, encode_msg, error_response,
+};
+use crate::server::{
+    BOOKMARK_INTERVAL, DEFAULT_WATCH_TIMEOUT, next_bookmark_std, std_watch_deadline,
 };
 use crate::watch::ThreadAlarm;
 
@@ -38,6 +41,7 @@ use crate::watch::ThreadAlarm;
 pub struct LoopbackClient<S: KvStore> {
     pipeline: Arc<ApiPipeline<S>>,
     format: ContentFormat,
+    bookmark_interval: Duration,
 }
 
 impl<S: KvStore> Clone for LoopbackClient<S> {
@@ -45,6 +49,7 @@ impl<S: KvStore> Clone for LoopbackClient<S> {
         Self {
             pipeline: Arc::clone(&self.pipeline),
             format: self.format,
+            bookmark_interval: self.bookmark_interval,
         }
     }
 }
@@ -64,7 +69,16 @@ impl<S: KvStore> LoopbackClient<S> {
         Self {
             pipeline,
             format: ContentFormat::Protobuf,
+            bookmark_interval: BOOKMARK_INTERVAL,
         }
+    }
+
+    /// Overrides the periodic progress-bookmark interval for loopback watches
+    /// (defaults to [`BOOKMARK_INTERVAL`], 60 s).
+    #[must_use]
+    pub fn with_bookmark_interval(mut self, interval: Duration) -> Self {
+        self.bookmark_interval = interval;
+        self
     }
 
     /// Overrides the wire format (`Cbor` falls back to protobuf).
@@ -284,67 +298,99 @@ fn delete_body(o: &DeleteOptions) -> Vec<u8> {
 }
 
 /// [`WatchStream`] over an encoded [`RestWatch`], ended at the
-/// `timeoutSeconds` deadline.
+/// `timeoutSeconds` deadline and emitting periodic + pre-deadline (`deadline -
+/// 2s`) progress bookmarks with the same semantics as the HTTP/HTTPS pumps
+/// (upstream `cache_watcher.go:233-269`, `get.go:281`).
 ///
-/// For watches waiting on WatchList freshness (`WaitFresh`), the stream
-/// timeout starts once freshness resolves (matching the HTTP/HTTPS pumps and
-/// upstream `get.go:283` + `watch.go:404`) so a short `timeoutSeconds` does
-/// not discard the `504 ResourceVersionTooLarge` frame. Wake-ups use the
-/// shared executor-independent [`ThreadAlarm`] so `LoopbackWatch` never panics
-/// on Tokio runtimes built without a time driver or on non-Tokio executors.
+/// The watch deadline is captured once at start (keeping the original timeout
+/// budget across any WatchList `WaitFresh` wait) and armed once freshness
+/// resolves so a short `timeoutSeconds` does not discard the `504
+/// ResourceVersionTooLarge` frame. Wake-ups use the shared executor-independent
+/// [`ThreadAlarm`] so `LoopbackWatch` never panics on Tokio runtimes built
+/// without a time driver or on non-Tokio executors.
 pub struct LoopbackWatch {
     stream: Box<dyn RestWatch>,
     format: ContentFormat,
     done: bool,
-    timeout: Option<Duration>,
     deadline: Option<Instant>,
+    bookmark_interval: Duration,
+    next_bookmark: Option<Instant>,
     timer_armed: bool,
     alarm: Option<ThreadAlarm>,
 }
 
 impl LoopbackWatch {
-    fn new(stream: Box<dyn RestWatch>, format: ContentFormat, timeout: Option<Duration>) -> Self {
+    fn new(
+        stream: Box<dyn RestWatch>,
+        format: ContentFormat,
+        timeout: Option<Duration>,
+        bookmark_interval: Duration,
+    ) -> Self {
+        let now = Instant::now();
         let waiting_fresh = stream.is_waiting_fresh();
-        let deadline = if waiting_fresh {
+        let deadline = std_watch_deadline(now, timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT));
+        let next_bookmark = if waiting_fresh {
             None
         } else {
-            timeout.and_then(|t| Instant::now().checked_add(t))
+            next_bookmark_std(now, deadline, bookmark_interval)
         };
         Self {
             stream,
             format,
             done: false,
-            timeout,
             deadline,
+            bookmark_interval,
+            next_bookmark,
             timer_armed: !waiting_fresh,
             alarm: None,
         }
     }
 
-    fn arm_timeout(&mut self) {
+    fn arm_timers(&mut self) {
         if !self.timer_armed {
             self.timer_armed = true;
-            self.deadline = self.timeout.and_then(|t| Instant::now().checked_add(t));
+            self.next_bookmark =
+                next_bookmark_std(Instant::now(), self.deadline, self.bookmark_interval);
         }
     }
 
-    fn expired(&mut self, cx: &mut Context<'_>) -> bool {
-        if !self.timer_armed {
-            return false;
-        }
-        let Some(deadline) = self.deadline else {
-            return false;
-        };
-        if Instant::now() >= deadline {
-            return true;
-        }
+    fn arm_alarm(&mut self, at: Instant, cx: &mut Context<'_>) {
         if self.alarm.is_none() {
             self.alarm = ThreadAlarm::spawn().ok();
         }
         if let Some(alarm) = &self.alarm {
-            alarm.arm(deadline, cx.waker());
+            alarm.arm(at, cx.waker());
         }
-        false
+    }
+
+    fn next_wakeup(&self) -> Option<Instant> {
+        match (self.deadline, self.next_bookmark) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn map_out(
+        &self,
+        out: WatchOut,
+    ) -> Poll<Option<Result<ClientWatchEvent<RawObject>, ClientError>>> {
+        let raw = RawObject {
+            body: EncodedBody::new(self.format, out.body),
+            resource_version: out.resource_version,
+        };
+        Poll::Ready(Some(Ok(match out.event {
+            EventType::Added => ClientWatchEvent::Added(raw),
+            EventType::Modified => ClientWatchEvent::Modified(raw),
+            EventType::Deleted => ClientWatchEvent::Deleted(raw),
+            EventType::Bookmark => ClientWatchEvent::Bookmark {
+                resource_version: raw.resource_version,
+                initial_events_end: out.initial_events_end,
+            },
+            EventType::Error => match raw.body.decode_status() {
+                Ok(s) => ClientWatchEvent::Error(Box::new(s)),
+                Err(e) => return Poll::Ready(Some(Err(e))),
+            },
+        })))
     }
 }
 
@@ -364,57 +410,66 @@ impl WatchStream for LoopbackWatch {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<ClientWatchEvent<RawObject>, ClientError>>> {
         let this = self.get_mut();
-        if this.done {
-            return Poll::Ready(None);
-        }
-        if this.timer_armed && this.expired(cx) {
-            this.done = true;
-            this.alarm = None;
-            return Poll::Ready(None);
-        }
-        let out = match this.stream.poll_out(cx) {
-            Poll::Pending => {
-                if !this.timer_armed && !this.stream.is_waiting_fresh() {
-                    this.arm_timeout();
-                    if this.expired(cx) {
-                        this.done = true;
-                        this.alarm = None;
-                        return Poll::Ready(None);
-                    }
-                }
-                return Poll::Pending;
-            }
-            Poll::Ready(None) => {
-                this.done = true;
-                this.alarm = None;
+        loop {
+            if this.done {
                 return Poll::Ready(None);
             }
-            Poll::Ready(Some(out)) => out,
-        };
-        if !this.timer_armed && !this.stream.is_waiting_fresh() && out.event != EventType::Error {
-            this.arm_timeout();
+            if this.timer_armed {
+                let now = Instant::now();
+                if this.deadline.is_some_and(|dl| now >= dl) {
+                    this.done = true;
+                    this.alarm = None;
+                    return Poll::Ready(None);
+                }
+                if let Some(at) = this.next_bookmark {
+                    if now >= at {
+                        this.next_bookmark =
+                            next_bookmark_std(now.max(at), this.deadline, this.bookmark_interval);
+                        if let Some(out) = this.stream.progress_bookmark() {
+                            return this.map_out(out);
+                        }
+                    }
+                }
+            }
+            match this.stream.poll_out(cx) {
+                Poll::Pending => {
+                    if !this.timer_armed && !this.stream.is_waiting_fresh() {
+                        this.arm_timers();
+                        continue;
+                    }
+                    if this.timer_armed {
+                        let now = Instant::now();
+                        if this.deadline.is_some_and(|dl| now >= dl)
+                            || this.next_bookmark.is_some_and(|at| now >= at)
+                        {
+                            continue;
+                        }
+                        if let Some(wake_at) = this.next_wakeup() {
+                            this.arm_alarm(wake_at, cx);
+                        }
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    this.alarm = None;
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(out)) => {
+                    if !this.timer_armed
+                        && !this.stream.is_waiting_fresh()
+                        && out.event != EventType::Error
+                    {
+                        this.arm_timers();
+                    }
+                    if out.event == EventType::Error {
+                        this.done = true;
+                        this.alarm = None;
+                    }
+                    return this.map_out(out);
+                }
+            }
         }
-        if out.event == EventType::Error {
-            this.done = true;
-            this.alarm = None;
-        }
-        let raw = RawObject {
-            body: EncodedBody::new(this.format, out.body),
-            resource_version: out.resource_version,
-        };
-        Poll::Ready(Some(Ok(match out.event {
-            EventType::Added => ClientWatchEvent::Added(raw),
-            EventType::Modified => ClientWatchEvent::Modified(raw),
-            EventType::Deleted => ClientWatchEvent::Deleted(raw),
-            EventType::Bookmark => ClientWatchEvent::Bookmark {
-                resource_version: raw.resource_version,
-                initial_events_end: out.initial_events_end,
-            },
-            EventType::Error => match raw.body.decode_status() {
-                Ok(s) => ClientWatchEvent::Error(Box::new(s)),
-                Err(e) => return Poll::Ready(Some(Err(e))),
-            },
-        })))
     }
 }
 
@@ -559,7 +614,12 @@ where
             .opt("sendInitialEvents", opts.send_initial_events);
         let t = q.finish(collection.api_path()?);
         match self.call(ctx, Method::Get, &t, &[], "", false).await {
-            RestReply::Watch(w) => Ok(LoopbackWatch::new(w.stream, self.format, w.timeout)),
+            RestReply::Watch(w) => Ok(LoopbackWatch::new(
+                w.stream,
+                self.format,
+                w.timeout,
+                self.bookmark_interval,
+            )),
             RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
             RestReply::Response(_) | RestReply::List(_) => {
                 Err(ClientError::codec("watch did not stream"))

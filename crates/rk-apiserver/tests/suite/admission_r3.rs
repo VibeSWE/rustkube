@@ -622,13 +622,24 @@ async fn watch_never_bookmarks_past_a_parked_event() {
         calls_before + 1,
         "the parked event's conversion reached the webhook"
     );
-    let b = w.stream.progress_bookmark().expect("a progress bookmark");
-    let at: u64 = b.resource_version.parse().unwrap();
+    // While `second` is parked in conversion, a bookmark tick must neither
+    // claim `rv2` nor emit a bookmark ahead of the pending conversion (and must
+    // suppress the ordinary watch's starting floor `rv1`).
     assert!(
-        at < rv2,
-        "bookmark {at} claims the undelivered event at {rv2}"
+        w.stream.progress_bookmark().is_none(),
+        "bookmark must be deferred behind the parked conversion at {rv2}"
     );
-    // Released: the converted event is delivered, then bookmarks advance.
+    let still_parked = tokio::time::timeout(
+        Duration::from_millis(200),
+        poll_fn(|cx| w.stream.poll_out(cx)),
+    )
+    .await;
+    assert!(
+        still_parked.is_err(),
+        "deferred bookmark must not emit while conversion is still in flight"
+    );
+    // Released: the converted event is delivered first, then the deferred
+    // bookmark advances to `rv2`.
     gate.notify_one();
     let ev = tokio::time::timeout(Duration::from_secs(10), poll_fn(|cx| w.stream.poll_out(cx)))
         .await
@@ -638,7 +649,11 @@ async fn watch_never_bookmarks_past_a_parked_event() {
     assert_eq!(body["metadata"]["name"], "second", "{body}");
     assert_eq!(body["apiVersion"], "example.com/v2", "{body}");
     assert_eq!(ev.resource_version, rv2.to_string());
-    let b = w.stream.progress_bookmark().expect("a progress bookmark");
+    let b = tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| w.stream.poll_out(cx)))
+        .await
+        .expect("deferred bookmark delivered after conversion")
+        .expect("stream open");
+    assert_eq!(b.event, rk_wire::EventType::Bookmark);
     assert_eq!(b.resource_version, rv2.to_string());
 }
 

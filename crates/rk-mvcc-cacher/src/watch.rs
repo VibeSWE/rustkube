@@ -11,10 +11,13 @@
 //!   [`WatchCursor::rev_has_more`] until the last of them is delivered.
 //! * **Bounded queues, never stalled writers.** The writer pushes one 8-byte
 //!   `Arc<Delta>` per matching watcher. When a queue is full the watcher is marked
-//!   overflowed, its queue is freed and it is deregistered; its next poll returns a
-//!   deterministic `410 Gone` ([`StoreError::Compacted`]) naming the first revision it
-//!   could not receive. Events are never silently dropped and the writer never
-//!   waits on a slow consumer.
+//!   overflowed, its queue is freed and it is deregistered; its next poll closes
+//!   the watcher ([`StoreError::Transient`] with
+//!   [`rk_store_api::WATCH_OVERFLOWED`], upstream `cache_watcher.go:186`) when its
+//!   resume revision is still retained in history, or returns `410 Gone`
+//!   ([`StoreError::Compacted`]) if history has actually compacted past it.
+//!   Events are never silently dropped and the writer never waits on a slow
+//!   consumer.
 //! * **Catch-up from history.** `subscribe(from_rev)` registers for live events
 //!   `> head` atomically with commits, and replays `(from_rev, head]` by pulling
 //!   directly from the shared [`crate::DeltaRing`] (not counted against the queue).
@@ -626,19 +629,26 @@ impl MvccWatch {
         true
     }
 
-    /// Enter the sticky `410 Gone` state if the writer overflowed this watcher.
-    /// Returns `true` when the cursor is (now) failed because of overflow.
+    /// Enter the sticky terminal state if the writer overflowed this watcher.
+    ///
+    /// Upstream (`cache_watcher.go:186-216`) closes a slow watcher rather than
+    /// emitting a stale-history `410` when its resume revision is still
+    /// retained in history: closing lets the client resume without relisting.
+    /// Only when the history ring has actually evicted `self.pos` does this
+    /// report [`StoreError::Compacted`].
     fn check_overflow(&mut self) -> bool {
         if matches!(self.phase, Phase::Failed(_)) || !self.slot.overflowed.load(Ordering::Acquire) {
             return false;
         }
-        let first_lost = lock(&self.slot.state)
-            .overflow
-            .unwrap_or(self.pos.saturating_add(1));
-        self.fail(StoreError::Compacted {
-            requested: Revision(self.pos),
-            compacted: Revision(first_lost),
-        });
+        let floor = read(&self.core.ring).floor();
+        if self.pos < floor {
+            self.fail(StoreError::Compacted {
+                requested: Revision(self.pos),
+                compacted: Revision(floor),
+            });
+        } else {
+            self.fail(StoreError::Transient(rk_store_api::WATCH_OVERFLOWED));
+        }
         true
     }
 

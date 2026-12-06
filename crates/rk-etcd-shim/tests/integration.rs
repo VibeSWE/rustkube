@@ -778,21 +778,34 @@ async fn watch_overflow_cancels_with_compact_revision() {
     }
 
     let mut seen = 0usize;
-    let mut canceled_compact = false;
+    let mut terminated = false;
     while seen < 8 {
-        let msg = timeout(Duration::from_secs(2), wstream.message())
+        match timeout(Duration::from_secs(2), wstream.message())
             .await
             .unwrap()
-            .unwrap()
-            .unwrap();
-        if msg.canceled {
-            assert!(msg.compact_revision > 0);
-            canceled_compact = true;
-            break;
+        {
+            Ok(Some(msg)) => {
+                if msg.canceled {
+                    assert!(msg.compact_revision > 0);
+                    terminated = true;
+                    break;
+                }
+                seen += msg.events.len();
+            }
+            Ok(None) => {
+                terminated = true;
+                break;
+            }
+            Err(status) => {
+                // Slow-consumer overflow while history is still retained closes
+                // the watch stream with Unavailable so clientv3 reconnects cleanly.
+                assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+                terminated = true;
+                break;
+            }
         }
-        seen += msg.events.len();
     }
-    assert!(seen == 8 || canceled_compact);
+    assert!(seen == 8 || terminated);
 
     drop(wtx);
     handle.shutdown().await;
