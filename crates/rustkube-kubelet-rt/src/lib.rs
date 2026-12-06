@@ -1645,7 +1645,9 @@ impl Inner {
         let r = self.call(REQUEST_TIMEOUT, |c| c.remove_container(id));
         tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("remove container", &e))?;
         // Resolve the owner BEFORE releasing (the marker goes with the dir).
-        let owner = self.rootfs_owner(&id);
+        // An unlistable owner index is an error, never a silent success: the
+        // entry could still be on disk, so kubelet cleanup must retry.
+        let owner = self.rootfs_owner(&id)?;
         self.release_rootfs(&id)?;
         self.untrack_rootfs(&id, owner.as_ref())
     }
@@ -1653,18 +1655,21 @@ impl Inner {
     /// Owning pod of a container's rootfs: its readable
     /// [`ROOTFS_POD_MARKER`], else the [`ROOTFS_OWNER_INDEX`] entry (the
     /// marker is gone once an earlier release removed the directory).
-    fn rootfs_owner(&self, id: &ContainerId) -> Option<PodUid> {
+    ///
+    /// # Errors
+    /// The marker is unreadable or gone and the owner index cannot be listed.
+    fn rootfs_owner(&self, id: &ContainerId) -> Result<Option<PodUid>> {
         let marker = self.container_dir(id).join(ROOTFS_POD_MARKER);
         if let Some(pod) = std::fs::read_to_string(marker)
             .ok()
             .and_then(|s| PodUid::new(s.trim()))
         {
-            return Some(pod);
+            return Ok(Some(pod));
         }
-        let owners = self.indexed_owners().ok()?;
-        owners
+        let owners = self.indexed_owners()?;
+        Ok(owners
             .get(id.as_str())
-            .and_then(|p| PodUid::new(p.as_str()))
+            .and_then(|p| PodUid::new(p.as_str())))
     }
 
     /// Unlinks a released container's [`ROOTFS_OWNER_INDEX`] entry so a
@@ -3480,23 +3485,13 @@ mod tests {
         assert_eq!(err_local.kind(), ErrorKind::Unsupported, "{err_local}");
     }
 
-    /// R4 P1-2 regression: an ordinary `remove_container` (crash-loop
-    /// restart; the sandbox stays alive) unlinks the container's
-    /// [`ROOTFS_OWNER_INDEX`] entry together with its rootfs, so the index
-    /// never accumulates one inode per attempt until sandbox teardown. A
-    /// retry whose rootfs is already gone (marker lost) still finds and
-    /// unlinks the stale entry through the index; the live sibling's entry
-    /// is untouched.
-    #[tokio::test]
-    async fn remove_container_unlinks_owner_index_entry_while_sandbox_lives() {
+    /// Minimal rustkube-rt bound at `sock`: acknowledges every
+    /// `RemoveContainer` on the pooled connection; anything else ends the
+    /// session. Joins with the number of removals acknowledged.
+    fn spawn_remove_ack_server(sock: &Path) -> std::thread::JoinHandle<usize> {
         use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
         use rustkube_rt::api::{Frame, Request, Response};
 
-        let dir =
-            std::env::temp_dir().join(format!("rk-kubelet-rt-untrack-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let sock = dir.join("rt.sock");
         let listener = rustix::net::socket_with(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -3504,11 +3499,9 @@ mod tests {
             None,
         )
         .expect("socket");
-        rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).expect("addr")).expect("bind");
+        rustix::net::bind(&listener, &SocketAddrUnix::new(sock).expect("addr")).expect("bind");
         rustix::net::listen(&listener, 8).expect("listen");
-        // Minimal rustkube-rt: acknowledges every `RemoveContainer` on the
-        // pooled connection; anything else ends the session.
-        let server = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let conn = rustix::net::accept(&listener).expect("accept");
             let (mut buf, mut out, mut removed) = (Vec::new(), Vec::new(), 0usize);
             while let Ok(Some((n, _fds))) = rustkube_rt::transport::recv_frame(&conn, &mut buf) {
@@ -3529,8 +3522,24 @@ mod tests {
                 rustkube_rt::transport::send_frame(&conn, &out, &[]).expect("send");
             }
             removed
-        });
+        })
+    }
 
+    /// R4 P1-2 regression: an ordinary `remove_container` (crash-loop
+    /// restart; the sandbox stays alive) unlinks the container's
+    /// [`ROOTFS_OWNER_INDEX`] entry together with its rootfs, so the index
+    /// never accumulates one inode per attempt until sandbox teardown. A
+    /// retry whose rootfs is already gone (marker lost) still finds and
+    /// unlinks the stale entry through the index; the live sibling's entry
+    /// is untouched.
+    #[tokio::test]
+    async fn remove_container_unlinks_owner_index_entry_while_sandbox_lives() {
+        let dir =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-untrack-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("rt.sock");
+        let server = spawn_remove_ack_server(&sock);
         let state = dir.join("state");
         let rt = RtPodRuntime::new(RtRuntimeConfig {
             socket: sock,
@@ -3575,6 +3584,49 @@ mod tests {
         );
         drop(rt);
         assert_eq!(server.join().expect("server"), 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R5 P1-1 regression: once the rootfs marker is gone, an owner index
+    /// that cannot be listed makes `remove_container` fail (so kubelet
+    /// cleanup retries) instead of reporting success with the entry still on
+    /// disk; the retry succeeds and unlinks the entry once it is listable.
+    #[tokio::test]
+    async fn remove_container_fails_while_owner_index_is_unlistable() {
+        let dir =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-untrack-err-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("rt.sock");
+        let server = spawn_remove_ack_server(&sock);
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: sock,
+            state_dir: dir.join("state"),
+            ..RtRuntimeConfig::default()
+        });
+        let pod = PodUid::new("pod-unlistable").expect("uid");
+        let id = ContainerId::new("ku-0").expect("id");
+        let idx = rt.inner.owner_index_dir(&pod);
+        // The rootfs (and its marker) is already gone and the pod's index
+        // cannot be listed: a non-directory in its place fails `read_dir`
+        // even for root (which bypasses DAC permission bits).
+        std::fs::create_dir_all(idx.parent().expect("index root")).expect("mkdir");
+        std::fs::write(&idx, b"").expect("unlistable index");
+        assert!(!rt.inner.container_dir(&id).exists());
+        assert!(
+            rt.remove_container(id.as_str()).await.is_err(),
+            "an unlistable owner index must not report a successful removal"
+        );
+        // Listable again, still holding the entry: the retry unlinks it.
+        std::fs::remove_file(&idx).expect("rm");
+        std::fs::create_dir_all(&idx).expect("mkdir index");
+        std::fs::write(idx.join(id.as_str()), b"").expect("index entry");
+        rt.remove_container(id.as_str())
+            .await
+            .expect("retry succeeds once the index is listable");
+        assert!(!idx.join(id.as_str()).exists(), "entry unlinked on retry");
+        drop(rt);
+        assert_eq!(server.join().expect("server"), 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

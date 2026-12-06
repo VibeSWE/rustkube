@@ -1513,10 +1513,15 @@ fn ephemeral_target_confinement_and_seccomp() {
         "unconfined baseline must be allowed unshare(0) (an inherited host filter \
          would make the RuntimeDefault check meaningless): {baseline_log}"
     );
+    // The baseline x32 verdict must be distinguishable from the confined
+    // `errno:1` (`ok` with x32 enabled, `errno:38` ENOSYS without it): an
+    // inherited filter already returning EPERM for x32 would let the
+    // RuntimeDefault x32 assertion pass without the runtime's own guard.
     #[cfg(target_arch = "x86_64")]
     assert!(
-        probe_value(&baseline_log, "X32=").is_some(),
-        "x86_64 probe must always exercise the x32 ABI: {baseline_log}"
+        probe_value(&baseline_log, "X32=").is_some_and(|v| v != "errno:1"),
+        "x86_64 unconfined baseline must exercise the x32 ABI without EPERM \
+         (an inherited filter denying x32 makes the x32 check meaningless): {baseline_log}"
     );
 
     // Target continuously samples every visible process in its PID namespace
@@ -1524,10 +1529,12 @@ fn ephemeral_target_confinement_and_seccomp() {
     // foreign process ever appears during ephemeral container startup. It
     // writes WATCH_START once and `SCAN <n>` only after a VALID scan — its
     // own `/proc/$$/status` and every listed, still-existing `/proc/<pid>`
-    // status were actually read; any failed read makes the scan `BLIND <n>`
-    // instead. Each valid scan that saw the live debugger (marker in its
-    // cmdline) bumps `SAW_DEBUGGER <n>` and publishes the count to the shared
-    // `/rwsub` tmpfs, which the debugger waits on before it may exit.
+    // status AND cmdline were actually read; any failed read of a live entry
+    // (only a vanished PID is a benign race) makes the scan `BLIND <n>`
+    // instead, which neither counts as a scan nor advances the handshake.
+    // Each valid scan that saw the live debugger (marker in its cmdline)
+    // bumps `SAW_DEBUGGER <n>` and publishes the count to the shared `/rwsub`
+    // tmpfs, which the debugger waits on before it may exit.
     let watcher_script = concat!(
         "trap 'echo WATCH_STOPPED; exit 0' TERM; ",
         "echo WATCH_START; v=0; b=0; seen=0; ",
@@ -1544,7 +1551,7 @@ fn ephemeral_target_confinement_and_seccomp() {
         "    ppid=$(printf '%s\\n' \"$st\" | awk '/^PPid:/{print $2}'); ",
         "    [ \"$ppid\" = \"1\" ] || [ \"$ppid\" = \"$$\" ] && continue; ",
         "    uid=$(printf '%s\\n' \"$st\" | awk '/^Uid:/{print $2}'); ",
-        "    cmd=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null || true); ",
+        "    cmd=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null) || { [ -d \"$p\" ] && ok=0; continue; }; ",
         "    case \"$cmd\" in *rustkube-launch*) echo \"LEAK_LAUNCHER pid=$pid uid=$uid cmd=$cmd\" ;; esac; ",
         "    if [ \"$uid\" = \"0\" ]; then echo \"LEAK_ROOT pid=$pid cmd=$cmd\"; fi; ",
         "    case \"$cmd\" in *RK_DEBUGGER_MARK*) dbg=1 ;; esac; ",

@@ -930,6 +930,9 @@ mod pin_tests {
         .await
         .expect("join");
         if started.is_err() {
+            // Release a writer that starts right after the timeout BEFORE
+            // awaiting the caller, or both would wait on each other forever.
+            drop(go_tx);
             let outcome = caller.await;
             panic!("the production manifest writer never ran: {outcome:?}");
         }
