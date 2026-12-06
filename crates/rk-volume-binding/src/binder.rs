@@ -758,9 +758,18 @@ impl VolumeBinder {
     /// external CSI drivers, so external drivers (such as attach-only or
     /// third-party CSI drivers) are not rejected here; only the built-in
     /// node-local driver requires a matching `CSINode` entry on `node`.
+    ///
+    /// For the built-in driver the `CSINode` registration is checked even
+    /// when the cluster-wide `CSIDriver` object is absent (deleted, not yet
+    /// restored, or never created): a PV that explicitly names
+    /// `local.csi.rustkube.io` is only mountable on a node whose plugin is
+    /// registered, so the missing `CSIDriver` must never widen placement to
+    /// agents without the driver.
     fn pv_driver_on_node(&self, pv: &PersistentVolume, node: NodeView<'_>) -> bool {
         match self.pv_csi_driver(pv) {
-            Some(driver) if driver == LOCAL_CSI_DRIVER => self.csi_driver_on_node(driver, node),
+            Some(driver) if driver == LOCAL_CSI_DRIVER => {
+                self.csi_node_lists_driver(LOCAL_CSI_DRIVER, node)
+            }
             _ => true,
         }
     }
@@ -800,6 +809,13 @@ impl VolumeBinder {
         if !self.csi_drivers.contains_key(driver) {
             return true;
         }
+        self.csi_node_lists_driver(driver, node)
+    }
+
+    /// Whether `node`'s `CSINode` lists `driver` with every topology key it
+    /// reports present in the node labels (independent of whether a
+    /// cluster-wide `CSIDriver` object exists).
+    fn csi_node_lists_driver(&self, driver: &str, node: NodeView<'_>) -> bool {
         self.csi_nodes
             .get(node.name)
             .and_then(|n| n.spec.drivers.as_deref())

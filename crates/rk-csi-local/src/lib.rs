@@ -88,6 +88,7 @@ pub mod testing;
 pub use backend::HybridBackend;
 pub use btrfs::{Btrfs, CmdOutput, CommandRunner, SubvolumeInfo, SystemRunner};
 pub use confine::InodeId;
+pub use controller::volume_capability_error;
 pub use driver::{
     AdoptedDeletePolicy, DEFAULT_KUBELET_ROOT, DEFAULT_MAX_BLOCKING_OPS, DRIVER_NAME, LocalDriver,
     LocalDriverConfig, RecoveryReport, TOPOLOGY_KEY,
