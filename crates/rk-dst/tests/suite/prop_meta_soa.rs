@@ -24,7 +24,8 @@ const KEYS: &[&str] = &[
     "release",
     "app.kubernetes.io/name",
 ];
-const VALUES: &[&str] = &["", "a", "b", "web", "db", "prod", "v1.2"];
+const VALUES: &[&str] = &["", "a", "b", "web", "db", "prod", "v1.2", "0", "3", "10"];
+const INT_VALUES: &[&str] = &["0", "1", "3", "5", "10"];
 const NAMESPACES: &[&str] = &["default", "kube-system", "monitoring"];
 
 fn labels() -> impl Strategy<Value = BTreeMap<String, String>> {
@@ -43,15 +44,19 @@ fn requirement() -> impl Strategy<Value = Requirement> {
         Op::NotIn,
         Op::Exists,
         Op::DoesNotExist,
+        Op::Gt,
+        Op::Lt,
     ]);
     (
         prop::sample::select(KEYS),
         ops,
         prop::collection::vec(prop::sample::select(VALUES), 1..4),
+        prop::sample::select(INT_VALUES),
     )
-        .prop_map(|(k, op, vals)| {
+        .prop_map(|(k, op, vals, int_val)| {
             let vals: Vec<&str> = match op {
-                Op::Eq | Op::NotEq | Op::Gt | Op::Lt => vec![vals[0]],
+                Op::Eq | Op::NotEq => vec![vals[0]],
+                Op::Gt | Op::Lt => vec![int_val],
                 Op::In | Op::NotIn => vals,
                 Op::Exists | Op::DoesNotExist => vec![],
             };

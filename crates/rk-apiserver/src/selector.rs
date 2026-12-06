@@ -185,11 +185,15 @@ pub struct Selectors {
 impl Selectors {
     /// Parses both selectors for kind `K`.
     pub fn parse<K: ApiKind>(label: &str, field: &str) -> ApiResult<Self> {
-        let labels = if label.trim().is_empty() {
+        let labels = if label.is_empty() {
             None
         } else {
-            let sel = LabelSelector::parse(label)
-                .map_err(|e| ApiError::bad_request(format!("unable to parse requirement: {e}")))?;
+            // Upstream `Parser.parse` (`staging/src/k8s.io/apimachinery/pkg/labels/selector.go:702`)
+            // wraps `parseRequirement` errors with `"unable to parse requirement: %v"` directly
+            // (no extra `"invalid label selector:"` prefix).
+            let sel = LabelSelector::parse(label).map_err(|e| {
+                ApiError::bad_request(format!("unable to parse requirement: {}", e.0))
+            })?;
             (!sel.is_everything()).then_some(sel)
         };
         let mut fields = FieldSelector::parse(field)?;

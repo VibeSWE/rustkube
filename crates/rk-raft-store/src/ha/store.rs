@@ -28,8 +28,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use rk_mvcc_cacher::{MvccCacher, MvccWatch};
 use rk_store_api::{
-    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
-    TxnOutcome, TxnRequest,
+    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListBound, ListPage, ListPageOpts,
+    Revision, StoreError, TxnOutcome, TxnRequest,
 };
 use rk_wal::BlockStore;
 
@@ -262,6 +262,8 @@ struct ReadArgs {
     start_after: Option<Bytes>,
     limit: usize,
     at: Option<Revision>,
+    inclusive: bool,
+    require_lease: bool,
 }
 
 /// Future of a [`ReadConsistency::Linearizable`] read: waits for the ReadIndex barrier,
@@ -322,8 +324,21 @@ fn run_get(m: &MvccCacher, a: &ReadArgs) -> core::result::Result<GetOut, StoreEr
 }
 
 fn run_list(m: &MvccCacher, a: &ReadArgs) -> core::result::Result<ListPage, StoreError> {
-    m.list_page_counted(&a.key, a.start_after.as_deref(), a.limit, a.at)
-        .map(|c| c.page)
+    let bound = match a.start_after.as_deref() {
+        None => ListBound::Prefix,
+        Some(s) if a.inclusive => ListBound::From(s),
+        Some(s) => ListBound::After(s),
+    };
+    m.list_page_counted_opts(
+        &a.key,
+        ListPageOpts {
+            bound,
+            limit: a.limit,
+            at: a.at,
+            require_lease: a.require_lease,
+        },
+    )
+    .map(|c| c.page)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -707,6 +722,8 @@ impl HaRaftStore {
             start_after: None,
             limit: 0,
             at,
+            inclusive: false,
+            require_lease: false,
         };
         self.read(c, args, run_get)
     }
@@ -725,6 +742,31 @@ impl HaRaftStore {
             start_after: start_after.map(Bytes::copy_from_slice),
             limit,
             at,
+            inclusive: false,
+            require_lease: start_after.is_some() && at.is_some(),
+        };
+        self.read(c, args, run_list)
+    }
+
+    /// Range read with explicit cursor bound, lease control, and consistency.
+    pub fn list_page_opts_with(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+        c: ReadConsistency,
+    ) -> HaReadFuture<ListPage> {
+        let (start_after, inclusive) = match opts.bound {
+            ListBound::Prefix => (None, false),
+            ListBound::From(s) => (Some(Bytes::copy_from_slice(s)), true),
+            ListBound::After(s) => (Some(Bytes::copy_from_slice(s)), false),
+        };
+        let args = ReadArgs {
+            key: Bytes::copy_from_slice(prefix),
+            start_after,
+            limit: opts.limit,
+            at: opts.at,
+            inclusive,
+            require_lease: opts.require_lease,
         };
         self.read(c, args, run_list)
     }
@@ -795,6 +837,14 @@ impl KvStore for HaRaftStore {
         at: Option<Revision>,
     ) -> impl Future<Output = core::result::Result<ListPage, StoreError>> + Send {
         self.list_page_with(prefix, start_after, limit, at, self.shared.read_consistency)
+    }
+
+    fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> impl Future<Output = core::result::Result<ListPage, StoreError>> + Send {
+        self.list_page_opts_with(prefix, opts, self.shared.read_consistency)
     }
 
     fn txn(
