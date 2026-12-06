@@ -428,3 +428,186 @@ async fn runtime_class_handler_passed_to_sandbox_and_enforced() {
         Some(String::new())
     );
 }
+
+// ------------------------------------------------------------ R4 P1-4 (Restart sandbox adoption)
+
+/// R4 P1-4: on kubelet restart, an existing Ready sandbox is:
+/// (a) adopted when its observed handler provenance matches the Pod's resolved
+///     RuntimeClass handler (no sandbox recreation);
+/// (b) rejected and recreated when its observed handler does not match;
+/// (c) rejected when its observed handler provenance is `None` (legacy R2
+///     sandbox) and the Pod requests a named RuntimeClass — torn down and
+///     recreated with the required handler (or failing with
+///     `FailedCreatePodSandBox` if that handler is unsupported, never surviving
+///     on the legacy default sandbox).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_sandbox_adoption_enforces_runtime_handler_provenance() {
+    let mut h = Harness::start().await;
+
+    let mut gvisor_rc = rk_api_node::RuntimeClass::default();
+    gvisor_rc.metadata.name = "gvisor".to_owned();
+    gvisor_rc.handler = "runsc".to_owned();
+    h.api.create(&gvisor_rc).expect("create gvisor rc");
+    h.rt.allow_runtime_handler("runsc");
+
+    let mut other_rc = rk_api_node::RuntimeClass::default();
+    other_rc.metadata.name = "other".to_owned();
+    other_rc.handler = "kata-alt".to_owned();
+    h.api.create(&other_rc).expect("create other rc");
+    h.rt.allow_runtime_handler("kata-alt");
+
+    // Start 3 pods with `gvisor` (`runsc`) so all 3 have Ready sandboxes + IPs.
+    let mut p_match = pod("adopt-match", vec![container("app")]);
+    p_match.spec.runtime_class_name = Some("gvisor".to_owned());
+    let p_match = h.create_pod(&p_match);
+
+    let mut p_mismatch = pod("adopt-mismatch", vec![container("app")]);
+    p_mismatch.spec.runtime_class_name = Some("gvisor".to_owned());
+    let p_mismatch = h.create_pod(&p_mismatch);
+
+    let mut p_legacy = pod("adopt-legacy", vec![container("app")]);
+    p_legacy.spec.runtime_class_name = Some("gvisor".to_owned());
+    let p_legacy = h.create_pod(&p_legacy);
+
+    wait_until(
+        "all three pods Running before restart",
+        Duration::from_secs(10),
+        || {
+            ["adopt-match", "adopt-mismatch", "adopt-legacy"]
+                .iter()
+                .all(|n| h.pod(n).is_some_and(|p| p.status.phase == "Running"))
+        },
+    )
+    .await;
+
+    let match_creates_before = h
+        .ops_matching(&format!("create_sandbox {}", p_match.metadata.uid))
+        .len();
+    let mismatch_creates_before = h
+        .ops_matching(&format!("create_sandbox {}", p_mismatch.metadata.uid))
+        .len();
+    let legacy_creates_before = h
+        .ops_matching(&format!("create_sandbox {}", p_legacy.metadata.uid))
+        .len();
+
+    // Mutate observed handler provenance before restart:
+    // (a) `p_match` keeps matching `Some("runsc")`.
+    // (b) `p_mismatch` reports a different handler `Some("kata-alt")`.
+    // (c) `p_legacy` reports `None` (legacy R2 sandbox with unknown provenance).
+    h.rt.set_sandbox_handler_provenance(&p_mismatch.metadata.uid, Some("kata-alt".to_owned()));
+    h.rt.set_sandbox_handler_provenance(&p_legacy.metadata.uid, None);
+
+    h.restart_kubelet().await;
+
+    // Wait for mismatched and legacy sandboxes to be removed and recreated with `runsc`.
+    wait_until(
+        "mismatched and legacy sandboxes recreated with runsc",
+        Duration::from_secs(10),
+        || {
+            h.ops_matching(&format!("create_sandbox {}", p_mismatch.metadata.uid))
+                .len()
+                > mismatch_creates_before
+                && h.ops_matching(&format!("create_sandbox {}", p_legacy.metadata.uid))
+                    .len()
+                    > legacy_creates_before
+                && h.pod("adopt-mismatch")
+                    .is_some_and(|p| p.status.phase == "Running")
+                && h.pod("adopt-legacy")
+                    .is_some_and(|p| p.status.phase == "Running")
+        },
+    )
+    .await;
+
+    // (a) Matching handler sandbox was adopted without recreation!
+    assert_eq!(
+        h.ops_matching(&format!("create_sandbox {}", p_match.metadata.uid))
+            .len(),
+        match_creates_before,
+        "matching runtime handler sandbox must be adopted without recreation"
+    );
+    assert!(
+        h.ops_matching(&format!("remove_sandbox {}", p_match.metadata.uid))
+            .is_empty(),
+        "matching runtime handler sandbox must not be removed"
+    );
+
+    // (b) Mismatched handler sandbox was removed and recreated with `runsc`.
+    assert!(
+        !h.ops_matching(&format!("remove_sandbox {}", p_mismatch.metadata.uid))
+            .is_empty(),
+        "mismatched sandbox must be removed before recreation"
+    );
+    assert_eq!(
+        h.rt.sandbox_config(&p_mismatch.metadata.uid)
+            .map(|c| c.runtime_handler),
+        Some("runsc".to_owned())
+    );
+
+    // (c) Legacy `None`-provenance sandbox was removed and recreated with `runsc`.
+    assert!(
+        !h.ops_matching(&format!("remove_sandbox {}", p_legacy.metadata.uid))
+            .is_empty(),
+        "legacy None-provenance sandbox must be removed for named RuntimeClass"
+    );
+    assert_eq!(
+        h.rt.sandbox_config(&p_legacy.metadata.uid)
+            .map(|c| c.runtime_handler),
+        Some("runsc".to_owned())
+    );
+
+    // (c2) Legacy `None`-provenance sandbox for an UNSUPPORTED RuntimeClass
+    //      must be torn down and NEVER survive restart as Running.
+    let mut unsup_rc = rk_api_node::RuntimeClass::default();
+    unsup_rc.metadata.name = "kata-missing".to_owned();
+    unsup_rc.handler = "kata-unavail".to_owned();
+    h.api.create(&unsup_rc).expect("create kata-missing rc");
+
+    let mut p_unsup = pod("adopt-legacy-unsup", vec![container("app")]);
+    p_unsup.spec.runtime_class_name = Some("kata-missing".to_owned());
+    let uid_unsup = "uid-legacy-r2-unsup".to_owned();
+    // Pre-seed a Ready legacy (None-provenance) sandbox + network attachment
+    // (simulating an R2-created default sandbox before upgrade).
+    h.rt.create_sandbox(&SandboxConfig {
+        pod_uid: uid_unsup.clone(),
+        name: "adopt-legacy-unsup".to_owned(),
+        namespace: NS.to_owned(),
+        runtime_handler: String::new(),
+        ..SandboxConfig::default()
+    })
+    .await
+    .expect("seed legacy sandbox");
+    h.rt.set_sandbox_handler_provenance(&uid_unsup, None);
+    h.net
+        .setup(&NetworkAttachment {
+            pod_uid: uid_unsup.clone(),
+            name: "adopt-legacy-unsup".to_owned(),
+            namespace: NS.to_owned(),
+            netns: std::path::PathBuf::from("/tmp/fake-netns"),
+        })
+        .await
+        .expect("seed legacy net");
+
+    h.api.force_next_uid("pods", &uid_unsup);
+    let _created = h.create_pod(&p_unsup);
+
+    wait_until(
+        "legacy sandbox torn down and unsupported handler rejected",
+        Duration::from_secs(10),
+        || {
+            !h.ops_matching(&format!("remove_sandbox {uid_unsup}"))
+                .is_empty()
+                && h.has_event("FailedCreatePodSandBox", "kata-unavail")
+        },
+    )
+    .await;
+    assert!(
+        h.rt.sandbox_config(&uid_unsup).is_none(),
+        "legacy sandbox must be gone and not recreated on default handler"
+    );
+    assert_ne!(
+        h.pod("adopt-legacy-unsup").map(|p| p.status.phase),
+        Some("Running".to_owned())
+    );
+
+    h.kubelet.shutdown().await;
+}

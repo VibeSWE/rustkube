@@ -624,7 +624,7 @@ fn f9_job_template_drops_disabled_fields_and_checks_security_and_scheduling() {
 
     // Modifying stored minCount (2 -> 3) while WorkloadWithJob is disabled is
     // REJECTED with 422 Forbidden on spec.scheduling.
-    let mut changed_min = preserved;
+    let mut changed_min = preserved.clone();
     changed_min["spec"]["scheduling"]["schedulingPolicy"]["gang"]["minCount"] = json!(3);
     let (c, o) = req(&a2, Method::Put, &format!("{JOBS}/sched-job"), changed_min);
     assert_eq!(c, 422, "{o}");
@@ -633,6 +633,22 @@ fn f9_job_template_drops_disabled_fields_and_checks_security_and_scheduling() {
             .iter()
             .any(|cause| cause == "spec.scheduling FieldValueForbidden"),
         "expected spec.scheduling FieldValueForbidden, got {o}"
+    );
+
+    // R4 P1-5: Clearing stored `spec.scheduling` while WorkloadWithJob is
+    // disabled is REJECTED (NoUnset is independent of the feature gate).
+    let mut cleared = preserved;
+    cleared["spec"]
+        .as_object_mut()
+        .unwrap()
+        .remove("scheduling");
+    let (c, o) = req(&a2, Method::Put, &format!("{JOBS}/sched-job"), cleared);
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        causes(&o)
+            .iter()
+            .any(|cause| cause == "spec.scheduling FieldValueInvalid"),
+        "expected spec.scheduling FieldValueInvalid on clear, got {o}"
     );
 }
 

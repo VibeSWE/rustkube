@@ -1079,6 +1079,7 @@ where
         let entries = self.build_controllers(&inf, &sink, event_recorder_tx, &mut gc_wiring)?;
         let informers = factory.start()?;
         let global = ShutdownController::new();
+        let alive = Arc::new(AtomicBool::new(true));
         let event_recorder = Some(tokio::spawn(run_event_recorder(
             sink.clone(),
             self.config.request.clone(),
@@ -1095,15 +1096,18 @@ where
             let (guard, tracker) =
                 gc_monitor::install_gate_with_tracker(&self.config.registry, &w.state, &w.typed);
             gc_gate = Some(guard);
-            tokio::spawn(gc_monitor::supervise(
-                self.client.clone(),
-                self.config.request_for(ControllerName::GarbageCollector),
-                self.config.registry.clone(),
-                w.state.clone(),
-                w.typed.clone(),
-                tracker,
-                global.signal(),
-            ))
+            let client = self.client.clone();
+            let request = self.config.request_for(ControllerName::GarbageCollector);
+            let registry = self.config.registry.clone();
+            let state = w.state.clone();
+            let typed = w.typed.clone();
+            let shutdown = global.signal();
+            let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
+            tokio::spawn(async move {
+                let _guard = alive_guard;
+                gc_monitor::supervise(client, request, registry, state, typed, tracker, shutdown)
+                    .await;
+            })
         });
         let gc_state = gc_wiring.map(|w| w.state);
         // With an authoritative discovery source the registry follows the
@@ -1116,13 +1120,16 @@ where
             if let Some(state) = &gc_state {
                 state.monitor_started();
             }
-            tokio::spawn(crate::discovery::run(
-                self.client.clone(),
-                self.config.request_for(ControllerName::GarbageCollector),
-                self.config.registry.clone(),
-                gc_state.clone(),
-                global.signal(),
-            ))
+            let client = self.client.clone();
+            let request = self.config.request_for(ControllerName::GarbageCollector);
+            let registry = self.config.registry.clone();
+            let gc_state = gc_state.clone();
+            let shutdown = global.signal();
+            let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
+            tokio::spawn(async move {
+                let _guard = alive_guard;
+                crate::discovery::run(client, request, registry, gc_state, shutdown).await;
+            })
         });
         let entries: Arc<[Entry]> = Arc::from(entries);
         let elector = match (&self.config.leader_election, self.config.dry_run) {
@@ -1140,7 +1147,6 @@ where
         };
         let elector_stop = ShutdownController::new();
         let grace = self.config.lease_shutdown_grace;
-        let alive = Arc::new(AtomicBool::new(true));
         let mut tasks: BTreeMap<ControllerName, JoinHandle<RunResult>> = BTreeMap::new();
         let leader_task = if let Some(elector) = elector.clone() {
             let entries = Arc::clone(&entries);
@@ -1148,9 +1154,9 @@ where
             let shutdown = elector_stop.signal();
             let results: Arc<Mutex<RunResults>> = Arc::default();
             let out = Arc::clone(&results);
-            let alive_flag = Arc::clone(&alive);
+            let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
             let task = tokio::spawn(async move {
-                let _guard = ManagerAliveGuard(alive_flag);
+                let _guard = alive_guard;
                 let res = elector
                     .run_loop(shutdown, move |term| {
                         let entries = Arc::clone(&entries);
@@ -1172,10 +1178,10 @@ where
             for e in entries.iter() {
                 let ctrl = Arc::clone(&e.ctrl);
                 let signal = e.stop.signal();
-                let alive_flag = Arc::clone(&alive);
+                let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
                 // PERF-ALLOW(spawn-in-loop): one long-lived task per enabled controller (<= ControllerName::ALL.len()), each individually stoppable
                 let handle = tokio::spawn(async move {
-                    let _guard = ManagerAliveGuard(alive_flag);
+                    let _guard = alive_guard;
                     ctrl.run(signal).await
                 });
                 tasks.insert(e.name, handle);
@@ -1842,5 +1848,56 @@ mod tests {
             ControllerManagerConfig::default().controllers,
             ControllerName::DEFAULT.to_vec()
         );
+    }
+
+    /// R4 P2-1: `ManagerHandle::liveness()` tracks both the GC monitor
+    /// supervisor and the discovery sync supervisor; if either exits or
+    /// aborts, liveness flips to `false` so `ComponentHealthTracker` reports
+    /// `controller-manager` as `Unhealthy`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discovery_and_gc_supervisor_exit_flips_liveness_false() {
+        use rk_client_api::ContentFormat;
+        use rk_client_api::mock::MockClient;
+
+        for abort_discovery in [false, true] {
+            let registry = ResourceRegistry::builtin();
+            registry.set_discovery_source(Arc::new(|| {
+                Box::pin(async { Ok(ResourceRegistry::builtin().all()) })
+            }));
+            let cfg = ControllerManagerConfig {
+                controllers: vec![ControllerName::GarbageCollector],
+                registry,
+                ..ControllerManagerConfig::default()
+            };
+            let handle = ControllerManager::new(MockClient::with_format(ContentFormat::Json), cfg)
+                .start()
+                .unwrap_or_else(|e| panic!("start failed: {e}"));
+            let liveness = handle.liveness();
+            assert!(liveness.load(Ordering::Acquire), "manager starts healthy");
+
+            if abort_discovery {
+                let task = handle
+                    .discovery_sync
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("discovery_sync missing"));
+                task.abort();
+            } else {
+                let task = handle
+                    .gc_monitors
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("gc_monitors missing"));
+                task.abort();
+            }
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while liveness.load(Ordering::Acquire) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "liveness stayed true after abort_discovery={abort_discovery}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _report = handle.shutdown().await;
+        }
     }
 }

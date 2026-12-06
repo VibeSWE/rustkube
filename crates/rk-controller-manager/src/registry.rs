@@ -292,7 +292,7 @@ impl RegistryState {
 pub struct RegisterHookGuard {
     id: u64,
     hook: Option<OwnedHook>,
-    registry: Weak<RwLock<RegistryState>>,
+    registry: Weak<RegistryInner>,
 }
 
 impl core::fmt::Debug for RegisterHookGuard {
@@ -306,8 +306,8 @@ impl Drop for RegisterHookGuard {
         // Unregister THIS hook by id first (a caller may still hold a
         // clone of the hook `Arc`, which would keep a weak slot alive), then
         // release the hook (and everything it captured) and prune dead slots.
-        if let Some(state) = self.registry.upgrade() {
-            let mut st = state.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(inner) = self.registry.upgrade() {
+            let mut st = inner.state.write().unwrap_or_else(PoisonError::into_inner);
             st.hooks.retain(|(id, _)| *id != self.id);
             st.prune_hooks();
         }
@@ -327,18 +327,36 @@ impl core::fmt::Debug for RegistryState {
     }
 }
 
-/// Shared, cloneable resource registry.
+#[derive(Debug)]
+struct RegistryInner {
+    state: RwLock<RegistryState>,
+    generation: watch::Sender<u64>,
+    /// Lock-free mirror of the registry generation, incremented synchronously
+    /// under `state.write()` whenever the inventory changes.
+    generation_counter: std::sync::atomic::AtomicU64,
+    /// Serializes discovery source reads with registry/monitor commits in
+    /// [`ResourceRegistry::refresh`] so an older in-flight discovery snapshot
+    /// can never commit after a newer one and restore a retired plural.
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+/// Shared, cloneable resource registry (single `Arc` pointer: 8 bytes).
 #[derive(Clone, Debug)]
 pub struct ResourceRegistry {
-    state: Arc<RwLock<RegistryState>>,
-    generation: Arc<watch::Sender<u64>>,
+    inner: Arc<RegistryInner>,
 }
+
+const _: () = assert!(core::mem::size_of::<ResourceRegistry>() == 8);
 
 impl Default for ResourceRegistry {
     fn default() -> Self {
         Self {
-            state: Arc::default(),
-            generation: Arc::new(watch::Sender::new(0)),
+            inner: Arc::new(RegistryInner {
+                state: RwLock::default(),
+                generation: watch::Sender::new(0),
+                generation_counter: std::sync::atomic::AtomicU64::new(0),
+                refresh_lock: tokio::sync::Mutex::new(()),
+            }),
         }
     }
 }
@@ -366,8 +384,12 @@ impl ResourceRegistry {
     /// Every [registration hook](Self::add_register_hook) runs before this
     /// returns and before any reader can observe `info`.
     pub fn register(&self, info: ResourceInfo) {
-        {
-            let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let next_gen = {
+            let mut st = self
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             st.prune_hooks();
             let existing = st
                 .resources
@@ -392,8 +414,12 @@ impl ResourceRegistry {
                     st.resources.push(ResourceEntry { id, info });
                 }
             }
-        }
-        self.generation.send_modify(|g| *g = g.wrapping_add(1));
+            self.inner
+                .generation_counter
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1)
+        };
+        self.inner.generation.send_modify(|g| *g = next_gen);
     }
 
     /// Installs `hook`, run synchronously by every later
@@ -401,7 +427,11 @@ impl ResourceRegistry {
     /// call back into this registry) for as long as the returned guard
     /// lives. The registry only holds the hook weakly.
     pub fn add_register_hook(&self, hook: RegisterHook) -> RegisterHookGuard {
-        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         st.prune_hooks();
         let id = st.next_hook_id;
         st.next_hook_id = st.next_hook_id.wrapping_add(1);
@@ -410,7 +440,7 @@ impl ResourceRegistry {
         RegisterHookGuard {
             id,
             hook: Some(OwnedHook::Register(hook)),
-            registry: Arc::downgrade(&self.state),
+            registry: Arc::downgrade(&self.inner),
         }
     }
 
@@ -418,7 +448,11 @@ impl ResourceRegistry {
     /// write lock with `(added, removed)` entries whenever the inventory
     /// changes.
     pub(crate) fn add_change_hook(&self, hook: ChangeHook) -> RegisterHookGuard {
-        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         st.prune_hooks();
         let id = st.next_hook_id;
         st.next_hook_id = st.next_hook_id.wrapping_add(1);
@@ -427,14 +461,15 @@ impl ResourceRegistry {
         RegisterHookGuard {
             id,
             hook: Some(OwnedHook::Change(hook)),
-            registry: Arc::downgrade(&self.state),
+            registry: Arc::downgrade(&self.inner),
         }
     }
 
     /// Every registered resource together with its unique incarnation id.
     #[must_use]
     pub(crate) fn entries(&self) -> Vec<(u64, ResourceInfo)> {
-        self.state
+        self.inner
+            .state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .resources
@@ -446,7 +481,11 @@ impl ResourceRegistry {
     /// Number of live registration hooks (dead ones are pruned first).
     #[must_use]
     pub fn register_hook_count(&self) -> usize {
-        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         st.prune_hooks();
         st.hooks.len()
     }
@@ -454,13 +493,23 @@ impl ResourceRegistry {
     /// Subscribes to registration changes (the value is a generation counter).
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<u64> {
-        self.generation.subscribe()
+        self.inner.generation.subscribe()
+    }
+
+    /// Current registry generation counter (lock-free; incremented under the
+    /// registry write lock on every inventory change).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.inner
+            .generation_counter
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Every registered resource (namespaced and cluster-scoped).
     #[must_use]
     pub fn all(&self) -> Vec<ResourceInfo> {
-        self.state
+        self.inner
+            .state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .resources
@@ -471,7 +520,8 @@ impl ResourceRegistry {
 
     /// Sets (or clears) a simulated partial discovery failure.
     pub fn set_discovery_error(&self, err: Option<String>) {
-        self.state
+        self.inner
+            .state
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .discovery_error = err;
@@ -481,7 +531,11 @@ impl ResourceRegistry {
     /// failure of the last [`Self::refresh`].
     #[must_use]
     pub fn discovery_error(&self) -> Option<String> {
-        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let st = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         st.discovery_error
             .clone()
             .or_else(|| st.source_error.clone())
@@ -492,7 +546,11 @@ impl ResourceRegistry {
     /// reports a discovery failure: an inventory that was never read is
     /// unknown, not empty.
     pub fn set_discovery_source(&self, source: DiscoverySource) {
-        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         st.source = Some(source);
         st.source_error = Some("the served API resources have not been read yet".to_owned());
     }
@@ -500,7 +558,8 @@ impl ResourceRegistry {
     /// `true` once a discovery source is installed.
     #[must_use]
     pub fn has_discovery_source(&self) -> bool {
-        self.state
+        self.inner
+            .state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .source
@@ -518,7 +577,13 @@ impl ResourceRegistry {
     /// The source's error; it is also reported by
     /// [`Self::discovery_error`] until a later refresh succeeds.
     pub async fn refresh(&self) -> Result<(), String> {
+        // Serialize discovery snapshot read + registry/monitor commit across
+        // concurrent callers (CRD watcher, namespace deleter) so an older
+        // in-flight snapshot can never commit after a newer one, retire a
+        // replacement monitor, or restore an obsolete plural mapping.
+        let _refresh_guard = self.inner.refresh_lock.lock().await;
         let source = self
+            .inner
             .state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -537,8 +602,12 @@ impl ResourceRegistry {
                     }
                     deduped.push(info);
                 }
-                let changed = {
-                    let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+                let next_gen = {
+                    let mut st = self
+                        .inner
+                        .state
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
                     let old_entries = core::mem::take(&mut st.resources);
                     let mut kept_ids = std::collections::BTreeSet::new();
                     let mut next = Vec::with_capacity(deduped.len());
@@ -567,16 +636,24 @@ impl ResourceRegistry {
                             st.notify_register(info);
                         }
                         st.notify_change(&added, &removed);
+                        Some(
+                            self.inner
+                                .generation_counter
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                .wrapping_add(1),
+                        )
+                    } else {
+                        None
                     }
-                    changed
                 };
-                if changed {
-                    self.generation.send_modify(|g| *g = g.wrapping_add(1));
+                if let Some(gen_val) = next_gen {
+                    self.inner.generation.send_modify(|g| *g = gen_val);
                 }
                 Ok(())
             }
             Err(e) => {
-                self.state
+                self.inner
+                    .state
                     .write()
                     .unwrap_or_else(PoisonError::into_inner)
                     .source_error = Some(e.clone());
@@ -588,7 +665,8 @@ impl ResourceRegistry {
     /// All namespaced resources (`ServerPreferredNamespacedResources`).
     #[must_use]
     pub fn namespaced(&self) -> Vec<ResourceInfo> {
-        self.state
+        self.inner
+            .state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .resources
@@ -601,7 +679,8 @@ impl ResourceRegistry {
     /// Resolves `(apiVersion, kind)` (RESTMapper equivalent).
     #[must_use]
     pub fn lookup_kind(&self, api_version: &str, kind: &str) -> Option<ResourceInfo> {
-        self.state
+        self.inner
+            .state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .resources
@@ -862,5 +941,102 @@ mod tests {
         assert_eq!(log.len(), 3, "{log:?}");
         assert_eq!(log[1], (vec![], vec!["widgetas".to_owned()]));
         assert_eq!(log[2], (vec!["widgetbs".to_owned()], vec![]));
+    }
+
+    /// R4 P0-1: concurrent `refresh()` calls (e.g. CRD watcher racing namespace
+    /// deleter) are serialized across discovery read + registry commit so an
+    /// older in-flight snapshot can never commit after a newer one, retire the
+    /// replacement plural, or reinstall the obsolete plural.
+    #[tokio::test]
+    async fn concurrent_refresh_cannot_restore_retired_plural() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let catalog_phase = Arc::new(AtomicUsize::new(0));
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let slow_entered = Arc::new(Notify::new());
+        let slow_release = Arc::new(Notify::new());
+
+        let reg = ResourceRegistry::empty();
+        {
+            let catalog_phase = Arc::clone(&catalog_phase);
+            let call_num = Arc::clone(&call_num);
+            let slow_entered = Arc::clone(&slow_entered);
+            let slow_release = Arc::clone(&slow_release);
+            reg.set_discovery_source(Arc::new(move || {
+                let n = call_num.fetch_add(1, Ordering::SeqCst);
+                let phase = catalog_phase.load(Ordering::SeqCst);
+                let slow_entered = Arc::clone(&slow_entered);
+                let slow_release = Arc::clone(&slow_release);
+                Box::pin(async move {
+                    if n == 1 {
+                        // Simulate a slow discovery read that captured the
+                        // obsolete plural (`widgetas`) before CRD replacement.
+                        slow_entered.notify_one();
+                        slow_release.notified().await;
+                    }
+                    let plural = if phase == 0 { "widgetas" } else { "widgetbs" };
+                    Ok(vec![
+                        ResourceInfo::new("", "v1", "configmaps", "ConfigMap", true),
+                        ResourceInfo::new("example.com", "v1", plural, "Widget", true),
+                    ])
+                })
+            }));
+        }
+
+        type ChangeLog = Vec<(Vec<String>, Vec<String>)>;
+        let events: Arc<Mutex<ChangeLog>> = Arc::default();
+        let ev2 = Arc::clone(&events);
+        let _guard = reg.add_change_hook(Arc::new(move |added, removed| {
+            ev2.lock().unwrap().push((
+                added.iter().map(|(_, i)| i.gvr.resource.clone()).collect(),
+                removed
+                    .iter()
+                    .map(|(_, i)| i.gvr.resource.clone())
+                    .collect(),
+            ));
+        }));
+
+        // Initial refresh establishes plural A (`widgetas`).
+        reg.refresh().await.unwrap();
+        assert_eq!(
+            reg.lookup_kind("example.com/v1", "Widget")
+                .map(|r| r.gvr.resource),
+            Some("widgetas".to_owned())
+        );
+
+        // Start Refresh 1 (paused mid-read with the old plural `widgetas`).
+        let r1_reg = reg.clone();
+        let r1 = tokio::spawn(async move { r1_reg.refresh().await });
+        slow_entered.notified().await;
+
+        // CRD is now replaced on the server with plural B (`widgetbs`), and
+        // Refresh 2 starts concurrently.
+        catalog_phase.store(1, Ordering::SeqCst);
+        let r2_reg = reg.clone();
+        let r2 = tokio::spawn(async move { r2_reg.refresh().await });
+
+        // Give Refresh 2 ample time to race past Refresh 1 if unserialized.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Release Refresh 1 and wait for both refreshes to finish.
+        slow_release.notify_one();
+        r1.await.unwrap().unwrap();
+        r2.await.unwrap().unwrap();
+
+        // Final registry state MUST hold the replacement plural `widgetbs`,
+        // never restored to obsolete `widgetas`.
+        assert_eq!(
+            reg.lookup_kind("example.com/v1", "Widget")
+                .map(|r| r.gvr.resource),
+            Some("widgetbs".to_owned())
+        );
+        let log = events.lock().unwrap();
+        assert!(
+            !log.iter()
+                .any(|(_, removed)| removed.iter().any(|r| r == "widgetbs")),
+            "replacement plural widgetbs must never be retired by an older refresh: {log:?}"
+        );
     }
 }

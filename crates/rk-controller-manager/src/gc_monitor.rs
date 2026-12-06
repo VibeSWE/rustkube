@@ -638,6 +638,32 @@ pub(crate) struct MonitorGateTracker {
     inner: Mutex<GateTrackerInner>,
 }
 
+impl MonitorGateTracker {
+    /// Clears `id` from `claimed` and `retired` once its monitor task exits so
+    /// neither set grows unboundedly under CRD churn.
+    fn mark_finished(&self, id: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.claimed.remove(&id);
+        g.retired.remove(&id);
+    }
+
+    /// Prunes retired entry IDs that never spawned a monitor (no longer in
+    /// `claimed`) after `supervise` finishes processing its current snapshot.
+    fn prune_retired(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let GateTrackerInner {
+            claimed, retired, ..
+        } = &mut *g;
+        retired.retain(|id| claimed.contains(id));
+    }
+
+    #[cfg(test)]
+    fn counts(&self) -> (usize, usize, usize) {
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        (g.unclaimed.len(), g.claimed.len(), g.retired.len())
+    }
+}
+
 #[derive(Debug, Default)]
 struct GateTrackerInner {
     /// Entry IDs whose gate was raised synchronously by the hook/snapshot and
@@ -681,11 +707,17 @@ pub(crate) fn install_gate_with_tracker(
                     hook_state.monitor_started();
                 }
             }
-            for (id, _) in removed {
+            for (id, info) in removed {
+                if hook_typed.contains(&info.gvr) {
+                    continue;
+                }
                 g.retired.insert(*id);
                 if g.unclaimed.remove(id) {
                     hook_state.monitor_synced();
                 }
+            }
+            if !removed.is_empty() {
+                hook_state.bump_sync_epoch();
             }
         },
     ));
@@ -786,12 +818,34 @@ pub(crate) async fn supervise<C>(
                 max_seen_rv: None,
                 synced: false,
             };
+            let done_tracker = Arc::clone(&tracker);
+            let shutdown_sig = shutdown.clone();
             // PERF-ALLOW(spawn-in-loop): one long-lived monitor per registered kind
-            set.spawn(m.run(shutdown.clone(), retire_sig));
+            set.spawn(async move {
+                struct FinishGuard {
+                    id: u64,
+                    tracker: Arc<MonitorGateTracker>,
+                }
+                impl Drop for FinishGuard {
+                    fn drop(&mut self) {
+                        self.tracker.mark_finished(self.id);
+                    }
+                }
+                let _finish = FinishGuard {
+                    id,
+                    tracker: done_tracker,
+                };
+                m.run(shutdown_sig, retire_sig).await;
+            });
         }
+        // Any entry retired before being spawned can never appear in a later
+        // `registry.entries()` snapshot; prune it now so `retired` stays
+        // bounded to currently-exiting monitors.
+        tracker.prune_retired();
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
+            Some(_) = set.join_next(), if !set.is_empty() => {}
             changed = rx.changed() => {
                 if changed.is_err() {
                     shutdown.cancelled().await;
@@ -859,5 +913,75 @@ mod tests {
             drop(state);
             assert!(graph.upgrade().is_none(), "stopped GC graph retained");
         }
+    }
+
+    /// R4 P2-1: under repeated CRD churn (adding and retiring many plurals),
+    /// `MonitorGateTracker` prunes retired and finished monitor IDs so neither
+    /// `claimed` nor `retired` grows unboundedly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retired_and_claimed_monitor_sets_stay_bounded_under_crd_churn() {
+        use rk_client_api::mock::MockClient;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let registry = ResourceRegistry::empty();
+        let plural_step = Arc::new(AtomicUsize::new(0));
+        let plural_step2 = Arc::clone(&plural_step);
+        registry.set_discovery_source(Arc::new(move || {
+            let n = plural_step2.load(Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(vec![ResourceInfo::new(
+                    "example.com",
+                    "v1",
+                    &format!("widgets{n}"),
+                    "Widget",
+                    true,
+                )])
+            })
+        }));
+
+        let state = GcState::default();
+        let (guard, tracker) = install_gate_with_tracker(&registry, &state, &[]);
+        let stop = ShutdownController::new();
+        let client = MockClient::with_format(ContentFormat::Json);
+        let sup = tokio::spawn(supervise(
+            client,
+            RequestContext::default(),
+            registry.clone(),
+            state.clone(),
+            Vec::new(),
+            Arc::clone(&tracker),
+            stop.signal(),
+        ));
+
+        for step in 0..40 {
+            plural_step.store(step, Ordering::SeqCst);
+            assert_eq!(registry.refresh().await, Ok(()));
+            // Alternate between immediate churn (retiring before spawn) and
+            // letting the monitor spawn and retire.
+            if step % 2 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        // Wait for all retired monitors to finish exiting and be pruned.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (unclaimed, claimed, retired) = tracker.counts();
+            if unclaimed == 0 && claimed <= 1 && retired == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "tracker sets did not bound after CRD churn: unclaimed={unclaimed}, claimed={claimed}, retired={retired}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(tracker.counts(), (0, 1, 0));
+
+        stop.shutdown();
+        sup.await
+            .unwrap_or_else(|e| panic!("supervise panicked: {e}"));
+        drop(guard);
+        assert_eq!(tracker.counts(), (0, 0, 0));
     }
 }

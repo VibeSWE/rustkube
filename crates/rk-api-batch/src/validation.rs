@@ -1065,13 +1065,14 @@ fn validate_job_scheduling(spec: &JobSpec, path: &FieldPath) -> ErrorList {
 /// * Unchanged stored scheduling data (`semantic_eq(&spec.scheduling, &old.scheduling)`)
 ///   is preserved without revalidating the `WorkloadWithJob` gate (so unrelated
 ///   updates continue to work when the gate is disabled).
+/// * `NoUnset` is enforced unconditionally (independent of `WorkloadWithJob`):
+///   clearing stored `spec.scheduling` is always rejected (`zz_generated.validations.go:533`).
 /// * When `WorkloadWithJob` is disabled, any update that changes
 ///   `spec.scheduling` to a non-empty value is forbidden (matching
 ///   `validate.IfOption(..., "WorkloadWithJob", false, validate.ForbiddenPointer)`).
-/// * When `WorkloadWithJob` is enabled, `spec.scheduling` cannot be set or
-///   unset after creation (`NoSet`/`NoUnset`), and the basic/gang policy
-///   variant is frozen after creation (only `schedulingPolicy.gang.minCount`
-///   may change).
+/// * When `WorkloadWithJob` is enabled, `spec.scheduling` cannot be set after
+///   creation (`NoSet`), and the basic/gang policy variant is frozen after
+///   creation (only `schedulingPolicy.gang.minCount` may change).
 fn validate_job_scheduling_update(
     spec: &JobSpec,
     old: &JobSpec,
@@ -1082,14 +1083,20 @@ fn validate_job_scheduling_update(
         return ErrorList::new();
     }
     let mut errs = ErrorList::new();
-    if !opts.workload_with_job {
+    if old.scheduling.is_some() && spec.scheduling.is_none() {
+        errs.push(FieldError::invalid(
+            path,
+            BadValue::Omitted,
+            "field is immutable",
+        ));
+    } else if !opts.workload_with_job {
         if spec.scheduling.is_some() {
             errs.push(FieldError::forbidden(
                 path,
                 "may not be modified when WorkloadWithJob feature gate is disabled",
             ));
         }
-    } else if old.scheduling.is_none() != spec.scheduling.is_none() {
+    } else if old.scheduling.is_none() && spec.scheduling.is_some() {
         errs.push(FieldError::invalid(
             path,
             BadValue::Omitted,
@@ -2029,5 +2036,83 @@ mod tests {
             Some("failedIndexes and completedIndexes overlap at index: 7")
         );
         assert_eq!(failed_overlaps_completed("0-3", "4-5", 10), None);
+    }
+
+    /// R4 P1-5: clearing stored `spec.scheduling` is rejected unconditionally
+    /// (`NoUnset` independent of the `WorkloadWithJob` feature gate), while
+    /// unchanged stored scheduling stays valid and changing `minCount` obeys
+    /// the gate.
+    #[test]
+    fn clearing_stored_job_scheduling_is_rejected_regardless_of_feature_gate() {
+        use crate::batch_v1::JobSchedulingConfiguration;
+        use rk_api_scheduling::scheduling_v1alpha3::{
+            WorkloadPodGroupGangSchedulingPolicy, WorkloadPodGroupSchedulingPolicy,
+        };
+
+        let gang_sched = |min_count: i32| {
+            Some(Box::new(JobSchedulingConfiguration {
+                scheduling_policy: Some(Box::new(WorkloadPodGroupSchedulingPolicy {
+                    gang: Some(Box::new(WorkloadPodGroupGangSchedulingPolicy {
+                        min_count: Some(min_count),
+                    })),
+                    basic: None,
+                })),
+                ..JobSchedulingConfiguration::default()
+            }))
+        };
+
+        let mut old = job("sched-clear");
+        old.spec.parallelism = Some(4);
+        old.spec.scheduling = gang_sched(2);
+
+        // 1. Clearing stored `spec.scheduling` with feature gate DISABLED -> rejected.
+        let mut cleared = old.clone();
+        cleared.spec.scheduling = None;
+        let disabled_opts = validation_options_for_job(Some(&old));
+        assert!(!disabled_opts.workload_with_job);
+        assert_eq!(
+            bodies(&validate_job_update(&cleared, &old)),
+            ["spec.scheduling: Invalid value: field is immutable"]
+        );
+
+        // 2. Clearing stored `spec.scheduling` with feature gate ENABLED -> rejected.
+        let mut enabled_opts = validation_options_for_job(Some(&old));
+        enabled_opts.workload_with_job = true;
+        assert_eq!(
+            bodies(&validate_job_spec_update(
+                &cleared.spec,
+                &old.spec,
+                &FieldPath::new("spec"),
+                enabled_opts,
+            )),
+            ["spec.scheduling: Invalid value: field is immutable"]
+        );
+
+        // 3. Unchanged stored `spec.scheduling` succeeds with gate disabled.
+        let mut unchanged = old.clone();
+        unchanged.metadata.labels = Some([("k".to_owned(), "v".to_owned())].into_iter().collect());
+        assert_eq!(
+            bodies(&validate_job_update(&unchanged, &old)),
+            Vec::<String>::new()
+        );
+
+        // 4. Changing `minCount` is forbidden when disabled, allowed when enabled.
+        let mut changed = old.clone();
+        changed.spec.scheduling = gang_sched(3);
+        assert_eq!(
+            bodies(&validate_job_update(&changed, &old)),
+            [
+                "spec.scheduling: Forbidden: may not be modified when WorkloadWithJob feature gate is disabled"
+            ]
+        );
+        assert_eq!(
+            bodies(&validate_job_spec_update(
+                &changed.spec,
+                &old.spec,
+                &FieldPath::new("spec"),
+                enabled_opts,
+            )),
+            Vec::<String>::new()
+        );
     }
 }

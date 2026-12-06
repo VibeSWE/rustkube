@@ -52,6 +52,10 @@ pub struct SandboxInfo {
     pub ready: bool,
     /// Creation time (ns since epoch).
     pub created_ns: u64,
+    /// Observed CRI runtime handler that created this sandbox (`Some("")` for
+    /// the default handler, `Some(h)` for a named handler, `None` for legacy
+    /// sandboxes whose handler provenance was not recorded).
+    pub runtime_handler: Option<String>,
 }
 
 /// Runtime container state.

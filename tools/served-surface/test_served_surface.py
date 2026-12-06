@@ -51,10 +51,13 @@ import os
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -121,6 +124,38 @@ class Kubectl:
 
     def raw(self, path: str) -> dict:
         return json.loads(self.ok("get", "--raw", path))
+
+    def api_post(self, path: str, body: dict) -> tuple[int, dict, list[str]]:
+        """POST JSON directly to the API server to inspect structured Status JSON and headers."""
+        server_url = None
+        for line in self.kubeconfig.read_text().splitlines():
+            stripped = line.strip()
+            if stripped.startswith("server:"):
+                server_url = stripped.split(":", 1)[1].strip().strip("'\"")
+                break
+        if not server_url:
+            raise Failure(f"could not find server URL in {self.kubeconfig}")
+        pki_dir = self.kubeconfig.parent / "pki"
+        ctx = ssl.create_default_context(cafile=str(pki_dir / "ca.crt"))
+        ctx.load_cert_chain(certfile=str(pki_dir / "admin.crt"), keyfile=str(pki_dir / "admin.key"))
+        req = urllib.request.Request(
+            f"{server_url.rstrip('/')}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+                warnings = resp.headers.get_all("Warning") or []
+                return resp.status, json.loads(resp.read().decode("utf-8")), warnings
+        except urllib.error.HTTPError as exc:
+            warnings = exc.headers.get_all("Warning") or []
+            raw = exc.read().decode("utf-8")
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = {"raw": raw}
+            return exc.code, parsed, warnings
 
 
 def expect(cond: bool, msg: str) -> None:
@@ -688,10 +723,30 @@ def prove_worker_a_checks(k: Kubectl) -> dict:
         if r_bad.returncode == 0:
             errs.append("Pod referencing missing RuntimeClass was accepted")
             k.run("delete", "pod", "surface-bad-rc-pod", "-n", "default", "--ignore-not-found=true")
-        elif "forbidden" not in r_bad.stderr.lower() or 'RuntimeClass "does-not-exist-rc" not found' not in r_bad.stderr:
-            errs.append(
-                f"missing RuntimeClass rejection did not report expected Forbidden reason/class: stderr={r_bad.stderr!r}"
+        else:
+            st_code, st_body, _ = k.api_post(
+                "/api/v1/namespaces/default/pods",
+                {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {"name": "surface-bad-rc-pod", "namespace": "default"},
+                    "spec": {
+                        "runtimeClassName": "does-not-exist-rc",
+                        "containers": [{"name": "c", "image": "registry.invalid/surface/pause:1"}],
+                    },
+                },
             )
+            if (
+                st_code != 403
+                or st_body.get("kind") != "Status"
+                or st_body.get("status") != "Failure"
+                or st_body.get("reason") != "Forbidden"
+                or st_body.get("code") != 403
+                or 'RuntimeClass "does-not-exist-rc" not found' not in st_body.get("message", "")
+            ):
+                errs.append(
+                    f"missing RuntimeClass rejection did not return structured Forbidden Status: http={st_code}, status={st_body!r}"
+                )
         k.ok("create", "-f", "-", stdin=good_rc_pod)
         pod = wait_for(
             "surface-good-rc-pod scheduled",
@@ -749,11 +804,12 @@ def prove_worker_a_checks(k: Kubectl) -> dict:
         "spec.serviceAccountTokenInSecrets is unset; if supported by this CSI driver, "
         "set to true to prevent possible logging of tokens in volume attributes"
     )
+    expected_cd_warn_line = f"Warning: {expected_cd_warn}"
     try:
         _, err = k.ok_with_stderr("create", "-f", "-", stdin=warn_cd)
-        if "Warning:" not in err or expected_cd_warn not in err:
+        if not any(line.strip() == expected_cd_warn_line for line in err.splitlines()):
             errs.append(
-                f"missing expected CSIDriver Warning header text: expected {expected_cd_warn!r}, stderr={err!r}"
+                f"missing exact CSIDriver Warning line: expected {expected_cd_warn_line!r}, stderr={err!r}"
             )
     except Failure as e:
         errs.append(f"Warning header check: {e}")
@@ -770,14 +826,37 @@ def prove_worker_a_checks(k: Kubectl) -> dict:
         if r_inline.returncode == 0:
             errs.append("VolumeAttachment with empty inlineVolumeSpec: {} was accepted")
             k.run("delete", "volumeattachment", "surface-bad-inline-va", "--ignore-not-found=true")
-        elif (
-            "invalid" not in r_inline.stderr.lower()
-            or "spec.source.inlineVolumeSpec.csi" not in r_inline.stderr
-            or "Required value" not in r_inline.stderr
-        ):
-            errs.append(
-                f"empty inlineVolumeSpec rejection did not report expected Invalid reason/field: stderr={r_inline.stderr!r}"
+        else:
+            st_code, st_body, _ = k.api_post(
+                "/apis/storage.k8s.io/v1/volumeattachments",
+                {
+                    "apiVersion": "storage.k8s.io/v1",
+                    "kind": "VolumeAttachment",
+                    "metadata": {"name": "surface-bad-inline-va"},
+                    "spec": {
+                        "attacher": "csi.example.com",
+                        "nodeName": "node-a",
+                        "source": {"inlineVolumeSpec": {}},
+                    },
+                },
             )
+            causes = (st_body.get("details") or {}).get("causes") or []
+            has_csi_required = any(
+                c.get("field") == "spec.source.inlineVolumeSpec.csi"
+                and c.get("reason") == "FieldValueRequired"
+                for c in causes
+            )
+            if (
+                st_code != 422
+                or st_body.get("kind") != "Status"
+                or st_body.get("status") != "Failure"
+                or st_body.get("reason") != "Invalid"
+                or st_body.get("code") != 422
+                or not has_csi_required
+            ):
+                errs.append(
+                    f"empty inlineVolumeSpec rejection did not return structured Invalid Status with spec.source.inlineVolumeSpec.csi cause: http={st_code}, status={st_body!r}"
+                )
     except Failure as e:
         errs.append(f"inline-volume rejection check: {e}")
     finally:

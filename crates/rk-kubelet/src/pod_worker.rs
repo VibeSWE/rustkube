@@ -906,9 +906,25 @@ impl<E: KubeletEnv> Worker<E> {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let net = Arc::clone(&self.sh.deps.network);
         let observed = self.observe_sandbox().await?;
-        // Adoption needs a Ready sandbox *and* (unless hostNetwork) its
-        // observed pod IPs; a Ready but IP-less sandbox is stale and is
-        // recreated rather than re-`ADD`ed.
+        // Resolve the Pod's required runtime handler BEFORE adopting any
+        // existing sandbox: a Ready sandbox created with a different handler
+        // (or a legacy sandbox with unknown `None` provenance when the Pod
+        // requests a named `RuntimeClass`) must NOT survive restart.
+        let Some(runtime_handler) = self.resolve_runtime_handler(&pod).await else {
+            self.retry_sandbox();
+            return Ok(false);
+        };
+        let handler_matches = |s: &SandboxInfo| -> bool {
+            if runtime_handler.is_empty() {
+                s.runtime_handler.as_deref().is_none_or(str::is_empty)
+            } else {
+                s.runtime_handler.as_deref() == Some(runtime_handler.as_str())
+            }
+        };
+        // Adoption needs a Ready sandbox whose observed handler provenance
+        // matches the Pod's resolved handler *and* (unless hostNetwork) its
+        // observed pod IPs; a Ready but IP-less or handler-mismatched sandbox
+        // is stale and is recreated rather than reused.
         //
         // `status` distinguishes a confirmed missing / unready attachment
         // (`Ok(None)`: e.g. no committed result, or an interrupted `DEL` in
@@ -917,8 +933,8 @@ impl<E: KubeletEnv> Worker<E> {
         // latter never destroys a healthy Ready sandbox and its running
         // containers — the sync fails transiently and observation is retried.
         let adopted: Option<Vec<String>> = match &observed {
-            Some(s) if s.ready && pod.spec.host_network => Some(Vec::new()),
-            Some(s) if s.ready => match net.status(&self.uid).await {
+            Some(s) if s.ready && handler_matches(s) && pod.spec.host_network => Some(Vec::new()),
+            Some(s) if s.ready && handler_matches(s) => match net.status(&self.uid).await {
                 Ok(Some(ips)) if !ips.ips.is_empty() => Some(ips.ips),
                 Ok(_) => None,
                 Err(e) => {
@@ -941,10 +957,6 @@ impl<E: KubeletEnv> Worker<E> {
                 self.retry_sandbox();
                 return Ok(false);
             }
-            let Some(runtime_handler) = self.resolve_runtime_handler(&pod).await else {
-                self.retry_sandbox();
-                return Ok(false);
-            };
             let cfg = SandboxConfig {
                 pod_uid: self.uid.clone(),
                 name: pod.metadata.name.clone(),

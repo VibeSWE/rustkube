@@ -1172,7 +1172,10 @@ struct FakeContainer {
 
 #[derive(Debug)]
 struct RtState {
-    sandboxes: BTreeMap<String, (SandboxConfig, bool, u64)>,
+    /// `pod_uid -> (config, ready, created_ns, observed_runtime_handler)`.
+    /// `observed_runtime_handler == None` models a legacy sandbox whose
+    /// handler provenance was never recorded.
+    sandboxes: BTreeMap<String, (SandboxConfig, bool, u64, Option<String>)>,
     containers: BTreeMap<String, FakeContainer>,
     scripts: HashMap<String, ContainerScript>,
     ops: Vec<RuntimeOp>,
@@ -1354,7 +1357,16 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .sandboxes
             .get(pod_uid)
-            .map(|(cfg, _, _)| cfg.clone())
+            .map(|(cfg, _, _, _)| cfg.clone())
+    }
+
+    /// Overrides the observed runtime handler provenance reported by
+    /// `list_sandboxes` for `pod_uid` (`None` simulates a legacy sandbox
+    /// created before handler provenance was recorded).
+    pub fn set_sandbox_handler_provenance(&self, pod_uid: &str, handler: Option<String>) {
+        if let Some(sb) = lock(&self.inner.state).sandboxes.get_mut(pod_uid) {
+            sb.3 = handler;
+        }
     }
 
     /// Fails the next `n` `start_container` calls of containers named `name`.
@@ -1608,7 +1620,7 @@ impl PodRuntime for FakeRuntime {
             st.sandboxes
                 .entry(cfg.pod_uid.clone())
                 .and_modify(|s| s.1 = true)
-                .or_insert_with(|| (cfg.clone(), true, now));
+                .or_insert_with(|| (cfg.clone(), true, now, Some(cfg.runtime_handler.clone())));
             Ok(())
         };
         drop(st);
@@ -1696,12 +1708,13 @@ impl PodRuntime for FakeRuntime {
             Some(Ok(st
                 .sandboxes
                 .values()
-                .map(|(cfg, ready_, created)| SandboxInfo {
+                .map(|(cfg, ready_, created, handler)| SandboxInfo {
                     pod_uid: cfg.pod_uid.clone(),
                     name: cfg.name.clone(),
                     namespace: cfg.namespace.clone(),
                     ready: *ready_,
                     created_ns: *created,
+                    runtime_handler: handler.clone(),
                 })
                 .collect()))
         };

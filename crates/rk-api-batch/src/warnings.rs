@@ -4,8 +4,9 @@
 
 use std::collections::BTreeSet;
 
-use rk_api_core::core_v1::{Container, PodTemplateSpec};
+use rk_api_core::core_v1::{AppArmorProfile, Container, PodTemplateSpec, ResourceRequirements};
 use rk_api_core::warnings::{deprecated_node_label_message, warnings_for_node_selector_term};
+use rk_api_meta::Quantity;
 use rk_api_meta::validation::{FieldPath, is_dns1123_label};
 
 use crate::batch_v1::{Job, JobSpec};
@@ -300,9 +301,24 @@ fn warnings_for_containers(
 ) {
     let ann_path = path.child("metadata").child("annotations");
     let ann = template.metadata.annotations.as_ref();
+    let pod_apparmor = template
+        .spec
+        .security_context
+        .as_deref()
+        .and_then(|sc| sc.app_armor_profile.as_deref());
+    if let Some(pod_res) = template.spec.resources.as_deref() {
+        warnings_for_resource_requirements(pod_res, &sp.child("resources"), warnings);
+    }
     let init_path = sp.child("initContainers");
     for (i, c) in template.spec.init_containers.iter().enumerate() {
-        warnings_for_one_container(c, &init_path.index(i), &ann_path, ann, warnings);
+        warnings_for_one_container(
+            c,
+            &init_path.index(i),
+            &ann_path,
+            ann,
+            pod_apparmor,
+            warnings,
+        );
     }
     let app_path = sp.child("containers");
     for (i, c) in template
@@ -313,8 +329,56 @@ fn warnings_for_containers(
         .iter()
         .enumerate()
     {
-        warnings_for_one_container(c, &app_path.index(i), &ann_path, ann, warnings);
+        warnings_for_one_container(
+            c,
+            &app_path.index(i),
+            &ann_path,
+            ann,
+            pod_apparmor,
+            warnings,
+        );
     }
+}
+
+fn apparmor_matches_annotation(annotation: &str, profile: &AppArmorProfile) -> bool {
+    match profile.type_.as_str() {
+        "Unconfined" => annotation == "unconfined",
+        "RuntimeDefault" => annotation == "runtime/default",
+        "Localhost" => annotation
+            .strip_prefix("localhost/")
+            .is_some_and(|name| profile.localhost_profile.as_deref() == Some(name)),
+        _ => false,
+    }
+}
+
+fn warnings_for_fractional_byte_list(
+    list: Option<&std::collections::BTreeMap<String, Quantity>>,
+    path: &FieldPath,
+    warnings: &mut Vec<String>,
+) {
+    let Some(list) = list else {
+        return;
+    };
+    for key in ["memory", "storage", "ephemeral-storage"] {
+        if let Some(q) = list.get(key) {
+            if q.as_milli_i64().is_some_and(|m| m % 1000 != 0) {
+                warnings.push(format!(
+                    "{}: fractional byte value {:?} is invalid, must be an integer",
+                    path.key(key).as_str(),
+                    q.as_str()
+                ));
+            }
+        }
+    }
+}
+
+fn warnings_for_resource_requirements(
+    res: &ResourceRequirements,
+    rp: &FieldPath,
+    warnings: &mut Vec<String>,
+) {
+    warnings_for_fractional_byte_list(res.requests.as_ref(), &rp.child("requests"), warnings);
+    warnings_for_fractional_byte_list(res.limits.as_ref(), &rp.child("limits"), warnings);
 }
 
 fn warnings_for_one_container(
@@ -322,6 +386,7 @@ fn warnings_for_one_container(
     cp: &FieldPath,
     ann_path: &FieldPath,
     ann: Option<&std::collections::BTreeMap<String, String>>,
+    pod_apparmor: Option<&AppArmorProfile>,
     warnings: &mut Vec<String>,
 ) {
     if let Some(ann) = ann {
@@ -338,20 +403,25 @@ fn warnings_for_one_container(
                 ));
             }
         }
-        let has_apparmor = c
+        let has_container_apparmor = c
             .security_context
             .as_deref()
             .is_some_and(|sc| sc.app_armor_profile.is_some());
-        if !has_apparmor {
+        if !has_container_apparmor {
             let key = format!("container.apparmor.security.beta.kubernetes.io/{}", c.name);
-            if ann.contains_key(&key) {
-                warnings.push(format!(
-                    "{}: deprecated since v1.30; use the \"appArmorProfile\" field instead",
-                    ann_path.key(&key).as_str()
-                ));
+            if let Some(val) = ann.get(&key) {
+                let agrees_with_pod =
+                    pod_apparmor.is_some_and(|p| apparmor_matches_annotation(val, p));
+                if !agrees_with_pod {
+                    warnings.push(format!(
+                        "{}: deprecated since v1.30; use the \"appArmorProfile\" field instead",
+                        ann_path.key(&key).as_str()
+                    ));
+                }
             }
         }
     }
+    warnings_for_resource_requirements(&c.resources, &cp.child("resources"), warnings);
     if c.env.len() > 1 {
         let mut seen = BTreeSet::new();
         let ep = cp.child("env");
@@ -441,5 +511,104 @@ mod tests {
                 "spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key: failure-domain.beta.kubernetes.io/zone is deprecated since v1.17; use \"topology.kubernetes.io/zone\" instead"
             ]
         );
+    }
+
+    /// R4 P2-3: fractional-byte memory/storage container resources warn, while
+    /// integer byte values and fractional CPU do not.
+    #[test]
+    fn fractional_byte_container_resources_warn() {
+        let mut job = Job::default();
+        job.metadata.name = "frac-job".to_owned();
+        let c = Container {
+            name: "app".to_owned(),
+            resources: ResourceRequirements {
+                requests: Some(
+                    [
+                        ("cpu".to_owned(), Quantity::parse("250m").expect("cpu")),
+                        ("memory".to_owned(), Quantity::parse("0.1Gi").expect("mem")),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                limits: Some(
+                    [
+                        ("memory".to_owned(), Quantity::parse("128Mi").expect("mem")),
+                        (
+                            "ephemeral-storage".to_owned(),
+                            Quantity::parse("512m").expect("eph"),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                ..ResourceRequirements::default()
+            },
+            ..Container::default()
+        };
+        job.spec.template.spec.containers = Some(vec![c]);
+
+        let w = warnings_on_create_job(&job);
+        assert_eq!(
+            w,
+            [
+                "spec.template.spec.containers[0].resources.requests[memory]: fractional byte value \"107374182400m\" is invalid, must be an integer",
+                "spec.template.spec.containers[0].resources.limits[ephemeral-storage]: fractional byte value \"512m\" is invalid, must be an integer",
+            ]
+        );
+    }
+
+    /// R4 P2-3: AppArmor annotation deprecation warning is suppressed when the
+    /// annotation agrees with Pod-level `securityContext.appArmorProfile`, and
+    /// emitted when absent or disagreeing.
+    #[test]
+    fn apparmor_warning_suppressed_when_matching_pod_security_context() {
+        use rk_api_core::core_v1::PodSecurityContext;
+
+        let mut job = Job::default();
+        job.metadata.name = "aa-job".to_owned();
+        let c = Container {
+            name: "app".to_owned(),
+            ..Container::default()
+        };
+        job.spec.template.spec.containers = Some(vec![c]);
+        job.spec.template.metadata.annotations = Some(
+            [(
+                "container.apparmor.security.beta.kubernetes.io/app".to_owned(),
+                "runtime/default".to_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+
+        // Without Pod-level appArmorProfile -> emits deprecation warning.
+        assert_eq!(
+            warnings_on_create_job(&job),
+            [
+                "spec.template.metadata.annotations[container.apparmor.security.beta.kubernetes.io/app]: deprecated since v1.30; use the \"appArmorProfile\" field instead"
+            ]
+        );
+
+        // Pod-level appArmorProfile matches annotation -> warning suppressed!
+        job.spec.template.spec.security_context = Some(Box::new(PodSecurityContext {
+            app_armor_profile: Some(Box::new(AppArmorProfile {
+                type_: "RuntimeDefault".to_owned(),
+                localhost_profile: None,
+            })),
+            ..PodSecurityContext::default()
+        }));
+        assert!(
+            warnings_on_create_job(&job).is_empty(),
+            "matching pod-level appArmorProfile must suppress annotation deprecation warning"
+        );
+
+        // Pod-level appArmorProfile disagrees with annotation -> still warns.
+        job.spec.template.spec.security_context = Some(Box::new(PodSecurityContext {
+            app_armor_profile: Some(Box::new(AppArmorProfile {
+                type_: "Unconfined".to_owned(),
+                localhost_profile: None,
+            })),
+            ..PodSecurityContext::default()
+        }));
+        assert_eq!(warnings_on_create_job(&job).len(), 1);
     }
 }

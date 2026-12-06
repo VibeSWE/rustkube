@@ -1627,6 +1627,33 @@ impl GcState {
         self.sync_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Bumps the sync epoch under the dispatch gate lock without altering
+    /// `pending_monitors` (e.g. when discovery removes a resource).
+    pub(crate) fn bump_sync_epoch(&self) {
+        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Drives `dispatch` (a GC write) only while no gate has been raised since
+    /// `epoch` AND `extra_ok()` remains `true`; returns `None` (dropping
+    /// `dispatch`) as soon as either check fails.
+    pub(crate) async fn dispatch_if_stable_with<F: Future>(
+        &self,
+        epoch: u64,
+        mut extra_ok: impl FnMut() -> bool,
+        dispatch: F,
+    ) -> Option<F::Output> {
+        let mut dispatch = core::pin::pin!(dispatch);
+        core::future::poll_fn(move |cx| {
+            let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.stable_since(epoch) || !extra_ok() {
+                return Poll::Ready(None);
+            }
+            dispatch.as_mut().poll(cx).map(Some)
+        })
+        .await
+    }
+
     /// Drives `dispatch` (a GC-finalizer PATCH) only while no gate has been
     /// raised since `epoch`; returns `None` (dropping `dispatch`) as soon as
     /// one has.
@@ -1642,20 +1669,13 @@ impl GcState {
     /// the time). If the request had already been transmitted when the
     /// abort happens, dropping the response future only costs a harmless
     /// requeue: the caller re-decides against the complete graph.
+    #[cfg(test)]
     pub(crate) async fn dispatch_if_stable<F: Future>(
         &self,
         epoch: u64,
         dispatch: F,
     ) -> Option<F::Output> {
-        let mut dispatch = core::pin::pin!(dispatch);
-        core::future::poll_fn(move |cx| {
-            let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-            if !self.stable_since(epoch) {
-                return Poll::Ready(None);
-            }
-            dispatch.as_mut().poll(cx).map(Some)
-        })
-        .await
+        self.dispatch_if_stable_with(epoch, || true, dispatch).await
     }
 
     /// Applies one typed-informer event for `api_version` `kind` to the
@@ -3176,7 +3196,7 @@ where
         node: &GcNode,
         api_version: &str,
         body: Vec<u8>,
-        gate: Option<u64>,
+        gate: Option<(u64, u64)>,
     ) -> Result<Patched, ControllerError> {
         let Some(info) = self.resolve(api_version, &node.kind) else {
             return Ok(Patched::NotFound);
@@ -3191,7 +3211,11 @@ where
         );
         let sent = match gate {
             None => dispatch.await,
-            Some(epoch) => match self.state.dispatch_if_stable(epoch, dispatch).await {
+            Some((epoch, reg_gen)) => match self
+                .state
+                .dispatch_if_stable_with(epoch, || self.registry.generation() == reg_gen, dispatch)
+                .await
+            {
                 Some(r) => r,
                 None => return Ok(Patched::Aborted),
             },
@@ -3203,21 +3227,39 @@ where
         }
     }
 
+    /// Requeue action after an epoch / discovery transition invalidated an
+    /// in-flight GC decision.
+    fn requeue_after_transition(&self) -> ReconcileAction {
+        if self.state.monitors_synced() {
+            ReconcileAction::Requeue
+        } else {
+            ReconcileAction::RequeueAfter(MONITOR_SYNC_REQUEUE)
+        }
+    }
+
     /// Upstream `deleteObject` (v1.37 `operations.go`): deletes with BOTH
     /// `uid` and `resourceVersion` preconditions taken from the metadata the
-    /// decision was made on — on EVERY attempt, never weakened. On
-    /// `409 Conflict` the object is re-fetched: gone or recreated → done;
-    /// otherwise the item is requeued so the next attempt re-reads it,
-    /// re-classifies its owner references against the FRESH state, and (if
-    /// still garbage) deletes with the fresh `resourceVersion`. An adoption
-    /// racing any attempt therefore always fails that attempt's precondition.
+    /// decision was made on — on EVERY attempt, never weakened. Also guards
+    /// the dispatch against `(epoch, reg_gen)` so a discovery/monitor
+    /// transition across the owner lookup or before dispatch aborts the DELETE
+    /// and reclassifies against the replacement endpoint. On `409 Conflict`
+    /// the object is re-fetched: gone or recreated → done; otherwise the item
+    /// is requeued so the next attempt re-reads it, re-classifies its owner
+    /// references against the FRESH state, and (if still garbage) deletes with
+    /// the fresh `resourceVersion`. An adoption racing any attempt therefore
+    /// always fails that attempt's precondition.
     async fn delete_node(
         &self,
         node: &GcNode,
         api_version: &str,
         latest: &ObjectMeta,
         policy: &str,
+        epoch: u64,
+        reg_gen: u64,
     ) -> Result<ReconcileAction, ControllerError> {
+        if !self.state.stable_since(epoch) || self.registry.generation() != reg_gen {
+            return Ok(self.requeue_after_transition());
+        }
         let Some(info) = self.resolve(api_version, &node.kind) else {
             return Ok(if self.fetch_same_uid(node).await?.is_some() {
                 ReconcileAction::Requeue
@@ -3240,16 +3282,23 @@ where
             })),
             ..DeleteOptions::default()
         };
+        self.state.dispatch_pause_point().await;
+        let Some(res) = self
+            .state
+            .dispatch_if_stable_with(
+                epoch,
+                || self.registry.generation() == reg_gen,
+                self.ctx.sink.delete(&self.ctx.request, &target, &opts),
+            )
+            .await
+        else {
+            return Ok(self.requeue_after_transition());
+        };
         self.state
             .stats
             .deletes_issued
             .fetch_add(1, Ordering::Relaxed);
-        match self
-            .ctx
-            .sink
-            .delete(&self.ctx.request, &target, &opts)
-            .await
-        {
+        match res {
             Ok(_) => Ok(ReconcileAction::Done),
             Err(e) if is_not_found(&e) => {
                 // The addressed version may have retired right before DELETE
@@ -3314,6 +3363,7 @@ where
         node: &GcNode,
         finalizer: &str,
         epoch: u64,
+        reg_gen: u64,
     ) -> Result<bool, ControllerError> {
         for _ in 0..PATCH_RETRIES {
             let Some((meta, version)) = self.fetch_same_uid(node).await? else {
@@ -3329,7 +3379,7 @@ where
                 .filter(|f| f.as_str() != finalizer)
                 .cloned()
                 .collect();
-            if !self.state.stable_since(epoch) {
+            if !self.state.stable_since(epoch) || self.registry.generation() != reg_gen {
                 self.note_aborted_finalization();
                 return Ok(false);
             }
@@ -3338,7 +3388,12 @@ where
             // lookup, atomically with sending the PATCH): a kind registered
             // since the check above aborts the removal.
             match self
-                .patch_meta(node, &version, finalizers_patch(&rest, rv), Some(epoch))
+                .patch_meta(
+                    node,
+                    &version,
+                    finalizers_patch(&rest, rv),
+                    Some((epoch, reg_gen)),
+                )
                 .await
             {
                 Ok(Patched::Aborted) => {
@@ -3440,11 +3495,12 @@ where
         &self,
         node: &GcNode,
         epoch: u64,
+        reg_gen: u64,
     ) -> Result<ReconcileAction, ControllerError> {
         let blocking = self.state.with_graph(|g| g.blocking_dependents(&node.uid));
         if blocking.is_empty() {
             if !self
-                .remove_finalizer(node, FINALIZER_FOREGROUND, epoch)
+                .remove_finalizer(node, FINALIZER_FOREGROUND, epoch, reg_gen)
                 .await?
             {
                 return Ok(ReconcileAction::RequeueAfter(MONITOR_SYNC_REQUEUE));
@@ -3809,6 +3865,7 @@ where
         &self,
         uid: &str,
         epoch: u64,
+        reg_gen: u64,
     ) -> Result<ReconcileAction, ControllerError> {
         let Some(node) = self.state.with_graph(|g| g.node(uid)) else {
             return Ok(ReconcileAction::Done);
@@ -3838,12 +3895,20 @@ where
             return Ok(ReconcileAction::Done);
         }
         if deleting_dependents {
-            return self.process_deleting_dependents(&node, epoch).await;
+            return self
+                .process_deleting_dependents(&node, epoch, reg_gen)
+                .await;
         }
         if meta.owner_references.is_empty() {
             return Ok(ReconcileAction::Done);
         }
         let c = self.classify(&node, &meta.owner_references).await?;
+        // Any discovery or monitor gate transition during owner classification
+        // invalidates a 404/dangling verdict (e.g. an owner lookup against a
+        // retired CRD plural while the replacement plural was established).
+        if !self.state.stable_since(epoch) || self.registry.generation() != reg_gen {
+            return Ok(self.requeue_after_transition());
+        }
         if c.namespaced_owner_of_cluster_scoped {
             // Invalid and uncollectable; retrying can never resolve it.
             return Ok(ReconcileAction::Done);
@@ -3865,19 +3930,23 @@ where
             }
             // Computed from `meta`: the `resourceVersion` precondition makes a
             // concurrent ownerReference change fail with 409 → requeue and
-            // reclassify against fresh state. A `404` (the addressed version
-            // retired after the read) is re-decided across all surviving
-            // served versions, never assumed done.
+            // reclassify against fresh state, while `(epoch, reg_gen)` aborts
+            // the PATCH at the dispatch boundary if discovery/monitors
+            // transitioned after owner classification started. A `404` (the
+            // addressed version retired after the read) is re-decided across
+            // all surviving served versions, never assumed done.
+            self.state.dispatch_pause_point().await;
             return match self
                 .patch_meta(
                     &node,
                     &active_version,
                     owner_refs_patch(&keep, &node.uid, &meta.resource_version),
-                    None,
+                    Some((epoch, reg_gen)),
                 )
                 .await?
             {
-                Patched::Applied | Patched::Aborted => Ok(ReconcileAction::Done),
+                Patched::Applied => Ok(ReconcileAction::Done),
+                Patched::Aborted => Ok(self.requeue_after_transition()),
                 Patched::NotFound => Ok(ReconcileAction::Requeue),
             };
         }
@@ -3896,7 +3965,7 @@ where
                 self.unblock(dep, &node.uid).await?;
             }
             return self
-                .delete_node(&node, &active_version, &meta, "Foreground")
+                .delete_node(&node, &active_version, &meta, "Foreground", epoch, reg_gen)
                 .await;
         }
         let policy = if has_finalizer(&meta, FINALIZER_ORPHAN) {
@@ -3906,7 +3975,7 @@ where
         } else {
             "Background"
         };
-        self.delete_node(&node, &active_version, &meta, policy)
+        self.delete_node(&node, &active_version, &meta, policy, epoch, reg_gen)
             .await
     }
 
@@ -3915,6 +3984,7 @@ where
         &self,
         uid: &str,
         epoch: u64,
+        reg_gen: u64,
     ) -> Result<ReconcileAction, ControllerError> {
         let Some(owner) = self.state.with_graph(|g| g.node(uid)) else {
             return Ok(ReconcileAction::Done);
@@ -3933,7 +4003,7 @@ where
             }
         }
         if !self
-            .remove_finalizer(&owner, FINALIZER_ORPHAN, epoch)
+            .remove_finalizer(&owner, FINALIZER_ORPHAN, epoch, reg_gen)
             .await?
         {
             return Ok(ReconcileAction::RequeueAfter(MONITOR_SYNC_REQUEUE));
@@ -3955,16 +4025,18 @@ where
         if !self.state.monitors_synced() {
             self.state.reconcile_typed_gates();
         }
-        // Epoch FIRST, gate second: a registration racing this check either
-        // shows up as an unsynced gate here or as an epoch change right
-        // before any GC finalizer is removed.
+        // Epoch + discovery generation FIRST, gate second: a registration or
+        // discovery transition racing this check either shows up as an
+        // unsynced gate here or invalidates any in-flight owner lookup,
+        // dependent DELETE, ownerReference PATCH, or GC finalizer removal.
+        let reg_gen = self.registry.generation();
         let epoch = self.state.sync_epoch();
         if !self.state.monitors_synced() {
             return Ok(ReconcileAction::RequeueAfter(MONITOR_SYNC_REQUEUE));
         }
         match key {
-            GcKey::Delete(uid) => self.attempt_to_delete(&uid, epoch).await,
-            GcKey::Orphan(uid) => self.attempt_to_orphan(&uid, epoch).await,
+            GcKey::Delete(uid) => self.attempt_to_delete(&uid, epoch, reg_gen).await,
+            GcKey::Orphan(uid) => self.attempt_to_orphan(&uid, epoch, reg_gen).await,
         }
     }
 }
