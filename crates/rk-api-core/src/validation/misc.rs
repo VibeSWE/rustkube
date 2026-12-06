@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use rk_api_meta::Quantity;
 use rk_api_meta::validation::{
     BadValue, ErrorList, FieldError, FieldPath, invalid_each, is_config_map_key,
-    is_dns1123_subdomain, is_qualified_name, is_valid_cidr, is_valid_ip, is_valid_label_value,
+    is_dns1123_subdomain, is_qualified_name, is_valid_cidr, is_valid_label_value,
     is_valid_port_num, json_quote, name_is_dns_label, name_is_dns_subdomain, validate_annotations,
     validate_dns1123_label, validate_immutable_field, validate_label_name, validate_labels,
     validate_object_meta, validate_object_meta_update, validate_qualified_name,
@@ -16,7 +16,9 @@ use rk_api_meta::validation::{
 use super::pod::{
     is_huge_page, is_native_resource, validate_container_resource_name, validate_resource_name,
 };
-use super::{MAX_SECRET_SIZE, validate_non_special_ip, validate_protocol};
+use super::{
+    MAX_SECRET_SIZE, is_valid_ip_for_legacy_field, validate_non_special_ip, validate_protocol,
+};
 use crate::core_v1::{
     Binding, ConfigMap, EndpointAddress, EndpointPort, Endpoints, LimitRange, Namespace, Node,
     Secret, ServiceAccount, Taint, Toleration,
@@ -589,7 +591,9 @@ pub fn validate_node_update(new: &Node, old: &Node) -> ErrorList {
 
 fn validate_endpoint_address(a: &EndpointAddress, path: &FieldPath) -> ErrorList {
     let ip_path = path.child("ip");
-    let mut errs = invalid_each(&ip_path, &a.ip, is_valid_ip(&a.ip));
+    // `IsValidIPForLegacyField` + `ValidateEndpointIP`
+    // (pkg/apis/core/validation/validation.go `validateEndpointAddress`).
+    let mut errs = invalid_each(&ip_path, &a.ip, is_valid_ip_for_legacy_field(&a.ip));
     if !a.hostname.is_empty() {
         errs.append(validate_dns1123_label(&a.hostname, &path.child("hostname")));
     }

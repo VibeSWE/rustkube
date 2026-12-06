@@ -4,7 +4,9 @@
 
 use std::net::IpAddr;
 
-use rk_api_core::validation::validate_non_special_ip;
+use rk_api_core::validation::{
+    is_valid_ip_for_legacy_field, is_valid_ip_strict, validate_non_special_ip,
+};
 
 use crate::discovery_v1::{Endpoint, EndpointHints, EndpointPort, EndpointSlice};
 
@@ -57,24 +59,33 @@ fn validate_fqdn(name: &str, path: &FieldPath) -> ErrorList {
     ErrorList::new()
 }
 
-fn validate_address(address_type: &str, address: &str, path: &FieldPath) -> ErrorList {
-    let (family_ok, msg) = match (address_type, address.parse::<IpAddr>()) {
-        ("IPv4", parsed) => (
-            matches!(parsed, Ok(IpAddr::V4(_))),
-            "must be a valid IPv4 address",
+/// One address of `endpoints[i].addresses` (pkg/apis/discovery/validation/
+/// validation.go:110-136): per-family IP parsing errors and the special-range
+/// checks sit on the address's own path, the family mismatch on the
+/// `addresses` list path (`ap`).
+fn validate_address(address_type: &str, address: &str, ap: &FieldPath, i: usize) -> ErrorList {
+    let path = ap.index(i);
+    let (ip_errs, want_v6, msg) = match address_type {
+        // `IsValidIPForLegacyField` (strict: no leading 0s / IPv4-mapped).
+        "IPv4" => (
+            is_valid_ip_for_legacy_field(address),
+            false,
+            "must be an IPv4 address",
         ),
-        ("IPv6", parsed) => (
-            matches!(parsed, Ok(IpAddr::V6(_))),
-            "must be a valid IPv6 address",
-        ),
-        ("FQDN", _) => return validate_fqdn(address, path),
+        // `IsValidIP` (strict and canonical).
+        "IPv6" => (is_valid_ip_strict(address), true, "must be an IPv6 address"),
+        "FQDN" => return validate_fqdn(address, &path),
         _ => return ErrorList::new(),
     };
-    if family_ok {
-        validate_non_special_ip(address, path)
-    } else {
-        FieldError::invalid(path, address, msg).into()
+    if !ip_errs.is_empty() {
+        return invalid_each(&path, address, ip_errs);
     }
+    let mut errs = ErrorList::new();
+    if matches!(address.parse::<IpAddr>(), Ok(IpAddr::V6(_))) != want_v6 {
+        errs.push(FieldError::invalid(ap, address, msg));
+    }
+    errs.append(validate_non_special_ip(address, &path));
+    errs
 }
 
 fn validate_hints(h: &EndpointHints, path: &FieldPath) -> ErrorList {
@@ -121,13 +132,16 @@ fn validate_endpoint(ep: &Endpoint, address_type: &str, path: &FieldPath) -> Err
     let mut errs = ErrorList::new();
     let ap = path.child("addresses");
     let addresses = ep.addresses.as_deref().unwrap_or_default();
+    // Declarative `+k8s:required` (validate.RequiredSlice: no detail) takes
+    // over the handwritten "must contain at least 1 address"
+    // (MarkCoveredByDeclarative, validation.go:106).
     if addresses.is_empty() {
-        errs.push(FieldError::required(&ap, "must contain at least 1 address"));
+        errs.push(FieldError::required(&ap, ""));
     } else if addresses.len() > MAX_ADDRESSES {
         errs.push(too_many(&ap, addresses.len(), MAX_ADDRESSES));
     }
     for (i, a) in addresses.iter().enumerate() {
-        errs.append(validate_address(address_type, a, &ap.index(i)));
+        errs.append(validate_address(address_type, a, &ap, i));
     }
     if let Some(n) = ep.node_name.as_deref() {
         errs.append(invalid_each(
@@ -219,15 +233,22 @@ fn validate_endpoint_slice_impl(s: &EndpointSlice, old: Option<&EndpointSlice>) 
         name_is_dns_subdomain,
         &FieldPath::new("metadata"),
     );
+    // Declarative validation (pkg/apis/discovery/v1/
+    // zz_generated.validations.go `Validate_EndpointSlice`): an unchanged
+    // `addressType` is not revalidated on update, and a changed one stops at
+    // `Immutable` (short-circuit; [`validate_endpoint_slice_update`]).
     let at = FieldPath::new("addressType");
-    if s.address_type.is_empty() {
-        errs.push(FieldError::required(&at, ""));
-    } else if !ADDRESS_TYPES.contains(&s.address_type.as_str()) {
-        errs.push(FieldError::not_supported(
-            &at,
-            &s.address_type,
-            &ADDRESS_TYPES,
-        ));
+    let unchanged_type = old.is_some_and(|o| o.address_type == s.address_type);
+    if !unchanged_type {
+        if s.address_type.is_empty() {
+            errs.push(FieldError::required(&at, ""));
+        } else if old.is_none() && !ADDRESS_TYPES.contains(&s.address_type.as_str()) {
+            errs.push(FieldError::not_supported(
+                &at,
+                &s.address_type,
+                &ADDRESS_TYPES,
+            ));
+        }
     }
     errs.append(validate_ports(s.ports.as_deref().unwrap_or_default()));
     let endpoints = s.endpoints.as_deref().unwrap_or_default();
@@ -264,11 +285,14 @@ pub fn validate_endpoint_slice_update(new: &EndpointSlice, old: &EndpointSlice) 
         &old.metadata,
         &FieldPath::new("metadata"),
     ));
-    errs.append(validate_immutable_field(
-        &new.address_type,
-        &old.address_type,
-        &FieldPath::new("addressType"),
-        || BadValue::from(&new.address_type),
-    ));
+    // validate.Immutable: `Invalid(path, nil, "field is immutable")`
+    // (staging/src/k8s.io/apimachinery/pkg/api/validate/immutable.go:38),
+    // after `RequiredValue` short-circuits an emptied type.
+    if !new.address_type.is_empty() && new.address_type != old.address_type {
+        errs.push(FieldError::immutable(
+            &FieldPath::new("addressType"),
+            BadValue::Null,
+        ));
+    }
     errs
 }

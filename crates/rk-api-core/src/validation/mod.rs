@@ -94,12 +94,104 @@ fn validate_protocol(protocol: &str, path: &FieldPath) -> ErrorList {
     }
 }
 
+/// One `netutils.ParseIPSloppy` dotted-decimal IPv4 octet: decimal digits
+/// (leading `0`s allowed, read as decimal) up to `255`.
+fn sloppy_octet(s: &str) -> Option<u8> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = s.trim_start_matches('0');
+    if trimmed.len() > 3 {
+        return None;
+    }
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    trimmed.parse().ok()
+}
+
+fn sloppy_v4(s: &str) -> Option<std::net::Ipv4Addr> {
+    let mut it = s.split('.');
+    let mut o = [0u8; 4];
+    for slot in &mut o {
+        *slot = sloppy_octet(it.next()?)?;
+    }
+    it.next().is_none().then(|| std::net::Ipv4Addr::from(o))
+}
+
+/// `k8s.io/utils/net.ParseIPSloppy` (Go 1.16 `net.ParseIP`): like a strict
+/// parse, but IPv4 octets (also an IPv6 address's embedded IPv4 tail) may
+/// carry leading `0`s, read as decimal. `(addr, strict)` where `strict` is
+/// whether `netip.ParseAddr` accepts the text too.
+#[must_use]
+pub fn parse_ip_sloppy(value: &str) -> Option<(std::net::IpAddr, bool)> {
+    use std::net::IpAddr;
+    if let Ok(a) = value.parse::<IpAddr>() {
+        return Some((a, true));
+    }
+    if !value.contains(':') {
+        return sloppy_v4(value).map(|a| (IpAddr::V4(a), false));
+    }
+    // An IPv6 literal whose dotted IPv4 tail has leading zeros.
+    let (head, tail) = value.rsplit_once(':')?;
+    let v4 = sloppy_v4(tail)?;
+    let fixed = format!("{head}:{v4}");
+    match fixed.parse::<IpAddr>() {
+        Ok(a @ IpAddr::V6(_)) => Some((a, false)),
+        _ => None,
+    }
+}
+
+/// Whether `a` is an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`, Go
+/// `netip.Addr.Is4In6`).
+fn is_4in6(a: std::net::IpAddr) -> bool {
+    matches!(a, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+}
+
+/// `validation.IsValidIPForLegacyField` with `StrictIPCIDRValidation` on
+/// (beta, default-on since v1.36; staging/src/k8s.io/apimachinery/pkg/util/
+/// validation/ip.go:31-52, 81-87): the messages for an invalid legacy IP
+/// field value (empty when valid; non-canonical IPv6 is accepted).
+#[must_use]
+pub fn is_valid_ip_for_legacy_field(value: &str) -> Vec<String> {
+    let Some((addr, strict)) = parse_ip_sloppy(value) else {
+        return vec!["must be a valid IP address, (e.g. 10.9.8.7 or 2001:db8::ffff)".to_owned()];
+    };
+    let mut out = Vec::new();
+    if !strict {
+        // ParseIPSloppy accepted what netip.ParseAddr rejects.
+        out.push("must not have leading 0s".to_owned());
+    } else if is_4in6(addr) {
+        out.push("must not be an IPv4-mapped IPv6 address".to_owned());
+    }
+    out
+}
+
+/// `validation.IsValidIP` (ip.go:91-101): strict parsing plus RFC 5952
+/// canonical form.
+#[must_use]
+pub fn is_valid_ip_strict(value: &str) -> Vec<String> {
+    let mut out = is_valid_ip_for_legacy_field(value);
+    if out.is_empty() {
+        if let Some((addr, _)) = parse_ip_sloppy(value) {
+            let canonical = addr.to_string();
+            if canonical != value {
+                out.push(format!("must be in canonical form ({canonical:?})"));
+            }
+        }
+    }
+    out
+}
+
 /// `ValidateNonSpecialIP` / `ValidateEndpointIP`: a valid IP outside the
-/// unspecified, loopback and link-local (unicast / multicast) ranges.
+/// unspecified, loopback and link-local (unicast / multicast) ranges
+/// (parsed with `netutils.ParseIPSloppy`, so leading-zero IPv4 octets are
+/// left to [`is_valid_ip_for_legacy_field`]; pkg/apis/core/validation/
+/// validation.go:8748-8768).
 #[must_use]
 pub fn validate_non_special_ip(ip: &str, path: &FieldPath) -> ErrorList {
     use std::net::IpAddr;
-    let Ok(addr) = ip.parse::<IpAddr>() else {
+    let Some((addr, _)) = parse_ip_sloppy(ip) else {
         return FieldError::invalid(path, ip, "must be a valid IP address").into();
     };
     let first6 = |a: std::net::Ipv6Addr| a.segments().first().copied().unwrap_or_default();

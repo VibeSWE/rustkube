@@ -408,6 +408,83 @@ fn namespace_node_endpoints_binding_rules() {
     assert_only(&validate_binding(&b), T::NotSupported, "target.kind");
 }
 
+/// SN9: Service causes are byte-identical to upstream 1.37
+/// (`StrictIPCIDRValidation` on, JSON duplicate key, enum order).
+#[test]
+fn sn9_service_messages_match_upstream() {
+    let causes = |f: fn(&mut Service)| -> Vec<(String, String)> {
+        let mut s = fixtures::service();
+        f(&mut s);
+        validate_service(&s)
+            .iter()
+            .map(|e| (e.field.clone(), e.body()))
+            .collect()
+    };
+    let one = |f: &str, m: &str| vec![(f.to_owned(), m.to_owned())];
+    assert_eq!(
+        causes(|s| {
+            let p = s.spec.ports[0].clone();
+            s.spec.ports.push(rk_api_core::core_v1::ServicePort {
+                name: "other".into(),
+                ..p
+            });
+        }),
+        one(
+            "spec.ports[1]",
+            "Duplicate value: {\"Name\":\"\",\"Protocol\":\"TCP\",\"AppProtocol\":null,\
+             \"Port\":80,\"TargetPort\":0,\"NodePort\":0}"
+        )
+    );
+    assert_eq!(
+        causes(|s| s.spec.traffic_distribution = Some("Nearby".into())),
+        one(
+            "spec.trafficDistribution",
+            "Unsupported value: \"Nearby\": supported values: \"PreferClose\", \
+             \"PreferSameZone\", \"PreferSameNode\""
+        )
+    );
+    assert_eq!(
+        causes(|s| {
+            s.spec.ip_family_policy = Some("RequireDualStack".into());
+            s.spec.ip_families = vec!["IPv4".into(), "IPv6".into(), "IPv4".into()];
+        }),
+        one("spec.ipFamilies[2]", "Duplicate value: \"IPv4\"")
+    );
+    let ip = |v: &'static str| {
+        let mut s = fixtures::service();
+        s.spec.cluster_ip = v.into();
+        s.spec.cluster_ips = vec![v.into()];
+        validate_service(&s)
+            .iter()
+            .map(|e| (e.field.clone(), e.body()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ip("010.96.0.10"),
+        one(
+            "spec.clusterIPs[0]",
+            "Invalid value: \"010.96.0.10\": must not have leading 0s"
+        )
+    );
+    assert_eq!(
+        ip("::ffff:10.96.0.10")
+            .into_iter()
+            .filter(|(f, _)| f == "spec.clusterIPs[0]")
+            .collect::<Vec<_>>(),
+        one(
+            "spec.clusterIPs[0]",
+            "Invalid value: \"::ffff:10.96.0.10\": must not be an IPv4-mapped IPv6 address"
+        )
+    );
+    assert_eq!(
+        ip("10.96.0"),
+        one(
+            "spec.clusterIPs[0]",
+            "Invalid value: \"10.96.0\": must be a valid IP address, (e.g. 10.9.8.7 or 2001:db8::ffff)"
+        )
+    );
+}
+
 /// The first error's `ErrorBody`.
 fn first_body(errs: &ErrorList) -> Option<String> {
     errs.as_slice().first().map(FieldError::body)
