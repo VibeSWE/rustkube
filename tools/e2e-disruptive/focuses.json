@@ -1,0 +1,493 @@
+{
+  "schema_version": 1,
+  "gate": "test-e2e-disruptive",
+  "ledger_section": "disruptive",
+  "description": "Curated core-recovery upstream kubernetes/kubernetes e2e.test [Disruptive]/[Serial] focus manifest for Phase-3 release gate test-e2e-disruptive (docs/build-graph/graph.yaml). Every focus/skip regex is verified against the real e2e.test v1.37.3 --list-tests spec names in upstream-e2e-v1.37.3-list-tests.txt; min_passed equals the exact upstream selection size so every selected spec must run and pass. Fault categories with no attainable upstream spec on converged RustKube HA (component restart, node partition, node reboot) are declared in upstream_absent_categories, whose spec_groups name EVERY restart / reboot / kill / partition candidate in the full upstream spec list with its real runtime prerequisite (verified by scanning the whole list, not just the names listed here), and are bound to the producer-native companion_gates reports (test-ha-chaos gate-pass, test-crash-powerloss PASS) via fault_coverage.",
+  "k8s_version": "v1.37.3",
+  "k8s_major": "1",
+  "k8s_minor": "37",
+  "required_runs": 3,
+  "required_api_content_type": "application/vnd.kubernetes.protobuf",
+  "required_min_nodes": 3,
+  "required_min_control_plane_nodes": 3,
+  "upstream_spec_list": "upstream-e2e-v1.37.3-list-tests.txt",
+  "e2e_binary": {
+    "name": "e2e.test",
+    "k8s_version": "v1.37.3",
+    "archive_url_template": "https://dl.k8s.io/release/v1.37.3/kubernetes-test-linux-{arch}.tar.gz",
+    "archive_member": "kubernetes/test/bin/e2e.test",
+    "sha256_by_platform": {
+      "linux/amd64": "8cc673218a2768e651d477de460ecb10cf3eed5ac645d64de610f47076075671",
+      "linux/arm64": "3f2c9af7601fd7f606f4b46838305dc5e1ba68eda3098652ef357f7bd0410303"
+    },
+    "note": "Verified upstream v1.37.3 digests of kubernetes/test/bin/e2e.test from kubernetes-test-linux-{amd64,arm64}.tar.gz (the amd64 archive itself is sha256 57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33; both digests match the upstream-e2e-v1.37.3-list-tests.txt header). Release-gate mode executes ONLY a binary matching the pin for the host platform; --e2e-sha256 overrides are accepted for diagnostic (--allow-non-gate-runs) runs only, which never count."
+  },
+  "upstream_absent_categories": [
+    {
+      "category": "component_restart",
+      "reason": "Every upstream e2e.test v1.37.3 component-restart candidate (kube-apiserver, kube-proxy, kube-controller-manager, kube-scheduler and kubelet restarts) is listed below with its real runtime prerequisite: labelled kube-system component pods that converged RustKube HA does not have, the gce/aws/local/azure providers, the APIServerIdentity feature on gce, or SSH access to the node to stop/restart a systemd kubelet (the skeleton provider has no SSH signer and the converged rustkube-server process is not a systemd kubelet unit). None is attainable on converged RustKube HA, so converged component restart is credited only to the verified test-ha-chaos leader-kill / process-stall and test-crash-powerloss SIGKILL-restart (kill) evidence.",
+      "companion_evidence": [
+        "test-ha-chaos:leader-kill",
+        "test-ha-chaos:process-stall",
+        "test-crash-powerloss:kill"
+      ],
+      "spec_groups": [
+        {
+          "id": "services-restart-by-pod-deletion",
+          "runtime_gate_tag": null,
+          "runtime_prerequisite": "Restarts kube-apiserver / kube-proxy by deleting the labelled kube-system pods (component=kube-apiserver / k8s-app=kube-proxy) and skips when no such pods exist; converged RustKube HA embeds both in the rustkube-server process, so no such pods exist.",
+          "upstream_specs": [
+            "[sig-network] Services should work after restarting apiserver [Disruptive]",
+            "[sig-network] Services should work after restarting kube-proxy [Disruptive]"
+          ]
+        },
+        {
+          "id": "daemon-restart-over-ssh",
+          "runtime_gate_tag": "[Provider:gce,aws,local,azure]",
+          "runtime_prerequisite": "SkipUnlessProviderIs(gce, aws, local, azure); restarts kube-controller-manager / kube-scheduler / kube-proxy / kubelet by process name over SSH (e2essh). The skeleton provider has no SSH signer and converged RustKube runs none of these as separate daemons.",
+          "upstream_specs": [
+            "[sig-apps] DaemonRestart [Provider:gce,aws,local,azure] Controller Manager should not create/delete replicas across restart [Provider:gce,aws] [Disruptive]",
+            "[sig-apps] DaemonRestart [Provider:gce,aws,local,azure] Kube-proxy should recover after being killed accidentally [Disruptive]",
+            "[sig-apps] DaemonRestart [Provider:gce,aws,local,azure] Kubelet should not restart containers across restart [Disruptive]",
+            "[sig-apps] DaemonRestart [Provider:gce,aws,local,azure] Scheduler should continue assigning pods to nodes across restart [Provider:gce,aws] [Disruptive]"
+          ]
+        },
+        {
+          "id": "apiserver-identity-restart",
+          "runtime_gate_tag": "[Feature:APIServerIdentity]",
+          "runtime_prerequisite": "Requires the APIServerIdentity feature on the gce provider ([Provider:gce]) and restarts kube-apiserver on the GCE control-plane hosts over SSH.",
+          "upstream_specs": [
+            "[sig-api-machinery] kube-apiserver identity [Feature:APIServerIdentity] kube-apiserver identity should persist after restart [Provider:gce] [Disruptive]"
+          ]
+        },
+        {
+          "id": "kubelet-restart-storage-provider-gated",
+          "runtime_gate_tag": "[Provider:gce,aws,local,azure]",
+          "runtime_prerequisite": "Storage disruptive test patterns: SkipUnlessProviderIs(gce, aws, local, azure) plus SSH to the node to stop / restart the kubelet (storage/utils KubeletCommand over e2essh) and the named CSI / in-tree volume driver.",
+          "upstream_specs": [
+            "[sig-storage] CSI Mock when kubelet restart [Provider:gce,aws,local,azure] should not umount volume when the pvc is terminating but still used by a running pod [Disruptive] [Serial]",
+            "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive] [Serial]",
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive] [Serial]",
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive] [Serial]",
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive] [Serial]",
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive] [Serial]",
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive] [Serial]",
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive] [Serial]",
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive] [Serial]",
+            "[sig-storage] In-tree Volumes [Driver: azure-disk] [Provider:azure] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-disk] [Provider:azure] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-disk] [Provider:azure] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-disk] [Provider:azure] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-disk] [Provider:azure] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-disk] [Provider:azure] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-disk] [Provider:azure] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-disk] [Provider:azure] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-file] [Provider:azure] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-file] [Provider:azure] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-file] [Provider:azure] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-file] [Provider:azure] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: azure-file] [Provider:azure] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: cinder] [Provider:openstack] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: cinder] [Provider:openstack] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: cinder] [Provider:openstack] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: cinder] [Provider:openstack] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: cinder] [Provider:openstack] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: cinder] [Provider:openstack] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: cinder] [Provider:openstack] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: cinder] [Provider:openstack] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Pre-provisioned PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Pre-provisioned PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Pre-provisioned PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: block] [Testpattern: Pre-provisioned PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: block] [Testpattern: Pre-provisioned PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: block] [Testpattern: Pre-provisioned PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: block] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: block] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: block] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: block] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: block] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: blockfs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: blockfs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: blockfs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: blockfs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: blockfs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-bindmounted] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-bindmounted] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-bindmounted] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-bindmounted] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-bindmounted] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link-bindmounted] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link-bindmounted] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link-bindmounted] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link-bindmounted] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link-bindmounted] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: gce-localssd-scsi-fs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive] [Serial]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: gce-localssd-scsi-fs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive] [Serial]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: gce-localssd-scsi-fs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive] [Serial]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: gce-localssd-scsi-fs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive] [Serial]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: gce-localssd-scsi-fs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive] [Serial]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: tmpfs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: tmpfs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: tmpfs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: tmpfs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: tmpfs] [Testpattern: Pre-provisioned PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: vsphere] [Provider:vsphere] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: vsphere] [Provider:vsphere] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down cleans up when the kubelet returns. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: vsphere] [Provider:vsphere] [Testpattern: Dynamic PV (block volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: vsphere] [Provider:vsphere] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: vsphere] [Provider:vsphere] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: vsphere] [Provider:vsphere] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: vsphere] [Provider:vsphere] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv used in a pod that is force deleted while the kubelet is down is usable by a new pod with a different SELinux context when kubelet returns [Feature:SELinux] [Disruptive]",
+            "[sig-storage] In-tree Volumes [Driver: vsphere] [Provider:vsphere] [Testpattern: Dynamic PV (filesystem volmode)] disruptive [LinuxOnly] [Provider:gce,aws,local,azure] Should test that pv written before kubelet restart is readable after restart. [Disruptive]"
+          ]
+        },
+        {
+          "id": "kubelet-restart-storage-over-ssh",
+          "runtime_gate_tag": null,
+          "runtime_prerequisite": "Stops / restarts the kubelet over SSH (storage/utils KubeletCommand via e2essh; e2eskipper.SkipUnlessSSHKeyPresent) and needs the named volume driver (NFS server pod, default StorageClass, or driver-specific provider); the skeleton provider has no SSH key/signer and the converged rustkube-server node agent is not a systemd kubelet unit.",
+          "upstream_specs": [
+            "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Serial] [Slow]",
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Serial] [Slow]",
+            "[sig-storage] GenericPersistentVolume When kubelet restarts Should test that a file written to the mount before kubelet restart is readable after restart. [Disruptive] [Serial]",
+            "[sig-storage] GenericPersistentVolume When kubelet restarts Should test that a volume mounted to a pod that is deleted while the kubelet is down unmounts when the kubelet returns. [Disruptive] [Serial]",
+            "[sig-storage] GenericPersistentVolume When kubelet restarts Should test that a volume mounted to a pod that is force deleted while the kubelet is down unmounts when the kubelet returns. [Disruptive] [Serial]",
+            "[sig-storage] In-tree Volumes [Driver: azure-disk] [Provider:azure] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: azure-disk] [Provider:azure] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: azure-file] [Provider:azure] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: azure-file] [Provider:azure] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: cinder] [Provider:openstack] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: cinder] [Provider:openstack] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: emptydir] [Testpattern: Inline-volume (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: emptydir] [Testpattern: Inline-volume (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: hostPathSymlink] [Testpattern: Inline-volume (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: hostPathSymlink] [Testpattern: Inline-volume (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: hostPath] [Testpattern: Inline-volume (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: hostPath] [Testpattern: Inline-volume (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Inline-volume (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Inline-volume (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: block] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: block] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: blockfs] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: blockfs] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-bindmounted] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-bindmounted] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link-bindmounted] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link-bindmounted] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: gce-localssd-scsi-fs] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Serial] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: gce-localssd-scsi-fs] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Serial] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: tmpfs] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: tmpfs] [Testpattern: Pre-provisioned PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: vsphere] [Provider:vsphere] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is force deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: vsphere] [Provider:vsphere] [Testpattern: Dynamic PV (default fs)] subPath should unmount if pod is gracefully deleted while kubelet is down [LinuxOnly] [Disruptive] [Slow]",
+            "[sig-storage] NFSPersistentVolumes when kubelet restarts Should test that a file written to the mount before kubelet restart is readable after restart. [Disruptive] [Serial]",
+            "[sig-storage] NFSPersistentVolumes when kubelet restarts Should test that a volume mounted to a pod that is deleted while the kubelet is down unmounts when the kubelet returns. [Disruptive] [Serial]",
+            "[sig-storage] NFSPersistentVolumes when kubelet restarts Should test that a volume mounted to a pod that is force deleted while the kubelet is down unmounts when the kubelet returns. [Disruptive] [Serial]"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "container_restart_subpath",
+      "reason": "Container restarts (liveness-probe driven) of a pod using a subPath on GCE-only storage; these restart a container inside a pod, not a control-plane or node component, and need GCE storage. Not a test-e2e-disruptive exit criterion.",
+      "companion_evidence": [],
+      "spec_groups": [
+        {
+          "id": "subpath-container-restart-gce-storage",
+          "runtime_gate_tag": null,
+          "runtime_prerequisite": "GCE-only volume drivers: pd.csi.storage.gke.io ([Provider:gce]) or the local gce-localssd-scsi-fs volume type (SkipUnlessProviderIs(gce) and a GCE local SSD attached to the node).",
+          "upstream_specs": [
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (default fs)] subPath should support restarting containers using directory as subpath [Serial] [Slow]",
+            "[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Dynamic PV (default fs)] subPath should support restarting containers using file as subpath [LinuxOnly] [Serial] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: gce-localssd-scsi-fs] [Testpattern: Pre-provisioned PV (default fs)] subPath should support restarting containers using directory as subpath [Serial] [Slow]",
+            "[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: gce-localssd-scsi-fs] [Testpattern: Pre-provisioned PV (default fs)] subPath should support restarting containers using file as subpath [LinuxOnly] [Serial] [Slow]"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "node_partition",
+      "reason": "The only upstream partition specs are [sig-api-machinery] Etcd failure [Provider:gce,aws] (SIGKILL / network partition with master), which run only on the gce/aws providers and skip elsewhere. NoExecuteTaintManager taint eviction is NOT a network partition (it is credited as taint_eviction); real partition and lease fencing are bound to test-ha-chaos partition / lease-fencing evidence.",
+      "companion_evidence": [
+        "test-ha-chaos:partition",
+        "test-ha-chaos:lease-fencing"
+      ],
+      "spec_groups": [
+        {
+          "id": "etcd-failure-provider-gated",
+          "runtime_gate_tag": "[Provider:gce,aws]",
+          "runtime_prerequisite": "SkipUnlessProviderIs(gce, aws); kills etcd / partitions the master over SSH on the cloud provider's control-plane hosts.",
+          "upstream_specs": [
+            "[sig-api-machinery] Etcd failure [Provider:gce,aws] should recover from SIGKILL [Disruptive]",
+            "[sig-api-machinery] Etcd failure [Provider:gce,aws] should recover from network partition with master [Disruptive]"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "node_reboot",
+      "reason": "The only reboot spec in e2e.test v1.37.3 is the Windows-only [sig-windows] [Feature:Windows] RebootHost spec, which never runs on Linux RustKube nodes. Reboot / crash recovery is bound to the verified test-crash-powerloss SIGKILL crash-restart (kill), power-loss torn-tail, mid-file WAL corruption, and post-recovery watch evidence.",
+      "companion_evidence": [
+        "test-crash-powerloss:kill",
+        "test-crash-powerloss:torn-tail",
+        "test-crash-powerloss:midfile",
+        "test-crash-powerloss:watch"
+      ],
+      "spec_groups": [
+        {
+          "id": "windows-reboot-host",
+          "runtime_gate_tag": "[Feature:Windows]",
+          "runtime_prerequisite": "Windows nodes only ([Feature:Windows]); reboots the Windows host from a HostProcess container.",
+          "upstream_specs": [
+            "[sig-windows] [Feature:Windows] [Excluded:WindowsDocker] RebootHost containers should run as a reboot process on the host/node [Disruptive] [Serial] [Slow]"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "static_pod_reconciliation",
+      "reason": "The only StaticPods spec in e2e.test v1.37.3 is [sig-storage] StaticPods [Feature:Kind], which requires the kind provider's node access and is not attainable on RustKube; other static/mirror pod specs live only in the separate e2e_node suite. Not a test-e2e-disruptive exit criterion.",
+      "companion_evidence": [],
+      "spec_groups": [
+        {
+          "id": "kind-static-pods",
+          "runtime_gate_tag": "[Feature:Kind]",
+          "runtime_prerequisite": "kind provider only ([Feature:Kind]): stops the kubelet inside the kind node container with a CSI volume mounted.",
+          "upstream_specs": [
+            "[sig-storage] StaticPods [Feature:Kind] should run after kubelet stopped with CSI volume mounted [Disruptive] [Serial]"
+          ]
+        }
+      ]
+    }
+  ],
+  "companion_gates": {
+    "ha_chaos": {
+      "gate": "test-ha-chaos",
+      "cli_flag": "--ha-chaos-report",
+      "required_scenarios": [
+        "leader-kill",
+        "process-stall",
+        "disk-stall",
+        "partition",
+        "lease-fencing"
+      ]
+    },
+    "crash_powerloss": {
+      "gate": "test-crash-powerloss",
+      "cli_flag": "--crash-powerloss-report",
+      "required_scenarios": [
+        "kill",
+        "watch",
+        "torn-tail",
+        "midfile"
+      ]
+    }
+  },
+  "fault_coverage": {
+    "component_restart": [
+      "test-ha-chaos:leader-kill",
+      "test-ha-chaos:process-stall",
+      "test-crash-powerloss:kill"
+    ],
+    "node_partition": [
+      "test-ha-chaos:partition",
+      "test-ha-chaos:lease-fencing"
+    ],
+    "node_reboot": [
+      "test-crash-powerloss:kill",
+      "test-crash-powerloss:torn-tail",
+      "test-crash-powerloss:midfile",
+      "test-crash-powerloss:watch"
+    ]
+  },
+  "global_forbidden_skip_patterns": [
+    "\\[Disruptive\\]",
+    "\\[Serial\\]",
+    "Restart",
+    "restart",
+    "Reboot",
+    "NoExecuteTaintManager",
+    "Taint",
+    "Network Partition",
+    "DisruptionController",
+    "Daemon set",
+    "SchedulerPreemption",
+    "Preemption",
+    "Services",
+    "StaticPod",
+    "static pod",
+    "mirror pod",
+    "Deployment",
+    "ReplicaSet",
+    "DaemonSet",
+    "StatefulSet",
+    "^\\.\\*$"
+  ],
+  "focuses": [
+    {
+      "id": "node-noexecute-taint-eviction",
+      "category": "taint_eviction",
+      "description": "NoExecute taint-based eviction evicts, tolerates, and cancels eviction correctly. This is taint eviction, NOT a network partition (partition evidence comes from the test-ha-chaos companion report).",
+      "ginkgo_focus": "\\[sig-node\\] NoExecuteTaintManager (Single Pod|Multiple Pods) .*\\[Serial\\]",
+      "ginkgo_skip": "\\[(Feature|FeatureGate|Provider):[^\\]]*\\]|\\[Flaky\\]|\\[Windows\\]",
+      "required_tags": [
+        "[Serial]"
+      ],
+      "required_testcase_patterns": [
+        "NoExecuteTaintManager Single Pod",
+        "NoExecuteTaintManager Multiple Pods",
+        "removing taint cancels eviction \\[Conformance\\] \\[Disruptive\\]",
+        "evicts pods with minTolerationSeconds \\[Conformance\\] \\[Disruptive\\]"
+      ],
+      "min_passed": 7,
+      "forbidden_skip_patterns": [
+        "evict",
+        "toleration"
+      ]
+    },
+    {
+      "id": "pdb-disruptive-enforcement",
+      "category": "pdb_enforcement",
+      "description": "PodDisruptionBudget enforcement denies evictions that would violate availability budgets under serial disruption.",
+      "ginkgo_focus": "\\[sig-apps\\] DisruptionController evictions: .*\\[Serial\\]",
+      "ginkgo_skip": "\\[(Feature|FeatureGate|Provider):[^\\]]*\\]|\\[Flaky\\]|\\[Windows\\]",
+      "required_tags": [
+        "[Serial]"
+      ],
+      "required_testcase_patterns": [
+        "maxUnavailable deny evictions, integer => should not allow an eviction",
+        "too few pods, replicaSet, percentage => should not allow an eviction"
+      ],
+      "min_passed": 2,
+      "forbidden_skip_patterns": [
+        "evictions",
+        "should not allow"
+      ]
+    },
+    {
+      "id": "daemonset-serial-reconciliation",
+      "category": "controller_reconciliation",
+      "description": "DaemonSet controller reconciles daemon pods across nodes, retries failed pods, and rolls updates/rollbacks without unnecessary restarts.",
+      "ginkgo_focus": "\\[sig-apps\\] Daemon set .*\\[Serial\\]",
+      "ginkgo_skip": "\\[(Feature|FeatureGate|Provider):[^\\]]*\\]|\\[Flaky\\]|\\[Windows\\]",
+      "required_tags": [
+        "[Serial]"
+      ],
+      "required_testcase_patterns": [
+        "should retry creating failed daemon pods",
+        "should rollback without unnecessary restarts",
+        "should run and stop complex daemon with node affinity",
+        "should update pod when spec was updated and update strategy is RollingUpdate"
+      ],
+      "min_passed": 10,
+      "forbidden_skip_patterns": [
+        "daemon",
+        "rollback"
+      ]
+    },
+    {
+      "id": "scheduler-preemption-eviction",
+      "category": "preemption_eviction",
+      "description": "Scheduler preemption evicts lower-priority pods (with disruption conditions) to recover capacity for higher-priority and critical pods.",
+      "ginkgo_focus": "\\[sig-scheduling\\] SchedulerPreemption .*\\[Serial\\]",
+      "ginkgo_skip": "\\[(Feature|FeatureGate|Provider):[^\\]]*\\]|\\[Flaky\\]|\\[Windows\\]",
+      "required_tags": [
+        "[Serial]"
+      ],
+      "required_testcase_patterns": [
+        "validates basic preemption works",
+        "validates lower priority pod preemption by critical pod",
+        "validates pod disruption condition is added to the preempted pod",
+        "PreemptionExecutionPath runs ReplicaSets to verify preemption running path"
+      ],
+      "min_passed": 6,
+      "forbidden_skip_patterns": [
+        "preempt",
+        "priority"
+      ]
+    },
+    {
+      "id": "garbage-collector-serial-reconciliation",
+      "category": "garbage_collection_reconciliation",
+      "description": "Garbage collector reconciles dependents under serial disruption: orphaning, foreground deletion that keeps owners until dependents are gone, and dependents with mixed valid / deleting owners.",
+      "ginkgo_focus": "\\[sig-api-machinery\\] Garbage collector .*\\[Conformance\\] \\[Serial\\]",
+      "ginkgo_skip": "\\[(Feature|FeatureGate|Provider):[^\\]]*\\]|\\[Flaky\\]|\\[Windows\\]",
+      "required_tags": [
+        "[Serial]"
+      ],
+      "required_testcase_patterns": [
+        "should keep the rc around until all its pods are deleted if the deleteOptions says so",
+        "should not delete dependents that have both valid owner and owner that's waiting for dependents to be deleted",
+        "should orphan pods created by rc if delete options say so"
+      ],
+      "min_passed": 3,
+      "forbidden_skip_patterns": [
+        "Garbage collector",
+        "orphan"
+      ]
+    },
+    {
+      "id": "namespace-deletion-cleanup",
+      "category": "namespace_cleanup_recovery",
+      "description": "Namespace deletion fully reclaims every pod and service it contained (finalization recovery).",
+      "ginkgo_focus": "\\[sig-api-machinery\\] Namespaces should ensure that all (pods|services) are removed when a namespace is deleted \\[Conformance\\] \\[Serial\\]",
+      "ginkgo_skip": "\\[(Feature|FeatureGate|Provider):[^\\]]*\\]|\\[Flaky\\]|\\[Windows\\]",
+      "required_tags": [
+        "[Serial]"
+      ],
+      "required_testcase_patterns": [
+        "should ensure that all pods are removed when a namespace is deleted",
+        "should ensure that all services are removed when a namespace is deleted"
+      ],
+      "min_passed": 2,
+      "forbidden_skip_patterns": [
+        "Namespaces",
+        "removed"
+      ]
+    }
+  ]
+}
