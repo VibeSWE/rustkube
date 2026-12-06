@@ -613,6 +613,9 @@ struct PauseBatchStore {
     inner: MvccCacher,
     target_key: Vec<u8>,
     pause_after: bool,
+    /// [`Self::on_list`]: pause the first armed `list_page` of this prefix
+    /// (before it reads) instead of a `batch_txn`.
+    list_prefix: Option<Vec<u8>>,
     armed: Arc<AtomicBool>,
     paused: Arc<Notify>,
     release: Arc<Notify>,
@@ -625,11 +628,21 @@ impl PauseBatchStore {
             inner,
             target_key: target_key.as_bytes().to_vec(),
             pause_after,
+            list_prefix: None,
             armed: Arc::new(AtomicBool::new(true)),
             paused: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
             hit: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Pauses (before reading) the first `list_page` of `prefix` issued
+    /// after `armed` is set; batches are never paused.
+    fn on_list(inner: MvccCacher, prefix: &str) -> Self {
+        let mut s = Self::new(inner, "", false);
+        s.list_prefix = Some(prefix.as_bytes().to_vec());
+        s.armed.store(false, Ordering::SeqCst);
+        s
     }
 }
 
@@ -663,6 +676,12 @@ impl KvStore for PauseBatchStore {
         limit: usize,
         at: Option<Revision>,
     ) -> Result<ListPage, StoreError> {
+        let matches = self.list_prefix.as_deref() == Some(prefix);
+        if matches && self.armed.swap(false, Ordering::AcqRel) {
+            self.hit.store(true, Ordering::Release);
+            self.paused.notify_one();
+            self.release.notified().await;
+        }
         self.inner.list_page(prefix, start_after, limit, at).await
     }
 
@@ -671,7 +690,8 @@ impl KvStore for PauseBatchStore {
     }
 
     async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
-        let matches = req.ops.iter().any(|o| o.key.as_ref() == self.target_key);
+        let matches =
+            self.list_prefix.is_none() && req.ops.iter().any(|o| o.key.as_ref() == self.target_key);
         if matches && self.armed.swap(false, Ordering::AcqRel) {
             if !self.pause_after {
                 self.hit.store(true, Ordering::Release);
@@ -1810,4 +1830,108 @@ fn quota_r3_force_delete_of_expired_pod_keeps_replacement_charge() {
         "{b}"
     );
     assert_eq!(quota_status(&a, "fd", "q")["used"], json!({"pods": "1"}));
+}
+
+/// Astra R4 P1 (Rule 3): a terminating Pod's `/status` update samples the
+/// clock just before its deletion deadline, then waits (here: right before
+/// its first quota read) while another Pod's creation — after the deadline
+/// — recounts the expired Pod out and charges the replacement
+/// (`used.pods = 1`). When the `/status` write resumes it reads that
+/// recounted quota; its charged → terminal transition must be evaluated at
+/// a clock sampled after that read (the Pod is already released), never at
+/// the stale pre-deadline one — which would subtract the Pod a second time,
+/// commit `used.pods = 0` under a valid CAS fence, and admit a Pod past
+/// `hard.pods`.
+#[test]
+fn quota_r4_status_update_racing_a_recount_never_double_releases() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let now = Arc::new(AtomicI64::new(T0));
+        let pause = PauseBatchStore::on_list(MvccCacher::new(), "/registry/resourcequotas/rr/");
+        let armed = Arc::clone(&pause.armed);
+        let paused = Arc::clone(&pause.paused);
+        let release = Arc::clone(&pause.release);
+        let hit = Arc::clone(&pause.hit);
+        let clock = StepClock(Arc::clone(&now));
+        let a = Arc::new(api_on(pause, default_psa_quota_cfg()).with_clock(clock));
+        let quota_used = |a: Arc<ApiPipeline<PauseBatchStore>>| async move {
+            let (c, q) = async_req(
+                &a,
+                Method::Get,
+                "/api/v1/namespaces/rr/resourcequotas/q",
+                &Value::Null,
+            )
+            .await;
+            assert_eq!(c, 200, "{q}");
+            q["status"]["used"].clone()
+        };
+        let (c, b) = async_req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces",
+            &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "rr"}}),
+        )
+        .await;
+        assert_eq!(c, 201, "{b}");
+        let (c, b) = async_req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces/rr/resourcequotas",
+            &json!({"apiVersion": "v1", "kind": "ResourceQuota",
+                "metadata": {"name": "q"}, "spec": {"hard": {"pods": "1"}}}),
+        )
+        .await;
+        assert_eq!(c, 201, "{b}");
+        let (c, b) = async_req(&a, Method::Post, &pods("rr"), &bound_pod("old")).await;
+        assert_eq!(c, 201, "{b}");
+        let old = format!("{}/old", pods("rr"));
+        let (c, b) = async_req(&a, Method::Delete, &old, &Value::Null).await;
+        assert_eq!(c, 200, "{b}");
+        assert_eq!(b["metadata"]["deletionGracePeriodSeconds"], 30, "{b}");
+        assert_eq!(quota_used(Arc::clone(&a)).await, json!({"pods": "1"}));
+
+        // The kubelet reports the terminating Pod terminal, before its
+        // deadline; the write pauses right before its first quota read.
+        let (c, mut cur) = async_req(&a, Method::Get, &old, &Value::Null).await;
+        assert_eq!(c, 200, "{cur}");
+        cur["status"]["phase"] = json!("Succeeded");
+        armed.store(true, Ordering::SeqCst);
+        let a_status = Arc::clone(&a);
+        let status_path = format!("{old}/status");
+        let put = async move { async_req(&a_status, Method::Put, &status_path, &cur).await };
+        let status_task = tokio::spawn(put);
+        paused.notified().await;
+        assert!(hit.load(Ordering::Acquire));
+
+        // Past the deadline, another Pod's creation recounts the expired
+        // Pod out and is charged: `used.pods = 1` (the replacement).
+        now.store(T0 + 61, Ordering::SeqCst);
+        let (c, b) = async_req(&a, Method::Post, &pods("rr"), &plain_pod("replacement")).await;
+        assert_eq!(c, 201, "the expired Pod is recounted out: {b}");
+        assert_eq!(quota_used(Arc::clone(&a)).await, json!({"pods": "1"}));
+
+        // The `/status` write resumes and commits.
+        release.notify_one();
+        let (c, b) = status_task.await.unwrap();
+        assert_eq!(c, 200, "{b}");
+        assert_eq!(
+            quota_used(Arc::clone(&a)).await,
+            json!({"pods": "1"}),
+            "the replacement's charge survives the racing status update"
+        );
+        let (c, b) = async_req(&a, Method::Post, &pods("rr"), &plain_pod("third")).await;
+        assert_eq!(c, 403, "hard.pods = 1 is still enforced: {b}");
+        assert!(
+            b["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("exceeded quota: q"),
+            "{b}"
+        );
+        assert_eq!(quota_used(Arc::clone(&a)).await, json!({"pods": "1"}));
+    });
 }

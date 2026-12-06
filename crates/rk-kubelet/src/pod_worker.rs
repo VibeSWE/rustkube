@@ -608,7 +608,7 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         self.st.post_started.clear();
-        if !Box::pin(self.release_stale_sandbox()).await {
+        if !Box::pin(self.release_stale_sandbox(KillMode::graceful(&self.pod))).await {
             self.retry_sandbox();
         }
     }
@@ -627,11 +627,16 @@ impl<E: KubeletEnv> Worker<E> {
     /// while the netns is still pinned, (3) only then stop and remove the
     /// runtime sandbox. `false` (with a
     /// `FailedKillPod` event) if any step failed.
-    async fn release_stale_sandbox(&mut self) -> bool {
+    ///
+    /// `mode` is [`KillMode::Forced`] when the sandbox cannot honour the
+    /// Pod's isolation ([`Self::refuse_sandbox`]): its containers are
+    /// `SIGKILL`ed at once (zero grace, no `preStop`), never kept running
+    /// for the Pod's `terminationGracePeriodSeconds`.
+    async fn release_stale_sandbox(&mut self, mode: KillMode) -> bool {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let pod = Arc::clone(&self.pod);
         let host = self.probe_host();
-        if !kill_pod(&self.sh, &pod, pod_grace(&pod), &host, false).await {
+        if !kill_pod(&self.sh, &pod, mode, &host).await {
             self.record(
                 "",
                 EventType::Warning,
@@ -905,7 +910,9 @@ impl<E: KubeletEnv> Worker<E> {
             // CNI DEL of any leftover attachment state must succeed before
             // a new sandbox gets a fresh ADD.
             let stale_net = !pod.spec.host_network && self.network_attached().await;
-            if (observed.is_some() || stale_net) && !Box::pin(self.release_stale_sandbox()).await {
+            if (observed.is_some() || stale_net)
+                && !Box::pin(self.release_stale_sandbox(KillMode::graceful(&pod))).await
+            {
                 self.retry_sandbox();
                 return Ok(false);
             }
@@ -963,7 +970,13 @@ impl<E: KubeletEnv> Worker<E> {
             self.st.post_started.clear();
             // A failed teardown (`FailedKillPod`) is retried with the
             // back-off below; the sandbox is still never adopted.
-            let _released = Box::pin(self.release_stale_sandbox()).await;
+            //
+            // Forced (Astra R4 P1): a container of a sandbox that cannot
+            // honour the Pod's isolation (e.g. running in the host user
+            // namespace while `hostUsers: false` is required) is killed at
+            // once — never left running for the Pod-selected
+            // `terminationGracePeriodSeconds`, and no `preStop` runs in it.
+            let _released = Box::pin(self.release_stale_sandbox(KillMode::Forced)).await;
         }
         let msg = format!("Failed to create pod sandbox: {e}");
         self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
@@ -1166,10 +1179,12 @@ impl<E: KubeletEnv> Worker<E> {
                 &self.sh,
                 &pod,
                 cur,
-                Instant::now() + grace,
+                Stop::Graceful {
+                    deadline: Instant::now() + grace,
+                    hooks: true,
+                },
                 &msg,
                 &host,
-                true,
             )
             .await;
             killed = true;
@@ -1823,7 +1838,11 @@ impl<E: KubeletEnv> Worker<E> {
         // network and volumes: tearing down the netns / projected files
         // under a live workload is never done. Cleanup is retried (and the
         // kill re-attempted) with back-off.
-        if !kill_pod(&self.sh, &pod, grace, &self.probe_host(), first).await {
+        let mode = KillMode::Graceful {
+            grace,
+            hooks: first,
+        };
+        if !kill_pod(&self.sh, &pod, mode, &self.probe_host()).await {
             return false;
         }
         let rt = Arc::clone(&self.sh.deps.runtime);
@@ -1977,17 +1996,52 @@ impl<E: KubeletEnv> Worker<E> {
     }
 }
 
-/// Stops one container: `Killing` event, `preStop` (if `hooks`) bounded by
-/// `deadline`, then `SIGTERM` → `SIGKILL` after the remaining grace (≥ 2 s).
-/// `true` once the runtime confirmed the stop.
+/// How [`kill_pod`] stops a Pod's running containers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KillMode {
+    /// `preStop` (if `hooks`) and `SIGTERM` → `SIGKILL`, all bounded by
+    /// `grace` (each container's stop grace is still at least
+    /// [`defaults::MIN_SIDECAR_GRACE`]).
+    Graceful { grace: Duration, hooks: bool },
+    /// Fail-closed teardown of a sandbox that cannot honour the Pod's
+    /// isolation: no `preStop`, zero grace — the runtime `SIGKILL`s every
+    /// container at once. The Pod's `terminationGracePeriodSeconds` /
+    /// `deletionGracePeriodSeconds` is never honoured.
+    Forced,
+}
+
+impl KillMode {
+    /// The Pod's own grace ([`pod_grace`]), no `preStop` hooks.
+    fn graceful(pod: &v1::Pod) -> Self {
+        Self::Graceful {
+            grace: pod_grace(pod),
+            hooks: false,
+        }
+    }
+}
+
+/// How [`kill_container`] stops one container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    /// `preStop` (if `hooks`) bounded by `deadline`, then `SIGTERM` →
+    /// `SIGKILL` after the remaining grace (≥
+    /// [`defaults::MIN_SIDECAR_GRACE`]).
+    Graceful { deadline: Instant, hooks: bool },
+    /// [`KillMode::Forced`]: no `preStop`, zero grace (immediate `SIGKILL`).
+    Forced,
+}
+
+/// Stops one container: `Killing` event, then per `stop` either `preStop`
+/// (if `hooks`) bounded by `deadline` and `SIGTERM` → `SIGKILL` after the
+/// remaining grace (≥ 2 s), or ([`Stop::Forced`]) an immediate `SIGKILL`
+/// (zero grace, no hook). `true` once the runtime confirmed the stop.
 async fn kill_container<E: KubeletEnv>(
     sh: &Shared<E>,
     pod: &v1::Pod,
     info: &ContainerInfo,
-    deadline: Instant,
+    stop: Stop,
     message: &str,
     host: &str,
-    hooks: bool,
 ) -> bool {
     let spec = find_spec(pod, &info.name);
     let fp = spec
@@ -1998,7 +2052,11 @@ async fn kill_container<E: KubeletEnv>(
         .record(&target, EventType::Normal, reason::KILLING, message)
         .await;
     let rt = &sh.deps.runtime;
-    if let Some((c, _)) = spec.filter(|_| hooks) {
+    let (deadline, hooks) = match stop {
+        Stop::Graceful { deadline, hooks } => (Some(deadline), hooks),
+        Stop::Forced => (None, false),
+    };
+    if let (Some((c, _)), Some(deadline)) = (spec.filter(|_| hooks), deadline) {
         if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.pre_stop.as_deref()) {
             let budget = deadline.saturating_duration_since(Instant::now());
             if !budget.is_zero() {
@@ -2019,9 +2077,10 @@ async fn kill_container<E: KubeletEnv>(
             }
         }
     }
-    let grace = deadline
-        .saturating_duration_since(Instant::now())
-        .max(defaults::MIN_SIDECAR_GRACE);
+    let grace = deadline.map_or(Duration::ZERO, |d| {
+        d.saturating_duration_since(Instant::now())
+            .max(defaults::MIN_SIDECAR_GRACE)
+    });
     let stopped = match rt.stop_container(&info.id, grace).await {
         Ok(()) => true,
         Err(e) => {
@@ -2068,15 +2127,20 @@ fn preserve_unobserved_container_statuses(saved: &v1::PodStatus, next: &mut v1::
 async fn kill_pod<E: KubeletEnv>(
     sh: &Arc<Shared<E>>,
     pod: &Arc<PodObj>,
-    grace: Duration,
+    mode: KillMode,
     host: &str,
-    hooks: bool,
 ) -> bool {
     let uid = pod.metadata.uid.as_str();
     let Ok(list) = sh.deps.runtime.list_containers(Some(uid)).await else {
         return false;
     };
-    let deadline = Instant::now() + grace;
+    let stop = match mode {
+        KillMode::Graceful { grace, hooks } => Stop::Graceful {
+            deadline: Instant::now() + grace,
+            hooks,
+        },
+        KillMode::Forced => Stop::Forced,
+    };
     let sidecar_order: Vec<&str> = pod
         .spec
         .init_containers
@@ -2096,7 +2160,7 @@ async fn kill_pod<E: KubeletEnv>(
         let host = host.to_owned();
         set.spawn(async move {
             let msg = format!("Stopping container {}", info.name);
-            kill_container(&sh, &pod, &info, deadline, &msg, &host, hooks).await
+            kill_container(&sh, &pod, &info, stop, &msg, &host).await
         });
     }
     while let Some(r) = set.join_next().await {
@@ -2107,7 +2171,7 @@ async fn kill_pod<E: KubeletEnv>(
     });
     for info in &sidecars {
         let msg = format!("Stopping container {}", info.name);
-        ok &= kill_container(sh, pod, info, deadline, &msg, host, hooks).await;
+        ok &= kill_container(sh, pod, info, stop, &msg, host).await;
     }
     ok
 }

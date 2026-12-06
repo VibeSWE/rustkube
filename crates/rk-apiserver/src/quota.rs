@@ -291,17 +291,20 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&AdmissionObject>,
     ) -> ApiResult<QuotaCharge<'_>> {
         let update = new.is_some() && old.is_some();
-        let now = self.now();
         if update && !r.bump_gen {
             // Effective usage (spec plus `status` allocated / actuated
-            // resources, at `now`): a `/status` write changing allocations
-            // is charged like a spec change.
+            // resources, at `early`): a `/status` write changing allocations
+            // is charged like a spec change. This shortcut never charges
+            // anything, so a clock sampled before any quota read is safe
+            // here (deadline expiry only ever releases usage: a later clock
+            // cannot turn "unchanged" into a release that is owed).
+            let early = self.now();
             let new_u = new
-                .map(|o| resource_quota::object_usage(group, resource, o, now))
+                .map(|o| resource_quota::object_usage(group, resource, o, early))
                 .transpose()
                 .map_err(ApiError::bad_request)?;
             let old_u = old
-                .map(|o| resource_quota::object_usage(group, resource, o, now))
+                .map(|o| resource_quota::object_usage(group, resource, o, early))
                 .transpose()
                 .map_err(ApiError::bad_request)?;
             let same_scopes = match (new, old) {
@@ -310,7 +313,7 @@ impl<S: KvStore> ApiPipeline<S> {
             };
             if new_u == old_u && same_scopes {
                 let mut none = QuotaCharge::none();
-                none.recount_after = !r.dry_run && released_by_deadline(old, now);
+                none.recount_after = !r.dry_run && released_by_deadline(old, early);
                 return Ok(none);
             }
         }
@@ -330,14 +333,27 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let guard = self.quota_lock.lock().await;
         let (quotas, gen_expect, objs) = Box::pin(self.prepare_quotas_for_charge(r)).await?;
-        let w = QuotaWrite {
+        // Astra R4 P1 (Rule 3): the charge is evaluated at a clock sampled
+        // only AFTER the fenced quota state was read. Every recount
+        // reflected in that state (a deadline-expired terminating Pod
+        // dropped from `status.used`) committed before the read, at a clock
+        // no later than this one — so a Pod the recount already released is
+        // released here too, and its release is never subtracted a second
+        // time. A clock sampled before the read (e.g. while this write
+        // waited for `quota_lock` behind that recount) would still see the
+        // Pod charged and double-decrement `status.used`, and would also
+        // suppress the follow-up recount ([`QuotaCharge::recount_after`]).
+        // The commit is fenced on the `mod_revision`s read here, so a
+        // recount committing after this read fails the batch and the write
+        // re-evaluates.
+        let mut w = QuotaWrite {
             group,
             resource,
             name: r.name,
             new,
             old,
             enforce: r.enforce,
-            now,
+            now: self.now(),
         };
         let charged = match resource_quota::charge(&objs, &w) {
             Ok(charged) => charged,
@@ -352,6 +368,10 @@ impl<S: KvStore> ApiPipeline<S> {
                 else {
                     return Err(rejected(&e));
                 };
+                // Same rule as above: evaluate at a clock no earlier than
+                // the replenishing recount's, so a Pod it released is never
+                // released twice.
+                w.now = self.now();
                 resource_quota::charge(&fresh, &w).map_err(|e| rejected(&e))?
             }
             Err(e) => return Err(rejected(&e)),
@@ -362,7 +382,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let ops = build_quota_ops(r, &quotas, charged, gen_expect)?;
         Ok(QuotaCharge {
             ops,
-            recount_after: released_by_deadline(old, now),
+            recount_after: released_by_deadline(old, w.now),
             _guard: Some(guard),
         })
     }

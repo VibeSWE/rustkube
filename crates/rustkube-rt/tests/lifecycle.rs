@@ -107,6 +107,27 @@ fn lifecycle_exit_codes_logs_stop_exec() {
         Some((137, 9))
     );
 
+    // Forced stop (grace 0): SIGKILL at once — the TERM handler never runs,
+    // even though it would exit cooperatively (Astra R4 P1: isolation-refusal
+    // teardown never honours a workload's grace / TERM handling).
+    let f = s.run_sh(
+        &mut c,
+        &pod,
+        "f",
+        "trap 'exit 42' TERM; echo trap-ready; while :; do :; done",
+        |_| {},
+    );
+    Stack::wait_log(&mut c, f, "trap-ready");
+    c.stop_container(f, 0).unwrap();
+    assert_eq!(
+        c.container_status(f)
+            .unwrap()
+            .exit
+            .map(|e| (e.code, e.signal)),
+        Some((137, 9)),
+        "grace-0 stop is a SIGKILL, never a SIGTERM"
+    );
+
     // Exec into a running container (pipes) and read the exit code via PIDFD_INFO_EXIT.
     let l = s.run_sh(&mut c, &pod, "l", "while :; do sleep 0.05; done", |_| {});
     let mut x = c
@@ -136,7 +157,7 @@ fn lifecycle_exit_codes_logs_stop_exec() {
     drop(at);
 
     // Remove + idempotence + list.
-    for id in [a, b, k, l] {
+    for id in [a, b, k, f, l] {
         c.remove_container(id).unwrap();
         c.remove_container(id).unwrap();
     }

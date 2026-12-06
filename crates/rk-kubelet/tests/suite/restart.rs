@@ -213,3 +213,82 @@ async fn upgrade_never_adopts_a_host_userns_sandbox_of_a_host_users_false_pod() 
     assert!(!h.net.attached().contains(&uid));
     h.kubelet.shutdown().await;
 }
+
+/// Astra R4 P1 (Rule 2): the fail-closed teardown of an incompatible
+/// sandbox (a host-user-namespace sandbox of a `hostUsers: false` Pod) is a
+/// **forced** stop. A Pod-selected `terminationGracePeriodSeconds: 300`
+/// and a container that ignores `SIGTERM` never keep it running in the host
+/// user namespace: the runtime gets zero grace (immediate `SIGKILL`) and no
+/// `preStop` hook runs in the refused sandbox.
+#[tokio::test(start_paused = true)]
+async fn isolation_refusal_force_kills_ignoring_termination_grace() {
+    let mut h = Harness::start().await;
+    // Ignores SIGTERM: only SIGKILL stops it.
+    let script = ContainerScript {
+        sigterm_exit_after: None,
+        ..ContainerScript::default()
+    };
+    h.rt.script("app", script);
+    let mut app = container("app");
+    app.lifecycle = Some(Box::new(v1::Lifecycle {
+        pre_stop: Some(Box::new(v1::LifecycleHandler {
+            exec: exec_handler(&["drain"]),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    let mut p = pod("web", vec![app]);
+    p.spec.host_users = Some(false);
+    p.spec.termination_grace_period_seconds = Some(300);
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    wait_until(
+        "running before the upgrade",
+        Duration::from_secs(10),
+        || h.pod("web").is_some_and(|p| p.status.phase == "Running"),
+    )
+    .await;
+    h.kubelet.shutdown().await;
+
+    // Upgrade: the node runtime cannot establish user namespaces.
+    h.rt.reject_user_namespaces(true);
+    let t0 = tokio::time::Instant::now();
+    h.restart_kubelet().await;
+    wait_until("adoption refused", Duration::from_secs(30), || {
+        h.has_event("FailedCreatePodSandBox", "hostUsers")
+    })
+    .await;
+    wait_until("app killed", Duration::from_secs(30), || {
+        h.rt.containers()
+            .iter()
+            .all(|c| c.pod_uid != uid || !c.is_running())
+    })
+    .await;
+
+    let stops: Vec<String> = h
+        .ops_matching("stop app#")
+        .into_iter()
+        .map(|o| o.op)
+        .collect();
+    assert_eq!(
+        stops,
+        vec!["stop app#0 grace=0s".to_owned()],
+        "forced stop: zero grace, never the Pod's 300s terminationGracePeriodSeconds \
+         (nor the 2s graceful minimum)"
+    );
+    let killed = h.ops_matching("sigkill ");
+    assert_eq!(killed.len(), 1, "the TERM-ignoring container was SIGKILLed");
+    let killed_at = killed.first().map(|o| o.at).expect("sigkill op");
+    assert!(
+        killed_at.saturating_duration_since(t0) < Duration::from_secs(30),
+        "killed right after the refusal, not after the Pod's grace: {:?}",
+        killed_at.saturating_duration_since(t0)
+    );
+    assert!(
+        h.ops_matching("exec app drain").is_empty(),
+        "no preStop hook runs in the refused sandbox"
+    );
+    assert_eq!(h.rt.sandbox_ready(&uid), None, "sandbox torn down");
+    assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+    h.kubelet.shutdown().await;
+}
