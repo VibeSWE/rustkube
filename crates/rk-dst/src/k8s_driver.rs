@@ -41,9 +41,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rk_api_core::ConfigMap;
 use rk_api_meta::{ObjectMeta, Preconditions, TypeMeta};
 use rk_client_api::{
-    ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions, DeleteOptions,
-    DeleteResult, GetOptions, GroupVersionResource, ListOptions, ObjectRef, RequestContext,
-    ResourceVersionMatch, RkClient, UpdateOptions, WatchOptions, WatchStream,
+    ClientError, ClientErrorKind, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
+    DeleteOptions, DeleteResult, GetOptions, GroupVersionResource, ListOptions, ObjectRef,
+    RequestContext, ResourceVersionMatch, RkClient, UpdateOptions, WatchOptions, WatchStream,
 };
 use rk_client_remote::{
     RemoteClient, RemoteClientConfig, RemoteWatch, WirePreference, decode_kube_message,
@@ -56,11 +56,12 @@ use tokio::task::JoinHandle;
 use crate::kv_model::{
     DEFAULT_DELETE_RETRY_BUDGET, GetRvMode, KvInput, KvModel, KvOutput, ListRvMode, LiveEntry,
 };
-use crate::porcupine::{CheckConfig, CheckResult, Operation, check_operations};
+use crate::porcupine::{CheckConfig, CheckResult, Operation, check_operations_with_witness};
 use crate::rng::DstRng;
 use crate::watch_validator::{
-    RecordedWatchEvent, WatchEventKind, WatchReport, WatchStreamRecord, WatchValidator,
-    WatchValidatorConfig, WatchViolation, WatchViolationKind,
+    RecordedWatchEvent, WatchEventKind, WatchProtocolIssue, WatchReport, WatchStreamRecord,
+    WatchTermination, WatchValidationContext, WatchValidator, WatchValidatorConfig, WatchViolation,
+    WatchViolationKind,
 };
 
 const DATA_FIELD: &str = "v";
@@ -391,6 +392,10 @@ pub struct LinearizabilityRunReport {
     /// `operations` offline.
     #[serde(default)]
     pub observation_floors: BTreeMap<usize, u64>,
+    /// `op.id -> metadata.uid` observed on HTTP Create/Update/Delete responses
+    /// (used to verify watch object identity against recorded mutations).
+    #[serde(default)]
+    pub op_uids: BTreeMap<usize, String>,
     /// The delete retry budget the history was checked with (see
     /// [`DriverConfig::delete_retry_budget`]).
     #[serde(default)]
@@ -420,13 +425,34 @@ pub enum WatchEnd {
     /// [`DriverConfig::watch_drain_timeout`]. Nothing is proved about the
     /// server either way.
     DriverDeadline,
+    /// The server legally rejected a watch or resume with `410 Gone` /
+    /// `ResourceExpired` because the requested `resourceVersion` had been
+    /// compacted out of history (inconclusive coverage loss, not a violation).
+    HistoryCompacted,
     /// The server closed or failed the stream and it could not be
     /// re-established from its last resourceVersion.
     ServerClosed,
-    /// The server sent an `ERROR` watch event.
+    /// The server sent a non-410 `ERROR` watch event or non-recoverable status.
     ServerError,
+    /// The server sent a malformed wire frame or undecodable watch object
+    /// payload (proved protocol violation; never resumed past).
+    ProtocolError,
     /// The run was abandoned before the drain sentinel was announced.
     Aborted,
+}
+
+impl WatchEnd {
+    const fn to_termination(self) -> WatchTermination {
+        match self {
+            Self::ReachedFence => WatchTermination::Clean,
+            Self::DriverDeadline => WatchTermination::DriverDeadline,
+            Self::HistoryCompacted => WatchTermination::HistoryCompacted,
+            Self::ServerClosed => WatchTermination::ServerClosed,
+            Self::ServerError => WatchTermination::ServerError,
+            Self::ProtocolError => WatchTermination::ProtocolError,
+            Self::Aborted => WatchTermination::Aborted,
+        }
+    }
 }
 
 /// How one watch stream of a driver run was carried.
@@ -442,14 +468,35 @@ pub struct WatchRunInfo {
     pub segments: usize,
     /// Why the stream stopped.
     pub end: WatchEnd,
+    /// Optional human-readable reason (e.g. `410 Expired` or codec error detail).
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// One `Create` request whose HTTP response did not prove a UID, so cleanup
+/// cannot delete any object on its behalf and cannot guarantee it will not
+/// commit later (R6 findings 1 & 11).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct UnresolvedCreate {
+    /// Object name requested by this `Create`.
+    pub key: String,
+    /// Unpredictable 128-bit `rk-lincheck-create` nonce sent on this exact request.
+    pub create_nonce: String,
+    /// Operation ID in [`LinearizabilityRunReport::operations`], when recorded.
+    #[serde(default)]
+    pub op_id: Option<usize>,
+    /// Error detail from the ambiguous HTTP response, if any.
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 /// What cleanup could not establish (see [`Ownership`]).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CleanupUnconfirmed {
-    /// Object names whose `Create` request had an unknown outcome and was
-    /// never seen to commit: the request may still commit after this run.
-    pub unresolved_creates: Vec<String>,
+    /// Every `Create` request whose outcome was unknown (one entry per request,
+    /// carrying its exact create nonce and operation ID — never deduplicated by
+    /// object name).
+    pub unresolved_creates: Vec<UnresolvedCreate>,
     /// Objects found in this run's label scope that this attempt cannot prove
     /// it created, and therefore left alone.
     pub unowned_objects: Vec<UnownedObject>,
@@ -460,10 +507,13 @@ impl std::fmt::Display for CleanupUnconfirmed {
         write!(
             f,
             "creates with unknown outcome that may still commit: {:?}; objects in scope not proven to be this attempt's (left untouched): {:?}",
-            self.unresolved_creates,
+            self.unresolved_creates
+                .iter()
+                .map(|c| format!("{} (nonce={}, op_id={:?})", c.key, c.create_nonce, c.op_id))
+                .collect::<Vec<_>>(),
             self.unowned_objects
                 .iter()
-                .map(|o| format!("{} (uid={})", o.name, o.uid))
+                .map(|o| format!("{} (uid={}, nonce={:?})", o.name, o.uid, o.create_nonce))
                 .collect::<Vec<_>>()
         )
     }
@@ -480,6 +530,9 @@ pub struct UnownedObject {
     /// Whether it carries this attempt's annotation (as an object written by
     /// this attempt does, and as a copy of such an object's manifest does).
     pub carries_attempt_marker: bool,
+    /// The `rk-lincheck-create` annotation carried by this object, if any.
+    #[serde(default)]
+    pub create_nonce: Option<String>,
 }
 
 /// The checker's overall answer for a completed run.
@@ -491,44 +544,94 @@ pub enum RunVerdict {
     /// stream broke an invariant.
     Violation,
     /// Nothing was proved wrong, but the run cannot vouch for the server:
-    /// the linearizability search ran out of budget, or a watch stream's
-    /// coverage was lost to a driver deadline.
+    /// the linearizability or watch convergence search ran out of budget, or
+    /// a watch stream's coverage was lost to a driver deadline or compacted
+    /// history (`410 ResourceExpired`).
     Inconclusive,
 }
 
 impl LinearizabilityRunReport {
-    /// `true` iff `violation` is `IncompleteCoverage` on a stream that only
-    /// stopped because the driver stopped waiting for it.
-    fn is_driver_deadline_coverage_loss(&self, violation: &WatchViolation) -> bool {
+    /// Downgrade-path condition (R6 findings 5 & 6): returns `true` **iff**
+    /// `violation` represents checker inconclusiveness rather than a proved
+    /// server fault:
+    ///
+    /// 1. [`WatchViolationKind::SearchBudgetExhausted`] (the standalone
+    ///    late-commit search hit its node budget without finding a witness or
+    ///    proving contradiction); OR
+    /// 2. [`WatchViolationKind::IncompleteCoverage`] on a stream whose
+    ///    [`WatchRunInfo::end`] is [`WatchEnd::DriverDeadline`] (the client
+    ///    stopped waiting before the server finished) or
+    ///    [`WatchEnd::HistoryCompacted`] (the server legally answered
+    ///    `410 Gone` / `ResourceExpired` on watch/resume).
+    ///
+    /// Every other [`WatchViolationKind`] (including `MissedEvent`,
+    /// `PhantomEvent`, `ProtocolViolation`, `SelectorMismatch`,
+    /// `InvalidInitialEventsEndBookmark`, `NonMonotonicRv`,
+    /// `IllegalStateTransition`, `FinalStateMismatch`) and every
+    /// `IncompleteCoverage` on a stream ended by `ServerClosed`, `ServerError`,
+    /// or `ProtocolError` returns `false` and remains a proved `Violation`.
+    fn is_inconclusive_watch_violation(&self, violation: &WatchViolation) -> bool {
+        if violation.kind.is_always_inconclusive() {
+            return true;
+        }
         violation.kind == WatchViolationKind::IncompleteCoverage
-            && self
-                .watch_runs
-                .iter()
-                .any(|r| r.watch_id == violation.watch_id && r.end == WatchEnd::DriverDeadline)
+            && self.watch_runs.iter().any(|r| {
+                r.watch_id == violation.watch_id
+                    && matches!(r.end, WatchEnd::DriverDeadline | WatchEnd::HistoryCompacted)
+            })
     }
 
     /// Watch violations that are proved against the server: everything the
-    /// validator reported except coverage lost solely to a driver deadline.
+    /// validator reported except inconclusive coverage loss (`DriverDeadline` /
+    /// `HistoryCompacted`) and checker search budget exhaustion.
     #[must_use]
     pub fn proved_watch_violations(&self) -> Vec<&WatchViolation> {
         match &self.watch_validation {
             Ok(_) => Vec::new(),
             Err(violations) => violations
                 .iter()
-                .filter(|v| !self.is_driver_deadline_coverage_loss(v))
+                .filter(|v| !self.is_inconclusive_watch_violation(v))
                 .collect(),
         }
     }
 
-    /// `true` iff a watch stream lost coverage solely to a driver deadline.
+    /// `true` iff a watch stream lost coverage to a driver deadline or
+    /// compacted history (`410 ResourceExpired`).
     #[must_use]
     pub fn coverage_lost_to_driver_deadline(&self) -> bool {
         match &self.watch_validation {
             Ok(_) => false,
+            Err(violations) => violations.iter().any(|v| {
+                v.kind == WatchViolationKind::IncompleteCoverage
+                    && self
+                        .watch_runs
+                        .iter()
+                        .any(|r| r.watch_id == v.watch_id && r.end == WatchEnd::DriverDeadline)
+            }),
+        }
+    }
+
+    /// `true` iff any watch violation represents an inconclusive outcome
+    /// (driver deadline, compacted history, or standalone search budget).
+    #[must_use]
+    pub fn has_inconclusive_watch_outcome(&self) -> bool {
+        match &self.watch_validation {
+            Ok(_) => false,
             Err(violations) => violations
                 .iter()
-                .any(|v| self.is_driver_deadline_coverage_loss(v)),
+                .any(|v| self.is_inconclusive_watch_violation(v)),
         }
+    }
+
+    /// `true` iff either Porcupine or the standalone watch convergence search
+    /// ran out of budget/time.
+    #[must_use]
+    pub fn checker_budget_exhausted(&self) -> bool {
+        matches!(self.porcupine, CheckResult::Unknown { .. })
+            || self.watch_validation.as_ref().is_err_and(|vs| {
+                vs.iter()
+                    .any(|v| v.kind == WatchViolationKind::SearchBudgetExhausted)
+            })
     }
 
     /// The checker verdict, independent of cleanup.
@@ -659,61 +762,57 @@ struct CreateRecord {
     /// Object name the request asked for.
     key: String,
     outcome: CreateOutcome,
-    /// UID of the object this request created, once proven.
+    /// UID returned by a successful HTTP Create response (the ONLY proof that
+    /// authorises destructive deletion or worker preconditions; R6 finding 1).
     uid: Option<String>,
+    /// Operation ID in `SharedState::ops`, once recorded.
+    op_id: Option<usize>,
+    /// Error detail on ambiguous failure, if any.
+    detail: Option<String>,
+    /// Informational flag set when a watch observes an `ADDED` event carrying
+    /// this create nonce. NEVER enrols a UID in `Ownership::proven`.
+    watch_observed: bool,
 }
 
-/// # Cleanup ownership rule
+/// # Cleanup ownership rule (delete-authorising path — R6 finding 1)
 ///
-/// An object belongs to this attempt iff this attempt created it, and the
-/// driver accepts exactly two proofs of that. Each ties one UID to one
-/// specific `Create` request of this attempt:
+/// An object is authorised for destructive cleanup (and for supplying worker
+/// mutation preconditions) **iff** this attempt received a **successful HTTP
+/// `Create` response** naming `(key, uid)` (routed exclusively through
+/// [`SharedState::finish_create`] with `outcome == CreateOutcome::Created` and
+/// non-empty `response_uid`).
 ///
-/// 1. **Create response.** The server's successful answer to the request
-///    carries the UID it assigned to the object that request created.
-/// 2. **Witnessed create nonce.** Every `Create` request carries a fresh,
-///    unpredictable 128-bit nonce in the
-///    `rk-lincheck-create` annotation. A UID is accepted when it is the
-///    FIRST object reported as `ADDED` with that nonce on a watch that
-///    replays, without a gap, every change after a resourceVersion this
-///    attempt had observed before it sent the request (the run's own watch
-///    streams, which are opened before any worker starts, or the watch
-///    cleanup opens from the pre-flight List's resourceVersion or from where
-///    those streams stopped). Nobody can know the nonce before the object
-///    exists, a copy of the manifest can only be made from the object, and
-///    such a watch reports commits in order: the first `ADDED` carrying the
-///    nonce is the object the request created, whatever copies follow it.
+/// A watch connection to the server/cacher under test CANNOT prove that the
+/// cacher delivered every event: if an ambiguous `Create` commits UID A, the
+/// cacher drops A's `ADDED`, and another client deletes A and recreates the
+/// same manifest as UID B, then the first `ADDED` carrying the create nonce
+/// names foreign UID B. Therefore:
 ///
-/// Nothing else enrols a UID. In particular a List or Get never does, and
-/// neither the run label, the attempt annotation nor the nonce found on an
-/// object proves anything by itself: anyone who re-creates one of this
-/// attempt's objects from its manifest reproduces all three under a new UID.
-///
-/// Consequences, enforced by routing every enrolment through
-/// [`SharedState::finish_create`] / [`SharedState::witness_added`] and every
-/// use through [`SharedState::is_proven`]:
-///
+/// * watch events NEVER enrol a UID in [`Ownership::proven`];
+/// * Lists and Gets NEVER enrol a UID in [`Ownership::proven`];
 /// * workers take preconditions only from observations of a proven UID;
-/// * cleanup deletes only proven UIDs, each with `preconditions.uid`;
-/// * a `Create` with an unknown outcome is tracked until proof 2 arrives.
-///   Cleanup waits for it for [`DriverConfig::ambiguous_create_wait`]; if it
-///   has not been witnessed by then (it never committed, it will commit
-///   later, or no gap-free watch was available), cleanup deletes nothing on
-///   its behalf and reports the name in
-///   [`CleanupUnconfirmed::unresolved_creates`];
-/// * whatever is left in the run's label scope without a proven UID (a
-///   replacement, another client's object, or this attempt's own late commit
-///   that could not be witnessed) is left untouched and reported in
+/// * cleanup issues a UID-guarded Delete for EVERY proven `(name, uid)` and
+///   verifies survivors by object name (independent of labels; R6 finding 2);
+/// * every `Create` whose outcome was ambiguous or in-flight without a
+///   Create-response UID stays in [`CleanupUnconfirmed::unresolved_creates`]
+///   (carrying its exact `create_nonce`, `op_id`, and `detail` — never
+///   deduplicated by name; R6 finding 11);
+/// * any object observed on a watch or in the run's label scope without a
+///   proven UID (including a watch-only candidate from an ambiguous Create or
+///   a foreign replacement) is left untouched and reported in
 ///   [`CleanupUnconfirmed::unowned_objects`].
 #[derive(Debug, Default)]
 struct Ownership {
     /// Every `Create` request sent, by nonce.
     creates: BTreeMap<String, CreateRecord>,
-    /// `object name -> UIDs proven to be this attempt's creations`.
+    /// `object name -> UIDs proven to be this attempt's creations` (strictly
+    /// populated from successful Create responses only).
     proven: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Ownership {
+    /// Enrols `(key, uid)` as proven. Called ONLY from
+    /// [`SharedState::finish_create`] upon a successful HTTP Create response.
     fn enrol(&mut self, key: &str, uid: &str) {
         self.proven
             .entry(key.to_owned())
@@ -754,6 +853,8 @@ struct SharedState {
     incarnation_guards: Mutex<BTreeMap<usize, u64>>,
     /// `op.id -> rv` for every recorded `Update` built on an owned observation.
     observation_floors: Mutex<BTreeMap<usize, u64>>,
+    /// `op.id -> metadata.uid` captured from HTTP Create/Update/Delete responses.
+    op_uids: Mutex<BTreeMap<usize, String>>,
     wire_json: AtomicUsize,
     wire_proto: AtomicUsize,
     secondary_quorum_reads_succeeded: AtomicUsize,
@@ -801,15 +902,27 @@ impl SharedState {
                     key: key.to_owned(),
                     outcome: CreateOutcome::InFlight,
                     uid: None,
+                    op_id: None,
+                    detail: None,
+                    watch_observed: false,
                 },
             );
         }
         nonce
     }
 
-    /// Records the response to the `Create` carrying `nonce`. `response_uid`
-    /// is the UID in a successful response: proof 1 of [`Ownership`].
-    fn finish_create(&self, nonce: &str, outcome: CreateOutcome, response_uid: Option<&str>) {
+    /// Records the HTTP response to the `Create` carrying `nonce`.
+    ///
+    /// **Delete-authorising path (R6 finding 1):** `response_uid` is enrolled
+    /// into [`Ownership::proven`] **iff** `outcome == CreateOutcome::Created`
+    /// and `response_uid` is non-empty. No other path enrols a UID.
+    fn finish_create(
+        &self,
+        nonce: &str,
+        outcome: CreateOutcome,
+        response_uid: Option<&str>,
+        detail: Option<String>,
+    ) {
         let Ok(mut o) = self.ownership.lock() else {
             return;
         };
@@ -817,17 +930,41 @@ impl SharedState {
             return;
         };
         rec.outcome = outcome;
+        if detail.is_some() {
+            rec.detail = detail;
+        }
         let key = rec.key.clone();
-        if let Some(uid) = response_uid.filter(|u| !u.is_empty()) {
-            rec.uid = Some(uid.to_owned());
-            o.enrol(&key, uid);
+        if outcome == CreateOutcome::Created {
+            if let Some(uid) = response_uid.filter(|u| !u.is_empty()) {
+                rec.uid = Some(uid.to_owned());
+                o.enrol(&key, uid);
+            }
         }
     }
 
-    /// Records an `ADDED` event for object `name` / `uid` whose manifest
-    /// carries create nonce `nonce`, delivered by a gap-free watch: proof 2
-    /// of [`Ownership`]. Only the first such event per nonce counts; a later
-    /// one is a copy of the manifest.
+    /// Attaches the recorded `op.id` in `SharedState::ops` to the Create
+    /// request carrying `nonce`.
+    fn attach_create_op_id(&self, nonce: &str, op_id: usize) {
+        if let Ok(mut o) = self.ownership.lock() {
+            if let Some(rec) = o.creates.get_mut(nonce) {
+                rec.op_id = Some(op_id);
+            }
+        }
+    }
+
+    /// Records the server-returned `metadata.uid` for an HTTP mutation op.
+    fn record_op_uid(&self, op_id: usize, uid: Option<&str>) {
+        if let Some(u) = uid.filter(|u| !u.is_empty()) {
+            if let Ok(mut map) = self.op_uids.lock() {
+                map.insert(op_id, u.to_owned());
+            }
+        }
+    }
+
+    /// Notes that a watch delivered an `ADDED` event carrying `nonce` for
+    /// `name`. Purely informational: marks `watch_observed` so cleanup's
+    /// bounded wait can finish early once a late commit surfaces, but NEVER
+    /// enrols `uid` into [`Ownership::proven`] (R6 finding 1).
     fn witness_added(&self, nonce: &str, name: &str, uid: &str) {
         if uid.is_empty() {
             return;
@@ -835,18 +972,15 @@ impl SharedState {
         let Ok(mut o) = self.ownership.lock() else {
             return;
         };
-        let Some(rec) = o.creates.get_mut(nonce) else {
-            return;
-        };
-        if rec.key != name || rec.uid.is_some() {
-            return;
+        if let Some(rec) = o.creates.get_mut(nonce) {
+            if rec.key == name {
+                rec.watch_observed = true;
+            }
         }
-        rec.uid = Some(uid.to_owned());
-        o.enrol(name, uid);
     }
 
-    /// `true` iff `uid` is proven to be an object this attempt created under
-    /// `key` (see [`Ownership`]).
+    /// `true` iff `uid` is proven (by a successful HTTP Create response) to be
+    /// an object this attempt created under `key` (see [`Ownership`]).
     fn is_proven(&self, key: &str, uid: &str) -> bool {
         self.ownership
             .lock()
@@ -866,25 +1000,49 @@ impl SharedState {
             .unwrap_or_default()
     }
 
-    /// Names of `Create` requests whose outcome is unknown and which have not
-    /// been witnessed to commit.
-    fn unresolved_creates(&self) -> Vec<String> {
-        self.ownership
+    /// Every `Create` request whose outcome is unknown (or still in flight)
+    /// without a Create-response UID, one entry per request (never deduplicated
+    /// by object name; R6 findings 1 & 11).
+    fn unresolved_creates(&self) -> Vec<UnresolvedCreate> {
+        let mut out: Vec<UnresolvedCreate> = self
+            .ownership
             .lock()
             .map(|o| {
                 o.creates
-                    .values()
-                    .filter(|rec| {
+                    .iter()
+                    .filter(|(_, rec)| {
                         rec.uid.is_none()
                             && matches!(
                                 rec.outcome,
                                 CreateOutcome::InFlight | CreateOutcome::Ambiguous
                             )
                     })
-                    .map(|rec| rec.key.clone())
+                    .map(|(nonce, rec)| UnresolvedCreate {
+                        key: rec.key.clone(),
+                        create_nonce: nonce.clone(),
+                        op_id: rec.op_id,
+                        detail: rec.detail.clone(),
+                    })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    /// `true` iff any unresolved Create has not yet been observed on a watch
+    /// (used to end `settle_ambiguous_creates` early once late commits surface).
+    fn has_unobserved_unresolved_creates(&self) -> bool {
+        self.ownership.lock().is_ok_and(|o| {
+            o.creates.values().any(|rec| {
+                rec.uid.is_none()
+                    && !rec.watch_observed
+                    && matches!(
+                        rec.outcome,
+                        CreateOutcome::InFlight | CreateOutcome::Ambiguous
+                    )
+            })
+        })
     }
 
     /// Records that a run watch stream has delivered every change up to `rv`.
@@ -968,6 +1126,7 @@ impl SharedState {
 
 enum ListScopedError {
     DuplicateItem { name: String, list_rv: u64 },
+    SelectorMismatch { name: String, detail: String },
     Client(ClientError),
 }
 
@@ -980,6 +1139,12 @@ impl std::fmt::Display for ListScopedError {
                     "duplicate ConfigMap {name:?} in List response at rv={list_rv}"
                 )
             }
+            Self::SelectorMismatch { name, detail } => {
+                write!(
+                    f,
+                    "ConfigMap {name:?} in List response violated selector: {detail}"
+                )
+            }
             Self::Client(e) => write!(f, "{e}"),
         }
     }
@@ -989,7 +1154,9 @@ impl std::fmt::Display for ListScopedError {
 /// that failed in transit is the read failure `read_kind`.
 const fn list_error_kind(e: &ListScopedError, read_kind: DriverErrorKind) -> DriverErrorKind {
     match e {
-        ListScopedError::DuplicateItem { .. } => DriverErrorKind::ProtocolViolation,
+        ListScopedError::DuplicateItem { .. } | ListScopedError::SelectorMismatch { .. } => {
+            DriverErrorKind::ProtocolViolation
+        }
         ListScopedError::Client(_) => read_kind,
     }
 }
@@ -1052,6 +1219,7 @@ pub async fn run_http_linearizability(
         seed_rv: AtomicU64::new(0),
         incarnation_guards: Mutex::new(BTreeMap::new()),
         observation_floors: Mutex::new(BTreeMap::new()),
+        op_uids: Mutex::new(BTreeMap::new()),
         wire_json: AtomicUsize::new(0),
         wire_proto: AtomicUsize::new(0),
         secondary_quorum_reads_succeeded: AtomicUsize::new(0),
@@ -1094,6 +1262,7 @@ pub async fn run_http_linearizability(
             &collection,
             &config.namespace,
             &scoped_prefix,
+            &run_label,
             &label_selector,
             &shared,
             config.ambiguous_create_wait,
@@ -1163,7 +1332,7 @@ async fn run_http_linearizability_inner(
     //    Seed creation MUST succeed (P1-10).
     let seed_key = format!("{scoped_prefix}seed");
     let seed_val = format!("seed-{run_label}");
-    let seed_out = create_configmap(
+    let (seed_out, _seed_nonce, _seed_uid) = create_configmap(
         admin_client,
         collection,
         &config.namespace,
@@ -1203,11 +1372,14 @@ async fn run_http_linearizability_inner(
     let ScopedList {
         list_rv: initial_rv,
         items: initial_live,
+        uids: initial_uids,
         ..
     } = list_scoped(
         admin_client,
         collection,
+        &config.namespace,
         scoped_prefix,
+        run_label,
         label_selector,
         ListRvMode::Quorum,
         shared,
@@ -1308,8 +1480,11 @@ async fn run_http_linearizability_inner(
             // WatchList initial map and bookmark RV floor against baseline (P1-6).
             start_rv: initial_rv,
             send_initial_events: use_watchlist,
+            namespace: config.namespace.clone(),
             key_prefix: scoped_prefix.to_owned(),
+            run_label: run_label.to_owned(),
             initial_state: Some(initial_live.clone()),
+            initial_uids: initial_uids.clone(),
             shared: Arc::clone(shared),
             drain_rx: drain_rx.clone(),
             drain_timeout: config.watch_drain_timeout,
@@ -1401,7 +1576,7 @@ async fn run_http_linearizability_inner(
     let sentinel_key = format!("{scoped_prefix}drain");
     let sentinel_val = format!("drain-{run_label}");
     let sentinel_call = shared.now_ns();
-    let sentinel_out = create_configmap(
+    let (sentinel_out, sentinel_nonce, sentinel_uid) = create_configmap(
         admin_client,
         collection,
         &config.namespace,
@@ -1439,7 +1614,7 @@ async fn run_http_linearizability_inner(
     // stream's drain deadline starts here, and a stream that has reached the
     // fence stops, however long the final Lists below take.
     let _sent = drain_tx.send(Some(sentinel_rv));
-    shared.push_op(
+    let sentinel_op_id = shared.push_op(
         config.workers,
         KvInput::Create {
             key: sentinel_key,
@@ -1449,6 +1624,8 @@ async fn run_http_linearizability_inner(
         sentinel_out,
         sentinel_ret,
     );
+    shared.attach_create_op_id(&sentinel_nonce, sentinel_op_id);
+    shared.record_op_uid(sentinel_op_id, sentinel_uid.as_deref());
 
     // A transient failure of the final List says nothing about the server's
     // consistency and would throw the whole recorded history away: retry it
@@ -1460,7 +1637,9 @@ async fn run_http_linearizability_inner(
         match list_scoped(
             admin_client,
             collection,
+            &config.namespace,
             scoped_prefix,
+            run_label,
             label_selector,
             ListRvMode::Quorum,
             shared,
@@ -1487,6 +1666,7 @@ async fn run_http_linearizability_inner(
     let ScopedList {
         list_rv: final_rv,
         items: final_live,
+        uids: final_uids,
         ..
     } = final_list;
     shared.push_op(
@@ -1512,7 +1692,9 @@ async fn run_http_linearizability_inner(
         let exact_out = match list_scoped(
             admin_client,
             collection,
+            &config.namespace,
             scoped_prefix,
+            run_label,
             label_selector,
             ListRvMode::Exact(sentinel_rv),
             shared,
@@ -1526,6 +1708,11 @@ async fn run_http_linearizability_inner(
             Err(ListScopedError::DuplicateItem { name, list_rv }) => KvOutput::ProtocolError {
                 detail: format!(
                     "duplicate ConfigMap {name:?} in Exact({sentinel_rv}) List response at rv={list_rv}"
+                ),
+            },
+            Err(ListScopedError::SelectorMismatch { name, detail }) => KvOutput::ProtocolError {
+                detail: format!(
+                    "ConfigMap {name:?} in Exact({sentinel_rv}) List violated selector: {detail}"
                 ),
             },
             Err(ListScopedError::Client(e)) if e.is_gone() => KvOutput::Expired,
@@ -1603,6 +1790,16 @@ async fn run_http_linearizability_inner(
             )
         })?
         .clone();
+    let op_uids = shared
+        .op_uids
+        .lock()
+        .map_err(|_poisoned| {
+            fail(
+                DriverErrorKind::Internal,
+                "op_uids mutex poisoned".to_owned(),
+            )
+        })?
+        .clone();
 
     let mut op_counts = summarize_ops(&operations);
     op_counts.secondary_quorum_reads_succeeded = shared
@@ -1613,20 +1810,12 @@ async fn run_http_linearizability_inner(
         protobuf: shared.wire_proto.load(Ordering::Relaxed),
     };
 
-    // The checker budget is one wall-clock allowance for everything below:
-    // watch validation, hint construction and the WGL search.
+    // Upstream structure: run Porcupine KV linearizability FIRST so WatchValidator
+    // consumes the accepted KV witness (when Linearizable), sharing one global
+    // commit timeline across all keys. The checker budget is one wall-clock
+    // allowance covering hint construction, Porcupine search, and watch validation.
     let check_started = Instant::now();
-    let watch_validator = WatchValidator::new(config.watch_validator_config.clone());
-    let watch_validation = watch_validator.validate_with_baseline(
-        &watches,
-        &operations,
-        initial_rv,
-        &initial_live,
-        final_rv,
-        &final_live,
-    );
-
-    let model = KvModel::with_initial(initial_rv, initial_live)
+    let model = KvModel::with_initial(initial_rv, initial_live.clone())
         .with_pre_baseline_snapshots(pre_baseline_snapshots)
         .with_incarnation_guards(incarnation_guards.clone())
         .with_observation_floors(observation_floors.clone())
@@ -1636,7 +1825,26 @@ async fn run_http_linearizability_inner(
     if let Some(budget) = check_config.timeout {
         check_config.timeout = Some(budget.saturating_sub(check_started.elapsed()));
     }
-    let porcupine = check_operations(&model, &operations, &check_config);
+    let (porcupine, witness_steps) =
+        check_operations_with_witness(&model, &operations, &check_config);
+    let kv_witness = witness_steps
+        .as_deref()
+        .map(|steps| model.extract_witness(&operations, steps));
+
+    let watch_validator = WatchValidator::new(config.watch_validator_config.clone());
+    let watch_validation = watch_validator.validate_with_context(
+        &watches,
+        &operations,
+        initial_rv,
+        &initial_live,
+        final_rv,
+        &final_live,
+        WatchValidationContext {
+            witness: kv_witness.as_ref(),
+            op_uids: Some(&op_uids),
+            final_uids: Some(&final_uids),
+        },
+    );
 
     Ok(LinearizabilityRunReport {
         run_nonce: run_nonce.to_owned(),
@@ -1651,6 +1859,7 @@ async fn run_http_linearizability_inner(
         watches,
         incarnation_guards,
         observation_floors,
+        op_uids,
         delete_retry_budget: config.delete_retry_budget,
         watch_runs,
         cleanup_error: None,
@@ -1724,14 +1933,30 @@ struct CleanupOutcome {
     unconfirmed: Option<CleanupUnconfirmed>,
 }
 
-/// Removes every object this attempt is proven to have created and reports
-/// what it could not account for. The only objects it ever deletes are the
-/// `(name, UID)` pairs of [`SharedState::is_proven`]; see [`Ownership`].
+/// Removes every object this attempt is proven (by Create response) to have
+/// created, verifies survivors by object name, and reports what it could not
+/// account for.
+///
+/// # Delete-authorising and verification rules (R6 findings 1 & 2)
+///
+/// 1. Destructive `DELETE` is issued ONLY for `(name, UID)` pairs enrolled in
+///    [`Ownership::proven`] from a successful HTTP `Create` response, always
+///    guarded by `preconditions.uid`.
+/// 2. Every proven `(name, UID)` is deleted directly — NEVER gated on whether
+///    a label-selected List returned it, so stripping the run label cannot hide
+///    a proven object from deletion.
+/// 3. Post-delete survivor verification checks EVERY proven object **by name**
+///    (quorum `GET` with bounded transient retries), failing cleanup if any
+///    proven UID is still live even without the run label.
+/// 4. The label-selected List runs only to find and report additional objects
+///    in the run's label scope (unowned objects are reported, never deleted).
+#[allow(clippy::too_many_arguments)]
 async fn cleanup_owned_objects(
     admin_client: &RemoteClient,
     collection: &CollectionRef,
     namespace: &str,
     scoped_prefix: &str,
+    run_label: &str,
     label_selector: &str,
     shared: &SharedState,
     ambiguous_create_wait: Duration,
@@ -1740,71 +1965,71 @@ async fn cleanup_owned_objects(
     let ctx = RequestContext::default();
     let mut failed_uids: BTreeSet<String> = BTreeSet::new();
 
-    // Pass 0 deletes what is already proven. Pass 1 runs only when a `Create`
-    // with an unknown outcome is still unresolved: it gives those requests a
-    // bounded chance to be witnessed (the names are free by now, so a late
-    // commit is not blocked by one of this attempt's own objects) and deletes
-    // what that proved.
-    for pass in 0..2 {
-        if pass == 1 {
-            if shared.unresolved_creates().is_empty() {
-                break;
-            }
-            settle_ambiguous_creates(
-                admin_client,
-                collection,
-                scoped_prefix,
-                label_selector,
-                shared,
-                ambiguous_create_wait,
-            )
-            .await;
+    // 1. Delete EVERY proven `(name, UID)` directly with `preconditions.uid`,
+    //    independent of whether the object still carries `rk-lincheck-run`
+    //    (R6 finding 2). Already-deleted UIDs return 404 or 409 (foreign/absent)
+    //    and succeed harmlessly.
+    let proven = shared.proven_uids();
+    for (key, uid) in &proven {
+        if let Err(err) = delete_proven_object(admin_client, &ctx, namespace, key, uid).await {
+            errors.push(err);
+            failed_uids.insert(uid.clone());
         }
-        // The List only selects among UIDs that are already proven; it never
-        // adds one.
-        let targets: Vec<(String, String)> = match cleanup_list(
+    }
+
+    // 2. If any `Create` had an unknown outcome and has not yet been seen on a
+    //    watch, wait up to `ambiguous_create_wait` so a late commit can surface
+    //    before the final unowned-object report (watch-only candidates are NEVER
+    //    enrolled in `proven` and NEVER deleted; R6 finding 1).
+    if shared.has_unobserved_unresolved_creates() && !ambiguous_create_wait.is_zero() {
+        settle_ambiguous_creates(
             admin_client,
             collection,
+            namespace,
             scoped_prefix,
+            run_label,
             label_selector,
             shared,
+            ambiguous_create_wait,
         )
-        .await
-        {
-            Ok(listed) => listed
-                .uids
-                .into_iter()
-                .filter(|(name, uid)| shared.is_proven(name, uid) && !failed_uids.contains(uid))
-                .collect(),
-            Err(err) => {
-                // Without a List, address every proven UID directly; a
-                // guarded delete of one that is already gone is a harmless
-                // 404/409.
-                errors.push(err);
-                shared
-                    .proven_uids()
-                    .into_iter()
-                    .filter(|(_, uid)| !failed_uids.contains(uid))
-                    .collect()
+        .await;
+    }
+
+    // 3. Verify every proven object name by direct quorum GET so a label-stripped
+    //    proven survivor cannot go unnoticed (R6 finding 2).
+    let proven_names: BTreeSet<&str> = proven.iter().map(|(k, _)| k.as_str()).collect();
+    let mut reported_survivor_uids: BTreeSet<String> = BTreeSet::new();
+    for name in proven_names {
+        let target = ObjectRef::namespaced(
+            GroupVersionResource::core_v1("configmaps"),
+            namespace.to_owned(),
+            name.to_owned(),
+        );
+        match cleanup_get_live_uid(admin_client, &ctx, &target).await {
+            Ok(Some(live_uid)) if shared.is_proven(name, &live_uid) => {
+                if !failed_uids.contains(&live_uid) {
+                    reported_survivor_uids.insert(live_uid.clone());
+                    errors.push(format!(
+                        "{name:?} (uid={live_uid}) is still present after its delete was acknowledged"
+                    ));
+                }
             }
-        };
-        for (key, uid) in targets {
-            if let Err(err) = delete_proven_object(admin_client, &ctx, namespace, &key, &uid).await
-            {
-                errors.push(err);
-                failed_uids.insert(uid);
+            Ok(_) => {}
+            Err(err) => {
+                errors.push(format!("post-cleanup verification of {name:?}: {err}"));
             }
         }
     }
 
-    // Look again: whatever is still in scope is either a proven object that
-    // survived (an error) or something this attempt cannot call its own
-    // (reported, never touched).
+    // 4. Label-scoped List to find and report any additional objects left in
+    //    this run's label scope (unowned objects are reported, never deleted).
     let mut unowned_objects = Vec::new();
     match cleanup_list(
         admin_client,
         collection,
+        namespace,
         scoped_prefix,
+        run_label,
         label_selector,
         shared,
     )
@@ -1813,16 +2038,18 @@ async fn cleanup_owned_objects(
         Ok(listed) => {
             for (name, uid) in listed.uids {
                 if shared.is_proven(&name, &uid) {
-                    if !failed_uids.contains(&uid) {
+                    if !failed_uids.contains(&uid) && !reported_survivor_uids.contains(&uid) {
                         errors.push(format!(
                             "{name:?} (uid={uid}) is still present after its delete was acknowledged"
                         ));
                     }
                 } else {
+                    let create_nonce = listed.create_nonces.get(&name).cloned();
                     unowned_objects.push(UnownedObject {
                         carries_attempt_marker: listed.attempt_marked.contains(&name),
                         name,
                         uid,
+                        create_nonce,
                     });
                 }
             }
@@ -1830,9 +2057,7 @@ async fn cleanup_owned_objects(
         Err(err) => errors.push(format!("post-cleanup verification: {err}")),
     }
 
-    let mut unresolved_creates = shared.unresolved_creates();
-    unresolved_creates.sort_unstable();
-    unresolved_creates.dedup();
+    let unresolved_creates = shared.unresolved_creates();
 
     CleanupOutcome {
         error: if errors.is_empty() {
@@ -1851,11 +2076,33 @@ async fn cleanup_owned_objects(
     }
 }
 
+/// Quorum GET by object name with bounded retries of transient errors for
+/// post-cleanup survivor verification (R6 finding 2).
+async fn cleanup_get_live_uid(
+    admin_client: &RemoteClient,
+    ctx: &RequestContext,
+    target: &ObjectRef,
+) -> Result<Option<String>, String> {
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match live_object_uid(admin_client, ctx, target).await {
+            Ok(uid) => return Ok(uid),
+            Err(e) if !is_hard_client_error(&e) && attempt < CLEANUP_MAX_ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(20 * attempt as u64)).await;
+            }
+            Err(e) => return Err(format!("cleanup get failed: {e}")),
+        }
+    }
+}
+
 /// Quorum List of the run's scope with bounded retries of transient errors.
 async fn cleanup_list(
     admin_client: &RemoteClient,
     collection: &CollectionRef,
+    namespace: &str,
     scoped_prefix: &str,
+    run_label: &str,
     label_selector: &str,
     shared: &SharedState,
 ) -> Result<ScopedList, String> {
@@ -1865,7 +2112,9 @@ async fn cleanup_list(
         match list_scoped(
             admin_client,
             collection,
+            namespace,
             scoped_prefix,
+            run_label,
             label_selector,
             ListRvMode::Quorum,
             shared,
@@ -1883,21 +2132,23 @@ async fn cleanup_list(
     }
 }
 
-/// Bounded wait for `Create` requests with an unknown outcome: replays the
-/// run's scope on a watch that continues, without a gap, where the run's own
-/// streams stopped (or from the pre-flight List when there were none) and
-/// lets [`SharedState::witness_added`] prove the objects those requests
-/// created. Returns when every such request is resolved, when the watch
-/// cannot continue, or after `wait`.
+/// Bounded observation wait for `Create` requests with an unknown outcome:
+/// watches the run's scope so that if a late Create commits during `wait`,
+/// cleanup stops waiting immediately and the final List surfaces it in
+/// [`CleanupUnconfirmed::unowned_objects`] (never enrolling its UID for
+/// deletion; R6 finding 1).
+#[allow(clippy::too_many_arguments)]
 async fn settle_ambiguous_creates(
     admin_client: &RemoteClient,
     collection: &CollectionRef,
+    namespace: &str,
     scoped_prefix: &str,
+    run_label: &str,
     label_selector: &str,
     shared: &SharedState,
     wait: Duration,
 ) {
-    if shared.unresolved_creates().is_empty() {
+    if !shared.has_unobserved_unresolved_creates() {
         return;
     }
     let from_rv = shared
@@ -1920,12 +2171,20 @@ async fn settle_ambiguous_creates(
     else {
         return;
     };
-    while !shared.unresolved_creates().is_empty() {
+    while shared.has_unobserved_unresolved_creates() {
         match tokio::time::timeout_at(deadline, stream.next_event()).await {
             Ok(Some(Ok(ClientWatchEvent::Error(_)) | Err(_)) | None) | Err(_) => return,
             Ok(Some(Ok(ev))) => {
-                // Only the ownership side effect matters here.
-                let _event = decode_watch_event(ev, scoped_prefix, shared.now_ns(), shared, true);
+                // Informational observation only (marks `watch_observed`, never enrols UIDs).
+                let _decoded = decode_watch_event(
+                    ev,
+                    namespace,
+                    scoped_prefix,
+                    run_label,
+                    shared.now_ns(),
+                    shared,
+                    true,
+                );
             }
         }
     }
@@ -2021,14 +2280,39 @@ struct WatchTaskParams {
     opts: WatchOptions,
     start_rv: u64,
     send_initial_events: bool,
+    namespace: String,
     key_prefix: String,
+    run_label: String,
     initial_state: Option<BTreeMap<String, LiveEntry>>,
+    initial_uids: BTreeMap<String, String>,
     shared: Arc<SharedState>,
     drain_rx: tokio_watch::Receiver<Option<u64>>,
     drain_timeout: Duration,
     /// Label selector and server-side timeout of resumed watch requests.
     label_selector: String,
     timeout_seconds: i64,
+}
+
+/// Returns `true` iff a watch stream error is a recoverable transport
+/// interruption (stream closed / TCP reset / idle timeout) that may be resumed
+/// from the last delivered `resourceVersion`.
+///
+/// **Resume-path condition (R6 finding 8):** codec errors
+/// ([`ClientErrorKind::Codec`]) and API status errors are NEVER resumable: a
+/// malformed wire frame or invalid watch envelope is a proved protocol
+/// violation, and `410 Gone` / `ResourceExpired` is preserved as
+/// [`WatchEnd::HistoryCompacted`].
+fn is_recoverable_watch_transport_error(err: &ClientError) -> bool {
+    matches!(
+        err.kind(),
+        ClientErrorKind::StreamClosed | ClientErrorKind::Transport | ClientErrorKind::Timeout
+    )
+}
+
+/// Returns `true` iff an in-band Kubernetes `Status` watch `ERROR` event is
+/// `410 Gone` / `ResourceExpired`.
+fn is_watch_status_gone(status: &rk_api_meta::Status) -> bool {
+    ClientError::from_status(status.clone()).is_gone()
 }
 
 /// A watch request that ends this quickly without delivering anything did
@@ -2054,11 +2338,12 @@ async fn resume_watch(p: &WatchTaskParams, from_rv: u64) -> Result<RemoteWatch, 
 ///
 /// The stream stays available for as long as the workload runs: silence is
 /// never a failure, and when the server ends a watch request (at its
-/// `timeoutSeconds`, or abnormally) the task opens the next one from the last
-/// resourceVersion it was given and appends its events to the same record.
-/// The only driver-imposed deadline is [`DriverConfig::watch_drain_timeout`],
-/// which starts when the fence is announced (and, for a WatchList, bounds the
-/// initial snapshot).
+/// `timeoutSeconds`, or on a recoverable transport interruption) the task opens
+/// the next one from the last resourceVersion it was given and appends its
+/// events to the same record. Wire codec and object-decode errors are NEVER
+/// resumed past; they are recorded as protocol violations (R6 finding 8). A
+/// `410 Gone` / `ResourceExpired` error is preserved as
+/// [`WatchEnd::HistoryCompacted`] (R6 finding 6).
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn spawn_watch_task(
     params: WatchTaskParams,
@@ -2082,48 +2367,115 @@ async fn spawn_watch_task(
     // bookmark to arrive before starting writers so the initial phase is cleanly
     // established.
     let mut events = Vec::new();
+    let mut protocol_issues: Vec<WatchProtocolIssue> = Vec::new();
     let mut max_rv = if params.send_initial_events {
         0
     } else {
         params.start_rv
     };
     let mut end: Option<WatchEnd> = None;
+    let mut end_detail: Option<String> = None;
 
     if params.send_initial_events {
         let init_deadline = tokio::time::Instant::now() + params.drain_timeout;
         loop {
             match tokio::time::timeout_at(init_deadline, stream.next_event()).await {
                 Ok(Some(Ok(ev))) => {
-                    let is_err = matches!(ev, ClientWatchEvent::Error(_));
-                    // Snapshot entries are not creations: they prove nothing
-                    // about who created the object (see [`Ownership`]).
-                    if let Some(rec) = decode_watch_event(
+                    let gone_status = match &ev {
+                        ClientWatchEvent::Error(st) if is_watch_status_gone(st) => {
+                            Some(format!("watch initial 410 expired: {}", st.message))
+                        }
+                        _ => None,
+                    };
+                    let other_err = match &ev {
+                        ClientWatchEvent::Error(st) if gone_status.is_none() => {
+                            Some(format!("watch initial ERROR event: {}", st.message))
+                        }
+                        _ => None,
+                    };
+                    match decode_watch_event(
                         ev,
+                        &params.namespace,
                         &params.key_prefix,
+                        &params.run_label,
                         params.shared.now_ns(),
                         &params.shared,
                         false,
                     ) {
-                        let is_end = rec.initial_events_end;
-                        if rec.kind != WatchEventKind::Error {
-                            max_rv = max_rv.max(rec.rv);
+                        DecodedWatchEvent::Event(rec) => {
+                            let is_end = rec.initial_events_end;
+                            if rec.kind != WatchEventKind::Error {
+                                max_rv = max_rv.max(rec.rv);
+                            }
+                            events.push(rec);
+                            if is_end {
+                                break;
+                            }
                         }
-                        events.push(rec);
-                        if is_end {
-                            break;
+                        DecodedWatchEvent::ProtocolIssue(mut issue) => {
+                            let is_protocol_err =
+                                issue.kind == WatchViolationKind::ProtocolViolation;
+                            let msg = issue.message.clone();
+                            issue.event_index = Some(events.len());
+                            protocol_issues.push(issue);
+                            if is_protocol_err {
+                                end = Some(WatchEnd::ProtocolError);
+                                end_detail = Some(msg);
+                                break;
+                            }
                         }
+                        DecodedWatchEvent::Ignored => {}
                     }
-                    if is_err {
+                    if let Some(detail) = gone_status {
+                        // Drop the in-band 410 ERROR record so it is classified
+                        // as `IncompleteCoverage` (HistoryCompacted), not
+                        // `ServerWatchError` (R6 finding 6).
+                        if events
+                            .last()
+                            .is_some_and(|e| e.kind == WatchEventKind::Error)
+                        {
+                            events.pop();
+                        }
+                        end = Some(WatchEnd::HistoryCompacted);
+                        end_detail = Some(detail);
+                        break;
+                    }
+                    if let Some(detail) = other_err {
                         end = Some(WatchEnd::ServerError);
+                        end_detail = Some(detail);
                         break;
                     }
                 }
-                Ok(Some(Err(_)) | None) => {
+                Ok(Some(Err(err))) => {
+                    if err.kind() == ClientErrorKind::Codec {
+                        let detail = format!("watch initial wire codec error: {err}");
+                        protocol_issues.push(WatchProtocolIssue {
+                            kind: WatchViolationKind::ProtocolViolation,
+                            event_index: Some(events.len()),
+                            key: None,
+                            rv: None,
+                            message: detail.clone(),
+                        });
+                        end = Some(WatchEnd::ProtocolError);
+                        end_detail = Some(detail);
+                    } else if err.is_gone() {
+                        end = Some(WatchEnd::HistoryCompacted);
+                        end_detail = Some(format!("watch initial 410 expired: {err}"));
+                    } else {
+                        end = Some(WatchEnd::ServerClosed);
+                        end_detail = Some(format!("watch initial stream error: {err}"));
+                    }
+                    break;
+                }
+                Ok(None) => {
                     end = Some(WatchEnd::ServerClosed);
+                    end_detail = Some("watch closed during initial phase".to_owned());
                     break;
                 }
                 Err(_) => {
                     end = Some(WatchEnd::DriverDeadline);
+                    end_detail =
+                        Some("driver deadline expired during WatchList initial phase".to_owned());
                     break;
                 }
             }
@@ -2161,31 +2513,98 @@ async fn spawn_watch_task(
             tokio::select! {
                 ev_res = next => {
                     match ev_res {
-                        None => end = Some(WatchEnd::DriverDeadline),
+                        None => {
+                            end = Some(WatchEnd::DriverDeadline);
+                            end_detail = Some("driver drain deadline expired".to_owned());
+                        }
                         Some(Some(Ok(ev))) => {
-                            let is_err = matches!(ev, ClientWatchEvent::Error(_));
-                            if let Some(rec) = decode_watch_event(
+                            let gone_status = match &ev {
+                                ClientWatchEvent::Error(st) if is_watch_status_gone(st) => {
+                                    Some(format!("in-band 410 expired: {}", st.message))
+                                }
+                                _ => None,
+                            };
+                            let other_err = match &ev {
+                                ClientWatchEvent::Error(st) if gone_status.is_none() => {
+                                    Some(format!("in-band watch ERROR: {}", st.message))
+                                }
+                                _ => None,
+                            };
+                            match decode_watch_event(
                                 ev,
+                                &params.namespace,
                                 &params.key_prefix,
+                                &params.run_label,
                                 params.shared.now_ns(),
                                 &params.shared,
                                 true,
                             ) {
-                                if rec.kind != WatchEventKind::Error {
-                                    max_rv = max_rv.max(rec.rv);
-                                    params.shared.advance_watch_high_water(max_rv);
-                                    segment_progress = true;
+                                DecodedWatchEvent::Event(rec) => {
+                                    if rec.kind != WatchEventKind::Error {
+                                        max_rv = max_rv.max(rec.rv);
+                                        params.shared.advance_watch_high_water(max_rv);
+                                        segment_progress = true;
+                                    }
+                                    events.push(rec);
                                 }
-                                events.push(rec);
+                                DecodedWatchEvent::ProtocolIssue(mut issue) => {
+                                    let is_protocol_err =
+                                        issue.kind == WatchViolationKind::ProtocolViolation;
+                                    let msg = issue.message.clone();
+                                    issue.event_index = Some(events.len());
+                                    protocol_issues.push(issue);
+                                    if is_protocol_err {
+                                        // Corrupt object payload / unexpected fields:
+                                        // stop immediately, never resume (R6 finding 8).
+                                        end = Some(WatchEnd::ProtocolError);
+                                        end_detail = Some(msg);
+                                    }
+                                }
+                                DecodedWatchEvent::Ignored => {}
                             }
-                            if is_err {
+                            if let Some(detail) = gone_status {
+                                // Drop the in-band 410 ERROR record so legal
+                                // compaction is classified as `IncompleteCoverage`,
+                                // not `ServerWatchError` (R6 finding 6).
+                                if events
+                                    .last()
+                                    .is_some_and(|e| e.kind == WatchEventKind::Error)
+                                {
+                                    events.pop();
+                                }
+                                end = Some(WatchEnd::HistoryCompacted);
+                                end_detail = Some(detail);
+                            } else if let Some(detail) = other_err {
                                 end = Some(WatchEnd::ServerError);
+                                end_detail = Some(detail);
                             }
                         }
+                        Some(Some(Err(err))) if err.kind() == ClientErrorKind::Codec => {
+                            // Never resume past a wire codec error (R6 finding 8).
+                            let detail = format!("watch wire codec error after rv={max_rv}: {err}");
+                            protocol_issues.push(WatchProtocolIssue {
+                                kind: WatchViolationKind::ProtocolViolation,
+                                event_index: Some(events.len()),
+                                key: None,
+                                rv: Some(max_rv),
+                                message: detail.clone(),
+                            });
+                            end = Some(WatchEnd::ProtocolError);
+                            end_detail = Some(detail);
+                        }
+                        Some(Some(Err(err))) if err.is_gone() => {
+                            // Legal compacted history (R6 finding 6).
+                            end = Some(WatchEnd::HistoryCompacted);
+                            end_detail = Some(format!("watch 410 expired after rv={max_rv}: {err}"));
+                        }
+                        Some(Some(Err(err))) if !is_recoverable_watch_transport_error(&err) => {
+                            end = Some(WatchEnd::ServerError);
+                            end_detail = Some(format!("non-recoverable watch error ({}): {err}", err.kind()));
+                        }
                         Some(Some(Err(_)) | None) => {
-                            // The server ended this watch request (normally at
-                            // its timeout, or the transport failed): carry on
-                            // from the last resourceVersion it delivered.
+                            // Clean EOF (e.g. server `timeoutSeconds`) or
+                            // recoverable transport interruption: resume from
+                            // the last delivered resourceVersion.
                             if segment_progress || segment_started.elapsed() >= WATCH_QUICK_FAILURE {
                                 quick_failures = 0;
                             } else {
@@ -2206,6 +2625,7 @@ async fn spawn_watch_task(
                                             Ok(opened) => opened,
                                             Err(_) => {
                                                 end = Some(WatchEnd::DriverDeadline);
+                                                end_detail = Some("driver drain deadline expired during watch resume".to_owned());
                                                 break;
                                             }
                                         }
@@ -2217,7 +2637,35 @@ async fn spawn_watch_task(
                                         resumed = Some(next_stream);
                                         break;
                                     }
-                                    Err(_) => quick_failures += 1,
+                                    Err(err) if err.is_gone() => {
+                                        // Preserve legal 410 ResourceExpired on
+                                        // resume instead of discarding it as
+                                        // ServerClosed (R6 finding 6).
+                                        end = Some(WatchEnd::HistoryCompacted);
+                                        end_detail = Some(format!(
+                                            "resume from rv={max_rv} rejected with 410 expired: {err}"
+                                        ));
+                                        break;
+                                    }
+                                    Err(err) if err.kind() == ClientErrorKind::Codec => {
+                                        let detail = format!(
+                                            "resume from rv={max_rv} hit codec error: {err}"
+                                        );
+                                        protocol_issues.push(WatchProtocolIssue {
+                                            kind: WatchViolationKind::ProtocolViolation,
+                                            event_index: Some(events.len()),
+                                            key: None,
+                                            rv: Some(max_rv),
+                                            message: detail.clone(),
+                                        });
+                                        end = Some(WatchEnd::ProtocolError);
+                                        end_detail = Some(detail);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        end_detail = Some(format!("resume from rv={max_rv} failed: {err}"));
+                                        quick_failures += 1;
+                                    }
                                 }
                             }
                             match resumed {
@@ -2256,6 +2704,7 @@ async fn spawn_watch_task(
             watch_id: params.watch_id,
             segments,
             end,
+            detail: end_detail,
         };
         let record = WatchStreamRecord {
             watch_id: params.watch_id,
@@ -2268,6 +2717,9 @@ async fn spawn_watch_task(
             events,
             completed_cleanly: end == WatchEnd::ReachedFence,
             required_fence_rv: drain_target,
+            termination: end.to_termination(),
+            protocol_issues,
+            initial_uids: params.initial_uids,
         };
         (record, run_info)
     });
@@ -2275,36 +2727,45 @@ async fn spawn_watch_task(
     Ok(handle)
 }
 
-/// Decodes one watch event. `witness` says whether the event comes from the
-/// live part of a gap-free watch, where an `ADDED` object is a creation and
-/// may prove which object a `Create` of this attempt created (see
-/// [`Ownership`]).
+/// Outcome of decoding one framed watch event.
+enum DecodedWatchEvent {
+    Event(RecordedWatchEvent),
+    ProtocolIssue(WatchProtocolIssue),
+    Ignored,
+}
+
+/// Decodes one watch event, validating the label selector and ConfigMap payload
+/// BEFORE projecting into [`RecordedWatchEvent`] (R6 findings 8 & 9).
 fn decode_watch_event(
     ev: ClientWatchEvent<rk_client_api::RawObject>,
+    expected_namespace: &str,
     key_prefix: &str,
+    expected_run_label: &str,
     recv_ns: u64,
     shared: &SharedState,
     witness: bool,
-) -> Option<RecordedWatchEvent> {
+) -> DecodedWatchEvent {
     match ev {
         ClientWatchEvent::Bookmark {
             resource_version,
             initial_events_end,
         } => {
             let rv = resource_version.parse::<u64>().unwrap_or(0);
-            Some(RecordedWatchEvent {
+            DecodedWatchEvent::Event(RecordedWatchEvent {
                 kind: WatchEventKind::Bookmark,
                 key: None,
                 value: None,
+                uid: None,
                 rv,
                 initial_events_end,
                 recv_ns,
             })
         }
-        ClientWatchEvent::Error(_) => Some(RecordedWatchEvent {
+        ClientWatchEvent::Error(_) => DecodedWatchEvent::Event(RecordedWatchEvent {
             kind: WatchEventKind::Error,
             key: None,
             value: None,
+            uid: None,
             rv: 0,
             initial_events_end: false,
             recv_ns,
@@ -2312,7 +2773,9 @@ fn decode_watch_event(
         ClientWatchEvent::Added(raw) => decode_data_watch_event(
             WatchEventKind::Added,
             &raw,
+            expected_namespace,
             key_prefix,
+            expected_run_label,
             recv_ns,
             shared,
             witness,
@@ -2320,7 +2783,9 @@ fn decode_watch_event(
         ClientWatchEvent::Modified(raw) => decode_data_watch_event(
             WatchEventKind::Modified,
             &raw,
+            expected_namespace,
             key_prefix,
+            expected_run_label,
             recv_ns,
             shared,
             false,
@@ -2328,7 +2793,9 @@ fn decode_watch_event(
         ClientWatchEvent::Deleted(raw) => decode_data_watch_event(
             WatchEventKind::Deleted,
             &raw,
+            expected_namespace,
             key_prefix,
+            expected_run_label,
             recv_ns,
             shared,
             false,
@@ -2336,19 +2803,87 @@ fn decode_watch_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_data_watch_event(
     kind: WatchEventKind,
     raw: &rk_client_api::RawObject,
+    expected_namespace: &str,
     key_prefix: &str,
+    expected_run_label: &str,
     recv_ns: u64,
     shared: &SharedState,
     witness_creation: bool,
-) -> Option<RecordedWatchEvent> {
+) -> DecodedWatchEvent {
     shared.record_format(raw.body.format);
-    let cm: ConfigMap = decode_kube_message(&raw.body).ok()?;
+    // Finding 8: an undecodable object payload inside a framed watch event is
+    // a proved protocol violation, never silently dropped via `.ok()?`.
+    let cm: ConfigMap = match decode_kube_message(&raw.body) {
+        Ok(cm) => cm,
+        Err(e) => {
+            return DecodedWatchEvent::ProtocolIssue(WatchProtocolIssue {
+                kind: WatchViolationKind::ProtocolViolation,
+                event_index: None,
+                key: None,
+                rv: None,
+                message: format!("failed to decode ConfigMap payload in {kind} watch event: {e}"),
+            });
+        }
+    };
     let name = cm.metadata.name;
+    let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
+    // Finding 9: validate namespace AND label selector BEFORE projecting by
+    // name prefix so objects outside the requested selector are caught as
+    // `SelectorMismatch`, never silently dropped.
+    if !cm.metadata.namespace.is_empty() && cm.metadata.namespace != expected_namespace {
+        return DecodedWatchEvent::ProtocolIssue(WatchProtocolIssue {
+            kind: WatchViolationKind::SelectorMismatch,
+            event_index: None,
+            key: Some(name),
+            rv: Some(rv),
+            message: format!(
+                "{kind} event delivered ConfigMap in namespace {:?} (expected {expected_namespace:?})",
+                cm.metadata.namespace
+            ),
+        });
+    }
+    let got_run_label = cm
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(RUN_LABEL_KEY))
+        .map(String::as_str);
+    if got_run_label != Some(expected_run_label) {
+        return DecodedWatchEvent::ProtocolIssue(WatchProtocolIssue {
+            kind: WatchViolationKind::SelectorMismatch,
+            event_index: None,
+            key: Some(name),
+            rv: Some(rv),
+            message: format!(
+                "{kind} event delivered ConfigMap with {RUN_LABEL_KEY}={got_run_label:?} outside label selector {RUN_LABEL_KEY}={expected_run_label:?}"
+            ),
+        });
+    }
+    // Finding 9 (payload integrity): every ConfigMap written by this driver
+    // carries only `data["v"]` and no `binaryData`; unexpected payload fields
+    // indicate object substitution or corruption.
+    if cm
+        .data
+        .as_ref()
+        .is_some_and(|d| d.keys().any(|k| k != DATA_FIELD))
+        || cm.binary_data.as_ref().is_some_and(|b| !b.is_empty())
+    {
+        return DecodedWatchEvent::ProtocolIssue(WatchProtocolIssue {
+            kind: WatchViolationKind::ProtocolViolation,
+            event_index: None,
+            key: Some(name),
+            rv: Some(rv),
+            message: format!(
+                "{kind} event for ConfigMap carried unexpected payload fields outside data.{DATA_FIELD}"
+            ),
+        });
+    }
     if !name.starts_with(key_prefix) {
-        return None;
+        return DecodedWatchEvent::Ignored;
     }
     if witness_creation {
         if let Some(nonce) = cm
@@ -2360,15 +2895,16 @@ fn decode_data_watch_event(
             shared.witness_added(nonce, &name, &cm.metadata.uid);
         }
     }
-    let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
     // Preserve `Option<String>` explicitly (missing `data.v` -> `None`,
     // empty `""` -> `Some("")`) so WatchValidator never treats missing/empty
-    // DELETED payloads as wildcards (P1-6).
+    // DELETED payloads as wildcards (P1-6), AND preserve `metadata.uid`
+    // (R6 finding 9).
     let value = cm.data.as_ref().and_then(|d| d.get(DATA_FIELD)).cloned();
-    Some(RecordedWatchEvent {
+    DecodedWatchEvent::Event(RecordedWatchEvent {
         kind,
         key: Some(name),
         value,
+        uid: Some(cm.metadata.uid),
         rv,
         initial_events_end: false,
         recv_ns,
@@ -2405,7 +2941,7 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                 // Create
                 let value = format!("w{}-s{seq}-c", p.worker_id);
                 let call = p.shared.now_ns();
-                let out = create_configmap(
+                let (out, nonce, created_uid) = create_configmap(
                     &p.client,
                     &p.collection,
                     &p.namespace,
@@ -2419,8 +2955,11 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                 if let KvOutput::Created { rv } = &out {
                     p.shared.record_rv(*rv);
                 }
-                p.shared
-                    .push_op(p.worker_id, KvInput::Create { key, value }, call, out, ret);
+                let op_id =
+                    p.shared
+                        .push_op(p.worker_id, KvInput::Create { key, value }, call, out, ret);
+                p.shared.attach_create_op_id(&nonce, op_id);
+                p.shared.record_op_uid(op_id, created_uid.as_deref());
             }
             22..=45 => {
                 // Optimistic CAS Update on a resourceVersion this attempt owns
@@ -2429,7 +2968,7 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                 let expected_rv = pick_expected_rv(&p.shared, owned.as_ref(), &mut rng);
                 let value = format!("w{}-s{seq}-u", p.worker_id);
                 let call = p.shared.now_ns();
-                let out = update_configmap(
+                let (out, updated_uid) = update_configmap(
                     &p.client,
                     &p.namespace,
                     &key,
@@ -2455,6 +2994,7 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                     out,
                     ret,
                 );
+                p.shared.record_op_uid(op_id, updated_uid.as_deref());
                 // The expected RV was derived from an observation at
                 // `owned.rv`, made before this request was sent.
                 if let Some(owned) = owned {
@@ -2478,7 +3018,7 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                     None
                 };
                 let call = p.shared.now_ns();
-                let out = delete_configmap(
+                let (out, deleted_uid) = delete_configmap(
                     &p.client,
                     &p.namespace,
                     &key,
@@ -2498,6 +3038,7 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                     out,
                     ret,
                 );
+                p.shared.record_op_uid(op_id, deleted_uid.as_deref());
                 if let Some(owned) = owned {
                     if let Ok(mut guards) = p.shared.incarnation_guards.lock() {
                         guards.insert(op_id, owned.rv);
@@ -2594,7 +3135,9 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                 let out = match list_scoped(
                     read_client,
                     &p.collection,
+                    &p.namespace,
                     &p.key_prefix,
+                    &p.run_label,
                     &p.label_selector,
                     mode,
                     &p.shared,
@@ -2629,6 +3172,13 @@ async fn run_worker(p: WorkerParams) -> Result<(), String> {
                         KvOutput::ProtocolError {
                             detail: format!(
                                 "duplicate ConfigMap {name:?} in List response at rv={list_rv}"
+                            ),
+                        }
+                    }
+                    Err(ListScopedError::SelectorMismatch { name, detail }) => {
+                        KvOutput::ProtocolError {
+                            detail: format!(
+                                "ConfigMap {name:?} in List response violated selector: {detail}"
                             ),
                         }
                     }
@@ -2726,9 +3276,9 @@ async fn create_configmap(
     value: &str,
     run_label: &str,
     shared: &SharedState,
-) -> Result<KvOutput, String> {
-    // Registered before the request leaves, so the object it creates can be
-    // recognised even if the response never arrives (see [`Ownership`]).
+) -> Result<(KvOutput, String, Option<String>), String> {
+    // Registered before the request leaves so every ambiguous Create is
+    // tracked individually by its unique 128-bit nonce (R6 findings 1 & 11).
     let nonce = shared.begin_create(key);
     let cm = build_configmap(
         namespace,
@@ -2742,7 +3292,7 @@ async fn create_configmap(
     let body = match encode_kube_message(&cm, client.wire_preference().preferred_content_format()) {
         Ok(body) => body,
         Err(e) => {
-            shared.finish_create(&nonce, CreateOutcome::Rejected, None);
+            shared.finish_create(&nonce, CreateOutcome::Rejected, None, None);
             return Err(format!("local encode error on CREATE {key:?}: {e}"));
         }
     };
@@ -2760,37 +3310,41 @@ async fn create_configmap(
                         .resource_version
                         .parse::<u64>()
                         .unwrap_or(0);
-                    // The response to this attempt's own CREATE proves the
-                    // UID it names is this attempt's creation.
-                    shared.finish_create(
-                        &nonce,
-                        CreateOutcome::Created,
-                        Some(&created.metadata.uid),
-                    );
-                    shared.record_owned(key, &created.metadata.uid, rv);
-                    Ok(KvOutput::Created { rv })
+                    let uid = created.metadata.uid;
+                    // The successful HTTP Create response is the ONLY proof
+                    // that enrols `(key, uid)` for deletion (R6 finding 1).
+                    shared.finish_create(&nonce, CreateOutcome::Created, Some(&uid), None);
+                    shared.record_owned(key, &uid, rv);
+                    Ok((
+                        KvOutput::Created { rv },
+                        nonce,
+                        (!uid.is_empty()).then_some(uid),
+                    ))
                 }
                 Err(e) => {
-                    shared.finish_create(&nonce, CreateOutcome::Ambiguous, None);
-                    Ok(KvOutput::Unknown {
-                        detail: format!("decode create: {e}"),
-                    })
+                    let detail = format!("decode create: {e}");
+                    shared.finish_create(
+                        &nonce,
+                        CreateOutcome::Ambiguous,
+                        None,
+                        Some(detail.clone()),
+                    );
+                    Ok((KvOutput::Unknown { detail }, nonce, None))
                 }
             }
         }
         Err(e) if e.is_already_exists() => {
-            shared.finish_create(&nonce, CreateOutcome::Rejected, None);
-            Ok(KvOutput::AlreadyExists)
+            shared.finish_create(&nonce, CreateOutcome::Rejected, None, None);
+            Ok((KvOutput::AlreadyExists, nonce, None))
         }
         Err(e) if is_hard_client_error(&e) => {
-            shared.finish_create(&nonce, CreateOutcome::Rejected, None);
+            shared.finish_create(&nonce, CreateOutcome::Rejected, None, None);
             Err(format!("hard write rejection on CREATE {key:?}: {e}"))
         }
         Err(e) => {
-            shared.finish_create(&nonce, CreateOutcome::Ambiguous, None);
-            Ok(KvOutput::Unknown {
-                detail: e.to_string(),
-            })
+            let detail = e.to_string();
+            shared.finish_create(&nonce, CreateOutcome::Ambiguous, None, Some(detail.clone()));
+            Ok((KvOutput::Unknown { detail }, nonce, None))
         }
     }
 }
@@ -2805,7 +3359,7 @@ async fn update_configmap(
     value: &str,
     run_label: &str,
     shared: &SharedState,
-) -> Result<KvOutput, String> {
+) -> Result<(KvOutput, Option<String>), String> {
     let cm = build_configmap(
         namespace,
         key,
@@ -2836,27 +3390,34 @@ async fn update_configmap(
                         .resource_version
                         .parse::<u64>()
                         .unwrap_or(0);
+                    let uid = updated.metadata.uid;
                     // An UPDATE response never establishes ownership by
                     // itself: it only refreshes the owned version when it
                     // names the (proven) UID this CAS was built on.
-                    if owned.is_some_and(|o| o.uid == updated.metadata.uid) {
-                        shared.record_owned(key, &updated.metadata.uid, rv);
+                    if owned.is_some_and(|o| o.uid == uid) {
+                        shared.record_owned(key, &uid, rv);
                     }
-                    Ok(KvOutput::Updated { rv })
+                    Ok((KvOutput::Updated { rv }, (!uid.is_empty()).then_some(uid)))
                 }
-                Err(e) => Ok(KvOutput::Unknown {
-                    detail: format!("decode update: {e}"),
-                }),
+                Err(e) => Ok((
+                    KvOutput::Unknown {
+                        detail: format!("decode update: {e}"),
+                    },
+                    None,
+                )),
             }
         }
-        Err(e) if e.is_conflict() => Ok(KvOutput::Conflict),
-        Err(e) if e.is_not_found() => Ok(KvOutput::NotFound),
+        Err(e) if e.is_conflict() => Ok((KvOutput::Conflict, None)),
+        Err(e) if e.is_not_found() => Ok((KvOutput::NotFound, None)),
         Err(e) if is_hard_client_error(&e) => {
             Err(format!("hard write rejection on UPDATE {key:?}: {e}"))
         }
-        Err(e) => Ok(KvOutput::Unknown {
-            detail: e.to_string(),
-        }),
+        Err(e) => Ok((
+            KvOutput::Unknown {
+                detail: e.to_string(),
+            },
+            None,
+        )),
     }
 }
 
@@ -2887,7 +3448,7 @@ async fn delete_configmap(
     precondition_rv: Option<u64>,
     precondition_uid: Option<&str>,
     shared: &SharedState,
-) -> Result<KvOutput, String> {
+) -> Result<(KvOutput, Option<String>), String> {
     let target = ObjectRef::namespaced(
         GroupVersionResource::core_v1("configmaps"),
         namespace.to_owned(),
@@ -2902,29 +3463,42 @@ async fn delete_configmap(
                 Ok(cm) => {
                     let prev_rv = cm.metadata.resource_version.parse::<u64>().ok();
                     let prev_value = cm.data.as_ref().and_then(|d| d.get(DATA_FIELD)).cloned();
-                    Ok(KvOutput::Deleted {
-                        prev_rv,
-                        prev_value,
-                    })
+                    let uid = (!cm.metadata.uid.is_empty()).then_some(cm.metadata.uid);
+                    Ok((
+                        KvOutput::Deleted {
+                            prev_rv,
+                            prev_value,
+                        },
+                        uid,
+                    ))
                 }
-                Err(_) => Ok(KvOutput::Deleted {
-                    prev_rv: None,
-                    prev_value: None,
-                }),
+                Err(_) => Ok((
+                    KvOutput::Deleted {
+                        prev_rv: None,
+                        prev_value: None,
+                    },
+                    None,
+                )),
             }
         }
-        Ok(DeleteResult::Status(_)) => Ok(KvOutput::Deleted {
-            prev_rv: None,
-            prev_value: None,
-        }),
-        Err(e) if e.is_not_found() => Ok(KvOutput::NotFound),
-        Err(e) if e.is_conflict() => Ok(KvOutput::Conflict),
+        Ok(DeleteResult::Status(_)) => Ok((
+            KvOutput::Deleted {
+                prev_rv: None,
+                prev_value: None,
+            },
+            precondition_uid.map(str::to_owned),
+        )),
+        Err(e) if e.is_not_found() => Ok((KvOutput::NotFound, None)),
+        Err(e) if e.is_conflict() => Ok((KvOutput::Conflict, None)),
         Err(e) if is_hard_client_error(&e) => {
             Err(format!("hard write rejection on DELETE {key:?}: {e}"))
         }
-        Err(e) => Ok(KvOutput::Unknown {
-            detail: e.to_string(),
-        }),
+        Err(e) => Ok((
+            KvOutput::Unknown {
+                detail: e.to_string(),
+            },
+            None,
+        )),
     }
 }
 
@@ -2937,12 +3511,17 @@ struct ScopedList {
     uids: BTreeMap<String, String>,
     /// Names of the listed objects that carry this attempt's annotation.
     attempt_marked: BTreeSet<String>,
+    /// `name -> rk-lincheck-create` annotation carried by each listed object.
+    create_nonces: BTreeMap<String, String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn list_scoped(
     client: &RemoteClient,
     collection: &CollectionRef,
+    expected_namespace: &str,
     key_prefix: &str,
+    expected_run_label: &str,
     label_selector: &str,
     mode: ListRvMode,
     shared: &SharedState,
@@ -2974,13 +3553,42 @@ async fn list_scoped(
     let mut items = BTreeMap::new();
     let mut uids = BTreeMap::new();
     let mut attempt_marked = BTreeSet::new();
+    let mut create_nonces = BTreeMap::new();
     for raw in list.items {
         shared.record_format(raw.body.format);
         let cm: ConfigMap = decode_kube_message(&raw.body).map_err(ListScopedError::Client)?;
+        // Validate namespace + label selector BEFORE projecting by name prefix (R6 finding 9).
+        if !cm.metadata.namespace.is_empty() && cm.metadata.namespace != expected_namespace {
+            return Err(ListScopedError::SelectorMismatch {
+                name: cm.metadata.name,
+                detail: format!(
+                    "namespace {:?} != expected {expected_namespace:?}",
+                    cm.metadata.namespace
+                ),
+            });
+        }
+        let got_label = cm
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(RUN_LABEL_KEY))
+            .map(String::as_str);
+        if got_label != Some(expected_run_label) {
+            return Err(ListScopedError::SelectorMismatch {
+                name: cm.metadata.name,
+                detail: format!("{RUN_LABEL_KEY}={got_label:?} != expected {expected_run_label:?}"),
+            });
+        }
         if !cm.metadata.name.starts_with(key_prefix) {
             continue;
         }
         let is_own_attempt = shared.matches_attempt(&cm);
+        let create_nonce = cm
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(CREATE_NONCE_ANNOTATION_KEY))
+            .cloned();
         let name = cm.metadata.name;
         let uid = cm.metadata.uid;
         let rv = cm.metadata.resource_version.parse::<u64>().unwrap_or(0);
@@ -2999,6 +3607,9 @@ async fn list_scoped(
         if is_own_attempt {
             attempt_marked.insert(name.clone());
         }
+        if let Some(nonce) = create_nonce {
+            create_nonces.insert(name.clone(), nonce);
+        }
         if !uid.is_empty() {
             uids.insert(name, uid);
         }
@@ -3008,6 +3619,7 @@ async fn list_scoped(
         items,
         uids,
         attempt_marked,
+        create_nonces,
     })
 }
 
@@ -3222,6 +3834,7 @@ mod tests {
             seed_rv: AtomicU64::new(0),
             incarnation_guards: Mutex::new(BTreeMap::new()),
             observation_floors: Mutex::new(BTreeMap::new()),
+            op_uids: Mutex::new(BTreeMap::new()),
             wire_json: AtomicUsize::new(0),
             wire_proto: AtomicUsize::new(0),
             secondary_quorum_reads_succeeded: AtomicUsize::new(0),
@@ -3249,9 +3862,18 @@ mod tests {
             ] {
                 let body = encode_kube_message(cm, fmt).expect("encode ConfigMap");
                 let raw = rk_client_api::RawObject::new(body.format, body.bytes);
-                let ev =
-                    decode_data_watch_event(WatchEventKind::Deleted, &raw, "p-", 9, &shared, false)
-                        .expect("scoped event must decode");
+                let DecodedWatchEvent::Event(ev) = decode_data_watch_event(
+                    WatchEventKind::Deleted,
+                    &raw,
+                    "default",
+                    "p-",
+                    "r-x",
+                    9,
+                    &shared,
+                    false,
+                ) else {
+                    panic!("scoped event must decode");
+                };
                 assert_eq!(ev.value, want, "format {fmt:?}");
                 assert_eq!(ev.rv, 7);
                 assert_eq!(ev.key.as_deref(), Some("p-k0"));
@@ -3293,7 +3915,7 @@ mod tests {
 
         // An owned observation: its RV, or one below it.
         let nonce = shared.begin_create("p-k0");
-        shared.finish_create(&nonce, CreateOutcome::Created, Some("uid-own"));
+        shared.finish_create(&nonce, CreateOutcome::Created, Some("uid-own"), None);
         shared.record_owned("p-k0", "uid-own", 20);
         let owned = shared.owned_object("p-k0").expect("owned");
         let mut seen = std::collections::BTreeSet::new();
@@ -3307,7 +3929,7 @@ mod tests {
         shared.record_owned("p-k0", "uid-own", 9);
         shared.record_owned("p-k1", "", 30);
         let nonce = shared.begin_create("p-k2");
-        shared.finish_create(&nonce, CreateOutcome::Created, Some("uid-x"));
+        shared.finish_create(&nonce, CreateOutcome::Created, Some("uid-x"), None);
         shared.record_owned("p-k2", "uid-x", 0);
         assert_eq!(
             shared.owned_object("p-k0"),
@@ -3334,25 +3956,22 @@ mod tests {
         assert_eq!(pre.resource_version.as_deref(), Some("5"));
     }
 
-    // R5 findings 1 and 9: the single ownership rule. A UID is enrolled only
-    // by this attempt's own Create response or by the first ADDED event that
-    // carries the request's nonce on a gap-free watch; never by reading an
-    // object, whatever markers it carries.
+    // R6 finding 1 (tightened from R5): ONLY a successful HTTP Create response
+    // enrols a UID as proven for destructive cleanup and worker preconditions.
+    // Neither reads, Lists, nor watch-witnessed nonces ever enrol a UID.
     #[test]
     fn r5_p0_1_only_a_create_response_or_the_first_witnessed_nonce_enrols_a_uid() {
         let shared = test_shared_state();
 
-        // Proof 1: the Create response.
+        // Proof: the successful Create response.
         let nonce_a = shared.begin_create("p-k0");
         assert!(!shared.is_proven("p-k0", "uid-a"));
-        shared.finish_create(&nonce_a, CreateOutcome::Created, Some("uid-a"));
+        shared.finish_create(&nonce_a, CreateOutcome::Created, Some("uid-a"), None);
         assert!(shared.is_proven("p-k0", "uid-a"));
         assert!(shared.unresolved_creates().is_empty());
 
-        // Reviewer scenario: another client re-creates the object from its
-        // manifest (same name, run label, attempt annotation AND create
-        // nonce) and the server gives it UID B. No observation of B makes it
-        // ours: not a read, not a List, not its ADDED event on the watch.
+        // Another client re-creates the object from its manifest (same name,
+        // run label, attempt annotation AND create nonce) with UID B.
         shared.record_owned("p-k0", "uid-b", 31);
         assert_eq!(shared.owned_object("p-k0"), None);
         shared.witness_added(&nonce_a, "p-k0", "uid-b");
@@ -3361,7 +3980,7 @@ mod tests {
             shared.proven_uids(),
             vec![("p-k0".to_owned(), "uid-a".to_owned())]
         );
-        // The original still is, and only its observations feed preconditions.
+        // The original still is proven, and only its observations feed preconditions.
         shared.record_owned("p-k0", "uid-a", 30);
         assert_eq!(
             shared.owned_object("p-k0"),
@@ -3371,31 +3990,43 @@ mod tests {
             })
         );
 
-        // Proof 2: an ambiguous Create is unresolved until its nonce is
-        // witnessed; the first ADDED carrying it is the object it created,
-        // a later one is a copy.
+        // An ambiguous Create stays unresolved even after a watch delivers an
+        // ADDED carrying its nonce (the cacher under test could have dropped
+        // the original ADDED and delivered a foreign copy).
         let nonce_c = shared.begin_create("p-k1");
-        shared.finish_create(&nonce_c, CreateOutcome::Ambiguous, None);
-        assert_eq!(shared.unresolved_creates(), vec!["p-k1".to_owned()]);
-        // A nonce nobody issued, or the right nonce on another name, proves
-        // nothing.
-        shared.witness_added("0123456789abcdef0123456789abcdef", "p-k1", "uid-x");
-        shared.witness_added(&nonce_c, "p-k9", "uid-x");
-        assert!(!shared.is_proven("p-k1", "uid-x"));
-        assert!(!shared.is_proven("p-k9", "uid-x"));
-        assert_eq!(shared.unresolved_creates(), vec!["p-k1".to_owned()]);
+        shared.finish_create(
+            &nonce_c,
+            CreateOutcome::Ambiguous,
+            None,
+            Some("timeout".to_owned()),
+        );
+        assert_eq!(shared.unresolved_creates().len(), 1);
+        assert_eq!(shared.unresolved_creates()[0].key, "p-k1");
+        assert_eq!(shared.unresolved_creates()[0].create_nonce, nonce_c);
+        assert!(shared.has_unobserved_unresolved_creates());
         shared.witness_added(&nonce_c, "p-k1", "uid-c");
-        assert!(shared.is_proven("p-k1", "uid-c"));
-        assert!(shared.unresolved_creates().is_empty());
-        shared.witness_added(&nonce_c, "p-k1", "uid-d");
-        assert!(!shared.is_proven("p-k1", "uid-d"));
+        assert!(
+            !shared.is_proven("p-k1", "uid-c"),
+            "watch-only candidate must NEVER be enrolled as proven"
+        );
+        assert!(!shared.has_unobserved_unresolved_creates());
+        assert_eq!(shared.unresolved_creates().len(), 1);
 
-        // A definite rejection leaves nothing to resolve; a request still in
-        // flight does.
+        // Two ambiguous Creates of the SAME key are NOT deduplicated (R6 finding 11).
+        let nonce_c2 = shared.begin_create("p-k1");
+        shared.finish_create(
+            &nonce_c2,
+            CreateOutcome::Ambiguous,
+            None,
+            Some("other error".to_owned()),
+        );
+        assert_eq!(shared.unresolved_creates().len(), 2);
+
+        // A definite rejection leaves nothing unresolved; an in-flight request does.
         let nonce_e = shared.begin_create("p-k2");
-        assert_eq!(shared.unresolved_creates(), vec!["p-k2".to_owned()]);
-        shared.finish_create(&nonce_e, CreateOutcome::Rejected, None);
-        assert!(shared.unresolved_creates().is_empty());
+        assert_eq!(shared.unresolved_creates().len(), 3);
+        shared.finish_create(&nonce_e, CreateOutcome::Rejected, None, None);
+        assert_eq!(shared.unresolved_creates().len(), 2);
 
         // Nonces are unpredictable 128-bit values, fresh per request.
         assert_ne!(nonce_a, nonce_c);
@@ -3403,8 +4034,9 @@ mod tests {
         assert!(nonce_a.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
-    // R5 finding 9 (decode half): only an ADDED event on the live part of a
-    // gap-free watch can witness a creation.
+    // R6 finding 1 (decode half): watch events never enrol a UID in
+    // `Ownership::proven`; live ADDED only sets the informational
+    // `watch_observed` flag so cleanup wait can finish early.
     #[test]
     fn r5_p1_9_only_a_live_added_event_witnesses_an_ambiguous_create() {
         let event = |shared: &SharedState, kind, nonce: &str, uid: &str, witness: bool| {
@@ -3420,26 +4052,31 @@ mod tests {
             cm.metadata.uid = uid.to_owned();
             let body = encode_kube_message(&cm, ContentFormat::Json).expect("encode ConfigMap");
             let raw = rk_client_api::RawObject::new(body.format, body.bytes);
-            decode_data_watch_event(kind, &raw, "p-", 9, shared, witness)
-                .expect("scoped event must decode");
+            let DecodedWatchEvent::Event(ev) =
+                decode_data_watch_event(kind, &raw, "default", "p-", "r-x", 9, shared, witness)
+            else {
+                panic!("scoped event must decode");
+            };
+            assert_eq!(ev.uid.as_deref(), Some(uid));
         };
         let ambiguous = |shared: &SharedState| {
             let nonce = shared.begin_create("p-k0");
-            shared.finish_create(&nonce, CreateOutcome::Ambiguous, None);
+            shared.finish_create(&nonce, CreateOutcome::Ambiguous, None, None);
             nonce
         };
 
-        // A WatchList snapshot entry (or any non-witnessing decode) does not.
         let shared = test_shared_state();
         let nonce = ambiguous(&shared);
         event(&shared, WatchEventKind::Added, &nonce, "uid-snap", false);
         assert!(!shared.is_proven("p-k0", "uid-snap"));
-        // The live ADDED does, and the copy that follows it does not.
+        assert!(shared.has_unobserved_unresolved_creates());
         event(&shared, WatchEventKind::Added, &nonce, "uid-orig", true);
-        event(&shared, WatchEventKind::Added, &nonce, "uid-copy", true);
-        assert!(shared.is_proven("p-k0", "uid-orig"));
-        assert!(!shared.is_proven("p-k0", "uid-copy"));
-        assert!(shared.unresolved_creates().is_empty());
+        assert!(
+            !shared.is_proven("p-k0", "uid-orig"),
+            "watch ADDED must never authorise deletion"
+        );
+        assert!(!shared.has_unobserved_unresolved_creates());
+        assert_eq!(shared.unresolved_creates().len(), 1);
     }
 
     fn r5_report(
@@ -3480,6 +4117,7 @@ mod tests {
             watches: Vec::new(),
             incarnation_guards: BTreeMap::new(),
             observation_floors: BTreeMap::new(),
+            op_uids: BTreeMap::new(),
             delete_retry_budget: DEFAULT_DELETE_RETRY_BUDGET,
             watch_runs: ends
                 .iter()
@@ -3488,6 +4126,7 @@ mod tests {
                     watch_id,
                     segments: 1,
                     end,
+                    detail: None,
                 })
                 .collect(),
             cleanup_error: None,
@@ -3495,9 +4134,10 @@ mod tests {
         }
     }
 
-    // R5 finding 6: coverage a stream lost only because the driver stopped
-    // waiting is inconclusive; everything else the validator reports, and
-    // every coverage loss the server caused, stays a proved violation.
+    // R5/R6 finding 6: coverage a stream lost only to a driver deadline or
+    // compacted history (`410 ResourceExpired`) is inconclusive; everything else
+    // the validator reports, and every coverage loss the server caused, stays a
+    // proved violation.
     #[test]
     fn r5_p1_6_only_a_driver_deadline_makes_lost_coverage_inconclusive() {
         let linearizable = || CheckResult::Linearizable {
@@ -3522,21 +4162,46 @@ mod tests {
         assert!(deadline.proved_watch_violations().is_empty());
         assert!(!deadline.verdict_passed() && !deadline.passed());
 
-        // The same violation on a stream the SERVER ended is proved.
-        for end in [WatchEnd::ServerClosed, WatchEnd::ServerError] {
+        // watch#1 legally hit 410 ResourceExpired on resume (HistoryCompacted).
+        let compacted = r5_report(
+            linearizable(),
+            vec![(incomplete, 1)],
+            &[WatchEnd::ReachedFence, WatchEnd::HistoryCompacted],
+        );
+        assert_eq!(compacted.verdict(), RunVerdict::Inconclusive);
+        assert!(compacted.proved_watch_violations().is_empty());
+        assert!(!compacted.verdict_passed() && !compacted.passed());
+
+        // Standalone search budget exhaustion is Inconclusive, not Violation or Passed.
+        let exhausted = r5_report(
+            linearizable(),
+            vec![(WatchViolationKind::SearchBudgetExhausted, 0)],
+            &[WatchEnd::ReachedFence],
+        );
+        assert_eq!(exhausted.verdict(), RunVerdict::Inconclusive);
+        assert!(exhausted.checker_budget_exhausted());
+        assert!(exhausted.proved_watch_violations().is_empty());
+
+        // The same violation on a stream the SERVER ended or broke is proved.
+        for end in [
+            WatchEnd::ServerClosed,
+            WatchEnd::ServerError,
+            WatchEnd::ProtocolError,
+        ] {
             let closed = r5_report(linearizable(), vec![(incomplete, 0)], &[end]);
             assert_eq!(closed.verdict(), RunVerdict::Violation, "{end:?}");
             assert!(!closed.coverage_lost_to_driver_deadline());
         }
-        // An independently proved violation is not excused by a deadline on
-        // the same or another stream.
-        let both = r5_report(
-            linearizable(),
-            vec![(incomplete, 0), (WatchViolationKind::MissedEvent, 0)],
-            &[WatchEnd::DriverDeadline],
-        );
-        assert_eq!(both.verdict(), RunVerdict::Violation);
-        assert_eq!(both.proved_watch_violations().len(), 1);
+        // An independently proved violation is not excused by a deadline or compaction.
+        for end in [WatchEnd::DriverDeadline, WatchEnd::HistoryCompacted] {
+            let both = r5_report(
+                linearizable(),
+                vec![(incomplete, 0), (WatchViolationKind::MissedEvent, 0)],
+                &[end],
+            );
+            assert_eq!(both.verdict(), RunVerdict::Violation);
+            assert_eq!(both.proved_watch_violations().len(), 1);
+        }
         let other_stream = r5_report(
             linearizable(),
             vec![(incomplete, 0), (incomplete, 1)],
@@ -3560,10 +4225,267 @@ mod tests {
         // and leaves the verdict alone.
         let mut unconfirmed = r5_report(linearizable(), Vec::new(), &[WatchEnd::ReachedFence]);
         unconfirmed.cleanup_unconfirmed = Some(CleanupUnconfirmed {
-            unresolved_creates: vec!["p-k0".to_owned()],
+            unresolved_creates: vec![UnresolvedCreate {
+                key: "p-k0".to_owned(),
+                create_nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+                op_id: Some(0),
+                detail: Some("timeout".to_owned()),
+            }],
             unowned_objects: Vec::new(),
         });
         assert!(unconfirmed.verdict_passed());
         assert!(!unconfirmed.passed());
+    }
+
+    // R6 finding 1: a watch-witnessed nonce MUST NOT enrol a UID for deletion
+    // (if the cacher drops the original ADDED of UID A and another client
+    // copies the manifest as UID B, B is the first ADDED received and would be
+    // deleted). Only a successful Create response authorises deletion.
+    #[test]
+    fn r6_p0_1_watch_witnessed_nonce_never_enrols_foreign_uid() {
+        let shared = test_shared_state();
+        let nonce = shared.begin_create("p-k0");
+        shared.finish_create(&nonce, CreateOutcome::Ambiguous, None, None);
+        // Cacher drops original UID A's ADDED; foreign client copies manifest as UID B.
+        shared.witness_added(&nonce, "p-k0", "uid-foreign-copy-b");
+        assert!(
+            !shared.is_proven("p-k0", "uid-foreign-copy-b"),
+            "watch-only nonce sighting must never enrol a UID as proven for deletion"
+        );
+        assert!(
+            !shared.unresolved_creates().is_empty(),
+            "ambiguous Create without Create-response UID must stay unresolved"
+        );
+    }
+
+    // R6 finding 6 (unit half): a WatchList whose initial phase is cut short by
+    // the driver deadline must be Inconclusive, NOT a proved Violation; nearest
+    // violation histories (server closed without bookmark, OR malformed bookmark
+    // arrived before deadline) stay Violation.
+    #[test]
+    fn r6_p0_6_watchlist_initial_deadline_is_inconclusive_not_violation() {
+        let linearizable = || CheckResult::Linearizable {
+            linearization: Vec::new(),
+            steps: 0,
+            cache_hits: 0,
+        };
+        // 1. Cut short by driver deadline -> Inconclusive.
+        let cut_short = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0-watchlist".to_owned(),
+            start_rv: 1,
+            send_initial_events: true,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(BTreeMap::new()),
+            events: Vec::new(),
+            completed_cleanly: false,
+            required_fence_rv: Some(2),
+            termination: WatchTermination::DriverDeadline,
+            ..Default::default()
+        };
+        let errs = WatchValidator::default()
+            .validate_with_baseline(&[cut_short], &[], 1, &BTreeMap::new(), 2, &BTreeMap::new())
+            .expect_err("incomplete WatchList cannot pass");
+        assert!(
+            errs.iter()
+                .all(|v| v.kind == WatchViolationKind::IncompleteCoverage),
+            "expected only IncompleteCoverage, got {errs:?}"
+        );
+        let report = r5_report(
+            linearizable(),
+            errs.iter().map(|v| (v.kind, v.watch_id)).collect(),
+            &[WatchEnd::DriverDeadline],
+        );
+        assert_eq!(report.verdict(), RunVerdict::Inconclusive);
+
+        // 2. Nearest history that MUST stay Violation: server closed without bookmark.
+        let server_closed = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0-watchlist".to_owned(),
+            start_rv: 1,
+            send_initial_events: true,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(BTreeMap::new()),
+            events: Vec::new(),
+            completed_cleanly: false,
+            required_fence_rv: Some(2),
+            termination: WatchTermination::ServerClosed,
+            ..Default::default()
+        };
+        let errs = WatchValidator::default()
+            .validate_with_baseline(
+                &[server_closed],
+                &[],
+                1,
+                &BTreeMap::new(),
+                2,
+                &BTreeMap::new(),
+            )
+            .expect_err("server-closed WatchList without bookmark must fail");
+        assert!(
+            errs.iter()
+                .any(|v| v.kind == WatchViolationKind::InvalidInitialEventsEndBookmark),
+            "expected InvalidInitialEventsEndBookmark, got {errs:?}"
+        );
+        let report = r5_report(
+            linearizable(),
+            errs.iter().map(|v| (v.kind, v.watch_id)).collect(),
+            &[WatchEnd::ServerClosed],
+        );
+        assert_eq!(report.verdict(), RunVerdict::Violation);
+
+        // 3. Nearest history that MUST stay Violation: malformed bookmark actually
+        //    arrived (rv=0 < baseline_rv=5) before the stream later hit DriverDeadline.
+        let malformed_bm = WatchStreamRecord {
+            watch_id: 0,
+            label: "w0-watchlist".to_owned(),
+            start_rv: 5,
+            send_initial_events: true,
+            allow_bookmarks: true,
+            wire_format: "json".to_owned(),
+            initial_state: Some(BTreeMap::new()),
+            events: vec![RecordedWatchEvent {
+                kind: WatchEventKind::Bookmark,
+                key: None,
+                value: None,
+                uid: None,
+                rv: 2,
+                initial_events_end: true,
+                recv_ns: 10,
+            }],
+            completed_cleanly: false,
+            required_fence_rv: Some(6),
+            termination: WatchTermination::DriverDeadline,
+            ..Default::default()
+        };
+        let errs = WatchValidator::default()
+            .validate_with_baseline(
+                &[malformed_bm],
+                &[],
+                5,
+                &BTreeMap::new(),
+                6,
+                &BTreeMap::new(),
+            )
+            .expect_err("malformed bookmark must fail");
+        assert!(
+            errs.iter()
+                .any(|v| v.kind == WatchViolationKind::InvalidInitialEventsEndBookmark),
+            "malformed bookmark must stay InvalidInitialEventsEndBookmark: {errs:?}"
+        );
+        let report = r5_report(
+            linearizable(),
+            errs.iter().map(|v| (v.kind, v.watch_id)).collect(),
+            &[WatchEnd::DriverDeadline],
+        );
+        assert_eq!(report.verdict(), RunVerdict::Violation);
+    }
+
+    // R6 findings 8 & 9 (decode unit tests): malformed object payload produces
+    // ProtocolViolation (never silently dropped); unrelated ConfigMap outside
+    // the label selector produces SelectorMismatch BEFORE name-prefix filtering;
+    // extra unexpected ConfigMap data keys produce ProtocolViolation.
+    #[test]
+    fn r6_p0_8_and_9_decode_reports_malformed_object_and_selector_mismatch() {
+        let shared = test_shared_state();
+        // 1. Corrupt object bytes inside a framed watch event -> ProtocolViolation.
+        let bad_raw = rk_client_api::RawObject::new(
+            ContentFormat::Json,
+            bytes::Bytes::from_static(b"{not valid json"),
+        );
+        match decode_data_watch_event(
+            WatchEventKind::Added,
+            &bad_raw,
+            "default",
+            "p-",
+            "r-x",
+            10,
+            &shared,
+            false,
+        ) {
+            DecodedWatchEvent::ProtocolIssue(issue) => {
+                assert_eq!(issue.kind, WatchViolationKind::ProtocolViolation);
+            }
+            _ => panic!("corrupt object payload must produce ProtocolViolation"),
+        }
+
+        // 2. Unrelated ConfigMap (different name AND missing run label) -> SelectorMismatch!
+        let mut unrelated = build_configmap(
+            "default",
+            "kube-root-ca.crt",
+            "v",
+            "r-other",
+            "a-other",
+            None,
+            Some(5),
+        );
+        unrelated.metadata.labels = None;
+        let body = encode_kube_message(&unrelated, ContentFormat::Json).expect("encode");
+        let raw = rk_client_api::RawObject::new(body.format, body.bytes);
+        match decode_data_watch_event(
+            WatchEventKind::Added,
+            &raw,
+            "default",
+            "p-",
+            "r-x",
+            10,
+            &shared,
+            false,
+        ) {
+            DecodedWatchEvent::ProtocolIssue(issue) => {
+                assert_eq!(issue.kind, WatchViolationKind::SelectorMismatch);
+                assert_eq!(issue.key.as_deref(), Some("kube-root-ca.crt"));
+            }
+            _ => panic!("object outside label selector must produce SelectorMismatch"),
+        }
+
+        // 3. Unexpected extra payload field in ConfigMap.data -> ProtocolViolation.
+        let mut tampered = build_configmap("default", "p-k0", "v", "r-x", "a-test", None, Some(6));
+        tampered
+            .data
+            .as_mut()
+            .expect("data")
+            .insert("extra".to_owned(), "bad".to_owned());
+        let body = encode_kube_message(&tampered, ContentFormat::Json).expect("encode");
+        let raw = rk_client_api::RawObject::new(body.format, body.bytes);
+        match decode_data_watch_event(
+            WatchEventKind::Modified,
+            &raw,
+            "default",
+            "p-",
+            "r-x",
+            10,
+            &shared,
+            false,
+        ) {
+            DecodedWatchEvent::ProtocolIssue(issue) => {
+                assert_eq!(issue.kind, WatchViolationKind::ProtocolViolation);
+            }
+            _ => panic!("tampered ConfigMap payload must produce ProtocolViolation"),
+        }
+
+        // 4. Nearest valid object (right namespace, right run label, only data.v) -> Event with UID.
+        let mut valid = build_configmap("default", "p-k0", "v", "r-x", "a-test", None, Some(7));
+        valid.metadata.uid = "uid-123".to_owned();
+        let body = encode_kube_message(&valid, ContentFormat::Json).expect("encode");
+        let raw = rk_client_api::RawObject::new(body.format, body.bytes);
+        match decode_data_watch_event(
+            WatchEventKind::Added,
+            &raw,
+            "default",
+            "p-",
+            "r-x",
+            10,
+            &shared,
+            false,
+        ) {
+            DecodedWatchEvent::Event(ev) => {
+                assert_eq!(ev.uid.as_deref(), Some("uid-123"));
+                assert_eq!(ev.value.as_deref(), Some("v"));
+            }
+            _ => panic!("valid scoped object must decode cleanly"),
+        }
     }
 }

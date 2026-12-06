@@ -419,25 +419,62 @@ struct Frame<S> {
     alt_states: Vec<S>,
 }
 
+/// One operation and the resulting model state along an accepted linearization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WitnessStep<S> {
+    /// Operation ID linearized at this step.
+    pub op_id: usize,
+    /// Model state immediately after applying `op_id`.
+    pub state_after: S,
+}
+
 /// Checks whether a concurrent history `ops` is linearizable with respect to `model`.
 pub fn check_operations<M: Model>(
     model: &M,
     ops: &[Operation<M::Input, M::Output>],
     config: &CheckConfig,
 ) -> CheckResult<M::Input, M::Output> {
+    check_operations_with_witness(model, ops, config).0
+}
+
+/// Return type of [`check_operations_with_witness`]: the Porcupine verdict plus
+/// the optional single-partition witness trace.
+pub type CheckWithWitness<M> = (
+    CheckResult<<M as Model>::Input, <M as Model>::Output>,
+    Option<Vec<WitnessStep<<M as Model>::State>>>,
+);
+
+/// Like [`check_operations`], and when the history is linearizable in a single
+/// partition (as [`crate::kv_model::KvModel`] always uses) also returns the
+/// exact sequence of `(op_id, state_after)` steps from the accepted witness.
+///
+/// The witness trace is reconstructed directly from the WGL DFS stack without
+/// adding any path-dependent data to [`Model::State`], preserving exact
+/// `(BitSet, State)` memoization.
+#[allow(clippy::too_many_lines)]
+pub fn check_operations_with_witness<M: Model>(
+    model: &M,
+    ops: &[Operation<M::Input, M::Output>],
+    config: &CheckConfig,
+) -> CheckWithWitness<M> {
     let deadline = config.timeout.map(|d| Instant::now() + d);
     if let Some(dl) = deadline {
         if Instant::now() >= dl {
-            return CheckResult::Unknown {
-                reason: UnknownReason::Timeout,
-                steps: 0,
-                cache_hits: 0,
-            };
+            return (
+                CheckResult::Unknown {
+                    reason: UnknownReason::Timeout,
+                    steps: 0,
+                    cache_hits: 0,
+                },
+                None,
+            );
         }
     }
 
     let partitions = model.partition(ops);
+    let single_partition = partitions.len() <= 1;
     let mut part_witnesses: Vec<Vec<usize>> = Vec::with_capacity(partitions.len());
+    let mut single_witness_steps: Option<Vec<WitnessStep<M::State>>> = None;
     let mut total_steps = 0usize;
     let mut total_cache_hits = 0usize;
 
@@ -451,24 +488,31 @@ pub fn check_operations<M: Model>(
     {
         let initial = model.init();
         if let Some(why) = model.final_state_rejection(&initial) {
-            return CheckResult::Illegal(Box::new(Counterexample {
-                partition_index: 0,
-                max_linearized_prefix: Vec::new(),
-                blocking_ops: Vec::new(),
-                summary: format!(
-                    "empty history: the initial state leaves an obligation unmet: {why}"
-                ),
-                steps: 0,
-                cache_hits: 0,
-            }));
+            return (
+                CheckResult::Illegal(Box::new(Counterexample {
+                    partition_index: 0,
+                    max_linearized_prefix: Vec::new(),
+                    blocking_ops: Vec::new(),
+                    summary: format!(
+                        "empty history: the initial state leaves an obligation unmet: {why}"
+                    ),
+                    steps: 0,
+                    cache_hits: 0,
+                })),
+                None,
+            );
         }
         if let Some(reason) = model.inconclusive_reason(&initial) {
-            return CheckResult::Unknown {
-                reason,
-                steps: 0,
-                cache_hits: 0,
-            };
+            return (
+                CheckResult::Unknown {
+                    reason,
+                    steps: 0,
+                    cache_hits: 0,
+                },
+                None,
+            );
         }
+        single_witness_steps = Some(Vec::new());
     }
 
     for (part_idx, indices) in partitions.into_iter().enumerate() {
@@ -487,6 +531,7 @@ pub fn check_operations<M: Model>(
         match check_partition(model, &part_ops, part_idx, &sub_cfg, deadline) {
             PartitionOutcome::Linearizable {
                 local_order,
+                witness_steps,
                 steps,
                 cache_hits,
             } => {
@@ -495,22 +540,28 @@ pub fn check_operations<M: Model>(
                 let global_order: Vec<usize> =
                     local_order.into_iter().map(|l| valid_indices[l]).collect();
                 part_witnesses.push(global_order);
+                if single_partition {
+                    single_witness_steps = Some(witness_steps);
+                }
             }
             PartitionOutcome::Illegal(mut ce) => {
                 ce.steps = ce.steps.saturating_add(total_steps);
                 ce.cache_hits = ce.cache_hits.saturating_add(total_cache_hits);
-                return CheckResult::Illegal(ce);
+                return (CheckResult::Illegal(ce), None);
             }
             PartitionOutcome::Unknown {
                 reason,
                 steps,
                 cache_hits,
             } => {
-                return CheckResult::Unknown {
-                    reason,
-                    steps: total_steps.saturating_add(steps),
-                    cache_hits: total_cache_hits.saturating_add(cache_hits),
-                };
+                return (
+                    CheckResult::Unknown {
+                        reason,
+                        steps: total_steps.saturating_add(steps),
+                        cache_hits: total_cache_hits.saturating_add(cache_hits),
+                    },
+                    None,
+                );
             }
         }
     }
@@ -519,19 +570,25 @@ pub fn check_operations<M: Model>(
 
     if let Some(dl) = deadline {
         if Instant::now() >= dl {
-            return CheckResult::Unknown {
-                reason: UnknownReason::Timeout,
-                steps: total_steps,
-                cache_hits: total_cache_hits,
-            };
+            return (
+                CheckResult::Unknown {
+                    reason: UnknownReason::Timeout,
+                    steps: total_steps,
+                    cache_hits: total_cache_hits,
+                },
+                None,
+            );
         }
     }
 
-    CheckResult::Linearizable {
-        linearization: combined_linearization,
-        steps: total_steps,
-        cache_hits: total_cache_hits,
-    }
+    (
+        CheckResult::Linearizable {
+            linearization: combined_linearization,
+            steps: total_steps,
+            cache_hits: total_cache_hits,
+        },
+        single_witness_steps,
+    )
 }
 
 /// Merges per-partition global-index linearizations into a single total order
@@ -561,9 +618,10 @@ fn merge_partition_witnesses<I, O>(
     tagged.into_iter().map(|(_, _, _, id)| id).collect()
 }
 
-enum PartitionOutcome<I, O> {
+enum PartitionOutcome<S, I, O> {
     Linearizable {
         local_order: Vec<usize>,
+        witness_steps: Vec<WitnessStep<S>>,
         steps: usize,
         cache_hits: usize,
     },
@@ -575,14 +633,14 @@ enum PartitionOutcome<I, O> {
     },
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn check_partition<M: Model>(
     model: &M,
     ops: &[&Operation<M::Input, M::Output>],
     partition_index: usize,
     config: &CheckConfig,
     deadline: Option<Instant>,
-) -> PartitionOutcome<M::Input, M::Output> {
+) -> PartitionOutcome<M::State, M::Input, M::Output> {
     if let Some(dl) = deadline {
         if Instant::now() >= dl {
             return PartitionOutcome::Unknown {
@@ -652,8 +710,18 @@ fn check_partition<M: Model>(
                 // Keep searching for a strictly verified linearization before
                 // falling back to `Unknown`.
             } else {
+                let mut witness_steps = Vec::with_capacity(path_ids.len());
+                for (i, &op_id) in path_ids.iter().enumerate() {
+                    let state_after = if let Some(next_frame) = stack.get(i + 1) {
+                        next_frame.saved_state.clone()
+                    } else {
+                        state.clone()
+                    };
+                    witness_steps.push(WitnessStep { op_id, state_after });
+                }
                 return PartitionOutcome::Linearizable {
                     local_order: path_local,
+                    witness_steps,
                     steps,
                     cache_hits,
                 };

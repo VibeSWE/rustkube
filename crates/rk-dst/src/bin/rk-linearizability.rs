@@ -71,8 +71,8 @@ EXIT CODES:
   1   Violation proved: non-linearizable history or watch violation (counterexample printed)
   2   Checker budget/timeout exhausted, cleanup failed or could not confirm a clean
       server, or CLI/transport error
-  3   Inconclusive: nothing was proved wrong, but a watch stream's coverage was lost
-      solely to a driver deadline (see --watch-drain-timeout-secs)
+  3   Inconclusive: nothing was proved wrong, but watch coverage was lost to a
+      driver deadline or compacted history (410 ResourceExpired)
 ";
 
 struct CliArgs {
@@ -360,7 +360,7 @@ fn main() {
         Err(violations) => {
             let proved = report.proved_watch_violations().len();
             eprintln!(
-                "watch_validator: {} ({} violation(s), {} of them coverage lost to a driver deadline):",
+                "watch_validator: {} ({} violation(s), {} inconclusive):",
                 if proved == 0 {
                     "INCONCLUSIVE"
                 } else {
@@ -375,10 +375,17 @@ fn main() {
         }
     }
     for run in &report.watch_runs {
-        println!(
-            "watch#{}: segments={} end={:?}",
-            run.watch_id, run.segments, run.end
-        );
+        if let Some(detail) = &run.detail {
+            println!(
+                "watch#{}: segments={} end={:?} ({detail})",
+                run.watch_id, run.segments, run.end
+            );
+        } else {
+            println!(
+                "watch#{}: segments={} end={:?}",
+                run.watch_id, run.segments, run.end
+            );
+        }
     }
 
     if let Some(cleanup_err) = &report.cleanup_error {
@@ -390,7 +397,7 @@ fn main() {
 
     let exit_code = compute_exit_code(
         report.verdict(),
-        matches!(report.porcupine, CheckResult::Unknown { .. }),
+        report.checker_budget_exhausted(),
         report.cleanup_error.is_some() || report.cleanup_unconfirmed.is_some(),
     );
     if exit_code != 0 {

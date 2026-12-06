@@ -45,16 +45,20 @@ pub use assertions::{AssertKind, AssertionRegistry};
 pub use clock::{SimClock, TICK_NS};
 pub use faults::{Fault, FaultPlan, FaultPoint};
 pub use k8s_driver::{
-    DriverConfig, DriverError, DriverErrorKind, LinearizabilityRunReport, OpCounts, TargetConfig,
+    CleanupUnconfirmed, DriverConfig, DriverError, DriverErrorKind, LinearizabilityRunReport,
+    OpCounts, TargetConfig, UnownedObject, UnresolvedCreate, WatchEnd, WatchRunInfo,
     WireFormatCounts, WireMode, run_http_linearizability,
 };
-pub use kv_model::{GetRvMode, KvInput, KvModel, KvOutput, KvState, ListRvMode, LiveEntry};
+pub use kv_model::{
+    GetRvMode, KvInput, KvModel, KvOutput, KvState, KvWitness, ListRvMode, LiveEntry, WitnessCommit,
+};
 pub use oracle::{
     ApiHandler, ApiRequest, ApiResponse, GoldenTranscript, K8sModelOracle, LeaseModel,
     SelectorWatchFilter, StoreBackedApi,
 };
 pub use porcupine::{
-    CheckConfig, CheckResult, Counterexample, Model, Operation, UnknownReason, check_operations,
+    CheckConfig, CheckResult, Counterexample, Model, Operation, UnknownReason, WitnessStep,
+    check_operations, check_operations_with_witness,
 };
 pub use rng::DstRng;
 pub use runner::{DstConfig, DstCtx, Sweep, SweepReport, run_seeded};
@@ -65,6 +69,7 @@ pub use sim_store::{SimKvStore, SimWatch};
 pub use sim_wal::{SimWalDevice, WalConfig, WalError, crc32c};
 pub use trace::Trace;
 pub use watch_validator::{
-    RecordedWatchEvent, WatchEventKind, WatchReport, WatchStreamRecord, WatchValidator,
-    WatchValidatorConfig, WatchViolation, WatchViolationKind,
+    RecordedWatchEvent, WatchEventKind, WatchProtocolIssue, WatchReport, WatchStreamRecord,
+    WatchTermination, WatchValidationContext, WatchValidator, WatchValidatorConfig, WatchViolation,
+    WatchViolationKind,
 };

@@ -25,7 +25,7 @@
     clippy::print_stderr
 )]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::net::{SocketAddr, TcpListener};
@@ -46,8 +46,8 @@ use rk_client_api::{
 };
 use rk_client_remote::{WirePreference, decode_kube_message, encode_kube_message};
 use rk_dst::k8s_driver::{
-    DriverConfig, DriverError, DriverErrorKind, RunVerdict, TargetConfig, WatchEnd, WireMode,
-    run_http_linearizability,
+    CleanupUnconfirmed, DriverConfig, DriverError, DriverErrorKind, RunVerdict, TargetConfig,
+    UnownedObject, UnresolvedCreate, WatchEnd, WireMode, run_http_linearizability,
 };
 use rk_dst::kv_model::{
     DEFAULT_DELETE_RETRY_BUDGET, GetRvMode, KvInput, KvModel, KvOutput, LiveEntry,
@@ -167,6 +167,12 @@ struct FaultInjectingStore<S> {
     /// Counts ONLY actual `TxnOutcome::Committed` outcomes converted to
     /// `StoreError::UncertainWrite` during worker traffic (P2-2).
     worker_committed_then_error: AtomicUsize,
+    /// Exact `rk-lincheck-create` nonces of Create requests hit by an injected
+    /// write fault (`WriteNotCommitted` or `CommittedThenError`) (R6 finding 11).
+    injected_create_nonces: Mutex<BTreeSet<String>>,
+    /// Exact `rk-lincheck-create` nonces of Create requests that actually
+    /// committed before being converted to `UncertainWrite` (R6 findings 1 & 11).
+    committed_then_error_create_nonces: Mutex<BTreeSet<String>>,
 }
 
 impl<S> FaultInjectingStore<S> {
@@ -176,6 +182,8 @@ impl<S> FaultInjectingStore<S> {
             state: Mutex::new((rng, plan, trace)),
             drain_seen: AtomicBool::new(false),
             worker_committed_then_error: AtomicUsize::new(0),
+            injected_create_nonces: Mutex::new(BTreeSet::new()),
+            committed_then_error_create_nonces: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -199,6 +207,32 @@ impl<S> FaultInjectingStore<S> {
     fn worker_committed_then_error_count(&self) -> usize {
         self.worker_committed_then_error.load(Ordering::SeqCst)
     }
+
+    fn injected_create_nonces(&self) -> BTreeSet<String> {
+        self.injected_create_nonces.lock().unwrap().clone()
+    }
+
+    fn committed_then_error_create_nonces(&self) -> BTreeSet<String> {
+        self.committed_then_error_create_nonces
+            .lock()
+            .unwrap()
+            .clone()
+    }
+}
+
+fn extract_create_nonce(req: &TxnRequest) -> Option<String> {
+    if !matches!(req.expect, ExpectRev::Absent) {
+        return None;
+    }
+    let WriteOp::Put { value, .. } = &req.op else {
+        return None;
+    };
+    let (cm, _) = decode_stored_cm(value);
+    cm.metadata
+        .annotations
+        .as_ref()?
+        .get("rk-lincheck-create")
+        .cloned()
 }
 
 impl<S: KvStore> KvStore for FaultInjectingStore<S> {
@@ -281,6 +315,11 @@ impl<S: KvStore> KvStore for FaultInjectingStore<S> {
         }
         let is_sentinel = req.key.ends_with(b"seed") || is_drain;
         let in_worker_traffic = !self.drain_seen.load(Ordering::SeqCst);
+        let create_nonce = if is_configmap && !is_sentinel && in_worker_traffic {
+            extract_create_nonce(&req)
+        } else {
+            None
+        };
         let fault = if is_configmap && !is_sentinel && in_worker_traffic {
             self.take_fault(FaultPoint::Write, Some(&req.key))
         } else {
@@ -289,6 +328,9 @@ impl<S: KvStore> KvStore for FaultInjectingStore<S> {
         async move {
             match fault {
                 Some(Fault::WriteNotCommitted) => {
+                    if let Some(nonce) = create_nonce {
+                        self.injected_create_nonces.lock().unwrap().insert(nonce);
+                    }
                     Err(StoreError::Transient("injected write_not_committed"))
                 }
                 Some(Fault::CommittedThenError) => {
@@ -299,6 +341,16 @@ impl<S: KvStore> KvStore for FaultInjectingStore<S> {
                         self.worker_committed_then_error
                             .fetch_add(1, Ordering::SeqCst);
                         self.state.lock().unwrap().2.count("committed_then_error");
+                        if let Some(nonce) = create_nonce {
+                            self.injected_create_nonces
+                                .lock()
+                                .unwrap()
+                                .insert(nonce.clone());
+                            self.committed_then_error_create_nonces
+                                .lock()
+                                .unwrap()
+                                .insert(nonce);
+                        }
                         Err(StoreError::UncertainWrite)
                     } else {
                         Ok(out)
@@ -401,11 +453,76 @@ fn injected_fault_in(error_text: &str) -> Option<&'static str> {
         .find(|marker| error_text.contains(marker))
 }
 
+/// Decides whether a [`CleanupUnconfirmed`] report is completely explained by
+/// injected faults on the exact failing Create requests (R6 finding 11).
+///
+/// **Acceptance condition:**
+/// - Every [`UnresolvedCreate`] carries its own exact `create_nonce` (never
+///   deduplicated by object name), AND that exact nonce must have been hit by
+///   an injected write fault recorded by [`FaultInjectingStore`] (and when
+///   `ops` is supplied, its recorded `op_id` must match a `Create` with
+///   `Unknown`).
+/// - Every [`UnownedObject`] must carry this attempt's marker AND a
+///   `create_nonce` that suffered `CommittedThenError` (which committed in the
+///   store without returning an HTTP Create response, so Finding 1 forbids
+///   deleting it).
+fn classify_cleanup_unconfirmed(
+    unconfirmed: &CleanupUnconfirmed,
+    injected_create_nonces: &BTreeSet<String>,
+    committed_then_error_create_nonces: &BTreeSet<String>,
+    ops: Option<&[Operation<KvInput, KvOutput>]>,
+) -> Result<(), String> {
+    for u in &unconfirmed.unresolved_creates {
+        if !injected_create_nonces.contains(&u.create_nonce) {
+            return Err(format!(
+                "unresolved create {:?} (nonce={}, op_id={:?}, detail={:?}) was not hit by an injected write fault",
+                u.key, u.create_nonce, u.op_id, u.detail
+            ));
+        }
+        if let (Some(ops), Some(op_id)) = (ops, u.op_id) {
+            let Some(op) = ops.iter().find(|o| o.id == op_id) else {
+                return Err(format!(
+                    "unresolved create {:?} (nonce={}) references missing op_id={op_id}",
+                    u.key, u.create_nonce
+                ));
+            };
+            let matches_op = matches!(&op.input, KvInput::Create { key, .. } if key == &u.key)
+                && matches!(&op.output, KvOutput::Unknown { .. });
+            if !matches_op {
+                return Err(format!(
+                    "unresolved create {:?} (nonce={}) does not match recorded op {op:?}",
+                    u.key, u.create_nonce
+                ));
+            }
+        }
+    }
+    for obj in &unconfirmed.unowned_objects {
+        let Some(nonce) = obj.create_nonce.as_deref() else {
+            return Err(format!(
+                "unowned object {:?} (uid={}) has no create_nonce and cannot be attributed to CommittedThenError",
+                obj.name, obj.uid
+            ));
+        };
+        if !obj.carries_attempt_marker || !committed_then_error_create_nonces.contains(nonce) {
+            return Err(format!(
+                "unowned object {:?} (uid={}, nonce={nonce}) was not produced by an injected CommittedThenError Create",
+                obj.name, obj.uid
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Decides whether a driver failure may be retried by the fault-injection
 /// test: `Ok(class)` iff the step that failed is one an injected fault can
-/// break AND the error of that very step names the injected fault. Faults
-/// that fired elsewhere in the attempt explain nothing.
-fn classify_driver_failure(e: &DriverError) -> Result<String, String> {
+/// break, the error of that very step names the injected fault, AND any
+/// `cleanup_error` or `cleanup_unconfirmed` carried by the error is also
+/// explained per-request by injected faults (R6 finding 11).
+fn classify_driver_failure(
+    e: &DriverError,
+    injected_create_nonces: &BTreeSet<String>,
+    committed_then_error_create_nonces: &BTreeSet<String>,
+) -> Result<String, String> {
     let injectable_step = matches!(
         e.kind,
         DriverErrorKind::PreflightRead
@@ -430,6 +547,14 @@ fn classify_driver_failure(e: &DriverError) -> Result<String, String> {
     if let Some(cleanup_err) = &e.cleanup_error {
         classify_cleanup_failure(cleanup_err)?;
     }
+    if let Some(unconfirmed) = &e.cleanup_unconfirmed {
+        classify_cleanup_unconfirmed(
+            unconfirmed,
+            injected_create_nonces,
+            committed_then_error_create_nonces,
+            None,
+        )?;
+    }
     Ok(format!("{marker} broke driver step {:?}", e.kind))
 }
 
@@ -444,15 +569,6 @@ fn classify_cleanup_failure(cleanup_err: &str) -> Result<String, String> {
         }
     }
     Ok("injected fault broke cleanup (verdict passed)".to_owned())
-}
-
-/// `true` iff some `Create` of `key` ended in an ambiguous outcome whose own
-/// error names an injected fault.
-fn unresolved_create_is_injected(ops: &[Operation<KvInput, KvOutput>], key: &str) -> bool {
-    ops.iter().any(|op| {
-        matches!(&op.input, KvInput::Create { key: k, .. } if k == key)
-            && matches!(&op.output, KvOutput::Unknown { detail } if injected_fault_in(detail).is_some())
-    })
 }
 
 #[test]
@@ -498,15 +614,16 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
             let transient_reads = faulty.trace_count("transient_read");
             let total_faults =
                 transient_reads + faulty.trace_count("write_not_committed") + committed_then_err;
+            let injected_create_nonces = faulty.injected_create_nonces();
+            let committed_create_nonces = faulty.committed_then_error_create_nonces();
             server.shutdown().await;
 
-            let leftover = faulty
+            let leftover_entries = faulty
                 .inner
                 .list_page(b"/registry/configmaps/default/", None, 1000, None)
                 .await
                 .unwrap()
-                .entries
-                .len();
+                .entries;
             let retry_class = match res {
                 Ok(r) => {
                     // EVERY completed attempt is a checker verdict on a
@@ -522,19 +639,17 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                         "attempt {attempt}: watch validation failed under DST faults: {:?}",
                         r.watch_validation
                     );
-                    // Cleanup never leaves or reports an object it cannot
-                    // account for, and a create it could not resolve is one
-                    // whose own request was hit by an injected fault.
+                    // Cleanup must account for every unresolved create and
+                    // every unowned object by exact injected create_nonce
+                    // (R6 findings 1 & 11).
                     if let Some(unconfirmed) = &r.cleanup_unconfirmed {
-                        assert!(
-                            unconfirmed.unowned_objects.is_empty(),
-                            "attempt {attempt}: cleanup found objects it cannot account for: {unconfirmed}"
-                        );
-                        for key in &unconfirmed.unresolved_creates {
-                            assert!(
-                                unresolved_create_is_injected(&r.operations, key),
-                                "attempt {attempt}: create of {key:?} is unresolved although no fault was injected into it"
-                            );
+                        if let Err(why) = classify_cleanup_unconfirmed(
+                            unconfirmed,
+                            &injected_create_nonces,
+                            &committed_create_nonces,
+                            Some(&r.operations),
+                        ) {
+                            panic!("attempt {attempt}: {why}");
                         }
                     }
                     if let Some(cleanup_err) = &r.cleanup_error {
@@ -545,9 +660,29 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                             Err(why) => panic!("attempt {attempt}: {why}"),
                         }
                     } else {
+                        // Every surviving object in the store must be an
+                        // accounted-for unowned object from a CommittedThenError
+                        // Create (which Finding 1 forbids deleting).
+                        let expected_unowned: BTreeSet<(String, String)> = r
+                            .cleanup_unconfirmed
+                            .as_ref()
+                            .map(|u| {
+                                u.unowned_objects
+                                    .iter()
+                                    .map(|o| (o.name.clone(), o.uid.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let actual_leftover: BTreeSet<(String, String)> = leftover_entries
+                            .iter()
+                            .map(|e| {
+                                let (cm, _) = decode_stored_cm(&e.value);
+                                (cm.metadata.name, cm.metadata.uid)
+                            })
+                            .collect();
                         assert_eq!(
-                            leftover, 0,
-                            "attempt {attempt}: cleanup reported success but left objects behind"
+                            actual_leftover, expected_unowned,
+                            "attempt {attempt}: leftover stored objects differ from accounted unowned objects"
                         );
                         if committed_then_err > 0 {
                             accepted = Some((r, committed_then_err, total_faults, attempt));
@@ -556,7 +691,11 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                         "passed without firing committed_then_error".to_owned()
                     }
                 }
-                Err(e) => match classify_driver_failure(&e) {
+                Err(e) => match classify_driver_failure(
+                    &e,
+                    &injected_create_nonces,
+                    &committed_create_nonces,
+                ) {
                     Ok(class) => class,
                     Err(why) => panic!("attempt {attempt}: {why}"),
                 },
@@ -765,6 +904,7 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                         rv: entry.mod_rev.get(),
                         initial_events_end: false,
                         recv_ns: 0,
+                        ..Default::default()
                     },
                     WatchEvent::Modified { entry, .. } => RecordedWatchEvent {
                         kind: WatchEventKind::Modified,
@@ -777,6 +917,7 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                         rv: entry.mod_rev.get(),
                         initial_events_end: false,
                         recv_ns: 0,
+                        ..Default::default()
                     },
                     WatchEvent::Deleted { prev, rev } => RecordedWatchEvent {
                         kind: WatchEventKind::Deleted,
@@ -789,6 +930,7 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                         rv: rev.get(),
                         initial_events_end: false,
                         recv_ns: 0,
+                        ..Default::default()
                     },
                     WatchEvent::Bookmark {
                         rev,
@@ -800,6 +942,7 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                         rv: rev.get(),
                         initial_events_end,
                         recv_ns: 0,
+                        ..Default::default()
                     },
                 };
                 events.push(rec);
@@ -816,6 +959,7 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                 events,
                 completed_cleanly: true,
                 required_fence_rv: None,
+                ..Default::default()
             };
             let final_rv = store.current_revision().get();
             let final_live: BTreeMap<String, LiveEntry> = store
@@ -2377,7 +2521,7 @@ fn r3_p1_1_same_nonce_seed_collision_does_not_delete_winner_seed() {
                 Some(unconfirmed) => {
                     assert!(ambiguous, "case {case}: {err}");
                     assert_eq!(unconfirmed.unresolved_creates.len(), 1, "{unconfirmed}");
-                    assert!(unconfirmed.unresolved_creates[0].ends_with("seed"));
+                    assert!(unconfirmed.unresolved_creates[0].key.ends_with("seed"));
                     assert_eq!(unconfirmed.unowned_objects.len(), 1, "{unconfirmed}");
                     let unowned = &unconfirmed.unowned_objects[0];
                     assert_eq!(unowned.uid, "winner-uid-9999");
@@ -3453,6 +3597,12 @@ struct R5Watch<W> {
     withhold_drain_event: bool,
     /// Drop the first ADDED event of a worker key on this stream.
     drop_one_worker_added: bool,
+    /// R6 finding 7: drop the first DELETED event of a worker key on this stream.
+    drop_one_worker_delete: bool,
+    /// R6 finding 1: drop ADDED and DELETED events of `k0` whose UID is NOT
+    /// `FOREIGN_UID` (simulating a buggy cacher dropping the original object's
+    /// events while delivering the copied replacement's ADDED).
+    drop_non_foreign_k0_events: bool,
 }
 
 impl<W: WatchCursor> WatchCursor for R5Watch<W> {
@@ -3469,15 +3619,42 @@ impl<W: WatchCursor> WatchCursor for R5Watch<W> {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(ev)) => ev,
             };
-            if let WatchEvent::Added { entry } = &ev {
-                let is_drain = entry.key.ends_with(b"drain");
-                if self.withhold_drain_event && is_drain {
+            if self.drop_non_foreign_k0_events {
+                let drop_orig = match &ev {
+                    WatchEvent::Added { entry } if entry.key.ends_with(b"-k0") => {
+                        let (cm, _) = decode_stored_cm(&entry.value);
+                        cm.metadata.uid != FOREIGN_UID
+                    }
+                    WatchEvent::Deleted { prev, .. } if prev.key.ends_with(b"-k0") => {
+                        let (cm, _) = decode_stored_cm(&prev.value);
+                        cm.metadata.uid != FOREIGN_UID
+                    }
+                    _ => false,
+                };
+                if drop_orig {
                     continue;
                 }
-                if self.drop_one_worker_added && !is_drain && !entry.key.ends_with(b"seed") {
-                    self.drop_one_worker_added = false;
+            }
+            match &ev {
+                WatchEvent::Added { entry } => {
+                    let is_drain = entry.key.ends_with(b"drain");
+                    if self.withhold_drain_event && is_drain {
+                        continue;
+                    }
+                    if self.drop_one_worker_added && !is_drain && !entry.key.ends_with(b"seed") {
+                        self.drop_one_worker_added = false;
+                        continue;
+                    }
+                }
+                WatchEvent::Deleted { prev, .. }
+                    if self.drop_one_worker_delete
+                        && !prev.key.ends_with(b"drain")
+                        && !prev.key.ends_with(b"seed") =>
+                {
+                    self.drop_one_worker_delete = false;
                     continue;
                 }
+                _ => {}
             }
             return Poll::Ready(Ok(ev));
         }
@@ -3486,7 +3663,7 @@ impl<W: WatchCursor> WatchCursor for R5Watch<W> {
 
 type DeleteRoundTicket = tokio::sync::oneshot::Sender<()>;
 
-/// Programmable store for the R5 driver regressions.
+/// Programmable store for the R5/R6 driver regressions.
 struct R5Store {
     inner: MvccCacher,
     drain_seen: AtomicBool,
@@ -3497,6 +3674,8 @@ struct R5Store {
     withhold_drain_event: bool,
     /// Finding 6: every watch also drops its first worker-key ADDED event.
     drop_one_worker_added: bool,
+    /// R6 finding 7: every watch drops its first worker-key DELETED event.
+    drop_one_worker_delete: bool,
     /// Finding 8: fail the next read of a worker key with the injected-fault
     /// marker, once.
     inject_one_get_fault: AtomicBool,
@@ -3512,6 +3691,20 @@ struct R5Store {
     /// Finding 9: commit the held Create right after cleanup has deleted the
     /// seed (the last of the run's proven objects).
     commit_held_after_seed_delete: bool,
+    /// R6 P2: instant at which `commit_held()` committed the held Create.
+    late_commit_at: Mutex<Option<Instant>>,
+    /// R6 finding 1: commit the first `Create(k0)` (UID A), delete UID A,
+    /// recreate its exact manifest under `FOREIGN_UID` (UID B), drop A's watch
+    /// events, and return `UncertainWrite` to the Create caller.
+    replace_first_k0_create_with_foreign_copy: bool,
+    foreign_copy_at: Mutex<Option<(Vec<u8>, Revision)>>,
+    /// R6 finding 2: after the first post-drain List, strip `rk-lincheck-run`
+    /// from the seed ConfigMap to simulate another client removing the label.
+    strip_seed_label_after_final_list: bool,
+    seed_label_stripped: AtomicBool,
+    /// R6 finding 2 (survivor check): acknowledge post-drain DELETE of `seed`
+    /// without actually removing it from storage.
+    ignore_seed_cleanup_delete: bool,
 }
 
 impl R5Store {
@@ -3522,6 +3715,7 @@ impl R5Store {
             delete_rounds: Mutex::new(None),
             withhold_drain_event: false,
             drop_one_worker_added: false,
+            drop_one_worker_delete: false,
             inject_one_get_fault: AtomicBool::new(false),
             injected_get_faults: AtomicUsize::new(0),
             post_drain_list_error: None,
@@ -3529,13 +3723,21 @@ impl R5Store {
             held_create: Mutex::new(None),
             create_was_held: AtomicBool::new(false),
             commit_held_after_seed_delete: false,
+            late_commit_at: Mutex::new(None),
+            replace_first_k0_create_with_foreign_copy: false,
+            foreign_copy_at: Mutex::new(None),
+            strip_seed_label_after_final_list: false,
+            seed_label_stripped: AtomicBool::new(false),
+            ignore_seed_cleanup_delete: false,
         }
     }
 
     /// Commits the held Create now, as a request that reached the store late.
     async fn commit_held(&self) -> Option<TxnOutcome> {
         let held = self.held_create.lock().unwrap().take()?;
-        Some(self.inner.txn(held).await.expect("late commit"))
+        let out = self.inner.txn(held).await.expect("late commit");
+        *self.late_commit_at.lock().unwrap() = Some(Instant::now());
+        Some(out)
     }
 
     async fn stored(&self) -> Vec<KvEntry> {
@@ -3593,13 +3795,44 @@ impl KvStore for R5Store {
         } else {
             None
         };
+        let do_strip = self.strip_seed_label_after_final_list
+            && self.drain_seen.load(Ordering::SeqCst)
+            && prefix.starts_with(b"/registry/configmaps/")
+            && at.is_none()
+            && !self.seed_label_stripped.swap(true, Ordering::SeqCst);
         let p = prefix.to_vec();
         let a = start_after.map(<[u8]>::to_vec);
         async move {
             if let Some(reason) = fail {
                 return Err(StoreError::Transient(reason));
             }
-            self.inner.list_page(&p, a.as_deref(), limit, at).await
+            let page = self.inner.list_page(&p, a.as_deref(), limit, at).await?;
+            if do_strip {
+                for e in &page.entries {
+                    if e.key.ends_with(b"seed") {
+                        let (mut cm, fmt) = decode_stored_cm(&e.value);
+                        if let Some(labels) = cm.metadata.labels.as_mut() {
+                            labels.remove("rk-lincheck-run");
+                        }
+                        let encoded = encode_kube_message(&cm, fmt).unwrap();
+                        let _ = self
+                            .inner
+                            .txn(TxnRequest {
+                                key: e.key.clone(),
+                                expect: ExpectRev::Exact(e.mod_rev),
+                                op: WriteOp::Put {
+                                    value: encoded.bytes,
+                                    ttl_secs: None,
+                                    rv_offset: None,
+                                },
+                                return_flags: Default::default(),
+                            })
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            Ok(page)
         }
     }
     fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
@@ -3621,6 +3854,17 @@ impl KvStore for R5Store {
             && !post_drain
             && req.key.ends_with(b"-k0")
             && !self.create_was_held.swap(true, Ordering::SeqCst);
+        let replace_k0 = self.replace_first_k0_create_with_foreign_copy
+            && is_configmap
+            && is_create
+            && !post_drain
+            && req.key.ends_with(b"-k0")
+            && !self.create_was_held.swap(true, Ordering::SeqCst);
+        let ignore_seed_del = self.ignore_seed_cleanup_delete
+            && is_configmap
+            && is_delete
+            && post_drain
+            && req.key.ends_with(b"seed");
         let commit_held_after = self.commit_held_after_seed_delete
             && is_configmap
             && is_delete
@@ -3636,6 +3880,45 @@ impl KvStore for R5Store {
             if hold {
                 *self.held_create.lock().unwrap() = Some(req);
                 return Err(StoreError::UncertainWrite);
+            }
+            if replace_k0 {
+                let key = req.key.to_vec();
+                let template = match &req.op {
+                    WriteOp::Put { value, .. } => value.to_vec(),
+                    _ => panic!("Create must be Put"),
+                };
+                // 1. Commit original UID A.
+                let out = self.inner.txn(req).await?;
+                if matches!(out, TxnOutcome::Committed { .. }) {
+                    // 2. Foreign client deletes UID A and recreates the EXACT
+                    //    same manifest (including run label, attempt marker,
+                    //    and create nonce) under FOREIGN_UID (UID B).
+                    let _ = self
+                        .inner
+                        .txn(TxnRequest::delete(key.clone(), None))
+                        .await?;
+                    let (mut cm, fmt) = decode_stored_cm(&template);
+                    cm.metadata.uid = FOREIGN_UID.to_owned();
+                    let out_b = self
+                        .inner
+                        .txn(TxnRequest::create(key.clone(), encode_stored_cm(&cm, fmt)))
+                        .await?;
+                    let TxnOutcome::Committed { rev, .. } = out_b else {
+                        panic!("foreign copy create must commit: {out_b:?}");
+                    };
+                    *self.foreign_copy_at.lock().unwrap() = Some((key, rev));
+                    // 3. Original Create caller loses its HTTP response.
+                    return Err(StoreError::UncertainWrite);
+                }
+                return Ok(out);
+            }
+            if ignore_seed_del {
+                let (prev, rev) = self.inner.get(&req.key, None).await?;
+                return Ok(TxnOutcome::Committed {
+                    rev,
+                    prev,
+                    current: None,
+                });
             }
             let out = self.inner.txn(req).await?;
             if commit_held_after && matches!(out, TxnOutcome::Committed { .. }) {
@@ -3662,6 +3945,8 @@ impl KvStore for R5Store {
             inner: self.inner.subscribe(prefix, from_rev)?,
             withhold_drain_event: self.withhold_drain_event,
             drop_one_worker_added: self.drop_one_worker_added,
+            drop_one_worker_delete: self.drop_one_worker_delete,
+            drop_non_foreign_k0_events: self.replace_first_k0_create_with_foreign_copy,
         })
     }
     fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
@@ -3669,6 +3954,8 @@ impl KvStore for R5Store {
             inner: self.inner.watch_list(prefix)?,
             withhold_drain_event: self.withhold_drain_event,
             drop_one_worker_added: self.drop_one_worker_added,
+            drop_one_worker_delete: self.drop_one_worker_delete,
+            drop_non_foreign_k0_events: self.replace_first_k0_create_with_foreign_copy,
         })
     }
 }
@@ -3878,10 +4165,11 @@ fn r5_p1_6_quiet_watch_is_resumed_across_server_timeouts_and_stays_covered() {
         cfg.watches = 2;
         cfg.wire_mode = WireMode::Mixed;
         cfg.watch_timeout_seconds = 1;
-        cfg.quiet_before_drain = Duration::from_millis(2500);
-        // The deadline for delivering the sentinel is far shorter than the
-        // quiet period: it must not start before the sentinel exists.
-        cfg.watch_drain_timeout = Duration::from_millis(1500);
+        cfg.quiet_before_drain = Duration::from_secs(4);
+        // The deadline for delivering the sentinel is shorter than the quiet
+        // period (must not start before the sentinel exists) while leaving
+        // comfortable scheduling margin under CI load (R6 P2).
+        cfg.watch_drain_timeout = Duration::from_secs(3);
 
         let report = run_http_linearizability(&cfg).await.expect("driver");
         assert!(
@@ -4017,7 +4305,8 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
         assert_eq!(err.kind, DriverErrorKind::FinalRead);
         assert_eq!(injected_reads, 1, "the unrelated read fault must have fired");
         assert!(err.message.contains("backend unavailable"), "{err}");
-        let why = classify_driver_failure(&err)
+        let empty_nonces = BTreeSet::new();
+        let why = classify_driver_failure(&err, &empty_nonces, &empty_nonces)
             .expect_err("a failure nobody injected must not be retried");
         assert!(
             why.contains("no fault injected into it explains"),
@@ -4028,7 +4317,8 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
         let (err, injected_reads) = run("injected transient_read").await;
         assert_eq!(err.kind, DriverErrorKind::FinalRead);
         assert_eq!(injected_reads, 1);
-        let class = classify_driver_failure(&err).expect("an injected failure is retried");
+        let class = classify_driver_failure(&err, &empty_nonces, &empty_nonces)
+            .expect("an injected failure is retried");
         assert!(class.contains("injected transient_read"), "{class}");
 
         // A step no injected fault can break is never retried, whatever its
@@ -4039,7 +4329,7 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
             cleanup_error: None,
             cleanup_unconfirmed: None,
         };
-        assert!(classify_driver_failure(&rejected).is_err());
+        assert!(classify_driver_failure(&rejected, &empty_nonces, &empty_nonces).is_err());
         // Cleanup failures follow the same per-request rule, part by part.
         assert!(
             classify_cleanup_failure("cleanup list failed: unavailable: injected transient_read")
@@ -4059,15 +4349,18 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
         );
         let mut with_cleanup = err.clone();
         with_cleanup.cleanup_error = Some("delete \"k\" (uid=u) failed: forbidden".to_owned());
-        assert!(classify_driver_failure(&with_cleanup).is_err());
+        assert!(classify_driver_failure(&with_cleanup, &empty_nonces, &empty_nonces).is_err());
     });
 }
 
-// R5 finding 9: a Create whose response was lost may commit after the final
-// List and after cleanup has looked. Cleanup tracks it: a commit inside its
-// bounded wait is witnessed, proven and removed; one that has not happened by
-// then is reported as unresolved instead of being passed off as a clean
-// server.
+// R5 finding 9 + R6 finding 1 & P2: a Create whose response was lost may
+// commit after the final List. Under R6 finding 1, watch-witnessed nonces
+// NEVER enrol delete authority: cleanup witnesses a late commit promptly
+// (stopping its bounded wait as soon as the watch delivers it, measured from
+// the late commit rather than total run elapsed) and reports BOTH the
+// unresolved Create and the unowned late object in `cleanup_unconfirmed`
+// without deleting it; one that has not committed yet is reported as
+// unresolved.
 #[test]
 fn r5_p1_9_ambiguous_create_committing_late_is_tracked_through_cleanup() {
     rt().block_on(async {
@@ -4093,10 +4386,10 @@ fn r5_p1_9_ambiguous_create_committing_late_is_tracked_through_cleanup() {
                 Duration::from_millis(300)
             };
 
-            let started = Instant::now();
             let report = run_http_linearizability(&cfg)
                 .await
                 .unwrap_or_else(|e| panic!("commits_during_cleanup={commits_during_cleanup}: {e}"));
+            let done_at = Instant::now();
             assert!(
                 store.create_was_held.load(Ordering::SeqCst),
                 "the workload must issue a Create of k0"
@@ -4110,33 +4403,45 @@ fn r5_p1_9_ambiguous_create_committing_late_is_tracked_through_cleanup() {
             );
             assert_eq!(report.cleanup_error, None);
 
+            let unconfirmed = report
+                .cleanup_unconfirmed
+                .as_ref()
+                .expect("an ambiguous create must be reported in cleanup_unconfirmed");
+            assert_eq!(unconfirmed.unresolved_creates.len(), 1, "{unconfirmed}");
+            assert!(unconfirmed.unresolved_creates[0].key.ends_with("-k0"));
+            assert!(!unconfirmed.unresolved_creates[0].create_nonce.is_empty());
+            assert!(
+                !report.passed(),
+                "an unconfirmed cleanup is not a clean pass"
+            );
+
             if commits_during_cleanup {
-                // Witnessed on the watch cleanup opened, proven by its create
-                // nonce, deleted by UID; the wait ended as soon as it resolved.
-                assert_eq!(report.cleanup_unconfirmed, None);
-                assert!(report.passed());
+                // Witnessed on the watch cleanup opened, never deleted (R6
+                // finding 1), and reported in unowned_objects; the wait ended
+                // promptly after the late commit (R6 P2: measured from the
+                // late commit instant, not total run duration).
                 assert!(store.held_create.lock().unwrap().is_none());
+                let late_at = store
+                    .late_commit_at
+                    .lock()
+                    .unwrap()
+                    .expect("late commit timestamp must be recorded");
+                assert!(
+                    done_at.saturating_duration_since(late_at) < Duration::from_secs(5),
+                    "cleanup must stop waiting promptly once the late create is observed"
+                );
+                assert_eq!(unconfirmed.unowned_objects.len(), 1, "{unconfirmed}");
+                assert_eq!(
+                    unconfirmed.unowned_objects[0].create_nonce.as_deref(),
+                    Some(unconfirmed.unresolved_creates[0].create_nonce.as_str())
+                );
                 assert_eq!(
                     store.stored().await.len(),
-                    0,
-                    "the late object must be removed"
-                );
-                assert!(
-                    started.elapsed() < Duration::from_secs(8),
-                    "cleanup must stop waiting once the create is resolved"
+                    1,
+                    "watch-only late object must NOT be deleted (R6 finding 1)"
                 );
             } else {
-                let unconfirmed = report
-                    .cleanup_unconfirmed
-                    .as_ref()
-                    .expect("an unresolved create must be reported");
-                assert_eq!(unconfirmed.unresolved_creates.len(), 1, "{unconfirmed}");
-                assert!(unconfirmed.unresolved_creates[0].ends_with("-k0"));
                 assert!(unconfirmed.unowned_objects.is_empty(), "{unconfirmed}");
-                assert!(
-                    !report.passed(),
-                    "an unconfirmed cleanup is not a clean pass"
-                );
                 // Nothing is stored yet; the request then commits, exactly
                 // the leftover the report warned about.
                 assert_eq!(store.stored().await.len(), 0);
@@ -4152,4 +4457,903 @@ fn r5_p1_9_ambiguous_create_committing_late_is_tracked_through_cleanup() {
             server.shutdown().await;
         }
     });
+}
+
+// ============================================================================
+// 10. R6 Regression Tests (findings 1, 2, 6, 7, 8, 9, 11)
+// ============================================================================
+
+// R6 finding 1: if a buggy cacher drops the original ADDED for UID A of an
+// ambiguous Create while another client deletes A and recreates the EXACT same
+// manifest (same run label, attempt marker, and create nonce) under UID B,
+// seeing ADDED for UID B MUST NOT enrol UID B as proven or delete it.
+#[test]
+fn r6_p0_1_dropped_original_added_and_copied_replacement_never_enrols_foreign_uid() {
+    rt().block_on(async {
+        let store = Arc::new(R5Store {
+            replace_first_k0_create_with_foreign_copy: true,
+            ..R5Store::new()
+        });
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            server.local_addr()
+        )));
+        cfg.seed = 3;
+        cfg.workers = 2;
+        cfg.ops_per_worker = 20;
+        cfg.key_count = 1;
+        cfg.watches = 2;
+        cfg.cleanup = true;
+        cfg.ambiguous_create_wait = Duration::from_millis(200);
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        let (foreign_key, foreign_rev) = store
+            .foreign_copy_at
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("foreign replacement must have been injected");
+
+        // Foreign UID B MUST survive completely untouched at its creation RV!
+        let remaining = store.stored().await;
+        assert_eq!(
+            remaining.len(),
+            1,
+            "foreign replacement UID B must remain untouched, got {}",
+            remaining.len()
+        );
+        assert_eq!(remaining[0].key.as_ref(), foreign_key.as_slice());
+        assert_eq!(
+            remaining[0].mod_rev, foreign_rev,
+            "foreign replacement UID B must never be rewritten"
+        );
+        let (cm, _) = decode_stored_cm(&remaining[0].value);
+        assert_eq!(cm.metadata.uid, FOREIGN_UID);
+
+        assert_eq!(report.cleanup_error, None);
+        let unconfirmed = report
+            .cleanup_unconfirmed
+            .as_ref()
+            .expect("cleanup must report both unresolved create and unowned foreign object");
+        assert!(!unconfirmed.unresolved_creates.is_empty(), "{unconfirmed}");
+        assert!(
+            unconfirmed
+                .unowned_objects
+                .iter()
+                .any(|o| o.uid == FOREIGN_UID && o.carries_attempt_marker),
+            "{unconfirmed}"
+        );
+        assert!(!report.passed(), "unconfirmed cleanup must not pass");
+        server.shutdown().await;
+    });
+}
+
+// R6 finding 2: removing the run label from a proven ConfigMap after the final
+// observation must not let cleanup pass while that proven UID survives:
+// (a) healthy server: direct UID-guarded DELETE removes it and passes;
+// (b) buggy server acknowledging DELETE without removing it: direct name GET
+//     survivor verification catches it and populates `cleanup_error`.
+#[test]
+fn r6_p0_2_cleanup_deletes_proven_uid_even_after_run_label_is_removed() {
+    rt().block_on(async {
+        // (a) Healthy server: proven seed is deleted directly even without label.
+        let store = Arc::new(R5Store {
+            strip_seed_label_after_final_list: true,
+            ..R5Store::new()
+        });
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            server.local_addr()
+        )));
+        cfg.workers = 0;
+        cfg.ops_per_worker = 0;
+        cfg.watches = 0;
+        cfg.cleanup = true;
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(
+            store.seed_label_stripped.load(Ordering::SeqCst),
+            "label strip must have fired"
+        );
+        let remaining = store.stored().await;
+        assert!(
+            remaining.is_empty(),
+            "proven seed UID must be deleted even after its run label was removed; remaining={}",
+            remaining.len()
+        );
+        assert!(report.passed(), "{:?}", report.cleanup_error);
+        server.shutdown().await;
+
+        // (b) Buggy server ignores DELETE after acknowledging it while label
+        //     was also stripped: name-based GET catches the surviving proven UID.
+        let buggy_store = Arc::new(R5Store {
+            strip_seed_label_after_final_list: true,
+            ignore_seed_cleanup_delete: true,
+            ..R5Store::new()
+        });
+        let buggy_server = bind_apiserver(SharedStore(Arc::clone(&buggy_store))).await;
+        let mut buggy_cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            buggy_server.local_addr()
+        )));
+        buggy_cfg.workers = 0;
+        buggy_cfg.ops_per_worker = 0;
+        buggy_cfg.watches = 0;
+        buggy_cfg.cleanup = true;
+        let buggy_report = run_http_linearizability(&buggy_cfg).await.expect("driver");
+        assert!(
+            buggy_store.seed_label_stripped.load(Ordering::SeqCst),
+            "label strip must have fired"
+        );
+        let err = buggy_report
+            .cleanup_error
+            .as_deref()
+            .expect("surviving label-stripped proven UID must populate cleanup_error");
+        assert!(
+            err.contains("still present after its delete was acknowledged"),
+            "{err}"
+        );
+        assert!(!buggy_report.passed());
+        buggy_server.shutdown().await;
+    });
+}
+
+// R6 finding 7 (HTTP end-to-end): a missing DELETED event before a later
+// delivered event on a stream that subsequently hits `DriverDeadline` MUST be
+// classified as `RunVerdict::Violation` (not downgraded to `Inconclusive`).
+#[test]
+fn r6_p0_7_http_missing_delete_before_later_event_with_timeout_is_violation() {
+    rt().block_on(async {
+        let store = Arc::new(R5Store {
+            withhold_drain_event: true,
+            drop_one_worker_delete: true,
+            ..R5Store::new()
+        });
+        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
+            "http://{}",
+            server.local_addr()
+        )));
+        cfg.seed = 17;
+        cfg.workers = 1;
+        cfg.ops_per_worker = 45;
+        cfg.key_count = 2;
+        cfg.watches = 1;
+        cfg.watch_drain_timeout = Duration::from_millis(600);
+
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert_eq!(report.watch_runs[0].end, WatchEnd::DriverDeadline);
+        assert_eq!(
+            report.verdict(),
+            RunVerdict::Violation,
+            "missing DELETED before later delivered events + deadline must be Violation: porcupine={:?} watch={:?}",
+            report.porcupine,
+            report.watch_validation
+        );
+        server.shutdown().await;
+    });
+}
+
+/// Fault modes for the lightweight HTTP/1.1 watch proxy used to test wire-level
+/// watch behavior (Findings 6, 8, 9) against a real `rk-apiserver` without
+/// introducing extra `ApiPipeline<S>` monomorphizations.
+#[derive(Copy, Clone, Debug)]
+enum WatchProxyFault {
+    HoldWatchListInitial,
+    Http410OnResume,
+    InBandError410OnResume,
+    Http500OnResume,
+    MalformedWireFrame,
+    CorruptObjectPayload,
+    OutOfSelectorEvent,
+    WrongUidModified,
+}
+
+struct WatchFaultProxy {
+    addr: SocketAddr,
+    watch_requests: Arc<AtomicUsize>,
+    fault_injected: Arc<AtomicBool>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl WatchFaultProxy {
+    async fn start(upstream: SocketAddr, fault: WatchProxyFault) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind watch proxy");
+        let addr = listener.local_addr().unwrap();
+        let watch_requests = Arc::new(AtomicUsize::new(0));
+        let fault_injected = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let watch_requests_bg = Arc::clone(&watch_requests);
+        let fault_injected_bg = Arc::clone(&fault_injected);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break; };
+                        let reqs = Arc::clone(&watch_requests_bg);
+                        let inj = Arc::clone(&fault_injected_bg);
+                        tokio::spawn(async move {
+                            drop(Box::pin(handle_proxy_conn(stream, upstream, fault, reqs, inj)).await);
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            addr,
+            watch_requests,
+            fault_injected,
+            shutdown: Some(tx),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn watch_request_count(&self) -> usize {
+        self.watch_requests.load(Ordering::SeqCst)
+    }
+
+    fn was_fault_injected(&self) -> bool {
+        self.fault_injected.load(Ordering::SeqCst)
+    }
+
+    fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _sent = tx.send(());
+        }
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+fn force_connection_close(headers: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(headers);
+    let mut out = String::with_capacity(text.len() + 24);
+    for (idx, line) in text.split("\r\n").enumerate() {
+        if line.is_empty() {
+            break;
+        }
+        if idx > 0 && line.to_ascii_lowercase().starts_with("connection:") {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out.into_bytes()
+}
+
+fn parse_content_length(headers: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(headers);
+    for line in text.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    return n;
+                }
+            }
+        }
+    }
+    0
+}
+
+async fn write_chunk(stream: &mut tokio::net::TcpStream, data: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let hdr = format!("{:x}\r\n", data.len());
+    stream.write_all(hdr.as_bytes()).await?;
+    stream.write_all(data).await?;
+    stream.write_all(b"\r\n").await?;
+    stream.flush().await
+}
+
+async fn read_next_chunk(
+    up: &mut tokio::net::TcpStream,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt as _;
+    let mut tmp = [0u8; 4096];
+    let size_end = loop {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            break pos;
+        }
+        let n = up.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let size_str = String::from_utf8_lossy(&buf[..size_end]);
+    let size =
+        usize::from_str_radix(size_str.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+    buf.drain(..size_end + 2);
+    if size == 0 {
+        return Ok(None);
+    }
+    while buf.len() < size + 2 {
+        let n = up.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let payload = buf[..size].to_vec();
+    buf.drain(..size + 2);
+    Ok(Some(payload))
+}
+
+fn is_chunked_response(headers: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(headers);
+    text.split("\r\n").skip(1).any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    })
+}
+
+async fn write_frame(
+    stream: &mut tokio::net::TcpStream,
+    data: &[u8],
+    chunked: bool,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    if chunked {
+        write_chunk(stream, data).await
+    } else {
+        stream.write_all(data).await?;
+        stream.flush().await
+    }
+}
+
+async fn finish_body(stream: &mut tokio::net::TcpStream, chunked: bool) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    if chunked {
+        stream.write_all(b"0\r\n\r\n").await?;
+    }
+    stream.flush().await
+}
+
+async fn handle_proxy_conn(
+    mut client: tokio::net::TcpStream,
+    upstream: SocketAddr,
+    fault: WatchProxyFault,
+    watch_requests: Arc<AtomicUsize>,
+    fault_injected: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut req_buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = client.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        req_buf.extend_from_slice(&tmp[..n]);
+        if let Some(end) = find_header_end(&req_buf) {
+            break end;
+        }
+    };
+    let content_len = parse_content_length(&req_buf[..header_end]);
+    while req_buf.len() < header_end + content_len {
+        let n = client.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        req_buf.extend_from_slice(&tmp[..n]);
+    }
+    let first_line = String::from_utf8_lossy(&req_buf[..header_end])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    let is_watch = first_line.starts_with("GET ") && first_line.contains("watch=true");
+    if !is_watch {
+        let mut up = tokio::net::TcpStream::connect(upstream).await?;
+        up.write_all(&force_connection_close(&req_buf[..header_end]))
+            .await?;
+        up.write_all(&req_buf[header_end..]).await?;
+        up.flush().await?;
+        drop(tokio::io::copy(&mut up, &mut client).await);
+        return Ok(());
+    }
+
+    let req_idx = watch_requests.fetch_add(1, Ordering::SeqCst);
+    match fault {
+        WatchProxyFault::HoldWatchListInitial if first_line.contains("sendInitialEvents=true") => {
+            client
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            client.flush().await?;
+            // Hold stream open without sending initial-events-end until client closes.
+            let mut drain = [0u8; 64];
+            drop(tokio::time::timeout(Duration::from_secs(15), client.read(&mut drain)).await);
+            return Ok(());
+        }
+        WatchProxyFault::Http410OnResume if req_idx >= 1 => {
+            let body = br#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"too old resource version: 1 (2)","reason":"Expired","code":410}"#;
+            let resp = format!(
+                "HTTP/1.1 410 Gone\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            client.write_all(resp.as_bytes()).await?;
+            client.write_all(body).await?;
+            client.flush().await?;
+            return Ok(());
+        }
+        WatchProxyFault::InBandError410OnResume if req_idx >= 1 => {
+            client
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            write_chunk(
+                &mut client,
+                br#"{"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"too old resource version","reason":"Expired","code":410}}
+"#,
+            )
+            .await?;
+            client.write_all(b"0\r\n\r\n").await?;
+            client.flush().await?;
+            return Ok(());
+        }
+        WatchProxyFault::Http500OnResume if req_idx >= 1 => {
+            let body = br#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"simulated internal server error","reason":"InternalError","code":500}"#;
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            client.write_all(resp.as_bytes()).await?;
+            client.write_all(body).await?;
+            client.flush().await?;
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    // Forward watch request to upstream and optionally mutate its JSON lines.
+    let mut up = tokio::net::TcpStream::connect(upstream).await?;
+    up.write_all(&force_connection_close(&req_buf[..header_end]))
+        .await?;
+    up.flush().await?;
+
+    let mutate_this_stream = req_idx == 0
+        && matches!(
+            fault,
+            WatchProxyFault::MalformedWireFrame
+                | WatchProxyFault::CorruptObjectPayload
+                | WatchProxyFault::OutOfSelectorEvent
+                | WatchProxyFault::WrongUidModified
+        );
+    if !mutate_this_stream {
+        drop(tokio::io::copy(&mut up, &mut client).await);
+        return Ok(());
+    }
+
+    let mut resp_buf = Vec::new();
+    let resp_hdr_end = loop {
+        let n = up.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        resp_buf.extend_from_slice(&tmp[..n]);
+        if let Some(end) = find_header_end(&resp_buf) {
+            break end;
+        }
+    };
+    let chunked = is_chunked_response(&resp_buf[..resp_hdr_end]);
+    client.write_all(&resp_buf[..resp_hdr_end]).await?;
+    client.flush().await?;
+    resp_buf.drain(..resp_hdr_end);
+
+    let mut line_buf = Vec::new();
+    let mut injected = false;
+    loop {
+        let next_bytes = if chunked {
+            Box::pin(read_next_chunk(&mut up, &mut resp_buf)).await?
+        } else if !resp_buf.is_empty() {
+            Some(std::mem::take(&mut resp_buf))
+        } else {
+            let n = up.read(&mut tmp).await?;
+            if n == 0 {
+                None
+            } else {
+                Some(tmp[..n].to_vec())
+            }
+        };
+        let Some(bytes) = next_bytes else {
+            break;
+        };
+        line_buf.extend_from_slice(&bytes);
+        while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+            let mut line: Vec<u8> = line_buf.drain(..=nl).collect();
+            if !injected {
+                match fault {
+                    WatchProxyFault::MalformedWireFrame => {
+                        // Send a complete malformed watch frame (`{"type":"BOGUS",...}`)
+                        // BEFORE forwarding the fence so the driver MUST hit
+                        // `ClientErrorKind::Codec` and stop without resuming.
+                        write_frame(&mut client, &line, chunked).await?;
+                        write_frame(
+                            &mut client,
+                            b"{\"type\":\"BOGUS\",\"object\":{}}\n",
+                            chunked,
+                        )
+                        .await?;
+                        fault_injected.store(true, Ordering::SeqCst);
+                        drop(finish_body(&mut client, chunked).await);
+                        return Ok(());
+                    }
+                    WatchProxyFault::CorruptObjectPayload => {
+                        write_frame(&mut client, &line, chunked).await?;
+                        write_frame(
+                            &mut client,
+                            br#"{"type":"ADDED","object":{"kind":"ConfigMap","apiVersion":"v1","metadata":"not-an-object"}}
+"#,
+                            chunked,
+                        )
+                        .await?;
+                        fault_injected.store(true, Ordering::SeqCst);
+                        drop(finish_body(&mut client, chunked).await);
+                        return Ok(());
+                    }
+                    WatchProxyFault::OutOfSelectorEvent => {
+                        let rv = serde_json::from_slice::<serde_json::Value>(&line)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("object")?
+                                    .get("metadata")?
+                                    .get("resourceVersion")?
+                                    .as_str()?
+                                    .parse::<u64>()
+                                    .ok()
+                            })
+                            .unwrap_or(1);
+                        // Emit the out-of-selector event BEFORE forwarding `line`
+                        // so it is always processed before the fence can end the stream.
+                        let foreign = format!(
+                            "{{\"type\":\"ADDED\",\"object\":{{\"kind\":\"ConfigMap\",\"apiVersion\":\"v1\",\"metadata\":{{\"name\":\"unrelated-cm\",\"namespace\":\"default\",\"uid\":\"uid-unrel\",\"resourceVersion\":\"{rv}\",\"labels\":{{\"other\":\"yes\"}}}},\"data\":{{\"v\":\"x\"}}}}}}\n"
+                        );
+                        write_frame(&mut client, foreign.as_bytes(), chunked).await?;
+                        write_frame(&mut client, &line, chunked).await?;
+                        injected = true;
+                        fault_injected.store(true, Ordering::SeqCst);
+                        continue;
+                    }
+                    WatchProxyFault::WrongUidModified => {
+                        if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&line) {
+                            if val.get("type").and_then(|t| t.as_str()) == Some("MODIFIED") {
+                                if let Some(meta) = val
+                                    .get_mut("object")
+                                    .and_then(|o| o.get_mut("metadata"))
+                                    .and_then(|m| m.as_object_mut())
+                                {
+                                    meta.insert(
+                                        "uid".to_owned(),
+                                        serde_json::Value::String("uid-substituted".to_owned()),
+                                    );
+                                    let mut rewritten = serde_json::to_vec(&val).unwrap();
+                                    rewritten.push(b'\n');
+                                    line = rewritten;
+                                    injected = true;
+                                    fault_injected.store(true, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            write_frame(&mut client, &line, chunked).await?;
+        }
+    }
+    drop(finish_body(&mut client, chunked).await);
+    Ok(())
+}
+
+// R6 finding 6 (HTTP end-to-end):
+// (a) WatchList initial phase cut short by DriverDeadline -> Inconclusive (NOT Violation).
+// (b) Quiet watch resumed into HTTP 410 Gone -> WatchEnd::HistoryCompacted -> Inconclusive.
+// (c) Quiet watch resumed into in-band ERROR 410 -> WatchEnd::HistoryCompacted -> Inconclusive.
+// (d) Nearest Violation case: quiet watch resumed into HTTP 500 -> ServerClosed -> Violation.
+#[test]
+fn r6_p0_6_http_watchlist_initial_deadline_and_410_compaction_are_inconclusive() {
+    rt().block_on(async {
+        // (a) WatchList initial phase held open past watch_drain_timeout.
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let proxy =
+            WatchFaultProxy::start(server.local_addr(), WatchProxyFault::HoldWatchListInitial)
+                .await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 4;
+        cfg.key_count = 1;
+        cfg.watches = 2; // watch 1 is WatchList (`sendInitialEvents=true`)
+        cfg.wire_mode = WireMode::Json;
+        cfg.watch_drain_timeout = Duration::from_millis(500);
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert_eq!(report.watch_runs[1].end, WatchEnd::DriverDeadline);
+        assert_eq!(
+            report.verdict(),
+            RunVerdict::Inconclusive,
+            "WatchList initial deadline must be Inconclusive, not Violation: {:?}",
+            report.watch_validation
+        );
+        assert!(report.proved_watch_violations().is_empty());
+        proxy.shutdown();
+        server.shutdown().await;
+
+        // (b) & (c) Quiet watch resumed into HTTP 410 and in-band ERROR 410.
+        for fault in [
+            WatchProxyFault::Http410OnResume,
+            WatchProxyFault::InBandError410OnResume,
+        ] {
+            let server =
+                bind_apiserver_with_bookmarks(MvccCacher::new(), Duration::from_secs(3600)).await;
+            let proxy = WatchFaultProxy::start(server.local_addr(), fault).await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+            cfg.workers = 1;
+            cfg.ops_per_worker = 4;
+            cfg.key_count = 1;
+            cfg.watches = 1;
+            cfg.wire_mode = WireMode::Json;
+            cfg.watch_timeout_seconds = 1;
+            cfg.quiet_before_drain = Duration::from_millis(2200);
+            cfg.watch_drain_timeout = Duration::from_secs(2);
+            let report = run_http_linearizability(&cfg).await.expect("driver");
+            assert_eq!(
+                report.watch_runs[0].end,
+                WatchEnd::HistoryCompacted,
+                "{fault:?}: {:?}",
+                report.watch_runs
+            );
+            assert_eq!(
+                report.verdict(),
+                RunVerdict::Inconclusive,
+                "{fault:?}: compacted resume must be Inconclusive: {:?}",
+                report.watch_validation
+            );
+            assert!(report.proved_watch_violations().is_empty(), "{fault:?}");
+            proxy.shutdown();
+            server.shutdown().await;
+        }
+
+        // (d) Nearest Violation case: non-410 server error (HTTP 500) on resume
+        //     must remain ServerClosed -> Violation!
+        let server =
+            bind_apiserver_with_bookmarks(MvccCacher::new(), Duration::from_secs(3600)).await;
+        let proxy =
+            WatchFaultProxy::start(server.local_addr(), WatchProxyFault::Http500OnResume).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.workers = 1;
+        cfg.ops_per_worker = 4;
+        cfg.key_count = 1;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Json;
+        cfg.watch_timeout_seconds = 1;
+        cfg.quiet_before_drain = Duration::from_millis(2200);
+        cfg.watch_drain_timeout = Duration::from_secs(2);
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert_eq!(report.watch_runs[0].end, WatchEnd::ServerClosed);
+        assert_eq!(
+            report.verdict(),
+            RunVerdict::Violation,
+            "HTTP 500 on watch resume must remain Violation: {:?}",
+            report.watch_validation
+        );
+        proxy.shutdown();
+        server.shutdown().await;
+    });
+}
+
+// R6 finding 8 (HTTP end-to-end): malformed wire frame MUST NOT be resumed
+// past, and a corrupt ConfigMap payload MUST be recorded as ProtocolViolation.
+#[test]
+fn r6_p0_8_http_malformed_watch_frame_and_corrupt_object_are_protocol_violations() {
+    rt().block_on(async {
+        for fault in [
+            WatchProxyFault::MalformedWireFrame,
+            WatchProxyFault::CorruptObjectPayload,
+        ] {
+            let server = bind_apiserver(MvccCacher::new()).await;
+            let proxy = WatchFaultProxy::start(server.local_addr(), fault).await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+            cfg.seed = 11;
+            cfg.workers = 2;
+            cfg.ops_per_worker = 20;
+            cfg.key_count = 1;
+            cfg.watches = 1;
+            cfg.wire_mode = WireMode::Json;
+            cfg.watch_drain_timeout = Duration::from_secs(2);
+
+            let report = run_http_linearizability(&cfg).await.expect("driver");
+            assert!(
+                proxy.was_fault_injected(),
+                "{fault:?}: proxy must have injected the wire fault"
+            );
+            assert_eq!(
+                report.watch_runs[0].end,
+                WatchEnd::ProtocolError,
+                "{fault:?}: {:?}",
+                report.watch_runs
+            );
+            assert_eq!(
+                proxy.watch_request_count(),
+                1,
+                "{fault:?}: driver MUST NOT resume a watch after a wire/object protocol error"
+            );
+            let errs = report
+                .watch_validation
+                .as_ref()
+                .expect_err("protocol error must fail watch validation");
+            assert!(
+                errs.iter()
+                    .any(|e| e.kind == WatchViolationKind::ProtocolViolation),
+                "{fault:?}: expected ProtocolViolation, got {errs:?}"
+            );
+            assert_eq!(report.verdict(), RunVerdict::Violation, "{fault:?}");
+            proxy.shutdown();
+            server.shutdown().await;
+        }
+    });
+}
+
+// R6 finding 9 (HTTP end-to-end):
+// (a) Out-of-selector watch event is flagged as SelectorMismatch (never silently dropped).
+// (b) MODIFIED event carrying a substituted wrong UID is caught as IllegalStateTransition.
+#[test]
+fn r6_p0_9_http_out_of_selector_event_and_wrong_uid_modified_are_violations() {
+    rt().block_on(async {
+        // (a) Out-of-selector event.
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let proxy =
+            WatchFaultProxy::start(server.local_addr(), WatchProxyFault::OutOfSelectorEvent).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.seed = 31;
+        cfg.workers = 1;
+        cfg.ops_per_worker = 12;
+        cfg.key_count = 1;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Json;
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(
+            proxy.was_fault_injected(),
+            "proxy must have injected the out-of-selector watch event"
+        );
+        let errs = report
+            .watch_validation
+            .as_ref()
+            .expect_err("out-of-selector event must fail watch validation");
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == WatchViolationKind::SelectorMismatch),
+            "expected SelectorMismatch, got {errs:?}"
+        );
+        assert_eq!(report.verdict(), RunVerdict::Violation);
+        proxy.shutdown();
+        server.shutdown().await;
+
+        // (b) Wrong UID on MODIFIED.
+        let server = bind_apiserver(MvccCacher::new()).await;
+        let proxy =
+            WatchFaultProxy::start(server.local_addr(), WatchProxyFault::WrongUidModified).await;
+        let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+        cfg.seed = 11;
+        cfg.workers = 2;
+        cfg.ops_per_worker = 25;
+        cfg.key_count = 1;
+        cfg.watches = 1;
+        cfg.wire_mode = WireMode::Json;
+        let report = run_http_linearizability(&cfg).await.expect("driver");
+        assert!(
+            proxy.was_fault_injected(),
+            "proxy must have rewritten a MODIFIED event's UID"
+        );
+        let errs = report
+            .watch_validation
+            .as_ref()
+            .expect_err("wrong UID on MODIFIED must fail watch validation");
+        assert!(
+            errs.iter().any(|e| matches!(
+                e.kind,
+                WatchViolationKind::IllegalStateTransition
+                    | WatchViolationKind::PhantomEvent
+                    | WatchViolationKind::FinalStateMismatch
+            )),
+            "expected UID violation, got {errs:?}"
+        );
+        assert_eq!(report.verdict(), RunVerdict::Violation);
+        proxy.shutdown();
+        server.shutdown().await;
+    });
+}
+
+// R6 finding 11: unresolved Creates are NEVER deduplicated by key, every
+// unresolved Create and unowned object is matched by its exact injected
+// `create_nonce`, and retryable `DriverError`s also validate `cleanup_unconfirmed`.
+#[test]
+fn r6_p1_11_driver_error_must_check_cleanup_unconfirmed() {
+    let empty = BTreeSet::new();
+    let err = DriverError {
+        kind: DriverErrorKind::FinalRead,
+        message: "final quorum list failed: unavailable: injected transient_read".to_owned(),
+        cleanup_error: None,
+        cleanup_unconfirmed: Some(CleanupUnconfirmed {
+            unresolved_creates: Vec::new(),
+            unowned_objects: vec![UnownedObject {
+                name: "p-k0".to_owned(),
+                uid: "uid-unexplained".to_owned(),
+                carries_attempt_marker: false,
+                create_nonce: None,
+            }],
+        }),
+    };
+    assert!(
+        classify_driver_failure(&err, &empty, &empty).is_err(),
+        "DriverError carrying an unexplained unowned object must NOT be excused as retryable"
+    );
+
+    // Two Creates of the SAME key `p-k0`: only `nonce-1` was hit by an injected
+    // fault; `nonce-2` was NOT injected and must NOT be excused by `nonce-1`!
+    let injected: BTreeSet<String> = ["nonce-1".to_owned()].into_iter().collect();
+    let two_same_key = CleanupUnconfirmed {
+        unresolved_creates: vec![
+            UnresolvedCreate {
+                key: "p-k0".to_owned(),
+                create_nonce: "nonce-1".to_owned(),
+                op_id: Some(0),
+                detail: Some("injected write_not_committed".to_owned()),
+            },
+            UnresolvedCreate {
+                key: "p-k0".to_owned(),
+                create_nonce: "nonce-2".to_owned(),
+                op_id: Some(1),
+                detail: Some("unexpected server timeout".to_owned()),
+            },
+        ],
+        unowned_objects: Vec::new(),
+    };
+    assert!(
+        classify_cleanup_unconfirmed(&two_same_key, &injected, &empty, None).is_err(),
+        "second uninjected unresolved Create of same key must NOT be excused"
+    );
+
+    // Nearest valid case: BOTH nonces were injected, and a CommittedThenError
+    // Create's exact create_nonce explains its surviving UnownedObject.
+    let both_injected: BTreeSet<String> = ["nonce-1".to_owned(), "nonce-2".to_owned()]
+        .into_iter()
+        .collect();
+    let committed: BTreeSet<String> = ["nonce-2".to_owned()].into_iter().collect();
+    let explained = CleanupUnconfirmed {
+        unresolved_creates: two_same_key.unresolved_creates,
+        unowned_objects: vec![UnownedObject {
+            name: "p-k0".to_owned(),
+            uid: "uid-committed-then-err".to_owned(),
+            carries_attempt_marker: true,
+            create_nonce: Some("nonce-2".to_owned()),
+        }],
+    };
+    assert!(
+        classify_cleanup_unconfirmed(&explained, &both_injected, &committed, None).is_ok(),
+        "exact injected nonces must be accepted"
+    );
+    let err_explained = DriverError {
+        cleanup_unconfirmed: Some(explained),
+        ..err
+    };
+    assert!(
+        classify_driver_failure(&err_explained, &both_injected, &committed).is_ok(),
+        "DriverError with exact injected cleanup_unconfirmed must be retryable"
+    );
 }
