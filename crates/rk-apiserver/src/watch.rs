@@ -1073,15 +1073,58 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         self.last_rev
     }
 
+    /// Advances progress to the store's watch progress revision `rev`
+    /// ([`KvStore::watch_progress_revision`]), which the caller sampled
+    /// **before** the [`Self::poll_item`] that just returned `Pending`: every
+    /// event `<= rev` was fanned out to this cursor before `rev` was
+    /// published and has since been consumed (delivered or filtered), so the
+    /// client's view is current through `rev`. Only single-prefix cursors on
+    /// a revision boundary, after the initial snapshot, advance; dual-prefix
+    /// watches keep event-only progress.
+    pub fn observe_progress(&mut self, rev: Revision) {
+        let Some(c) = self.cursor.as_ref() else {
+            return;
+        };
+        if self.dual.is_none()
+            && self.initial_done
+            && !self.rev_open
+            && self.pending_error.is_none()
+            && self.wait_fresh.is_none()
+            && !c.rev_has_more()
+            && !c.is_closed()
+        {
+            self.last_rev = self.last_rev.max(rev);
+        }
+    }
+
+    /// Whether an idle progress tick may drain the cursor and advance progress
+    /// via [`Self::observe_progress`]: bookmarks opted in, initial snapshot
+    /// finished, single-prefix open cursor with no pending error or fresh wait.
+    pub(crate) fn can_observe_progress(&self) -> bool {
+        self.allow_bookmarks
+            && self.initial_done
+            && self.wait_fresh.is_none()
+            && self.dual.is_none()
+            && self.pending_error.is_none()
+            && self.cursor.as_ref().is_some_and(|c| !c.is_closed())
+    }
+
     /// Whether a periodic progress bookmark may be sent now: requested, the
-    /// initial snapshot (if any) fully delivered, the store has reached any
+    /// underlying cursor is still open and on a revision boundary, the initial
+    /// snapshot (if any) is fully delivered, the store has reached any
     /// requested future `resourceVersion`, and no revision is partially
     /// delivered.
     pub fn bookmarks_allowed(&self) -> bool {
-        self.allow_bookmarks
+        let open = self
+            .cursor
+            .as_ref()
+            .is_some_and(|c| !c.is_closed() && !c.rev_has_more())
+            || self.dual.as_ref().is_some_and(|d| !d.cursor.is_closed());
+        open && self.allow_bookmarks
             && self.initial_done
             && !self.rev_open
             && self.last_rev >= self.min_rev
+            && self.pending_error.is_none()
             && self.wait_fresh.is_none()
     }
 

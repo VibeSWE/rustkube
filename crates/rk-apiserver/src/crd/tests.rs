@@ -1811,3 +1811,213 @@ fn r2_p2_crd_binding_recovery_polls_wait_fresh_deadline() {
         "CR events must stay withheld while binding recovery is pending"
     );
 }
+
+#[test]
+fn cr_watch_progress_bookmark_at_advances_idle_and_respects_invariants() {
+    use crate::pipeline::rv_string;
+
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    assert_eq!(
+        req(&api, Method::Post, CRDS, &crd(&[version("v1", true)])).0,
+        201
+    );
+    let (code, created) = req(&api, Method::Post, ITEMS, &widget("example.com/v1", "w1"));
+    assert_eq!(code, 201);
+    let start_rv = created["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Idle CRD watch advances bookmark to store watch_progress_revision.
+    let mut w = api
+        .cr_watch(
+            stale_ref(&api, "v1"),
+            "default",
+            &WatchParams {
+                resource_version: start_rv.clone(),
+                allow_bookmarks: true,
+                ..WatchParams::default()
+            },
+            WatchTarget::Object,
+        )
+        .unwrap();
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            "/apis/example.com/v1/namespaces/other/widgets",
+            &json!({
+                "apiVersion": "example.com/v1",
+                "kind": "Widget",
+                "metadata": {"name": "other-1", "namespace": "other"},
+                "spec": {"size": 1}
+            }),
+        )
+        .0,
+        201
+    );
+    let p1 = api.store.watch_progress_revision();
+    assert!(p1.get() > start_rv.parse::<u64>().unwrap());
+    assert_eq!(w.progress_bookmark().unwrap().resource_version, start_rv);
+    let b1 = w.progress_bookmark_at(p1).unwrap();
+    assert_eq!(b1.event, rk_wire::EventType::Bookmark);
+    assert_eq!(b1.resource_version, rv_string(p1));
+
+    // 2. Queued CR event is delivered BEFORE any bookmark advertising p2.
+    assert_eq!(
+        req(&api, Method::Post, ITEMS, &widget("example.com/v1", "w2")).0,
+        201
+    );
+    let p2 = api.store.watch_progress_revision();
+    let ev = w.progress_bookmark_at(p2).unwrap();
+    assert_eq!(ev.event, rk_wire::EventType::Added);
+    assert_eq!(ev.resource_version, rv_string(p2));
+    let b2 = w.progress_bookmark_at(p2).unwrap();
+    assert_eq!(b2.event, rk_wire::EventType::Bookmark);
+    assert_eq!(b2.resource_version, rv_string(p2));
+
+    // 3. While CRD binding recovery is active, progress_bookmark_at MUST NOT
+    //    advance last_rev past an undelivered CR event queued in the cursor.
+    let stall: super::watch::ReadKey = std::sync::Arc::new(|_| Box::pin(core::future::pending()));
+    w.force_recovery(stall, super::watch::RecoveryPolicy::DEFAULT);
+    assert_eq!(
+        req(&api, Method::Post, ITEMS, &widget("example.com/v1", "w3")).0,
+        201
+    );
+    let p3 = api.store.watch_progress_revision();
+    let held_bm = w.progress_bookmark_at(p3).unwrap();
+    assert_eq!(held_bm.event, rk_wire::EventType::Bookmark);
+    assert_eq!(
+        held_bm.resource_version,
+        rv_string(p2),
+        "must not advance bookmark while binding recovery withholds cursor drain"
+    );
+
+    // 4. allowWatchBookmarks=false never emits a bookmark or drops a queued CR event.
+    let mut no_bm = api
+        .cr_watch(
+            stale_ref(&api, "v1"),
+            "default",
+            &WatchParams {
+                resource_version: rv_string(api.store.current_revision()),
+                allow_bookmarks: false,
+                ..WatchParams::default()
+            },
+            WatchTarget::Object,
+        )
+        .unwrap();
+    assert_eq!(
+        req(&api, Method::Post, ITEMS, &widget("example.com/v1", "w4")).0,
+        201
+    );
+    let p4 = api.store.watch_progress_revision();
+    assert!(no_bm.progress_bookmark_at(p4).is_none());
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(Some(got)) = no_bm.poll_out(&mut cx) else {
+        panic!("queued CR event must remain intact when allowWatchBookmarks=false");
+    };
+    assert_eq!(got.event, rk_wire::EventType::Added);
+    assert_eq!(got.resource_version, rv_string(p4));
+}
+
+#[test]
+fn cr_watch_progress_bookmark_at_waits_for_snapshot_and_stops_when_closed() {
+    use crate::pipeline::rv_string;
+
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            CRDS,
+            &crd(&[version("v1", true), version("v2", false)])
+        )
+        .0,
+        201
+    );
+    assert_eq!(
+        req(&api, Method::Post, ITEMS, &widget("example.com/v1", "w1")).0,
+        201
+    );
+
+    // 1. sendInitialEvents=true while initial snapshot is pending: must not
+    //    advance last_rev, emit a premature bookmark, or consume a snapshot item.
+    let mut wl = api
+        .cr_watch(
+            stale_ref(&api, "v1"),
+            "default",
+            &WatchParams {
+                send_initial_events: Some(true),
+                allow_bookmarks: true,
+                ..WatchParams::default()
+            },
+            WatchTarget::Object,
+        )
+        .unwrap();
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            "/apis/example.com/v1/namespaces/other/widgets",
+            &json!({
+                "apiVersion": "example.com/v1",
+                "kind": "Widget",
+                "metadata": {"name": "other-1", "namespace": "other"},
+                "spec": {"size": 1}
+            }),
+        )
+        .0,
+        201
+    );
+    let p_ahead = api.store.watch_progress_revision();
+    assert!(!wl.initial_events_done());
+    assert!(wl.progress_bookmark_at(p_ahead).is_none());
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut saw_added = 0usize;
+    let mut end_rv = String::new();
+    while let Poll::Ready(Some(ev)) = wl.poll_out(&mut cx) {
+        if ev.initial_events_end {
+            end_rv = ev.resource_version;
+        } else if ev.event == rk_wire::EventType::Added {
+            saw_added += 1;
+        }
+    }
+    assert_eq!(saw_added, 1);
+    assert!(!end_rv.is_empty());
+    assert!(wl.initial_events_done());
+    assert_eq!(wl.progress_bookmark().unwrap().resource_version, end_rv);
+    let b = wl.progress_bookmark_at(p_ahead).unwrap();
+    assert_eq!(b.event, rk_wire::EventType::Bookmark);
+    assert_eq!(b.resource_version, rv_string(p_ahead));
+
+    // 2. Terminated watch (CRD version withdrawn -> EOF): must not emit a bookmark.
+    let future_p = rk_store_api::Revision(p_ahead.get() + 10);
+    let mut wl_closed = api
+        .cr_watch(
+            stale_ref(&api, "v1"),
+            "default",
+            &WatchParams {
+                resource_version: rv_string(api.store.current_revision()),
+                allow_bookmarks: true,
+                ..WatchParams::default()
+            },
+            WatchTarget::Object,
+        )
+        .unwrap();
+    let mut cur = stored_crd(&api);
+    for v in cur.spec.versions.as_mut().unwrap() {
+        if v.name == "v1" {
+            v.served = false;
+        }
+    }
+    write_crd_unobserved(&api, cur);
+    assert!(matches!(wl.poll_out(&mut cx), Poll::Ready(None)));
+    assert!(wl.progress_bookmark_at(future_p).is_none());
+    assert!(wl.progress_bookmark().is_none());
+
+    // 3. Closed cursor (`close_watches`): must not advance or emit a bookmark.
+    assert!(api.store.close_watches() >= 1);
+    assert!(wl_closed.progress_bookmark_at(future_p).is_none());
+    assert!(wl_closed.progress_bookmark().is_none());
+}

@@ -36,7 +36,7 @@ use rk_apiserver::{
 };
 use rk_client_api::Identity;
 use rk_metrics::{Format, MetricsEncoder, PROMETHEUS_CONTENT_TYPE};
-use rk_store_api::KvStore;
+use rk_store_api::{KvStore, Revision};
 use rk_wire::{EventType, Method, WireFormat};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -1134,7 +1134,14 @@ where
 fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<ResBody> {
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
     let ct = w.content_type;
-    tokio::spawn(pump(w, tx, BOOKMARK_INTERVAL, shared.stop.clone()));
+    let pipeline = Arc::clone(&shared.pipeline);
+    tokio::spawn(pump(
+        w,
+        tx,
+        move || pipeline.store().watch_progress_revision(),
+        BOOKMARK_INTERVAL,
+        shared.stop.clone(),
+    ));
     watch_headers(ct, ResBody::Stream(rx))
 }
 
@@ -1170,6 +1177,7 @@ enum Step {
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
+    progress: impl Fn() -> Revision + Send + 'static,
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
 ) {
@@ -1208,7 +1216,8 @@ async fn pump(
                 }
                 continue;
             }
-            Step::Tick => match w.stream.progress_bookmark() {
+            // Sampled before the drain check inside `progress_bookmark_at`.
+            Step::Tick => match w.stream.progress_bookmark_at(progress()) {
                 Some(ev) => ev,
                 None => continue,
             },
@@ -1557,5 +1566,186 @@ mod tests {
                 "{label}: unknown critical ext leaf + wrong private key must fail PoP"
             );
         }
+    }
+
+    fn ephemeral_pipeline() -> Arc<ApiPipeline<rk_raft_store::RaftStore>> {
+        use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
+        use rk_wal::{Geometry, MemStore};
+
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let mem_wal = MemStore::new(geo).expect("mem wal");
+        let (store, _) = RaftStore::open(
+            mem_wal,
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .expect("open ephemeral raft store");
+        Arc::new(ApiPipeline::new(store))
+    }
+
+    async fn post_test_cm(
+        pipeline: &ApiPipeline<rk_raft_store::RaftStore>,
+        target: &str,
+        name: &str,
+    ) -> serde_json::Value {
+        let admin = Identity::new("system:admin").with_group("system:masters");
+        let body = serde_json::to_vec(&serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": name }
+        }))
+        .expect("encode cm");
+        let reply = Box::pin(pipeline.handle(&RestRequest {
+            method: Method::Post,
+            target,
+            accept: "application/json",
+            content_type: "application/json",
+            body: &body,
+            identity: &admin,
+            user_agent: "",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        }))
+        .await;
+        let RestReply::Response(r) = reply else {
+            panic!("expected response");
+        };
+        assert_eq!(r.code, 201);
+        serde_json::from_slice(&r.body).expect("json body")
+    }
+
+    async fn open_test_watch(
+        pipeline: &ApiPipeline<rk_raft_store::RaftStore>,
+        target: &str,
+    ) -> WatchResponse {
+        let admin = Identity::new("system:admin").with_group("system:masters");
+        let RestReply::Watch(w) = Box::pin(pipeline.handle(&RestRequest {
+            method: Method::Get,
+            target,
+            accept: "application/json",
+            content_type: "application/json",
+            body: &[],
+            identity: &admin,
+            user_agent: "",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        }))
+        .await
+        else {
+            panic!("expected watch reply");
+        };
+        w
+    }
+
+    #[tokio::test]
+    async fn watch_pump_advances_idle_bookmarks() {
+        use rk_apiserver::pipeline::rv_string;
+        use serde_json::Value;
+
+        let pipeline = ephemeral_pipeline();
+        let seeded = post_test_cm(&pipeline, "/api/v1/namespaces/default/configmaps", "seed").await;
+        let start_rv = seeded
+            .get("metadata")
+            .and_then(|m| m.get("resourceVersion"))
+            .and_then(Value::as_str)
+            .expect("resourceVersion")
+            .to_owned();
+
+        let watch_target = format!(
+            "/api/v1/namespaces/default/configmaps?watch=true&resourceVersion={start_rv}&allowWatchBookmarks=true"
+        );
+        let w = open_test_watch(&pipeline, &watch_target).await;
+
+        // Advance store via writes outside the watched namespace.
+        post_test_cm(&pipeline, "/api/v1/namespaces/other/configmaps", "other-1").await;
+        post_test_cm(&pipeline, "/api/v1/namespaces/other/configmaps", "other-2").await;
+        let target_progress = pipeline.store().watch_progress_revision();
+        assert!(target_progress.get() > start_rv.parse::<u64>().expect("u64 rv"));
+
+        let (tx, mut rx) = mpsc::channel(WATCH_BUFFER);
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let p_clone = Arc::clone(&pipeline);
+        let pump_task = tokio::spawn(pump(
+            w,
+            tx,
+            move || p_clone.store().watch_progress_revision(),
+            Duration::from_millis(20),
+            stop_rx,
+        ));
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("bookmark within timeout")
+            .expect("watch stream open");
+        let parsed: Value = serde_json::from_slice(&frame).expect("valid json frame");
+        assert_eq!(parsed.get("type").and_then(Value::as_str), Some("BOOKMARK"));
+        let bm_rv = parsed
+            .get("object")
+            .and_then(|o| o.get("metadata"))
+            .and_then(|m| m.get("resourceVersion"))
+            .and_then(Value::as_str)
+            .expect("bookmark rv");
+        assert_eq!(bm_rv, rv_string(target_progress));
+        stop_tx.send(Some(Instant::now())).expect("signal stop");
+        pump_task.await.expect("pump task finished");
+    }
+
+    #[tokio::test]
+    async fn watch_pump_opt_out_emits_no_bookmarks_and_preserves_events() {
+        use rk_apiserver::pipeline::rv_string;
+        use serde_json::Value;
+
+        let pipeline = ephemeral_pipeline();
+        post_test_cm(&pipeline, "/api/v1/namespaces/default/configmaps", "seed").await;
+        let start_rv = rv_string(pipeline.store().current_revision());
+        let no_bm_target = format!(
+            "/api/v1/namespaces/default/configmaps?watch=true&resourceVersion={start_rv}&allowWatchBookmarks=false"
+        );
+        let w = open_test_watch(&pipeline, &no_bm_target).await;
+        post_test_cm(&pipeline, "/api/v1/namespaces/other/configmaps", "other-1").await;
+
+        let (tx, mut rx) = mpsc::channel(WATCH_BUFFER);
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let p_clone = Arc::clone(&pipeline);
+        let pump_task = tokio::spawn(pump(
+            w,
+            tx,
+            move || p_clone.store().watch_progress_revision(),
+            Duration::from_millis(15),
+            stop_rx,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), rx.recv())
+                .await
+                .is_err(),
+            "allowWatchBookmarks=false must not emit bookmarks across ticks"
+        );
+        post_test_cm(
+            &pipeline,
+            "/api/v1/namespaces/default/configmaps",
+            "live-after-ticks",
+        )
+        .await;
+        let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("live event within timeout")
+            .expect("watch stream open");
+        let parsed: Value = serde_json::from_slice(&frame).expect("valid json frame");
+        assert_eq!(parsed.get("type").and_then(Value::as_str), Some("ADDED"));
+        assert_eq!(
+            parsed
+                .get("object")
+                .and_then(|o| o.get("metadata"))
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str),
+            Some("live-after-ticks")
+        );
+        stop_tx.send(Some(Instant::now())).expect("signal stop");
+        pump_task.await.expect("pump task finished");
     }
 }

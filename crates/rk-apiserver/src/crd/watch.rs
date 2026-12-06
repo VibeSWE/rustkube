@@ -173,6 +173,12 @@ struct Binding<W> {
 }
 
 impl<W: WatchCursor> Binding<W> {
+    /// Whether the CRD binding is currently serving (neither recovering nor
+    /// ended/failed).
+    fn is_serving(&self) -> bool {
+        self.cursor.is_some() && self.recovering.is_none() && self.retry_at.is_none()
+    }
+
     /// Starts (or restarts) the overflow recovery: a point read of the key.
     /// The recovery window starts with the first attempt.
     fn recover(&mut self) {
@@ -728,7 +734,11 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
 
     fn progress_bookmark(&mut self) -> Option<WatchOut> {
         if !(self.allow_bookmarks && self.initial_done)
-            || self.cursor.is_none()
+            || self
+                .cursor
+                .as_ref()
+                .is_none_or(|c| c.is_closed() || c.rev_has_more())
+            || self.pending_error.is_some()
             || self.wait_fresh.is_some()
             || self.last_rev < self.min_rev
         {
@@ -744,6 +754,38 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
             None => self.last_rev,
         };
         Some(self.encode(Item::Bookmark { rev, end: false }))
+    }
+
+    fn progress_bookmark_at(&mut self, progress: Revision) -> Option<WatchOut> {
+        if !self.allow_bookmarks
+            || !self.initial_done
+            || self.wait_fresh.is_some()
+            || self.pending_error.is_some()
+            || self.cursor.as_ref().is_none_or(WatchCursor::is_closed)
+        {
+            return None;
+        }
+        if self.converting.is_some() || !self.binding.is_serving() {
+            return self.progress_bookmark();
+        }
+        // The pump re-polls with its own waker right after the tick.
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        match self.poll_out(&mut cx) {
+            Poll::Ready(Some(ev)) => return Some(ev),
+            Poll::Ready(None) => return None,
+            Poll::Pending => {}
+        }
+        if self.converting.is_none()
+            && self.binding.is_serving()
+            && self.pending_error.is_none()
+            && self
+                .cursor
+                .as_ref()
+                .is_some_and(|c| !c.rev_has_more() && !c.is_closed())
+        {
+            self.last_rev = self.last_rev.max(progress);
+        }
+        self.progress_bookmark()
     }
 
     fn initial_events_done(&self) -> bool {
