@@ -1,8 +1,12 @@
 //! End-to-end integration tests for periodic time-based MVCC compaction in
-//! `SingleNodeServer` (`RaftStore`).
+//! `SingleNodeServer` (`RaftStore`), including a gate through the shipped
+//! `rustkube-server-single` binary.
 
+use std::io::{BufRead as _, BufReader, Read};
+use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rk_apiserver::{CompactionEvent, PeriodicCompactor};
@@ -244,8 +248,12 @@ async fn periodic_compaction_after_checkpoint_restore_survives_fallback_to_older
             }
         });
         let task = tokio::spawn(compactor.run(stop_rx));
+        // Wait for BOTH the durable floor and the observer callback (which runs
+        // after `compact` returned) so the assertions below never race it.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while store.compacted_rev() < head && Instant::now() < deadline {
+        while (store.compacted_rev() < head || !targets.lock().unwrap().contains(&head))
+            && Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(
@@ -296,4 +304,386 @@ async fn periodic_compaction_after_checkpoint_restore_survives_fallback_to_older
         .unwrap();
     assert_eq!(latest.unwrap().value.as_ref(), b"v7");
     close_raft(store).await;
+}
+
+/// Bounded capture of a spawned server's output (failure diagnostics only).
+const LOG_CAP_BYTES: usize = 64 * 1024;
+
+fn append_log(log: &Mutex<String>, line: &str) {
+    let mut s = log.lock().unwrap_or_else(PoisonError::into_inner);
+    if s.len() + line.len() < LOG_CAP_BYTES {
+        s.push_str(line);
+    }
+}
+
+/// `key=<u64>` token of a log line.
+fn log_field(line: &str, key: &str) -> Option<u64> {
+    line.split_whitespace()
+        .find_map(|tok| tok.strip_prefix(key))
+        .and_then(|v| v.parse().ok())
+}
+
+/// Drains `pipe` line by line (lossy UTF-8, never stalls the child) into `on_line`.
+fn drain_lines(
+    pipe: impl Read + Send + 'static,
+    mut on_line: impl FnMut(&str) + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => on_line(&String::from_utf8_lossy(&buf)),
+            }
+        }
+    })
+}
+
+/// The shipped `rustkube-server-single` binary
+/// (`CARGO_BIN_EXE_rustkube-server-single`) on a durable `--data-dir`, stopped
+/// with `SIGTERM`. Records every `info: mvcc compaction completed` line that the
+/// production compactor (spawned by `SingleNodeServer::start`) prints.
+struct ShippedServer {
+    child: Child,
+    addr: SocketAddr,
+    /// `target=` of every completed scheduled compaction.
+    compacted: Arc<Mutex<Vec<u64>>>,
+    log: Arc<Mutex<String>>,
+    drains: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl ShippedServer {
+    async fn start(data_dir: &Path, compaction: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+            .args([
+                "server",
+                "--single-node",
+                "--fake-runtime",
+                "--no-metrics",
+                "--no-controllers",
+                "--no-proxy",
+                "--bind-addr=127.0.0.1:0",
+                "--allow-volatile-wal",
+                "--wal-segment-mib",
+                "4",
+                "--wal-slots",
+                "4",
+            ])
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .args(compaction)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rustkube-server-single");
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let compacted = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::new(Mutex::new(String::new()));
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<String>();
+        let mut ready_tx = Some(ready_tx);
+        let out_log = Arc::clone(&log);
+        let out = drain_lines(stdout, move |line| {
+            append_log(&out_log, line);
+            if let Some(tx) = ready_tx.take_if(|_| line.contains(" ready in ")) {
+                let _sent = tx.send(line.to_owned());
+            }
+        });
+        let err_log = Arc::clone(&log);
+        let seen = Arc::clone(&compacted);
+        let err = drain_lines(stderr, move |line| {
+            append_log(&err_log, line);
+            let target = line
+                .contains("mvcc compaction completed:")
+                .then(|| log_field(line, "target="))
+                .flatten();
+            if let Some(t) = target {
+                seen.lock().unwrap_or_else(PoisonError::into_inner).push(t);
+            }
+        });
+        let mut server = Self {
+            child,
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            compacted,
+            log,
+            drains: vec![out, err],
+        };
+        let ready = match tokio::time::timeout(Duration::from_secs(90), ready_rx).await {
+            Ok(Ok(line)) => line,
+            other => panic!(
+                "rustkube-server-single never became ready ({other:?}):\n{}",
+                server.log()
+            ),
+        };
+        let api = ready
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("api="))
+            .unwrap_or_else(|| panic!("missing api= in ready line {ready:?}"));
+        server.addr = api
+            .strip_prefix("https://")
+            .unwrap_or(api)
+            .parse()
+            .unwrap_or_else(|e| panic!("bad api address {api:?}: {e}"));
+        server
+    }
+
+    fn log(&self) -> String {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Waits until the running process itself completed a scheduled compaction
+    /// with `target >= at_least`; returns that target.
+    async fn wait_compacted(&self, at_least: Revision) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let best = self
+                .compacted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .copied()
+                .max();
+            if let Some(t) = best.filter(|&t| t >= at_least.get()) {
+                return t;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the shipped server never compacted through {at_least} (seen {best:?}):\n{}",
+                self.log()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// `SIGTERM`, then waits for a clean (zero) exit.
+    async fn stop(mut self) {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(self.child.id()).unwrap())
+            .expect("server pid");
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("SIGTERM");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no exit within 60s of SIGTERM:\n{}",
+                self.log()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        for drain in self.drains.drain(..) {
+            let _joined = drain.join();
+        }
+        assert!(
+            status.success(),
+            "unclean SIGTERM shutdown ({status:?}):\n{}",
+            self.log()
+        );
+    }
+}
+
+impl Drop for ShippedServer {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
+/// Admin mTLS material the server generated under `<data-dir>/pki`.
+struct AdminTls {
+    ca: String,
+    cert: String,
+    key: String,
+}
+
+impl AdminTls {
+    fn load(data_dir: &Path) -> Self {
+        let read = |name: &str| std::fs::read_to_string(data_dir.join("pki").join(name)).unwrap();
+        Self {
+            ca: read("ca.crt"),
+            cert: read("admin.crt"),
+            key: read("admin.key"),
+        }
+    }
+
+    fn auth(&self) -> Option<(&str, &str)> {
+        Some((self.cert.as_str(), self.key.as_str()))
+    }
+}
+
+const GATE_CMS: &str = "/api/v1/namespaces/default/configmaps";
+const GATE_CM: &str = "ckpt-fallback";
+const GATE_KEY: &[u8] = b"/registry/configmaps/default/ckpt-fallback";
+
+fn body_rv(status: u16, body: &str) -> Revision {
+    let v: serde_json::Value =
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("{status} {e}: {body}"));
+    let rv = v["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no resourceVersion ({status}): {body}"));
+    Revision(rv.parse().unwrap())
+}
+
+async fn gate_create(server: &ShippedServer, tls: &AdminTls, value: &str) -> Revision {
+    let body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": GATE_CM},
+        "data": {"k": value},
+    })
+    .to_string();
+    let (status, resp) = Box::pin(super::raw_https_post_json(
+        server.addr,
+        GATE_CMS,
+        &tls.ca,
+        tls.auth(),
+        &body,
+    ))
+    .await;
+    assert_eq!(status, 201, "create ConfigMap: {resp}");
+    body_rv(status, &resp)
+}
+
+async fn gate_patch(server: &ShippedServer, tls: &AdminTls, value: &str) -> Revision {
+    let body = serde_json::json!({"data": {"k": value}}).to_string();
+    let (status, resp) = Box::pin(super::raw_https_http1_write(
+        server.addr,
+        "PATCH",
+        &format!("{GATE_CMS}/{GATE_CM}"),
+        "application/merge-patch+json",
+        &tls.ca,
+        tls.auth(),
+        &body,
+    ))
+    .await;
+    assert_eq!(status, 200, "patch ConfigMap: {resp}");
+    body_rv(status, &resp)
+}
+
+/// `LIST configmaps?resourceVersion=<rv>&resourceVersionMatch=Exact`.
+async fn gate_list_exact(server: &ShippedServer, tls: &AdminTls, rv: Revision) -> (u16, String) {
+    Box::pin(super::raw_https_get(
+        server.addr,
+        &format!("{GATE_CMS}?resourceVersion={rv}&resourceVersionMatch=Exact"),
+        &tls.ca,
+        tls.auth(),
+    ))
+    .await
+}
+
+/// Astra R2 P1 (Rule 4): the checkpoint-fallback guarantee through the shipped
+/// `rustkube-server-single` binary, not a hand-built `PeriodicCompactor`.
+///
+/// 1. Runs 1 and 2 of the binary (compaction off) write ConfigMap revisions
+///    `rv1, rv2` / `rv3, rv4`; checkpoint A is taken between them and checkpoint
+///    B (head `head_b`, no replicated floor) after them.
+/// 2. Run 3 (`--compaction-interval 100ms --compaction-retention 400ms`) restores
+///    B, whose live floor already hides `rv3`; the running process itself must
+///    still propose `Compact(>= head_b)` (observed on its stderr), then exits on
+///    `SIGTERM`.
+/// 3. With B deleted, an offline open falls back to A + WAL replay and keeps the
+///    floor; run 4 of the binary (compaction off, so it cannot re-compact) still
+///    answers `410` for an Exact list at `rv3` over HTTPS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shipped_binary_periodic_compaction_survives_fallback_to_older_checkpoint() {
+    const OFF: [&str; 2] = ["--compaction-interval", "0"];
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let store_dir = data_dir.join("store");
+
+    // Run 1: two revisions before checkpoint A.
+    let server = ShippedServer::start(&data_dir, &OFF).await;
+    let tls = AdminTls::load(&data_dir);
+    let rv1 = gate_create(&server, &tls, "v1").await;
+    let rv2 = gate_patch(&server, &tls, "v2").await;
+    server.stop().await;
+    let a = {
+        let (store, _) = open_raft(&store_dir);
+        let a = store.checkpoint().await.unwrap();
+        close_raft(store).await;
+        a
+    };
+
+    // Run 2: two revisions between A and B, readable at their exact revision.
+    let server = ShippedServer::start(&data_dir, &OFF).await;
+    let rv3 = gate_patch(&server, &tls, "v3").await;
+    let rv4 = gate_patch(&server, &tls, "v4").await;
+    assert!(rv1 < rv2 && rv2 < rv3 && rv3 < rv4);
+    let (status, body) = gate_list_exact(&server, &tls, rv3).await;
+    assert_eq!(status, 200, "uncompacted history is readable: {body}");
+    server.stop().await;
+    let (b, head_b) = {
+        let (store, report) = open_raft(&store_dir);
+        assert_eq!(report.checkpoint_index, Some(a));
+        assert_eq!(store.compacted_rev(), rk_raft_store::NEVER_COMPACTED);
+        let b = store.checkpoint().await.unwrap();
+        let head = store.current_revision();
+        close_raft(store).await;
+        (b, head)
+    };
+    assert!(b > a && head_b >= rv4);
+
+    // Run 3: restored from B; the production compactor must advance the
+    // replicated floor through B's head.
+    let server = ShippedServer::start(
+        &data_dir,
+        &[
+            "--compaction-interval",
+            "100ms",
+            "--compaction-retention",
+            "400ms",
+        ],
+    )
+    .await;
+    let target = server.wait_compacted(head_b).await;
+    let (status, body) = gate_list_exact(&server, &tls, rv3).await;
+    assert_eq!(status, 410, "compacted history: {body}");
+    server.stop().await;
+
+    // B is lost: recovery falls back to A + WAL replay, which reproduces the
+    // replicated `Compact(target)` the shipped process proposed.
+    let b_file = store_dir
+        .join("checkpoints")
+        .join(format!("checkpoint-{b:020}.chk"));
+    std::fs::remove_file(&b_file).unwrap();
+    {
+        let (store, report) = open_raft(&store_dir);
+        assert_eq!(report.checkpoint_index, Some(a), "{report:?}");
+        assert!(
+            store.compacted_rev().get() >= target,
+            "replicated floor {} below the shipped compaction target {target}",
+            store.compacted_rev()
+        );
+        for old in [rv1, rv2, rv3] {
+            let err = store
+                .get(GATE_KEY, Some(old))
+                .await
+                .expect_err("revision expired under B must stay expired after the fallback");
+            assert!(matches!(err, StoreError::Compacted { .. }), "{err:?}");
+        }
+        close_raft(store).await;
+    }
+
+    // Run 4: the restarted shipped binary serves the same floor over HTTPS.
+    let server = ShippedServer::start(&data_dir, &OFF).await;
+    let (status, body) = gate_list_exact(&server, &tls, rv3).await;
+    assert_eq!(status, 410, "expired after A + WAL replay: {body}");
+    let (status, body) = Box::pin(super::raw_https_get(
+        server.addr,
+        &format!("{GATE_CMS}/{GATE_CM}"),
+        &tls.ca,
+        tls.auth(),
+    ))
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let cm: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cm["data"]["k"], "v4");
+    server.stop().await;
 }

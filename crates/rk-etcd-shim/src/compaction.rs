@@ -12,15 +12,29 @@
 //! is closed, and a stale-leader proposal fails with a retryable `NotLeader`
 //! that the loop retries on later ticks. After a failover the newly elected
 //! leader already holds aged samples and resumes compaction immediately.
+//!
+//! **etcd boundary.** Periodic compaction to aged revision `R` keeps `R` itself
+//! replayable, exactly like a client `Compact(R)` ([`crate::EtcdBackend`]
+//! compacts the store through `R - 1`): the loop runs over
+//! `EtcdCompactionView`, which compacts the store to `R - 1` and reports a store
+//! floor `F` as the etcd-boundary floor `F + 1` (the shim's
+//! `effective_compact_rev`), so `Watch(start_revision = R)` still replays the event
+//! at `R` while `Watch(start_revision = R - 1)` is canceled with
+//! `compact_revision = R`, and the planner never re-proposes an already covered
+//! boundary.
 
+use core::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rk_raft_store::ha::HaRaftStore;
-use rk_store_api::KvStore;
 pub use rk_store_api::compaction::{
     CompactionConfig, CompactionEvent, CompactionHooks, CompactionMetrics, CompactionObserver,
     CompactionStats, MAX_COMPACTION_DURATION,
+};
+use rk_store_api::{
+    BatchTxnRequest, BatchTxnResponse, INITIAL_REVISION, KvEntry, KvStore, ListPage, Revision,
+    StoreError, TxnOutcome, TxnRequest,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -38,6 +52,118 @@ pub fn periodic_auto_compaction(retention: Duration) -> CompactionConfig {
         return CompactionConfig::disabled();
     }
     CompactionConfig::new(retention.min(MAX_AUTO_COMPACTION_INTERVAL), retention)
+}
+
+/// Store floor `floor` as the etcd-boundary floor the planner compares targets
+/// against: `max(floor, INITIAL) + 1`. A store compacted through `F` keeps the
+/// event at `F + 1` replayable (the shim's etcd floor is `F + 1`), and the empty
+/// store revision is treated as already covered (compacting the store to it
+/// reclaims nothing), so an idle store never re-proposes the same boundary.
+#[inline]
+fn etcd_boundary_floor(floor: Revision) -> Revision {
+    Revision(floor.0.max(INITIAL_REVISION).saturating_add(1))
+}
+
+/// Store revision a periodic compaction to aged (raw) revision `target` compacts
+/// through: `target - 1`, never below the empty-store revision — the same
+/// boundary as a client `Compact(target)`.
+#[inline]
+fn etcd_boundary_store_target(target: Revision) -> Revision {
+    Revision(target.0.saturating_sub(1).max(INITIAL_REVISION))
+}
+
+/// Compaction-only view of the shim's raw store applying the etcd compaction
+/// boundary (see the module docs): `compact(R)` compacts the store through
+/// `R - 1`, and `compacted_revision` / `durable_compacted_revision` / the
+/// returned floor report store floor `F` as `F + 1`. Every other method forwards
+/// unchanged. Only the periodic compactor sees this view.
+#[derive(Debug)]
+struct EtcdCompactionView<S>(Arc<S>);
+
+impl<S: KvStore> KvStore for EtcdCompactionView<S> {
+    type Watch = S::Watch;
+
+    fn current_revision(&self) -> Revision {
+        self.0.current_revision()
+    }
+
+    fn watch_progress_revision(&self) -> Revision {
+        self.0.watch_progress_revision()
+    }
+
+    fn compacted_revision(&self) -> Revision {
+        etcd_boundary_floor(self.0.compacted_revision())
+    }
+
+    fn durable_compacted_revision(&self) -> Revision {
+        etcd_boundary_floor(self.0.durable_compacted_revision())
+    }
+
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.0.read_index()
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+        self.0.get(key, at)
+    }
+
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        self.0.list_page(prefix, start_after, limit, at)
+    }
+
+    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+        self.0.txn(req)
+    }
+
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        self.0.batch_txn(req)
+    }
+
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        let fut = self.0.compact(etcd_boundary_store_target(rev));
+        async move { fut.await.map(etcd_boundary_floor) }
+    }
+
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.0.subscribe(prefix, from_rev)
+    }
+
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.0.watch_list(prefix)
+    }
+
+    fn subscribe_prefixes(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        self.0.subscribe_prefixes(prefixes, from_rev)
+    }
+
+    fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
+        self.0.watch_list_prefixes(prefixes)
+    }
+
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        self.0.subscribe_prefixes_from_or_future(prefixes, from_rev)
+    }
 }
 
 /// A running background compactor; [`Self::shutdown`] stops and joins it.
@@ -70,6 +196,10 @@ impl CompactorHandle {
 /// Spawns the periodic compactor over any [`KvStore`] (`MvccCacher`,
 /// single-voter `RaftStore`, ...) on the current tokio runtime. A disabled
 /// `config` spawns a task that exits immediately.
+///
+/// Planner targets, observer events and [`CompactionStats::last_compacted_rev`]
+/// are raw store revisions of the etcd boundary: a target `R` compacts the store
+/// through `R - 1` and leaves `R` replayable (see the module docs).
 pub fn spawn_compactor<S: KvStore>(
     store: Arc<S>,
     config: CompactionConfig,
@@ -81,6 +211,7 @@ pub fn spawn_compactor<S: KvStore>(
             .get_or_insert_with(|| Arc::new(CompactionMetrics::new())),
     );
     let (stop_tx, mut stop_rx) = watch::channel(false);
+    let store = EtcdCompactionView(store);
     let task = tokio::spawn(async move {
         // Resolves on `shutdown()`, or once the handle (sender) is dropped.
         let stop = async move {
@@ -90,7 +221,7 @@ pub fn spawn_compactor<S: KvStore>(
             tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
         };
         Box::pin(rk_store_api::compaction::run_compaction_loop(
-            &*store,
+            &store,
             config,
             hooks,
             stop,
@@ -123,6 +254,54 @@ pub fn spawn_ha_compactor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use rk_mvcc_cacher::MvccCacher;
+
+    #[test]
+    fn etcd_boundary_matches_client_compact() {
+        let raw = |k: u64| Revision(INITIAL_REVISION + k);
+        // Aged target `R` compacts the store through `R - 1`, never below the
+        // empty-store revision.
+        assert_eq!(etcd_boundary_store_target(raw(9)), raw(8));
+        assert_eq!(etcd_boundary_store_target(raw(1)), raw(0));
+        assert_eq!(etcd_boundary_store_target(raw(0)), raw(0));
+        assert_eq!(etcd_boundary_store_target(Revision(0)), raw(0));
+        // Store floor `F` covers the etcd boundary `F + 1`; a never-compacted
+        // store (Raft `NEVER_COMPACTED` = 0, or the empty-store floor) covers the
+        // first commit's boundary, which reclaims nothing.
+        assert_eq!(etcd_boundary_floor(raw(8)), raw(9));
+        assert_eq!(etcd_boundary_floor(raw(0)), raw(1));
+        assert_eq!(etcd_boundary_floor(Revision(0)), raw(1));
+        // Round trip: compacting to `R` reports exactly `R` as covered, so the
+        // planner never re-proposes it nor compacts one revision too far.
+        for k in 2..20u64 {
+            assert_eq!(
+                etcd_boundary_floor(etcd_boundary_store_target(raw(k))),
+                raw(k)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_view_keeps_the_aged_revision_replayable() {
+        let store = Arc::new(MvccCacher::new());
+        let mut last = Revision::INITIAL;
+        for i in 0..4u8 {
+            let out = store.txn(TxnRequest::put("/k", vec![i])).await.unwrap();
+            if let TxnOutcome::Committed { rev, .. } = out {
+                last = rev;
+            }
+        }
+        assert!(last > Revision(INITIAL_REVISION + 1));
+        let view = EtcdCompactionView(Arc::clone(&store));
+        let floor = view.compact(last).await.unwrap();
+        assert_eq!(floor, last);
+        assert_eq!(view.durable_compacted_revision(), last);
+        assert_eq!(store.compacted_revision(), Revision(last.0 - 1));
+        // The aged revision itself stays readable and watchable.
+        assert!(store.get(b"/k", Some(last)).await.is_ok());
+        assert!(store.subscribe(b"/k", Revision(last.0 - 1)).is_ok());
+    }
 
     #[test]
     fn periodic_auto_compaction_follows_etcd_interval_rules() {
