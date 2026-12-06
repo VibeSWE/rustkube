@@ -32,7 +32,8 @@ use rk_api_core::{
     LocalObjectReference, Node, ObjectReference, PersistentVolume, PersistentVolumeClaim,
     PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, PersistentVolumeSource,
     PersistentVolumeSpec, Pod, PodSpec, Secret, SecretReference, SecretVolumeSource, Service,
-    ServiceAccount, ServicePort, ServiceSpec, Volume, VolumeResourceRequirements, VolumeSource,
+    ServiceAccount, ServicePort, ServiceSpec, Toleration, Volume, VolumeResourceRequirements,
+    VolumeSource,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::wellknown::{Format, Quantity};
@@ -61,6 +62,7 @@ use rk_controller_manager::csr::{
     pin_installed_certificate, reconcile_csr_at, request_sha256,
 };
 use rk_controller_manager::resource::Kube;
+use rk_kubelet::config::TaintSpec;
 use rk_proxy::rk_proxy_model::Protocol;
 use rk_proxy::rk_proxy_nft::{
     FakeNftBackend, FakeNftState, FakeTableState, NFPROTO_INET, NftExpr, RUSTKUBE_TABLE,
@@ -4548,4 +4550,226 @@ async fn real_netns_pod_to_pod_ip_and_cluster_ip_via_kernel_nftables() {
     assert!(b.shutdown().await.is_none());
     server.shutdown().await.unwrap();
     drop((node_a, node_b));
+}
+
+// --- Upstream-style join with a pre-minted node kubeconfig ---------------
+
+/// Registration taint of the K3s-interop worker (`--register-with-taints`).
+const INTEROP_TAINT: &str = "rustkube.io/interop";
+
+/// Writes `<dir>/<node>.kubeconfig` (+ its certificate / key files) the way
+/// an operator hands a K3s / kubeadm node its credential: server, cluster
+/// CA and the node's client certificate + key as FILE references.
+fn write_node_kubeconfig(
+    dir: &Path,
+    server: &str,
+    ca: &Path,
+    node: &str,
+    cert_pem: &str,
+    key_pem: &str,
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (cert, key) = (
+        dir.join(format!("{node}.crt")),
+        dir.join(format!("{node}.key")),
+    );
+    std::fs::write(&cert, cert_pem).unwrap();
+    std::fs::write(&key, key_pem).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let kubeconfig = dir.join(format!("{node}.kubeconfig"));
+    let yaml = format!(
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: upstream\n  cluster:\n    \
+         server: {server}\n    certificate-authority: {ca}\nusers:\n- name: {node}\n  user:\n    \
+         client-certificate: {cert}\n    client-key: {key}\ncontexts:\n- name: {node}\n  \
+         context:\n    cluster: upstream\n    user: {node}\ncurrent-context: {node}\n",
+        ca = ca.display(),
+        cert = cert.display(),
+        key = key.display(),
+    );
+    std::fs::write(&kubeconfig, yaml).unwrap();
+    std::fs::set_permissions(&kubeconfig, std::fs::Permissions::from_mode(0o600)).unwrap();
+    kubeconfig
+}
+
+/// A hostNetwork Pod pinned (via `nodeSelector`, so through the scheduler)
+/// to `node`, tolerating [`INTEROP_TAINT`] only when `tolerate`.
+fn interop_pod(name: &str, node: &str, tolerate: bool) -> Kube<Pod> {
+    Kube::new(Pod {
+        metadata: meta(name, NS),
+        spec: PodSpec {
+            host_network: true,
+            automount_service_account_token: Some(false),
+            node_selector: Some(BTreeMap::from([(
+                "kubernetes.io/hostname".to_owned(),
+                node.to_owned(),
+            )])),
+            tolerations: if tolerate {
+                vec![Toleration {
+                    key: INTEROP_TAINT.to_owned(),
+                    operator: "Equal".to_owned(),
+                    value: "k3s".to_owned(),
+                    effect: "NoSchedule".to_owned(),
+                    toleration_seconds: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            containers: Some(vec![Container {
+                name: "app".to_owned(),
+                image: "registry.k8s.io/pause:3.10".to_owned(),
+                ..Container::default()
+            }]),
+            ..PodSpec::default()
+        },
+        ..Pod::default()
+    })
+}
+
+/// `first-pod-on-k3s-node`, hermetic half: the control plane runs in
+/// agent-join mode with ZERO bootstrap tokens (like K3s, nothing
+/// auto-approves a bootstrap CSR); an operator mints the node's client
+/// certificate (an approved `kube-apiserver-client-kubelet` CSR signed by
+/// the cluster CA) and hands the agent a plain node kubeconfig
+/// (`--kubeconfig`). The agent registers a TAINTED and labelled Node,
+/// heartbeats its Lease, runs a tolerating hostNetwork Pod the scheduler
+/// placed on it to Ready (a non-tolerating one stays unscheduled), never
+/// enrolls or rotates (no CSR as `system:node:<name>`, no `pki/` state),
+/// refuses a kubeconfig for another node before any request, and a node
+/// deleted by the operator (deregistration) stays deleted once the agent
+/// stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_kubeconfig_joins_a_tainted_labelled_worker_without_enrollment() {
+    let dir = test_dir("node-kubeconfig");
+    let server = Box::pin(SingleNodeServer::start(join_config(&dir, Vec::new())))
+        .await
+        .unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let node = "k3s-w1";
+    let user = format!("system:node:{node}");
+    let (cert_pem, key_pem) = Box::pin(operator_issued(&admin, "op-k3s-w1", node)).await;
+    let kubeconfig =
+        write_node_kubeconfig(&dir, server.server_url(), &ca, node, &cert_pem, &key_pem);
+    let csrs_before = csrs_by(&admin, &user).await;
+
+    let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig(kubeconfig.clone()), node);
+    cfg.data_dir = dir.join(node);
+    cfg.runtime = AgentRuntime::Fake;
+    cfg.lease_renew_interval = Some(Duration::from_millis(300));
+    cfg.taints = vec![TaintSpec {
+        key: INTEROP_TAINT.to_owned(),
+        value: "k3s".to_owned(),
+        effect: "NoSchedule".to_owned(),
+    }];
+    cfg.labels = BTreeMap::from([("rustkube.io/pool".to_owned(), "interop".to_owned())]);
+    let agent = Box::pin(start_agent(cfg)).await.unwrap();
+    assert_eq!(agent.cert_path(), kubeconfig.as_path());
+    assert!(
+        !dir.join(node).join("pki").exists(),
+        "a static credential writes no enrollment state"
+    );
+
+    // Node Ready (and no longer not-ready-tainted), with the registration
+    // taint and labels.
+    let n = eventually("k3s-w1 Ready", WAIT, || node_ready(&admin, node)).await;
+    assert!(
+        n.spec
+            .taints
+            .iter()
+            .any(|t| t.key == INTEROP_TAINT && t.value == "k3s" && t.effect == "NoSchedule"),
+        "{:?}",
+        n.spec.taints
+    );
+    let labels = n.metadata.labels.clone().unwrap_or_default();
+    assert_eq!(
+        labels.get("rustkube.io/pool").map(String::as_str),
+        Some("interop")
+    );
+    assert_eq!(
+        labels.get("kubernetes.io/hostname").map(String::as_str),
+        Some(node)
+    );
+
+    // Lease heartbeat.
+    let first = eventually("k3s-w1 Lease", WAIT, || lease_renew(&admin, node)).await;
+    eventually("k3s-w1 Lease renewal", WAIT, || async {
+        let now = lease_renew(&admin, node).await;
+        (now.is_some() && now.as_ref() != Some(&first)).then_some(())
+    })
+    .await;
+
+    // A tolerating hostNetwork Pod is scheduled onto the tainted node and
+    // reaches Ready with a container ID; a non-tolerating one does not land.
+    for (name, tolerate) in [("interop", true), ("intolerant", false)] {
+        admin
+            .create_typed(
+                &ctx(),
+                &interop_pod(name, node, tolerate),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let p = eventually("interop Pod Ready", WAIT, || async {
+        let p = running_on(&admin, "interop").await?;
+        let ready = p
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Ready" && c.status == "True");
+        ready.then_some(p)
+    })
+    .await;
+    assert_eq!(p.spec.node_name, node);
+    assert_eq!(p.status.host_ip, "127.0.0.1");
+    assert_eq!(p.status.pod_ip, p.status.host_ip, "hostNetwork pod IP");
+    let c = p.status.container_statuses.first().unwrap();
+    assert!(c.ready && c.started == Some(true), "{c:?}");
+    assert!(c.container_id.starts_with("rustkube://"), "{c:?}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let intolerant: Kube<Pod> = get(&admin, Some(NS), "intolerant").await.unwrap();
+    assert!(
+        intolerant.0.spec.node_name.is_empty(),
+        "a Pod without the toleration must not land on the tainted node"
+    );
+
+    // Static credential: never rotated, no CSR ever submitted as the node.
+    agent.rotate_now();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(agent.rotation().rotations(), 0);
+    assert_eq!(agent.rotation().failures(), 0);
+    assert_eq!(csrs_by(&admin, &user).await, csrs_before);
+    assert!(agent.kubelet_ready());
+
+    // A kubeconfig for another node is refused before any request.
+    let mut other = AgentConfig::new(BootstrapSource::NodeKubeconfig(kubeconfig), "k3s-w2");
+    other.data_dir = dir.join("k3s-w2");
+    let err = Box::pin(start_agent(other)).await.unwrap_err().to_string();
+    assert!(err.contains("system:node:k3s-w2"), "{err}");
+    assert!(
+        get::<Kube<Node>>(&admin, None, "k3s-w2")
+            .await
+            .is_err_and(|e| e.is_not_found())
+    );
+
+    // Clean stop + operator deregistration.
+    assert!(agent.shutdown().await.is_none());
+    admin
+        .delete_typed::<Kube<Node>>(
+            &ctx(),
+            NamespaceScope::Cluster,
+            node,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        get::<Kube<Node>>(&admin, None, node)
+            .await
+            .is_err_and(|e| e.is_not_found()),
+        "a stopped agent never re-registers its Node"
+    );
+    server.shutdown().await.unwrap();
 }

@@ -569,7 +569,17 @@ impl NodeStatusReporter {
                     }
                     return Ok(NodeStatusOutcome::Skipped);
                 }
-                Err(e) if e.is_conflict() => last_err = Some(e),
+                // Upstream `NodeRestriction` runs its mutating admission
+                // BEFORE the store's resourceVersion check and compares the
+                // PUT body's `spec.taints` / labels with the live Node: a
+                // taint or label written by the node-lifecycle controller or
+                // an admin between our GET and this PUT therefore surfaces
+                // as `403 "node … is not allowed to modify taints"` instead
+                // of `409`. Like a conflict it is resolved by refetching
+                // (upstream kubelets PATCH `nodes/status` and never send a
+                // stale spec); a persistent 403 still fails after the retry
+                // budget.
+                Err(e) if e.is_conflict() || e.is_forbidden() => last_err = Some(e),
                 Err(e) => return Err(Error::api("update node status", e)),
             }
         }

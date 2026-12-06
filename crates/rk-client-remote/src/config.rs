@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STANDARD;
@@ -104,6 +105,19 @@ impl fmt::Debug for CaTrust {
         }
     }
 }
+
+/// Caller-supplied check of the exact client-certificate material the
+/// transport is about to present (see
+/// [`RemoteClientConfig::with_client_cert_validator`]).
+///
+/// It receives the certificate bytes exactly as read: the PEM (or raw DER)
+/// file contents for [`ClientCertSource::Files`] /
+/// [`ClientCertSource::InlinePem`], or the leaf DER for
+/// [`ClientCertSource::InlineDer`]. An `Err` refuses that credential: the
+/// client is never built with it, and a rotated credential that fails is
+/// never installed (requests fail closed until a passing credential is on
+/// disk again).
+pub type ClientCertValidator = Arc<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
 
 /// Client X.509 certificate and private key source for mTLS authentication.
 #[derive(Clone)]
@@ -281,6 +295,11 @@ pub struct RemoteClientConfig {
     pub max_response_bytes: usize,
     /// Maximum watch frame size in bytes (DoS protection).
     pub max_watch_frame_bytes: usize,
+    /// Optional check of the client certificate run on the initial load AND
+    /// on EVERY hot reload of rotated [`ClientCertSource::Files`], before the
+    /// replacement TLS pool is built (e.g. a node agent pinning its
+    /// `system:node:<name>` identity so a rotated admin pair is refused).
+    pub client_cert_validator: Option<ClientCertValidator>,
 }
 
 impl fmt::Debug for RemoteClientConfig {
@@ -301,6 +320,10 @@ impl fmt::Debug for RemoteClientConfig {
             .field("timeouts", &self.timeouts)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_watch_frame_bytes", &self.max_watch_frame_bytes)
+            .field(
+                "client_cert_validator",
+                &self.client_cert_validator.is_some(),
+            )
             .finish()
     }
 }
@@ -322,6 +345,7 @@ impl RemoteClientConfig {
             timeouts: TimeoutConfig::default(),
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_watch_frame_bytes: DEFAULT_MAX_WATCH_FRAME_BYTES,
+            client_cert_validator: None,
         })
     }
 
@@ -498,6 +522,18 @@ impl RemoteClientConfig {
     #[must_use]
     pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.default_user_agent = user_agent.into();
+        self
+    }
+
+    /// Installs a [`ClientCertValidator`] run on the exact client
+    /// certificate bytes of the initial load and of EVERY reload of rotated
+    /// certificate files, before a TLS pool is built with them. A failing
+    /// initial credential fails [`crate::RemoteClient::from_config`]; a
+    /// failing rotated credential is never installed and requests fail
+    /// closed (nothing is sent) until a passing credential is on disk.
+    #[must_use]
+    pub fn with_client_cert_validator(mut self, validator: ClientCertValidator) -> Self {
+        self.client_cert_validator = Some(validator);
         self
     }
 

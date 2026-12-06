@@ -10,7 +10,9 @@
 //! * [`StatusManager`]: suppresses no-op writes, retries `409 Conflict` with a
 //!   fresh `resourceVersion`, and refuses to write when the API object's UID
 //!   differs from the worker's (a recreated same-name pod is never touched by
-//!   its terminating predecessor).
+//!   its terminating predecessor). Fields a node may not change under
+//!   `NodeRestriction` (`resourceClaimStatuses`, `extendedResourceClaimStatus`,
+//!   `nodeAllocatableResourceClaimStatuses`) always come from the live object.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -896,6 +898,16 @@ impl<C: RkClient> StatusManager<C> {
                     next.conditions.push(c.clone());
                 }
             }
+            // Written by the scheduler / DRA controllers, never by the
+            // kubelet: (upstream and RustKube) `NodeRestriction` answers a
+            // node that changes (here: drops) any of them with `403 "node …
+            // cannot update resource claim statuses"`.
+            next.resource_claim_statuses
+                .clone_from(&fresh.status.resource_claim_statuses);
+            next.extended_resource_claim_status
+                .clone_from(&fresh.status.extended_resource_claim_status);
+            next.node_allocatable_resource_claim_statuses
+                .clone_from(&fresh.status.node_allocatable_resource_claim_statuses);
             if !status_differs(&fresh.status, &next) {
                 self.store(uid, next);
                 return Ok(StatusWrite::Unchanged);
@@ -1144,5 +1156,42 @@ mod tests {
         assert!(!status_differs(&s0, &s1), "same inputs ⇒ identical status");
         assert_eq!(s0.container_statuses[0].container_id, "rustkube://k1-0");
         assert_eq!(qos_class(&pod), "BestEffort");
+    }
+
+    /// A status write never drops the DRA claim statuses of the live pod
+    /// (upstream `NodeRestriction` forbids a node to modify them).
+    #[tokio::test]
+    async fn status_writes_keep_fields_node_restriction_forbids_a_node_to_change() {
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::ManualClock::new(
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        ));
+        let api = crate::fake::FakeApiServer::new(clock);
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "claims".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.spec.node_name = "n1".to_owned();
+        pod.spec.containers = Some(vec![ctr("app")]);
+        pod.status.resource_claim_statuses = vec![v1::PodResourceClaimStatus {
+            name: "gpu".to_owned(),
+            resource_claim_name: Some("claims-gpu-x7".to_owned()),
+        }];
+        let created = api.create(&pod).expect("create");
+        assert_eq!(created.status.resource_claim_statuses.len(), 1);
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").expect("identity"));
+        let sm = StatusManager::new(Arc::new(api.clone()), ctx);
+        let computed = v1::PodStatus {
+            phase: "Pending".to_owned(),
+            ..v1::PodStatus::default()
+        };
+        assert_eq!(
+            Box::pin(sm.sync(&created, &computed)).await.expect("sync"),
+            StatusWrite::Updated
+        );
+        let stored = api.get::<v1::Pod>("default", "claims").expect("pod");
+        assert_eq!(stored.status.phase, "Pending");
+        assert_eq!(
+            stored.status.resource_claim_statuses,
+            created.status.resource_claim_statuses
+        );
     }
 }

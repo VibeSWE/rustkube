@@ -31,12 +31,13 @@ use crate::codec::{
     resolve_success_format,
 };
 use crate::config::{
-    CaTrust, ClientAuth, ClientCertSource, RemoteClientConfig, TimeoutConfig, WirePreference,
-    is_loopback_host, sanitize_url_for_display,
+    CaTrust, ClientAuth, ClientCertSource, ClientCertValidator, RemoteClientConfig, TimeoutConfig,
+    WirePreference, is_loopback_host, sanitize_url_for_display,
 };
 use crate::tls::{
-    CertFingerprint, HttpsConnector, build_tls_client_config, build_tls_client_config_async,
-    load_client_cert_sync, parse_client_cert_pair, read_client_cert_files_async,
+    CertFingerprint, HttpsConnector, LoadedClientCert, build_tls_client_config,
+    build_tls_client_config_async, load_client_cert_sync, parse_client_cert_pair,
+    read_client_cert_files_async, read_client_cert_files_sync,
 };
 use crate::url::{
     build_create_uri, build_delete_collection_uri, build_delete_uri, build_get_uri, build_list_uri,
@@ -66,6 +67,7 @@ struct RemoteClientInner {
     tls_server_name: Option<ServerName<'static>>,
     allow_plaintext: bool,
     cert_files: Option<CertFileWatch>,
+    cert_validator: Option<ClientCertValidator>,
     wire_format: WirePreference,
     default_impersonate: Option<Identity>,
     default_user_agent: String,
@@ -177,7 +179,10 @@ impl RemoteClient {
         };
 
         let loaded_cert = match cert_source {
-            Some(src) => Some(load_client_cert_sync(src)?),
+            Some(src) => Some(load_validated_client_cert(
+                src,
+                config.client_cert_validator.as_ref(),
+            )?),
             None => None,
         };
         let fingerprint = loaded_cert.as_ref().and_then(|c| c.fingerprint.clone());
@@ -196,6 +201,7 @@ impl RemoteClient {
                 tls_server_name,
                 allow_plaintext,
                 cert_files,
+                cert_validator: config.client_cert_validator,
                 wire_format: config.wire_format,
                 default_impersonate: config.default_impersonate,
                 default_user_agent: config.default_user_agent,
@@ -328,7 +334,13 @@ impl RemoteClient {
             return Ok(guard.client.clone());
         }
 
-        // Credentials changed on disk: parse, rebuild TLS config & fresh HTTP/2 pool.
+        // Credentials changed on disk: validate the EXACT bytes that will be
+        // presented (a rotated pair failing the caller's identity check is
+        // never installed: fail closed, keep re-checking on later requests),
+        // then parse and rebuild TLS config & a fresh HTTP/2 pool.
+        if let Some(validate) = self.inner.cert_validator.as_ref() {
+            validate(cert_raw.as_slice()).map_err(|e| rotated_cert_rejected(&e))?;
+        }
         let loaded = parse_client_cert_pair(cert_raw, key_raw)?;
         let new_fp = loaded.fingerprint.clone();
         let tls_cfg = build_tls_client_config_async(&self.inner.ca_trust, Some(loaded)).await?;
@@ -506,6 +518,52 @@ impl RemoteClient {
         let fmt = resolve_success_format(&headers, &resp_bytes)?;
         Ok((fmt, resp_bytes))
     }
+}
+
+/// Loads the initial client credential of `src`, running `validator` (if
+/// any) on the EXACT certificate bytes that are then parsed and presented
+/// (a file source is read once: no check-then-reopen race).
+fn load_validated_client_cert(
+    src: &ClientCertSource,
+    validator: Option<&ClientCertValidator>,
+) -> Result<LoadedClientCert, ClientError> {
+    let Some(validate) = validator else {
+        return load_client_cert_sync(src);
+    };
+    let rejected = |e: String| {
+        ClientError::invalid_argument(format!("client certificate rejected by validator: {e}"))
+    };
+    match src {
+        ClientCertSource::Files {
+            cert_path,
+            key_path,
+            private,
+            ..
+        } => {
+            let (cert_raw, key_raw) = read_client_cert_files_sync(cert_path, key_path, *private)?;
+            validate(cert_raw.as_slice()).map_err(rejected)?;
+            parse_client_cert_pair(cert_raw, key_raw)
+        }
+        ClientCertSource::InlinePem { cert_pem, .. } => {
+            validate(cert_pem.as_slice()).map_err(rejected)?;
+            load_client_cert_sync(src)
+        }
+        ClientCertSource::InlineDer { cert_chain_der, .. } => {
+            let leaf = cert_chain_der.first().ok_or_else(|| {
+                ClientError::invalid_argument("mTLS client DER certificate chain must not be empty")
+            })?;
+            validate(leaf.as_slice()).map_err(rejected)?;
+            load_client_cert_sync(src)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn rotated_cert_rejected(e: &str) -> ClientError {
+    ClientError::invalid_argument(format!(
+        "refusing rotated client certificate: rejected by validator: {e}"
+    ))
 }
 
 fn remaining_budget(

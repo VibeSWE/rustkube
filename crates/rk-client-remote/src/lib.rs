@@ -44,7 +44,7 @@ pub mod watch;
 
 pub use codec::{INITIAL_EVENTS_END_ANNOTATION, decode_kube_message, encode_kube_message};
 pub use config::{
-    CaTrust, ClientAuth, ClientCertSource, DEFAULT_CERT_RELOAD_INTERVAL,
+    CaTrust, ClientAuth, ClientCertSource, ClientCertValidator, DEFAULT_CERT_RELOAD_INTERVAL,
     DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MAX_WATCH_FRAME_BYTES, DEFAULT_SERVICE_ACCOUNT_DIR,
     DEFAULT_TOKEN_RELOAD_INTERVAL, DEFAULT_USER_AGENT, RemoteClientConfig, TimeoutConfig,
     TokenSource, WirePreference,

@@ -6,7 +6,25 @@
 //!                [--fake-runtime | --runtime-socket PATH] [--cert-rotation-fraction F] \
 //!                [--cert-expiration-secs N] [--enable-proxy | --disable-proxy]
 //! rustkube agent --bootstrap-kubeconfig bootstrap.kubeconfig --node-name worker-1 …
+//! rustkube agent --kubeconfig node.kubeconfig --node-name worker-1 \
+//!                [--register-with-taints KEY[=VALUE]:EFFECT,…] [--node-labels KEY=VALUE,…] …
 //! ```
+//!
+//! # Joining an upstream (K3s / kubeadm) control plane
+//!
+//! `--kubeconfig` (upstream kubelet `--kubeconfig` without a bootstrap
+//! kubeconfig) joins with a pre-minted node credential instead of the TLS
+//! bootstrap below: a kubeconfig whose user is a `CN=system:node:<name>`,
+//! `O=system:nodes` `clientAuth` client certificate signed by the cluster's
+//! client CA, e.g. a `kubernetes.io/kube-apiserver-client-kubelet` CSR an
+//! operator approved with `kubectl certificate approve` (K3s does not
+//! auto-approve bootstrap CSRs). The certificate is checked before anything
+//! is written (subject, EKU, validity now); it is never rotated by the agent
+//! (an operator replacing `client-certificate` / `client-key` files is
+//! picked up live). `--register-with-taints` / `--node-labels` set the
+//! registration taints / labels and are validated against what upstream
+//! `NodeRestriction` lets a kubelet set, so a forbidden label fails at
+//! startup instead of as a `403` from the API server.
 //!
 //! # Lifecycle
 //!
@@ -54,6 +72,7 @@
 //! agent to its own Node, Lease and the Secrets/ConfigMaps/PVCs/PVs of Pods
 //! bound to it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,13 +87,16 @@ use rk_authn::{
 use rk_client_api::{
     CreateOptions, GetOptions, Identity, NamespaceScope, RequestContext, RkClient,
 };
-use rk_client_remote::{RemoteClient, RemoteClientConfig};
+use rk_client_remote::{
+    CaTrust, ClientAuth, ClientCertSource, ClientCertValidator, RemoteClient, RemoteClientConfig,
+};
 use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::csr::CsrObj;
 use rk_controller_manager::resource::Kube;
 use rk_informer::{SharedInformerFactory, ShutdownController, ShutdownSignal};
 use rk_kubelet::adapters::{CniNetwork, OciImageService};
 use rk_kubelet::clock::SystemClock;
+use rk_kubelet::config::TaintSpec;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
@@ -98,10 +120,17 @@ options:
   --bootstrap-token <ID.SECRET>   kubelet TLS bootstrap token
   --bootstrap-kubeconfig <PATH>   kubeconfig with server, CA and bootstrap token
                                   (instead of --server/--ca-cert/--bootstrap-token)
+  --kubeconfig <PATH>             node kubeconfig with server, CA and a pre-minted
+                                  system:node:<NAME> client certificate (no TLS
+                                  bootstrap, no rotation; e.g. K3s / kubeadm)
   --node-name <NAME>              Node name (identity system:node:<NAME>)
   --node-ip <IP>                  Node InternalIP (default: 127.0.0.1)
   --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent)
   --pod-cidr <CIDR>               spec.podCIDR registered for this Node
+  --register-with-taints <LIST>   registration taints KEY[=VALUE]:EFFECT[,…]
+                                  (EFFECT: NoSchedule, PreferNoSchedule, NoExecute)
+  --node-labels <LIST>            extra Node labels KEY=VALUE[,…] (only labels upstream
+                                  NodeRestriction lets a kubelet set)
   --fake-runtime                  in-memory fake container runtime (tests/sandboxes)
   --runtime-socket <PATH>         rustkube-rt API socket (default: /run/rustkube/rt.sock)
   --cni-conf-dir <PATH>           CNI network config dir (default: /etc/cni/net.d)
@@ -238,6 +267,10 @@ pub enum BootstrapSource {
     },
     /// A bootstrap kubeconfig (server, CA and token inside).
     Kubeconfig(PathBuf),
+    /// A ready node kubeconfig (`--kubeconfig`): server, CA and a
+    /// pre-minted `system:node:<name>` client certificate + key. No TLS
+    /// bootstrap and no CSR rotation (see the module docs).
+    NodeKubeconfig(PathBuf),
 }
 
 impl core::fmt::Debug for BootstrapSource {
@@ -252,6 +285,7 @@ impl core::fmt::Debug for BootstrapSource {
                 .field("token", &"[REDACTED]")
                 .finish(),
             Self::Kubeconfig(p) => f.debug_tuple("Kubeconfig").field(p).finish(),
+            Self::NodeKubeconfig(p) => f.debug_tuple("NodeKubeconfig").field(p).finish(),
         }
     }
 }
@@ -269,6 +303,10 @@ pub struct AgentConfig {
     pub data_dir: PathBuf,
     /// `spec.podCIDR`.
     pub pod_cidr: Option<String>,
+    /// Registration taints (`--register-with-taints`).
+    pub taints: Vec<TaintSpec>,
+    /// Extra Node labels (`--node-labels`).
+    pub labels: BTreeMap<String, String>,
     /// Kubelet runtime.
     pub runtime: AgentRuntime,
     /// Rotate at this fraction of the certificate lifetime (`0 < f < 1`).
@@ -291,6 +329,8 @@ impl AgentConfig {
             node_ip: "127.0.0.1".to_owned(),
             data_dir: PathBuf::from(DEFAULT_AGENT_DATA_DIR),
             pod_cidr: None,
+            taints: Vec::new(),
+            labels: BTreeMap::new(),
             runtime: AgentRuntime::Fake,
             rotation_fraction: DEFAULT_ROTATION_FRACTION,
             cert_expiration: None,
@@ -336,6 +376,12 @@ impl AgentConfig {
                 return Err(agent_err("--server must be an https:// URL"));
             }
         }
+        for t in &self.taints {
+            validate_taint(t).map_err(agent_err)?;
+        }
+        for (k, v) in &self.labels {
+            validate_node_label(k, v).map_err(agent_err)?;
+        }
         Ok(())
     }
 }
@@ -359,6 +405,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut ca_cert = None;
     let mut token = None;
     let mut kubeconfig = None;
+    let mut node_kubeconfig = None;
+    let mut taints = Vec::new();
+    let mut labels = BTreeMap::new();
     let mut node_name = None;
     let mut node_ip = None;
     let mut data_dir = None;
@@ -416,6 +465,15 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--ca-cert" => ca_cert = Some(PathBuf::from(value)),
             "--bootstrap-token" => token = Some(Zeroizing::new(value)),
             "--bootstrap-kubeconfig" => kubeconfig = Some(PathBuf::from(value)),
+            "--kubeconfig" => node_kubeconfig = Some(PathBuf::from(value)),
+            "--register-with-taints" => taints.extend(parse_taints(&value)?),
+            "--node-labels" => {
+                for (k, v) in parse_node_labels(&value)? {
+                    if labels.insert(k.clone(), v).is_some() {
+                        return Err(format!("--node-labels: duplicate label {k:?}"));
+                    }
+                }
+            }
             "--node-name" => node_name = Some(value),
             "--node-ip" => node_ip = Some(value),
             "--data-dir" => data_dir = Some(PathBuf::from(value)),
@@ -440,6 +498,39 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         }
         i += 1;
     }
+    if let Some(k) = node_kubeconfig {
+        if kubeconfig.is_some() || server.is_some() || ca_cert.is_some() || token.is_some() {
+            return Err(
+                "--kubeconfig excludes --bootstrap-kubeconfig/--server/--ca-cert/--bootstrap-token"
+                    .to_owned(),
+            );
+        }
+        if fraction.is_some() || expiration.is_some() {
+            return Err(
+                "--kubeconfig is a static credential: --cert-rotation-fraction and \
+                 --cert-expiration-secs do not apply"
+                    .to_owned(),
+            );
+        }
+        let node_name = node_name.ok_or("missing --node-name")?;
+        let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig(k), node_name);
+        apply_common(
+            &mut cfg,
+            CommonFlags {
+                node_ip,
+                data_dir,
+                pod_cidr,
+                taints,
+                labels,
+                fake,
+                proxy,
+                socket,
+                cni_conf,
+                cni_bin,
+            },
+        )?;
+        return Ok(AgentCommand::Run(Box::new(cfg)));
+    }
     let bootstrap = match (kubeconfig, server, ca_cert, token) {
         (Some(k), None, None, None) => BootstrapSource::Kubeconfig(k),
         (None, Some(server), Some(ca_cert), Some(token)) => BootstrapSource::Token {
@@ -454,43 +545,260 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         }
         _ => {
             return Err(
-                "need --server, --ca-cert and --bootstrap-token (or --bootstrap-kubeconfig)"
+                "need --server, --ca-cert and --bootstrap-token (or --bootstrap-kubeconfig, \
+                 or --kubeconfig)"
                     .to_owned(),
             );
         }
     };
     let node_name = node_name.ok_or("missing --node-name")?;
-    if fake && socket.is_some() {
-        return Err("--fake-runtime excludes --runtime-socket".to_owned());
-    }
     let mut cfg = AgentConfig::new(bootstrap, node_name);
-    if let Some(ip) = node_ip {
-        cfg.node_ip = ip;
-    }
-    if let Some(d) = data_dir {
-        cfg.data_dir = d;
-    }
-    cfg.pod_cidr = pod_cidr;
-    cfg.runtime = if fake {
-        AgentRuntime::Fake
-    } else {
-        AgentRuntime::Rt {
-            socket: socket.unwrap_or_else(|| PathBuf::from("/run/rustkube/rt.sock")),
-            cni_conf_dir: cni_conf.unwrap_or_else(|| PathBuf::from("/etc/cni/net.d")),
-            cni_bin_dir: cni_bin.unwrap_or_else(|| PathBuf::from("/opt/cni/bin")),
-        }
-    };
-    cfg.proxy = if proxy.unwrap_or(!fake) {
-        AgentProxy::Nftables
-    } else {
-        AgentProxy::Off
-    };
     if let Some(f) = fraction {
         cfg.rotation_fraction = f;
     }
     cfg.cert_expiration = expiration;
-    cfg.validate().map_err(|e| e.to_string())?;
+    apply_common(
+        &mut cfg,
+        CommonFlags {
+            node_ip,
+            data_dir,
+            pod_cidr,
+            taints,
+            labels,
+            fake,
+            proxy,
+            socket,
+            cni_conf,
+            cni_bin,
+        },
+    )?;
     Ok(AgentCommand::Run(Box::new(cfg)))
+}
+
+/// Flags shared by every credential mode of [`parse_args`].
+struct CommonFlags {
+    node_ip: Option<String>,
+    data_dir: Option<PathBuf>,
+    pod_cidr: Option<String>,
+    taints: Vec<TaintSpec>,
+    labels: BTreeMap<String, String>,
+    fake: bool,
+    proxy: Option<bool>,
+    socket: Option<PathBuf>,
+    cni_conf: Option<PathBuf>,
+    cni_bin: Option<PathBuf>,
+}
+
+/// Applies [`CommonFlags`] to `cfg` and validates the result.
+fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
+    if f.fake && f.socket.is_some() {
+        return Err("--fake-runtime excludes --runtime-socket".to_owned());
+    }
+    if let Some(ip) = f.node_ip {
+        cfg.node_ip = ip;
+    }
+    if let Some(d) = f.data_dir {
+        cfg.data_dir = d;
+    }
+    cfg.pod_cidr = f.pod_cidr;
+    cfg.taints = f.taints;
+    cfg.labels = f.labels;
+    cfg.runtime = if f.fake {
+        AgentRuntime::Fake
+    } else {
+        AgentRuntime::Rt {
+            socket: f
+                .socket
+                .unwrap_or_else(|| PathBuf::from("/run/rustkube/rt.sock")),
+            cni_conf_dir: f
+                .cni_conf
+                .unwrap_or_else(|| PathBuf::from("/etc/cni/net.d")),
+            cni_bin_dir: f.cni_bin.unwrap_or_else(|| PathBuf::from("/opt/cni/bin")),
+        }
+    };
+    cfg.proxy = if f.proxy.unwrap_or(!f.fake) {
+        AgentProxy::Nftables
+    } else {
+        AgentProxy::Off
+    };
+    cfg.validate().map_err(|e| e.to_string())
+}
+
+/// Taint effects a Node taint may carry.
+pub const TAINT_EFFECTS: [&str; 3] = ["NoSchedule", "PreferNoSchedule", "NoExecute"];
+
+/// Labels upstream `NodeRestriction` lets a kubelet set inside the
+/// `kubernetes.io` / `k8s.io` namespaces (`kubeletapis.KubeletLabels`).
+pub const KUBELET_LABELS: [&str; 11] = [
+    "kubernetes.io/hostname",
+    "topology.kubernetes.io/zone",
+    "topology.kubernetes.io/region",
+    "failure-domain.beta.kubernetes.io/zone",
+    "failure-domain.beta.kubernetes.io/region",
+    "beta.kubernetes.io/instance-type",
+    "node.kubernetes.io/instance-type",
+    "kubernetes.io/os",
+    "kubernetes.io/arch",
+    "beta.kubernetes.io/os",
+    "beta.kubernetes.io/arch",
+];
+
+/// Label namespaces (and their subdomains) a kubelet may set freely
+/// (`kubeletapis.KubeletLabelNamespaces`).
+pub const KUBELET_LABEL_NAMESPACES: [&str; 2] = ["kubelet.kubernetes.io", "node.kubernetes.io"];
+
+fn in_namespace(prefix: &str, ns: &str) -> bool {
+    prefix == ns
+        || prefix
+            .strip_suffix(ns)
+            .is_some_and(|head| head.ends_with('.'))
+}
+
+/// `true` when a kubelet may set label `key` on its own Node: anything
+/// outside `kubernetes.io` / `k8s.io` (and their subdomains), plus
+/// [`KUBELET_LABELS`] and [`KUBELET_LABEL_NAMESPACES`] (upstream
+/// `ValidateKubeletFlags` + `NodeRestriction`; `node-role.kubernetes.io/*`
+/// and `node-restriction.kubernetes.io/*` are refused).
+#[must_use]
+pub fn kubelet_may_set_label(key: &str) -> bool {
+    let Some((prefix, _)) = key.split_once('/') else {
+        return true;
+    };
+    let restricted = in_namespace(prefix, "kubernetes.io") || in_namespace(prefix, "k8s.io");
+    !restricted
+        || KUBELET_LABELS.contains(&key)
+        || KUBELET_LABEL_NAMESPACES
+            .iter()
+            .any(|ns| in_namespace(prefix, ns))
+}
+
+/// RFC 1123 subdomain (lowercase), at most 253 bytes.
+fn is_dns_subdomain(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        })
+}
+
+/// Label name / value body: at most 63 bytes of `[A-Za-z0-9._-]`, starting
+/// and ending alphanumeric (empty only when `allow_empty`).
+fn is_label_token(s: &str, allow_empty: bool) -> bool {
+    if s.is_empty() {
+        return allow_empty;
+    }
+    let alnum = |b: u8| b.is_ascii_alphanumeric();
+    s.len() <= 63
+        && s.bytes()
+            .all(|b| alnum(b) || b == b'-' || b == b'_' || b == b'.')
+        && s.bytes().next().is_some_and(alnum)
+        && s.bytes().last().is_some_and(alnum)
+}
+
+/// Qualified name (`[prefix/]name`) of a label or taint key.
+fn is_qualified_name(key: &str) -> bool {
+    match key.split_once('/') {
+        Some((prefix, name)) => is_dns_subdomain(prefix) && is_label_token(name, false),
+        None => is_label_token(key, false),
+    }
+}
+
+/// Validates one registration taint.
+///
+/// # Errors
+/// A human-readable reason.
+pub fn validate_taint(t: &TaintSpec) -> Result<(), String> {
+    if !is_qualified_name(&t.key) {
+        return Err(format!("taint key {:?} is not a qualified name", t.key));
+    }
+    if !is_label_token(&t.value, true) {
+        return Err(format!(
+            "taint value {:?} is not a valid label value",
+            t.value
+        ));
+    }
+    if !TAINT_EFFECTS.contains(&t.effect.as_str()) {
+        return Err(format!(
+            "taint effect {:?} is not one of {TAINT_EFFECTS:?}",
+            t.effect
+        ));
+    }
+    Ok(())
+}
+
+/// Validates one `--node-labels` entry (syntax + [`kubelet_may_set_label`]).
+///
+/// # Errors
+/// A human-readable reason.
+pub fn validate_node_label(key: &str, value: &str) -> Result<(), String> {
+    if !is_qualified_name(key) {
+        return Err(format!("node label key {key:?} is not a qualified name"));
+    }
+    if !is_label_token(value, true) {
+        return Err(format!(
+            "node label {key:?} value {value:?} is not a valid label value"
+        ));
+    }
+    if !kubelet_may_set_label(key) {
+        return Err(format!(
+            "node label {key:?} is in a kubernetes.io/k8s.io namespace a kubelet may not set \
+             (NodeRestriction)"
+        ));
+    }
+    Ok(())
+}
+
+/// Parses `--register-with-taints`: `KEY[=VALUE]:EFFECT[,…]` (upstream
+/// kubelet syntax). A duplicate `KEY:EFFECT` is refused.
+///
+/// # Errors
+/// A usage message.
+pub fn parse_taints(spec: &str) -> Result<Vec<TaintSpec>, String> {
+    let mut out: Vec<TaintSpec> = Vec::new();
+    for item in spec.split(',').filter(|s| !s.is_empty()) {
+        let (kv, effect) = item
+            .rsplit_once(':')
+            .ok_or_else(|| format!("--register-with-taints: {item:?} is not KEY[=VALUE]:EFFECT"))?;
+        let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+        let taint = TaintSpec {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            effect: effect.to_owned(),
+        };
+        validate_taint(&taint).map_err(|e| format!("--register-with-taints: {e}"))?;
+        if out
+            .iter()
+            .any(|t| t.key == taint.key && t.effect == taint.effect)
+        {
+            return Err(format!(
+                "--register-with-taints: duplicate taint {key}:{effect}"
+            ));
+        }
+        out.push(taint);
+    }
+    Ok(out)
+}
+
+/// Parses `--node-labels`: `KEY=VALUE[,…]`.
+///
+/// # Errors
+/// A usage message.
+pub fn parse_node_labels(spec: &str) -> Result<Vec<(String, String)>, String> {
+    spec.split(',')
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            let (k, v) = item
+                .split_once('=')
+                .ok_or_else(|| format!("--node-labels: {item:?} is not KEY=VALUE"))?;
+            validate_node_label(k, v).map_err(|e| format!("--node-labels: {e}"))?;
+            Ok((k.to_owned(), v.to_owned()))
+        })
+        .collect()
 }
 
 /// When to rotate a certificate issued (received) at `issued_at` and
@@ -1189,6 +1497,7 @@ fn bootstrap_client(src: &BootstrapSource) -> Result<RemoteClient, AgentError> {
             .with_bearer_token(token.as_str()),
         BootstrapSource::Kubeconfig(path) => RemoteClientConfig::from_kubeconfig_file(path)
             .map_err(|e| agent_err(format!("--bootstrap-kubeconfig: {e}")))?,
+        BootstrapSource::NodeKubeconfig(_) => return Err(static_credential_has_no_bootstrap()),
     };
     RemoteClient::from_config(cfg.with_user_agent("rustkube-agent/bootstrap"))
         .map_err(|e| agent_err(format!("bootstrap client: {e}")))
@@ -1204,9 +1513,10 @@ fn mtls_client(src: &BootstrapSource, cert_path: &Path) -> Result<RemoteClient, 
         BootstrapSource::Kubeconfig(path) => {
             let mut c = RemoteClientConfig::from_kubeconfig_file(path)
                 .map_err(|e| agent_err(format!("--bootstrap-kubeconfig: {e}")))?;
-            c.auth = rk_client_remote::ClientAuth::default();
+            c.auth = ClientAuth::default();
             c
         }
+        BootstrapSource::NodeKubeconfig(_) => return Err(static_credential_has_no_bootstrap()),
     };
     let cfg = base
         // Private: the initial load and EVERY reload refuse a symlink, a
@@ -1214,6 +1524,141 @@ fn mtls_client(src: &BootstrapSource, cert_path: &Path) -> Result<RemoteClient, 
         .with_private_client_cert_files(cert_path, cert_path, CERT_RELOAD_INTERVAL)
         .with_user_agent("rustkube-agent");
     RemoteClient::from_config(cfg).map_err(|e| agent_err(format!("mTLS client: {e}")))
+}
+
+#[cold]
+#[inline(never)]
+fn static_credential_has_no_bootstrap() -> AgentError {
+    agent_err("--kubeconfig is a static node credential: no TLS bootstrap / CSR rotation")
+}
+
+/// Reads a client-certificate file named by a node kubeconfig (bounded).
+fn read_cert_file(path: &Path) -> Result<String, AgentError> {
+    use std::io::Read as _;
+    let shown = path.display();
+    let file =
+        std::fs::File::open(path).map_err(|e| agent_err(format!("--kubeconfig {shown}: {e}")))?;
+    let mut pem = String::new();
+    file.take(MAX_CERT_FILE_BYTES + 1)
+        .read_to_string(&mut pem)
+        .map_err(|e| agent_err(format!("--kubeconfig {shown}: {e}")))?;
+    if u64::try_from(pem.len()).unwrap_or(u64::MAX) > MAX_CERT_FILE_BYTES {
+        return Err(agent_err(format!(
+            "--kubeconfig {shown}: client certificate exceeds {MAX_CERT_FILE_BYTES} bytes"
+        )));
+    }
+    Ok(pem)
+}
+
+/// Checks the credential of a node kubeconfig (`--kubeconfig`) BEFORE any
+/// API request: TLS-verified server, no impersonation, authentication by
+/// client certificate only (no bearer token), and a leaf that is a
+/// `system:node:<node>` / `system:nodes` `clientAuth` certificate valid now.
+///
+/// # Errors
+/// A human-readable reason.
+pub fn check_node_kubeconfig(cfg: &RemoteClientConfig, node: &str) -> Result<CertInfo, AgentError> {
+    if !cfg.server_url.starts_with("https://") {
+        return Err(agent_err("--kubeconfig: server must be an https:// URL"));
+    }
+    if matches!(cfg.ca_trust, CaTrust::InsecureSkipVerify) {
+        return Err(agent_err(
+            "--kubeconfig: insecure-skip-tls-verify is refused for a node credential",
+        ));
+    }
+    if cfg.default_impersonate.is_some() {
+        return Err(agent_err("--kubeconfig: impersonation (`as`) is refused"));
+    }
+    let pem = match &cfg.auth {
+        ClientAuth::Mtls(ClientCertSource::InlinePem { cert_pem, .. }) => {
+            String::from_utf8(cert_pem.clone())
+                .map_err(|_err| agent_err("--kubeconfig: client certificate is not PEM"))?
+        }
+        ClientAuth::Mtls(ClientCertSource::Files { cert_path, .. }) => read_cert_file(cert_path)?,
+        ClientAuth::Mtls(ClientCertSource::InlineDer { .. }) => {
+            return Err(agent_err(
+                "--kubeconfig: DER client certificates are unsupported",
+            ));
+        }
+        ClientAuth::Bearer(_) | ClientAuth::MtlsAndBearer { .. } => {
+            return Err(agent_err(format!(
+                "--kubeconfig must authenticate with a system:node:{node} client certificate \
+                 only (no token)"
+            )));
+        }
+        ClientAuth::None => {
+            return Err(agent_err(format!(
+                "--kubeconfig has no client certificate (need a system:node:{node} \
+                 client-certificate + client-key)"
+            )));
+        }
+    };
+    let info = inspect_client_cert(&pem, node)
+        .map_err(|e| agent_err(format!("--kubeconfig client certificate: {e}")))?;
+    let now = unix_now();
+    if !reusable_cert(&info, now) {
+        return Err(agent_err(format!(
+            "--kubeconfig client certificate is not valid now ({now} outside [{}, {}])",
+            info.not_before, info.not_after
+        )));
+    }
+    Ok(info)
+}
+
+/// Checks that `pem` (leaf first) is a `system:node:<node>` /
+/// `system:nodes` `clientAuth` certificate valid at `now`.
+fn check_node_cert_at(pem: &str, node: &str, now: i64) -> Result<CertInfo, AgentError> {
+    let info = inspect_client_cert(pem, node)?;
+    if !reusable_cert(&info, now) {
+        return Err(agent_err(format!(
+            "certificate is not valid now ({now} outside [{}, {}])",
+            info.not_before, info.not_after
+        )));
+    }
+    Ok(info)
+}
+
+/// The identity pin of a `--kubeconfig` node credential, enforced by the
+/// transport on the EXACT certificate bytes of the initial load and of EVERY
+/// hot reload of a rotated `client-certificate` file, before a TLS pool is
+/// built with them: anything but a currently valid `system:node:<node>` /
+/// `system:nodes` `clientAuth` leaf (e.g. an admin `system:masters` pair or
+/// another node's pair deployed by mistake) is refused, so a rotation can
+/// never change the running agent's API privileges.
+#[must_use]
+pub fn node_cert_validator(node: &str) -> ClientCertValidator {
+    let node = node.to_owned();
+    Arc::new(move |raw: &[u8]| -> Result<(), String> {
+        let pem = core::str::from_utf8(raw)
+            .map_err(|e| format!("node client certificate is not PEM: {e}"))?;
+        check_node_cert_at(pem, &node, unix_now())
+            .map(|_info| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// The agent's client over a node kubeconfig, after
+/// [`check_node_kubeconfig`]; every certificate it presents (including
+/// rotated ones) is re-checked by [`node_cert_validator`].
+async fn node_kubeconfig_client(
+    path: &Path,
+    node: &str,
+) -> Result<(RemoteClient, CertInfo), AgentError> {
+    let node_name = node.to_owned();
+    let (path, node) = (path.to_path_buf(), node.to_owned());
+    let (cfg, info) = blocking(move || {
+        let cfg = RemoteClientConfig::from_kubeconfig_file(&path)
+            .map_err(|e| agent_err(format!("--kubeconfig {}: {e}", path.display())))?;
+        let info = check_node_kubeconfig(&cfg, &node)?;
+        Ok((cfg, info))
+    })
+    .await?;
+    let cfg = cfg
+        .with_client_cert_validator(node_cert_validator(&node_name))
+        .with_user_agent("rustkube-agent");
+    let client =
+        RemoteClient::from_config(cfg).map_err(|e| agent_err(format!("node client: {e}")))?;
+    Ok((client, info))
 }
 
 /// Live state of the certificate rotator.
@@ -1350,6 +1795,8 @@ impl AgentKubelet {
         kcfg.root_dir = cfg.data_dir.join("kubelet");
         kcfg.log_root = cfg.data_dir.join("logs");
         kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
+        kcfg.taints.clone_from(&cfg.taints);
+        kcfg.labels.clone_from(&cfg.labels);
         if let Some(every) = cfg.lease_renew_interval {
             kcfg.lease_renew_interval = every;
         }
@@ -1447,7 +1894,8 @@ pub struct AgentHandle {
     trigger: Arc<Notify>,
     cert_path: PathBuf,
     bg: ShutdownController,
-    rotator: JoinHandle<()>,
+    /// `None` with a static `--kubeconfig` credential.
+    rotator: Option<JoinHandle<()>>,
     proxy: Option<ProxyTask>,
 }
 
@@ -1479,7 +1927,8 @@ impl AgentHandle {
         &self.status
     }
 
-    /// Path of the combined client certificate + key PEM.
+    /// Path of the combined client certificate + key PEM (the node
+    /// kubeconfig with a static `--kubeconfig` credential).
     #[must_use]
     pub fn cert_path(&self) -> &Path {
         &self.cert_path
@@ -1518,7 +1967,8 @@ impl AgentHandle {
     }
 
     /// Requests an immediate certificate rotation (normally driven by
-    /// `--cert-rotation-fraction`).
+    /// `--cert-rotation-fraction`; a no-op with a static `--kubeconfig`
+    /// credential, which is never rotated by the agent).
     pub fn rotate_now(&self) {
         self.trigger.notify_one();
     }
@@ -1538,7 +1988,9 @@ impl AgentHandle {
                 Err(e) => Some(format!("proxy task: {e}")),
             };
         }
-        let _joined = self.rotator.await;
+        if let Some(rotator) = self.rotator {
+            let _joined = rotator.await;
+        }
         self.kubelet.shutdown().await;
         proxy_error
     }
@@ -1964,6 +2416,66 @@ fn start_proxy(
 /// Invalid configuration, bootstrap/CSR failure, or kubelet start failure.
 pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     cfg.validate()?;
+    // `renew_now`: `None` = static credential (no rotator).
+    let (client, info, cert_path, renew_now) = match &cfg.bootstrap {
+        BootstrapSource::NodeKubeconfig(path) => {
+            let (client, info) = Box::pin(node_kubeconfig_client(path, &cfg.node_name)).await?;
+            (client, info, path.clone(), None)
+        }
+        BootstrapSource::Token { .. } | BootstrapSource::Kubeconfig(_) => {
+            let (client, info, renew_now) = Box::pin(enrolled_client(&cfg)).await?;
+            (client, info, cfg.client_cert_path(), Some(renew_now))
+        }
+    };
+    let status = Arc::new(RotationStatus::default());
+    status.set(info);
+    let trigger = Arc::new(Notify::new());
+    if renew_now == Some(true) {
+        // Stored permit: the rotator renews over mTLS on its first pass.
+        trigger.notify_one();
+    }
+    let kubelet = AgentKubelet::build(&cfg, client.clone())?;
+    kubelet.start().await?;
+    let bg = ShutdownController::new();
+    let rotator = renew_now.map(|_| {
+        let rotator = KubeletCertRotator {
+            node: cfg.node_name.clone(),
+            data_dir: cfg.data_dir.clone(),
+            fraction: cfg.rotation_fraction,
+            expiration: cfg.cert_expiration,
+            status: Arc::clone(&status),
+            trigger: Arc::clone(&trigger),
+        };
+        tokio::spawn(rotator.run(client.clone(), bg.signal()))
+    });
+    let proxy = match start_proxy(&cfg, &client, bg.signal()) {
+        Ok(p) => p,
+        Err(e) => {
+            bg.shutdown();
+            if let Some(rotator) = rotator {
+                let _joined = rotator.await;
+            }
+            kubelet.shutdown().await;
+            return Err(e);
+        }
+    };
+    Ok(AgentHandle {
+        node_name: cfg.node_name,
+        client,
+        kubelet,
+        status,
+        trigger,
+        cert_path,
+        bg,
+        rotator,
+        proxy,
+    })
+}
+
+/// TLS bootstrap (or reuse of the on-disk certificate) and the rotating
+/// mTLS client. The flag is `true` when the rotator must renew right away
+/// (a pending renewal to resume, or a nearly expired certificate).
+async fn enrolled_client(cfg: &AgentConfig) -> Result<(RemoteClient, CertInfo, bool), AgentError> {
     let cert_path = cfg.client_cert_path();
     let existing = {
         let (dir, node) = (cfg.data_dir.clone(), cfg.node_name.clone());
@@ -1995,48 +2507,10 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
             .is_some()
     };
     let client = mtls_client(&cfg.bootstrap, &cert_path)?;
-    let status = Arc::new(RotationStatus::default());
     // A still-valid certificate with a pending renewal resumes that renewal
     // (over mTLS) right away.
     let renew_now = resume_pending || renew_immediately(&info, unix_now());
-    status.set(info);
-    let trigger = Arc::new(Notify::new());
-    if renew_now {
-        // Stored permit: the rotator renews over mTLS on its first pass.
-        trigger.notify_one();
-    }
-    let kubelet = AgentKubelet::build(&cfg, client.clone())?;
-    kubelet.start().await?;
-    let bg = ShutdownController::new();
-    let rotator = KubeletCertRotator {
-        node: cfg.node_name.clone(),
-        data_dir: cfg.data_dir.clone(),
-        fraction: cfg.rotation_fraction,
-        expiration: cfg.cert_expiration,
-        status: Arc::clone(&status),
-        trigger: Arc::clone(&trigger),
-    };
-    let rotator = tokio::spawn(rotator.run(client.clone(), bg.signal()));
-    let proxy = match start_proxy(&cfg, &client, bg.signal()) {
-        Ok(p) => p,
-        Err(e) => {
-            bg.shutdown();
-            let _joined = rotator.await;
-            kubelet.shutdown().await;
-            return Err(e);
-        }
-    };
-    Ok(AgentHandle {
-        node_name: cfg.node_name,
-        client,
-        kubelet,
-        status,
-        trigger,
-        cert_path,
-        bg,
-        rotator,
-        proxy,
-    })
+    Ok((client, info, renew_now))
 }
 
 /// `rustkube agent …` entry point: runs until `SIGINT`/`SIGTERM`.
@@ -2640,5 +3114,289 @@ mod tests {
         std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(load_existing_cert(&root, "n1").unwrap(), None);
         drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn parses_node_kubeconfig_with_taints_and_labels() {
+        let cmd = parse_args(&args(&[
+            "--kubeconfig",
+            "/etc/rustkube/node.kubeconfig",
+            "--node-name",
+            "rk-worker",
+            "--fake-runtime",
+            "--register-with-taints",
+            "rustkube.io/interop=k3s:NoSchedule,dedicated:NoExecute",
+            "--node-labels",
+            "rustkube.io/pool=interop,node.kubernetes.io/exclude-from-external-load-balancers=",
+            "--node-labels=topology.kubernetes.io/zone=lab-a",
+        ]));
+        let Ok(AgentCommand::Run(cfg)) = cmd else {
+            unreachable!("unexpected parse result: {cmd:?}");
+        };
+        assert!(
+            matches!(&cfg.bootstrap, BootstrapSource::NodeKubeconfig(p)
+                if p == Path::new("/etc/rustkube/node.kubeconfig")),
+            "{:?}",
+            cfg.bootstrap
+        );
+        assert_eq!(
+            cfg.taints,
+            vec![
+                TaintSpec {
+                    key: "rustkube.io/interop".to_owned(),
+                    value: "k3s".to_owned(),
+                    effect: "NoSchedule".to_owned(),
+                },
+                TaintSpec {
+                    key: "dedicated".to_owned(),
+                    value: String::new(),
+                    effect: "NoExecute".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            cfg.labels.get("rustkube.io/pool").map(String::as_str),
+            Some("interop")
+        );
+        assert_eq!(
+            cfg.labels
+                .get("node.kubernetes.io/exclude-from-external-load-balancers")
+                .map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            cfg.labels
+                .get("topology.kubernetes.io/zone")
+                .map(String::as_str),
+            Some("lab-a")
+        );
+        assert_eq!(cfg.labels.len(), 3);
+        assert_eq!(cfg.runtime, AgentRuntime::Fake);
+        assert!(!cfg.proxy.is_enabled());
+    }
+
+    #[test]
+    fn rejects_bad_node_kubeconfig_taint_and_label_flags() {
+        let parse = |extra: &[&str]| {
+            let mut a = vec!["--kubeconfig", "k", "--node-name", "w", "--fake-runtime"];
+            a.extend_from_slice(extra);
+            parse_args(&args(&a))
+        };
+        assert!(parse(&[]).is_ok());
+        for bad in [
+            &["--bootstrap-kubeconfig", "b"][..],
+            &["--server", "https://x", "--ca-cert", "c"],
+            &["--bootstrap-token", "abcdef.0123456789abcdef"],
+            &["--cert-rotation-fraction", "0.5"],
+            &["--cert-expiration-secs", "3600"],
+            &["--register-with-taints", "a=b"],
+            &["--register-with-taints", "a=b:Sometimes"],
+            &["--register-with-taints", "a:NoSchedule,a=x:NoSchedule"],
+            &["--register-with-taints", "-bad:NoSchedule"],
+            &["--register-with-taints", "a=bad value:NoSchedule"],
+            &["--node-labels", "node-role.kubernetes.io/worker="],
+            &["--node-labels", "node-restriction.kubernetes.io/pool=a"],
+            &["--node-labels", "k8s.io/x=y"],
+            &["--node-labels", "a=b,a=c"],
+            &["--node-labels", "novalue"],
+            &["--node-labels", "a=bad value"],
+            &["--node-labels", "UPPER.example/x=y"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        // The same checks guard programmatic configurations.
+        let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig("k".into()), "w");
+        cfg.labels
+            .insert("node-role.kubernetes.io/worker".to_owned(), String::new());
+        assert!(cfg.validate().is_err());
+        let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig("k".into()), "w");
+        cfg.taints.push(TaintSpec {
+            key: "k".to_owned(),
+            value: String::new(),
+            effect: "Never".to_owned(),
+        });
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn node_label_policy_matches_node_restriction() {
+        for ok in [
+            "plain",
+            "rustkube.io/pool",
+            "example.com/x",
+            "notkubernetes.io/x",
+            "kubernetes.io/hostname",
+            "kubernetes.io/arch",
+            "topology.kubernetes.io/zone",
+            "node.kubernetes.io/instance-type",
+            "node.kubernetes.io/anything",
+            "sub.kubelet.kubernetes.io/x",
+        ] {
+            assert!(kubelet_may_set_label(ok), "{ok}");
+        }
+        for denied in [
+            "node-role.kubernetes.io/worker",
+            "node-restriction.kubernetes.io/x",
+            "kubernetes.io/role",
+            "topology.kubernetes.io/rack",
+            "k8s.io/x",
+            "x.k8s.io/y",
+        ] {
+            assert!(!kubelet_may_set_label(denied), "{denied}");
+        }
+    }
+
+    #[test]
+    fn node_kubeconfig_must_carry_a_valid_client_cert_for_this_node_only() {
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let g = generate_node_client_csr("n1").unwrap();
+        let cert = issue(&ca, &g.public_key, "system:node:n1", true);
+        let key = g.key_pem.as_bytes().to_vec();
+        let base = || {
+            RemoteClientConfig::new("https://127.0.0.1:6443")
+                .unwrap()
+                .with_ca_pem(ca.cert_pem().as_bytes().to_vec())
+        };
+        let good = base().with_client_cert_pem(cert.clone().into_bytes(), key.clone());
+        let info = check_node_kubeconfig(&good, "n1").unwrap();
+        assert!(info.not_before <= unix_now() && info.not_after > unix_now());
+        // Another node's name is refused before any request.
+        let e = check_node_kubeconfig(&good, "n2").unwrap_err().to_string();
+        assert!(e.contains("system:node:n2"), "{e}");
+        // No client certificate, token-only, or certificate + token.
+        assert!(check_node_kubeconfig(&base(), "n1").is_err());
+        assert!(check_node_kubeconfig(&base().with_bearer_token("t"), "n1").is_err());
+        assert!(check_node_kubeconfig(&good.clone().with_bearer_token("t"), "n1").is_err());
+        // Unverified TLS, impersonation and plain HTTP are refused.
+        assert!(
+            check_node_kubeconfig(&good.clone().with_insecure_skip_tls_verify(true), "n1").is_err()
+        );
+        let as_other = good
+            .clone()
+            .with_default_impersonate(Identity::node("n9").unwrap());
+        assert!(check_node_kubeconfig(&as_other, "n1").is_err());
+        let http = RemoteClientConfig::new("http://127.0.0.1:6443")
+            .unwrap()
+            .with_client_cert_pem(cert.clone().into_bytes(), key.clone());
+        assert!(check_node_kubeconfig(&http, "n1").is_err());
+        // A serving (non-clientAuth) certificate is refused.
+        let server_only = issue(&ca, &g.public_key, "system:node:n1", false);
+        let serving = base().with_client_cert_pem(server_only.into_bytes(), key.clone());
+        assert!(check_node_kubeconfig(&serving, "n1").is_err());
+        // File-backed `client-certificate` / `client-key` (bounded read).
+        let dir = scratch("node-kubeconfig");
+        let (cert_file, key_file) = (dir.join("node.crt"), dir.join("node.key"));
+        std::fs::write(&cert_file, &cert).unwrap();
+        std::fs::write(&key_file, &key).unwrap();
+        let files = base().with_client_cert_files(&cert_file, &key_file, Duration::from_secs(1));
+        assert_eq!(
+            check_node_kubeconfig(&files, "n1").unwrap().serial_hex,
+            info.serial_hex
+        );
+        let huge = dir.join("huge.crt");
+        let too_big = usize::try_from(MAX_CERT_FILE_BYTES).unwrap() + 1;
+        std::fs::write(&huge, vec![b'A'; too_big]).unwrap();
+        let huge = base().with_client_cert_files(&huge, &key_file, Duration::from_secs(1));
+        let e = check_node_kubeconfig(&huge, "n1").unwrap_err().to_string();
+        assert!(e.contains("exceeds"), "{e}");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Astra R1 P1 (Rule 2): the node-identity check is re-run by the
+    /// transport on EVERY certificate reload, not only at startup. A
+    /// `--kubeconfig` whose `client-certificate` file is rotated to an admin
+    /// (`system:masters`) pair, another node's pair or an expired pair is
+    /// refused before a TLS pool is built with it: the request fails closed
+    /// (nothing is sent), and a valid rotation for this node is accepted.
+    #[tokio::test]
+    async fn node_kubeconfig_reload_rejects_rotated_admin_or_foreign_cert() {
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let sign = |cn: &str, org: &str| {
+            let g = generate_node_client_csr("n1").unwrap();
+            let spec = rk_authn::LeafCertSpec::client(cn, vec![org.to_owned()]);
+            let cert = ca
+                .sign_public_key(&spec, &g.public_key, &rk_authn::SystemClock)
+                .unwrap()
+                .cert_pem;
+            combined_pem(&cert, g.key_pem.as_str())
+        };
+        let node = sign("system:node:n1", "system:nodes");
+        let admin = sign("kubernetes-admin", "system:masters");
+        let foreign = sign("system:node:n2", "system:nodes");
+        let rotated = sign("system:node:n1", "system:nodes");
+
+        // The validator itself.
+        let validate = node_cert_validator("n1");
+        assert!(validate(node.as_bytes()).is_ok());
+        for (bad, what) in [
+            (admin.as_bytes(), "admin"),
+            (foreign.as_bytes(), "other node"),
+            (b"not a certificate".as_slice(), "garbage"),
+            (&[0xff_u8, 0xfe][..], "non-UTF-8"),
+        ] {
+            assert!(validate(bad).is_err(), "{what} accepted");
+        }
+        // Outside its validity window (expired / not yet valid): refused.
+        let info = check_node_cert_at(node.as_str(), "n1", unix_now()).unwrap();
+        for at in [info.not_after + 1, info.not_before - 1] {
+            let e = check_node_cert_at(node.as_str(), "n1", at).unwrap_err();
+            assert!(e.to_string().contains("not valid now"), "{e}");
+        }
+
+        // Wired through the transport: initial load and every reload.
+        let dir = scratch("node-cert-reload");
+        let path = dir.join("node.pem");
+        let install = |pem: &str| {
+            let staged = dir.join("node.pem.new");
+            std::fs::write(&staged, pem).unwrap();
+            std::fs::rename(&staged, &path).unwrap();
+        };
+        // Nothing listens here: a request that gets past the credential
+        // check fails with a transport error instead.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cfg = || {
+            RemoteClientConfig::new(format!("https://127.0.0.1:{port}"))
+                .unwrap()
+                .with_ca_pem(ca.cert_pem().as_bytes().to_vec())
+                .with_client_cert_files(&path, &path, Duration::ZERO)
+                .with_client_cert_validator(node_cert_validator("n1"))
+        };
+        install(admin.as_str());
+        let e = RemoteClient::from_config(cfg()).unwrap_err().to_string();
+        assert!(e.contains("rejected by validator"), "{e}");
+        install(node.as_str());
+        let client = RemoteClient::from_config(cfg()).unwrap();
+        let ctx = RequestContext::new(Identity::node("n1").unwrap());
+        let target = rk_client_api::ObjectRef::new(
+            rk_client_api::GroupVersionResource::new("", "v1", "nodes"),
+            NamespaceScope::cluster(),
+            "n1",
+        );
+        let get = || async { client.get(&ctx, &target, &GetOptions::default()).await };
+        let refused = |e: &str| e.contains("refusing rotated client certificate");
+        let e = get().await.unwrap_err().to_string();
+        assert!(!refused(&e), "valid credential refused: {e}");
+        for bad in [admin.as_str(), foreign.as_str()] {
+            install(bad);
+            let e = get().await.unwrap_err().to_string();
+            assert!(refused(&e), "rotated foreign credential not refused: {e}");
+        }
+        install(rotated.as_str());
+        let e = get().await.unwrap_err().to_string();
+        assert!(!refused(&e), "valid rotation refused: {e}");
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

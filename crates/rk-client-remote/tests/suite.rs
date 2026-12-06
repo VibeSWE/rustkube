@@ -49,8 +49,8 @@ use rk_client_api::{
     Subresource, TraceContext, TransportClient, UpdateOptions, WatchOptions, WatchStream,
 };
 use rk_client_remote::{
-    CaTrust, ClientAuth, ClientCertSource, INITIAL_EVENTS_END_ANNOTATION, RelistOptions,
-    RemoteClient, RemoteClientConfig, TimeoutConfig, TokenSource, WirePreference,
+    CaTrust, ClientAuth, ClientCertSource, ClientCertValidator, INITIAL_EVENTS_END_ANNOTATION,
+    RelistOptions, RemoteClient, RemoteClientConfig, TimeoutConfig, TokenSource, WirePreference,
     decode_kube_message, encode_kube_message, relist_and_watch, relist_and_watch_with_options,
     watch_or_relist,
 };
@@ -1506,6 +1506,111 @@ async fn private_client_cert_reload_rejects_symlink_and_world_readable() {
             .await
             .is_ok()
     );
+}
+
+/// A [`ClientCertValidator`] runs on the initial load AND on EVERY reload of
+/// rotated certificate files, on the exact bytes that would be presented: a
+/// rotated pair for another identity (an admin `system:masters` pair deployed
+/// by mistake, or another node's pair) is refused BEFORE a TLS pool is built
+/// with it -- no request is sent -- and a passing rotation is installed again.
+#[tokio::test]
+async fn client_cert_validator_rejects_rotated_wrong_identity() {
+    let handler: HandlerFn = Arc::new(|req: ObservedRequest| {
+        let fmt = negotiate_wire_format(&req.headers);
+        let cn = req.peer_cert_cn.unwrap_or_default();
+        respond_msg(StatusCode::OK, fmt, &make_pod("default", "p", &cn, "1"))
+    });
+    let server = MockK8sServer::start(handler).await;
+    let sign = |cn: &str, org: &str| {
+        let c = server
+            .ca
+            .sign_leaf(
+                &LeafCertSpec::client(cn, vec![org.to_owned()]),
+                &SystemClock,
+            )
+            .unwrap();
+        format!("{}{}", c.cert_pem, c.key_pem.as_str())
+    };
+    let node = sign("system:node:w1", "system:nodes");
+    let admin = sign("kubernetes-admin", "system:masters");
+    let other_node = sign("system:node:w2", "system:nodes");
+    let node_rotated = sign("system:node:w1", "system:nodes");
+
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("node.pem");
+    let install = |pem: &str| {
+        let staged = tmp.path().join("node.pem.new");
+        fs::write(&staged, pem).unwrap();
+        fs::rename(&staged, &path).unwrap();
+    };
+    let validator: ClientCertValidator = Arc::new(|raw: &[u8]| -> Result<(), String> {
+        let pem = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
+        let ders = rk_authn::decode_pem_all(pem, "CERTIFICATE").map_err(|e| e.to_string())?;
+        let leaf = ders.first().ok_or("no certificate")?;
+        let cert = parse_certificate(leaf).map_err(|e| e.to_string())?;
+        if cert.subject_cn.as_deref() == Some("system:node:w1")
+            && cert.subject_orgs == ["system:nodes"]
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "subject CN={:?} O={:?} is not system:node:w1",
+                cert.subject_cn, cert.subject_orgs
+            ))
+        }
+    });
+    let cfg = || {
+        RemoteClientConfig::new(server.url())
+            .unwrap()
+            .with_ca_pem(server.ca.cert_pem().as_bytes())
+            .with_client_cert_files(&path, &path, Duration::ZERO)
+            .with_client_cert_validator(Arc::clone(&validator))
+    };
+
+    // The initial load is validated too.
+    install(admin.as_str());
+    let err = RemoteClient::from_config(cfg()).unwrap_err().to_string();
+    assert!(err.contains("rejected by validator"), "{err}");
+
+    install(node.as_str());
+    let client = RemoteClient::from_config(cfg()).unwrap();
+    let ctx = RequestContext::new(Identity::kube_controller_manager());
+    let get = || async {
+        client
+            .get_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::namespaced("default"),
+                "p",
+                &GetOptions::default(),
+            )
+            .await
+    };
+    assert_eq!(get().await.unwrap().0.status.phase, "system:node:w1");
+    let before = server.recorded().len();
+
+    // Rotated to an admin pair, then to another node's pair: both refused on
+    // reload, and nothing is sent with (or instead of) them -- fail closed.
+    for (bad, what) in [
+        (admin.as_str(), "admin"),
+        (other_node.as_str(), "other node"),
+    ] {
+        install(bad);
+        let err = get().await.unwrap_err().to_string();
+        assert!(
+            err.contains("refusing rotated client certificate"),
+            "{what}: {err}"
+        );
+    }
+    assert_eq!(
+        server.recorded().len(),
+        before,
+        "no request may be sent after a refused rotation"
+    );
+
+    // A passing rotation for the same identity is installed again.
+    install(node_rotated.as_str());
+    assert_eq!(get().await.unwrap().0.status.phase, "system:node:w1");
+    assert_eq!(server.recorded().len(), before + 1);
 }
 
 // ============================================================================

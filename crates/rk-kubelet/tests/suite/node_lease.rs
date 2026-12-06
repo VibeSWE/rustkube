@@ -9,6 +9,7 @@ use rk_client_api::{ClientError, Identity, RequestContext};
 use rk_kubelet::config::TaintSpec;
 use rk_kubelet::fake::{FakeApiServer, FakeVerb};
 use rk_kubelet::lease::{LeaseController, LeaseOutcome};
+use rk_kubelet::node::{HealthSnapshot, NodeStatusOutcome, NodeStatusReporter, register_node};
 use rk_kubelet::{ManualClock, SharedClock};
 
 use crate::harness::{Harness, NODE, base_wall, config, wait_until};
@@ -212,4 +213,63 @@ async fn lease_conflict_refetches_and_missing_lease_is_recreated() {
         lc.renew(&api, &ctx()).await.expect("recover injected"),
         LeaseOutcome::RecoveredConflict
     );
+}
+
+fn forbidden_taint_change() -> ClientError {
+    ClientError::from_status(rk_api_meta::Status::forbidden(
+        rk_api_meta::GroupResource {
+            group: "",
+            resource: "nodes",
+        },
+        NODE,
+        "node \"node-1\" is not allowed to modify taints",
+    ))
+}
+
+/// Upstream `NodeRestriction` admits a `nodes/status` PUT before the
+/// resourceVersion check, so a PUT carrying a spec that went stale (the
+/// node-lifecycle controller added a taint after our GET) is answered with
+/// `403`, not `409`: the reporter refetches and retries it like a conflict,
+/// and only a persistent `403` fails after the retry budget.
+#[tokio::test]
+async fn node_status_put_racing_a_taint_change_refetches_like_a_conflict() {
+    let clock = ManualClock::new(base_wall());
+    let shared: SharedClock = Arc::new(clock.clone());
+    let api = FakeApiServer::new(Arc::clone(&shared));
+    let cfg = config();
+    let ready = HealthSnapshot {
+        runtime_ready: true,
+        network_ready: true,
+        ..HealthSnapshot::default()
+    };
+    register_node(&api, &ctx(), &cfg, ready, base_wall())
+        .await
+        .expect("register");
+
+    api.inject_fault(FakeVerb::UpdateStatus, "nodes", forbidden_taint_change());
+    let mut reporter = NodeStatusReporter::default();
+    let now = base_wall() + Duration::from_secs(1);
+    assert_eq!(
+        reporter
+            .sync(&api, &ctx(), &cfg, ready, now)
+            .await
+            .expect("403 on a stale spec is refetched and retried"),
+        NodeStatusOutcome::Updated
+    );
+    let n = api.get::<v1::Node>("", NODE).expect("node");
+    assert_eq!(
+        node_condition(&n, "Ready").map(|c| c.0),
+        Some("True".to_owned())
+    );
+
+    for _ in 0..5 {
+        api.inject_fault(FakeVerb::UpdateStatus, "nodes", forbidden_taint_change());
+    }
+    let mut fresh = NodeStatusReporter::default();
+    let later = base_wall() + Duration::from_secs(2);
+    let e = fresh
+        .sync(&api, &ctx(), &cfg, ready, later)
+        .await
+        .expect_err("a persistent 403 still fails");
+    assert!(e.api_error().is_some_and(ClientError::is_forbidden), "{e}");
 }
