@@ -376,6 +376,8 @@ pub(crate) struct Worker<E: KubeletEnv> {
     api_pod: Arc<PodObj>,
     removed: bool,
     st: PodState,
+    /// Trusted ingestion source assigned by the kubelet's config channel.
+    source: crate::eviction::PodSource,
 }
 
 /// Runs the worker for `uid` to completion (or kubelet shutdown).
@@ -385,7 +387,10 @@ pub(crate) async fn run_worker<E: KubeletEnv>(
     rx: watch::Receiver<PodUpdate>,
     wake: Arc<Notify>,
 ) {
-    let pod = Arc::clone(&rx.borrow().pod);
+    let (pod, source) = {
+        let u = rx.borrow();
+        (Arc::clone(&u.pod), u.source)
+    };
     let shutdown = sh.shutdown.clone();
     let mut w = Worker {
         sh,
@@ -397,6 +402,7 @@ pub(crate) async fn run_worker<E: KubeletEnv>(
         pod,
         removed: false,
         st: PodState::default(),
+        source,
     };
     Box::pin(w.run()).await;
 }
@@ -413,6 +419,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// it only cleans up and keeps the recorded status.
     fn refresh(&mut self) {
         let u = self.rx.borrow_and_update().clone();
+        self.source = u.source;
         if u.pod.metadata.uid == self.uid && !Arc::ptr_eq(&u.pod, &self.api_pod) {
             self.api_pod = u.pod;
             self.reproject();
@@ -442,7 +449,11 @@ impl<E: KubeletEnv> Worker<E> {
         if self.should_terminate() {
             return;
         }
-        let verdict = match self.sh.eviction.admit(&self.api_pod) {
+        let verdict = match self
+            .sh
+            .eviction
+            .admit_with_source(&self.api_pod, self.source)
+        {
             Ok(()) => self.sh.alloc.add_pod(&self.api_pod),
             Err(r) => Err(r),
         };
@@ -459,15 +470,46 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    /// Picks up an eviction decided by the eviction manager: the pod fails
-    /// with `reason: Evicted` and is torn down with the eviction's grace.
+    /// Resumes an eviction decision checkpointed before a kubelet restart
+    /// (called before admission and before `sync_pod` so an evicted pod can
+    /// never be restarted after a crash between container teardown and the
+    /// terminal status write).
+    fn resume_eviction(&mut self) {
+        if self.st.evicted.is_some() {
+            return;
+        }
+        let Some(req) = self.sh.eviction_ckpt.get(&self.uid) else {
+            return;
+        };
+        if !self.st.recorded_terminal {
+            self.st.failed = Some((crate::eviction::REASON.to_owned(), req.message.clone()));
+        }
+        self.st.evicted = Some(req);
+    }
+
+    /// Picks up an eviction decided by the eviction manager: persists the
+    /// decision to [`EvictionCheckpoint`] **before** consuming the request or
+    /// performing destructive teardown, so a kubelet restart mid-teardown
+    /// resumes termination rather than restarting the pod.
     async fn check_eviction(&mut self) {
         if self.st.evicted.is_some() || self.st.terminal {
             return;
         }
-        let Some(req) = self.sh.eviction.take_request(&self.uid) else {
+        let Some(req) = self.sh.eviction.peek_request(&self.uid) else {
             return;
         };
+        if let Err(e) = self.sh.eviction_ckpt.record(&req) {
+            self.record(
+                "",
+                EventType::Warning,
+                reason::FAILED_SYNC,
+                &format!("failed to checkpoint eviction decision: {e}"),
+            )
+            .await;
+            self.set_wake(Duration::from_secs(2));
+            return;
+        }
+        let req = self.sh.eviction.take_request(&self.uid).unwrap_or(req);
         self.record(
             "",
             EventType::Warning,
@@ -541,6 +583,7 @@ impl<E: KubeletEnv> Worker<E> {
         // `Succeeded` / `Failed` (or been deleted) while it waited, and the
         // copy taken at spawn time is stale.
         self.refresh();
+        self.resume_eviction();
         self.admit().await;
         self.sh.registry.set_stage(&self.uid, WorkerStage::Syncing);
         let resync = self.sh.config.pod_resync;
@@ -2217,7 +2260,7 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     async fn write_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
-        let groups = if self.st.sandbox_attempted {
+        let groups = if self.st.sandbox_attempted || self.st.evicted.is_some() {
             self.containers().await?
         } else {
             HashMap::new()
@@ -2269,7 +2312,13 @@ impl<E: KubeletEnv> Worker<E> {
         if !terminating && !self.st.adopted && !self.st.sandbox_attempted {
             preserve_unobserved_container_statuses(&pod.status, &mut status);
         }
-        if let crate::status::StatusWrite::Gone = self.sh.status.sync(&pod, &status).await? {
+        let owns_disruption = self.st.evicted.is_some();
+        if let crate::status::StatusWrite::Gone = self
+            .sh
+            .status
+            .sync_with_disruption_target(&pod, &status, owns_disruption)
+            .await?
+        {
             self.removed = true;
         }
         Ok(status)
@@ -2314,6 +2363,7 @@ impl<E: KubeletEnv> Worker<E> {
         // allocated (never handed to another pod); the orphan sweep retries.
         self.sh.alloc.remove_pod(&self.uid);
         let _kept = self.sh.userns.release(&self.uid).is_err();
+        let _ev_ckpt = self.sh.eviction_ckpt.release(&self.uid).is_err();
         self.sh
             .registry
             .set_stage(&self.uid, WorkerStage::Terminated);

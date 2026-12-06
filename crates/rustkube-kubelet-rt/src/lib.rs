@@ -245,6 +245,237 @@ pub fn pod_cgroup_usage(
     })
 }
 
+/// Max recursion depth for per-pod disk accounting.
+const DISK_WALK_MAX_DEPTH: usize = 64;
+
+/// Recursively sums `(disk_bytes, unique_inodes)` beneath pinned directory `dir`
+/// on `expected_dev` using `openat(..., O_NOFOLLOW)` / `statat(..., SYMLINK_NOFOLLOW)`
+/// (no symlink following, no path-swap TOCTOU), deduplicating hardlinks by
+/// `(st_dev, st_ino)`.
+fn walk_fd_same_dev(
+    dir: BorrowedFd<'_>,
+    expected_dev: u64,
+    seen: &mut std::collections::BTreeSet<(u64, u64)>,
+    bytes: &mut u64,
+    inodes: &mut u64,
+    depth: usize,
+) {
+    use rustix::fs::{AtFlags, FileType};
+    if depth > DISK_WALK_MAX_DEPTH {
+        return;
+    }
+    let Ok(dstat) = rustix::fs::fstat(dir) else {
+        return;
+    };
+    if dstat.st_dev != expected_dev {
+        return;
+    }
+    if seen.insert((dstat.st_dev, dstat.st_ino)) {
+        *inodes = inodes.saturating_add(1);
+        let allocated = u64::try_from(dstat.st_blocks)
+            .unwrap_or(0)
+            .saturating_mul(512);
+        let size = u64::try_from(dstat.st_size).unwrap_or(0);
+        *bytes = bytes.saturating_add(if allocated > 0 {
+            allocated
+        } else {
+            size.min(4096)
+        });
+    }
+    let Ok(iter) = rustix::fs::Dir::read_from(dir) else {
+        return;
+    };
+    for ent in iter.flatten() {
+        let name = ent.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let Ok(st) = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if st.st_dev != expected_dev {
+            continue;
+        }
+        if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+            if let Ok(sub) = rustix::fs::openat(
+                dir,
+                name,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC
+                    | rustix::fs::OFlags::NOFOLLOW,
+                rustix::fs::Mode::empty(),
+            ) {
+                walk_fd_same_dev(sub.as_fd(), expected_dev, seen, bytes, inodes, depth + 1);
+            }
+        } else if seen.insert((st.st_dev, st.st_ino)) {
+            *inodes = inodes.saturating_add(1);
+            let allocated = u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512);
+            let size = u64::try_from(st.st_size).unwrap_or(0);
+            *bytes = bytes.saturating_add(if allocated > 0 {
+                allocated
+            } else {
+                size.min(4096)
+            });
+        }
+    }
+}
+
+fn open_dir_nofollow(path: &Path) -> Option<OwnedFd> {
+    rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()
+}
+
+/// Local ephemeral disk bytes and inodes used by pod `uid` across:
+///
+/// 1. container writable layers (`<rt_state_dir>/containers/<cid>/upper` for
+///    every container whose `pod-uid` marker equals `uid`),
+/// 2. disk-backed pod volumes (`<kubelet_root>/pods/<uid>/volumes`, staying on
+///    `<kubelet_root>`'s filesystem device so tmpfs `emptyDir` / CSI mounts are
+///    excluded), and
+/// 3. container logs (`<log_root>/<pod_namespace>_<pod_name>_<uid>`).
+///
+/// Every directory open uses `O_DIRECTORY | O_NOFOLLOW` and `statat(...,
+/// SYMLINK_NOFOLLOW)` (never follows symlinks) and deduplicates hardlinks by
+/// `(st_dev, st_ino)`. Returns `None` when none of the pod's directories exist
+/// on disk yet.
+#[must_use]
+pub fn pod_disk_usage(
+    rt_state_dir: &Path,
+    kubelet_root: &Path,
+    log_root: &Path,
+    pod_namespace: &str,
+    pod_name: &str,
+    uid: &str,
+) -> Option<(u64, u64)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut bytes = 0u64;
+    let mut inodes = 0u64;
+    let mut found_any = false;
+
+    // 1. Container writable layers under `<rt_state_dir>/containers/<cid>/upper`.
+    let containers_dir = rt_state_dir.join("containers");
+    if let Ok(rd) = std::fs::read_dir(&containers_dir) {
+        for ent in rd.flatten() {
+            let dir = ent.path();
+            let Ok(owner) = std::fs::read_to_string(dir.join(ROOTFS_POD_MARKER)) else {
+                continue;
+            };
+            if owner.trim() != uid {
+                continue;
+            }
+            if let Some(upper_fd) = open_dir_nofollow(&dir.join("upper")) {
+                if let Ok(st) = rustix::fs::fstat(upper_fd.as_fd()) {
+                    found_any = true;
+                    walk_fd_same_dev(
+                        upper_fd.as_fd(),
+                        st.st_dev,
+                        &mut seen,
+                        &mut bytes,
+                        &mut inodes,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Pod disk-backed volumes (`<kubelet_root>/pods/<uid>/volumes`).
+    let vol_dir = kubelet_root.join("pods").join(uid).join("volumes");
+    if let (Some(root_fd), Some(vol_fd)) =
+        (open_dir_nofollow(kubelet_root), open_dir_nofollow(&vol_dir))
+    {
+        if let (Ok(root_st), Ok(vol_st)) = (
+            rustix::fs::fstat(root_fd.as_fd()),
+            rustix::fs::fstat(vol_fd.as_fd()),
+        ) {
+            if vol_st.st_dev == root_st.st_dev {
+                found_any = true;
+                walk_fd_same_dev(
+                    vol_fd.as_fd(),
+                    root_st.st_dev,
+                    &mut seen,
+                    &mut bytes,
+                    &mut inodes,
+                    0,
+                );
+            }
+        }
+    }
+
+    // 3. Pod logs (`<log_root>/<ns>_<name>_<uid>`).
+    let pod_log_dir = log_root.join(format!("{pod_namespace}_{pod_name}_{uid}"));
+    if let Some(log_fd) = open_dir_nofollow(&pod_log_dir) {
+        if let Ok(log_st) = rustix::fs::fstat(log_fd.as_fd()) {
+            found_any = true;
+            walk_fd_same_dev(
+                log_fd.as_fd(),
+                log_st.st_dev,
+                &mut seen,
+                &mut bytes,
+                &mut inodes,
+                0,
+            );
+        }
+    }
+
+    found_any.then_some((bytes, inodes))
+}
+
+/// Combined real-runtime per-pod eviction stats: memory/PIDs from the pod's
+/// cgroup (when `cgroup_root` is available) plus local disk bytes/inodes from
+/// [`pod_disk_usage`]. When `cgroup_root` is absent (e.g. external `rt` or
+/// joined agent), disk-only stats are still returned with `memory_missing` and
+/// `processes_missing` set to `true` so memory/PID ranking never substitutes 0.
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit paths keep tests unprivileged"
+)]
+pub fn pod_eviction_usage(
+    cgroup_root: Option<&PinnedDir>,
+    rt_state_dir: &Path,
+    kubelet_root: &Path,
+    log_root: &Path,
+    pod_namespace: &str,
+    pod_name: &str,
+    uid: &str,
+    containers: &[&str],
+) -> Option<rk_kubelet::eviction::PodUsage> {
+    let disk = pod_disk_usage(
+        rt_state_dir,
+        kubelet_root,
+        log_root,
+        pod_namespace,
+        pod_name,
+        uid,
+    );
+    if let Some(root) = cgroup_root {
+        if let Some(mut cg) = pod_cgroup_usage(root, uid, containers) {
+            if let Some((b, i)) = disk {
+                cg.disk_bytes = Some(b);
+                cg.inodes = Some(i);
+            }
+            return Some(cg);
+        }
+    }
+    let (disk_bytes, inodes) = disk?;
+    Some(rk_kubelet::eviction::PodUsage {
+        disk_bytes: Some(disk_bytes),
+        inodes: Some(inodes),
+        memory_missing: true,
+        processes_missing: true,
+        ..rk_kubelet::eviction::PodUsage::default()
+    })
+}
+
 /// Names of the subdirectories of the pinned `dir` (`.` / `..` skipped).
 fn subdir_names(dir: &OwnedFd) -> io::Result<Vec<String>> {
     use rustix::fs::{AtFlags, FileType};
@@ -2502,5 +2733,103 @@ mod tests {
         let [out, _] = got.streams;
         assert_eq!(out, b"partial");
         assert!(child.wait().is_ok());
+    }
+
+    #[test]
+    fn pod_eviction_usage_accounts_disk_bytes_and_inodes_without_following_symlinks() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("rk-rt-disk-usage-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        let rt_state = root.join("kubelet-rt");
+        let kubelet_root = root.join("kubelet");
+        let log_root = root.join("logs");
+        let cgroup_dir = root.join("cgroup");
+        std::fs::create_dir_all(&cgroup_dir).unwrap();
+        // Container writable upper layer owned by uid-1.
+        let c1 = rt_state.join("containers/ctr-1");
+        std::fs::create_dir_all(c1.join("upper")).unwrap();
+        std::fs::write(c1.join(ROOTFS_POD_MARKER), "uid-1\n").unwrap();
+        std::fs::write(c1.join("upper/data.bin"), vec![0xAB; 16 * 1024]).unwrap();
+        // Hardlink to the same file must not be double-counted.
+        std::fs::hard_link(c1.join("upper/data.bin"), c1.join("upper/data-link.bin")).unwrap();
+        // Symlink to a large outside file must never be followed.
+        let outside = root.join("outside.bin");
+        std::fs::write(&outside, vec![0xCD; 512 * 1024]).unwrap();
+        std::os::unix::fs::symlink(&outside, c1.join("upper/escape")).unwrap();
+        // Another pod's container must be ignored.
+        let c2 = rt_state.join("containers/ctr-other");
+        std::fs::create_dir_all(c2.join("upper")).unwrap();
+        std::fs::write(c2.join(ROOTFS_POD_MARKER), "uid-2\n").unwrap();
+        std::fs::write(c2.join("upper/huge.bin"), vec![0xEF; 256 * 1024]).unwrap();
+        // Pod volume + log files.
+        let vol = kubelet_root.join("pods/uid-1/volumes/scratch");
+        std::fs::create_dir_all(&vol).unwrap();
+        std::fs::write(vol.join("v.txt"), vec![0x11; 8 * 1024]).unwrap();
+        let logs = log_root.join("default_app_uid-1/c");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("0.log"), vec![0x22; 4 * 1024]).unwrap();
+
+        // Disk-only (no cgroup root): returns disk bytes & inodes with memory/processes marked missing.
+        let disk_only = pod_eviction_usage(
+            None,
+            &rt_state,
+            &kubelet_root,
+            &log_root,
+            "default",
+            "app",
+            "uid-1",
+            &["c"],
+        )
+        .expect("disk-only stats");
+        assert!(disk_only.memory_missing);
+        assert!(disk_only.processes_missing);
+        let bytes = disk_only.disk_bytes.expect("disk_bytes");
+        let inodes = disk_only.inodes.expect("inodes");
+        assert!(
+            (28 * 1024..200 * 1024).contains(&bytes),
+            "expected ~28 KiB (excluding outside symlink & other pod), got {bytes}"
+        );
+        assert!(inodes >= 6, "expected dirs + unique files, got {inodes}");
+
+        // With cgroup root: returns BOTH memory/pids AND disk bytes/inodes.
+        let pod_cg = cgroup_dir.join("pod-uid-1");
+        std::fs::create_dir_all(&pod_cg).unwrap();
+        std::fs::write(pod_cg.join("memory.current"), "10485760\n").unwrap();
+        std::fs::write(pod_cg.join("memory.stat"), "inactive_file 2097152\n").unwrap();
+        std::fs::write(pod_cg.join("pids.current"), "7\n").unwrap();
+        let cg_fd = rustix::fs::open(
+            &cgroup_dir,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .expect("open cgroup dir");
+        let pinned = PinnedDir::new(cg_fd);
+        let full = pod_eviction_usage(
+            Some(&pinned),
+            &rt_state,
+            &kubelet_root,
+            &log_root,
+            "default",
+            "app",
+            "uid-1",
+            &["c"],
+        )
+        .expect("full stats");
+        assert!(!full.memory_missing);
+        assert!(!full.processes_missing);
+        assert_eq!(full.memory_working_set, 8 * 1024 * 1024);
+        assert_eq!(full.processes, 7);
+        assert_eq!(full.disk_bytes, Some(bytes));
+        assert_eq!(full.inodes, Some(inodes));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

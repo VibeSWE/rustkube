@@ -205,6 +205,23 @@ impl PodRegistry {
             notified.await;
         }
     }
+
+    /// `true` once `uid` has finished cleanup (`Terminated` or no longer registered).
+    #[must_use]
+    pub fn is_cleaned_up(&self, uid: &str) -> bool {
+        matches!(self.stage(uid), None | Some(WorkerStage::Terminated))
+    }
+
+    /// Waits until [`Self::is_cleaned_up`] is `true` (upstream `waitForPodsCleanup`).
+    pub async fn wait_cleaned_up(&self, uid: &str) {
+        loop {
+            let notified = self.changed.notified();
+            if self.is_cleaned_up(uid) {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 /// Latest desired state delivered to a pod worker.
@@ -214,6 +231,8 @@ pub(crate) struct PodUpdate {
     pub(crate) pod: Arc<crate::api::PodObj>,
     /// The object was deleted from the API (informer `Deleted`).
     pub(crate) removed: bool,
+    /// Trusted ingestion source assigned by the kubelet's config channel.
+    pub(crate) source: crate::eviction::PodSource,
 }
 
 /// State shared by every worker of one kubelet.
@@ -245,6 +264,8 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// Held for the whole of every orphan sweep: sweeps never overlap, so a
     /// pass can never clear the `pending` flag a failed sibling just set.
     pub(crate) sweep_lock: tokio::sync::Mutex<()>,
+    /// Persisted eviction decisions (survive kubelet restarts).
+    pub(crate) eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint,
 }
 
 impl<E: KubeletEnv> Shared<E> {

@@ -43,7 +43,6 @@ use rk_api_meta::wellknown::Format;
 
 use crate::allocation::{Rejection, pod_requests};
 use crate::error::{ErrorKind, Result, err};
-use crate::status::qos_class;
 
 /// Eviction reason (`status.reason` and event reason).
 pub const REASON: &str = "Evicted";
@@ -168,13 +167,108 @@ impl ThresholdValue {
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    fn parse_threshold(sig: Signal, s: &str) -> Result<Option<Self>> {
         if let Some(p) = s.strip_suffix('%') {
-            let v: f32 = p.parse().ok()?;
-            return (v >= 0.0).then_some(Self::Percentage(v / 100.0));
+            let v: f32 = p.parse().map_err(|e| {
+                err(
+                    ErrorKind::Invalid,
+                    format!(
+                        "invalid eviction percentage threshold for {}: {s:?}: {e}",
+                        sig.name()
+                    ),
+                )
+            })?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(err(
+                    ErrorKind::Invalid,
+                    format!(
+                        "eviction percentage threshold {} must be >= 0%: {s}",
+                        sig.name()
+                    ),
+                ));
+            }
+            if v > 100.0 {
+                return Err(err(
+                    ErrorKind::Invalid,
+                    format!(
+                        "eviction percentage threshold {} must be <= 100%: {s}",
+                        sig.name()
+                    ),
+                ));
+            }
+            if !(v > 0.0 && v < 100.0) {
+                return Ok(None);
+            }
+            return Ok(Some(Self::Percentage(v / 100.0)));
         }
-        let q = Quantity::parse(s).ok()?;
-        q.as_bytes_i64().filter(|v| *v >= 0).map(Self::Quantity)
+        let q = Quantity::parse(s).map_err(|e| {
+            err(
+                ErrorKind::Invalid,
+                format!("invalid eviction value for {}: {s:?}: {e}", sig.name()),
+            )
+        })?;
+        let Some(bytes) = q.as_bytes_i64() else {
+            return Err(err(
+                ErrorKind::Invalid,
+                format!("invalid eviction value for {}: {s:?}", sig.name()),
+            ));
+        };
+        if bytes <= 0 {
+            return Err(err(
+                ErrorKind::Invalid,
+                format!("eviction threshold {} must be positive: {s}", sig.name()),
+            ));
+        }
+        Ok(Some(Self::Quantity(bytes)))
+    }
+
+    fn parse_min_reclaim(sig: Signal, s: &str) -> Result<Self> {
+        if let Some(p) = s.strip_suffix('%') {
+            let v: f32 = p.parse().map_err(|e| {
+                err(
+                    ErrorKind::Invalid,
+                    format!(
+                        "invalid eviction percentage minimum reclaim for {}: {s:?}: {e}",
+                        sig.name()
+                    ),
+                )
+            })?;
+            if !v.is_finite() || v <= 0.0 {
+                return Err(err(
+                    ErrorKind::Invalid,
+                    format!(
+                        "eviction percentage minimum reclaim {} must be positive: {s}",
+                        sig.name()
+                    ),
+                ));
+            }
+            return Ok(Self::Percentage(v / 100.0));
+        }
+        let q = Quantity::parse(s).map_err(|e| {
+            err(
+                ErrorKind::Invalid,
+                format!(
+                    "invalid eviction minimum reclaim for {}: {s:?}: {e}",
+                    sig.name()
+                ),
+            )
+        })?;
+        let Some(bytes) = q.as_bytes_i64() else {
+            return Err(err(
+                ErrorKind::Invalid,
+                format!("invalid eviction minimum reclaim for {}: {s:?}", sig.name()),
+            ));
+        };
+        if bytes < 0 {
+            return Err(err(
+                ErrorKind::Invalid,
+                format!(
+                    "negative eviction minimum reclaim specified for {}",
+                    sig.name()
+                ),
+            ));
+        }
+        Ok(Self::Quantity(bytes))
     }
 }
 
@@ -199,6 +293,135 @@ impl Threshold {
     }
 }
 
+/// Default PSI `some avg10` percentage at which a met **soft** threshold
+/// accelerates immediately (bypasses the remaining soft grace period).
+pub const DEFAULT_PSI_ACCELERATE_SOME_AVG10: f32 = 20.0;
+
+/// Linux PSI (`/proc/pressure/{memory,io}`) eviction gate configuration.
+///
+/// RustKube design contract (see `docs/architecture/07-kubelet-and-container-runtime.md`
+/// and `docs/architecture/tracks/07-kubelet-and-container-runtime/fable-5.2.md` §4 item 5,
+/// *"PSI triggers only shorten the reaction time"*):
+///
+/// * **When PSI is unavailable** (`Summary::psi` is `None`, or the signal's
+///   resource reading is `None`): both rules below are inactive and the
+///   eviction manager behaves identically to upstream Kubernetes v1.37.3
+///   threshold logic.
+/// * **Soft-threshold reaction-time shortening** (`accelerate_memory_some_avg10`,
+///   `accelerate_io_some_avg10`): when a **soft** threshold is met and the
+///   corresponding kernel PSI `some avg10` percentage is `>=` the configured
+///   trigger (default `Some(20.0)` for both memory and I/O), the soft
+///   threshold's remaining grace period is bypassed immediately (eviction still
+///   uses the soft pod grace period). On an unstalled node (`avg10 < 20%`),
+///   soft thresholds wait their full upstream grace period. Setting `None`
+///   disables acceleration.
+/// * **Optional PSI floor gate** (`min_memory_some_avg10`,
+///   `min_io_some_avg10`): when `Some(min)` and the corresponding kernel PSI
+///   `some avg10` is `Some(v)` with `v < min`, eviction for that threshold is
+///   suppressed while the node pressure condition is still reported (so
+///   admission and node taints remain upstream-compatible). Default: `None`
+///   (upstream-compatible: availability thresholds alone suffice when no floor
+///   is configured).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PsiConfig {
+    /// Soft-threshold grace acceleration for `memory.available` (`some avg10` %, `0.0..=100.0`).
+    pub accelerate_memory_some_avg10: Option<f32>,
+    /// Soft-threshold grace acceleration for disk (`nodefs.*`/`imagefs.*`) via `io` `some avg10` %.
+    pub accelerate_io_some_avg10: Option<f32>,
+    /// Optional minimum `memory` `some avg10` % required before evicting on `memory.available`.
+    pub min_memory_some_avg10: Option<f32>,
+    /// Optional minimum `io` `some avg10` % required before evicting on disk thresholds.
+    pub min_io_some_avg10: Option<f32>,
+}
+
+impl Default for PsiConfig {
+    fn default() -> Self {
+        Self {
+            accelerate_memory_some_avg10: Some(DEFAULT_PSI_ACCELERATE_SOME_AVG10),
+            accelerate_io_some_avg10: Some(DEFAULT_PSI_ACCELERATE_SOME_AVG10),
+            min_memory_some_avg10: None,
+            min_io_some_avg10: None,
+        }
+    }
+}
+
+impl PsiConfig {
+    fn signal_psi(signal: Signal, psi: Option<Psi>) -> Option<f32> {
+        let p = psi?;
+        match signal {
+            Signal::MemoryAvailable => p.memory_some_avg10,
+            Signal::NodeFsAvailable
+            | Signal::NodeFsInodesFree
+            | Signal::ImageFsAvailable
+            | Signal::ImageFsInodesFree => p.io_some_avg10,
+            Signal::PidAvailable => None,
+        }
+    }
+
+    fn accelerates(&self, signal: Signal, psi: Option<Psi>) -> bool {
+        let gate = match signal {
+            Signal::MemoryAvailable => self.accelerate_memory_some_avg10,
+            Signal::NodeFsAvailable
+            | Signal::NodeFsInodesFree
+            | Signal::ImageFsAvailable
+            | Signal::ImageFsInodesFree => self.accelerate_io_some_avg10,
+            Signal::PidAvailable => None,
+        };
+        match (gate, Self::signal_psi(signal, psi)) {
+            (Some(threshold), Some(observed)) => observed >= threshold,
+            _ => false,
+        }
+    }
+
+    fn allows_eviction(&self, signal: Signal, psi: Option<Psi>) -> bool {
+        let floor = match signal {
+            Signal::MemoryAvailable => self.min_memory_some_avg10,
+            Signal::NodeFsAvailable
+            | Signal::NodeFsInodesFree
+            | Signal::ImageFsAvailable
+            | Signal::ImageFsInodesFree => self.min_io_some_avg10,
+            Signal::PidAvailable => None,
+        };
+        match (floor, Self::signal_psi(signal, psi)) {
+            (Some(min), Some(observed)) => observed >= min,
+            _ => true,
+        }
+    }
+}
+
+fn parse_psi_expr(expr: &str, flag: &str) -> Result<Vec<(&'static str, Option<f32>)>> {
+    let trimmed = expr.trim();
+    if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(vec![("memory", None), ("io", None)]);
+    }
+    let mut out = Vec::new();
+    for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let bad = || err(ErrorKind::Invalid, format!("invalid {flag} entry {part:?}"));
+        let (res, val) = part.split_once('=').ok_or_else(bad)?;
+        let key = match res.trim() {
+            "memory" => "memory",
+            "io" => "io",
+            _ => return Err(bad()),
+        };
+        let v_str = val.trim().trim_end_matches('%');
+        if v_str.eq_ignore_ascii_case("off") || v_str.eq_ignore_ascii_case("none") {
+            out.push((key, None));
+            continue;
+        }
+        let v: f32 = v_str.parse().map_err(|e| {
+            err(
+                ErrorKind::Invalid,
+                format!("invalid {flag} entry {part:?}: {e}"),
+            )
+        })?;
+        if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+            return Err(bad());
+        }
+        out.push((key, if v > 0.0 { Some(v) } else { None }));
+    }
+    Ok(out)
+}
+
 /// Eviction configuration (the `eviction*` kubelet configuration fields).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvictionConfig {
@@ -210,6 +433,8 @@ pub struct EvictionConfig {
     pub max_pod_grace_period: i64,
     /// Housekeeping interval (upstream `evictionMonitoringPeriod`, 10 s).
     pub monitoring_interval: Duration,
+    /// Linux PSI gate settings (appended for mechanical merge).
+    pub psi: PsiConfig,
 }
 
 impl Default for EvictionConfig {
@@ -222,6 +447,7 @@ impl Default for EvictionConfig {
             pressure_transition_period: Duration::from_secs(300),
             max_pod_grace_period: 0,
             monitoring_interval: Duration::from_secs(10),
+            psi: PsiConfig::default(),
         }
     }
 }
@@ -243,6 +469,10 @@ pub struct EvictionFlags {
     pub max_pod_grace_period: Option<i64>,
     /// Housekeeping interval (Go duration; upstream's is a fixed 10 s).
     pub monitoring_interval: Option<String>,
+    /// `--eviction-psi-accelerate` (`memory=20,io=20`, `0`/`off` disables).
+    pub psi_accelerate: Option<String>,
+    /// `--eviction-psi-min` (`memory=10,io=10`, `0`/`off` disables).
+    pub psi_min: Option<String>,
 }
 
 impl EvictionFlags {
@@ -270,9 +500,7 @@ impl EvictionFlags {
             None if !self.minimum_reclaim.is_empty() => {
                 // Apply the min-reclaim values to the default hard thresholds.
                 for (sig, v) in parse_pairs(&self.minimum_reclaim, '=')? {
-                    let v = ThresholdValue::parse(v).ok_or_else(|| {
-                        err(ErrorKind::Invalid, format!("invalid eviction value {v:?}"))
-                    })?;
+                    let v = ThresholdValue::parse_min_reclaim(sig, v)?;
                     for t in cfg.thresholds.iter_mut().filter(|t| t.signal == sig) {
                         t.min_reclaim = Some(v);
                     }
@@ -289,6 +517,24 @@ impl EvictionFlags {
         }
         if let Some(i) = &self.monitoring_interval {
             cfg.monitoring_interval = duration("eviction monitoring period", i)?;
+        }
+        if let Some(expr) = &self.psi_accelerate {
+            for (res, v) in parse_psi_expr(expr, "--eviction-psi-accelerate")? {
+                match res {
+                    "memory" => cfg.psi.accelerate_memory_some_avg10 = v,
+                    "io" => cfg.psi.accelerate_io_some_avg10 = v,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(expr) = &self.psi_min {
+            for (res, v) in parse_psi_expr(expr, "--eviction-psi-min")? {
+                match res {
+                    "memory" => cfg.psi.min_memory_some_avg10 = v,
+                    "io" => cfg.psi.min_io_some_avg10 = v,
+                    _ => {}
+                }
+            }
         }
         Ok(cfg)
     }
@@ -348,13 +594,9 @@ pub fn parse_thresholds(
     soft_grace: &str,
     min_reclaim: &str,
 ) -> Result<Vec<Threshold>> {
-    let value = |s: &str| {
-        ThresholdValue::parse(s)
-            .ok_or_else(|| err(ErrorKind::Invalid, format!("invalid eviction value {s:?}")))
-    };
     let mut reclaim = BTreeMap::new();
     for (sig, v) in parse_pairs(min_reclaim, '=')? {
-        reclaim.insert(sig, value(v)?);
+        reclaim.insert(sig, ThresholdValue::parse_min_reclaim(sig, v)?);
     }
     let mut grace = BTreeMap::new();
     for (sig, v) in parse_pairs(soft_grace, '=')? {
@@ -364,14 +606,22 @@ pub fn parse_thresholds(
     }
     let mut out = Vec::new();
     for (sig, v) in parse_pairs(hard, '<')? {
+        let Some(val) = ThresholdValue::parse_threshold(sig, v)? else {
+            continue;
+        };
         out.push(Threshold {
             signal: sig,
-            value: value(v)?,
+            value: val,
             grace: Duration::ZERO,
             min_reclaim: reclaim.get(&sig).copied(),
         });
     }
     for (sig, v) in parse_pairs(soft, '<')? {
+        // Upstream `parseThresholdStatement` ignores 0% and 100% before soft
+        // grace period validation, so disabled soft thresholds need no grace.
+        let Some(val) = ThresholdValue::parse_threshold(sig, v)? else {
+            continue;
+        };
         let g = grace
             .get(&sig)
             .copied()
@@ -387,7 +637,7 @@ pub fn parse_thresholds(
             })?;
         out.push(Threshold {
             signal: sig,
-            value: value(v)?,
+            value: val,
             grace: g,
             min_reclaim: reclaim.get(&sig).copied(),
         });
@@ -419,20 +669,25 @@ pub struct PodUsage {
     pub processes: u64,
     /// Memory working set per container.
     pub containers: Vec<(String, u64)>,
+    /// `true` when `memory_working_set` was not sampled (e.g. disk-only stats
+    /// on an external runtime without a pinned cgroup root).
+    pub memory_missing: bool,
+    /// `true` when `processes` was not sampled.
+    pub processes_missing: bool,
 }
 
 /// Linux pressure-stall information (`/proc/pressure/*`, `some avg10` in
-/// percent). Reported alongside the signals when the kernel exposes PSI;
-/// upstream v1.37 does not base eviction decisions on it and neither does
-/// this manager.
+/// percent). Consumed by [`EvictionManager`] according to [`PsiConfig`];
+/// when a resource's PSI reading is `None` (unavailable on the kernel), the
+/// manager falls back to exact upstream v1.37.3 threshold semantics.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Psi {
-    /// `memory` `some avg10`.
-    pub memory_some_avg10: f32,
-    /// `io` `some avg10`.
-    pub io_some_avg10: f32,
-    /// `cpu` `some avg10`.
-    pub cpu_some_avg10: f32,
+    /// `memory` `some avg10` (`None` when `/proc/pressure/memory` is unavailable).
+    pub memory_some_avg10: Option<f32>,
+    /// `io` `some avg10` (`None` when `/proc/pressure/io` is unavailable).
+    pub io_some_avg10: Option<f32>,
+    /// `cpu` `some avg10` (`None` when `/proc/pressure/cpu` is unavailable).
+    pub cpu_some_avg10: Option<f32>,
 }
 
 /// One stats sample (upstream `statsapi.Summary`, reduced to what eviction reads).
@@ -459,6 +714,14 @@ pub trait SummaryProvider: Send + Sync + 'static {
     fn pod_usage(&self, _pod: &v1::Pod) -> Option<PodUsage> {
         None
     }
+
+    /// `true` when `imagefs` resides on a separate filesystem device from
+    /// `nodefs` (upstream `DiskInfoProvider::HasDedicatedImageFs`).
+    /// When `false` (shared filesystem), both `nodefs.*` and `imagefs.*`
+    /// pressure run dead-container + unused-image reclamation.
+    fn dedicated_image_fs(&self) -> bool {
+        false
+    }
 }
 
 /// One full sample: [`SummaryProvider::summary`] completed with
@@ -478,11 +741,38 @@ pub fn sample<P: AsPod>(provider: &dyn SummaryProvider, pods: &[P]) -> Result<Su
     Ok(s)
 }
 
+/// Trusted ingestion channel of a pod (upstream `pkg/kubelet/config/config.go`
+/// `source` assignment). Never derived from caller-supplied
+/// `metadata.annotations`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum PodSource {
+    /// Ingested from the Kubernetes API server watch/informer.
+    #[default]
+    Api,
+    /// Ingested from a local static-pod manifest (file / HTTP config channel).
+    Static,
+    /// A kubelet-created mirror pod for a local static pod.
+    Mirror,
+}
+
+/// A pod paired with its trusted ingestion [`PodSource`].
+#[derive(Clone, Debug)]
+pub struct SourcedPod<P> {
+    /// The pod object.
+    pub pod: P,
+    /// Trusted ingestion channel assigned by the kubelet.
+    pub source: PodSource,
+}
+
 /// Anything that holds a pod (lets the ranking work on `Arc<Pod>` and on
 /// the kubelet's typed API objects alike).
 pub trait AsPod {
     /// The pod.
     fn pod(&self) -> &v1::Pod;
+    /// Trusted ingestion source of this pod (defaults to [`PodSource::Api`]).
+    fn source(&self) -> PodSource {
+        PodSource::Api
+    }
 }
 
 impl AsPod for Arc<v1::Pod> {
@@ -494,6 +784,16 @@ impl AsPod for Arc<v1::Pod> {
 impl AsPod for Arc<crate::api::PodObj> {
     fn pod(&self) -> &v1::Pod {
         &self.0
+    }
+}
+
+impl<P: AsPod> AsPod for SourcedPod<P> {
+    fn pod(&self) -> &v1::Pod {
+        self.pod.pod()
+    }
+
+    fn source(&self) -> PodSource {
+        self.source
     }
 }
 
@@ -540,15 +840,19 @@ fn pod_key(p: &v1::Pod) -> String {
     format!("{}/{}", p.metadata.namespace, p.metadata.name)
 }
 
-/// Upstream `kubelettypes.IsCriticalPod`.
+/// Upstream `kubelettypes.IsCriticalPod` for an API-ingested pod (checks
+/// priority only; caller-supplied `kubernetes.io/config.{source,mirror}`
+/// annotations are never trusted as proof of static/mirror provenance).
 #[must_use]
 pub fn is_critical_pod(p: &v1::Pod) -> bool {
-    let ann = p.metadata.annotations.as_ref();
-    let source = ann.and_then(|a| a.get("kubernetes.io/config.source"));
-    let is_static = source.is_some_and(|s| s != "api");
-    let mirror = ann.is_some_and(|a| a.contains_key("kubernetes.io/config.mirror"));
-    is_static
-        || mirror
+    is_critical_pod_with_source(p, PodSource::Api)
+}
+
+/// Upstream `kubelettypes.IsCriticalPod` using the trusted ingestion
+/// [`PodSource`] assigned by the kubelet's config channel.
+#[must_use]
+pub fn is_critical_pod_with_source(p: &v1::Pod, source: PodSource) -> bool {
+    matches!(source, PodSource::Static | PodSource::Mirror)
         || p.spec
             .priority
             .is_some_and(|x| x >= SYSTEM_CRITICAL_PRIORITY)
@@ -566,26 +870,44 @@ fn priority(p: &v1::Pod) -> i32 {
 /// Upstream `rankMemoryPressure`: `orderedBy(exceedMemoryRequests, priority,
 /// memory)` — pods whose working set exceeds their memory request first,
 /// then lower priority first, then by how far usage exceeds the request.
-/// Pods without stats sort first (upstream `cmpBool(!found, …)`).
+/// Pods without stats sort first (upstream `cmpBool(!found, …)`); ties
+/// (including two pods both missing stats) continue through `priority` and
+/// `memory`.
 pub fn rank_memory_pressure<P: AsPod>(pods: &mut [P], s: &Summary) {
     let info = |p: &v1::Pod| {
         let request = pod_requests(p).1;
-        s.pods.get(&pod_key(p)).map(|u| {
-            let usage = i64::try_from(u.memory_working_set).unwrap_or(i64::MAX);
-            (usage > request, usage.saturating_sub(request))
-        })
+        s.pods
+            .get(&pod_key(p))
+            .filter(|u| !u.memory_missing)
+            .map(|u| {
+                let usage = i64::try_from(u.memory_working_set).unwrap_or(i64::MAX);
+                (usage > request, usage.saturating_sub(request))
+            })
     };
-    pods.sort_by(|a, b| match (info(a.pod()), info(b.pod())) {
-        (Some((ea, oa)), Some((eb, ob))) => cmp_bool(ea, eb)
-            .then(priority(a.pod()).cmp(&priority(b.pod())))
-            .then(ob.cmp(&oa)),
-        (a, b) => cmp_bool(a.is_none(), b.is_none()),
+    pods.sort_by(|a, b| {
+        let (pa, pb) = (a.pod(), b.pod());
+        let (ia, ib) = (info(pa), info(pb));
+        let exceed = match (ia, ib) {
+            (Some((ea, _)), Some((eb, _))) => cmp_bool(ea, eb),
+            _ => cmp_bool(ia.is_none(), ib.is_none()),
+        };
+        exceed
+            .then_with(|| priority(pa).cmp(&priority(pb)))
+            .then_with(|| match (ia, ib) {
+                (Some((_, oa)), Some((_, ob))) => ob.cmp(&oa),
+                _ => cmp_bool(ia.is_none(), ib.is_none()),
+            })
     });
 }
 
 /// Upstream `rankPIDPressure`: `orderedBy(priority, process)`.
 pub fn rank_pid_pressure<P: AsPod>(pods: &mut [P], s: &Summary) {
-    let procs = |p: &v1::Pod| s.pods.get(&pod_key(p)).map(|u| u.processes);
+    let procs = |p: &v1::Pod| {
+        s.pods
+            .get(&pod_key(p))
+            .filter(|u| !u.processes_missing)
+            .map(|u| u.processes)
+    };
     pods.sort_by(|a, b| {
         let (a, b) = (a.pod(), b.pod());
         priority(a)
@@ -597,38 +919,71 @@ pub fn rank_pid_pressure<P: AsPod>(pods: &mut [P], s: &Summary) {
     });
 }
 
+/// Pod ephemeral-storage request (pod-level when set, else container + init sum/max).
+fn pod_ephemeral_storage_request(p: &v1::Pod) -> i64 {
+    let get = |r: &v1::ResourceRequirements| {
+        r.requests
+            .as_ref()
+            .and_then(|m| m.get("ephemeral-storage"))
+            .and_then(Quantity::as_bytes_i64)
+            .unwrap_or(0)
+    };
+    if let Some(pod_res) = p.spec.resources.as_deref() {
+        let pod_req = get(pod_res);
+        if pod_req > 0 {
+            return pod_req;
+        }
+    }
+    let app_sum = p
+        .spec
+        .containers
+        .iter()
+        .flatten()
+        .map(|c| get(&c.resources))
+        .fold(0i64, i64::saturating_add);
+    let mut sidecar_sum = 0i64;
+    let mut max_init = 0i64;
+    for c in &p.spec.init_containers {
+        let req = get(&c.resources);
+        if crate::status::is_sidecar(c) {
+            sidecar_sum = sidecar_sum.saturating_add(req);
+            max_init = max_init.max(sidecar_sum);
+        } else {
+            max_init = max_init.max(sidecar_sum.saturating_add(req));
+        }
+    }
+    app_sum.saturating_add(sidecar_sum).max(max_init)
+}
+
 /// Upstream `rankDiskPressureFunc`: `orderedBy(exceedDiskRequests, priority,
 /// disk)`; `inodes` ranks by inode usage (no request to compare with).
+/// Missing disk/inode samples are treated as absent (never substituted with
+/// zero), and ties fall through to `priority`.
 pub fn rank_disk_pressure<P: AsPod>(pods: &mut [P], s: &Summary, inodes: bool) {
-    let request = |p: &v1::Pod| -> i64 {
-        if inodes {
-            return 0;
-        }
-        p.spec
-            .containers
-            .iter()
-            .flatten()
-            .filter_map(|c| {
-                c.resources
-                    .requests
-                    .as_ref()?
-                    .get("ephemeral-storage")?
-                    .as_bytes_i64()
-            })
-            .fold(0i64, i64::saturating_add)
-    };
     let info = |p: &v1::Pod| {
         let u = s.pods.get(&pod_key(p))?;
-        let used = if inodes { u.inodes } else { u.disk_bytes }.unwrap_or(0);
+        let used = if inodes { u.inodes? } else { u.disk_bytes? };
         let used = i64::try_from(used).unwrap_or(i64::MAX);
-        let req = request(p);
+        let req = if inodes {
+            0
+        } else {
+            pod_ephemeral_storage_request(p)
+        };
         Some((used > req, used.saturating_sub(req)))
     };
-    pods.sort_by(|a, b| match (info(a.pod()), info(b.pod())) {
-        (Some((ea, oa)), Some((eb, ob))) => cmp_bool(ea, eb)
-            .then(priority(a.pod()).cmp(&priority(b.pod())))
-            .then(ob.cmp(&oa)),
-        (a, b) => cmp_bool(a.is_none(), b.is_none()),
+    pods.sort_by(|a, b| {
+        let (pa, pb) = (a.pod(), b.pod());
+        let (ia, ib) = (info(pa), info(pb));
+        let exceed = match (ia, ib) {
+            (Some((ea, _)), Some((eb, _))) => cmp_bool(ea, eb),
+            _ => cmp_bool(ia.is_none(), ib.is_none()),
+        };
+        exceed
+            .then_with(|| priority(pa).cmp(&priority(pb)))
+            .then_with(|| match (ia, ib) {
+                (Some((_, oa)), Some((_, ob))) => ob.cmp(&oa),
+                _ => cmp_bool(ia.is_none(), ib.is_none()),
+            })
     });
 }
 
@@ -757,17 +1112,31 @@ impl EvictionManager {
         self.lock().conditions.clone()
     }
 
-    /// Upstream `Admit`: rejects new pods while the node is under pressure.
+    /// Upstream `Admit`: rejects new API-ingested pods while the node is under
+    /// pressure.
     ///
     /// # Errors
     /// The rejection (`reason: Evicted`).
     pub fn admit(&self, pod: &v1::Pod) -> core::result::Result<(), Rejection> {
+        self.admit_with_source(pod, PodSource::Api)
+    }
+
+    /// Upstream `Admit` using the trusted ingestion [`PodSource`].
+    ///
+    /// # Errors
+    /// The rejection (`reason: Evicted`).
+    pub fn admit_with_source(
+        &self,
+        pod: &v1::Pod,
+        source: PodSource,
+    ) -> core::result::Result<(), Rejection> {
         let conds = self.conditions();
-        if conds.is_empty() || is_critical_pod(pod) {
+        if conds.is_empty() || is_critical_pod_with_source(pod, source) {
             return Ok(());
         }
         if conds == [Pressure::Memory]
-            && (qos_class(pod) != "BestEffort" || tolerates_memory_pressure(pod))
+            && (rk_api_core::validation::get_pod_qos(pod) != "BestEffort"
+                || tolerates_memory_pressure(pod))
         {
             return Ok(());
         }
@@ -776,6 +1145,13 @@ impl EvictionManager {
             reason: REASON.to_owned(),
             message: format!("The node had condition: [{}]. ", names.join(" ")),
         })
+    }
+
+    /// Peeks at the pending eviction of pod `uid` without removing it
+    /// (lets the worker checkpoint the decision before consuming it).
+    #[must_use]
+    pub fn peek_request(&self, uid: &str) -> Option<EvictionRequest> {
+        self.lock().requests.get(uid).cloned()
     }
 
     /// Takes the pending eviction of pod `uid` (called by its worker).
@@ -805,19 +1181,11 @@ impl EvictionManager {
         out
     }
 
-    /// One housekeeping pass (upstream `synchronize`) at `now` over the
-    /// `active` (admitted, not terminated) pods. Updates the reported node
-    /// conditions and returns the single pod to evict, if any; the request
-    /// is also queued for the victim's worker.
-    pub fn synchronize<P>(
-        &self,
-        now: SystemTime,
-        s: &Summary,
-        active: &[P],
-    ) -> Option<EvictionRequest>
-    where
-        P: AsPod + Clone,
-    {
+    /// Phase 1 of [`Self::synchronize`]: evaluates thresholds, updates node
+    /// pressure conditions and applies [`PsiConfig`], returning the single
+    /// highest-priority threshold that requires reclamation (if any).
+    #[must_use]
+    pub fn evaluate(&self, now: SystemTime, s: &Summary) -> Option<Threshold> {
         let cfg = &self.config;
         let since = |t: SystemTime| now.duration_since(t).unwrap_or(Duration::ZERO);
         let all: Vec<usize> = (0..cfg.thresholds.len()).collect();
@@ -846,13 +1214,19 @@ impl EvictionManager {
             .filter(|(_, at)| since(**at) < cfg.pressure_transition_period)
             .map(|(c, _)| *c)
             .collect();
-        // thresholdsMetGracePeriod
+        // thresholdsMetGracePeriod + PSI gate:
+        // - `min_*` floor (when configured and PSI is available) gates eviction;
+        // - `accelerate_*` (default 20% for soft thresholds when PSI is available)
+        //   shortens the soft grace reaction time immediately.
         let mut due: Vec<usize> = first
             .iter()
             .filter(|(i, at)| {
-                cfg.thresholds
-                    .get(**i)
-                    .is_some_and(|t| since(**at) >= t.grace)
+                cfg.thresholds.get(**i).is_some_and(|t| {
+                    if !cfg.psi.allows_eviction(t.signal, s.psi) {
+                        return false;
+                    }
+                    since(**at) >= t.grace || (!t.is_hard() && cfg.psi.accelerates(t.signal, s.psi))
+                })
             })
             .map(|(i, _)| *i)
             .collect();
@@ -880,8 +1254,31 @@ impl EvictionManager {
         due.sort_by_key(|i| {
             cfg.thresholds.get(*i).map(|t| t.signal) != Some(Signal::MemoryAvailable)
         });
-        let t = *cfg.thresholds.get(*due.first()?)?;
+        cfg.thresholds.get(*due.first()?).copied()
+    }
 
+    /// Upstream `reclaimNodeLevelResources` post-reclaim check: returns `true`
+    /// when a fresh sample taken after node-level reclamation (dead containers
+    /// and unused images) satisfies every threshold including `min_reclaim`,
+    /// so no pod needs to be evicted.
+    #[must_use]
+    pub fn thresholds_resolved_after_reclaim(&self, fresh: &Summary) -> bool {
+        let all: Vec<usize> = (0..self.config.thresholds.len()).collect();
+        self.met(&all, fresh, true).is_empty()
+    }
+
+    /// Phase 3 of [`Self::synchronize`]: ranks `active` pods for `t.signal`,
+    /// selects the first non-critical victim, and queues its [`EvictionRequest`].
+    pub fn select_victim<P>(
+        &self,
+        t: Threshold,
+        s: &Summary,
+        active: &[P],
+    ) -> Option<EvictionRequest>
+    where
+        P: AsPod + Clone,
+    {
+        let cfg = &self.config;
         let mut ranked: Vec<P> = active.to_vec();
         match t.signal {
             Signal::MemoryAvailable => rank_memory_pressure(&mut ranked, s),
@@ -895,8 +1292,8 @@ impl EvictionManager {
         }
         let victim = ranked
             .iter()
-            .map(AsPod::pod)
-            .find(|p| !is_critical_pod(p))?;
+            .find(|p| !is_critical_pod_with_source(p.pod(), p.source()))?
+            .pod();
         let grace = if t.is_hard() {
             IMMEDIATE_GRACE
         } else {
@@ -913,8 +1310,60 @@ impl EvictionManager {
             grace,
             signal: t.signal,
         };
-        st.requests.insert(req.uid.clone(), req.clone());
+        self.lock().requests.insert(req.uid.clone(), req.clone());
         Some(req)
+    }
+
+    /// One housekeeping pass (upstream `synchronize`) at `now` over the
+    /// `active` (admitted, not terminated) pods. Updates the reported node
+    /// conditions and returns the single pod to evict, if any; the request
+    /// is also queued for the victim's worker.
+    pub fn synchronize<P>(
+        &self,
+        now: SystemTime,
+        s: &Summary,
+        active: &[P],
+    ) -> Option<EvictionRequest>
+    where
+        P: AsPod + Clone,
+    {
+        let t = self.evaluate(now, s)?;
+        self.select_victim(t, s, active)
+    }
+
+    /// Full housekeeping pass with a node-level reclamation hook (upstream
+    /// `reclaimNodeLevelResources`): when a disk threshold is due, calls
+    /// `reclaim(t.signal)` which returns `Some(fresh_summary)` if any
+    /// node-level reclamation ran and re-sampled. If `fresh_summary` resolves
+    /// all thresholds (including `min_reclaim`), returns `None` without
+    /// evicting any pod; otherwise ranks pods using `fresh_summary`.
+    pub fn synchronize_with_reclaim<P, F>(
+        &self,
+        now: SystemTime,
+        s: &Summary,
+        active: &[P],
+        reclaim: F,
+    ) -> Option<EvictionRequest>
+    where
+        P: AsPod + Clone,
+        F: FnOnce(Signal) -> Option<Summary>,
+    {
+        let t = self.evaluate(now, s)?;
+        if matches!(
+            t.signal,
+            Signal::NodeFsAvailable
+                | Signal::NodeFsInodesFree
+                | Signal::ImageFsAvailable
+                | Signal::ImageFsInodesFree
+        ) {
+            if let Some(fresh) = reclaim(t.signal) {
+                if self.thresholds_resolved_after_reclaim(&fresh) {
+                    return None;
+                }
+                return self.select_victim(t, &fresh, active);
+            }
+        }
+        self.select_victim(t, s, active)
     }
 }
 
@@ -994,9 +1443,49 @@ pub fn psi_some_avg10(text: &str) -> Option<f32> {
         .ok()
 }
 
+/// Converts raw `statvfs` counters into byte and (when `f_files > 0`) inode
+/// observations. Filesystems without a fixed inode table (such as btrfs, which
+/// reports `f_files == 0`) omit the inode signal rather than reporting zero.
+#[must_use]
+pub fn fs_observations_from_statvfs(
+    f_bavail: u64,
+    f_blocks: u64,
+    f_frsize: u64,
+    f_ffree: u64,
+    f_files: u64,
+    image: bool,
+) -> ((Signal, Observation), Option<(Signal, Observation)>) {
+    let n = |x: u64| i64::try_from(x).unwrap_or(i64::MAX);
+    let (bytes_sig, inodes_sig) = if image {
+        (Signal::ImageFsAvailable, Signal::ImageFsInodesFree)
+    } else {
+        (Signal::NodeFsAvailable, Signal::NodeFsInodesFree)
+    };
+    let bytes = (
+        bytes_sig,
+        Observation {
+            available: n(f_bavail.saturating_mul(f_frsize)),
+            capacity: n(f_blocks.saturating_mul(f_frsize)),
+            time: None,
+        },
+    );
+    let inodes = (f_files > 0).then(|| {
+        (
+            inodes_sig,
+            Observation {
+                available: n(f_ffree),
+                capacity: n(f_files),
+                time: None,
+            },
+        )
+    });
+    (bytes, inodes)
+}
+
 impl HostSummaryProvider {
     /// Provider over the real `/proc`, the kubelet root directory (`nodefs`)
-    /// and, when it is a different filesystem, the image store (`imagefs`).
+    /// and the image store (`imagefs`, passed even when sharing the same
+    /// filesystem as `nodefs` so `imagefs.*` thresholds stay active).
     pub fn new(
         node_fs: impl Into<std::path::PathBuf>,
         image_fs: Option<std::path::PathBuf>,
@@ -1010,35 +1499,23 @@ impl HostSummaryProvider {
         }
     }
 
+    /// Overrides the `/proc` root (for unprivileged tests rooted at a temp dir).
+    #[must_use]
+    pub fn with_proc_root(mut self, proc_root: impl Into<std::path::PathBuf>) -> Self {
+        self.proc_root = proc_root.into();
+        self
+    }
+
     fn fs(&self, path: &std::path::Path, out: &mut BTreeMap<Signal, Observation>, image: bool) {
         let Ok(v) = rk_mount::rustix::fs::statvfs(path) else {
             return;
         };
-        let n = |x: u64| i64::try_from(x).unwrap_or(i64::MAX);
-        let (bytes, inodes) = if image {
-            (Signal::ImageFsAvailable, Signal::ImageFsInodesFree)
-        } else {
-            (Signal::NodeFsAvailable, Signal::NodeFsInodesFree)
-        };
-        out.insert(
-            bytes,
-            Observation {
-                available: n(v.f_bavail.saturating_mul(v.f_frsize)),
-                capacity: n(v.f_blocks.saturating_mul(v.f_frsize)),
-                time: None,
-            },
+        let (bytes, inodes) = fs_observations_from_statvfs(
+            v.f_bavail, v.f_blocks, v.f_frsize, v.f_ffree, v.f_files, image,
         );
-        // Filesystems without a fixed inode table (btrfs) report 0 inodes:
-        // there is no inode signal to observe.
-        if v.f_files > 0 {
-            out.insert(
-                inodes,
-                Observation {
-                    available: n(v.f_ffree),
-                    capacity: n(v.f_files),
-                    time: None,
-                },
-            );
+        out.insert(bytes.0, bytes.1);
+        if let Some((sig, obs)) = inodes {
+            out.insert(sig, obs);
         }
     }
 }
@@ -1066,11 +1543,12 @@ impl SummaryProvider for HostSummaryProvider {
                 .ok()
                 .and_then(|t| psi_some_avg10(&t))
         };
-        if let Some(memory) = psi("memory") {
+        let (memory, io, cpu) = (psi("memory"), psi("io"), psi("cpu"));
+        if memory.is_some() || io.is_some() || cpu.is_some() {
             s.psi = Some(Psi {
                 memory_some_avg10: memory,
-                io_some_avg10: psi("io").unwrap_or(0.0),
-                cpu_some_avg10: psi("cpu").unwrap_or(0.0),
+                io_some_avg10: io,
+                cpu_some_avg10: cpu,
             });
         }
         Ok(s)
@@ -1078,6 +1556,15 @@ impl SummaryProvider for HostSummaryProvider {
 
     fn pod_usage(&self, pod: &v1::Pod) -> Option<PodUsage> {
         (self.pods)(pod)
+    }
+
+    fn dedicated_image_fs(&self) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let Some(img) = &self.image_fs else {
+            return false;
+        };
+        let dev = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+        matches!((dev(&self.node_fs), dev(img)), (Some(a), Some(b)) if a != b)
     }
 }
 
@@ -1168,14 +1655,15 @@ mod tests {
         );
     }
 
-    /// Upstream `TestOrderedByMemory`: by usage above the request.
+    /// Upstream `TestOrderedByMemory` (`pkg/kubelet/eviction/helpers_test.go` ~1147):
+    /// exact upstream fixture and expected order (by usage above the request).
     #[test]
     fn ordered_by_memory() {
         let pods_spec = [
-            ("best-effort-high", "", "", 900),
+            ("best-effort-high", "", "", 500),
             ("best-effort-low", "", "", 300),
-            ("burstable-high", "100Mi", "1Gi", 900),
-            ("burstable-low", "100Mi", "1Gi", 390),
+            ("burstable-high", "100Mi", "1Gi", 800),
+            ("burstable-low", "100Mi", "1Gi", 300),
             ("guaranteed-high", "1Gi", "1Gi", 800),
             ("guaranteed-low", "1Gi", "1Gi", 200),
         ];
@@ -1186,15 +1674,15 @@ mod tests {
             usage(&mut s, &p, mem * MI);
             pods.push(p);
         }
-        pods.reverse();
         rank_memory_pressure(&mut pods, &s);
-        // Everything over its request first (by overage), then the pods
-        // within their requests (Guaranteed), least-negative overage first.
+        // Upstream expected order: burstable-high (+700Mi) before
+        // best-effort-high (+500Mi), best-effort-low (+300Mi),
+        // burstable-low (+200Mi), guaranteed-high (-200Mi), guaranteed-low (-800Mi).
         assert_eq!(
             names(&pods),
             [
-                "best-effort-high",
                 "burstable-high",
+                "best-effort-high",
                 "best-effort-low",
                 "burstable-low",
                 "guaranteed-high",
@@ -1309,6 +1797,7 @@ mod tests {
             pressure_transition_period: Duration::from_secs(300),
             max_pod_grace_period: 5,
             monitoring_interval: Duration::from_secs(10),
+            psi: PsiConfig::default(),
         })
     }
 
@@ -1440,15 +1929,25 @@ mod tests {
         let t0 = UNIX_EPOCH + Duration::from_secs(5);
         let mut critical = (*pod("critical", SYSTEM_CRITICAL_PRIORITY, "", "")).clone();
         critical.spec.priority = Some(SYSTEM_CRITICAL_PRIORITY);
-        let mut mirror = (*pod("static", 0, "", "")).clone();
-        mirror.metadata.annotations = Some(BTreeMap::from([(
-            "kubernetes.io/config.mirror".to_owned(),
-            "x".to_owned(),
-        )]));
-        let pods = vec![Arc::new(critical.clone()), Arc::new(mirror)];
+        let static_pod = (*pod("static", 0, "", "")).clone();
+        let mirror_pod = (*pod("mirror", 0, "", "")).clone();
+        let pods = vec![
+            SourcedPod {
+                pod: Arc::new(critical.clone()),
+                source: PodSource::Api,
+            },
+            SourcedPod {
+                pod: Arc::new(static_pod.clone()),
+                source: PodSource::Static,
+            },
+            SourcedPod {
+                pod: Arc::new(mirror_pod.clone()),
+                source: PodSource::Mirror,
+            },
+        ];
         let mut s = mem_summary(100 * MI);
         for p in &pods {
-            usage(&mut s, p, 800 * MI);
+            usage(&mut s, p.pod(), 800 * MI);
         }
         assert_eq!(m.synchronize(t0, &s, &pods), None, "nothing evictable");
         s.observations.insert(
@@ -1469,6 +1968,8 @@ mod tests {
             "The node had condition: [MemoryPressure DiskPressure]. "
         );
         assert!(m.admit(&critical).is_ok());
+        assert!(m.admit_with_source(&static_pod, PodSource::Static).is_ok());
+        assert!(m.admit_with_source(&mirror_pod, PodSource::Mirror).is_ok());
         // A BestEffort pod tolerating the memory-pressure taint is admitted
         // under memory pressure alone.
         let m = manager("memory.available<1Gi", "", "", "");
@@ -1622,8 +2123,14 @@ mod tests {
             pressure_transition_period: Some("30s".to_owned()),
             max_pod_grace_period: Some(60),
             monitoring_interval: Some("2s".to_owned()),
+            psi_accelerate: Some("memory=30,io=off".to_owned()),
+            psi_min: Some("memory=5".to_owned()),
         };
         let c = f.build().unwrap();
+        assert_eq!(c.psi.accelerate_memory_some_avg10, Some(30.0));
+        assert_eq!(c.psi.accelerate_io_some_avg10, None);
+        assert_eq!(c.psi.min_memory_some_avg10, Some(5.0));
+        assert_eq!(c.psi.min_io_some_avg10, None);
         // `--eviction-hard` replaces the defaults; soft thresholds are added.
         assert_eq!(c.thresholds.len(), 2);
         let hard = c.thresholds.first().unwrap();
@@ -1695,5 +2202,276 @@ mod tests {
         assert!(mem.capacity > 0 && mem.available <= mem.capacity);
         assert!(s.observations.contains_key(&Signal::NodeFsAvailable));
         assert!(s.observations.contains_key(&Signal::PidAvailable));
+    }
+
+    #[test]
+    fn finding_11_psi_changes_eviction_decision_at_equal_availability() {
+        let m_idle = manager("", "memory.available<2Gi", "memory.available=3m", "");
+        let m_stalled = manager("", "memory.available<2Gi", "memory.available=3m", "");
+        let m_no_psi = manager("", "memory.available<2Gi", "memory.available=3m", "");
+        let t0 = UNIX_EPOCH + Duration::from_secs(100);
+        let p = pod("victim", 0, "", "");
+        let pods = vec![p.clone()];
+        let mut s_idle = mem_summary(1500 * MI);
+        usage(&mut s_idle, &p, 500 * MI);
+        s_idle.psi = Some(Psi {
+            memory_some_avg10: Some(0.0),
+            io_some_avg10: Some(0.0),
+            cpu_some_avg10: Some(0.0),
+        });
+        let mut s_stalled = mem_summary(1500 * MI);
+        usage(&mut s_stalled, &p, 500 * MI);
+        s_stalled.psi = Some(Psi {
+            memory_some_avg10: Some(50.0),
+            io_some_avg10: Some(0.0),
+            cpu_some_avg10: Some(0.0),
+        });
+        let mut s_no_psi = mem_summary(1500 * MI);
+        usage(&mut s_no_psi, &p, 500 * MI);
+        s_no_psi.psi = None;
+
+        // Equal availability (1500Mi < 2Gi soft threshold, 0s elapsed < 3m grace):
+        // idle PSI waits the grace period; stalled PSI accelerates immediately;
+        // unavailable PSI behaves identically to upstream (waits full grace).
+        assert_eq!(m_idle.synchronize(t0, &s_idle, &pods), None);
+        assert!(
+            m_stalled.synchronize(t0, &s_stalled, &pods).is_some(),
+            "stalled PSI at identical memory.available must accelerate soft eviction"
+        );
+        assert_eq!(m_no_psi.synchronize(t0, &s_no_psi, &pods), None);
+        assert!(
+            m_no_psi
+                .synchronize(t0 + Duration::from_secs(180), &s_no_psi, &pods)
+                .is_some(),
+            "without PSI, soft threshold fires exactly after upstream grace"
+        );
+
+        // Optional PSI floor gate (`min_memory_some_avg10`): equal availability
+        // under a hard threshold suppresses eviction when PSI is below floor,
+        // still reports MemoryPressure, and evicts when PSI meets floor or is None.
+        let mut cfg = EvictionConfig {
+            thresholds: parse_thresholds("memory.available<1Gi", "", "", "").unwrap(),
+            ..EvictionConfig::default()
+        };
+        cfg.psi.min_memory_some_avg10 = Some(15.0);
+        let m_gated = EvictionManager::new(cfg);
+        let mut s_low = mem_summary(500 * MI);
+        usage(&mut s_low, &p, 500 * MI);
+        s_low.psi = Some(Psi {
+            memory_some_avg10: Some(2.0),
+            ..Psi::default()
+        });
+        assert_eq!(m_gated.synchronize(t0, &s_low, &pods), None);
+        assert_eq!(m_gated.conditions(), [Pressure::Memory]);
+        let mut s_high = s_low.clone();
+        s_high.psi = Some(Psi {
+            memory_some_avg10: Some(20.0),
+            ..Psi::default()
+        });
+        assert!(
+            m_gated
+                .synchronize(t0 + Duration::from_secs(10), &s_high, &pods)
+                .is_some()
+        );
+        let mut s_missing = s_low;
+        s_missing.psi = None;
+        assert!(
+            m_gated
+                .synchronize(t0 + Duration::from_secs(20), &s_missing, &pods)
+                .is_some(),
+            "unavailable PSI falls back to upstream threshold logic"
+        );
+    }
+
+    #[test]
+    fn finding_18_btrfs_zero_inodes_absent_and_reclaim_prevents_eviction() {
+        // btrfs reports f_files == 0: inode signal must be absent, not zero.
+        let (bytes, inodes) = fs_observations_from_statvfs(100, 1000, 4096, 0, 0, false);
+        assert_eq!(bytes.0, Signal::NodeFsAvailable);
+        assert_eq!(bytes.1.available, 409_600);
+        assert!(inodes.is_none(), "f_files == 0 must omit inode signal");
+        let (img_bytes, img_inodes) = fs_observations_from_statvfs(100, 1000, 4096, 50, 500, true);
+        assert_eq!(img_bytes.0, Signal::ImageFsAvailable);
+        assert_eq!(img_inodes.unwrap().0, Signal::ImageFsInodesFree);
+
+        // Node-level reclamation runs and re-samples before selecting a victim.
+        let m = manager("imagefs.available<15%", "", "", "imagefs.available=5%");
+        let t0 = UNIX_EPOCH + Duration::from_secs(100);
+        let p = pod("app", 0, "", "");
+        let pods = vec![p.clone()];
+        let mut s = Summary::default();
+        s.observations.insert(
+            Signal::ImageFsAvailable,
+            Observation {
+                available: 10 * GI,
+                capacity: 100 * GI,
+                time: None,
+            },
+        );
+        s.pods.insert(
+            pod_key(&p),
+            PodUsage {
+                disk_bytes: Some(500 * MI as u64),
+                inodes: Some(10),
+                ..PodUsage::default()
+            },
+        );
+        let mut reclaimed = false;
+        let ev = m.synchronize_with_reclaim(t0, &s, &pods, |sig| {
+            assert_eq!(sig, Signal::ImageFsAvailable);
+            reclaimed = true;
+            let mut fresh = s.clone();
+            // Above threshold (15%) + min_reclaim (5%) = 20%: pressure resolved!
+            fresh
+                .observations
+                .get_mut(&Signal::ImageFsAvailable)
+                .unwrap()
+                .available = 25 * GI;
+            Some(fresh)
+        });
+        assert!(reclaimed, "node-level reclaimer must run");
+        assert!(ev.is_none(), "resolved pressure must not evict any pod");
+
+        // When reclamation frees less than threshold + min_reclaim, victim is evicted.
+        let ev = m.synchronize_with_reclaim(t0 + Duration::from_secs(10), &s, &pods, |_| {
+            let mut fresh = s.clone();
+            fresh
+                .observations
+                .get_mut(&Signal::ImageFsAvailable)
+                .unwrap()
+                .available = 18 * GI; // above 15% but below 15% + 5% min_reclaim
+            Some(fresh)
+        });
+        assert_eq!(ev.unwrap().uid, "uid-app");
+
+        // Missing disk_bytes on a pod must NOT be substituted with zero:
+        // missing stats sort before sampled pods, and two missing-disk pods tie-break by priority.
+        let high = pod("high", 100, "", "");
+        let low = pod("low", 10, "", "");
+        let mut ds = Summary::default();
+        ds.pods.insert(
+            pod_key(&high),
+            PodUsage {
+                memory_working_set: 100,
+                disk_bytes: None,
+                ..PodUsage::default()
+            },
+        );
+        ds.pods.insert(
+            pod_key(&low),
+            PodUsage {
+                memory_working_set: 100,
+                disk_bytes: None,
+                ..PodUsage::default()
+            },
+        );
+        let mut pair = vec![high, low];
+        rank_disk_pressure(&mut pair, &ds, false);
+        assert_eq!(names(&pair), ["low", "high"]);
+    }
+
+    #[test]
+    fn finding_12_threshold_parsing_matches_upstream_rules() {
+        // 0% and 100% disable thresholds (even soft without grace period).
+        assert!(
+            parse_thresholds("memory.available<0%", "memory.available<0%", "", "")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_thresholds("memory.available<100%", "memory.available<100%", "", "")
+                .unwrap()
+                .is_empty()
+        );
+        // >100% is rejected.
+        assert!(parse_thresholds("memory.available<150%", "", "", "").is_err());
+        // Zero absolute threshold is rejected (must be positive).
+        assert!(parse_thresholds("memory.available<0", "", "", "").is_err());
+        // Minimum reclaim allows 0 quantity, rejects 0% percentage.
+        assert!(parse_thresholds("memory.available<100Mi", "", "", "memory.available=0").is_ok());
+        assert!(parse_thresholds("memory.available<100Mi", "", "", "memory.available=0%").is_err());
+    }
+
+    #[test]
+    fn finding_13_api_pod_cannot_forge_critical_annotations() {
+        let mut forged_static = (*pod("forged-static", 0, "", "")).clone();
+        forged_static.metadata.annotations = Some(BTreeMap::from([(
+            "kubernetes.io/config.source".to_owned(),
+            "file".to_owned(),
+        )]));
+        let mut forged_mirror = (*pod("forged-mirror", 0, "", "")).clone();
+        forged_mirror.metadata.annotations = Some(BTreeMap::from([(
+            "kubernetes.io/config.mirror".to_owned(),
+            "abc".to_owned(),
+        )]));
+        assert!(!is_critical_pod(&forged_static));
+        assert!(!is_critical_pod(&forged_mirror));
+        let m = manager("memory.available<1Gi", "", "", "");
+        let t0 = UNIX_EPOCH + Duration::from_secs(10);
+        let pods = vec![
+            Arc::new(forged_static.clone()),
+            Arc::new(forged_mirror.clone()),
+        ];
+        let mut s = mem_summary(100 * MI);
+        usage(&mut s, &forged_static, 200 * MI);
+        usage(&mut s, &forged_mirror, 100 * MI);
+        assert!(
+            m.synchronize(t0, &s, &pods).is_some(),
+            "forged annotations must not exempt API pod from eviction"
+        );
+        assert!(
+            m.admit(&forged_static).is_err(),
+            "forged config.source must not exempt API pod from admission rejection"
+        );
+        assert!(
+            m.admit(&forged_mirror).is_err(),
+            "forged config.mirror must not exempt API pod from admission rejection"
+        );
+    }
+
+    #[test]
+    fn finding_14_missing_stats_falls_through_to_priority() {
+        let high = pod("high-prio", 100, "", "");
+        let low = pod("low-prio", 10, "", "");
+        let empty = Summary::default();
+        let mut mem_pods = vec![high.clone(), low.clone()];
+        rank_memory_pressure(&mut mem_pods, &empty);
+        assert_eq!(names(&mem_pods), ["low-prio", "high-prio"]);
+        let mut disk_pods = vec![high, low];
+        rank_disk_pressure(&mut disk_pods, &empty, false);
+        assert_eq!(names(&disk_pods), ["low-prio", "high-prio"]);
+    }
+
+    #[test]
+    fn finding_15_pressure_admission_uses_shared_pod_qos() {
+        let m = manager("memory.available<1Gi", "", "", "");
+        let t0 = UNIX_EPOCH + Duration::from_secs(10);
+        let _ = m.synchronize(t0, &mem_summary(100 * MI), &Vec::<Arc<v1::Pod>>::new());
+        // Pod-level Guaranteed pod (no container-level resources).
+        let mut pod_level_g = (*pod("pod-level-g", 0, "", "")).clone();
+        pod_level_g.spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: Some(BTreeMap::from([
+                ("cpu".to_owned(), q("100m")),
+                ("memory".to_owned(), q("128Mi")),
+            ])),
+            limits: Some(BTreeMap::from([
+                ("cpu".to_owned(), q("100m")),
+                ("memory".to_owned(), q("128Mi")),
+            ])),
+            ..v1::ResourceRequirements::default()
+        }));
+        assert!(
+            m.admit(&pod_level_g).is_ok(),
+            "pod-level Guaranteed pod must be admitted under MemoryPressure"
+        );
+        // Ephemeral-storage-only request is still BestEffort.
+        let mut storage_only = (*pod("storage-only", 0, "", "")).clone();
+        storage_only.spec.containers.as_mut().unwrap()[0]
+            .resources
+            .requests = Some(BTreeMap::from([("ephemeral-storage".to_owned(), q("1Gi"))]));
+        assert!(
+            m.admit(&storage_only).is_err(),
+            "ephemeral-storage-only BestEffort pod must be rejected under MemoryPressure"
+        );
     }
 }

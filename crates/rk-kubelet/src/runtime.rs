@@ -599,6 +599,16 @@ pub trait ImageService: Send + Sync + 'static {
     /// Stable, non-reversible identities of the registry credentials that
     /// `pull_secrets` supply for `image` (empty = anonymous).
     fn credential_ids(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Vec<String>;
+    /// Reclaims cached images not referenced in `in_use` (image refs or image
+    /// IDs of active pods/containers). Returns the number of images removed.
+    /// Default: no-op (`Ok(0)`).
+    fn reclaim_unused(
+        &self,
+        in_use: &std::collections::HashSet<String>,
+    ) -> impl Future<Output = Result<usize>> + Send {
+        let _ = in_use;
+        core::future::ready(Ok(0))
+    }
 }
 
 /// Pod IP assignment.

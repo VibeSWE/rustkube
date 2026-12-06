@@ -1470,6 +1470,10 @@ pub const FAKE_MEMORY_USAGE_ANNOTATION: &str = "fake.rustkube.io/memory-working-
 /// Per-pod usage for the eviction manager.
 fn eviction_pod_usage(
     cgroup_root: Option<&rustkube_kubelet_rt::PinnedDir>,
+    rt_state_dir: &Path,
+    kubelet_root: &Path,
+    log_root: &Path,
+    fake: bool,
     pod: &rk_api_core::core_v1::Pod,
 ) -> Option<rk_kubelet::eviction::PodUsage> {
     let names = || {
@@ -1481,8 +1485,17 @@ fn eviction_pod_usage(
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>()
     };
-    if let Some(root) = cgroup_root {
-        return rustkube_kubelet_rt::pod_cgroup_usage(root, &pod.metadata.uid, &names());
+    if !fake {
+        return rustkube_kubelet_rt::pod_eviction_usage(
+            cgroup_root,
+            rt_state_dir,
+            kubelet_root,
+            log_root,
+            &pod.metadata.namespace,
+            &pod.metadata.name,
+            &pod.metadata.uid,
+            &names(),
+        );
     }
     let raw = pod
         .metadata
@@ -1499,36 +1512,42 @@ fn eviction_pod_usage(
 }
 
 /// Installs the host stats source of the eviction manager: `/proc`, the
-/// kubelet root (`nodefs`) and, when it lives on another filesystem, the
-/// image store (`imagefs`); per-pod usage from the pods' own cgroups.
+/// kubelet root (`nodefs`) and the image store (`imagefs` — always observed
+/// even on a shared filesystem so `imagefs.*` thresholds stay active); per-pod
+/// memory/PID usage from pod cgroups and disk bytes/inodes from the pod's
+/// runtime/volume/log directories.
 fn install_eviction_provider(
     config: &ServerConfig,
     eviction: &rk_kubelet::eviction::EvictionManager,
     fake: bool,
 ) {
-    use std::os::unix::fs::MetadataExt as _;
     let node_fs = config.data_dir.join("kubelet");
     let images = config.data_dir.join("images");
-    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
-    let image_fs = match (dev(&node_fs), dev(&images)) {
-        (Some(a), Some(b)) if a != b => Some(images),
-        _ => None,
+    // Ensure nodefs/imagefs directories resolve to a live path even in fake
+    // mode before OciImageService creates `images/`: always populate both
+    // `nodefs.*` and `imagefs.*` observations, even on a shared filesystem.
+    let node_fs_stat = if node_fs.exists() {
+        node_fs.clone()
+    } else {
+        config.data_dir.clone()
     };
+    let image_fs_stat = if images.exists() {
+        images
+    } else {
+        node_fs_stat.clone()
+    };
+    let rt_state_dir = config.data_dir.join("kubelet-rt");
+    let log_root = config.data_dir.join("logs");
     let root = if fake {
         None
     } else {
         config.rt_pod_cgroup_root.clone()
     };
-    // Without a cgroup root (an externally managed rt) there is no per-pod
-    // usage: pods are then ranked by priority alone, like upstream does
-    // for pods without stats.
-    let annotations = fake;
-    let provider = rk_kubelet::eviction::HostSummaryProvider::new(node_fs, image_fs, move |pod| {
-        if root.is_none() && !annotations {
-            return None;
-        }
-        eviction_pod_usage(root.as_ref(), pod)
-    });
+    let provider = rk_kubelet::eviction::HostSummaryProvider::new(
+        node_fs_stat,
+        Some(image_fs_stat),
+        move |pod| eviction_pod_usage(root.as_ref(), &rt_state_dir, &node_fs, &log_root, fake, pod),
+    );
     eviction.set_provider(Arc::new(provider));
 }
 
@@ -1668,5 +1687,55 @@ async fn wait_node_schedulable(
             }
             () = tokio::time::sleep(sleep_for) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod eviction_provider_tests {
+    use super::*;
+    use rk_kubelet::eviction::{EvictionConfig, EvictionManager, Signal};
+
+    #[test]
+    fn shared_filesystem_still_reports_imagefs_and_pod_disk_usage() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("rk-srv-evict-prov-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        std::fs::create_dir_all(root.join("kubelet/pods/uid-a/volumes/v")).unwrap();
+        std::fs::create_dir_all(root.join("images")).unwrap();
+        std::fs::write(root.join("kubelet/pods/uid-a/volumes/v/f"), vec![1u8; 8192]).unwrap();
+
+        let cfg = ServerConfig::new(&root);
+        let mgr = EvictionManager::new(EvictionConfig::default());
+        install_eviction_provider(&cfg, &mgr, false);
+        let prov = mgr.provider().expect("provider installed");
+        assert!(!prov.dedicated_image_fs(), "same filesystem");
+        let summary = prov.summary().expect("summary");
+        assert!(
+            summary.observations.contains_key(&Signal::NodeFsAvailable),
+            "nodefs.available missing"
+        );
+        assert!(
+            summary.observations.contains_key(&Signal::ImageFsAvailable),
+            "imagefs.available must still be observed on a shared filesystem"
+        );
+        let mut pod = rk_api_core::core_v1::Pod::default();
+        pod.metadata.uid = "uid-a".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.metadata.name = "p".to_owned();
+        let u = prov.pod_usage(&pod).expect("pod disk usage");
+        assert!(u.disk_bytes.unwrap_or(0) >= 8192);
+        assert!(u.inodes.unwrap_or(0) >= 2);
+        assert!(
+            u.memory_missing,
+            "no cgroup root -> memory stats marked missing"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

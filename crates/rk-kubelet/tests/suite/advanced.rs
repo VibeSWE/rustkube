@@ -729,6 +729,7 @@ fn eviction_config() -> rk_kubelet::KubeletConfig {
         pressure_transition_period: Duration::from_secs(30),
         max_pod_grace_period: 0,
         monitoring_interval: Duration::from_secs(10),
+        ..EvictionConfig::default()
     };
     cfg
 }
@@ -1097,5 +1098,246 @@ async fn host_users_false_pods_get_a_persistent_id_range() {
     let c = h.create_pod(&userns_pod("c")).metadata.uid;
     ready(&h, "c").await;
     assert_eq!(h.rt.sandbox_config(&c).unwrap().user_ns, Some(map_a));
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 16: the eviction loop must wait until the first victim finishes
+/// cleanup (not merely until it leaves `Syncing` for `Terminating`).
+#[tokio::test(start_paused = true)]
+async fn finding_16_eviction_loop_waits_for_terminating_victim_cleanup() {
+    let mut cfg = config();
+    cfg.eviction = EvictionConfig {
+        thresholds: parse_thresholds("", "memory.available<500Mi", "memory.available=1s", "")
+            .expect("thresholds"),
+        pressure_transition_period: Duration::from_secs(30),
+        max_pod_grace_period: 20,
+        monitoring_interval: Duration::from_secs(5),
+        ..EvictionConfig::default()
+    };
+    let h = Harness::start_with(cfg).await;
+    let stats = Arc::new(FakeStats::default());
+    stats.set_memory_available(2 * GI);
+    h.kubelet
+        .eviction()
+        .set_provider(Arc::clone(&stats) as Arc<dyn SummaryProvider>);
+    // First victim ignores SIGTERM so stop_container blocks for its full 20 s grace period.
+    h.rt.script("app", ContainerScript::default().ignoring_sigterm());
+    let p_burst = h.create_pod(&mem_pod("burstable", "100Mi", "1Gi"));
+    let p_be = h.create_pod(&mem_pod("best-effort", "", ""));
+    ready(&h, "burstable").await;
+    ready(&h, "best-effort").await;
+    stats.set_usage("burstable", 300 * MI);
+    stats.set_usage("best-effort", 500 * MI);
+
+    stats.set_memory_available(200 * MI);
+    // Wait until best-effort enters Terminating (soft grace 1s + monitoring 5s).
+    wait_until("best-effort terminating", Duration::from_secs(20), || {
+        h.kubelet.stage(&p_be.metadata.uid) == Some(WorkerStage::Terminating)
+    })
+    .await;
+    // Advance 15 s while best-effort is STILL Terminating (3 monitoring intervals).
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(
+        h.kubelet.stage(&p_be.metadata.uid),
+        Some(WorkerStage::Terminating),
+        "first victim must still be terminating"
+    );
+    assert_eq!(
+        h.kubelet.stage(&p_burst.metadata.uid),
+        Some(WorkerStage::Syncing),
+        "second victim must NOT be evicted while first victim is still Terminating"
+    );
+    // Once best-effort finishes cleanup, burstable is evicted on the next pass.
+    wait_until("burstable evicted", Duration::from_secs(40), || {
+        h.pod("burstable")
+            .is_some_and(|p| p.status.reason == "Evicted")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 17: a kubelet restart between container teardown and the terminal
+/// status write must NOT resurrect an evicted pod.
+#[tokio::test(start_paused = true)]
+async fn finding_17_kubelet_restart_after_teardown_does_not_resurrect_evicted_pod() {
+    let mut cfg = eviction_config();
+    cfg.checkpoints = Some(Arc::new(CheckpointDir::in_memory()));
+    cfg.eviction.monitoring_interval = Duration::from_secs(5);
+    let mut h = Harness::start_with(cfg).await;
+    let stats = Arc::new(FakeStats::default());
+    stats.set_memory_available(2 * GI);
+    h.kubelet
+        .eviction()
+        .set_provider(Arc::clone(&stats) as Arc<dyn SummaryProvider>);
+    let created = h.create_pod(&mem_pod("victim", "", ""));
+    ready(&h, "victim").await;
+    stats.set_usage("victim", 500 * MI);
+
+    // Block the first write_status(true) attempt (MAX_STATUS_RETRIES = 5) so
+    // containers are torn down while the API pod still says Running.
+    for _ in 0..rk_kubelet::status::MAX_STATUS_RETRIES {
+        h.api.inject_fault(
+            rk_kubelet::fake::FakeVerb::UpdateStatus,
+            "pods",
+            rk_client_api::ClientError::from_status(rk_api_meta::Status::internal_error("boom")),
+        );
+    }
+    stats.set_memory_available(200 * MI);
+    // Wait until container was stopped and sandbox removed/failed-status attempted.
+    wait_until("victim stopped", Duration::from_secs(20), || {
+        h.ops_matching("stop app#0").len() == 1
+    })
+    .await;
+    // Wait until the 5 UpdateStatus retries have been consumed (API still Running).
+    wait_until("status retries failed", Duration::from_secs(10), || {
+        h.has_event("FailedSync", "boom")
+    })
+    .await;
+    assert_eq!(
+        h.pod("victim").unwrap().status.phase,
+        "Running",
+        "API pod has not yet recorded Failed/Evicted"
+    );
+
+    // Restart kubelet with healthy memory and no remaining status faults.
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        h.ops_matching("start app#").len(),
+        1,
+        "evicted pod must NEVER start a new container after kubelet restart; ops: {:?}",
+        h.rt.op_names()
+    );
+    let p = h.pod("victim").unwrap();
+    assert_eq!(p.status.phase, "Failed", "status: {:?}", p.status);
+    assert_eq!(p.status.reason, "Evicted");
+    assert_eq!(
+        cond(&p, "DisruptionTarget").map(|c| c.reason),
+        Some("TerminationByKubelet".to_owned())
+    );
+    assert!(!h.rt.sandbox_uids().contains(&created.metadata.uid));
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 18 (kubelet integration): under disk pressure, the eviction loop
+/// runs node-level reclamation (dead containers + unused images) and
+/// re-samples before choosing a victim; if reclamation resolves pressure, no
+/// active pod is evicted.
+#[tokio::test(start_paused = true)]
+async fn finding_18_disk_pressure_reclaims_unused_images_and_dead_containers_before_eviction() {
+    struct ReclaimAwareStats {
+        images: Arc<rk_kubelet::fake::FakeImages>,
+        samples: Mutex<u32>,
+    }
+    impl SummaryProvider for ReclaimAwareStats {
+        fn summary(&self) -> rk_kubelet::Result<Summary> {
+            let mut n = self.samples.lock().expect("lock");
+            *n += 1;
+            let freed = self
+                .images
+                .reclaimed()
+                .iter()
+                .any(|i| i == "registry.local/unused:old");
+            let mut s = Summary::default();
+            s.observations.insert(
+                Signal::ImageFsAvailable,
+                Observation {
+                    // Once unused image is reclaimed, free space rises above 15% + 5% min_reclaim.
+                    available: if freed { 30 * GI } else { 10 * GI },
+                    capacity: 100 * GI,
+                    time: None,
+                },
+            );
+            Ok(s)
+        }
+    }
+
+    let mut cfg = config();
+    cfg.eviction = EvictionConfig {
+        thresholds: parse_thresholds("imagefs.available<15%", "", "", "imagefs.available=5%")
+            .expect("thresholds"),
+        pressure_transition_period: Duration::from_secs(30),
+        max_pod_grace_period: 0,
+        monitoring_interval: Duration::from_secs(5),
+        ..EvictionConfig::default()
+    };
+    let h = Harness::start_with(cfg).await;
+    // Preload an unused image that should be reclaimed before evicting pods.
+    h.images.preload("registry.local/unused:old");
+    h.create_pod(&mem_pod("survivor", "", ""));
+    ready(&h, "survivor").await;
+
+    let stats = Arc::new(ReclaimAwareStats {
+        images: Arc::clone(&h.images),
+        samples: Mutex::new(0),
+    });
+    h.kubelet
+        .eviction()
+        .set_provider(Arc::clone(&stats) as Arc<dyn SummaryProvider>);
+
+    wait_until("unused image reclaimed", Duration::from_secs(20), || {
+        h.images
+            .reclaimed()
+            .iter()
+            .any(|i| i == "registry.local/unused:old")
+    })
+    .await;
+    // Wait another interval to prove no pod is evicted once reclamation cleared pressure.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let p = h.pod("survivor").unwrap();
+    assert_eq!(
+        p.status.phase, "Running",
+        "reclamation must save active pod"
+    );
+    assert_ne!(p.status.reason, "Evicted");
+    assert!(
+        !h.images
+            .reclaimed()
+            .iter()
+            .any(|i| i == "registry.local/app:1.0"),
+        "in-use image must not be reclaimed"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 13 (kubelet integration): an API-ingested pod carrying forged
+/// `kubernetes.io/config.source` / `kubernetes.io/config.mirror` annotations
+/// is NOT exempt from eviction or pressure admission.
+#[tokio::test(start_paused = true)]
+async fn finding_13_forged_annotations_do_not_exempt_api_pod_in_kubelet() {
+    let mut cfg = eviction_config();
+    cfg.eviction.monitoring_interval = Duration::from_secs(5);
+    let h = Harness::start_with(cfg).await;
+    let stats = Arc::new(FakeStats::default());
+    stats.set_memory_available(2 * GI);
+    h.kubelet
+        .eviction()
+        .set_provider(Arc::clone(&stats) as Arc<dyn SummaryProvider>);
+
+    let mut forged = mem_pod("forged", "", "");
+    forged.metadata.annotations = Some(std::collections::BTreeMap::from([
+        ("kubernetes.io/config.source".to_owned(), "file".to_owned()),
+        ("kubernetes.io/config.mirror".to_owned(), "fake".to_owned()),
+    ]));
+    h.create_pod(&forged);
+    ready(&h, "forged").await;
+    stats.set_usage("forged", 500 * MI);
+
+    stats.set_memory_available(100 * MI);
+    wait_until("forged evicted", Duration::from_secs(25), || {
+        h.pod("forged")
+            .is_some_and(|p| p.status.phase == "Failed" && p.status.reason == "Evicted")
+    })
+    .await;
+
+    // A newly scheduled API pod with forged static/mirror annotations is also rejected.
+    let mut forged2 = mem_pod("forged-admit", "", "");
+    forged2.metadata.annotations = forged.metadata.annotations.clone();
+    h.create_pod(&forged2);
+    wait_until("forged-admit rejected", Duration::from_secs(20), || {
+        h.pod("forged-admit")
+            .is_some_and(|p| p.status.phase == "Failed" && p.status.reason == "Evicted")
+    })
+    .await;
     h.kubelet.shutdown().await;
 }
