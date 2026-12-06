@@ -33,13 +33,17 @@ reordered line MUST be reported.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -120,6 +124,385 @@ def runs_of(lines: list[str]) -> list[tuple[str, int, int]]:
     return out
 
 
+def decode_proc_mount_path(raw: str) -> str:
+    """Decode Linux `/proc/mounts` octal escapes (`\\040` space, `\\011` tab, `\\012` LF, `\\134` backslash)."""
+    out = bytearray()
+    b = os.fsencode(raw)
+    i = 0
+    n = len(b)
+    while i < n:
+        if b[i] == 0x5C and i + 3 < n and all(0x30 <= b[j] <= 0x37 for j in range(i + 1, i + 4)):
+            out.append(int(b[i + 1 : i + 4], 8))
+            i += 4
+        else:
+            out.append(b[i])
+            i += 1
+    return os.fsdecode(bytes(out))
+
+
+def mounts_under_tree(tree: Path, proc_mounts_text: str) -> list[str]:
+    """Return all mount points equal to or beneath `tree`, decoded and sorted deepest-first."""
+    target = os.path.normpath(str(tree))
+    prefix = target.rstrip("/") + "/"
+    found: set[str] = set()
+    for ln in proc_mounts_text.splitlines():
+        parts = ln.split(" ")
+        if len(parts) < 2:
+            continue
+        mp = os.path.normpath(decode_proc_mount_path(parts[1]))
+        if mp == target or mp.startswith(prefix):
+            found.add(mp)
+    return sorted(found, key=lambda p: (p.count("/"), len(p)), reverse=True)
+
+
+def safe_remove_tree(
+    tree: Path,
+    *,
+    read_mounts=None,
+    unmount_fn=None,
+    rmtree_fn=None,
+) -> list[str]:
+    """Unmount every mount beneath `tree` deepest-first, recheck `/proc/mounts`, and delete
+    `tree` ONLY when zero mounts remain and no unmount failed. If any mount survives, `tree`
+    is preserved and non-empty errors are returned so the gate fails."""
+    if read_mounts is None:
+        read_mounts = lambda: Path("/proc/mounts").read_text(encoding="utf-8", errors="surrogateescape")
+    if unmount_fn is None:
+        def unmount_fn(mp: str) -> tuple[bool, str]:
+            r = subprocess.run(["umount", "--", mp], capture_output=True, text=True, check=False)
+            if r.returncode == 0:
+                return True, ""
+            r2 = subprocess.run(["umount", "-l", "--", mp], capture_output=True, text=True, check=False)
+            if r2.returncode == 0:
+                return True, ""
+            return False, (r2.stderr or r.stderr or f"rc={r2.returncode}").strip()
+    if rmtree_fn is None:
+        rmtree_fn = shutil.rmtree
+
+    errors: list[str] = []
+    for mp in mounts_under_tree(tree, read_mounts()):
+        ok, err = unmount_fn(mp)
+        if not ok:
+            errors.append(f"failed to unmount {mp!r} under {tree}: {err}")
+    remaining = mounts_under_tree(tree, read_mounts())
+    if remaining:
+        errors.append(f"surviving mount(s) under {tree}, preserving directory: {remaining!r}")
+    if errors:
+        return errors
+    if tree.exists():
+        try:
+            rmtree_fn(tree)
+        except OSError as exc:
+            errors.append(f"failed to remove {tree}: {exc}")
+    return errors
+
+
+def verify_node_logs(
+    follow0_lines: list[str],
+    follow1_lines: list[str],
+    stern_streams: dict[tuple[str, str], list[str]],
+    prev_lines: list[str],
+    *,
+    pod_name: str,
+    container: str,
+    expected_runs: tuple[str, str],
+    expected_prev_run: str,
+    total_lines: int,
+    exited_before_eof: tuple[bool, bool],
+) -> tuple[list[tuple[str, int, int]], list[tuple[str, int, int]], list[tuple[str, int, int]]]:
+    """Validate all real-container log streams strictly: exact run IDs, full `0..total_lines-1`
+    on BOTH `kubectl logs -f` and `stern` for BOTH attempts, container exit verified before
+    EOF, and `--previous` matched against `expected_prev_run`."""
+    run0, run1 = expected_runs
+    expect(exited_before_eof[0], "attempt 0: kubectl logs -f hit EOF before container exited")
+    expect(exited_before_eof[1], "attempt 1: kubectl logs -f hit EOF before container exited")
+    first = runs_of(follow0_lines)
+    expect(
+        first == [(run0, 0, total_lines - 1)],
+        f"kubectl logs -f attempt 0: runs {first} (want [({run0!r}, 0, {total_lines - 1})])",
+    )
+    second = runs_of(follow1_lines)
+    expect(
+        second == [(run1, 0, total_lines - 1)],
+        f"kubectl logs -f attempt 1: runs {second} (want [({run1!r}, 0, {total_lines - 1})])",
+    )
+    expect(set(stern_streams) == {(pod_name, container)}, f"stern streams {sorted(stern_streams)}")
+    seen = runs_of(stern_streams[(pod_name, container)])
+    expect(
+        len(seen) >= 2 and seen[0] == (run0, 0, total_lines - 1) and seen[1] == (run1, 0, total_lines - 1),
+        f"stern runs {seen} (want [({run0!r}, 0, {total_lines - 1}), ({run1!r}, 0, {total_lines - 1}), ...])",
+    )
+    prev = runs_of(prev_lines)
+    expect(
+        len(prev) == 1 and prev[0][0] == expected_prev_run and prev[0][2] == total_lines - 1,
+        f"kubectl logs --previous: runs {prev} (want single run {expected_prev_run!r} ending at {total_lines - 1})",
+    )
+    return first, second, seen
+
+
+def _self_test_mount_cleanup() -> None:
+    """R7 finding 2: `/proc/mounts` octal decoding, deepest-first detach, both trees checked,
+    surviving mount preserves directory and fails the gate."""
+    # Spaces (\040), tabs (\011), and backslashes (\134) in mount paths.
+    with tempfile.TemporaryDirectory(prefix="rk mount test ") as td:
+        work = Path(td) / "sub\tdir"
+        work.mkdir()
+        escaped = str(work).replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011")
+        mounts_text = "\n".join(
+            [
+                f"tmpfs {escaped}/a tmpfs rw 0 0",
+                f"overlay {escaped}/a/b/c overlay rw 0 0",
+                f"proc {escaped}/a/b proc rw 0 0",
+                f"tmpfs {escaped}-other/x tmpfs rw 0 0",
+            ]
+        )
+        got = mounts_under_tree(work, mounts_text)
+        expect(
+            got == [f"{work}/a/b/c", f"{work}/a/b", f"{work}/a"],
+            f"deepest-first decoded mounts mismatch: {got!r}",
+        )
+
+        # Case 1: all unmounts succeed and recheck is empty -> rmtree runs in deepest-first order.
+        unmounted: list[str] = []
+        state = {"mounts": mounts_text}
+        rm_called: list[Path] = []
+
+        def ok_unmount(mp: str) -> tuple[bool, str]:
+            unmounted.append(mp)
+            state["mounts"] = ""
+            return True, ""
+
+        errs = safe_remove_tree(
+            work,
+            read_mounts=lambda: state["mounts"],
+            unmount_fn=ok_unmount,
+            rmtree_fn=lambda p: rm_called.append(p),
+        )
+        expect(not errs, f"clean unmount failed: {errs}")
+        expect(unmounted == [f"{work}/a/b/c", f"{work}/a/b", f"{work}/a"], f"unmount order: {unmounted}")
+        expect(rm_called == [work], f"rmtree not called on clean tree: {rm_called}")
+
+        # Case 2: unmount fails / mount survives -> rmtree MUST NOT be called, dir preserved, error returned.
+        rm_called.clear()
+        errs2 = safe_remove_tree(
+            work,
+            read_mounts=lambda: mounts_text,
+            unmount_fn=lambda mp: (False, "target is busy"),
+            rmtree_fn=lambda p: rm_called.append(p),
+        )
+        expect(errs2, "surviving mount did not fail cleanup")
+        expect(not rm_called, f"rmtree was called across a surviving mount: {rm_called}")
+        expect(work.exists(), "directory with surviving mount was not preserved")
+
+        # Case 3: unmount claims success, but recheck still sees a mount -> still refuse rmtree & fail!
+        rm_called.clear()
+        errs3 = safe_remove_tree(
+            work,
+            read_mounts=lambda: mounts_text,
+            unmount_fn=lambda mp: (True, ""),
+            rmtree_fn=lambda p: rm_called.append(p),
+        )
+        expect(errs3 and "surviving mount" in errs3[0], f"recheck did not catch surviving mount: {errs3}")
+        expect(not rm_called, f"rmtree was called when recheck saw surviving mount: {rm_called}")
+
+
+def _self_test_node_logs_validation() -> None:
+    """R7 finding 10: every false-pass mutation (single-line restarted follow, truncated stern,
+    wrong run ID, wrong `--previous` run, premature EOF before container exit) MUST be rejected."""
+    r0 = [seq_line("r0", i) for i in range(4)]
+    r1 = [seq_line("r1", i) for i in range(4)]
+    pod, ctr = "chatty-abc", CONTAINER
+    base_kw = dict(
+        follow0_lines=r0,
+        follow1_lines=r1,
+        stern_streams={(pod, ctr): r0 + r1},
+        prev_lines=r1[2:],
+        pod_name=pod,
+        container=ctr,
+        expected_runs=("r0", "r1"),
+        expected_prev_run="r1",
+        total_lines=4,
+        exited_before_eof=(True, True),
+    )
+    verify_node_logs(**base_kw)
+
+    mutations = {
+        "follow1 only last line (seq 3)": {**base_kw, "follow1_lines": [r1[3]]},
+        "stern attempt 1 only last line (seq 3)": {**base_kw, "stern_streams": {(pod, ctr): r0 + [r1[3]]}},
+        "both restarted readers only seq 3 + wrong previous": {
+            **base_kw,
+            "follow1_lines": [r1[3]],
+            "stern_streams": {(pod, ctr): r0 + [r1[3]]},
+            "prev_lines": [seq_line("other", 3)],
+        },
+        "wrong follow1 run ID": {**base_kw, "follow1_lines": [seq_line("other", i) for i in range(4)]},
+        "wrong stern run ID": {**base_kw, "stern_streams": {(pod, ctr): r0 + [seq_line("other", i) for i in range(4)]}},
+        "wrong --previous run ID": {**base_kw, "prev_lines": [seq_line("other", 3)]},
+        "--previous missing final line": {**base_kw, "prev_lines": r1[:3]},
+        "premature EOF attempt 0 before exit": {**base_kw, "exited_before_eof": (False, True)},
+        "premature EOF attempt 1 before exit": {**base_kw, "exited_before_eof": (True, False)},
+    }
+    for desc, kw in mutations.items():
+        try:
+            verify_node_logs(**kw)
+        except AssertionError:
+            continue
+        raise AssertionError(f"verify_node_logs false-passed mutation: {desc}")
+
+    # Also exercise NodeStage.test_logs() directly against in-memory responses (matching Astra's harness test).
+    with tempfile.TemporaryDirectory(prefix="rk-nodestage-selftest-") as td:
+        tdp = Path(td)
+
+        class _FakeProc:
+            def __init__(self, alive: bool) -> None:
+                self._alive = alive
+
+            def poll(self):
+                return None if self._alive else 0
+
+        class _FakeBg:
+            def __init__(self, out: str, *, alive_before_exit: bool = True) -> None:
+                self._out = out
+                self.proc = _FakeProc(alive_before_exit)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return None
+
+            def wait_for(self, pred, *, desc: str = "", timeout: float = 5.0):
+                expect(pred(self._out), f"fake bg wait_for failed: {desc}")
+
+            def wait_exit(self, timeout: float = 5.0) -> int:
+                self.proc._alive = False
+                return 0
+
+            def stdout(self) -> str:
+                return self._out
+
+            def stderr(self) -> str:
+                return ""
+
+        class _FakeServer:
+            def __init__(self, d: Path) -> None:
+                self.data_dir = d
+                self.log_root = d / "logs"
+                self.kubelet_log_dir = self.log_root
+                self.kubeconfig = d / "admin.kubeconfig"
+                self.proc = None
+
+            def tail(self) -> str:
+                return ""
+
+        def _run_mock_node_stage(
+            *,
+            f0: list[str],
+            f1: list[str],
+            stern_lines: list[str],
+            prev0: list[str],
+            prev1: list[str],
+            alive0: bool = True,
+            alive1: bool = True,
+        ) -> None:
+            global REAL_LINES
+            old_real = REAL_LINES
+            REAL_LINES = 4
+            try:
+                srv = _FakeServer(tdp)
+                uid = "11111111-1111-1111-1111-111111111111"
+                pod = {"metadata": {"name": "chatty-0", "namespace": NS, "uid": uid}}
+                ctrl = srv.data_dir / "kubelet" / "pods" / uid / "volumes" / "ctrl"
+                ctrl.mkdir(parents=True, exist_ok=True)
+                for p in ctrl.iterdir():
+                    if p.is_dir():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                (ctrl / "attempt-0").mkdir()
+                (ctrl / "attempt-1").mkdir()
+                (ctrl / "wrote-0").write_text("ok", encoding="utf-8")
+                (ctrl / "wrote-1").write_text("ok", encoding="utf-8")
+                st = NodeStage(srv, Path("/bin/true"), "v1.37", None, tdp, image="busybox:test")
+                st.ensure_ns = lambda ns: None
+                st.ok = lambda *a, **k: ""
+                st.wait_pods = lambda *a, **k: [pod]
+                st.rotated = lambda p, att: [f"{att}.log.20260101-000001.000000001"]
+                st.assert_websocket_logs = lambda name, exp: None
+                phase = {"attempt": 0}
+                prev_calls = {"n": 0}
+
+                def fake_wait_running(name: str, restarts: int = 0) -> dict:
+                    phase["attempt"] = restarts
+                    return {"name": CONTAINER, "restartCount": restarts, "containerID": f"rustkube://cid-{restarts}", "state": {"running": {}}}
+
+                def fake_app_status(name: str) -> dict:
+                    a = phase["attempt"]
+                    if (ctrl / "exit-1").exists():
+                        return {
+                            "name": CONTAINER,
+                            "restartCount": 2,
+                            "containerID": "rustkube://cid-2",
+                            "state": {"running": {}},
+                            "lastState": {"terminated": {"containerID": "rustkube://cid-1"}},
+                        }
+                    if a == 1:
+                        return {
+                            "name": CONTAINER,
+                            "restartCount": 1,
+                            "containerID": "rustkube://cid-1",
+                            "state": {"running": {}},
+                            "lastState": {"terminated": {"containerID": "rustkube://cid-0"}},
+                        }
+                    return {"name": CONTAINER, "restartCount": 0, "containerID": "rustkube://cid-0", "state": {"running": {}}}
+
+                def fake_bg(label: str, *a, **k):
+                    if label == "stern":
+                        return _FakeBg("\n".join(f"chatty-0 {CONTAINER} {ln}" for ln in stern_lines) + "\n")
+                    if label == "logs-f":
+                        return _FakeBg("\n".join(f0) + "\n", alive_before_exit=alive0)
+                    return _FakeBg("\n".join(f1) + "\n", alive_before_exit=alive1)
+
+                def fake_logs(*a, **k):
+                    prev_calls["n"] += 1
+                    return prev0 if prev_calls["n"] == 1 else prev1
+
+                st.wait_running = fake_wait_running
+                st.app_status = fake_app_status
+                st.bg = fake_bg
+                st.logs = fake_logs
+                st.test_logs()
+            finally:
+                REAL_LINES = old_real
+
+        # Good run passes NodeStage.test_logs().
+        _run_mock_node_stage(f0=r0, f1=r1, stern_lines=r0 + r1, prev0=r0[2:], prev1=r1[2:])
+        # False-pass cases MUST fail NodeStage.test_logs()!
+        for label, overrides in {
+            "restarted readers only seq 3 + wrong previous": {
+                "f1": [r1[3]],
+                "stern_lines": r0 + [r1[3]],
+                "prev1": [seq_line("other", 3)],
+            },
+            "premature EOF attempt 0": {"alive0": False},
+            "premature EOF attempt 1": {"alive1": False},
+            "wrong --previous run ID": {"prev1": [seq_line("other", 3)]},
+        }.items():
+            try:
+                _run_mock_node_stage(
+                    f0=overrides.get("f0", r0),
+                    f1=overrides.get("f1", r1),
+                    stern_lines=overrides.get("stern_lines", r0 + r1),
+                    prev0=overrides.get("prev0", r0[2:]),
+                    prev1=overrides.get("prev1", r1[2:]),
+                    alive0=overrides.get("alive0", True),
+                    alive1=overrides.get("alive1", True),
+                )
+            except AssertionError:
+                continue
+            raise AssertionError(f"NodeStage.test_logs() false-passed: {label}")
+
+
 def self_test() -> int:
     want = [seq_line("a", i) for i in range(6)]
     expect(not sequence_errors(list(want), want, "same"), "identical output rejected")
@@ -152,6 +535,8 @@ def self_test() -> int:
         raise AssertionError(f"runs_of accepted {what} lines")
     # stern's per-stream comparison (shared with the harness gate) rejects reordered lines.
     kp._self_test_stern_order()
+    _self_test_mount_cleanup()
+    _self_test_node_logs_validation()
     print("test-kubectl-krew-plugins/release: self-test OK", flush=True)
     return 0
 
@@ -193,6 +578,7 @@ class ReleaseServer:
             "--allow-volatile-wal",
         ]
         self.proc: subprocess.Popen[bytes] | None = None
+        self.clean_exit: bool = True
 
     def __enter__(self) -> ReleaseServer:
         with open(self.server_log, "wb") as out, kp.defer_signals():
@@ -216,8 +602,14 @@ class ReleaseServer:
                     try:
                         p.wait(timeout=45)
                     except subprocess.TimeoutExpired:
+                        self.clean_exit = False
                         kp.kill_process_group(p, signal.SIGKILL)
-                        p.wait(timeout=10)
+                        try:
+                            p.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            pass
+                if p.poll() is None:
+                    self.clean_exit = False
             finally:
                 kp.unregister_child(p)
                 self.proc = None
@@ -315,6 +707,86 @@ class Stage(kp.Gate):
         for pod, want in want_by_pod.items():
             errs = tail_errors(streams[(pod, CONTAINER)], want, f"stern --no-follow {pod}")
             expect(not errs, errs)
+
+    def assert_websocket_logs(self, pod_name: str, expected_line: str) -> None:
+        """Verify WebSocket `pods/log` upgrade (`101`, `binary.k8s.io`) and frame delivery
+        directly against the shipped release `rustkube-server-single` HTTPS listener."""
+        kc_text = self.server.kubeconfig.read_text(encoding="utf-8")
+        def _extract_b64(key: str) -> bytes:
+            m = re.search(rf"{key}:\s*([A-Za-z0-9+/=]+)", kc_text)
+            expect(m is not None, f"missing {key} in {self.server.kubeconfig}")
+            return base64.b64decode(m.group(1))
+        with tempfile.TemporaryDirectory(prefix="rk-ws-tls-") as td:
+            tdp = Path(td)
+            ca_p, cert_p, key_p = tdp / "ca.crt", tdp / "client.crt", tdp / "client.key"
+            ca_p.write_bytes(_extract_b64("certificate-authority-data"))
+            cert_p.write_bytes(_extract_b64("client-certificate-data"))
+            key_p.write_bytes(_extract_b64("client-key-data"))
+            ctx = ssl.create_default_context(cafile=str(ca_p))
+            ctx.load_cert_chain(certfile=str(cert_p), keyfile=str(key_p))
+            ctx.set_alpn_protocols(["http/1.1"])
+            with socket.create_connection(("127.0.0.1", self.server.api_port), timeout=10) as raw_sock:
+                with ctx.wrap_socket(raw_sock, server_hostname="localhost") as tls:
+                    tls.settimeout(10.0)
+                    path = f"/api/v1/namespaces/{NS}/pods/{pod_name}/log?container={CONTAINER}&tailLines=5"
+                    req = (
+                        f"GET {path} HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{self.server.api_port}\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Sec-WebSocket-Version: 13\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        "Sec-WebSocket-Protocol: binary.k8s.io\r\n\r\n"
+                    )
+                    tls.sendall(req.encode("ascii"))
+                    buf = bytearray()
+                    while b"\r\n\r\n" not in buf:
+                        chunk = tls.recv(4096)
+                        expect(chunk, "TLS closed before WebSocket 101 headers")
+                        buf.extend(chunk)
+                    hdr_end = buf.index(b"\r\n\r\n") + 4
+                    head = bytes(buf[:hdr_end]).decode("latin-1")
+                    expect(head.startswith("HTTP/1.1 101 "), f"WebSocket pods/log did not upgrade: {head!r}")
+                    expect("sec-websocket-protocol: binary.k8s.io" in head.lower(), f"missing protocol header: {head!r}")
+                    ws = bytearray(buf[hdr_end:])
+                    payload = bytearray()
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        while len(ws) >= 2:
+                            opcode = ws[0] & 0x0F
+                            lb = ws[1] & 0x7F
+                            if lb < 126:
+                                hlen, plen = 2, lb
+                            elif lb == 126:
+                                if len(ws) < 4:
+                                    break
+                                hlen, plen = 4, struct.unpack("!H", ws[2:4])[0]
+                            else:
+                                if len(ws) < 10:
+                                    break
+                                hlen, plen = 10, struct.unpack("!Q", ws[2:10])[0]
+                            if len(ws) < hlen + plen:
+                                break
+                            frame = bytes(ws[hlen : hlen + plen])
+                            del ws[: hlen + plen]
+                            if opcode in (0x0, 0x1, 0x2):
+                                payload.extend(frame)
+                            elif opcode == 0x8:
+                                break
+                        if expected_line.encode("utf-8") in payload:
+                            return
+                        try:
+                            chunk = tls.recv(4096)
+                        except socket.timeout:
+                            break
+                        if not chunk:
+                            break
+                        ws.extend(chunk)
+                    text = payload.decode("utf-8", errors="replace")
+                    expect(
+                        expected_line in text,
+                        f"WebSocket pods/log did not deliver {expected_line!r}; got {text[-400:]!r}",
+                    )
 
 
 class SandboxStage(Stage):
@@ -442,11 +914,12 @@ class SandboxStage(Stage):
         errs = tail_errors(self.logs(an), self.written[(an, attempts[an])], "kubectl logs after the restart")
         expect(not errs, errs)
         self.stern_no_follow({n: self.written[(n, attempts[n])] for n in (an, bn)})
+        self.assert_websocket_logs(an, self.written[(an, attempts[an])][-1])
         total = sum(len(v) for v in self.written.values())
         return (
             f"{total} lines, {sum(w.rotations for w in self.writers.values())} rotations by the runtime's rotation code, "
             f"kubelet-made restarts {attempts}: kubectl logs -f ({len(self.written[(an, 0)])} + "
-            f"{len(self.written[(an, attempts[an])])} lines) and stern ({len(stern_lines)} lines) complete, in order, no duplicates"
+            f"{len(self.written[(an, attempts[an])])} lines), stern ({len(stern_lines)} lines), and WebSocket pods/log complete, in order, no duplicates"
         )
 
     def run_all(self) -> bool:
@@ -467,64 +940,143 @@ class NodeStage(Stage):
         d = self.log_file(pod, CONTAINER, attempt).parent
         return sorted(p.name for p in d.iterdir() if p.name.startswith(f"{attempt}.log."))
 
+    def ctrl_dir(self, pod: dict) -> Path:
+        return self.server.data_dir / "kubelet" / "pods" / pod["metadata"]["uid"] / "volumes" / "ctrl"
+
     def test_logs(self) -> str:
         self.ensure_ns(NS)
+        # Synchronized workload via an emptyDir mounted at `/ctrl`:
+        # 1. Atomically claims attempt index `n` (`r0`, `r1`, ...) via `mkdir /ctrl/attempt-$n`.
+        # 2. Prints `seq=0000000` so both `kubectl logs -f` and `stern` prove attachment on line 0.
+        # 3. Waits for `/ctrl/go-$n` before emitting `seq=1..REAL_LINES-1` (~21 MiB, >=2 rotations).
+        # 4. Signals `/ctrl/wrote-$n` and waits for `/ctrl/exit-$n` so the gate proves `kubectl logs -f`
+        #    does NOT EOF prematurely after the last line before the container exits.
         script = (
-            "read up _ < /proc/uptime; i=0; "
-            f"while [ $i -lt {REAL_BURSTS} ]; do "
-            f'/bin/busybox awk -v r="$up" -v b=$i -v n={REAL_LINES_PER_BURST} '
-            "'BEGIN { for (j = 0; j < n; j++) printf \"run=%s seq=%07d %0160d\\n\", r, b * n + j, 0 }'; "
-            "i=$((i + 1)); /bin/busybox sleep 0.25; done; exit 3"
+            "n=0; while ! /bin/busybox mkdir \"/ctrl/attempt-$n\" 2>/dev/null; do n=$((n + 1)); done; "
+            "run=\"r$n\"; "
+            '/bin/busybox awk -v r="$run" \'BEGIN { printf "run=%s seq=%07d %0160d\\n", r, 0, 0 }\'; '
+            "while [ ! -f \"/ctrl/go-$n\" ]; do /bin/busybox sleep 0.05; done; "
+            f"i=0; while [ $i -lt {REAL_BURSTS} ]; do "
+            f'/bin/busybox awk -v r="$run" -v b=$i -v n={REAL_LINES_PER_BURST} '
+            "'BEGIN { start = (b == 0 ? 1 : 0); for (j = start; j < n; j++) printf \"run=%s seq=%07d %0160d\\n\", r, b * n + j, 0 }'; "
+            "i=$((i + 1)); /bin/busybox sleep 0.1; done; "
+            ": > \"/ctrl/wrote-$n\"; "
+            "while [ ! -f \"/ctrl/exit-$n\" ]; do /bin/busybox sleep 0.05; done; "
+            "exit 3"
         )
         dep = self.deployment(NS, "chatty", 1)
         spec = dep["spec"]["template"]["spec"]
         del spec["nodeName"]
+        spec["volumes"] = [{"name": "ctrl", "emptyDir": {}}]
         spec["containers"][0].update(
-            {"image": self.image, "imagePullPolicy": "IfNotPresent", "command": ["/bin/sh", "-c"], "args": [script]}
+            {
+                "image": self.image,
+                "imagePullPolicy": "IfNotPresent",
+                "command": ["/bin/sh", "-c"],
+                "args": [script],
+                "volumeMounts": [{"name": "ctrl", "mountPath": "/ctrl"}],
+            }
         )
         self.ok("create", "-f", "-", stdin=dep)
         pod = self.wait_pods(NS, "app=chatty", 1, timeout=120)[0]
         name = pod["metadata"]["name"]
+        ctrl = self.ctrl_dir(pod)
         self.wait_running(name)
+        self.wait_for("attempt 0 ready marker", lambda: (ctrl / "attempt-0").is_dir(), timeout=60)
+
+        exited_before_eof_0 = False
+        exited_before_eof_1 = False
         with self.bg("stern", "stern", "deployment/chatty", "-n", NS, "--color", "never") as stern, self.bg(
             "logs-f", "logs", "-f", name, "-n", NS
         ) as follow:
-            # Attempt 0 writes ~21 MiB (two rotations at 10 MiB), exits 3, and is restarted.
-            rc = follow.wait_exit(300)
-            expect(rc == 0, f"kubectl logs -f did not end cleanly on restart: rc={rc} stderr={follow.stderr()[-800:]!r}")
-            first = runs_of(lines_of(follow.stdout()))
-            expect(
-                len(first) == 1 and first[0][1] == 0 and first[0][2] == REAL_LINES - 1,
-                f"kubectl logs -f across rotation + exit: runs {first} (want one run, seq 0..{REAL_LINES - 1})",
+            # Wait for BOTH readers to receive attempt 0's seq 0 before unleashing the burst.
+            follow.wait_for(lambda t: "run=r0 seq=0000000 " in t, desc="logs -f: attempt 0 seq 0", timeout=60)
+            stern.wait_for(lambda t: "run=r0 seq=0000000 " in t, desc="stern: attempt 0 seq 0", timeout=60)
+            (ctrl / "go-0").write_text("go\n", encoding="utf-8")
+            self.wait_for("attempt 0 wrote marker", lambda: (ctrl / "wrote-0").is_file(), timeout=300)
+            follow.wait_for(
+                lambda t: f"run=r0 seq={REAL_LINES - 1:07d} " in t,
+                desc="logs -f: attempt 0 final line before exit",
+                timeout=120,
             )
+            # Container is still alive waiting on `/ctrl/exit-0`: follower MUST stay open!
+            time.sleep(0.5)
+            expect(follow.proc.poll() is None, "attempt 0: kubectl logs -f hit EOF before container exited")
+            expect("running" in self.app_status(name).get("state", {}), "attempt 0 exited before /ctrl/exit-0")
+            (ctrl / "exit-0").write_text("exit\n", encoding="utf-8")
+            rc = follow.wait_exit(120)
+            expect(rc == 0, f"kubectl logs -f did not end cleanly on restart: rc={rc} stderr={follow.stderr()[-800:]!r}")
+            exited_before_eof_0 = True
+            follow0_lines = lines_of(follow.stdout())
             rotated0 = self.rotated(pod, 0)
             expect(rotated0, "attempt 0 was never rotated by the runtime")
+
             self.wait_running(name, restarts=1)
+            self.wait_for("attempt 1 ready marker", lambda: (ctrl / "attempt-1").is_dir(), timeout=60)
+            attempt1_cid = self.app_status(name).get("containerID", "")
+            expect(bool(attempt1_cid), "attempt 1 missing containerID in status")
+            # `--previous` during attempt 1 MUST match attempt 0 (`r0`).
+            prev0 = runs_of(self.logs(name, "--previous"))
+            expect(
+                len(prev0) == 1 and prev0[0][0] == "r0" and prev0[0][2] == REAL_LINES - 1,
+                f"kubectl logs --previous during attempt 1: runs {prev0}",
+            )
+
             with self.bg("logs-f-restarted", "logs", "-f", name, "-n", NS) as follow2:
-                self.wait_running(name, restarts=2)
+                # Wait for BOTH readers to receive attempt 1's seq 0 before releasing the burst.
+                follow2.wait_for(lambda t: "run=r1 seq=0000000 " in t, desc="logs -f: attempt 1 seq 0", timeout=60)
+                stern.wait_for(lambda t: "run=r1 seq=0000000 " in t, desc="stern: attempt 1 seq 0", timeout=60)
+                (ctrl / "go-1").write_text("go\n", encoding="utf-8")
+                self.wait_for("attempt 1 wrote marker", lambda: (ctrl / "wrote-1").is_file(), timeout=300)
+                follow2.wait_for(
+                    lambda t: f"run=r1 seq={REAL_LINES - 1:07d} " in t,
+                    desc="logs -f: attempt 1 final line before exit",
+                    timeout=120,
+                )
+                time.sleep(0.5)
+                expect(follow2.proc is not None and follow2.proc.poll() is None, "attempt 1: kubectl logs -f hit EOF before container exited")
+                expect("running" in self.app_status(name).get("state", {}), "attempt 1 exited before /ctrl/exit-1")
+                (ctrl / "exit-1").write_text("exit\n", encoding="utf-8")
                 rc2 = follow2.wait_exit(120)
                 expect(rc2 == 0, f"second kubectl logs -f rc={rc2} stderr={follow2.stderr()[-800:]!r}")
-                second = runs_of(lines_of(follow2.stdout()))
-                expect(
-                    len(second) == 1 and second[0][0] != first[0][0] and second[0][2] == REAL_LINES - 1,
-                    f"kubectl logs -f of the restarted attempt: runs {second}",
-                )
+                exited_before_eof_1 = True
+                follow1_lines = lines_of(follow2.stdout())
+                rotated1 = self.rotated(pod, 1)
+                expect(rotated1, "attempt 1 was never rotated by the runtime")
+
             stern.wait_for(
-                lambda t: f"run={second[0][0]} seq={REAL_LINES - 1:07d}" in t, desc="stern: last line of attempt 1", timeout=120
+                lambda t: f"run=r1 seq={REAL_LINES - 1:07d} " in t, desc="stern: last line of attempt 1", timeout=120
             )
             time.sleep(1.0)
             streams = kp.stern_streams(lines_of(stern.stdout()))
-        expect(set(streams) == {(name, CONTAINER)}, f"stern streams {sorted(streams)}")
-        seen = runs_of(streams[(name, CONTAINER)])
-        # stern attaches per container: each attempt it attached to is one gap-free,
-        # in-order run that ends with the attempt's last line (runs_of raised otherwise).
-        expect(len(seen) >= 2 and seen[0][0] == first[0][0], f"stern runs {seen}")
-        expect(seen[0][1] == 0 and all(last == REAL_LINES - 1 for _, _, last in seen[:2]), f"stern runs {seen}")
-        prev = runs_of(self.logs(name, "--previous"))
-        expect(len(prev) == 1 and prev[0][2] == REAL_LINES - 1, f"kubectl logs --previous: runs {prev}")
+
+        # Wait for attempt 1's exact containerID to land in `lastState.terminated`
+        # (whether in CrashLoopBackOff or after attempt 2 starts) so `--previous` targets `r1`.
+        self.wait_for(
+            f"attempt 1 ({attempt1_cid}) recorded in lastState.terminated",
+            lambda: self.app_status(name).get("lastState", {}).get("terminated", {}).get("containerID") == attempt1_cid,
+            timeout=60,
+        )
+        prev1_lines = self.logs(name, "--previous")
+        _first, _second, seen = verify_node_logs(
+            follow0_lines,
+            follow1_lines,
+            streams,
+            prev1_lines,
+            pod_name=name,
+            container=CONTAINER,
+            expected_runs=("r0", "r1"),
+            expected_prev_run="r1",
+            total_lines=REAL_LINES,
+            exited_before_eof=(exited_before_eof_0, exited_before_eof_1),
+        )
+        # Verify WebSocket pods/log delivers frames through the shipped release binary too.
+        self.assert_websocket_logs(name, "run=r")
         return (
-            f"real containers: attempt 0 ({REAL_LINES} lines, rotated files {rotated0}) and the restarted attempt followed "
-            f"by kubectl logs -f completely, in order, no duplicates; stern runs {seen[:2]}"
+            f"real containers: attempt 0 (r0, {REAL_LINES} lines, rotated {rotated0}) and attempt 1 "
+            f"(r1, {REAL_LINES} lines, rotated {rotated1}) followed by kubectl logs -f and stern "
+            f"completely 0..{REAL_LINES - 1}, in order, no duplicates, exit verified before EOF; "
+            f"stern runs {seen[:2]}; WebSocket pods/log OK"
         )
 
     def run_all(self) -> bool:
@@ -601,6 +1153,8 @@ def run_node_local(args: argparse.Namespace) -> int:
     cg_parent.mkdir()
     registry = None
     stage: Stage | None = None
+    server_ref: ReleaseServer | None = None
+    cleanup_errors: list[str] = []
     t0 = time.monotonic()
     try:
         with kp.SignalGuard():
@@ -627,6 +1181,7 @@ def run_node_local(args: argparse.Namespace) -> int:
                 f"127.0.0.1:{reg_port}",
             ]
             with ReleaseServer(bin_dir / "rustkube", workdir, extra, cd.detect_host_ipv4()) as server:
+                server_ref = server
                 stage = NodeStage(server, kubectl, version, krew, workdir, image=f"127.0.0.1:{reg_port}/library/busybox:test")
                 stage.wait_ready()
                 log(f"release rustkube server --single-node --spawn-runtime ready (kubectl {version})")
@@ -637,20 +1192,47 @@ def run_node_local(args: argparse.Namespace) -> int:
         if registry is not None:
             registry.shutdown()
             registry.server_close()
-        for root, dirs, _ in os.walk(cg_parent, topdown=False):
-            for d in dirs:
+        # Verify server & cgroup teardown before touching any mount or directory.
+        if server_ref is not None and not server_ref.clean_exit:
+            cleanup_errors.append("rustkube server did not stop cleanly on SIGTERM")
+        if cg_parent.exists():
+            cg_kill = cg_parent / "cgroup.kill"
+            if cg_kill.exists():
                 with contextlib.suppress(OSError):
-                    (Path(root) / d).rmdir()
-        with contextlib.suppress(OSError):
-            cg_parent.rmdir()
-        shutil.rmtree(rt_run_dir, ignore_errors=True)
+                    cg_kill.write_text("1", encoding="utf-8")
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                procs_left = False
+                for root, _, files in os.walk(cg_parent):
+                    if "cgroup.procs" in files:
+                        with contextlib.suppress(OSError):
+                            if (Path(root) / "cgroup.procs").read_text(encoding="utf-8").strip():
+                                procs_left = True
+                if not procs_left:
+                    break
+                time.sleep(0.1)
+            for root, _, files in os.walk(cg_parent):
+                if "cgroup.procs" in files:
+                    with contextlib.suppress(OSError):
+                        pids = (Path(root) / "cgroup.procs").read_text(encoding="utf-8").strip()
+                        if pids:
+                            cleanup_errors.append(f"cgroup {root} still has live processes after teardown: {pids!r}")
+            for root, dirs, _ in os.walk(cg_parent, topdown=False):
+                for d in dirs:
+                    with contextlib.suppress(OSError):
+                        (Path(root) / d).rmdir()
+            with contextlib.suppress(OSError):
+                cg_parent.rmdir()
+        # Check mounts (decoded, deepest-first, rechecked) for BOTH rt_run_dir and workdir.
+        # If any mount remains, preserve the directory and fail the gate!
+        cleanup_errors.extend(safe_remove_tree(rt_run_dir))
         if not args.keep_workdir:
-            prefix = str(workdir) + "/"
-            mounts = [ln.split(" ")[1] for ln in Path("/proc/mounts").read_text(encoding="utf-8").splitlines() if " " in ln]
-            for mp in sorted({m for m in mounts if m.startswith(prefix)}, key=len, reverse=True):
-                subprocess.run(["umount", "-l", mp], capture_output=True, check=False)
-            shutil.rmtree(workdir, ignore_errors=True)
+            cleanup_errors.extend(safe_remove_tree(workdir))
     expect(stage is not None, "stage did not start")
+    if cleanup_errors:
+        for err in cleanup_errors:
+            stage.failures.append(f"cleanup: {err}")
+        stage.failed += len(cleanup_errors)
     return finish(stage, "real containers: --spawn-runtime", t0)
 
 

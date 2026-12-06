@@ -2198,6 +2198,7 @@ mod tests {
             created_ns: 0,
             started_ns: 0,
             exit: None,
+            logs_drained: true,
         }
     }
 

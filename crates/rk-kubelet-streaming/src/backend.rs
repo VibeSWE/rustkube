@@ -436,27 +436,6 @@ impl ConfinedLogDir {
         stat_confined_leaf(self.0.as_fd(), file_name)
     }
 
-    /// `ctime` (`(seconds, nanoseconds)`) of the regular file `file_name` in this
-    /// directory (no symlinks): when its inode was last written, renamed or linked.
-    pub(crate) fn stat_ctime(&self, file_name: &str) -> io::Result<(i128, i128)> {
-        if !is_single_component(file_name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid log file name",
-            ));
-        }
-        let st = rustix::fs::statat(&self.0, file_name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(map_confined_errno)?;
-        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "log target is not a regular file",
-            ));
-        }
-        // The field widths and signedness differ per target; `i128` holds all of them.
-        Ok((i128::from(st.st_ctime), i128::from(st.st_ctime_nsec)))
-    }
-
     /// The rotated generations of the log `file_name` in this directory: every entry
     /// named `<file_name>.<stamp>` ([`RotationStamp`], either writer's format), plus
     /// which of them also exist compressed (`<file_name>.<stamp>.gz`).
@@ -465,9 +444,8 @@ impl ConfinedLogDir {
     /// against `max_generations`; when there are more, the newest `max_generations`
     /// are kept. Everything else in the directory (other attempts' logs and their
     /// generations, temporary files) is skipped without being stored. The walk itself
-    /// stops after `max_scan` entries, so one listing is bounded however large the
-    /// directory is; [`RotatedListing::complete`] is then `false` and the generations
-    /// found so far are returned.
+    /// stops after `max_scan` entries, setting [`RotatedListing::scan_truncated`] so
+    /// callers never silently skip a retained generation past the cutoff.
     ///
     /// # Errors
     /// I/O errors of the directory read.
@@ -481,11 +459,11 @@ impl ConfinedLogDir {
         let mut listing = RotatedListing {
             rotated: Vec::new(),
             compressed: Vec::new(),
-            complete: true,
+            scan_truncated: false,
         };
         for (scanned, entry) in dir.enumerate() {
             if scanned >= max_scan {
-                listing.complete = false;
+                listing.scan_truncated = true;
                 break;
             }
             let entry = entry.map_err(io::Error::from)?;
@@ -508,7 +486,6 @@ impl ConfinedLogDir {
             };
             bucket.push((stamp, plain.to_owned()));
             if bucket.len() > max_generations {
-                listing.complete = false;
                 if let Some(oldest) = (0..bucket.len()).min_by_key(|i| bucket.get(*i)) {
                     bucket.swap_remove(oldest);
                 }
@@ -526,9 +503,8 @@ pub(crate) struct RotatedListing {
     pub(crate) rotated: Vec<(RotationStamp, String)>,
     /// `(stamp, plain entry name)` of every generation that exists as `<name>.gz`.
     pub(crate) compressed: Vec<(RotationStamp, String)>,
-    /// `false` when the directory was not read to its end or held more matching
-    /// entries than were kept.
-    pub(crate) complete: bool,
+    /// `true` when the directory walk stopped at `max_scan` before reaching the end.
+    pub(crate) scan_truncated: bool,
 }
 
 /// Exec / attach options (`command` is empty for attach).
@@ -662,6 +638,47 @@ pub trait StreamingBackend: Send + Sync + 'static {
     /// Propagates errors from [`Self::log_target`].
     fn log_path(&self, target: &ContainerRef, previous: bool) -> Result<PathBuf, BackendError> {
         self.log_target(target, previous).map(|t| t.full_path())
+    }
+
+    /// Async resolution of a confined log target (called before dispatching blocking
+    /// filesystem opens, so async container runtimes never call `block_on` inside Tokio's
+    /// blocking pool). Defaults to offloading [`Self::log_target`] to `spawn_blocking`.
+    fn resolve_log_target(
+        self: std::sync::Arc<Self>,
+        target: ContainerRef,
+        previous: bool,
+    ) -> BoxFuture<'static, Result<ConfinedLogTarget, BackendError>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || self.log_target(&target, previous))
+                .await
+                .map_err(|e| BackendError::internal(format!("log target task failed: {e}")))?
+        })
+    }
+
+    /// Async liveness probe for a container's current log target. Defaults to offloading
+    /// [`Self::log_status`] to `spawn_blocking`.
+    fn resolve_log_status(
+        self: std::sync::Arc<Self>,
+        target: ContainerRef,
+    ) -> BoxFuture<'static, Result<ContainerLogStatus, BackendError>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || self.log_status(&target))
+                .await
+                .map_err(|e| BackendError::internal(format!("log status task failed: {e}")))?
+        })
+    }
+
+    /// Async liveness probe bound to a specific followed attempt (`followed_dirs` +
+    /// `followed_file_name`), allowing runtimes to report log-drain completion for that
+    /// exact attempt even after a successor attempt has started. Defaults to
+    /// [`Self::resolve_log_status`].
+    fn resolve_followed_status(
+        self: std::sync::Arc<Self>,
+        target: ContainerRef,
+        _followed_dirs: Vec<String>,
+        _followed_file_name: String,
+    ) -> BoxFuture<'static, Result<ContainerLogStatus, BackendError>> {
+        self.resolve_log_status(target)
     }
 }
 

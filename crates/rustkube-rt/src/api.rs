@@ -303,6 +303,10 @@ pub struct ContainerStatus {
     pub log_path: String,
     /// A CRI log append failed (in this or a previous rt generation).
     pub log_incomplete: bool,
+    /// `true` once the container has exited **and** both stdout/stderr pipes have
+    /// reached EOF and been flushed to the CRI log file (so a log follower may safely
+    /// take its final snapshot without losing trailing output).
+    pub logs_drained: bool,
 }
 
 /// Sandbox state.
@@ -711,6 +715,7 @@ pub fn enc_status(w: &mut Writer<'_>, s: &ContainerStatus) {
     w.opt(s.exit.as_ref(), enc_exit);
     w.str(&s.log_path);
     w.bool(s.log_incomplete);
+    w.bool(s.logs_drained);
 }
 
 fn enc_sandbox_status(w: &mut Writer<'_>, s: &SandboxStatus) {
@@ -1179,6 +1184,7 @@ pub fn dec_status(r: &mut Reader<'_>) -> Result<ContainerStatus, DecodeError> {
         exit: r.opt(dec_exit)?,
         log_path: r.string()?,
         log_incomplete: r.bool()?,
+        logs_drained: r.bool()?,
     })
 }
 
@@ -1440,6 +1446,7 @@ pub(crate) mod strategies {
                 exit,
                 log_path: "/l".into(),
                 log_incomplete: t.3,
+                logs_drained: exit.is_some(),
             })
     }
 

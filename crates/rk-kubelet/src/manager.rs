@@ -284,6 +284,16 @@ impl<E: KubeletEnv> Kubelet<E> {
         &self.shared.config
     }
 
+    /// Read-only view of this kubelet's current Pods and cached `PodStatus`es
+    /// (for kubelet container-log resolution).
+    #[must_use]
+    pub fn pod_lookup(&self) -> crate::status::KubeletPodLookup {
+        crate::status::KubeletPodLookup::new(
+            self.informer.lister(),
+            self.shared.status.observed_cache(),
+        )
+    }
+
     fn spawn(&self, fut: impl core::future::Future<Output = ()> + Send + 'static) {
         lock(&self.tasks).push(tokio::spawn(fut));
     }

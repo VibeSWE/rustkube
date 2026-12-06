@@ -542,7 +542,8 @@ impl SingleNodeServer {
         // the one connect subresource served, so the one added to discovery.
         let kubelet_setup = kubelet_api::node_proxy(&pki).and_then(|proxy| {
             let authz = Arc::clone(&metrics_authz);
-            KubeletApiSetup::new(&config, &pki, kubelet_listener, authz).map(|s| (proxy, s))
+            KubeletApiSetup::new(&config, &pki, kubelet_listener, Arc::clone(&authn), authz)
+                .map(|s| (proxy, s))
         });
         let (node_proxy, kubelet_setup) = match kubelet_setup {
             Ok(v) => v,
@@ -671,7 +672,7 @@ impl SingleNodeServer {
         // syncer loads a clean snapshot after the admin repair.
         if degraded_rbac {
             let (kubelet, kubelet_api) =
-                match build_kubelet(&config, &pki, loopback.clone(), kubelet_setup) {
+                match build_kubelet(&config, loopback.clone(), kubelet_setup) {
                     Ok((k, api)) => (Arc::new(k), api),
                     Err(e) => {
                         cleanup_bg_and_listeners(
@@ -800,22 +801,15 @@ impl SingleNodeServer {
         };
 
         // 9. Start in-process kubelet over authenticated Loopback (`system:node:<node-name>`).
-        let (kubelet, kubelet_api) =
-            match build_kubelet(&config, &pki, loopback.clone(), kubelet_setup) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _teardown = Box::pin(addons.stop()).await;
-                    cleanup_bg_and_listeners(
-                        bg_shutdown,
-                        bg_tasks,
-                        api_https,
-                        metrics_https,
-                        store,
-                    )
+        let (kubelet, kubelet_api) = match build_kubelet(&config, loopback.clone(), kubelet_setup) {
+            Ok(v) => v,
+            Err(e) => {
+                let _teardown = Box::pin(addons.stop()).await;
+                cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
-                    return Err(e);
-                }
-            };
+                return Err(e);
+            }
+        };
         let kubelet_start_res = tokio::select! {
             () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during kubelet start")),
             res = Box::pin(kubelet.start()) => res,
@@ -1524,7 +1518,6 @@ fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> Kub
 /// through the same runtime the kubelet drives).
 fn build_kubelet(
     config: &ServerConfig,
-    pki: &ClusterPki,
     loopback: SingleNodeLoopback,
     api: KubeletApiSetup,
 ) -> Result<(KubeletInstance, KubeletApi), ServerError> {
@@ -1548,7 +1541,8 @@ fn build_kubelet(
             };
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init fake kubelet: {e}")))?;
-            let api = api.start(config, pki, Arc::clone(&runtime), log_root)?;
+            let pods = kubelet.pod_lookup();
+            let api = api.start(config, Arc::clone(&runtime), pods, log_root)?;
             Ok((
                 KubeletInstance::Fake(
                     kubelet,
@@ -1602,7 +1596,8 @@ fn build_kubelet(
             };
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init rt kubelet: {e}")))?;
-            let api = api.start(config, pki, runtime, log_root)?;
+            let pods = kubelet.pod_lookup();
+            let api = api.start(config, runtime, pods, log_root)?;
             Ok((KubeletInstance::Rt(kubelet), api))
         }
     }

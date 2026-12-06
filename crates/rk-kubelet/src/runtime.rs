@@ -95,6 +95,9 @@ pub struct ContainerInfo {
     pub started_ns: u64,
     /// Exit info once exited.
     pub exit: Option<ContainerExit>,
+    /// `true` once the container has exited **and** its output pipes have reached EOF
+    /// and been flushed to the CRI log file.
+    pub logs_drained: bool,
 }
 
 impl ContainerInfo {

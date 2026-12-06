@@ -495,7 +495,7 @@ async fn serve_connection(
         let st = Arc::clone(&state);
         let certs = Arc::clone(&peer_certs);
         let permit = Arc::clone(&conn_permit);
-        async move { Ok::<_, Infallible>(handle_request(req, &certs, st, permit).await) }
+        async move { Ok::<_, Infallible>(Box::pin(handle_request(req, &certs, st, permit)).await) }
     });
 
     let conn = builder.serve_connection(io, svc).with_upgrades();
@@ -530,7 +530,7 @@ async fn handle_request(
         client_cert_chain: &cert_slices,
         authorization_header: auth_header,
     };
-    let identity = match state.authn.authenticate(&creds) {
+    let identity = match state.authn.authenticate_async(&creds).await {
         Ok(id) if !is_unauthenticated_identity(&id) => id,
         Ok(_) => return body::unauthorized("anonymous requests are disallowed on kubelet"),
         Err(reason) => return body::unauthorized(&reason),

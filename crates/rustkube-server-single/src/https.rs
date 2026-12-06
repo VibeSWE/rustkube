@@ -277,7 +277,7 @@ where
         let certs = Arc::clone(&certs);
         async move { Ok::<_, Infallible>(Box::pin(handle(shared, certs, req)).await) }
     });
-    let conn = builder.serve_connection(io, svc);
+    let conn = builder.serve_connection_with_upgrades(io, svc);
     tokio::pin!(conn);
     tokio::select! {
         _ = &mut conn => {}

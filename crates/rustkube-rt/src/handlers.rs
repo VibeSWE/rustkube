@@ -277,6 +277,7 @@ fn container_status(
     rec: &ContainerRec,
     id: ContainerId,
     incomplete: bool,
+    logs_drained: bool,
 ) -> Option<ContainerStatus> {
     Some(ContainerStatus {
         id,
@@ -289,6 +290,7 @@ fn container_status(
         exit: rec.exit,
         log_path: rec.spec.log_path.clone(),
         log_incomplete: incomplete,
+        logs_drained,
     })
 }
 
@@ -506,12 +508,13 @@ impl Rt {
             .iter()
             .filter(|(_, c)| pod.is_none() || c.spec.pod_uid.as_ref() == pod)
             .filter_map(|(id, c)| {
+                let live = self.live(id);
                 let incomplete = c.log_incomplete
                     || self.log_incomplete.contains(id)
-                    || self
-                        .live(id)
-                        .is_some_and(crate::supervise::Live::log_incomplete);
-                container_status(c, *id, incomplete)
+                    || live.is_some_and(crate::supervise::Live::log_incomplete);
+                let logs_drained = c.state == ContainerState::Exited
+                    && live.is_none_or(crate::supervise::Live::logs_drained);
+                container_status(c, *id, incomplete, logs_drained)
             })
             .collect()
     }

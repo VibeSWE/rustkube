@@ -5,12 +5,15 @@
 //!  kubectl ── GET /api/v1/namespaces/{ns}/pods/{pod}/log ──► HTTPS API (crate::https)
 //!      authn (cluster chain) ─► `get pods/log` (live RBAC, audited)
 //!      rk_apiserver::NodeProxy: pod ─► spec.nodeName ─► Node InternalIP + daemonEndpoints port
-//!          │  mTLS: client `kube-apiserver-kubelet-client`, server verified against the cluster CA
+//!          │  mTLS: unprivileged client `kube-apiserver-kubelet-client` (RBAC-bound),
+//!          │  server verified against the cluster CA
 //!          ▼
 //!  rk_kubelet_streaming::KubeletServer  GET /containerLogs/{ns}/{pod}/{container}
-//!      authn (cluster CA client certificate) ─► `get nodes/proxy` on this node (same live RBAC)
-//!      NodeLogBackend: runtime sandbox + container attempt ─► <data-dir>/logs/…/<attempt>.log
-//!      rk_kubelet_streaming::logs::LogFollower (tail, follow, rotation, attempt end)
+//!      authn (cluster chain: mTLS client cert + ServiceAccount JWT bearer token)
+//!      ─► `get nodes/proxy` on this node (same live RBAC)
+//!      NodeLogBackend: kubelet Pod UID + PodStatus containerID + runtime sandbox/attempt
+//!          ─► <data-dir>/logs/…/<attempt>.log
+//!      rk_kubelet_streaming::logs::LogFollower (tail, follow, rotation, log-drain end)
 //! ```
 //!
 //! * **One subresource.** Only `pods/log` is routed to the node proxy and only
@@ -20,13 +23,18 @@
 //!   ([`NodeLogBackend`] has no process or network access to containers), and
 //!   the API server does not route `pods/exec|attach|portforward|proxy`,
 //!   `services/proxy` or `nodes/proxy` (they stay `404`, and unlisted).
-//! * **Bound to the container attempt.** A log request is resolved from the
-//!   *runtime's* record of the pod (sandbox by namespace/name, then the newest
-//!   attempt of the named container and whether it still runs) to exactly
-//!   `<attempt>.log`. No file is ever picked by scanning the directory, so a
-//!   request that arrives while that file is renamed away by a rotation, or not
-//!   created yet after a restart, waits for it (bounded) instead of reading an
-//!   earlier attempt's log.
+//! * **Bound to the kubelet's Pod UID and status containerID.** A log request
+//!   first resolves the kubelet's current Pod UID and `PodStatus` (matching
+//!   upstream `pkg/kubelet/kubelet_pods.go:1559-1659`), selects the exact
+//!   container ID (including `lastState.terminated` for `--previous` during
+//!   `CrashLoopBackOff`), requires a matching sandbox in the runtime, and maps
+//!   that exact runtime attempt to `<attempt>.log`. All runtime queries execute
+//!   asynchronously before blocking filesystem I/O (never `block_on` on Tokio's
+//!   blocking pool).
+//! * **Log-drain completion.** While an exited attempt's stdout/stderr pipes are
+//!   still draining in `rustkube-rt` (`!logs_drained`), its followed stream
+//!   stays in `Running` state — even if a successor attempt has already started
+//!   — so the final snapshot never cuts off trailing output.
 //! * **Where it listens.** `--node-ip` : `--kubelet-port` (default `0`: an
 //!   ephemeral port). The port actually bound is what the Node publishes in
 //!   `status.daemonEndpoints.kubeletEndpoint.Port`, which is where the node
@@ -35,42 +43,42 @@
 //!   request fails at the proxy (`502`/`503`), nothing else is affected.
 //! * **Credentials** are issued from the cluster CA at start-up and live in
 //!   memory only: the endpoint's serving certificate (SANs: node name and
-//!   node IP) and the API server's client certificate
-//!   (`CN=kube-apiserver-kubelet-client`, `O=system:masters`, as kubeadm
-//!   issues it).
+//!   node IP) and the API server's unprivileged client certificate
+//!   (`CN=kube-apiserver-kubelet-client`, no `O=system:masters`, authorized via
+//!   `ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
+//!   `ClusterRole/system:kubelet-api-admin`, matching upstream kubeadm).
 
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use rk_api_core::core_v1 as v1;
 use rk_apiserver::{
-    Authorizer, AuthzAttributes, Decision, KubeletClientConfig, NodeProxy, NodeProxyConfig,
+    Authenticator, Authorizer, AuthzAttributes, Credentials as ApiCredentials, Decision,
+    KubeletClientConfig, NodeProxy, NodeProxyConfig,
 };
-use rk_authn::{
-    AuthenticatorChain, BoundObjectLookup, CaBundle, InMemoryBoundObjectStore, X509Authenticator,
-};
-use rk_client_api::{GROUP_SYSTEM_MASTERS, Identity};
+use rk_client_api::Identity;
+use rk_kubelet::KubeletPodLookup;
 use rk_kubelet::runtime::{ContainerRunState, PodRuntime};
+use rk_kubelet::status::CONTAINER_ID_PREFIX;
 use rk_kubelet_streaming::auth::{
-    AuthzAttrs, ChainAuthenticator, KubeletAuthenticator, KubeletAuthorizer,
+    AuthzAttrs, Credentials as KubeletCredentials, KubeletAuthenticator, KubeletAuthorizer,
+    is_unauthenticated_identity,
 };
 use rk_kubelet_streaming::backend::{
-    AttemptState, BoxFuture, ConfinedLogTarget, ContainerLogResolver, ContainerLogState,
-    ContainerRef, PodRef, ProcessIo, StreamRequest, StreamingBackend, locate_cri_log_confined,
+    AttemptState, BoxFuture, ConfinedLogTarget, ContainerLogStatus, ContainerRef, PodRef,
+    ProcessIo, StreamRequest, StreamingBackend,
 };
 use rk_kubelet_streaming::server::TlsMaterial;
 use rk_kubelet_streaming::{BackendError, ErrorKind, KubeletServer};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::TcpListener;
 
+use crate::authz::USER_APISERVER_KUBELET_CLIENT;
 use crate::config::ServerConfig;
-use crate::error::{ServerError, err_kubelet, err_pki, err_server};
+use crate::error::{ServerError, err_kubelet, err_server};
 use crate::pki::ClusterPki;
-
-/// `CN` of the client certificate the API server presents to kubelets
-/// (upstream kubeadm's `apiserver-kubelet-client`).
-const APISERVER_KUBELET_CLIENT_CN: &str = "kube-apiserver-kubelet-client";
 
 /// `--kubelet-preferred-address-types` as kubeadm sets it: the node's IP
 /// first. A Node's `Hostname` is its name, which need not resolve anywhere
@@ -105,15 +113,13 @@ pub(crate) fn reserved_port(listener: Option<&TcpListener>) -> Option<u16> {
 }
 
 /// The API server's kubelet client: verifies kubelets against the cluster CA
-/// and presents a freshly issued [`APISERVER_KUBELET_CLIENT_CN`] certificate.
+/// and presents an unprivileged [`USER_APISERVER_KUBELET_CLIENT`] certificate
+/// (no `system:masters` group, authorized through RBAC).
 ///
 /// # Errors
 /// Certificate issuance or TLS client construction.
 pub(crate) fn node_proxy(pki: &ClusterPki) -> Result<Arc<NodeProxy>, ServerError> {
-    let client = pki.issue_client_cert(
-        APISERVER_KUBELET_CLIENT_CN,
-        vec![GROUP_SYSTEM_MASTERS.to_owned()],
-    )?;
+    let client = pki.issue_client_cert(USER_APISERVER_KUBELET_CLIENT, Vec::new())?;
     let proxy = NodeProxy::new(NodeProxyConfig {
         kubelet: KubeletClientConfig {
             ca: vec![CertificateDer::from(pki.ca_cert_der().to_vec())],
@@ -133,13 +139,15 @@ pub(crate) fn node_proxy(pki: &ClusterPki) -> Result<Arc<NodeProxy>, ServerError
     Ok(Arc::new(proxy))
 }
 
-/// Everything the kubelet endpoint needs besides the runtime, prepared before
-/// the kubelet itself is built.
+/// Everything the kubelet endpoint needs besides the runtime and pod lookup,
+/// prepared before the kubelet itself is built.
 pub(crate) struct KubeletApiSetup {
     /// The reserved socket (`None`: no endpoint, see [`reserve`]).
     pub(crate) listener: Option<TcpListener>,
     /// Serving certificate + client CA.
     pub(crate) tls: TlsMaterial,
+    /// The server's live authenticator chain (mTLS X.509 + bound SA JWT tokens).
+    pub(crate) authn: Arc<dyn Authenticator>,
     /// The server's live authorizer (RBAC behind `system:masters` and the
     /// Node authorizer, audited).
     pub(crate) authz: Arc<dyn Authorizer>,
@@ -162,6 +170,7 @@ impl KubeletApiSetup {
         config: &ServerConfig,
         pki: &ClusterPki,
         listener: Option<TcpListener>,
+        authn: Arc<dyn Authenticator>,
         authz: Arc<dyn Authorizer>,
     ) -> Result<Self, ServerError> {
         let serving = pki.issue_kubelet_serving_cert(&config.node_name, config.node_ip)?;
@@ -172,37 +181,32 @@ impl KubeletApiSetup {
                 key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(serving.key_pkcs8_der.to_vec())),
                 client_ca: vec![CertificateDer::from(pki.ca_cert_der().to_vec())],
             },
+            authn,
             authz,
         })
     }
 
     /// Starts serving on the reserved socket with logs read from `log_root` as
-    /// `runtime` reports the containers.
+    /// `pods` and `runtime` report the pods and containers.
     ///
     /// # Errors
-    /// Invalid TLS material or CA bundle.
+    /// Invalid TLS material.
     pub(crate) fn start<R: PodRuntime>(
         self,
         config: &ServerConfig,
-        pki: &ClusterPki,
         runtime: Arc<R>,
+        pods: KubeletPodLookup,
         log_root: PathBuf,
     ) -> Result<KubeletApi, ServerError> {
         let Some(listener) = self.listener else {
             return Ok(KubeletApi(None));
         };
-        let ca = CaBundle::from_single_der(pki.ca_cert_der())
-            .map_err(|e| err_pki(format!("kubelet client CA bundle: {e}")))?;
-        // Client certificates only: the endpoint's one caller is the API server.
-        let chain = AuthenticatorChain::new().with_x509(Arc::new(X509Authenticator::new(ca)));
-        let lookup: Arc<dyn BoundObjectLookup> = Arc::new(InMemoryBoundObjectStore::new());
-        let authn: Arc<dyn KubeletAuthenticator> =
-            Arc::new(ChainAuthenticator::new(Arc::new(chain), lookup));
+        let authn: Arc<dyn KubeletAuthenticator> = Arc::new(ClusterKubeletAuthn(self.authn));
         let authz: Arc<dyn KubeletAuthorizer> = Arc::new(NodeSubresourceAuthz(self.authz));
         let backend: Arc<dyn StreamingBackend> = Arc::new(NodeLogBackend {
             runtime,
+            pods,
             log_root,
-            tokio: tokio::runtime::Handle::current(),
         });
         let handle = KubeletServer::new(&config.node_name, self.tls, authn, authz, backend)
             .map_err(|e| err_kubelet(format!("kubelet endpoint TLS: {e}")))?
@@ -241,6 +245,38 @@ impl Drop for KubeletApi {
     }
 }
 
+/// Bridges the server's live [`Authenticator`] chain (mTLS client certs +
+/// bound ServiceAccount JWT bearer tokens) onto [`KubeletAuthenticator`],
+/// rejecting anonymous/unauthenticated callers with `401`.
+struct ClusterKubeletAuthn(Arc<dyn Authenticator>);
+
+impl KubeletAuthenticator for ClusterKubeletAuthn {
+    fn authenticate(&self, _creds: &KubeletCredentials<'_>) -> Result<Identity, String> {
+        Err("async authentication required".to_owned())
+    }
+
+    fn authenticate_async<'a>(
+        &'a self,
+        creds: &'a KubeletCredentials<'a>,
+    ) -> BoxFuture<'a, Result<Identity, String>> {
+        Box::pin(async move {
+            let api_creds = ApiCredentials {
+                client_cert_chain: creds.client_cert_chain,
+                authorization: creds.authorization_header,
+            };
+            let identity = self
+                .0
+                .authenticate(&api_creds)
+                .await
+                .map_err(|e| e.status().message.clone())?;
+            if is_unauthenticated_identity(&identity) {
+                return Err("unauthenticated kubelet request".to_owned());
+            }
+            Ok(identity)
+        })
+    }
+}
+
 /// Upstream's delegated kubelet authorization (`nodes/<subresource>` on this
 /// node), answered in-process by the server's own authorizer.
 struct NodeSubresourceAuthz(Arc<dyn Authorizer>);
@@ -261,67 +297,260 @@ impl KubeletAuthorizer for NodeSubresourceAuthz {
     }
 }
 
+/// Upstream `pkg/kubelet/kubelet_pods.go:1559` (`validateContainerLogStatus`):
+/// selects the container ID to read logs from based on the container's current
+/// `PodStatus` (including `lastState.terminated` for `--previous` and during
+/// `CrashLoopBackOff`).
+fn validate_container_log_status(
+    pod_name: &str,
+    pod_status: &v1::PodStatus,
+    container_name: &str,
+    previous: bool,
+) -> Result<String, BackendError> {
+    let status = pod_status
+        .container_statuses
+        .iter()
+        .chain(pod_status.init_container_statuses.iter())
+        .chain(pod_status.ephemeral_container_statuses.iter())
+        .find(|cs| cs.name == container_name);
+    let Some(cs) = status else {
+        return Err(BackendError::bad_request(format!(
+            "container {container_name:?} in pod {pod_name:?} is not available"
+        )));
+    };
+    let last_terminated = cs.last_state.terminated.as_deref();
+    let waiting = cs.state.waiting.as_deref();
+    let running = cs.state.running.as_deref();
+    let terminated = cs.state.terminated.as_deref();
+
+    if previous {
+        return match last_terminated {
+            Some(t) if !t.container_id.is_empty() => Ok(t.container_id.clone()),
+            _ => Err(BackendError::bad_request(format!(
+                "previous terminated container {container_name:?} in pod {pod_name:?} not found"
+            ))),
+        };
+    }
+    if running.is_some() {
+        if cs.container_id.is_empty() {
+            return Err(BackendError::bad_request(format!(
+                "container {container_name:?} in pod {pod_name:?} is waiting to start - no logs yet"
+            )));
+        }
+        return Ok(cs.container_id.clone());
+    }
+    if let Some(t) = terminated {
+        if !t.container_id.is_empty() {
+            return Ok(t.container_id.clone());
+        }
+        if let Some(lt) = last_terminated.filter(|lt| !lt.container_id.is_empty()) {
+            return Ok(lt.container_id.clone());
+        }
+        return Err(BackendError::bad_request(format!(
+            "container {container_name:?} in pod {pod_name:?} is terminated"
+        )));
+    }
+    if let Some(lt) = last_terminated {
+        if !lt.container_id.is_empty() {
+            return Ok(lt.container_id.clone());
+        }
+        return Err(BackendError::bad_request(format!(
+            "container {container_name:?} in pod {pod_name:?} is terminated"
+        )));
+    }
+    if let Some(w) = waiting {
+        let msg = match w.reason.as_str() {
+            "ErrImagePull" => format!(
+                "container {container_name:?} in pod {pod_name:?} is waiting to start: image can't be pulled"
+            ),
+            "ImagePullBackOff" => format!(
+                "container {container_name:?} in pod {pod_name:?} is waiting to start: trying and failing to pull image"
+            ),
+            reason => format!(
+                "container {container_name:?} in pod {pod_name:?} is waiting to start: {reason}"
+            ),
+        };
+        return Err(BackendError::bad_request(msg));
+    }
+    Err(BackendError::bad_request(format!(
+        "container {container_name:?} in pod {pod_name:?} is waiting to start - no logs yet"
+    )))
+}
+
+/// Extracts `(pod_uid, attempt)` from a followed CRI target's relative components
+/// (`dirs = ["<ns>_<pod>_<uid>", "<container>"]`, `file_name = "<attempt>.log"`).
+fn parse_followed_attempt<'a>(
+    target: &ContainerRef,
+    followed_dirs: &'a [String],
+    followed_file_name: &str,
+) -> Option<(&'a str, u64)> {
+    let pod_dir = followed_dirs.first()?;
+    let prefix = format!("{}_{}_", target.pod.namespace, target.pod.name);
+    let uid = pod_dir.strip_prefix(&prefix)?;
+    if uid.is_empty() {
+        return None;
+    }
+    let attempt = followed_file_name
+        .strip_suffix(".log")?
+        .parse::<u64>()
+        .ok()?;
+    Some((uid, attempt))
+}
+
 /// [`StreamingBackend`] of the in-process kubelet: container logs under the
-/// kubelet's log root, addressed through the runtime's own state.
+/// kubelet's log root, resolved asynchronously from the kubelet's Pod/status
+/// view and the runtime's container records.
 struct NodeLogBackend<R> {
     runtime: Arc<R>,
+    /// Kubelet's current Pods and cached `PodStatus`es.
+    pods: KubeletPodLookup,
     /// `KubeletConfig::log_root` (`<data-dir>/logs`): where the kubelet tells
     /// the runtime to write `<ns>_<pod>_<uid>/<container>/<attempt>.log`.
     log_root: PathBuf,
-    tokio: tokio::runtime::Handle,
 }
 
 impl<R: PodRuntime> NodeLogBackend<R> {
-    /// The runtime's record of `target`: the pod's UID (its sandbox), the
-    /// newest attempt of the container, whether that attempt still runs, and
-    /// the attempt before it. `None`: no such pod or container on this node.
-    ///
-    /// Runs the runtime calls to completion on the calling (blocking) thread.
-    fn state(&self, target: &ContainerRef) -> Result<Option<ContainerLogState>, BackendError> {
-        let pod = &target.pod;
-        self.tokio.block_on(async {
-            let sandbox = self
-                .runtime
-                .list_sandboxes()
-                .await
-                .map_err(runtime_unavailable)?
-                .into_iter()
-                .filter(|s| s.namespace == pod.namespace && s.name == pod.name)
-                .filter(|s| pod.uid.as_ref().is_none_or(|uid| *uid == s.pod_uid))
-                // A re-created pod's predecessor may still be torn down.
-                .max_by_key(|s| s.created_ns);
-            let Some(sandbox) = sandbox else {
-                return Ok(None);
-            };
-            let mut attempts: Vec<_> = self
-                .runtime
-                .list_containers(Some(&sandbox.pod_uid))
-                .await
-                .map_err(runtime_unavailable)?
-                .into_iter()
-                .filter(|c| c.name == target.container)
-                .collect();
-            attempts.sort_by_key(|a| std::cmp::Reverse(a.attempt));
-            let mut attempts = attempts.into_iter();
-            let Some(current) = attempts.next() else {
-                return Ok(None);
-            };
-            Ok(Some(ContainerLogState {
-                pod_uid: sandbox.pod_uid,
-                current_attempt: u64::from(current.attempt),
-                previous_attempt: attempts.next().map(|c| u64::from(c.attempt)),
-                current_state: if current.state == ContainerRunState::Exited {
-                    AttemptState::Terminated
-                } else {
-                    AttemptState::Running
-                },
-            }))
-        })
+    /// Resolves `target` asynchronously:
+    /// 1. Look up the kubelet's current Pod UID and `PodStatus` (never aliases a
+    ///    recreated Pod to its predecessor's sandbox).
+    /// 2. Select the container ID from `PodStatus` (including `lastState.terminated`
+    ///    for `previous` and `CrashLoopBackOff`, matching upstream `kubelet_pods.go`).
+    /// 3. Require a matching sandbox in the runtime and locate that exact container
+    ///    attempt, reporting `AttemptState::Terminated` only once `logs_drained` is
+    ///    true (or for `previous=true`).
+    async fn resolve_target(
+        &self,
+        target: &ContainerRef,
+        previous: bool,
+    ) -> Result<ConfinedLogTarget, BackendError> {
+        let pod_ref = &target.pod;
+        let Some((pod, pod_status)) = self.pods.pod_and_status(&pod_ref.namespace, &pod_ref.name)
+        else {
+            return Err(BackendError::not_found(format!(
+                "pod {:?} cannot be found - no logs available",
+                pod_ref.name
+            )));
+        };
+        let pod_uid = pod.metadata.uid.clone();
+        if pod_uid.is_empty() {
+            return Err(BackendError::not_found(format!(
+                "pod {:?} has no UID",
+                pod_ref.name
+            )));
+        }
+        if let Some(req_uid) = &pod_ref.uid {
+            if req_uid != &pod_uid {
+                return Err(BackendError::not_found(format!(
+                    "pod {}/{} uid mismatch",
+                    pod_ref.namespace, pod_ref.name
+                )));
+            }
+        }
+        let full_cid =
+            validate_container_log_status(&pod_ref.name, &pod_status, &target.container, previous)?;
+        let raw_cid = full_cid
+            .strip_prefix(CONTAINER_ID_PREFIX)
+            .unwrap_or(full_cid.as_str());
+
+        let has_sandbox = self
+            .runtime
+            .list_sandboxes()
+            .await
+            .map_err(runtime_unavailable)?
+            .into_iter()
+            .any(|s| {
+                s.pod_uid == pod_uid && s.namespace == pod_ref.namespace && s.name == pod_ref.name
+            });
+        if !has_sandbox {
+            return Err(BackendError::not_found(format!(
+                "pod {}/{} sandbox ({pod_uid}) is not available",
+                pod_ref.namespace, pod_ref.name
+            )));
+        }
+        let container = self
+            .runtime
+            .list_containers(Some(&pod_uid))
+            .await
+            .map_err(runtime_unavailable)?
+            .into_iter()
+            .find(|c| c.id == raw_cid && c.name == target.container)
+            .ok_or_else(|| {
+                BackendError::not_found(format!(
+                    "container {:?} ({raw_cid}) in pod {}/{} not found in runtime",
+                    target.container, pod_ref.namespace, pod_ref.name
+                ))
+            })?;
+        let attempt_state = if previous
+            || (container.state == ContainerRunState::Exited && container.logs_drained)
+        {
+            AttemptState::Terminated
+        } else {
+            AttemptState::Running
+        };
+        let pod_dir = format!("{}_{}_{pod_uid}", pod_ref.namespace, pod_ref.name);
+        Ok(ConfinedLogTarget::cri(
+            self.log_root.clone(),
+            pod_dir,
+            target.container.clone(),
+            format!("{}.log", container.attempt),
+        )?
+        .with_attempt_state(attempt_state))
+    }
+
+    /// Probes log-drain completion for the exact bound attempt being followed,
+    /// including when a successor attempt has already started.
+    async fn resolve_followed(
+        &self,
+        target: &ContainerRef,
+        followed_dirs: Vec<String>,
+        followed_file_name: String,
+    ) -> Result<ContainerLogStatus, BackendError> {
+        let Some((followed_uid, followed_attempt)) =
+            parse_followed_attempt(target, &followed_dirs, &followed_file_name)
+        else {
+            return self.resolve_status(target).await;
+        };
+        let containers = self
+            .runtime
+            .list_containers(Some(followed_uid))
+            .await
+            .map_err(runtime_unavailable)?;
+        let bound = containers
+            .into_iter()
+            .find(|c| c.name == target.container && u64::from(c.attempt) == followed_attempt);
+        let attempt_state = match bound {
+            // Still in the runtime: stay Running until the container BOTH exited AND
+            // finished draining both stdout/stderr pipes, even if a successor attempt
+            // has already started.
+            Some(c) if c.state == ContainerRunState::Exited && c.logs_drained => {
+                AttemptState::Terminated
+            }
+            Some(_) => AttemptState::Running,
+            // Removed from the runtime (only allowed after output pipes finished
+            // draining): trigger the final snapshot now.
+            None => AttemptState::Terminated,
+        };
+        let confined =
+            ConfinedLogTarget::new(self.log_root.clone(), followed_dirs, followed_file_name)?
+                .with_attempt_state(attempt_state);
+        Ok(ContainerLogStatus::Active(confined))
+    }
+
+    async fn resolve_status(
+        &self,
+        target: &ContainerRef,
+    ) -> Result<ContainerLogStatus, BackendError> {
+        match self.resolve_target(target, false).await {
+            Ok(confined) => Ok(ContainerLogStatus::Active(confined)),
+            Err(e) if e.is_missing_log_file_only() => Ok(ContainerLogStatus::Rotating),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(ContainerLogStatus::Gone),
+            Err(e) => Err(e),
+        }
     }
 }
 
 /// A failed runtime call is not "the container is gone": a follow must not end
-/// on it (`StreamingBackend::log_status` treats only `NotFound` as gone).
+/// on it (`StreamingBackend::resolve_log_status` treats only `NotFound` as gone).
 #[cold]
 #[inline(never)]
 fn runtime_unavailable(e: impl core::fmt::Display) -> BackendError {
@@ -335,17 +564,6 @@ fn not_served(what: &str) -> BackendError {
         ErrorKind::Unavailable,
         format!("{what} is not served by this node"),
     )
-}
-
-/// One resolved [`ContainerLogState`], handed to
-/// [`locate_cri_log_confined`] so the UID check, `previous` handling and path
-/// confinement stay in one place.
-struct Resolved(Option<ContainerLogState>);
-
-impl ContainerLogResolver for Resolved {
-    fn resolve(&self, _target: &ContainerRef) -> Option<ContainerLogState> {
-        self.0.clone()
-    }
 }
 
 impl<R: PodRuntime> StreamingBackend for NodeLogBackend<R> {
@@ -375,10 +593,461 @@ impl<R: PodRuntime> StreamingBackend for NodeLogBackend<R> {
 
     fn log_target(
         &self,
-        target: &ContainerRef,
-        previous: bool,
+        _target: &ContainerRef,
+        _previous: bool,
     ) -> Result<ConfinedLogTarget, BackendError> {
-        let state = Resolved(self.state(target)?);
-        locate_cri_log_confined(&self.log_root, target, previous, Some(&state))
+        Err(BackendError::internal(
+            "NodeLogBackend must be resolved asynchronously via resolve_log_target",
+        ))
+    }
+
+    fn resolve_log_target(
+        self: Arc<Self>,
+        target: ContainerRef,
+        previous: bool,
+    ) -> BoxFuture<'static, Result<ConfinedLogTarget, BackendError>> {
+        Box::pin(async move { self.resolve_target(&target, previous).await })
+    }
+
+    fn resolve_log_status(
+        self: Arc<Self>,
+        target: ContainerRef,
+    ) -> BoxFuture<'static, Result<ContainerLogStatus, BackendError>> {
+        Box::pin(async move { self.resolve_status(&target).await })
+    }
+
+    fn resolve_followed_status(
+        self: Arc<Self>,
+        target: ContainerRef,
+        followed_dirs: Vec<String>,
+        followed_file_name: String,
+    ) -> BoxFuture<'static, Result<ContainerLogStatus, BackendError>> {
+        Box::pin(async move {
+            self.resolve_followed(&target, followed_dirs, followed_file_name)
+                .await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_meta::ObjectMeta;
+    use rk_kubelet::clock::SystemClock;
+    use rk_kubelet::fake::FakeRuntime;
+    use rk_kubelet::runtime::{
+        ContainerConfig, ContainerInfo, ExecResult, PodRuntime, RuntimeEvent, SandboxConfig,
+        SandboxInfo,
+    };
+    use std::time::Duration;
+
+    fn test_pod_lookup(
+        namespace: &str,
+        name: &str,
+        uid: &str,
+        status: v1::PodStatus,
+    ) -> KubeletPodLookup {
+        KubeletPodLookup::from_pods(vec![v1::Pod {
+            metadata: ObjectMeta {
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+                uid: uid.to_owned(),
+                ..ObjectMeta::default()
+            },
+            status,
+            ..v1::Pod::default()
+        }])
+    }
+
+    fn running_pod_status(cid: &str) -> v1::PodStatus {
+        v1::PodStatus {
+            container_statuses: vec![v1::ContainerStatus {
+                name: "app".to_owned(),
+                container_id: format!("{CONTAINER_ID_PREFIX}{cid}"),
+                state: v1::ContainerState {
+                    running: Some(Box::default()),
+                    ..v1::ContainerState::default()
+                },
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        }
+    }
+
+    /// Wraps [`FakeRuntime`] and dispatches `list_sandboxes` / `list_containers`
+    /// onto Tokio's blocking thread pool, matching [`rustkube_kubelet_rt::RtPodRuntime`].
+    struct BlockingPoolRuntime {
+        inner: Arc<FakeRuntime>,
+        delay: Duration,
+    }
+
+    impl PodRuntime for BlockingPoolRuntime {
+        async fn create_sandbox(&self, cfg: &SandboxConfig) -> rk_kubelet::Result<()> {
+            self.inner.create_sandbox(cfg).await
+        }
+        async fn stop_sandbox(&self, pod_uid: &str, grace: Duration) -> rk_kubelet::Result<()> {
+            self.inner.stop_sandbox(pod_uid, grace).await
+        }
+        async fn remove_sandbox(&self, pod_uid: &str) -> rk_kubelet::Result<()> {
+            self.inner.remove_sandbox(pod_uid).await
+        }
+        async fn create_container(&self, cfg: &ContainerConfig) -> rk_kubelet::Result<()> {
+            self.inner.create_container(cfg).await
+        }
+        async fn start_container(&self, id: &str) -> rk_kubelet::Result<()> {
+            self.inner.start_container(id).await
+        }
+        async fn stop_container(&self, id: &str, grace: Duration) -> rk_kubelet::Result<()> {
+            self.inner.stop_container(id, grace).await
+        }
+        async fn remove_container(&self, id: &str) -> rk_kubelet::Result<()> {
+            self.inner.remove_container(id).await
+        }
+        async fn exec_sync(
+            &self,
+            id: &str,
+            cmd: &[String],
+            timeout: Duration,
+        ) -> rk_kubelet::Result<ExecResult> {
+            self.inner.exec_sync(id, cmd, timeout).await
+        }
+        async fn list_sandboxes(&self) -> rk_kubelet::Result<Vec<SandboxInfo>> {
+            let sbs = self.inner.list_sandboxes().await?;
+            let delay = self.delay;
+            tokio::task::spawn_blocking(move || {
+                std::thread::sleep(delay);
+                sbs
+            })
+            .await
+            .unwrap()
+            .pipe_ok()
+        }
+        async fn list_containers(
+            &self,
+            pod_uid: Option<&str>,
+        ) -> rk_kubelet::Result<Vec<ContainerInfo>> {
+            let ctrs = self.inner.list_containers(pod_uid).await?;
+            let delay = self.delay;
+            tokio::task::spawn_blocking(move || {
+                std::thread::sleep(delay);
+                ctrs
+            })
+            .await
+            .unwrap()
+            .pipe_ok()
+        }
+        fn take_events(&self) -> Option<tokio::sync::mpsc::Receiver<RuntimeEvent>> {
+            self.inner.take_events()
+        }
+    }
+
+    trait PipeOk: Sized {
+        fn pipe_ok(self) -> rk_kubelet::Result<Self> {
+            Ok(self)
+        }
+    }
+    impl<T> PipeOk for T {}
+
+    /// R7 finding 1 (P0): under the shipped `max_blocking_threads(16)` cap,
+    /// more than 16 concurrent log opens / status checks MUST NOT deadlock
+    /// waiting for `PodRuntime`'s inner `spawn_blocking` jobs.
+    #[test]
+    fn r7_f1_concurrent_log_requests_do_not_deadlock_16_thread_blocking_pool() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(16)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let log_root = dir.path().join("logs");
+            let uid = "11111111-1111-1111-1111-111111111111";
+            let cdir = log_root.join(format!("default_web_{uid}")).join("app");
+            std::fs::create_dir_all(&cdir).unwrap();
+            std::fs::write(cdir.join("0.log"), b"2026-01-01T00:00:00Z stdout F hi\n").unwrap();
+
+            let fake = Arc::new(FakeRuntime::new(Arc::new(SystemClock)));
+            fake.create_sandbox(&SandboxConfig {
+                pod_uid: uid.to_owned(),
+                name: "web".to_owned(),
+                namespace: "default".to_owned(),
+                hostname: "web".to_owned(),
+                host_network: false,
+                share_pid: false,
+            })
+            .await
+            .unwrap();
+            let cid = rk_kubelet::runtime::container_id(uid, "app", 0);
+            fake.create_container(&ContainerConfig {
+                pod_uid: uid.to_owned(),
+                pod_name: "web".to_owned(),
+                pod_namespace: "default".to_owned(),
+                name: "app".to_owned(),
+                attempt: 0,
+                id: cid.clone(),
+                log_path: cdir.join("0.log").display().to_string(),
+                ..ContainerConfig::default()
+            })
+            .await
+            .unwrap();
+            fake.start_container(&cid).await.unwrap();
+
+            let runtime = Arc::new(BlockingPoolRuntime {
+                inner: fake,
+                delay: Duration::from_millis(20),
+            });
+            let pods = test_pod_lookup("default", "web", uid, running_pod_status(&cid));
+            let backend: Arc<dyn StreamingBackend> = Arc::new(NodeLogBackend {
+                runtime,
+                pods,
+                log_root,
+            });
+            let target = ContainerRef {
+                pod: PodRef {
+                    namespace: "default".to_owned(),
+                    name: "web".to_owned(),
+                    uid: None,
+                },
+                container: "app".to_owned(),
+            };
+            let (_tx, shutdown) = tokio::sync::watch::channel(false);
+
+            // Launch 24 concurrent stream_logs opens (> 16 blocking threads!) + a kubelet blocking job.
+            let mut tasks = Vec::new();
+            for _ in 0..24 {
+                let backend = Arc::clone(&backend);
+                let target = target.clone();
+                let shutdown = shutdown.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut rx = rk_kubelet_streaming::logs::stream_logs(
+                        backend,
+                        target,
+                        rk_kubelet_streaming::logs::LogOptions::default(),
+                        Duration::from_millis(50),
+                        shutdown,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    let mut out = Vec::new();
+                    while let Some(chunk) = rx.recv().await {
+                        out.extend_from_slice(&chunk);
+                    }
+                    assert_eq!(out, b"hi\n");
+                }));
+            }
+            let kubelet_progress = tokio::task::spawn_blocking(|| 42u32);
+
+            let res = tokio::time::timeout(Duration::from_secs(4), async {
+                for t in tasks {
+                    t.await.unwrap();
+                }
+                assert_eq!(kubelet_progress.await.unwrap(), 42);
+            })
+            .await;
+            assert!(
+                res.is_ok(),
+                "blocking-pool deadlock: 24 concurrent log opens + kubelet work timed out under max_blocking_threads(16)"
+            );
+        });
+    }
+
+    /// R7 finding 4 (P1): an exited container whose output pipes are still draining
+    /// (`logs_drained = false`) MUST keep its active `follow=true` stream open — even
+    /// after a successor attempt has already started — and only finish after
+    /// `logs_drained = true` delivers every trailing byte.
+    #[tokio::test]
+    async fn r7_f4_follower_waits_for_logs_drained_even_after_successor_attempt_starts() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_root = dir.path().join("logs");
+        let uid = "22222222-2222-2222-2222-222222222222";
+        let cdir = log_root.join(format!("default_drain_{uid}")).join("app");
+        std::fs::create_dir_all(&cdir).unwrap();
+        let log0 = cdir.join("0.log");
+        std::fs::write(&log0, b"2026-01-01T00:00:00Z stdout F before-exit\n").unwrap();
+
+        let fake = Arc::new(FakeRuntime::new(Arc::new(SystemClock)));
+        fake.create_sandbox(&SandboxConfig {
+            pod_uid: uid.to_owned(),
+            name: "drain".to_owned(),
+            namespace: "default".to_owned(),
+            hostname: "drain".to_owned(),
+            host_network: false,
+            share_pid: false,
+        })
+        .await
+        .unwrap();
+        let cid0 = rk_kubelet::runtime::container_id(uid, "app", 0);
+        fake.create_container(&ContainerConfig {
+            pod_uid: uid.to_owned(),
+            pod_name: "drain".to_owned(),
+            pod_namespace: "default".to_owned(),
+            name: "app".to_owned(),
+            attempt: 0,
+            id: cid0.clone(),
+            log_path: log0.display().to_string(),
+            ..ContainerConfig::default()
+        })
+        .await
+        .unwrap();
+        fake.start_container(&cid0).await.unwrap();
+        fake.hold_log_drain(&cid0);
+
+        let pods = test_pod_lookup("default", "drain", uid, running_pod_status(&cid0));
+        let backend: Arc<dyn StreamingBackend> = Arc::new(NodeLogBackend {
+            runtime: Arc::clone(&fake),
+            pods,
+            log_root,
+        });
+        let target = ContainerRef {
+            pod: PodRef {
+                namespace: "default".to_owned(),
+                name: "drain".to_owned(),
+                uid: None,
+            },
+            container: "app".to_owned(),
+        };
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        let mut rx = rk_kubelet_streaming::logs::stream_logs(
+            backend,
+            target,
+            rk_kubelet_streaming::logs::LogOptions {
+                follow: true,
+                ..rk_kubelet_streaming::logs::LogOptions::default()
+            },
+            Duration::from_millis(20),
+            shutdown,
+            None,
+        )
+        .await
+        .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), b"before-exit\n");
+
+        // Attempt 0 exits while its pipe is still draining (`logs_drained = false`), AND
+        // successor attempt 1 starts immediately!
+        fake.crash(&cid0, 1);
+        let cid1 = rk_kubelet::runtime::container_id(uid, "app", 1);
+        fake.create_container(&ContainerConfig {
+            pod_uid: uid.to_owned(),
+            pod_name: "drain".to_owned(),
+            pod_namespace: "default".to_owned(),
+            name: "app".to_owned(),
+            attempt: 1,
+            id: cid1.clone(),
+            log_path: cdir.join("1.log").display().to_string(),
+            ..ContainerConfig::default()
+        })
+        .await
+        .unwrap();
+        fake.start_container(&cid1).await.unwrap();
+
+        // Wait longer than `CONTAINER_STATE_CHECK_PERIOD` (1s) so `FollowLiveness`
+        // actually probes `resolve_followed_status`: follower MUST still be open
+        // (`TryRecvError::Empty`, never `Disconnected`) waiting for attempt 0's pipes
+        // to drain!
+        tokio::time::sleep(
+            rk_kubelet_streaming::logs::CONTAINER_STATE_CHECK_PERIOD + Duration::from_millis(250),
+        )
+        .await;
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "follower must remain open (Empty, not Disconnected) while attempt 0's output pipes are still draining"
+        );
+
+        // Runtime finishes draining attempt 0's trailing line and marks `logs_drained = true`.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log0)
+            .unwrap()
+            .write_all(b"2026-01-01T00:00:01Z stdout F trailing-after-exit\n")
+            .unwrap();
+        fake.finish_log_drain(&cid0);
+
+        let mut rest = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("follower must end once logs_drained becomes true")
+        {
+            rest.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            String::from_utf8(rest).unwrap(),
+            "trailing-after-exit\n",
+            "trailing bytes written between exit and pipe EOF must be delivered"
+        );
+    }
+
+    /// R7 finding 6 (P1): `validate_container_log_status` matches upstream
+    /// `pkg/kubelet/kubelet_pods.go:1559-1619` across first & subsequent CrashLoopBackOff.
+    #[test]
+    fn r7_f6_validate_container_log_status_matches_upstream_crashloopbackoff() {
+        let backoff = v1::PodStatus {
+            container_statuses: vec![v1::ContainerStatus {
+                name: "app".to_owned(),
+                container_id: "rustkube://k1-0".to_owned(),
+                state: v1::ContainerState {
+                    waiting: Some(Box::new(v1::ContainerStateWaiting {
+                        reason: "CrashLoopBackOff".to_owned(),
+                        message: "back-off".to_owned(),
+                    })),
+                    ..v1::ContainerState::default()
+                },
+                last_state: v1::ContainerState {
+                    terminated: Some(Box::new(v1::ContainerStateTerminated {
+                        container_id: "rustkube://k1-0".to_owned(),
+                        exit_code: 1,
+                        ..v1::ContainerStateTerminated::default()
+                    })),
+                    ..v1::ContainerState::default()
+                },
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        };
+        assert_eq!(
+            validate_container_log_status("p", &backoff, "app", true).unwrap(),
+            "rustkube://k1-0"
+        );
+        assert_eq!(
+            validate_container_log_status("p", &backoff, "app", false).unwrap(),
+            "rustkube://k1-0"
+        );
+
+        let creating = v1::PodStatus {
+            container_statuses: vec![v1::ContainerStatus {
+                name: "app".to_owned(),
+                state: v1::ContainerState {
+                    waiting: Some(Box::new(v1::ContainerStateWaiting {
+                        reason: "ContainerCreating".to_owned(),
+                        ..v1::ContainerStateWaiting::default()
+                    })),
+                    ..v1::ContainerState::default()
+                },
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        };
+        assert_eq!(
+            validate_container_log_status("p", &creating, "app", true)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::BadRequest
+        );
+        assert_eq!(
+            validate_container_log_status("p", &creating, "app", false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::BadRequest
+        );
     }
 }

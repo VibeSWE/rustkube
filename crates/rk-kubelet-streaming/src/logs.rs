@@ -950,12 +950,6 @@ struct Generation {
     verify: Option<PrefixVerify>,
     /// Final drain only: exclusive end offset recorded by the snapshot.
     end: Option<u64>,
-    /// The cursor left this generation at its end of file for its successor; what its
-    /// writer appends afterwards is still owed (see "Leaving a generation" on
-    /// [`LogFollower`]).
-    left: bool,
-    /// An unterminated physical line at the end of the bytes read since the cursor left.
-    late_line: Vec<u8>,
 }
 
 impl Generation {
@@ -971,8 +965,6 @@ impl Generation {
             unverified: false,
             verify: None,
             end: None,
-            left: false,
-            late_line: Vec::new(),
         }
     }
 
@@ -1094,15 +1086,32 @@ impl From<io::Error> for OpenFailure {
     }
 }
 
-/// What became of the generation the cursor left, after one look at it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeftDrain {
-    /// Everything appended so far was published; keep watching it.
-    Watching,
-    /// This poll's read budget ran out before its appended bytes did.
-    Pending,
-    /// Nothing more can be owed from it.
-    Finished,
+/// Bounded set of generation identities (`(dev, ino)`) already known to this follower
+/// (rotated files that already existed when `0.log` was opened, plus every generation
+/// entered since). Used to suppress known duplicates (e.g. an interrupted-compression
+/// leftover) without relying on `ctime` comparisons against `.gz` files across backward
+/// clock steps.
+#[derive(Debug, Default)]
+struct SeenGenerations {
+    set: std::collections::BTreeSet<(u64, u64)>,
+    order: VecDeque<(u64, u64)>,
+}
+
+impl SeenGenerations {
+    fn insert(&mut self, id: (u64, u64)) {
+        if self.set.insert(id) {
+            self.order.push_back(id);
+            while self.order.len() > MAX_ROTATED_GENERATIONS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.set.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, id: (u64, u64)) -> bool {
+        self.set.contains(&id)
+    }
 }
 
 /// Deterministic injection points for the race regressions (unit tests only).
@@ -1315,15 +1324,15 @@ pub struct LogFollower {
     file_name: String,
     /// The generation being read.
     cur: Generation,
-    /// The generation read before `cur`. If the cursor left it at its end of file
-    /// (`left`), every poll publishes what was appended to it since, and a rotation
-    /// rollback resumes it at its cursor (see "Leaving a generation"). Otherwise it is
-    /// a successor that was pinned and then withdrawn by a rollback, kept only so the
-    /// same inode is recognised if the path names it again.
+    /// The generation read before `cur` (kept pinned solely so a rotation rollback back
+    /// onto that inode resumes at its saved cursor rather than replaying from offset 0),
+    /// or a withdrawn successor kept for identity recognition.
     prev: Option<Box<Generation>>,
-    /// `Live`: the successor of `cur`, opened and identity-checked, waiting for `cur` to
-    /// reach EOF.
+    /// `Live`: the successor of `cur`, opened and identity-checked, waiting for `cur`'s
+    /// writer to close and `cur` to reach its final EOF.
     next: Option<Box<Generation>>,
+    /// Known generation identities (pre-existing older rotated files + entered generations).
+    seen_ids: Box<SeenGenerations>,
     /// `Final`: the generations after `cur` recorded by the snapshot, in rotation order.
     final_chain: Option<VecDeque<Generation>>,
     raw_buf: Vec<u8>,
@@ -1433,6 +1442,21 @@ impl LogFollower {
         }
         let root_fd = open_root_dir_fd(&target.root)?;
         let dir = ConfinedLogDir::open(root_fd.as_fd(), &target.dirs)?;
+        // Snapshot rotated generations already on disk BEFORE opening `<attempt>.log`:
+        // everything already rotated before open is strictly older than the generation
+        // we are about to open, so recording their `(dev, ino)` suppresses pre-existing
+        // leftovers (e.g. interrupted compressions) by generation identity without ever
+        // discarding a fresh plain successor across a backward clock step.
+        let mut pre_existing = Vec::new();
+        if let Ok(listing) =
+            dir.rotated_generations(&target.file_name, MAX_ROTATED_GENERATIONS, MAX_LOG_DIR_SCAN)
+        {
+            for (_, name) in &listing.rotated {
+                if let Ok(id) = dir.stat_id(name) {
+                    pre_existing.push(id);
+                }
+            }
+        }
         let file = match dir.open_file(&target.file_name) {
             Ok(file) => file,
             // The directory is there, this attempt's file is not.
@@ -1444,6 +1468,9 @@ impl LogFollower {
         drop(dir);
         let cutoff = opts.cutoff(now);
         let mut follower = Self::from_parts(root_fd, target, file, opts, max_tail_bytes, cutoff)?;
+        for id in pre_existing {
+            follower.seen_ids.insert(id);
+        }
 
         let mut initial = Vec::new();
         if let Some(tail) = follower.opts.tail_lines {
@@ -1475,8 +1502,11 @@ impl LogFollower {
         cutoff: Option<Timestamp>,
     ) -> io::Result<Self> {
         let meta = file.metadata()?;
-        let mut cur = Generation::fresh(file, (meta.dev(), meta.ino()));
+        let cur_id = (meta.dev(), meta.ino());
+        let mut cur = Generation::fresh(file, cur_id);
         cur.prefix_view = Some(FileView::of(&meta));
+        let mut seen_ids = Box::new(SeenGenerations::default());
+        seen_ids.insert(cur_id);
         let remaining_bytes = opts.limit_bytes;
         Ok(Self {
             root_fd,
@@ -1485,6 +1515,7 @@ impl LogFollower {
             cur,
             prev: None,
             next: None,
+            seen_ids,
             final_chain: None,
             raw_buf: Vec::new(),
             raw_overflow: None,
@@ -1860,15 +1891,6 @@ impl LogFollower {
         if self.finishing && self.final_chain.is_none() {
             self.snapshot_final_generations();
         }
-        if !self.drain_left(&mut chunks)? || self.done {
-            // `cur` is not read before everything owed from the generation left before
-            // it was published.
-            return Ok(LogBatch {
-                chunks,
-                wait_for_more: false,
-                done: self.done,
-            });
-        }
         let mut wait = false;
         for _ in 0..MAX_POLL_STEPS {
             match self.step(&mut chunks)? {
@@ -2108,8 +2130,8 @@ impl LogFollower {
         Step::Again
     }
 
-    /// Leave `cur` (drained to its end) for `generation`.
-    fn switch_to(&mut self, mut generation: Generation, chunks: &mut Vec<Bytes>) {
+    /// Leave `cur` (drained to its final EOF after its writer completed) for `generation`.
+    fn switch_to(&mut self, generation: Generation, chunks: &mut Vec<Bytes>) {
         if !self.done && (!self.raw_buf.is_empty() || self.raw_overflow.is_some()) {
             let mut parsed = Vec::new();
             self.flush_raw_buf(&mut parsed);
@@ -2117,166 +2139,24 @@ impl LogFollower {
         }
         self.raw_overflow = None;
         self.pending_cr = false;
-        if let Some(watched) = self.prev.take() {
-            // A second rotation completed: the watch on the generation left before
-            // `cur` ends here.
-            self.finish_left(*watched, chunks);
-        }
-        // Resuming a generation that was left earlier (a rolled-back rotation): the
-        // unterminated line read from it since is the start of what comes next.
-        generation.left = false;
-        self.raw_buf = core::mem::take(&mut generation.late_line);
+        self.seen_ids.insert(generation.id);
         let mut left = core::mem::replace(&mut self.cur, generation);
         left.verify = None;
-        left.left = true;
-        // In the final drain each generation is read to the end the snapshot recorded
-        // for it, so nothing more is owed from it once it is left.
+        // Keep `left` only so a rotation rollback back onto it resumes at its cursor
+        // instead of replaying from offset 0.
         self.prev = (!self.finishing).then(|| Box::new(left));
     }
 
-    /// Publish what was appended to the generation the cursor left (`prev`) since it was
-    /// last looked at; see "Leaving a generation" on [`LogFollower`].
-    ///
-    /// `false`: this poll's read budget ran out first, so `cur` must not be read yet.
-    fn drain_left(&mut self, chunks: &mut Vec<Bytes>) -> io::Result<bool> {
-        let Some(mut left) = self.prev.take() else {
-            return Ok(true);
-        };
-        if !left.left {
-            self.prev = Some(left);
-            return Ok(true);
-        }
-        match self.read_left(&mut left, chunks) {
-            Ok(LeftDrain::Watching) => {
-                self.prev = Some(left);
-                Ok(true)
-            }
-            Ok(LeftDrain::Pending) => {
-                self.prev = Some(left);
-                Ok(false)
-            }
-            Ok(LeftDrain::Finished) => {
-                self.finish_left(*left, chunks);
-                Ok(true)
-            }
-            Err(e) => {
-                self.prev = Some(left);
-                Err(e)
-            }
-        }
-    }
-
-    /// Read `left` from its cursor to its current end (the snapshot's end in the final
-    /// drain), publishing every complete physical line.
-    fn read_left(
-        &mut self,
-        left: &mut Generation,
-        chunks: &mut Vec<Bytes>,
-    ) -> io::Result<LeftDrain> {
-        let meta = left.file.metadata()?;
-        if meta.len() < left.pos {
-            // Shrunk after it was rotated away: nothing of it can be told apart from
-            // what was already published.
-            left.late_line.clear();
-            return Ok(LeftDrain::Finished);
-        }
-        let limit = left.end.map_or(meta.len(), |end| end.min(meta.len()));
-        let mut stage = core::mem::take(&mut self.stage);
-        let mut parsed = Vec::new();
-        let mut outcome = Ok(LeftDrain::Watching);
-        while left.pos < limit && !self.done {
-            if self.poll_budget == 0 {
-                outcome = Ok(LeftDrain::Pending);
-                break;
-            }
-            let want = usize::try_from(limit - left.pos)
-                .unwrap_or(usize::MAX)
-                .min(self.poll_budget);
-            stage.clear();
-            stage.resize(want, 0);
-            let n = match pread_exact_up_to(&left.file, &mut stage, left.pos) {
-                Ok(n) => n,
-                Err(e) => {
-                    outcome = Err(e);
-                    break;
-                }
-            };
-            self.total_bytes_read = self
-                .total_bytes_read
-                .saturating_add(u64::try_from(n).unwrap_or(0));
-            self.poll_budget = self.poll_budget.saturating_sub(n);
-            let Some(slice) = stage.get(..n).filter(|s| !s.is_empty()) else {
-                break; // shrank between the stat and the read; look again next poll
-            };
-            left.record(left.pos, slice);
-            left.pos = left.pos.saturating_add(u64::try_from(n).unwrap_or(0));
-            self.consume_left_bytes(left, slice, &mut parsed);
-            self.emit_lines(&parsed, chunks);
-            parsed.clear();
-        }
-        self.stage = stage;
-        if !matches!(outcome, Ok(LeftDrain::Watching)) {
-            return outcome;
-        }
-        // Read to the end. Its name is gone (pruned or compressed), or the final
-        // snapshot's bytes of it were delivered: nothing more is owed.
-        let finished = meta.nlink() == 0 || left.end.is_some_and(|end| left.pos >= end);
-        Ok(if finished {
-            LeftDrain::Finished
-        } else {
-            LeftDrain::Watching
-        })
-    }
-
-    /// Split bytes read from the generation just left into physical lines. They do not
-    /// go through `raw_buf`, which holds the unterminated line of `cur`.
-    fn consume_left_bytes(
-        &mut self,
-        left: &mut Generation,
-        slice: &[u8],
-        out: &mut Vec<LogicalLine>,
-    ) {
-        let cap = self.assembler.max_line_bytes;
-        let mut rest = slice;
-        while let Some(newline) = rest.iter().position(|b| *b == b'\n') {
-            let (line, tail) = rest.split_at_checked(newline + 1).unwrap_or((rest, &[]));
-            if left.late_line.is_empty() {
-                self.assembler.push_line(line, out);
-            } else {
-                left.late_line.extend_from_slice(line);
-                self.assembler.push_line(&left.late_line, out);
-                left.late_line.clear();
-            }
-            rest = tail;
-        }
-        left.late_line.extend_from_slice(rest);
-        if left.late_line.len() > cap {
-            // Never buffer more than one maximal line of a file nobody may finish.
-            self.assembler.push_line_inner(&left.late_line, false, out);
-            left.late_line = Vec::new();
-        }
-    }
-
-    /// The watch on a left generation ends: publish its unterminated last line.
-    fn finish_left(&mut self, mut left: Generation, chunks: &mut Vec<Bytes>) {
-        if left.late_line.is_empty() || self.done {
-            return;
-        }
-        let mut parsed = Vec::new();
-        let line = core::mem::take(&mut left.late_line);
-        self.assembler.push_line_inner(&line, false, &mut parsed);
-        self.emit_lines(&parsed, chunks);
-    }
-
-    /// Input 4 of a `Live` step: `cur` is at EOF. Wait, or move along the generations.
+    /// Input 4 of a `Live` step: `cur` is at EOF. Wait for writer completion, or move along
+    /// the generations in strict rotation order.
     fn live_eof(&mut self, chunks: &mut Vec<Bytes>) -> io::Result<Step> {
         if self
             .prev
             .as_ref()
-            .is_some_and(|prev| !prev.left && !prev.file.metadata().is_ok_and(|m| m.nlink() > 0))
+            .is_some_and(|prev| !prev.file.metadata().is_ok_and(|m| m.nlink() > 0))
         {
-            // A withdrawn successor without a name can no longer be renamed back over
-            // the path. (A generation the cursor left is watched by `drain_left`.)
+            // A prior generation without a name can no longer be renamed back over
+            // the path by a rotation rollback.
             self.prev = None;
         }
         let path_id =
@@ -2308,10 +2188,24 @@ impl LogFollower {
             self.next = Some(next);
             return Ok(Step::Again);
         }
+        // Establish writer completion for `cur` BEFORE publishing `next`: if any writer
+        // still holds an open write descriptor to `cur`, stay on `cur` (keeping `next`
+        // pinned) so late appends and CRI partial continuations drain from `cur` in
+        // strict order before `next` is ever read, even across further rotations.
+        if crate::sys::probe_no_active_writer(self.cur.file.as_fd())
+            == crate::sys::WriterProbe::Active
+        {
+            self.next = Some(next);
+            return Ok(Step::Wait);
+        }
+        // Re-stat once more after proving no writer holds `cur`: drain any final bytes
+        // appended right before the writer closed.
+        if self.cur.file.metadata()?.len() > self.cur.pos {
+            self.next = Some(next);
+            return Ok(Step::Again);
+        }
         self.switch_to(*next, chunks);
-        // The successor is first read by the next poll, after another look at the
-        // generation just left: its writer may not be done with it yet.
-        Ok(Step::Wait)
+        Ok(Step::Again)
     }
 
     /// Find, open and identity-check the generation after `cur` and pin it as `next`.
@@ -2344,28 +2238,6 @@ impl LogFollower {
         }
     }
 
-    /// Upstream `isInUse`: `name` is the leftover of an interrupted compression if its
-    /// `.gz` exists and is newer than it. A plain file at least as new as the `.gz` of
-    /// the same name is a fresh generation sharing a second-resolution stamp.
-    fn superseded_by_gz(dir: &ConfinedLogDir, name: &str) -> io::Result<bool> {
-        let gone = |e: &io::Error| {
-            matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
-            )
-        };
-        let plain = match dir.stat_ctime(name) {
-            Ok(ctime) => ctime,
-            Err(e) if gone(&e) => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        match dir.stat_ctime(&format!("{name}.gz")) {
-            Ok(gz) => Ok(plain < gz),
-            Err(e) if gone(&e) => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-
     /// One look at the directory: the generations after the anchor, in rotation order,
     /// and whether the anchor still had a name; see "Generations and rotation order" on
     /// [`LogFollower`].
@@ -2373,6 +2245,11 @@ impl LogFollower {
         let pinned = self.anchor_generation(anchor);
         let listing =
             dir.rotated_generations(&self.file_name, MAX_ROTATED_GENERATIONS, MAX_LOG_DIR_SCAN)?;
+        if listing.scan_truncated {
+            return Err(io::Error::other(
+                "log directory scan truncated at entry limit",
+            ));
+        }
         // Sampled after the directory was read, for this listing alone. A value taken
         // before the read (or reused from an earlier listing) can be stale: the anchor
         // is then neither in the listing nor known to be unlinked, and every retained
@@ -2380,16 +2257,17 @@ impl LogFollower {
         let anchor_unlinked = pinned.file.metadata()?.nlink() == 0;
         let anchor_id = pinned.id;
         let mut listed: Vec<ListedGeneration> = Vec::with_capacity(listing.rotated.len() + 1);
-        for (stamp, name) in &listing.rotated {
-            let has_gz = listing
-                .compressed
-                .iter()
-                .any(|(gz_stamp, gz_name)| gz_stamp == stamp && gz_name == name);
-            if has_gz && Self::superseded_by_gz(dir, name)? {
-                continue;
-            }
+        for (_stamp, name) in &listing.rotated {
             match dir.stat_id(name) {
-                Ok(id) => listed.push((name.clone(), id)),
+                Ok(id) => {
+                    // Use generation identity (never `ctime` vs `.gz`) to suppress known
+                    // duplicates / pre-existing older leftovers while preserving every
+                    // distinct plain successor even across backward clock steps.
+                    if id != anchor_id && self.seen_ids.contains(id) {
+                        continue;
+                    }
+                    listed.push((name.clone(), id));
+                }
                 // Renamed or compressed since the listing, or not a regular file
                 // (never followed): not a generation that can be read.
                 Err(e)
@@ -2517,16 +2395,8 @@ impl LogFollower {
             // Keep the newest: they hold the attempt's last lines.
             chain.pop_front();
         }
-        if self.prev.as_ref().is_some_and(|prev| !prev.left) {
-            self.prev = None;
-        }
-        // What the generation just left still owes is part of the snapshot (it is
-        // delivered first, by `drain_left`).
-        for generation in chain
-            .iter_mut()
-            .chain(core::iter::once(&mut self.cur))
-            .chain(self.prev.as_deref_mut())
-        {
+        self.prev = None;
+        for generation in chain.iter_mut().chain(core::iter::once(&mut self.cur)) {
             generation.end = Some(
                 generation
                     .file
@@ -2822,28 +2692,44 @@ async fn open_bound_to_attempt(
     let previous = opts.previous;
     let mut retries = 0u8;
     loop {
-        let (backend, target, opts) = (Arc::clone(backend), target.clone(), opts.clone());
-        let opened = tokio::task::spawn_blocking(move || {
-            let confined = backend.log_target(&target, previous)?;
-            let (dirs, file_name) = (confined.dirs.clone(), confined.file_name.clone());
-            let opened = LogFollower::open_for_stream(confined, opts, now, max_tail_bytes)?;
-            if previous {
-                return Ok(opened);
-            }
-            match backend.log_target(&target, false) {
-                Ok(current) if current.dirs != dirs || current.file_name != file_name => {
-                    Err(BackendError::missing_log_file(format!(
-                        "container {:?} was restarted while its log was opened",
-                        target.container
-                    )))
+        // Resolve runtime state asynchronously BEFORE dispatching blocking filesystem
+        // work so async runtimes never call `block_on` on Tokio's blocking pool.
+        let opened = match Arc::clone(backend)
+            .resolve_log_target(target.clone(), previous)
+            .await
+        {
+            Err(e) => Err(e),
+            Ok(confined) => {
+                let (dirs, file_name) = (confined.dirs.clone(), confined.file_name.clone());
+                let opts_clone = opts.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    LogFollower::open_for_stream(confined, opts_clone, now, max_tail_bytes)
+                })
+                .await
+                .map_err(|e| BackendError::internal(format!("log open task failed: {e}")))?;
+                match res {
+                    Ok(opened) if !previous => {
+                        match Arc::clone(backend)
+                            .resolve_log_target(target.clone(), false)
+                            .await
+                        {
+                            Ok(current)
+                                if current.dirs != dirs || current.file_name != file_name =>
+                            {
+                                Err(BackendError::missing_log_file(format!(
+                                    "container {:?} was restarted while its log was opened",
+                                    target.container
+                                )))
+                            }
+                            // Same attempt, or no answer right now (e.g. its rotation just began):
+                            // the descriptor in hand is the attempt that was named.
+                            _ => Ok(opened),
+                        }
+                    }
+                    other => other,
                 }
-                // Same attempt, or no answer right now (e.g. its rotation just began):
-                // the descriptor in hand is the attempt that was named.
-                _ => Ok(opened),
             }
-        })
-        .await
-        .map_err(|e| BackendError::internal(format!("log open task failed: {e}")))?;
+        };
         match opened {
             Err(e) if !previous && e.is_missing_log_file_only() && retries < OPEN_LOG_RETRIES => {
                 retries += 1;
@@ -2964,26 +2850,30 @@ impl FollowLiveness {
             return false;
         }
         self.last_check = tokio::time::Instant::now();
-        let backend = Arc::clone(backend);
-        let target = target.clone();
-        let resolved = tokio::task::spawn_blocking(move || backend.log_status(&target)).await;
+        let resolved = Arc::clone(backend)
+            .resolve_followed_status(
+                target.clone(),
+                follower.rel_dirs.clone(),
+                follower.file_name.clone(),
+            )
+            .await;
         match resolved {
-            Ok(Ok(ContainerLogStatus::Active(current))) => {
+            Ok(ContainerLogStatus::Active(current)) => {
                 self.misses = 0;
                 follower.attempt_ended(&current)
             }
-            Ok(Ok(ContainerLogStatus::Rotating)) => {
+            Ok(ContainerLogStatus::Rotating) => {
                 // Container directory still exists; only the numeric log file is absent
                 // during a slow rotation gap. Never treat this as container exit.
                 self.misses = 0;
                 false
             }
-            Ok(Ok(ContainerLogStatus::Gone)) => {
+            Ok(ContainerLogStatus::Gone) => {
                 self.misses = self.misses.saturating_add(1);
                 self.misses >= CONTAINER_GONE_AFTER_MISSES
             }
             // Transient resolution failures never end a healthy stream.
-            Ok(Err(_)) | Err(_) => false,
+            Err(_) => false,
         }
     }
 }
@@ -4933,22 +4823,21 @@ mod tests {
             let (dir, root, cdir) =
                 final_drain_fixture("default_skip_2626", b"2026-01-01T00:00:01Z stdout F a-0\n");
             let log_path = cdir.join("0.log");
+            let line = |text: &str| format!("2026-01-01T00:00:03Z stdout F {text}\n");
+            // Pre-existing leftover of an earlier interrupted compression (already on disk
+            // before `0.log` is opened -> suppressed by generation identity, not ctime).
+            std::fs::write(cdir.join("0.log.20260101-000000"), line("stale-plain")).unwrap();
+            std::fs::write(cdir.join("0.log.20260101-000000.gz"), b"\x1f\x8b").unwrap();
             let (mut follower, _) = follow_attempt0(&root, "default_skip_2626");
             assert_eq!(follower.poll_batch().unwrap().chunks.concat(), b"a-0\n");
 
             append(&log_path, b"2026-01-01T00:00:02Z stdout F a-tail\n");
             std::fs::remove_file(&log_path).unwrap(); // A: removed, still held open
-            let line = |text: &str| format!("2026-01-01T00:00:03Z stdout F {text}\n");
             std::fs::write(cdir.join("0.log.20260101-000002.gz"), b"\x1f\x8b B").unwrap();
             std::fs::write(cdir.join("0.log.20260101-000003"), line("c-0")).unwrap();
             std::fs::write(&log_path, line("d-0")).unwrap();
             // Never generations:
             std::fs::write(cdir.join("0.log.20260101-000002.tmp"), line("tmp")).unwrap();
-            // Leftover of an interrupted compression: the `.gz` is newer than the plain
-            // file it was made from (by more than one coarse timestamp tick).
-            std::fs::write(cdir.join("0.log.20260101-000000"), line("stale-plain")).unwrap();
-            std::thread::sleep(Duration::from_millis(30));
-            std::fs::write(cdir.join("0.log.20260101-000000.gz"), b"\x1f\x8b").unwrap();
             std::fs::write(cdir.join("0.log.1"), line("logrotate-style")).unwrap();
             std::fs::write(cdir.join("1.log.20260101-000009"), line("other-attempt")).unwrap();
             let outside = dir.path().join("outside.log");
@@ -5457,12 +5346,12 @@ mod tests {
         }
     }
 
-    /// R6 finding 3 (P0): containerd creates `B` and swaps its loggers before the old
-    /// logger closes `A`, so a complete line can still land in `A` after the follower
-    /// saw `B` and moved on. The old logger is held open across the reopen here, writes
-    /// one more line and closes. That line must be delivered, running or ended.
+    /// R7 finding 3 (P0): containerd creates `B` and swaps its loggers before the old
+    /// logger closes `A`. The follower establishes writer completion for `A`, drains `A`
+    /// to its final EOF, and ONLY THEN publishes `B` — strictly in order (`a-late` before
+    /// `b-0`), running or ended.
     #[test]
-    fn line_written_to_the_generation_just_left_is_still_delivered() {
+    fn line_written_to_the_generation_being_left_is_delivered_before_successor() {
         for finishing in [false, true] {
             let (_dir, root, cdir) = final_drain_fixture("default_late_3131", &line("a-0"));
             let log_path = cdir.join("0.log");
@@ -5475,10 +5364,11 @@ mod tests {
                 .unwrap();
             std::fs::rename(&log_path, rt_stamped(&cdir, 1)).unwrap();
             std::fs::write(&log_path, line("b-0")).unwrap();
+            // While old_logger still holds A open, B must NOT be published yet.
             assert_eq!(
                 drain_live(&mut follower),
-                "b-0\n",
-                "the follower is on B now"
+                "",
+                "finishing={finishing}: must wait for A's writer before publishing B"
             );
 
             old_logger.write_all(&line("a-late")).unwrap();
@@ -5491,46 +5381,17 @@ mod tests {
                 drain_live(&mut follower)
             };
             assert_eq!(
-                out, "a-late\nb-1\n",
-                "finishing={finishing}: a line the old writer flushed after the switch"
+                out, "a-late\nb-0\nb-1\n",
+                "finishing={finishing}: A must drain before B is published"
             );
         }
     }
 
-    /// R6 finding 3: the poll that switches does not read the successor. Whatever the
-    /// old writer flushes within one poll interval of the switch is therefore still
-    /// published before `B`'s first line.
+    /// R7 finding 3: multi-batch late writes and split lines on `A` share the poll budget
+    /// (`poll_counted` asserts `BATCH_BYTES` on every poll) and drain completely before
+    /// `B` is ever read.
     #[test]
-    fn successor_is_first_read_by_the_poll_after_the_switch() {
-        let (_dir, root, cdir) = final_drain_fixture("default_order_3232", &line("a-0"));
-        let log_path = cdir.join("0.log");
-        let (mut follower, _) = follow_attempt0(&root, "default_order_3232");
-        assert_eq!(follower.poll_batch().unwrap().chunks.concat(), b"a-0\n");
-
-        let mut old_logger = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&log_path)
-            .unwrap();
-        std::fs::rename(&log_path, rt_stamped(&cdir, 1)).unwrap();
-        std::fs::write(&log_path, line("b-0")).unwrap();
-        let switching = poll_counted(&mut follower);
-        assert!(
-            switching.chunks.is_empty() && switching.wait_for_more && !switching.done,
-            "the switching poll must not publish from the successor: {:?}",
-            switching.chunks
-        );
-
-        old_logger.write_all(&line("a-late")).unwrap();
-        drop(old_logger);
-        assert_eq!(drain_live(&mut follower), "a-late\nb-0\n");
-    }
-
-    /// R6 finding 3: late bytes are whole lines only, share the poll budget with
-    /// everything else (`poll_counted` asserts it on every poll) and are all published
-    /// before the next line of `B`. An unterminated tail is completed by a later write
-    /// or, if the writer never finishes it, published when the attempt ends.
-    #[test]
-    fn late_lines_are_budgeted_assembled_and_flushed_at_the_end() {
+    fn late_lines_on_open_writer_are_budgeted_and_drained_before_successor() {
         let (_dir, root, cdir) = final_drain_fixture("default_big_3333", &line("a-0"));
         let log_path = cdir.join("0.log");
         let (mut follower, _) = follow_attempt0(&root, "default_big_3333");
@@ -5542,27 +5403,29 @@ mod tests {
             .unwrap();
         std::fs::rename(&log_path, rt_stamped(&cdir, 1)).unwrap();
         std::fs::write(&log_path, line("b-0")).unwrap();
-        assert_eq!(drain_live(&mut follower), "b-0\n");
+        assert_eq!(drain_live(&mut follower), "");
 
-        // 2.5 batches of late lines, then the first half of one more.
+        // 2.5 batches of late lines on A, then the first half of one more, while B grows.
         let (raw, emitted) = cri_lines("2026-01-01T00:00:04Z", "late", 5 * BATCH_BYTES / 2);
         old_logger.write_all(raw.as_bytes()).unwrap();
         old_logger
             .write_all(b"2026-01-01T00:00:05Z stdout F torn-")
             .unwrap();
         append(&log_path, &line("b-1"));
-        assert_eq!(drain_live(&mut follower), format!("{emitted}b-1\n"));
+        // All complete lines of A are published, and B is STILL held back because A's writer is open!
+        assert_eq!(drain_live(&mut follower), emitted);
 
         old_logger.write_all(b"line\n").unwrap();
         old_logger
             .write_all(b"2026-01-01T00:00:06Z stdout F never-finished")
             .unwrap();
         drop(old_logger);
-        assert_eq!(drain_live(&mut follower), "torn-line\n");
-
-        append(&log_path, &line("b-2"));
-        follower.stop_following();
-        assert_eq!(drain_to_done(&mut follower).0, "never-finished\nb-2\n");
+        // Once A's writer closes, A's remaining bytes (including unterminated last line)
+        // flush in order, THEN B's lines follow!
+        assert_eq!(
+            drain_live(&mut follower),
+            "torn-line\nnever-finished\nb-0\nb-1\n"
+        );
     }
 
     /// R6 finding 7 (P1): a long-lived container directory holds every earlier
@@ -5625,5 +5488,126 @@ mod tests {
         assert!(!gone.is_missing_log_file_only(), "{gone}");
         assert_eq!(gone.kind(), crate::ErrorKind::NotFound);
         assert!(open(target("default_gap_3535", "0.log")).is_ok());
+    }
+
+    /// R7 finding 3 (P0): a delayed writer holding generation A open across one or two
+    /// rotations must NEVER allow B (or C) to be published before A's late lines, drop
+    /// A's descriptor on a second rotation, or mix a CRI partial (`P`) across generations.
+    #[test]
+    fn delayed_writer_handoff_preserves_order_across_second_rotation_and_partials() {
+        for finishing in [false, true] {
+            let (_dir, root, cdir) = final_drain_fixture("default_handoff_3636", &line("a-0"));
+            let log_path = cdir.join("0.log");
+            let (mut follower, _) = follow_attempt0(&root, "default_handoff_3636");
+            assert_eq!(follower.poll_batch().unwrap().chunks.concat(), b"a-0\n");
+
+            let mut old_logger = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            // Write a CRI partial in A before rotation; B is already readable!
+            old_logger
+                .write_all(b"2026-01-01T00:00:01Z stdout P a-part-\n")
+                .unwrap();
+            std::fs::rename(&log_path, rt_stamped(&cdir, 1)).unwrap();
+            std::fs::write(&log_path, line("b-0")).unwrap();
+
+            // Multiple polls while old_logger still holds A open: B MUST NOT be published!
+            assert_eq!(
+                drain_live(&mut follower),
+                "",
+                "finishing={finishing}: B must not be published while A's writer is still open"
+            );
+
+            // Second rotation (B -> C) happens while A's writer is STILL open!
+            std::fs::rename(&log_path, rt_stamped(&cdir, 2)).unwrap();
+            std::fs::write(&log_path, line("c-0")).unwrap();
+            assert_eq!(
+                drain_live(&mut follower),
+                "",
+                "finishing={finishing}: second rotation must neither publish B/C nor drop A"
+            );
+
+            // Now A's writer finishes the partial, appends a-late, and closes A.
+            old_logger
+                .write_all(b"2026-01-01T00:00:02Z stdout F end\n")
+                .unwrap();
+            old_logger.write_all(&line("a-late")).unwrap();
+            drop(old_logger);
+
+            let out = if finishing {
+                follower.stop_following();
+                drain_to_done(&mut follower).0
+            } else {
+                drain_live(&mut follower)
+            };
+            assert_eq!(
+                out, "a-part-end\na-late\nb-0\nc-0\n",
+                "finishing={finishing}: A must drain completely before B and C"
+            );
+        }
+    }
+
+    /// R7 finding 8 (P1): upstream-format reader across a backward clock step where a
+    /// fresh plain generation `B` reuses the same second-resolution stamp as compressed
+    /// `A.gz`, and `ctime(B) < ctime(A.gz)` (reversed ctime ordering). `B` has a distinct
+    /// generation identity and must NOT be discarded.
+    #[test]
+    fn fresh_generation_with_earlier_ctime_than_same_stamp_gz_is_delivered() {
+        for finishing in [false, true] {
+            let (_dir, root, cdir) = final_drain_fixture("default_revctime_3737", &line("a-0"));
+            let log_path = cdir.join("0.log");
+            let stamped = cdir.join("0.log.20260101-000001");
+            let gz = cdir.join("0.log.20260101-000001.gz");
+            let (mut follower, _) = follow_attempt0(&root, "default_revctime_3737");
+            assert_eq!(follower.poll_batch().unwrap().chunks.concat(), b"a-0\n");
+
+            // A rotates to stamped, B is created as 0.log, A is removed, B takes stamped.
+            std::fs::rename(&log_path, &stamped).unwrap();
+            std::fs::write(&log_path, line("b-0")).unwrap();
+            std::fs::remove_file(&stamped).unwrap();
+            std::fs::rename(&log_path, &stamped).unwrap();
+            std::fs::write(&log_path, line("c-0")).unwrap();
+            // Simulate reversed ctime ordering (clock step back before B's rename):
+            // create `.gz` strictly AFTER `stamped` so `ctime(plain B) < ctime(.gz)`.
+            std::thread::sleep(Duration::from_millis(30));
+            std::fs::write(&gz, b"\x1f\x8b A").unwrap();
+            let plain_meta = std::fs::metadata(&stamped).unwrap();
+            let gz_meta = std::fs::metadata(&gz).unwrap();
+            assert!(
+                (plain_meta.ctime(), plain_meta.ctime_nsec())
+                    < (gz_meta.ctime(), gz_meta.ctime_nsec()),
+                "fixture must have reversed ctime: plain < gz"
+            );
+
+            let out = if finishing {
+                follower.stop_following();
+                drain_to_done(&mut follower).0
+            } else {
+                drain_live(&mut follower)
+            };
+            assert_eq!(out, "b-0\nc-0\n", "finishing={finishing}");
+        }
+    }
+
+    /// R7 P2: a directory scan that hits `max_scan` reports `scan_truncated = true`
+    /// rather than silently pretending the listing is complete.
+    #[test]
+    fn truncated_directory_scan_sets_scan_truncated_flag() {
+        let (_dir, root, cdir) = final_drain_fixture("default_trunc_3838", &line("a-0"));
+        for i in 1..=6u32 {
+            std::fs::write(rt_stamped(&cdir, i), line(&format!("g-{i}"))).unwrap();
+        }
+        let root_fd = open_root_dir_fd(&root).unwrap();
+        let dir = ConfinedLogDir::open(
+            root_fd.as_fd(),
+            &["default_trunc_3838".into(), "app".into()],
+        )
+        .unwrap();
+        let partial = dir.rotated_generations("0.log", 16, 2).unwrap();
+        assert!(partial.scan_truncated, "scan at cap 2 must mark truncated");
+        let full = dir.rotated_generations("0.log", 16, 100).unwrap();
+        assert!(!full.scan_truncated, "full scan must not mark truncated");
+        assert_eq!(full.rotated.len(), 6);
     }
 }
