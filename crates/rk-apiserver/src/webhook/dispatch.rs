@@ -573,7 +573,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 t.as_secs()
             ))
         };
-        let (addr, server_name) = tokio::time::timeout(w.timeout, self.webhook_address(&w.target))
+        let (addrs, server_name) = tokio::time::timeout(w.timeout, self.webhook_address(&w.target))
             .await
             .map_err(|_elapsed| deadline(w.timeout))??;
         let left = w.timeout.saturating_sub(start.elapsed());
@@ -581,7 +581,8 @@ impl<S: KvStore> ApiPipeline<S> {
             return Err(deadline(w.timeout));
         }
         let ep = Endpoint {
-            addr,
+            addrs: &addrs,
+            port: super::target_port(&w.target),
             server_name: &server_name,
             path: w.target.path(),
             ca_bundle: &w.ca_bundle,

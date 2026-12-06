@@ -91,13 +91,14 @@ where
     let ca = client.ca_bundle.as_deref().unwrap_or_default();
     p.hooks.client.tls_config(ca)?;
     let target = target_of(&client)?;
-    let (addr, server_name) = p.webhook_address(&target).await?;
+    let (addrs, server_name) = p.webhook_address(&target).await?;
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
     if left.is_zero() {
         return Err(deadline_exceeded());
     }
     let ep = Endpoint {
-        addr,
+        addrs: &addrs,
+        port: super::target_port(&target),
         server_name: &server_name,
         path: target.path(),
         ca_bundle: ca,

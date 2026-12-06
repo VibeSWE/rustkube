@@ -21,9 +21,9 @@ mod r3;
 
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,7 @@ use rk_api_admissionregistration::{
 };
 use rk_api_meta::schema::Message;
 use rk_apiserver::rest::{RestReply, RestRequest};
+use rk_apiserver::webhook::{Endpoint, WebhookClient};
 use rk_apiserver::{
     ApiPipeline, Authorizer, AuthzAttributes, ClientIdentity, Decision, WebhookOptions,
 };
@@ -118,8 +119,11 @@ type AsyncHandler =
     Arc<dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = Reply> + Send>> + Send + Sync>;
 
 struct Mock {
+    addr: SocketAddr,
     port: u16,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    hosts: Arc<Mutex<Vec<(String, String)>>>,
+    connections: Arc<AtomicUsize>,
 }
 
 impl Mock {
@@ -127,8 +131,16 @@ impl Mock {
         self.calls.lock().unwrap().clone()
     }
 
+    fn hosts(&self) -> Vec<(String, String)> {
+        self.hosts.lock().unwrap().clone()
+    }
+
     fn count(&self, path: &str) -> usize {
         self.calls().iter().filter(|(p, _)| p == path).count()
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 
     fn url(&self, path: &str) -> String {
@@ -137,21 +149,32 @@ impl Mock {
 }
 
 async fn serve(p: &Pki, handler: Handler) -> Mock {
+    serve_on(p, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), handler).await
+}
+
+async fn serve_on(p: &Pki, bind_addr: SocketAddr, handler: Handler) -> Mock {
     let h: AsyncHandler = Arc::new(move |path: String, review: Value| {
         let r = handler(&path, &review);
         Box::pin(async move { r })
     });
-    serve_async(p, h).await
+    serve_async_on(p, bind_addr, h).await
 }
 
 /// A mock whose handler may await (e.g. call back into the API server).
 async fn serve_async(p: &Pki, handler: AsyncHandler) -> Mock {
+    serve_async_on(p, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), handler).await
+}
+
+async fn serve_async_on(p: &Pki, bind_addr: SocketAddr, handler: AsyncHandler) -> Mock {
     let serving =
         p.ca.sign_leaf(
             &LeafCertSpec::server(
                 "webhook",
                 vec!["localhost".to_owned(), "hooks.webhooks.svc".to_owned()],
-                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                vec![
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                ],
             ),
             &SystemClock,
         )
@@ -172,18 +195,25 @@ async fn serve_async(p: &Pki, handler: AsyncHandler) -> Mock {
         .unwrap();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let listener = TcpListener::bind(bind_addr).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let hosts = Arc::new(Mutex::new(Vec::new()));
+    let connections = Arc::new(AtomicUsize::new(0));
     let rec = Arc::clone(&calls);
+    let rec_hosts = Arc::clone(&hosts);
+    let conns = Arc::clone(&connections);
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
+            conns.fetch_add(1, Ordering::SeqCst);
             let acceptor = acceptor.clone();
             let handler = Arc::clone(&handler);
             let rec = Arc::clone(&rec);
+            let rec_hosts = Arc::clone(&rec_hosts);
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
@@ -191,8 +221,16 @@ async fn serve_async(p: &Pki, handler: AsyncHandler) -> Mock {
                 let svc = hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
                     let handler = Arc::clone(&handler);
                     let rec = Arc::clone(&rec);
+                    let rec_hosts = Arc::clone(&rec_hosts);
                     async move {
                         let path = req.uri().path().to_owned();
+                        let host = req
+                            .headers()
+                            .get(http::header::HOST)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        rec_hosts.lock().unwrap().push((path.clone(), host));
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         let review: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                         rec.lock().unwrap().push((path.clone(), review.clone()));
@@ -214,7 +252,13 @@ async fn serve_async(p: &Pki, handler: AsyncHandler) -> Mock {
             });
         }
     });
-    Mock { port, calls }
+    Mock {
+        addr,
+        port,
+        calls,
+        hosts,
+        connections,
+    }
 }
 
 fn review_uid(review: &Value) -> Value {
@@ -463,6 +507,21 @@ async fn mutating_and_validating_webhooks_over_mtls() {
     assert_eq!(
         v["request"]["object"]["metadata"]["labels"]["mutated"],
         "yes"
+    );
+    // Service target (port 443) keeps its configured Host authority even when
+    // dial_override rewrites the port to mock.port.
+    let hosts = mock.hosts();
+    assert!(
+        hosts
+            .iter()
+            .any(|(p, h)| p == "/validate" && h == "hooks.webhooks.svc"),
+        "expected configured Service Host authority without overridden port, got {hosts:?}"
+    );
+    assert!(
+        hosts
+            .iter()
+            .any(|(p, h)| p == "/mutate" && h == &format!("localhost:{}", mock.port)),
+        "expected configured URL Host authority, got {hosts:?}"
     );
 
     let r = req(
@@ -2043,4 +2102,499 @@ async fn audit_annotations_and_cluster_scoped_params() {
         "{}",
         r.body
     );
+}
+
+/// Holds a bound, non-listening loopback TCP socket so the kernel reserves the
+/// port for the guard's lifetime while immediately rejecting connects with
+/// `ECONNREFUSED`.
+struct RefusingAddr {
+    addr: SocketAddr,
+    _socket: tokio::net::TcpSocket,
+}
+
+impl RefusingAddr {
+    fn bind_v4() -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        let addr = socket.local_addr().unwrap();
+        Self {
+            addr,
+            _socket: socket,
+        }
+    }
+}
+
+/// Deterministic multi-address fallback on [`WebhookClient::post`]:
+/// * falls back from a refusing first address to the serving second address;
+/// * keys the idle keep-alive pool by the actually-connected address so the
+///   next call reuses that connection with zero new dials;
+/// * rejects the entire call before dialing ANY address if any candidate is
+///   disallowed by the destination policy;
+/// * enforces the total timeout budget across fallback + TLS + HTTP exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webhook_client_falls_back_across_addresses_and_pools_connected_addr() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|path, review| match path {
+            "/slow" => Reply {
+                status: 200,
+                body: allow(review),
+                delay: Duration::from_secs(2),
+            },
+            _ => ok(allow(review)),
+        }),
+    )
+    .await;
+    let refusing = RefusingAddr::bind_v4();
+    let refusing2 = RefusingAddr::bind_v4();
+    let client = WebhookClient::new(
+        Some(ClientIdentity {
+            chain: vec![cert_of(&p.client)],
+            key: key_of(&p.client),
+        }),
+        true,
+    );
+    let ca_pem = p.ca.cert_pem().as_bytes();
+    let body = serde_json::to_vec(&json!({"request": {"uid": "u1"}})).unwrap();
+
+    // 1. First address refuses -> falls back to mock.addr and succeeds.
+    let addrs = [refusing.addr, mock.addr];
+    let ep = Endpoint {
+        addrs: &addrs,
+        port: mock.port,
+        server_name: "localhost",
+        path: "/fallback",
+        ca_bundle: ca_pem,
+    };
+    let resp = client
+        .post(&ep, body.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_slice(&resp).unwrap();
+    assert_eq!(parsed["response"]["allowed"], true);
+    assert_eq!(mock.count("/fallback"), 1);
+    assert_eq!(mock.connections(), 1);
+
+    // 2. Second call with the same candidate slice reuses the idle connection
+    //    keyed by mock.addr (no new TCP connection accepted).
+    let resp2 = client
+        .post(&ep, body.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let parsed2: Value = serde_json::from_slice(&resp2).unwrap();
+    assert_eq!(parsed2["response"]["allowed"], true);
+    assert_eq!(mock.count("/fallback"), 2);
+    assert_eq!(
+        mock.connections(),
+        1,
+        "keep-alive connection must be pooled under the actually-connected SocketAddr"
+    );
+
+    // 3. Defense-in-depth: ANY disallowed candidate fails closed BEFORE dialing
+    //    even if an earlier candidate is an allowed, live server.
+    let with_metadata = [
+        mock.addr,
+        SocketAddr::from((Ipv4Addr::new(169, 254, 169, 254), 443)),
+    ];
+    let bad_ep = Endpoint {
+        addrs: &with_metadata,
+        port: mock.port,
+        server_name: "localhost",
+        path: "/never-called",
+        ca_bundle: ca_pem,
+    };
+    let err = client
+        .post(&bad_ep, body.clone(), Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("is not allowed"), "{err}");
+    assert_eq!(mock.count("/never-called"), 0, "must fail before dialing");
+
+    // 4. All candidates refuse -> returns dial error.
+    let all_refusing = [refusing.addr, refusing2.addr];
+    let fail_ep = Endpoint {
+        addrs: &all_refusing,
+        port: mock.port,
+        server_name: "localhost",
+        path: "/refused",
+        ca_bundle: ca_pem,
+    };
+    let err = client
+        .post(&fail_ep, body.clone(), Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dial tcp"), "{err}");
+
+    // 5. Total timeout bounds fallback connect + TLS + HTTP exchange.
+    let slow_ep = Endpoint {
+        addrs: &addrs,
+        port: mock.port,
+        server_name: "localhost",
+        path: "/slow",
+        ca_bundle: ca_pem,
+    };
+    let started = Instant::now();
+    let err = client
+        .post(&slow_ep, body, Duration::from_millis(250))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("deadline exceeded"),
+        "expected deadline exceeded, got {err}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "exchange exceeded timeout budget: {:?}",
+        started.elapsed()
+    );
+}
+
+/// Dual-stack `localhost` resolution for BOTH admission and CRD conversion
+/// webhooks:
+/// * `https://localhost:<port>` against a `127.0.0.1`-only listener succeeds
+///   even when `localhost` resolves `::1` before `127.0.0.1`;
+/// * when IPv6 loopback (`[::1]`) is available, `https://localhost:<port>`
+///   against a `[::1]`-only listener and explicit `https://[::1]:<port>` also
+///   succeed for admission and conversion webhooks;
+/// * when `localhost` resolves to multiple addresses, a `dial_override` that
+///   rewrites the first address to a refusing port and the second to the
+///   serving webhook succeeds via fallback, while a `dial_override` rewriting
+///   ANY candidate to a disallowed metadata IP fails closed before dialing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_stack_localhost_admission_and_conversion_fallback() {
+    let p = pki();
+    let ca = ca_b64(&p);
+    let handler: Handler = Arc::new(|path, review| {
+        if path == "/convert" {
+            ok(converting(review))
+        } else {
+            ok(allow(review))
+        }
+    });
+
+    // 1. Server listening ONLY on 127.0.0.1, reached via https://localhost:<port>.
+    let v4_mock = serve_on(
+        &p,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        Arc::clone(&handler),
+    )
+    .await;
+    let api = Arc::new(pipeline(&p, v4_mock.port, true));
+    api.enable_conversion_webhooks().unwrap();
+    api.set_validating_webhook_configurations(&[validating(
+        "v4-localhost",
+        vec![webhook(
+            "v4.example.com",
+            url_client(&v4_mock, "/admit", &ca),
+            &json!({}),
+        )],
+    )])
+    .unwrap();
+    assert_eq!(
+        req(&api, Method::Post, CMS, &cm("v4-ok", &json!({})))
+            .await
+            .code,
+        201
+    );
+    assert_eq!(v4_mock.count("/admit"), 1);
+
+    let crd = crd_two_versions(
+        ("dualstack.example.com", "widgets"),
+        "Widget",
+        &conversion_spec(&v4_mock, &ca),
+    );
+    assert_eq!(req(&api, Method::Post, CRDS, &crd).await.code, 201);
+    let w = json!({"apiVersion": "dualstack.example.com/v1", "kind": "Widget",
+                   "metadata": {"name": "w1", "namespace": "default"}, "spec": {"size": 7}});
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            "/apis/dualstack.example.com/v1/namespaces/default/widgets",
+            &w
+        )
+        .await
+        .code,
+        201
+    );
+    let r = req(
+        &api,
+        Method::Get,
+        "/apis/dualstack.example.com/v2/namespaces/default/widgets/w1",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(r.body["apiVersion"], "dualstack.example.com/v2");
+    assert_eq!(r.body["spec"]["size"], 7);
+    assert_eq!(v4_mock.count("/convert"), 1);
+
+    // 2. If localhost resolves to >= 2 addresses (e.g. ::1 and 127.0.0.1),
+    //    deterministically test BOTH:
+    //    (a) first address rewritten to refusing port, second to serving mock
+    //        -> admission + conversion succeed via fallback;
+    //    (b) second address rewritten to disallowed metadata IP
+    //        -> admission + conversion fail closed before dialing anything.
+    let resolved_localhost: Vec<SocketAddr> = tokio::net::lookup_host(("localhost", v4_mock.port))
+        .await
+        .unwrap()
+        .collect();
+    let mut distinct_ips: Vec<IpAddr> = Vec::new();
+    for addr in &resolved_localhost {
+        if !distinct_ips.contains(&addr.ip()) {
+            distinct_ips.push(addr.ip());
+        }
+    }
+    if let [first_ip, second_ip, ..] = distinct_ips.as_slice() {
+        let first_ip = *first_ip;
+        let second_ip = *second_ip;
+        let refusing_guard = RefusingAddr::bind_v4();
+        let refusing = refusing_guard.addr;
+        let serving = v4_mock.addr;
+        let fallback_api = Arc::new(
+            ApiPipeline::new(MvccCacher::new())
+                .with_crds()
+                .with_webhook_options(WebhookOptions {
+                    client_identity: Some(ClientIdentity {
+                        chain: vec![cert_of(&p.client)],
+                        key: key_of(&p.client),
+                    }),
+                    dial_override: Some(Arc::new(move |a| {
+                        if a.ip() == first_ip {
+                            refusing
+                        } else if a.ip() == second_ip {
+                            serving
+                        } else {
+                            a
+                        }
+                    })),
+                    allow_loopback_for_tests: true,
+                }),
+        );
+        fallback_api.enable_conversion_webhooks().unwrap();
+        fallback_api
+            .set_validating_webhook_configurations(&[validating(
+                "fb",
+                vec![webhook(
+                    "fb.example.com",
+                    url_client(&v4_mock, "/fb-admit", &ca),
+                    &json!({}),
+                )],
+            )])
+            .unwrap();
+        assert_eq!(
+            req(&fallback_api, Method::Post, CMS, &cm("fb-cm", &json!({})))
+                .await
+                .code,
+            201
+        );
+        assert_eq!(v4_mock.count("/fb-admit"), 1);
+
+        let crd_fb = crd_two_versions(
+            ("fb.example.com", "items"),
+            "Item",
+            &conversion_spec(&v4_mock, &ca),
+        );
+        assert_eq!(
+            req(&fallback_api, Method::Post, CRDS, &crd_fb).await.code,
+            201
+        );
+        let item = json!({"apiVersion": "fb.example.com/v1", "kind": "Item",
+                          "metadata": {"name": "i1", "namespace": "default"}, "spec": {"size": 9}});
+        assert_eq!(
+            req(
+                &fallback_api,
+                Method::Post,
+                "/apis/fb.example.com/v1/namespaces/default/items",
+                &item
+            )
+            .await
+            .code,
+            201
+        );
+        let r = req(
+            &fallback_api,
+            Method::Get,
+            "/apis/fb.example.com/v2/namespaces/default/items/i1",
+            &Value::Null,
+        )
+        .await;
+        assert_eq!(r.code, 200, "{}", r.body);
+        assert_eq!(r.body["apiVersion"], "fb.example.com/v2");
+        assert_eq!(r.body["spec"]["size"], 9);
+
+        // Post-override destination policy: second candidate mapped to metadata IP
+        // fails closed before dialing the first candidate.
+        let calls_before = v4_mock.calls().len();
+        let meta = SocketAddr::from((Ipv4Addr::new(169, 254, 169, 254), 443));
+        let policy_api =
+            Arc::new(
+                ApiPipeline::new(MvccCacher::new())
+                    .with_crds()
+                    .with_webhook_options(WebhookOptions {
+                        client_identity: Some(ClientIdentity {
+                            chain: vec![cert_of(&p.client)],
+                            key: key_of(&p.client),
+                        }),
+                        dial_override: Some(Arc::new(move |a| {
+                            if a.ip() == second_ip { meta } else { serving }
+                        })),
+                        allow_loopback_for_tests: true,
+                    }),
+            );
+        policy_api.enable_conversion_webhooks().unwrap();
+        policy_api
+            .set_validating_webhook_configurations(&[validating(
+                "deny-meta",
+                vec![webhook(
+                    "deny-meta.example.com",
+                    url_client(&v4_mock, "/blocked", &ca),
+                    &json!({}),
+                )],
+            )])
+            .unwrap();
+        let r = req(&policy_api, Method::Post, CMS, &cm("blocked", &json!({}))).await;
+        assert_eq!(r.code, 500, "{}", r.body);
+        assert!(
+            r.body["message"]
+                .as_str()
+                .unwrap()
+                .contains("is not allowed"),
+            "{}",
+            r.body
+        );
+        assert_eq!(
+            v4_mock.calls().len(),
+            calls_before,
+            "first candidate must not be dialed when a later candidate is disallowed"
+        );
+
+        let crd_blk = crd_two_versions(
+            ("blk.example.com", "items"),
+            "Item",
+            &conversion_spec(&v4_mock, &ca),
+        );
+        assert_eq!(
+            req(&policy_api, Method::Post, CRDS, &crd_blk).await.code,
+            201
+        );
+        let item = json!({"apiVersion": "blk.example.com/v1", "kind": "Item",
+                          "metadata": {"name": "b1", "namespace": "default"}, "spec": {"size": 3}});
+        assert_eq!(
+            req(
+                &policy_api,
+                Method::Post,
+                "/apis/blk.example.com/v1/namespaces/default/items",
+                &item
+            )
+            .await
+            .code,
+            201
+        );
+        let r = req(
+            &policy_api,
+            Method::Get,
+            "/apis/blk.example.com/v2/namespaces/default/items/b1",
+            &Value::Null,
+        )
+        .await;
+        assert_eq!(r.code, 500, "{}", r.body);
+        assert!(
+            r.body["message"]
+                .as_str()
+                .unwrap()
+                .contains("is not allowed"),
+            "{}",
+            r.body
+        );
+        assert_eq!(
+            v4_mock.calls().len(),
+            calls_before,
+            "conversion webhook must not dial any address when any candidate is disallowed"
+        );
+    }
+
+    // 3. Reverse direction (if IPv6 loopback is available on this host):
+    //    server listening ONLY on [::1], reached via https://[::1]:<port> AND
+    //    (when localhost resolves to ::1) via https://localhost:<port>.
+    if let Ok(probe) = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).await {
+        drop(probe);
+        let v6_mock = serve_on(
+            &p,
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+            Arc::clone(&handler),
+        )
+        .await;
+        let v6_api = Arc::new(pipeline(&p, v6_mock.port, true));
+        v6_api.enable_conversion_webhooks().unwrap();
+        let v6_literal_client =
+            json!({"url": format!("https://[::1]:{}/v6-literal", v6_mock.port), "caBundle": ca});
+        v6_api
+            .set_validating_webhook_configurations(&[validating(
+                "v6-literal",
+                vec![webhook("v6lit.example.com", v6_literal_client, &json!({}))],
+            )])
+            .unwrap();
+        assert_eq!(
+            req(&v6_api, Method::Post, CMS, &cm("v6-lit-cm", &json!({})))
+                .await
+                .code,
+            201
+        );
+        assert_eq!(v6_mock.count("/v6-literal"), 1);
+
+        if resolved_localhost.iter().any(SocketAddr::is_ipv6) {
+            v6_api
+                .set_validating_webhook_configurations(&[validating(
+                    "v6-localhost",
+                    vec![webhook(
+                        "v6.example.com",
+                        url_client(&v6_mock, "/v6-admit", &ca),
+                        &json!({}),
+                    )],
+                )])
+                .unwrap();
+            assert_eq!(
+                req(&v6_api, Method::Post, CMS, &cm("v6-ok", &json!({})))
+                    .await
+                    .code,
+                201
+            );
+            assert_eq!(v6_mock.count("/v6-admit"), 1);
+
+            let crd_v6 = crd_two_versions(
+                ("v6.example.com", "widgets"),
+                "Widget",
+                &conversion_spec(&v6_mock, &ca),
+            );
+            assert_eq!(req(&v6_api, Method::Post, CRDS, &crd_v6).await.code, 201);
+            let w6 = json!({"apiVersion": "v6.example.com/v1", "kind": "Widget",
+                            "metadata": {"name": "w6", "namespace": "default"}, "spec": {"size": 11}});
+            assert_eq!(
+                req(
+                    &v6_api,
+                    Method::Post,
+                    "/apis/v6.example.com/v1/namespaces/default/widgets",
+                    &w6
+                )
+                .await
+                .code,
+                201
+            );
+            let r = req(
+                &v6_api,
+                Method::Get,
+                "/apis/v6.example.com/v2/namespaces/default/widgets/w6",
+                &Value::Null,
+            )
+            .await;
+            assert_eq!(r.code, 200, "{}", r.body);
+            assert_eq!(r.body["apiVersion"], "v6.example.com/v2");
+            assert_eq!(r.body["spec"]["size"], 11);
+            assert_eq!(v6_mock.count("/convert"), 1);
+        }
+    }
 }

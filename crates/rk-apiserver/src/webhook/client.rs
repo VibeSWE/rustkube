@@ -50,6 +50,12 @@ const MAX_TLS_CONFIGS: usize = 256;
 const MAX_IDLE_PER_ENDPOINT: usize = 4;
 /// Most endpoints with pooled idle connections.
 const MAX_IDLE_ENDPOINTS: usize = 256;
+/// Happy Eyeballs fallback delay between the primary and alternate address
+/// families (matching Go `net/dial.go` `defaultFallbackDelay`).
+const FALLBACK_DELAY: Duration = Duration::from_millis(300);
+/// Minimum per-attempt timeout when serially dialing multiple addresses of the
+/// same family (matching Go `net/dial.go` `partialDeadline`).
+const SERIAL_MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Sender = SendRequest<Full<Bytes>>;
 
@@ -77,9 +83,12 @@ impl core::fmt::Display for CallError {
 /// Where one webhook call goes.
 #[derive(Debug, Clone, Copy)]
 pub struct Endpoint<'a> {
-    /// The resolved address dialed.
-    pub addr: SocketAddr,
-    /// The TLS server name (and `Host`).
+    /// Candidate resolved addresses to dial in order (must be non-empty).
+    pub addrs: &'a [SocketAddr],
+    /// Configured target port used for the HTTP `Host` header authority
+    /// (preserved even when a dial override rewrites the dialed port).
+    pub port: u16,
+    /// The TLS server name (and `Host` hostname).
     pub server_name: &'a str,
     /// The request path (with leading `/`).
     pub path: &'a str,
@@ -245,6 +254,17 @@ pub fn check_destination(ip: IpAddr, allow_loopback: bool) -> Result<(), CallErr
     }
 }
 
+fn host_header(server_name: &str, port: u16) -> String {
+    let bare = server_name.trim_matches(['[', ']']);
+    let is_v6 = bare.contains(':');
+    match (is_v6, port == 443) {
+        (true, true) => format!("[{bare}]"),
+        (true, false) => format!("[{bare}]:{port}"),
+        (false, true) => server_name.to_owned(),
+        (false, false) => format!("{server_name}:{port}"),
+    }
+}
+
 fn bundle_digest(bundle: &[u8]) -> [u8; 32] {
     let d = ring::digest::digest(&ring::digest::SHA256, bundle);
     let mut out = [0u8; 32];
@@ -252,6 +272,186 @@ fn bundle_digest(bundle: &[u8]) -> [u8; 32] {
         *o = *b;
     }
     out
+}
+
+#[derive(Debug)]
+enum DialErr {
+    Error(CallError),
+    DeadlineExceeded,
+}
+
+impl DialErr {
+    fn into_call_error(self) -> CallError {
+        match self {
+            Self::Error(e) => e,
+            Self::DeadlineExceeded => call("context deadline exceeded"),
+        }
+    }
+}
+
+/// Computes the per-attempt deadline for serial dialing across
+/// `addrs_remaining` addresses within `deadline` (matching Go `net/dial.go`
+/// `partialDeadline`).
+fn partial_deadline(
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    addrs_remaining: usize,
+) -> tokio::time::Instant {
+    if addrs_remaining <= 1 {
+        return deadline;
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    let div = u32::try_from(addrs_remaining).unwrap_or(u32::MAX);
+    let mut attempt = remaining / div;
+    if attempt < SERIAL_MIN_ATTEMPT_TIMEOUT {
+        attempt = remaining.min(SERIAL_MIN_ATTEMPT_TIMEOUT);
+    }
+    now.checked_add(attempt).unwrap_or(deadline).min(deadline)
+}
+
+/// Dials `addrs` sequentially within `deadline`, retaining the first dial
+/// error unless the shared `deadline` expires.
+async fn dial_serial_with<T, F, Fut>(
+    addrs: &[SocketAddr],
+    deadline: Option<tokio::time::Instant>,
+    dial: &F,
+) -> Result<(SocketAddr, T), DialErr>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: core::future::Future<Output = std::io::Result<T>>,
+{
+    let mut first_err: Option<CallError> = None;
+    for (idx, &addr) in addrs.iter().enumerate() {
+        let attempt = match deadline {
+            Some(dl) => {
+                let now = tokio::time::Instant::now();
+                if now >= dl {
+                    return Err(DialErr::DeadlineExceeded);
+                }
+                let attempt_dl = partial_deadline(now, dl, addrs.len().saturating_sub(idx));
+                match tokio::time::timeout_at(attempt_dl, dial(addr)).await {
+                    Ok(Ok(conn)) => return Ok((addr, conn)),
+                    Ok(Err(e)) => call(format!("dial tcp {addr}: {e}")),
+                    Err(_elapsed) => {
+                        if attempt_dl >= dl || tokio::time::Instant::now() >= dl {
+                            return Err(DialErr::DeadlineExceeded);
+                        }
+                        call(format!("dial tcp {addr}: i/o timeout"))
+                    }
+                }
+            }
+            None => match dial(addr).await {
+                Ok(conn) => return Ok((addr, conn)),
+                Err(e) => call(format!("dial tcp {addr}: {e}")),
+            },
+        };
+        if first_err.is_none() {
+            first_err = Some(attempt);
+        }
+    }
+    Err(DialErr::Error(first_err.unwrap_or_else(|| {
+        call("webhook endpoint has no destination addresses")
+    })))
+}
+
+/// Races `primaries` and `fallbacks` following RFC 6555 / Go `net/dial.go`
+/// `dialParallel`:
+///
+/// * `primaries` (same IP family as `addrs[0]`) starts immediately and is never
+///   cancelled early by fallback startup or failure;
+/// * `fallbacks` (opposite IP family) starts after `fallback_delay`, or
+///   immediately if `primaries` fails earlier;
+/// * whichever racer connects first wins and drops the other cleanly;
+/// * when all attempts fail before `deadline`, the primary racer's first error
+///   is returned; if `deadline` expires, `context deadline exceeded` is
+///   returned.
+async fn connect_tcp_with<T, F, Fut>(
+    addrs: &[SocketAddr],
+    deadline: Option<tokio::time::Instant>,
+    fallback_delay: Duration,
+    dial: F,
+) -> Result<(SocketAddr, T), CallError>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: core::future::Future<Output = std::io::Result<T>>,
+{
+    let Some(&first) = addrs.first() else {
+        return Err(call("webhook endpoint has no destination addresses"));
+    };
+    let primary_is_v6 = first.is_ipv6();
+    if addrs.iter().all(|a| a.is_ipv6() == primary_is_v6) {
+        return dial_serial_with(addrs, deadline, &dial)
+            .await
+            .map_err(DialErr::into_call_error);
+    }
+    let mut primaries = Vec::with_capacity(addrs.len());
+    let mut fallbacks = Vec::with_capacity(addrs.len());
+    for &addr in addrs {
+        if addr.is_ipv6() == primary_is_v6 {
+            primaries.push(addr);
+        } else {
+            fallbacks.push(addr);
+        }
+    }
+
+    let primary_fut = dial_serial_with(&primaries, deadline, &dial);
+    tokio::pin!(primary_fut);
+
+    // Phase 1: primary dials alone for up to `fallback_delay`.
+    let delay = tokio::time::sleep(fallback_delay);
+    tokio::pin!(delay);
+    tokio::select! {
+        biased;
+        res = &mut primary_fut => {
+            match res {
+                Ok(conn) => return Ok(conn),
+                Err(DialErr::DeadlineExceeded) => return Err(call("context deadline exceeded")),
+                Err(DialErr::Error(primary_err)) => {
+                    return match dial_serial_with(&fallbacks, deadline, &dial).await {
+                        Ok(conn) => Ok(conn),
+                        Err(DialErr::DeadlineExceeded) => Err(call("context deadline exceeded")),
+                        Err(DialErr::Error(_fallback_err)) => Err(primary_err),
+                    };
+                }
+            }
+        }
+        () = &mut delay => {}
+    }
+
+    // Phase 2: race remaining primary alongside fallbacks up to `deadline`.
+    let fallback_fut = dial_serial_with(&fallbacks, deadline, &dial);
+    tokio::pin!(fallback_fut);
+    let mut primary_err: Option<DialErr> = None;
+    let mut fallback_err: Option<DialErr> = None;
+    let mut primary_done = false;
+    let mut fallback_done = false;
+    while !primary_done || !fallback_done {
+        tokio::select! {
+            biased;
+            res = &mut primary_fut, if !primary_done => {
+                primary_done = true;
+                match res {
+                    Ok(conn) => return Ok(conn),
+                    Err(e) => primary_err = Some(e),
+                }
+            }
+            res = &mut fallback_fut, if !fallback_done => {
+                fallback_done = true;
+                match res {
+                    Ok(conn) => return Ok(conn),
+                    Err(e) => fallback_err = Some(e),
+                }
+            }
+        }
+    }
+
+    match (primary_err, fallback_err) {
+        (Some(DialErr::DeadlineExceeded), _) | (_, Some(DialErr::DeadlineExceeded)) => {
+            Err(call("context deadline exceeded"))
+        }
+        (Some(DialErr::Error(e)), _) | (None, Some(DialErr::Error(e))) => Err(e),
+        (None, None) => Err(call("webhook endpoint has no destination addresses")),
+    }
 }
 
 impl WebhookClient {
@@ -320,16 +520,33 @@ impl WebhookClient {
         Ok((cfg, digest))
     }
 
-    fn take_idle(&self, key: &PoolKey) -> Option<Sender> {
+    fn take_idle_any(&self, addrs: &[SocketAddr], key: &mut PoolKey) -> Option<Sender> {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        let list = idle.get_mut(key)?;
-        while let Some(s) = list.pop() {
-            if !s.is_closed() {
-                return Some(s);
+        for &addr in addrs {
+            key.addr = addr;
+            let Some(list) = idle.get_mut(key) else {
+                continue;
+            };
+            while let Some(s) = list.pop() {
+                if !s.is_closed() {
+                    return Some(s);
+                }
             }
+            idle.remove(key);
         }
-        idle.remove(key);
         None
+    }
+
+    #[cfg(test)]
+    fn has_idle(&self, addr: SocketAddr, server_name: &str, ca_bundle: &[u8]) -> bool {
+        let key = PoolKey {
+            addr,
+            server_name: server_name.to_owned(),
+            bundle: bundle_digest(ca_bundle),
+        };
+        let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.get(&key)
+            .is_some_and(|list| list.iter().any(|s| !s.is_closed()))
     }
 
     fn put_idle(&self, key: PoolKey, s: Sender) {
@@ -346,14 +563,25 @@ impl WebhookClient {
         }
     }
 
+    /// Dials candidate addresses using Happy Eyeballs (`dialParallel`) across
+    /// primary and fallback IP families within `deadline`.
+    async fn connect_tcp(
+        addrs: &[SocketAddr],
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(SocketAddr, tokio::net::TcpStream), CallError> {
+        connect_tcp_with(addrs, deadline, FALLBACK_DELAY, |addr| {
+            tokio::net::TcpStream::connect(addr)
+        })
+        .await
+    }
+
     async fn connect(
         cfg: Arc<rustls::ClientConfig>,
-        ep: &Endpoint<'_>,
+        addrs: &[SocketAddr],
         name: ServerName<'static>,
-    ) -> Result<Sender, CallError> {
-        let tcp = tokio::net::TcpStream::connect(ep.addr)
-            .await
-            .map_err(|e| call(format!("dial tcp {}: {e}", ep.addr)))?;
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(SocketAddr, Sender), CallError> {
+        let (addr, tcp) = Self::connect_tcp(addrs, deadline).await?;
         let _nodelay = tcp.set_nodelay(true);
         let tls = tokio_rustls::TlsConnector::from(cfg)
             .connect(name, tcp)
@@ -367,7 +595,33 @@ impl WebhookClient {
         tokio::spawn(async move {
             let _done = conn.await;
         });
-        Ok(sender)
+        Ok((addr, sender))
+    }
+
+    /// Acquires a ready HTTP/1.1 sender from the idle pool or dials a fresh
+    /// connection under `deadline`. If a reused pooled sender fails its
+    /// pre-send `ready()` check (stale idle connection closed by the peer),
+    /// dials a fresh connection once before sending any request bytes.
+    async fn acquire_sender(
+        &self,
+        cfg: Arc<rustls::ClientConfig>,
+        addrs: &[SocketAddr],
+        name: ServerName<'static>,
+        key: &mut PoolKey,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Sender, CallError> {
+        if let Some(mut pooled) = self.take_idle_any(addrs, key) {
+            if pooled.ready().await.is_ok() {
+                return Ok(pooled);
+            }
+        }
+        let (addr, mut fresh) = Self::connect(cfg, addrs, name, deadline).await?;
+        key.addr = addr;
+        fresh
+            .ready()
+            .await
+            .map_err(|e| call(format!("connection closed: {e}")))?;
+        Ok(fresh)
     }
 
     /// POSTs `body` to `ep` within `timeout`; returns the `2xx` response
@@ -375,15 +629,21 @@ impl WebhookClient {
     ///
     /// # Errors
     /// [`CallError::Trust`] for an unusable trust configuration (checked
-    /// before dialing), [`CallError::Call`] for a refused destination
-    /// ([`check_destination`], checked before dialing) and everything else.
+    /// before dialing), [`CallError::Call`] for an empty address list, a
+    /// refused destination ([`check_destination`], checked on every candidate
+    /// before dialing) and everything else.
     pub async fn post(
         &self,
         ep: &Endpoint<'_>,
         body: Vec<u8>,
         timeout: Duration,
     ) -> Result<Vec<u8>, CallError> {
-        check_destination(ep.addr.ip(), self.allow_loopback)?;
+        if ep.addrs.is_empty() {
+            return Err(call("webhook endpoint has no destination addresses"));
+        }
+        for addr in ep.addrs {
+            check_destination(addr.ip(), self.allow_loopback)?;
+        }
         let (cfg, bundle) = self.tls_config(ep.ca_bundle)?;
         let name = ServerName::try_from(ep.server_name.to_owned()).map_err(|e| {
             trust(format!(
@@ -391,18 +651,17 @@ impl WebhookClient {
                 ep.server_name
             ))
         })?;
-        let key = PoolKey {
-            addr: ep.addr,
-            server_name: ep.server_name.to_owned(),
-            bundle,
-        };
-        let fut = self.exchange(cfg, ep, name, key, Bytes::from(body));
-        match tokio::time::timeout(timeout, fut).await {
-            Ok(r) => r,
-            Err(_elapsed) => Err(call(format!(
-                "context deadline exceeded (timeout {}s)",
-                timeout.as_secs()
-            ))),
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
+        let fut = self.exchange(cfg, ep, name, bundle, Bytes::from(body), deadline);
+        match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, fut).await {
+                Ok(r) => r,
+                Err(_elapsed) => Err(call(format!(
+                    "context deadline exceeded (timeout {}s)",
+                    timeout.as_secs()
+                ))),
+            },
+            None => fut.await,
         }
     }
 
@@ -411,22 +670,22 @@ impl WebhookClient {
         cfg: Arc<rustls::ClientConfig>,
         ep: &Endpoint<'_>,
         name: ServerName<'static>,
-        key: PoolKey,
+        bundle: [u8; 32],
         body: Bytes,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<u8>, CallError> {
-        let mut sender = match self.take_idle(&key) {
-            Some(s) => s,
-            None => Self::connect(cfg, ep, name).await?,
+        let Some(&first_addr) = ep.addrs.first() else {
+            return Err(call("webhook endpoint has no destination addresses"));
         };
-        sender
-            .ready()
-            .await
-            .map_err(|e| call(format!("connection closed: {e}")))?;
-        let host = if ep.addr.port() == 443 {
-            ep.server_name.to_owned()
-        } else {
-            format!("{}:{}", ep.server_name, ep.addr.port())
+        let mut key = PoolKey {
+            addr: first_addr,
+            server_name: ep.server_name.to_owned(),
+            bundle,
         };
+        let mut sender = self
+            .acquire_sender(cfg, ep.addrs, name, &mut key, deadline)
+            .await?;
+        let host = host_header(ep.server_name, ep.port);
         let req = http::Request::post(ep.path)
             .header(http::header::HOST, host)
             .header(http::header::CONTENT_TYPE, "application/json")
@@ -555,5 +814,406 @@ mod tests {
         let c = WebhookClient::new(None, false);
         assert!(matches!(c.tls_config(b""), Err(CallError::Trust(_))));
         assert_eq!(c.cached_configs(), 0);
+    }
+
+    #[test]
+    fn host_header_formats_ipv4_ipv6_and_dns() {
+        assert_eq!(host_header("localhost", 443), "localhost");
+        assert_eq!(host_header("localhost", 8443), "localhost:8443");
+        assert_eq!(host_header("127.0.0.1", 8443), "127.0.0.1:8443");
+        assert_eq!(host_header("::1", 443), "[::1]");
+        assert_eq!(host_header("::1", 8443), "[::1]:8443");
+        assert_eq!(host_header("[::1]", 8443), "[::1]:8443");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn post_rejects_empty_and_disallowed_candidates_before_dialing() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let c_lo = WebhookClient::new(None, true);
+        let empty = Endpoint {
+            addrs: &[],
+            port: 443,
+            server_name: "localhost",
+            path: "/hook",
+            ca_bundle: b"",
+        };
+        let err = c_lo
+            .post(&empty, Vec::new(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CallError::Call(_)), "{err:?}");
+        assert!(err.to_string().contains("no destination"), "{err}");
+
+        let ok_lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 8443));
+        let meta = SocketAddr::from((Ipv4Addr::new(169, 254, 169, 254), 443));
+        let mixed = Endpoint {
+            addrs: &[ok_lo, meta],
+            port: 8443,
+            server_name: "localhost",
+            path: "/hook",
+            ca_bundle: b"",
+        };
+        let err = c_lo
+            .post(&mixed, Vec::new(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CallError::Call(_)), "{err:?}");
+        assert!(err.to_string().contains("is not allowed"), "{err}");
+
+        let c_strict = WebhookClient::new(None, false);
+        let pub_addr = SocketAddr::from((Ipv4Addr::new(10, 96, 0, 1), 443));
+        let v6_lo = SocketAddr::from((Ipv6Addr::LOCALHOST, 8443));
+        let mixed_strict = Endpoint {
+            addrs: &[pub_addr, v6_lo],
+            port: 443,
+            server_name: "hooks.webhooks.svc",
+            path: "/hook",
+            ca_bundle: b"",
+        };
+        let err = c_strict
+            .post(&mixed_strict, Vec::new(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CallError::Call(_)), "{err:?}");
+        assert!(err.to_string().contains("is not allowed"), "{err}");
+        assert!(!c_lo.has_idle(ok_lo, "localhost", b""));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn happy_eyeballs_dial_parallel_semantics() {
+        use std::io;
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use std::time::Instant;
+
+        let primary = SocketAddr::from((Ipv6Addr::LOCALHOST, 8443));
+        let fallback = SocketAddr::from((Ipv4Addr::LOCALHOST, 8443));
+        let addrs = [primary, fallback];
+
+        // 1. Delayed successful primary (450ms) + immediately refusing alternate
+        //    family -> primary is NEVER cancelled by fallback startup or failure
+        //    and succeeds within the 2s deadline.
+        let dl = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+        let (addr, tag) = connect_tcp_with(&addrs, dl, FALLBACK_DELAY, move |a| async move {
+            if a == primary {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                Ok("primary-ok")
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "fallback refused",
+                ))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(addr, primary);
+        assert_eq!(tag, "primary-ok");
+
+        // 2. Stalled/hanging primary + fast successful alternate family ->
+        //    alternate wins shortly after the 300ms fallback delay without
+        //    waiting for the 2s deadline.
+        let started = Instant::now();
+        let dl = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+        let (addr, tag) = connect_tcp_with(&addrs, dl, FALLBACK_DELAY, move |a| async move {
+            if a == primary {
+                core::future::pending::<io::Result<&'static str>>().await
+            } else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok("fallback-ok")
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(addr, fallback);
+        assert_eq!(tag, "fallback-ok");
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "fallback started too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stalled primary delayed fallback past budget: {elapsed:?}"
+        );
+
+        // 3. Immediately refusing primary + fast alternate -> alternate starts
+        //    immediately (does NOT wait for the 300ms fallback delay).
+        let started = Instant::now();
+        let dl = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+        let (addr, tag) = connect_tcp_with(&addrs, dl, FALLBACK_DELAY, move |a| async move {
+            if a == primary {
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "primary refused",
+                ))
+            } else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok("fast-fallback")
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(addr, fallback);
+        assert_eq!(tag, "fast-fallback");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "fallback waited for fallback_delay after fast primary refusal: {elapsed:?}"
+        );
+
+        // 4a. All failing (primary fails before fallback delay) -> returns
+        //     primary error.
+        let dl = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+        let err = connect_tcp_with(&addrs, dl, FALLBACK_DELAY, move |a| async move {
+            if a == primary {
+                Err::<(), _>(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "primary-boom",
+                ))
+            } else {
+                Err::<(), _>(io::Error::new(
+                    io::ErrorKind::HostUnreachable,
+                    "fallback-boom",
+                ))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("primary-boom"), "{err}");
+
+        // 4b. All failing in Phase 2 (fallback fails first at 300ms, primary
+        //     fails later at 380ms) -> still returns primary error.
+        let dl = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+        let err = connect_tcp_with(&addrs, dl, FALLBACK_DELAY, move |a| async move {
+            if a == primary {
+                tokio::time::sleep(Duration::from_millis(380)).await;
+                Err::<(), _>(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "slow-primary-boom",
+                ))
+            } else {
+                Err::<(), _>(io::Error::new(
+                    io::ErrorKind::HostUnreachable,
+                    "fast-fallback-boom",
+                ))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("slow-primary-boom"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn post_handles_duration_max_without_panicking() {
+        use std::net::Ipv4Addr;
+
+        use rk_authn::{CaBootstrapConfig, ClusterCa, SystemClock};
+
+        // Bound, non-listening socket reserves the ephemeral port while
+        // immediately rejecting TCP connects with ECONNREFUSED.
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        let refusing = sock.local_addr().unwrap();
+
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let client = WebhookClient::new(None, true);
+        let addrs = [refusing];
+        let ep = Endpoint {
+            addrs: &addrs,
+            port: 443,
+            server_name: "localhost",
+            path: "/hook",
+            ca_bundle: ca.cert_pem().as_bytes(),
+        };
+        let err = client
+            .post(&ep, b"{}".to_vec(), Duration::MAX)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CallError::Call(_)), "{err:?}");
+        assert!(err.to_string().contains("dial tcp"), "{err}");
+        drop(sock);
+    }
+
+    async fn spawn_host_recording_tls_server(
+        ca: &rk_authn::ClusterCa,
+        dns_name: &str,
+    ) -> (
+        SocketAddr,
+        Arc<core::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::net::Ipv4Addr;
+
+        use rk_authn::{LeafCertSpec, SystemClock};
+        use rustls_pki_types::PrivatePkcs8KeyDer;
+
+        let serving = ca
+            .sign_leaf(
+                &LeafCertSpec::server(
+                    "webhook",
+                    vec![dns_name.to_owned()],
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ),
+                &SystemClock,
+            )
+            .unwrap();
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(serving.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(serving.key_pkcs8_der.to_vec())),
+            )
+            .unwrap();
+        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let seen_hosts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let conns_srv = Arc::clone(&connections);
+        let hosts_srv = Arc::clone(&seen_hosts);
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                conns_srv.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let hosts = Arc::clone(&hosts_srv);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let svc = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let hosts = Arc::clone(&hosts);
+                            async move {
+                                let host = req
+                                    .headers()
+                                    .get(http::header::HOST)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                hosts.lock().unwrap().push(host);
+                                let _body = req.into_body().collect().await.unwrap();
+                                Ok::<_, core::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _done = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+        (server_addr, connections, seen_hosts)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_pooled_sender_recovers_via_redial_and_preserves_configured_host() {
+        use core::sync::atomic::Ordering;
+
+        use rk_authn::{CaBootstrapConfig, ClusterCa, SystemClock};
+
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let (server_addr, connections, seen_hosts) =
+            spawn_host_recording_tls_server(&ca, "hooks.webhooks.svc").await;
+
+        let ca_pem = ca.cert_pem().as_bytes();
+        let client = WebhookClient::new(None, true);
+
+        // Seed a pooled sender that reports `!is_closed()` when taken from the
+        // pool, then fails pre-send `ready().await` when its peer closes.
+        let (client_io, server_io) = tokio::io::duplex(64);
+        let (mut stale_sender, stale_conn) = hyper::client::conn::http1::Builder::new()
+            .handshake::<_, Full<Bytes>>(TokioIo::new(client_io))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _done = stale_conn.await;
+        });
+        // Put the sender into the busy state so `is_closed()` stays `false`
+        // while `ready().await` yields until the peer closes the connection.
+        let pending_req = stale_sender.send_request(
+            http::Request::post("/stale")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        );
+        let stale_key = PoolKey {
+            addr: server_addr,
+            server_name: "hooks.webhooks.svc".to_owned(),
+            bundle: bundle_digest(ca_pem),
+        };
+        client.put_idle(stale_key, stale_sender);
+        assert!(client.has_idle(server_addr, "hooks.webhooks.svc", ca_pem));
+
+        // Close the stale peer right after `post()` starts awaiting `ready()`.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(server_io);
+        });
+
+        // Endpoint targets configured Service port 443 even though dialed addr
+        // is the ephemeral local test port `server_addr.port()`.
+        let addrs = [server_addr];
+        let ep = Endpoint {
+            addrs: &addrs,
+            port: 443,
+            server_name: "hooks.webhooks.svc",
+            path: "/admit",
+            ca_bundle: ca_pem,
+        };
+        let resp = client
+            .post(&ep, b"{}".to_vec(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        drop(pending_req);
+        assert_eq!(resp, b"{\"ok\":true}");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        // Second call reuses the freshly pooled healthy connection.
+        let resp2 = client
+            .post(&ep, b"{}".to_vec(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(resp2, b"{\"ok\":true}");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        // Configured Host authority (port 443 -> bare service DNS name, NOT
+        // `hooks.webhooks.svc:<ephemeral_port>`) was sent on both requests.
+        let hosts = seen_hosts.lock().unwrap().clone();
+        assert_eq!(hosts, vec!["hooks.webhooks.svc", "hooks.webhooks.svc"]);
+
+        // Non-443 configured port is formatted into Host even on the same dialed
+        // socket address.
+        let ep_8443 = Endpoint {
+            addrs: &addrs,
+            port: 8443,
+            server_name: "hooks.webhooks.svc",
+            path: "/admit",
+            ca_bundle: ca_pem,
+        };
+        let resp3 = client
+            .post(&ep_8443, b"{}".to_vec(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(resp3, b"{\"ok\":true}");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            seen_hosts.lock().unwrap().last().map(String::as_str),
+            Some("hooks.webhooks.svc:8443")
+        );
     }
 }
