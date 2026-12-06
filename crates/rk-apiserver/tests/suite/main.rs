@@ -68,10 +68,9 @@
 //! * [`crd_r6`] — regression tests for the `rk-crd` R5 review findings
 //!   (`$ref`s into pruned `/status` paths, unbounded `$ref` chains,
 //!   `namespaces/{name}/<plural>` templates, literal `$ref` data).
-//! * [`node_proxy`] — `pods/{log,exec,attach,portforward,proxy}`,
-//!   `services/proxy`, `nodes/proxy` through a real mTLS
-//!   `rk-kubelet-streaming` kubelet (WebSocket v5 + SPDY/3.1 tunnels,
-//!   kubelet certificate verification, exact subresource RBAC).
+//! * `tests/node_proxy.rs` (separate binary to keep `rustc` RSS bounded) —
+//!   `pods/{log,exec,attach,portforward,proxy}`, `services/proxy`,
+//!   `nodes/proxy` through a real mTLS `rk-kubelet-streaming` kubelet.
 //! * [`aggregation`] — `apiregistration.k8s.io/v1` `APIService`s and the
 //!   aggregation layer in front of real mTLS mock extension servers
 //!   (`sample-apiserver` + KEDA external metrics): front-proxy identity,
@@ -113,7 +112,6 @@ mod csr_signer;
 mod discovery_openapi;
 mod http;
 mod loopback;
-mod node_proxy;
 mod r3;
 mod r4;
 mod r5;

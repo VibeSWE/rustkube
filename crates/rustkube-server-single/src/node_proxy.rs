@@ -52,12 +52,17 @@ use rk_apiserver::{
 };
 use rk_client_api::Identity;
 use rk_kubelet::KubeletPodLookup;
+use rk_kubelet::status::CONTAINER_ID_PREFIX;
 use rk_kubelet_streaming::auth::{
     AuthzAttrs, Credentials as KubeletCredentials, KubeletAuthenticator, KubeletAuthorizer,
     is_unauthenticated_identity,
 };
 use rk_kubelet_streaming::backend::BoxFuture;
 use rk_kubelet_streaming::server::TlsMaterial;
+use rk_kubelet_streaming::stats::{
+    CgroupV2StatsSource, ContainerCgroupEntry, PodCgroupEntry, ResourceSnapshot,
+    ResourceStatsSource,
+};
 use rk_kubelet_streaming::{KubeletServer, StreamingBackend};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::TcpListener;
@@ -233,10 +238,16 @@ impl KubeletEndpointSetup {
         };
         let authn: Arc<dyn KubeletAuthenticator> = Arc::new(ClusterKubeletAuthn(self.authn));
         let authz: Arc<dyn KubeletAuthorizer> = Arc::new(NodeSubresourceAuthz(self.authz));
+        let stats: Arc<dyn ResourceStatsSource> = Arc::new(LiveCgroupStatsSource::new(
+            PathBuf::from("/sys/fs/cgroup"),
+            config.rt_pod_cgroup_parent.clone(),
+            pods.clone(),
+        ));
         let backend: Arc<dyn StreamingBackend> =
             Arc::new(NodeStreamingBackend::with_pods(runtime, pods, log_root));
         let handle = KubeletServer::new(&config.node_name, self.tls, authn, authz, backend)
             .map_err(|e| err_kubelet(format!("kubelet endpoint TLS: {e}")))?
+            .with_stats(stats)
             // The Node does not declare `ExtendWebSocketsToKubelet`: the API
             // server speaks SPDY/3.1 to this endpoint and terminates WebSocket
             // clients itself, exactly like upstream's default.
@@ -326,5 +337,150 @@ impl KubeletAuthorizer for NodeSubresourceAuthz {
             name: attrs.node_name,
             path: "",
         }) == Decision::Allow
+    }
+}
+
+/// Live cgroup v2 [`ResourceStatsSource`] backing `/metrics/resource` on the
+/// shipped kubelet listener: delegates node CPU + memory working set and
+/// running pod/container cgroup v2 metrics (`<rt_pod_cgroup_parent>/pod-<uid>/ctr-<cid>`)
+/// to [`CgroupV2StatsSource`].
+struct LiveCgroupStatsSource {
+    cgroup_root: PathBuf,
+    pod_cgroup_parent: Option<PathBuf>,
+    pods: KubeletPodLookup,
+    inner: CgroupV2StatsSource,
+}
+
+impl LiveCgroupStatsSource {
+    fn new(
+        cgroup_root: PathBuf,
+        pod_cgroup_parent: Option<PathBuf>,
+        pods: KubeletPodLookup,
+    ) -> Self {
+        let inner = CgroupV2StatsSource::new(&cgroup_root);
+        Self {
+            cgroup_root,
+            pod_cgroup_parent,
+            pods,
+            inner,
+        }
+    }
+}
+
+impl ResourceStatsSource for LiveCgroupStatsSource {
+    fn snapshot(&self) -> ResourceSnapshot {
+        let mut entries = Vec::new();
+        if let Some(parent) = &self.pod_cgroup_parent {
+            if let Ok(rel_parent) = parent.strip_prefix(&self.cgroup_root) {
+                for (pod, status) in self.pods.list_pods_and_statuses() {
+                    let uid = pod.metadata.uid.as_str();
+                    if uid.is_empty() {
+                        continue;
+                    }
+                    let pod_rel = rel_parent.join(format!("pod-{uid}"));
+                    let pod_abs = self.cgroup_root.join(&pod_rel);
+                    if !pod_abs.is_dir() {
+                        continue;
+                    }
+                    let mut containers = Vec::new();
+                    for cs in status
+                        .container_statuses
+                        .iter()
+                        .chain(status.init_container_statuses.iter())
+                        .chain(status.ephemeral_container_statuses.iter())
+                    {
+                        if cs.container_id.is_empty() {
+                            continue;
+                        }
+                        let raw_cid = cs
+                            .container_id
+                            .strip_prefix(CONTAINER_ID_PREFIX)
+                            .unwrap_or(cs.container_id.as_str());
+                        let ctr_rel = pod_rel.join(format!("ctr-{raw_cid}"));
+                        let chosen = if self.cgroup_root.join(&ctr_rel).is_dir() {
+                            ctr_rel
+                        } else {
+                            let legacy = pod_rel.join(raw_cid);
+                            if self.cgroup_root.join(&legacy).is_dir() {
+                                legacy
+                            } else {
+                                continue;
+                            }
+                        };
+                        containers.push(ContainerCgroupEntry {
+                            name: cs.name.clone(),
+                            cgroup_rel_path: chosen,
+                            start_time_seconds: None,
+                        });
+                    }
+                    entries.push(PodCgroupEntry {
+                        namespace: pod.metadata.namespace.clone(),
+                        name: pod.metadata.name.clone(),
+                        cgroup_rel_path: Some(pod_rel),
+                        containers,
+                    });
+                }
+            }
+        }
+        self.inner.set_pods(entries);
+        self.inner.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_core::core_v1 as v1;
+    use rk_api_meta::ObjectMeta;
+
+    #[test]
+    fn live_cgroup_stats_source_reads_real_cgroup_v2_pod_and_node_metrics() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("rk-managed-1");
+        let pod_dir = parent.join("pod-uid-metrics");
+        let ctr_dir = pod_dir.join("ctr-cid-1");
+        std::fs::create_dir_all(&ctr_dir).unwrap();
+        std::fs::write(root.path().join("cpu.stat"), "usage_usec 2500000\n").unwrap();
+        std::fs::write(root.path().join("memory.current"), "4096000\n").unwrap();
+        std::fs::write(root.path().join("memory.stat"), "inactive_file 1024000\n").unwrap();
+        std::fs::write(pod_dir.join("cpu.stat"), "usage_usec 1500000\n").unwrap();
+        std::fs::write(pod_dir.join("memory.current"), "2048000\n").unwrap();
+        std::fs::write(pod_dir.join("memory.stat"), "inactive_file 512000\n").unwrap();
+        std::fs::write(ctr_dir.join("cpu.stat"), "usage_usec 1200000\n").unwrap();
+        std::fs::write(ctr_dir.join("memory.current"), "1024000\n").unwrap();
+        std::fs::write(ctr_dir.join("memory.stat"), "inactive_file 256000\n").unwrap();
+
+        let status = v1::PodStatus {
+            container_statuses: vec![v1::ContainerStatus {
+                name: "app".to_owned(),
+                container_id: format!("{CONTAINER_ID_PREFIX}cid-1"),
+                state: v1::ContainerState {
+                    running: Some(Box::new(v1::ContainerStateRunning::default())),
+                    ..v1::ContainerState::default()
+                },
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        };
+        let pod = v1::Pod {
+            metadata: ObjectMeta {
+                namespace: "default".to_owned(),
+                name: "web".to_owned(),
+                uid: "uid-metrics".to_owned(),
+                ..ObjectMeta::default()
+            },
+            status,
+            ..v1::Pod::default()
+        };
+        let pods = KubeletPodLookup::from_pods(vec![pod]);
+        let src = LiveCgroupStatsSource::new(root.path().to_path_buf(), Some(parent), pods);
+        let snap = src.snapshot();
+        assert!(!snap.scrape_error);
+        assert_eq!(snap.node_memory_working_set_bytes, Some(3_072_000));
+        assert_eq!(snap.pods.len(), 1);
+        assert_eq!(snap.pods[0].memory_working_set_bytes, Some(1_536_000));
+        assert_eq!(snap.containers.len(), 1);
+        assert_eq!(snap.containers[0].container, "app");
+        assert_eq!(snap.containers[0].memory_working_set_bytes, Some(768_000));
     }
 }

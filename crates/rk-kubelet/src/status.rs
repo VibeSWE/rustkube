@@ -782,6 +782,31 @@ impl KubeletPodLookup {
             .unwrap_or_else(|| pod.0.status.clone());
         Some((pod, status))
     }
+
+    /// Lists every pod currently known to the kubelet along with its latest cached
+    /// `PodStatus` (falling back to `pod.status` when not yet cached).
+    #[must_use]
+    pub fn list_pods_and_statuses(&self) -> Vec<(Arc<PodObj>, v1::PodStatus)> {
+        let pods: Vec<Arc<PodObj>> = match &self.source {
+            PodLookupSource::Informer(lister) => lister.snapshot().list_all(),
+            PodLookupSource::Static(map) => map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect(),
+        };
+        let obs = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        pods.into_iter()
+            .map(|pod| {
+                let status = obs
+                    .get(&pod.metadata.uid)
+                    .cloned()
+                    .unwrap_or_else(|| pod.0.status.clone());
+                (pod, status)
+            })
+            .collect()
+    }
 }
 
 /// `pods/status` writer.

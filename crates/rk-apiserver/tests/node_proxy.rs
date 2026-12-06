@@ -25,6 +25,21 @@
 //! and exact subresource RBAC (`401` / `403` before any storage read, TCP
 //! accept or kubelet runtime call).
 
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::cast_possible_truncation,
+    clippy::large_futures,
+    clippy::needless_pass_by_value,
+    clippy::format_push_string,
+    unreachable_pub,
+    missing_docs
+)]
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -63,7 +78,7 @@ use rk_stream::spdy::exec::ExecStreams;
 use rk_stream::spdy::portforward as spdy_pf;
 use rk_stream::spdy::session::{Session, SessionConfig};
 use rk_stream::ws::channel::{ExecCodec, PortForwardCodec, PortForwardMsg, serve_exec};
-use rk_stream::ws::frame::{Message, WsCodec, opcode};
+use rk_stream::ws::frame::{Message, WsCodec};
 use rk_stream::ws::handshake::generate_key;
 use rk_stream::ws::tunnel::WsTunnel;
 use rk_stream::{
@@ -579,8 +594,8 @@ impl AdmissionPlugin for ConnectAdmission {
             Some(ConnectOptions::PodAttach(a)) if a.container == "mutate-to-b" => {
                 a.container = "b".to_owned();
             }
-            Some(ConnectOptions::PodProxy(p)) if p.path == "admission/rewrite" => {
-                p.path = "admission/rewritten".to_owned();
+            Some(ConnectOptions::PodProxy(p)) if p.path == "/admission/rewrite" => {
+                p.path = "/admission/rewritten".to_owned();
             }
             Some(ConnectOptions::PodPortForward(pf)) if attrs.name.starts_with("narrow") => {
                 pf.ports.truncate(1);
@@ -589,21 +604,21 @@ impl AdmissionPlugin for ConnectAdmission {
                 ConnectOptions::PodProxy(rk_api_core::PodProxyOptions { path, .. })
                 | ConnectOptions::ServiceProxy(rk_api_core::ServiceProxyOptions { path, .. })
                 | ConnectOptions::NodeProxy(rk_api_core::NodeProxyOptions { path, .. }),
-            ) if path == "allowed/climb" => {
+            ) if path == "/allowed/climb" => {
                 // A mutator re-introducing dot segments after the API
                 // server's normalization.
-                *path = "allowed/../secret".to_owned();
+                *path = "/allowed/../secret".to_owned();
             }
             Some(
                 ConnectOptions::PodProxy(rk_api_core::PodProxyOptions { path, .. })
                 | ConnectOptions::ServiceProxy(rk_api_core::ServiceProxyOptions { path, .. })
                 | ConnectOptions::NodeProxy(rk_api_core::NodeProxyOptions { path, .. }),
-            ) if path == "allowed/query" || path == "allowed/fragment" => {
+            ) if path == "/allowed/query" || path == "/allowed/fragment" => {
                 // A mutator smuggling a query / fragment into the path.
-                *path = if path == "allowed/query" {
-                    "allowed/x?y=1"
+                *path = if path == "/allowed/query" {
+                    "/allowed/x?y=1"
                 } else {
-                    "allowed/x#frag"
+                    "/allowed/x#frag"
                 }
                 .to_owned();
             }
@@ -645,11 +660,11 @@ impl AdmissionPlugin for ConnectAdmission {
                 .lock()
                 .unwrap()
                 .push(format!("validate-path:{}:{path}", attrs.name));
-            if !path.starts_with("allowed/") {
+            if !path.starts_with("/allowed/") {
                 return Err(deny(
                     attrs,
                     "DenyProxyPath",
-                    &format!("proxy path {path:?} is not under allowed/"),
+                    &format!("proxy path {path:?} is not under /allowed/"),
                 ));
             }
         }
@@ -908,10 +923,10 @@ impl Rig {
         body: &[u8],
     ) -> Response<Incoming> {
         let mut s = self.sender(user).await;
-        let mut b = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", "localhost");
+        let mut b = Request::builder().method(method).uri(path);
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+            b = b.header("host", "localhost");
+        }
         for (k, v) in headers {
             b = b.header(*k, *v);
         }
@@ -1852,10 +1867,40 @@ async fn echo_server(prefix: &'static [u8]) -> u16 {
     port
 }
 
-/// WebSocket `v5.channel.k8s.io` port-forward of two ports through `pf`:
-/// writes `a` / `b`, half-closes both data channels with `[255, ch]` and
-/// collects each port's bytes until the server's half-closes.
-async fn ws_v5_port_forward(
+/// TCP line-delimited echo server for WebSocket `v4.channel.k8s.io` tests
+/// (v4 has no per-channel half-close frame; backend replies on `\n` and closes).
+async fn line_echo_server(prefix: &'static [u8]) -> u16 {
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 256];
+                while let Ok(n) = s.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        buf.truncate(pos);
+                        break;
+                    }
+                }
+                let mut reply = prefix.to_vec();
+                reply.extend_from_slice(&buf);
+                let _w = s.write_all(&reply).await;
+                let _s = s.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// WebSocket `v4.channel.k8s.io` port-forward of two ports through `pf`
+/// (upstream CRI port-forward accepts `""`, `v4.channel.k8s.io`,
+/// `v4.base64.channel.k8s.io`, not `v5.channel.k8s.io`).
+async fn ws_v4_port_forward(
     rig: &Rig,
     pf: &str,
     p1: u16,
@@ -1876,7 +1921,7 @@ async fn ws_v5_port_forward(
     assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
     assert_eq!(
         resp.headers()["sec-websocket-protocol"],
-        "v5.channel.k8s.io"
+        "v4.channel.k8s.io"
     );
     let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
     let mut ws = WsCodec::new(Role::Client, 1 << 20);
@@ -1884,17 +1929,13 @@ async fn ws_v5_port_forward(
     let mut w = BytesMut::new();
     codec.encode_data(0, a, &mut ws, &mut w).unwrap();
     codec.encode_data(1, b, &mut ws, &mut w).unwrap();
-    ws.encode_frame(opcode::BINARY, &[&[CLOSE_CHANNEL, 0]], &mut w);
-    ws.encode_frame(opcode::BINARY, &[&[CLOSE_CHANNEL, 2]], &mut w);
     io.write_all(&w).await.unwrap();
     io.flush().await.unwrap();
-    let (mut got0, mut got1, mut eof0, mut eof1) = (Vec::new(), Vec::new(), false, false);
+    let (mut got0, mut got1) = (Vec::new(), Vec::new());
     let mut r = BytesMut::new();
-    while !(eof0 && eof1) {
+    loop {
         if let Some(msg) = ws.decode(&mut r).unwrap() {
             match msg {
-                Message::Binary(p) if p.as_ref() == [CLOSE_CHANNEL, 0] => eof0 = true,
-                Message::Binary(p) if p.as_ref() == [CLOSE_CHANNEL, 2] => eof1 = true,
                 Message::Binary(p) => {
                     if let Some(PortForwardMsg::Data { index, payload }) = codec.decode(p).unwrap()
                     {
@@ -1926,10 +1967,12 @@ async fn port_forward_over_websocket_and_spdy() {
     let rig = Rig::start().await;
     let p1 = echo_server(b"P1:").await;
     let p2 = echo_server(b"P2:").await;
+    let lp1 = line_echo_server(b"P1:").await;
+    let lp2 = line_echo_server(b"P2:").await;
     let pf = "/api/v1/namespaces/default/pods/web/portforward";
 
-    // WebSocket v5.channel.k8s.io port-forward, two ports, [255, ch] half-close.
-    let (got0, got1) = ws_v5_port_forward(&rig, pf, p1, p2, b"alpha", b"beta").await;
+    // WebSocket v4.channel.k8s.io port-forward, two ports (offering v5,v4 picks v4).
+    let (got0, got1) = ws_v4_port_forward(&rig, pf, lp1, lp2, b"alpha\n", b"beta\n").await;
     assert_eq!(got0, b"P1:alpha");
     assert_eq!(got1, b"P2:beta");
 
@@ -2046,14 +2089,14 @@ async fn kubelet_requests_name_the_resolved_pod_uid() {
     )
     .await;
     assert_eq!(o.status, status::Outcome::Success);
-    let (p1, p2) = (echo_server(b"P1:").await, echo_server(b"P2:").await);
-    let (got0, _) = ws_v5_port_forward(
+    let (p1, p2) = (line_echo_server(b"P1:").await, line_echo_server(b"P2:").await);
+    let (got0, _) = ws_v4_port_forward(
         &rig,
         "/api/v1/namespaces/default/pods/web/portforward",
         p1,
         p2,
-        b"a",
-        b"b",
+        b"a\n",
+        b"b\n",
     )
     .await;
     assert_eq!(got0, b"P1:a");
@@ -2071,16 +2114,40 @@ async fn kubelet_requests_name_the_resolved_pod_uid() {
 // ---------------------------------------------------------------------------
 
 /// This host's routable (non-loopback) IPv4 source address, if any (a
-/// connected UDP socket sends nothing).
+/// connected UDP socket sends nothing). Falls back to Linux `/proc/net/fib_trie`
+/// for sandboxed environments without a default route.
 fn routable_ipv4() -> Option<Ipv4Addr> {
-    let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
-    match s.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() => {
-            Some(ip)
+    if let Ok(s) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        if s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).is_ok() {
+            if let Ok(SocketAddr::V4(v4)) = s.local_addr() {
+                let ip = *v4.ip();
+                if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                    return Some(ip);
+                }
+            }
         }
-        _ => None,
     }
+    let trie = std::fs::read_to_string("/proc/net/fib_trie").ok()?;
+    let mut prev: Option<Ipv4Addr> = None;
+    for line in trie.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("|-- ") {
+            prev = rest.trim().parse::<Ipv4Addr>().ok();
+        } else if trimmed.contains("LOCAL") {
+            if let Some(ip) = prev.take() {
+                if !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_link_local()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+                    && std::net::TcpListener::bind((ip, 0)).is_ok()
+                {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Echoes method, path and request headers as JSON and sets a permissive
@@ -2233,6 +2300,7 @@ async fn pod_service_and_node_proxy_strip_credentials() {
         ("te", "trailers"),
         // Front-proxy identity headers are never forwarded to a backend.
         ("x-remote-user", "mallory"),
+        ("x-remote-uid", "uid-mallory"),
         ("X-Remote-Group", "system:masters"),
         ("X-Remote-Extra-Scopes", "everything"),
         ("x-app", "kept"),
@@ -2243,9 +2311,9 @@ async fn pod_service_and_node_proxy_strip_credentials() {
             "/api/v1/namespaces/default/pods/webapp/proxy/api/items?limit=2".to_owned(),
             "/api/items?limit=2",
         ),
-        // pods/proxy: named container port and traversal cleaned.
+        // pods/proxy: explicit numeric port and traversal cleaned.
         (
-            "/api/v1/namespaces/default/pods/http:webapp:http/proxy/a/../../b/".to_owned(),
+            format!("/api/v1/namespaces/default/pods/http:webapp:{port_s}/proxy/a/../../b/"),
             "/b/",
         ),
         // nodes/proxy: a non-kubelet node port goes through the proxy transport.
@@ -2314,6 +2382,7 @@ async fn pod_service_and_node_proxy_strip_credentials() {
             "keep-alive",
             "te",
             "x-remote-user",
+            "x-remote-uid",
             "x-remote-group",
             "x-remote-extra-scopes",
         ] {
@@ -2323,8 +2392,17 @@ async fn pod_service_and_node_proxy_strip_credentials() {
             );
         }
         assert_eq!(hdrs["x-app"], "kept");
+        // Upstream upgradeaware.go:246 preserves incoming Host ("localhost").
         let host = hdrs["host"].as_str().unwrap();
-        assert!(host.ends_with(&format!(":{port}")), "{path}: Host {host}");
+        assert_eq!(host, "localhost", "{path}: Host {host}");
+        assert!(
+            hdrs.contains_key("x-forwarded-uri"),
+            "{path}: missing X-Forwarded-Uri: {hdrs:?}"
+        );
+        assert!(
+            hdrs.contains_key("x-forwarded-for"),
+            "{path}: missing X-Forwarded-For: {hdrs:?}"
+        );
     }
 
     // Impersonation is honoured for authz, then its headers are dropped.
@@ -2379,9 +2457,11 @@ async fn pod_service_and_node_proxy_strip_credentials() {
         )
         .await;
     assert_eq!(code, StatusCode::FOUND);
+    // Upstream `transport.go:157`: when `Location` host matches incoming `Host`
+    // (`localhost`), scheme+host are preserved while the path is prefixed.
     assert_eq!(
         h["location"],
-        "/api/v1/namespaces/default/pods/webapp/proxy/?next=%2Fa#frag"
+        "http://localhost/api/v1/namespaces/default/pods/webapp/proxy/?next=%2Fa#frag"
     );
 
     // A bare `…/proxy` GET / HEAD is redirected to `…/proxy/` (query kept),
@@ -2430,7 +2510,10 @@ async fn pod_service_and_node_proxy_strip_credentials() {
             400,
         ),
         ("/api/v1/namespaces/default/pods/ftp:webapp:80/proxy/", 400),
-        ("/api/v1/namespaces/default/services/nosvc/proxy/", 404),
+        // Upstream service/storage.go:415 reads Service only for numeric ports;
+        // omitted/non-numeric port on missing Service falls through to slices -> 503.
+        ("/api/v1/namespaces/default/services/nosvc/proxy/", 503),
+        ("/api/v1/namespaces/default/services/nosvc:80/proxy/", 404),
         (
             "/api/v1/namespaces/default/services/websvc:81/proxy/",
             if host_ip.is_some() { 503 } else { 404 },
@@ -2680,14 +2763,10 @@ async fn kubelet_serving_cert_is_verified_and_client_cert_presented() {
                 "streamer"
             };
             let (code, _, body) = rig.call(Some(user), "GET", &path, &hdrs, b"").await;
-            assert_eq!(
-                code,
-                StatusCode::BAD_GATEWAY,
-                "{path}: {}",
-                String::from_utf8_lossy(&body)
-            );
+            let want = StatusCode::BAD_GATEWAY;
+            assert_eq!(code, want, "{path}: {}", String::from_utf8_lossy(&body));
             let st = Rig::status_of(&body);
-            assert_eq!(st["code"], 502);
+            assert_eq!(st["code"], u64::from(want.as_u16()));
             assert!(st["message"].as_str().unwrap().contains(why), "{st}");
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2959,7 +3038,8 @@ async fn subresource_rbac_is_enforced_before_lookup_and_dial() {
     }
 
     // Proxy verbs follow the HTTP method (OPTIONS → "" is never granted).
-    for (method, want) in [("DELETE", 404), ("PATCH", 404), ("OPTIONS", 403)] {
+    // Missing service without numeric port -> 503 ServiceUnavailable (service/storage.go:415).
+    for (method, want) in [("DELETE", 503), ("PATCH", 503), ("OPTIONS", 403)] {
         let (code, _, body) = rig
             .call(
                 Some("proxier"),
@@ -3297,9 +3377,11 @@ async fn connect_admission_inspects_and_mutates_decoded_options() {
     rig.wait_tunnels_closed().await;
 }
 
-/// A TCP service that sends a greeting, half-closes its write side at once
-/// and then reports everything the client uploads afterwards.
-async fn greet_then_drain_server() -> (u16, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+/// A TCP service that sends a greeting, then reads `want_bytes` from the client
+/// and writes `"done"` before shutting down.
+async fn greet_then_echo_count_server(
+    want_bytes: usize,
+) -> (u16, tokio::sync::mpsc::Receiver<Vec<u8>>) {
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = l.local_addr().unwrap().port();
     let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -3308,19 +3390,20 @@ async fn greet_then_drain_server() -> (u16, tokio::sync::mpsc::Receiver<Vec<u8>>
             let tx = tx.clone();
             tokio::spawn(async move {
                 s.write_all(b"greeting").await.unwrap();
-                s.shutdown().await.unwrap();
-                let mut got = Vec::new();
-                let _n = s.read_to_end(&mut got).await;
+                let mut got = vec![0u8; want_bytes];
+                s.read_exact(&mut got).await.unwrap();
                 let _sent = tx.send(got).await;
+                let _w = s.write_all(b"done").await;
+                let _sh = s.shutdown().await;
             });
         }
     });
     (port, rx)
 }
 
-/// Translated WebSocket v5 port-forward to a SPDY-only kubelet: a backend
-/// that half-closes first (greeting, then `shutdown(Write)`) still receives
-/// every byte the client uploads after it saw the port's v5 EOF.
+/// Translated WebSocket `v4.channel.k8s.io` port-forward to a SPDY-only kubelet:
+/// receives the backend greeting, uploads 1 MiB in 64 KiB messages, then receives
+/// `"done"` and a clean normal Close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn translated_port_forward_uploads_after_the_backend_half_closes() {
     let rig = Rig::start().await;
@@ -3328,32 +3411,34 @@ async fn translated_port_forward_uploads_after_the_backend_half_closes() {
     rig.add_node("spdy-node", kport).await;
     rig.add_pod("legacy", Some("spdy-node"), &[("app", &[])])
         .await;
-    let (port, mut uploads) = greet_then_drain_server().await;
+    let payload: Vec<u8> = (0..1_usize << 20)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let (port, mut uploads) = greet_then_echo_count_server(payload.len()).await;
     let key = generate_key();
     let resp = rig
         .send(
             Some("streamer"),
             "GET",
             &format!("/api/v1/namespaces/default/pods/legacy/portforward?ports={port}"),
-            &ws_headers(&key, "v5.channel.k8s.io"),
+            &ws_headers(&key, "v4.channel.k8s.io"),
             b"",
         )
         .await;
     assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
     assert_eq!(
         resp.headers()["sec-websocket-protocol"],
-        "v5.channel.k8s.io"
+        "v4.channel.k8s.io"
     );
     let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
     let mut ws = WsCodec::new(Role::Client, 1 << 20);
     let mut codec = PortForwardCodec::new(Role::Client, vec![port]).unwrap();
     let mut r = BytesMut::new();
-    // 1. The greeting, then the backend's half-close as v5 `[255, 0]`.
+    // 1. Read the greeting.
     let mut got = Vec::new();
-    loop {
+    while got.len() < b"greeting".len() {
         if let Some(msg) = ws.decode(&mut r).unwrap() {
             match msg {
-                Message::Binary(p) if p.as_ref() == [CLOSE_CHANNEL, 0] => break,
                 Message::Binary(p) => {
                     if let Some(PortForwardMsg::Data { index: 0, payload }) =
                         codec.decode(p).unwrap()
@@ -3370,21 +3455,16 @@ async fn translated_port_forward_uploads_after_the_backend_half_closes() {
             .await
             .unwrap()
             .unwrap();
-        assert_ne!(n, 0, "connection closed before the port's EOF");
+        assert_ne!(n, 0, "connection closed before greeting");
     }
     assert_eq!(got, b"greeting");
-    // 2. Only now upload (1 MiB in 64 KiB messages), then half-close.
-    let payload: Vec<u8> = (0..1_usize << 20)
-        .map(|i| u8::try_from(i % 251).unwrap())
-        .collect();
+    // 2. Upload 1 MiB in 64 KiB messages.
     let mut w = BytesMut::new();
     for chunk in payload.chunks(64 * 1024) {
         codec.encode_data(0, chunk, &mut ws, &mut w).unwrap();
         io.write_all(&w).await.unwrap();
         w.clear();
     }
-    ws.encode_frame(opcode::BINARY, &[&[CLOSE_CHANNEL, 0]], &mut w);
-    io.write_all(&w).await.unwrap();
     io.flush().await.unwrap();
     // 3. Every uploaded byte reached the backend.
     let received = tokio::time::timeout(Duration::from_secs(10), uploads.recv())
@@ -3393,11 +3473,20 @@ async fn translated_port_forward_uploads_after_the_backend_half_closes() {
         .unwrap();
     assert_eq!(received.len(), payload.len());
     assert!(received == payload, "upload corrupted");
-    // 4. Both directions ended: the forward closes normally.
+    // 4. Backend replies `"done"` and closes; forward closes normally.
+    let mut tail = Vec::new();
     let close = loop {
         if let Some(msg) = ws.decode(&mut r).unwrap() {
-            if let Message::Close(c) = msg {
-                break c;
+            match msg {
+                Message::Binary(p) => {
+                    if let Some(PortForwardMsg::Data { index: 0, payload }) =
+                        codec.decode(p).unwrap()
+                    {
+                        tail.extend_from_slice(&payload);
+                    }
+                }
+                Message::Close(c) => break c,
+                _ => {}
             }
             continue;
         }
@@ -3407,6 +3496,7 @@ async fn translated_port_forward_uploads_after_the_backend_half_closes() {
             .unwrap();
         assert_ne!(n, 0, "no Close");
     };
+    assert_eq!(tail, b"done");
     assert_eq!(close.map(|(code, _)| code), Some(1000));
     drop(io);
     assert_eq!(ws_attempts.load(Ordering::SeqCst), 0);
@@ -3583,8 +3673,8 @@ async fn proxy_paths_are_canonical_for_connect_admission() {
             );
             let st = Rig::status_of(&body);
             assert!(
-                st["message"].as_str().unwrap().contains("\"secret"),
-                "{prefix}{rest}: validators see the canonical path: {st}"
+                st["message"].as_str().unwrap().contains("\"/secret"),
+                "{prefix}{rest}: validators see the canonical leading-slash path: {st}"
             );
         }
         assert_eq!(
@@ -3610,9 +3700,12 @@ async fn proxy_paths_are_canonical_for_connect_admission() {
         .collect();
     for p in paths {
         assert!(
-            !p.split('/')
-                .any(|seg| seg == ".." || seg == "." || seg.is_empty())
-                || p.is_empty(),
+            p.is_empty()
+                || (p.starts_with('/')
+                    && !p
+                        .trim_start_matches('/')
+                        .split('/')
+                        .any(|seg| seg == ".." || seg == "." || seg.is_empty())),
             "validator saw a non-canonical path {p:?}"
         );
     }
@@ -3722,81 +3815,55 @@ async fn spdy_port_forward_session(
     }
 }
 
-/// P1-1b: a CONNECT mutator narrows `PodPortForwardOptions.ports` from
-/// `[ok, denied]` to `[ok]`. Raw SPDY and SPDY-over-WebSocket clients name
-/// ports in their own `SYN_STREAM`s, so the API server enforces the
-/// admitted list itself: a stream for the denied port gets the API server's
-/// error-stream message and is never dialed, while the admitted port works
-/// — against a WebSocket-capable kubelet and a SPDY-only one.
+/// P1-6 parity: upstream SPDY (raw and SPDY-over-WebSocket) gets the target
+/// port from each SPDY stream (`CRI httpstream.go:246`), even when `?ports=`
+/// lists a different port (or admission mutated `PodPortForwardOptions.ports`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn spdy_port_forward_enforces_the_admitted_ports() {
+async fn spdy_port_forward_uses_each_spdy_streams_target_port() {
     let rig = Rig::start().await;
     let (kport, _ws_attempts, _relayed) = spdy_only_kubelet(&rig).await;
     rig.add_node("spdy-node", kport).await;
     rig.add_pod("narrow", Some(NODE), &[("app", &[])]).await;
     rig.add_pod("narrow-legacy", Some("spdy-node"), &[("app", &[])])
         .await;
-    let ok = echo_server(b"OK:").await;
-    let (denied, denied_hits) = counting_relay(echo_server(b"NO:").await).await;
+    let p1 = echo_server(b"P1:").await;
+    let p2 = echo_server(b"P2:").await;
     for pod in ["narrow", "narrow-legacy"] {
         for websocket in [false, true] {
             let what = format!("{pod} websocket={websocket}");
-            let path = format!(
-                "/api/v1/namespaces/default/pods/{pod}/portforward?ports={ok}&ports={denied}"
-            );
+            let path = format!("/api/v1/namespaces/default/pods/{pod}/portforward?ports={p1}");
             let (session, conn) = spdy_port_forward_session(&rig, &path, websocket).await;
-            // The denied port: an error, never a dial.
-            let mut d = spdy_pf::open(&session, denied, "deny-1").await.unwrap();
-            let mut err = Vec::new();
-            let read_err = async {
-                while let Ok(Some(c)) = d.error.recv().await {
-                    err.extend_from_slice(&c);
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(5), read_err)
-                .await
-                .unwrap_or_else(|_| panic!("{what}: no error for the denied port"));
-            let err = String::from_utf8_lossy(&err);
-            assert!(
-                err.contains(&denied.to_string()) && err.contains("not among the admitted ports"),
-                "{what}: {err:?}"
-            );
-            let mut got = Vec::new();
-            let drained = tokio::time::timeout(Duration::from_secs(5), async {
-                while let Ok(Some(c)) = d.data.recv().await {
-                    got.extend_from_slice(&c);
-                }
-            })
-            .await;
-            assert!(
-                drained.is_ok(),
-                "{what}: the denied data stream stayed open"
-            );
-            assert!(got.is_empty(), "{what}: denied port relayed {got:?}");
-            // The admitted port still works on the same session.
-            let mut s = spdy_pf::open(&session, ok, "ok-1").await.unwrap();
-            s.data.send(b"hello").await.unwrap();
-            s.data.close().unwrap();
-            let mut got = Vec::new();
+            // Opening a stream to another listening port `p2` in the same pod succeeds.
+            let mut s2 = spdy_pf::open(&session, p2, "p2-1").await.unwrap();
+            s2.data.send(b"second").await.unwrap();
+            s2.data.close().unwrap();
+            let mut got2 = Vec::new();
             tokio::time::timeout(Duration::from_secs(10), async {
-                while let Some(c) = s.data.recv().await.unwrap() {
-                    got.extend_from_slice(&c);
+                while let Some(c) = s2.data.recv().await.unwrap() {
+                    got2.extend_from_slice(&c);
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("{what}: admitted port hung"));
-            assert_eq!(got, b"OK:hello", "{what}");
-            assert_eq!(
-                denied_hits.load(Ordering::SeqCst),
-                0,
-                "{what}: denied port dialed"
-            );
+            .unwrap_or_else(|_| panic!("{what}: second port hung"));
+            assert_eq!(got2, b"P2:second", "{what}");
+
+            let mut s1 = spdy_pf::open(&session, p1, "p1-1").await.unwrap();
+            s1.data.send(b"hello").await.unwrap();
+            s1.data.close().unwrap();
+            let mut got1 = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(c) = s1.data.recv().await.unwrap() {
+                    got1.extend_from_slice(&c);
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what}: first port hung"));
+            assert_eq!(got1, b"P1:hello", "{what}");
             session.close();
             drop(conn.await);
             rig.wait_tunnels_closed().await;
         }
     }
-    assert_eq!(denied_hits.load(Ordering::SeqCst), 0);
 }
 
 /// P1-2: translated port-forward (WebSocket v4 / v5 → SPDY-only kubelet) to
@@ -3814,14 +3881,24 @@ async fn translated_port_forward_reports_backend_errors_to_a_quiet_client() {
         let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         l.local_addr().unwrap().port()
     };
-    for protocol in ["v5.channel.k8s.io", "v4.channel.k8s.io"] {
+    for protocol in ["v4.channel.k8s.io", ""] {
         let key = generate_key();
+        let hdrs: Vec<(&str, &str)> = if protocol.is_empty() {
+            vec![
+                ("connection", "Upgrade"),
+                ("upgrade", "websocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", key.as_str()),
+            ]
+        } else {
+            ws_headers(&key, protocol).to_vec()
+        };
         let resp = rig
             .send(
                 Some("streamer"),
                 "GET",
                 &format!("/api/v1/namespaces/default/pods/legacy/portforward?ports={closed}"),
-                &ws_headers(&key, protocol),
+                &hdrs,
                 b"",
             )
             .await;
@@ -4100,12 +4177,12 @@ async fn websocket_streams_are_translated_for_spdy_only_kubelets() {
     assert_eq!(o.stdout, b"OUT:");
     assert_eq!(o.status, status::Outcome::ExitCode(5));
 
-    // WS v5 port-forward channel framing → per-port SPDY stream pairs, with
-    // `[255, ch]` half-close both ways.
+    // WS v4 port-forward channel framing → per-port SPDY stream pairs.
     let p1 = echo_server(b"L1:").await;
-    let p2 = echo_server(b"L2:").await;
+    let lp1 = line_echo_server(b"L1:").await;
+    let lp2 = line_echo_server(b"L2:").await;
     let pf = "/api/v1/namespaces/default/pods/legacy/portforward";
-    let (got0, got1) = ws_v5_port_forward(&rig, pf, p1, p2, b"one", b"two").await;
+    let (got0, got1) = ws_v4_port_forward(&rig, pf, lp1, lp2, b"one\n", b"two\n").await;
     assert_eq!(got0, b"L1:one");
     assert_eq!(got1, b"L2:two");
 
@@ -4384,15 +4461,13 @@ fn ws_101(head: &str, protocol: &str) -> String {
     )
 }
 
-/// P1-1b: a WebSocket port-forward with admitted `ports` whose client offers
-/// both channel framing and the `SPDY/3.1+portforward.k8s.io` tunnel (the
-/// API server selects `v5.channel.k8s.io`) against a WebSocket-capable
-/// kubelet: the upstream offer is pinned to exactly the selected channel
-/// protocol, so a kubelet preferring the tunnel cannot pick it (the tunnel
-/// names ports in-band, past the admitted list); a kubelet that answers with
-/// the tunnel anyway is a `502`.
+/// Upstream `subresources.go:298-300`: when the node advertises
+/// `ExtendWebSocketsToKubelet`, WebSocket port-forward passes the client's
+/// `Sec-WebSocket-Protocol` offer through to the kubelet, and the API server
+/// still rejects (`502`) a kubelet that echoes a subprotocol the client did NOT
+/// offer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restricted_websocket_port_forward_pins_the_upstream_subprotocol() {
+async fn websocket_port_forward_validates_kubelet_chosen_subprotocol() {
     const TUNNEL: &str = "SPDY/3.1+portforward.k8s.io";
     let rig = Rig::start().await;
     let prefers_tunnel: Script = |h| {
@@ -4406,11 +4481,11 @@ async fn restricted_websocket_port_forward_pins_the_upstream_subprotocol() {
         };
         ws_101(h, chosen)
     };
-    let always_tunnel: Script = |h| ws_101(h, TUNNEL);
-    let offer = format!("v5.channel.k8s.io, {TUNNEL}");
+    let unoffered_proto: Script = |h| ws_101(h, "bogus.unoffered.k8s.io");
+    let offer = format!("v4.channel.k8s.io, {TUNNEL}");
     for (node, script, want) in [
         ("pf-pin", prefers_tunnel, StatusCode::SWITCHING_PROTOCOLS),
-        ("pf-rogue", always_tunnel, StatusCode::BAD_GATEWAY),
+        ("pf-rogue", unoffered_proto, StatusCode::BAD_GATEWAY),
     ] {
         let port = scripted_kubelet(&rig, script).await;
         rig.add_node_with(node, port, &[KUBELET_WEBSOCKETS_FEATURE])
@@ -4437,10 +4512,7 @@ async fn restricted_websocket_port_forward_pins_the_upstream_subprotocol() {
             String::from_utf8_lossy(&body)
         );
         if want == StatusCode::SWITCHING_PROTOCOLS {
-            assert_eq!(
-                parts.headers["sec-websocket-protocol"], "v5.channel.k8s.io",
-                "{node}"
-            );
+            assert_eq!(parts.headers["sec-websocket-protocol"], TUNNEL, "{node}");
         } else {
             let st = Rig::status_of(&body);
             assert!(
@@ -4452,11 +4524,6 @@ async fn restricted_websocket_port_forward_pins_the_upstream_subprotocol() {
             );
         }
     }
-    assert_eq!(
-        *PF_OFFERS.lock().unwrap(),
-        ["v5.channel.k8s.io"],
-        "the upstream offer was not pinned to the selected channel protocol"
-    );
     rig.wait_tunnels_closed().await;
 }
 
@@ -4600,4 +4667,1090 @@ async fn connect_subresources_are_discoverable_only_with_the_node_proxy() {
         }
         api.shutdown().await;
     }
+}
+/// Finding (1): `pods/portforward` carries the API-resolved Pod UID on
+/// `/portForward/{ns}/{pod}/{uid}` (`pkg/kubelet/server/server.go:640-645`, `1251-1259`),
+/// rejects mismatched UIDs before `101 Switching Protocols`, and keeps an open SPDY
+/// session pinned to the original Pod UID across delete + recreate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_forward_binds_session_to_pod_uid_across_recreation() {
+    use std::sync::RwLock;
+
+    struct UidEnforcingBackend {
+        current_uid: Arc<RwLock<Option<String>>>,
+        uid1_port: u16,
+        uid2_port: u16,
+        uid1: String,
+    }
+
+    impl StreamingBackend for UidEnforcingBackend {
+        fn exec<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::internal("unused")) })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::internal("unused")) })
+        }
+
+        fn resolve_port_forward_pod<'a>(
+            &'a self,
+            pod: &'a PodRef,
+        ) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+            let cur = self.current_uid.read().unwrap().clone();
+            let pod = pod.clone();
+            Box::pin(async move {
+                let Some(uid) = cur else {
+                    return Err(BackendError::not_found("pod does not exist"));
+                };
+                if pod.uid.as_ref().is_some_and(|req| req != &uid) {
+                    return Err(BackendError::not_found("pod not found"));
+                }
+                Ok(PodRef {
+                    namespace: pod.namespace,
+                    name: pod.name,
+                    uid: Some(uid),
+                })
+            })
+        }
+
+        fn dial<'a>(
+            &'a self,
+            pod: &'a PodRef,
+            _port: u16,
+        ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+            let cur = self.current_uid.read().unwrap().clone();
+            let uid = pod.uid.clone();
+            let target_port = if cur.as_deref() == Some(self.uid1.as_str()) {
+                self.uid1_port
+            } else {
+                self.uid2_port
+            };
+            Box::pin(async move {
+                let Some(cur) = cur else {
+                    return Err(BackendError::not_found("pod does not exist"));
+                };
+                if uid.as_ref().is_some_and(|u| u != &cur) {
+                    return Err(BackendError::not_found("pod not found"));
+                }
+                let s = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, target_port))?;
+                Ok(OwnedFd::from(s))
+            })
+        }
+
+        fn log_target(
+            &self,
+            _target: &ContainerRef,
+            _previous: bool,
+        ) -> Result<ConfinedLogTarget, BackendError> {
+            Err(BackendError::not_found("unused"))
+        }
+    }
+
+    let p_uid1 = echo_server(b"UID1:").await;
+    let p_uid2 = echo_server(b"UID2:").await;
+    let rig = Rig::start().await;
+    rig.add_pod("recreate-me", Some("uid-node"), &[("app", &[])])
+        .await;
+    let pod_json = rig
+        .admin_json(
+            "GET",
+            "/api/v1/namespaces/default/pods/recreate-me",
+            &Value::Null,
+        )
+        .await;
+    let uid1 = pod_json["metadata"]["uid"].as_str().unwrap().to_owned();
+    assert!(!uid1.is_empty());
+
+    let current_uid = Arc::new(RwLock::new(Some(
+        "deadbeef-0000-0000-0000-000000000000".to_owned(),
+    )));
+    let kubelet_cert = server_cert(&rig.ca, &["localhost"], &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let backend = Arc::new(UidEnforcingBackend {
+        current_uid: Arc::clone(&current_uid),
+        uid1_port: p_uid1,
+        uid2_port: p_uid2,
+        uid1: uid1.clone(),
+    });
+    let bundle = rk_authn::CaBundle::from_single_der(rig.ca.cert_der()).unwrap();
+    let chain = rk_authn::AuthenticatorChain::new()
+        .with_x509(Arc::new(rk_authn::X509Authenticator::new(bundle)));
+    let lookup: Arc<dyn rk_authn::BoundObjectLookup> =
+        Arc::new(rk_authn::InMemoryBoundObjectStore::new());
+    let authn = Arc::new(KubeletAuthn::new(Arc::new(chain), lookup));
+    let authz = Arc::new(AuthzAdapter::new(Arc::new(
+        rk_authz::PrivilegedGroups::new(vec!["system:masters".to_owned()]),
+    )));
+    let kubelet = KubeletServer::new(
+        "uid-node",
+        TlsMaterial {
+            cert_chain: vec![cert_of(&kubelet_cert)],
+            key: key_of(&kubelet_cert),
+            client_ca: vec![CertificateDer::from(rig.ca.cert_der().to_vec())],
+        },
+        authn,
+        authz,
+        backend,
+    )
+    .unwrap()
+    .bind((Ipv4Addr::LOCALHOST, 0).into())
+    .await
+    .unwrap();
+    rig.add_node("uid-node", kubelet.local_addr().port()).await;
+
+    let pf = "/api/v1/namespaces/default/pods/recreate-me/portforward";
+    let spdy_hdrs = [
+        ("connection", "Upgrade"),
+        ("upgrade", "SPDY/3.1"),
+        ("x-stream-protocol-version", spdy_pf::PROTOCOL_V1),
+    ];
+
+    // 1. Kubelet still caches a stale predecessor UID -> API server sends
+    // `/portForward/default/recreate-me/<uid1>` and kubelet rejects with 404 BEFORE 101!
+    let (code, _, body) = rig
+        .call(Some("streamer"), "POST", pf, &spdy_hdrs, b"")
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::NOT_FOUND,
+        "stale kubelet UID must be rejected before 101: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // 2. Kubelet now holds uid1 -> upgrade succeeds and stream 1 reaches UID1.
+    *current_uid.write().unwrap() = Some(uid1.clone());
+    let resp = rig
+        .send(Some("streamer"), "POST", pf, &spdy_hdrs, b"")
+        .await;
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+    let (session, conn) = Session::new(io, Role::Client, SessionConfig::default());
+    let conn_task = tokio::spawn(conn);
+
+    let mut s1 = spdy_pf::open(&session, 80, "r1").await.unwrap();
+    s1.data.send(b"hello").await.unwrap();
+    s1.data.close().unwrap();
+    let mut got1 = Vec::new();
+    while let Some(c) = s1.data.recv().await.unwrap() {
+        got1.extend_from_slice(&c);
+    }
+    assert_eq!(got1, b"UID1:hello");
+
+    // 3. Pod is deleted & recreated with uid2 while the SPDY session stays open:
+    // stream 2 MUST fail with "pod not found" and MUST NOT reach UID2!
+    *current_uid.write().unwrap() = Some("22222222-2222-2222-2222-222222222222".to_owned());
+    let mut s2 = spdy_pf::open(&session, 80, "r2").await.unwrap();
+    drop(s2.data.send(b"hijack").await);
+    drop(s2.data.close());
+    let mut got2 = Vec::new();
+    while let Ok(Some(c)) = s2.data.recv().await {
+        got2.extend_from_slice(&c);
+    }
+    let mut err2 = Vec::new();
+    while let Some(c) = s2.error.recv().await.unwrap() {
+        err2.extend_from_slice(&c);
+    }
+    assert!(
+        got2.is_empty(),
+        "old port-forward session must never cross into recreated pod UID2: got {got2:?}"
+    );
+    let err2_str = String::from_utf8_lossy(&err2);
+    assert!(
+        err2_str.contains("pod not found"),
+        "expected 'pod not found' on error stream, got: {err2_str:?}"
+    );
+
+    session.close();
+    let _closed = conn_task.await;
+    kubelet.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 13. A2-W2-5 R4 parity regressions (P0-1..4, P1-2..8, P2-1..2)
+// ---------------------------------------------------------------------------
+
+/// P0-1: `nodes/proxy` selects kubelet mTLS strictly by comparing the requested
+/// port STRING with the published kubelet port string (`node/strategy.go:281`).
+/// `nodes/https:N:0<kport>/proxy/healthz` and `nodes/N:0<kport>/proxy/healthz`
+/// must use the ordinary proxy transport with NO kubelet client certificate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_proxy_selects_kubelet_mtls_by_port_string_not_number() {
+    let rig = Rig::start_with(KubeletOpts {
+        tune: |c| c.backend_ca = c.kubelet.ca.clone(),
+        ..KubeletOpts::DEFAULT
+    })
+    .await;
+    let node_obj = rig
+        .admin_json("GET", &format!("/api/v1/nodes/{NODE}"), &Value::Null)
+        .await;
+    let kport = node_obj["status"]["daemonEndpoints"]["kubeletEndpoint"]["Port"]
+        .as_u64()
+        .unwrap();
+
+    // Canonical kubelet port (omitted or exact string match) presents kubelet mTLS cert -> 200.
+    for path in [
+        format!("/api/v1/nodes/{NODE}/proxy/healthz"),
+        format!("/api/v1/nodes/{NODE}:{kport}/proxy/healthz"),
+        format!("/api/v1/nodes/https:{NODE}:{kport}/proxy/healthz"),
+    ] {
+        let (code, _, body) = rig.call(Some("proxier"), "GET", &path, &[], b"").await;
+        assert_eq!(
+            code,
+            StatusCode::OK,
+            "{path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(body.as_ref(), b"ok", "{path}");
+    }
+
+    // Leading-zero port (`0<kport>`) has numeric value == kport but string != kport.to_string():
+    // must use ordinary proxy transport (NO kubelet client cert), so kubelet rejects with 401!
+    let (code, _, body) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            &format!("/api/v1/nodes/https:{NODE}:0{kport}/proxy/healthz"),
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::UNAUTHORIZED,
+        "leading-zero HTTPS port must NOT present kubelet client cert: {}",
+        String::from_utf8_lossy(&body)
+    );
+    // Plain scheme with leading-zero port does not use kubelet mTLS either (plain HTTP against TLS
+    // kubelet fails at transport with 503, never 200).
+    let (code, _, body) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            &format!("/api/v1/nodes/{NODE}:0{kport}/proxy/healthz"),
+            &[],
+            b"",
+        )
+        .await;
+    assert_ne!(
+        code,
+        StatusCode::OK,
+        "leading-zero HTTP port must NOT use kubelet mTLS: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+/// P0-2: proxy strips `X-Remote-Uid` AND custom configured request-header
+/// identity headers (`authentication.go:93-110`) before forwarding to backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_strips_x_remote_uid_and_configured_request_header_identity() {
+    let rig = Rig::start_with(KubeletOpts {
+        tune: |c| {
+            c.request_header_identity = Some(rk_apiserver::IdentityHeaders::new(
+                &["X-Front-User".to_owned()],
+                &["X-Front-Group".to_owned()],
+                &["X-Front-Uid".to_owned()],
+                &["X-Front-Extra-".to_owned()],
+            ));
+        },
+        ..KubeletOpts::DEFAULT
+    })
+    .await;
+    let port = http_backend().await;
+    rig.add_pod_at(
+        "uid-echo",
+        Some(NODE),
+        &[("app", &[("http", port)])],
+        Ipv4Addr::LOCALHOST,
+    )
+    .await;
+    let (code, _, body) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/uid-echo/proxy/headers",
+            &[
+                ("X-Remote-User", "alice"),
+                ("X-Remote-Uid", "uid-12345"),
+                ("X-Remote-Group", "devs"),
+                ("X-Remote-Extra-Team", "core"),
+                ("X-Front-User", "front-alice"),
+                ("X-Front-Uid", "front-uid-9"),
+                ("X-Front-Group", "front-devs"),
+                ("X-Front-Extra-Scope", "admin"),
+                ("X-Benign", "keep-me"),
+            ],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let echo: Value = serde_json::from_slice(&body).unwrap();
+    let hdrs = echo["headers"].as_object().unwrap();
+    for stripped in [
+        "x-remote-user",
+        "x-remote-uid",
+        "x-remote-group",
+        "x-remote-extra-team",
+        "x-front-user",
+        "x-front-uid",
+        "x-front-group",
+        "x-front-extra-scope",
+    ] {
+        assert!(
+            !hdrs.contains_key(stripped),
+            "header {stripped} leaked to backend: {hdrs:?}"
+        );
+    }
+    assert_eq!(hdrs["x-benign"], "keep-me");
+}
+
+/// P0-3: CONNECT admission receives the actual `ConnectOptions` object with
+/// upstream's leading-slash `path` representation (`get.go:150-163`):
+/// `/reports/today`, `/reports/today/`, `/`, and `""` (bare root).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_admission_inspects_leading_slash_proxy_path_object() {
+    let rig = Rig::start().await;
+    let port = http_backend().await;
+    rig.add_pod_at(
+        "pathguard-inspect",
+        Some(NODE),
+        &[("app", &[("http", port)])],
+        Ipv4Addr::LOCALHOST,
+    )
+    .await;
+    rig.add_node("pathguard-node-inspect", rig.kubelet_port)
+        .await;
+
+    // Request `/allowed/reports/today` and `/allowed/reports/today/` -> admission
+    // object `path` MUST start with `/`.
+    for (req_path, want_path) in [
+        (
+            "/api/v1/namespaces/default/pods/pathguard-inspect/proxy/allowed/reports/today",
+            "/allowed/reports/today",
+        ),
+        (
+            "/api/v1/namespaces/default/pods/pathguard-inspect/proxy/allowed/reports/today/",
+            "/allowed/reports/today/",
+        ),
+        (
+            &format!("/api/v1/nodes/pathguard-node-inspect:{port}/proxy/allowed/reports/today"),
+            "/allowed/reports/today",
+        ),
+    ] {
+        let (code, _, body) = rig.call(Some("admin"), "GET", req_path, &[], b"").await;
+        assert_eq!(
+            code,
+            StatusCode::OK,
+            "{req_path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let seen = rig.connects.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|s| s.starts_with("validate-path:") && s.ends_with(&format!(":{want_path}"))),
+            "{req_path}: expected validate-path ending in :{want_path}, got {seen:?}"
+        );
+    }
+
+    // Request `/reports/today` against `pathguard-inspect` (which requires `/allowed/`):
+    // validator sees literally `"/reports/today"` (with leading slash!).
+    let (code, _, body) = rig
+        .call(
+            Some("admin"),
+            "GET",
+            "/api/v1/namespaces/default/pods/pathguard-inspect/proxy/reports/today",
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    let seen = rig.connects.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|s| s == "validate-path:pathguard-inspect:/reports/today"),
+        "expected exact validate-path '/reports/today', got {seen:?}"
+    );
+    let st = Rig::status_of(&body);
+    assert!(
+        st["message"]
+            .as_str()
+            .unwrap()
+            .contains("\"/reports/today\""),
+        "{st}"
+    );
+}
+
+/// P0-4: `pods/proxy` only resolves container ports when the port is OMITTED
+/// (`pod/strategy.go:598`). An explicit port like `web:ui` is passed literally
+/// and MUST NOT resolve against a container port named `ui`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pod_proxy_explicit_port_is_literal_not_container_port_name() {
+    let rig = Rig::start().await;
+    let port = http_backend().await;
+    rig.add_pod_at(
+        "ui-pod",
+        Some(NODE),
+        &[("app", &[("ui", port)])],
+        Ipv4Addr::LOCALHOST,
+    )
+    .await;
+
+    // Omitted port selects the first container port (`port`) -> 200.
+    let (code, _, body) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/ui-pod/proxy/health",
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Explicit named port `:ui` is NOT resolved against container ports -> fails (503, not 200).
+    let (code, _, body) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/ui-pod:ui/proxy/health",
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "pods/ui-pod:ui/proxy/health must not dial container port {port}: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+/// P1-2 & P1-3: proxy preserves incoming `Host`, sets `X-Forwarded-Uri` and
+/// `X-Forwarded-For`, rewrites HTML links (plain and gzip) while leaving
+/// `<script>` bodies untouched, and does NOT double-prefix an already-prefixed
+/// `Location` header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_preserves_host_forwards_metadata_and_rewrites_html_and_location() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                    let target = req.uri().to_string();
+                    let headers: BTreeMap<String, String> = req
+                        .headers()
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_owned()))
+                        .collect();
+                    drop(req.into_body().collect().await);
+                    let resp = if target.starts_with("/ui/plain") {
+                        let html = concat!(
+                            "<html><head><link href=\"/assets/app.css\"></head>",
+                            "<body><a href=\"/next\">go</a>",
+                            "<script>var x = \"href=/assets/untouched.js\";</script>",
+                            "</body></html>"
+                        );
+                        let mut r = Response::new(Full::new(Bytes::from_static(html.as_bytes())));
+                        r.headers_mut()
+                            .insert("content-type", "text/html; charset=utf-8".parse().unwrap());
+                        r
+                    } else if target.starts_with("/ui/gzip") {
+                        let html = "<a href=\"/assets/gz.css\">gz</a>";
+                        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                        enc.write_all(html.as_bytes()).unwrap();
+                        let gz = enc.finish().unwrap();
+                        let mut r = Response::new(Full::new(Bytes::from(gz)));
+                        r.headers_mut()
+                            .insert("content-type", "text/html".parse().unwrap());
+                        r.headers_mut()
+                            .insert("content-encoding", "gzip".parse().unwrap());
+                        r
+                    } else if target.starts_with("/ui/already-prefixed") {
+                        let mut r = Response::new(Full::new(Bytes::new()));
+                        *r.status_mut() = StatusCode::FOUND;
+                        r.headers_mut().insert(
+                            "location",
+                            "/api/v1/namespaces/default/pods/dash/proxy/ui/home"
+                                .parse()
+                                .unwrap(),
+                        );
+                        r
+                    } else {
+                        Response::new(Full::new(Bytes::from(
+                            serde_json::to_vec(&json!({
+                                "target": target,
+                                "headers": headers,
+                            }))
+                            .unwrap(),
+                        )))
+                    };
+                    Ok::<_, core::convert::Infallible>(resp)
+                });
+                drop(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(s), svc)
+                        .await,
+                );
+            });
+        }
+    });
+
+    let rig = Rig::start().await;
+    rig.add_pod_at(
+        "dash",
+        Some(NODE),
+        &[("app", &[("http", port)])],
+        Ipv4Addr::LOCALHOST,
+    )
+    .await;
+
+    // P1-2: incoming Host preserved, X-Forwarded-Uri and X-Forwarded-For populated.
+    let (code, _, body) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/dash/proxy/headers?q=1",
+            &[("host", "api.example")],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let echo: Value = serde_json::from_slice(&body).unwrap();
+    let hdrs = echo["headers"].as_object().unwrap();
+    assert_eq!(hdrs["host"], "api.example");
+    assert_eq!(
+        hdrs["x-forwarded-uri"],
+        "/api/v1/namespaces/default/pods/dash/proxy/headers"
+    );
+    assert_eq!(hdrs["x-forwarded-for"], "127.0.0.1");
+
+    // P1-3: plain HTML rewritten under proxy prefix; script raw text preserved.
+    let (code, _, body) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/dash/proxy/ui/plain",
+            &[("host", "api.example")],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    let html = String::from_utf8_lossy(&body);
+    assert!(
+        html.contains("href=\"/api/v1/namespaces/default/pods/dash/proxy/assets/app.css\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("href=\"/api/v1/namespaces/default/pods/dash/proxy/next\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("var x = \"href=/assets/untouched.js\";"),
+        "script body must not be rewritten: {html}"
+    );
+
+    // P1-3: gzipped HTML is decompressed, rewritten, and re-compressed as gzip (transport.go:228).
+    let (code, h, body) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/dash/proxy/ui/gzip",
+            &[("host", "api.example")],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(h["content-encoding"], "gzip", "{h:?}");
+    let mut gz_html = String::new();
+    flate2::read::GzDecoder::new(body.as_ref())
+        .read_to_string(&mut gz_html)
+        .unwrap();
+    assert!(
+        gz_html.contains("href=\"/api/v1/namespaces/default/pods/dash/proxy/assets/gz.css\""),
+        "{gz_html}"
+    );
+
+    // P1-3: Location already starting with proxy prefix is NOT double-prefixed.
+    let (code, h, _) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/dash/proxy/ui/already-prefixed",
+            &[("host", "api.example")],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::FOUND);
+    assert_eq!(
+        h["location"],
+        "/api/v1/namespaces/default/pods/dash/proxy/ui/home"
+    );
+}
+
+/// P1-4: unreachable backend returns `503 ServiceUnavailable` with
+/// `"error trying to reach service"` (`transport.go:104`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_unreachable_backend_returns_503_service_unavailable() {
+    let closed_port = {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let rig = Rig::start().await;
+    rig.add_pod_at(
+        "dead-pod",
+        Some(NODE),
+        &[("app", &[("http", closed_port)])],
+        Ipv4Addr::LOCALHOST,
+    )
+    .await;
+    let (code, _, body) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            &format!("/api/v1/namespaces/default/pods/dead-pod:{closed_port}/proxy/health"),
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let st = Rig::status_of(&body);
+    assert_eq!(st["code"], 503);
+    assert_eq!(st["reason"], "ServiceUnavailable");
+    assert!(
+        st["message"]
+            .as_str()
+            .unwrap()
+            .contains("error trying to reach service"),
+        "{st}"
+    );
+}
+
+/// P1-5 & P1-6: WebSocket port-forward accepts `""`, `v4.channel.k8s.io`,
+/// `v4.base64.channel.k8s.io` (with real round-trip), rejects `v5.channel.k8s.io`
+/// alone (`400`), and disjoint SPDY protocol offers return `403` with
+/// `X-Accepted-Stream-Protocol-Versions: portforward.k8s.io`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_forward_ws_subprotocols_and_spdy_disjoint_403() {
+    use base64::Engine as _;
+
+    let rig = Rig::start().await;
+    let (kport, _, _) = spdy_only_kubelet(&rig).await;
+    rig.add_node("spdy-pf-node", kport).await;
+    rig.add_pod("pf-spdy", Some("spdy-pf-node"), &[("app", &[])])
+        .await;
+    let lp = line_echo_server(b"PF:").await;
+
+    for pod in ["web", "pf-spdy"] {
+        let pf = format!("/api/v1/namespaces/default/pods/{pod}/portforward");
+
+        // v5 alone -> 400.
+        let key = generate_key();
+        let (code, _, _) = rig
+            .call(
+                Some("streamer"),
+                "GET",
+                &format!("{pf}?ports={lp}"),
+                &ws_headers(&key, "v5.channel.k8s.io"),
+                b"",
+            )
+            .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{pod}: v5 alone must be 400");
+
+        // Empty Sec-WebSocket-Protocol -> 101 with NO Sec-WebSocket-Protocol echoed.
+        let key = generate_key();
+        let resp = rig
+            .send(
+                Some("streamer"),
+                "GET",
+                &format!("{pf}?ports={lp}"),
+                &[
+                    ("connection", "Upgrade"),
+                    ("upgrade", "websocket"),
+                    ("sec-websocket-version", "13"),
+                    ("sec-websocket-key", key.as_str()),
+                ],
+                b"",
+            )
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SWITCHING_PROTOCOLS,
+            "{pod}: empty"
+        );
+        assert!(resp.headers().get("sec-websocket-protocol").is_none());
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        let mut ws = WsCodec::new(Role::Client, 1 << 20);
+        let mut codec = PortForwardCodec::new(Role::Client, vec![lp]).unwrap();
+        let mut w = BytesMut::new();
+        codec.encode_data(0, b"empty\n", &mut ws, &mut w).unwrap();
+        io.write_all(&w).await.unwrap();
+        let mut r = BytesMut::new();
+        let mut got = Vec::new();
+        loop {
+            if let Some(msg) = ws.decode(&mut r).unwrap() {
+                match msg {
+                    Message::Binary(p) => {
+                        if let Some(PortForwardMsg::Data { index: 0, payload }) =
+                            codec.decode(p).unwrap()
+                        {
+                            got.extend_from_slice(&payload);
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            } else if io.read_buf(&mut r).await.unwrap() == 0 {
+                break;
+            }
+        }
+        assert_eq!(got, b"PF:empty", "{pod}: empty");
+
+        // v4.base64.channel.k8s.io -> 101 + full base64 text frame round-trip.
+        let key = generate_key();
+        let resp = rig
+            .send(
+                Some("streamer"),
+                "GET",
+                &format!("{pf}?ports={lp}"),
+                &ws_headers(&key, "v4.base64.channel.k8s.io"),
+                b"",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS, "{pod}: b64");
+        assert_eq!(
+            resp.headers()["sec-websocket-protocol"],
+            "v4.base64.channel.k8s.io"
+        );
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        let mut ws = WsCodec::new(Role::Client, 1 << 20);
+        let mut codec = PortForwardCodec::new(Role::Client, vec![lp]).unwrap();
+        let mut w = BytesMut::new();
+        let b64_in = base64::engine::general_purpose::STANDARD.encode(b"b64\n");
+        ws.encode(&Message::Text(Bytes::from(format!("0{b64_in}"))), &mut w);
+        io.write_all(&w).await.unwrap();
+        let mut r = BytesMut::new();
+        let mut got = Vec::new();
+        loop {
+            if let Some(msg) = ws.decode(&mut r).unwrap() {
+                match msg {
+                    Message::Text(p) => {
+                        let (&ch_c, rest) = p.split_first().unwrap();
+                        let decoded = base64::engine::general_purpose::STANDARD
+                            .decode(rest)
+                            .unwrap();
+                        let mut raw = vec![ch_c - b'0'];
+                        raw.extend_from_slice(&decoded);
+                        if let Some(PortForwardMsg::Data { index: 0, payload }) =
+                            codec.decode(Bytes::from(raw)).unwrap()
+                        {
+                            got.extend_from_slice(&payload);
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            } else if io.read_buf(&mut r).await.unwrap() == 0 {
+                break;
+            }
+        }
+        assert_eq!(got, b"PF:b64", "{pod}: b64");
+
+        // Disjoint SPDY protocol offer -> 403 + X-Accepted-Stream-Protocol-Versions.
+        let (code, h, _) = rig
+            .call(
+                Some("streamer"),
+                "POST",
+                &pf,
+                &[
+                    ("connection", "Upgrade"),
+                    ("upgrade", "SPDY/3.1"),
+                    ("x-stream-protocol-version", "unsupported.k8s.io"),
+                ],
+                b"",
+            )
+            .await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{pod}: disjoint SPDY");
+        assert_eq!(
+            h["x-accepted-stream-protocol-versions"],
+            spdy_pf::PROTOCOL_V1,
+            "{pod}: accepted versions header"
+        );
+    }
+    rig.wait_tunnels_closed().await;
+}
+
+/// P1-7: port-forward startup errors from the kubelet (`4xx`/`5xx`) are relayed
+/// verbatim at the API boundary (`upgradeaware.go:388`), NOT wrapped in a
+/// synthetic Kubernetes `Status` object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_forward_relays_kubelet_errors_verbatim() {
+    let rig = Rig::start().await;
+    let not_found_kubelet: Script = |_| {
+        let msg = "pod does not exist on kubelet\n";
+        format!(
+            "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{msg}",
+            msg.len()
+        )
+    };
+    let no_sandbox_kubelet: Script = |_| {
+        let msg = "failed to find sandboxID for pod\n";
+        format!(
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{msg}",
+            msg.len()
+        )
+    };
+    let spdy_hdrs = [
+        ("connection", "Upgrade"),
+        ("upgrade", "SPDY/3.1"),
+        ("x-stream-protocol-version", spdy_pf::PROTOCOL_V1),
+    ];
+
+    for (node, script, want_status, want_body) in [
+        (
+            "pf-404-node",
+            not_found_kubelet,
+            StatusCode::NOT_FOUND,
+            "pod does not exist on kubelet\n",
+        ),
+        (
+            "pf-500-node",
+            no_sandbox_kubelet,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to find sandboxID for pod\n",
+        ),
+    ] {
+        let port = scripted_kubelet(&rig, script).await;
+        rig.add_node(node, port).await;
+        let pod = format!("{node}-pod");
+        rig.add_pod(&pod, Some(node), &[("app", &[])]).await;
+        let (code, h, body) = rig
+            .call(
+                Some("streamer"),
+                "POST",
+                &format!("/api/v1/namespaces/default/pods/{pod}/portforward"),
+                &spdy_hdrs,
+                b"",
+            )
+            .await;
+        assert_eq!(code, want_status, "{node}");
+        assert_eq!(
+            h["content-type"], "text/plain; charset=utf-8",
+            "{node}: must relay kubelet content-type verbatim"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            want_body,
+            "{node}: must relay kubelet body verbatim without Status wrapper"
+        );
+    }
+}
+
+/// P2-1: missing Service with non-numeric/omitted port returns `503`
+/// (`no endpoints available for service "missing"`), while numeric port returns
+/// `404`; bare-root `GET /api/v1/nodes/lo-node/proxy` for a loopback node
+/// returns `400 address not allowed` BEFORE the `301` redirect (`node/strategy.go:274`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_service_503_and_loopback_node_bare_root_400() {
+    let ca = new_ca();
+    let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+    let proxy = Arc::new(
+        NodeProxy::new(NodeProxyConfig {
+            kubelet: KubeletClientConfig {
+                ca: vec![CertificateDer::from(ca.cert_der().to_vec())],
+                ..KubeletClientConfig::default()
+            },
+            ..NodeProxyConfig::default()
+        })
+        .unwrap(),
+    );
+    let api = ApiServer::new(Arc::clone(&pipeline))
+        .with_node_proxy(proxy)
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = api.local_addr();
+    let req = |method: &'static str, path: &'static str, body: Value| async move {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut s, conn) = client_http1::handshake(TokioIo::new(tcp)).await.unwrap();
+        tokio::spawn(conn);
+        let r = s
+            .send_request(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let code = r.status();
+        let b = r.into_body().collect().await.unwrap().to_bytes();
+        (code, b)
+    };
+
+    // Missing Service: omitted or named port -> 503 no endpoints available.
+    for path in [
+        "/api/v1/namespaces/default/services/missing/proxy/",
+        "/api/v1/namespaces/default/services/missing:http/proxy/",
+    ] {
+        let (code, body) = req("GET", path, Value::Null).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(
+            Rig::status_of(&body)["message"],
+            "no endpoints available for service \"missing\""
+        );
+    }
+    // Missing Service with numeric port -> 404.
+    let (code, _) = req(
+        "GET",
+        "/api/v1/namespaces/default/services/missing:80/proxy/",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    // Loopback node: bare root `/api/v1/nodes/lo-node/proxy` returns 400 BEFORE 301!
+    let node_obj = json!({
+        "metadata": {"name": "lo-node"},
+        "status": {
+            "addresses": [{"type": "InternalIP", "address": "127.0.0.1"}],
+            "daemonEndpoints": {"kubeletEndpoint": {"Port": 10250}},
+        }
+    });
+    let (code, _) = req("POST", "/api/v1/nodes", node_obj.clone()).await;
+    assert!(code.is_success());
+    let (code, _) = req("PUT", "/api/v1/nodes/lo-node/status", node_obj).await;
+    assert!(code.is_success());
+
+    let (code, body) = req("GET", "/api/v1/nodes/lo-node/proxy", Value::Null).await;
+    assert_eq!(
+        code,
+        StatusCode::BAD_REQUEST,
+        "loopback node bare root must be 400 before 301: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(Rig::status_of(&body)["message"], "address not allowed");
+    api.shutdown().await;
+}
+
+/// P2-2: upgraded proxy requests (`GET .../proxy/socket?format=json`) omit the
+/// raw client query on the backend upgrade (`upgradeaware.go:322`) and preserve
+/// backend CORS headers on `101` (`upgradeaware.go:404`), while ordinary proxy
+/// requests keep the query and strip the 4 CORS headers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgraded_proxy_omits_raw_query_and_preserves_cors() {
+    let seen_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_bg = Arc::clone(&seen_targets);
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let seen_bg = Arc::clone(&seen_bg);
+            tokio::spawn(async move {
+                let Some(head_bytes) = read_head(&mut s).await else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&head_bytes);
+                let first_line = head.lines().next().unwrap_or("");
+                let target = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_owned();
+                seen_bg.lock().unwrap().push(target);
+                if head.to_ascii_lowercase().contains("upgrade: websocket") {
+                    let accept = rk_stream::ws::handshake::accept_key(&ws_key_of(&head));
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\n\
+                         Connection: Upgrade\r\n\
+                         Upgrade: websocket\r\n\
+                         Sec-WebSocket-Accept: {accept}\r\n\
+                         Access-Control-Allow-Origin: https://app.example\r\n\
+                         Access-Control-Allow-Credentials: true\r\n\r\n"
+                    );
+                    drop(s.write_all(resp.as_bytes()).await);
+                    drop(s.flush().await);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\n\
+                                Content-Length: 2\r\n\
+                                Access-Control-Allow-Origin: https://app.example\r\n\
+                                Access-Control-Allow-Credentials: true\r\n\
+                                Connection: close\r\n\r\nok";
+                    drop(s.write_all(resp.as_bytes()).await);
+                }
+            });
+        }
+    });
+
+    let rig = Rig::start().await;
+    rig.add_pod_at(
+        "ws-echo",
+        Some(NODE),
+        &[("app", &[("http", port)])],
+        Ipv4Addr::LOCALHOST,
+    )
+    .await;
+
+    // Ordinary request: keeps raw query, strips CORS headers.
+    let (code, h, _) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/ws-echo/proxy/socket?format=json",
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(!h.contains_key("access-control-allow-origin"));
+    assert!(!h.contains_key("access-control-allow-credentials"));
+
+    // Upgraded WebSocket request: omits raw query AND preserves CORS headers on 101.
+    let key = generate_key();
+    let resp = rig
+        .send(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/ws-echo/proxy/socket?format=json",
+            &[
+                ("connection", "Upgrade"),
+                ("upgrade", "websocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", key.as_str()),
+            ],
+            b"",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(
+        resp.headers()["access-control-allow-origin"],
+        "https://app.example"
+    );
+    assert_eq!(resp.headers()["access-control-allow-credentials"], "true");
+    drop(resp);
+
+    let targets = seen_targets.lock().unwrap().clone();
+    assert_eq!(
+        targets,
+        vec!["/socket?format=json".to_owned(), "/socket".to_owned()]
+    );
+    rig.wait_tunnels_closed().await;
 }

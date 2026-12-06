@@ -44,6 +44,19 @@ pub struct PodRef {
     pub uid: Option<String>,
 }
 
+/// A resolved `/portForward` target pinned before returning `101 Switching Protocols`
+/// (upstream `pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:355` pins the selected
+/// `PodSandboxId` at session creation so a replacement sandbox under the same Pod UID
+/// cannot receive new streams).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PortForwardTarget {
+    /// Pinned pod identity (with resolved Pod UID).
+    pub pod: PodRef,
+    /// Pinned sandbox identity selected at session creation (`None` for backends that
+    /// do not track distinct sandbox generations).
+    pub sandbox_id: Option<String>,
+}
+
 /// A container addressed by the kubelet API.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContainerRef {
@@ -653,6 +666,35 @@ pub trait StreamingBackend: Send + Sync + 'static {
         req: &'a StreamRequest,
     ) -> BoxFuture<'a, Result<ProcessIo, BackendError>>;
 
+    /// Validate that `pod` exists on this node with a ready sandbox before accepting a
+    /// `/portForward` upgrade (upstream `pkg/kubelet/server/server.go:1251-1265`,
+    /// `pkg/kubelet/kubelet_pods.go:2890-2905`,
+    /// `pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:346-363`), returning a [`PodRef`]
+    /// pinned to the resolved Pod UID so the upgraded session can never silently alias a
+    /// recreated Pod of the same name.
+    fn resolve_port_forward_pod<'a>(
+        &'a self,
+        pod: &'a PodRef,
+    ) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+        let pod = pod.clone();
+        Box::pin(async move { Ok(pod) })
+    }
+
+    /// Resolve and pin both the Pod UID and the active sandbox identity (`PodSandboxId`,
+    /// upstream `kuberuntime_sandbox.go:355`) before upgrading a `/portForward` session.
+    fn resolve_port_forward_target<'a>(
+        &'a self,
+        pod: &'a PodRef,
+    ) -> BoxFuture<'a, Result<PortForwardTarget, BackendError>> {
+        Box::pin(async move {
+            let pod = self.resolve_port_forward_pod(pod).await?;
+            Ok(PortForwardTarget {
+                pod,
+                sandbox_id: None,
+            })
+        })
+    }
+
     /// A TCP socket connected to `port` on the pod's loopback, dialed inside the pod's
     /// network namespace.
     fn dial<'a>(
@@ -660,6 +702,16 @@ pub trait StreamingBackend: Send + Sync + 'static {
         pod: &'a PodRef,
         port: u16,
     ) -> BoxFuture<'a, Result<OwnedFd, BackendError>>;
+
+    /// Dial `127.0.0.1:port` inside the exact sandbox pinned by `target` (never entering
+    /// a replacement sandbox even under the same Pod UID).
+    fn dial_target<'a>(
+        &'a self,
+        target: &'a PortForwardTarget,
+        port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        self.dial(&target.pod, port)
+    }
 
     /// Confined root-relative target for opening the container's CRI log file with
     /// directory-fd `openat(O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY)`.
