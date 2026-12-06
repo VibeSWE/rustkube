@@ -9,7 +9,9 @@
 #   tools/kubectl-debug/run.sh [--bin-dir target/release] [--kubectl 1.37]
 #
 # Full gate on a real Linux node, as root (real containers, PID-namespace
-# visibility, `kubectl debug -i --target` attach; the only mode that reports PASS):
+# visibility, `kubectl debug -it --target` PTY attach with a nonce echo; the
+# only mode that reports PASS, and only with all three kubectl slots — a
+# subset such as `--kubectl 1.37` reports PARTIAL-PASS, counts_for_gate=false):
 #   tools/kubectl-debug/run.sh --node-local --bin-dir <dir>
 #
 # <dir> holds the release binaries (node-local also needs the runtime ones):
@@ -17,7 +19,9 @@
 #       -p rustkube-anchor -p rustkube-rt --bins
 #
 # Every verdict is an explicit check (no Python `assert`), so it also runs
-# under `PYTHONOPTIMIZE=1`. Unit tests:
+# under `-O` / `-OO`. A teardown problem (server exit status, cgroup,
+# surviving mount, run dir left behind) fails the run; SIGTERM / SIGINT run
+# the same verified teardown. Unit tests:
 #   python3 -m unittest tools/kubectl-debug/test_unit.py
 set -euo pipefail
 

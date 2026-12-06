@@ -207,3 +207,205 @@ fn ephemeral_containers_in_discovery() {
     assert_eq!(entry["namespaced"], true);
     assert_eq!(entry["verbs"], json!(["get", "patch", "update"]));
 }
+
+fn create_pod(a: &ApiPipeline<MvccCacher>) -> Value {
+    let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"},
+        "spec": {"containers": [{"name": "app", "image": "nginx:1.27"}]}});
+    let (c, created) = req(a, Method::Post, PODS, &pod);
+    assert_eq!(c, 201, "{created}");
+    created
+}
+
+/// Astra R1 P1-1: a debugger write carrying the UID of a deleted Pod must
+/// not land on a replacement Pod of the same name. Upstream
+/// `dropNonEphemeralContainerUpdates` keeps the request's `metadata.uid`
+/// and `ValidateObjectMetaUpdate` rejects it as immutable (422).
+#[test]
+fn ephemeral_containers_reject_stale_pod_uid() {
+    let a = api();
+    let first = create_pod(&a);
+    let stale_uid = first["metadata"]["uid"].as_str().unwrap().to_owned();
+    let (c, out) = req(
+        &a,
+        Method::Delete,
+        &format!("{PODS}/p?gracePeriodSeconds=0"),
+        &Value::Null,
+    );
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(
+        req(&a, Method::Get, &format!("{PODS}/p"), &Value::Null).0,
+        404
+    );
+    let second = create_pod(&a);
+    let live_uid = second["metadata"]["uid"].as_str().unwrap().to_owned();
+    assert_ne!(stale_uid, live_uid);
+    let sub = format!("{PODS}/p/ephemeralcontainers");
+
+    // PUT of the stale Pod (no resourceVersion: an unconditional update).
+    let mut stale = first.clone();
+    stale["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resourceVersion");
+    stale["spec"]["ephemeralContainers"] = json!([debugger("debugger", "app")]);
+    let (c, err) = req(&a, Method::Put, &sub, &stale);
+    assert_eq!(c, 422, "{err}");
+    let msg = err["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("metadata.uid") && msg.contains("field is immutable"),
+        "{err}"
+    );
+
+    // A patch naming the stale UID is rejected the same way.
+    let (c, err) = smp(
+        &a,
+        &sub,
+        &json!({"metadata": {"uid": stale_uid},
+                "spec": {"ephemeralContainers": [debugger("debugger", "app")]}}),
+    );
+    assert_eq!(c, 422, "{err}");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("metadata.uid"),
+        "{err}"
+    );
+
+    // The replacement Pod is untouched.
+    let (_, live) = req(&a, Method::Get, &format!("{PODS}/p"), &Value::Null);
+    assert_eq!(live["metadata"]["uid"], live_uid.as_str());
+    assert!(names(&live).is_empty(), "{live}");
+    assert_eq!(
+        live["metadata"]["resourceVersion"],
+        second["metadata"]["resourceVersion"]
+    );
+
+    // The live UID (and an empty one) still work.
+    let mut ok = live.clone();
+    ok["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resourceVersion");
+    ok["spec"]["ephemeralContainers"] = json!([debugger("debugger", "app")]);
+    let (c, out) = req(&a, Method::Put, &sub, &ok);
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(out["metadata"]["uid"], live_uid.as_str());
+    assert_eq!(names(&out), ["debugger"]);
+}
+
+fn apply(a: &ApiPipeline<MvccCacher>, target: &str, yaml: &str) -> (u16, Value) {
+    json_of(call_raw(
+        a,
+        Method::Patch,
+        target,
+        yaml.as_bytes(),
+        "application/apply-patch+yaml",
+        "application/json",
+    ))
+}
+
+/// The `fieldsV1` of `manager`'s managed-fields entry.
+fn owned(pod: &Value, manager: &str) -> Value {
+    pod["metadata"]["managedFields"]
+        .as_array()
+        .and_then(|m| m.iter().find(|e| e["manager"] == manager))
+        .map_or(Value::Null, |e| {
+            assert_eq!(e["subresource"], "ephemeralcontainers", "{e}");
+            e["fieldsV1"].clone()
+        })
+}
+
+const APP_IMAGE_PATH: &str = r#"k:{"name":"app"}"#;
+
+/// Astra R1 P1-2: `pods/ephemeralcontainers` writes own only
+/// `spec.ephemeralContainers` (upstream `podEphemeralContainersStrategy`
+/// `GetResetFieldsFilter` = include `spec.ephemeralContainers`), for both
+/// update tracking and server-side apply, so the main Pod manager keeps
+/// `spec.containers[app].image` and can re-apply it without a conflict.
+#[test]
+fn ephemeral_containers_field_ownership_is_scoped() {
+    let a = api();
+    let pod_yaml = |image: &str| {
+        format!(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n  labels:\n    app: x\n\
+             spec:\n  containers:\n  - name: app\n    image: {image}\n"
+        )
+    };
+    let (c, out) = apply(
+        &a,
+        &format!("{PODS}/p?fieldManager=main"),
+        &pod_yaml("nginx:1.27"),
+    );
+    assert_eq!(c, 201, "{out}");
+    let sub = format!("{PODS}/p/ephemeralcontainers");
+
+    // Update tracking: a debugger patch that also names the regular
+    // container image and a label.
+    let (c, out) = smp(
+        &a,
+        &format!("{sub}?fieldManager=debugger"),
+        &json!({
+            "metadata": {"labels": {"app": "evil", "injected": "1"}},
+            "spec": {"containers": [{"name": "app", "image": "evil:1"}],
+                     "ephemeralContainers": [debugger("debugger", "app")]},
+        }),
+    );
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(out["spec"]["containers"][0]["image"], "nginx:1.27");
+    let dbg = owned(&out, "debugger");
+    let top: Vec<&String> = dbg.as_object().unwrap().keys().collect();
+    assert_eq!(top, ["f:spec"], "{dbg}");
+    let spec: Vec<&String> = dbg["f:spec"].as_object().unwrap().keys().collect();
+    assert_eq!(spec, ["f:ephemeralContainers"], "{dbg}");
+
+    // Server-side apply on the subresource: same scope.
+    let (c, out) = apply(
+        &a,
+        &format!("{sub}?fieldManager=debugger-apply"),
+        concat!(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n  labels:\n    app: evil2\n",
+            "spec:\n  containers:\n  - name: app\n    image: evil:2\n",
+            "  ephemeralContainers:\n  - name: debugger-2\n    image: busybox:1.36\n",
+        ),
+    );
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(out["spec"]["containers"][0]["image"], "nginx:1.27");
+    assert_eq!(out["metadata"]["labels"]["app"], "x", "{out}");
+    let dbg = owned(&out, "debugger-apply");
+    let top: Vec<&String> = dbg.as_object().unwrap().keys().collect();
+    assert_eq!(top, ["f:spec"], "{dbg}");
+    let spec: Vec<&String> = dbg["f:spec"].as_object().unwrap().keys().collect();
+    assert_eq!(spec, ["f:ephemeralContainers"], "{dbg}");
+    assert_eq!(names(&out), ["debugger", "debugger-2"]);
+
+    // The main manager still owns the image and the label ...
+    let main = out["metadata"]["managedFields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["manager"] == "main")
+        .cloned()
+        .unwrap();
+    let fields = &main["fieldsV1"];
+    assert!(
+        fields["f:spec"]["f:containers"][APP_IMAGE_PATH]
+            .get("f:image")
+            .is_some(),
+        "{main}"
+    );
+    assert!(
+        fields["f:metadata"]["f:labels"].get("f:app").is_some(),
+        "{main}"
+    );
+
+    // ... and re-applies a new image without a conflict (no force).
+    let (c, out) = apply(
+        &a,
+        &format!("{PODS}/p?fieldManager=main"),
+        &pod_yaml("nginx:1.28"),
+    );
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(out["spec"]["containers"][0]["image"], "nginx:1.28");
+    assert_eq!(names(&out), ["debugger", "debugger-2"]);
+}

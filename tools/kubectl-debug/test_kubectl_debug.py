@@ -37,11 +37,21 @@ Modes:
   `/proc`: the ephemeral container is running in the target container's PID
   namespace, the copy's containers share one PID namespace, the node
   debugger runs in the host PID / network / IPC namespaces with the host
-  root at `/host`, and `kubectl debug -i --target` attaches and lists the
-  target's processes. Only this mode can report `PASS`.
+  root at `/host`, and `kubectl debug -it --target` attaches over a real
+  PTY: a fresh nonce typed after attach is echoed back by the debugger
+  (impossible through kubectl's log fallback), together with the target's
+  processes. Only this mode can report `PASS`, and only when all three
+  required kubectl slots (1.36, 1.37, 1.38) ran; fewer slots report
+  `PARTIAL-PASS` (`counts_for_gate: false`).
+
+Teardown is verified: an early / non-zero / forced server exit, a cgroup or
+runtime-dir cleanup error, a mount surviving beneath the run directory, or
+a run directory that still exists after removal is a failure (`FAIL`).
+SIGTERM / SIGINT to the harness run the same verified teardown.
 
 Runtime verdicts never rely on Python `assert` (safe under
-`PYTHONOPTIMIZE=1`). The JSON report goes to stdout (and `--report`).
+`PYTHONOPTIMIZE=1` / `-OO`). The JSON report goes to stdout (and
+`--report`).
 """
 
 from __future__ import annotations
@@ -52,7 +62,10 @@ import importlib.util
 import json
 import os
 import pathlib
+import pty
 import re
+import secrets
+import select
 import shutil
 import signal
 import socket
@@ -67,7 +80,11 @@ SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
 COREDNS_STOCK = REPO_ROOT / "tools" / "coredns-stock" / "test_coredns_stock.py"
 
 GATE = "test-kubectl-debug"
-DEFAULT_SLOTS = ("1.36", "1.37", "1.38")
+# argparse description: an explicit constant, not `__doc__` (None under `-OO`).
+DESCRIPTION = "Phase-3 S test-gate test-kubectl-debug: kubectl debug (ephemeral container, --copy-to, node/<name>)."
+# The graph's gate requires every one of these kubectl slots.
+REQUIRED_SLOTS = ("1.36", "1.37", "1.38")
+DEFAULT_SLOTS = REQUIRED_SLOTS
 NODE_NAME = "rk-debug-node"
 SERVER_BIN = "rustkube-server-single"
 REAL_EXTRA_BINS = ("rustkube-anchor", "rustkube-rt", "rustkube-launch")
@@ -83,7 +100,29 @@ COPY_IMAGE = (
     "@sha256:0ffbe172f8d245c83f285c6992b452c53d085661e03ddfd3b484332026e6c8bb"
 )
 TARGET_CONTAINER = "app"
+# The target's long-lived process is BusyBox `sh` itself: `$0` of `sh -c`
+# carries the marker into `/proc/<pid>/cmdline` (and `ps -o args`), and
+# every program runs under its real applet name (BusyBox dispatches applets
+# by argv[0], so `exec -a <marker> sleep` exits 127 "applet not found").
+# `sleep` is not the script's last command, so `sh` never execs it away.
 TARGET_MARKER = "rk-kdebug-target"
+TARGET_SLEEP_S = 100000
+# `kubectl debug -it --target`: the debugger reports whether its stdin is a
+# TTY, then echoes every line it reads (after listing processes) until the
+# quit token. The echo of a fresh nonce sent over the PTY after attach can
+# only come from a live interactive attach, never from kubectl's
+# log-streaming fallback.
+ATTACH_PREFIX = "ATTACH_ECHO:"
+ATTACH_QUIT = "rk-kdebug-quit"
+ATTACH_SCRIPT = (
+    "if [ -t 0 ]; then t=tty; else t=notty; fi; "
+    "while IFS= read -r tok; do "
+    f'case "$tok" in *{ATTACH_QUIT}*) exit 0;; esac; '
+    "ps -o pid,args; "
+    f'printf "{ATTACH_PREFIX}%s:%s\\n" "$tok" "$t"; '
+    "done"
+)
+ATTACH_FALLBACK_TEXT = "falling back to streaming logs"
 EPHEMERAL_VERBS = ["get", "patch", "update"]
 CONTAINER_ID_PREFIX = "rustkube://"
 CGROUP_POD_CTR_RE = re.compile(r"/pod-([0-9A-Za-z-]+)/ctr-([^/\s]+)$")
@@ -95,12 +134,46 @@ REQ_LOG_RES = (
     re.compile(r"\b(?P<verb>GET|POST|PUT|PATCH|DELETE) (?P<url>https?://\S+) (?P<code>\d{3})\b"),
 )
 VERDICT_PASS = "PASS"
+VERDICT_PARTIAL_PASS = "PARTIAL-PASS"
 VERDICT_API_PASS = "API-PASS"
 VERDICT_FAIL = "FAIL"
+# Seconds the server gets to exit after SIGTERM before SIGKILL (a failure).
+SERVER_STOP_TIMEOUT_S = 60.0
 
 
 class VerificationError(RuntimeError):
     """Explicit gate failure (never elided by `PYTHONOPTIMIZE=1`)."""
+
+
+class HarnessInterrupted(BaseException):
+    """SIGTERM / SIGINT to the harness, raised from the signal handler so the
+    `try` / `finally` verified teardown always runs (a `BaseException`, like
+    `KeyboardInterrupt`, so no check's `except` swallows it)."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signal.Signals(signum).name)
+        self.signum = signum
+
+
+def install_signal_handlers() -> Callable[[], None]:
+    """Turn SIGTERM / SIGINT into [`HarnessInterrupted`]; later signals are
+    ignored so they cannot cut the teardown short. Returns a restorer."""
+    sigs = (signal.SIGTERM, signal.SIGINT)
+    previous = {s: signal.getsignal(s) for s in sigs}
+
+    def handler(signum: int, _frame: Any) -> None:
+        for s in sigs:
+            signal.signal(s, signal.SIG_IGN)
+        raise HarnessInterrupted(signum)
+
+    for s in sigs:
+        signal.signal(s, handler)
+
+    def restore() -> None:
+        for s, h in previous.items():
+            signal.signal(s, h)
+
+    return restore
 
 
 def check(condition: bool, message: str) -> None:
@@ -308,10 +381,127 @@ def namespace_problems(what: str, got: dict[str, str], want: dict[str, str]) -> 
     ]
 
 
-def verdict(mode: str, failures: list[str]) -> str:
+def verdict(mode: str, failures: list[str], completed_slots: list[str] | tuple[str, ...]) -> str:
+    """`PASS` only for a failure-free `--node-local` run that completed every
+    [`REQUIRED_SLOTS`] kubectl slot; a node-local run of fewer slots is
+    `PARTIAL-PASS`, the fake runtime at most `API-PASS`."""
     if failures:
         return VERDICT_FAIL
-    return VERDICT_PASS if mode == "node-local" else VERDICT_API_PASS
+    if mode != "node-local":
+        return VERDICT_API_PASS
+    if set(REQUIRED_SLOTS) <= set(completed_slots):
+        return VERDICT_PASS
+    return VERDICT_PARTIAL_PASS
+
+
+def counts_for_gate(v: str) -> bool:
+    """Only a full `PASS` satisfies the graph's `test-kubectl-debug` gate."""
+    return v == VERDICT_PASS
+
+
+def target_command(seconds: int = TARGET_SLEEP_S) -> list[str]:
+    """The target container's command (see [`TARGET_MARKER`])."""
+    return ["sh", "-c", f"sleep {int(seconds)}; exit 0", TARGET_MARKER]
+
+
+def attach_debug_args(ns: str, container: str) -> list[str]:
+    """`kubectl debug -it --target` running [`ATTACH_SCRIPT`] (no `--quiet`,
+    no `--attach=false`: kubectl must attach a TTY to the debugger)."""
+    return [
+        "debug", "target", "-n", ns, "-it", f"--image={DEBUG_IMAGE}", f"--target={TARGET_CONTAINER}",
+        f"--container={container}", "--profile=general", "--", "sh", "-c", ATTACH_SCRIPT,
+    ]  # fmt: skip
+
+
+def attach_problems(output: str, nonce: str) -> list[str]:
+    """The PTY transcript of an interactive attach must carry the debugger's
+    echo of `nonce` from a TTY stdin and the target's processes (shared
+    PID namespace); kubectl's log fallback (static output, no stdin) fails."""
+    out = []
+    if not re.fullmatch(r"[0-9a-f]{16,}", nonce):
+        out.append(f"attach nonce {nonce!r} is not a fresh random token")
+    if f"{ATTACH_PREFIX}{nonce}:tty" not in output:
+        if f"{ATTACH_PREFIX}{nonce}:notty" in output:
+            out.append("the debugger's stdin was not a TTY (kubectl debug -t did not allocate one)")
+        else:
+            out.append(f"the debugger never echoed the nonce sent over the PTY (no {ATTACH_PREFIX}{nonce}:tty)")
+    if ATTACH_FALLBACK_TEXT in output:
+        out.append("kubectl fell back to streaming logs instead of attaching")
+    if TARGET_MARKER not in output:
+        out.append(f"target process {TARGET_MARKER} not visible from the attached debugger")
+    return out
+
+
+def unescape_mount_field(field: str) -> str:
+    """`/proc/self/mounts` octal escapes (`\\040` space, `\\011`, `\\012`, `\\134`)."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def mounts_under(root: str, mounts_text: str) -> list[str]:
+    """Mount points at or beneath the canonical directory `root`."""
+    root = root.rstrip("/") or "/"
+    prefix = root if root == "/" else root + "/"
+    out = []
+    for line in mounts_text.splitlines():
+        fields = line.split(" ")
+        if len(fields) < 2:
+            continue
+        mp = unescape_mount_field(fields[1])
+        if mp == root or mp.startswith(prefix):
+            out.append(mp)
+    return out
+
+
+def read_self_mounts() -> str:
+    return pathlib.Path("/proc/self/mounts").read_text(encoding="utf-8", errors="replace")
+
+
+def remove_dir_verified(
+    path: pathlib.Path | str,
+    what: str,
+    read_mounts: Callable[[], str] = read_self_mounts,
+    rmtree: Callable[[str], None] = shutil.rmtree,
+) -> list[str]:
+    """Removes `path` (resolved with `realpath` first) unless a mount
+    survives beneath it; `[]` only when the directory is really gone."""
+    real = os.path.realpath(path)
+    if not os.path.lexists(real):
+        return []
+    try:
+        left = mounts_under(real, read_mounts())
+    except OSError as e:
+        return [f"{what}: cannot read /proc/self/mounts ({e}); refusing to remove {real}"]
+    if left:
+        return [f"{what}: mounts survive beneath {real}: {left}; refusing to remove it"]
+    failures = []
+    try:
+        rmtree(real)
+    except OSError as e:
+        failures.append(f"{what}: removing {real} failed: {e}")
+    if os.path.lexists(real) or os.path.exists(path):
+        failures.append(f"{what}: {real} still exists after removal")
+    return failures
+
+
+def remove_cgroup_tree(cg: pathlib.Path) -> list[str]:
+    """Removes the run's cgroup parent and any (empty) child cgroups left
+    under it, deepest first; anything that cannot be removed is a failure."""
+    if not cg.exists():
+        return []
+    failures = []
+    for root, dirs, _ in os.walk(cg, topdown=False):
+        for d in dirs:
+            try:
+                (pathlib.Path(root) / d).rmdir()
+            except OSError as e:
+                failures.append(f"cgroup {pathlib.Path(root) / d} not removed: {e}")
+    try:
+        cg.rmdir()
+    except OSError as e:
+        failures.append(f"cgroup {cg} not removed: {e}")
+    if cg.exists() and not failures:
+        failures.append(f"cgroup {cg} still exists")
+    return failures
 
 
 # ---------------------------------------------------------------------------
@@ -354,12 +544,18 @@ class Kubectl:
     def __init__(self, binary: pathlib.Path, kubeconfig: pathlib.Path, cache_dir: pathlib.Path, slot: str) -> None:
         self.binary, self.kubeconfig, self.cache_dir, self.slot = binary, kubeconfig, cache_dir, slot
 
-    def run(self, *args: str, timeout: float = 60.0, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
-        argv = [str(self.binary), f"--kubeconfig={self.kubeconfig}", f"--cache-dir={self.cache_dir}", *args]
+    def argv(self, *args: str) -> list[str]:
+        return [str(self.binary), f"--kubeconfig={self.kubeconfig}", f"--cache-dir={self.cache_dir}", *args]
+
+    def env(self) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith("KUBECTL_")}
         env["KUBECONFIG"] = str(self.kubeconfig)
+        env.setdefault("TERM", "xterm")
+        return env
+
+    def run(self, *args: str, timeout: float = 60.0, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            argv, input=stdin, capture_output=True, text=True, timeout=timeout, env=env,
+            self.argv(*args), input=stdin, capture_output=True, text=True, timeout=timeout, env=self.env(),
             stdin=None if stdin is not None else subprocess.DEVNULL,
         )  # fmt: skip
 
@@ -373,6 +569,105 @@ class Kubectl:
 
     def raw(self, path: str) -> dict[str, Any]:
         return json.loads(self.ok("get", "--raw", path))
+
+
+class PtySession:
+    """A process whose stdin / stdout / stderr are the slave side of a fresh
+    pseudo-terminal (`pty.openpty()`), driven through the master side: what
+    `kubectl debug -it` needs to see a real terminal."""
+
+    def __init__(self, argv: list[str], env: dict[str, str] | None = None) -> None:
+        master, slave = pty.openpty()
+        try:
+            self.proc = subprocess.Popen(
+                argv, stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True, close_fds=True,
+            )  # fmt: skip
+        except BaseException:
+            os.close(master)
+            raise
+        finally:
+            os.close(slave)
+        self.master: int | None = master
+        self.buf = bytearray()
+        self.rc: int | None = None
+        self.killed = False
+
+    def pump(self, wait: float) -> bool:
+        """Reads what is available within `wait`; `False` at EOF."""
+        if self.master is None:
+            return False
+        ready, _, _ = select.select([self.master], [], [], max(wait, 0.0))
+        if not ready:
+            return True
+        try:
+            data = os.read(self.master, 65536)
+        except OSError:  # EIO: every slave fd is closed.
+            data = b""
+        if not data:
+            return False
+        self.buf += data
+        return True
+
+    def expect(self, needle: str, timeout: float) -> bool:
+        want = needle.encode()
+        end = time.monotonic() + timeout
+        while want not in self.buf:
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            if not self.pump(min(left, 0.2)):
+                return want in self.buf
+        return True
+
+    def send(self, text: str) -> bool:
+        if self.master is None:
+            return False
+        try:
+            os.write(self.master, text.encode())
+        except OSError:
+            return False
+        return True
+
+    def text(self) -> str:
+        return self.buf.decode("utf-8", errors="replace")
+
+    def close(self, timeout: float) -> int:
+        """Waits up to `timeout` for the process to exit (draining output),
+        then SIGKILLs its session; returns the exit status."""
+        end = time.monotonic() + timeout
+        while self.proc.poll() is None and time.monotonic() < end:
+            if not self.pump(0.1):
+                time.sleep(0.05)
+        if self.proc.poll() is None:
+            self.killed = True
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.rc = self.proc.wait()
+        while self.master is not None and select.select([self.master], [], [], 0)[0]:
+            if not self.pump(0.0):
+                break
+        if self.master is not None:
+            os.close(self.master)
+            self.master = None
+        return self.rc
+
+
+def drive_attach(session: PtySession, nonce: str, timeout: float) -> bool:
+    """Types `nonce` into the attached debugger (re-sent every few seconds
+    until the attach is up) until its [`ATTACH_SCRIPT`] echo arrives, then
+    the quit token. `True` once the echo was seen."""
+    want = f"{ATTACH_PREFIX}{nonce}:"
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        session.send(nonce + "\n")
+        if session.expect(want, min(3.0, max(end - time.monotonic(), 0.0))):
+            session.send(ATTACH_QUIT + "\n")
+            return True
+        if session.proc.poll() is not None:
+            break
+    return False
 
 
 def resolve_kubectl(slot: str) -> tuple[pathlib.Path, str]:
@@ -406,8 +701,10 @@ class Server:
         self.kubeconfig = self.data_dir / "admin.kubeconfig"
         self.log_path = run_dir / "server.log"
         self.proc: subprocess.Popen[bytes] | None = None
-        self.cleanup: list[Callable[[], None]] = []
+        # Cleanup steps; each returns its failures (`[]` when clean).
+        self.cleanup: list[Callable[[], list[str]]] = []
         self.info: dict[str, Any] = {}
+        self.stop_timeout = SERVER_STOP_TIMEOUT_S
 
     def argv(self) -> list[str]:
         api_port, metrics_port = pick_free_port(), pick_free_port()
@@ -441,19 +738,41 @@ class Server:
             tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
             raise VerificationError(f"server exited with {self.proc.returncode}:\n{tail}")
 
-    def stop(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGTERM)
-            try:
-                self.info["exit"] = self.proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-                self.info["exit"] = f"SIGKILL after 60s (rc {self.proc.wait()})"
+    def stop(self) -> list[str]:
+        """SIGTERM the server and run the cleanup steps. Returns every
+        teardown failure: an exit before teardown, a non-zero exit status, a
+        forced SIGKILL, or a failed cleanup step."""
+        failures: list[str] = []
+        if self.proc is not None:
+            rc = self.proc.poll()
+            if rc is not None:
+                self.info["exit"] = {"how": "exited-early", "rc": rc}
+                failures.append(f"server exited before teardown with status {rc}")
+            else:
+                self.proc.send_signal(signal.SIGTERM)
+                try:
+                    rc = self.proc.wait(timeout=self.stop_timeout)
+                    self.info["exit"] = {"how": "sigterm", "rc": rc}
+                    if rc != 0:
+                        failures.append(f"server exited with status {rc} after SIGTERM")
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    rc = self.proc.wait()
+                    self.info["exit"] = {"how": "sigkill", "rc": rc}
+                    failures.append(f"server ignored SIGTERM for {self.stop_timeout:g}s and was SIGKILLed (status {rc})")
         for step in reversed(self.cleanup):
             try:
-                step()
-            except OSError as e:
-                log(f"cleanup step failed: {e}")
+                failures += step()
+            except Exception as e:  # noqa: BLE001 — any cleanup error is a teardown failure
+                failures.append(f"cleanup step failed: {e!r}")
+        self.cleanup.clear()
+        self.info["teardown_failures"] = list(failures)
+        for f in failures:
+            log(f"teardown FAIL: {f}")
+        return failures
 
 
 class RealServer(Server):
@@ -466,10 +785,10 @@ class RealServer(Server):
         cds = load_coredns_stock()
         rt_dir = pathlib.Path(tempfile.mkdtemp(prefix="rk-kdebug-rt-", dir="/run"))
         os.chmod(rt_dir, 0o700)
-        self.cleanup.append(lambda: shutil.rmtree(rt_dir, ignore_errors=True))
+        self.cleanup.append(lambda: remove_dir_verified(rt_dir, "runtime dir"))
         cg = pathlib.Path(self.args.cgroup_root) / f"rk-kdebug-{os.getpid()}"
         cg.mkdir()
-        self.cleanup.append(lambda: cg.rmdir() if cg.exists() else None)
+        self.cleanup.append(lambda: remove_cgroup_tree(cg))
         self.info["cgroup_parent"] = str(cg)
         cni_bin = cds.ensure_cni_plugins(self.run_dir, pathlib.Path(self.args.cni_bin_dir) if self.args.cni_bin_dir else None)
         cni_conf, _ = cds.write_cni_config(self.run_dir)
@@ -499,7 +818,7 @@ def target_pod(ns: str) -> dict[str, Any]:
             "terminationGracePeriodSeconds": 1,
             "containers": [{
                 "name": TARGET_CONTAINER, "image": DEBUG_IMAGE,
-                "command": ["sh", "-c", f"exec -a {TARGET_MARKER} sleep 100000"],
+                "command": target_command(),
                 "readinessProbe": probe,
             }],
         },
@@ -512,6 +831,7 @@ class Gate:
         self.mode = "node-local" if args.node_local else "fake-runtime"
         self.checks: list[dict[str, Any]] = []
         self.failures: list[str] = []
+        self.completed_slots: list[str] = []
 
     def record(self, slot: str, name: str, fn: Callable[[], Any]) -> Any:
         t0 = time.monotonic()
@@ -692,17 +1012,22 @@ class Gate:
         self.record(slot, "ephemeral container runs in the target's PID namespace", ephemeral_running)
 
         def interactive() -> dict[str, Any]:
-            r = k.run(
-                "debug", "target", "-n", ns, "-i", "--quiet", f"--image={DEBUG_IMAGE}", f"--target={TARGET_CONTAINER}",
-                "--container=interactive", "--profile=general", "--", "sh", "-c", "ps -o pid,args; echo RK_KDEBUG_DONE",
-                timeout=timeout,
-            )  # fmt: skip
-            check(r.returncode == 0, f"kubectl debug -i --target failed ({r.returncode}): {r.stderr.strip()[-2000:]}")
-            check("RK_KDEBUG_DONE" in r.stdout, f"no output from the attached debugger: {r.stdout!r}")
-            check(TARGET_MARKER in r.stdout, f"target process {TARGET_MARKER} not visible from the debugger: {r.stdout!r}")
-            return {"ps": r.stdout.strip().splitlines()[-6:]}
+            nonce = secrets.token_hex(16)
+            session = PtySession(k.argv(*attach_debug_args(ns, "interactive")), k.env())
+            try:
+                echoed = drive_attach(session, nonce, timeout)
+            finally:
+                rc = session.close(30.0)
+            transcript = session.text()
+            problems = attach_problems(transcript, nonce)
+            if not echoed:
+                problems.append("timed out waiting for the nonce echo")
+            if session.killed or rc != 0:
+                problems.append(f"kubectl debug -it exited with {rc} (killed={session.killed})")
+            check(not problems, "; ".join(problems) + f"; transcript tail: {transcript[-2000:]!r}")
+            return {"nonce_echoed": True, "tty": True, "transcript_tail": transcript.strip().splitlines()[-6:]}
 
-        self.record(slot, "debug -i --target attaches and sees the target's processes", interactive)
+        self.record(slot, "debug -it --target attaches a TTY: nonce echo + target's processes", interactive)
 
         def copy_shared() -> dict[str, Any]:
             p = self.pod(k, ns, "target-copy-dbg")
@@ -757,6 +1082,44 @@ def host_ns() -> dict[str, str]:
     return proc_ns_links(1)
 
 
+def shielded(fn: Callable[[], Any]) -> Any:
+    """Runs `fn` (the teardown) with SIGTERM / SIGINT ignored, so a second
+    signal cannot cut it short; the previous handlers are restored after."""
+    sigs = (signal.SIGTERM, signal.SIGINT)
+    try:
+        previous = {s: signal.signal(s, signal.SIG_IGN) for s in sigs}
+    except ValueError:  # not the main thread: signals cannot reach us here
+        return fn()
+    try:
+        return fn()
+    finally:
+        for s, h in previous.items():
+            signal.signal(s, h)
+
+
+def teardown(server: Server, run_dir: pathlib.Path, keep: bool, failures: list[str]) -> dict[str, Any]:
+    """Verified teardown: stops the server (see [`Server.stop`]), checks no
+    mount survives beneath `realpath(run_dir)` and — on a clean run without
+    `--keep` — removes `run_dir`, reporting `run_dir_removed: true` only when
+    it is really gone. Every problem is appended to `failures` (→ `FAIL`)."""
+    out: dict[str, Any] = {"run_dir_removed": False}
+    failures += [f"teardown: {f}" for f in server.stop()]
+    out["server"] = server.info
+    real = os.path.realpath(run_dir)
+    try:
+        left = mounts_under(real, read_self_mounts())
+    except OSError as e:
+        left = []
+        failures.append(f"teardown: cannot read /proc/self/mounts: {e}")
+    if left:
+        failures.append(f"teardown: mounts survive beneath {real}: {left}")
+    if not failures and not keep:
+        removal = remove_dir_verified(run_dir, "run dir")
+        failures += [f"teardown: {f}" for f in removal]
+        out["run_dir_removed"] = not removal and not os.path.exists(run_dir)
+    return out
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     slots = parse_slots(args.kubectl)
     kubectls = {}
@@ -780,17 +1143,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             check(got == version, f"kubectl slot {slot} reports {got!r}, pinned {version!r}")
             log(f"== kubectl {version} ==")
             gate.run_slot(slot, k)
+            gate.completed_slots.append(slot)
     except (VerificationError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, OSError) as e:
         gate.failures.append(f"setup: {e}")
         log(f"FAIL setup: {e}")
+    except HarnessInterrupted as e:
+        gate.failures.append(f"interrupted by {e}")
+        report["interrupted"] = e.signum
+        log(f"FAIL interrupted by {e}; tearing down")
     finally:
-        server.stop()
-        report["server"] = server.info
-        if not gate.failures and not args.keep:
-            shutil.rmtree(run_dir, ignore_errors=True)
-            report["run_dir_removed"] = True
+        report.update(shielded(lambda: teardown(server, run_dir, args.keep, gate.failures)))
+    v = verdict(gate.mode, gate.failures, gate.completed_slots)
     report.update(
-        checks=gate.checks, failures=gate.failures, verdict=verdict(gate.mode, gate.failures),
+        checks=gate.checks, failures=gate.failures, verdict=v, counts_for_gate=counts_for_gate(v),
+        required_slots=list(REQUIRED_SLOTS), completed_slots=list(gate.completed_slots),
         elapsed_s=round(time.monotonic() - t0, 1),
     )  # fmt: skip
     if gate.mode == "fake-runtime":
@@ -798,14 +1164,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "container start-up of ephemeral / copy / node debugger containers (fake runtime runs nothing)",
             "debug -it --target attach and PID-namespace visibility (needs --node-local)",
         ]
+    elif v == VERDICT_PARTIAL_PASS:
+        missing = sorted(set(REQUIRED_SLOTS) - set(gate.completed_slots))
+        report["not_proven"] = [f"kubectl slots {missing} were not run (PASS needs all of {list(REQUIRED_SLOTS)})"]
     return report
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(description=DESCRIPTION, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--fake-runtime", action="store_true", help="unprivileged API-level run (default; reports API-PASS)")
-    mode.add_argument("--node-local", action="store_true", help="root on a real node: real containers + namespace checks (reports PASS)")
+    mode.add_argument(
+        "--node-local", action="store_true",
+        help="root on a real node: real containers + namespace checks (PASS only with all of 1.36,1.37,1.38)",
+    )  # fmt: skip
     p.add_argument("--bin-dir", default=str(REPO_ROOT / "target" / "release"), help="dir with the release rustkube-server-single (default: target/release)")
     p.add_argument("--kubectl", default=",".join(DEFAULT_SLOTS), help="pinned kubectl slots (default: 1.36,1.37,1.38)")
     p.add_argument("--work-dir", default=None, help="parent of the per-run directory (default: $TMPDIR)")
@@ -821,18 +1193,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    restore = install_signal_handlers()
     try:
-        args = parse_args(argv)
-        report = run(args)
-    except VerificationError as e:
-        log(f"FAIL: {e}")
-        return 2
-    text = json.dumps(report, indent=2, sort_keys=True)
-    print(text)
-    if args.report:
-        pathlib.Path(args.report).write_text(text + "\n", encoding="utf-8")
-    log(f"RESULT: {report['verdict']} ({report['mode']}, {sum(c['ok'] for c in report['checks'])}/{len(report['checks'])} checks, {report['elapsed_s']}s)")
-    return 0 if report["verdict"] != VERDICT_FAIL else 1
+        try:
+            args = parse_args(argv)
+            report = run(args)
+        except VerificationError as e:
+            log(f"FAIL: {e}")
+            return 2
+        except HarnessInterrupted as e:  # before the server started
+            log(f"FAIL: interrupted by {e}")
+            return 128 + e.signum
+        text = json.dumps(report, indent=2, sort_keys=True)
+        print(text, flush=True)
+        if args.report:
+            pathlib.Path(args.report).write_text(text + "\n", encoding="utf-8")
+        log(
+            f"RESULT: {report['verdict']} ({report['mode']}, counts_for_gate={report['counts_for_gate']}, "
+            f"{sum(c['ok'] for c in report['checks'])}/{len(report['checks'])} checks, {report['elapsed_s']}s)"
+        )
+        if "interrupted" in report:
+            return 128 + int(report["interrupted"])
+        return 0 if report["verdict"] != VERDICT_FAIL else 1
+    finally:
+        restore()
 
 
 def load_tests(loader: Any, standard_tests: Any, pattern: Any) -> Any:

@@ -212,6 +212,7 @@ run_step "kubectl-debug syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" py
 run_step "kubectl-debug run.sh syntax check" bash -n tools/kubectl-debug/run.sh
 run_step "kubectl-debug unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-debug/test_unit.py
 run_step "kubectl-debug unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-debug/test_unit.py
+run_step "kubectl-debug unit tests (PYTHONOPTIMIZE=2, no docstrings)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-debug/test_unit.py
 run_step "first-pod-single-node run.sh syntax check" bash -n tools/first-pod-single-node/run.sh
 run_step "first-pod-single-node oci_registry.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/first-pod-single-node/oci_registry.py
 run_step "single-node-crash-recovery run.sh syntax check" bash -n tools/single-node-crash-recovery/run.sh

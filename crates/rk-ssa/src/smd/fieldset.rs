@@ -324,6 +324,27 @@ impl FieldSet {
         out
     }
 
+    /// `FilterIncludeMappedPrefixes` with prefix matchers: keeps only the
+    /// paths at or below a member of `prefixes` (every other path,
+    /// including ancestors of a prefix, is dropped).
+    #[must_use]
+    pub fn filter_include_prefixes(&self, prefixes: &Self) -> Self {
+        let mut out = Self::new();
+        out.members = self
+            .members
+            .intersection(&prefixes.members)
+            .cloned()
+            .collect();
+        for (pe, c) in &self.children {
+            if prefixes.members.contains(pe) {
+                out.set_child(pe.clone(), c.clone());
+            } else if let Some(pc) = prefixes.children.get(pe) {
+                out.set_child(pe.clone(), c.filter_include_prefixes(pc));
+            }
+        }
+        out
+    }
+
     /// Keeps only the top-level field elements for which `keep` holds
     /// (with everything below them).
     #[must_use]
@@ -515,6 +536,32 @@ mod tests {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
             [".a", ".c", ".a.b"]
+        );
+    }
+
+    /// `pods/ephemeralcontainers` scope: only `spec.ephemeralContainers`
+    /// and below survive; siblings, the `spec` ancestor and `metadata` go.
+    #[test]
+    fn filter_include_prefixes_keeps_only_the_prefix_subtrees() {
+        let key = PathElement::Key(vec![("name".into(), Value::Str("dbg".into()))]);
+        let mut s = FieldSet::new();
+        s.insert(&[f("spec")]);
+        s.insert(&[f("spec"), f("ephemeralContainers"), key.clone()]);
+        s.insert(&[f("spec"), f("ephemeralContainers"), key.clone(), f("image")]);
+        s.insert(&[f("spec"), f("containers")]);
+        s.insert(&[f("metadata"), f("labels"), f("x")]);
+        let mut prefixes = FieldSet::new();
+        prefixes.insert(&[f("spec"), f("ephemeralContainers")]);
+        let kept = s.filter_include_prefixes(&prefixes);
+        assert_eq!(kept.paths().len(), 2, "{kept:?}");
+        assert!(kept.has(&[f("spec"), f("ephemeralContainers"), key.clone()]));
+        assert!(kept.has(&[f("spec"), f("ephemeralContainers"), key, f("image")]));
+        assert!(!kept.has(&[f("spec")]) && !kept.has(&[f("spec"), f("containers")]));
+        assert!(!kept.has(&[f("metadata"), f("labels"), f("x")]));
+        assert!(
+            FieldSet::new()
+                .filter_include_prefixes(&prefixes)
+                .is_empty()
         );
     }
 

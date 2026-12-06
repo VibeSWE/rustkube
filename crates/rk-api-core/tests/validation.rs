@@ -341,6 +341,129 @@ fn ephemeral_containers_validation_rules() {
     );
 }
 
+fn mount(propagation: Option<&str>, read_only: bool, rro: Option<&str>) -> VolumeMount {
+    VolumeMount {
+        name: "config".into(),
+        mount_path: "/cfg".into(),
+        read_only,
+        mount_propagation: propagation.map(Into::into),
+        recursive_read_only: rro.map(Into::into),
+        ..VolumeMount::default()
+    }
+}
+
+/// Astra R1 P1-3: ephemeral containers get the full upstream
+/// `ValidateVolumeMounts` (`validateMountPropagation`,
+/// `validateMountRecursiveReadOnly`, `validateBindMountOptions`) before
+/// anything is stored — the same rules as regular containers.
+#[test]
+fn ephemeral_containers_volume_mount_rules() {
+    let old = fixtures::pod();
+    let with = |m: VolumeMount, privileged: Option<bool>| {
+        let mut new = old.clone();
+        let mut d = debugger("debugger", "web");
+        d.ephemeral_container_common.volume_mounts.push(m);
+        if privileged.is_some() {
+            d.ephemeral_container_common.security_context = Some(Box::new(SecurityContext {
+                privileged,
+                ..SecurityContext::default()
+            }));
+        }
+        new.spec.ephemeral_containers.push(d);
+        validate_pod_ephemeral_containers_update(&new, &old)
+    };
+    let propagation = "spec.ephemeralContainers[0].volumeMounts.mountPropagation";
+    let rro = "spec.ephemeralContainers[0].volumeMounts.recursiveReadOnly";
+
+    // `Bidirectional` needs a privileged container.
+    let errs = with(mount(Some("Bidirectional"), false, None), None);
+    assert_only(&errs, T::Forbidden, propagation);
+    assert!(
+        errs.to_string()
+            .contains("Bidirectional mount propagation is available only to privileged containers"),
+        "{errs}"
+    );
+    assert_only(
+        &with(mount(Some("Bidirectional"), false, None), Some(false)),
+        T::Forbidden,
+        propagation,
+    );
+    assert_valid(&with(mount(Some("Bidirectional"), false, None), Some(true)));
+    assert_valid(&with(mount(Some("HostToContainer"), false, None), None));
+    assert_only(
+        &with(mount(Some("Sideways"), false, None), None),
+        T::NotSupported,
+        propagation,
+    );
+
+    // `recursiveReadOnly: Enabled` / `IfPossible` need `readOnly: true` and
+    // no propagation other than `None`.
+    let errs = with(mount(None, false, Some("Enabled")), None);
+    assert_only(&errs, T::Forbidden, rro);
+    assert!(
+        errs.to_string()
+            .contains("may only be specified when readOnly is true"),
+        "{errs}"
+    );
+    assert_only(
+        &with(mount(None, false, Some("IfPossible")), None),
+        T::Forbidden,
+        rro,
+    );
+    assert_only(
+        &with(mount(Some("HostToContainer"), true, Some("Enabled")), None),
+        T::Forbidden,
+        rro,
+    );
+    assert_valid(&with(mount(None, true, Some("Enabled")), None));
+    assert_valid(&with(mount(Some("None"), true, Some("Enabled")), None));
+    assert_valid(&with(mount(None, false, Some("Disabled")), None));
+    assert_only(
+        &with(mount(None, true, Some("Always")), None),
+        T::NotSupported,
+        rro,
+    );
+
+    // `bindMountOptions`: supported and unique.
+    let mut bad = mount(None, false, None);
+    bad.bind_mount_options = vec!["noexec".into(), "rw".into(), "noexec".into()];
+    let errs = with(bad, None);
+    assert!(
+        errs.contains(
+            T::NotSupported,
+            "spec.ephemeralContainers[0].volumeMounts[0].bindMountOptions[1]"
+        ),
+        "{errs}"
+    );
+    assert!(
+        errs.contains(
+            T::Duplicate,
+            "spec.ephemeralContainers[0].volumeMounts[0].bindMountOptions[2]"
+        ),
+        "{errs}"
+    );
+
+    // Regular containers share the rules.
+    assert_only(
+        &pod_with(|p| {
+            first_container(p)
+                .volume_mounts
+                .push(mount(Some("Bidirectional"), false, None));
+        }),
+        T::Forbidden,
+        "spec.containers[0].volumeMounts.mountPropagation",
+    );
+    assert_only(
+        &pod_with(|p| {
+            first_container(p)
+                .volume_mounts
+                .push(mount(None, false, Some("Enabled")));
+        }),
+        T::Forbidden,
+        "spec.containers[0].volumeMounts.recursiveReadOnly",
+    );
+}
+
 /// `ValidatePodEphemeralContainersUpdate`: existing entries are immutable,
 /// the main resource cannot add any, static pods support none.
 #[test]

@@ -17,7 +17,8 @@
 //! `status` subresource never owns `status`; the `status` subresource owns
 //! what the kind's status strategy lets it write ([`ApiKind::STATUS_RESET`]:
 //! only `status`, or — e.g. Services — everything but `spec`, so metadata
-//! labels / annotations too); `finalize` never owns `status`.
+//! labels / annotations too); `finalize` never owns `status`;
+//! `pods/ephemeralcontainers` owns only `spec.ephemeralContainers`.
 //!
 //! `/scale` applies run in `autoscaling/v1.Scale` space ([`apply_scale`]):
 //! the parent's `spec.replicas` owners are mapped to `Scale` managers and
@@ -146,13 +147,16 @@ pub(crate) fn check_patch_options(
 /// `ResetFieldsStrategy` of kind `K` for subresource `sub`.
 fn scope<K: ApiKind>(sub: &str) -> FieldScope {
     const STATUS: &[&str] = &["status"];
+    const EPHEMERAL_CONTAINERS: &[&[&str]] = &[&["spec", "ephemeralContainers"]];
     match sub {
         "status" => K::STATUS_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
         "approval" => FieldScope::Only(STATUS),
-        // `podEphemeralContainersStrategy` embeds `podStrategy` (status reset).
-        "" | "finalize" | "ephemeralcontainers" if K::DEF.sub & SUB_STATUS != 0 => {
-            FieldScope::Exclude(STATUS)
-        }
+        // `podEphemeralContainersStrategy.GetResetFieldsFilter`:
+        // `NewIncludeMatcherFilter(MakePrefixMatcherOrDie("spec",
+        // "ephemeralContainers"))` — a debugger write (update tracking and
+        // apply) never owns other `spec` fields or `metadata`.
+        "ephemeralcontainers" => FieldScope::Include(EPHEMERAL_CONTAINERS),
+        "" | "finalize" if K::DEF.sub & SUB_STATUS != 0 => FieldScope::Exclude(STATUS),
         _ => FieldScope::All,
     }
 }

@@ -185,10 +185,19 @@ fn uses_indivisible_huge_pages_values(spec: &PodSpec) -> bool {
 }
 
 /// The volumes that validated cleanly (`vols` upstream), keyed by name:
-/// mounts may only reference these. The value is `isMatchedDevice`'s
-/// `isPVC` (a `persistentVolumeClaim` or `ephemeral` source, the only ones
-/// `volumeDevices` may use).
-pub type ValidVolumes = BTreeMap<String, bool>;
+/// mounts may only reference these.
+pub type ValidVolumes = BTreeMap<String, VolumeKind>;
+
+/// What container mount / device validation needs to know about a valid
+/// volume's source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VolumeKind {
+    /// `isMatchedDevice`'s `isPVC`: a `persistentVolumeClaim` or
+    /// `ephemeral` source, the only ones `volumeDevices` may use.
+    pub block: bool,
+    /// An `image` source (`bindMountOptions` may not be used with it).
+    pub image: bool,
+}
 
 // ---------------------------------------------------------------------------
 // Probes.
@@ -478,12 +487,88 @@ fn validate_local_non_reserved_path(p: &str, path: &FieldPath) -> ErrorList {
     errs
 }
 
-/// `ValidateVolumeMounts` (`subPath` / `subPathExpr` errors are reported on
-/// the unindexed list path, like upstream).
+/// `validateMountPropagation` for a mount of `container`: a supported mode,
+/// and `Bidirectional` only in a privileged container.
+fn validate_mount_propagation(mode: &str, container: &Container, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if !matches!(mode, "Bidirectional" | "HostToContainer" | "None") {
+        errs.push(FieldError::not_supported(
+            path,
+            mode,
+            &["Bidirectional", "HostToContainer", "None"],
+        ));
+    }
+    let privileged = container
+        .security_context
+        .as_ref()
+        .and_then(|s| s.privileged)
+        .unwrap_or(false);
+    if mode == "Bidirectional" && !privileged {
+        errs.push(FieldError::forbidden(
+            path,
+            "Bidirectional mount propagation is available only to privileged containers",
+        ));
+    }
+    errs
+}
+
+/// `validateMountRecursiveReadOnly`: `Enabled` / `IfPossible` only on a
+/// `readOnly` mount without (or with `None`) mount propagation.
+fn validate_mount_recursive_read_only(m: &VolumeMount, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let Some(rro) = m.recursive_read_only.as_deref() else {
+        return errs;
+    };
+    match rro {
+        "Disabled" => {}
+        "Enabled" | "IfPossible" => {
+            if !m.read_only {
+                errs.push(FieldError::forbidden(
+                    path,
+                    "may only be specified when readOnly is true",
+                ));
+            }
+            if m.mount_propagation.as_deref().is_some_and(|p| p != "None") {
+                errs.push(FieldError::forbidden(
+                    path,
+                    "may only be specified when mountPropagation is None or not specified",
+                ));
+            }
+        }
+        other => errs.push(FieldError::not_supported(
+            path,
+            other,
+            &["Disabled", "Enabled", "IfPossible"],
+        )),
+    }
+    errs
+}
+
+/// `validateBindMountOptions`: supported (`noexec`, `nodev`, `nosuid`)
+/// and unique.
+fn validate_bind_mount_options(opts: &[String], path: &FieldPath) -> ErrorList {
+    const SUPPORTED: [&str; 3] = ["nodev", "noexec", "nosuid"];
+    let mut errs = ErrorList::new();
+    let mut seen = BTreeSet::new();
+    for (i, o) in opts.iter().enumerate() {
+        if !SUPPORTED.contains(&o.as_str()) {
+            errs.push(FieldError::not_supported(&path.index(i), o, &SUPPORTED));
+        }
+        if !seen.insert(o.as_str()) {
+            errs.push(FieldError::duplicate(&path.index(i), o));
+        }
+    }
+    errs
+}
+
+/// `ValidateVolumeMounts` of `container`'s mounts (`subPath` /
+/// `subPathExpr` / `mountPropagation` / `recursiveReadOnly` errors are
+/// reported on the unindexed list path, like upstream).
 fn validate_volume_mounts(
     mounts: &[VolumeMount],
     devices: &[VolumeDevice],
     vols: &ValidVolumes,
+    container: &Container,
     path: &FieldPath,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
@@ -539,6 +624,28 @@ fn validate_volume_mounts(
                 &path.child("subPathExpr"),
             ));
         }
+        if let Some(mode) = m.mount_propagation.as_deref() {
+            errs.append(validate_mount_propagation(
+                mode,
+                container,
+                &path.child("mountPropagation"),
+            ));
+        }
+        errs.append(validate_mount_recursive_read_only(
+            m,
+            &path.child("recursiveReadOnly"),
+        ));
+        errs.append(validate_bind_mount_options(
+            &m.bind_mount_options,
+            &ip.child("bindMountOptions"),
+        ));
+        if !m.bind_mount_options.is_empty() && vols.get(&m.name).is_some_and(|k| k.image) {
+            errs.push(FieldError::invalid(
+                &ip.child("bindMountOptions"),
+                BadValue::string_list(Some(&m.bind_mount_options)),
+                "bindMountOptions may not be used with image volumes",
+            ));
+        }
     }
     errs
 }
@@ -565,7 +672,7 @@ pub fn validate_volume_devices(
         if names.contains(d.name.as_str()) {
             errs.push(FieldError::invalid(&np, &d.name, "must be unique"));
         }
-        match vols.get(&d.name) {
+        match vols.get(&d.name).map(|k| k.block) {
             Some(false) => errs.push(FieldError::invalid(
                 &np,
                 &d.name,
@@ -1380,6 +1487,7 @@ fn validate_container_common(
         &c.volume_mounts,
         &c.volume_devices,
         vols,
+        c,
         &path.child("volumeMounts"),
     ));
     errs.append(validate_volume_devices(
@@ -2489,9 +2597,12 @@ pub fn validate_volumes(volumes: &[Volume], path: &FieldPath) -> (ValidVolumes, 
             el.push(FieldError::duplicate(&name_path, &v.name));
         }
         if el.is_empty() {
-            let block = v.volume_source.persistent_volume_claim.is_some()
-                || v.volume_source.ephemeral.is_some();
-            names.insert(v.name.clone(), block);
+            let kind = VolumeKind {
+                block: v.volume_source.persistent_volume_claim.is_some()
+                    || v.volume_source.ephemeral.is_some(),
+                image: v.volume_source.image.is_some(),
+            };
+            names.insert(v.name.clone(), kind);
         } else {
             errs.append(el);
         }

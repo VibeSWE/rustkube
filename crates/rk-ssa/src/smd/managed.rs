@@ -105,6 +105,10 @@ pub enum FieldScope {
     /// Everything except these field paths and their descendants
     /// (`GetResetFields`, e.g. `[["spec"], ["metadata", "labels"]]`).
     Reset(&'static [&'static [&'static str]]),
+    /// Only these field paths and their descendants (`GetResetFieldsFilter`
+    /// with `NewIncludeMatcherFilter(MakePrefixMatcherOrDie(..))`, e.g.
+    /// `[["spec", "ephemeralContainers"]]` for `pods/ephemeralcontainers`).
+    Include(&'static [&'static [&'static str]]),
 }
 
 impl FieldScope {
@@ -114,7 +118,7 @@ impl FieldScope {
             _ => return !matches!(self, Self::Only(_)),
         };
         match self {
-            Self::All | Self::Reset(_) => true,
+            Self::All | Self::Reset(_) | Self::Include(_) => true,
             Self::Exclude(x) => !x.contains(&name),
             Self::Only(x) => x.contains(&name),
         }
@@ -123,17 +127,21 @@ impl FieldScope {
     fn filter(self, s: &FieldSet) -> FieldSet {
         match self {
             Self::All => s.clone(),
-            Self::Reset(paths) => {
-                let mut reset = FieldSet::new();
-                for p in paths {
-                    let path: Vec<PathElement> = p.iter().map(|n| PathElement::field(n)).collect();
-                    reset.insert(&path);
-                }
-                s.recursive_difference(&reset)
-            }
+            Self::Reset(paths) => s.recursive_difference(&path_set(paths)),
+            Self::Include(paths) => s.filter_include_prefixes(&path_set(paths)),
             _ => s.filter_top(|pe| self.keeps(pe)),
         }
     }
+}
+
+/// The field set holding each of `paths` (field-name segments).
+fn path_set(paths: &[&[&str]]) -> FieldSet {
+    let mut set = FieldSet::new();
+    for p in paths {
+        let path: Vec<PathElement> = p.iter().map(|n| PathElement::field(n)).collect();
+        set.insert(&path);
+    }
+    set
 }
 
 /// `BuildManagerIdentifier` fields (the time and field set excluded; the

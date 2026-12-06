@@ -2538,9 +2538,11 @@ fn signer_forbidden(verb: &str, signer: &str) -> ApiError {
 /// approval conditions (upstream `csrApprovalStrategy.PrepareForUpdate`).
 fn approval_base<K: ApiKind>(old: &K, mut new: K) -> K {
     let rv = core::mem::take(&mut new.meta_mut().resource_version);
+    let uid = core::mem::take(&mut new.meta_mut().uid);
     let mut base = old.clone();
     base.adopt_approval(&new);
     base.meta_mut().resource_version = rv;
+    base.meta_mut().uid = uid;
     base
 }
 
@@ -2548,14 +2550,23 @@ fn approval_base<K: ApiKind>(old: &K, mut new: K) -> K {
 /// request's `spec.ephemeralContainers` (upstream
 /// `dropNonEphemeralContainerUpdates`), and `metadata.generation` bumped
 /// when that changed the spec (`updatePodGeneration`).
+///
+/// Upstream keeps the request's metadata (minus
+/// `ResetObjectMetaForStatus`), so a non-empty request `metadata.uid` is
+/// kept here too: [`fill_identity`] only fills an empty one and
+/// `ValidateObjectMetaUpdate` then rejects a stale UID (`422`, field is
+/// immutable) instead of the write landing on a replacement object of the
+/// same name.
 fn ephemeral_containers_base<K: ApiKind>(old: &K, mut new: K) -> K {
     let rv = core::mem::take(&mut new.meta_mut().resource_version);
+    let uid = core::mem::take(&mut new.meta_mut().uid);
     let mut base = old.clone();
     base.adopt_ephemeral_containers(&new);
     if K::DEF.tracks_generation && !base.spec_eq(old) {
         base.meta_mut().generation = old.meta().generation + 1;
     }
     base.meta_mut().resource_version = rv;
+    base.meta_mut().uid = uid;
     base
 }
 
@@ -2564,12 +2575,14 @@ fn ephemeral_containers_base<K: ApiKind>(old: &K, mut new: K) -> K {
 /// minus the reset paths).
 fn status_base<K: ApiKind>(old: &K, mut new: K) -> K {
     let rv = core::mem::take(&mut new.meta_mut().resource_version);
+    let uid = core::mem::take(&mut new.meta_mut().uid);
     let mut base = old.clone();
     base.adopt_status(&new);
     if let Some(reset) = K::STATUS_RESET {
         *base.meta_mut() = status_reset_meta(core::mem::take(new.meta_mut()), old.meta(), reset);
     }
     base.meta_mut().resource_version = rv;
+    base.meta_mut().uid = uid;
     base
 }
 
