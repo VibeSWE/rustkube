@@ -87,6 +87,9 @@ Options:
                                jwks_uri advertised at /.well-known/openid-configuration
                                (default: https://<external host>:<port>/openid/v1/jwks;
                                empty derives from the external address)
+  --allow-insecure-apiservice-tls[=BOOL]
+                               Dial APIServices with insecureSkipTLSVerify: true, sending the
+                               front-proxy client cert over unverified TLS (default: false)
   -h, --help                   Show this help message
   -V, --version                Show version
 ";
@@ -311,6 +314,9 @@ where
             }
             "--allow-volatile-wal" => state.cfg.wal.allow_volatile = switch()?,
             "--anonymous-auth" => state.cfg.anonymous_auth = switch()?,
+            "--allow-insecure-apiservice-tls" => {
+                state.cfg.allow_insecure_apiservice_tls = switch()?;
+            }
             "--no-local-csi" => state.cfg.local_csi = !switch()?,
             "--enable-agent-join" => {
                 if switch()? {
@@ -829,5 +835,28 @@ mod tests {
             Some("https://keys.example/keys#v1")
         );
         assert!(parse(&["--service-account-jwks-uri=http://keys.example/keys"]).is_err());
+    }
+
+    /// Astra R1 P1-6: the shipped server never dials an
+    /// `insecureSkipTLSVerify: true` `APIService` unless explicitly allowed.
+    #[test]
+    fn allow_insecure_apiservice_tls_defaults_false() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            match parse_args(v).unwrap() {
+                Command::RunSingleNode(cfg) => cfg.allow_insecure_apiservice_tls,
+                _ => panic!("expected RunSingleNode"),
+            }
+        };
+        assert!(!parse(&[]));
+        assert!(parse(&["--allow-insecure-apiservice-tls"]));
+        assert!(parse(&["--allow-insecure-apiservice-tls=true"]));
+        assert!(!parse(&[
+            "--allow-insecure-apiservice-tls=true",
+            "--allow-insecure-apiservice-tls=false"
+        ]));
+        assert!(!ServerConfig::new("/tmp/rk").allow_insecure_apiservice_tls);
+        assert!(!ServerConfig::for_tests("/tmp/rk").allow_insecure_apiservice_tls);
     }
 }

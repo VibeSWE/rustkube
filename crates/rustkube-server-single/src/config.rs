@@ -344,6 +344,16 @@ pub struct ServerConfig {
     /// `jwks_uri` (default `https://<external host>:<port>/openid/v1/jwks`,
     /// see [`Self::external_host`]).
     pub service_account_jwks_uri: Option<String>,
+    /// Lets the aggregation layer dial an `APIService` that sets
+    /// `insecureSkipTLSVerify: true` (`--allow-insecure-apiservice-tls`,
+    /// default `false`). Such an `APIService` is always accepted by the API
+    /// (upstream validation); while this is `false` it is reported
+    /// `Available=False` (`FailedDiscoveryCheck`) and its group-version
+    /// answers `503`, without ever dialing it — the front-proxy client
+    /// certificate is never presented over an unverified TLS connection.
+    /// Upstream `kube-aggregator` dials it (metrics-server's stock manifest
+    /// relies on that): set this to accept that risk.
+    pub allow_insecure_apiservice_tls: bool,
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -467,6 +477,7 @@ impl ServerConfig {
             kubelet_port: 0,
             service_account_issuers: Vec::new(),
             service_account_jwks_uri: None,
+            allow_insecure_apiservice_tls: false,
         }
     }
 

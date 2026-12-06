@@ -65,6 +65,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Server
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 
+mod aggregation;
 mod rbac_migration;
 mod served_r2;
 mod served_surface;

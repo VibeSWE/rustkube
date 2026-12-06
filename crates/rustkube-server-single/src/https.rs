@@ -6,6 +6,12 @@
 //! `--anonymous-auth`), impersonation checks,
 //! [`Authorizer`] (RBAC + node-scoped graph), `/readyz` `503` readiness gating,
 //! RBAC-authoritative gating, and complete single-event request-outcome auditing.
+//!
+//! Requests for the group-version of a remote `APIService` are proxied to its
+//! extension API server ([`ApiPipeline::proxy_aggregated`]: authorization,
+//! verified mTLS with the front-proxy client certificate, `X-Remote-*`
+//! identity headers) on the main listener, after authentication and before
+//! any body is read.
 
 use core::convert::Infallible;
 use core::pin::Pin;
@@ -51,8 +57,8 @@ const WATCH_BUFFER: usize = 64;
 const IMPERSONATE_PREFIX: &str = "impersonate-";
 
 /// Response body: complete buffer, streamed watch frames, or a response relayed
-/// from the node (`pods/log`; its error is the upstream connection failing
-/// mid-stream, which aborts the response).
+/// from a node (`pods/log`) or an aggregated extension API server (its error is
+/// the upstream connection failing mid-stream, which aborts the response).
 #[derive(Debug)]
 enum ResBody {
     Full(Option<Bytes>),
@@ -77,8 +83,9 @@ impl Body for ResBody {
 
     fn is_end_stream(&self) -> bool {
         match self {
+            Self::Full(b) => b.is_none(),
+            Self::Stream(_) => false,
             Self::Proxied(b) => b.is_end_stream(),
-            _ => matches!(self, Self::Full(None)),
         }
     }
 
@@ -442,6 +449,8 @@ where
         let certs = Arc::clone(&certs);
         async move { Ok::<_, Infallible>(Box::pin(handle(shared, certs, req)).await) }
     });
+    // Upgrade-capable: `pods/log` WebSockets and aggregated extension API
+    // servers may switch protocols (their `101` is spliced through).
     let conn = builder.serve_connection_with_upgrades(io, svc);
     tokio::pin!(conn);
     tokio::select! {
@@ -904,40 +913,14 @@ where
         }
     }
 
-    // `pods/log` is relayed to the pod's node (`NodeProxy::serve` runs
-    // `ensure_rbac_fresh` + RBAC/Node `authorize` BEFORE touching the request
-    // body — and `PodLog` drops any incoming body — so unauthorized/anonymous
-    // callers fail closed with `403`, audit captures the single `pods/log`
-    // decision, and authorized GET / WebSocket requests stream without
-    // buffering). It is the only connect subresource routed, and the only one
-    // in discovery; other connect subresources (and percent-encoded variants
-    // that `ProxyRoute::parse` does not match) fall through to pre-body
-    // `authorize_request` and then the pipeline's `404`.
-    if let Some(node_proxy) = &shared.node_proxy {
-        let route = ProxyRoute::parse(path).filter(|r| r.kind == ProxyKind::PodLog);
-        if let Some(route) = route {
-            let stop = shared.stop.clone();
-            let served =
-                Box::pin(node_proxy.serve(&shared.pipeline, &identity, route, req, stop)).await;
-            let (response, status_code, reason) = match served {
-                Ok(r) => {
-                    let code = r.status().as_u16();
-                    (r.map(ResBody::Proxied), code, String::new())
-                }
-                Err(e) => (
-                    full(error_response(&accept, &e)),
-                    e.code(),
-                    e.status().message.clone(),
-                ),
-            };
-            return HandleOutcome {
-                response,
-                identity: Some(identity),
-                status_code,
-                reason,
-            };
-        }
-    }
+    // Relay `pods/log` to the pod's node or proxy a remote `APIService`'s
+    // group-version to its extension API server, both before any request body
+    // is read and before pre-body `authorize_request`.
+    let (identity, req) =
+        match Box::pin(try_proxy_request(shared, path, &accept, identity, req)).await {
+            ProxyDispatch::Handled(outcome) => return outcome,
+            ProxyDispatch::PassThrough(identity, req) => (identity, req),
+        };
 
     // Authorize the route and verb BEFORE reading/buffering the request body
     // using the URL router's percent-decoded classification so unauthorized
@@ -1034,6 +1017,88 @@ where
             status_code: 200,
             reason: String::new(),
         },
+    }
+}
+
+enum ProxyDispatch {
+    Handled(HandleOutcome),
+    PassThrough(Identity, Request<Incoming>),
+}
+
+async fn try_proxy_request<S>(
+    shared: &Arc<Shared<S>>,
+    path: &str,
+    accept: &str,
+    identity: Identity,
+    req: Request<Incoming>,
+) -> ProxyDispatch
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    // `pods/log` is relayed to the pod's node (`NodeProxy::serve` runs
+    // `ensure_rbac_fresh` + RBAC/Node `authorize` BEFORE touching the request
+    // body — and `PodLog` drops any incoming body — so unauthorized/anonymous
+    // callers fail closed with `403`, audit captures the single `pods/log`
+    // decision, and authorized GET / WebSocket requests stream without
+    // buffering). It is the only connect subresource routed, and the only one
+    // in discovery; other connect subresources (and percent-encoded variants
+    // that `ProxyRoute::parse` does not match) fall through to pre-body
+    // `authorize_request` and then the pipeline's `404`.
+    if let Some(node_proxy) = &shared.node_proxy {
+        if let Some(route) = ProxyRoute::parse(path).filter(|r| r.kind == ProxyKind::PodLog) {
+            let stop = shared.stop.clone();
+            let served =
+                Box::pin(node_proxy.serve(&shared.pipeline, &identity, route, req, stop)).await;
+            return ProxyDispatch::Handled(match served {
+                Ok(r) => HandleOutcome {
+                    status_code: r.status().as_u16(),
+                    response: r.map(ResBody::Proxied),
+                    identity: Some(identity),
+                    reason: String::new(),
+                },
+                Err(e) => error_outcome(accept, &e, identity),
+            });
+        }
+    }
+
+    // A remote `APIService`'s group-version: proxied to its extension API
+    // server (which authorizes, then stamps the front-proxy identity) before
+    // any body is read. The metrics-only listener never aggregates.
+    if !shared.metrics_only {
+        match shared.pipeline.aggregated_route(path).await {
+            Ok(None) => {}
+            Ok(Some(route)) => {
+                let stop = shared.stop.clone();
+                let proxied = shared
+                    .pipeline
+                    .proxy_aggregated(route, &identity, req, stop)
+                    .await;
+                return ProxyDispatch::Handled(match proxied {
+                    Ok(resp) => HandleOutcome {
+                        status_code: resp.status().as_u16(),
+                        response: resp.map(ResBody::Proxied),
+                        identity: Some(identity),
+                        reason: String::new(),
+                    },
+                    Err(e) => error_outcome(accept, &e, identity),
+                });
+            }
+            Err(e) => return ProxyDispatch::Handled(error_outcome(accept, &e, identity)),
+        }
+    }
+
+    ProxyDispatch::PassThrough(identity, req)
+}
+
+#[cold]
+#[inline(never)]
+fn error_outcome(accept: &str, e: &ApiError, identity: Identity) -> HandleOutcome {
+    HandleOutcome {
+        response: full(error_response(accept, e)),
+        identity: Some(identity),
+        status_code: e.code(),
+        reason: e.status().message.clone(),
     }
 }
 

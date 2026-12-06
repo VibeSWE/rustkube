@@ -34,6 +34,7 @@
 //!   ([`rk_metrics_api`]): read-only, never written to storage, and
 //!   yielding to a user `v1beta1.metrics.k8s.io` `APIService`.
 
+#![recursion_limit = "256"]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![cfg_attr(
@@ -78,8 +79,8 @@ pub mod webhook;
 
 pub use admission::AdmissionPlugin;
 pub use aggregation::{
-    AggregationConfig, ClusterIpResolver, EndpointResolver, IdentityHeaders, ResolveContext,
-    ServiceResolver, StaticResolver, Target, Unavailable,
+    AggregatedRoute, AggregationConfig, ClusterIpResolver, EndpointResolver, IdentityHeaders,
+    ResolveContext, ServiceResolver, StaticResolver, Target, Unavailable,
 };
 pub use auth::{
     AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,

@@ -924,19 +924,18 @@ where
     // `503`: never routed by stale routes, never served locally (the
     // pipeline refuses percent-encoded spellings the same way); other paths
     // are never aggregated.
-    let mut routable = true;
-    if shared.pipeline.aggregation_needs_load() {
-        if let Err(e) = Box::pin(shared.pipeline.aggregation_load()).await {
-            if req.uri().path().starts_with("/apis") {
-                return (build(error_response(meta.accept, &e), meta.head), false);
+    // Only a current snapshot (loaded, epoch current) routes.
+    let route = match shared.pipeline.aggregation_route(req.uri().path()) {
+        Ok(r) => r,
+        Err(_not_loaded) => {
+            match Box::pin(shared.pipeline.aggregation_resolve(req.uri().path())).await {
+                Ok(r) => r,
+                Err(e) if req.uri().path().starts_with("/apis") => {
+                    return (build(error_response(meta.accept, &e), meta.head), false);
+                }
+                Err(_) => None,
             }
-            routable = false;
         }
-    }
-    let route = if routable {
-        shared.pipeline.aggregation_route(req.uri().path())
-    } else {
-        None
     };
     if let Some(route) = route {
         return (

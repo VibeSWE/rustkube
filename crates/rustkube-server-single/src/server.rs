@@ -53,7 +53,7 @@ use crate::controllers::{
     run_node_controller_with_join, run_rbac_syncer_with_source,
 };
 use crate::error::{
-    ServerError, err_cancelled, err_kubelet, err_scheduler, err_server, err_storage,
+    ServerError, err_bootstrap, err_cancelled, err_kubelet, err_scheduler, err_server, err_storage,
 };
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
 use crate::kubelet_api::{self, KubeletApi, KubeletApiSetup};
@@ -373,10 +373,14 @@ impl SingleNodeServer {
             }
         };
         // `apiextensions.k8s.io/v1` CustomResourceDefinitions and the custom
-        // resources they declare are served by the external pipeline only
+        // resources they declare, the two storage-less legacy core resources
+        // (`bindings` and the deprecated `componentstatuses`), and the
+        // aggregation layer (`apiregistration.k8s.io/v1`: APIService storage +
+        // discovery, the remote-APIService proxy with front-proxy client
+        // certificate + `X-Remote-*` headers, and the
+        // `kube-system/extension-apiserver-authentication` ConfigMap over the
+        // persistent front-proxy PKI) are served by the EXTERNAL pipeline only
         // (bootstrap never touches them).
-        // It also serves the two storage-less legacy core resources of a
-        // stock apiserver: `bindings` and the deprecated `componentstatuses`.
         let service_alloc = config.service_alloc_config();
         let controllers_enabled = config.enable_controllers;
         let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
@@ -392,6 +396,11 @@ impl SingleNodeServer {
                     let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
                     health.snapshot(store_fenced)
                 }))
+                .with_aggregation(
+                    pki.aggregation_config()
+                        .with_resync_interval(AGGREGATION_RESYNC_INTERVAL)
+                        .with_allow_insecure_skip_tls_verify(config.allow_insecure_apiservice_tls),
+                )
         });
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
         // kubelet health, and Node Ready=True all succeed.
@@ -734,6 +743,15 @@ impl SingleNodeServer {
                 bg_shutdown.signal(),
             )));
         }
+        // Aggregation controllers (upstream `autoregister` +
+        // `AvailableConditionController` + `ClusterAuthenticationTrustController`):
+        // local APIServices registered, remote ones health-checked over verified
+        // mTLS (`Available`), routes and merged discovery published, and the
+        // extension authentication ConfigMap kept current.
+        bg_tasks.push(spawn_aggregation_controller(
+            Arc::clone(&pipeline),
+            bg_shutdown.signal(),
+        ));
         // The reserved control-plane node name is part of the controller's
         // config from its very first reconcile, so a bootstrap CSR for it is
         // Denied even if it was created before the local Node registers.
@@ -945,6 +963,26 @@ impl SingleNodeServer {
             return Err(e);
         }
 
+        // 10b. The local aggregation bootstrap gates `/readyz`: a client that
+        //      waited for readiness sees the local APIServices `Available`
+        //      and `kube-system/extension-apiserver-authentication`. It never
+        //      dials an extension (remote APIServices are probed by the
+        //      background controller); a failure is retried within the
+        //      budget, then fails startup with full cleanup.
+        let aggregation_res = tokio::select! {
+            () = shutdown.cancelled() => {
+                Err(err_cancelled("startup cancelled during aggregation bootstrap"))
+            }
+            res = Box::pin(bootstrap_aggregation(&pipeline, AGGREGATION_READY_BUDGET)) => res,
+        };
+        if let Err(e) = aggregation_res {
+            kubelet_api.shutdown().await;
+            let _stopped = kubelet.stop(owns_runtime).await;
+            let _teardown = Box::pin(addons.stop()).await;
+            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+            return Err(e);
+        }
+
         // 11. All startup gates succeeded: flip `/readyz` from 503 -> 200 ok!
         drop(bootstrap_loopback);
         pipeline.mark_ready();
@@ -1106,7 +1144,11 @@ impl ServerHandle {
     ///
     /// # Errors
     /// [`ServerError`] if storage shutdown fails to join.
-    pub async fn shutdown(mut self) -> Result<(), ServerError> {
+    pub async fn shutdown(self) -> Result<(), ServerError> {
+        Box::pin(self.shutdown_inner()).await
+    }
+
+    async fn shutdown_inner(mut self) -> Result<(), ServerError> {
         self.pipeline.begin_shutdown();
 
         // 0. Cancel any degraded-boot bringup and adopt the tasks it spawned.
@@ -1611,6 +1653,70 @@ fn parse_bootstrap_tokens(
                 .map_err(|e| crate::error::err_config(format!("invalid bootstrap token: {e}")))
         })
         .collect()
+}
+
+/// Background aggregation reconcile interval: how quickly a remote
+/// `APIService` follows its Service / Endpoints health (`Available`) without
+/// an `APIService` write waking the controller.
+const AGGREGATION_RESYNC_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Bound of the local aggregation bootstrap (retries included) before
+/// `/readyz` flips; startup fails beyond it.
+const AGGREGATION_READY_BUDGET: Duration = Duration::from_secs(15);
+/// Grace for an in-flight aggregation pass at shutdown.
+const AGGREGATION_STOP_GRACE: Duration = Duration::from_secs(2);
+/// Pause between local aggregation bootstrap attempts.
+const AGGREGATION_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// [`ApiPipeline::bootstrap_aggregation`] until it succeeds within `budget`
+/// (an attempt cut by the budget is cancelled; its routes are left unloaded,
+/// never stale). The last error is reported, never discarded.
+async fn bootstrap_aggregation(
+    pipeline: &ApiPipeline<RaftStore>,
+    budget: Duration,
+) -> Result<(), ServerError> {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let last =
+            match tokio::time::timeout(left, Box::pin(pipeline.bootstrap_aggregation())).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e)) => e.message().to_owned(),
+                Err(_elapsed) => "attempt timed out".to_owned(),
+            };
+        if tokio::time::Instant::now() + AGGREGATION_RETRY_INTERVAL >= deadline {
+            return Err(err_bootstrap(format!(
+                "aggregation bootstrap (local APIServices + \
+                 kube-system/extension-apiserver-authentication) did not complete within \
+                 {budget:?}: {last}"
+            )));
+        }
+        tokio::time::sleep(AGGREGATION_RETRY_INTERVAL).await;
+    }
+}
+
+/// Runs [`ApiPipeline::run_aggregation_controller`] until `signal` fires.
+fn spawn_aggregation_controller(
+    pipeline: Arc<ApiPipeline<RaftStore>>,
+    mut signal: ShutdownSignal,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
+        let controller = pipeline.run_aggregation_controller(stop_rx);
+        tokio::pin!(controller);
+        tokio::select! {
+            () = &mut controller => {}
+            () = signal.cancelled() => {
+                stop_tx.send_replace(Some(tokio::time::Instant::now()));
+                // A pass in flight gets a short grace to finish (the loop then
+                // observes the stop deadline); one stuck probing an
+                // unresponsive extension is dropped after it — safely: a
+                // pass cancelled before it publishes leaves the routes
+                // unloaded, never stale.
+                drop(tokio::time::timeout(AGGREGATION_STOP_GRACE, controller).await);
+            }
+        }
+    })
 }
 
 /// Every pipeline over the shared store allocates Service ClusterIPs from

@@ -269,6 +269,95 @@ impl ClusterCa {
         })
     }
 
+    /// Generates a fresh ECDSA P-256 **intermediate** CA signed by `self`
+    /// (`BasicConstraints CA=true`, `keyCertSign`, `AuthorityKeyIdentifier` =
+    /// this CA's SKI; `notAfter` never past this CA's). Leaves it signs
+    /// verify against `self` only with the intermediate's certificate in the
+    /// presented chain (multi-tier PKIs, chain-handling tests).
+    pub fn sign_intermediate_ca(
+        &self,
+        config: &CaBootstrapConfig,
+        clock: &dyn Clock,
+    ) -> AuthResult<Self> {
+        validate_dn_component("intermediate CA common_name", &config.common_name)?;
+        if let Some(org) = &config.organization {
+            validate_dn_component("intermediate CA organization", org)?;
+        }
+        if config.validity_secs == 0 {
+            return Err(AuthError::invalid_argument(
+                "intermediate CA validity_secs must be greater than zero",
+            ));
+        }
+        let now = clock.now_unix_secs();
+        if now < self.not_before_unix || now > self.not_after_unix {
+            return Err(AuthError::expired_token(
+                "issuing CA certificate is not valid at signing time",
+            ));
+        }
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|_err| AuthError::crypto("failed to generate P-256 intermediate keypair"))?;
+        let key_pkcs8_der = Zeroizing::new(pkcs8.as_ref().to_vec());
+        let key_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8_der, &rng)
+                .map_err(|_err| AuthError::crypto("failed to parse P-256 intermediate keypair"))?;
+        let skew = i64::try_from(config.not_before_skew_secs)
+            .map_err(|_err| AuthError::invalid_argument("CA not_before_skew_secs overflow"))?;
+        let validity = i64::try_from(config.validity_secs)
+            .map_err(|_err| AuthError::invalid_argument("CA validity_secs overflow"))?;
+        let not_before_unix = now.saturating_sub(skew).max(self.not_before_unix);
+        let not_after_unix = now
+            .checked_add(validity)
+            .ok_or_else(|| AuthError::invalid_argument("CA notAfter timestamp overflow"))?
+            .min(self.not_after_unix);
+        let orgs: Vec<String> = config.organization.iter().cloned().collect();
+        let subject_der = der::encode_name(&config.common_name, &orgs);
+        let pub_key = key_pair.public_key().as_ref();
+        let subject_key_id = compute_ski(pub_key);
+        let serial = random_positive_serial(&rng)?;
+        let mut exts_body = Vec::new();
+        let bc_val = der::encode_sequence(&der::encode_boolean(true));
+        exts_body.extend_from_slice(&der::encode_extension(OID_BASIC_CONSTRAINTS, true, &bc_val));
+        let ku_val = der::encode_bit_string(&[0x06], 1);
+        exts_body.extend_from_slice(&der::encode_extension(OID_KEY_USAGE, true, &ku_val));
+        let ski_val = der::encode_octet_string(&subject_key_id);
+        exts_body.extend_from_slice(&der::encode_extension(
+            OID_SUBJECT_KEY_IDENTIFIER,
+            false,
+            &ski_val,
+        ));
+        let aki_val =
+            der::encode_sequence(&der::encode_tlv(TAG_CTX_IMPLICIT_0, &self.subject_key_id));
+        exts_body.extend_from_slice(&der::encode_extension(
+            OID_AUTHORITY_KEY_IDENTIFIER,
+            false,
+            &aki_val,
+        ));
+        let tbs = build_tbs_certificate(
+            &serial,
+            &self.subject_der,
+            not_before_unix,
+            not_after_unix,
+            &subject_der,
+            pub_key,
+            &der::encode_sequence(&exts_body),
+        )?;
+        let cert_der = sign_tbs(&tbs, &self.key_pair, &rng)?;
+        let cert_pem = der::encode_pem("CERTIFICATE", &cert_der);
+        let key_pem = der::encode_secret_pem("PRIVATE KEY", &key_pkcs8_der);
+        Ok(Self {
+            cert_der,
+            cert_pem,
+            key_pkcs8_der,
+            key_pem,
+            key_pair,
+            subject_der,
+            subject_key_id: subject_key_id.to_vec(),
+            not_before_unix,
+            not_after_unix,
+        })
+    }
+
     /// Loads an existing Cluster Root CA from certificate and PKCS#8 private key PEM strings.
     pub fn from_pem(cert_pem: &str, key_pem: &str) -> AuthResult<Self> {
         let certs = der::decode_pem_all(cert_pem, "CERTIFICATE")?;
@@ -987,6 +1076,41 @@ mod tests {
     use crate::error::AuthErrorKind;
 
     const TEST_NOW: i64 = 1_750_000_000;
+
+    /// root -> intermediate -> leaf: the leaf authenticates against the root
+    /// only when the intermediate is part of the presented chain.
+    #[test]
+    fn intermediate_ca_chains_to_the_root() {
+        let clock = FixedClock::new(TEST_NOW);
+        let root = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("root");
+        let inter = root
+            .sign_intermediate_ca(
+                &CaBootstrapConfig {
+                    common_name: "rustkube-intermediate".to_owned(),
+                    organization: None,
+                    ..CaBootstrapConfig::default()
+                },
+                &clock,
+            )
+            .expect("intermediate");
+        assert!(inter.not_after_unix() <= root.not_after_unix());
+        let leaf = inter
+            .sign_leaf(&LeafCertSpec::client("chained-user", Vec::new()), &clock)
+            .expect("leaf");
+        let authn = crate::X509Authenticator::new(
+            crate::CaBundle::from_pem(root.cert_pem()).expect("bundle"),
+        );
+        let chain = format!("{}{}", leaf.cert_pem, inter.cert_pem());
+        let id = authn
+            .authenticate_pem_chain(&chain, &clock)
+            .expect("leaf + intermediate verify against the root");
+        assert_eq!(id.username, "chained-user");
+        assert!(
+            authn
+                .authenticate_pem_chain(&leaf.cert_pem, &clock)
+                .is_err()
+        );
+    }
 
     #[test]
     fn r4_p2_try_load_existing_ca_reads_cert_first_and_zeroizes_key_bytes() {

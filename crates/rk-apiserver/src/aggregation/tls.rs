@@ -8,7 +8,12 @@
 //!   `APIService`'s `spec.caBundle` for the Service DNS name
 //!   `<name>.<namespace>.svc` (upstream `kube-aggregator`). Only an
 //!   `APIService` that explicitly sets `insecureSkipTLSVerify: true` skips
-//!   verification (signatures are still checked); an empty or unparsable
+//!   verification (signatures are still checked) — and only while the
+//!   server allows it ([`super::AggregationConfig::allow_insecure_skip_tls_verify`],
+//!   upstream default `true`; `rustkube-server-single` defaults to `false`
+//!   behind `--allow-insecure-apiservice-tls`): otherwise no client config
+//!   is built at all, so the front-proxy client certificate is never
+//!   presented over an unverified connection. An empty or unparsable
 //!   `caBundle` — or one where ANY certificate fails to parse as a trust
 //!   anchor (a mixed bundle never keeps its partial roots) — trusts
 //!   nothing, so the handshake fails closed and the availability check
@@ -133,13 +138,23 @@ impl core::fmt::Debug for ClientTls {
     }
 }
 
+/// Message of an `insecureSkipTLSVerify: true` `APIService` refused by the
+/// server's TLS policy.
+pub(crate) const INSECURE_REFUSED: &str = "insecureSkipTLSVerify: true is refused by this API server's aggregation TLS policy (the front-proxy client certificate is never presented over unverified TLS): set spec.caBundle instead";
+
 /// Builds the client configs of `spec` presenting the front-proxy client
-/// certificate `chain` / `key`.
+/// certificate `chain` / `key`. An `insecureSkipTLSVerify: true` spec is
+/// refused (no config built, nothing ever dialed with it) unless
+/// `allow_insecure`.
 pub(crate) fn client_tls(
     spec: &APIServiceSpec,
     chain: &[CertificateDer<'static>],
     key: &PrivateKeyDer<'static>,
+    allow_insecure: bool,
 ) -> Result<ClientTls, ApiError> {
+    if spec.insecure_skip_tls_verify && !allow_insecure {
+        return Err(insecure_refused());
+    }
     let mut ca_error = None;
     let build = |alpn: &[&[u8]], ca_error: &mut Option<String>| {
         let p = provider();
@@ -168,6 +183,12 @@ pub(crate) fn client_tls(
     let any = build(&ALPN_H2_H1, &mut ca_error)?;
     let h1 = build(&ALPN_H1, &mut None)?;
     Ok(ClientTls { any, h1, ca_error })
+}
+
+#[cold]
+#[inline(never)]
+fn insecure_refused() -> ApiError {
+    ApiError::unavailable(INSECURE_REFUSED)
 }
 
 /// The TLS server name of a Service reference (`<name>.<namespace>.svc`).
@@ -206,7 +227,37 @@ mod tests {
             ..APIServiceSpec::default()
         };
         let cfg = crate::aggregation::AggregationConfig::generate("").unwrap();
-        let t = client_tls(&spec, &cfg.proxy_client_cert_chain, &cfg.proxy_client_key).unwrap();
+        let t = client_tls(
+            &spec,
+            &cfg.proxy_client_cert_chain,
+            &cfg.proxy_client_key,
+            true,
+        )
+        .unwrap();
         assert!(t.ca_error.is_some());
+    }
+
+    /// Astra R1 P1-6: with insecure TLS disallowed, an
+    /// `insecureSkipTLSVerify: true` spec gets no client config at all
+    /// (nothing can dial with it); allowed, it builds (upstream default).
+    #[test]
+    fn insecure_skip_tls_verify_is_refused_unless_allowed() {
+        let cfg = crate::aggregation::AggregationConfig::generate("").unwrap();
+        let spec = APIServiceSpec {
+            insecure_skip_tls_verify: true,
+            ..APIServiceSpec::default()
+        };
+        let (chain, key) = (&cfg.proxy_client_cert_chain, &cfg.proxy_client_key);
+        let e = client_tls(&spec, chain, key, false).unwrap_err();
+        assert_eq!(e.message(), INSECURE_REFUSED);
+        let t = client_tls(&spec, chain, key, true).unwrap();
+        assert!(t.ca_error.is_none());
+        // A verified spec is unaffected by the policy.
+        let verified = APIServiceSpec::default();
+        assert!(client_tls(&verified, chain, key, false).is_ok());
+        assert!(
+            cfg.allow_insecure_skip_tls_verify,
+            "library default follows upstream"
+        );
     }
 }

@@ -8,6 +8,12 @@
 //! * `admin.crt` (`0644`) / `admin.key` (`0600`) — admin client cert
 //!   (`CN=kubernetes-admin`, `O=system:masters`)
 //! * `sa.key` (`0600`) — ServiceAccount JWT ES256 signing key
+//! * `front-proxy/ca.crt` (`0644`) / `front-proxy/ca.key` (`0600`) — the
+//!   separate front-proxy CA (`CN=front-proxy-ca`) extension API servers trust
+//!   through `requestheader-client-ca-file`
+//! * `front-proxy-client.crt` (`0644`) / `front-proxy-client.key` (`0600`) —
+//!   the aggregator's client certificate (`CN=front-proxy-client`, signed by
+//!   the front-proxy CA) presented to extension API servers
 //!
 //! All files are reused across restarts once validated (file type, `0600`
 //! permissions on secrets, CA signature, key-pair match, validity window, EKU,
@@ -25,7 +31,8 @@ use std::time::Duration;
 
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
-use rk_apiserver::TlsConfig;
+use rk_apiserver::aggregation::FRONT_PROXY_CLIENT_CN;
+use rk_apiserver::{AggregationConfig, TlsConfig};
 use rk_authn::{
     AdminKubeconfig, AuthenticatorChain, BootstrapToken, BootstrapTokenAuthenticator,
     CaBootstrapConfig, CaBundle, Clock as _, ClusterCa, LeafCertSpec,
@@ -366,7 +373,34 @@ pub struct ClusterPki {
     admin_cert_pem: String,
     admin_key_pem: Zeroizing<String>,
     sa_signing_key: SigningKey,
+    front_proxy: FrontProxyPki,
 }
+
+/// Front-proxy CA and the aggregator's client credentials signed by it.
+struct FrontProxyPki {
+    ca_cert_pem: String,
+    /// The full validated `front-proxy-client.crt` chain, leaf first and
+    /// every intermediate after it, exactly as presented to extension API
+    /// servers (an extension trusting only the front-proxy root needs the
+    /// intermediates to build the path).
+    client_chain_der: Vec<Vec<u8>>,
+    client_key_pkcs8_der: Zeroizing<Vec<u8>>,
+}
+
+impl FrontProxyPki {
+    /// The client certificate chain handed to `rustls` (leaf first).
+    fn client_chain(&self) -> Vec<CertificateDer<'static>> {
+        self.client_chain_der
+            .iter()
+            .map(|d| CertificateDer::from(d.clone()))
+            .collect()
+    }
+}
+
+/// Subdirectory of `<data-dir>/pki/` holding the front-proxy CA.
+const FRONT_PROXY_DIR: &str = "front-proxy";
+/// Common name of the front-proxy CA.
+pub const FRONT_PROXY_CA_COMMON_NAME: &str = "front-proxy-ca";
 
 impl core::fmt::Debug for ClusterPki {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -404,6 +438,7 @@ impl ClusterPki {
 
         let (admin_cert_pem, admin_key_pem) = load_or_issue_admin(&dir, &ca, clock)?;
         let sa_signing_key = load_or_create_sa_key(&dir)?;
+        let front_proxy = load_or_bootstrap_front_proxy(&dir, clock)?;
 
         Ok(Self {
             ca,
@@ -412,7 +447,33 @@ impl ClusterPki {
             admin_cert_pem,
             admin_key_pem,
             sa_signing_key,
+            front_proxy,
         })
+    }
+
+    /// Front-proxy CA certificate PEM (`requestheader-client-ca-file`).
+    #[must_use]
+    pub fn front_proxy_ca_pem(&self) -> &str {
+        &self.front_proxy.ca_cert_pem
+    }
+
+    /// The aggregation layer's configuration over the persistent PKI: the
+    /// `front-proxy-client` certificate (signed by the front-proxy CA) is
+    /// presented to extension API servers, and
+    /// `kube-system/extension-apiserver-authentication` publishes the
+    /// cluster CA as `client-ca-file` and the front-proxy CA as
+    /// `requestheader-client-ca-file` (allowed names `[front-proxy-client]`,
+    /// `X-Remote-*` headers).
+    #[must_use]
+    pub fn aggregation_config(&self) -> AggregationConfig {
+        AggregationConfig::new(
+            self.front_proxy.client_chain(),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                self.front_proxy.client_key_pkcs8_der.as_slice().to_vec(),
+            )),
+            self.front_proxy.ca_cert_pem.clone(),
+            self.ca.cert_pem().to_owned(),
+        )
     }
 
     /// Cluster CA certificate PEM.
@@ -1018,6 +1079,133 @@ fn load_or_issue_admin(
     Ok((signed.cert_pem, signed.key_pem))
 }
 
+/// Loads (validating file types, `0600` keys, signature, validity, EKU,
+/// key-pair match and `CN=front-proxy-client`) or bootstraps the front-proxy
+/// CA under `<pki>/front-proxy/` and the aggregator's client certificate.
+/// A `ca.key` orphaned by an interrupted first bootstrap (no `ca.crt` was
+/// ever published and no client credential was issued, so nothing can trust
+/// it yet) is replaced; a `ca.key` whose `ca.crt` is missing while
+/// `front-proxy-client.{crt,key}` exist fails startup instead (the key is
+/// kept). A client certificate that no longer verifies against the CA is
+/// reissued; a verifying one is reused with its full chain (leaf +
+/// intermediates).
+fn load_or_bootstrap_front_proxy(
+    dir: &Path,
+    clock: SystemClock,
+) -> Result<FrontProxyPki, ServerError> {
+    let ca_dir = dir.join(FRONT_PROXY_DIR);
+    ensure_private_dir(&ca_dir)?;
+    let ca_cert_path = ca_dir.join("ca.crt");
+    let ca_key_path = ca_dir.join("ca.key");
+    let ca_cert_exists = path_entry_exists(&ca_cert_path)?;
+    let ca_key_exists = path_entry_exists(&ca_key_path)?;
+    if ca_key_exists {
+        validate_secret_file(&ca_key_path)?;
+    }
+    let cert_path = dir.join("front-proxy-client.crt");
+    let key_path = dir.join("front-proxy-client.key");
+    let cert_exists = path_entry_exists(&cert_path)?;
+    let key_exists = path_entry_exists(&key_path)?;
+    if ca_cert_exists {
+        validate_public_file(&ca_cert_path)?;
+    } else if ca_key_exists {
+        if cert_exists || key_exists {
+            // The CA already issued the persisted front-proxy client
+            // credentials (and `requestheader-client-ca-file` may have been
+            // handed to extension API servers): its certificate is missing,
+            // not orphaned. Never destroy an established CA key.
+            return Err(front_proxy_ca_cert_missing(&ca_cert_path, &ca_key_path));
+        }
+        // Interrupted first bootstrap: `ca.key` was written but `ca.crt`
+        // never published and nothing was issued, so nothing can trust it.
+        fs::remove_file(&ca_key_path)
+            .map_err(|e| err_io(format!("remove orphan {}: {e}", ca_key_path.display())))?;
+        sync_dir_path(&ca_dir)?;
+    }
+    let ca = ClusterCa::load_or_bootstrap(
+        &ca_dir,
+        &CaBootstrapConfig {
+            common_name: FRONT_PROXY_CA_COMMON_NAME.to_owned(),
+            organization: None,
+            ..CaBootstrapConfig::default()
+        },
+        &clock,
+    )
+    .map_err(|e| err_pki(format!("load front-proxy CA: {e}")))?;
+
+    if key_exists {
+        validate_secret_file(&key_path)?;
+    }
+    if cert_exists {
+        validate_public_file(&cert_path)?;
+    }
+    if cert_exists && key_exists {
+        let cert_pem = fs::read_to_string(&cert_path)
+            .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+        let key_pem = Zeroizing::new(
+            fs::read_to_string(&key_path)
+                .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+        );
+        // rk-authn's client-certificate verifier: CA signature, validity,
+        // clientAuth EKU and key-pair match, then the exact identity.
+        let probe = AdminKubeconfig {
+            cluster_name: CLUSTER_NAME.to_owned(),
+            server_url: "https://127.0.0.1:6443".to_owned(),
+            context_name: CONTEXT_NAME.to_owned(),
+            user_name: FRONT_PROXY_CLIENT_CN.to_owned(),
+            ca_cert_pem: ca.cert_pem().to_owned(),
+            client_cert_pem: cert_pem.clone(),
+            client_key_pem: key_pem.clone(),
+        };
+        if probe
+            .verify(&clock)
+            .is_ok_and(|id| id.username == FRONT_PROXY_CLIENT_CN)
+        {
+            // The whole verified chain (leaf + intermediates) is kept.
+            if let (Ok(chain), Ok(key_der)) = (
+                decode_pem_all(&cert_pem, "CERTIFICATE"),
+                decode_pem_single_secret(&key_pem, "PRIVATE KEY"),
+            ) {
+                if !chain.is_empty() {
+                    return Ok(FrontProxyPki {
+                        ca_cert_pem: ca.cert_pem().to_owned(),
+                        client_chain_der: chain,
+                        client_key_pkcs8_der: key_der,
+                    });
+                }
+            }
+        }
+    }
+    let signed = ca
+        .sign_leaf(
+            &LeafCertSpec::client(FRONT_PROXY_CLIENT_CN, Vec::new()),
+            &clock,
+        )
+        .map_err(|e| err_pki(format!("sign front-proxy client cert: {e}")))?;
+    write_secret_file_atomic(&key_path, signed.key_pem.as_bytes())
+        .map_err(|e| err_pki(format!("write {}: {e}", key_path.display())))?;
+    write_public_file_atomic(&cert_path, signed.cert_pem.as_bytes())
+        .map_err(|e| err_pki(format!("write {}: {e}", cert_path.display())))?;
+    Ok(FrontProxyPki {
+        ca_cert_pem: ca.cert_pem().to_owned(),
+        client_chain_der: vec![signed.cert_der],
+        client_key_pkcs8_der: signed.key_pkcs8_der,
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn front_proxy_ca_cert_missing(ca_cert_path: &Path, ca_key_path: &Path) -> ServerError {
+    err_pki(format!(
+        "front-proxy CA certificate {} is missing while its key {} and the front-proxy client \
+         credentials it issued exist; refusing to replace an established CA key: restore {} \
+         (or remove the whole front-proxy PKI deliberately)",
+        ca_cert_path.display(),
+        ca_key_path.display(),
+        ca_cert_path.display(),
+    ))
+}
+
 fn load_or_create_sa_key(dir: &Path) -> Result<SigningKey, ServerError> {
     let path = dir.join("sa.key");
     if path_entry_exists(&path)? {
@@ -1034,4 +1222,110 @@ fn load_or_create_sa_key(dir: &Path) -> Result<SigningKey, ServerError> {
     write_secret_file_atomic(&path, pem.as_bytes())
         .map_err(|e| err_pki(format!("write {}: {e}", path.display())))?;
     Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn front_proxy_dir() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("pki");
+        ensure_private_dir(&dir).unwrap();
+        (tmp, dir)
+    }
+
+    /// Astra R1 P1-1: a front-proxy `ca.key` whose `ca.crt` vanished after
+    /// it issued the persisted client credentials is never unlinked —
+    /// startup fails and the key survives; only a truly orphaned key (no
+    /// issuance evidence) is replaced.
+    #[test]
+    fn missing_front_proxy_ca_cert_with_issued_client_fails_and_keeps_key() {
+        let (_tmp, dir) = front_proxy_dir();
+        let first = load_or_bootstrap_front_proxy(&dir, SystemClock).unwrap();
+        let ca_crt = dir.join(FRONT_PROXY_DIR).join("ca.crt");
+        let ca_key = dir.join(FRONT_PROXY_DIR).join("ca.key");
+        let key_before = fs::read(&ca_key).unwrap();
+        fs::remove_file(&ca_crt).unwrap();
+
+        let err = load_or_bootstrap_front_proxy(&dir, SystemClock)
+            .err()
+            .expect("missing front-proxy CA cert must fail");
+        assert!(err.message().contains("refusing to replace"), "{err}");
+        assert_eq!(fs::read(&ca_key).unwrap(), key_before, "ca.key was touched");
+        assert!(!ca_crt.exists());
+
+        // Either issued credential alone is evidence too.
+        fs::remove_file(dir.join("front-proxy-client.crt")).unwrap();
+        assert!(load_or_bootstrap_front_proxy(&dir, SystemClock).is_err());
+        assert_eq!(fs::read(&ca_key).unwrap(), key_before);
+
+        // Restoring the certificate recovers the same CA.
+        fs::write(&ca_crt, &first.ca_cert_pem).unwrap();
+        let again = load_or_bootstrap_front_proxy(&dir, SystemClock).unwrap();
+        assert_eq!(again.ca_cert_pem, first.ca_cert_pem);
+
+        // No issuance evidence at all: an interrupted first bootstrap's
+        // orphan key is replaced by a fresh CA.
+        let (_tmp2, fresh) = front_proxy_dir();
+        let orphan_dir = fresh.join(FRONT_PROXY_DIR);
+        ensure_private_dir(&orphan_dir).unwrap();
+        write_secret_file_atomic(&orphan_dir.join("ca.key"), &key_before).unwrap();
+        let rebuilt = load_or_bootstrap_front_proxy(&fresh, SystemClock).unwrap();
+        assert!(fresh.join("front-proxy-client.crt").exists());
+        assert_ne!(fs::read(orphan_dir.join("ca.key")).unwrap(), key_before);
+        assert_eq!(rebuilt.client_chain_der.len(), 1);
+    }
+
+    /// Astra R1 P1-2: a front-proxy client certificate issued through an
+    /// intermediate (root -> intermediate -> leaf) is reused with its FULL
+    /// chain, and the whole chain is what `rustls` presents.
+    #[test]
+    fn front_proxy_client_chain_keeps_intermediates() {
+        let (_tmp, dir) = front_proxy_dir();
+        let _boot = load_or_bootstrap_front_proxy(&dir, SystemClock).unwrap();
+        let ca_dir = dir.join(FRONT_PROXY_DIR);
+        let root = ClusterCa::from_pem(
+            &fs::read_to_string(ca_dir.join("ca.crt")).unwrap(),
+            &fs::read_to_string(ca_dir.join("ca.key")).unwrap(),
+        )
+        .unwrap();
+        let inter = root
+            .sign_intermediate_ca(
+                &CaBootstrapConfig {
+                    common_name: "front-proxy-intermediate".to_owned(),
+                    organization: None,
+                    ..CaBootstrapConfig::default()
+                },
+                &SystemClock,
+            )
+            .unwrap();
+        let leaf = inter
+            .sign_leaf(
+                &LeafCertSpec::client(FRONT_PROXY_CLIENT_CN, Vec::new()),
+                &SystemClock,
+            )
+            .unwrap();
+        let chain_pem = format!("{}{}", leaf.cert_pem, inter.cert_pem());
+        write_public_file_atomic(&dir.join("front-proxy-client.crt"), chain_pem.as_bytes())
+            .unwrap();
+        write_secret_file_atomic(&dir.join("front-proxy-client.key"), leaf.key_pem.as_bytes())
+            .unwrap();
+
+        let fp = load_or_bootstrap_front_proxy(&dir, SystemClock).unwrap();
+        assert_eq!(
+            fp.client_chain_der,
+            vec![leaf.cert_der.clone(), inter.cert_der().to_vec()],
+            "the verified chain must be reused whole, not reissued or truncated"
+        );
+        let presented = fp.client_chain();
+        assert_eq!(presented.len(), 2);
+        assert_eq!(presented[0].as_ref(), leaf.cert_der.as_slice());
+        assert_eq!(presented[1].as_ref(), inter.cert_der());
+        // The files were reused, not rewritten.
+        assert_eq!(
+            fs::read_to_string(dir.join("front-proxy-client.crt")).unwrap(),
+            chain_pem
+        );
+    }
 }

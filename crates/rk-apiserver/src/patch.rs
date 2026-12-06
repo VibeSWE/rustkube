@@ -50,7 +50,7 @@ impl PatchKind {
 /// Descriptor tables of every group served by `rk-apiserver` (strategic
 /// merge patch resolves nested messages across groups, e.g. `Scale` →
 /// `ObjectMeta`).
-pub static SERVED_GROUPS: [GroupTables; 16] = [
+pub static SERVED_GROUPS: [GroupTables; 17] = [
     group_tables!(rk_api_meta::generated::meta_v1),
     group_tables!(rk_api_core::generated::core_v1),
     group_tables!(rk_api_apps::generated::apps_v1),
@@ -67,6 +67,7 @@ pub static SERVED_GROUPS: [GroupTables; 16] = [
     group_tables!(rk_api_storage::generated::storage_v1),
     group_tables!(rk_api_node::generated::node_v1),
     group_tables!(rk_api_apiextensions::generated::apiextensions_v1),
+    group_tables!(rk_api_apiregistration::generated::apiregistration_v1),
 ];
 
 /// Strategic-merge registry over [`SERVED_GROUPS`].
@@ -219,6 +220,25 @@ mod tests {
         let e = apply::<ConfigMap>(PatchKind::Json, cur.as_bytes(), body.as_bytes(), Fv::Warn)
             .unwrap_err();
         assert_eq!(e.code(), 422, "{}", e.message());
+    }
+
+    /// `kubectl apply` of an existing `APIService` sends a strategic merge
+    /// patch: like upstream's typed `kube-aggregator` storage it is applied
+    /// (never `415`), merging into the stored spec.
+    #[test]
+    fn strategic_merge_patches_api_services() {
+        let cur = br#"{"apiVersion":"apiregistration.k8s.io/v1","kind":"APIService","metadata":{"name":"v1alpha1.wardle.example.com"},"spec":{"group":"wardle.example.com","version":"v1alpha1","service":{"namespace":"w","name":"api","port":443},"caBundle":"QQ==","groupPriorityMinimum":1000,"versionPriority":15}}"#;
+        let (out, _) = apply::<rk_api_apiregistration::APIService>(
+            PatchKind::Strategic,
+            cur,
+            br#"{"spec":{"caBundle":"Qg=="}}"#,
+            Fv::Strict,
+        )
+        .unwrap();
+        let v = json(&out);
+        assert_eq!(v["spec"]["caBundle"], "Qg==");
+        assert_eq!(v["spec"]["service"]["name"], "api");
+        assert_eq!(v["spec"]["versionPriority"], 15);
     }
 
     #[test]

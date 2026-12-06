@@ -1971,8 +1971,6 @@
     "admissionregistration.k8s.io/v1/validatingadmissionpolicies/status",
     "admissionregistration.k8s.io/v1/validatingadmissionpolicybindings",
     "admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
-    "apiregistration.k8s.io/v1/apiservices",
-    "apiregistration.k8s.io/v1/apiservices/status",
     "autoscaling/v2/horizontalpodautoscalers",
     "autoscaling/v2/horizontalpodautoscalers/status",
     "batch/v1/cronjobs",

@@ -1011,7 +1011,13 @@ impl<S: KvStore> ApiPipeline<S> {
                 Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
             };
         }
-        match self.store.txn(req).await {
+        // An `APIService` write reports its outcome to the aggregation
+        // routes even when this request is dropped while it is queued.
+        let res = match self.begin_api_service_write::<K>() {
+            Some(fence) => Box::pin(self.fenced_txn(req, fence)).await?,
+            None => self.store.txn(req).await,
+        };
+        match res {
             Ok(TxnOutcome::Committed { rev, .. }) => Ok(Some(rev)),
             Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => Ok(None),
             Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
@@ -1063,7 +1069,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
             };
         }
-        match self.store.batch_txn(req).await {
+        let res = match self.begin_api_service_write::<K>() {
+            Some(fence) => Box::pin(self.fenced_batch_txn(req, fence)).await?,
+            None => self.store.batch_txn(req).await,
+        };
+        match res {
             Ok(r) => Ok(Some(r.rev)),
             Err(StoreError::Conflict { .. }) => Ok(None),
             Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),

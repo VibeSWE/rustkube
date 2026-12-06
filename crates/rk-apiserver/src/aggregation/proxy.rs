@@ -18,8 +18,8 @@
 //! 3. **Rewrite headers**: hop-by-hop fields, the caller's credentials
 //!    (`Authorization`), impersonation headers and every inbound identity
 //!    header — the configured `requestheader-*` names and prefixes
-//!    ([`IdentityHeaders`]) plus the default `X-Remote-*` ones, all
-//!    case-insensitively — are dropped, then the authenticated [`Identity`]
+//!    ([`IdentityHeaders`]) plus every `X-Remote-*` header (the whole
+//!    prefix), all case-insensitively — are dropped, then the authenticated [`Identity`]
 //!    is stamped (`SetAuthProxyHeaders`: one group line per group, one
 //!    `<extra prefix><percent-escaped key>` line per extra value, the uid
 //!    when set). The connection presents the front-proxy client certificate
@@ -73,6 +73,9 @@ pub const REMOTE_GROUP: &str = "X-Remote-Group";
 pub const REMOTE_UID: &str = "X-Remote-Uid";
 /// `X-Remote-Extra-` (prefix of one header per extra attribute value).
 pub const REMOTE_EXTRA_PREFIX: &str = "X-Remote-Extra-";
+/// Lower-cased prefix of every header stripped from inbound proxied
+/// requests whatever the configured names are (`X-Remote-*`).
+const RESERVED_PREFIX: &str = "x-remote-";
 
 /// `503 ServiceUnavailable` (upstream `proxyError`).
 #[cold]
@@ -148,8 +151,8 @@ pub fn header_key_escape(key: &str) -> String {
 /// The front-proxy identity header names (`requestheader-username-headers`,
 /// `-group-headers`, `-uid-headers`, `-extra-headers-prefix`), lower-cased.
 ///
-/// [`Self::strip`] removes every configured name / prefix **and** the
-/// default `X-Remote-*` ones; [`Self::stamp`] emits the identity under the
+/// [`Self::strip`] removes every configured name / prefix **and** every
+/// `X-Remote-*` header (the whole prefix, not only the default names); [`Self::stamp`] emits the identity under the
 /// first configured name of each list (what extension servers read from
 /// the published `extension-apiserver-authentication` ConfigMap).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,27 +208,27 @@ impl IdentityHeaders {
         }
     }
 
+    /// `name` (lower-cased, as [`HeaderName`] stores it) is an identity
+    /// header: a configured name or prefix, or ANY `x-remote-*` header — the
+    /// whole default namespace is reserved for the front proxy, so a
+    /// caller-supplied `X-Remote-Review-Marker` (or a header an extension
+    /// configured later) can never cross the trust boundary.
     fn is_identity(&self, name: &str) -> bool {
-        let d = Self::default_names();
-        self.user
-            .iter()
-            .chain(&self.group)
-            .chain(&self.uid)
-            .any(|h| h.as_str() == name)
-            || d.contains(&name)
+        name.starts_with(RESERVED_PREFIX)
+            || self
+                .user
+                .iter()
+                .chain(&self.group)
+                .chain(&self.uid)
+                .any(|h| h.as_str() == name)
             || self
                 .extra_prefix
                 .iter()
                 .any(|p| name.starts_with(p.as_str()))
-            || name.starts_with("x-remote-extra-")
     }
 
-    const fn default_names() -> [&'static str; 3] {
-        ["x-remote-user", "x-remote-group", "x-remote-uid"]
-    }
-
-    /// Removes every identity header (configured and default names and
-    /// prefixes), case-insensitively.
+    /// Removes every identity header (configured names and prefixes, and
+    /// every `X-Remote-*` header), case-insensitively.
     pub fn strip(&self, h: &mut HeaderMap) {
         let names: Vec<HeaderName> = h
             .keys()
@@ -763,6 +766,48 @@ mod tests {
             .iter()
             .collect();
         assert_eq!(extra, ["a b", "c"]);
+    }
+
+    /// Astra R1 P1-4: every caller-supplied `X-Remote-*` header is
+    /// stripped (any case, any suffix), not only the default names and the
+    /// extra prefix; unrelated headers pass.
+    #[test]
+    fn every_x_remote_header_is_stripped() {
+        for ih in [
+            IdentityHeaders::default(),
+            IdentityHeaders::new(
+                &["X-Custom-User".into()],
+                &["X-Custom-Group".into()],
+                &[],
+                &["X-Custom-Extra-".into()],
+            ),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert("X-Remote-Review-Marker", HeaderValue::from_static("1"));
+            h.insert("x-REMOTE-anything", HeaderValue::from_static("1"));
+            h.insert("x-remote-", HeaderValue::from_static("1"));
+            h.insert("x-remote-user-alt", HeaderValue::from_static("root"));
+            h.insert("x-remotely", HeaderValue::from_static("kept"));
+            h.insert("x-review-marker", HeaderValue::from_static("kept"));
+            ih.stamp(&mut h, &Identity::new("alice"));
+            let left: Vec<&str> = h
+                .keys()
+                .map(HeaderName::as_str)
+                .filter(|k| k.starts_with("x-remote"))
+                .collect();
+            // Only what was stamped (default naming: `x-remote-user`).
+            assert!(
+                left.iter()
+                    .all(|k| *k == "x-remote-user" || *k == "x-remotely"),
+                "{left:?}"
+            );
+            assert!(h.get("x-remote-review-marker").is_none());
+            assert!(h.get("x-remote-anything").is_none());
+            assert!(h.get("x-remote-").is_none());
+            assert!(h.get("x-remote-user-alt").is_none());
+            assert_eq!(h.get("x-remotely").unwrap(), "kept");
+            assert_eq!(h.get("x-review-marker").unwrap(), "kept");
+        }
     }
 
     #[test]

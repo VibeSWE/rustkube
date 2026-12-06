@@ -1440,11 +1440,17 @@ where
                 if self.aggregation.is_some() && !info.api_group.is_empty() {
                     // Routes are loaded before any `/apis/<g>/<v>` request is
                     // served locally, and a remotely owned group-version is
-                    // never served from local storage (`503`).
-                    if self.aggregation_needs_load() {
-                        Box::pin(self.aggregation_load()).await?;
+                    // never served from local storage (`503`); only a
+                    // current snapshot (loaded, epoch current) decides.
+                    match self.aggregation_local_guard(info.api_group, info.api_version) {
+                        Some(r) => r?,
+                        None => {
+                            Box::pin(
+                                self.aggregation_admit_local(info.api_group, info.api_version),
+                            )
+                            .await?;
+                        }
                     }
-                    self.aggregation_local_guard(info.api_group, info.api_version)?;
                 }
                 self.resource(info, req).await
             }
@@ -1714,6 +1720,14 @@ where
             verb,
             manager: manager_or_user_agent(info.query.field_manager, req.user_agent),
         };
+        let is_api_service_write = def.id == ResourceId::ApiServices
+            && !matches!(verb, Verb::Get | Verb::List | Verb::Watch)
+            && !request_dry_run(info, req);
+        let api_service_guard = if is_api_service_write {
+            self.arm_api_service_write()
+        } else {
+            crate::aggregation::PassGuard::inactive()
+        };
         // Inline (no allocation): every built-in request takes this path.
         let out = self.dispatch_kind(def.id, &call).await;
         let crd_write = def.id == ResourceId::CustomResourceDefinitions
@@ -1724,13 +1738,26 @@ where
             // Boxed (cold): the reply is moved, not held across the await.
             return Box::pin(self.after_crd_write(out)).await;
         }
-        let api_service_write = def.id == ResourceId::ApiServices
-            && !matches!(verb, Verb::Get | Verb::List | Verb::Watch)
-            && out.is_ok()
-            && !request_dry_run(info, req);
-        if api_service_write {
-            // Boxed (cold): routes and the discovery overlay follow at once.
-            return Box::pin(self.after_api_service_write(out)).await;
+        if is_api_service_write {
+            // A collection delete commits each object separately: one that
+            // failed (a `409` precondition on the second item, …) may still
+            // have deleted the first. Like a success, it — and any `5xx`
+            // (possibly committed) — invalidates and republishes routes and
+            // the discovery overlay before the reply, so a deleted
+            // `APIService` is never left routable. Only a single-object
+            // write refused with `4xx` committed nothing.
+            let may_have_committed = out.is_ok()
+                || verb == Verb::DeleteCollection
+                || out.as_ref().is_err_and(|e| e.code() >= 500);
+            if may_have_committed {
+                // Boxed (cold): routes and the discovery overlay follow at once.
+                // `api_service_guard` stays armed across the write and
+                // republication so cancelling at any await invalidates routes.
+                let res = Box::pin(self.after_api_service_write(out)).await;
+                api_service_guard.disarm();
+                return res;
+            }
+            api_service_guard.disarm();
         }
         out
     }
