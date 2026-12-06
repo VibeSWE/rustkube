@@ -2170,6 +2170,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rk-api-apiextensions",
+ "rk-api-core",
  "rk-api-meta",
  "rk-apiserver",
  "rk-client-api",

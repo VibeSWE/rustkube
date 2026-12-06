@@ -245,7 +245,67 @@ struct MirrorContext {
     /// writes are `GET`-first so no `POST` (`405` on RustKube) is issued
     /// (R3 P1-4).
     terminating_crs: Arc<Mutex<BTreeSet<GroupResource>>>,
+    /// Last mirrored target CRD incarnation per CRD name (R9 P1-3).
+    crd_idents: Arc<CrdIdentities>,
     root_shutdown: ShutdownSignal,
+}
+
+/// Identity of the last target CRD incarnation mirrored under one CRD name:
+/// retained so a `--once` repair that finds BOTH the source and the target
+/// CRD already finalized can still evict the dead incarnation's CRD and
+/// collection mappings (R9 P1-3).
+#[derive(Clone, Debug)]
+struct CrdIdentity {
+    /// Target CRD `metadata.uid`.
+    target_uid: String,
+    /// Source CRD `metadata.uid` it was mirrored from.
+    source_uid: String,
+    /// The custom resource collection the CRD served.
+    cr: Option<DiscoveredResource>,
+}
+
+/// CRD name -> [`CrdIdentity`] of the last mirrored target incarnation.
+#[derive(Default)]
+struct CrdIdentities(Mutex<BTreeMap<String, CrdIdentity>>);
+
+impl CrdIdentities {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, CrdIdentity>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records the target incarnation `applied` mirrored from source uid
+    /// `source_uid` (serving collection `cr`) under CRD `name` — called by
+    /// [`apply_crd`] after every successful CRD apply (R9 P1-3).
+    fn record(
+        &self,
+        name: &str,
+        applied: &Applied,
+        source_uid: &str,
+        cr: Option<&DiscoveredResource>,
+    ) {
+        let target_uid = applied.target_uid();
+        if target_uid.is_empty() {
+            return;
+        }
+        let ident = CrdIdentity {
+            target_uid: target_uid.to_owned(),
+            source_uid: source_uid.to_owned(),
+            cr: cr.cloned(),
+        };
+        let _prev = self.lock().insert(name.to_owned(), ident);
+    }
+
+    /// Forgets `name` only while it still names incarnation `target_uid`.
+    fn forget(&self, name: &str, target_uid: &str) {
+        let mut map = self.lock();
+        if map.get(name).is_some_and(|i| i.target_uid == target_uid) {
+            let _gone = map.remove(name);
+        }
+    }
+
+    fn take(&self, name: &str) -> Option<CrdIdentity> {
+        self.lock().remove(name)
+    }
 }
 
 impl MirrorContext {
@@ -937,6 +997,7 @@ impl MirrorEngine {
             repairs: Arc::new(RepairRouter::default()),
             ns_lock: Arc::new(tokio::sync::Mutex::new(())),
             terminating_crs: Arc::new(Mutex::new(BTreeSet::new())),
+            crd_idents: Arc::new(CrdIdentities::default()),
             root_shutdown,
         }
     }
@@ -1303,8 +1364,9 @@ async fn reconcile_crds_pass(
             TornDown::Deleted => ctx.metrics.orphan_prunes_total.inc(),
             TornDown::NotDeleted => {}
             // R6 P1-4: a different incarnation now holds the name; restart
-            // validation from a fresh CRD list pass.
-            TornDown::Replaced => return Ok(None),
+            // validation from a fresh CRD list pass. R9 P1-2: so does a
+            // replacement SOURCE CRD observed after the target vanished.
+            TornDown::Replaced | TornDown::SourcePresent => return Ok(None),
         }
     }
 
@@ -1499,7 +1561,13 @@ async fn apply_crd(
     pin: ApplyPin<'_>,
 ) -> Result<Applied, MirrorError> {
     let _permit = acquire_permit(ctx).await?;
-    Box::pin(mirror_object_with(ctx, crd_res, crd, pin, false)).await
+    let applied = Box::pin(mirror_object_with(ctx, crd_res, crd, pin, false)).await?;
+    // R9 P1-3: retain the mirrored incarnation's identity by CRD name.
+    let name = extract_identity(crd, false)?.name;
+    let cr = resource_from_crd_json(crd);
+    ctx.crd_idents
+        .record(&name, &applied, object_uid(crd), cr.as_ref());
+    Ok(applied)
 }
 
 /// Tears down the stale target CRD incarnation `stale` (pinned; R3 P1-3,
@@ -1658,6 +1726,11 @@ enum TornDown {
     /// repairs routed) and the replacement was left untouched; callers
     /// restart provenance validation / relist CRDs.
     Replaced,
+    /// The pinned target CRD was already MISSING and a same-name SOURCE CRD
+    /// (a replacement incarnation) is present: nothing was deleted, and the
+    /// caller must reconcile the CURRENT source CRD instead of treating the
+    /// name as removed (R9 P1-2).
+    SourcePresent,
 }
 
 /// Forced teardown of a target CRD after CONFIRMED source removal
@@ -1709,8 +1782,14 @@ async fn teardown_target_crd(
             });
         }
         PinState::Missing => {
-            Box::pin(forget_missing_crd(ctx, crd_res, name, pin)).await?;
-            return Ok(TornDown::NotDeleted);
+            // R9 P1-2: a replacement source CRD observed by the eviction
+            // is reported, never collapsed into "removed".
+            let source_present = Box::pin(forget_missing_crd(ctx, crd_res, name, pin)).await?;
+            return Ok(if source_present {
+                TornDown::SourcePresent
+            } else {
+                TornDown::NotDeleted
+            });
         }
     };
     let pinned_uid = object_uid(&crd).to_owned();
@@ -1774,8 +1853,14 @@ async fn teardown_target_crd(
     }
     let crd_ref = ObjectRef::cluster(crd_res.gvr.clone(), name);
     Ok(match ctx.target.get_json_optional(&crd_ref).await? {
-        // Still the pinned incarnation: the caller retries the teardown.
-        Some(cur) if object_uid(&cur) == pinned_uid => TornDown::NotDeleted,
+        // R9 P1-1: the uid-pinned `DELETE` was not confirmed (e.g. a `409`)
+        // while the PINNED incarnation still holds the name: a retryable
+        // error — never `NotDeleted` — so no caller advances past it.
+        Some(cur) if object_uid(&cur) == pinned_uid => {
+            return Err(MirrorError::codec(format!(
+                "pinned target CRD {name:?} (uid {pinned_uid:?}) still present after an unconfirmed uid-pinned DELETE; teardown pending (retried)"
+            )));
+        }
         // R8 P1-3: after the final empty instance page, a DIFFERENT
         // incarnation replaced the pinned one (the uid-pinned `DELETE`
         // observed it): never collapsed into `NotDeleted`.
@@ -1819,12 +1904,15 @@ async fn evict_replaced_crd(
 /// `record_mapping_in` after the eviction. A same-name source CRD
 /// (replacement) gets its watcher restarted cleanly by the reconciliation
 /// that follows; only without one are its deferred repairs dropped.
+///
+/// Returns `true` when that fresh source `GET` observed a live same-name
+/// source CRD (a replacement), which callers must reconcile (R9 P1-2).
 async fn forget_missing_crd(
     ctx: &MirrorContext,
     crd_res: &DiscoveredResource,
     name: &str,
     pin: CrdPin<'_>,
-) -> Result<(), MirrorError> {
+) -> Result<bool, MirrorError> {
     let gr = gr_from_crd_name(name);
     if let Some(gr) = gr.as_ref() {
         stop_watcher(ctx, gr).await;
@@ -1844,13 +1932,56 @@ async fn forget_missing_crd(
     }
     route_owner_repairs(ctx);
     let src_ref = ObjectRef::cluster(crd_res.gvr.clone(), name);
-    if ctx.source.get_json_optional(&src_ref).await?.is_none() {
-        if let Some(gr) = gr.as_ref() {
-            ctx.repairs.forget(gr);
-            ctx.set_cr_terminating(gr, false);
-        }
+    if ctx.source.get_json_optional(&src_ref).await?.is_some() {
+        return Ok(true);
     }
-    Ok(())
+    if let Some(gr) = gr.as_ref() {
+        ctx.repairs.forget(gr);
+        ctx.set_cr_terminating(gr, false);
+    }
+    Ok(false)
+}
+
+/// R9 P1-3: BOTH the source CRD and its target CRD were already finalized
+/// before a `--once` repair observed them, so no teardown can resolve a
+/// pin. The last mirrored incarnation of `name` ([`CrdIdentity`]) is still
+/// evicted: its collection watcher is stopped AND joined first, then its
+/// CRD mapping, every cached instance mapping of its collection and its
+/// dependent registrations are evicted, and every resulting dependent
+/// repair is routed — so no later dependent repair writes a dead target
+/// uid into `ownerReferences`.
+///
+/// The source is re-read AFTER the eviction: `true` when a replacement
+/// source CRD appeared meanwhile, which the caller reconciles instead of
+/// accepting the name as absent (R9 P1-2).
+async fn forget_vanished_crd(
+    ctx: &MirrorContext,
+    crd_res: &DiscoveredResource,
+    name: &str,
+) -> Result<bool, MirrorError> {
+    let ident = ctx.crd_idents.take(name);
+    let cr = ident.as_ref().and_then(|i| i.cr.clone());
+    let gr = cr
+        .as_ref()
+        .map(group_resource)
+        .or_else(|| gr_from_crd_name(name));
+    if let Some(gr) = gr.as_ref() {
+        stop_watcher(ctx, gr).await;
+        ctx.repairs.forget(gr);
+        ctx.set_cr_terminating(gr, false);
+    }
+    if let Some(cr) = cr.as_ref() {
+        ctx.owners.remove_kind(cr);
+    }
+    if let Some(src) = ident.as_ref().map(|i| i.source_uid.as_str()) {
+        ctx.owners.forget_mapping(src);
+    }
+    let (target_uid, source_uid) = ident.as_ref().map_or(("", None), |i| {
+        (i.target_uid.as_str(), Some(i.source_uid.as_str()))
+    });
+    forget_removed_crd(ctx, crd_res, name, target_uid, source_uid, gr.as_ref());
+    let src_ref = ObjectRef::cluster(crd_res.gvr.clone(), name);
+    Ok(ctx.source.get_json_optional(&src_ref).await?.is_some())
 }
 
 /// R4 P1-6: a confirmed-removed target CRD (the pinned incarnation
@@ -1869,6 +2000,7 @@ fn forget_removed_crd(
     source_uid: Option<&str>,
     gr: Option<&GroupResource>,
 ) {
+    ctx.crd_idents.forget(name, target_uid);
     ctx.owners.forget_target_uid(target_uid, source_uid);
     ctx.owners
         .forget_dependent(&crd_res.gvr, &ObjectKey::cluster(name));
@@ -2243,7 +2375,10 @@ const MAX_ONCE_CRD_REPAIR_ATTEMPTS: usize = 4;
 ///   re-reads the source (R8 P1-1): a source CRD present on that recheck
 ///   is reconciled (never torn down); only a still-`404` source tears down
 ///   the observed target uid, and a [`TornDown::Replaced`] teardown loops
-///   back into the bounded retry;
+///   back into the bounded retry — as does [`TornDown::SourcePresent`], a
+///   replacement source CRD observed after the target vanished (R9 P1-2);
+/// * a target CRD already gone as well (both finalized) still evicts the
+///   last mirrored incarnation ([`forget_vanished_crd`], R9 P1-3);
 /// * every successful repair of a LIVE CRD — [`CrdMirrored::Created`] OR
 ///   [`CrdMirrored::Kept`] (e.g. a `409` adoption after a drain) — waits
 ///   for establishment and reconciles the CRD's included CR collection
@@ -2285,9 +2420,21 @@ async fn repair_crd_once(
                         ))
                         .await?
                     }
-                    None => TornDown::NotDeleted,
+                    None => {
+                        // R9 P1-3: both CRDs were already finalized; the
+                        // last mirrored incarnation is still evicted, then
+                        // the source is rechecked (R9 P1-2).
+                        if Box::pin(forget_vanished_crd(ctx, crd_res, key.name())).await? {
+                            TornDown::SourcePresent
+                        } else {
+                            TornDown::NotDeleted
+                        }
+                    }
                 };
-                if torn != TornDown::Replaced {
+                // `Replaced` (R8 P1-1) and a replacement source CRD
+                // observed by the teardown (`SourcePresent`, R9 P1-2) loop
+                // back: the CURRENT source incarnation is re-read below.
+                if !matches!(torn, TornDown::Replaced | TornDown::SourcePresent) {
                     ctx.owners.forget_dependent(&crd_res.gvr, key);
                     return Ok(());
                 }
@@ -3233,7 +3380,8 @@ async fn handle_crd_watch_event(
         // reconcile the topology IMMEDIATELY (even with periodic
         // reconciliation disabled).
         Ok(TornDown::Replaced) => return Some(StreamOutcome::RelistNow),
-        Ok(TornDown::Deleted | TornDown::NotDeleted) => {}
+        // R9 P1-2: a replacement source CRD gets its own `ADDED` event.
+        Ok(TornDown::Deleted | TornDown::NotDeleted | TornDown::SourcePresent) => {}
     }
     if let Some((_, rv)) = state.crd.as_mut() {
         if !id.resource_version.is_empty() {
@@ -3354,6 +3502,10 @@ mod r6_tests;
 #[cfg(test)]
 #[path = "engine_r8_tests.rs"]
 mod r8_tests;
+
+#[cfg(test)]
+#[path = "engine_r9_tests.rs"]
+mod r9_tests;
 
 #[cfg(test)]
 mod tests {

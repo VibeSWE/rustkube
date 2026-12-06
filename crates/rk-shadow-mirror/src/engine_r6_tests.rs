@@ -362,7 +362,14 @@ async fn r6_p1_3_missing_teardown_joins_watcher_before_eviction() {
         )
         .await
         .expect("missing teardown");
-        assert_eq!(torn, TornDown::NotDeleted);
+        // R9 P1-2: the same-name source replacement is reported to the
+        // caller (which reconciles it), never collapsed into `NotDeleted`.
+        let want = if with_source_replacement {
+            TornDown::SourcePresent
+        } else {
+            TornDown::NotDeleted
+        };
+        assert_eq!(torn, want);
         let label = format!("source replacement: {with_source_replacement}");
         assert!(
             ctx.watchers.current(&gr).is_none(),

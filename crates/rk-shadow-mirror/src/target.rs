@@ -470,6 +470,13 @@ impl TargetClient {
                     // exactly this target uid, then retries the create.
                     return Err(crd_replacement_required(obj_ref, &existing));
                 }
+                // R9 P1-4: a Pod CREATE rejects `spec.ephemeralContainers`
+                // (they are only ever added through `/ephemeralcontainers`),
+                // so delete + recreate could never converge: the existing
+                // target Pod is preserved and the object reported pending.
+                if is_core_pod(res) && has_ephemeral_containers(desired) {
+                    return Err(ephemeral_pod_not_recreatable(obj_ref, &err));
+                }
                 Box::pin(self.replace_incarnation(res, obj_ref, desired, &existing, metrics)).await
             }
             Err(err) => Err(err),
@@ -985,6 +992,30 @@ fn crd_replacement_required(obj_ref: &ObjectRef, existing: &Value) -> MirrorErro
     )
 }
 
+/// `true` for the core `v1` `pods` collection.
+fn is_core_pod(res: &DiscoveredResource) -> bool {
+    res.gvr.group.is_empty() && res.gvr.resource == "pods"
+}
+
+/// `true` when a Pod body carries a non-empty `spec.ephemeralContainers`.
+fn has_ephemeral_containers(pod: &Value) -> bool {
+    pod.pointer("/spec/ephemeralContainers")
+        .and_then(Value::as_array)
+        .is_some_and(|c| !c.is_empty())
+}
+
+/// R9 P1-4: a legacy target Pod needing replacement whose desired state
+/// carries `spec.ephemeralContainers` (which `rk-apiserver` / Kubernetes
+/// reject on Pod CREATE) is never deleted; the mirror reports the object
+/// as incomplete instead.
+#[cold]
+#[inline(never)]
+fn ephemeral_pod_not_recreatable(obj_ref: &ObjectRef, err: &MirrorError) -> MirrorError {
+    MirrorError::incomplete(format!(
+        "legacy target Pod {obj_ref:?} differs from source in an immutable field, but the source Pod carries spec.ephemeralContainers, which a Pod CREATE rejects: the existing target Pod is preserved (not deleted) and left divergent: {err}"
+    ))
+}
+
 /// `true` only for a `422 Invalid` whose STRUCTURED Status reports an
 /// immutable-field violation (R3 P1-8, R4 P1-7, R5 P1-2, R6 P1-1):
 /// `details.causes[]` must be NON-EMPTY and EVERY cause must have reason
@@ -1027,9 +1058,36 @@ pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
             matches!(
                 c.reason.as_str(),
                 "FieldValueInvalid" | "FieldValueForbidden"
-            ) && cause_diagnostic(&c.message, object_name)
-                .is_some_and(|d| IMMUTABLE_FIELD_DIAGNOSTICS.contains(&d))
+            ) && cause_is_immutable(&c.message, object_name)
         })
+}
+
+/// One cause message reports a known immutable-field diagnostic: its
+/// [`cause_diagnostic`] detail is EXACTLY one of
+/// [`IMMUTABLE_FIELD_DIAGNOSTICS`] (or the parameterized scheduling-gate
+/// diagnostic, [`is_added_scheduling_gate`]). An `Invalid value: ` cause
+/// whose value was OMITTED (`field.Invalid(path, omitValue, detail)`, e.g.
+/// node-affinity mutations of a gated Pod) carries the detail directly
+/// after the prefix, so that exact text is checked too (R9 P1-5).
+fn cause_is_immutable(message: &str, object_name: &str) -> bool {
+    let known = |d: &str| IMMUTABLE_FIELD_DIAGNOSTICS.contains(&d) || is_added_scheduling_gate(d);
+    if cause_diagnostic(message, object_name).is_some_and(known) {
+        return true;
+    }
+    let text = strip_field_path(strip_name_prefix(message.trim(), object_name).trim());
+    text.strip_prefix("Invalid value: ")
+        .is_some_and(|omitted| known(omitted.trim()))
+}
+
+/// R9 P1-5: `validateOnlyDeletedSchedulingGates` — `only deletion is
+/// allowed, but found new scheduling gate '<name>'` (a Pod update may only
+/// remove scheduling gates; a create may set any). `<name>` is a non-empty
+/// qualified name, so it never contains `'`.
+fn is_added_scheduling_gate(detail: &str) -> bool {
+    detail
+        .strip_prefix("only deletion is allowed, but found new scheduling gate '")
+        .and_then(|rest| rest.strip_suffix('\''))
+        .is_some_and(|gate| !gate.is_empty() && !gate.contains('\''))
 }
 
 /// The complete, known Kubernetes immutable-field diagnostics (the detail
@@ -1042,7 +1100,15 @@ pub fn is_immutable_field_rejection(err: &ClientError) -> bool {
 /// immutable-after-creation diagnostic they emit is listed here, so a
 /// legacy target object diverging in such a field converges (delete +
 /// recreate) instead of looping on `422`.
-pub const IMMUTABLE_FIELD_DIAGNOSTICS: [&str; 17] = [
+///
+/// R9 P1-5: every `forbidden` / `invalid` branch of `rk-api-core`'s
+/// `validate_pod_update` (container count, `activeDeadlineSeconds`,
+/// tolerations, scheduling gates, gated `nodeSelector` / node affinity,
+/// mirror-pod / AppArmor annotations) is listed — the parameterized
+/// scheduling-gate diagnostic is matched by [`is_added_scheduling_gate`].
+/// A desired Pod carrying `spec.ephemeralContainers` is never replaced
+/// (CREATE rejects them, R9 P1-4).
+pub const IMMUTABLE_FIELD_DIAGNOSTICS: [&str; 27] = [
     // apimachinery `validation.FieldImmutableErrorMsg`.
     "field is immutable",
     // Immutable ConfigMaps / Secrets.
@@ -1060,6 +1126,17 @@ pub const IMMUTABLE_FIELD_DIAGNOSTICS: [&str; 17] = [
     // Pod spec (`ValidatePodUpdate`) and its tolerations.
     "pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)",
     "existing toleration can not be modified except its tolerationSeconds",
+    // R9 P1-5: the rest of `validate_pod_update` (`ValidatePodUpdate`).
+    "pod updates may not add or remove containers",
+    "must be less than or equal to previous value",
+    "must not update from a positive integer to nil value",
+    "only additions to spec.nodeSelector are allowed (no mutations or deletions)",
+    "no additions/deletions to non-empty NodeSelectorTerms list are allowed",
+    "only additions are allowed (no mutations or deletions)",
+    "may not remove or update AppArmor annotations",
+    "may not add AppArmor annotations",
+    "may not remove or update mirror pod annotation",
+    "may not add mirror pod annotation",
     // PriorityClass `value`.
     "may not be changed in an update.",
     // Node `podCIDRs` / `providerID` / `externalID`.
@@ -1590,6 +1667,227 @@ mod tests {
                 )),
                 "{reason}: {message}"
             );
+        }
+    }
+
+    /// R9 P1-5: EVERY update-only `forbidden` / `invalid` branch of the real
+    /// `rk-api-core` `validate_pod_update` — driven through the validator
+    /// itself and rendered into the `422` Status `rk-apiserver` returns —
+    /// is classified as an immutable-field rejection.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r9_p1_5_every_pod_update_immutability_diagnostic_is_classified() {
+        use std::collections::BTreeMap;
+
+        use rk_api_core::core_v1::{
+            Affinity, Container, NodeAffinity, NodeSelector, NodeSelectorRequirement,
+            NodeSelectorTerm, PodSchedulingGate, Toleration,
+        };
+        use rk_api_core::validation::validate_pod_update;
+        use rk_api_core::{Pod, defaults::apply_defaults_pod};
+        use rk_api_meta::GroupResource;
+        use rk_client_api::ClientError;
+
+        fn container(name: &str) -> Container {
+            Container {
+                name: name.to_owned(),
+                image: "busybox:1.36".to_owned(),
+                ..Container::default()
+            }
+        }
+        fn base() -> Pod {
+            let mut pod = Pod::default();
+            pod.metadata.name = "p".to_owned();
+            pod.metadata.namespace = "default".to_owned();
+            pod.metadata.resource_version = "1".to_owned();
+            pod.spec.containers = Some(vec![container("c")]);
+            pod.spec.node_name = "node-1".to_owned();
+            apply_defaults_pod(&mut pod);
+            pod
+        }
+        fn gated() -> Pod {
+            let mut pod = base();
+            pod.spec.node_name.clear();
+            pod.spec.scheduling_gates = vec![PodSchedulingGate {
+                name: "example.com/gate".to_owned(),
+            }];
+            pod
+        }
+        fn term(key: &str) -> NodeSelectorTerm {
+            NodeSelectorTerm {
+                match_expressions: vec![NodeSelectorRequirement {
+                    key: key.to_owned(),
+                    operator: "In".to_owned(),
+                    values: vec!["a".to_owned()],
+                }],
+                ..NodeSelectorTerm::default()
+            }
+        }
+        fn with_terms(mut pod: Pod, terms: Vec<NodeSelectorTerm>) -> Pod {
+            pod.spec.affinity = Some(Box::new(Affinity {
+                node_affinity: Some(Box::new(NodeAffinity {
+                    required_during_scheduling_ignored_during_execution: Some(Box::new(
+                        NodeSelector {
+                            node_selector_terms: Some(terms),
+                        },
+                    )),
+                    ..NodeAffinity::default()
+                })),
+                ..Affinity::default()
+            }));
+            pod
+        }
+        fn annotated(mut pod: Pod, key: &str) -> Pod {
+            pod.metadata.annotations = Some(BTreeMap::from([(key.to_owned(), "v".to_owned())]));
+            pod
+        }
+        let mirror = rk_api_core::validation::MIRROR_POD_ANNOTATION_KEY;
+        let apparmor = format!(
+            "{}c",
+            rk_api_core::validation::APPARMOR_BETA_CONTAINER_ANNOTATION_PREFIX
+        );
+
+        let mut cases: Vec<(&str, Pod, Pod)> = Vec::new();
+        let mut grown = base();
+        if let Some(cs) = grown.spec.containers.as_mut() {
+            cs.push(container("d"));
+        }
+        cases.push((
+            "pod updates may not add or remove containers",
+            base(),
+            grown,
+        ));
+        let mut init_old = base();
+        init_old.spec.init_containers = vec![container("i")];
+        cases.push((
+            "pod updates may not add or remove containers",
+            init_old,
+            base(),
+        ));
+        let mut dl_old = base();
+        dl_old.spec.active_deadline_seconds = Some(10);
+        let mut dl_raised = dl_old.clone();
+        dl_raised.spec.active_deadline_seconds = Some(20);
+        cases.push((
+            "must be less than or equal to previous value",
+            dl_old.clone(),
+            dl_raised,
+        ));
+        let mut dl_unset = dl_old.clone();
+        dl_unset.spec.active_deadline_seconds = None;
+        cases.push((
+            "must not update from a positive integer to nil value",
+            dl_old,
+            dl_unset,
+        ));
+        let mut tol_old = base();
+        tol_old.spec.tolerations = vec![Toleration {
+            key: "k".to_owned(),
+            operator: "Exists".to_owned(),
+            effect: "NoSchedule".to_owned(),
+            ..Toleration::default()
+        }];
+        let mut tol_new = tol_old.clone();
+        tol_new.spec.tolerations = vec![];
+        cases.push((
+            "existing toleration can not be modified except its tolerationSeconds",
+            tol_old,
+            tol_new,
+        ));
+        let mut gate_new = gated();
+        gate_new.spec.scheduling_gates.push(PodSchedulingGate {
+            name: "example.com/new".to_owned(),
+        });
+        cases.push((
+            "only deletion is allowed, but found new scheduling gate 'example.com/new'",
+            gated(),
+            gate_new,
+        ));
+        let mut ns_old = gated();
+        ns_old.spec.node_selector = Some(BTreeMap::from([("zone".to_owned(), "a".to_owned())]));
+        let mut ns_new = ns_old.clone();
+        ns_new.spec.node_selector = Some(BTreeMap::from([("zone".to_owned(), "b".to_owned())]));
+        cases.push((
+            "only additions to spec.nodeSelector are allowed (no mutations or deletions)",
+            ns_old,
+            ns_new,
+        ));
+        cases.push((
+            "no additions/deletions to non-empty NodeSelectorTerms list are allowed",
+            with_terms(gated(), vec![term("zone")]),
+            with_terms(gated(), vec![term("zone"), term("rack")]),
+        ));
+        cases.push((
+            "only additions are allowed (no mutations or deletions)",
+            with_terms(gated(), vec![term("zone")]),
+            with_terms(gated(), vec![term("rack")]),
+        ));
+        cases.push((
+            "may not add mirror pod annotation",
+            base(),
+            annotated(base(), mirror),
+        ));
+        cases.push((
+            "may not remove or update mirror pod annotation",
+            annotated(base(), mirror),
+            base(),
+        ));
+        cases.push((
+            "may not add AppArmor annotations",
+            base(),
+            annotated(base(), &apparmor),
+        ));
+        cases.push((
+            "may not remove or update AppArmor annotations",
+            annotated(base(), &apparmor),
+            base(),
+        ));
+        let mut node_new = base();
+        node_new.spec.node_name = "node-2".to_owned();
+        let generic = super::IMMUTABLE_FIELD_DIAGNOSTICS
+            .iter()
+            .copied()
+            .find(|d| d.starts_with("pod updates may not change fields"))
+            .expect("generic Pod spec diagnostic listed");
+        cases.push((generic, base(), node_new));
+
+        for (want, mut old, mut new) in cases {
+            apply_defaults_pod(&mut old);
+            apply_defaults_pod(&mut new);
+            let errs = validate_pod_update(&new, &old);
+            assert!(
+                !errs.is_empty() && errs.iter().all(|e| e.detail == want),
+                "{want}: exactly this validator branch must fire: {errs:?}"
+            );
+            let status = errs.to_status(
+                GroupResource {
+                    group: "",
+                    resource: "pods",
+                },
+                "p",
+            );
+            let err = ClientError::from_status(status);
+            assert!(
+                is_immutable_field_rejection(&err),
+                "{want}: real 422 not classified: {errs:?}"
+            );
+        }
+    }
+
+    /// The parameterized scheduling-gate diagnostic is matched exactly:
+    /// an empty or malformed gate name never is.
+    #[test]
+    fn r9_p1_5_scheduling_gate_diagnostic_is_exact() {
+        assert!(super::is_added_scheduling_gate(
+            "only deletion is allowed, but found new scheduling gate 'g'"
+        ));
+        for bad in [
+            "only deletion is allowed, but found new scheduling gate ''",
+            "only deletion is allowed, but found new scheduling gate 'a' and 'b'",
+            "only deletion is allowed, but found new scheduling gate 'g' extra",
+            "only deletion is allowed",
+        ] {
+            assert!(!super::is_added_scheduling_gate(bad), "{bad}");
         }
     }
 }
