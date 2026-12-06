@@ -260,6 +260,38 @@ fn ensure_dir_beneath_creates_and_refuses_escapes() {
     ));
 }
 
+#[test]
+fn ensure_dir_beneath_strict_creates_nested_and_refuses_all_symlinks() {
+    let t = fixture();
+    let vol = t.open("vol");
+    let d = rk_mount::ensure_dir_beneath_strict(&vol, "nested/sub/dir", Mode::from_raw_mode(0o750))
+        .unwrap();
+    assert!(d.is_dir());
+    assert_eq!(fd_ino(&d.into_fd()), ino(&t.join("vol/nested/sub/dir")));
+    // Idempotent re-open.
+    rk_mount::ensure_dir_beneath_strict(&vol, "nested/sub/dir", Mode::from_raw_mode(0o750))
+        .unwrap();
+    // In-tree symlink MUST be refused on strict mode (unlike non-strict).
+    std::os::unix::fs::symlink("data", t.join("vol/in-tree-link")).unwrap();
+    assert!(
+        rk_mount::ensure_dir_beneath_strict(
+            &vol,
+            "in-tree-link/created",
+            Mode::from_raw_mode(0o750)
+        )
+        .is_err()
+    );
+    assert!(!t.join("vol/data/created").exists());
+    // Escaping symlink and `..` / absolute paths MUST be refused and create nothing.
+    for bad in ["rel/newdir", "../escape", "/etc/newdir"] {
+        assert!(
+            rk_mount::ensure_dir_beneath_strict(&vol, bad, Mode::from_raw_mode(0o750)).is_err(),
+            "expected error for {bad}"
+        );
+    }
+    assert!(!t.join("outside/newdir").exists());
+}
+
 /// `ensure_dir_beneath` `fchmod`s every directory it creates, so the
 /// process umask cannot strip bits (setgid survives too, which `mkdir`
 /// never applies from `mode`).

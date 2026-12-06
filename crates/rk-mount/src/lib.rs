@@ -44,9 +44,10 @@ pub use mount::{
     mount_flags_from_statvfs, mount_id, mount_tmpfs,
 };
 pub use resolve::{
-    MAX_COMPONENT_LEN, MAX_PATH_LEN, Resolved, ensure_dir_beneath, open_beneath,
-    open_beneath_no_symlinks, open_beneath_no_xdev, open_in_root, resolve_internal_in_root,
-    resolve_subpath_beneath, resolve_subpath_beneath_strict, validate_relative_path,
+    MAX_COMPONENT_LEN, MAX_PATH_LEN, Resolved, ensure_dir_beneath, ensure_dir_beneath_strict,
+    open_beneath, open_beneath_no_symlinks, open_beneath_no_xdev, open_in_root,
+    resolve_internal_in_root, resolve_subpath_beneath, resolve_subpath_beneath_strict,
+    validate_relative_path,
 };
 pub use tree::{remove_dir_contents, remove_tree_at};
 

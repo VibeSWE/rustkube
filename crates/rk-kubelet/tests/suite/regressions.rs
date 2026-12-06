@@ -60,14 +60,16 @@ async fn terminal_job_pod_is_never_resurrected_after_kubelet_restart() {
     );
     let mut p = pod("job", vec![container("app")]);
     p.spec.restart_policy = "Never".to_owned();
-    h.create_pod(&p);
+    let uid = h.create_pod(&p).metadata.uid;
     wait_until("Succeeded", Duration::from_secs(30), || {
         h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
     })
     .await;
-    wait_until("sandbox removed", Duration::from_secs(30), || {
-        h.rt.sandbox_uids().is_empty()
-    })
+    wait_until(
+        "sandbox stopped and network detached",
+        Duration::from_secs(30),
+        || h.rt.sandbox_ready(&uid) == Some(false) && !h.net.attached().contains(&uid),
+    )
     .await;
     let before = h.pod("job").expect("pod");
     let sandboxes = h.ops_matching("create_sandbox").len();

@@ -1516,6 +1516,15 @@ impl FakeRuntime {
         lock(&self.inner.state).sandboxes.get(pod_uid).map(|s| s.1)
     }
 
+    /// Sandbox config as created for `pod_uid`.
+    #[must_use]
+    pub fn sandbox_config(&self, pod_uid: &str) -> Option<SandboxConfig> {
+        lock(&self.inner.state)
+            .sandboxes
+            .get(pod_uid)
+            .map(|s| s.0.clone())
+    }
+
     /// Op log.
     #[must_use]
     pub fn ops(&self) -> Vec<RuntimeOp> {

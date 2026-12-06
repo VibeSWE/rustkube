@@ -12667,3 +12667,237 @@ async fn audit_batch3_json_patch_root_and_limitrange_defaults_validation() {
 
     handle.shutdown().await.unwrap();
 }
+
+/// C.1 end-to-end through the real shipped HTTPS server: completed (`Succeeded`
+/// and `Failed`) pods retain exited container records & logs so `pods/log`
+/// returns `200 OK` (both via retained records and via confined disk fallback
+/// after runtime eviction), and deleting the pod cleans up both runtime records
+/// and `<data>/logs/<ns>_<pod>_<uid>` on disk (returning `404` thereafter).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn conformance_c1_completed_pods_log_retention_fallback_and_delete_cleanup() {
+    use rustkube_rt::crilog::{CriLog, RotationPolicy};
+    use std::time::SystemTime;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = "log-retain-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+    let log_root = dir.path().join("logs");
+    let policy = RotationPolicy {
+        max_size: 4096,
+        max_files: 4,
+    };
+
+    for (pod_name, exit_code, expected_phase, expected_line) in [
+        ("done-ok", 0, "Succeeded", "completed-ok-output"),
+        ("done-fail", 1, "Failed", "completed-fail-output"),
+    ] {
+        let mut p = sample_pod("default", pod_name);
+        p.0.spec.restart_policy = "Never".to_owned();
+        remote
+            .create_typed(&ctx, &p, &CreateOptions::default())
+            .await
+            .unwrap();
+        let running =
+            wait_for_pod_running(&remote, &ctx, "default", pod_name, Duration::from_secs(10)).await;
+        let uid = running.metadata.uid.clone();
+        let (cid, log_path) = running_app_attempt(&handle, &uid, 0).await;
+        let mut log0 = CriLog::open(&log_root, &log_path, policy).unwrap();
+        write_cri_lines(&mut log0, SystemTime::now(), &[expected_line.to_owned()]);
+        drop(log0);
+
+        // Terminate the container and wait for the pod to reach Succeeded / Failed.
+        handle
+            .fake_kubelet()
+            .unwrap()
+            .runtime
+            .crash(&cid, exit_code);
+        wait_until(
+            &format!("pod {pod_name} reaches {expected_phase}"),
+            || async {
+                remote
+                    .get_typed::<PodObj>(
+                        &ctx,
+                        NamespaceScope::namespaced("default"),
+                        pod_name,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .ok()
+                    .is_some_and(|p| p.0.status.phase == expected_phase)
+            },
+        )
+        .await;
+
+        let url = format!("/api/v1/namespaces/default/pods/{pod_name}/log");
+
+        // 1. Served from retained exited container record while pod exists.
+        let (code, body) = raw_https_get(addr, &url, &ca, Some(admin)).await;
+        assert_eq!(
+            code, 200,
+            "{pod_name} ({expected_phase}) log via retained record failed: {code} {body:?}"
+        );
+        assert_eq!(body, format!("{expected_line}\n"));
+
+        // 2. Evict runtime sandbox/container record: confined disk fallback STILL serves 200.
+        rk_kubelet::runtime::PodRuntime::remove_sandbox(
+            handle.fake_kubelet().unwrap().runtime.as_ref(),
+            &uid,
+        )
+        .await
+        .unwrap();
+        let (code2, body2) = raw_https_get(addr, &url, &ca, Some(admin)).await;
+        assert_eq!(
+            code2, 200,
+            "{pod_name} ({expected_phase}) log via disk fallback failed: {code2} {body2:?}"
+        );
+        assert_eq!(body2, format!("{expected_line}\n"));
+
+        // 3. Delete pod -> API gone, disk log directory cleaned up, `pods/log` returns 404.
+        remote
+            .delete_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::namespaced("default"),
+                pod_name,
+                &DeleteOptions {
+                    grace_period_seconds: Some(0),
+                    ..DeleteOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        wait_until(&format!("pod {pod_name} deleted"), || async {
+            remote
+                .get_typed::<PodObj>(
+                    &ctx,
+                    NamespaceScope::namespaced("default"),
+                    pod_name,
+                    &GetOptions::default(),
+                )
+                .await
+                .is_err()
+        })
+        .await;
+        let pod_log_dir = log_root.join(format!("default_{pod_name}_{uid}"));
+        wait_until(&format!("{pod_name} log dir cleaned"), || async {
+            !pod_log_dir.exists()
+        })
+        .await;
+        let (code3, _) = raw_https_get(addr, &url, &ca, Some(admin)).await;
+        assert_eq!(code3, 404, "deleted pod {pod_name} must return 404");
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// E2 smoke test: `SingleNodeServer` emits concise structured startup,
+/// shutdown, and controller failure log entries (without flooding stdout/stderr).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn conformance_e2_controller_startup_shutdown_and_failure_logs() {
+    use rustkube_server_single::log::{self, LogLevel};
+
+    let mark = log::cursor();
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = "log-smoke-node".to_owned();
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+
+    let startup_entries = log::entries_since(mark);
+    for component in [
+        "apiserver",
+        "rbac-syncer",
+        "node-controller",
+        "default-sa-controller",
+        "scheduler",
+        "controller-manager",
+        "kubelet",
+    ] {
+        assert!(
+            startup_entries.iter().any(|e| {
+                e.level == LogLevel::Info && e.component == component && e.event == "started"
+            }),
+            "expected started log for {component}, got: {startup_entries:?}"
+        );
+    }
+    assert!(
+        startup_entries.iter().any(|e| {
+            e.component == "controller-manager"
+                && e.event == "started"
+                && e.detail.contains("deployment-controller")
+        }),
+        "controller-manager start log should list enabled controllers: {startup_entries:?}"
+    );
+    assert!(
+        startup_entries
+            .iter()
+            .any(|e| e.component == "kubelet" && e.event == "ready"),
+        "expected kubelet ready log: {startup_entries:?}"
+    );
+
+    let stop_mark = log::cursor();
+    handle.shutdown().await.unwrap();
+    let stop_entries = log::entries_since(stop_mark);
+    for component in ["kubelet", "controller-manager", "scheduler", "rbac-syncer"] {
+        assert!(
+            stop_entries.iter().any(|e| {
+                e.level == LogLevel::Info && e.component == component && e.event == "stopped"
+            }),
+            "expected stopped log for {component}, got: {stop_entries:?}"
+        );
+    }
+
+    // Failure log check: an RBAC syncer initial load error emits a WARN `init_failed` log.
+    struct FailOnceRbacSource {
+        store: rk_raft_store::RaftStore,
+        failed: std::sync::atomic::AtomicBool,
+    }
+    impl rustkube_server_single::controllers::RbacSnapshotSource for FailOnceRbacSource {
+        async fn load_snapshot(
+            &self,
+        ) -> Result<
+            (rk_authz::RbacObjectCache, rk_store_api::Revision),
+            rustkube_server_single::ServerError,
+        > {
+            if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(rustkube_server_single::ServerError::new(
+                    rustkube_server_single::ErrorKind::Storage,
+                    "injected transient rbac load error",
+                ));
+            }
+            rustkube_server_single::authz::load_rbac_snapshot_from_store(&self.store).await
+        }
+    }
+
+    let fail_mark = log::cursor();
+    let dir2 = TempDir::new().unwrap();
+    let mut cfg2 = ServerConfig::for_tests(dir2.path());
+    cfg2.node_name = "log-fail-node".to_owned();
+    let ctl = rk_informer::ShutdownController::new();
+    let handle2 =
+        SingleNodeServer::start_with_rbac_source(cfg2, ctl.signal(), |store| FailOnceRbacSource {
+            store: store.clone(),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        })
+        .await
+        .unwrap();
+    let fail_entries = log::entries_since(fail_mark);
+    assert!(
+        fail_entries.iter().any(|e| {
+            e.level == LogLevel::Warn
+                && e.component == "rbac-syncer"
+                && e.event == "init_failed"
+                && e.detail.contains("injected transient rbac load error")
+        }),
+        "expected rbac-syncer init_failed warn log, got: {fail_entries:?}"
+    );
+    handle2.shutdown().await.unwrap();
+}

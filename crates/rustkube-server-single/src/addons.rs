@@ -36,6 +36,7 @@ use rk_proxy::rk_proxy_nft::{
 
 use crate::config::ServerConfig;
 use crate::error::ServerError;
+use crate::log;
 use crate::server::SingleNodeLoopback;
 
 #[cfg(target_os = "linux")]
@@ -98,18 +99,50 @@ impl Addons {
     ) -> Result<Self, ServerError> {
         let mut addons = Self::none();
         if config.enable_controllers {
-            addons.controller_mgr = Some(Box::new(crate::server::start_core_controllers(
-                loopback,
-                root_ca_pem,
-            )?));
+            match crate::server::start_core_controllers(loopback, root_ca_pem) {
+                Ok(mgr) => {
+                    let names: Vec<&str> = crate::authz::CORE_CONTROLLERS
+                        .into_iter()
+                        .map(rk_controller_manager::ControllerName::as_str)
+                        .collect();
+                    log::info(
+                        "controller-manager",
+                        "started",
+                        format!("controllers={}", names.join(",")),
+                    );
+                    addons.controller_mgr = Some(Box::new(mgr));
+                }
+                Err(e) => {
+                    log::error(
+                        "controller-manager",
+                        "start_failed",
+                        format!("error={}", log::quote_value(&e.to_string())),
+                    );
+                    return Err(e);
+                }
+            }
         }
         #[cfg(target_os = "linux")]
         if config.enable_proxy && matches!(config.runtime, RuntimeMode::Rt { .. }) {
             if let Err(e) = addons.start_proxy(config, loopback, cancel, deadline).await {
+                log::error(
+                    "rk-proxy",
+                    "start_failed",
+                    format!(
+                        "node={} error={}",
+                        log::quote_value(&config.node_name),
+                        log::quote_value(&e.to_string())
+                    ),
+                );
                 // Best effort: the startup error is the one worth reporting.
                 let _teardown = Box::pin(addons.stop()).await;
                 return Err(e);
             }
+            log::info(
+                "rk-proxy",
+                "started",
+                format!("node={}", log::quote_value(&config.node_name)),
+            );
         }
         #[cfg(not(target_os = "linux"))]
         let _unused = (cancel, deadline);
@@ -173,6 +206,7 @@ impl Addons {
     pub(crate) async fn stop(mut self) -> Result<(), ServerError> {
         if let Some(mgr) = self.controller_mgr.take() {
             let _report = Box::pin(mgr.shutdown()).await;
+            log::info("controller-manager", "stopped", "");
         }
         #[cfg(target_os = "linux")]
         if let Some(p) = self.proxy.take() {
@@ -191,13 +225,22 @@ impl Addons {
                     format!("rk-proxy run task failed: {e}"),
                 )),
             });
-            return tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 let out = finish_proxy_run(outcome, &ownership);
                 drop(ownership);
                 out
             })
             .await
             .unwrap_or_else(|e| Err(err_server(format!("rk-proxy teardown task failed: {e}"))));
+            match &res {
+                Ok(()) => log::info("rk-proxy", "stopped", ""),
+                Err(e) => log::error(
+                    "rk-proxy",
+                    "stop_failed",
+                    format!("error={}", log::quote_value(&e.to_string())),
+                ),
+            }
+            return res;
         }
         Ok(())
     }

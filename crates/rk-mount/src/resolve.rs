@@ -295,6 +295,28 @@ pub fn resolve_internal_in_root(root: impl AsFd, rel: &str) -> Result<Resolved> 
 /// As [`resolve_subpath_beneath`]; [`Error::WrongType`] if an existing
 /// component is not a directory.
 pub fn ensure_dir_beneath(root: impl AsFd, rel: &str, mode: Mode) -> Result<Resolved> {
+    ensure_dir_beneath_inner(root, rel, mode, false)
+}
+
+/// Strict [`ensure_dir_beneath`]: every existing component (and every newly
+/// created component) is opened with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+/// RESOLVE_NO_MAGICLINKS`, so **no** symlink anywhere on the walk — including
+/// in-tree symlinks inside a container-writable volume — can steer creation
+/// or bind mounting.
+///
+/// # Errors
+/// As [`resolve_subpath_beneath_strict`]; [`Error::WrongType`] if an existing
+/// component is not a directory.
+pub fn ensure_dir_beneath_strict(root: impl AsFd, rel: &str, mode: Mode) -> Result<Resolved> {
+    ensure_dir_beneath_inner(root, rel, mode, true)
+}
+
+fn ensure_dir_beneath_inner(
+    root: impl AsFd,
+    rel: &str,
+    mode: Mode,
+    strict: bool,
+) -> Result<Resolved> {
     validate_relative_path(rel)?;
     let root = root.as_fd();
     let components: Vec<&str> = rel
@@ -302,14 +324,21 @@ pub fn ensure_dir_beneath(root: impl AsFd, rel: &str, mode: Mode) -> Result<Reso
         .filter(|c| !c.is_empty() && *c != ".")
         .collect();
     let dir_flags = OFlags::PATH | OFlags::DIRECTORY;
-    let mut current = open_beneath(root, ".", dir_flags)?;
+    let open_step = |path: &str| {
+        if strict {
+            open_beneath_no_symlinks(root, path, dir_flags)
+        } else {
+            open_beneath(root, path, dir_flags)
+        }
+    };
+    let mut current = open_step(".")?;
     let mut prefix = String::with_capacity(rel.len());
     for component in components {
         if !prefix.is_empty() {
             prefix.push('/');
         }
         prefix.push_str(component);
-        current = match open_beneath(root, &prefix, dir_flags) {
+        current = match open_step(&prefix) {
             Ok(fd) => fd,
             Err(Error::Sys {
                 errno: Errno::NOENT,

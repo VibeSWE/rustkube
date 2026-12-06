@@ -496,10 +496,37 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     std::fs::rename(&dir, &moved).expect("rename");
     std::os::unix::fs::symlink("/etc", &dir).expect("swap in a symlink");
     assert!(mount("app/conf/file").open_source().is_ok());
+    // Read-only mount never creates missing subPaths and never follows `/etc`.
+    let ro = Mount {
+        read_only: true,
+        ..mount("passwd")
+    };
     assert_eq!(
-        mount("passwd").open_source().map_err(|e| e.kind()).err(),
+        ro.open_source().map_err(|e| e.kind()).err(),
         Some(ErrorKind::Config)
     );
+    // Writable mount auto-creates missing `subPath` beneath the *pinned* root
+    // (`moved-away/auto/sub`), never beneath the swapped `/etc` symlink.
+    let created = mount("auto/sub")
+        .open_source()
+        .expect("writable subPath auto-mkdir");
+    assert!(
+        std::fs::File::from(created)
+            .metadata()
+            .expect("fstat")
+            .is_dir()
+    );
+    assert!(moved.join("auto/sub").is_dir());
+    // Symlink / `..` escapes are still rejected on auto-mkdir paths.
+    for escape in [
+        "evil/newdir",
+        "app/up/newdir",
+        "app/in-tree/newdir",
+        "../newdir",
+    ] {
+        let e = mount(escape).open_source().expect_err(escape);
+        assert_eq!(e.kind(), ErrorKind::Config, "{escape}: {}", e.detail());
+    }
     let unpinned = Mount {
         root: None,
         ..mount("")

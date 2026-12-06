@@ -177,8 +177,12 @@ impl Mount {
     /// RESOLVE_NO_MAGICLINKS` (any symlink, `..` or escape fails; only
     /// [`Self::atomic_writer`] volumes drop `RESOLVE_NO_SYMLINKS`, still
     /// failing escapes with `EXDEV`), yielding an `O_PATH` fd the runtime
-    /// binds via `open_tree` / `/proc/self/fd`. The out-of-process runtime
-    /// re-applies exactly this policy at launch time.
+    /// binds via `open_tree` / `/proc/self/fd`. For writable non-atomic-writer
+    /// mounts (`!read_only && !atomic_writer`), a missing `subPath` (`ENOENT`)
+    /// is created safely beneath the pinned root via
+    /// [`rk_mount::ensure_dir_beneath_strict`] (never following symlinks,
+    /// inheriting the volume root's permissions or `0o750`). The out-of-process
+    /// runtime re-applies the strict open policy at launch time.
     ///
     /// An empty `subPath` binds the pinned root itself (a duplicate of the
     /// pinned fd, never a `"."` lookup), so whole-file volumes such as
@@ -205,7 +209,26 @@ impl Mount {
         let resolved = if self.atomic_writer {
             rk_mount::resolve_subpath_beneath(root, &self.sub_path)
         } else {
-            rk_mount::resolve_subpath_beneath_strict(root, &self.sub_path)
+            match rk_mount::resolve_subpath_beneath_strict(root, &self.sub_path) {
+                Ok(r) => Ok(r),
+                Err(rk_mount::Error::Sys {
+                    errno: rk_mount::Errno::NOENT,
+                    ..
+                }) if !self.read_only => {
+                    // Upstream `pkg/kubelet/kubelet_pods.go` (`makeMounts` ->
+                    // `SafeMakeDir`): create a missing `subPath` directory
+                    // beneath a writable volume root, inheriting the volume
+                    // root's permission bits (falling back to `0o750`),
+                    // without ever following symlinks or escaping `root`.
+                    let mode = rk_mount::rustix::fs::fstat(root)
+                        .ok()
+                        .map(|st| rk_mount::rustix::fs::Mode::from_raw_mode(st.st_mode & 0o777))
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or_else(|| rk_mount::rustix::fs::Mode::from_raw_mode(0o750));
+                    rk_mount::ensure_dir_beneath_strict(root, &self.sub_path, mode)
+                }
+                Err(e) => Err(e),
+            }
         };
         resolved.map(rk_mount::Resolved::into_fd).map_err(|e| {
             err(
