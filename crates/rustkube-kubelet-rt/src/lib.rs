@@ -429,6 +429,39 @@ fn tolerate(r: io::Result<()>, ok: io::ErrorKind) -> io::Result<()> {
     }
 }
 
+/// A process started by [`RtPodRuntime::exec_streaming`].
+#[derive(Debug)]
+pub struct StreamingExec {
+    /// `[stdin_w, stdout_r, stderr_r]`, or `[pty_master]` with a TTY.
+    pub stdio: Vec<OwnedFd>,
+    session: rustkube_rt::client::ExecSession,
+}
+
+impl StreamingExec {
+    /// Blocks until the process exits: its Kubernetes exit code (`128 +
+    /// signal` for signals), or `None` when the kernel publishes no exit
+    /// status (`< 6.15`).
+    #[must_use]
+    pub fn wait(&self) -> Option<i32> {
+        loop {
+            if let Some(code) = self.session.wait(Duration::from_secs(1)) {
+                return Some(code);
+            }
+            // `wait` also answers `None` for an exit without a published
+            // status: the pidfd is then readable at once (asked once more, in
+            // case the exit landed right after the timed-out wait).
+            if rustkube_rt::util::wait_readable(&self.session.pidfd, Duration::ZERO) {
+                return self.session.wait(Duration::ZERO);
+            }
+        }
+    }
+
+    /// `SIGKILL`s the process (best effort; it may have exited already).
+    pub fn kill(&self) {
+        rustix::process::pidfd_send_signal(&self.session.pidfd, rustix::process::Signal::KILL).ok();
+    }
+}
+
 fn pod_uid(s: &str) -> Result<PodUid> {
     PodUid::new(s).ok_or_else(|| err(ErrorKind::Invalid, "invalid rustkube-rt pod UID", s))
 }
@@ -1395,6 +1428,45 @@ impl RtPodRuntime {
     #[must_use]
     pub fn config(&self) -> &RtRuntimeConfig {
         &self.inner.cfg
+    }
+
+    /// Starts `argv` inside running container `id` for an interactive
+    /// streaming session (kubelet `/exec`): unlike
+    /// [`PodRuntime::exec_sync`] nothing is collected, the caller owns the
+    /// process' stdio ([`StreamingExec::stdio`]) and waits for its exit.
+    ///
+    /// # Errors
+    /// An invalid id, or the runtime refusing the exec (container not
+    /// running, unreachable runtime).
+    pub async fn exec_streaming(
+        &self,
+        id: &str,
+        argv: Vec<String>,
+        tty: bool,
+    ) -> Result<StreamingExec> {
+        let id = cid(id)?;
+        self.blocking(move |i| {
+            let mut session = i
+                .call(REQUEST_TIMEOUT, |c| c.exec(id, argv, tty))
+                .map_err(|e| rt_err("exec", &e))?;
+            let stdio = core::mem::take(&mut session.stdio);
+            Ok(StreamingExec { stdio, session })
+        })
+        .await
+    }
+
+    /// Attaches to running container `id`'s output (kubelet `/attach`): a
+    /// pipe read end carrying its raw stdout and stderr bytes from now on.
+    ///
+    /// # Errors
+    /// An invalid id, or the runtime refusing the attach.
+    pub async fn attach_output(&self, id: &str) -> Result<OwnedFd> {
+        let id = cid(id)?;
+        self.blocking(move |i| {
+            i.call(REQUEST_TIMEOUT, |c| c.attach(id))
+                .map_err(|e| rt_err("attach", &e))
+        })
+        .await
     }
 
     async fn blocking<T: Send + 'static>(

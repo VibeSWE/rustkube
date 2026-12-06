@@ -49,6 +49,8 @@ use crate::error::{
 };
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
 use crate::node_graph::run_node_graph_feeder;
+use crate::node_proxy::{KubeletEndpoint, KubeletEndpointSetup};
+use crate::node_stream::NodeRuntime;
 use crate::pki::{ClusterPki, acquire_init_lock_cancellable, ensure_private_dir};
 use rk_controller_manager::csr::run_csr_controller;
 use rk_controller_manager::endpointslice::{
@@ -177,7 +179,7 @@ impl KubeletInstance {
 /// built-in `local.csi.rustkube.io` driver ([`crate::csi`]).
 #[must_use]
 pub fn build_rt_volume_manager(config: &ServerConfig) -> HostVolumeManager {
-    let kcfg = build_kubelet_config(config);
+    let kcfg = build_kubelet_config(config, None);
     let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
     if !config.local_csi {
         return volumes;
@@ -208,6 +210,9 @@ pub struct ServerHandle {
     api_https: HttpsHandle,
     metrics_https: Option<HttpsHandle>,
     kubelet: Arc<KubeletInstance>,
+    /// The node's kubelet HTTPS endpoint (logs, exec, attach, port-forward,
+    /// `nodes/proxy`), dialed by the API server's node proxy.
+    kubelet_endpoint: KubeletEndpoint,
     /// `--spawn-runtime`: the node runtime is stopped right after this
     /// server, so shutdown tears every pod's sandbox down first.
     owns_runtime: bool,
@@ -424,6 +429,14 @@ impl SingleNodeServer {
             },
             None => None,
         };
+        // The kubelet endpoint's socket too: its port is published with the Node.
+        let kubelet_listener = match crate::node_proxy::reserve(&config).await {
+            Ok(l) => l,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
 
         // 6. Run idempotent cluster bootstrap over the INTERNAL bootstrap Loopback
         //    as least-privilege `system:rk-bootstrap` -- SKIPPED when booting
@@ -529,6 +542,23 @@ impl SingleNodeServer {
         let authn: Arc<dyn rk_apiserver::Authenticator> = chain_authn;
         pipeline.set_token_reviewer(Arc::downgrade(&authn));
 
+        // Connect subresources (`pods/{log,exec,attach,portforward,proxy}`,
+        // `services/proxy`, `nodes/proxy`): the API listener relays them to the
+        // pod's node, whose kubelet endpoint starts with the kubelet (see
+        // `node_proxy`), and discovery / OpenAPI advertise them.
+        let node_proxy_setup = crate::node_proxy::build_node_proxy(&pki).and_then(|proxy| {
+            let authz = Arc::clone(&metrics_authz);
+            KubeletEndpointSetup::new(&config, &pki, kubelet_listener, authz).map(|s| (proxy, s))
+        });
+        let (node_proxy, kubelet_setup) = match node_proxy_setup {
+            Ok(v) => v,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
+        pipeline.catalog().set_connect_subresources(true);
+
         let api_https = match serve_https(
             api_listener,
             actual_addr,
@@ -540,6 +570,7 @@ impl SingleNodeServer {
             Arc::clone(&rbac_authoritative),
             Arc::clone(&rbac_syncer_healthy),
             false,
+            Some(node_proxy),
         ) {
             Ok(h) => h,
             Err(e) => {
@@ -560,6 +591,7 @@ impl SingleNodeServer {
                 Arc::clone(&rbac_authoritative),
                 Arc::clone(&rbac_syncer_healthy),
                 true,
+                None,
             ) {
                 Ok(h) => Some(h),
                 Err(e) => {
@@ -641,20 +673,21 @@ impl SingleNodeServer {
         // not-ready handle NOW and finish bringup in the background once the
         // syncer loads a clean snapshot after the admin repair.
         if degraded_rbac {
-            let kubelet = match build_kubelet(&config, loopback.clone()) {
-                Ok(k) => Arc::new(k),
-                Err(e) => {
-                    cleanup_bg_and_listeners(
-                        bg_shutdown,
-                        bg_tasks,
-                        api_https,
-                        metrics_https,
-                        store,
-                    )
-                    .await;
-                    return Err(e);
-                }
-            };
+            let (kubelet, kubelet_endpoint) =
+                match build_kubelet(&config, loopback.clone(), kubelet_setup) {
+                    Ok((k, endpoint)) => (Arc::new(k), endpoint),
+                    Err(e) => {
+                        cleanup_bg_and_listeners(
+                            bg_shutdown,
+                            bg_tasks,
+                            api_https,
+                            metrics_https,
+                            store,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                };
             let bringup_ctl = ShutdownController::new();
             let bringup = tokio::spawn(degraded_bringup(
                 config.clone(),
@@ -693,6 +726,7 @@ impl SingleNodeServer {
                 api_https,
                 metrics_https,
                 kubelet,
+                kubelet_endpoint,
                 owns_runtime,
                 bg_shutdown,
                 bg_tasks,
@@ -769,20 +803,28 @@ impl SingleNodeServer {
         };
 
         // 9. Start in-process kubelet over authenticated Loopback (`system:node:<node-name>`).
-        let kubelet = match build_kubelet(&config, loopback.clone()) {
-            Ok(k) => k,
-            Err(e) => {
-                let _teardown = Box::pin(addons.stop()).await;
-                cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
+        let (kubelet, kubelet_endpoint) =
+            match build_kubelet(&config, loopback.clone(), kubelet_setup) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _teardown = Box::pin(addons.stop()).await;
+                    cleanup_bg_and_listeners(
+                        bg_shutdown,
+                        bg_tasks,
+                        api_https,
+                        metrics_https,
+                        store,
+                    )
                     .await;
-                return Err(e);
-            }
-        };
+                    return Err(e);
+                }
+            };
         let kubelet_start_res = tokio::select! {
             () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during kubelet start")),
             res = Box::pin(kubelet.start()) => res,
         };
         if let Err(e) = kubelet_start_res {
+            kubelet_endpoint.shutdown().await;
             let _stopped = kubelet.stop(owns_runtime).await;
             let _teardown = Box::pin(addons.stop()).await;
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
@@ -801,6 +843,7 @@ impl SingleNodeServer {
         ))
         .await
         {
+            kubelet_endpoint.shutdown().await;
             let _stopped = kubelet.stop(owns_runtime).await;
             let _teardown = Box::pin(addons.stop()).await;
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
@@ -829,6 +872,7 @@ impl SingleNodeServer {
             api_https,
             metrics_https,
             kubelet: Arc::new(kubelet),
+            kubelet_endpoint,
             owns_runtime,
             bg_shutdown,
             bg_tasks,
@@ -843,6 +887,15 @@ impl ServerHandle {
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.api_https.local_addr()
+    }
+
+    /// Where the node's kubelet HTTPS endpoint listens (`--node-ip`,
+    /// `--kubelet-port`); `None` when the node IP is not an address of this
+    /// host. The API server reaches it through the Node's published address
+    /// and port for `pods/{log,exec,attach,portforward}` and `nodes/proxy`.
+    #[must_use]
+    pub fn kubelet_addr(&self) -> Option<SocketAddr> {
+        self.kubelet_endpoint.local_addr()
     }
 
     /// Bound HTTPS metrics listener address, if enabled.
@@ -982,7 +1035,9 @@ impl ServerHandle {
             let _joined = task.await;
         }
 
-        // 3. Stop HTTPS listeners.
+        // 3. Stop the kubelet endpoint (every relayed stream ends), then the
+        //    HTTPS listeners.
+        self.kubelet_endpoint.shutdown().await;
         if let Some(m) = self.metrics_https {
             m.shutdown().await;
         }
@@ -1451,9 +1506,13 @@ pub(crate) fn start_core_controllers(
         .map_err(|e| err_server(format!("start rk-controller-manager: {e}")))
 }
 
-fn build_kubelet_config(config: &ServerConfig) -> KubeletConfig {
+fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> KubeletConfig {
     let mut kcfg = KubeletConfig::new(&config.node_name);
     kcfg.internal_ips = vec![config.node_ip.to_string()];
+    // `daemonEndpoints.kubeletEndpoint.Port`: where the endpoint really listens.
+    if let Some(port) = kubelet_port {
+        kcfg.kubelet_port = i32::from(port);
+    }
     kcfg.root_dir = config.data_dir.join("kubelet");
     kcfg.log_root = config.data_dir.join("logs");
     kcfg.cluster_dns = vec![config.cluster_dns_ip().to_string()];
@@ -1464,11 +1523,15 @@ fn build_kubelet_config(config: &ServerConfig) -> KubeletConfig {
     kcfg
 }
 
+/// Builds the kubelet and starts its HTTPS endpoint (streams reach the same
+/// runtime the kubelet drives).
 fn build_kubelet(
     config: &ServerConfig,
     loopback: SingleNodeLoopback,
-) -> Result<KubeletInstance, ServerError> {
-    let kcfg = build_kubelet_config(config);
+    endpoint: KubeletEndpointSetup,
+) -> Result<(KubeletInstance, KubeletEndpoint), ServerError> {
+    let kcfg = build_kubelet_config(config, endpoint.port());
+    let log_root = kcfg.log_root.clone();
     let clock = Arc::new(SystemClock);
 
     match &config.runtime {
@@ -1487,14 +1550,19 @@ fn build_kubelet(
             };
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init fake kubelet: {e}")))?;
-            Ok(KubeletInstance::Fake(
-                kubelet,
-                FakeKubeletHandles {
-                    runtime,
-                    images,
-                    volumes,
-                    network,
-                },
+            let endpoint =
+                endpoint.start(config, NodeRuntime::Fake(Arc::clone(&runtime)), log_root)?;
+            Ok((
+                KubeletInstance::Fake(
+                    kubelet,
+                    FakeKubeletHandles {
+                        runtime,
+                        images,
+                        volumes,
+                        network,
+                    },
+                ),
+                endpoint,
             ))
         }
         RuntimeMode::Rt { socket } => {
@@ -1529,7 +1597,7 @@ fn build_kubelet(
             let network = Arc::new(CniNetwork::new(CniRuntime::new(cni_cfg)));
             let deps = Deps::<RtKubeletEnv> {
                 client: Arc::new(loopback),
-                runtime,
+                runtime: Arc::clone(&runtime),
                 images,
                 volumes,
                 network,
@@ -1537,7 +1605,8 @@ fn build_kubelet(
             };
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init rt kubelet: {e}")))?;
-            Ok(KubeletInstance::Rt(kubelet))
+            let endpoint = endpoint.start(config, NodeRuntime::Rt(runtime), log_root)?;
+            Ok((KubeletInstance::Rt(kubelet), endpoint))
         }
     }
 }

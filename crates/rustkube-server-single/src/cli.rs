@@ -34,6 +34,9 @@ Options:
   --no-metrics                 Disable dedicated metrics listener
   --node-name <NAME>           Kubernetes Node name (default: rustkube-node)
   --node-ip <IP>               Node InternalIP (default: 127.0.0.1)
+  --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
+                               logs, exec, attach, port-forward and nodes/proxy to
+                               the API server (default: 0 = ephemeral; upstream uses 10250)
   --service-cidr <CIDR>        Service ClusterIP range (default: 10.96.0.0/12)
   --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16)
   --cluster-dns <IP>           Cluster DNS IP for pod /etc/resolv.conf (default: 10.96.0.10)
@@ -112,6 +115,11 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.cfg.node_ip = value
                 .parse::<IpAddr>()
                 .map_err(|e| err_config(format!("invalid --node-ip {value:?}: {e}")))?;
+        }
+        "--kubelet-port" => {
+            state.cfg.kubelet_port = value
+                .parse::<u16>()
+                .map_err(|e| err_config(format!("invalid --kubelet-port {value:?}: {e}")))?;
         }
         "--service-cidr" => state.cfg.service_cidr = value.parse::<Ipv4Cidr>()?,
         "--pod-cidr" => state.cfg.pod_cidr = value.parse::<Ipv4Cidr>()?,

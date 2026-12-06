@@ -329,8 +329,20 @@ impl NodeProxy {
         self.tunnels.get()
     }
 
-    /// Serves one routed connect-subresource request for `identity`.
-    pub(crate) async fn serve<S: KvStore>(
+    /// Serves one routed connect-subresource request for `identity`:
+    /// authorizes it against `p` (`get pods/log`, `create pods/exec`, …),
+    /// admits its options, locates the kubelet (or backend) and relays.
+    ///
+    /// Public for a server with its own HTTP front end that routes
+    /// ([`ProxyRoute::parse`]) connect subresources here instead of using
+    /// [`ApiServer::with_node_proxy`](crate::ApiServer::with_node_proxy);
+    /// such a server advertises what it routes
+    /// ([`ApiCatalog::set_connect_subresources`](crate::catalog::ApiCatalog::set_connect_subresources))
+    /// and must serve HTTP/1.1 connections with upgrades enabled.
+    ///
+    /// # Errors
+    /// The `Status` to answer with (`403`, `404`, `400`, `502`, …).
+    pub async fn serve<S: KvStore>(
         &self,
         p: &ApiPipeline<S>,
         identity: &Identity,
@@ -355,9 +367,6 @@ impl NodeProxy {
         }
         validate_names(&route)?;
         let upgrade = upgrade_of(&req, route.kind)?;
-        if route.kind.is_streaming() && upgrade.is_none() {
-            return Err(ApiError::bad_request("Upgrade request required"));
-        }
         let mut opts = Decoded::parse(route.kind, &query, &route)?;
         if let Some(connect) = opts.to_connect(route.kind) {
             let def = match route.kind {
@@ -384,6 +393,11 @@ impl NodeProxy {
             *r.status_mut() = StatusCode::NO_CONTENT;
             return Ok(r);
         };
+        // Upstream resolves the location (`pod … does not have a host
+        // assigned`) before its upgrade-aware handler insists on an upgrade.
+        if route.kind.is_streaming() && upgrade.is_none() {
+            return Err(ApiError::bad_request("Upgrade request required"));
+        }
         let bare_root = route.kind.is_proxy() && route.rest.is_empty();
         if bare_root && upgrade.is_none() && (method == Method::GET || method == Method::HEAD) {
             let mut r = Response::new(ResBody::Empty);

@@ -43,6 +43,7 @@ rk-csi-local.workspace = true
 rk-csi-node.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
+rk-kubelet-streaming.workspace = true
 rk-metrics.workspace = true
 rk-proxy.workspace = true
 rk-raft-store.workspace = true
@@ -63,7 +64,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["event", "fs"] }
+rustix = { workspace = true, features = ["event", "fs", "pty", "termios"] }
 
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1", "http2"] }

@@ -8585,3 +8585,6 @@ async fn n1_r3_unknown_crit_ext_cert_and_malformed_intermediate() {
 
     handle.shutdown().await.unwrap();
 }
+
+/// Build-graph node `rk-apiserver-node-proxy` through the shipped server.
+mod node_proxy;

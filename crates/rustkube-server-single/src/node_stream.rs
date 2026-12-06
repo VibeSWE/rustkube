@@ -1,0 +1,1039 @@
+//! The embedded kubelet's streaming runtime seam
+//! ([`rk_kubelet_streaming::StreamingBackend`]): what `/containerLogs`,
+//! `/exec`, `/attach` and `/portForward` of the node's kubelet endpoint
+//! ([`crate::node_proxy`]) reach.
+//!
+//! Every target is resolved from the **runtime's own records**, never from a
+//! name guess: the sandbox of `{namespace}/{pod}` (and, when the path names
+//! it, that exact pod UID; the newest one otherwise), then that sandbox's
+//! container attempts of the named container.
+//!
+//! * **`rustkube-rt`** ([`NodeRuntime::Rt`], production): exec starts the
+//!   process inside the running container (`setns`) and hands its stdio / PTY
+//!   master over as file descriptors; attach streams the container's output
+//!   (attaching stdin is refused: the runtime keeps no stdin open);
+//!   port-forward dials `localhost:<port>` inside the sandbox's pinned network
+//!   namespace; logs are the CRI files the runtime writes under the kubelet's
+//!   log root (`<ns>_<pod>_<uid>/<container>/<attempt>.log`).
+//! * **`--fake-runtime`** ([`NodeRuntime::Fake`], the in-memory runtime: no
+//!   processes, no filesystem, no pod network) answers with a deterministic
+//!   **simulation**, so the whole connect-subresource path (API authz,
+//!   admission, kubelet TLS + authz, SPDY / WebSocket framing, TTY resize,
+//!   exit codes) is exercised by real clients without touching the host:
+//!   * exec runs a tiny built-in command set ([`FAKE_COMMANDS`]) on pipes or a
+//!     real PTY — unknown commands fail with exit code `127` on stderr; no
+//!     host process is ever started;
+//!   * attach is the container's simulated main process: with stdin it
+//!     echoes its input (`cat`), without it prints one line and stays
+//!     attached until the container stops;
+//!   * port-forward reaches an in-process stand-in for the pod port that
+//!     answers an HTTP request with `rustkube fake runtime: <ns>/<pod> port
+//!     <port>` and echoes any other byte stream;
+//!   * logs: each started container attempt gets a one-line CRI log file
+//!     under the kubelet log root, written on first read.
+
+use std::io::{self, Write as _};
+use std::net::Ipv4Addr;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use rk_kubelet::fake::FakeRuntime;
+use rk_kubelet::runtime::{ContainerInfo, ContainerRunState, PodRuntime, SandboxInfo};
+use rk_kubelet_streaming::backend::BoxFuture;
+use rk_kubelet_streaming::{
+    BackendError, ConfinedLogTarget, ContainerRef, ErrorKind, PodRef, ProcessIo, ProcessStdio,
+    StreamRequest, StreamingBackend,
+};
+use rustkube_kubelet_rt::{RtPodRuntime, StreamingExec};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio::time::Instant;
+
+/// The commands the fake runtime's exec simulation understands (also inside
+/// `sh -c '<cmd>; <cmd> …'`, where `echo … >&2` writes to stderr).
+pub(crate) const FAKE_COMMANDS: &[&str] = &[
+    "echo",
+    "cat",
+    "true",
+    "false",
+    "exit",
+    "hostname",
+    "sleep",
+    "stty size",
+    "pwd",
+];
+
+/// Port-forward dial timeout inside a pod network namespace.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest a simulated attach without stdin stays attached.
+const FAKE_ATTACH_MAX: Duration = Duration::from_secs(3600);
+/// How often attach re-checks that its container is still running.
+const ATTACH_POLL: Duration = Duration::from_millis(500);
+/// Longest `sleep` the exec simulation accepts.
+const FAKE_SLEEP_MAX: u64 = 3600;
+/// Largest HTTP request head the fake pod port reads before answering.
+const FAKE_HTTP_HEAD_MAX: usize = 64 * 1024;
+
+/// The container runtime the embedded kubelet drives.
+#[derive(Clone)]
+pub(crate) enum NodeRuntime {
+    /// `--fake-runtime`: the in-memory runtime (simulated streams).
+    Fake(Arc<FakeRuntime>),
+    /// `rustkube-rt` over its socket.
+    Rt(Arc<RtPodRuntime>),
+}
+
+impl NodeRuntime {
+    async fn sandboxes(&self) -> Result<Vec<SandboxInfo>, BackendError> {
+        match self {
+            Self::Fake(r) => r.list_sandboxes().await,
+            Self::Rt(r) => r.list_sandboxes().await,
+        }
+        .map_err(|e| runtime_error(&e))
+    }
+
+    async fn containers(&self, pod_uid: &str) -> Result<Vec<ContainerInfo>, BackendError> {
+        match self {
+            Self::Fake(r) => r.list_containers(Some(pod_uid)).await,
+            Self::Rt(r) => r.list_containers(Some(pod_uid)).await,
+        }
+        .map_err(|e| runtime_error(&e))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn runtime_error(e: &rk_kubelet::Error) -> BackendError {
+    let kind = match e.kind() {
+        rk_kubelet::ErrorKind::NotFound => ErrorKind::NotFound,
+        rk_kubelet::ErrorKind::Invalid => ErrorKind::BadRequest,
+        _ => ErrorKind::Unavailable,
+    };
+    BackendError::new(kind, e.to_string())
+}
+
+#[cold]
+#[inline(never)]
+fn io_error(what: &str, e: &io::Error) -> BackendError {
+    BackendError::internal(format!("{what}: {e}"))
+}
+
+/// [`StreamingBackend`] of the in-process kubelet (see the module docs).
+pub(crate) struct NodeStreamingBackend {
+    runtime: NodeRuntime,
+    /// `KubeletConfig::log_root` (`<data-dir>/logs`).
+    log_root: PathBuf,
+}
+
+impl NodeStreamingBackend {
+    pub(crate) const fn new(runtime: NodeRuntime, log_root: PathBuf) -> Self {
+        Self { runtime, log_root }
+    }
+
+    /// The pod's sandbox on this node (the newest one of that name, or the
+    /// exact UID the path names).
+    async fn sandbox(&self, pod: &PodRef) -> Result<SandboxInfo, BackendError> {
+        self.runtime
+            .sandboxes()
+            .await?
+            .into_iter()
+            .filter(|s| {
+                s.namespace == pod.namespace
+                    && s.name == pod.name
+                    && pod.uid.as_deref().is_none_or(|u| u == s.pod_uid)
+            })
+            .max_by_key(|s| s.created_ns)
+            .ok_or_else(|| {
+                BackendError::not_found(format!(
+                    "pod {}/{} not found on this node",
+                    pod.namespace, pod.name
+                ))
+            })
+    }
+
+    /// Every attempt of `target`'s container, oldest first.
+    async fn attempts(
+        &self,
+        target: &ContainerRef,
+    ) -> Result<(SandboxInfo, Vec<ContainerInfo>), BackendError> {
+        let sb = self.sandbox(&target.pod).await?;
+        let mut cs: Vec<ContainerInfo> = self
+            .runtime
+            .containers(&sb.pod_uid)
+            .await?
+            .into_iter()
+            .filter(|c| c.name == target.container)
+            .collect();
+        cs.sort_by_key(|c| c.attempt);
+        Ok((sb, cs))
+    }
+
+    /// The running current attempt (exec / attach target).
+    async fn running(
+        &self,
+        target: &ContainerRef,
+    ) -> Result<(SandboxInfo, ContainerInfo), BackendError> {
+        let (sb, cs) = self.attempts(target).await?;
+        let Some(c) = cs.into_iter().last() else {
+            return Err(BackendError::not_found(format!(
+                "container {:?} not found in pod {}/{}",
+                target.container, target.pod.namespace, target.pod.name
+            )));
+        };
+        if c.state != ContainerRunState::Running {
+            return Err(BackendError::bad_request(format!(
+                "container {:?} in pod {}/{} is not running",
+                target.container, target.pod.namespace, target.pod.name
+            )));
+        }
+        Ok((sb, c))
+    }
+
+    /// The attempt whose log `previous` selects: the newest started attempt,
+    /// or the one before it.
+    async fn log_attempt(
+        &self,
+        target: &ContainerRef,
+        previous: bool,
+    ) -> Result<(SandboxInfo, ContainerInfo), BackendError> {
+        let (sb, cs) = self.attempts(target).await?;
+        let mut started = cs.into_iter().filter(|c| c.started_ns != 0).rev();
+        let current = started.next().ok_or_else(|| {
+            BackendError::bad_request(format!(
+                "container {:?} in pod {}/{} is waiting to start",
+                target.container, target.pod.namespace, target.pod.name
+            ))
+        })?;
+        if !previous {
+            return Ok((sb, current));
+        }
+        started.next().map(|c| (sb, c)).ok_or_else(|| {
+            BackendError::bad_request(format!(
+                "previous terminated container {:?} in pod {}/{} not found",
+                target.container, target.pod.namespace, target.pod.name
+            ))
+        })
+    }
+
+    async fn exec_inner(
+        &self,
+        target: &ContainerRef,
+        req: &StreamRequest,
+    ) -> Result<ProcessIo, BackendError> {
+        let (_, c) = self.running(target).await?;
+        match &self.runtime {
+            NodeRuntime::Fake(rt) => {
+                // The runtime validates and records the exec (as for probes);
+                // the session itself is the simulation.
+                rt.exec_sync(&c.id, &req.command, Duration::from_secs(1))
+                    .await
+                    .map_err(|e| runtime_error(&e))?;
+                spawn_sim(req, Program::Exec(req.command.clone()), sim_ctx(rt, target))
+            }
+            NodeRuntime::Rt(rt) => rt_exec(rt, &c, req).await,
+        }
+    }
+
+    async fn attach_inner(
+        &self,
+        target: &ContainerRef,
+        req: &StreamRequest,
+    ) -> Result<ProcessIo, BackendError> {
+        let (_, c) = self.running(target).await?;
+        match &self.runtime {
+            NodeRuntime::Fake(rt) => spawn_sim(req, Program::Attach, sim_ctx(rt, target)),
+            NodeRuntime::Rt(rt) => rt_attach(rt, &c, req).await,
+        }
+    }
+
+    async fn dial_inner(&self, pod: &PodRef, port: u16) -> Result<OwnedFd, BackendError> {
+        let sb = self.sandbox(pod).await?;
+        if !sb.ready {
+            return Err(BackendError::bad_request(format!(
+                "pod {}/{} sandbox is not ready",
+                pod.namespace, pod.name
+            )));
+        }
+        match &self.runtime {
+            NodeRuntime::Fake(_) => fake_dial(pod, port).await,
+            NodeRuntime::Rt(rt) => {
+                let netns = rt.sandbox_netns(&sb.pod_uid);
+                tokio::task::spawn_blocking(move || {
+                    rk_kubelet_streaming::scm::dial_in_netns(&netns, port, DIAL_TIMEOUT)
+                })
+                .await
+                .map_err(|e| BackendError::internal(format!("netns dial task failed: {e}")))?
+            }
+        }
+    }
+}
+
+impl StreamingBackend for NodeStreamingBackend {
+    fn exec<'a>(
+        &'a self,
+        target: &'a ContainerRef,
+        req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(self.exec_inner(target, req))
+    }
+
+    fn attach<'a>(
+        &'a self,
+        target: &'a ContainerRef,
+        req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(self.attach_inner(target, req))
+    }
+
+    fn dial<'a>(
+        &'a self,
+        pod: &'a PodRef,
+        port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        Box::pin(self.dial_inner(pod, port))
+    }
+
+    /// Runs on a blocking thread (the streaming server's contract), so the
+    /// runtime lookup is driven to completion here.
+    fn log_target(
+        &self,
+        target: &ContainerRef,
+        previous: bool,
+    ) -> Result<ConfinedLogTarget, BackendError> {
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|e| BackendError::internal(format!("no runtime for log lookup: {e}")))?;
+        let (sb, c) = handle.block_on(self.log_attempt(target, previous))?;
+        let log = ConfinedLogTarget::cri(
+            self.log_root.clone(),
+            format!("{}_{}_{}", sb.namespace, sb.name, sb.pod_uid),
+            c.name.clone(),
+            format!("{}.log", c.attempt),
+        )?;
+        if matches!(self.runtime, NodeRuntime::Fake(_)) {
+            let line = fake_log_line(&sb, &c);
+            ensure_fake_log(&log.full_path(), &line)
+                .map_err(|e| io_error("write fake runtime container log", &e))?;
+        }
+        Ok(log)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rustkube-rt
+// ---------------------------------------------------------------------------
+
+/// Kills an exec'd process whose session ended before it exited (the client
+/// went away): nothing is left running behind a dropped stream.
+struct KillUnlessExited {
+    exec: Arc<StreamingExec>,
+    exited: Arc<AtomicBool>,
+}
+
+impl Drop for KillUnlessExited {
+    fn drop(&mut self) {
+        if !self.exited.load(Ordering::Acquire) {
+            self.exec.kill();
+        }
+    }
+}
+
+async fn rt_exec(
+    rt: &RtPodRuntime,
+    c: &ContainerInfo,
+    req: &StreamRequest,
+) -> Result<ProcessIo, BackendError> {
+    let mut exec = rt
+        .exec_streaming(&c.id, req.command.clone(), req.tty)
+        .await
+        .map_err(|e| runtime_error(&e))?;
+    let mut fds = core::mem::take(&mut exec.stdio).into_iter();
+    let stdio = if req.tty {
+        let master = fds
+            .next()
+            .ok_or_else(|| BackendError::internal("rustkube-rt exec returned no PTY master"))?;
+        ProcessStdio::Pty { master }
+    } else {
+        let (stdin, stdout, stderr) = (fds.next(), fds.next(), fds.next());
+        ProcessStdio::Pipes {
+            // Not requested: dropped here, so the process sees EOF at once.
+            stdin: stdin.filter(|_| req.stdin),
+            stdout,
+            stderr,
+        }
+    };
+    let exec = Arc::new(exec);
+    let exited = Arc::new(AtomicBool::new(false));
+    let guard = KillUnlessExited {
+        exec: Arc::clone(&exec),
+        exited: Arc::clone(&exited),
+    };
+    let exit = Box::pin(async move {
+        let _guard = guard;
+        let waited = tokio::task::spawn_blocking(move || {
+            let code = exec.wait();
+            exited.store(true, Ordering::Release);
+            code
+        })
+        .await
+        .map_err(|e| BackendError::internal(format!("exec wait task failed: {e}")))?;
+        waited.ok_or_else(|| {
+            BackendError::internal("exec exit status unavailable (kernel without PIDFD_INFO_EXIT)")
+        })
+    });
+    Ok(ProcessIo { stdio, exit })
+}
+
+async fn rt_attach(
+    rt: &Arc<RtPodRuntime>,
+    c: &ContainerInfo,
+    req: &StreamRequest,
+) -> Result<ProcessIo, BackendError> {
+    if req.stdin {
+        return Err(BackendError::bad_request(
+            "attaching stdin is not supported by the rustkube-rt runtime (output only)",
+        ));
+    }
+    let out = rt
+        .attach_output(&c.id)
+        .await
+        .map_err(|e| runtime_error(&e))?;
+    let rt = Arc::clone(rt);
+    let (pod_uid, id) = (c.pod_uid.clone(), c.id.clone());
+    let exit = Box::pin(async move {
+        loop {
+            tokio::time::sleep(ATTACH_POLL).await;
+            let cs = rt
+                .list_containers(Some(&pod_uid))
+                .await
+                .map_err(|e| runtime_error(&e))?;
+            match cs.into_iter().find(|c| c.id == id) {
+                Some(c) if c.state == ContainerRunState::Running => {}
+                Some(c) => return Ok(c.exit.map_or(0, |e| e.code)),
+                None => return Ok(0),
+            }
+        }
+    });
+    Ok(ProcessIo {
+        stdio: ProcessStdio::Pipes {
+            stdin: None,
+            stdout: Some(out),
+            stderr: None,
+        },
+        exit,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// --fake-runtime simulation
+// ---------------------------------------------------------------------------
+
+/// What a simulated session runs.
+enum Program {
+    Exec(Vec<String>),
+    Attach,
+}
+
+/// The simulated container a session runs in.
+struct SimCtx {
+    runtime: Arc<FakeRuntime>,
+    namespace: String,
+    pod: String,
+    container: String,
+}
+
+fn sim_ctx(rt: &Arc<FakeRuntime>, target: &ContainerRef) -> SimCtx {
+    SimCtx {
+        runtime: Arc::clone(rt),
+        namespace: target.pod.namespace.clone(),
+        pod: target.pod.name.clone(),
+        container: target.container.clone(),
+    }
+}
+
+impl SimCtx {
+    fn container_running(&self) -> bool {
+        self.runtime.containers().iter().any(|c| {
+            c.name == self.container
+                && c.state == ContainerRunState::Running
+                && self.runtime.container_config(&c.id).is_some_and(|cfg| {
+                    cfg.pod_namespace == self.namespace && cfg.pod_name == self.pod
+                })
+        })
+    }
+}
+
+/// A non-blocking descriptor driven by the reactor.
+struct FdStream(AsyncFd<OwnedFd>);
+
+impl FdStream {
+    fn new(fd: OwnedFd) -> io::Result<Self> {
+        rustix::io::ioctl_fionbio(&fd, true)?;
+        // `OwnedFd` exclusively owns the descriptor for the lifetime of `AsyncFd`.
+        #[allow(deprecated)]
+        let fd = AsyncFd::new(fd)?;
+        Ok(Self(fd))
+    }
+
+    /// Some bytes; `0` at EOF (a PTY slave whose master closed reports `EIO`,
+    /// which is EOF too).
+    async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut guard = self.0.readable().await?;
+            match guard
+                .try_io(|fd| rustix::io::read(fd.get_ref(), &mut *buf).map_err(io::Error::from))
+            {
+                Ok(Err(e)) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => {
+                    return Ok(0);
+                }
+                Ok(r) => return r,
+                Err(_would_block) => {}
+            }
+        }
+    }
+
+    async fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let mut guard = self.0.writable().await?;
+            match guard.try_io(|fd| rustix::io::write(fd.get_ref(), data).map_err(io::Error::from))
+            {
+                Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(Ok(n)) => data = data.get(n..).unwrap_or_default(),
+                Ok(Err(e)) => return Err(e),
+                Err(_would_block) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the peer is gone (non-blocking probe; consumes nothing on a
+    /// live, idle peer).
+    fn peer_closed(&self) -> bool {
+        let mut b = [0_u8; 1];
+        match rustix::io::read(self.0.get_ref(), &mut b) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => e != rustix::io::Errno::AGAIN,
+        }
+    }
+
+    /// The terminal size of a PTY slave (`None` when unset or not a TTY).
+    fn winsize(&self) -> Option<(u16, u16)> {
+        rustix::termios::tcgetwinsize(self.0.get_ref())
+            .ok()
+            .filter(|w| w.ws_row > 0 && w.ws_col > 0)
+            .map(|w| (w.ws_row, w.ws_col))
+    }
+}
+
+/// The simulated process' stdio.
+enum SimIo {
+    Pipes {
+        stdin: Option<FdStream>,
+        stdout: Option<FdStream>,
+        stderr: Option<FdStream>,
+    },
+    Tty(FdStream),
+}
+
+impl SimIo {
+    /// Writes to stdout (errors mean the client is gone: ignored, as a
+    /// process ignoring `EPIPE` would).
+    async fn out(&self, b: &[u8]) {
+        let fd = match self {
+            Self::Pipes { stdout, .. } => stdout.as_ref(),
+            Self::Tty(t) => Some(t),
+        };
+        if let Some(fd) = fd {
+            drop(fd.write_all(b).await);
+        }
+    }
+
+    async fn err(&self, b: &[u8]) {
+        let fd = match self {
+            Self::Pipes { stderr, .. } => stderr.as_ref(),
+            Self::Tty(t) => Some(t),
+        };
+        if let Some(fd) = fd {
+            drop(fd.write_all(b).await);
+        }
+    }
+
+    const fn has_stdin(&self) -> bool {
+        matches!(self, Self::Pipes { stdin: Some(_), .. } | Self::Tty(_))
+    }
+
+    /// Stdin bytes; `0` at EOF or without stdin.
+    async fn read(&self, buf: &mut [u8]) -> usize {
+        let fd = match self {
+            Self::Pipes { stdin, .. } => stdin.as_ref(),
+            Self::Tty(t) => Some(t),
+        };
+        match fd {
+            Some(fd) => fd.read(buf).await.unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    /// `cat`: stdin to stdout until EOF.
+    async fn copy_stdin(&self) {
+        let mut buf = vec![0_u8; 8192];
+        loop {
+            let n = self.read(&mut buf).await;
+            let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
+                return;
+            };
+            self.out(chunk).await;
+        }
+    }
+
+    fn client_gone(&self) -> bool {
+        match self {
+            Self::Pipes { stdout, stderr, .. } => stdout
+                .as_ref()
+                .or(stderr.as_ref())
+                .is_none_or(FdStream::peer_closed),
+            // Nothing to consume without stdin: a closed master reads `EIO`.
+            Self::Tty(t) => t.peer_closed(),
+        }
+    }
+}
+
+/// `(ours, theirs)` ends of a connected stream pair.
+fn stream_pair() -> Result<(FdStream, OwnedFd), BackendError> {
+    let (a, b) = std::os::unix::net::UnixStream::pair().map_err(|e| io_error("socketpair", &e))?;
+    let ours = FdStream::new(OwnedFd::from(a)).map_err(|e| io_error("socketpair", &e))?;
+    Ok((ours, OwnedFd::from(b)))
+}
+
+/// `(master, slave)` of a new pseudo-terminal.
+fn open_pty() -> Result<(OwnedFd, FdStream), BackendError> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let pty = |e: rustix::io::Errno| io_error("allocate pty", &e.into());
+    let master =
+        openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).map_err(pty)?;
+    grantpt(&master).map_err(pty)?;
+    unlockpt(&master).map_err(pty)?;
+    let name = ptsname(&master, Vec::new()).map_err(pty)?;
+    let slave = rustix::fs::open(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(pty)?;
+    let slave = FdStream::new(slave).map_err(|e| io_error("pty slave", &e))?;
+    Ok((master, slave))
+}
+
+/// Starts a simulated session (see the module docs) on fresh pipes or a PTY.
+fn spawn_sim(
+    req: &StreamRequest,
+    program: Program,
+    ctx: SimCtx,
+) -> Result<ProcessIo, BackendError> {
+    let (io, stdio) = if req.tty {
+        let (master, slave) = open_pty()?;
+        (SimIo::Tty(slave), ProcessStdio::Pty { master })
+    } else {
+        let pair = |wanted: bool| wanted.then(stream_pair).transpose();
+        let (stdin, stdout, stderr) = (pair(req.stdin)?, pair(req.stdout)?, pair(req.stderr)?);
+        let split =
+            |p: Option<(FdStream, OwnedFd)>| p.map_or((None, None), |(a, b)| (Some(a), Some(b)));
+        let ((in_ours, in_theirs), (out_ours, out_theirs), (err_ours, err_theirs)) =
+            (split(stdin), split(stdout), split(stderr));
+        (
+            SimIo::Pipes {
+                stdin: in_ours,
+                stdout: out_ours,
+                stderr: err_ours,
+            },
+            ProcessStdio::Pipes {
+                stdin: in_theirs,
+                stdout: out_theirs,
+                stderr: err_theirs,
+            },
+        )
+    };
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let code = match program {
+            Program::Exec(argv) => Box::pin(run_exec(&argv, &io, &ctx)).await,
+            Program::Attach => Box::pin(run_attach(&io, &ctx)).await,
+        };
+        // Every stdio end closes before the exit code is reported, so the
+        // streams drain to EOF first.
+        drop(io);
+        let _sent = tx.send(code);
+    });
+    let exit = Box::pin(async move {
+        rx.await
+            .map_err(|_closed| BackendError::internal("fake runtime session ended"))
+    });
+    Ok(ProcessIo { stdio, exit })
+}
+
+/// The simulated main process: `cat` with stdin, else attached until the
+/// container stops (or the client leaves).
+async fn run_attach(io: &SimIo, ctx: &SimCtx) -> i32 {
+    if io.has_stdin() {
+        io.copy_stdin().await;
+        return 0;
+    }
+    let banner = format!(
+        "rustkube fake runtime: attached to container {} of pod {}/{}\n",
+        ctx.container, ctx.namespace, ctx.pod
+    );
+    io.out(banner.as_bytes()).await;
+    let deadline = Instant::now() + FAKE_ATTACH_MAX;
+    while Instant::now() < deadline && ctx.container_running() && !io.client_gone() {
+        tokio::time::sleep(ATTACH_POLL).await;
+    }
+    0
+}
+
+/// Outcome of one simulated command.
+enum Flow {
+    /// Continue with the next command (last status).
+    Next(i32),
+    /// `exit N`.
+    Exit(i32),
+}
+
+async fn run_exec(argv: &[String], io: &SimIo, ctx: &SimCtx) -> i32 {
+    let Some((cmd, args)) = argv.split_first() else {
+        io.err(b"rustkube fake runtime: no command\n").await;
+        return 126;
+    };
+    let name = cmd.rsplit('/').next().unwrap_or(cmd);
+    if matches!(name, "sh" | "bash" | "ash" | "dash") {
+        return match (args.first().map(String::as_str), args.get(1)) {
+            (Some("-c"), Some(script)) => run_script(script, io, ctx).await,
+            _ => {
+                // An interactive shell: echo stdin back, like `cat`.
+                io.copy_stdin().await;
+                0
+            }
+        };
+    }
+    match Box::pin(run_simple(name, args, false, io, ctx)).await {
+        Flow::Next(c) | Flow::Exit(c) => c,
+    }
+}
+
+/// `sh -c '<cmd>; <cmd>…'` (`;` / newline separated, simple quoting).
+async fn run_script(script: &str, io: &SimIo, ctx: &SimCtx) -> i32 {
+    let mut status = 0;
+    for part in script.split([';', '\n']) {
+        let mut words = split_words(part);
+        if words.is_empty() {
+            continue;
+        }
+        let to_stderr = words.last().is_some_and(|w| w == ">&2" || w == "1>&2");
+        if to_stderr {
+            words.pop();
+        }
+        let Some((cmd, args)) = words.split_first() else {
+            continue;
+        };
+        match Box::pin(run_simple(cmd, args, to_stderr, io, ctx)).await {
+            Flow::Next(c) => status = c,
+            Flow::Exit(c) => return c,
+        }
+    }
+    status
+}
+
+/// Splits `s` into words (single / double quotes group, no expansion).
+fn split_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_word = false;
+    for ch in s.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                in_word = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if in_word {
+                    out.push(core::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            (None, c) => {
+                cur.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        out.push(cur);
+    }
+    out
+}
+
+async fn run_simple(
+    name: &str,
+    args: &[String],
+    to_stderr: bool,
+    io: &SimIo,
+    ctx: &SimCtx,
+) -> Flow {
+    let say = |text: String| async move {
+        if to_stderr {
+            io.err(text.as_bytes()).await;
+        } else {
+            io.out(text.as_bytes()).await;
+        }
+    };
+    match name {
+        "echo" => {
+            let (newline, words) = match args.split_first() {
+                Some((n, rest)) if n == "-n" => (false, rest),
+                _ => (true, args),
+            };
+            let mut text = words.join(" ");
+            if newline {
+                text.push('\n');
+            }
+            say(text).await;
+            Flow::Next(0)
+        }
+        "cat" if args.is_empty() => {
+            io.copy_stdin().await;
+            Flow::Next(0)
+        }
+        "cat" => {
+            for a in args {
+                io.err(format!("cat: {a}: No such file or directory\n").as_bytes())
+                    .await;
+            }
+            Flow::Next(1)
+        }
+        "true" | ":" => Flow::Next(0),
+        "false" => Flow::Next(1),
+        "exit" => Flow::Exit(
+            args.first()
+                .and_then(|a| a.parse::<i32>().ok())
+                .map_or(0, |c| c & 0xff),
+        ),
+        "hostname" => {
+            say(format!("{}\n", ctx.pod)).await;
+            Flow::Next(0)
+        }
+        "pwd" => {
+            say("/\n".to_owned()).await;
+            Flow::Next(0)
+        }
+        "sleep" => match args.first().and_then(|a| a.parse::<u64>().ok()) {
+            Some(secs) => {
+                tokio::time::sleep(Duration::from_secs(secs.min(FAKE_SLEEP_MAX))).await;
+                Flow::Next(0)
+            }
+            None => {
+                io.err(b"sleep: invalid time interval\n").await;
+                Flow::Next(1)
+            }
+        },
+        "stty" if args.first().map(String::as_str) == Some("size") => Box::pin(stty_size(io)).await,
+        _ => {
+            let msg = format!(
+                "{name}: command not found (rustkube fake runtime: no container filesystem; built-ins: {})\n",
+                FAKE_COMMANDS.join(", ")
+            );
+            io.err(msg.as_bytes()).await;
+            Flow::Next(127)
+        }
+    }
+}
+
+/// `stty size` on the session's TTY: waits briefly for the client's first
+/// resize message (sent right after the stream opens) before answering.
+async fn stty_size(io: &SimIo) -> Flow {
+    let SimIo::Tty(t) = io else {
+        io.err(b"stty: 'standard input': Inappropriate ioctl for device\n")
+            .await;
+        return Flow::Next(1);
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut size = t.winsize();
+    while size.is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        size = t.winsize();
+    }
+    let (rows, cols) = size.unwrap_or((0, 0));
+    io.out(format!("{rows} {cols}\n").as_bytes()).await;
+    Flow::Next(0)
+}
+
+/// A connected TCP socket to an in-process stand-in for `pod`'s `port`.
+async fn fake_dial(pod: &PodRef, port: u16) -> Result<OwnedFd, BackendError> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|e| io_error("fake pod port listen", &e))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| io_error("fake pod port address", &e))?;
+    let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    drop(listener);
+    let client = client.map_err(|e| io_error("fake pod port connect", &e))?;
+    let (server, _) = accepted.map_err(|e| io_error("fake pod port accept", &e))?;
+    let body = format!(
+        "rustkube fake runtime: {}/{} port {port}\n",
+        pod.namespace, pod.name
+    );
+    tokio::spawn(serve_fake_port(server, body));
+    let std = client
+        .into_std()
+        .map_err(|e| io_error("fake pod port socket", &e))?;
+    Ok(OwnedFd::from(std))
+}
+
+/// Answers an HTTP request with `body`, echoes anything else.
+async fn serve_fake_port(mut conn: TcpStream, body: String) {
+    let mut head = Vec::new();
+    let mut buf = vec![0_u8; 8192];
+    loop {
+        let n = match conn.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        let chunk = buf.get(..n).unwrap_or_default();
+        if head.is_empty() && !looks_like_http(chunk) {
+            // A raw byte stream: echo it until EOF.
+            if conn.write_all(chunk).await.is_err() {
+                return;
+            }
+            return echo_rest(conn).await;
+        }
+        head.extend_from_slice(chunk);
+        if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > FAKE_HTTP_HEAD_MAX {
+            break;
+        }
+    }
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if conn.write_all(resp.as_bytes()).await.is_ok() {
+        drop(conn.shutdown().await);
+        // Drain whatever the client still sends so the close is orderly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Ok(Ok(n)) = tokio::time::timeout_at(deadline, conn.read(&mut buf)).await {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Echoes `conn` until EOF.
+async fn echo_rest(mut conn: TcpStream) {
+    let mut buf = vec![0_u8; 8192];
+    loop {
+        let n = match conn.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        if conn
+            .write_all(buf.get(..n).unwrap_or_default())
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn looks_like_http(chunk: &[u8]) -> bool {
+    [
+        &b"GET "[..],
+        b"HEAD ",
+        b"POST ",
+        b"PUT ",
+        b"PATCH ",
+        b"DELETE ",
+        b"OPTIONS ",
+    ]
+    .iter()
+    .any(|m| chunk.starts_with(m))
+}
+
+/// The one CRI line a fake container attempt logs.
+fn fake_log_line(sb: &SandboxInfo, c: &ContainerInfo) -> Vec<u8> {
+    let ns = i64::try_from(c.started_ns).unwrap_or(i64::MAX);
+    let ts = rk_api_meta::wellknown::MicroTime::from_unix(
+        ns.div_euclid(1_000_000_000),
+        ns.rem_euclid(1_000_000_000),
+    );
+    let mut line = Vec::with_capacity(128);
+    ts.write_rfc3339_micro(&mut line);
+    line.extend_from_slice(
+        format!(
+            " stdout F rustkube fake runtime: started container {} (attempt {}) of pod {}/{}\n",
+            c.name, c.attempt, sb.namespace, sb.name
+        )
+        .as_bytes(),
+    );
+    line
+}
+
+/// Creates the attempt's log file with `line` unless it exists.
+fn ensure_fake_log(path: &Path, line: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o750)
+            .create(dir)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .open(path)
+    {
+        Ok(mut f) => f.write_all(line),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_words_groups_quotes() {
+        assert_eq!(
+            split_words(r#"echo "a b" 'c'  d"#),
+            ["echo", "a b", "c", "d"]
+        );
+        assert_eq!(split_words("  "), Vec::<String>::new());
+        assert_eq!(split_words("echo ''"), ["echo", ""]);
+    }
+
+    #[test]
+    fn http_sniffing() {
+        assert!(looks_like_http(b"GET / HTTP/1.1\r\n"));
+        assert!(!looks_like_http(b"\x16\x03\x01"));
+        assert!(!looks_like_http(b"GE"));
+    }
+
+    #[test]
+    fn fake_log_file_is_created_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ns_p_uid").join("c").join("0.log");
+        ensure_fake_log(&p, b"first\n").unwrap();
+        ensure_fake_log(&p, b"second\n").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"first\n");
+    }
+}

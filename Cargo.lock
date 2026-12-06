@@ -2483,6 +2483,7 @@ dependencies = [
  "rk-csi-node",
  "rk-informer",
  "rk-kubelet",
+ "rk-kubelet-streaming",
  "rk-metrics",
  "rk-proxy",
  "rk-raft-store",

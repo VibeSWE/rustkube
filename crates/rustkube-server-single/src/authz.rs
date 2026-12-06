@@ -211,6 +211,51 @@ pub const MIGRATION_V3_CONTROLLER_MANAGER: &[u8] = b"v3-controller-manager";
 /// -> current store must still be checked once; administrator deletions and
 /// customisations are preserved either way.
 pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
+/// Server-private key recording the one-time kubelet-client RBAC binding
+/// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
+/// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
+pub const KEY_KUBELET_CLIENT_RBAC_MIGRATION: &[u8] =
+    b"/registry/rustkube.internal/single-node-kubelet-client-rbac-migration";
+/// Migration marker payload: `ClusterRoleBinding/kubeadm:apiserver-kubelet-client`
+/// was granted once; subsequent restarts preserve admin deletions.
+pub const MIGRATION_V1_KUBELET_CLIENT: &[u8] = b"v1-kubelet-client";
+
+/// Reads [`KEY_KUBELET_CLIENT_RBAC_MIGRATION`] (`None` when never written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_kubelet_client_migration_marker(
+    store: &RaftStore,
+) -> Result<Option<Vec<u8>>, ServerError> {
+    store
+        .get(KEY_KUBELET_CLIENT_RBAC_MIGRATION, None)
+        .await
+        .map(|(entry, _)| entry.map(|e| e.value.to_vec()))
+        .map_err(|e| err_storage(format!("read kubelet-client RBAC migration marker: {e}")))
+}
+
+/// Persists `payload` under [`KEY_KUBELET_CLIENT_RBAC_MIGRATION`].
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn write_kubelet_client_migration_marker(
+    store: &RaftStore,
+    payload: &[u8],
+) -> Result<(), ServerError> {
+    match store
+        .txn(TxnRequest::put(
+            KEY_KUBELET_CLIENT_RBAC_MIGRATION,
+            payload.to_vec(),
+        ))
+        .await
+        .map_err(|e| err_storage(format!("write kubelet-client RBAC migration marker: {e}")))?
+    {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing kubelet-client RBAC migration marker",
+        )),
+    }
+}
 
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
@@ -268,6 +313,15 @@ pub const ROLE_BOOTSTRAP: &str = "system:rk-bootstrap";
 pub const USER_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
 /// ClusterRole / ClusterRoleBinding name for the in-process core controller manager.
 pub const ROLE_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
+
+/// `CN` of the unprivileged client certificate the API server presents to kubelets
+/// (upstream kubeadm `certlist.go:320`, never in `system:masters`).
+pub const USER_APISERVER_KUBELET_CLIENT: &str = "kube-apiserver-kubelet-client";
+/// Built-in upstream ClusterRole granting kubelet API access (`nodes/proxy`, etc.).
+pub const ROLE_KUBELET_API_ADMIN: &str = "system:kubelet-api-admin";
+/// Upstream kubeadm ClusterRoleBinding (`tlsbootstrap.go:138`) binding
+/// [`USER_APISERVER_KUBELET_CLIENT`] to [`ROLE_KUBELET_API_ADMIN`].
+pub const BINDING_APISERVER_KUBELET_CLIENT: &str = "kubeadm:apiserver-kubelet-client";
 
 pub(crate) const PREFIX_CLUSTERROLES: &[u8] = b"/registry/clusterroles/";
 pub(crate) const PREFIX_CLUSTERROLEBINDINGS: &[u8] = b"/registry/clusterrolebindings/";
@@ -856,6 +910,31 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     roles
 }
 
+/// Upstream kubeadm `ClusterRoleBinding/kubeadm:apiserver-kubelet-client`
+/// granting `User("kube-apiserver-kubelet-client")` the built-in
+/// `ClusterRole/system:kubelet-api-admin` (including `get nodes/proxy`).
+#[must_use]
+pub fn apiserver_kubelet_client_cluster_role_binding() -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: ObjectMeta {
+            name: BINDING_APISERVER_KUBELET_CLIENT.to_owned(),
+            ..ObjectMeta::default()
+        },
+        subjects: vec![Subject {
+            kind: "User".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: USER_APISERVER_KUBELET_CLIENT.to_owned(),
+            namespace: String::new(),
+        }],
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: ROLE_KUBELET_API_ADMIN.to_owned(),
+        },
+    }
+}
+
 /// Returns the bootstrap `ClusterRoleBinding`s with `system:node` scoped to
 /// `User("system:node:<node_name>")` (never the whole `system:nodes` group)
 /// plus the dedicated least-privilege internal controller bindings.
@@ -878,6 +957,7 @@ pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBindin
     bindings.push(rbac_syncer_cluster_role_binding());
     bindings.push(bootstrap_cluster_role_binding());
     bindings.push(controller_manager_cluster_role_binding());
+    bindings.push(apiserver_kubelet_client_cluster_role_binding());
     bindings
 }
 
