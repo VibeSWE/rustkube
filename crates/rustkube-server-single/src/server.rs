@@ -383,7 +383,7 @@ impl SingleNodeServer {
         let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<RaftStore>>| {
             let this = this.clone();
             let health = Arc::clone(&component_health);
-            new_pipeline(&store, service_alloc.clone(), audited_authz)
+            new_pipeline(&store, service_alloc, audited_authz)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
                 .with_crds()
@@ -1645,6 +1645,7 @@ fn default_service_cidr_reconciler_loopback(
 ) -> SingleNodeLoopback {
     let cidr_pipeline = Arc::new(new_pipeline(
         store,
+        rk_apiserver::alloc::ServiceAllocConfig::default(),
         AuditingAuthorizer::new(DefaultServiceCidrReconcilerAuthorizer, Arc::clone(audit)),
     ));
     cidr_pipeline.mark_not_ready();
