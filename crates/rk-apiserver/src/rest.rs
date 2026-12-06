@@ -13,6 +13,7 @@
 //! objects.
 
 use core::task::{Context, Poll};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_core::Binding;
@@ -36,14 +37,14 @@ use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, DeleteOutcome, ListParams, MAX_RETRIES, UpdateMode, WriteOpts, clear_type_meta,
-    qr, rv_string, scope_ns, unconditional_update_invalid,
+    ApiPipeline, Clock, DeleteOutcome, ListParams, MAX_RETRIES, UpdateMode, WriteOpts,
+    clear_type_meta, qr, rv_string, scope_ns, unconditional_update_invalid,
 };
 use crate::registry::{self, ResourceDef, ResourceId};
 use crate::ssa::{
     ApplyRequest, Tracking, check_patch_options, check_write_options, manager_or_user_agent,
 };
-use crate::watch::{KindWatch, WatchItem, WatchParams, bookmark_object};
+use crate::watch::{KindWatch, ProgressFn, WatchItem, WatchParams, bookmark_object, progress_fn};
 
 /// Served wire formats (JSON + protobuf).
 pub const SERVED: ServedFormats = ServedFormats::DEFAULT;
@@ -131,8 +132,12 @@ pub struct WatchOut {
 pub trait RestWatch: Send {
     /// Polls the next encoded event; `Ready(None)` when terminated.
     fn poll_out(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchOut>>;
-    /// A progress `BOOKMARK` at the last delivered revision (when
-    /// `allowWatchBookmarks=true`).
+    /// A periodic progress `BOOKMARK` (when `allowWatchBookmarks=true`),
+    /// called by the stream's bookmark timer. It may instead return `None`
+    /// and deliver the bookmark from the next [`Self::poll_out`], once
+    /// every event the store fanned out so far was drained, so that the
+    /// bookmark can advance past the watcher's last matching event
+    /// ([`crate::watch::KindWatch::progress_bookmark_at`]).
     fn progress_bookmark(&mut self) -> Option<WatchOut>;
     /// Whether the initial snapshot (if any) has been fully delivered.
     fn initial_events_done(&self) -> bool {
@@ -566,11 +571,66 @@ fn deleted_status<K: ApiKind>(obj: &K) -> Status {
 
 /// Erases a typed watch into encoded frames in the negotiated target
 /// (object, `Table`, or `PartialObjectMetadata`).
+///
+/// `Table` events are converted when they are encoded, like upstream's
+/// `watchEmbeddedEncoder.doEncode` (`handlers/response.go:80-99`): ages are
+/// relative to "now" at each event (`table.now_unix` is refreshed from
+/// `clock`), and `columnDefinitions` are sent with the first event only
+/// (`NoHeaders` afterwards).
 struct ErasedWatch<K, W> {
     inner: KindWatch<K, W>,
     format: WireFormat,
     target: Target,
     table: TableOptions,
+    clock: Arc<dyn Clock>,
+    /// The store's watch fan-out watermark, sampled per progress bookmark.
+    progress: ProgressFn,
+}
+
+/// Lifetime of a watch stream from its `timeoutSeconds` (upstream
+/// `handlers/get.go:272-281`): a positive value is used as is; unset or `0`
+/// is the server default `minRequestTimeout * (1 + rand)`, a random value
+/// in `[30m, 60m)` with [`crate::server::DEFAULT_WATCH_TIMEOUT`] as
+/// `minRequestTimeout` (`jitter / 2^64` is the random fraction); a negative
+/// value is an already-expired `context.WithTimeout`, so the stream ends at
+/// once.
+pub(crate) fn watch_timeout(timeout_seconds: Option<i64>, jitter: u64) -> Duration {
+    match timeout_seconds {
+        Some(s) if s > 0 => Duration::from_secs(s.unsigned_abs()),
+        Some(s) if s < 0 => Duration::ZERO,
+        _ => {
+            let min = crate::server::DEFAULT_WATCH_TIMEOUT;
+            let extra = (min.as_nanos() * u128::from(jitter)) >> 64;
+            min + Duration::from_nanos(u64::try_from(extra).unwrap_or(0))
+        }
+    }
+}
+
+#[cfg(test)]
+mod watch_timeout_tests {
+    use super::watch_timeout;
+    use std::time::Duration;
+
+    #[test]
+    fn zero_and_unset_are_the_randomised_default_negative_is_expired() {
+        let min = Duration::from_secs(1800);
+        for unset in [None, Some(0)] {
+            assert_eq!(watch_timeout(unset, 0), min);
+            assert_eq!(watch_timeout(unset, 1 << 63), min + min / 2);
+            let max = watch_timeout(unset, u64::MAX);
+            assert!(
+                max > min * 2 - Duration::from_micros(1) && max < min * 2,
+                "{max:?}"
+            );
+        }
+        assert_eq!(watch_timeout(Some(-1), 7), Duration::ZERO);
+        assert_eq!(watch_timeout(Some(i64::MIN), 7), Duration::ZERO);
+        assert_eq!(watch_timeout(Some(1), 7), Duration::from_secs(1));
+        assert_eq!(
+            watch_timeout(Some(i64::MAX), 7),
+            Duration::from_secs(i64::MAX.unsigned_abs())
+        );
+    }
 }
 
 fn encode_event<M: Message>(
@@ -612,12 +672,13 @@ pub(crate) fn error_out(e: &ApiError) -> WatchOut {
 
 impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
     /// Encodes `o` in the negotiated target.
-    fn encode_obj(&self, event: EventType, o: &K, bookmark: bool, end: bool) -> WatchOut {
+    fn encode_obj(&mut self, event: EventType, o: &K, bookmark: bool, end: bool) -> WatchOut {
         let f = self.format;
         let rv = o.meta().resource_version.clone();
         match self.target {
             Target::Object => encode_event(event, o, rv, end, f),
             Target::Table => {
+                self.table.now_unix = self.clock.now().unix_seconds();
                 let t = if bookmark {
                     // Upstream `asTable` converts the bookmark object itself:
                     // one row whose object is the bookmark's
@@ -636,10 +697,12 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
                 } else {
                     K::table(core::slice::from_ref(o), None, &self.table)
                 };
-                match t {
+                let out = match t {
                     Ok(t) => encode_event(event, &t, rv, end, f),
-                    Err(e) => error_out(&ApiError::wire(&e)),
-                }
+                    Err(e) => return error_out(&ApiError::wire(&e)),
+                };
+                self.table.no_headers = true;
+                out
             }
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
                 let mut body = Vec::new();
@@ -664,7 +727,7 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
         }
     }
 
-    fn encode_item(&self, item: WatchItem<K>) -> WatchOut {
+    fn encode_item(&mut self, item: WatchItem<K>) -> WatchOut {
         match item {
             WatchItem::Added(o) => self.encode_obj(EventType::Added, &o, false, false),
             WatchItem::Modified(o) => self.encode_obj(EventType::Modified, &o, false, false),
@@ -693,10 +756,7 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
     }
 
     fn progress_bookmark(&mut self) -> Option<WatchOut> {
-        if !self.inner.bookmarks_allowed() {
-            return None;
-        }
-        let rev = self.inner.last_revision();
+        let rev = self.inner.progress_bookmark_at((self.progress)())?;
         Some(self.encode_item(WatchItem::Bookmark {
             rev,
             initial_events_end: false,
@@ -1749,10 +1809,8 @@ where
         };
         let table = self.table_opts(c, n)?;
         let inner = self.watch::<K>(ns, &p).await?;
-        let timeout = q
-            .timeout_seconds()
-            .and_then(|s| u64::try_from(s).ok())
-            .map(Duration::from_secs);
+        let jitter = u64::from_le_bytes(self.random_bytes());
+        let timeout = Some(watch_timeout(q.timeout_seconds(), jitter));
         Ok(RestReply::Watch(WatchResponse {
             content_type: n.content_type(),
             format: n.format,
@@ -1761,6 +1819,8 @@ where
                 format: n.format,
                 target: n.target,
                 table,
+                clock: Arc::clone(&self.clock),
+                progress: progress_fn(&self.store),
             }),
             timeout,
             warnings: Vec::new(),

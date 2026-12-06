@@ -58,11 +58,11 @@ use super::convert_ctx::{ConversionCache, MAX_ROUNDS, Resolving, resolve_owned, 
 use super::object::decode_storage;
 use super::rest::{CrRef, CrSelectors, partial};
 use crate::error::{ApiError, ApiResult};
-use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, rv_string};
+use crate::pipeline::{ApiPipeline, Clock, decode_stored, parse_rv, rv_string};
 use crate::rest::{RestWatch, WatchOut, encode_msg};
 use crate::watch::{
-    FreshOpener, INITIAL_EVENTS_END, ThreadAlarm, WATCH_FRESH_WAIT, WaitFresh, WatchListOpened,
-    WatchParams, error_status, subscribe_from_or_future,
+    FreshOpener, INITIAL_EVENTS_END, ProgressFn, ThreadAlarm, WATCH_FRESH_WAIT, WaitFresh,
+    WatchListOpened, WatchParams, error_status, progress_fn, subscribe_from_or_future,
 };
 
 /// The negotiated encoding of watch events.
@@ -70,8 +70,10 @@ use crate::watch::{
 pub(crate) enum WatchTarget {
     /// The custom resource itself.
     Object,
-    /// `meta.k8s.io` `Table` rows: `(includeObject, now, apiVersion)`.
-    Table(IncludeObject, i64, &'static str),
+    /// `meta.k8s.io` `Table` rows: `(includeObject, apiVersion)`. Ages are
+    /// relative to "now" at each event and `columnDefinitions` are sent with
+    /// the first event only (upstream `handlers/response.go:80-99`).
+    Table(IncludeObject, &'static str),
     /// `meta.k8s.io` `PartialObjectMetadata` of `apiVersion`.
     Partial(&'static str),
 }
@@ -378,6 +380,15 @@ pub(crate) struct CrWatch<W> {
     last_rev: Revision,
     min_rev: Revision,
     target: WatchTarget,
+    /// `Table` "now" source, sampled per event.
+    clock: Arc<dyn Clock>,
+    /// A `Table` event was sent: later ones omit `columnDefinitions`.
+    table_headers_sent: bool,
+    /// The store's watch fan-out watermark, sampled per progress bookmark.
+    progress: ProgressFn,
+    /// A periodic bookmark at this watermark, emitted once the cursor has
+    /// drained ([`crate::watch::KindWatch::progress_bookmark_at`]).
+    progress_due: Option<Revision>,
     /// An event of a `strategy: Webhook` CRD waiting for its conversion
     /// webhook call (driven by `poll_out`, on the watch's own task;
     /// dropping the watch cancels it): the event, the round and the call.
@@ -536,7 +547,7 @@ impl<W: WatchCursor> CrWatch<W> {
         Value::Object(o)
     }
 
-    fn encode_obj(&self, event: EventType, obj: &Value, bookmark: bool, end: bool) -> WatchOut {
+    fn encode_obj(&mut self, event: EventType, obj: &Value, bookmark: bool, end: bool) -> WatchOut {
         let rv = obj
             .get("metadata")
             .and_then(|m| m.get("resourceVersion"))
@@ -546,7 +557,7 @@ impl<W: WatchCursor> CrWatch<W> {
         let encoded = match self.target {
             WatchTarget::Object => serde_json::to_vec(obj),
             WatchTarget::Partial(mav) => serde_json::to_vec(&partial(obj, mav)),
-            WatchTarget::Table(include, now, mav) => {
+            WatchTarget::Table(include, mav) => {
                 let mut include_object = include;
                 if bookmark && end && include == IncludeObject::None {
                     include_object = IncludeObject::Metadata;
@@ -554,8 +565,8 @@ impl<W: WatchCursor> CrWatch<W> {
                 let opts = TableOpts {
                     meta_api_version: mav,
                     include_object,
-                    no_headers: false,
-                    now_unix: now,
+                    no_headers: core::mem::replace(&mut self.table_headers_sent, true),
+                    now_unix: self.clock.now().unix_seconds(),
                 };
                 let meta = TableListMeta {
                     resource_version: if bookmark { rv.clone() } else { String::new() },
@@ -580,7 +591,7 @@ impl<W: WatchCursor> CrWatch<W> {
         }
     }
 
-    fn encode(&self, item: Item) -> WatchOut {
+    fn encode(&mut self, item: Item) -> WatchOut {
         match item {
             Item::Obj(ev, o) => self.encode_obj(ev, &o, false, false),
             Item::Bookmark { rev, end } => {
@@ -624,6 +635,25 @@ impl<W: WatchCursor> CrWatch<W> {
 
 fn error_out(e: &ApiError) -> WatchOut {
     crate::rest::error_out(e)
+}
+
+impl<W: WatchCursor> CrWatch<W> {
+    /// The custom resource cursor is drained: every event `<=` a deferred
+    /// bookmark's watermark was consumed, so emit it.
+    fn drained(&mut self) -> Poll<Option<WatchOut>> {
+        let Some(watermark) = self.progress_due.take() else {
+            return Poll::Pending;
+        };
+        if !(self.allow_bookmarks && self.initial_done) || self.converting.is_some() {
+            return Poll::Pending;
+        }
+        self.last_rev = self.last_rev.max(watermark);
+        if self.last_rev < self.min_rev || self.wait_fresh.is_some() {
+            return Poll::Pending;
+        }
+        let rev = self.last_rev;
+        Poll::Ready(Some(self.encode(Item::Bookmark { rev, end: false })))
+    }
 }
 
 impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
@@ -710,7 +740,7 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
                 return Poll::Ready(None);
             };
             match cursor.poll_event(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => return self.drained(),
                 Poll::Ready(Err(e)) => self.pending_error = Some(error_status(&e)),
                 Poll::Ready(Ok(ev)) => {
                     let item = if self.r.crd.conversion.is_some() {
@@ -730,7 +760,6 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
         if !(self.allow_bookmarks && self.initial_done)
             || self.cursor.is_none()
             || self.wait_fresh.is_some()
-            || self.last_rev < self.min_rev
         {
             return None;
         }
@@ -740,8 +769,22 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
         // bookmark stays just below that revision: it promises only events
         // already delivered.
         let rev = match &self.converting {
+            Some(_) if self.last_rev < self.min_rev => return None,
             Some((ev, _, _)) => self.last_rev.min(Revision(ev.rev().0.saturating_sub(1))),
-            None => self.last_rev,
+            None => {
+                // Advance to the store's fan-out watermark once the cursor
+                // drained (upstream cacher bookmarks carry the resource-wide
+                // RV, `cacher.go:904-958`).
+                let watermark = (self.progress)();
+                if watermark > self.last_rev {
+                    self.progress_due = Some(watermark);
+                    return None;
+                }
+                if self.last_rev < self.min_rev {
+                    return None;
+                }
+                self.last_rev
+            }
         };
         Some(self.encode(Item::Bookmark { rev, end: false }))
     }
@@ -863,6 +906,10 @@ where
                 last_rev: Revision(0),
                 min_rev: Revision(0),
                 target,
+                clock: Arc::clone(&self.clock),
+                table_headers_sent: false,
+                progress: progress_fn(&self.store),
+                progress_due: None,
                 converting: None,
             });
         }
@@ -938,6 +985,10 @@ where
             last_rev,
             min_rev,
             target,
+            clock: Arc::clone(&self.clock),
+            table_headers_sent: false,
+            progress: progress_fn(&self.store),
+            progress_due: None,
             converting: None,
         })
     }

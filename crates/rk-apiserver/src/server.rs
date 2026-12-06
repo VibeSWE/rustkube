@@ -74,8 +74,10 @@ use crate::rest::{RestReply, RestRequest, RestResponse, WatchOut, WatchResponse,
 
 /// Maximum request body (`3 MiB`, upstream `MaxRequestBodyBytes`).
 pub const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
-/// Default watch lifetime when `timeoutSeconds` is unset (upstream picks a
-/// random value in `[30m, 60m)`; we use the lower bound).
+/// Upstream's default `minRequestTimeout` (30 m). Built-in and custom
+/// resource watches with `timeoutSeconds` unset or `0` live a random
+/// `[30m, 60m)` derived from it (`rest::watch_timeout`); a stream
+/// that sets no timeout at all uses it as is.
 pub const DEFAULT_WATCH_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Progress-bookmark cadence for `allowWatchBookmarks=true` watches.
 pub const BOOKMARK_INTERVAL: Duration = Duration::from_secs(60);

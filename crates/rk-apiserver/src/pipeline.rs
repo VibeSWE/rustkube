@@ -288,7 +288,8 @@ pub struct ApiPipeline<S: KvStore> {
     /// without borrowing `self`.
     pub(crate) store: Arc<S>,
     pub(crate) cfg: PipelineConfig,
-    pub(crate) clock: Box<dyn Clock>,
+    /// Shared so `Table` watches can sample "now" per event.
+    pub(crate) clock: Arc<dyn Clock>,
     pub(crate) authz: Box<dyn Authorizer>,
     rng: SystemRandom,
     readiness: Readiness,
@@ -443,7 +444,7 @@ impl<S: KvStore> ApiPipeline<S> {
         Self {
             store: Arc::new(store),
             cfg: PipelineConfig::default(),
-            clock: Box::new(SystemClock),
+            clock: Arc::new(SystemClock),
             authz: Box::new(AlwaysAllow),
             rng: SystemRandom::new(),
             readiness: Readiness::new_ready(),
@@ -486,7 +487,7 @@ impl<S: KvStore> ApiPipeline<S> {
     /// Replaces the clock.
     #[must_use]
     pub fn with_clock(mut self, clock: impl Clock) -> Self {
-        self.clock = Box::new(clock);
+        self.clock = Arc::new(clock);
         self
     }
 
@@ -689,7 +690,7 @@ impl<S: KvStore> ApiPipeline<S> {
         self.clock.now()
     }
 
-    fn random_bytes<const N: usize>(&self) -> [u8; N] {
+    pub(crate) fn random_bytes<const N: usize>(&self) -> [u8; N] {
         let mut b = [0_u8; N];
         if self.rng.fill(&mut b).is_err() {
             // `SystemRandom` only fails when the OS RNG is unavailable; fall
