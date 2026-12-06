@@ -16,7 +16,8 @@
 //!   the host's `/proc/self/ns/user` and that `<sandbox_dir>/userns.map` matches
 //!   the requested mapping. A missing or host-ID pin fails closed.
 
-use std::io;
+use std::io::{self, Read as _};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -121,15 +122,96 @@ pub fn parse_id_map(raw: &str) -> Option<UserNsMapping> {
     Some(m)
 }
 
-/// Verifies that the current process's `/proc/self/uid_map` and
-/// `/proc/self/gid_map` both match `expected` exactly.
+/// `PROC_SUPER_MAGIC` (`include/uapi/linux/magic.h`).
+const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+
+/// Opens the calling thread's procfs task directory (`/proc/thread-self`) as
+/// a **trusted host-proc handle**.
+///
+/// Must be called BEFORE the caller joins or pivots into a mount namespace
+/// whose `/proc` belongs to a different PID namespace (e.g. a `kubectl debug
+/// --target` setup stage that stays in the host PID namespace but mounts the
+/// target container's procfs): there the caller has no PID, so every
+/// `/proc/self/...` lookup fails with `ENOENT`. Files opened later relative
+/// to this handle (`uid_map`, `gid_map`, `setgroups`) always describe this
+/// very thread, whatever namespaces it joined since.
+///
+/// # Errors
+/// `/proc/thread-self` cannot be opened, or is not on procfs.
+pub fn open_trusted_proc_task() -> io::Result<OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        "/proc/thread-self",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("open trusted /proc/thread-self: {e}"),
+        )
+    })?;
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let f_type = rustix::fs::fstatfs(&fd)?.f_type as i64;
+    if f_type != PROC_SUPER_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trusted /proc/thread-self is not on procfs",
+        ));
+    }
+    Ok(fd)
+}
+
+/// Reads `name` (e.g. `uid_map`) relative to a trusted procfs task handle
+/// from [`open_trusted_proc_task`] — never through a `/proc/self` pathname.
+///
+/// # Errors
+/// Open or read failure.
+pub fn read_task_file(proc_task: BorrowedFd<'_>, name: &str) -> io::Result<String> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::openat(
+        proc_task,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("open trusted task {name}: {e}"),
+        )
+    })?;
+    let mut s = String::new();
+    std::fs::File::from(fd).read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// Verifies that the current thread's `/proc/thread-self/uid_map` and
+/// `gid_map` both match `expected` exactly.
+///
+/// Opens `/proc/thread-self` by pathname, so it is only correct while the
+/// caller's `/proc` is its own PID namespace's procfs; setup code that may
+/// run under a foreign procfs uses [`verify_task_maps`] with a handle opened
+/// beforehand.
+///
+/// # Errors
+/// Read failure or any mismatch.
+pub fn verify_self_maps(expected: UserNsMapping) -> io::Result<()> {
+    let task = open_trusted_proc_task()?;
+    verify_task_maps(task.as_fd(), expected)
+}
+
+/// Verifies that the thread behind the trusted procfs task handle
+/// `proc_task` ([`open_trusted_proc_task`], opened before any foreign mount
+/// namespace was joined) has `uid_map` and `gid_map` both equal to
+/// `expected`.
 ///
 /// # Errors
 /// Read failure or any mismatch (includes the observed map text so failures
 /// are self-explanatory without a debugger).
-pub fn verify_self_maps(expected: UserNsMapping) -> io::Result<()> {
-    for path in ["/proc/self/uid_map", "/proc/self/gid_map"] {
-        let raw = std::fs::read_to_string(path).map_err(|e| {
+pub fn verify_task_maps(proc_task: BorrowedFd<'_>, expected: UserNsMapping) -> io::Result<()> {
+    for path in ["uid_map", "gid_map"] {
+        let raw = read_task_file(proc_task, path).map_err(|e| {
             io::Error::new(e.kind(), format!("verify userns map: read {path}: {e}"))
         })?;
         let got = parse_id_map(&raw);
@@ -328,6 +410,63 @@ mod tests {
         // Plain regular file at `<dir>/user` is NOT an nsfs bind mount: must fail closed.
         std::fs::write(dir.join(USERNS_PIN_NAME), b"").unwrap();
         assert!(!verify_sandbox_userns_pin(&dir, m));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R3 blocker 1 regression: userns setup-time identity checks read the
+    /// maps strictly relative to a trusted task handle, never through a
+    /// `/proc/self` pathname (which has no entry for a host-PID-namespace
+    /// helper under a target container's procfs). A stand-in task directory
+    /// with a pod mapping passes even though this process's real
+    /// `/proc/self/uid_map` is the host identity map.
+    #[test]
+    fn userns_map_verification_reads_only_through_trusted_task_handle() {
+        let dir = std::env::temp_dir().join(format!(
+            "rk-rt-userns-task-{}-{}",
+            std::process::id(),
+            crate::util::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = UserNsMapping {
+            host_start: 196_608,
+            length: 65_536,
+        };
+        std::fs::write(dir.join("uid_map"), "         0     196608      65536\n").unwrap();
+        std::fs::write(dir.join("gid_map"), "         0     196608      65536\n").unwrap();
+        let task = rustix::fs::open(
+            &dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        verify_task_maps(task.as_fd(), m).expect("maps read via the handle");
+        // The pathname-based view of this (host) process differs, so the
+        // pass above could only have come from the handle.
+        if let Ok(own) = std::fs::read_to_string("/proc/self/uid_map") {
+            assert_ne!(parse_id_map(&own), Some(m));
+        }
+        std::fs::write(dir.join("gid_map"), "0 262144 65536\n").unwrap();
+        assert!(
+            verify_task_maps(task.as_fd(), m).is_err(),
+            "gid mismatch fails closed"
+        );
+        std::fs::remove_file(dir.join("uid_map")).unwrap();
+        assert!(
+            verify_task_maps(task.as_fd(), m).is_err(),
+            "missing map fails closed"
+        );
+
+        // The real trusted handle is a procfs task dir of THIS thread.
+        let real = open_trusted_proc_task().expect("open /proc/thread-self");
+        let status = read_task_file(real.as_fd(), "status").unwrap();
+        let tid = rustix::thread::gettid().as_raw_nonzero().get();
+        let tid = tid.to_string();
+        assert!(
+            status
+                .lines()
+                .any(|l| l.strip_prefix("Pid:").is_some_and(|v| v.trim() == tid)),
+            "trusted handle must describe the calling thread"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

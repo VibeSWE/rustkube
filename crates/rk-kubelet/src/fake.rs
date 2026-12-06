@@ -1540,6 +1540,9 @@ impl FakeRuntime {
             )));
         }
         st.sandboxes.remove(pod_uid);
+        // Like `rustkube-rt`: removing the sandbox removes its pod parent
+        // cgroup, so a replacement sandbox starts with default limits.
+        st.pod_resources.remove(pod_uid);
         if st.unreadable_on_remove.remove(pod_uid) && st.leaked.remove(pod_uid) {
             // Owner now unknown: the rootfs stays leaked, unattributed.
             st.unreadable_markers += 1;

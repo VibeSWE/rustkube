@@ -466,11 +466,14 @@ impl ImagePuller {
             verified_layers,
         };
         let store_rec = self.store.clone();
-        tokio::task::spawn_blocking(move || store_rec.write_manifest_record(&record_key, &record))
-            .await
-            .map_err(|err| Error::http("write manifest record join", err.to_string()))??;
-        // Release the pull pin ONLY after the manifest record is durably published.
-        drop(pull_pin);
+        // The pull pin MOVES into the blocking writer and is released there
+        // only after the manifest record is durably published: cancelling this
+        // async caller can never drop the pin while the writer still runs.
+        spawn_blocking_pinned(pull_pin, move || {
+            store_rec.write_manifest_record(&record_key, &record)
+        })
+        .await
+        .map_err(|err| Error::http("write manifest record join", err.to_string()))??;
 
         Ok((
             PulledImage {
@@ -727,6 +730,23 @@ impl Provenance {
     }
 }
 
+/// Runs blocking publication `f` on the blocking pool with ownership of `pin`
+/// moved INTO the blocking closure: the pin drops only after `f` returned
+/// (e.g. the manifest record is durably on disk), so dropping / cancelling the
+/// awaiting async caller can never release the pin while `f` may still
+/// publish.
+fn spawn_blocking_pinned<T, F>(pin: PullPin, f: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let out = f();
+        drop(pin);
+        out
+    })
+}
+
 async fn pin_digests_blocking(mut pin: PullPin, digests: Vec<Digest>) -> Result<PullPin> {
     tokio::task::spawn_blocking(move || {
         pin.pin_digests(&digests)?;
@@ -760,4 +780,70 @@ pub fn platform_record_key(reference: &ImageReference, platform: &Platform) -> S
         platform.architecture,
         platform.variant.as_deref().unwrap_or("")
     )
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    /// R3 blocker 8B regression: the pull pin is owned by the blocking
+    /// manifest writer, so dropping (cancelling) the async caller mid-write
+    /// keeps the pin live until the writer finishes publishing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pull_pin_outlives_cancelled_caller_until_blocking_publish_finishes() {
+        let root = std::env::temp_dir().join(format!(
+            "rk-oci-pin-cancel-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let store = ImageStore::open(&root).expect("open");
+        let digest = Digest::sha256(b"manifest-under-publication");
+        let mut pin = store.begin_pull_pin().expect("pin");
+        pin.pin_digests(&[digest]).expect("pin digests");
+        let pinned = |store: &ImageStore| {
+            store
+                .acquire_gc_lock()
+                .expect("gc lock")
+                .collect_pinned_hex()
+                .expect("scan")
+                .contains(&digest.hex())
+        };
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let caller = tokio::spawn(async move {
+            spawn_blocking_pinned(pin, move || {
+                started_tx.send(()).ok();
+                // The "manifest writer" is still publishing.
+                go_rx.recv().ok();
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv())
+            .await
+            .expect("join")
+            .expect("writer started");
+        // Cancel the async caller while the blocking writer is mid-publish.
+        caller.abort();
+        assert!(caller.await.is_err(), "caller was cancelled");
+        assert!(
+            pinned(&store),
+            "pin must stay live while the blocking writer is still publishing"
+        );
+
+        go_tx.send(()).expect("finish publish");
+        let mut released = false;
+        for _ in 0..500 {
+            if !pinned(&store) {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(released, "pin released once the blocking publish completed");
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

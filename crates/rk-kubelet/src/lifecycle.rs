@@ -721,7 +721,7 @@ pub fn security_config(
             }
         }
     }
-    let seccomp_profile = resolve_seccomp_profile(&c.name, psc, csc)?;
+    let seccomp_profile = resolve_seccomp_profile(&c.name, privileged, psc, csc)?;
     Ok(SecurityConfig {
         uid,
         gid,
@@ -736,11 +736,23 @@ pub fn security_config(
     })
 }
 
+/// Resolves the effective seccomp profile for one container.
+///
+/// Privileged containers (regular, init, or ephemeral `kubectl debug
+/// --profile=sysadmin`) always run `Unconfined`, overriding any pod- or
+/// container-level `RuntimeDefault`/`Localhost` profile — matching the CRI
+/// runtimes Kubernetes ships with (containerd `generateSeccompSpecOpts` and
+/// CRI-O skip seccomp entirely when `privileged: true`), so a privileged
+/// container can `mount` and is never rejected for its pod's profile.
 fn resolve_seccomp_profile(
     container_name: &str,
+    privileged: bool,
     psc: Option<&v1::PodSecurityContext>,
     csc: Option<&v1::SecurityContext>,
 ) -> Result<SeccompProfile> {
+    if privileged {
+        return Ok(SeccompProfile::Unconfined);
+    }
     let effective = csc
         .and_then(|s| s.seccomp_profile.as_deref())
         .or_else(|| psc.and_then(|s| s.seccomp_profile.as_deref()));
@@ -1380,5 +1392,100 @@ mod tests {
             localhost_profile: Some("../escape.json".to_owned()),
         }));
         assert!(security_config(&pod, &bad_ctr, &img).is_err());
+    }
+
+    #[test]
+    fn privileged_regular_and_ephemeral_containers_resolve_unconfined_seccomp() {
+        let img = ImageRef::default();
+        let privileged_sc = || {
+            Some(Box::new(v1::SecurityContext {
+                privileged: Some(true),
+                ..v1::SecurityContext::default()
+            }))
+        };
+        for pod_profile in [
+            v1::SeccompProfile {
+                type_: "RuntimeDefault".to_owned(),
+                localhost_profile: None,
+            },
+            v1::SeccompProfile {
+                type_: "Localhost".to_owned(),
+                localhost_profile: Some("profiles/deny-mount.json".to_owned()),
+            },
+        ] {
+            let mut pod = v1::Pod::default();
+            pod.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+                seccomp_profile: Some(Box::new(pod_profile.clone())),
+                ..v1::PodSecurityContext::default()
+            }));
+
+            // Regular privileged container inherits nothing: Unconfined.
+            let regular = v1::Container {
+                name: "app".to_owned(),
+                image: "busybox".to_owned(),
+                security_context: privileged_sc(),
+                ..v1::Container::default()
+            };
+            let sec = security_config(&pod, &regular, &img).unwrap();
+            assert!(sec.privileged);
+            assert_eq!(
+                sec.seccomp_profile,
+                SeccompProfile::Unconfined,
+                "privileged regular container under pod {:?}",
+                pod_profile.type_
+            );
+
+            // Privileged ephemeral (kubectl debug --profile=sysadmin) container.
+            let ec = v1::EphemeralContainer {
+                ephemeral_container_common: v1::EphemeralContainerCommon {
+                    name: "dbg".to_owned(),
+                    image: "busybox".to_owned(),
+                    security_context: privileged_sc(),
+                    ..v1::EphemeralContainerCommon::default()
+                },
+                target_container_name: "app".to_owned(),
+            };
+            let as_ctr =
+                rk_api_core::validation::ephemeral_as_container(&ec.ephemeral_container_common);
+            let sec = security_config(&pod, &as_ctr, &img).unwrap();
+            assert!(sec.privileged);
+            assert_eq!(
+                sec.seccomp_profile,
+                SeccompProfile::Unconfined,
+                "privileged ephemeral container under pod {:?}",
+                pod_profile.type_
+            );
+
+            // Even an explicit container-level profile is overridden for privileged.
+            let mut explicit = regular.clone();
+            explicit
+                .security_context
+                .as_deref_mut()
+                .unwrap()
+                .seccomp_profile = Some(Box::new(pod_profile.clone()));
+            assert_eq!(
+                security_config(&pod, &explicit, &img)
+                    .unwrap()
+                    .seccomp_profile,
+                SeccompProfile::Unconfined
+            );
+
+            // Non-privileged sibling still inherits the pod profile.
+            let mut plain = regular.clone();
+            plain.security_context = None;
+            assert_ne!(
+                security_config(&pod, &plain, &img).unwrap().seccomp_profile,
+                SeccompProfile::Unconfined
+            );
+            // privileged: Some(false) is not privileged.
+            plain.security_context = Some(Box::new(v1::SecurityContext {
+                privileged: Some(false),
+                ..v1::SecurityContext::default()
+            }));
+            assert_ne!(
+                security_config(&pod, &plain, &img).unwrap().seccomp_profile,
+                SeccompProfile::Unconfined
+            );
+        }
     }
 }

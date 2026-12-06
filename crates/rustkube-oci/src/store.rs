@@ -925,15 +925,15 @@ impl ImageStore {
 
     /// Opens a live RAII [`PullPin`] under `<root>/pins/` holding an exclusive
     /// `flock` until the pull completes (after manifest publication) or aborts.
+    ///
+    /// The store-wide `gc.lock` is held across BOTH the `.pin` file creation
+    /// and its `flock` acquisition, so a concurrent GC pass (which scans pins
+    /// only under that same exclusive lock) can never observe a newly created
+    /// but not-yet-locked `.pin`, classify it as stale, and unlink it — which
+    /// would leave this pull writing its digests to an invisible inode.
     pub fn begin_pull_pin(&self) -> Result<PullPin> {
-        let pins = self.pins_dir();
-        if !pins.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&pins)
-                .map_err(|err| Error::io(format!("create pins dir {}", pins.display()), err))?;
-        }
+        let gc_lock = self.acquire_gc_lock()?;
+        let pins = gc_lock.pins_dir.clone();
         let pid = std::process::id();
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let nonce = random_nonce_u64();
@@ -952,6 +952,8 @@ impl ImageStore {
                 io::Error::from(e),
             ));
         }
+        // Only now — with the pin file flocked — may GC see it.
+        drop(gc_lock);
         Ok(PullPin {
             store: self.clone(),
             path,
@@ -1509,6 +1511,72 @@ mod load_tests {
         store.commit_blob(tmp, digest).expect("reuse");
         assert!(!tmp_path.exists(), "losing temp file cleaned up");
         assert_eq!(fs::read(&dst).expect("read"), bytes);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// R3 blocker 8A regression: `begin_pull_pin` holds `gc.lock` across
+    /// `.pin` creation AND its `flock`, so a GC pass holding `gc.lock` can
+    /// never observe an unlocked fresh `.pin` (and unlink it as stale).
+    #[test]
+    fn pull_pin_creation_is_serialized_with_gc_lock() {
+        let root = std::env::temp_dir().join(format!(
+            "rk-oci-pin-gc-{}-{}",
+            std::process::id(),
+            random_nonce_u64()
+        ));
+        let store = ImageStore::open(&root).expect("open");
+        let pins_dir = root.join("pins");
+        let pin_files = || -> Vec<PathBuf> {
+            fs::read_dir(&pins_dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().and_then(std::ffi::OsStr::to_str) == Some("pin"))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // GC holds the store-wide lock: a pull starting now must not create
+        // its `.pin` until GC is done.
+        let gc = store.acquire_gc_lock().expect("gc lock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store2 = store.clone();
+        let puller = std::thread::spawn(move || {
+            let pin = store2.begin_pull_pin();
+            tx.send(()).ok();
+            pin
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "begin_pull_pin must block while GC holds gc.lock"
+        );
+        assert!(
+            pin_files().is_empty(),
+            "no .pin may be visible to the GC pass holding gc.lock"
+        );
+        // Whatever GC does while holding the lock never sees (or reaps) it.
+        assert!(gc.collect_pinned_hex().expect("scan").is_empty());
+        drop(gc);
+
+        let mut pin = puller.join().expect("join").expect("pin");
+        let files = pin_files();
+        assert_eq!(files.len(), 1, "pin created once GC released gc.lock");
+        // The pin is flocked from the first moment GC can see it: a GC
+        // pass classifies it live (never stale) and never unlinks it.
+        let digest = Digest::sha256(b"layer-under-pull");
+        pin.pin_digests(&[digest]).expect("pin digests");
+        let gc = store.acquire_gc_lock().expect("gc lock 2");
+        assert!(
+            gc.collect_pinned_hex()
+                .expect("scan")
+                .contains(&digest.hex())
+        );
+        assert!(files.iter().all(|p| p.exists()), "live pin never reaped");
+        drop(gc);
+        drop(pin);
+        assert!(pin_files().is_empty(), "pin removed on drop");
         fs::remove_dir_all(&root).ok();
     }
 }

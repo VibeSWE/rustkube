@@ -2798,3 +2798,192 @@ async fn deferred_first_pod_level_resize_never_reaches_runtime() {
     );
     h.kubelet.shutdown().await;
 }
+
+/// R3 blocker 3 regression: on kubelet restart, a running default-handler
+/// sandbox left behind for a pod whose `RuntimeClass` now resolves to an
+/// unsupported handler MUST be torn down (as steady-state reconciliation
+/// would), never left running on the wrong handler across retries.
+#[tokio::test(start_paused = true)]
+async fn restart_tears_down_default_sandbox_for_unsupported_runtime_class() {
+    use rk_kubelet::runtime::{NetworkAttachment, PodNetwork, PodRuntime, SandboxConfig};
+
+    let mut h = Harness::start().await;
+    h.api
+        .create(&rk_api_node::RuntimeClass {
+            metadata: rk_api_meta::ObjectMeta {
+                name: "rc-gvisor".to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            // The fake runtime has no `gvisor` handler registered.
+            handler: "gvisor".to_owned(),
+            ..rk_api_node::RuntimeClass::default()
+        })
+        .expect("create rc-gvisor");
+
+    h.kubelet.shutdown().await;
+    let mut p = pod("rc-unsupported-adopt", vec![container("app")]);
+    p.spec.runtime_class_name = Some("rc-gvisor".to_owned());
+    let uid = h.create_pod(&p).metadata.uid;
+    // The previous kubelet left a Ready default-handler sandbox + CNI attachment.
+    h.rt.create_sandbox(&SandboxConfig {
+        pod_uid: uid.clone(),
+        name: "rc-unsupported-adopt".to_owned(),
+        namespace: NS.to_owned(),
+        hostname: "rc-unsupported-adopt".to_owned(),
+        host_network: false,
+        share_pid: false,
+        user_ns: None,
+        runtime_handler: String::new(),
+    })
+    .await
+    .unwrap();
+    h.net
+        .setup(&NetworkAttachment {
+            pod_uid: uid.clone(),
+            name: "rc-unsupported-adopt".to_owned(),
+            namespace: NS.to_owned(),
+            netns: h.rt.sandbox_netns(&uid),
+        })
+        .await
+        .unwrap();
+    assert_eq!(h.rt.sandbox_ready(&uid), Some(true));
+
+    h.restart_kubelet().await;
+    wait_until(
+        "mismatched sandbox torn down",
+        Duration::from_secs(30),
+        || h.rt.sandbox_ready(&uid).is_none(),
+    )
+    .await;
+    assert!(
+        h.op_index(&format!("remove_sandbox {uid}")).is_some(),
+        "mismatched default-handler sandbox must be removed: {:?}",
+        h.rt.op_names()
+    );
+    assert!(h.has_event("SandboxChanged", "will be killed and re-created"));
+    assert!(h.has_event("FailedCreatePodSandBox", "not supported"));
+    assert!(
+        h.net.teardowns().contains(&uid),
+        "stale CNI attachment of the mismatched sandbox released"
+    );
+
+    // Retries never resurrect a sandbox on the default handler.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(h.rt.sandbox_config(&uid).is_none());
+    assert_eq!(
+        h.ops_matching(&format!("create_sandbox {uid}")).len(),
+        1,
+        "only the pre-restart sandbox was ever created: {:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// R3 blocker 6 regression: recreating the sandbox of the same pod UID
+/// replaces its pod parent cgroup (fresh, unlimited), so the pod-level cgroup
+/// limits MUST be re-applied to the new sandbox before any container starts
+/// in it — even though the desired allocation equals the previously
+/// checkpointed `pod_level_actuated` value.
+#[tokio::test(start_paused = true)]
+async fn recreated_sandbox_reapplies_pod_cgroup_before_container_start() {
+    let h = Harness::start().await;
+    let mut p = pod("pod-cg-recreate", vec![sized("app", "500m", "128Mi")]);
+    p.spec.resources = Some(Box::new(v1::ResourceRequirements {
+        requests: list("500m", "256Mi"),
+        limits: list("1", "256Mi"),
+        ..v1::ResourceRequirements::default()
+    }));
+    let uid = h.create_pod(&p).metadata.uid;
+    ready(&h, "pod-cg-recreate").await;
+    assert!(h.rt.pod_resources(&uid).is_some());
+    assert_eq!(h.ops_matching(&format!("update-pod {uid}")).len(), 1);
+
+    h.rt.lose_sandbox(&uid);
+    wait_until(
+        "app restarted in a new sandbox",
+        Duration::from_secs(120),
+        || {
+            h.ops_matching(&format!("create_sandbox {uid}")).len() == 2
+                && h.ops_matching("start app#").len() == 2
+        },
+    )
+    .await;
+
+    let names = h.rt.op_names();
+    let positions = |prefix: &str| -> Vec<usize> {
+        names
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.starts_with(prefix))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let creates = positions(&format!("create_sandbox {uid}"));
+    let removes = positions(&format!("remove_sandbox {uid}"));
+    let updates = positions(&format!("update-pod {uid}"));
+    let starts = positions("start app#");
+    let (second_create, second_start) = (creates[1], starts[1]);
+    assert!(
+        removes.iter().any(|&r| r < second_create),
+        "old sandbox (and its parent cgroup) removed before recreation: {names:?}"
+    );
+    assert!(
+        updates
+            .iter()
+            .any(|&u| u > second_create && u < second_start),
+        "pod-level cgroup update must hit the replacement sandbox before its container starts: {names:?}"
+    );
+    let applied =
+        h.rt.pod_resources(&uid)
+            .expect("pod cgroup limits re-applied to the new sandbox");
+    assert_eq!(applied.memory_max, u64::try_from(256 * MI).unwrap());
+    h.kubelet.shutdown().await;
+}
+
+/// R3 blocker 2 regression: an orphan whose rootfs owner marker is readable
+/// during the sweep inventory but unreadable during teardown (the runtime
+/// then reports a "successful" teardown while the rootfs survives
+/// unattributed) MUST keep its user-ID range: the range is released only
+/// after a complete post-cleanup inventory, taken under the reap claim,
+/// confirms zero remaining references.
+#[tokio::test(start_paused = true)]
+async fn orphan_range_kept_when_marker_unreadable_at_teardown() {
+    let h = Harness::start().await;
+    h.rt.set_user_namespaces(true);
+    let orphan = "orphan-unreadable-at-teardown";
+    let range = h.kubelet.userns().get_or_create(orphan).unwrap();
+    h.rt.leak_rootfs(orphan);
+    h.rt.unreadable_marker_on_remove(orphan);
+
+    let cleaned = h.kubelet.recover_existing_pods().await.expect("sweep 1");
+    assert_eq!(
+        cleaned, 1,
+        "remove_sandbox of the orphan itself reported success"
+    );
+    assert_eq!(
+        h.kubelet.userns().get(orphan),
+        Some(range),
+        "range must NOT be released when the post-cleanup inventory cannot confirm teardown"
+    );
+    assert!(h.kubelet.orphans_pending(), "release stays pending");
+
+    // While the marker stays unreadable, retries never release the range.
+    h.kubelet.recover_existing_pods().await.expect("sweep 2");
+    assert_eq!(h.kubelet.userns().get(orphan), Some(range));
+
+    // A new pod can never be handed the protected range meanwhile.
+    let fresh = h.kubelet.userns().get_or_create("fresh-pod-uid").unwrap();
+    assert_ne!(fresh.host_start, range.host_start);
+    h.kubelet.userns().release("fresh-pod-uid").unwrap();
+
+    // Once the leftover is repaired (no unreadable marker, nothing leaked),
+    // a complete post-cleanup inventory confirms teardown and releases it.
+    h.rt.set_unreadable_markers(0);
+    h.kubelet.recover_existing_pods().await.expect("sweep 3");
+    assert!(
+        h.kubelet.userns().get(orphan).is_none(),
+        "confirmed teardown releases the orphan range"
+    );
+    assert!(!h.kubelet.orphans_pending());
+    h.kubelet.shutdown().await;
+}

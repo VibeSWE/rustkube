@@ -1058,6 +1058,36 @@ impl AllocationManager {
         self.persist(&mut st, false)
     }
 
+    /// Forgets pod `uid`'s confirmed pod-level parent-cgroup actuation (and
+    /// any dirty mark) because its sandbox — and with it the pod parent cgroup
+    /// — is being replaced. A fresh parent cgroup starts with the kernel
+    /// defaults (unlimited), so the next sync must treat pod-level limits as
+    /// never applied and actuate them before any container starts.
+    ///
+    /// # Errors
+    /// Checkpoint write failed (in-memory state is rolled back, so the caller
+    /// must not create the replacement sandbox yet).
+    pub fn reset_pod_level_actuation(&self, uid: &str) -> Result<()> {
+        let mut st = self.lock();
+        let old = st.pod_actuated.remove(uid);
+        let old_dirty = st.pod_actuation_dirty.remove(uid);
+        if old.is_none() && !old_dirty && !st.actuated_dirty {
+            return Ok(());
+        }
+        let was_dirty = st.actuated_dirty;
+        if let Err(e) = self.persist(&mut st, false) {
+            if let Some(v) = old {
+                st.pod_actuated.insert(uid.to_owned(), v);
+            }
+            if old_dirty {
+                st.pod_actuation_dirty.insert(uid.to_owned());
+            }
+            st.actuated_dirty = was_dirty;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Persists a `RestartContainer` resize obligation against `old_id` to
     /// `actuated_pods_state` **before** the container is stopped, so a kubelet
     /// restart after an exit-0 stop still recreates the container instead of

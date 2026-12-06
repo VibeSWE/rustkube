@@ -119,7 +119,21 @@ pub fn pidfd_get_info<Fd: AsFd>(pidfd: Fd, mask: u64) -> io::Result<PidfdInfoRaw
 /// # Errors
 /// `/proc/self/status` unreadable or without a parsable `Threads:` line.
 pub fn thread_count() -> io::Result<u32> {
-    let s = std::fs::read_to_string("/proc/self/status")?;
+    parse_threads(&std::fs::read_to_string("/proc/self/status")?)
+}
+
+/// Like [`thread_count`], reading `status` relative to a trusted procfs task
+/// handle (`crate::userns::open_trusted_proc_task`) instead of `/proc/self`,
+/// which does not resolve for a host-PID-namespace process whose `/proc` is
+/// a target container's procfs.
+///
+/// # Errors
+/// `status` unreadable or without a parsable `Threads:` line.
+pub fn thread_count_at(proc_task: std::os::fd::BorrowedFd<'_>) -> io::Result<u32> {
+    parse_threads(&crate::userns::read_task_file(proc_task, "status")?)
+}
+
+fn parse_threads(s: &str) -> io::Result<u32> {
     s.lines()
         .find_map(|l| l.strip_prefix("Threads:"))
         .and_then(|v| v.trim().parse().ok())
@@ -142,7 +156,34 @@ pub fn spawn_forked<F>(cmd: &mut std::process::Command, hook: F) -> io::Result<s
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    if thread_count()? != 1 {
+    spawn_forked_checked(cmd, hook, thread_count()?)
+}
+
+/// [`spawn_forked`] whose single-thread check reads `status` through the
+/// trusted procfs task handle `proc_task` (see [`thread_count_at`]).
+///
+/// # Errors
+/// As [`spawn_forked`].
+pub fn spawn_forked_at<F>(
+    cmd: &mut std::process::Command,
+    proc_task: std::os::fd::BorrowedFd<'_>,
+    hook: F,
+) -> io::Result<std::process::Child>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    spawn_forked_checked(cmd, hook, thread_count_at(proc_task)?)
+}
+
+fn spawn_forked_checked<F>(
+    cmd: &mut std::process::Command,
+    hook: F,
+    threads: u32,
+) -> io::Result<std::process::Child>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    if threads != 1 {
         return Err(io::Error::other(
             "spawn_forked requires a single-threaded process",
         ));
@@ -184,6 +225,10 @@ pub const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
 pub const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
 /// `MOUNT_ATTR_NODEV` (`include/uapi/linux/mount.h`).
 pub const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+/// `MOUNT_ATTR_NOEXEC` (`include/uapi/linux/mount.h`).
+pub const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+/// `MS_PRIVATE` propagation type for [`MountAttrRaw::propagation`].
+pub const MS_PRIVATE: u64 = 1 << 18;
 /// `MOUNT_ATTR_IDMAP` (`include/uapi/linux/mount.h`): attach an ID mapping from
 /// `MountAttrRaw::userns_fd` to a detached mount.
 pub const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
@@ -265,6 +310,8 @@ const PR_SET_SECCOMP: core::ffi::c_int = 22;
 const SECCOMP_MODE_FILTER: core::ffi::c_ulong = 2;
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
+#[cfg(target_arch = "x86_64")]
+const BPF_JMP_JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K (unsigned >=)
 const BPF_RET_K: u16 = 0x06;
 const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
 const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM(1)
@@ -337,19 +384,52 @@ const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 25] = [
     294, // kexec_file_load
 ];
 
+/// `__X32_SYSCALL_BIT` (`arch/x86/include/uapi/asm/unistd.h`): x32-ABI
+/// syscalls arrive with `AUDIT_ARCH_X86_64` and `nr | 0x4000_0000`, so a filter
+/// that only compares native numbers would let `__X32_SYSCALL_BIT | SYS_mount`
+/// bypass every denial. `RuntimeDefault` rejects the whole x32 range up front.
+#[cfg(target_arch = "x86_64")]
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+/// Number of x32-guard instructions emitted between the `nr` load and the
+/// native denylist (`1` on `x86_64`, `0` elsewhere).
+#[cfg(target_arch = "x86_64")]
+const X32_GUARD_LEN: usize = 1;
+#[cfg(target_arch = "aarch64")]
+const X32_GUARD_LEN: usize = 0;
+
+/// Header length: arch load, arch check, foreign-arch reject, nr load, then the
+/// optional x32 guard.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const SECCOMP_HDR_LEN: usize = 4 + X32_GUARD_LEN;
+
+/// Total instruction count of the `RuntimeDefault` classic-BPF program.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub const RUNTIME_DEFAULT_SECCOMP_PROG_LEN: usize =
+    SECCOMP_HDR_LEN + RUNTIME_DEFAULT_DENIED_SYSCALLS.len() + 2;
+
+// Every conditional jump offset must fit the 8-bit `jt` field.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const _: () = assert!(RUNTIME_DEFAULT_DENIED_SYSCALLS.len() + 1 <= 255);
+
 /// Builds the static classic-BPF program for Kubernetes `RuntimeDefault`.
+///
+/// Layout (`H = SECCOMP_HDR_LEN`, `N = denied syscalls`):
+/// `[0]` load arch, `[1]` arch == native ? skip : fallthrough, `[2]` RET EPERM
+/// (any foreign/compat audit arch), `[3]` load nr, `[4]` (`x86_64` only)
+/// `nr >= __X32_SYSCALL_BIT` → RET EPERM, `[H..H+N]` native denylist,
+/// `[H+N]` RET ALLOW, `[H+N+1]` RET EPERM.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[must_use]
-pub const fn build_runtime_default_seccomp_bpf()
--> [SockFilter; 4 + RUNTIME_DEFAULT_DENIED_SYSCALLS.len() + 2] {
+pub const fn build_runtime_default_seccomp_bpf() -> [SockFilter; RUNTIME_DEFAULT_SECCOMP_PROG_LEN] {
     const N: usize = RUNTIME_DEFAULT_DENIED_SYSCALLS.len();
-    const LEN: usize = 4 + N + 2;
+    const H: usize = SECCOMP_HDR_LEN;
     let mut prog = [SockFilter {
         code: 0,
         jt: 0,
         jf: 0,
         k: 0,
-    }; LEN];
+    }; RUNTIME_DEFAULT_SECCOMP_PROG_LEN];
     // [0]: load seccomp_data.arch (offset 4)
     prog[0] = SockFilter {
         code: BPF_LD_W_ABS,
@@ -364,7 +444,7 @@ pub const fn build_runtime_default_seccomp_bpf()
         jf: 0,
         k: CURRENT_AUDIT_ARCH,
     };
-    // [2]: reject foreign-arch syscalls with EPERM
+    // [2]: reject foreign-arch syscalls (i386 compat, etc.) with EPERM
     prog[2] = SockFilter {
         code: BPF_RET_K,
         jt: 0,
@@ -378,13 +458,26 @@ pub const fn build_runtime_default_seccomp_bpf()
         jf: 0,
         k: 0,
     };
+    // [4] (x86_64): unsigned nr >= __X32_SYSCALL_BIT -> jump to final RET EPERM
+    // at [H + N + 1]: offset = (H + N + 1) - (4 + 1) = N + 1 (H == 5).
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let jt = (N + 1) as u8;
+        prog[4] = SockFilter {
+            code: BPF_JMP_JGE_K,
+            jt,
+            jf: 0,
+            k: X32_SYSCALL_BIT,
+        };
+    }
     let mut i = 0;
     while i < N {
-        // If nr matches, jump to [4 + N + 1] (RET EPERM): offset = (4 + N + 1) - (4 + i + 1) = N - i.
-        // `N == 25 <= u8::MAX`, so `N - i` always fits in `u8`.
+        // If nr matches, jump to [H + N + 1] (RET EPERM): offset = (H + N + 1) - (H + i + 1) = N - i.
+        // `N + 1 <= u8::MAX` (const-asserted), so `N - i` always fits in `u8`.
         #[allow(clippy::cast_possible_truncation)]
         let jt = (N - i) as u8;
-        prog[4 + i] = SockFilter {
+        prog[H + i] = SockFilter {
             code: BPF_JMP_JEQ_K,
             jt,
             jf: 0,
@@ -392,15 +485,15 @@ pub const fn build_runtime_default_seccomp_bpf()
         };
         i += 1;
     }
-    // [4 + N]: default allow
-    prog[4 + N] = SockFilter {
+    // [H + N]: default allow
+    prog[H + N] = SockFilter {
         code: BPF_RET_K,
         jt: 0,
         jf: 0,
         k: SECCOMP_RET_ALLOW,
     };
-    // [4 + N + 1]: denied -> EPERM
-    prog[4 + N + 1] = SockFilter {
+    // [H + N + 1]: denied -> EPERM
+    prog[H + N + 1] = SockFilter {
         code: BPF_RET_K,
         jt: 0,
         jf: 0,
@@ -410,7 +503,7 @@ pub const fn build_runtime_default_seccomp_bpf()
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-static RUNTIME_DEFAULT_BPF: [SockFilter; 4 + RUNTIME_DEFAULT_DENIED_SYSCALLS.len() + 2] =
+static RUNTIME_DEFAULT_BPF: [SockFilter; RUNTIME_DEFAULT_SECCOMP_PROG_LEN] =
     build_runtime_default_seccomp_bpf();
 
 /// Installs the `RuntimeDefault` seccomp BPF filter on the calling thread via
@@ -523,7 +616,6 @@ fn mount_setattr_idmap_flags<M: AsFd, U: AsFd>(
     at_flags: i32,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
-    let mfd = mount_fd.as_fd().as_raw_fd();
     let ufd = u64::try_from(userns_fd.as_fd().as_raw_fd())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let attr = MountAttrRaw {
@@ -532,20 +624,67 @@ fn mount_setattr_idmap_flags<M: AsFd, U: AsFd>(
         propagation: 0,
         userns_fd: ufd,
     };
+    mount_setattr_raw(mount_fd.as_fd(), &attr, at_flags)
+}
+
+/// Purely fd-based `mount_setattr(mount_fd, "", AT_EMPTY_PATH[ | AT_RECURSIVE], …)`
+/// setting `attr_set` (`MOUNT_ATTR_NOSUID | …`) and, when non-zero, the
+/// `propagation` type (e.g. [`MS_PRIVATE`]) on the mount `mount_fd` refers to
+/// — typically a detached `open_tree(OPEN_TREE_CLONE)` tree.
+///
+/// Never resolves a `/proc/self/fd/N` path, so it works even when the
+/// caller's `/proc` is a foreign PID namespace's procfs (e.g. the
+/// `clone-proc` helper after `setns(target mnt)`, which stays in the host PID
+/// namespace and therefore has no `/proc/self` there).
+///
+/// # Errors
+/// Kernel errno (`EINVAL` for an unsupported flag or a mount outside the
+/// caller's namespace that is not detached, `EPERM` without `CAP_SYS_ADMIN`,
+/// `ENOSYS` on kernels < 5.12).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn mount_setattr_attrs<M: AsFd>(
+    mount_fd: M,
+    attr_set: u64,
+    propagation: u64,
+    recursive: bool,
+) -> io::Result<()> {
+    let attr = MountAttrRaw {
+        attr_set,
+        attr_clr: 0,
+        propagation,
+        userns_fd: 0,
+    };
+    let flags = if recursive {
+        AT_EMPTY_PATH | AT_RECURSIVE
+    } else {
+        AT_EMPTY_PATH
+    };
+    mount_setattr_raw(mount_fd.as_fd(), &attr, flags)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn mount_setattr_raw(
+    mount_fd: std::os::fd::BorrowedFd<'_>,
+    attr: &MountAttrRaw,
+    at_flags: i32,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let mfd = mount_fd.as_raw_fd();
     let empty = c"";
     loop {
         // SAFETY: `SYS_MOUNT_SETATTR` (442 on x86_64/aarch64) takes
         // `(int dfd, const char *path, unsigned int flags, struct mount_attr *uattr, size_t usize)`.
         // `empty` is a valid NUL-terminated static string, `attr` is a `#[repr(C)]`
         // 32-byte `MOUNT_ATTR_SIZE_VER0` struct that outlives the syscall, and
-        // `mfd`/`ufd` are live borrowed fds for the duration of the call.
+        // `mfd` (and `attr.userns_fd`, when used) are live borrowed fds for
+        // the duration of the call.
         let ret = unsafe {
             syscall(
                 SYS_MOUNT_SETATTR,
                 mfd,
                 empty.as_ptr(),
                 at_flags,
-                std::ptr::from_ref(&attr),
+                std::ptr::from_ref(attr),
                 std::mem::size_of::<MountAttrRaw>(),
             )
         };
@@ -567,6 +706,11 @@ mod tests {
     fn thread_count_reads_proc() {
         // The libtest harness runs this on a worker thread: >= 1 always.
         assert!(thread_count().unwrap() >= 1);
+        // The trusted-handle variant reads the same thread-group count.
+        let task = crate::userns::open_trusted_proc_task().unwrap();
+        assert!(thread_count_at(std::os::fd::AsFd::as_fd(&task)).unwrap() >= 1);
+        assert!(parse_threads("Name:\tx\nThreads:\t1\n").unwrap() == 1);
+        assert!(parse_threads("Name:\tx\n").is_err());
     }
 
     #[test]
@@ -598,21 +742,131 @@ mod tests {
     fn runtime_default_seccomp_bpf_jump_targets_are_exact() {
         let prog = build_runtime_default_seccomp_bpf();
         let n = RUNTIME_DEFAULT_DENIED_SYSCALLS.len();
-        assert_eq!(prog.len(), 4 + n + 2);
+        let h = SECCOMP_HDR_LEN;
+        assert_eq!(prog.len(), h + n + 2);
         // Arch check jumps over the foreign-arch EPERM return on match.
         assert_eq!(prog[0].k, 4);
         assert_eq!(prog[1].jt, 1);
         assert_eq!(prog[2].k, SECCOMP_RET_ERRNO_EPERM);
         // Syscall nr load.
         assert_eq!(prog[3].k, 0);
-        // Every denied syscall jump lands on the final RET EPERM slot (`4 + n + 1`).
+        // Every denied syscall jump lands on the final RET EPERM slot (`h + n + 1`).
         for (i, &nr) in RUNTIME_DEFAULT_DENIED_SYSCALLS.iter().enumerate() {
-            let idx = 4 + i;
+            let idx = h + i;
             assert_eq!(prog[idx].k, nr);
-            assert_eq!(idx + 1 + usize::from(prog[idx].jt), 4 + n + 1);
+            assert_eq!(idx + 1 + usize::from(prog[idx].jt), h + n + 1);
             assert_eq!(prog[idx].jf, 0);
         }
-        assert_eq!(prog[4 + n].k, SECCOMP_RET_ALLOW);
-        assert_eq!(prog[4 + n + 1].k, SECCOMP_RET_ERRNO_EPERM);
+        assert_eq!(prog[h + n].k, SECCOMP_RET_ALLOW);
+        assert_eq!(prog[h + n + 1].k, SECCOMP_RET_ERRNO_EPERM);
+    }
+
+    /// Minimal classic-BPF interpreter covering exactly the opcodes the
+    /// seccomp builder may emit; any other opcode fails the test so a future
+    /// builder change cannot silently escape verification.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn run_seccomp_bpf(prog: &[SockFilter], arch: u32, nr: u32) -> u32 {
+        let mut acc = 0u32;
+        let mut pc = 0usize;
+        loop {
+            let ins = prog[pc];
+            match ins.code {
+                BPF_LD_W_ABS => {
+                    acc = match ins.k {
+                        0 => nr,
+                        4 => arch,
+                        k => panic!("unexpected seccomp_data offset {k}"),
+                    };
+                    pc += 1;
+                }
+                BPF_JMP_JEQ_K => {
+                    let off = if acc == ins.k { ins.jt } else { ins.jf };
+                    pc += 1 + usize::from(off);
+                }
+                #[cfg(target_arch = "x86_64")]
+                BPF_JMP_JGE_K => {
+                    let off = if acc >= ins.k { ins.jt } else { ins.jf };
+                    pc += 1 + usize::from(off);
+                }
+                BPF_RET_K => return ins.k,
+                code => panic!("unexpected BPF opcode {code:#x} at {pc}"),
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn runtime_default_seccomp_bpf_semantics_deny_list_and_foreign_arch() {
+        let prog = build_runtime_default_seccomp_bpf();
+        for &nr in &RUNTIME_DEFAULT_DENIED_SYSCALLS {
+            assert_eq!(
+                run_seccomp_bpf(&prog, CURRENT_AUDIT_ARCH, nr),
+                SECCOMP_RET_ERRNO_EPERM,
+                "native denied syscall {nr} must be EPERM"
+            );
+        }
+        // Ordinary syscalls (read/write/getpid/execve numbers) are allowed.
+        for nr in [0u32, 1, 39, 59, 63, 172, 221] {
+            if RUNTIME_DEFAULT_DENIED_SYSCALLS.contains(&nr) {
+                continue;
+            }
+            assert_eq!(
+                run_seccomp_bpf(&prog, CURRENT_AUDIT_ARCH, nr),
+                SECCOMP_RET_ALLOW
+            );
+        }
+        // Any non-native audit arch (i386 compat 0x4000_0003, arm 0x4000_0028,
+        // the other 64-bit arch) is rejected regardless of nr.
+        for arch in [
+            0x4000_0003u32,
+            0x4000_0028,
+            0xC000_003E ^ 0xC000_00B7 ^ CURRENT_AUDIT_ARCH,
+            0,
+        ] {
+            if arch == CURRENT_AUDIT_ARCH {
+                continue;
+            }
+            for nr in [0u32, 1, 165, 40] {
+                assert_eq!(run_seccomp_bpf(&prog, arch, nr), SECCOMP_RET_ERRNO_EPERM);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn runtime_default_seccomp_bpf_rejects_x32_abi_syscalls() {
+        const SYS_MOUNT: u32 = 165;
+        let prog = build_runtime_default_seccomp_bpf();
+        // The x32 guard sits directly after the nr load, before the native table.
+        assert_eq!(prog[4].code, BPF_JMP_JGE_K);
+        assert_eq!(prog[4].k, X32_SYSCALL_BIT);
+        assert_eq!(5 + usize::from(prog[4].jt), prog.len() - 1);
+        assert_eq!(
+            run_seccomp_bpf(&prog, CURRENT_AUDIT_ARCH, X32_SYSCALL_BIT | SYS_MOUNT),
+            SECCOMP_RET_ERRNO_EPERM,
+            "__X32_SYSCALL_BIT | SYS_mount must not bypass RuntimeDefault"
+        );
+        // Every x32-tagged nr is denied, including x32 numbers of syscalls
+        // that are allowed natively (read=0, x32 execve=520) and the top of range.
+        for nr in [0u32, 1, 59, 165, 250, 321, 512, 520, 545, 0x3FFF_FFFF] {
+            assert_eq!(
+                run_seccomp_bpf(&prog, CURRENT_AUDIT_ARCH, X32_SYSCALL_BIT | nr),
+                SECCOMP_RET_ERRNO_EPERM,
+                "x32 nr {nr:#x} must be denied"
+            );
+        }
+        assert_eq!(
+            run_seccomp_bpf(&prog, CURRENT_AUDIT_ARCH, u32::MAX),
+            SECCOMP_RET_ERRNO_EPERM
+        );
+        // Native read/write still allowed.
+        assert_eq!(
+            run_seccomp_bpf(&prog, CURRENT_AUDIT_ARCH, 0),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            run_seccomp_bpf(&prog, CURRENT_AUDIT_ARCH, 1),
+            SECCOMP_RET_ALLOW
+        );
     }
 }

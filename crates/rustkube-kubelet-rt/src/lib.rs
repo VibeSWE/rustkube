@@ -79,6 +79,13 @@ pub use composefs::RootfsBackend;
 /// File inside `<state_dir>/containers/<id>/` recording the owning pod UID.
 pub const ROOTFS_POD_MARKER: &str = "pod-uid";
 
+/// Per-pod rootfs owner index: `<state_dir>/rootfs-owners/<pod_uid>/<container_id>`
+/// (empty files), written BEFORE the in-directory [`ROOTFS_POD_MARKER`]. It
+/// attributes a container rootfs to its pod independently of the marker, so
+/// a marker that turns unreadable during teardown can never make
+/// `remove_sandbox` report success while that pod's rootfs survives.
+pub const ROOTFS_OWNER_INDEX: &str = "rootfs-owners";
+
 /// One scan of `<state_dir>/containers/*/`[`ROOTFS_POD_MARKER`].
 #[derive(Debug, Default)]
 struct RootfsScan {
@@ -86,8 +93,9 @@ struct RootfsScan {
     markers: Vec<(String, String)>,
     /// The containers root (or one of its entries) could not be listed.
     listing_err: Option<Error>,
-    /// Rootfs whose marker exists but could not be read (owner unknown).
-    unreadable: usize,
+    /// Container dir names whose marker exists but could not be read (owner
+    /// unknown unless the [`ROOTFS_OWNER_INDEX`] attributes them).
+    unreadable: Vec<String>,
 }
 
 /// Bound on waiting for a killed pod cgroup to drain (offline teardown).
@@ -1269,6 +1277,10 @@ impl Inner {
     /// Records the owning pod of a container's rootfs directory (written
     /// before anything is mounted, removed last on release).
     fn track_rootfs(&self, id: &ContainerId, pod: &PodUid) -> Result<()> {
+        let idx = self.owner_index_dir(pod);
+        std::fs::create_dir_all(&idx).map_err(|e| rt_err("create rootfs owner index", &e))?;
+        std::fs::write(idx.join(id.as_str()), b"")
+            .map_err(|e| rt_err("write rootfs owner index", &e))?;
         let dir = self.container_dir(id);
         std::fs::create_dir_all(&dir).map_err(|e| rt_err("create rootfs dir", &e))?;
         std::fs::write(dir.join(ROOTFS_POD_MARKER), pod.as_str())
@@ -1310,7 +1322,9 @@ impl Inner {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => scan.unreadable += 1,
+                Err(_) => scan
+                    .unreadable
+                    .push(entry.file_name().to_string_lossy().into_owned()),
             }
         }
         scan
@@ -1353,30 +1367,162 @@ impl Inner {
             .map(|(_, owner)| owner)
             .filter(|owner| PodUid::new(owner).is_some())
             .collect();
+        // An unreadable marker whose rootfs the owner index attributes is a
+        // known owner (reported, so the sweep releases it); only a truly
+        // unattributed one stays an unknown-owner leftover.
+        let mut unreadable = 0usize;
+        if !scan.unreadable.is_empty() {
+            let owners = self.indexed_owners()?;
+            for name in &scan.unreadable {
+                match owners.get(name) {
+                    Some(owner) => out.push(owner.clone()),
+                    None => unreadable += 1,
+                }
+            }
+        }
         out.sort();
         out.dedup();
         Ok(LeakedRootfsInventory {
             pod_uids: out,
-            unreadable_markers: scan.unreadable,
+            unreadable_markers: unreadable,
         })
     }
 
+    /// `<state_dir>/rootfs-owners/<pod>` ([`ROOTFS_OWNER_INDEX`]).
+    fn owner_index_dir(&self, pod: &PodUid) -> PathBuf {
+        self.cfg
+            .state_dir
+            .join(ROOTFS_OWNER_INDEX)
+            .join(pod.as_str())
+    }
+
+    /// Container ids the owner index attributes to `pod`.
+    ///
+    /// # Errors
+    /// The pod's index directory exists but cannot be listed.
+    fn indexed_rootfs(&self, pod: &PodUid) -> Result<Vec<ContainerId>> {
+        let rd = match std::fs::read_dir(self.owner_index_dir(pod)) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(rt_err("list rootfs owner index", &e)),
+        };
+        let mut out = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| rt_err("list rootfs owner index", &e))?;
+            if let Some(id) = entry.file_name().to_str().and_then(ContainerId::new) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every `container dir name -> owner pod` the owner index records.
+    ///
+    /// # Errors
+    /// The index (or one pod's entry) cannot be listed.
+    fn indexed_owners(&self) -> Result<HashMap<String, String>> {
+        let root = self.cfg.state_dir.join(ROOTFS_OWNER_INDEX);
+        let rd = match std::fs::read_dir(&root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(e) => return Err(rt_err("list rootfs owner index", &e)),
+        };
+        let mut out = HashMap::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| rt_err("list rootfs owner index", &e))?;
+            let Some(pod) = entry.file_name().to_str().and_then(PodUid::new) else {
+                continue;
+            };
+            for id in self.indexed_rootfs(&pod)? {
+                out.insert(id.as_str().to_owned(), pod.as_str().to_owned());
+            }
+        }
+        Ok(out)
+    }
+
     /// Releases the rootfs of every `listed` container plus every on-disk
-    /// rootfs tracked for `pod`; all are attempted, the first error wins
-    /// (an unreadable containers root included; another pod's unreadable
-    /// marker is not this pod's error).
+    /// rootfs tracked for `pod` (by readable marker **or** owner index); all
+    /// are attempted, the first error wins.
+    ///
+    /// Fails closed — never reports a successful teardown — when removal of
+    /// any of the pod's rootfs cannot be confirmed (directory still present)
+    /// or when an unreadable owner marker exists that the owner index does
+    /// not attribute to **another** pod (its owner may be `pod`). Another
+    /// pod's indexed unreadable marker is not this pod's error.
     fn release_pod_rootfs(&self, pod: &PodUid, listed: &[ContainerId]) -> Result<()> {
         let mut ids: Vec<ContainerId> = listed.to_vec();
         let (found, mut first) = self.pod_rootfs_dirs(pod);
-        for id in found {
+        let indexed = self.indexed_rootfs(pod).unwrap_or_else(|e| {
+            first.get_or_insert(e);
+            Vec::new()
+        });
+        for id in found.into_iter().chain(indexed) {
             if !ids.iter().any(|x| x.as_str() == id.as_str()) {
                 ids.push(id);
             }
         }
+        let idx = self.owner_index_dir(pod);
         for id in &ids {
-            if let Err(e) = self.release_rootfs(id) {
-                first.get_or_insert(e);
+            match self.release_rootfs(id) {
+                Ok(()) => match std::fs::remove_file(idx.join(id.as_str())) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        first.get_or_insert(rt_err("remove rootfs owner index entry", &e));
+                    }
+                },
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
             }
+            // Confirm: the rootfs directory itself must be gone.
+            match std::fs::symlink_metadata(self.container_dir(id)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    first.get_or_insert(err(
+                        ErrorKind::Runtime,
+                        "rootfs removal not confirmed",
+                        id.as_str(),
+                    ));
+                }
+                Err(e) => {
+                    first.get_or_insert(rt_err("confirm rootfs removal", &e));
+                }
+            }
+        }
+        // Unknown-owner leftovers: rescan; an unreadable marker not
+        // attributed to another pod by the owner index may be this pod's.
+        let scan = self.rootfs_markers();
+        if let Some(e) = scan.listing_err {
+            first.get_or_insert(e);
+        }
+        if !scan.unreadable.is_empty() {
+            match self.indexed_owners() {
+                Ok(owners) => {
+                    let unknown = scan
+                        .unreadable
+                        .iter()
+                        .filter(|n| owners.get(*n).is_none_or(|o| o == pod.as_str()))
+                        .count();
+                    if unknown > 0 {
+                        first.get_or_insert(err(
+                            ErrorKind::Runtime,
+                            "cannot confirm rootfs teardown",
+                            &format!(
+                                "{unknown} container rootfs with an unreadable owner marker may belong to pod {}",
+                                pod.as_str()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        if first.is_none() {
+            // Best effort: an empty index dir is just clutter.
+            let _empty = std::fs::remove_dir(&idx).is_err();
         }
         first.map_or(Ok(()), Err)
     }
@@ -2878,28 +3024,82 @@ mod tests {
             inv.unreadable_markers, 1,
             "the unreadable one is not forgotten"
         );
-        // The unrelated pod's sandbox removal is not wedged by the foreign
-        // unreadable marker; the readable orphan is released the same way.
+        // R3 P1-2a: an unreadable marker the owner index does not attribute
+        // may belong to ANY pod, so no pod's teardown can be confirmed while
+        // it exists: release fails closed (the pod's own rootfs is still
+        // released — every step is attempted).
+        let e = rt
+            .inner
+            .release_pod_rootfs(&live, &[])
+            .expect_err("unattributed unreadable marker must fail closed");
+        assert!(
+            e.to_string().contains("cannot confirm rootfs teardown"),
+            "{e}"
+        );
+        assert!(!rt.inner.container_dir(&live_id).exists());
+        assert!(
+            bad.exists(),
+            "the unknown-owner rootfs is never guessed away"
+        );
+        // Once the owner index attributes it to another pod, the unrelated
+        // pods' teardown is confirmed and never wedged by it.
+        let other = PodUid::new("pod-other").expect("uid");
+        let other_idx = rt.inner.owner_index_dir(&other);
+        std::fs::create_dir_all(&other_idx).expect("index dir");
+        std::fs::write(other_idx.join("kbad-0"), b"").expect("index entry");
+        let inv = rt.list_leaked_pod_uids().await.expect("inv");
+        assert_eq!(
+            inv.pod_uids,
+            vec!["pod-orphan".to_owned(), "pod-other".to_owned()],
+            "an indexed unreadable marker reports its known owner"
+        );
+        assert_eq!(inv.unreadable_markers, 0);
         rt.inner
             .release_pod_rootfs(&live, &[])
             .expect("unrelated pod terminates cleanly");
-        assert!(!rt.inner.container_dir(&live_id).exists());
         rt.inner
             .release_pod_rootfs(&orphan, &[])
             .expect("readable orphan released");
         assert!(!rt.inner.container_dir(&orphan_id).exists());
-        assert!(
-            bad.exists(),
-            "the unknown-owner rootfs is left for the sweep"
-        );
-        let inv = rt.list_leaked_pod_uids().await.expect("inv");
-        assert!(inv.pod_uids.is_empty());
-        assert_eq!(inv.unreadable_markers, 1, "still pending");
-        std::fs::remove_dir_all(&bad).expect("repair");
+        assert!(bad.exists(), "another pod's rootfs is left alone");
+        // The owner's release finds the rootfs through the index even though
+        // its marker is unreadable, removes it and confirms the teardown.
+        rt.inner
+            .release_pod_rootfs(&other, &[])
+            .expect("indexed rootfs with an unreadable marker is released");
+        assert!(!bad.exists());
+        assert!(!other_idx.exists(), "index entry removed with the rootfs");
         assert_eq!(
             rt.list_leaked_pod_uids().await.expect("inv"),
             LeakedRootfsInventory::default()
         );
+        // A rootfs whose removal cannot be confirmed is never a success.
+        let stuck = PodUid::new("pod-stuck").expect("uid");
+        let stuck_id = ContainerId::new("ks-0").expect("id");
+        rt.inner.track_rootfs(&stuck_id, &stuck).expect("track");
+        let stuck_dir = rt.inner.container_dir(&stuck_id);
+        std::fs::remove_file(stuck_dir.join(ROOTFS_POD_MARKER)).expect("rm marker");
+        std::fs::create_dir_all(stuck_dir.join(ROOTFS_POD_MARKER)).expect("mkdir marker");
+        let mut perms = std::fs::metadata(&stuck_dir).expect("meta").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
+        std::fs::set_permissions(&stuck_dir, perms.clone()).expect("chmod");
+        // Root bypasses DAC: only assert the fail-closed path when the
+        // directory really cannot be removed.
+        if std::fs::create_dir(stuck_dir.join("probe")).is_err() {
+            assert!(
+                rt.inner.release_pod_rootfs(&stuck, &[]).is_err(),
+                "unconfirmed rootfs removal must fail closed"
+            );
+            assert!(stuck_dir.exists());
+        } else {
+            std::fs::remove_dir(stuck_dir.join("probe")).ok();
+        }
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+        std::fs::set_permissions(&stuck_dir, perms).expect("chmod back");
+        rt.inner
+            .release_pod_rootfs(&stuck, &[])
+            .expect("released once removable");
+        assert!(!stuck_dir.exists());
         // An unreadable containers root is still an inventory error.
         std::fs::remove_dir_all(rt.inner.containers_root()).expect("rm");
         std::fs::write(rt.inner.containers_root(), b"").expect("file in place");

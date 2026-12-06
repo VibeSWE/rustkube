@@ -1336,6 +1336,22 @@ impl<E: KubeletEnv> Worker<E> {
             Ok(h) => h,
             Err(e) if e.kind() == ErrorKind::Api && observed.is_some() => return Err(e),
             Err(e) => {
+                // Definitive RuntimeClass failure (not found, empty or
+                // unsupported handler): a sandbox left by a previous kubelet
+                // (e.g. a running default-handler sandbox) cannot satisfy the
+                // pod's requested isolation, so tear it down exactly like
+                // steady-state `reconcile_sandbox` would instead of leaving
+                // the old workload running on the wrong handler on every retry.
+                if observed.is_some() {
+                    self.record(
+                        "",
+                        EventType::Normal,
+                        reason::SANDBOX_CHANGED,
+                        "Pod sandbox changed, it will be killed and re-created.",
+                    )
+                    .await;
+                    Box::pin(self.invalidate_sandbox()).await;
+                }
                 let msg = format!("Failed to create pod sandbox: {e}");
                 self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
                     .await;
@@ -1373,6 +1389,22 @@ impl<E: KubeletEnv> Worker<E> {
                 self.retry_sandbox();
                 return Ok(false);
             };
+            // A replacement (or post-reboot) sandbox gets a fresh pod parent
+            // cgroup with kernel-default (unlimited) limits: forget the old
+            // pod-level actuation checkpoint BEFORE creating it so the next
+            // resize sync re-applies pod-level limits and gates container
+            // startup on that update, even when the desired allocation equals
+            // the previously actuated one.
+            if let Err(e) = self.sh.alloc.reset_pod_level_actuation(&self.uid) {
+                let msg = format!(
+                    "Failed to create pod sandbox: reset pod-level cgroup checkpoint: {}",
+                    e.detail()
+                );
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                self.retry_sandbox();
+                return Ok(false);
+            }
             let cfg = SandboxConfig {
                 pod_uid: self.uid.clone(),
                 name: pod.metadata.name.clone(),

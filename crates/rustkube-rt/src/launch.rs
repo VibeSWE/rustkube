@@ -1178,12 +1178,13 @@ fn run_clone_proc(sock: BorrowedFd<'_>) -> io::Result<()> {
                 | OpenTreeFlags::OPEN_TREE_CLOEXEC,
         ),
     )?;
+    // Purely fd-based (`mount_setattr(AT_EMPTY_PATH)`): after `setns(mnt)`
+    // this helper's `/proc` is the TARGET's procfs, in which the helper (still
+    // in the host PID namespace) has no PID — any `/proc/self/fd/N` path
+    // would fail with `ENOENT` on an ordinary `kubectl debug --target`.
     step(
         "clone-proc make detached /proc private",
-        rustix::mount::mount_change(
-            proc_fd_path(tree.as_fd()),
-            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
-        ),
+        sys::mount_setattr_attrs(tree.as_fd(), 0, sys::MS_PRIVATE, true),
     )?;
     wire::send(sock, &Msg::for_id(Op::Launched, id, 0), &[tree.as_fd()])
 }
@@ -2491,10 +2492,23 @@ struct RootfsSetup {
     proc_mount_id: u64,
 }
 
-/// Attaches a pre-cloned private detached `proc` mount onto `target` and
-/// tightens its per-mount flags to `nosuid,nodev,noexec`.
+/// Tightens a pre-cloned private detached `proc` mount to
+/// `nosuid,nodev,noexec` **while still detached** and attaches it onto
+/// `target`. Both steps are fd-based (`mount_setattr` / `move_mount` with
+/// empty paths): once the target's procfs is attached at the caller's `/proc`
+/// (no-rootfs case) the host-PID-namespace caller has no `/proc/self`, so a
+/// `/proc/self/fd/N` remount would fail with `ENOENT`.
 fn attach_proc_mount(proc_tree: &OwnedFd, target: BorrowedFd<'_>) -> io::Result<()> {
     use rustix::mount::MoveMountFlags;
+    step(
+        "harden cloned /proc flags",
+        sys::mount_setattr_attrs(
+            proc_tree.as_fd(),
+            sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV | sys::MOUNT_ATTR_NOEXEC,
+            0,
+            false,
+        ),
+    )?;
     step(
         "move_mount cloned /proc",
         rustix::mount::move_mount(
@@ -2503,14 +2517,6 @@ fn attach_proc_mount(proc_tree: &OwnedFd, target: BorrowedFd<'_>) -> io::Result<
             target,
             "",
             MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
-        ),
-    )?;
-    step(
-        "harden cloned /proc flags",
-        rustix::mount::mount_remount(
-            proc_fd_path(proc_tree.as_fd()),
-            MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-            "",
         ),
     )?;
     Ok(())
@@ -3123,6 +3129,14 @@ pub fn setgroups_denied() -> bool {
     std::fs::read_to_string("/proc/self/setgroups").is_ok_and(|s| s.trim() == "deny")
 }
 
+/// Like [`setgroups_denied`], read relative to a trusted procfs task handle
+/// ([`crate::userns::open_trusted_proc_task`], opened before any foreign
+/// procfs became the caller's `/proc`).
+#[must_use]
+pub fn setgroups_denied_at(proc_task: BorrowedFd<'_>) -> bool {
+    crate::userns::read_task_file(proc_task, "setgroups").is_ok_and(|s| s.trim() == "deny")
+}
+
 /// The kernel's overflow gid (`/proc/sys/kernel/overflowgid`, normally `65534`):
 /// what `getgroups(2)` reports for a supplementary group that is NOT mapped into
 /// the caller's user namespace (i.e. a host group the process still holds).
@@ -3203,6 +3217,21 @@ impl IdentityPlan {
     /// # Errors
     /// A uid/gid change requested by an unprivileged launcher.
     pub fn new(spec: &LaunchSpec) -> io::Result<Self> {
+        Self::build(spec, setgroups_denied)
+    }
+
+    /// Like [`Self::new`], reading `setgroups` through the trusted procfs
+    /// task handle `proc_task` instead of `/proc/self` (which does not
+    /// resolve for a host-PID-namespace setup stage under a target
+    /// container's procfs).
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn new_at(spec: &LaunchSpec, proc_task: BorrowedFd<'_>) -> io::Result<Self> {
+        Self::build(spec, || setgroups_denied_at(proc_task))
+    }
+
+    fn build(spec: &LaunchSpec, setgroups_denied: impl FnOnce() -> bool) -> io::Result<Self> {
         let euid = rustix::process::geteuid().as_raw();
         let egid = rustix::process::getegid().as_raw();
         let uid = spec.uid.unwrap_or(euid);
@@ -3410,9 +3439,12 @@ fn spawn_confined_pid_target_payload(
     st: BorrowedFd<'_>,
     id: ContainerId,
     mut cmd: Command,
+    proc_task: BorrowedFd<'_>,
 ) -> io::Result<()> {
     let status_raw = std::os::fd::AsRawFd::as_raw_fd(&st);
-    let mut child = sys::spawn_forked(&mut cmd, move || {
+    // `init` stays in the host PID namespace under the target's procfs: the
+    // single-thread check reads the trusted task handle, never `/proc/self`.
+    let mut child = sys::spawn_forked_at(&mut cmd, proc_task, move || {
         sys::close_raw_fd_in_child(status_raw);
         check_nondumpable(ChildStage::BeforeExec).map_err(|e| io::Error::from_raw_os_error(e.errno))
     })?;
@@ -3439,7 +3471,16 @@ fn spawn_confined_pid_target_payload(
 fn prepare_init(
     spec: &LaunchSpec,
     status: Option<&OwnedFd>,
-) -> io::Result<(IdentityPlan, Command)> {
+) -> io::Result<(IdentityPlan, Command, Option<OwnedFd>)> {
+    // Trusted host procfs handle of THIS thread, opened before `build_mounts`
+    // unshares / pivots: in `pid_target` mode the container's `/proc` is the
+    // TARGET's procfs and `init` stays in the host PID namespace, so every
+    // later `/proc/self/...` (uid_map, gid_map, setgroups) would be `ENOENT`.
+    let proc_task = if spec.userns.is_some() || spec.pid_target {
+        Some(crate::userns::open_trusted_proc_task()?)
+    } else {
+        None
+    };
     let userns_fd = match spec.userns {
         Some(m) => {
             if spec.iso() != Isolation::Full {
@@ -3495,7 +3536,10 @@ fn prepare_init(
             rustix::thread::move_into_link_name_space(ufd.as_fd(), Some(LinkNameSpaceType::User)),
         )?;
         drop(ufd);
-        crate::userns::verify_self_maps(m)?;
+        match proc_task.as_ref() {
+            Some(task) => crate::userns::verify_task_maps(task.as_fd(), m)?,
+            None => crate::userns::verify_self_maps(m)?,
+        }
         // Transition from unmapped host UID 0 to mapped container 0:0
         // (`kuid = m.host_start`) so IdentityPlan sees euid=0 and applies
         // requested in-namespace uid/gid/groups/caps.
@@ -3512,7 +3556,10 @@ fn prepare_init(
             rustix::thread::set_thread_uid(rustix::process::Uid::ROOT),
         )?;
     }
-    let identity = IdentityPlan::new(spec)?;
+    let identity = match proc_task.as_ref() {
+        Some(task) => IdentityPlan::new_at(spec, task.as_fd())?,
+        None => IdentityPlan::new(spec)?,
+    };
     let devnull = step(
         "open /dev/null",
         rustix::fs::open(
@@ -3526,7 +3573,7 @@ fn prepare_init(
         step("chdir workdir", rustix::process::chdir(w))?;
     }
     let cmd = payload_command(spec)?;
-    Ok((identity, cmd))
+    Ok((identity, cmd, proc_task))
 }
 
 /// `init` mode (pid 1 of the container, or host-PID-ns confined setup stage
@@ -3538,7 +3585,7 @@ pub fn run_init(spec: &LaunchSpec) -> u8 {
     let status = rustix::io::fcntl_dupfd_cloexec(io::stdin(), 3).ok();
     let confined_pid_target = spec.pid_target && spec.iso() == Isolation::Full;
     match prepare_init(spec, status.as_ref()) {
-        Ok((identity, cmd)) if confined_pid_target => {
+        Ok((identity, cmd, proc_task)) if confined_pid_target => {
             let spawn_res = (|| -> io::Result<()> {
                 let id = spec.id.ok_or_else(|| bad("missing --id"))?;
                 let st = status
@@ -3552,7 +3599,10 @@ pub fn run_init(spec: &LaunchSpec) -> u8 {
                 )?;
                 expect_nondumpable("before pid-target identity drop")?;
                 identity.apply(true).map_err(ChildErr::into_io)?;
-                spawn_confined_pid_target_payload(st.as_fd(), id, cmd)
+                let task = proc_task
+                    .as_ref()
+                    .ok_or_else(|| bad("missing trusted proc handle"))?;
+                spawn_confined_pid_target_payload(st.as_fd(), id, cmd, task.as_fd())
             })();
             match spawn_res {
                 Ok(()) => 0,
@@ -3568,7 +3618,9 @@ pub fn run_init(spec: &LaunchSpec) -> u8 {
                 }
             }
         }
-        Ok((identity, mut cmd)) => {
+        Ok((identity, mut cmd, proc_task)) => {
+            // CLOEXEC anyway; close it before handing control to the payload.
+            drop(proc_task);
             if let Err(e) = identity.apply(false).map_err(ChildErr::into_io) {
                 report(status.as_ref(), &format!("container setup failed: {e}"));
                 return SETUP_FAILED_EXIT;
@@ -5431,5 +5483,93 @@ mod tests {
             Some(ChildStage::Seccomp)
         );
         assert_eq!(ChildStage::Seccomp.as_str(), "seccomp");
+    }
+
+    /// Body of the top-level `fn` starting with `sig` in this file.
+    fn fn_body<'a>(src: &'a str, sig: &str) -> &'a str {
+        let start = src
+            .find(sig)
+            .unwrap_or_else(|| panic!("{sig} not found in launch.rs"));
+        let rest = src.get(start..).unwrap_or_default();
+        let end = rest.find("\n}\n").map_or(rest.len(), |e| e + 3);
+        rest.get(..end).unwrap_or_default()
+    }
+
+    /// R3 blocker 1 regression guard: the `clone-proc` helper (runs after
+    /// `setns(target mnt)` while staying in the host PID namespace, so it has
+    /// no `/proc/self` in the target's procfs) and the cloned-`/proc` attach
+    /// path are fd-only; the `pid_target` init stage reads its identity
+    /// (`uid_map`/`gid_map`/`setgroups`) and thread count through a trusted
+    /// host-proc handle opened BEFORE any mount-namespace change.
+    #[test]
+    fn target_procfs_setup_never_resolves_proc_self_paths() {
+        let src = include_str!("launch.rs");
+        for sig in ["fn run_clone_proc(", "fn attach_proc_mount("] {
+            let body = fn_body(src, sig);
+            assert!(
+                !body.contains("proc_fd_path(") && !body.contains("\"/proc/self"),
+                "{sig} must not resolve /proc/self paths:\n{body}"
+            );
+            assert!(
+                body.contains("sys::mount_setattr_attrs("),
+                "{sig} is fd-based"
+            );
+        }
+        let init = fn_body(src, "fn prepare_init(");
+        let open_at = init
+            .find("open_trusted_proc_task()")
+            .expect("prepare_init opens the trusted handle");
+        let mounts_at = init.find("build_mounts(").expect("build_mounts call");
+        assert!(
+            open_at < mounts_at,
+            "trusted handle must be opened before build_mounts unshares/pivots"
+        );
+        assert!(init.contains("verify_task_maps(task.as_fd(), m)"));
+        assert!(init.contains("IdentityPlan::new_at(spec, task.as_fd())"));
+        let spawn = fn_body(src, "fn spawn_confined_pid_target_payload(");
+        assert!(spawn.contains("sys::spawn_forked_at("));
+        assert!(!spawn.contains("sys::spawn_forked("));
+    }
+
+    /// The fd-only `mount_setattr` path privatizes and hardens a detached
+    /// `proc` clone without any `/proc/self/fd/N` lookup (needs
+    /// `CAP_SYS_ADMIN`; skipped otherwise).
+    #[test]
+    fn detached_proc_clone_is_privatized_and_hardened_by_fd_only() {
+        use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
+        use rustix::mount::OpenTreeFlags;
+        let Ok(proc_fd) = rustix::fs::open(
+            "/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return;
+        };
+        let Ok(tree) = rustix::mount::open_tree(
+            &proc_fd,
+            "",
+            OpenTreeFlags::AT_EMPTY_PATH
+                | OpenTreeFlags::OPEN_TREE_CLONE
+                | OpenTreeFlags::OPEN_TREE_CLOEXEC,
+        ) else {
+            return; // no CAP_SYS_ADMIN here
+        };
+        sys::mount_setattr_attrs(tree.as_fd(), 0, sys::MS_PRIVATE, true)
+            .expect("privatize detached /proc by fd");
+        sys::mount_setattr_attrs(
+            tree.as_fd(),
+            sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV | sys::MOUNT_ATTR_NOEXEC,
+            0,
+            false,
+        )
+        .expect("harden detached /proc by fd");
+        let flags = rustix::fs::fstatvfs(&tree).expect("fstatvfs").f_flag;
+        for want in [
+            StatVfsMountFlags::NOSUID,
+            StatVfsMountFlags::NODEV,
+            StatVfsMountFlags::NOEXEC,
+        ] {
+            assert!(flags.contains(want), "{want:?} missing from {flags:?}");
+        }
     }
 }

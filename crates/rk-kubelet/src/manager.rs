@@ -1059,10 +1059,29 @@ async fn sweep_orphans<E: KubeletEnv>(
                     cleaned += 1;
                 }
                 incomplete = true;
+            } else if !orphan_teardown_confirmed(sh, uid).await {
+                // The runtime reported a clean teardown, but a complete
+                // post-cleanup inventory (taken while the reap claim still
+                // protects the range) does not positively confirm it: e.g. a
+                // rootfs owner marker readable during the inventory became
+                // unreadable during teardown, so the rootfs may have
+                // survived unattributed. NEVER release the user-ID range or
+                // allocation then — another pod could receive a range whose
+                // files still exist on disk. Keep the release pending.
+                if sh.userns.get(uid).is_some() || sh.alloc.allocated(uid).is_some() {
+                    lock(pending_releases).insert(uid.clone());
+                }
+                drop(claim);
+                released_any = true;
+                if !checkpoint_only.contains(uid) {
+                    cleaned += 1;
+                }
+                incomplete = true;
             } else {
-                // Confirmed teardown with complete inventory: release the
-                // orphan's allocation and user-ID range WHILE still holding
-                // the reap claim, so no concurrent worker can race the release.
+                // Confirmed teardown with a complete post-cleanup inventory:
+                // release the orphan's allocation and user-ID range WHILE
+                // still holding the reap claim, so no concurrent worker can
+                // race the release.
                 let alloc_ok = sh.alloc.remove_pod(uid).is_ok();
                 let userns_ok = sh.userns.release(uid).is_ok();
                 let ev_ok = sh.eviction_ckpt.release(uid).is_ok();
@@ -1105,6 +1124,26 @@ async fn sweep_orphans<E: KubeletEnv>(
     armed.finished = true;
     pending.store(incomplete, Ordering::Release);
     Ok(cleaned)
+}
+
+/// Post-cleanup inventory for one orphan, taken WHILE its reap claim is
+/// still held: `true` only when a **complete** node inventory positively
+/// shows no remaining reference to `uid` — no runtime sandbox record, no
+/// leaked rootfs owned by it, **zero** unreadable rootfs owner markers (an
+/// unknown owner may be this pod), and no pod volume directory. Any listing
+/// error is "not confirmed" (fail closed).
+async fn orphan_teardown_confirmed<E: KubeletEnv>(sh: &Arc<Shared<E>>, uid: &str) -> bool {
+    match sh.deps.runtime.list_sandboxes().await {
+        Ok(list) if !list.iter().any(|s| s.pod_uid == uid) => {}
+        _ => return false,
+    }
+    match sh.deps.runtime.list_leaked_pod_uids().await {
+        Ok(inv) if inv.unreadable_markers == 0 && !inv.pod_uids.iter().any(|u| u == uid) => {}
+        _ => return false,
+    }
+    let vols = Arc::clone(&sh.deps.volumes);
+    let vol_pods = tokio::task::spawn_blocking(move || vols.list_pods()).await;
+    matches!(vol_pods, Ok(Ok(uids)) if !uids.iter().any(|u| u == uid))
 }
 
 /// `true` when `leaked` holds a UID that neither the pod cache (desired

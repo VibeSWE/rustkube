@@ -1410,12 +1410,50 @@ fn ephemeral_target_pid_namespace() {
     println!("RK e2e ephemeral_target_pid_namespace ok");
 }
 
-/// Blockers 1 & 4 E2E regression:
+/// Highest `SCAN <n>` heartbeat the target watcher wrote to `log`.
+fn max_scan(log: &str) -> u64 {
+    log.lines()
+        .filter_map(|l| {
+            l.rsplit_once("SCAN ")
+                .and_then(|(_, n)| n.trim().parse().ok())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Shell probe proving which seccomp decision the kernel applied to the
+/// container itself: `unshare(0)` (always permitted to an unprivileged task,
+/// denied by `RuntimeDefault`) and, on `x86_64`, the same call through the
+/// x32 ABI (`__X32_SYSCALL_BIT | nr`). Prints `UNSHARE0=ok|errno:N` and
+/// `X32=ok|errno:N`, or `NO_PROBE_TOOL` when neither perl nor util-linux
+/// `unshare` exists (the caller fails loudly on that).
+fn seccomp_probe_script() -> String {
+    #[cfg(target_arch = "x86_64")]
+    let (nr, x32) = (272u64, Some(0x4000_0000u64 | 272));
+    #[cfg(target_arch = "aarch64")]
+    let (nr, x32) = (97u64, None::<u64>);
+    let x32 = x32.map_or_else(|| "none".to_owned(), |v| v.to_string());
+    format!(
+        "if command -v perl >/dev/null 2>&1; then \
+           perl -e 'for my $c ([\"UNSHARE0\", $ARGV[0]], [\"X32\", $ARGV[1]]) {{ \
+             next if $c->[1] eq \"none\"; my $r = syscall($c->[1] + 0, 0); \
+             print $c->[0], \"=\", ($r == 0 ? \"ok\" : \"errno:\" . ($! + 0)), \"\\n\"; }}' {nr} {x32}; \
+         elif command -v unshare >/dev/null 2>&1; then \
+           if unshare true 2>/dev/null; then echo UNSHARE0=ok; else echo UNSHARE0=errno:1; fi; \
+         else echo NO_PROBE_TOOL; fi; echo PROBE_DONE"
+    )
+}
+
+/// Blockers 1 & 4 E2E regression (positive evidence, R3 blocker 9):
 /// 1. Targeted ephemeral container startup never exposes a privileged host-view
-///    `rustkube-launch` / UID-0 setup process inside the target PID namespace.
-/// 2. `SeccompProfile::RuntimeDefault` reaches the launcher and activates
-///    `Seccomp: 2` (filter mode) on both targeted ephemeral containers and
-///    ordinary containers, while unsupported `Localhost` fails closed explicitly.
+///    `rustkube-launch` / UID-0 setup process inside the target PID namespace —
+///    proven by a watcher whose log MUST be readable and show it started before
+///    the launch and kept completing full scans after the payload exited.
+/// 2. `SeccompProfile::RuntimeDefault` is enforced by the runtime's OWN filter:
+///    an unconfined baseline container in the same pod can `unshare(0)` (so no
+///    inherited host filter denies it), while the `RuntimeDefault` targeted
+///    ephemeral container gets `EPERM` for it (and for its x32-ABI variant), on
+///    top of `Seccomp: 2`; unsupported `Localhost` fails closed explicitly.
 fn ephemeral_target_confinement_and_seccomp() {
     let mut s = stack("ephem-confine", &[]);
     let mut c = s.client();
@@ -1424,12 +1462,47 @@ fn ephemeral_target_confinement_and_seccomp() {
     let root = make_rootfs(&s.dir);
     let pod = Stack::sandbox(&mut c, "ec1", "ec-host");
 
+    // Baseline: same pod, Unconfined, unprivileged. Its verdicts show what the
+    // host (any inherited filter included) allows without the runtime filter.
+    let baseline_script = format!("{}; exit 0", seccomp_probe_script());
+    let baseline = s.run_sh(&mut c, &pod, "baseline", &baseline_script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.uid = 1000;
+        sp.gid = 1000;
+        sp.capabilities = 0;
+        sp.no_new_privs = true;
+    });
+    let ex = wait_exit(&mut ev, baseline, Duration::from_secs(15));
+    assert_eq!(exit_of(&ex).code, 0, "baseline exited {ex:?}");
+    let baseline_log_path = c.container_status(baseline).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&baseline_log_path).is_ok_and(|t| t.contains("PROBE_DONE"))
+        }),
+        "timed out waiting for baseline seccomp probe"
+    );
+    let baseline_log = std::fs::read_to_string(&baseline_log_path).unwrap();
+    assert!(
+        !baseline_log.contains("NO_PROBE_TOOL"),
+        "rootfs has neither perl nor unshare to probe seccomp: {baseline_log}"
+    );
+    assert!(
+        baseline_log.contains("UNSHARE0=ok"),
+        "unconfined baseline must be allowed unshare(0) (an inherited host filter \
+         would make the RuntimeDefault check meaningless): {baseline_log}"
+    );
+
     // Target continuously samples every visible process in its PID namespace
     // (cmdline + Uid line), checking whether any `rustkube-launch` or UID-0
-    // foreign process ever appears during ephemeral container startup.
+    // foreign process ever appears during ephemeral container startup. It
+    // writes WATCH_START once, `SCAN <n>` after every complete scan, and
+    // WATCH_STOPPED on TERM — so an empty / unreadable log is never "clean".
     let watcher_script = concat!(
-        "trap 'exit 0' TERM; ",
-        "for i in $(seq 1 400); do ",
+        "trap 'echo WATCH_STOPPED; exit 0' TERM; ",
+        "echo WATCH_START; i=0; ",
+        "while :; do ",
+        "  i=$((i+1)); ",
         "  for p in /proc/[0-9]*; do ",
         "    pid=${p#/proc/}; ",
         "    [ \"$pid\" = \"1\" ] || [ \"$pid\" = \"$$\" ] && continue; ",
@@ -1440,19 +1513,34 @@ fn ephemeral_target_confinement_and_seccomp() {
         "    case \"$cmd\" in *rustkube-launch*) echo \"LEAK_LAUNCHER pid=$pid uid=$uid cmd=$cmd\" ;; esac; ",
         "    if [ \"$uid\" = \"0\" ]; then echo \"LEAK_ROOT pid=$pid cmd=$cmd\"; fi; ",
         "  done; ",
+        "  echo \"SCAN $i\"; ",
         "  sleep 0.01; ",
-        "done; ",
-        "echo WATCH_DONE"
+        "done"
     );
     let target = s.run_sh(&mut c, &pod, "target", watcher_script, |sp| {
         sp.rootfs = root.to_string_lossy().into_owned();
         sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
     });
+    let target_log = c.container_status(target).unwrap().log_path;
+    // The watcher must be observably running BEFORE the launch window opens.
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            std::fs::read_to_string(&target_log)
+                .is_ok_and(|t| t.contains("WATCH_START") && max_scan(&t) >= 2)
+        }),
+        "target watcher never started scanning: {:?}",
+        std::fs::read_to_string(&target_log)
+    );
+    let scans_before_launch = max_scan(&std::fs::read_to_string(&target_log).unwrap());
 
     // Launch a non-root targeted ephemeral container with dropped caps and
-    // RuntimeDefault seccomp; verify it runs confined with Seccomp: 2.
-    let probe = "awk '/^(Uid|Seccomp|CapEff):/{print}' /proc/self/status; exit 0";
-    let dbg_id = s.run_sh(&mut c, &pod, "debugger", probe, |sp| {
+    // RuntimeDefault seccomp; verify it runs confined with Seccomp: 2 AND that
+    // the runtime's own filter actually denies what the baseline was allowed.
+    let probe = format!(
+        "awk '/^(Uid|Seccomp|CapEff):/{{print}}' /proc/self/status; {}; exit 0",
+        seccomp_probe_script()
+    );
+    let dbg_id = s.run_sh(&mut c, &pod, "debugger", &probe, |sp| {
         sp.rootfs = root.to_string_lossy().into_owned();
         sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
         sp.uid = 1000;
@@ -1467,9 +1555,9 @@ fn ephemeral_target_confinement_and_seccomp() {
     let dbg_log = c.container_status(dbg_id).unwrap().log_path;
     assert!(
         wait_until(Duration::from_secs(5), || {
-            std::fs::read_to_string(&dbg_log).is_ok_and(|t| t.contains("Seccomp:"))
+            std::fs::read_to_string(&dbg_log).is_ok_and(|t| t.contains("PROBE_DONE"))
         }),
-        "timed out waiting for debugger seccomp status"
+        "timed out waiting for debugger seccomp probe"
     );
     let log = std::fs::read_to_string(&dbg_log).unwrap();
     assert!(
@@ -1480,11 +1568,35 @@ fn ephemeral_target_confinement_and_seccomp() {
         log.contains("Uid:\t1000\t"),
         "expected non-root uid 1000 in ephemeral container: {log}"
     );
+    assert!(
+        log.contains("UNSHARE0=errno:1"),
+        "RuntimeDefault must deny unshare(0) with EPERM (baseline allowed it): {log}"
+    );
+    #[cfg(target_arch = "x86_64")]
+    if log.contains("X32=") {
+        assert!(
+            log.contains("X32=errno:1"),
+            "RuntimeDefault must deny x32-ABI syscalls with EPERM: {log}"
+        );
+    }
 
+    // The watcher must have kept completing full scans after the payload
+    // exited, i.e. it observed the whole launch window.
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            std::fs::read_to_string(&target_log)
+                .is_ok_and(|t| max_scan(&t) >= scans_before_launch + 3)
+        }),
+        "target watcher stopped scanning during the launch window"
+    );
     c.stop_container(target, 2000).unwrap();
     wait_exit(&mut ev, target, Duration::from_secs(10));
-    let target_log = c.container_status(target).unwrap().log_path;
-    let tlog = std::fs::read_to_string(&target_log).unwrap_or_default();
+    let tlog = std::fs::read_to_string(&target_log)
+        .unwrap_or_else(|e| panic!("target watcher log {target_log:?} must be readable: {e}"));
+    assert!(
+        tlog.contains("WATCH_START") && max_scan(&tlog) > scans_before_launch,
+        "target watcher log lacks positive heartbeat evidence: {tlog}"
+    );
     assert!(
         !tlog.contains("LEAK_LAUNCHER") && !tlog.contains("LEAK_ROOT"),
         "target observed privileged setup process in its PID namespace: {tlog}"
