@@ -17,7 +17,7 @@ use rk_authz::escalation::{
     check_cluster_role_binding_update, check_cluster_role_create, check_cluster_role_update,
     check_role_binding_create, check_role_binding_update, check_role_create, check_role_update,
 };
-use rk_authz_eval::RbacSnapshot;
+use rk_authz_eval::{EscalationErrorKind, RbacSnapshot};
 use rk_client_api::Identity;
 use rk_store_api::{KvStore, Revision, StoreError};
 
@@ -60,6 +60,7 @@ pub(crate) struct RbacSyncState {
     in_flight_writes: AtomicUsize,
     dirty_gen: AtomicU64,
     cleaned_dirty_gen: AtomicU64,
+    pub(crate) impersonation_modes: crate::auth::ImpersonationModeCache,
 }
 
 /// RAII guard armed BEFORE spawning any non-dry-run
@@ -119,6 +120,33 @@ fn forbidden(e: &ForbiddenError) -> ApiError {
         e.name(),
         &e.escalation().to_string(),
     )
+}
+
+#[cold]
+#[inline(never)]
+fn rbac_write_error(e: &ForbiddenError, role_ref_name: Option<&str>) -> ApiResult<()> {
+    match e.kind() {
+        // Upstream `pkg/registry/rbac/{rolebinding,clusterrolebinding}/policybased/storage.go:70-73`
+        // + `pkg/apis/rbac/validation/validation.go:135-151,176-192`: malformed
+        // `roleRef` fields must surface as `422 Invalid` with `StatusDetails`
+        // field causes from strategy validation (`K::validate` /
+        // `K::validate_update`), never `403 Forbidden`. Mutating webhooks (if
+        // any) re-run `check_rbac_write` before validation, so a valid rewrite
+        // still goes through escalation enforcement.
+        EscalationErrorKind::InvalidBinding => Ok(()),
+        // Upstream `pkg/registry/rbac/rolebinding/policybased/storage.go:92-95,137-140`
+        // and `clusterrolebinding/policybased/storage.go:84-87,118-121`:
+        // `GetRoleReferenceRules` errors are returned verbatim, and
+        // `genericregistry.Store.Get` (`staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:926,936-939`)
+        // formats NotFound with `qualifiedResourceFromContext(ctx)` (the
+        // binding resource from `RequestInfo`) and the missing role's name.
+        EscalationErrorKind::RoleRefUnresolved => Err(ApiError::not_found(
+            gr("rbac.authorization.k8s.io", e.resource()),
+            role_ref_name.unwrap_or(e.name()),
+        )),
+        EscalationErrorKind::PermissionsNotHeld
+        | EscalationErrorKind::AggregationRuleRequiresClusterAdmin => Err(forbidden(e)),
+    }
 }
 
 #[cold]
@@ -298,30 +326,42 @@ impl<S: KvStore> ApiPipeline<S> {
         let snap = self.rbac_snapshot().await?;
         let authz = AuthzBridge(&*self.authz);
         let (create, update) = (RequestScope::create(ns), RequestScope::update(ns, url_name));
-        let r = match (obj, old.and_then(ApiKind::rbac)) {
-            (RbacObject::Role(n), Some(RbacObject::Role(o))) => {
-                check_role_update(&authz, &snap, identity, update, o, n)
+        let (r, role_ref_name) = match (obj, old.and_then(ApiKind::rbac)) {
+            (RbacObject::Role(n), Some(RbacObject::Role(o))) => (
+                check_role_update(&authz, &snap, identity, update, o, n),
+                None,
+            ),
+            (RbacObject::Role(n), _) => {
+                (check_role_create(&authz, &snap, identity, create, n), None)
             }
-            (RbacObject::Role(n), _) => check_role_create(&authz, &snap, identity, create, n),
-            (RbacObject::ClusterRole(n), Some(RbacObject::ClusterRole(o))) => {
-                check_cluster_role_update(&authz, &snap, identity, update, o, n)
-            }
-            (RbacObject::ClusterRole(n), _) => {
-                check_cluster_role_create(&authz, &snap, identity, create, n)
-            }
-            (RbacObject::RoleBinding(n), Some(RbacObject::RoleBinding(o))) => {
-                check_role_binding_update(&authz, &snap, identity, update, o, n)
-            }
-            (RbacObject::RoleBinding(n), _) => {
-                check_role_binding_create(&authz, &snap, identity, create, n)
-            }
-            (RbacObject::ClusterRoleBinding(n), Some(RbacObject::ClusterRoleBinding(o))) => {
-                check_cluster_role_binding_update(&authz, &snap, identity, o, n)
-            }
-            (RbacObject::ClusterRoleBinding(n), _) => {
-                check_cluster_role_binding_create(&authz, &snap, identity, n)
-            }
+            (RbacObject::ClusterRole(n), Some(RbacObject::ClusterRole(o))) => (
+                check_cluster_role_update(&authz, &snap, identity, update, o, n),
+                None,
+            ),
+            (RbacObject::ClusterRole(n), _) => (
+                check_cluster_role_create(&authz, &snap, identity, create, n),
+                None,
+            ),
+            (RbacObject::RoleBinding(n), Some(RbacObject::RoleBinding(o))) => (
+                check_role_binding_update(&authz, &snap, identity, update, o, n),
+                Some(n.role_ref.name.as_str()),
+            ),
+            (RbacObject::RoleBinding(n), _) => (
+                check_role_binding_create(&authz, &snap, identity, create, n),
+                Some(n.role_ref.name.as_str()),
+            ),
+            (RbacObject::ClusterRoleBinding(n), Some(RbacObject::ClusterRoleBinding(o))) => (
+                check_cluster_role_binding_update(&authz, &snap, identity, o, n),
+                Some(n.role_ref.name.as_str()),
+            ),
+            (RbacObject::ClusterRoleBinding(n), _) => (
+                check_cluster_role_binding_create(&authz, &snap, identity, n),
+                Some(n.role_ref.name.as_str()),
+            ),
         };
-        r.map_err(|e| forbidden(&e))
+        match r {
+            Ok(()) => Ok(()),
+            Err(e) => rbac_write_error(&e, role_ref_name),
+        }
     }
 }

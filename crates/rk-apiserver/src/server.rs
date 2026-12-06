@@ -910,8 +910,12 @@ where
             if imp.is_empty() {
                 caller
             } else {
-                match shared.pipeline.impersonate_fresh(&caller, &imp).await {
-                    Ok(i) => i,
+                match shared
+                    .pipeline
+                    .impersonate_for_request(&caller, &imp, meta.method, meta.target)
+                    .await
+                {
+                    Ok(o) => o.identity,
                     Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
                 }
             }

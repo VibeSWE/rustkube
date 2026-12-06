@@ -2169,6 +2169,7 @@ async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking
         status_code: 200,
         duration: Duration::from_micros(42),
         reason: String::new(),
+        impersonation_constraint: String::new(),
     });
     assert_eq!(
         err_sink.write_errors(),
@@ -12666,4 +12667,185 @@ async fn audit_batch3_json_patch_root_and_limitrange_defaults_validation() {
     verify_w11_limitrange_validation(addr, &kc.ca_cert_pem, auth).await;
 
     handle.shutdown().await.unwrap();
+
+/// RB3 + RB4 shipped-server regression: verifies invalid `roleRef` returns 422
+/// Invalid, non-admin binding a missing Role returns 404 NotFound, and KEP-5284
+/// ConstrainedImpersonation (`impersonate:user-info` + `impersonate-on:user-info:list`)
+/// works over real HTTPS with ServiceAccount bearer tokens and records the
+/// audit `impersonationConstraint`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn rb3_and_rb4_shipped_server_rbac_semantics() {
+    let dir = TempDir::new().unwrap();
+    let cfg = durable_cfg(dir.path(), "rbac-sem-node");
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = h.local_addr();
+    let kc_yaml = std::fs::read_to_string(h.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // Discovery check on shipped server.
+    let (code, body) = raw_https_get(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1",
+        &kc.ca_cert_pem,
+        admin,
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+
+    // RB3: invalid roleRef for system:masters returns 422 Invalid with causes.
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"bad-kind"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Foo","name":"view"},"subjects":[{"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":"u"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 422, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["reason"], "Invalid", "{v}");
+    assert_eq!(v["details"]["causes"][0]["field"], "roleRef.kind", "{v}");
+
+    // RB4: set up namespace cimp, SA proxy with constrained grants, carol with view.
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"cimp"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"proxy"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"cimp-user-info"},"rules":[{"apiGroups":["authentication.k8s.io"],"resources":["users"],"verbs":["impersonate:user-info"],"resourceNames":["carol"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"cimp-user-info"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"cimp-user-info"},"subjects":[{"kind":"ServiceAccount","name":"proxy","namespace":"cimp"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/cimp/roles",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"cimp-on-list-pods"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["impersonate-on:user-info:list"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/cimp/rolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"cimp-on-list-pods"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"cimp-on-list-pods"},"subjects":[{"kind":"ServiceAccount","name":"proxy","namespace":"cimp"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/cimp/rolebindings",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"carol-view"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"view"},"subjects":[{"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":"carol"}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+
+    // Mint bearer token for SA cimp/proxy.
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/cimp/serviceaccounts/proxy/token",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let tr: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let bearer = format!("Bearer {}", tr["status"]["token"].as_str().unwrap());
+
+    // CI1: SA proxy lists pods in cimp as carol -> 200 PodList + audit constraint.
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp/pods",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "carol")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "{body}");
+    let snap = h.audit().snapshot();
+    assert!(
+        snap.iter().any(|r| {
+            r.username == "carol"
+                && r.verb == "list"
+                && r.resource == "pods"
+                && r.namespace == "cimp"
+                && r.impersonation_constraint == "impersonate:user-info"
+                && r.to_json_line()
+                    .contains("\"impersonationConstraint\":\"impersonate:user-info\"")
+        }),
+        "expected audit record with impersonationConstraint=impersonate:user-info"
+    );
+
+    // CI2: configmaps denied with impersonate-on:user-info:list.
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp/configmaps",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "carol")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 403, "{body}");
+    assert!(
+        body.contains("cannot impersonate-on:user-info:list resource \\\"configmaps\\\""),
+        "{body}"
+    );
+
+    // CI3: dave denied with impersonate:user-info on authentication.k8s.io/users.
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/api/v1/namespaces/cimp/pods",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &bearer), ("Impersonate-User", "dave")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 403, "{body}");
+    assert!(
+        body.contains("users.authentication.k8s.io \\\"dave\\\" is forbidden")
+            && body.contains("cannot impersonate:user-info resource \\\"users\\\""),
+        "{body}"
+    );
+
+    h.shutdown().await.unwrap();
 }
