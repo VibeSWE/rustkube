@@ -164,6 +164,32 @@ impl ApiError {
         ))
     }
 
+    /// A PUT whose body `metadata.uid` names another object: the storage UID
+    /// precondition (`rest.defaultUpdatedObjectInfo.Preconditions`,
+    /// `registry/rest/update.go:202`) fails in `storage.Preconditions.Check`
+    /// (`storage/interfaces.go:145`) with `ErrCodeInvalidObj` (`4`), which
+    /// `storeerr.InterpretUpdateError` reports as `errors.NewConflict` on the
+    /// resource. `key` is the object's storage key; `have` is empty when the
+    /// object does not exist (create-on-update).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn update_precondition_uid(
+        qr: GroupResource<'_>,
+        name: &str,
+        key: &str,
+        want: &str,
+        have: &str,
+    ) -> Self {
+        boxed(Status::conflict(
+            qr,
+            name,
+            &format!(
+                "StorageError: invalid object, Code: 4, Key: {key}, ResourceVersion: 0, AdditionalErrorMsg: Precondition failed: UID in precondition: {want}, UID in object meta: {have}"
+            ),
+        ))
+    }
+
     /// `errors.NewBadRequest`.
     #[cold]
     #[inline(never)]
@@ -238,6 +264,19 @@ impl ApiError {
     #[must_use]
     pub fn internal(msg: impl AsRef<str>) -> Self {
         boxed(Status::internal_error(msg.as_ref()))
+    }
+
+    /// Raw non-`StatusError` error converted by
+    /// `responsewriters.ErrorToAPIStatus`
+    /// (`endpoints/handlers/responsewriters/status.go:60-81` at v1.37.3):
+    /// HTTP `500` with an empty `reason` (`StatusReasonUnknown = ""`) and bare
+    /// `message` (for example, `strconv.ParseUint` from
+    /// `APIObjectVersioner.ObjectResourceVersion` during `Store.Update`).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn unknown_internal(msg: impl Into<String>) -> Self {
+        boxed(Status::failure(500, "", msg))
     }
 
     /// `errors.NewServiceUnavailable`.

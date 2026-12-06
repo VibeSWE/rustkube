@@ -10,10 +10,24 @@
 //! `endpoints/handlers/update.go:192-215,258`,
 //! `registry/generic/registry/store.go:714-772`).
 
-use rk_admission::{AdmissionChain, AdmissionConfig, BuiltinPlugin};
-use rk_apiserver::{ApiPipeline, Authorizer, AuthzAttributes, Decision, PipelineConfig};
+use core::future::Future;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use rk_admission::{
+    AdmissionAttributes, AdmissionChain, AdmissionConfig, AdmissionError, AdmissionObject,
+    AdmissionOperation, BuiltinPlugin,
+};
+use rk_apiserver::{
+    AdmissionPlugin, ApiPipeline, Authorizer, AuthzAttributes, Decision, PipelineConfig,
+};
 use rk_client_api::Identity;
 use rk_mvcc_cacher::MvccCacher;
+use rk_store_api::{
+    BatchTxnRequest, BatchTxnResponse, ExpectRev, KvEntry, KvStore, ListPage, Revision, StoreError,
+    TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp,
+};
 use rk_wire::Method;
 use serde_json::{Value, json};
 
@@ -622,5 +636,961 @@ fn put_create_applies_limit_range_defaults_and_validation() {
     assert_eq!(
         req(&a, Method::Get, &format!("{LIMITS}/lr-bad"), &Value::Null).0,
         404
+    );
+}
+
+// ===========================================================================
+// Audit round 2 W2-3 R3 regressions (Astra R1 review @ 7002ddbb)
+// ===========================================================================
+
+/// Allow-list authorizer over `(user, verb, resource, subresource, name)`
+/// tuples (`"*"` matches anything).
+struct SubRules(
+    Vec<(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    )>,
+);
+
+impl Authorizer for SubRules {
+    fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+        let m = |p: &str, v: &str| p == "*" || p == v;
+        if self.0.iter().any(|(u, verb, res, sub, name)| {
+            m(u, &a.identity.username)
+                && m(verb, a.verb)
+                && m(res, a.resource)
+                && m(sub, a.subresource)
+                && m(name, a.name)
+        }) {
+            Decision::Allow
+        } else {
+            Decision::Deny(String::new())
+        }
+    }
+}
+
+/// Deterministic `KvStore` wrapper that injects a concurrent winning write
+/// right before the caller's `ExpectRev::Absent` create write on `target_key`,
+/// forcing a create-on-PUT collision without sleeps or threads.
+struct RacingCreateStore {
+    inner: MvccCacher,
+    target_key: Vec<u8>,
+    winner_payload: Bytes,
+    /// Number of create collisions to inject (`usize::MAX` = always collide by
+    /// alternating create/delete so retry bounding is exercised).
+    remaining_collisions: AtomicUsize,
+    attempts: AtomicUsize,
+    always_ping_pong: bool,
+}
+
+impl RacingCreateStore {
+    fn single_collision(target_key: &str, winner_payload: Bytes) -> Self {
+        Self {
+            inner: MvccCacher::new(),
+            target_key: target_key.as_bytes().to_vec(),
+            winner_payload,
+            remaining_collisions: AtomicUsize::new(1),
+            attempts: AtomicUsize::new(0),
+            always_ping_pong: false,
+        }
+    }
+
+    fn perpetual_collision(target_key: &str, winner_payload: Bytes) -> Self {
+        Self {
+            inner: MvccCacher::new(),
+            target_key: target_key.as_bytes().to_vec(),
+            winner_payload,
+            remaining_collisions: AtomicUsize::new(usize::MAX),
+            attempts: AtomicUsize::new(0),
+            always_ping_pong: true,
+        }
+    }
+
+    async fn maybe_inject(&self, key: &[u8], expect: ExpectRev) {
+        if key != self.target_key.as_slice() {
+            return;
+        }
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.always_ping_pong {
+            // Force every attempt to fail CAS: if caller expects Absent, create
+            // the key first; if caller expects Exact(rev), overwrite it first.
+            let cur = self.inner.get(key, None).await.unwrap().0;
+            match expect {
+                ExpectRev::Absent if cur.is_none() => {
+                    drop(
+                        self.inner
+                            .txn(TxnRequest {
+                                key: Bytes::copy_from_slice(key),
+                                expect: ExpectRev::Absent,
+                                op: WriteOp::Put {
+                                    value: self.winner_payload.clone(),
+                                    ttl_secs: None,
+                                    rv_offset: None,
+                                },
+                                return_flags: TxnReturnFlags::default(),
+                            })
+                            .await
+                            .unwrap(),
+                    );
+                }
+                ExpectRev::Exact(rev) => {
+                    drop(
+                        self.inner
+                            .txn(TxnRequest {
+                                key: Bytes::copy_from_slice(key),
+                                expect: ExpectRev::Exact(rev),
+                                op: WriteOp::Delete,
+                                return_flags: TxnReturnFlags::default(),
+                            })
+                            .await
+                            .unwrap(),
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+        if matches!(expect, ExpectRev::Absent) {
+            let mut cur = self.remaining_collisions.load(Ordering::SeqCst);
+            let mut triggered = false;
+            while cur > 0 {
+                match self.remaining_collisions.compare_exchange(
+                    cur,
+                    cur - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => {
+                        triggered = true;
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+            if triggered {
+                let outcome = self
+                    .inner
+                    .txn(TxnRequest {
+                        key: Bytes::copy_from_slice(key),
+                        expect: ExpectRev::Absent,
+                        op: WriteOp::Put {
+                            value: self.winner_payload.clone(),
+                            ttl_secs: None,
+                            rv_offset: None,
+                        },
+                        return_flags: TxnReturnFlags::default(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(outcome, TxnOutcome::Committed { .. }));
+            }
+        }
+    }
+}
+
+impl KvStore for RacingCreateStore {
+    type Watch = <MvccCacher as KvStore>::Watch;
+
+    fn current_revision(&self) -> Revision {
+        self.inner.current_revision()
+    }
+
+    fn compacted_revision(&self) -> Revision {
+        self.inner.compacted_revision()
+    }
+
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.read_index()
+    }
+
+    async fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> Result<(Option<KvEntry>, Revision), StoreError> {
+        self.inner.get(key, at).await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> Result<ListPage, StoreError> {
+        self.inner.list_page(prefix, start_after, limit, at).await
+    }
+
+    async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
+        self.maybe_inject(&req.key, req.expect).await;
+        self.inner.txn(req).await
+    }
+
+    async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        if let Some(first) = req.ops.first() {
+            self.maybe_inject(&first.key, first.expect).await;
+        }
+        self.inner.batch_txn(req).await
+    }
+
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.compact(rev)
+    }
+
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.inner.subscribe(prefix, from_rev)
+    }
+
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        self.inner
+            .subscribe_prefixes_from_or_future(prefixes, from_rev)
+    }
+
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.inner.watch_list(prefix)
+    }
+}
+
+type AdmitEvent = (&'static str, AdmissionOperation, String, bool);
+type AdmitLog = Arc<Mutex<Vec<AdmitEvent>>>;
+
+/// Records every admission call (`phase`, `operation`, `subresource`, `has_old`)
+/// and optionally stamps a create-only label during `CREATE` mutation so tests
+/// can prove retry starts from the original pristine input.
+#[derive(Clone, Default)]
+struct RecordingPlugin {
+    log: AdmitLog,
+    stamp_create_only_label: bool,
+}
+
+impl AdmissionPlugin for RecordingPlugin {
+    fn admit(
+        &self,
+        attrs: &AdmissionAttributes,
+        obj: &mut AdmissionObject,
+        old: Option<&AdmissionObject>,
+    ) -> Result<(), AdmissionError> {
+        self.log.lock().unwrap().push((
+            "mutate",
+            attrs.operation,
+            attrs
+                .subresource
+                .as_ref()
+                .map(|s| s.as_str().to_owned())
+                .unwrap_or_default(),
+            old.is_some(),
+        ));
+        if self.stamp_create_only_label && attrs.operation == AdmissionOperation::Create {
+            match obj {
+                AdmissionObject::Other(m) => {
+                    m.metadata
+                        .labels
+                        .get_or_insert_with(Default::default)
+                        .insert("create-only-leak".to_owned(), "yes".to_owned());
+                }
+                AdmissionObject::Service(s) => {
+                    s.metadata
+                        .labels
+                        .get_or_insert_with(Default::default)
+                        .insert("create-only-leak".to_owned(), "yes".to_owned());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(
+        &self,
+        attrs: &AdmissionAttributes,
+        _obj: &AdmissionObject,
+        old: Option<&AdmissionObject>,
+    ) -> Result<(), AdmissionError> {
+        self.log.lock().unwrap().push((
+            "validate",
+            attrs.operation,
+            attrs
+                .subresource
+                .as_ref()
+                .map(|s| s.as_str().to_owned())
+                .unwrap_or_default(),
+            old.is_some(),
+        ));
+        Ok(())
+    }
+}
+
+/// P0: `PUT` carrying a `metadata.uid` enforces the storage UID precondition
+/// (`registry/rest/update.go:202` -> `storage/etcd3/store.go:510`) before
+/// admission, RV parsing, and creation — for both create-on-PUT kinds and
+/// existing objects of ordinary kinds.
+#[test]
+fn r3_p0_put_uid_precondition_enforced_before_rv_admission_and_create() {
+    let cfg = AdmissionConfig::none().with_plugin(BuiltinPlugin::NamespaceLifecycle, true);
+    let a = api().with_config(PipelineConfig {
+        elide_noop_updates: true,
+        admission: Some(AdmissionChain::with_config(cfg)),
+    });
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces",
+            &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "ns"}})
+        )
+        .0,
+        201
+    );
+
+    let fake_uid = "11111111-1111-1111-1111-111111111111";
+    let ep_url = "/api/v1/namespaces/ns/endpoints/x";
+
+    // 1. Absent create-on-PUT kind with UID + numeric RV -> 409 Conflict, nothing created.
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        ep_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "x", "uid": fake_uid, "resourceVersion": "12345"}
+        }),
+    );
+    assert_eq!(c, 409, "absent Endpoints with UID must return 409: {o}");
+    assert_eq!(o["reason"], "Conflict", "{o}");
+    assert_eq!(o["details"]["kind"], "endpoints", "{o}");
+    assert_eq!(o["details"]["name"], "x", "{o}");
+    assert_eq!(
+        msg(&o),
+        format!(
+            "Operation cannot be fulfilled on endpoints \"x\": StorageError: invalid object, Code: 4, Key: /registry/services/endpoints/ns/x, ResourceVersion: 0, AdditionalErrorMsg: Precondition failed: UID in precondition: {fake_uid}, UID in object meta: "
+        ),
+        "{o}"
+    );
+    assert_eq!(req(&a, Method::Get, ep_url, &Value::Null).0, 404);
+
+    // 2. Absent create-on-PUT kind with UID + malformed RV -> 409 before RV parse.
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        ep_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "x", "uid": fake_uid, "resourceVersion": "bad"}
+        }),
+    );
+    assert_eq!(c, 409, "UID precondition must precede RV parse: {o}");
+
+    // 3. Absent create-on-PUT kind in missing namespace -> 409 BEFORE NamespaceLifecycle admission (404).
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        "/api/v1/namespaces/no-such-ns/limitranges/lr",
+        &json!({
+            "apiVersion": "v1",
+            "kind": "LimitRange",
+            "metadata": {"name": "lr", "uid": fake_uid},
+            "spec": {"limits": [{"type": "Container", "default": {"cpu": "100m"}}]}
+        }),
+    );
+    assert_eq!(
+        c, 409,
+        "UID precondition must precede NamespaceLifecycle admission: {o}"
+    );
+
+    // 4. Absent Service /status with UID -> 409 Conflict, nothing created.
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        &format!("{SVCS}/st-uid/status"),
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "st-uid", "uid": fake_uid},
+            "spec": {"ports": [{"port": 80}]}
+        }),
+    );
+    assert_eq!(c, 409, "absent Service /status with UID must 409: {o}");
+    assert_eq!(
+        req(&a, Method::Get, &format!("{SVCS}/st-uid"), &Value::Null).0,
+        404
+    );
+
+    // 5. Absent ordinary (non-create-on-PUT) kind with UID -> 404 NotFound (ignoreNotFound=false).
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        "/api/v1/namespaces/ns/configmaps/absent-cm",
+        &json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "absent-cm", "uid": fake_uid}
+        }),
+    );
+    assert_eq!(c, 404, "absent ConfigMap must stay 404: {o}");
+
+    // 6. Existing create-on-PUT kind (Endpoints) with mismatched UID -> 409 Conflict.
+    let (c, created_ep) = req(
+        &a,
+        Method::Put,
+        ep_url,
+        &json!({"apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": "x"}}),
+    );
+    assert_eq!(c, 201, "{created_ep}");
+    let real_ep_uid = created_ep["metadata"]["uid"].as_str().unwrap().to_owned();
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        ep_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "x", "uid": fake_uid, "labels": {"stale": "yes"}}
+        }),
+    );
+    assert_eq!(c, 409, "existing Endpoints wrong UID must 409: {o}");
+    assert_eq!(
+        msg(&o),
+        format!(
+            "Operation cannot be fulfilled on endpoints \"x\": StorageError: invalid object, Code: 4, Key: /registry/services/endpoints/ns/x, ResourceVersion: 0, AdditionalErrorMsg: Precondition failed: UID in precondition: {fake_uid}, UID in object meta: {real_ep_uid}"
+        ),
+        "{o}"
+    );
+    // Matching UID succeeds.
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        ep_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "x", "uid": real_ep_uid, "labels": {"fresh": "yes"}}
+        }),
+    );
+    assert_eq!(c, 200, "matching UID must succeed: {o}");
+
+    // 7. Existing ordinary kind (ConfigMap) with mismatched UID + malformed RV -> 409 before RV parse.
+    let cm_url = "/api/v1/namespaces/ns/configmaps/m";
+    let (c, created_cm) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/ns/configmaps",
+        &json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "m"}, "data": {"k": "v"}}),
+    );
+    assert_eq!(c, 201, "{created_cm}");
+    let real_cm_uid = created_cm["metadata"]["uid"].as_str().unwrap().to_owned();
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        cm_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "m", "uid": fake_uid, "resourceVersion": "bad"}
+        }),
+    );
+    assert_eq!(
+        c, 409,
+        "existing ConfigMap wrong UID must 409 before RV parse: {o}"
+    );
+    assert_eq!(
+        msg(&o),
+        format!(
+            "Operation cannot be fulfilled on configmaps \"m\": StorageError: invalid object, Code: 4, Key: /registry/configmaps/ns/m, ResourceVersion: 0, AdditionalErrorMsg: Precondition failed: UID in precondition: {fake_uid}, UID in object meta: {real_cm_uid}"
+        ),
+        "{o}"
+    );
+    // Matching UID updates cleanly.
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        cm_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "m", "uid": real_cm_uid},
+            "data": {"k": "v2"}
+        }),
+    );
+    assert_eq!(c, 200, "{o}");
+    assert_eq!(o["data"]["k"], "v2");
+}
+
+/// P1-1: When two writers concurrently PUT a missing create-on-PUT object and
+/// collide on the `ExpectRev::Absent` create write, the loser retries from its
+/// original pristine input against the winner, runs UPDATE admission, and
+/// returns `200` (upstream `GuaranteedUpdate`, `storage/etcd3/store.go:617`).
+#[test]
+fn r3_p1_1_concurrent_put_create_collision_retries_as_update() {
+    // Prepare a valid stored protobuf Endpoints payload as the concurrent winner.
+    let seed = api();
+    let (c, winner) = req(
+        &seed,
+        Method::Put,
+        "/api/v1/namespaces/ns/endpoints/race-ep",
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "race-ep", "labels": {"who": "winner"}}
+        }),
+    );
+    assert_eq!(c, 201, "{winner}");
+    let winner_uid = winner["metadata"]["uid"].as_str().unwrap().to_owned();
+    let winner_bytes = rk_dst::block_on(
+        seed.store()
+            .get(b"/registry/services/endpoints/ns/race-ep", None),
+    )
+    .unwrap()
+    .0
+    .unwrap()
+    .value;
+
+    // 1. Unconditional PUT colliding on create -> retries against winner, runs UPDATE admission, returns 200.
+    let plugin = RecordingPlugin {
+        log: Arc::new(Mutex::new(Vec::new())),
+        stamp_create_only_label: true,
+    };
+    let log = Arc::clone(&plugin.log);
+    let store = RacingCreateStore::single_collision(
+        "/registry/services/endpoints/ns/race-ep",
+        winner_bytes.clone(),
+    );
+    let raced = ApiPipeline::new(store).with_admission_plugin(Arc::new(plugin));
+    let (c, out) = json_of(call(
+        &raced,
+        Method::Put,
+        "/api/v1/namespaces/ns/endpoints/race-ep",
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "race-ep", "labels": {"who": "loser"}}
+        }),
+    ));
+    assert_eq!(
+        c, 200,
+        "create-on-PUT collision must retry as UPDATE and return 200: {out}"
+    );
+    assert_eq!(
+        out["metadata"]["uid"], winner_uid,
+        "retry must update the winning object's UID: {out}"
+    );
+    assert_eq!(out["metadata"]["labels"]["who"], "loser", "{out}");
+    assert!(
+        out["metadata"]["labels"].get("create-only-leak").is_none(),
+        "retry must start from original pristine input, not attempt-1 create mutation: {out}"
+    );
+    let events = log.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec![
+            ("mutate", AdmissionOperation::Create, String::new(), false),
+            ("validate", AdmissionOperation::Create, String::new(), false),
+            ("mutate", AdmissionOperation::Update, String::new(), true),
+            ("validate", AdmissionOperation::Update, String::new(), true),
+        ],
+        "expected CREATE admission on attempt 1 then UPDATE admission on retry"
+    );
+
+    // 2. Versioned PUT (`resourceVersion: "12345"`) colliding on create -> retry sees RV mismatch -> 409 modified (not AlreadyExists).
+    let store = RacingCreateStore::single_collision(
+        "/registry/services/endpoints/ns/race-ep",
+        winner_bytes.clone(),
+    );
+    let raced = ApiPipeline::new(store);
+    let (c, out) = json_of(call(
+        &raced,
+        Method::Put,
+        "/api/v1/namespaces/ns/endpoints/race-ep",
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "race-ep", "resourceVersion": "12345"}
+        }),
+    ));
+    assert_eq!(c, 409, "{out}");
+    assert_eq!(out["reason"], "Conflict", "{out}");
+    assert!(
+        msg(&out).contains("the object has been modified"),
+        "versioned collision must report Conflict modified, not AlreadyExists: {out}"
+    );
+
+    // 3. Lease (`AllowUnconditionalUpdate == false`) colliding on create -> retry returns 422 Invalid.
+    let (c, _) = req(
+        &seed,
+        Method::Put,
+        "/apis/coordination.k8s.io/v1/namespaces/ns/leases/race-lease",
+        &json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {"name": "race-lease"},
+            "spec": {"holderIdentity": "w1"}
+        }),
+    );
+    assert_eq!(c, 201);
+    let lease_bytes = rk_dst::block_on(seed.store().get(b"/registry/leases/ns/race-lease", None))
+        .unwrap()
+        .0
+        .unwrap()
+        .value;
+    let store = RacingCreateStore::single_collision("/registry/leases/ns/race-lease", lease_bytes);
+    let raced = ApiPipeline::new(store);
+    let (c, out) = json_of(call(
+        &raced,
+        Method::Put,
+        "/apis/coordination.k8s.io/v1/namespaces/ns/leases/race-lease",
+        &json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {"name": "race-lease"},
+            "spec": {"holderIdentity": "w2"}
+        }),
+    ));
+    assert_eq!(
+        c, 422,
+        "Lease create collision must retry and fail 422 (RV required for update): {out}"
+    );
+    assert_eq!(out["reason"], "Invalid", "{out}");
+
+    // 4. Perpetual collisions are bounded by MAX_RETRIES and return 409 Conflict.
+    let store = RacingCreateStore::perpetual_collision(
+        "/registry/services/endpoints/ns/race-ep",
+        winner_bytes,
+    );
+    let raced = ApiPipeline::new(store);
+    let (c, out) = json_of(call(
+        &raced,
+        Method::Put,
+        "/api/v1/namespaces/ns/endpoints/race-ep",
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "race-ep"}
+        }),
+    ));
+    assert_eq!(c, 409, "bounded retry exhaustion must return 409: {out}");
+    assert_eq!(out["reason"], "Conflict", "{out}");
+    assert_eq!(
+        raced.store().attempts.load(Ordering::SeqCst),
+        16,
+        "GuaranteedUpdate loop must be bounded to MAX_RETRIES (16)"
+    );
+}
+
+/// P2-a: `PUT services/<name>/status` on a missing Service creates it like
+/// upstream (`service/storage/storage.go:106`): Service create strategy clears
+/// submitted status, skips ClusterIP / NodePort allocation, and carries
+/// `subresource = "status"` through create authorization, admission, and field
+/// management; returns `201` then `GET` `200`.
+#[test]
+fn r3_p2_a_put_missing_service_status_creates_without_allocation() {
+    let plugin = RecordingPlugin::default();
+    let log = Arc::clone(&plugin.log);
+    let a = api()
+        .with_admission_plugin(Arc::new(plugin))
+        .with_authorizer(SubRules(vec![
+            ("system:admin", "*", "*", "*", "*"),
+            // `main-creator` has `update` on `services/status` and `create` ONLY on `services` (sub="").
+            ("main-creator", "update", "services", "status", "*"),
+            ("main-creator", "create", "services", "", "*"),
+            // `status-creator` has `update` + `create` on `services/status`.
+            ("status-creator", "update", "services", "status", "*"),
+            ("status-creator", "create", "services", "status", "*"),
+        ]));
+
+    // 1. Caller missing `create` on `services/status` is forbidden (403); invalid body is 422 first.
+    let (c, o) = req_as(
+        &a,
+        "main-creator",
+        Method::Put,
+        &format!("{SVCS}/bad/status"),
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "bad"},
+            "spec": {"type": "ClusterIP"}
+        }),
+    );
+    assert_eq!(c, 422, "validation must run before create authz: {o}");
+
+    let body = json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "st", "labels": {"from": "status"}},
+        "spec": {"type": "NodePort", "ports": [{"port": 80}]},
+        "status": {"loadBalancer": {"ingress": [{"ip": "1.2.3.4"}]}}
+    });
+    let (c, o) = req_as(
+        &a,
+        "main-creator",
+        Method::Put,
+        &format!("{SVCS}/st/status"),
+        &body,
+    );
+    assert_eq!(c, 403, "create authz must carry subresource=status: {o}");
+    assert!(
+        msg(&o).contains("cannot create resource \"services/status\""),
+        "{o}"
+    );
+    assert_eq!(
+        req(&a, Method::Get, &format!("{SVCS}/st"), &Value::Null).0,
+        404
+    );
+
+    // 2. Authorized caller creates via `/status`: 201, cleared status, NO ClusterIP/NodePort,
+    // `subresource: "status"` in admission and managedFields.
+    log.lock().unwrap().clear();
+    let (c, created) = req_as(
+        &a,
+        "status-creator",
+        Method::Put,
+        &format!("{SVCS}/st/status?fieldManager=st-mgr"),
+        &body,
+    );
+    assert_eq!(
+        c, 201,
+        "PUT missing services/st/status must create (201): {created}"
+    );
+    assert!(
+        created["spec"]
+            .get("clusterIP")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty(),
+        "Service /status create must NOT allocate ClusterIP: {created}"
+    );
+    assert!(
+        created["spec"]
+            .get("clusterIPs")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "Service /status create must NOT allocate clusterIPs: {created}"
+    );
+    assert!(
+        created["spec"]["ports"][0]
+            .get("nodePort")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            == 0,
+        "Service /status create must NOT allocate NodePort: {created}"
+    );
+    assert!(
+        created["status"]["loadBalancer"]
+            .get("ingress")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "Service create strategy must clear submitted status: {created}"
+    );
+    let mf = created["metadata"]["managedFields"]
+        .as_array()
+        .expect("managedFields");
+    assert!(
+        mf.iter()
+            .any(|e| e["manager"] == "st-mgr" && e["subresource"] == "status"),
+        "field management must record subresource=status: {created}"
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            (
+                "mutate",
+                AdmissionOperation::Create,
+                "status".to_owned(),
+                false
+            ),
+            (
+                "validate",
+                AdmissionOperation::Create,
+                "status".to_owned(),
+                false
+            ),
+        ],
+        "admission must see CREATE with subresource=status"
+    );
+
+    // 3. GET returns 200 with the same unallocated Service.
+    let (c, got) = req(&a, Method::Get, &format!("{SVCS}/st"), &Value::Null);
+    assert_eq!(c, 200, "{got}");
+    assert_eq!(got["metadata"]["uid"], created["metadata"]["uid"]);
+    assert!(
+        got["spec"]
+            .get("clusterIP")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty(),
+        "{got}"
+    );
+
+    // 4. Pool is untouched: a normal POST NodePort Service still receives the first IP and NodePort.
+    let (c, normal) = req(&a, Method::Post, SVCS, &svc("normal", "NodePort"));
+    assert_eq!(c, 201, "{normal}");
+    assert_eq!(normal["spec"]["clusterIP"], "10.96.0.1", "{normal}");
+    assert_eq!(normal["spec"]["ports"][0]["nodePort"], 30000, "{normal}");
+}
+
+/// P2-b: A malformed `metadata.resourceVersion` on PUT returns upstream's `500`
+/// with an empty `reason` (`strconv.ParseUint` propagated via
+/// `responsewriters/status.go:60`), and key existence is checked first so a
+/// missing non-create-on-update kind returns `404` (`store.go:705`).
+#[test]
+fn r3_p2_b_malformed_rv_returns_500_empty_reason_and_checks_existence_first() {
+    let a = api();
+    let ep_url = "/api/v1/namespaces/ns/endpoints/bad-rv";
+
+    // 1. Missing create-on-update kind with malformed RV -> 500 with empty reason.
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        ep_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "bad-rv", "resourceVersion": "bad"}
+        }),
+    );
+    assert_eq!(c, 500, "malformed RV on PUT must return 500: {o}");
+    assert_eq!(
+        o.get("reason").and_then(Value::as_str).unwrap_or(""),
+        "",
+        "reason must be empty: {o}"
+    );
+    assert_eq!(
+        msg(&o),
+        r#"strconv.ParseUint: parsing "bad": invalid syntax"#,
+        "{o}"
+    );
+
+    // 2. Overflowing RV -> 500 with empty reason.
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        ep_url,
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "bad-rv", "resourceVersion": "99999999999999999999999999"}
+        }),
+    );
+    assert_eq!(c, 500, "{o}");
+    assert_eq!(o.get("reason").and_then(Value::as_str).unwrap_or(""), "");
+    assert_eq!(
+        msg(&o),
+        r#"strconv.ParseUint: parsing "99999999999999999999999999": value out of range"#,
+        "{o}"
+    );
+
+    // 3. Missing non-create-on-update kind (ConfigMap) with bad RV -> 404 before parsing.
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        "/api/v1/namespaces/ns/configmaps/missing-bad-rv",
+        &json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "missing-bad-rv", "resourceVersion": "bad"}
+        }),
+    );
+    assert_eq!(
+        c, 404,
+        "missing ConfigMap with bad RV must return 404 before RV parse: {o}"
+    );
+    assert_eq!(o["reason"], "NotFound", "{o}");
+
+    // 4. Existing ConfigMap with bad RV -> 500 with empty reason.
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces/ns/configmaps",
+            &json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "exists"}})
+        )
+        .0,
+        201
+    );
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        "/api/v1/namespaces/ns/configmaps/exists",
+        &json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "exists", "resourceVersion": "bad"}
+        }),
+    );
+    assert_eq!(c, 500, "{o}");
+    assert_eq!(o.get("reason").and_then(Value::as_str).unwrap_or(""), "");
+    assert_eq!(
+        msg(&o),
+        r#"strconv.ParseUint: parsing "bad": invalid syntax"#,
+        "{o}"
+    );
+}
+
+/// P2-c: Dry-run create-via-PUT echoes the supplied numeric `resourceVersion`
+/// (`rest/meta.go:30`, `registry/generic/registry/dryrun.go:101`) while
+/// persisting nothing.
+#[test]
+fn r3_p2_c_dry_run_create_via_put_echoes_numeric_rv() {
+    let a = api();
+    let ep_url = "/api/v1/namespaces/ns/endpoints/dry-rv";
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        &format!("{ep_url}?dryRun=All"),
+        &json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "dry-rv", "resourceVersion": "12345"}
+        }),
+    );
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(
+        o["metadata"]["resourceVersion"], "12345",
+        "dry-run create-via-PUT must echo supplied numeric RV: {o}"
+    );
+    assert_eq!(req(&a, Method::Get, ep_url, &Value::Null).0, 404);
+}
+
+/// P2-d: A PUT body with `generateName` only (empty `metadata.name`) returns
+/// upstream's exact `400 BadRequest` message from `handlers/namer.go:69` and
+/// `handlers/rest.go:273`.
+#[test]
+fn r3_p2_d_generate_name_only_body_gives_undeterminable_name_error() {
+    let a = api();
+    let ep_url = "/api/v1/namespaces/ns/endpoints/x";
+    for meta in [json!({"generateName": "x-"}), json!({})] {
+        let (c, o) = req(
+            &a,
+            Method::Put,
+            ep_url,
+            &json!({"apiVersion": "v1", "kind": "Endpoints", "metadata": meta}),
+        );
+        assert_eq!(c, 400, "{o}");
+        assert_eq!(o["reason"], "BadRequest", "{o}");
+        assert_eq!(
+            msg(&o),
+            "the name of the object (x based on URL) was undeterminable: name must be provided",
+            "{o}"
+        );
+    }
+    // Non-empty mismatched name keeps the mismatch message.
+    let (c, o) = req(
+        &a,
+        Method::Put,
+        ep_url,
+        &json!({"apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": "y"}}),
+    );
+    assert_eq!(c, 400, "{o}");
+    assert_eq!(
+        msg(&o),
+        "the name of the object (y) does not match the name on the URL (x)",
+        "{o}"
     );
 }

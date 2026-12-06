@@ -181,20 +181,25 @@ impl<K> DeleteOutcome<K> {
 
 /// How a create reached the shared create path (`create_via`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CreateVia {
-    /// `POST` to the collection (request name `""`).
+enum CreateVia<'a> {
+    /// `POST` to the collection (request name `""`, subresource `""`).
     Post,
     /// `PUT` on a missing object of an `AllowCreateOnUpdate` kind: upstream
     /// `Store.Update`'s create branch
-    /// (`staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:714-772`
-    /// at v1.37.3). It is the full create path (`BeginCreate` allocation,
-    /// `BeforeCreate`, admission as `CREATE`, `201`), plus two differences:
-    /// the RBAC escalation check sees the URL name (`RoleEscalationAuthorized`
-    /// reads `RequestInfo.Name`), and the caller must also be allowed to
-    /// `create` the object. Upstream checks that between strategy validation
-    /// and validating admission (`withAuthorization`,
-    /// `endpoints/handlers/update.go:192-215,258`).
-    Update,
+    /// (`staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:714-785`
+    /// at v1.37.3). It is the full create path (`BeforeCreate`, admission as
+    /// `CREATE`, `201`), plus:
+    /// * `sub` carries the subresource (`""` for main resources; `"status"`
+    ///   for `Service/status`, which skips `BeginCreate` IP/NodePort
+    ///   allocation per `pkg/registry/core/service/storage/storage.go:106`);
+    /// * the RBAC escalation check runs once after mutating admission and sees
+    ///   the URL name (`RoleEscalationAuthorized` reads `RequestInfo.Name`);
+    /// * the caller must also be allowed to `create` the target
+    ///   resource/subresource (`withAuthorization`,
+    ///   `endpoints/handlers/update.go:192-215,258`);
+    /// * a supplied numeric `resourceVersion` is preserved for dry-run echo
+    ///   (`rest/meta.go:30`, `registry/generic/registry/dryrun.go:101`).
+    Update { sub: &'a str },
 }
 
 /// List request parameters.
@@ -402,6 +407,49 @@ pub fn parse_rv(raw: &str) -> ApiResult<Option<Revision>> {
         Ok(v) => Ok(Some(Revision(v))),
         Err(_) => Err(invalid_rv(raw, "value out of range")),
     }
+}
+
+/// `APIObjectVersioner.ObjectResourceVersion`
+/// (`storage/api_object_versioner.go:74-84` at v1.37.3): parses an object's
+/// `metadata.resourceVersion` inside `Store.Update`. Unlike
+/// `ParseResourceVersion` (query parameters), `ObjectResourceVersion` returns
+/// the raw `strconv.ParseUint` error, which `storeerr.InterpretUpdateError`
+/// passes through unchanged and `responsewriters.ErrorToAPIStatus`
+/// (`endpoints/handlers/responsewriters/status.go:60-81`) writes as HTTP `500`
+/// with an empty `reason`.
+fn parse_object_rv(raw: &str) -> ApiResult<Option<Revision>> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::unknown_internal(format!(
+            "strconv.ParseUint: parsing {raw:?}: invalid syntax"
+        )));
+    }
+    match raw.parse::<u64>() {
+        Ok(0) => Ok(None),
+        Ok(v) => Ok(Some(Revision(v))),
+        Err(_) => Err(ApiError::unknown_internal(format!(
+            "strconv.ParseUint: parsing {raw:?}: value out of range"
+        ))),
+    }
+}
+
+/// Upstream `UpdateStrategy.AllowCreateOnUpdate(ctx)` for `(K, mode)`.
+///
+/// Main resources follow `K::DEF.create_on_update`. Among subresources,
+/// upstream's `Service` `/status` store is copied from the main store with
+/// `serviceStatusStrategy` embedding `svcStrategy`
+/// (`pkg/registry/core/service/storage/storage.go:106`,
+/// `pkg/registry/core/service/strategy.go:129-134` at v1.37.3), so it also
+/// allows create-on-update (using the Service create strategy without
+/// `BeginCreate` ClusterIP/NodePort allocation).
+const fn allows_create_on_update<K: ApiKind>(mode: UpdateMode) -> bool {
+    if !K::DEF.create_on_update {
+        return false;
+    }
+    matches!(mode, UpdateMode::Main)
+        || (matches!(K::DEF.id, ResourceId::Services) && matches!(mode, UpdateMode::Status))
 }
 
 fn storage_decode_options() -> DecodeOptions {
@@ -1066,10 +1114,19 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         mut obj: K,
         w: &WriteOpts<'_>,
-        via: CreateVia,
+        via: CreateVia<'_>,
     ) -> ApiResult<(K, Vec<String>)> {
+        let sub = match via {
+            CreateVia::Post => "",
+            CreateVia::Update { sub } => sub,
+        };
         ensure_namespace::<K>(ns, &mut obj)?;
-        if !obj.meta().resource_version.is_empty() {
+        // Only collection POST rejects/clears a client `resourceVersion`
+        // (`Store.Create`). Create-via-PUT preserves a supplied numeric
+        // `resourceVersion` (`rest/meta.go:30`) so dry-run echoes it
+        // (`registry/generic/registry/dryrun.go:101`), while a real commit
+        // strips it in `encode_stored` and stamps the new revision.
+        if via == CreateVia::Post && !obj.meta().resource_version.is_empty() {
             if crate::rest::parse_rv_u64(&obj.meta().resource_version).is_some_and(|v| v != 0) {
                 return Err(ApiError::internal(
                     "resourceVersion should not be set on objects to be created",
@@ -1082,25 +1139,33 @@ impl<S: KvStore> ApiPipeline<S> {
         // the stored fields.
         obj.convert_incoming();
         if let Tracking::Update(manager) = w.tracking {
-            crate::ssa::track::<K>(None, &mut obj, manager, "", self.now());
+            crate::ssa::track::<K>(None, &mut obj, manager, sub, self.now());
         }
         let name = obj.meta().name.clone();
         // The escalation check's request name: `""` on a collection POST,
         // the URL name (== `metadata.name`) on a create-on-update PUT.
         let request_name = match via {
             CreateVia::Post => "",
-            CreateVia::Update => name.as_str(),
+            CreateVia::Update { .. } => name.as_str(),
         };
-        self.check_rbac_write::<K>(ns, request_name, None, &obj, w.identity)
-            .await?;
         let a = Admit {
             op: AdmissionOperation::Create,
             ns,
             name: &name,
-            sub: "",
+            sub,
         };
+        // Upstream `endpoints/handlers/create.go:202-209`,
+        // `endpoints/handlers/update.go:170-185`, and
+        // `pkg/registry/rbac/{role,clusterrole,rolebinding,clusterrolebinding}/policybased/storage.go:80`:
+        // mutating admission runs BEFORE the policy-based RBAC escalation/bind
+        // check, so the check runs once on the admitted object while preserving
+        // the URL request name on create-via-PUT.
         self.admit_mutate::<K>(&a, &mut obj, None, w).await?;
-        let _alloc = if K::DEF.id == ResourceId::Services {
+        if sub.is_empty() {
+            self.check_rbac_write::<K>(ns, request_name, None, &obj, w.identity)
+                .await?;
+        }
+        let _alloc = if K::DEF.id == ResourceId::Services && sub.is_empty() {
             Some(self.svc_alloc.lock().await)
         } else {
             None
@@ -1118,12 +1183,12 @@ impl<S: KvStore> ApiPipeline<S> {
         a: &Admit<'_>,
         mut obj: K,
         w: &WriteOpts<'_>,
-        via: CreateVia,
+        via: CreateVia<'_>,
     ) -> ApiResult<(K, Vec<String>)> {
         let generated = obj.meta().name.is_empty() && !obj.meta().generate_name.is_empty();
         self.prepare_create(&mut obj, w.tracking.is_on());
         obj.stamp_requester(w.identity);
-        let requested = obj.service().is_some().then(|| obj.clone());
+        let requested = (a.sub.is_empty() && obj.service().is_some()).then(|| obj.clone());
         let mut plan = self.allocate_and_validate(a, &mut obj, w, via).await?;
         let (mut renames, mut reallocs) = (0, 0);
         loop {
@@ -1167,14 +1232,15 @@ impl<S: KvStore> ApiPipeline<S> {
     /// reservations commit only with the object, so a later failure leaks
     /// nothing. A create-on-update also checks the `create` permission
     /// between validation and validating admission (see [`CreateVia::Update`]).
+    /// `Service/status` skips allocation (`service/storage/storage.go:106`).
     async fn allocate_and_validate<K: ApiKind>(
         &self,
         a: &Admit<'_>,
         obj: &mut K,
         w: &WriteOpts<'_>,
-        via: CreateVia,
+        via: CreateVia<'_>,
     ) -> ApiResult<SvcPlan> {
-        let plan = match obj.service_mut() {
+        let plan = match obj.service_mut().filter(|_| a.sub.is_empty()) {
             Some(svc) => {
                 let reserve = if w.dry_run {
                     Reserve::No
@@ -1186,8 +1252,8 @@ impl<S: KvStore> ApiPipeline<S> {
             None => SvcPlan::default(),
         };
         validate_create(obj)?;
-        if via == CreateVia::Update {
-            self.authorize_create_on_update::<K>(a.ns, a.name, w.identity)
+        if matches!(via, CreateVia::Update { .. }) {
+            self.authorize_create_on_update::<K>(a.ns, a.name, a.sub, w.identity)
                 .await?;
         }
         self.admit_validate::<K>(a, obj, None, w).await?;
@@ -1294,10 +1360,15 @@ impl<S: KvStore> ApiPipeline<S> {
     // -----------------------------------------------------------------------
 
     /// Update of the main resource, `/status`, `/finalize`, `/approval` or
-    /// `/scale`. Returns the stored object and whether it was created
-    /// (`AllowCreateOnUpdate`, only without a `resourceVersion`: a pinned
-    /// revision of a missing object is `404`, so a PATCH / apply racing a
-    /// delete never re-creates it). A client `PUT` goes through [`Self::update_put`].
+    /// `/scale`. Returns the stored object and whether it was created.
+    ///
+    /// Non-PUT callers (PATCH / SSA / internal writers) use [`Self::update`]
+    /// (`is_put = false`):
+    /// * no client PUT UID precondition is enforced;
+    /// * a pinned `resourceVersion` of a missing object returns `404`, so a
+    ///   PATCH / apply racing a delete never re-creates it.
+    ///
+    /// Client `PUT` requests go through [`Self::update_put`] (`is_put = true`).
     pub async fn update<K: ApiKind>(
         &self,
         ns: &str,
@@ -1323,12 +1394,15 @@ impl<S: KvStore> ApiPipeline<S> {
         self.update_with(ns, name, obj, mode, w, false).await
     }
 
-    /// A client `PUT`: [`Self::update`], except that on a missing object of
-    /// an `AllowCreateOnUpdate` kind it creates the object even when the
-    /// body carries a `resourceVersion`. Upstream `Store.Update` checks
-    /// only whether the object exists
-    /// (`registry/generic/registry/store.go:714-718` at v1.37.3), and the
-    /// stored object gets a fresh revision.
+    /// A client `PUT` (`is_put = true`): [`Self::update`] with upstream's
+    /// `rest.DefaultUpdatedObjectInfo` + `Store.Update` client-PUT semantics:
+    /// * a non-empty `metadata.uid` is enforced as a storage UID precondition
+    ///   (`409 Conflict`) before RV parsing, admission, or creation
+    ///   (`registry/rest/update.go:202`, `storage/etcd3/store.go:510`);
+    /// * on a missing object of an `AllowCreateOnUpdate` kind (including
+    ///   `Service/status`) with an empty `metadata.uid`, creation proceeds even
+    ///   when the body carries a numeric `resourceVersion`
+    ///   (`registry/generic/registry/store.go:714-746`).
     pub async fn update_put<K: ApiKind>(
         &self,
         ns: &str,
@@ -1363,27 +1437,48 @@ impl<S: KvStore> ApiPipeline<S> {
         mut obj: K,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
-        put: bool,
+        is_put: bool,
     ) -> ApiResult<(K, bool, Vec<String>)> {
-        ensure_namespace::<K>(ns, &mut obj)?;
+        // Upstream `endpoints/handlers/namer.go:69-85` + `handlers/rest.go:273`:
+        // an empty `metadata.name` (including `generateName`-only bodies) fails
+        // with "was undeterminable: name must be provided".
+        if obj.meta().name.is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "the name of the object ({name} based on URL) was undeterminable: name must be provided"
+            )));
+        }
         if obj.meta().name != name {
             return Err(ApiError::bad_request(format!(
                 "the name of the object ({}) does not match the name on the URL ({name})",
                 obj.meta().name
             )));
         }
-        let want = parse_rv(&obj.meta().resource_version)?;
+        ensure_namespace::<K>(ns, &mut obj)?;
         let alloc = if K::DEF.id == ResourceId::Services && mode == UpdateMode::Main {
             Some(self.svc_alloc.lock().await)
         } else {
             None
         };
-        Box::pin(self.update_locked(ns, name, obj, mode, w, want, put, alloc)).await
+        Box::pin(self.update_locked(ns, name, obj, mode, w, is_put, alloc)).await
     }
 
-    /// The `GuaranteedUpdate` loop of [`Self::update`] (holding the Service
-    /// allocation lock `alloc`, if any).
-    #[allow(clippy::too_many_arguments)]
+    /// The `GuaranteedUpdate` loop of [`Self::update`] / [`Self::update_put`]
+    /// (holding the Service allocation lock `alloc`, if any).
+    ///
+    /// `is_put` preserves the client-PUT distinction through both the storage
+    /// UID precondition (`etcd3/store.go:510`) and the absent-object branch
+    /// (`generic/registry/store.go:705-746`):
+    /// * When `is_put` is `true`, a non-empty `obj.meta().uid` is checked as a
+    ///   storage UID precondition (`409 Conflict`) **before** RV parsing,
+    ///   admission, or create-on-update (comparing against `""` on an absent
+    ///   `AllowCreateOnUpdate` resource, and against `old.meta().uid` when the
+    ///   object exists). When `uid` is empty on a missing `AllowCreateOnUpdate`
+    ///   resource (including `Service/status`), creation succeeds even with a
+    ///   numeric `resourceVersion`.
+    /// * When `is_put` is `false` (PATCH / SSA / internal writers), no client
+    ///   PUT UID precondition is enforced and a PATCH racing deletion retains
+    ///   its `resourceVersion` fence (`want.is_none()` required to create).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn update_locked<K: ApiKind>(
         &self,
         ns: &str,
@@ -1391,11 +1486,11 @@ impl<S: KvStore> ApiPipeline<S> {
         obj: K,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
-        want: Option<Revision>,
-        put: bool,
-        alloc: Option<tokio::sync::MutexGuard<'_, ()>>,
+        is_put: bool,
+        mut alloc: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> ApiResult<(K, bool, Vec<String>)> {
         let key = K::DEF.key(ns, name);
+        let allows_create = allows_create_on_update::<K>(mode);
         let mut reallocs = 0;
         for _ in 0..MAX_RETRIES {
             let found = self
@@ -1403,29 +1498,65 @@ impl<S: KvStore> ApiPipeline<S> {
                 .await
                 .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
             let Some((entry_key, entry)) = found else {
-                if mode == UpdateMode::Main && K::DEF.create_on_update && (put || want.is_none()) {
-                    // `rest.Update` create-on-update: the full create path,
-                    // and the caller must also be authorized to `create`
-                    // this object. Only the main resource: upstream's
-                    // Service `/status` store would also create, but it
-                    // stores a Service with no ClusterIP allocated. That
-                    // looks like an upstream defect and is not reproduced.
-                    drop(alloc);
-                    let mut obj = obj;
-                    obj.meta_mut().resource_version.clear();
-                    return Box::pin(self.create_via(ns, obj, w, CreateVia::Update))
-                        .await
-                        .map(|(o, warnings)| (o, true, warnings));
+                if !allows_create {
+                    // Upstream `store.go:705-706` + `etcd3/store.go:1195`:
+                    // `ignoreNotFound` is false, so missing objects return 404
+                    // before UID precondition or RV parsing.
+                    return Err(ApiError::not_found(qr::<K>(), name).storage_race());
                 }
-                return Err(ApiError::not_found(qr::<K>(), name).storage_race());
+                if is_put && !obj.meta().uid.is_empty() {
+                    // `GuaranteedUpdate(ignoreNotFound)` checks the UID
+                    // precondition against the empty object before RV parsing,
+                    // admission, or create-on-update (`etcd3/store.go:510`).
+                    return Err(ApiError::update_precondition_uid(
+                        qr::<K>(),
+                        name,
+                        &key,
+                        &obj.meta().uid,
+                        "",
+                    ));
+                }
+                let want = parse_object_rv(&obj.meta().resource_version)?;
+                if !(is_put || want.is_none()) {
+                    return Err(ApiError::not_found(qr::<K>(), name).storage_race());
+                }
+                // `rest.Update` create-on-update: full create path (Service
+                // `/status` skips allocation and carries `"status"` through
+                // authz, admission, and field management). On a concurrent
+                // create collision, retry the `GuaranteedUpdate` loop from the
+                // original pristine `obj` against the winner (`etcd3/store.go:617`).
+                drop(alloc.take());
+                let via = CreateVia::Update {
+                    sub: mode.subresource(),
+                };
+                match Box::pin(self.create_via(ns, obj.clone(), w, via)).await {
+                    Ok((out, warnings)) => return Ok((out, true, warnings)),
+                    Err(e) if e.reason() == "AlreadyExists" && e.is_storage_race() => {
+                        if K::DEF.id == ResourceId::Services && mode == UpdateMode::Main {
+                            alloc = Some(self.svc_alloc.lock().await);
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             };
+            let old = decode_stored::<K>(&entry)?;
+            if is_put && !obj.meta().uid.is_empty() && obj.meta().uid != old.meta().uid {
+                return Err(ApiError::update_precondition_uid(
+                    qr::<K>(),
+                    name,
+                    &entry_key,
+                    &obj.meta().uid,
+                    &old.meta().uid,
+                ));
+            }
+            let want = parse_object_rv(&obj.meta().resource_version)?;
             if want.is_none() && !K::DEF.unconditional_update {
                 return Err(unconditional_update_invalid::<K>(name));
             }
             if want.is_some_and(|r| r != entry.mod_rev) {
                 return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
             }
-            let old = decode_stored::<K>(&entry)?;
             let mut attempt = obj.clone();
             if want.is_none() {
                 // Unconditional update (`AllowUnconditionalUpdate`): adopt
@@ -1604,11 +1735,13 @@ impl<S: KvStore> ApiPipeline<S> {
         Err(signer_forbidden(verb, signer))
     }
 
-    /// Create-on-update authorization (verb `create` on the target).
+    /// Create-on-update authorization (verb `create` on the target, preserving
+    /// `subresource` per upstream `endpoints/handlers/update.go:192-203`).
     pub(crate) async fn authorize_create_on_update<K: ApiKind>(
         &self,
         ns: &str,
         name: &str,
+        subresource: &str,
         identity: &Identity,
     ) -> ApiResult<()> {
         self.ensure_rbac_fresh().await?;
@@ -1620,7 +1753,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 resource_request: true,
                 api_group: K::DEF.group,
                 resource: K::DEF.resource,
-                subresource: "",
+                subresource,
                 namespace: ns,
                 name,
                 path: "",

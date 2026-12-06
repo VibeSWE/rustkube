@@ -1473,6 +1473,329 @@ async fn mutating_webhook_cannot_escalate_rbac() {
     assert_eq!(r.code, 403, "{}", r.body);
 }
 
+/// P1-2 (audit round 2 W2-3 R3): RBAC create-via-PUT runs the escalation/bind
+/// check ONCE on the post-mutating-admission object while preserving the URL
+/// request name (`pkg/registry/rbac/*/policybased/storage.go:80`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_p1_2_rbac_put_create_mutating_webhook_preserves_url_name_and_checks_once() {
+    struct CountingRbacAuthz {
+        escalate_calls: Arc<Mutex<Vec<(String, String)>>>,
+        bind_calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl Authorizer for CountingRbacAuthz {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            if a.identity.username == "system:admin" {
+                return Decision::Allow;
+            }
+            if a.verb == "escalate" {
+                self.escalate_calls
+                    .lock()
+                    .unwrap()
+                    .push((a.resource.to_owned(), a.name.to_owned()));
+                // `dave` has resourceName-scoped `escalate` on `roles/x` and `clusterroles/cx`.
+                if a.identity.username == "dave"
+                    && ((a.resource == "roles" && a.name == "x")
+                        || (a.resource == "clusterroles" && a.name == "cx"))
+                {
+                    return Decision::Allow;
+                }
+                return Decision::Deny(String::new());
+            }
+            if a.verb == "bind" {
+                self.bind_calls
+                    .lock()
+                    .unwrap()
+                    .push((a.resource.to_owned(), a.name.to_owned()));
+                if a.identity.username == "dave"
+                    && ((a.resource == "roles" && a.name == "secret-role")
+                        || (a.resource == "clusterroles" && a.name == "secret-crole"))
+                {
+                    return Decision::Allow;
+                }
+                return Decision::Deny(String::new());
+            }
+            // Both `dave` and `alice` may create/update/get RBAC resources.
+            if matches!(a.verb, "create" | "update" | "get") {
+                return Decision::Allow;
+            }
+            Decision::Deny(String::new())
+        }
+    }
+
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|path, review| match path {
+            "/label" => ok(patch(
+                review,
+                &json!([{"op": "add", "path": "/metadata/labels", "value": {"mutated": "yes"}}]),
+            )),
+            "/sanitize" => ok(patch(
+                review,
+                &json!([{"op": "replace", "path": "/rules",
+                         "value": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}]}]),
+            )),
+            "/escalate" => ok(patch(
+                review,
+                &json!([{"op": "add", "path": "/rules/-",
+                         "value": {"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}}]),
+            )),
+            "/rewrite-binding" => ok(patch(
+                review,
+                &json!([{"op": "replace", "path": "/roleRef/name", "value": "secret-role"}]),
+            )),
+            _ => ok(allow(review)),
+        }),
+    )
+    .await;
+
+    let escalate_calls = Arc::new(Mutex::new(Vec::new()));
+    let bind_calls = Arc::new(Mutex::new(Vec::new()));
+    let api = pipeline(&p, mock.port, true).with_authorizer(CountingRbacAuthz {
+        escalate_calls: Arc::clone(&escalate_calls),
+        bind_calls: Arc::clone(&bind_calls),
+    });
+
+    // Seed roles for binding tests and give `alice` configmaps get in `default`.
+    let r = req(
+        &api,
+        Method::Post,
+        &format!("{RBAC}/namespaces/default/roles"),
+        &role("cm-role", "configmaps"),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let r = req(
+        &api,
+        Method::Post,
+        &format!("{RBAC}/namespaces/default/roles"),
+        &role("secret-role", "secrets"),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let r = req(
+        &api,
+        Method::Post,
+        &format!("{RBAC}/clusterroles"),
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": "secret-crole"},
+            "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let r = req(
+        &api,
+        Method::Post,
+        &format!("{RBAC}/namespaces/default/rolebindings"),
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "alice-cm", "namespace": "default"},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "cm-role"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "alice"}]
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+
+    let dave = Identity::new("dave");
+    let alice = Identity::new("alice");
+    let all_rbac_rule = json!([{
+        "operations": ["CREATE"],
+        "apiGroups": ["rbac.authorization.k8s.io"],
+        "apiVersions": ["v1"],
+        "resources": ["roles", "clusterroles", "rolebindings", "clusterrolebindings"]
+    }]);
+
+    // 1. CREATE mutating webhook adds a label; dave has resourceName-scoped escalate/bind.
+    api.set_mutating_webhook_configurations(&[mutating(
+        "label",
+        vec![webhook(
+            "label.example.com",
+            url_client(&mock, "/label", &ca_b64(&p)),
+            &json!({"rules": all_rbac_rule}),
+        )],
+    )])
+    .unwrap();
+
+    // Role `x` via PUT -> 201, label applied, escalate checked ONCE with name "x".
+    escalate_calls.lock().unwrap().clear();
+    let r = req_as(
+        &api,
+        &dave,
+        Method::Put,
+        &format!("{RBAC}/namespaces/default/roles/x"),
+        &role("x", "secrets"),
+    )
+    .await;
+    assert_eq!(
+        r.code, 201,
+        "PUT Role/x with resourceName-scoped escalate + label webhook must return 201: {}",
+        r.body
+    );
+    assert_eq!(r.body["metadata"]["labels"]["mutated"], "yes", "{}", r.body);
+    assert_eq!(
+        *escalate_calls.lock().unwrap(),
+        vec![("roles".to_owned(), "x".to_owned())],
+        "escalate check must run exactly once with URL name 'x'"
+    );
+
+    // ClusterRole `cx` via PUT -> 201, label applied, escalate checked ONCE with name "cx".
+    escalate_calls.lock().unwrap().clear();
+    let r = req_as(
+        &api,
+        &dave,
+        Method::Put,
+        &format!("{RBAC}/clusterroles/cx"),
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": "cx"},
+            "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    assert_eq!(r.body["metadata"]["labels"]["mutated"], "yes", "{}", r.body);
+    assert_eq!(
+        *escalate_calls.lock().unwrap(),
+        vec![("clusterroles".to_owned(), "cx".to_owned())],
+        "ClusterRole escalate check must run once with URL name 'cx'"
+    );
+
+    // RoleBinding + ClusterRoleBinding via PUT with bind grant + label webhook -> 201, checked ONCE.
+    bind_calls.lock().unwrap().clear();
+    let r = req_as(
+        &api,
+        &dave,
+        Method::Put,
+        &format!("{RBAC}/namespaces/default/rolebindings/rb-x"),
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "rb-x", "namespace": "default"},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "secret-role"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "bob"}]
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    assert_eq!(r.body["metadata"]["labels"]["mutated"], "yes", "{}", r.body);
+    assert_eq!(
+        *bind_calls.lock().unwrap(),
+        vec![("roles".to_owned(), "secret-role".to_owned())],
+        "RoleBinding bind check must run once after mutating admission"
+    );
+
+    bind_calls.lock().unwrap().clear();
+    let r = req_as(
+        &api,
+        &dave,
+        Method::Put,
+        &format!("{RBAC}/clusterrolebindings/crb-x"),
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "crb-x"},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "secret-crole"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "bob"}]
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    assert_eq!(r.body["metadata"]["labels"]["mutated"], "yes", "{}", r.body);
+    assert_eq!(
+        *bind_calls.lock().unwrap(),
+        vec![("clusterroles".to_owned(), "secret-crole".to_owned())],
+        "ClusterRoleBinding bind check must run once after mutating admission"
+    );
+
+    // 2. Mutating webhook sanitizes an escalating rule BEFORE escalation check -> 201 for alice.
+    api.set_mutating_webhook_configurations(&[mutating(
+        "sanitize",
+        vec![webhook(
+            "sanitize.example.com",
+            url_client(&mock, "/sanitize", &ca_b64(&p)),
+            &json!({"rules": all_rbac_rule}),
+        )],
+    )])
+    .unwrap();
+    let r = req_as(
+        &api,
+        &alice,
+        Method::Put,
+        &format!("{RBAC}/namespaces/default/roles/sanitized"),
+        &role("sanitized", "secrets"),
+    )
+    .await;
+    assert_eq!(
+        r.code, 201,
+        "escalation check must run AFTER mutating admission sanitizes rules: {}",
+        r.body
+    );
+
+    // 3. Mutating webhook adds an escalating rule -> 403 for alice, nothing stored.
+    api.set_mutating_webhook_configurations(&[mutating(
+        "escalate",
+        vec![webhook(
+            "escalate.example.com",
+            url_client(&mock, "/escalate", &ca_b64(&p)),
+            &json!({"rules": all_rbac_rule}),
+        )],
+    )])
+    .unwrap();
+    let r = req_as(
+        &api,
+        &alice,
+        Method::Put,
+        &format!("{RBAC}/namespaces/default/roles/blocked"),
+        &role("blocked", "configmaps"),
+    )
+    .await;
+    assert_eq!(r.code, 403, "{}", r.body);
+    assert_eq!(
+        req(
+            &api,
+            Method::Get,
+            &format!("{RBAC}/namespaces/default/roles/blocked"),
+            &Value::Null
+        )
+        .await
+        .code,
+        404
+    );
+
+    // 4. Mutating webhook rewrites RoleBinding roleRef to unheld role -> 403 for alice.
+    api.set_mutating_webhook_configurations(&[mutating(
+        "rewrite-binding",
+        vec![webhook(
+            "rewrite.example.com",
+            url_client(&mock, "/rewrite-binding", &ca_b64(&p)),
+            &json!({"rules": all_rbac_rule}),
+        )],
+    )])
+    .unwrap();
+    let r = req_as(
+        &api,
+        &alice,
+        Method::Put,
+        &format!("{RBAC}/namespaces/default/rolebindings/rb-blocked"),
+        &json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "rb-blocked", "namespace": "default"},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "cm-role"},
+            "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "bob"}]
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 403, "{}", r.body);
+}
+
 fn deployment(name: &str) -> Value {
     json!({"apiVersion": "apps/v1", "kind": "Deployment",
            "metadata": {"name": name, "namespace": "default"},

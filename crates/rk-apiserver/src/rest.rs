@@ -2246,7 +2246,7 @@ where
                 new.meta().name
             )));
         }
-        self.authorize_create_on_update::<K>(ns, name, w.identity)
+        self.authorize_create_on_update::<K>(ns, name, "", w.identity)
             .await?;
         new.meta_mut().resource_version.clear();
         Ok(new)

@@ -789,13 +789,13 @@ impl<S: KvStore> ApiPipeline<S> {
                 ))
             })?;
             next.stamp_type_meta();
-            if a.sub.is_empty() && next.rbac().is_some() {
-                let (url_name, old) = match a.op {
-                    AdmissionOperation::Update => (a.name, old),
-                    _ => ("", None),
-                };
-                Box::pin(self.check_rbac_write::<K>(a.ns, url_name, old, &next, w.identity))
-                    .await?;
+            // For `Create` (including create-via-PUT), `ApiPipeline::create_via`
+            // runs `check_rbac_write` once immediately after `admit_mutate`
+            // returns, preserving the URL request name on create-via-PUT
+            // (upstream `pkg/registry/rbac/*/policybased/storage.go:80`).
+            // Keep the `Update` recheck here until B6's update ordering lands.
+            if a.sub.is_empty() && a.op == AdmissionOperation::Update && next.rbac().is_some() {
+                Box::pin(self.check_rbac_write::<K>(a.ns, a.name, old, &next, w.identity)).await?;
             }
             *obj = next;
         }

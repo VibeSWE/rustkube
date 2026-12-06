@@ -13326,5 +13326,136 @@ async fn a2_dl3_put_on_missing_object_creates_over_https() {
         "{out}"
     );
     assert_eq!(raw_https_get(addr, &esc, ca, admin).await.0, 404);
+
+    // R3 P0: PUT carrying a stale UID on a missing create-on-PUT object returns 409 Conflict
+    // and creates nothing; mismatched UID on an existing ConfigMap also returns 409.
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/endpoints/dl3-uid-absent",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"dl3-uid-absent","uid":"11111111-1111-1111-1111-111111111111","resourceVersion":"12345"}}"#,
+    )
+    .await;
+    assert_eq!(
+        code, 409,
+        "stale-UID PUT on absent Endpoints must 409: {out}"
+    );
+    assert!(
+        out.contains("Precondition failed: UID in precondition: 11111111-1111-1111-1111-111111111111, UID in object meta: "),
+        "{out}"
+    );
+    assert_eq!(
+        raw_https_get(
+            addr,
+            "/api/v1/namespaces/default/endpoints/dl3-uid-absent",
+            ca,
+            admin
+        )
+        .await
+        .0,
+        404
+    );
+
+    // R3 P2-a: PUT services/<name>/status on a missing Service creates it (201) without
+    // allocating a ClusterIP and clears submitted status; GET returns 200.
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/services/dl3-svc-status/status",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"dl3-svc-status"},"spec":{"ports":[{"port":80}]},"status":{"loadBalancer":{"ingress":[{"ip":"1.2.3.4"}]}}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "PUT missing services/x/status must 201: {out}");
+    let st_svc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        st_svc["spec"]
+            .get("clusterIP")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .is_empty(),
+        "Service /status create must not allocate ClusterIP: {out}"
+    );
+    assert_eq!(
+        raw_https_get(
+            addr,
+            "/api/v1/namespaces/default/services/dl3-svc-status",
+            ca,
+            admin
+        )
+        .await
+        .0,
+        200
+    );
+
+    // R3 P2-b: Malformed RV on missing Endpoints -> 500 empty reason; missing ConfigMap -> 404.
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/endpoints/dl3-badrv",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"dl3-badrv","resourceVersion":"bad"}}"#,
+    )
+    .await;
+    assert_eq!(code, 500, "{out}");
+    let badrv: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        badrv
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        ""
+    );
+
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/configmaps/dl3-missing-badrv",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"dl3-missing-badrv","resourceVersion":"bad"}}"#,
+    )
+    .await;
+    assert_eq!(code, 404, "{out}");
+
+    // R3 P2-c: Dry-run create-via-PUT echoes supplied numeric RV.
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/endpoints/dl3-dryrv?dryRun=All",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"dl3-dryrv","resourceVersion":"12345"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{out}");
+    let dryrv: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(dryrv["metadata"]["resourceVersion"], "12345", "{out}");
+
+    // R3 P2-d: generateName-only body returns undeterminable name error.
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/endpoints/dl3-gen",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"generateName":"dl3-"}}"#,
+    )
+    .await;
+    assert_eq!(code, 400, "{out}");
+    assert!(
+        out.contains("the name of the object (dl3-gen based on URL) was undeterminable: name must be provided"),
+        "{out}"
+    );
     handle.shutdown().await.unwrap();
 }
