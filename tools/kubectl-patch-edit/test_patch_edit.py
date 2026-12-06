@@ -1532,7 +1532,7 @@ class Runner:
         rg2 = self.run_kubectl("get", "configmap", "cm-val", "-n", self.ns, "-o", "json")
         expect(json.loads(rg2.stdout)["metadata"]["resourceVersion"] == rv0, "no-op patch unexpectedly bumped RV")
 
-        # 3. fieldValidation on PATCH: Warn (default kubectl patch), Strict (400), Ignore (silent).
+        # 3. fieldValidation on PATCH: Warn (default kubectl patch), Strict (422), Ignore (silent).
         r_warn = self.run_kubectl(
             "patch",
             "configmap",
@@ -1555,8 +1555,10 @@ class Runner:
             body=b'{"bogusField":123}',
         )
         expect(
-            r_http_strict.data["status"] == 400 and "bogusField" in r_http_strict.data["body"]["message"],
-            f"expected 400 for fieldValidation=Strict PATCH, got: {r_http_strict.data}",
+            r_http_strict.data["status"] == 422
+            and "strict decoding error" in r_http_strict.data["body"]["message"].lower()
+            and "bogusField" in r_http_strict.data["body"]["message"],
+            f"expected 422 Invalid for fieldValidation=Strict PATCH, got: {r_http_strict.data}",
         )
         r_http_ign = client.request(
             "PATCH",
