@@ -1923,10 +1923,20 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "proptest",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-apiserver",
+ "rk-authn",
+ "rk-client-api",
+ "rk-client-remote",
  "rk-meta-soa",
+ "rk-mvcc-cacher",
+ "rk-raft-store",
  "rk-store-api",
+ "rk-wal",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

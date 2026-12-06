@@ -10,12 +10,26 @@ publish.workspace = true
 [dependencies]
 rk-store-api.workspace = true
 rk-meta-soa.workspace = true
+rk-api-meta.workspace = true
+rk-api-core.workspace = true
+rk-client-api.workspace = true
+rk-client-remote.workspace = true
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }
 
 [dev-dependencies]
 proptest.workspace = true
+rk-apiserver.workspace = true
+rk-mvcc-cacher.workspace = true
+rk-raft-store.workspace = true
+rk-wal.workspace = true
+rk-authn.workspace = true
+
+[[bin]]
+name = "rk-linearizability"
+path = "src/bin/rk-linearizability.rs"
 
 [lints]
 workspace = true
