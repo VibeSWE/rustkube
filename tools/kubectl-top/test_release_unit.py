@@ -123,8 +123,8 @@ class Cgroups(unittest.TestCase):
         self.assertIsNone(rs.proc_cgroup_path("1:name=systemd:/x\n"))
 
     def test_marker_pids_and_cgroup(self) -> None:
-        marker = rs.marker_of(rs.NS_A, "burn-0", "burner")
-        self.assertEqual(marker, "rk-top.top-a.burn-0.burner")
+        marker = rs.marker_of(rs.NS_A, "burn-0", "burner", "run1")
+        self.assertEqual(marker, "rk-top.run1.top-a.burn-0.burner")
         with tempfile.TemporaryDirectory() as td:
             proc, root = Path(td) / "proc", Path(td) / "cg"
 
@@ -149,28 +149,76 @@ class Cgroups(unittest.TestCase):
             with self.assertRaises(rs.CheckFailed):  # two cgroups: ambiguous
                 rs.marker_cgroup(marker, proc, root)
 
+    def test_concurrent_runs_isolate_their_markers(self) -> None:
+        """Two gates on one host at once: same workloads (namespace, pod,
+        container), one `/proc`, one cgroup hierarchy. Distinct run IDs
+        give distinct markers, and each run only matches inside its own
+        cgroup base, so neither ever sees the other's container."""
+        ids = {rs.new_run_id() for _ in range(64)}
+        self.assertEqual(len(ids), 64)
+        run_a, run_b = sorted(ids)[:2]
+        self.assertNotEqual(rs.marker_of(rs.NS_A, "burn-0", "burner", run_a),
+                            rs.marker_of(rs.NS_A, "burn-0", "burner", run_b))
+        with tempfile.TemporaryDirectory() as td:
+            proc, root = Path(td) / "proc", Path(td) / "cg"
+            (proc / "self").mkdir(parents=True)
+            script = rs.container_script(rs.Ctr("burner", 40, busy=True))
+            base = {r: root / f"rk-kubectl-top-{r}" for r in (run_a, run_b)}
+            pid = iter(range(100, 1000))
+
+            def task(run: str, marker_run: str, leaf: str) -> None:
+                d = proc / str(next(pid))
+                d.mkdir()
+                argv = ["/bin/busybox", "sh", "-c", script, rs.marker_of(rs.NS_A, "burn-0", "burner", marker_run)]
+                (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+                (d / "cgroup").write_text(f"0::/{base[run].relative_to(root)}/rustkube/{leaf}\n")
+
+            for run in (run_a, run_b):
+                task(run, run, "pod-x/ctr-0")
+                task(run, run, "pod-x/ctr-0")  # its `$(...)` subshell
+            for run in (run_a, run_b):
+                got = rs.marker_cgroup(rs.marker_of(rs.NS_A, "burn-0", "burner", run), proc, root, scope=base[run])
+                self.assertEqual(got, base[run] / "rustkube" / "pod-x" / "ctr-0")
+            # Even a process carrying run A's marker inside run B's cgroups
+            # (an ID collision) is never matched by run A: the lookup is
+            # scoped to A's own cgroup subtree.
+            task(run_b, run_a, "pod-y/ctr-0")
+            got = rs.marker_cgroup(rs.marker_of(rs.NS_A, "burn-0", "burner", run_a), proc, root, scope=base[run_a])
+            self.assertEqual(got, base[run_a] / "rustkube" / "pod-x" / "ctr-0")
+            with self.assertRaises(rs.CheckFailed):  # unscoped: ambiguous
+                rs.marker_cgroup(rs.marker_of(rs.NS_A, "burn-0", "burner", run_a), proc, root)
+            # A scope prefix that is only a string prefix never matches.
+            with self.assertRaises(rs.CheckFailed):
+                rs.marker_cgroup(rs.marker_of(rs.NS_A, "burn-0", "burner", run_b), proc, root,
+                                 scope=root / "rk-kubectl-top")
+        # The run's cgroup base and Gate scoping follow the run ID.
+        node = rs.RealNode(Path(td), Path(td), Path(td), run_id=run_a)
+        self.assertEqual(node.cg_base, rs.CGROUP_ROOT / f"rk-kubectl-top-{run_a}")
+        self.assertEqual(node.server_cgroup.parent, node.cg_base)
+        self.assertEqual(node.rt_cgroup_parent.parent, node.cg_base)
+
 
 class Workloads(unittest.TestCase):
     IMAGE = "127.0.0.1:5000/rustkube/first-pod:v1"
 
     def test_pod_doc_has_native_sidecar_and_markers(self) -> None:
         spec = rs.PODS[(rs.NS_A, "sidecar-0")]
-        doc = rs.pod_doc(rs.NS_A, "sidecar-0", spec, self.IMAGE)
+        doc = rs.pod_doc(rs.NS_A, "sidecar-0", spec, self.IMAGE, "run1")
         self.assertEqual(doc["metadata"], {"name": "sidecar-0", "namespace": rs.NS_A, "labels": spec["labels"]})
         self.assertFalse(doc["spec"]["automountServiceAccountToken"])
         (init,) = doc["spec"]["initContainers"]
         self.assertEqual((init["name"], init["restartPolicy"]), ("shipper", "Always"))
-        self.assertEqual(init["command"][-1], rs.marker_of(rs.NS_A, "sidecar-0", "shipper"))
+        self.assertEqual(init["command"][-1], rs.marker_of(rs.NS_A, "sidecar-0", "shipper", "run1"))
         self.assertEqual(init["command"][:3], [rs.BB, "sh", "-c"])
         self.assertIn("head -c 16777216", init["command"][3])
         (app,) = doc["spec"]["containers"]
         self.assertNotIn("restartPolicy", app)
         self.assertEqual(app["image"], self.IMAGE)
-        burn = rs.pod_doc(rs.NS_A, "burn-0", rs.PODS[(rs.NS_A, "burn-0")], self.IMAGE)
+        burn = rs.pod_doc(rs.NS_A, "burn-0", rs.PODS[(rs.NS_A, "burn-0")], self.IMAGE, "run1")
         self.assertNotIn("initContainers", burn["spec"])
         self.assertEqual(burn["spec"]["containers"][0]["resources"]["limits"], {"cpu": "250m"})
         self.assertIn("while :; do :; done", burn["spec"]["containers"][0]["command"][3])
-        idle = rs.pod_doc(rs.NS_B, "idle-0", rs.PODS[(rs.NS_B, "idle-0")], self.IMAGE)
+        idle = rs.pod_doc(rs.NS_B, "idle-0", rs.PODS[(rs.NS_B, "idle-0")], self.IMAGE, "run1")
         self.assertEqual(idle["spec"]["containers"][0]["command"][3], f":; while :; do {rs.BB} sleep 1; done")
 
     def test_metered_containers(self) -> None:
@@ -486,6 +534,74 @@ class SignalSafety(unittest.TestCase):
         self.assertEqual(rc, 128 + signal.SIGTERM)
         self.assertEqual((report["rc"], report["registered"]), (0, False))
         self.assertEqual(len(pids), 2)
+
+
+LEADER = r'''
+import signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)  # never stops gracefully
+c = subprocess.Popen(["sleep", "300"], start_new_session=True)  # like rustkube-anchor
+with open(sys.argv[1], "w") as f:
+    f.write(str(c.pid))
+time.sleep(300)
+'''
+
+
+class ForcedShutdown(unittest.TestCase):
+    """A server that ignores SIGTERM is force-stopped: its child in a
+    SEPARATE session / process group (the managed runtime's anchor and
+    `rustkube-rt`) must die too — `killpg` of the server's group alone never
+    reaches it."""
+
+    def spawn(self, td: str, **kw) -> tuple[rs.ReleaseServer, int]:
+        pidfile = Path(td) / "child.pid"
+        server = rs.ReleaseServer([sys.executable, *py_flags(), "-c", LEADER, str(pidfile)],
+                                  Path(td) / "server.log", stop_timeout=0.5, **kw)
+        server.__enter__()
+        end = time.monotonic() + 20
+        while not (pidfile.is_file() and pidfile.read_text().strip()):
+            self.assertLess(time.monotonic(), end, server.tail())
+            time.sleep(0.02)
+        child = int(pidfile.read_text())
+        self.assertNotEqual(os.getpgid(child), os.getpgid(server.proc.pid))
+        self.assertNotEqual(os.getsid(child), os.getsid(server.proc.pid))
+        return server, child
+
+    def assert_dead(self, pid: int) -> None:
+        end = time.monotonic() + 10
+        while rs.pid_alive(pid):
+            self.assertLess(time.monotonic(), end, f"pid {pid} survived the forced shutdown")
+            time.sleep(0.02)
+
+    def test_forced_shutdown_kills_a_child_in_another_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            server, child = self.spawn(td)
+            leader = server.proc.pid
+            server.__exit__(None, None, None)
+            self.assertIsNone(server.proc)
+            self.assertEqual(server.returncode, -signal.SIGKILL)
+            self.assert_dead(child)
+            self.assertFalse(rs.pid_alive(leader))
+
+    def test_cgroup_sweep_kills_every_listed_process(self) -> None:
+        """The run-owned cgroup path (`cgroup.kill`, else each `cgroup.procs`
+        PID of the whole subtree): here a stand-in hierarchy listing a
+        `setsid` process two levels down."""
+        with tempfile.TemporaryDirectory() as td:
+            cg = Path(td) / "cg"
+            (cg / "rustkube" / "anchor").mkdir(parents=True)
+            p = subprocess.Popen(["sleep", "300"], start_new_session=True)
+            try:
+                (cg / "cgroup.procs").write_text("")
+                (cg / "rustkube" / "anchor" / "cgroup.procs").write_text(f"{p.pid}\n")
+                self.assertEqual(rs.cgroup_tree_pids(cg), [p.pid])
+                self.assertEqual(rs.kill_cgroup_tree(cg, timeout=10), [p.pid])
+                self.assertEqual(p.wait(timeout=10), -signal.SIGKILL)
+                self.assertEqual(rs.cgroup_tree_pids(cg), [])
+                self.assertEqual((cg / "cgroup.kill").read_text(), "1")
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
 
 
 if __name__ == "__main__":

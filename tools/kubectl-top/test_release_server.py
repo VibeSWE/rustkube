@@ -14,6 +14,8 @@ reads those cgroups (`node_metrics`), and every number `kubectl top` prints is
 cross-checked against the kernel's own counters read here independently:
 each container's cgroup is found from its process (`/proc/<pid>/cgroup` of
 the process carrying a unique argv marker), never from the server's layout.
+Markers carry a per-run ID and are only matched inside this run's own cgroup
+base, so concurrent gates on one host never see each other's containers.
 
 Workloads: a CPU-bound container holding ~40 MiB, a pod with a native
 sidecar (`restartPolicy: Always` init container), a pod running only its
@@ -42,7 +44,10 @@ Once: a user `v1beta1.metrics.k8s.io` APIService (an HTTPS extension server
 on a local dummy interface, TLS from its own CA via `openssl`) takes the
 group-version over through the shipped HTTPS listener, requests are proxied
 with the caller's identity, and deleting the APIService restores the
-built-in. After SIGTERM the server must exit 0 and leave no cgroup behind.
+built-in. After SIGTERM the server must exit 0 and leave no cgroup (and no
+process in the run's cgroups) behind. The server runs in a run-owned cgroup;
+a forced shutdown kills that cgroup, the runtime's cgroup subtree and the
+server's whole (frozen) descendant tree, whatever their process groups.
 
 Exit codes: 0 pass, 1 failures, 2 usage, 77 not runnable here (not root,
 no cgroup v2, missing tools) — never green. All checks are always-on
@@ -59,6 +64,7 @@ import http.server
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -327,9 +333,17 @@ def proc_cgroup_path(text: str) -> str | None:
     return None
 
 
-def marker_of(ns: str, pod: str, ctr: str) -> str:
-    """The unique argv word (`$0` of `sh -c`) of one workload container."""
-    return f"rk-top.{ns}.{pod}.{ctr}"
+def new_run_id() -> str:
+    """A per-run ID, unique across concurrent gates on one host (pids alone
+    may repeat across PID namespaces): names the run's cgroup base and is
+    part of every container marker."""
+    return f"{os.getpid()}-{secrets.token_hex(4)}"
+
+
+def marker_of(ns: str, pod: str, ctr: str, run_id: str) -> str:
+    """The unique argv word (`$0` of `sh -c`) of one workload container of
+    the run `run_id`."""
+    return f"rk-top.{run_id}.{ns}.{pod}.{ctr}"
 
 
 def marker_pids(marker: str, proc: Path = Path("/proc")) -> list[int]:
@@ -347,18 +361,23 @@ def marker_pids(marker: str, proc: Path = Path("/proc")) -> list[int]:
     return sorted(out)
 
 
-def marker_cgroup(marker: str, proc: Path = Path("/proc"), root: Path = CGROUP_ROOT) -> Path:
-    """The single cgroup v2 directory of the processes carrying `marker`."""
+def marker_cgroup(marker: str, proc: Path = Path("/proc"), root: Path = CGROUP_ROOT,
+                  scope: Path | None = None) -> Path:
+    """The single cgroup v2 directory of the processes carrying `marker`;
+    with `scope` (the run's own cgroup base), only cgroups inside it count."""
     paths = set()
     for pid in marker_pids(marker, proc):
         try:
             p = proc_cgroup_path((proc / str(pid) / "cgroup").read_text())
         except OSError:
             continue
-        if p is not None:
-            paths.add(p)
-    expect(len(paths) == 1, f"processes of {marker}: cgroups {sorted(paths)}")
-    return root / next(iter(paths)).lstrip("/")
+        if p is None:
+            continue
+        d = root / p.lstrip("/")
+        if scope is None or d == scope or scope in d.parents:
+            paths.add(d)
+    expect(len(paths) == 1, f"processes of {marker} (scope {scope}): cgroups {sorted(map(str, paths))}")
+    return next(iter(paths))
 
 
 def container_script(c: Ctr) -> str:
@@ -367,12 +386,12 @@ def container_script(c: Ctr) -> str:
     return f"{alloc}; {loop}"
 
 
-def container_doc(ns: str, pod: str, c: Ctr, image: str) -> dict:
+def container_doc(ns: str, pod: str, c: Ctr, image: str, run_id: str) -> dict:
     doc: dict = {
         "name": c.name,
         "image": image,
         "imagePullPolicy": "IfNotPresent",
-        "command": [BB, "sh", "-c", container_script(c), marker_of(ns, pod, c.name)],
+        "command": [BB, "sh", "-c", container_script(c), marker_of(ns, pod, c.name, run_id)],
         "resources": {"requests": {"cpu": "10m", "memory": "8Mi"}},
     }
     if c.cpu_limit is not None:
@@ -382,14 +401,14 @@ def container_doc(ns: str, pod: str, c: Ctr, image: str) -> dict:
     return doc
 
 
-def pod_doc(ns: str, name: str, spec: dict, image: str) -> dict:
+def pod_doc(ns: str, name: str, spec: dict, image: str, run_id: str) -> dict:
     pod: dict = {
         "automountServiceAccountToken": False,
         "terminationGracePeriodSeconds": 2,
-        "containers": [container_doc(ns, name, c, image) for c in spec["containers"]],
+        "containers": [container_doc(ns, name, c, image, run_id) for c in spec["containers"]],
     }
     if spec["init"]:
-        pod["initContainers"] = [container_doc(ns, name, c, image) for c in spec["init"]]
+        pod["initContainers"] = [container_doc(ns, name, c, image, run_id) for c in spec["init"]]
     return {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -547,12 +566,129 @@ def server_cmd(bin_dir: Path, workdir: Path, run_dir: Path, rt_cgroup_parent: Pa
 # ---------------------------------------------------------------------------
 
 
-def stop_and_reap(p: subprocess.Popen, term_timeout: float, kill_timeout: float = 30.0) -> int | None:
+def proc_stat_state_ppid(pid: int, proc: Path = Path("/proc")) -> tuple[str, int] | None:
+    """`(state, ppid)` of `/proc/<pid>/stat` (None once it is gone)."""
+    try:
+        text = (proc / str(pid) / "stat").read_text()
+    except OSError:
+        return None
+    rest = text.rpartition(")")[2].split()
+    if len(rest) < 2:
+        return None
+    try:
+        return rest[0], int(rest[1])
+    except ValueError:
+        return None
+
+
+def pid_alive(pid: int, proc: Path = Path("/proc")) -> bool:
+    """Whether `pid` is a live (not zombie / dead) process."""
+    st = proc_stat_state_ppid(pid, proc)
+    return st is not None and st[0] not in ("Z", "X", "x")
+
+
+def child_pids(pid: int, proc: Path = Path("/proc")) -> list[int]:
+    """The live children of `pid` (any process group or session)."""
+    out = []
+    for d in proc.iterdir():
+        if not d.name.isdigit():
+            continue
+        st = proc_stat_state_ppid(int(d.name), proc)
+        if st is not None and st[1] == pid:
+            out.append(int(d.name))
+    return sorted(out)
+
+
+def freeze_tree(root: int, settle: float = 1.0, proc: Path = Path("/proc")) -> list[int]:
+    """SIGSTOP `root` and then, top-down, every descendant — each one is
+    stopped before its children are listed, so nothing forks past the
+    snapshot and nothing is reparented away — and return them all, root
+    first. Process groups and sessions are irrelevant (`setsid` children
+    are found by parentage)."""
+    me = os.getpid()
+    seen: list[int] = []
+    queue = [root]
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen or pid == me:
+            continue
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except (ProcessLookupError, PermissionError):
+            continue
+        seen.append(pid)
+        end = time.monotonic() + settle
+        while True:
+            st = proc_stat_state_ppid(pid, proc)
+            if st is None or st[0] in ("T", "t", "Z", "X", "x") or time.monotonic() >= end:
+                break
+            time.sleep(0.005)
+        queue.extend(child_pids(pid, proc))
+    return seen
+
+
+def cgroup_tree_pids(d: Path) -> list[int]:
+    """Live PIDs in the cgroup v2 directory `d` and all its descendants."""
+    if not d.is_dir():
+        return []
+    pids: set[int] = set()
+    for c in [d, *(x for x in d.rglob("*") if x.is_dir())]:
+        try:
+            text = (c / "cgroup.procs").read_text()
+        except OSError:
+            continue
+        pids.update(int(x) for x in text.split() if x.isdigit())
+    return sorted(pid for pid in pids if pid != os.getpid() and pid_alive(pid))
+
+
+def kill_cgroup_tree(d: Path, timeout: float = 10.0) -> list[int]:
+    """SIGKILL every process of the cgroup v2 subtree `d` (`cgroup.kill`, and
+    each PID of every `cgroup.procs` for kernels without it) until it is
+    empty or `timeout` passes. Returns every PID it found (killed)."""
+    found: set[int] = set()
+    end = time.monotonic() + timeout
+    while True:
+        pids = cgroup_tree_pids(d)
+        if not pids or time.monotonic() >= end:
+            return sorted(found)
+        found.update(pids)
+        try:
+            (d / "cgroup.kill").write_text("1")
+        except OSError:
+            pass
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(0.02)
+
+
+def kill_run_tree(p: subprocess.Popen, cgroups: tuple[Path, ...] = ()) -> None:
+    """Forced shutdown: SIGKILL the leader's whole descendant tree (frozen
+    first, so a `setsid` / `process_group(0)` child such as the managed
+    runtime's anchor and `rustkube-rt` is reached too), its process group,
+    and every process of the run-owned `cgroups`."""
+    tree = freeze_tree(p.pid) if p.poll() is None else []
+    kill_process_group(p, signal.SIGKILL)
+    for pid in tree:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for d in cgroups:
+        kill_cgroup_tree(d)
+
+
+def stop_and_reap(p: subprocess.Popen, term_timeout: float, kill_timeout: float = 30.0,
+                  cgroups: tuple[Path, ...] = ()) -> int | None:
     """SIGTERM the leader (a graceful server shutdown stops its own runtime),
-    escalate to SIGKILL of its whole process group after `term_timeout`, and
-    REAP it; then SIGKILL whatever is left of the group (workers of an exited
-    leader). Returns the exit status, or None if the leader could not be
-    reaped within `kill_timeout` (the caller then keeps it registered)."""
+    escalate after `term_timeout` to SIGKILL of everything the run owns
+    (`kill_run_tree`: its descendants in any process group, its process
+    group, its `cgroups`), and REAP it; then SIGKILL whatever is left of the
+    group (workers of an exited leader). Returns the exit status, or None if
+    the leader could not be reaped within `kill_timeout` (the caller then
+    keeps it registered)."""
     if p.poll() is None:
         try:
             p.send_signal(signal.SIGTERM)
@@ -561,14 +697,14 @@ def stop_and_reap(p: subprocess.Popen, term_timeout: float, kill_timeout: float 
         try:
             p.wait(timeout=term_timeout)
         except subprocess.TimeoutExpired:
-            kill_process_group(p, signal.SIGKILL)
+            kill_run_tree(p, cgroups)
     deadline = time.monotonic() + kill_timeout
     rc = p.poll()
     while rc is None and time.monotonic() < deadline:
         try:
             rc = p.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
-            kill_process_group(p, signal.SIGKILL)
+            kill_run_tree(p, cgroups)
     kill_process_group(p, signal.SIGKILL)
     pgid = getattr(p, "_skew_pgid", None)
     end = time.monotonic() + 5.0
@@ -585,12 +721,21 @@ class ReleaseServer:
     later ones ignored) and the child stays registered — so `kill_children`
     still reaches its process group — until it is confirmed reaped."""
 
-    def __init__(self, cmd: list[str], log: Path, stop_timeout: float = 60.0) -> None:
-        self.cmd = cmd
+    def __init__(self, cmd: list[str], log: Path, stop_timeout: float = 60.0, cgroup: Path | None = None,
+                 sweep: tuple[Path, ...] = ()) -> None:
+        # With `cgroup` (an existing, empty, run-owned cgroup v2 leaf), the
+        # child joins it before it execs, so nothing it ever forks escapes
+        # the run's cgroups; `sweep` adds the run's other cgroups (the
+        # runtime's subtree). Both are killed on a forced shutdown and swept
+        # after the leader is reaped (`self.swept`: what was still there).
+        self.cmd = cmd if cgroup is None else [
+            "/bin/sh", "-c", 'echo $$ > "$0/cgroup.procs" && exec "$@"', str(cgroup), *cmd]
         self.log = log
         self.stop_timeout = stop_timeout
+        self.cgroups = tuple(d for d in (cgroup, *sweep) if d is not None)
         self.proc: subprocess.Popen[bytes] | None = None
         self.returncode: int | None = None
+        self.swept: list[int] = []
 
     def __enter__(self) -> ReleaseServer:
         try:
@@ -619,7 +764,9 @@ class ReleaseServer:
         if p is None:
             return
         with defer_signals():
-            rc = stop_and_reap(p, self.stop_timeout)
+            rc = stop_and_reap(p, self.stop_timeout, cgroups=self.cgroups)
+            for d in self.cgroups:
+                self.swept.extend(kill_cgroup_tree(d))
             if rc is not None:
                 self.returncode = rc
                 unregister_child(p)
@@ -704,11 +851,12 @@ class RealNode:
     private tmpfs `/run`, a cgroup v2 base this run creates and removes, the
     CNI config and the local OCI registry."""
 
-    def __init__(self, workdir: Path, image_dir: Path, cni_bin: Path) -> None:
+    def __init__(self, workdir: Path, image_dir: Path, cni_bin: Path, run_id: str | None = None) -> None:
         self.workdir = workdir
         self.image_dir = image_dir
         self.cni_bin = cni_bin
-        self.cg_base = CGROUP_ROOT / f"rk-kubectl-top-{os.getpid()}"
+        self.run_id = run_id or new_run_id()
+        self.cg_base = CGROUP_ROOT / f"rk-kubectl-top-{self.run_id}"
         self.orig_cg: Path | None = None
         self.cg_created = False
         self.registry: ReleaseServer | None = None
@@ -719,6 +867,12 @@ class RealNode:
     @property
     def rt_cgroup_parent(self) -> Path:
         return self.cg_base / "rustkube"
+
+    @property
+    def server_cgroup(self) -> Path:
+        """The release server's own run-owned cgroup (a leaf it joins before
+        exec): forced cleanup kills it, whatever process groups it holds."""
+        return self.cg_base / "server"
 
     def __enter__(self) -> RealNode:
         try:
@@ -759,6 +913,7 @@ class RealNode:
                     pass
             ctl = (self.cg_base / "cgroup.subtree_control").read_text().split()
             expect({"cpu", "memory", "pids"} <= set(ctl), f"cannot delegate cpu+memory+pids under {self.cg_base}: {ctl}")
+            self.server_cgroup.mkdir()
             self.cni_conf.mkdir(parents=True)
             (self.cni_conf / "10-rk-kubectl-top.conflist").write_text(
                 json.dumps(cni_conflist(self.workdir / "cni" / "ipam"), indent=2))
@@ -788,6 +943,10 @@ class RealNode:
             if self.registry is not None:
                 self.registry.__exit__(None, None, None)
             if self.cg_created:
+                # Nothing of this run survives it: every process left in the
+                # run's cgroups (but this one's own leaf) is killed first.
+                for d in (self.server_cgroup, self.rt_cgroup_parent):
+                    kill_cgroup_tree(d)
                 if self.orig_cg is not None:
                     try:
                         (self.orig_cg / "cgroup.procs").write_text(str(os.getpid()))
@@ -973,8 +1132,12 @@ class Sample(NamedTuple):
 
 class Gate:
     def __init__(self, server: ReleaseServer, kubeconfig: Path, setup_kubectl: Kubectl, workdir: Path,
-                 image: str = "") -> None:
+                 image: str = "", run_id: str = "", cg_scope: Path | None = None) -> None:
         self.server = server
+        # Markers carry `run_id`; their cgroups are only looked up inside
+        # `cg_scope` (this run's cgroup base).
+        self.run_id = run_id or new_run_id()
+        self.cg_scope = cg_scope
         self.kubeconfig = kubeconfig
         self.k = setup_kubectl
         self.workdir = workdir
@@ -1055,7 +1218,7 @@ class Gate:
         for ns in (NS_A, NS_B):
             self.ok("create", "namespace", ns)
         for (ns, name), spec in PODS.items():
-            self.ok("create", "-f", "-", stdin=json.dumps(pod_doc(ns, name, spec, self.image)))
+            self.ok("create", "-f", "-", stdin=json.dumps(pod_doc(ns, name, spec, self.image, self.run_id)))
         for doc in rbac_docs():
             self.ok("create", "-f", "-", stdin=json.dumps(doc))
 
@@ -1069,7 +1232,9 @@ class Gate:
         for (ns, name), spec in PODS.items():
             for c in metered(spec):
                 key = (ns, name, c)
-                self.cgroups[key] = self.wait_for(f"the cgroup of {key}", lambda m=marker_of(ns, name, c): marker_cgroup(m), 60)
+                marker = marker_of(ns, name, c, self.run_id)
+                self.cgroups[key] = self.wait_for(
+                    f"the cgroup of {key}", lambda m=marker: marker_cgroup(m, scope=self.cg_scope), 60)
         # The memory holders have filled their buffers.
         def filled():
             for (ns, name), spec in PODS.items():
@@ -1396,11 +1561,12 @@ def main(argv: list[str] | None = None) -> int:
             with RealNode(workdir, image_dir, cni_bin) as node:
                 cmd = server_cmd(bin_dir, workdir, node.run_dir, node.rt_cgroup_parent, node.cni_conf, cni_bin,
                                  node.registry_addr, free_port(), free_port())
-                server = ReleaseServer(cmd, workdir / "server.log")
+                server = ReleaseServer(cmd, workdir / "server.log", cgroup=node.server_cgroup,
+                                       sweep=(node.rt_cgroup_parent,))
                 with server:
                     setup_k = Kubectl(slots[0], *bins[slots[0]], workdir)
                     gate = Gate(server, workdir / "data" / "admin.kubeconfig", setup_k, workdir,
-                                image=f"{node.registry_addr}/{IMAGE_REPO}")
+                                image=f"{node.registry_addr}/{IMAGE_REPO}", run_id=node.run_id, cg_scope=node.cg_base)
                     try:
                         gate.wait_ready()
                         print(f"==> [{GATE}] release {bin_dir} (real runtime) ready at {gate.creds.server}", flush=True)
@@ -1421,6 +1587,9 @@ def main(argv: list[str] | None = None) -> int:
                 if server.returncode != 0:
                     failed += 1
                     failures.append(f"server exited {server.returncode} on SIGTERM (expected a clean 0)")
+                if server.swept:
+                    failed += 1
+                    failures.append(f"processes left in the run's cgroups after shutdown (killed): {server.swept}")
                 leaked = node.leaked_cgroups()
                 if leaked:
                     failed += 1

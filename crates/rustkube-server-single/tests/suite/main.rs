@@ -288,15 +288,13 @@ async fn raw_https_request(
     Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
-/// Like [`raw_https_request`], returning the response headers and raw body bytes.
-async fn raw_https_exchange(
+/// A TLS connection (ALPN `http/1.1`) to the server at `addr`, verified
+/// against `ca_pem` as `localhost`, optionally with a client certificate.
+async fn tls_connect_h1(
     addr: SocketAddr,
-    method: &str,
-    path: &str,
     ca_pem: &str,
     client_cert_pem: Option<(&str, &str)>,
-    extra_headers: &[(&str, &str)],
-) -> Result<(u16, hyper::HeaderMap, Bytes), String> {
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())?;
     let mut roots = rustls::RootCertStore::empty();
     for der in ca_ders {
@@ -333,10 +331,22 @@ async fn raw_https_exchange(
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
     let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
     let server_name = ServerName::try_from("localhost").map_err(|e| e.to_string())?;
-    let tls = connector
+    connector
         .connect(server_name, tcp)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+/// Like [`raw_https_request`], returning the response headers and raw body bytes.
+async fn raw_https_exchange(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, hyper::HeaderMap, Bytes), String> {
+    let tls = tls_connect_h1(addr, ca_pem, client_cert_pem).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
         .await
         .map_err(|e| e.to_string())?;
@@ -10645,6 +10655,57 @@ fn mock_metrics_reply(path: &str) -> (u16, serde_json::Value) {
     }
 }
 
+/// The mock's `virtctl console`-like subresource: a `websocket` upgrade
+/// is answered `101` and the upgraded stream greets the client, then
+/// echoes every chunk back upper-cased (both directions observable).
+const MOCK_CONSOLE: &str = "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods/vm/console";
+const MOCK_CONSOLE_GREETING: &[u8] = b"console-ready\n";
+
+fn mock_upgrade_echo(
+    mut req: Request<hyper::body::Incoming>,
+) -> Option<hyper::Response<http_body_util::Full<Bytes>>> {
+    let websocket = req
+        .headers()
+        .get(http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if !websocket || req.uri().path() != MOCK_CONSOLE {
+        return None;
+    }
+    let on = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let Ok(up) = on.await else {
+            return;
+        };
+        let mut io = TokioIo::new(up);
+        if io.write_all(MOCK_CONSOLE_GREETING).await.is_err() {
+            return;
+        }
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = match io.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            let Some(chunk) = buf.get(..n) else {
+                return;
+            };
+            if io.write_all(&chunk.to_ascii_uppercase()).await.is_err() {
+                return;
+            }
+        }
+    });
+    Some(
+        hyper::Response::builder()
+            .status(101)
+            .header(http::header::CONNECTION, "Upgrade")
+            .header(http::header::UPGRADE, "websocket")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap(),
+    )
+}
+
 impl MockMetricsServer {
     async fn start() -> Self {
         let ca = rk_authn::ClusterCa::generate(
@@ -10703,6 +10764,9 @@ impl MockMetricsServer {
                                     .to_owned();
                                 let path = req.uri().path().to_owned();
                                 log.lock().unwrap().push((user, path.clone()));
+                                if let Some(resp) = mock_upgrade_echo(req) {
+                                    return Ok(resp);
+                                }
                                 let (code, body) = mock_metrics_reply(&path);
                                 Ok::<_, std::convert::Infallible>(
                                     hyper::Response::builder()
@@ -10717,6 +10781,7 @@ impl MockMetricsServer {
                         });
                     let _served = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(tls), svc)
+                        .with_upgrades()
                         .await;
                 });
             }
@@ -10956,6 +11021,152 @@ async fn metrics_apiservice_takes_over_and_restores_builtin_over_https() {
     assert!(!body.contains("apiregistration.k8s.io"), "{body}");
     assert!(body.contains("metrics.k8s.io"), "{body}");
     h2.shutdown().await.unwrap();
+}
+
+/// Astra R2 P1 #3: an aggregated APIService answering `101 Switching
+/// Protocols` (a `virtctl console`-like WebSocket subresource) gets a
+/// working bidirectional stream through the SHIPPED HTTPS listener — Hyper
+/// serves the client connection with upgrades, so the proxy can splice it
+/// to the extension's upgraded connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aggregated_apiservice_websocket_upgrade_is_spliced_over_https() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    const APISERVICE: &str = "/apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io";
+    const NODES: &str = "/apis/metrics.k8s.io/v1beta1/nodes";
+    let ext = MockMetricsServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "upgrade-node".to_owned();
+    cfg.aggregation_resolver = Some(Arc::new(rk_apiserver::StaticResolver::new().with(
+        "kube-system",
+        "metrics-server",
+        rk_apiserver::Target {
+            host: "127.0.0.1".to_owned(),
+            port: ext.addr.port(),
+        },
+    )));
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let admin = handle
+        .pki()
+        .issue_client_cert("console-admin", vec!["system:masters".to_owned()])
+        .unwrap();
+    let admin_key = admin.key_pem.to_string();
+    let admin = Some((admin.cert_pem.as_str(), admin_key.as_str()));
+
+    // Hand `v1beta1.metrics.k8s.io` to the mock extension.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut local = loop {
+        let (code, body) = raw_https_get(addr, APISERVICE, &ca_pem, admin).await;
+        if code == 200 {
+            break serde_json::from_str::<serde_json::Value>(&body).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no local APIService: {code} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let svc = serde_json::json!({"apiVersion": "v1", "kind": "Service",
+        "metadata": {"name": "metrics-server", "namespace": "kube-system"},
+        "spec": {"ports": [{"name": "https", "port": 443, "targetPort": 4443}]}});
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/kube-system/services",
+        &ca_pem,
+        admin,
+        &svc.to_string(),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    local["spec"]["service"] =
+        serde_json::json!({"namespace": "kube-system", "name": "metrics-server", "port": 443});
+    local["spec"]["caBundle"] = serde_json::json!(base64_std(ext.ca_pem.as_bytes()));
+    let (code, body) = raw_https_http1_write(
+        addr,
+        "PUT",
+        APISERVICE,
+        "application/json",
+        &ca_pem,
+        admin,
+        &local.to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let (code, body) = raw_https_get(addr, NODES, &ca_pem, admin).await;
+        let v = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+        if code == 200 && item_names(&v) == ["remote-node"] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never proxied: {code} {body}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // The WebSocket handshake through the shipped HTTPS listener.
+    let tls = tls_connect_h1(addr, &ca_pem, admin).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ignored = conn.with_upgrades().await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(MOCK_CONSOLE)
+        .header("host", format!("127.0.0.1:{}", addr.port()))
+        .header(http::header::CONNECTION, "Upgrade")
+        .header(http::header::UPGRADE, "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(15), sender.send_request(req))
+        .await
+        .expect("101 in time")
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 101, "{:?}", resp.headers());
+    assert_eq!(
+        resp.headers()
+            .get(http::header::UPGRADE)
+            .and_then(|v| v.to_str().ok()),
+        Some("websocket")
+    );
+    let upgraded = tokio::time::timeout(Duration::from_secs(15), hyper::upgrade::on(resp))
+        .await
+        .expect("upgrade in time")
+        .expect("client connection upgraded");
+    let mut io = TokioIo::new(upgraded);
+    let io_deadline = Duration::from_secs(15);
+
+    // Backend → client first (unprompted), then client → backend → client,
+    // twice: the splice carries both directions for the stream's lifetime.
+    let mut greeting = vec![0u8; MOCK_CONSOLE_GREETING.len()];
+    tokio::time::timeout(io_deadline, io.read_exact(&mut greeting))
+        .await
+        .expect("greeting in time")
+        .unwrap();
+    assert_eq!(greeting, MOCK_CONSOLE_GREETING);
+    for msg in [&b"ping-1"[..], &b"console input 2"[..]] {
+        io.write_all(msg).await.unwrap();
+        io.flush().await.unwrap();
+        let mut echo = vec![0u8; msg.len()];
+        tokio::time::timeout(io_deadline, io.read_exact(&mut echo))
+            .await
+            .expect("echo in time")
+            .unwrap();
+        assert_eq!(echo, msg.to_ascii_uppercase());
+    }
+    assert!(
+        ext.saw("console-admin", MOCK_CONSOLE),
+        "upgrade proxied as the caller: {:?}",
+        ext.seen.lock().unwrap()
+    );
+    drop(io);
+    handle.shutdown().await.unwrap();
 }
 
 /// Astra R1 P1 #3: `PodMetrics` (through the local node source and the
