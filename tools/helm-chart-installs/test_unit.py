@@ -1512,35 +1512,104 @@ class TestNodeAcquisitionFinding7(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             os.chmod(root, 0o755)
-            # Only run when ancestors above td (like /tmp) pass the script's own trust rule.
+            # 1. Explicit work-dir creates final missing parent (0700) + stage dir (0700) + marker (0600) + bin (0700).
             good_parent = root / "stage-parent"
-            proc = subprocess.run(["sh", "-c", mod.remote_stage_script(str(good_parent))], capture_output=True, text=True, check=False)
+            tok = mod.make_stage_token()
+            proc = subprocess.run(
+                ["sh", "-c", mod.remote_stage_script(str(good_parent), stage_token=tok, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             staged = mod.parse_stage_output(proc.stdout, str(good_parent))
-            self.assertTrue(staged["parent_created"])
-            stage_dir = staged["stage_dir"]
-            self.assertTrue(pathlib.Path(stage_dir).is_dir())
+            stage_dir = pathlib.Path(staged["stage_dir"])
+            self.assertTrue(stage_dir.is_dir())
+            self.assertTrue((stage_dir / "bin").is_dir())
             st_s = os.lstat(stage_dir)
             st_p = os.lstat(good_parent)
             self.assertEqual(stat.S_IMODE(st_s.st_mode), 0o700)
             self.assertEqual(staged["stage_id"], f"{st_s.st_dev}:{st_s.st_ino}")
             self.assertEqual(staged["parent_id"], f"{st_p.st_dev}:{st_p.st_ino}")
+            marker = stage_dir / mod.STAGE_MARKER_NAME
+            self.assertEqual(stat.S_IMODE(os.lstat(marker).st_mode), 0o600)
+            self.assertEqual(marker.read_text(encoding="utf-8"), f"{tok} {staged['parent_id']} {staged['stage_id']}\n")
 
-            # Symlink ancestor must be refused BEFORE mkdir.
+            # 2. Non-explicit staging refuses missing parent (never creates a wrapper parent).
+            missing_parent = root / "no-wrapper-parent"
+            proc_miss = subprocess.run(
+                ["sh", "-c", mod.remote_stage_script(str(missing_parent), work_dir_explicit=False)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_miss.returncode, 0)
+            self.assertFalse(missing_parent.exists())
+
+            # 3. Default /tmp (root-owned sticky 01777) works directly and cleans up with zero leftovers.
+            tmp_tok = mod.make_stage_token()
+            tmp_name = mod.make_stage_name()
+            proc_tmp = subprocess.run(
+                ["sh", "-c", mod.remote_stage_script(mod.DEFAULT_SSH_STAGE_PARENT, stage_name=tmp_name, stage_token=tmp_tok, work_dir_explicit=False)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_tmp.returncode, 0, proc_tmp.stderr)
+            tmp_staged = mod.parse_stage_output(proc_tmp.stdout, mod.DEFAULT_SSH_STAGE_PARENT)
+            self.assertTrue(pathlib.Path(tmp_staged["stage_dir"]).is_dir())
+            cl_tmp = mod.remote_cleanup_script(
+                mod.DEFAULT_SSH_STAGE_PARENT,
+                tmp_name,
+                tmp_tok,
+                expected_parent_id=tmp_staged["parent_id"],
+                expected_stage_id=tmp_staged["stage_id"],
+                use_sudo=False,
+            )
+            cl_res = subprocess.run(["sh", "-c", cl_tmp], capture_output=True, text=True, check=False)
+            self.assertEqual(cl_res.returncode, 0, cl_res.stderr)
+            self.assertFalse(pathlib.Path(tmp_staged["stage_dir"]).exists())
+            self.assertTrue(pathlib.Path(mod.DEFAULT_SSH_STAGE_PARENT).is_dir())
+
+            # 4. Symlink ancestor must be refused BEFORE mkdir.
             link = root / "sym"
             link.symlink_to(good_parent)
             bad_target = link / "sub"
-            proc2 = subprocess.run(["sh", "-c", mod.remote_stage_script(str(bad_target))], capture_output=True, text=True, check=False)
+            proc2 = subprocess.run(
+                ["sh", "-c", mod.remote_stage_script(str(bad_target), work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             self.assertNotEqual(proc2.returncode, 0)
             self.assertFalse((good_parent / "sub").exists())
 
-            # World-writable ancestor must be refused BEFORE mkdir.
+            # 5. World-writable non-sticky ancestor must be refused BEFORE mkdir.
             ww = root / "ww"
             ww.mkdir()
             os.chmod(ww, 0o777)
-            proc3 = subprocess.run(["sh", "-c", mod.remote_stage_script(str(ww / "sub"))], capture_output=True, text=True, check=False)
+            proc3 = subprocess.run(
+                ["sh", "-c", mod.remote_stage_script(str(ww / "sub"), work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             self.assertNotEqual(proc3.returncode, 0)
             self.assertFalse((ww / "sub").exists())
+
+            # 6. Non-root sticky world-writable directory must also be refused when running unprivileged.
+            if os.geteuid() != 0:
+                nonroot_sticky = root / "nonroot-sticky"
+                nonroot_sticky.mkdir()
+                os.chmod(nonroot_sticky, 0o1777)
+                proc4 = subprocess.run(
+                    ["sh", "-c", mod.remote_stage_script(str(nonroot_sticky), work_dir_explicit=False)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc4.returncode, 0)
+                self.assertEqual(list(nonroot_sticky.iterdir()), [])
 
 
 class TestTeardownResilienceFinding8(unittest.TestCase):
@@ -2055,14 +2124,31 @@ class TestCliAndStaging(unittest.TestCase):
 
     def test_remote_command(self) -> None:
         argv = mod.remote_argv(self.args("--ssh-host", "example-node", "--work-dir", "/tmp/w", "--helm", "4"), "/tmp/w/" + mod.RUN_DIR_PREFIX + "stage-x")
-        self.assertEqual(argv[:4], ["sudo", "python3", "/tmp/w/rk-helm-run-stage-x/tools/helm-chart-installs/test_helm_chart_installs.py", "--node-local"])
+        self.assertEqual(
+            argv[:7],
+            [
+                "sudo",
+                "env",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "python3",
+                "-B",
+                "/tmp/w/rk-helm-run-stage-x/tools/helm-chart-installs/test_helm_chart_installs.py",
+                "--node-local",
+            ],
+        )
         self.assertEqual(argv[argv.index("--bin-dir") + 1], "/tmp/w/rk-helm-run-stage-x/bin")
+        self.assertEqual(argv[argv.index("--work-dir") + 1], "/tmp/w")
         self.assertEqual(argv[argv.index("--helm") + 1], "4")
         self.assertNotIn("--fake-runtime", argv)
+        # Default (work_dir_explicit=False) omits --work-dir so remote LocalRun owns its own default work dir.
+        argv_default = mod.remote_argv(self.args("--ssh-host", "example-node", "--helm", "4"), "/tmp/" + mod.RUN_DIR_PREFIX + "stage-x")
+        self.assertNotIn("--work-dir", argv_default)
         script = mod.remote_stage_script("/tmp/w")
+        self.assertIn("PYTHONDONTWRITEBYTECODE=1", script)
+        self.assertIn("python3 -B -c", script)
         self.assertIn(mod.RUN_DIR_PREFIX + "stage-", script)
-        self.assertIn('mkdir -m 0700 -- "$target"', script)
-        self.assertIn("umask 077", script)
+        self.assertIn("O_NOFOLLOW", script)
+        self.assertIn(mod.STAGE_MARKER_NAME, script)
 
 
 class TestR3ReviewFindings(EvidenceCase):
@@ -2361,8 +2447,8 @@ class TestR3ReviewFindings(EvidenceCase):
                 if argv[0] == "scp":
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
-                if "trap cleanup EXIT;" in remote_cmd:
-                    return subprocess.CompletedProcess(argv, 0, f"0 {stage_dir} 10:20 10:15\n".encode(), b"")
+                if "rollback_verified_stage" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, f"{stage_dir} 10:20 10:15\n".encode(), b"")
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, b"", b"")
                 if "--node-local" in remote_cmd:
@@ -2627,76 +2713,101 @@ class TestR3ReviewFindings(EvidenceCase):
             root = pathlib.Path(td)
             os.chmod(root, 0o755)
 
-            # 1. Normal default cleanup removes stage_dir and parent_dir.
+            # 1. Normal cleanup removes ONLY stage_dir and NEVER removes parent_dir (siblings preserved).
             p1 = root / "p1"
             tok1 = mod.make_stage_token()
+            sn1 = mod.make_stage_name()
             st_proc = subprocess.run(
-                ["sh", "-c", mod.remote_stage_script(str(p1), stage_token=tok1)], capture_output=True, text=True, check=False
+                ["sh", "-c", mod.remote_stage_script(str(p1), stage_name=sn1, stage_token=tok1, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
             )
             self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
             info1 = mod.parse_stage_output(st_proc.stdout, str(p1))
+            (p1 / "keep-sibling").write_text("stay", encoding="utf-8")
             cl1 = mod.remote_cleanup_script(
-                info1["stage_dir"], info1["stage_id"], str(p1), info1["parent_id"], remove_parent=True, use_sudo=False, stage_token=tok1
+                str(p1), sn1, tok1, expected_parent_id=info1["parent_id"], expected_stage_id=info1["stage_id"], use_sudo=False
             )
             r1 = subprocess.run(["sh", "-c", cl1], capture_output=True, text=True, check=False)
             self.assertEqual(r1.returncode, 0, r1.stderr)
-            self.assertFalse(p1.exists())
+            self.assertFalse(pathlib.Path(info1["stage_dir"]).exists())
+            self.assertTrue(p1.is_dir(), "SSH staging cleanup MUST NEVER remove parent_dir")
+            self.assertEqual([p.name for p in p1.iterdir()], ["keep-sibling"])
 
             # 2. Replaced stage_dir is NOT deleted and returns non-zero.
             p2 = root / "p2"
             tok2 = mod.make_stage_token()
+            sn2 = mod.make_stage_name()
             st_proc2 = subprocess.run(
-                ["sh", "-c", mod.remote_stage_script(str(p2), stage_token=tok2)], capture_output=True, text=True, check=False
+                ["sh", "-c", mod.remote_stage_script(str(p2), stage_name=sn2, stage_token=tok2, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            self.assertEqual(st_proc2.returncode, 0, st_proc2.stderr)
             info2 = mod.parse_stage_output(st_proc2.stdout, str(p2))
             sd2 = pathlib.Path(info2["stage_dir"])
             moved2 = root / "moved-sd2"
             repl2 = root / "repl-sd2"
-            repl2.mkdir()
+            repl2.mkdir(mode=0o700)
             (repl2 / "victim.txt").write_text("keep", encoding="utf-8")
             sd2.rename(moved2)
             repl2.rename(sd2)
             cl2 = mod.remote_cleanup_script(
-                info2["stage_dir"], info2["stage_id"], str(p2), info2["parent_id"], remove_parent=True, use_sudo=False, stage_token=tok2
+                str(p2), sn2, tok2, expected_parent_id=info2["parent_id"], expected_stage_id=info2["stage_id"], use_sudo=False
             )
             r2 = subprocess.run(["sh", "-c", cl2], capture_output=True, text=True, check=False)
             self.assertNotEqual(r2.returncode, 0)
-            self.assertIn("identity changed", r2.stderr)
+            self.assertTrue("identity changed" in r2.stderr or "marker" in r2.stderr, r2.stderr)
             self.assertTrue((sd2 / "victim.txt").exists())
 
-            # 3. Explicit caller parent (remove_parent=False) preserves parent_dir.
+            # 3. Clean parent with no siblings leaves zero stray marker files behind.
             p3 = root / "p3"
             tok3 = mod.make_stage_token()
+            sn3 = mod.make_stage_name()
             st_proc3 = subprocess.run(
-                ["sh", "-c", mod.remote_stage_script(str(p3), stage_token=tok3)], capture_output=True, text=True, check=False
+                ["sh", "-c", mod.remote_stage_script(str(p3), stage_name=sn3, stage_token=tok3, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            self.assertEqual(st_proc3.returncode, 0, st_proc3.stderr)
             info3 = mod.parse_stage_output(st_proc3.stdout, str(p3))
             cl3 = mod.remote_cleanup_script(
-                info3["stage_dir"], info3["stage_id"], str(p3), info3["parent_id"], remove_parent=False, use_sudo=False, stage_token=tok3
+                str(p3), sn3, tok3, expected_parent_id=info3["parent_id"], expected_stage_id=info3["stage_id"], use_sudo=False
             )
             r3 = subprocess.run(["sh", "-c", cl3], capture_output=True, text=True, check=False)
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertFalse(pathlib.Path(info3["stage_dir"]).exists())
             self.assertTrue(p3.is_dir())
-            self.assertEqual(list(p3.iterdir()), [], "no stray parent marker left when remove_parent=False")
+            self.assertEqual(list(p3.iterdir()), [], "no stray files left in parent dir")
 
-            # 4. Non-empty default parent fails rmdir with non-zero and preserves STAGE_REMOVED marker.
+            # 4. Wrong expected_uid refuses deletion and leaves stage_dir untouched.
             p4 = root / "p4"
             tok4 = mod.make_stage_token()
+            sn4 = mod.make_stage_name()
             st_proc4 = subprocess.run(
-                ["sh", "-c", mod.remote_stage_script(str(p4), stage_token=tok4)], capture_output=True, text=True, check=False
+                ["sh", "-c", mod.remote_stage_script(str(p4), stage_name=sn4, stage_token=tok4, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            self.assertEqual(st_proc4.returncode, 0, st_proc4.stderr)
             info4 = mod.parse_stage_output(st_proc4.stdout, str(p4))
-            (p4 / "stray").write_text("x", encoding="utf-8")
             cl4 = mod.remote_cleanup_script(
-                info4["stage_dir"], info4["stage_id"], str(p4), info4["parent_id"], remove_parent=True, use_sudo=False, stage_token=tok4
+                str(p4),
+                sn4,
+                tok4,
+                expected_uid=os.geteuid() + 1,
+                expected_parent_id=info4["parent_id"],
+                expected_stage_id=info4["stage_id"],
+                use_sudo=False,
             )
             r4 = subprocess.run(["sh", "-c", cl4], capture_output=True, text=True, check=False)
             self.assertNotEqual(r4.returncode, 0)
-            self.assertIn("failed to remove work dir", r4.stderr)
-            self.assertIn("is not empty", r4.stderr)
-            pm4 = p4 / mod.parent_marker_name(tok4)
-            self.assertEqual(pm4.read_text(encoding="utf-8").strip(), f"{tok4} {info4['parent_id']} STAGE_REMOVED")
+            self.assertIn("owned by uid", r4.stderr)
+            self.assertTrue(pathlib.Path(info4["stage_dir"]).is_dir())
 
     def test_r3_extra_node_lock_rejects_symlink_and_untrusted_owner(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2873,61 +2984,72 @@ class TestR4PolishFixes(EvidenceCase):
             os.chmod(root, 0o755)
             spaced_parent = root / "helm test"
 
-            # 1. Staging under a path with spaces parses cleanly and cleans up cleanly.
+            # 1. Staging under an explicit path with spaces parses cleanly and cleans up ONLY stage_dir.
             spaced_tok = mod.make_stage_token()
+            spaced_name = mod.make_stage_name()
             st_proc = subprocess.run(
-                ["sh", "-c", mod.remote_stage_script(str(spaced_parent), stage_token=spaced_tok)],
+                ["sh", "-c", mod.remote_stage_script(str(spaced_parent), stage_name=spaced_name, stage_token=spaced_tok, work_dir_explicit=True)],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
             info = mod.parse_stage_output(st_proc.stdout, str(spaced_parent))
-            self.assertTrue(info["parent_created"])
             self.assertTrue(info["stage_dir"].startswith(str(spaced_parent) + "/"))
             self.assertTrue(pathlib.Path(info["stage_dir"]).is_dir())
+            (spaced_parent / "sibling file.txt").write_text("keep", encoding="utf-8")
 
             # Also verify literal `/tmp/helm test` parses cleanly.
-            lit = mod.parse_stage_output(f"0 /tmp/helm test/{mod.RUN_DIR_PREFIX}stage-1234567890 10:20 10:15\n", "/tmp/helm test")
+            lit = mod.parse_stage_output(f"/tmp/helm test/{mod.RUN_DIR_PREFIX}stage-1234567890 10:20 10:15\n", "/tmp/helm test")
             self.assertEqual(lit["stage_dir"], f"/tmp/helm test/{mod.RUN_DIR_PREFIX}stage-1234567890")
             self.assertEqual(lit["stage_id"], "10:20")
             self.assertEqual(lit["parent_id"], "10:15")
 
             cl = mod.remote_cleanup_script(
-                info["stage_dir"],
-                info["stage_id"],
                 str(spaced_parent),
-                info["parent_id"],
-                remove_parent=True,
+                spaced_name,
+                spaced_tok,
+                expected_parent_id=info["parent_id"],
+                expected_stage_id=info["stage_id"],
                 use_sudo=False,
-                stage_token=spaced_tok,
             )
             cl_proc = subprocess.run(["sh", "-c", cl], capture_output=True, text=True, check=False)
             self.assertEqual(cl_proc.returncode, 0, cl_proc.stderr)
-            self.assertFalse(spaced_parent.exists())
+            self.assertFalse(pathlib.Path(info["stage_dir"]).exists())
+            self.assertTrue(spaced_parent.is_dir(), "explicit --work-dir MUST NEVER be removed")
+            self.assertEqual([p.name for p in spaced_parent.iterdir()], ["sibling file.txt"])
 
-            # 2. Partial acquisition failure after mkdir + mktemp must roll back both stage dir and created parent!
-            fake_bin = root / "fake-bin"
-            fake_bin.mkdir(mode=0o755)
-            fail_chmod = fake_bin / "chmod"
-            fail_chmod.write_text("#!/bin/sh\necho simulated-chmod-fail >&2\nexit 17\n", encoding="utf-8")
-            os.chmod(fail_chmod, 0o755)
-            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            # 2. Partial acquisition failure AFTER mkdir(stage_name) + marker write must roll back
+            # ONLY the verified stage_dir via dir_fd and leave parent intact & empty.
+            hook_dir = root / "hook-fail-bin"
+            hook_dir.mkdir(mode=0o755)
+            (hook_dir / "sitecustomize.py").write_text(
+                "import errno, os\n"
+                "_orig_mkdir = os.mkdir\n"
+                "def _hook_mkdir(path, *a, **kw):\n"
+                "    if path == 'bin':\n"
+                "        raise OSError(errno.ENOSPC, 'simulated bin mkdir failure')\n"
+                "    return _orig_mkdir(path, *a, **kw)\n"
+                "os.mkdir = _hook_mkdir\n",
+                encoding="utf-8",
+            )
+            env = {**os.environ, "PYTHONPATH": str(hook_dir)}
 
-            p_new = root / "partial new"
-            fail_proc = subprocess.run(["sh", "-c", mod.remote_stage_script(str(p_new))], capture_output=True, text=True, env=env, check=False)
-            self.assertNotEqual(fail_proc.returncode, 0)
-            self.assertFalse(p_new.exists(), "newly created parent + stage dir must be rolled back on partial failure")
-
-            # 3. When parent already existed, partial failure rolls back stage dir and leaves parent empty & intact.
             p_existing = root / "partial existing"
             p_existing.mkdir(mode=0o700)
-            fail_proc2 = subprocess.run(["sh", "-c", mod.remote_stage_script(str(p_existing))], capture_output=True, text=True, env=env, check=False)
-            self.assertNotEqual(fail_proc2.returncode, 0)
+            fail_proc = subprocess.run(
+                ["sh", "-c", mod.remote_stage_script(str(p_existing), work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(fail_proc.returncode, 0)
+            self.assertEqual(fail_proc.stdout.strip(), "", "failed staging must emit no stdout metadata")
             self.assertTrue(p_existing.is_dir())
-            self.assertEqual(list(p_existing.iterdir()), [], "stage dir must be rolled back on partial failure")
+            self.assertEqual(list(p_existing.iterdir()), [], "stage dir must be rolled back cleanly on partial failure")
 
-    # --- P1-4: remote_cleanup_script must ALWAYS verify parent (dev, ino) even when remove_parent=False ---
+    # --- P1-4: remote_cleanup_script must ALWAYS verify parent (dev, ino) ---
 
     def test_r4_p1_4_remote_cleanup_fails_when_explicit_work_dir_renamed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2937,18 +3059,25 @@ class TestR4PolishFixes(EvidenceCase):
             # Case A: explicit work-dir is renamed (with stage inside) so old path is absent.
             p_exp = root / "explicit-work"
             p_exp.mkdir(mode=0o700)
-            st_proc = subprocess.run(["sh", "-c", mod.remote_stage_script(str(p_exp))], capture_output=True, text=True, check=False)
+            tok = mod.make_stage_token()
+            sname = mod.make_stage_name()
+            st_proc = subprocess.run(
+                ["sh", "-c", mod.remote_stage_script(str(p_exp), stage_name=sname, stage_token=tok, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
             info = mod.parse_stage_output(st_proc.stdout, str(p_exp))
             moved = root / "explicit-work-renamed"
             p_exp.rename(moved)
 
             cl = mod.remote_cleanup_script(
-                info["stage_dir"], info["stage_id"], str(p_exp), info["parent_id"], remove_parent=False, use_sudo=False
+                str(p_exp), sname, tok, expected_parent_id=info["parent_id"], expected_stage_id=info["stage_id"], use_sudo=False
             )
             r = subprocess.run(["sh", "-c", cl], capture_output=True, text=True, check=False)
             self.assertNotEqual(r.returncode, 0, "cleanup MUST fail when explicit work-dir was renamed away")
-            self.assertTrue((moved / pathlib.Path(info["stage_dir"]).name).is_dir())
+            self.assertTrue((moved / sname).is_dir())
 
             # Case B: replacement directory is placed at the original explicit work-dir path.
             p_exp.mkdir(mode=0o700)
@@ -2958,7 +3087,7 @@ class TestR4PolishFixes(EvidenceCase):
             self.assertIn("identity changed", r2.stderr)
             self.assertTrue((p_exp / "victim.txt").exists())
 
-    # --- P1-5: Recovery note undo command must check (dev, ino) and preserve SSH options/config ---
+    # --- P1-5: Recovery note undo command must check (dev, ino) + marker token and preserve SSH options/config ---
 
     def test_r4_p1_5_recovery_note_undo_checks_dev_ino_and_uses_ssh_config(self) -> None:
         import shlex as _shlex
@@ -2972,7 +3101,14 @@ class TestR4PolishFixes(EvidenceCase):
                 (bin_dir / b).write_text("", encoding="utf-8")
             work_dir = root / "work"
             work_dir.mkdir(mode=0o700)
-            st_proc = subprocess.run(["sh", "-c", mod.remote_stage_script(str(work_dir))], capture_output=True, text=True, check=False)
+            tok = mod.make_stage_token()
+            sname = mod.make_stage_name()
+            st_proc = subprocess.run(
+                ["sh", "-c", mod.remote_stage_script(str(work_dir), stage_name=sname, stage_token=tok, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
             info = mod.parse_stage_output(st_proc.stdout, str(work_dir))
 
@@ -2986,7 +3122,7 @@ class TestR4PolishFixes(EvidenceCase):
                 if argv[0] == "scp":
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
-                if "trap cleanup EXIT;" in remote_cmd:
+                if "rollback_verified_stage" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, st_proc.stdout.encode(), b"")
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, b"", b"")
@@ -2995,7 +3131,8 @@ class TestR4PolishFixes(EvidenceCase):
                 return subprocess.CompletedProcess(argv, 1, b"", b"stage dir identity changed (not touched)\n")
 
             with (
-                mock.patch.object(mod, "make_stage_name", return_value=pathlib.Path(info["stage_dir"]).name),
+                mock.patch.object(mod, "make_stage_name", return_value=sname),
+                mock.patch.object(mod, "make_stage_token", return_value=tok),
                 mock.patch.object(subprocess, "run", side_effect=fake_run),
             ):
                 report = mod.run_remote(args)
@@ -3013,21 +3150,22 @@ class TestR4PolishFixes(EvidenceCase):
             expected_ssh = mod.cds.build_ssh_base_cmd("example-node", ssh_cfg)
             self.assertEqual(undo_argv[:-1], expected_ssh, "undo command must preserve exact SSH options and -F ssh_config")
             remote_script = undo_argv[-1]
-            # Must verify BOTH stage and parent dev:ino identities before any rm!
-            self.assertIn("stat -c", remote_script)
+            # Must use FD-pinned O_NOFOLLOW and verify stage_id, parent_id, AND stage_token!
+            self.assertIn("O_NOFOLLOW", remote_script)
             self.assertIn(info["stage_id"], remote_script)
             self.assertIn(info["parent_id"], remote_script)
+            self.assertIn(tok, remote_script)
 
             # Execute the undo remote script (without sudo) against a replacement directory:
             # it MUST refuse to delete the replacement directory!
             sd = pathlib.Path(info["stage_dir"])
             moved = root / "moved-stage"
             repl = root / "repl-stage"
-            repl.mkdir()
+            repl.mkdir(mode=0o700)
             (repl / "victim.txt").write_text("must-survive", encoding="utf-8")
             sd.rename(moved)
             repl.rename(sd)
-            unpriv_script = remote_script.replace("sudo sh -c ", "sh -c ")
+            unpriv_script = remote_script.replace("sudo env ", "env ")
             exec_res = subprocess.run(["sh", "-c", unpriv_script], capture_output=True, text=True, check=False)
             self.assertNotEqual(exec_res.returncode, 0, "undo command must refuse replacement directory")
             self.assertTrue((sd / "victim.txt").exists(), "undo command MUST NOT delete replacement directory!")
@@ -3175,8 +3313,8 @@ class TestR4PolishFixes(EvidenceCase):
                 if argv[0] == "scp":
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
-                if "trap cleanup EXIT;" in remote_cmd:
-                    return subprocess.CompletedProcess(argv, 0, f"0 {stage_dir} 10:20 10:15\n".encode(), b"")
+                if "rollback_verified_stage" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, f"{stage_dir} 10:20 10:15\n".encode(), b"")
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, b"", b"")
                 if "--node-local" in remote_cmd:
@@ -3184,20 +3322,21 @@ class TestR4PolishFixes(EvidenceCase):
                 cleanup_cmds.append(remote_cmd)
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
 
+            stage_name = f"{mod.RUN_DIR_PREFIX}stage-abcdef1234"
             with (
-                mock.patch.object(mod, "make_stage_name", return_value=f"{mod.RUN_DIR_PREFIX}stage-abcdef1234"),
+                mock.patch.object(mod, "make_stage_name", return_value=stage_name),
                 mock.patch.object(subprocess, "run", side_effect=fake_run),
             ):
                 report = mod.run_remote(args)
             self.assertEqual(report["status"], "PASS", report)
             self.assertEqual(len(cleanup_cmds), 1)
             self.assertIn("'/tmp/helm test'", cleanup_cmds[0])
-            self.assertIn(f"'{stage_dir}'", cleanup_cmds[0])
+            self.assertIn(stage_name, cleanup_cmds[0])
             self.assertIs(report["teardown"]["remote_staging_cleanup"]["ok"], True)
 
 
 class TestR5ReviewFindings(unittest.TestCase):
-    """Fail-before regression tests for the 2 P1 findings from Astra R4 review."""
+    """Regression tests for missing stage dir, malformed staging stdout, and SSH drops."""
 
     def _make_bin_dir(self, root: pathlib.Path) -> pathlib.Path:
         bin_dir = root / "bin"
@@ -3222,13 +3361,14 @@ class TestR5ReviewFindings(unittest.TestCase):
             os.chmod(root, 0o755)
             bin_dir = self._make_bin_dir(root)
 
-            # Part A: direct remote_cleanup_script check for both remove_parent=False and remove_parent=True.
-            for remove_parent in (False, True):
-                work_dir = root / f"work-rp-{int(remove_parent)}"
+            # Part A: direct remote_cleanup_script check with and without expected_stage_id.
+            for with_ids in (False, True):
+                work_dir = root / f"work-ids-{int(with_ids)}"
                 work_dir.mkdir(mode=0o700)
-                tok_rp = mod.make_stage_token()
+                tok = mod.make_stage_token()
+                sname = mod.make_stage_name()
                 st_proc = subprocess.run(
-                    ["sh", "-c", mod.remote_stage_script(str(work_dir), stage_token=tok_rp)],
+                    ["sh", "-c", mod.remote_stage_script(str(work_dir), stage_name=sname, stage_token=tok, work_dir_explicit=True)],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -3240,19 +3380,18 @@ class TestR5ReviewFindings(unittest.TestCase):
                 sd.rename(moved)
 
                 cl = mod.remote_cleanup_script(
-                    info["stage_dir"],
-                    info["stage_id"],
                     str(work_dir),
-                    info["parent_id"],
-                    remove_parent=remove_parent,
+                    sname,
+                    tok,
+                    expected_parent_id=info["parent_id"] if with_ids else None,
+                    expected_stage_id=info["stage_id"] if with_ids else None,
                     use_sudo=False,
-                    stage_token=tok_rp,
                 )
                 r = subprocess.run(["sh", "-c", cl], capture_output=True, text=True, check=False)
-                self.assertNotEqual(r.returncode, 0, f"cleanup MUST fail when stage dir is missing (remove_parent={remove_parent})")
-                self.assertTrue(r.stderr.strip(), "stderr must explain why cleanup failed")
-                self.assertIn("missing", r.stderr)
-                self.assertIn(info["stage_id"], r.stderr)
+                self.assertNotEqual(r.returncode, 0, f"cleanup MUST fail when stage dir is missing (with_ids={with_ids})")
+                self.assertIn("missing; cannot confirm cleanup", r.stderr)
+                if with_ids:
+                    self.assertIn(info["stage_id"], r.stderr)
                 self.assertTrue(work_dir.is_dir(), "parent dir must not be removed when stage dir is missing")
                 self.assertTrue(moved.is_dir(), "renamed stage dir must remain untouched")
 
@@ -3272,8 +3411,9 @@ class TestR5ReviewFindings(unittest.TestCase):
                 if argv[0] == "scp":
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
-                if "trap cleanup EXIT;" in remote_cmd:
+                if "rollback_verified_stage" in remote_cmd:
                     real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
+                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
                     staged_holder["info"] = mod.parse_stage_output(real.stdout.decode("utf-8"), str(exp_work))
                     return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
@@ -3282,7 +3422,7 @@ class TestR5ReviewFindings(unittest.TestCase):
                     pathlib.Path(staged_holder["info"]["stage_dir"]).rename(moved_stage)
                     return subprocess.CompletedProcess(argv, 0, pass_json, "")
                 # Real cleanup script executed locally (without sudo).
-                unpriv = remote_cmd.replace("sudo sh -c ", "sh -c ")
+                unpriv = remote_cmd.replace("sudo env ", "env ")
                 real = real_run(["sh", "-c", unpriv], capture_output=True, check=False)
                 return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
 
@@ -3293,7 +3433,7 @@ class TestR5ReviewFindings(unittest.TestCase):
             self.assertTrue(any("remote staging cleanup failed" in f for f in report["failures"]), report["failures"])
             rec = report["teardown"]["remote_staging_cleanup"]
             self.assertIs(rec["ok"], False)
-            self.assertIn("missing", rec["error"])
+            self.assertIn("missing; cannot confirm cleanup", rec["error"])
             self.assertIn(staged_holder["info"]["stage_id"], rec["error"])
             note_path = pathlib.Path(rec["recovery_note"])
             try:
@@ -3311,7 +3451,7 @@ class TestR5ReviewFindings(unittest.TestCase):
             self.assertEqual(len(undo_lines), 1, note_text)
             undo_argv = _shlex.split(undo_lines[0])
             self.assertEqual(undo_argv[:-1], mod.cds.build_ssh_base_cmd("example-node", ssh_cfg))
-            undo_unpriv = undo_argv[-1].replace("sudo sh -c ", "sh -c ")
+            undo_unpriv = undo_argv[-1].replace("sudo env ", "env ")
 
             repl = pathlib.Path(staged_holder["info"]["stage_dir"])
             repl.mkdir(mode=0o700)
@@ -3322,7 +3462,7 @@ class TestR5ReviewFindings(unittest.TestCase):
             (repl / "victim.txt").unlink()
             repl.rmdir()
 
-            # Moving the original stage dir back lets the undo command verify identities and clean up.
+            # Moving the original stage dir back lets the undo command verify identities + marker and clean up.
             moved_stage.rename(staged_holder["info"]["stage_dir"])
             undo_res = subprocess.run(["sh", "-c", undo_unpriv], capture_output=True, text=True, check=False)
             self.assertEqual(undo_res.returncode, 0, undo_res.stderr)
@@ -3338,30 +3478,32 @@ class TestR5ReviewFindings(unittest.TestCase):
             root = pathlib.Path(td)
             os.chmod(root, 0o755)
             bin_dir = self._make_bin_dir(root)
-
-            # Subcase 1: non-explicit default work_dir created by staging + extra shell startup notice on stdout.
-            default_work = root / "default work"
-            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
-            args.work_dir = str(default_work)
-            args.work_dir_explicit = False
-            ssh_calls: list[str] = []
             real_run = subprocess.run
+
+            # Subcase 1: default staging (work_dir_explicit=False, parent = DEFAULT_SSH_STAGE_PARENT) + extra banner.
+            default_tmp = root / "default-tmp"
+            default_tmp.mkdir(mode=0o755)
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            ssh_calls: list[str] = []
 
             def fake_run_notice_ok(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
                 remote_cmd = argv[-1]
                 ssh_calls.append(remote_cmd)
                 real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
                 if len(ssh_calls) == 1:
-                    # Remote script succeeded (ok=1, EXIT trap did NOT run), but login shell emitted a banner.
                     self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
                     return subprocess.CompletedProcess(argv, 0, b"Welcome to Ubuntu 24.04 LTS\n" + real.stdout, real.stderr)
                 return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
 
-            with mock.patch.object(subprocess, "run", side_effect=fake_run_notice_ok):
+            with (
+                mock.patch.object(mod, "DEFAULT_SSH_STAGE_PARENT", str(default_tmp)),
+                mock.patch.object(subprocess, "run", side_effect=fake_run_notice_ok),
+            ):
                 with self.assertRaisesRegex(mod.VerificationError, "unexpected output of the remote staging script"):
                     mod.run_remote(args)
             self.assertEqual(len(ssh_calls), 2, "caller must run fallback recovery cleanup after malformed staging stdout")
-            self.assertFalse(default_work.exists(), "both orphaned stage dir and newly created default parent must be cleaned up")
+            self.assertTrue(default_tmp.is_dir(), "default stage parent (/tmp) MUST NEVER be removed")
+            self.assertEqual(list(default_tmp.iterdir()), [], "orphaned stage dir must be completely removed")
 
             # Subcase 2: explicit pre-existing --work-dir + extra startup notice removes stage dir and keeps parent + siblings.
             exp_work = root / "explicit work"
@@ -3419,9 +3561,9 @@ class TestR5ReviewFindings(unittest.TestCase):
             undo_script = _shlex.split(undo_lines[0])[-1]
 
             # Safety: tampered marker token must cause recovery cleanup to refuse deletion!
-            marker = orphans[0] / ".rk-helm-stage-token"
+            marker = orphans[0] / mod.STAGE_MARKER_NAME
             orig_marker = marker.read_text(encoding="utf-8")
-            marker.write_text("0000000000000000 0\n", encoding="utf-8")
+            marker.write_text("0000000000000000 1:2 3:4\n", encoding="utf-8")
             bad_res = subprocess.run(["sh", "-c", undo_script], capture_output=True, text=True, check=False)
             self.assertNotEqual(bad_res.returncode, 0, "recovery cleanup must refuse mismatched marker token")
             self.assertTrue(orphans[0].is_dir(), "mismatched stage dir must NOT be deleted")
@@ -3441,14 +3583,13 @@ class TestR5ReviewFindings(unittest.TestCase):
             root = pathlib.Path(td)
             os.chmod(root, 0o755)
             bin_dir = self._make_bin_dir(root)
-
-            # Subcase 1: SSH drops after remote staging created stage dir + default parent (ok=1) without returning identities.
-            drop_work = root / "drop-default-work"
-            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
-            args.work_dir = str(drop_work)
-            args.work_dir_explicit = False
-            ssh_calls: list[str] = []
             real_run = subprocess.run
+
+            # Subcase 1: SSH drops after remote staging created stage dir directly in default parent (/tmp).
+            drop_tmp = root / "drop-default-tmp"
+            drop_tmp.mkdir(mode=0o755)
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
+            ssh_calls: list[str] = []
 
             def fake_run_drop_recover(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
                 remote_cmd = argv[-1]
@@ -3456,21 +3597,23 @@ class TestR5ReviewFindings(unittest.TestCase):
                 real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
                 if len(ssh_calls) == 1:
                     self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
-                    # Connection dropped before client received stdout!
                     return subprocess.CompletedProcess(argv, 255, b"", b"client_loop: send disconnect: Broken pipe\n")
                 return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
 
-            with mock.patch.object(subprocess, "run", side_effect=fake_run_drop_recover):
+            with (
+                mock.patch.object(mod, "DEFAULT_SSH_STAGE_PARENT", str(drop_tmp)),
+                mock.patch.object(subprocess, "run", side_effect=fake_run_drop_recover),
+            ):
                 with self.assertRaisesRegex(mod.VerificationError, r"rc=255"):
                     mod.run_remote(args)
             self.assertEqual(len(ssh_calls), 2, "caller must attempt recovery cleanup after SSH drop")
-            self.assertFalse(drop_work.exists(), "both orphaned stage dir and newly created default parent must be cleaned up")
+            self.assertTrue(drop_tmp.is_dir(), "default stage parent (/tmp) MUST NEVER be removed")
+            self.assertEqual(list(drop_tmp.iterdir()), [], "orphaned stage dir must be completely removed")
 
             # Subcase 2: SSH drops during staging AND stays down during recovery cleanup -> recovery note written.
-            drop_fail_work = root / "drop-fail-work"
+            drop_fail_tmp = root / "drop-fail-tmp"
+            drop_fail_tmp.mkdir(mode=0o755)
             args2 = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
-            args2.work_dir = str(drop_fail_work)
-            args2.work_dir_explicit = False
             ssh_calls2: list[str] = []
 
             def fake_run_drop_stay_down(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
@@ -3482,7 +3625,10 @@ class TestR5ReviewFindings(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 255, b"", b"client_loop: send disconnect: Broken pipe\n")
                 return subprocess.CompletedProcess(argv, 255, b"", b"ssh: Connection timed out\n")
 
-            with mock.patch.object(subprocess, "run", side_effect=fake_run_drop_stay_down):
+            with (
+                mock.patch.object(mod, "DEFAULT_SSH_STAGE_PARENT", str(drop_fail_tmp)),
+                mock.patch.object(subprocess, "run", side_effect=fake_run_drop_stay_down),
+            ):
                 with self.assertRaises(mod.VerificationError) as ctx:
                     mod.run_remote(args2)
             note_path = self._extract_note_path(str(ctx.exception))
@@ -3492,7 +3638,7 @@ class TestR5ReviewFindings(unittest.TestCase):
                 note_text = note_path.read_text(encoding="utf-8")
             finally:
                 note_path.unlink(missing_ok=True)
-            orphans = [p for p in drop_fail_work.iterdir() if p.is_dir()]
+            orphans = [p for p in drop_fail_tmp.iterdir() if p.is_dir()]
             self.assertEqual(len(orphans), 1)
             self.assertIn(str(orphans[0]), note_text)
             self.assertIn("stage_token:", note_text)
@@ -3501,7 +3647,8 @@ class TestR5ReviewFindings(unittest.TestCase):
             undo_script = _shlex.split(undo_lines[0])[-1]
             ok_res = subprocess.run(["sh", "-c", undo_script], capture_output=True, text=True, check=False)
             self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
-            self.assertFalse(drop_fail_work.exists(), "undo command must remove orphaned stage dir and newly created default parent")
+            self.assertEqual(list(drop_fail_tmp.iterdir()), [], "undo command must remove orphaned stage dir cleanly")
+            self.assertTrue(drop_fail_tmp.is_dir(), "default stage parent MUST remain intact")
 
             # Subcase 3: pre-existing directory at stage_name fails exclusively without deleting victim,
             # and fallback recovery cleanup refuses to delete it because it lacks the per-run marker token.
@@ -3529,7 +3676,8 @@ class TestR5ReviewFindings(unittest.TestCase):
 
 
 class TestR6ReviewFindings(unittest.TestCase):
-    """Fail-before regression tests for the 3 P1 recovery findings from Astra R5 review."""
+    """Regression tests for fallback missing-dir failure, interrupted-cleanup undo resume,
+    inode-reuse-safe replacement refusal, and moved-stage parent-binding check."""
 
     def _make_bin_dir(self, root: pathlib.Path) -> pathlib.Path:
         bin_dir = root / "bin"
@@ -3555,9 +3703,8 @@ class TestR6ReviewFindings(unittest.TestCase):
 
             # Subcase A: stdout banner during staging, stage dir renamed away before fallback runs.
             work_a = root / "missing-stage-work"
-            args_a = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
-            args_a.work_dir = str(work_a)
-            args_a.work_dir_explicit = False
+            work_a.mkdir(mode=0o700)
+            args_a = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir), "--work-dir", str(work_a)])
             calls_a: list[tuple[str, int]] = []
             moved_stage_a = work_a / "renamed-stage-dir"
 
@@ -3567,7 +3714,6 @@ class TestR6ReviewFindings(unittest.TestCase):
                     real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
                     self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
                     calls_a.append((remote_cmd, real.returncode))
-                    # Rename the newly created stage dir before fallback cleanup executes.
                     stages = [p for p in work_a.iterdir() if p.is_dir()]
                     self.assertEqual(len(stages), 1)
                     stages[0].rename(moved_stage_a)
@@ -3588,16 +3734,15 @@ class TestR6ReviewFindings(unittest.TestCase):
                 self.assertTrue(note_a.is_file())
                 self.assertEqual(stat.S_IMODE(os.lstat(note_a).st_mode), 0o600)
                 note_text_a = note_a.read_text(encoding="utf-8")
-                self.assertIn("not found during fallback recovery", note_text_a)
+                self.assertIn("missing; cannot confirm cleanup", note_text_a)
             finally:
                 note_a.unlink(missing_ok=True)
 
-            # Subcase B: stdout banner during staging, entire parent dir renamed away before fallback runs.
+            # Subcase B: stdout banner during staging, entire explicit parent dir renamed away before fallback runs.
             work_b = root / "missing-parent-work"
+            work_b.mkdir(mode=0o700)
             moved_parent_b = root / "renamed-parent-work"
-            args_b = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
-            args_b.work_dir = str(work_b)
-            args_b.work_dir_explicit = False
+            args_b = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir), "--work-dir", str(work_b)])
             calls_b: list[tuple[str, int]] = []
 
             def fake_run_b(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
@@ -3626,9 +3771,9 @@ class TestR6ReviewFindings(unittest.TestCase):
             finally:
                 note_b.unlink(missing_ok=True)
 
-    # --- P1-2: Recorded undo must finish a partially successful cleanup (stage removed, rmdir parent failed) ---
+    # --- P1-2: Recorded undo finishes interrupted partial cleanup & refuses replacement regardless of inode reuse ---
 
-    def test_r6_p1_2_recorded_undo_finishes_partial_cleanup_when_parent_rmdir_fails(self) -> None:
+    def test_r6_p1_2_recorded_undo_finishes_partial_cleanup_and_refuses_replacement(self) -> None:
         import shlex as _shlex
 
         with tempfile.TemporaryDirectory() as td:
@@ -3639,19 +3784,36 @@ class TestR6ReviewFindings(unittest.TestCase):
             pass_json = json.dumps({"gate": mod.GATE, "mode": mod.MODE_REAL, "status": "PASS", "failures": [], "teardown": {}})
             real_run = subprocess.run
 
-            # Subcase A: normal cleanup removes stage dir, fails rmdir parent due to temporary sibling.
+            # Hook that allows 1 file unlink inside stage_dir, then simulates SIGKILL mid-cleanup!
+            kill_hook = root / "hook-mid-unlink"
+            kill_hook.mkdir(mode=0o755)
+            (kill_hook / "sitecustomize.py").write_text(
+                "import os\n"
+                "_orig_unlink = os.unlink\n"
+                "_count = 0\n"
+                "def _hook_unlink(path, *a, **kw):\n"
+                "    global _count\n"
+                "    _orig_unlink(path, *a, **kw)\n"
+                "    _count += 1\n"
+                "    if _count >= 1:\n"
+                "        os._exit(137)\n"
+                "os.unlink = _hook_unlink\n",
+                encoding="utf-8",
+            )
+            kill_env = {**os.environ, "PYTHONPATH": str(kill_hook)}
+
             work_norm = root / "partial-normal-work"
-            sibling_norm = work_norm / "temp-sibling"
-            args_norm = mod.parse_args(["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir)])
-            args_norm.work_dir = str(work_norm)
-            args_norm.work_dir_explicit = False
+            work_norm.mkdir(mode=0o700)
+            args_norm = mod.parse_args(
+                ["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir), "--work-dir", str(work_norm)]
+            )
             staged_norm: dict[str, Any] = {}
 
             def fake_run_norm(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
                 if argv[0] == "scp":
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
-                if "trap cleanup EXIT;" in remote_cmd:
+                if "rollback_verified_stage" in remote_cmd:
                     real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
                     self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
                     staged_norm["info"] = mod.parse_stage_output(real.stdout.decode("utf-8"), str(work_norm))
@@ -3659,19 +3821,27 @@ class TestR6ReviewFindings(unittest.TestCase):
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, b"", b"")
                 if "--node-local" in remote_cmd:
-                    # Place a temporary sibling inside the run-created parent so rmdir fails.
-                    sibling_norm.write_text("hold-parent", encoding="utf-8")
+                    sd = pathlib.Path(staged_norm["info"]["stage_dir"])
+                    (sd / "a_first.txt").write_text("first", encoding="utf-8")
+                    (sd / "z_second.txt").write_text("second", encoding="utf-8")
+                    (sd / "nested").mkdir(mode=0o700)
+                    (sd / "nested" / "deep.txt").write_text("deep", encoding="utf-8")
                     return subprocess.CompletedProcess(argv, 0, pass_json, "")
-                unpriv = remote_cmd.replace("sudo sh -c ", "sh -c ")
-                real = real_run(["sh", "-c", unpriv], capture_output=True, check=False)
+                # Run real cleanup locally (unprivileged) with kill_env so it dies after deleting a_first.txt!
+                unpriv = remote_cmd.replace("sudo env ", "env ")
+                real = real_run(["sh", "-c", unpriv], capture_output=True, env=kill_env, check=False)
                 return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
 
             with mock.patch.object(subprocess, "run", side_effect=fake_run_norm):
                 report = mod.run_remote(args_norm)
 
             self.assertEqual(report["status"], "FAIL", report)
-            self.assertFalse(pathlib.Path(staged_norm["info"]["stage_dir"]).exists(), "stage dir must have been removed")
-            self.assertTrue(work_norm.is_dir(), "parent dir must still exist while sibling is present")
+            sd_norm = pathlib.Path(staged_norm["info"]["stage_dir"])
+            self.assertTrue(sd_norm.is_dir(), "stage dir still exists after interrupted cleanup")
+            self.assertFalse((sd_norm / "a_first.txt").exists(), "first file was deleted before interruption")
+            self.assertTrue((sd_norm / "z_second.txt").exists(), "remaining file survived interruption")
+            self.assertTrue((sd_norm / mod.STAGE_MARKER_NAME).is_file(), "stage marker MUST remain intact during purge")
+
             rec_norm = report["teardown"]["remote_staging_cleanup"]
             note_norm = pathlib.Path(rec_norm["recovery_note"])
             try:
@@ -3683,85 +3853,31 @@ class TestR6ReviewFindings(unittest.TestCase):
             self.assertEqual(len(undo_lines_norm), 1, note_text_norm)
             undo_argv_norm = _shlex.split(undo_lines_norm[0])
             self.assertEqual(undo_argv_norm[:-1], mod.cds.build_ssh_base_cmd("example-node", ssh_cfg))
-            undo_script_norm = undo_argv_norm[-1]
+            undo_script_norm = undo_argv_norm[-1].replace("sudo env ", "env ")
 
-            # Remove sibling and run the recorded parent-only undo command -> must succeed and remove parent!
-            sibling_norm.unlink()
+            # Re-run the exact recorded undo command -> MUST verify intact marker and finish cleanly!
             res_norm = real_run(["sh", "-c", undo_script_norm], capture_output=True, text=True, check=False)
             self.assertEqual(res_norm.returncode, 0, f"recorded undo failed: {res_norm.stderr}")
-            self.assertFalse(work_norm.exists(), "recorded undo MUST remove the run-created parent directory")
+            self.assertFalse(sd_norm.exists(), "recorded undo MUST remove the stage dir cleanly")
+            self.assertTrue(work_norm.is_dir(), "explicit parent dir MUST NEVER be removed")
 
-            # Negative check: running parent-only undo when parent is missing must fail.
+            # Negative check: running undo again when stage dir is missing must fail closed.
             res_missing = real_run(["sh", "-c", undo_script_norm], capture_output=True, text=True, check=False)
-            self.assertNotEqual(res_missing.returncode, 0, "parent-only undo must fail when parent is missing")
+            self.assertNotEqual(res_missing.returncode, 0, "undo must fail closed when stage dir is missing")
 
-            # Negative check: creating an empty replacement dir at the same path (new dev:ino) must be refused!
-            work_norm.mkdir(mode=0o700)
+            # Negative check (inode-reuse-agnostic!): creating a fresh replacement dir at the same path
+            # MUST be refused regardless of whether the filesystem allocated a new inode OR reused the old inode!
+            sd_norm.mkdir(mode=0o700)
+            (sd_norm / "victim.txt").write_text("must-survive", encoding="utf-8")
             res_repl_norm = real_run(["sh", "-c", undo_script_norm], capture_output=True, text=True, check=False)
-            self.assertNotEqual(res_repl_norm.returncode, 0, "parent-only undo MUST refuse replacement parent")
-            self.assertIn("identity changed", res_repl_norm.stderr)
-            self.assertTrue(work_norm.is_dir(), "replacement parent directory MUST NOT be removed")
-            work_norm.rmdir()
+            self.assertNotEqual(res_repl_norm.returncode, 0, "undo MUST refuse replacement stage dir")
+            self.assertTrue(
+                "identity changed" in res_repl_norm.stderr or "marker" in res_repl_norm.stderr,
+                f"expected identity-changed or missing-marker refusal, got: {res_repl_norm.stderr!r}",
+            )
+            self.assertTrue((sd_norm / "victim.txt").is_file(), "replacement stage dir MUST NOT be touched")
 
-            # Subcase B: fallback cleanup removes stage dir, fails rmdir parent due to temporary sibling.
-            work_fb = root / "partial-fallback-work"
-            sibling_fb = work_fb / "temp-sibling"
-            args_fb = mod.parse_args(["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir)])
-            args_fb.work_dir = str(work_fb)
-            args_fb.work_dir_explicit = False
-            calls_fb: list[str] = []
-            fb_stage_path: list[pathlib.Path] = []
-
-            def fake_run_fb(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
-                remote_cmd = argv[-1]
-                calls_fb.append(remote_cmd)
-                real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
-                if len(calls_fb) == 1:
-                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
-                    stages = [p for p in work_fb.iterdir() if p.is_dir()]
-                    self.assertEqual(len(stages), 1)
-                    fb_stage_path.append(stages[0])
-                    # Place a temporary sibling inside the run-created parent before fallback runs.
-                    sibling_fb.write_text("hold-parent", encoding="utf-8")
-                    return subprocess.CompletedProcess(argv, 0, b"MOTD banner\n" + real.stdout, real.stderr)
-                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
-
-            with mock.patch.object(subprocess, "run", side_effect=fake_run_fb):
-                with self.assertRaises(mod.VerificationError) as ctx_fb:
-                    mod.run_remote(args_fb)
-
-            self.assertEqual(len(calls_fb), 2)
-            self.assertFalse(fb_stage_path[0].exists(), "fallback cleanup must have removed the verified stage dir")
-            self.assertTrue(work_fb.is_dir(), "parent dir must still exist while sibling is present")
-            note_fb = self._extract_note_path(str(ctx_fb.exception))
-            try:
-                self.assertEqual(stat.S_IMODE(os.lstat(note_fb).st_mode), 0o600)
-                note_text_fb = note_fb.read_text(encoding="utf-8")
-            finally:
-                note_fb.unlink(missing_ok=True)
-            st_fb = os.lstat(work_fb)
-            self.assertIn(f"{st_fb.st_dev}:{st_fb.st_ino}", note_text_fb, "recovery note must record verified parent dev:ino")
-            undo_lines_fb = [ln[len("undo: ") :] for ln in note_text_fb.splitlines() if ln.startswith("undo: ")]
-            self.assertEqual(len(undo_lines_fb), 1, note_text_fb)
-            undo_argv_fb = _shlex.split(undo_lines_fb[0])
-            self.assertEqual(undo_argv_fb[:-1], mod.cds.build_ssh_base_cmd("example-node", ssh_cfg))
-            undo_script_fb = undo_argv_fb[-1]
-
-            # Remove sibling and run the recorded parent-only undo command -> must succeed and remove parent!
-            sibling_fb.unlink()
-            res_fb = real_run(["sh", "-c", undo_script_fb], capture_output=True, text=True, check=False)
-            self.assertEqual(res_fb.returncode, 0, f"recorded fallback undo failed: {res_fb.stderr}")
-            self.assertFalse(work_fb.exists(), "recorded fallback undo MUST remove the run-created parent directory")
-
-            # Negative check: empty replacement parent at the same path (new dev:ino, no STAGE_REMOVED marker) MUST be refused!
-            work_fb.mkdir(mode=0o700)
-            res_repl_fb = real_run(["sh", "-c", undo_script_fb], capture_output=True, text=True, check=False)
-            self.assertNotEqual(res_repl_fb.returncode, 0, "fallback undo MUST refuse replacement parent")
-            self.assertIn("not found during fallback recovery", res_repl_fb.stderr)
-            self.assertTrue(work_fb.is_dir(), "replacement parent directory MUST NOT be removed")
-            work_fb.rmdir()
-
-    # --- P1-3: Fallback must record and verify acquisition-time parent (st_dev, st_ino) in marker ---
+    # --- P1-3: Marker binds parent (st_dev, st_ino); stage moved into replacement parent is refused ---
 
     def test_r6_p1_3_fallback_refuses_genuine_stage_moved_into_replacement_parent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3771,10 +3887,9 @@ class TestR6ReviewFindings(unittest.TestCase):
             real_run = subprocess.run
 
             work_dir = root / "moved-into-replacement-parent"
+            work_dir.mkdir(mode=0o700)
             orig_parent_aside = root / "orig-parent-aside"
-            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir)])
-            args.work_dir = str(work_dir)
-            args.work_dir_explicit = False
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir), "--work-dir", str(work_dir)])
             calls: list[tuple[str, int, str]] = []
             stage_name_holder: list[str] = []
 
@@ -3788,7 +3903,7 @@ class TestR6ReviewFindings(unittest.TestCase):
                     self.assertEqual(len(stages), 1)
                     sname = stages[0].name
                     stage_name_holder.append(sname)
-                    # Move the run-created parent aside, create a fresh replacement parent at work_dir,
+                    # Move original parent aside, create a fresh replacement parent at work_dir,
                     # and move the genuine marked stage directory into that replacement parent!
                     work_dir.rename(orig_parent_aside)
                     work_dir.mkdir(mode=0o700)
@@ -3804,6 +3919,7 @@ class TestR6ReviewFindings(unittest.TestCase):
 
             self.assertEqual(len(calls), 2)
             self.assertNotEqual(calls[1][1], 0, "fallback MUST refuse when live parent dev:ino != marker parent dev:ino")
+            self.assertIn("marker token/identity mismatch", calls[1][2])
             self.assertTrue(work_dir.is_dir(), "replacement parent directory MUST NOT be removed!")
             self.assertTrue((work_dir / stage_name_holder[0]).is_dir(), "stage inside replacement parent MUST NOT be touched")
             note = self._extract_note_path(str(ctx.exception))
@@ -3813,38 +3929,55 @@ class TestR6ReviewFindings(unittest.TestCase):
             finally:
                 note.unlink(missing_ok=True)
 
-            # Also verify malformed parent_id values in the stage marker are strictly rejected.
+            # Also verify malformed marker contents, symlinked marker, and world-readable marker are strictly rejected.
             bad_work = root / "bad-marker-work"
             bad_work.mkdir(mode=0o700)
             tok = mod.make_stage_token()
             sname = mod.make_stage_name()
             st_proc = real_run(
-                ["sh", "-c", mod.remote_stage_script(str(bad_work), stage_name=sname, stage_token=tok)],
+                ["sh", "-c", mod.remote_stage_script(str(bad_work), stage_name=sname, stage_token=tok, work_dir_explicit=True)],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
+            info = mod.parse_stage_output(st_proc.stdout, str(bad_work))
             stage_p = bad_work / sname
             marker = stage_p / mod.STAGE_MARKER_NAME
-            rec_script = mod.remote_stage_recovery_cleanup_script(str(stage_p), str(bad_work), tok, allow_remove_parent=True)
+            orig_marker = marker.read_text(encoding="utf-8")
+            rec_script = mod.remote_cleanup_script(str(bad_work), sname, tok, use_sudo=False)
             for bad_content in (
-                f"{tok} 1\n",
-                f"{tok} 1 bad:id\n",
-                f"{tok} 1 10:\n",
-                f"{tok} 1 :20\n",
-                f"{tok} 1 10:20:30\n",
-                f"{tok} 1 10:20 extra\n",
+                f"{tok} {info['parent_id']}\n",
+                f"{tok} bad:id {info['stage_id']}\n",
+                f"{tok} {info['parent_id']} 999999:999999\n",
+                f"{tok} {info['parent_id']} {info['stage_id']} extra\n",
+                f"{'0' * len(tok)} {info['parent_id']} {info['stage_id']}\n",
             ):
                 marker.write_text(bad_content, encoding="utf-8")
                 res = real_run(["sh", "-c", rec_script], capture_output=True, text=True, check=False)
                 self.assertNotEqual(res.returncode, 0, f"malformed marker {bad_content!r} must be rejected")
                 self.assertTrue(stage_p.is_dir(), f"stage dir must not be deleted for {bad_content!r}")
-                self.assertTrue(bad_work.is_dir(), f"parent dir must not be deleted for {bad_content!r}")
+
+            # World-readable marker rejected.
+            marker.write_text(orig_marker, encoding="utf-8")
+            os.chmod(marker, 0o644)
+            res_perm = real_run(["sh", "-c", rec_script], capture_output=True, text=True, check=False)
+            self.assertNotEqual(res_perm.returncode, 0, "world/group-readable marker must be rejected")
+            self.assertTrue(stage_p.is_dir())
+
+            # Symlinked marker rejected via O_NOFOLLOW.
+            ext_marker = root / "external-marker"
+            ext_marker.write_text(orig_marker, encoding="utf-8")
+            os.chmod(ext_marker, 0o600)
+            marker.unlink()
+            marker.symlink_to(ext_marker)
+            res_sym = real_run(["sh", "-c", rec_script], capture_output=True, text=True, check=False)
+            self.assertNotEqual(res_sym.returncode, 0, "symlinked marker must be rejected")
+            self.assertTrue(stage_p.is_dir())
 
 
 class TestR7ReviewFindings(unittest.TestCase):
-    """Fail-before regression tests for the 3 P1 findings from Astra R6 review."""
+    """Fail-before regression tests for all 4 Astra R7 P1 findings in the FD-pinned single-level design."""
 
     def _make_bin_dir(self, root: pathlib.Path) -> pathlib.Path:
         bin_dir = root / "bin"
@@ -3859,40 +3992,43 @@ class TestR7ReviewFindings(unittest.TestCase):
             self.fail(f"expected recovery note path in: {text!r}")
         return pathlib.Path(m.group(1))
 
-    def _make_inode_reuse_stat_env(
+    def _make_inode_reuse_env(
         self,
         root: pathlib.Path,
-        target_path: pathlib.Path,
-        spoofed_dev_ino: str,
-        name: str = "reuse-bin",
+        real_dev: int,
+        real_ino: int,
+        spoof_dev: int,
+        spoof_ino: int,
+        name: str = "hook-inode-reuse",
     ) -> dict[str, str]:
-        """Return an env whose `stat` shim delegates to real `stat` except
-        returning `spoofed_dev_ino` for `stat -c %d:%i -- <target_path>`,
-        deterministically simulating kernel dev:ino reuse on an unrelated
-        replacement directory."""
-        import shlex as _shlex
-        import shutil as _shutil
-
-        real_stat = _shutil.which("stat")
-        self.assertIsNotNone(real_stat, "real `stat` binary required")
-        fake_bin = root / name
-        fake_bin.mkdir(mode=0o755, exist_ok=True)
-        shim = fake_bin / "stat"
-        shim.write_text(
-            "#!/bin/sh\n"
-            f'if [ "$1" = "-c" ] && [ "$2" = "%d:%i" ] && [ "$3" = "--" ] && [ "$4" = {_shlex.quote(str(target_path))} ]; then\n'
-            f'  printf "%s\\n" {_shlex.quote(spoofed_dev_ino)}\n'
-            "  exit 0\n"
-            "fi\n"
-            f'exec {_shlex.quote(str(real_stat))} "$@"\n',
+        """Return an env whose sitecustomize.py spoofs `(st_dev, st_ino)` for
+        one replacement directory inode to match the original stage's exact
+        `(dev, ino)`, deterministically testing inode reuse."""
+        hook_dir = root / name
+        hook_dir.mkdir(mode=0o755, exist_ok=True)
+        (hook_dir / "sitecustomize.py").write_text(
+            "import os\n"
+            f"_REAL = ({real_dev}, {real_ino})\n"
+            f"_SPOOF = ({spoof_dev}, {spoof_ino})\n"
+            "_orig_stat = os.stat\n"
+            "_orig_fstat = os.fstat\n"
+            "def _maybe_spoof(st):\n"
+            "    if (st.st_dev, st.st_ino) == _REAL:\n"
+            "        return os.stat_result((st.st_mode, _SPOOF[1], _SPOOF[0], st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))\n"
+            "    return st\n"
+            "def _hook_stat(*a, **kw):\n"
+            "    return _maybe_spoof(_orig_stat(*a, **kw))\n"
+            "def _hook_fstat(fd):\n"
+            "    return _maybe_spoof(_orig_fstat(fd))\n"
+            "os.stat = _hook_stat\n"
+            "os.fstat = _hook_fstat\n",
             encoding="utf-8",
         )
-        os.chmod(shim, 0o755)
-        return {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+        return {**os.environ, "PYTHONPATH": str(hook_dir)}
 
-    # --- P1-1: Parent removal undo MUST be inode-reuse-proof (requires .rk-helm-parent-$tok STAGE_REMOVED) ---
+    # --- Astra R7 P1-1: Replacement stage dir reusing EXACT pathname AND inode MUST be refused ---
 
-    def test_r7_p1_1_undo_refuses_replacement_parent_even_with_exact_reused_inode(self) -> None:
+    def test_r7_p1_1_cleanup_and_undo_refuse_replacement_stage_with_exact_reused_inode(self) -> None:
         import shlex as _shlex
 
         with tempfile.TemporaryDirectory() as td:
@@ -3903,139 +4039,71 @@ class TestR7ReviewFindings(unittest.TestCase):
             pass_json = json.dumps({"gate": mod.GATE, "mode": mod.MODE_REAL, "status": "PASS", "failures": [], "teardown": {}})
             real_run = subprocess.run
 
-            # Subcase A: normal cleanup removes stage, fails rmdir parent due to sibling -> undo recorded.
-            # After undo removes original parent (or original parent is replaced by an unrelated empty dir
-            # that reuses the EXACT SAME dev:ino!), undo MUST fail rc!=0 and leave the replacement intact!
-            work_norm = root / "reuse-normal-work"
-            sibling_norm = work_norm / "temp-sibling"
-            args_norm = mod.parse_args(["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir)])
-            args_norm.work_dir = str(work_norm)
-            args_norm.work_dir_explicit = False
-            staged_norm: dict[str, Any] = {}
+            work_dir = root / "reuse-stage-work"
+            work_dir.mkdir(mode=0o700)
+            args = mod.parse_args(
+                ["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir), "--work-dir", str(work_dir)]
+            )
+            staged: dict[str, Any] = {}
+            moved_orig = root / "orig-stage-aside"
 
-            def fake_run_norm(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+            def fake_run(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
                 if argv[0] == "scp":
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
-                if "trap cleanup EXIT;" in remote_cmd:
+                if "rollback_verified_stage" in remote_cmd:
                     real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
                     self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
-                    staged_norm["info"] = mod.parse_stage_output(real.stdout.decode("utf-8"), str(work_norm))
+                    staged["info"] = mod.parse_stage_output(real.stdout.decode("utf-8"), str(work_dir))
                     return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, b"", b"")
                 if "--node-local" in remote_cmd:
-                    sibling_norm.write_text("hold-parent", encoding="utf-8")
+                    # Move original stage aside and drop an unrelated replacement dir at the EXACT same path.
+                    sd = pathlib.Path(staged["info"]["stage_dir"])
+                    sd.rename(moved_orig)
+                    sd.mkdir(mode=0o700)
+                    (sd / "victim.txt").write_text("must-survive-exact-inode-reuse", encoding="utf-8")
                     return subprocess.CompletedProcess(argv, 0, pass_json, "")
-                unpriv = remote_cmd.replace("sudo sh -c ", "sh -c ")
-                real = real_run(["sh", "-c", unpriv], capture_output=True, check=False)
+                # Run REAL cleanup script while spoofing replacement stage's (st_dev, st_ino) to match original stage_id!
+                sd = pathlib.Path(staged["info"]["stage_dir"])
+                repl_st = os.lstat(sd)
+                orig_dev, orig_ino = (int(x) for x in staged["info"]["stage_id"].split(":"))
+                reuse_env = self._make_inode_reuse_env(root, repl_st.st_dev, repl_st.st_ino, orig_dev, orig_ino, name="hook-r7-p1-1-norm")
+                unpriv = remote_cmd.replace("sudo env ", "env ")
+                real = real_run(["sh", "-c", unpriv], capture_output=True, env=reuse_env, check=False)
                 return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
 
-            with mock.patch.object(subprocess, "run", side_effect=fake_run_norm):
-                report = mod.run_remote(args_norm)
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                report = mod.run_remote(args)
 
+            sd = pathlib.Path(staged["info"]["stage_dir"])
             self.assertEqual(report["status"], "FAIL", report)
-            orig_pid_norm = staged_norm["info"]["parent_id"]
-            rec_norm = report["teardown"]["remote_staging_cleanup"]
-            note_norm = pathlib.Path(rec_norm["recovery_note"])
+            self.assertTrue((sd / "victim.txt").is_file(), "replacement stage dir with exact reused dev:ino MUST NOT be deleted")
+            rec = report["teardown"]["remote_staging_cleanup"]
+            self.assertIn("missing verified marker", rec["error"])
+
+            # Also execute the recorded undo command under the exact-inode-reuse environment -> MUST STILL REFUSE!
+            note_path = pathlib.Path(rec["recovery_note"])
             try:
-                note_text_norm = note_norm.read_text(encoding="utf-8")
+                note_text = note_path.read_text(encoding="utf-8")
             finally:
-                note_norm.unlink(missing_ok=True)
-            undo_lines_norm = [ln[len("undo: ") :] for ln in note_text_norm.splitlines() if ln.startswith("undo: ")]
-            self.assertEqual(len(undo_lines_norm), 1, note_text_norm)
-            undo_script_norm = _shlex.split(undo_lines_norm[0])[-1]
+                note_path.unlink(missing_ok=True)
+            undo_lines = [ln[len("undo: ") :] for ln in note_text.splitlines() if ln.startswith("undo: ")]
+            self.assertEqual(len(undo_lines), 1, note_text)
+            undo_script = _shlex.split(undo_lines[0])[-1].replace("sudo env ", "env ")
 
-            # Remove sibling and finish undo cleanly first.
-            sibling_norm.unlink()
-            res_ok = real_run(["sh", "-c", undo_script_norm], capture_output=True, text=True, check=False)
-            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-            self.assertFalse(work_norm.exists())
+            repl_st = os.lstat(sd)
+            orig_dev, orig_ino = (int(x) for x in staged["info"]["stage_id"].split(":"))
+            reuse_env2 = self._make_inode_reuse_env(root, repl_st.st_dev, repl_st.st_ino, orig_dev, orig_ino, name="hook-r7-p1-1-undo")
+            res_undo = real_run(["sh", "-c", undo_script], capture_output=True, text=True, env=reuse_env2, check=False)
+            self.assertNotEqual(res_undo.returncode, 0, "undo MUST refuse replacement stage even with identical reused dev:ino")
+            self.assertIn("missing verified marker", res_undo.stderr)
+            self.assertTrue((sd / "victim.txt").is_file(), "victim file MUST survive undo with exact reused dev:ino")
 
-            # Now simulate an unrelated empty replacement dir at work_norm reusing the EXACT SAME dev:ino!
-            work_norm.mkdir(mode=0o700)
-            reuse_env_norm = self._make_inode_reuse_stat_env(root, work_norm, orig_pid_norm, name="reuse-norm-bin")
-            res_reuse_norm = real_run(
-                ["sh", "-c", undo_script_norm],
-                capture_output=True,
-                text=True,
-                env=reuse_env_norm,
-                check=False,
-            )
-            self.assertNotEqual(
-                res_reuse_norm.returncode,
-                0,
-                "normal undo MUST refuse replacement empty parent even with identical reused dev:ino",
-            )
-            self.assertTrue(
-                work_norm.is_dir(),
-                "unrelated replacement directory with reused dev:ino MUST NOT be removed",
-            )
-            work_norm.rmdir()
+    # --- Astra R7 P1-2: Interrupted cleanup preserves .rk-helm-stage-marker so undo resumes cleanly ---
 
-            # Subcase B: fallback cleanup removes stage, fails rmdir parent due to sibling -> undo recorded.
-            # Simulate unrelated empty replacement dir reusing the EXACT SAME dev:ino -> MUST be refused!
-            work_fb = root / "reuse-fallback-work"
-            sibling_fb = work_fb / "temp-sibling"
-            args_fb = mod.parse_args(["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir)])
-            args_fb.work_dir = str(work_fb)
-            args_fb.work_dir_explicit = False
-            calls_fb: list[str] = []
-            orig_pid_fb_holder: list[str] = []
-
-            def fake_run_fb(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
-                remote_cmd = argv[-1]
-                calls_fb.append(remote_cmd)
-                real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
-                if len(calls_fb) == 1:
-                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
-                    st = os.lstat(work_fb)
-                    orig_pid_fb_holder.append(f"{st.st_dev}:{st.st_ino}")
-                    sibling_fb.write_text("hold-parent", encoding="utf-8")
-                    return subprocess.CompletedProcess(argv, 0, b"Banner\n" + real.stdout, real.stderr)
-                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
-
-            with mock.patch.object(subprocess, "run", side_effect=fake_run_fb):
-                with self.assertRaises(mod.VerificationError) as ctx_fb:
-                    mod.run_remote(args_fb)
-
-            note_fb = self._extract_note_path(str(ctx_fb.exception))
-            try:
-                note_text_fb = note_fb.read_text(encoding="utf-8")
-            finally:
-                note_fb.unlink(missing_ok=True)
-            undo_lines_fb = [ln[len("undo: ") :] for ln in note_text_fb.splitlines() if ln.startswith("undo: ")]
-            self.assertEqual(len(undo_lines_fb), 1, note_text_fb)
-            undo_script_fb = _shlex.split(undo_lines_fb[0])[-1]
-
-            sibling_fb.unlink()
-            res_fb_ok = real_run(["sh", "-c", undo_script_fb], capture_output=True, text=True, check=False)
-            self.assertEqual(res_fb_ok.returncode, 0, res_fb_ok.stderr)
-            self.assertFalse(work_fb.exists())
-
-            work_fb.mkdir(mode=0o700)
-            reuse_env_fb = self._make_inode_reuse_stat_env(root, work_fb, orig_pid_fb_holder[0], name="reuse-fb-bin")
-            res_reuse_fb = real_run(
-                ["sh", "-c", undo_script_fb],
-                capture_output=True,
-                text=True,
-                env=reuse_env_fb,
-                check=False,
-            )
-            self.assertNotEqual(
-                res_reuse_fb.returncode,
-                0,
-                "fallback undo MUST refuse replacement empty parent even with identical reused dev:ino",
-            )
-            self.assertTrue(
-                work_fb.is_dir(),
-                "unrelated replacement directory with reused dev:ino MUST NOT be removed by fallback undo",
-            )
-            work_fb.rmdir()
-
-    # --- P1-2: Lost SSH stdout after partial cleanup must still allow recorded undo to finish cleanly ---
-
-    def test_r7_p1_2_lost_ssh_stdout_after_partial_cleanup_resumes_and_blocks_renamed_stage(self) -> None:
+    def test_r7_p1_2_interrupted_cleanup_preserves_marker_and_undo_resumes_cleanly(self) -> None:
         import shlex as _shlex
 
         with tempfile.TemporaryDirectory() as td:
@@ -4046,199 +4114,264 @@ class TestR7ReviewFindings(unittest.TestCase):
             pass_json = json.dumps({"gate": mod.GATE, "mode": mod.MODE_REAL, "status": "PASS", "failures": [], "teardown": {}})
             real_run = subprocess.run
 
-            # Subcase A: Normal cleanup removes stage, fails rmdir due to sibling, AND SSH drops (rc=255, stdout="").
-            work_norm = root / "drop-partial-normal"
-            sibling_norm = work_norm / "temp-sibling"
-            args_norm = mod.parse_args(["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir)])
-            args_norm.work_dir = str(work_norm)
-            args_norm.work_dir_explicit = False
-            staged_norm: dict[str, Any] = {}
+            # Subcase A: SSH drops mid-cleanup after partial deletion of nested files; stdout is lost completely.
+            default_tmp = root / "default-tmp-p1-2"
+            default_tmp.mkdir(mode=0o755)
+            args = mod.parse_args(["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir)])
+            staged: dict[str, Any] = {}
 
-            def fake_run_norm(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+            kill_hook = root / "hook-r7-p1-2-kill"
+            kill_hook.mkdir(mode=0o755)
+            (kill_hook / "sitecustomize.py").write_text(
+                "import os\n"
+                "_orig_unlink = os.unlink\n"
+                "_n = 0\n"
+                "def _hook_unlink(path, *a, **kw):\n"
+                "    global _n\n"
+                "    _orig_unlink(path, *a, **kw)\n"
+                "    _n += 1\n"
+                "    if _n >= 2:\n"
+                "        os._exit(137)\n"
+                "os.unlink = _hook_unlink\n",
+                encoding="utf-8",
+            )
+            kill_env = {**os.environ, "PYTHONPATH": str(kill_hook)}
+
+            def fake_run_drop(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
                 if argv[0] == "scp":
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 remote_cmd = argv[-1]
-                if "trap cleanup EXIT;" in remote_cmd:
+                if "rollback_verified_stage" in remote_cmd:
                     real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
                     self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
-                    staged_norm["info"] = mod.parse_stage_output(real.stdout.decode("utf-8"), str(work_norm))
+                    staged["info"] = mod.parse_stage_output(real.stdout.decode("utf-8"), str(default_tmp))
                     return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
                 if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
                     return subprocess.CompletedProcess(argv, 0, b"", b"")
                 if "--node-local" in remote_cmd:
-                    sibling_norm.write_text("hold", encoding="utf-8")
+                    sd = pathlib.Path(staged["info"]["stage_dir"])
+                    (sd / "01.txt").write_text("one", encoding="utf-8")
+                    (sd / "02.txt").write_text("two", encoding="utf-8")
+                    (sd / "03.txt").write_text("three", encoding="utf-8")
+                    (sd / "sub").mkdir(mode=0o700)
+                    (sd / "sub" / "04.txt").write_text("four", encoding="utf-8")
                     return subprocess.CompletedProcess(argv, 0, pass_json, "")
-                # Run real cleanup on host (removes stage, fails parent removal due to sibling),
-                # then simulate SSH disconnect dropping all stdout!
-                unpriv = remote_cmd.replace("sudo sh -c ", "sh -c ")
-                real = real_run(["sh", "-c", unpriv], capture_output=True, check=False)
+                unpriv = remote_cmd.replace("sudo env ", "env ")
+                real = real_run(["sh", "-c", unpriv], capture_output=True, env=kill_env, check=False)
                 self.assertNotEqual(real.returncode, 0)
+                # Simulate SSH connection drop with completely empty stdout!
                 return subprocess.CompletedProcess(argv, 255, b"", b"client_loop: send disconnect: Broken pipe\n")
 
-            with mock.patch.object(subprocess, "run", side_effect=fake_run_norm):
-                report = mod.run_remote(args_norm)
+            with (
+                mock.patch.object(mod, "DEFAULT_SSH_STAGE_PARENT", str(default_tmp)),
+                mock.patch.object(subprocess, "run", side_effect=fake_run_drop),
+            ):
+                report = mod.run_remote(args)
 
             self.assertEqual(report["status"], "FAIL", report)
-            self.assertFalse(pathlib.Path(staged_norm["info"]["stage_dir"]).exists(), "stage dir was removed on-host")
-            self.assertTrue(work_norm.is_dir(), "parent dir remains while sibling exists")
-            note_norm = pathlib.Path(report["teardown"]["remote_staging_cleanup"]["recovery_note"])
+            sd = pathlib.Path(staged["info"]["stage_dir"])
+            self.assertFalse((sd / "01.txt").exists())
+            self.assertFalse((sd / "02.txt").exists())
+            self.assertTrue((sd / "03.txt").exists())
+            self.assertTrue((sd / mod.STAGE_MARKER_NAME).is_file(), "marker MUST stay intact until final rmdir")
+
+            note_path = pathlib.Path(report["teardown"]["remote_staging_cleanup"]["recovery_note"])
             try:
-                self.assertEqual(stat.S_IMODE(os.lstat(note_norm).st_mode), 0o600)
-                note_text_norm = note_norm.read_text(encoding="utf-8")
+                self.assertEqual(stat.S_IMODE(os.lstat(note_path).st_mode), 0o600)
+                note_text = note_path.read_text(encoding="utf-8")
             finally:
-                note_norm.unlink(missing_ok=True)
-            undo_lines_norm = [ln[len("undo: ") :] for ln in note_text_norm.splitlines() if ln.startswith("undo: ")]
-            self.assertEqual(len(undo_lines_norm), 1, note_text_norm)
-            undo_script_norm = _shlex.split(undo_lines_norm[0])[-1].replace("sudo sh -c ", "sh -c ")
+                note_path.unlink(missing_ok=True)
+            undo_lines = [ln[len("undo: ") :] for ln in note_text.splitlines() if ln.startswith("undo: ")]
+            self.assertEqual(len(undo_lines), 1, note_text)
+            undo_script = _shlex.split(undo_lines[0])[-1].replace("sudo env ", "env ")
 
-            # Clear sibling and run recorded undo -> MUST succeed via on-host STAGE_REMOVED proof and remove parent!
-            sibling_norm.unlink()
-            res_norm = real_run(["sh", "-c", undo_script_norm], capture_output=True, text=True, check=False)
-            self.assertEqual(res_norm.returncode, 0, f"undo after lost SSH stdout failed: {res_norm.stderr}")
-            self.assertFalse(work_norm.exists(), "parent dir must be cleanly removed after sibling is cleared")
+            # Re-run exact recorded undo -> finishes cleanly and leaves zero leftovers in default_tmp!
+            res = real_run(["sh", "-c", undo_script], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, f"undo after interrupted purge failed: {res.stderr}")
+            self.assertFalse(sd.exists())
+            self.assertTrue(default_tmp.is_dir(), "default stage parent MUST NEVER be removed")
+            self.assertEqual(list(default_tmp.iterdir()), [], "zero leftovers in default stage parent")
 
-            # Subcase B: Fallback cleanup removes stage, fails rmdir due to sibling, AND SSH drops (rc=255, stdout="").
-            work_fb = root / "drop-partial-fallback"
-            sibling_fb = work_fb / "temp-sibling"
-            args_fb = mod.parse_args(["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir)])
-            args_fb.work_dir = str(work_fb)
-            args_fb.work_dir_explicit = False
-            calls_fb: list[str] = []
-            fb_stage: list[pathlib.Path] = []
+            # Subcase B: Transient EBUSY on final os.rmdir(stage_name) restores marker so retry succeeds!
+            busy_parent = root / "busy-parent"
+            busy_parent.mkdir(mode=0o700)
+            tok_b = mod.make_stage_token()
+            sname_b = mod.make_stage_name()
+            st_b = real_run(
+                ["sh", "-c", mod.remote_stage_script(str(busy_parent), stage_name=sname_b, stage_token=tok_b, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(st_b.returncode, 0, st_b.stderr)
+            info_b = mod.parse_stage_output(st_b.stdout, str(busy_parent))
+            busy_hook = root / "hook-busy-rmdir"
+            busy_hook.mkdir(mode=0o755)
+            (busy_hook / "sitecustomize.py").write_text(
+                "import errno, os\n"
+                "_orig_rmdir = os.rmdir\n"
+                f"_target = {sname_b!r}\n"
+                "def _hook_rmdir(path, *a, **kw):\n"
+                "    if path == _target:\n"
+                "        raise OSError(errno.EBUSY, 'simulated transient busy')\n"
+                "    return _orig_rmdir(path, *a, **kw)\n"
+                "os.rmdir = _hook_rmdir\n",
+                encoding="utf-8",
+            )
+            cl_b = mod.remote_cleanup_script(
+                str(busy_parent),
+                sname_b,
+                tok_b,
+                expected_parent_id=info_b["parent_id"],
+                expected_stage_id=info_b["stage_id"],
+                use_sudo=False,
+            )
+            r_busy = real_run(
+                ["sh", "-c", cl_b],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONPATH": str(busy_hook)},
+                check=False,
+            )
+            self.assertNotEqual(r_busy.returncode, 0)
+            self.assertTrue((busy_parent / sname_b / mod.STAGE_MARKER_NAME).is_file(), "marker restored after transient rmdir failure")
+            r_retry = real_run(["sh", "-c", cl_b], capture_output=True, text=True, check=False)
+            self.assertEqual(r_retry.returncode, 0, r_retry.stderr)
+            self.assertFalse((busy_parent / sname_b).exists())
 
-            def fake_run_fb(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
-                remote_cmd = argv[-1]
-                calls_fb.append(remote_cmd)
-                real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
-                if len(calls_fb) == 1:
-                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
-                    stages = [p for p in work_fb.iterdir() if p.is_dir()]
-                    self.assertEqual(len(stages), 1)
-                    fb_stage.append(stages[0])
-                    sibling_fb.write_text("hold", encoding="utf-8")
-                    return subprocess.CompletedProcess(argv, 255, b"", b"client_loop: send disconnect: Broken pipe\n")
-                # Fallback ran on host (removed stage, left parent due to sibling), then SSH dropped with empty stdout!
-                self.assertNotEqual(real.returncode, 0)
-                return subprocess.CompletedProcess(argv, 255, b"", b"client_loop: send disconnect: Broken pipe\n")
+    # --- Astra R7 P1-3: FD-pinned staging & never removing parent dir ---
 
-            with mock.patch.object(subprocess, "run", side_effect=fake_run_fb):
-                with self.assertRaises(mod.VerificationError) as ctx_fb:
-                    mod.run_remote(args_fb)
-
-            self.assertEqual(len(calls_fb), 2)
-            self.assertFalse(fb_stage[0].exists(), "fallback removed stage dir on-host")
-            self.assertTrue(work_fb.is_dir(), "parent dir remains while sibling exists")
-            note_fb = self._extract_note_path(str(ctx_fb.exception))
-            try:
-                self.assertEqual(stat.S_IMODE(os.lstat(note_fb).st_mode), 0o600)
-                note_text_fb = note_fb.read_text(encoding="utf-8")
-            finally:
-                note_fb.unlink(missing_ok=True)
-            undo_lines_fb = [ln[len("undo: ") :] for ln in note_text_fb.splitlines() if ln.startswith("undo: ")]
-            self.assertEqual(len(undo_lines_fb), 1, note_text_fb)
-            undo_script_fb = _shlex.split(undo_lines_fb[0])[-1]
-
-            sibling_fb.unlink()
-            res_fb = real_run(["sh", "-c", undo_script_fb], capture_output=True, text=True, check=False)
-            self.assertEqual(res_fb.returncode, 0, f"fallback undo after lost SSH stdout failed: {res_fb.stderr}")
-            self.assertFalse(work_fb.exists(), "parent dir must be cleanly removed by fallback undo")
-
-            # Subcase C: If stage dir was renamed away (parent marker still STAGED, NOT STAGE_REMOVED),
-            # undo MUST still fail rc!=0 and leave both parent and renamed stage intact!
-            work_ren = root / "renamed-stage-still-staged"
-            moved_ren = root / "moved-stage-outside"
-            args_ren = mod.parse_args(["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir)])
-            args_ren.work_dir = str(work_ren)
-            args_ren.work_dir_explicit = False
-            staged_ren: dict[str, Any] = {}
-
-            def fake_run_ren(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
-                if argv[0] == "scp":
-                    return subprocess.CompletedProcess(argv, 0, "", "")
-                remote_cmd = argv[-1]
-                if "trap cleanup EXIT;" in remote_cmd:
-                    real = real_run(["sh", "-c", remote_cmd], capture_output=True, check=False)
-                    self.assertEqual(real.returncode, 0, real.stderr.decode("utf-8", "replace"))
-                    staged_ren["info"] = mod.parse_stage_output(real.stdout.decode("utf-8"), str(work_ren))
-                    return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
-                if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
-                    return subprocess.CompletedProcess(argv, 0, b"", b"")
-                if "--node-local" in remote_cmd:
-                    pathlib.Path(staged_ren["info"]["stage_dir"]).rename(moved_ren)
-                    return subprocess.CompletedProcess(argv, 0, pass_json, "")
-                unpriv = remote_cmd.replace("sudo sh -c ", "sh -c ")
-                real = real_run(["sh", "-c", unpriv], capture_output=True, check=False)
-                return subprocess.CompletedProcess(argv, real.returncode, real.stdout, real.stderr)
-
-            with mock.patch.object(subprocess, "run", side_effect=fake_run_ren):
-                report_ren = mod.run_remote(args_ren)
-
-            self.assertEqual(report_ren["status"], "FAIL", report_ren)
-            note_ren = pathlib.Path(report_ren["teardown"]["remote_staging_cleanup"]["recovery_note"])
-            try:
-                note_text_ren = note_ren.read_text(encoding="utf-8")
-            finally:
-                note_ren.unlink(missing_ok=True)
-            undo_lines_ren = [ln[len("undo: ") :] for ln in note_text_ren.splitlines() if ln.startswith("undo: ")]
-            undo_script_ren = _shlex.split(undo_lines_ren[0])[-1].replace("sudo sh -c ", "sh -c ")
-            res_ren = real_run(["sh", "-c", undo_script_ren], capture_output=True, text=True, check=False)
-            self.assertNotEqual(res_ren.returncode, 0, "undo MUST fail when stage was renamed away (STAGED, not STAGE_REMOVED)")
-            self.assertTrue(work_ren.is_dir(), "parent dir must not be removed when stage was renamed away")
-            self.assertTrue(moved_ren.is_dir(), "renamed stage dir must remain untouched")
-
-    # --- P1-3: Staging must NEVER overwrite acquisition-time orig_pid if parent is replaced mid-staging ---
-
-    def test_r7_p1_3_staging_fails_when_parent_replaced_after_mkdir_and_never_overwrites_orig_pid(self) -> None:
-        import shlex as _shlex
-        import shutil as _shutil
-
-        real_stat = _shutil.which("stat")
-        self.assertIsNotNone(real_stat, "real `stat` binary required")
-
+    def test_r7_p1_3_fd_pinned_staging_never_removes_parent_and_blocks_moved_stage(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             os.chmod(root, 0o755)
+            real_run = subprocess.run
 
-            for preexist in (False, True):
-                work_dir = root / f"race-parent-{int(preexist)}"
-                aside_dir = root / f"race-aside-{int(preexist)}"
-                if preexist:
-                    work_dir.mkdir(mode=0o700)
+            # 1. Explicit work-dir created by staging is NEVER removed on cleanup, even when empty.
+            exp_parent = root / "explicit-created-parent"
+            tok = mod.make_stage_token()
+            sname = mod.make_stage_name()
+            st = real_run(
+                ["sh", "-c", mod.remote_stage_script(str(exp_parent), stage_name=sname, stage_token=tok, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(st.returncode, 0, st.stderr)
+            info = mod.parse_stage_output(st.stdout, str(exp_parent))
+            cl = mod.remote_cleanup_script(
+                str(exp_parent),
+                sname,
+                tok,
+                expected_parent_id=info["parent_id"],
+                expected_stage_id=info["stage_id"],
+                use_sudo=False,
+            )
+            res = real_run(["sh", "-c", cl], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((exp_parent / sname).exists())
+            self.assertTrue(exp_parent.is_dir(), "explicit --work-dir MUST NEVER be removed")
+            self.assertEqual(list(exp_parent.iterdir()), [])
 
-                flag_file = root / f"swapped-{int(preexist)}"
-                fake_bin = root / f"race-bin-{int(preexist)}"
-                fake_bin.mkdir(mode=0o755)
-                shim = fake_bin / "stat"
-                # On the first `stat -c %u -- "$p"` (which happens AFTER `mkdir` / initial `orig_pid` capture),
-                # swap `work_dir` with a brand-new replacement directory containing `victim.txt`.
-                shim.write_text(
-                    "#!/bin/sh\n"
-                    f'if [ "$1" = "-c" ] && [ "$2" = "%u" ] && [ "$3" = "--" ] && [ "$4" = {_shlex.quote(str(work_dir))} ] && [ ! -e {_shlex.quote(str(flag_file))} ]; then\n'
-                    f'  : > {_shlex.quote(str(flag_file))}\n'
-                    f'  mv -- {_shlex.quote(str(work_dir))} {_shlex.quote(str(aside_dir))}\n'
-                    f'  mkdir -m 0700 -- {_shlex.quote(str(work_dir))}\n'
-                    f'  printf "victim\\n" > {_shlex.quote(str(work_dir / "victim.txt"))}\n'
-                    "fi\n"
-                    f'exec {_shlex.quote(str(real_stat))} "$@"\n',
-                    encoding="utf-8",
-                )
-                os.chmod(shim, 0o755)
-                env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            # 2. Moving a genuine marked stage into a replacement parent fails BOTH normal AND fallback cleanup!
+            p_orig = root / "orig-parent"
+            p_orig.mkdir(mode=0o700)
+            p_aside = root / "orig-parent-moved"
+            tok2 = mod.make_stage_token()
+            sname2 = mod.make_stage_name()
+            st2 = real_run(
+                ["sh", "-c", mod.remote_stage_script(str(p_orig), stage_name=sname2, stage_token=tok2, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(st2.returncode, 0, st2.stderr)
+            info2 = mod.parse_stage_output(st2.stdout, str(p_orig))
+            p_orig.rename(p_aside)
+            p_orig.mkdir(mode=0o700)
+            (p_aside / sname2).rename(p_orig / sname2)
 
-                tok = mod.make_stage_token()
-                sname = mod.make_stage_name()
-                script = mod.remote_stage_script(str(work_dir), stage_name=sname, stage_token=tok)
-                proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env, check=False)
+            cl_norm = mod.remote_cleanup_script(
+                str(p_orig),
+                sname2,
+                tok2,
+                expected_parent_id=info2["parent_id"],
+                expected_stage_id=info2["stage_id"],
+                use_sudo=False,
+            )
+            cl_fb = mod.remote_cleanup_script(str(p_orig), sname2, tok2, use_sudo=False)
+            for label, script in (("normal", cl_norm), ("fallback", cl_fb)):
+                r = real_run(["sh", "-c", script], capture_output=True, text=True, check=False)
+                self.assertNotEqual(r.returncode, 0, f"{label} cleanup MUST refuse genuine stage in replacement parent")
+                self.assertTrue((p_orig / sname2).is_dir(), f"{label} cleanup MUST NOT touch moved stage")
+                self.assertTrue(p_orig.is_dir(), f"{label} cleanup MUST NOT touch replacement parent")
 
-                self.assertTrue(flag_file.exists(), "test shim must have triggered parent replacement")
-                self.assertNotEqual(
-                    proc.returncode,
-                    0,
-                    f"staging MUST fail when parent is replaced mid-staging (preexist={preexist}); stdout={proc.stdout!r}",
-                )
-                self.assertEqual(proc.stdout.strip(), "", "failed staging must emit no stdout metadata")
-                self.assertTrue((work_dir / "victim.txt").is_file(), "replacement parent and its contents MUST NOT be touched")
-                self.assertFalse((work_dir / sname).exists(), "no stage dir may be created inside replacement parent")
+    # --- Astra R7 P1-4: Cross-filesystem / mount boundary inside stage_dir MUST be refused ---
+
+    def test_r7_p1_4_cleanup_refuses_cross_filesystem_mount_inside_stage_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            real_run = subprocess.run
+
+            parent = root / "mount-guard-parent"
+            parent.mkdir(mode=0o700)
+            tok = mod.make_stage_token()
+            sname = mod.make_stage_name()
+            st = real_run(
+                ["sh", "-c", mod.remote_stage_script(str(parent), stage_name=sname, stage_token=tok, work_dir_explicit=True)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(st.returncode, 0, st.stderr)
+            info = mod.parse_stage_output(st.stdout, str(parent))
+            sd = pathlib.Path(info["stage_dir"])
+            mounted_sub = sd / "mounted-sub"
+            mounted_sub.mkdir(mode=0o700)
+            (mounted_sub / "mount-victim.txt").write_text("do-not-cross-mount", encoding="utf-8")
+
+            mst = os.lstat(mounted_sub)
+            hook_dir = root / "hook-mount-dev"
+            hook_dir.mkdir(mode=0o755)
+            (hook_dir / "sitecustomize.py").write_text(
+                "import os\n"
+                f"_MOUNT_TARGET = ({mst.st_dev}, {mst.st_ino})\n"
+                "_orig_stat = os.stat\n"
+                "_orig_fstat = os.fstat\n"
+                "def _spoof_dev(st):\n"
+                "    if (st.st_dev, st.st_ino) == _MOUNT_TARGET:\n"
+                "        return os.stat_result((st.st_mode, st.st_ino, st.st_dev + 1, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))\n"
+                "    return st\n"
+                "os.stat = lambda *a, **kw: _spoof_dev(_orig_stat(*a, **kw))\n"
+                "os.fstat = lambda fd: _spoof_dev(_orig_fstat(fd))\n",
+                encoding="utf-8",
+            )
+            cl = mod.remote_cleanup_script(
+                str(parent),
+                sname,
+                tok,
+                expected_parent_id=info["parent_id"],
+                expected_stage_id=info["stage_id"],
+                use_sudo=False,
+            )
+            r_mount = real_run(
+                ["sh", "-c", cl],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONPATH": str(hook_dir)},
+                check=False,
+            )
+            self.assertNotEqual(r_mount.returncode, 0, "cleanup MUST refuse to cross filesystem mount boundary")
+            self.assertIn("refusing to cross filesystem mount", r_mount.stderr)
+            self.assertTrue((mounted_sub / "mount-victim.txt").is_file(), "files inside mounted subdir MUST NOT be deleted")
+            self.assertTrue((sd / mod.STAGE_MARKER_NAME).is_file(), "stage marker MUST remain intact when mount blocks purge")
+
+            # Once mount is gone (no dev mismatch), re-running exact same cleanup script finishes cleanly!
+            r_ok = real_run(["sh", "-c", cl], capture_output=True, text=True, check=False)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertFalse(sd.exists())
+            self.assertTrue(parent.is_dir())
 
 
 if __name__ == "__main__":
