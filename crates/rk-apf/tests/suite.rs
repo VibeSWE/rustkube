@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use http::{HeaderMap, Request, StatusCode};
 use proptest::prelude::*;
 use rk_apf::{
-    ApfConfig, ApfController, CONDITION_DANGLING, CONDITION_FLOW_SCHEMA_REFERENCE,
+    ApfConfig, ApfController, CONDITION_CONCURRENCY_SHARED, CONDITION_DANGLING,
     CONDITION_STATUS_FALSE, CONDITION_STATUS_TRUE, DISTINGUISHER_BY_USER, Dealer, FS_CATCH_ALL,
     FS_EXEMPT, FS_GLOBAL_DEFAULT, FS_KUBE_CONTROLLER_MANAGER, FS_KUBE_SCHEDULER,
     FS_KUBE_SYSTEM_SERVICE_ACCOUNTS, FS_PROBES, FS_SERVICE_ACCOUNTS, FS_SYSTEM_LEADER_ELECTION,
@@ -280,15 +280,15 @@ fn bootstrap_completeness_ordering_uids_and_status_conditions() {
         assert!(!cond.last_transition_time.is_zero());
     }
 
-    // Every bootstrap PriorityLevelConfiguration has `FlowSchemaReference=True (Referenced)`.
+    // Every bootstrap PriorityLevelConfiguration has `ConcurrencyShared=True (Referenced)`.
     let pl_statuses = ctrl.priority_level_statuses();
     assert_eq!(pl_statuses.len(), 8);
     for (name, status) in &pl_statuses {
         let cond = status
             .conditions
             .iter()
-            .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
-            .unwrap_or_else(|| panic!("missing FlowSchemaReference condition on {name}"));
+            .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+            .unwrap_or_else(|| panic!("missing ConcurrencyShared condition on {name}"));
         assert_eq!(cond.status, CONDITION_STATUS_TRUE);
         assert_eq!(cond.reason, REASON_REFERENCED);
         assert!(!cond.last_transition_time.is_zero());
@@ -326,8 +326,8 @@ fn dangling_flow_schema_and_unreferenced_priority_level_conditions() {
     let orphan_cond = pl_statuses["orphan-pl"]
         .conditions
         .iter()
-        .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
-        .expect("FlowSchemaReference condition");
+        .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+        .expect("ConcurrencyShared condition");
     assert_eq!(orphan_cond.status, CONDITION_STATUS_FALSE);
     assert_eq!(orphan_cond.reason, REASON_UNREFERENCED);
 
@@ -876,7 +876,7 @@ fn status_conditions_preserve_unrelated_conditions_and_last_transition_time() {
                 message: "keep me".to_owned(),
             },
             PriorityLevelConfigurationCondition {
-                type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
+                type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
                 status: CONDITION_STATUS_TRUE.to_owned(),
                 last_transition_time: old_time,
                 reason: REASON_REFERENCED.to_owned(),
@@ -915,13 +915,13 @@ fn status_conditions_preserve_unrelated_conditions_and_last_transition_time() {
     let pl_ref = pl_st
         .conditions
         .iter()
-        .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
-        .expect("FlowSchemaReference");
+        .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+        .expect("ConcurrencyShared");
     assert_eq!(pl_ref.status, CONDITION_STATUS_TRUE);
     assert_eq!(pl_ref.last_transition_time, old_time);
 
     // Now flip statuses: remove `my-pl` -> `my-fs` flips `Dangling: False -> True`,
-    // and add an unreferenced copy of `my-pl` without `my-fs` -> `FlowSchemaReference: True -> False`.
+    // and add an unreferenced copy of `my-pl` without `my-fs` -> `ConcurrencyShared: True -> False`.
     ctrl.reload(&[fs], &[]);
     let fs_flipped = &ctrl.flow_schema_statuses()["my-fs"];
     assert!(
@@ -950,8 +950,8 @@ fn status_conditions_preserve_unrelated_conditions_and_last_transition_time() {
     let ref_flipped = pl_flipped
         .conditions
         .iter()
-        .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
-        .expect("FlowSchemaReference");
+        .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+        .expect("ConcurrencyShared");
     assert_eq!(ref_flipped.status, CONDITION_STATUS_FALSE);
     assert_ne!(ref_flipped.last_transition_time, old_time);
     assert!(!ref_flipped.last_transition_time.is_zero());
@@ -2863,7 +2863,7 @@ fn r3_p2_classifier_ordering_non_resource_case_namespace_subresources_and_status
     let mut pl_with_stale_status = pl_ref;
     pl_with_stale_status.status = PriorityLevelConfigurationStatus {
         conditions: vec![PriorityLevelConfigurationCondition {
-            type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
+            type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
             status: CONDITION_STATUS_TRUE.to_owned(),
             last_transition_time: fixed_t0,
             reason: REASON_REFERENCED.to_owned(),
@@ -2914,7 +2914,7 @@ fn r3_p2_classifier_ordering_non_resource_case_namespace_subresources_and_status
     for pl in &mut persisted_pl {
         pl.status = PriorityLevelConfigurationStatus {
             conditions: vec![PriorityLevelConfigurationCondition {
-                type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
+                type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
                 status: CONDITION_STATUS_TRUE.to_owned(),
                 last_transition_time: persisted_t0,
                 reason: REASON_REFERENCED.to_owned(),

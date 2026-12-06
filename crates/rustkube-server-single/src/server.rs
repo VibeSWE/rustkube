@@ -973,10 +973,20 @@ where
     pipeline.catalog().set_connect_subresources(true);
 
     // Maintain the bootstrap FlowSchemas / PriorityLevelConfigurations
-    // and load them into APF before the first request is accepted, so
-    // the `X-Kubernetes-PF-*` headers carry the stored UIDs from the
-    // start. A failure is recorded and retried by the controller.
-    let _retried_by_controller = pipeline.flowcontrol_pass(true).await;
+    // and load them into APF before opening HTTPS, so the server never
+    // admits tracked traffic under bootstrap placeholder UIDs or policy.
+    let init_apf = tokio::select! {
+        () = shutdown.cancelled() => {
+            Err(err_cancelled("startup cancelled during APF policy load"))
+        }
+        res = Box::pin(pipeline.flowcontrol_pass(true)) => {
+            res.map_err(|e| err_server(format!("initial APF policy load: {}", e.status().message)))
+        }
+    };
+    if let Err(e) = init_apf {
+        shutdown_store(store).await;
+        return Err(e);
+    }
 
     let api_https = match serve_https(
         api_listener,

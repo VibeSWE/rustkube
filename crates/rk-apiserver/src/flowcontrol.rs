@@ -23,23 +23,29 @@
 //!   `X-Kubernetes-PF-FlowSchema-UID` / `X-Kubernetes-PF-PriorityLevel-UID`
 //!   response headers carry the **stored** UIDs and admin changes (new
 //!   schemas, concurrency shares, queuing) take effect without a restart.
-//! * **Status**: every `FlowSchema`'s `Dangling` condition is written
-//!   through `/status` (field manager
-//!   `api-priority-and-fairness-config-consumer-v1`).
+//! * **Status**: every `FlowSchema`'s `Dangling` condition and every
+//!   `PriorityLevelConfiguration`'s `ConcurrencyShared` condition is merged into
+//!   its `/status` (field manager
+//!   `api-priority-and-fairness-config-consumer-v1`), preserving conditions
+//!   written by other controllers.
 //!
 //! The controller wakes on every committed REST write of either kind
 //! ([`ApiPipeline::kick_flowcontrol`]), on [`RESYNC_INTERVAL`], and runs
 //! maintenance at start and every [`MAINTENANCE_INTERVAL`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_apf::{
-    AUTOUPDATE_ANNOTATION, ApfController, bootstrap_flow_schemas,
-    bootstrap_priority_level_configurations, mandatory_flow_schemas,
+    AUTOUPDATE_ANNOTATION, ApfController, CONDITION_CONCURRENCY_SHARED, CONDITION_DANGLING,
+    bootstrap_flow_schemas, bootstrap_priority_level_configurations, mandatory_flow_schemas,
     mandatory_priority_level_configurations,
 };
-use rk_api_flowcontrol::{FlowSchema, PriorityLevelConfiguration};
+use rk_api_flowcontrol::{
+    FlowSchema, FlowSchemaCondition, FlowSchemaStatus, PriorityLevelConfiguration,
+    PriorityLevelConfigurationCondition, PriorityLevelConfigurationStatus,
+};
 use rk_api_meta::{DeleteOptions, ObjectMeta, Preconditions};
 use rk_client_api::Identity;
 use rk_store_api::KvStore;
@@ -54,8 +60,8 @@ use crate::ssa::Tracking;
 /// Field manager of the bootstrap maintenance writes (upstream
 /// `api-priority-and-fairness-config-producer-v1`).
 pub const PRODUCER_FIELD_MANAGER: &str = "api-priority-and-fairness-config-producer-v1";
-/// Field manager of the `FlowSchema` status writes (upstream
-/// `api-priority-and-fairness-config-consumer-v1`).
+/// Field manager of the `FlowSchema` / `PriorityLevelConfiguration` status
+/// writes (upstream `api-priority-and-fairness-config-consumer-v1`).
 pub const CONSUMER_FIELD_MANAGER: &str = "api-priority-and-fairness-config-consumer-v1";
 /// Identity of the controller's internal writes.
 pub const CONTROLLER_USER: &str = "system:apiserver";
@@ -73,6 +79,8 @@ pub struct FlowControlState {
     /// `(name, uid, spec)` fingerprints of the last configuration
     /// compiled into [`Self::apf`].
     applied: Mutex<Option<Fingerprint>>,
+    /// Whether persisted APF policy has been compiled from storage at least once.
+    loaded: AtomicBool,
     last_error: Mutex<Option<String>>,
 }
 
@@ -90,7 +98,7 @@ type Fingerprint = (
 pub struct ReconcileOutcome {
     /// The live APF snapshot was recompiled from storage.
     pub reloaded: bool,
-    /// `FlowSchema` `/status` writes committed.
+    /// `FlowSchema` and `PriorityLevelConfiguration` `/status` writes committed.
     pub status_writes: usize,
 }
 
@@ -201,6 +209,7 @@ impl<S: KvStore> ApiPipeline<S> {
             apf,
             kick: Notify::new(),
             applied: Mutex::new(None),
+            loaded: AtomicBool::new(false),
             last_error: Mutex::new(None),
         }));
         self
@@ -210,6 +219,15 @@ impl<S: KvStore> ApiPipeline<S> {
     #[must_use]
     pub fn flowcontrol_apf(&self) -> Option<&Arc<ApfController>> {
         self.flowcontrol.as_ref().map(|s| &s.apf)
+    }
+
+    /// Whether persisted `flowcontrol.apiserver.k8s.io/v1` policy has been
+    /// loaded from storage into the live [`ApfController`] at least once.
+    #[must_use]
+    pub fn flowcontrol_loaded(&self) -> bool {
+        self.flowcontrol
+            .as_ref()
+            .is_some_and(|s| s.loaded.load(Ordering::Acquire))
     }
 
     /// The error of the last failed maintenance / reconcile pass.
@@ -334,7 +352,9 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// Recompiles the live APF snapshot from the stored objects when they
-    /// changed and writes every `FlowSchema`'s `Dangling` condition.
+    /// changed and merges each `FlowSchema`'s `Dangling` condition and each
+    /// `PriorityLevelConfiguration`'s `ConcurrencyShared` condition into its
+    /// `/status`, preserving foreign conditions written by other controllers.
     pub async fn reconcile_flowcontrol(&self) -> ApiResult<ReconcileOutcome> {
         let Some(st) = self.flowcontrol.clone() else {
             return Ok(ReconcileOutcome::default());
@@ -369,22 +389,55 @@ impl<S: KvStore> ApiPipeline<S> {
                 *applied = Some(fp);
                 out.reloaded = true;
             }
+            st.loaded.store(true, Ordering::Release);
         }
-        let want = st.apf.flow_schema_statuses();
+        let want_fs = st.apf.flow_schema_statuses();
+        let want_pl = st.apf.priority_level_statuses();
         let id = controller_identity();
         let mut w = WriteOpts::new(&id, false);
         w.tracking = Tracking::Update(CONSUMER_FIELD_MANAGER);
         for fs in fss {
-            let Some(status) = want.get(&fs.metadata.name) else {
+            let Some(desired_cond) = want_fs
+                .get(&fs.metadata.name)
+                .and_then(|s| s.conditions.iter().find(|c| c.type_ == CONDITION_DANGLING))
+            else {
                 continue;
             };
-            if *status == fs.status {
+            let Some(merged) = merge_owned_fs_condition(&fs.status, desired_cond) else {
                 continue;
-            }
+            };
             let name = fs.metadata.name.clone();
             let mut obj = fs;
-            obj.status = status.clone();
+            obj.status = merged;
             match Box::pin(self.update::<FlowSchema>("", &name, obj, UpdateMode::Status, &w)).await
+            {
+                Ok(_) => out.status_writes += 1,
+                Err(e) if e.code() == 409 || e.code() == 404 => {}
+                Err(e) => return Err(e),
+            }
+        }
+        for pl in pls {
+            let Some(desired_cond) = want_pl.get(&pl.metadata.name).and_then(|s| {
+                s.conditions
+                    .iter()
+                    .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+            }) else {
+                continue;
+            };
+            let Some(merged) = merge_owned_pl_condition(&pl.status, desired_cond) else {
+                continue;
+            };
+            let name = pl.metadata.name.clone();
+            let mut obj = pl;
+            obj.status = merged;
+            match Box::pin(self.update::<PriorityLevelConfiguration>(
+                "",
+                &name,
+                obj,
+                UpdateMode::Status,
+                &w,
+            ))
+            .await
             {
                 Ok(_) => out.status_writes += 1,
                 Err(e) if e.code() == 409 || e.code() == 404 => {}
@@ -446,6 +499,68 @@ impl<S: KvStore> ApiPipeline<S> {
             };
         }
     }
+}
+
+/// Merges only the controller-owned `Dangling` condition into `current`,
+/// preserving any foreign conditions and returning `None` when unchanged.
+fn merge_owned_fs_condition(
+    current: &FlowSchemaStatus,
+    desired: &FlowSchemaCondition,
+) -> Option<FlowSchemaStatus> {
+    let mut target = desired.clone();
+    if let Some(pos) = current
+        .conditions
+        .iter()
+        .position(|c| c.type_ == CONDITION_DANGLING)
+    {
+        if let Some(existing) = current.conditions.get(pos) {
+            if existing.status == target.status && !existing.last_transition_time.is_zero() {
+                target.last_transition_time = existing.last_transition_time;
+            }
+            if *existing == target {
+                return None;
+            }
+        }
+        let mut conditions = current.conditions.clone();
+        if let Some(slot) = conditions.get_mut(pos) {
+            *slot = target;
+        }
+        return Some(FlowSchemaStatus { conditions });
+    }
+    let mut conditions = current.conditions.clone();
+    conditions.push(target);
+    Some(FlowSchemaStatus { conditions })
+}
+
+/// Merges only the controller-owned `ConcurrencyShared` condition into `current`,
+/// preserving any foreign conditions and returning `None` when unchanged.
+fn merge_owned_pl_condition(
+    current: &PriorityLevelConfigurationStatus,
+    desired: &PriorityLevelConfigurationCondition,
+) -> Option<PriorityLevelConfigurationStatus> {
+    let mut target = desired.clone();
+    if let Some(pos) = current
+        .conditions
+        .iter()
+        .position(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+    {
+        if let Some(existing) = current.conditions.get(pos) {
+            if existing.status == target.status && !existing.last_transition_time.is_zero() {
+                target.last_transition_time = existing.last_transition_time;
+            }
+            if *existing == target {
+                return None;
+            }
+        }
+        let mut conditions = current.conditions.clone();
+        if let Some(slot) = conditions.get_mut(pos) {
+            *slot = target;
+        }
+        return Some(PriorityLevelConfigurationStatus { conditions });
+    }
+    let mut conditions = current.conditions.clone();
+    conditions.push(target);
+    Some(PriorityLevelConfigurationStatus { conditions })
 }
 
 /// Subresources upstream `BasicLongRunningRequestCheck` treats as

@@ -1,5 +1,5 @@
 //! Compiled `FlowSchema` classifier, Kubernetes APF policy rule matching,
-//! distinguisher computation, and `Dangling` / `FlowSchemaReference` status
+//! distinguisher computation, and `Dangling` / `ConcurrencyShared` status
 //! condition evaluation.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +15,7 @@ use rk_api_meta::Time;
 use rk_client_api::SERVICE_ACCOUNT_USER_PREFIX;
 
 use crate::bootstrap::{
-    CONDITION_DANGLING, CONDITION_FLOW_SCHEMA_REFERENCE, CONDITION_STATUS_FALSE,
+    CONDITION_CONCURRENCY_SHARED, CONDITION_DANGLING, CONDITION_STATUS_FALSE,
     CONDITION_STATUS_TRUE, DISTINGUISHER_BY_NAMESPACE, DISTINGUISHER_BY_USER, FS_CATCH_ALL,
     FS_EXEMPT, LIMIT_RESPONSE_QUEUE, LIMIT_RESPONSE_REJECT, PL_CATCH_ALL, PL_EXEMPT,
     PRIORITY_LEVEL_TYPE_EXEMPT, REASON_FOUND, REASON_NOT_FOUND, REASON_REFERENCED,
@@ -178,7 +178,7 @@ impl CompiledClassifier {
     /// immutable classifier sorted by `(matchingPrecedence, name)`, always
     /// synthesizing missing mandatory `exempt` and `catch-all` levels and
     /// schemas (matching upstream Kubernetes `apf_controller.go`), and computes
-    /// `Dangling` and `FlowSchemaReference` status conditions.
+    /// `Dangling` and `ConcurrencyShared` status conditions.
     #[must_use]
     pub fn compile(
         flow_schemas: &[FlowSchema],
@@ -302,7 +302,7 @@ impl CompiledClassifier {
         &self.flow_schema_statuses
     }
 
-    /// Returns computed `PriorityLevelConfigurationStatus` (`FlowSchemaReference`
+    /// Returns computed `PriorityLevelConfigurationStatus` (`ConcurrencyShared`
     /// condition) per configured priority level name.
     #[inline]
     #[must_use]
@@ -588,12 +588,12 @@ fn merge_priority_level_condition(
     let mut conditions = input_status.conditions.clone();
     let existing_pos = conditions
         .iter()
-        .position(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE);
+        .position(|c| c.type_ == CONDITION_CONCURRENCY_SHARED);
 
     let prev_cond = prev_status.and_then(|s| {
         s.conditions
             .iter()
-            .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
+            .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
     });
     let prev_matching_time = prev_cond.and_then(|prev| {
         (prev.status == desired_status && !prev.last_transition_time.is_zero())
@@ -618,7 +618,7 @@ fn merge_priority_level_condition(
         }
     } else {
         conditions.push(PriorityLevelConfigurationCondition {
-            type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
+            type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
             status: desired_status.to_owned(),
             last_transition_time: prev_matching_time.unwrap_or(now),
             reason: desired_reason.to_owned(),

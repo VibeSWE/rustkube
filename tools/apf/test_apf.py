@@ -33,11 +33,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import http.client
 import json
 import os
 import pathlib
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -47,7 +49,7 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
@@ -118,6 +120,14 @@ class GateError(Exception):
     """A failed gate check."""
 
 
+class TerminationSignal(BaseException):
+    """Raised on SIGTERM/SIGINT so cleanup `finally` blocks always execute."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = signum
+
+
 def check(cond: bool, msg: str) -> None:
     if not cond:
         raise GateError(msg)
@@ -177,8 +187,8 @@ def verify_flow_schemas(items: list[dict[str, Any]], *, edited: frozenset[str] =
             errs.append(f"FlowSchema {name}: distinguisher {got_dist} != {dist}")
         conds = {c.get("type"): c for c in (fs.get("status") or {}).get("conditions") or []}
         dangling = conds.get("Dangling")
-        if dangling is None or dangling.get("status") != "False":
-            errs.append(f"FlowSchema {name}: Dangling condition not False: {dangling}")
+        if dangling is None or dangling.get("status") != "False" or not dangling.get("lastTransitionTime"):
+            errs.append(f"FlowSchema {name}: Dangling condition not False with lastTransitionTime: {dangling}")
     le = got.get("system-leader-election")
     if le is not None and "system-leader-election" not in edited:
         rules = le.get("spec", {}).get("rules") or []
@@ -216,17 +226,91 @@ def verify_priority_levels(items: list[dict[str, Any]]) -> list[str]:
                 errs.append(f"PriorityLevelConfiguration {name}: not Exempt: {spec}")
             if (ex.get("nominalConcurrencyShares"), ex.get("lendablePercent")) != (0, 0):
                 errs.append(f"PriorityLevelConfiguration {name}: exempt tunables {ex}")
+        else:
+            shares, lendable, lr_type, queuing = want
+            lim = spec.get("limited") or {}
+            lr = lim.get("limitResponse") or {}
+            q = lr.get("queuing")
+            got_q = None if q is None else (q.get("queues"), q.get("handSize"), q.get("queueLengthLimit"))
+            got_t = (spec.get("type"), lim.get("nominalConcurrencyShares"), lim.get("lendablePercent"),
+                     lim.get("borrowingLimitPercent"), lr.get("type"), got_q, spec.get("exempt"))
+            want_t = ("Limited", shares, lendable, None, lr_type, queuing, None)
+            if got_t != want_t:
+                errs.append(f"PriorityLevelConfiguration {name}: {got_t} != {want_t}")
+        conds = {c.get("type"): c for c in (pl.get("status") or {}).get("conditions") or []}
+        shared = conds.get("ConcurrencyShared")
+        if shared is None or shared.get("status") != "True" or not shared.get("lastTransitionTime"):
+            errs.append(
+                f"PriorityLevelConfiguration {name}: ConcurrencyShared condition not True "
+                f"with lastTransitionTime: {shared}"
+            )
+    return errs
+
+
+def _find_condition(obj: dict[str, Any], cond_type: str) -> dict[str, Any] | None:
+    status = obj.get("status")
+    if not isinstance(status, dict):
+        return None
+    conds = status.get("conditions")
+    if not isinstance(conds, list):
+        return None
+    for cond in conds:
+        if isinstance(cond, dict) and cond.get("type") == cond_type:
+            return cond
+    return None
+
+
+def verify_restart_conditions(
+    before_fs: dict[str, dict[str, Any]],
+    after_fs: dict[str, dict[str, Any]],
+    before_pl: dict[str, dict[str, Any]],
+    after_pl: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Verifies UID, resourceVersion, and owned status condition stability across restart."""
+    errs: list[str] = []
+    specs = (
+        ("FlowSchema", before_fs, after_fs, "Dangling", None),
+        ("PLC", before_pl, after_pl, "ConcurrencyShared", "True"),
+    )
+    for kind, before, after, cond_type, want_status in specs:
+        if set(before) != set(after):
+            errs.append(f"{kind} set changed across restart: {sorted(set(before) ^ set(after))}")
             continue
-        shares, lendable, lr_type, queuing = want
-        lim = spec.get("limited") or {}
-        lr = lim.get("limitResponse") or {}
-        q = lr.get("queuing")
-        got_q = None if q is None else (q.get("queues"), q.get("handSize"), q.get("queueLengthLimit"))
-        got_t = (spec.get("type"), lim.get("nominalConcurrencyShares"), lim.get("lendablePercent"),
-                 lim.get("borrowingLimitPercent"), lr.get("type"), got_q, spec.get("exempt"))
-        want_t = ("Limited", shares, lendable, None, lr_type, queuing, None)
-        if got_t != want_t:
-            errs.append(f"PriorityLevelConfiguration {name}: {got_t} != {want_t}")
+        for name, obj in sorted(before.items()):
+            a_obj = after[name]
+            a = a_obj.get("metadata") or {}
+            b = obj.get("metadata") or {}
+            if (a.get("uid"), a.get("resourceVersion")) != (b.get("uid"), b.get("resourceVersion")):
+                errs.append(
+                    f"{kind} {name} rewritten across restart: "
+                    f"{b.get('uid')}@{b.get('resourceVersion')} -> {a.get('uid')}@{a.get('resourceVersion')}"
+                )
+            b_cond = _find_condition(obj, cond_type)
+            a_cond = _find_condition(a_obj, cond_type)
+            if b_cond is None:
+                errs.append(f"{kind} {name} missing {cond_type} condition before restart")
+                continue
+            if a_cond is None:
+                errs.append(f"{kind} {name} missing {cond_type} condition after restart")
+                continue
+            b_st, b_t = b_cond.get("status"), b_cond.get("lastTransitionTime")
+            a_st, a_t = a_cond.get("status"), a_cond.get("lastTransitionTime")
+            if want_status is not None:
+                if b_st != want_status:
+                    errs.append(f"{kind} {name} {cond_type} before restart={b_st!r} != {want_status!r}")
+                if a_st != want_status:
+                    errs.append(f"{kind} {name} {cond_type} after restart={a_st!r} != {want_status!r}")
+            elif b_st not in ("True", "False") or a_st not in ("True", "False"):
+                errs.append(f"{kind} {name} {cond_type} invalid status: before={b_st!r} after={a_st!r}")
+            if not b_t:
+                errs.append(f"{kind} {name} {cond_type} missing lastTransitionTime before restart")
+            if not a_t:
+                errs.append(f"{kind} {name} {cond_type} missing lastTransitionTime after restart")
+            if (b_st, b_t) != (a_st, a_t):
+                errs.append(
+                    f"{kind} {name} {cond_type} changed across restart: "
+                    f"({b_st!r}, {b_t!r}) -> ({a_st!r}, {a_t!r})"
+                )
     return errs
 
 
@@ -244,29 +328,110 @@ def header_uids(headers: Any) -> tuple[str, str]:
 
 _URL_RE = re.compile(r"(https://[^\s\"'<>]+)")
 _HDR_RE = re.compile(r"(X-Kubernetes-Pf-(?:Flowschema|Prioritylevel)-Uid)\s*[:=]\s*\"?([0-9A-Za-z-]+)", re.I)
+_LEGACY_STATUS_RE = re.compile(r"Response Status:\s*(\d{3})\b")
+_STRUCT_STATUS_RE = re.compile(r'\bstatus="(\d{3})\b')
 
 
-def kubectl_pf_headers(stderr: str) -> list[tuple[str, str, str]]:
-    """Parses `kubectl -v=8` logs into `(url, fs_uid, pl_uid)` per response that carried PF headers.
+def kubectl_responses(stderr: str) -> list[tuple[str, int | None, str, str]]:
+    """Parses `kubectl -v=8` logs into `(url, status_code, fs_uid, pl_uid)` per HTTP response.
 
-    Works for both the legacy (`Response Headers:` block) and the structured
-    (`"Response" ... headers=<...>`) client-go round-tripper formats: each header
-    is attributed to the most recent URL logged before it.
+    Supports both the legacy (`GET <url>` / `Response Status: <NNN>` /
+    `Response Headers:`) and structured (`"Response" ... url="..."
+    status="<NNN> ..." headers=<...>`) client-go round-tripper formats,
+    preserving every retry response (including `429` before a `200` retry).
     """
-    out: dict[int, list[str]] = {}
-    urls: list[str] = []
+    entries: list[list[Any]] = []
     cur = -1
     for line in stderr.splitlines():
-        m = _URL_RE.search(line)
-        if m and "Response Body" not in line:
-            urls.append(m.group(1))
-            cur = len(urls) - 1
+        if "Response Body" in line:
+            continue
+        m_url = _URL_RE.search(line)
+        m_legacy = _LEGACY_STATUS_RE.search(line)
+        m_struct = _STRUCT_STATUS_RE.search(line)
+        status: int | None = None
+        if m_legacy:
+            status = int(m_legacy.group(1))
+        elif m_struct:
+            status = int(m_struct.group(1))
+        if m_url:
+            entries.append([m_url.group(1), status, "", ""])
+            cur = len(entries) - 1
+        elif status is not None and cur >= 0 and entries[cur][1] is None:
+            entries[cur][1] = status
         for h in _HDR_RE.finditer(line):
             if cur < 0:
                 continue
-            slot = out.setdefault(cur, ["", ""])
-            slot[0 if "flowschema" in h.group(1).lower() else 1] = h.group(2)
-    return [(urls[i], v[0], v[1]) for i, v in sorted(out.items())]
+            slot = entries[cur]
+            slot[2 if "flowschema" in h.group(1).lower() else 3] = h.group(2)
+    return [
+        (e[0], e[1], e[2], e[3])
+        for e in entries
+        if e[1] is not None or e[2] or e[3]
+    ]
+
+
+def kubectl_pf_headers(stderr: str) -> list[tuple[str, str, str]]:
+    """Parses `kubectl -v=8` logs into `(url, fs_uid, pl_uid)` per response that carried PF headers."""
+    return [(url, fs, pl) for url, _, fs, pl in kubectl_responses(stderr) if fs or pl]
+
+
+def collect_kubectl_probe_samples(
+    op: str,
+    url_part: str,
+    returncode: int,
+    stderr: str,
+    latency: float,
+) -> list[dict[str, Any]]:
+    """Extracts per-response samples (with actual HTTP statuses) from one `kubectl -v=8` call."""
+    responses = kubectl_responses(stderr)
+    hits = [r for r in responses if url_part in r[0]]
+    rejected_other = [r for r in responses if r[1] == 429 and url_part not in r[0]]
+    samples: list[dict[str, Any]] = []
+    for url, status, fs, pl in hits + rejected_other:
+        if status is None:
+            samples.append({
+                "via": "kubectl",
+                "op": op,
+                "latency": latency,
+                "error": f"missing HTTP status for {url} in kubectl -v=8 output",
+            })
+        else:
+            samples.append({
+                "via": "kubectl",
+                "op": op,
+                "status": status,
+                "fs": fs,
+                "pl": pl,
+                "latency": latency,
+            })
+    if returncode != 0 or not hits:
+        samples.append({
+            "via": "kubectl",
+            "op": op,
+            "latency": latency,
+            "error": f"rc={returncode} hits={hits} {stderr[-600:]}",
+        })
+    return samples
+
+
+def run_probe_threads(probes: list[tuple[str, Callable[[], None]]]) -> list[str]:
+    """Runs probe callables concurrently and captures every unhandled thread exception."""
+    errors: list[str] = []
+    lock = threading.Lock()
+
+    def wrapped(name: str, fn: Callable[[], None]) -> None:
+        try:
+            fn()
+        except BaseException as exc:  # noqa: BLE001 - propagate every thread failure
+            with lock:
+                errors.append(f"{name} probe thread failed: {type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=wrapped, args=(name, fn), name=name) for name, fn in probes]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return errors
 
 
 def merge_flood(results: list[dict[str, Any]]) -> dict[str, Any]:
@@ -446,6 +611,121 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def terminate_process_group(
+    proc: subprocess.Popen[Any] | None,
+    *,
+    term_timeout: float = 15.0,
+    kill_timeout: float = 10.0,
+) -> None:
+    """Terminates a child session/process group (leader + descendants) and reaps it."""
+    if proc is None:
+        return
+    pid = proc.pid
+    try:
+        if proc.poll() is None:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            deadline = time.monotonic() + term_timeout
+            while proc.poll() is None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                try:
+                    proc.wait(timeout=min(rem, 0.25))
+                except subprocess.TimeoutExpired:
+                    continue
+                except TerminationSignal:
+                    # Second signal during shutdown: escalate immediately to SIGKILL.
+                    break
+        # Always send SIGKILL to the process group so no orphan descendant survives.
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=kill_timeout)
+            except (subprocess.TimeoutExpired, TerminationSignal):
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            except (OSError, subprocess.TimeoutExpired, TerminationSignal):
+                pass
+    finally:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+
+@contextlib.contextmanager
+def termination_handlers() -> Iterator[list[bool]]:
+    """Installs SIGTERM/SIGINT handlers raising `TerminationSignal` so `finally` runs.
+
+    Yields a single-element `[shielded]` flag list; setting `shielded[0] = True`
+    during cleanup defers re-entrant signals so child reaping and tempdir removal
+    always finish.
+    """
+    shielded = [False]
+    if threading.current_thread() is not threading.main_thread():
+        yield shielded
+        return
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        if shielded[0]:
+            return
+        raise TerminationSignal(signum)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    try:
+        yield shielded
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def run_with_workdir(
+    base: pathlib.Path | None,
+    *,
+    keep_workdir: bool,
+    body: Callable[[pathlib.Path], tuple[int, dict[str, Any]]],
+) -> tuple[int, dict[str, Any], pathlib.Path]:
+    """Runs `body(work)` with signal-safe cleanup and default removal of `work`."""
+    if base is not None:
+        base.mkdir(parents=True, exist_ok=True)
+    work = pathlib.Path(tempfile.mkdtemp(prefix="rk-apf-gate-", dir=base))
+    os.chmod(work, 0o700)
+    rc = 1
+    report: dict[str, Any] = {"result": "FAIL"}
+    with termination_handlers() as shielded:
+        try:
+            rc, report = body(work)
+        except TerminationSignal as sig:
+            rc = 128 + sig.signum
+            report = {"result": "CANCELLED", "signal": sig.signum}
+            log(f"CANCELLED by signal {sig.signum}")
+        finally:
+            shielded[0] = True
+            if keep_workdir:
+                report["work_dir"] = str(work)
+                try:
+                    (work / "summary.json").write_text(json.dumps(report, indent=2))
+                except OSError:
+                    pass
+            else:
+                shutil.rmtree(work, ignore_errors=False)
+    return rc, report, work
+
+
 class Server:
     def __init__(self, binary: pathlib.Path, work: pathlib.Path) -> None:
         self.binary, self.work = binary, work
@@ -494,16 +774,9 @@ class Server:
         return Api(host.strip("[]"), int(port), tls / "ca.crt", cert=(str(tls / "admin.crt"), str(tls / "admin.key")))
 
     def stop(self) -> None:
-        if self.proc is None or self.proc.poll() is not None:
-            self.proc = None
-            return
-        os.killpg(self.proc.pid, signal.SIGTERM)
-        try:
-            self.proc.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.proc.pid, signal.SIGKILL)
-            self.proc.wait(timeout=30)
+        proc = self.proc
         self.proc = None
+        terminate_process_group(proc, term_timeout=60.0, kill_timeout=30.0)
 
 
 class Gate:
@@ -759,15 +1032,25 @@ class Gate:
                 "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": f"payload-{i:04d}"},
                 "data": {"blob": blob}}, ok=(201, 409))
 
-    def spawn_flood(self, token: str, workers: int, seconds: float) -> list[subprocess.Popen[str]]:
-        procs = []
+    def spawn_flood(
+        self,
+        token: str,
+        workers: int,
+        seconds: float,
+        tracked: list[subprocess.Popen[str]],
+    ) -> list[subprocess.Popen[str]]:
+        procs: list[subprocess.Popen[str]] = []
         env = dict(os.environ, APF_GATE_TOKEN=token)
         for _ in range(workers):
-            procs.append(subprocess.Popen(
+            proc = subprocess.Popen(
                 [sys.executable, str(pathlib.Path(__file__).resolve()), "--flood-worker",
                  json.dumps({"host": self.api.host, "port": self.api.port, "ca": str(self.ca),
                              "path": f"/api/v1/namespaces/{GATE_NS}/configmaps", "seconds": seconds})],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env))
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                start_new_session=True,
+            )
+            tracked.append(proc)
+            procs.append(proc)
         return procs
 
     def leader_probe(self, seconds: float, samples: list[dict[str, Any]]) -> None:
@@ -820,13 +1103,7 @@ class Gate:
                 t0 = time.monotonic()
                 res = self.kc("-v=8", *argv, kubeconfig=le_kc, ok=False)
                 lat = time.monotonic() - t0
-                hits = [h for h in kubectl_pf_headers(res.stderr) if part in h[0]]
-                if res.returncode != 0 or not hits:
-                    samples.append({"via": "kubectl", "op": op, "latency": lat,
-                                    "error": f"rc={res.returncode} hits={hits} {res.stderr[-600:]}"})
-                    continue
-                for _, fs, pl in hits:
-                    samples.append({"via": "kubectl", "op": op, "status": 200, "fs": fs, "pl": pl, "latency": lat})
+                samples.extend(collect_kubectl_probe_samples(op, part, res.returncode, res.stderr, lat))
 
     def lease_doc(self) -> dict[str, Any]:
         cur = self.api.must("GET", f"/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/{KLEASE}")
@@ -843,27 +1120,32 @@ class Gate:
         catch = self.uids("catch-all", "catch-all")
         secs = self.args.flood_seconds
         log(f"flooding {TINY_PL} x{self.args.flood_workers} and catch-all x{self.args.flood_workers} for {secs}s")
-        tiny_p = self.spawn_flood(self.tokens["flood"], self.args.flood_workers, secs)
-        catch_p = self.spawn_flood(self.tokens["catchall"], self.args.flood_workers, secs)
-        time.sleep(min(2.0, secs / 4))  # let the floods ramp up before measuring leader election
+        all_procs: list[subprocess.Popen[str]] = []
         raw: list[dict[str, Any]] = []
         kub: list[dict[str, Any]] = []
-        t1 = threading.Thread(target=self.leader_probe, args=(secs - 4.0, raw))
-        t2 = threading.Thread(target=self.kubectl_leader_probe, args=(secs - 4.0, kub))
-        t1.start()
-        t2.start()
-        t1.join()
-        t2.join()
-        floods = []
-        for procs in (tiny_p, catch_p):
-            res = []
-            for p in procs:
-                out, err = p.communicate(timeout=secs + 120)
-                check(p.returncode == 0, f"flood worker rc={p.returncode}: {err[-800:]}")
-                res.append(json.loads(out.strip().splitlines()[-1]))
-            floods.append(merge_flood(res))
+        floods: list[dict[str, Any]] = []
+        probe_errs: list[str] = []
+        try:
+            tiny_p = self.spawn_flood(self.tokens["flood"], self.args.flood_workers, secs, all_procs)
+            catch_p = self.spawn_flood(self.tokens["catchall"], self.args.flood_workers, secs, all_procs)
+            time.sleep(min(2.0, secs / 4))  # let the floods ramp up before measuring leader election
+            probe_errs = run_probe_threads([
+                ("raw-leader", lambda: self.leader_probe(secs - 4.0, raw)),
+                ("kubectl-leader", lambda: self.kubectl_leader_probe(secs - 4.0, kub)),
+            ])
+            for procs in (tiny_p, catch_p):
+                res = []
+                for p in procs:
+                    out, err = p.communicate(timeout=secs + 120)
+                    check(p.returncode == 0, f"flood worker rc={p.returncode}: {err[-800:]}")
+                    res.append(json.loads(out.strip().splitlines()[-1]))
+                floods.append(merge_flood(res))
+        finally:
+            for p in all_procs:
+                terminate_process_group(p, term_timeout=5.0, kill_timeout=5.0)
         self.report["flood_tiny"], self.report["flood_catch_all"] = floods
-        errs = evaluate_flood(TINY_PL, floods[0], *tiny, must_shed=True)
+        errs = list(probe_errs)
+        errs += evaluate_flood(TINY_PL, floods[0], *tiny, must_shed=True)
         errs += evaluate_flood("catch-all", floods[1], *catch, must_shed=self.args.require_catch_all_shed)
         lat = self.args.max_leader_latency
         errs += evaluate_leader(raw, *le_uids, lat, min_samples=30)
@@ -882,23 +1164,25 @@ class Gate:
 
     # -- restart ---------------------------------------------------------------
     def restart_idempotence(self) -> None:
-        before_fs, before_pl = self.stored()
+        def pre_restart_ready() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+            fs, pl = self.stored()
+            errs = verify_restart_conditions(fs, fs, pl, pl)
+            check(not errs, "; ".join(errs))
+            return fs, pl
+
+        before_fs, before_pl = wait_until(
+            "FlowSchema/PLC status conditions before restart", 15.0, pre_restart_ready, interval=0.5
+        )
         self.api.close()
         self.server.stop()
         self.server.start()
         self.api = self.server.admin()
         time.sleep(2.0)
         after_fs, after_pl = self.stored()
-        for kind, before, after in (("FlowSchema", before_fs, after_fs), ("PLC", before_pl, after_pl)):
-            check(set(before) == set(after), f"{kind} set changed across restart: {set(before) ^ set(after)}")
-            for name, obj in before.items():
-                a = after[name]["metadata"]
-                b = obj["metadata"]
-                check((a["uid"], a["resourceVersion"]) == (b["uid"], b["resourceVersion"]),
-                      f"{kind} {name} rewritten across restart: {b['uid']}@{b['resourceVersion']} -> "
-                      f"{a['uid']}@{a['resourceVersion']}")
+        errs = verify_restart_conditions(before_fs, after_fs, before_pl, after_pl)
+        check(not errs, "restart condition/idempotence failed: " + "; ".join(errs))
         self.check_admin_edits_kept()
-        self.ok("restart: bootstrap is idempotent (UIDs + resourceVersions unchanged, admin edits kept)")
+        self.ok("restart: bootstrap is idempotent (UIDs + resourceVersions + Dangling/ConcurrencyShared lastTransitionTime unchanged, admin edits kept)")
         le = self.token_api(self.tokens["le"])
         self.expect_pf("leader-election after restart", le,
                        f"/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/{LEASE}",
@@ -969,23 +1253,22 @@ def run_live(args: argparse.Namespace) -> int:
     got = json.loads(ver.stdout or "{}").get("clientVersion", {}).get("gitVersion")
     check(got == KUBECTL_VERSION, f"kubectl is {got}, gate requires {KUBECTL_VERSION}")
     base = pathlib.Path(args.work_dir).resolve() if args.work_dir else None
-    if base is not None:
-        base.mkdir(parents=True, exist_ok=True)
-    work = pathlib.Path(tempfile.mkdtemp(prefix="rk-apf-gate-", dir=base))
-    server = Server(binary, work)
-    t0 = time.monotonic()
-    rc = 1
-    try:
-        server.start()
-        report = Gate(args, server, kubectl).run()
-        report.update({"result": "PASS", "seconds": round(time.monotonic() - t0, 1), "server_bin": str(binary)})
-        rc = 0
-    except GateError as e:
-        report = {"result": "FAIL", "error": str(e), "work_dir": str(work)}
-        log(f"FAIL {e}")
-    finally:
-        server.stop()
-    (work / "summary.json").write_text(json.dumps(report, indent=2))
+
+    def _body(work: pathlib.Path) -> tuple[int, dict[str, Any]]:
+        server = Server(binary, work)
+        t0 = time.monotonic()
+        try:
+            server.start()
+            report = Gate(args, server, kubectl).run()
+            report.update({"result": "PASS", "seconds": round(time.monotonic() - t0, 1), "server_bin": str(binary)})
+            return 0, report
+        except GateError as e:
+            log(f"FAIL {e}")
+            return 1, {"result": "FAIL", "error": str(e)}
+        finally:
+            server.stop()
+
+    rc, report, _work = run_with_workdir(base, keep_workdir=args.keep_workdir, body=_body)
     print(json.dumps(report))
     return rc
 
@@ -995,29 +1278,40 @@ def run_live(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _fake_fs(name: str) -> dict[str, Any]:
+def _fake_fs(name: str, *, t0: str = "2026-01-01T00:00:00Z", rv: str = "10") -> dict[str, Any]:
     pl, prec, dist = FS_EXPECT[name]
     spec: dict[str, Any] = {"priorityLevelConfiguration": {"name": pl}, "matchingPrecedence": prec}
     if dist:
         spec["distinguisherMethod"] = {"type": dist}
     if name == "system-leader-election":
         spec["rules"] = [{"subjects": list(reversed(LE_SUBJECTS)), "resourceRules": [dict(LE_RULE)]}]
-    return {"metadata": {"name": name, "uid": f"uid-{name}", "annotations": {AUTOUPDATE: "true"}},
-            "spec": spec, "status": {"conditions": [{"type": "Dangling", "status": "False"}]}}
+    return {
+        "metadata": {"name": name, "uid": f"uid-{name}", "resourceVersion": rv, "annotations": {AUTOUPDATE: "true"}},
+        "spec": spec,
+        "status": {"conditions": [{"type": "Dangling", "status": "False", "lastTransitionTime": t0}]},
+    }
 
 
-def _fake_pl(name: str) -> dict[str, Any]:
+def _fake_pl(name: str, *, t0: str = "2026-01-01T00:00:00Z", rv: str = "20") -> dict[str, Any]:
     want = PL_EXPECT[name]
-    meta = {"name": name, "uid": f"uid-{name}", "annotations": {AUTOUPDATE: "true"}}
+    meta = {"name": name, "uid": f"uid-{name}", "resourceVersion": rv, "annotations": {AUTOUPDATE: "true"}}
+    status = {"conditions": [{"type": "ConcurrencyShared", "status": "True", "lastTransitionTime": t0}]}
     if want is None:
-        return {"metadata": meta, "spec": {"type": "Exempt",
-                                           "exempt": {"nominalConcurrencyShares": 0, "lendablePercent": 0}}}
+        return {
+            "metadata": meta,
+            "spec": {"type": "Exempt", "exempt": {"nominalConcurrencyShares": 0, "lendablePercent": 0}},
+            "status": status,
+        }
     shares, lendable, lr_type, q = want
     lr: dict[str, Any] = {"type": lr_type}
     if q:
         lr["queuing"] = {"queues": q[0], "handSize": q[1], "queueLengthLimit": q[2]}
-    return {"metadata": meta, "spec": {"type": "Limited", "limited": {
-        "nominalConcurrencyShares": shares, "lendablePercent": lendable, "limitResponse": lr}}}
+    return {
+        "metadata": meta,
+        "spec": {"type": "Limited", "limited": {
+            "nominalConcurrencyShares": shares, "lendablePercent": lendable, "limitResponse": lr}},
+        "status": status,
+    }
 
 
 class SelfTest(unittest.TestCase):
@@ -1141,10 +1435,235 @@ class SelfTest(unittest.TestCase):
 
     def test_argument_parsing(self) -> None:
         a = parse_args(["--server-bin", "/x", "--flood-seconds", "20"])
-        self.assertEqual((a.server_bin, a.flood_seconds, a.self_test), ("/x", 20.0, False))
+        self.assertEqual((a.server_bin, a.flood_seconds, a.self_test, a.keep_workdir), ("/x", 20.0, False, False))
+        self.assertTrue(parse_args(["--server-bin", "/x", "--keep-workdir"]).keep_workdir)
         self.assertTrue(parse_args(["--self-test"]).self_test)
         with self.assertRaises(SystemExit):
             parse_args(["--flood-seconds", "3", "--server-bin", "/x"])
+
+    def test_verify_priority_levels_requires_concurrency_shared_and_transition_time(self) -> None:
+        pls = [_fake_pl(n) for n in PL_EXPECT]
+        self.assertEqual(verify_priority_levels(pls), [])
+        # Absent status on exempt (must not be skipped) and on limited PLC both fail.
+        no_status = [_fake_pl(n) for n in PL_EXPECT]
+        del no_status[0]["status"]
+        del no_status[2]["status"]
+        errs = verify_priority_levels(no_status)
+        self.assertEqual(len(errs), 2, errs)
+        self.assertTrue(all("ConcurrencyShared" in e for e in errs))
+        # Wrong status or missing lastTransitionTime fails.
+        bad_cond = [_fake_pl(n) for n in PL_EXPECT]
+        bad_cond[1]["status"]["conditions"][0]["status"] = "False"
+        bad_cond[3]["status"]["conditions"][0]["lastTransitionTime"] = ""
+        errs2 = verify_priority_levels(bad_cond)
+        self.assertEqual(len(errs2), 2, errs2)
+
+    def test_verify_restart_conditions_checks_concurrency_shared_and_transition_time(self) -> None:
+        before_fs = by_name([_fake_fs(n) for n in FS_EXPECT])
+        after_fs = by_name([_fake_fs(n) for n in FS_EXPECT])
+        before_pl = by_name([_fake_pl(n) for n in PL_EXPECT])
+        after_pl = by_name([_fake_pl(n) for n in PL_EXPECT])
+        self.assertEqual(verify_restart_conditions(before_fs, after_fs, before_pl, after_pl), [])
+
+        # Missing PLC status fails even if UID and resourceVersion match.
+        no_pl_status_before = by_name([_fake_pl(n) for n in PL_EXPECT])
+        no_pl_status_after = by_name([_fake_pl(n) for n in PL_EXPECT])
+        del no_pl_status_before["leader-election"]["status"]
+        del no_pl_status_after["leader-election"]["status"]
+        errs = verify_restart_conditions(before_fs, after_fs, no_pl_status_before, no_pl_status_after)
+        self.assertTrue(any("ConcurrencyShared" in e for e in errs), errs)
+
+        # Changed lastTransitionTime across restart fails.
+        shifted_pl = by_name([_fake_pl(n) for n in PL_EXPECT])
+        shifted_pl["leader-election"]["status"]["conditions"][0]["lastTransitionTime"] = "2026-01-01T00:05:00Z"
+        errs2 = verify_restart_conditions(before_fs, after_fs, before_pl, shifted_pl)
+        self.assertTrue(any("changed across restart" in e for e in errs2), errs2)
+
+    def test_kubectl_429_then_200_retry_fails_non_starvation(self) -> None:
+        url = "https://127.0.0.1:6443/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/apf-gate-le-kubectl"
+        legacy_retry = "\n".join([
+            f"I1205 round_trippers.go:463] GET {url}",
+            "I1205 round_trippers.go:574] Response Status: 429 Too Many Requests in 2 milliseconds",
+            "I1205 round_trippers.go:577] Response Headers:",
+            "I1205 round_trippers.go:580]     X-Kubernetes-Pf-Flowschema-Uid: fs-le",
+            "I1205 round_trippers.go:580]     X-Kubernetes-Pf-Prioritylevel-Uid: pl-le",
+            f"I1205 round_trippers.go:463] GET {url}",
+            "I1205 round_trippers.go:574] Response Status: 200 OK in 3 milliseconds",
+            "I1205 round_trippers.go:577] Response Headers:",
+            "I1205 round_trippers.go:580]     X-Kubernetes-Pf-Flowschema-Uid: fs-le",
+            "I1205 round_trippers.go:580]     X-Kubernetes-Pf-Prioritylevel-Uid: pl-le",
+        ])
+        samples_legacy = collect_kubectl_probe_samples("get", "/leases/apf-gate-le-kubectl", 0, legacy_retry, 0.2)
+        self.assertEqual([s["status"] for s in samples_legacy], [429, 200])
+        errs_legacy = evaluate_leader(samples_legacy, "fs-le", "pl-le", 5.0, min_samples=1)
+        self.assertTrue(any("REJECTED 429" in e for e in errs_legacy), errs_legacy)
+
+        structured_retry = (
+            f'I1205 round_trippers.go:632] "Response" verb="PUT" url="{url}" '
+            'status="429 Too Many Requests" headers=<\n'
+            "\tX-Kubernetes-Pf-Flowschema-Uid: fs-le\n"
+            "\tX-Kubernetes-Pf-Prioritylevel-Uid: pl-le\n > milliseconds=2\n"
+            f'I1205 round_trippers.go:632] "Response" verb="PUT" url="{url}" '
+            'status="200 OK" headers=<\n'
+            "\tX-Kubernetes-Pf-Flowschema-Uid: fs-le\n"
+            "\tX-Kubernetes-Pf-Prioritylevel-Uid: pl-le\n > milliseconds=3\n"
+        )
+        samples_struct = collect_kubectl_probe_samples("update", "/leases/apf-gate-le-kubectl", 0, structured_retry, 0.2)
+        self.assertEqual([s["status"] for s in samples_struct], [429, 200])
+        errs_struct = evaluate_leader(samples_struct, "fs-le", "pl-le", 5.0, min_samples=1)
+        self.assertTrue(any("REJECTED 429" in e for e in errs_struct), errs_struct)
+
+        # Missing HTTP status in kubectl logs must fail rather than default to 200.
+        no_status = "\n".join([
+            f"I1205 round_trippers.go:463] GET {url}",
+            "I1205 round_trippers.go:580]     X-Kubernetes-Pf-Flowschema-Uid: fs-le",
+            "I1205 round_trippers.go:580]     X-Kubernetes-Pf-Prioritylevel-Uid: pl-le",
+        ])
+        samples_missing = collect_kubectl_probe_samples("get", "/leases/apf-gate-le-kubectl", 0, no_status, 0.1)
+        errs_missing = evaluate_leader(samples_missing, "fs-le", "pl-le", 5.0, min_samples=1)
+        self.assertTrue(any("missing HTTP status" in e for e in errs_missing), errs_missing)
+
+    def test_probe_thread_exception_fails_gate_even_after_enough_samples(self) -> None:
+        samples: list[dict[str, Any]] = []
+
+        def crashing_probe() -> None:
+            for _ in range(5):
+                samples.append({"via": "kubectl", "op": "get", "status": 200, "fs": "f", "pl": "p", "latency": 0.01})
+            raise RuntimeError("lease_doc transport boom")
+
+        probe_errs = run_probe_threads([("kubectl-leader", crashing_probe)])
+        # Even though `evaluate_leader` alone would pass on the 5 collected samples,
+        # `probe_errs` captures the thread exception so the gate fails.
+        self.assertEqual(evaluate_leader(samples, "f", "p", 1.0, min_samples=2), [])
+        self.assertEqual(len(probe_errs), 1, probe_errs)
+        self.assertIn("RuntimeError: lease_doc transport boom", probe_errs[0])
+
+    def test_default_run_removes_workdir_and_keep_workdir_retains_it(self) -> None:
+        def _ok_body(work: pathlib.Path) -> tuple[int, dict[str, Any]]:
+            (work / "admin.kubeconfig").write_text("secret-key")
+            return 0, {"result": "PASS"}
+
+        rc, rep, work_ok = run_with_workdir(None, keep_workdir=False, body=_ok_body)
+        self.assertEqual((rc, rep["result"]), (0, "PASS"))
+        self.assertFalse(work_ok.exists(), f"default run must remove workdir {work_ok}")
+
+        def _fail_body(work: pathlib.Path) -> tuple[int, dict[str, Any]]:
+            (work / "admin.kubeconfig").write_text("secret-key")
+            return 1, {"result": "FAIL", "error": "boom"}
+
+        rc_f, rep_f, work_fail = run_with_workdir(None, keep_workdir=False, body=_fail_body)
+        self.assertEqual((rc_f, rep_f["result"]), (1, "FAIL"))
+        self.assertFalse(work_fail.exists(), f"failed default run must remove workdir {work_fail}")
+
+        rc_k, rep_k, work_kept = run_with_workdir(None, keep_workdir=True, body=_ok_body)
+        try:
+            self.assertEqual(rc_k, 0)
+            self.assertEqual(rep_k.get("work_dir"), str(work_kept))
+            self.assertTrue(work_kept.is_dir())
+            self.assertTrue((work_kept / "summary.json").is_file())
+        finally:
+            shutil.rmtree(work_kept, ignore_errors=True)
+
+    def test_sigterm_cleans_up_child_process_group_and_workdir(self) -> None:
+        script_path = pathlib.Path(__file__).resolve()
+        ready_fd, ready_file = tempfile.mkstemp(prefix="rk-apf-sigterm-ready-")
+        os.close(ready_fd)
+        ready_path = pathlib.Path(ready_file)
+        child_script = "\n".join([
+            "import json, pathlib, subprocess, sys, time",
+            f"sys.path.insert(0, {str(script_path.parent)!r})",
+            "import test_apf",
+            "def body(work):",
+            "    (work / 'admin.kubeconfig').write_text('secret')",
+            "    gc_script = (",
+            "        'import subprocess, sys, time\\n'",
+            "        'p = subprocess.Popen([sys.executable, \"-B\", \"-c\", \"import time; time.sleep(60)\"])\\n'",
+            "        'print(p.pid, flush=True)\\n'",
+            "        'time.sleep(60)\\n'",
+            "    )",
+            "    proc = subprocess.Popen(",
+            "        [sys.executable, '-B', '-c', gc_script],",
+            "        stdout=subprocess.PIPE, text=True, start_new_session=True,",
+            "    )",
+            "    try:",
+            "        gc_pid = int(proc.stdout.readline().strip())",
+            f"        pathlib.Path({str(ready_path)!r}).write_text(",
+            "            json.dumps({'work': str(work), 'child': proc.pid, 'grandchild': gc_pid})",
+            "        )",
+            "        time.sleep(60)",
+            "        return 0, {'result': 'PASS'}",
+            "    finally:",
+            "        test_apf.terminate_process_group(proc, term_timeout=2.0, kill_timeout=2.0)",
+            "rc, _, _ = test_apf.run_with_workdir(None, keep_workdir=False, body=body)",
+            "sys.exit(rc)",
+        ])
+        harness = subprocess.Popen(
+            [sys.executable, "-B", "-c", child_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        info: dict[str, Any] = {}
+        try:
+            def _ready() -> dict[str, Any] | None:
+                if harness.poll() is not None:
+                    _, err = harness.communicate(timeout=2.0)
+                    raise GateError(f"harness exited early rc={harness.returncode}: {err}")
+                raw = ready_path.read_text().strip()
+                return json.loads(raw) if raw else None
+
+            info = wait_until("sigterm test harness ready", 10.0, _ready, interval=0.05)
+            harness.send_signal(signal.SIGTERM)
+            _, stderr = harness.communicate(timeout=10.0)
+            self.assertEqual(harness.returncode, 128 + signal.SIGTERM, stderr)
+            work_path = pathlib.Path(info["work"])
+            self.assertFalse(work_path.exists(), f"SIGTERM must remove workdir {work_path}")
+
+            def _pid_dead(pid: int) -> bool:
+                try:
+                    os.kill(pid, 0)
+                    return False
+                except ProcessLookupError:
+                    return True
+
+            self.assertTrue(
+                wait_until("child pg leader dead", 5.0, lambda: _pid_dead(info["child"]), interval=0.05)
+            )
+            self.assertTrue(
+                wait_until("grandchild in pg dead", 5.0, lambda: _pid_dead(info["grandchild"]), interval=0.05)
+            )
+        finally:
+            ready_path.unlink(missing_ok=True)
+            if harness.poll() is None:
+                harness.kill()
+                harness.wait(timeout=5.0)
+            for key in ("child", "grandchild"):
+                pid = info.get(key)
+                if isinstance(pid, int):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if isinstance(info.get("work"), str):
+                shutil.rmtree(info["work"], ignore_errors=True)
+
+    def test_flood_workers_reaped_on_failure(self) -> None:
+        procs: list[subprocess.Popen[str]] = []
+        try:
+            for _ in range(2):
+                procs.append(subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(60)"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                ))
+            raise GateError("simulated failure before communicate")
+        except GateError:
+            for p in procs:
+                terminate_process_group(p, term_timeout=2.0, kill_timeout=2.0)
+        for p in procs:
+            self.assertIsNotNone(p.poll(), "worker must be reaped after failure")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1153,6 +1672,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--kubectl", help="kubectl binary (default: pinned slot 1.37 from the skew harness cache)")
     ap.add_argument("--cache-dir", help="kubectl skew-harness pin cache")
     ap.add_argument("--work-dir", help="parent directory for the per-run work dir")
+    ap.add_argument("--keep-workdir", action="store_true",
+                    help="retain the per-run temporary directory (data store, credentials, summary.json)")
     ap.add_argument("--flood-seconds", type=float, default=15.0)
     ap.add_argument("--flood-workers", type=int, default=24)
     ap.add_argument("--configmaps", type=int, default=200, help="16 KiB ConfigMaps listed by the flood")
