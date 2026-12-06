@@ -91,16 +91,20 @@ fn cancelled_create_with_queued_batch_never_commits_duplicate_values() {
     let a = ApiPipeline::new(store.clone());
     let b = ApiPipeline::new(store.clone());
     // A's single batch (Service + IP + port) is queued; A is cancelled.
+    let mut q_req = node_port("q", 30000);
+    q_req["spec"]["clusterIP"] = json!("10.96.0.1");
     store.inject(svc_prefix(), Fault::Queue);
-    poll_once_then_drop(&a, Method::Post, SVCS, &svc("q", "NodePort"));
+    poll_once_then_drop(&a, Method::Post, SVCS, &q_req);
     assert_eq!(store.queued(), 1);
     assert_eq!(
         all_reservations(&a),
         Vec::<String>::new(),
         "nothing applied"
     );
-    // B takes the same (lowest free) values meanwhile.
-    let (c, o) = req(&b, Method::Post, SVCS, svc("b", "NodePort"));
+    // B takes the same values meanwhile.
+    let mut b_req = node_port("b", 30000);
+    b_req["spec"]["clusterIP"] = json!("10.96.0.1");
+    let (c, o) = req(&b, Method::Post, SVCS, b_req);
     assert_eq!(c, 201, "{o}");
     assert_eq!(o["spec"]["clusterIP"], "10.96.0.1", "{o}");
     assert_eq!(o["spec"]["ports"][0]["nodePort"], 30000, "{o}");
@@ -120,7 +124,8 @@ fn cancelled_create_with_queued_batch_never_commits_duplicate_values() {
     assert!(store.apply_queued().is_ok());
     let (c, q) = get(&a, "q");
     assert_eq!(c, 200, "{q}");
-    assert_eq!(q["spec"]["ports"][0]["nodePort"], 30001, "{q}");
+    let q_np = q["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+    assert!(q_np != 30000 && (30086..=32767).contains(&q_np), "{q}");
     assert_consistent(&a);
 }
 
@@ -192,18 +197,25 @@ fn concurrent_pipelines_racing_on_one_value_are_mutually_exclusive() {
     assert_eq!(get(&a, "a").0, 404);
     assert_consistent(&a);
 
-    // Auto-allocated values: A loses the race and re-allocates.
+    // Auto-allocated values: concurrent creates remain mutually exclusive.
     let side = ApiPipeline::new(store.inner.clone());
     store.hook(NODE_PORTS.to_owned(), move || {
         let (c, o) = req(&side, Method::Post, SVCS, svc("y", "NodePort"));
         assert_eq!(c, 201, "{o}");
-        assert_eq!(o["spec"]["ports"][0]["nodePort"], 30001, "{o}");
+        let np = o["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+        assert!((30086..=32767).contains(&np), "{o}");
     });
     let (c, x) = req(&a, Method::Post, SVCS, svc("x", "NodePort"));
     assert_eq!(store.hooks_left(), 0);
     assert_eq!(c, 201, "{x}");
-    assert_eq!(x["spec"]["clusterIP"], "10.96.0.3", "{x}");
-    assert_eq!(x["spec"]["ports"][0]["nodePort"], 30002, "{x}");
+    let x_np = x["spec"]["ports"][0]["nodePort"].as_i64().unwrap();
+    let (_, y) = get(&a, "y");
+    assert_ne!(x["spec"]["clusterIP"], y["spec"]["clusterIP"], "{x} vs {y}");
+    assert_ne!(
+        x_np,
+        y["spec"]["ports"][0]["nodePort"].as_i64().unwrap(),
+        "{x} vs {y}"
+    );
     assert_consistent(&a);
 
     // Same Service: B's update commits first; A's (RV-conditional) update
@@ -221,7 +233,7 @@ fn concurrent_pipelines_racing_on_one_value_are_mutually_exclusive() {
     let (c, o) = req(&a, Method::Put, &format!("{SVCS}/x"), upd);
     assert_eq!(store.hooks_left(), 0);
     assert_eq!(c, 409, "{o}");
-    assert!(!reserved(&a, &port(30100)) && !reserved(&a, &port(30002)));
+    assert!(!reserved(&a, &port(30100)) && !reserved(&a, &port(x_np)));
     assert!(reserved(&a, &port(30200)));
     assert_consistent(&a);
 }
@@ -400,6 +412,9 @@ fn unconditional_update_racing_recreate_reserves_under_the_new_uid() {
     let meta = put["metadata"].as_object_mut().unwrap();
     meta.remove("resourceVersion");
     meta.remove("uid");
+    let spec = put["spec"].as_object_mut().unwrap();
+    spec.remove("clusterIP");
+    spec.remove("clusterIPs");
     put["spec"]["ports"][0]["nodePort"] = json!(30100);
     let (c, o) = req(&a, Method::Put, &format!("{SVCS}/s"), put);
     assert_eq!(store.hooks_left(), 0);
