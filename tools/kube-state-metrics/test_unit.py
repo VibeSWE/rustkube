@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import copy
 import errno
 import gzip
@@ -58,6 +59,7 @@ RUSTKUBE_VERSION = {
 }
 UPSTREAM_VERSION = {**RUSTKUBE_VERSION, "gitCommit": "0123456789abcdef", "compiler": "gc", "goVersion": "go1.25.1"}
 FAKE_CSR = "-----BEGIN CERTIFICATE REQUEST-----\nMIIBfake\n-----END CERTIFICATE REQUEST-----\n"
+PLAIN_INFO = mod.KubeconfigInfo("https://127.0.0.1:1", "127.0.0.1", 1, None, None, None, "tok", True)
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +486,7 @@ class FakeDeps:
         self.workdirs: list[pathlib.Path] = []
         self.workdir_pins: list[mod.PinnedWorkdir] = []
         self.binary_execs: list[tuple[str, pathlib.Path]] = []
-        self.ksm_kubeconfigs: list[tuple[str, pathlib.Path]] = []
+        self.ksm_kubeconfigs: list[tuple[str, Any]] = []
         self._server_alive_checks = 0
 
     def sleep(self, seconds: float) -> None:
@@ -578,7 +580,9 @@ class FakeDeps:
         on_spawn: Callable[[FakeKsm], None] | None = None,
     ) -> FakeKsm:
         self.binary_execs.append((f"ksm:{label}", binary))
-        self.ksm_kubeconfigs.append((label, pathlib.Path(kubeconfig)))
+        if isinstance(kubeconfig, self.harness.PinnedFile):
+            kubeconfig.verify()  # what the real launcher checks before passing the FD
+        self.ksm_kubeconfigs.append((label, kubeconfig))
         ksm = FakeKsm(label, self.api, **self.ksm_opts.get(label, {}))
         self.ksms.append(ksm)
         if on_spawn is not None:
@@ -1045,7 +1049,7 @@ class TargetIdentity(TmpCase):
                 with self.assertRaises(mod.GateError):
                     mod.parse_kubeconfig_text(base + extra, self.tmp)
         # Plain names that merely contain those words stay accepted.
-        ok = mod.parse_kubeconfig_text(base + "  name: exec-cluster\n    namespace: as\n", self.tmp)
+        ok = mod.parse_kubeconfig_text(base + "    name: exec-cluster\n    namespace: as\n", self.tmp)
         self.assertEqual(ok.token, "tok")
 
     def test_r2_p1_6_ksm_env_drops_proxy_and_kubeconfig_vars(self) -> None:
@@ -1065,12 +1069,16 @@ class TargetIdentity(TmpCase):
             "    client-key-data: " + base64.b64encode(key).decode() + "\n",
             encoding="utf-8",
         )
-        with mock.patch("ssl.SSLContext.load_cert_chain"), mock.patch("ssl.create_default_context"):
-            api = mod.RealDeps().connect(kc, self.tmp, fast_cfg(owned=False))
-        self.assertIsNotNone(api.kubeconfig_info)
         pin = mod.make_workdir(str(self.tmp))
-        path = mod.materialize_pinned_kubeconfig(api.kubeconfig_info, pin)
+        with mock.patch("ssl.SSLContext.load_cert_chain"), mock.patch("ssl.create_default_context"):
+            api = mod.RealDeps().connect(kc, pin, fast_cfg(owned=False))
+        self.assertIsNotNone(api.kubeconfig_info)
+        self.assertEqual(sorted(os.listdir(pin.path)), [], "TLS credentials must not outlive loading")
+        pf = mod.materialize_pinned_kubeconfig(api.kubeconfig_info, pin)
+        self.addCleanup(pf.close)
+        path = pf.path
         self.assertEqual(path, pin.path / mod.PINNED_KUBECONFIG_NAME)
+        self.assertEqual((os.fstat(pf.fd).st_dev, os.fstat(pf.fd).st_ino), (os.lstat(path).st_dev, os.lstat(path).st_ino))
         self.assertEqual(os.lstat(path).st_mode & 0o777, 0o400)
         doc = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(len(doc["clusters"]), 1)
@@ -1094,6 +1102,7 @@ class TargetIdentity(TmpCase):
         idoc = json.loads(mod.render_pinned_kubeconfig(insecure))
         self.assertEqual(idoc["clusters"][0]["cluster"], {"server": "https://[::1]:7443", "insecure-skip-tls-verify": True})
         self.assertEqual(idoc["users"][0]["user"], {"token": "tok"})
+        pf.close()
         self.assertTrue(mod.remove_workdir(pin)["removed"])
 
 
@@ -1733,8 +1742,10 @@ class ProcessTeardown(TmpCase):
         fake_ksm = self.tmp / "fake-ksm"
         fake_ksm.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n", encoding="utf-8")
         os.chmod(fake_ksm, 0o755)
-        kc = self.tmp / "kc"
-        kc.write_text("server: https://127.0.0.1:1\n", encoding="utf-8")
+        pin = mod.make_workdir(str(self.tmp))
+        kc = mod.materialize_pinned_kubeconfig(PLAIN_INFO, pin)
+        self.addCleanup(mod.close_workdir_pin, pin)
+        self.addCleanup(kc.close)
         spawned: list[mod.KsmProcess] = []
         try:
             with self.assertRaises(mod.VerificationError):
@@ -1754,7 +1765,7 @@ class ProcessTeardown(TmpCase):
                 proc = self.spawn(code)
                 if already_exited:
                     # Exited but NOT reaped (zombie): liveness checks must not reap it either.
-                    self.assertTrue(mod._wait_leader_exit(proc, 10))
+                    self.assertEqual(mod._wait_leader_exit(proc, 10), mod.LEADER_EXITED_UNREAPED)
                     ksm = mod.KsmProcess("probe", proc, 1, 2, self.tmp / "x.log")
                     self.assertFalse(ksm.alive())
                     self.assertIsNone(proc.returncode, "alive() reaped the group leader")
@@ -2163,13 +2174,19 @@ class GateRuns(TmpCase):
                 rec = [s for s in report["teardown"]["steps"] if s["name"].startswith(f"reconcile {resource}/")]
                 self.assertEqual((len(rec), rec[0]["outcome"]), (1, "discovered_owned"))
 
-    def test_r2_p1_2_absence_only_resolves_after_the_settle_window(self) -> None:
-        api = FakeApi(late_commit={"storageclasses": 10**9})  # never commits
+    def test_r3_p1_5b_absence_after_the_window_is_never_certified_clean(self) -> None:
+        # Astra R3 P1-5(b): a lost POST that never materializes is re-checked for the whole
+        # bounded window, then reported unresolved (it may still commit): teardown and gate fail.
+        api = FakeApi(late_commit={"storageclasses": 10**9})  # never commits while we look
         before = set(api.store)
         report, deps = self.run_gate(owned=False, api=api)
-        self.assertTrue(report["teardown"]["ok"], report["teardown"])
+        self.assertFailed(report, "teardown was not clean")
+        self.assertFalse(report["teardown"]["ok"], report["teardown"])
+        self.assertFalse(report["counts_for_gate"])
+        self.assertEqual(report["teardown"]["unresolved_creates"],
+                         [{"resource": "storageclasses", "name": "ksm-t0k3n-sc", "namespace": None}])
         rec = [s for s in report["teardown"]["steps"] if s["name"].startswith("reconcile storageclasses/")][0]
-        self.assertEqual(rec["outcome"], "not_created")
+        self.assertEqual((rec["ok"], rec["outcome"], rec["last_outcome"]), (False, "unresolved", "absent_unproven"))
         self.assertGreater(rec["checks"], 10)
         self.assertGreaterEqual(deps.now, mod.CREATE_SETTLE_S)
         api._late.clear()
@@ -2196,7 +2213,12 @@ class GateRuns(TmpCase):
                 self.assertEqual(report["verdict"], "prep-pass", report["errors"])
                 pinned = pathlib.Path(report["target"]["ksm_kubeconfig"])
                 self.assertEqual(pinned, deps.workdirs[0] / mod.PINNED_KUBECONFIG_NAME)
-                self.assertEqual(deps.ksm_kubeconfigs, [("watch", pinned), ("relist", pinned)])
+                self.assertEqual([lbl for lbl, _ in deps.ksm_kubeconfigs], ["watch", "relist"])
+                (_, kw), (_, kr) = deps.ksm_kubeconfigs
+                self.assertIs(kw, kr)  # one pinned open file for both instances
+                self.assertIsInstance(kw, mod.PinnedFile)
+                self.assertEqual(kw.path, pinned)
+                self.assertEqual(kw.fd, -1, "pinned kubeconfig FD must be closed by teardown")
                 self.assertEqual(report["target"]["server"], deps.api.kubeconfig_info.server)
 
     # -- Astra R2 P1-5: in-process SIGTERM during teardown ---------------------------------
@@ -2385,6 +2407,219 @@ class OptimizationLevels(unittest.TestCase):
                             check=False)
         self.assertEqual(cp.returncode, 0, cp.stderr.decode())
         self.assertIn(b"--kubeconfig", cp.stdout)
+
+
+# ---------------------------------------------------------------------------
+# Astra R3 P1-1..P1-8 regressions
+# ---------------------------------------------------------------------------
+
+
+class AstraR3(TmpCase):
+    # -- P1-1: never descend into a same-device bind mount ------------------------------
+
+    def test_r3_p1_1_bind_mount_sharing_st_dev_is_never_descended(self) -> None:
+        self.assertTrue(_k_r3_p1_1_bind_mount_not_descended(mod))
+
+    def test_r3_p1_1_mount_id_is_read_from_the_opened_fd_and_fails_closed(self) -> None:
+        fd = os.open(self.tmp, os.O_RDONLY | os.O_DIRECTORY)
+        (self.tmp / "sub").mkdir()
+        sub = os.open(self.tmp / "sub", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            self.assertIsInstance(mod._fd_mount_id(fd), int)
+            self.assertEqual(mod._fd_mount_id(fd), mod._fd_mount_id(sub))
+        finally:
+            os.close(sub)
+            os.close(fd)
+        self.assertTrue(_k_r3_p1_1_mount_id_fail_closed(mod))
+        self.assertTrue(_k_r3_p1_1_fdinfo_without_mnt_id(mod))
+
+    # -- P1-2: rmdir success is proven on the still-open pinned FD ---------------------
+
+    def test_r3_p1_2_empty_replacement_swapped_in_before_final_rmdir(self) -> None:
+        self.assertTrue(_k_r3_p1_2_final_rmdir_swap(mod))
+
+    def test_r3_p1_2_empty_replacement_swapped_in_before_child_rmdir(self) -> None:
+        self.assertTrue(_k_r3_p1_2_child_rmdir_swap(mod))
+
+    # -- P1-3: TLS credentials and the KSM kubeconfig stay bound to pinned FDs ---------
+
+    def test_r3_p1_3_tls_credentials_are_written_only_via_the_pinned_dir_fd(self) -> None:
+        self.assertTrue(_k_r3_p1_3_tls_via_pinned_fd(mod))
+        pin = mod.make_workdir(str(self.tmp))
+        self.addCleanup(mod.close_workdir_pin, pin)
+        victim = self.tmp / "victim"
+        victim.write_bytes(b"safe")
+        (pin.path / "tls-client.crt").symlink_to(victim)
+        info = mod.KubeconfigInfo("https://127.0.0.1:1", "127.0.0.1", 1, None, b"CERT", b"KEY", None, True)
+        with mock.patch("ssl.SSLContext.load_cert_chain") as load:
+            with self.assertRaises(OSError):
+                mod.build_ssl_context(info, pin)
+        load.assert_not_called()
+        self.assertEqual(victim.read_bytes(), b"safe")
+
+    def test_r3_p1_3_csr_seed_key_is_never_written_by_pathname(self) -> None:
+        self.assertTrue(_k_r3_p1_3_csr_key_not_written(mod))
+
+    def test_r3_p1_3_ksm_reads_the_pinned_fd_even_after_the_entry_is_replaced(self) -> None:
+        self.assertTrue(_k_r3_p1_3_ksm_reads_pinned_fd(mod))
+
+    def test_r3_p1_3_launch_refuses_a_pinned_fd_that_changed_identity(self) -> None:
+        self.assertTrue(_k_r3_p1_3_launch_verifies_identity(mod))
+        self.assertTrue(_k_r3_p1_3_reopen_identity(mod))
+        with self.assertRaises(mod.GateError):
+            mod.start_ksm_process(self.tmp / "ksm", self.tmp / "kc", self.tmp, "watch", 1)  # type: ignore[arg-type]
+
+    # -- P1-4: ECHILD during shutdown aborts every further killpg ----------------------
+
+    def test_r3_p1_4_leader_reaped_after_sigterm_stops_all_group_signals(self) -> None:
+        self.assertTrue(_k_r3_p1_4_lost_after_sigterm(mod))
+
+    def test_r3_p1_4_leader_reaped_after_sigkill_stops_all_group_signals(self) -> None:
+        self.assertTrue(_k_r3_p1_4_lost_after_sigkill(mod))
+
+    def test_r3_p1_4_wait_reports_three_states(self) -> None:
+        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.assertEqual(mod._wait_leader_exit(live, 0.05), mod.LEADER_RUNNING)
+        finally:
+            live.kill()
+            live.wait(timeout=5)
+        self.assertEqual(mod._wait_leader_exit(live, 0.05), mod.LEADER_LOST)  # reaped by Popen.wait
+        zombie = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertEqual(mod._wait_leader_exit(zombie, 10), mod.LEADER_EXITED_UNREAPED)
+        os.waitpid(zombie.pid, 0)  # reaped behind Popen's back -> ECHILD
+        self.assertEqual(mod._wait_leader_exit(zombie, 0.05), mod.LEADER_LOST)
+        zombie.wait(timeout=5)
+
+    # -- P1-5: ambiguous creates are never certified clean without seeing the object ---
+
+    def test_r3_p1_5a_own_label_without_uid_stays_unresolved(self) -> None:
+        self.assertTrue(_k_r3_p1_5a_own_label_without_uid(mod))
+
+        class NoUidApi(FakeApi):
+            def request(self, method: str, path: str, body: Any = None, content_type: str = "application/json",
+                        timeout: float = 15.0) -> tuple[int, Any]:
+                status, data = super().request(method, path, body, content_type=content_type, timeout=timeout)
+                if method == "GET" and path.endswith("/storageclasses/ksm-t0k3n-sc") and isinstance(data, dict):
+                    (data.get("metadata") or {}).pop("uid", None)
+                return status, data
+
+        gate = GateRuns(methodName="test_owned_server_happy_path")
+        gate.tmp = self.tmp
+        report, _ = gate.run_gate(owned=False, api=NoUidApi(lost_create_response="storageclasses"))
+        self.assertEqual(report["verdict"], "fail")
+        self.assertFalse(report["teardown"]["ok"])
+        self.assertEqual(report["teardown"]["unresolved_creates"],
+                         [{"resource": "storageclasses", "name": "ksm-t0k3n-sc", "namespace": None}])
+        rec = [s for s in report["teardown"]["steps"] if s["name"].startswith("reconcile storageclasses/")][0]
+        self.assertEqual(rec["last_outcome"], "owned_without_uid")
+
+    def test_r3_p1_5b_absence_after_the_window_fails_teardown(self) -> None:
+        self.assertTrue(_k_r3_p1_5b_absence_never_certified(mod))
+
+    # -- P1-6: signals stay deferred through verdict + publication ---------------------
+
+    def test_r3_p1_6_teardown_signal_overrides_fail_and_refused_verdicts(self) -> None:
+        self.assertTrue(_k_r3_p1_6_signal_overrides_verdict(mod))
+        with _noop_sigterm():
+            base = self.tmp / "wb"
+            base.mkdir()
+
+            class D(FakeDeps):
+                def remove_workdir(self, pin: Any) -> dict[str, Any]:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return super().remove_workdir(pin)
+
+            rc, rep = _run_main(mod, self.tmp, D(FakeApi(version=UPSTREAM_VERSION), str(base)))
+        self.assertEqual((rc, rep["verdict"], rep["exit_code"], rep["signal"]), (143, "error", 143, "SIGTERM"))
+        self.assertTrue(rep["interrupted"])
+        self.assertFalse(rep["counts_for_gate"])
+
+    def test_r3_p1_6_signal_during_report_publication_is_published(self) -> None:
+        self.assertTrue(_k_r3_p1_6_signal_during_publication(mod))
+
+    def test_r3_p1_6_signal_after_commit_is_absorbed_consistently(self) -> None:
+        self.assertTrue(_k_r3_p1_6_late_signal_absorbed(mod))
+        self.assertTrue(_k_r3_p1_6_absorb_mode(mod))
+
+    # -- P1-7: directory fsync after os.replace ----------------------------------------
+
+    def test_r3_p1_7_report_directory_is_fsynced_after_replace(self) -> None:
+        out = self.tmp / "rep.json"
+        real_fsync, real_replace = os.fsync, os.replace
+        events: list[str] = []
+
+        def fsync(fd: int) -> None:
+            events.append("dir-fsync" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file-fsync")
+            real_fsync(fd)
+
+        def replace(*a: Any, **kw: Any) -> None:
+            events.append("replace")
+            real_replace(*a, **kw)
+
+        with mock.patch.object(os, "fsync", fsync), mock.patch.object(os, "replace", replace):
+            mod.write_report({"verdict": "prep-pass", "errors": []}, str(out))
+        self.assertEqual(events, ["file-fsync", "replace", "dir-fsync"])
+        self.assertTrue(_k_r3_p1_7_dir_fsync_propagates(mod))
+        self.assertTrue(_k_r3_p1_7_no_pass_left_on_disk(mod))
+
+    # -- P1-8: strict kubeconfig structure ---------------------------------------------
+
+    def test_r3_p1_8_flow_mappings_and_yaml_tricks_are_refused(self) -> None:
+        self.assertTrue(_k_r3_p1_8_flow_mapping(mod))
+        self.assertTrue(_k_r3_p1_8_duplicate_keys(mod))
+        self.assertTrue(_k_r3_p1_8_nested_keys_checked(mod))
+        self.assertTrue(_k_r3_p1_8_allowlist(mod))
+        self.assertTrue(_k_r3_p1_8_tagged_key(mod))
+        srv = "    server: https://127.0.0.1:6443\n"
+        for bad in (
+            srv + "    token: &t abc\n",
+            srv + "    token: *t\n",
+            srv + "    token: !!str abc\n",
+            srv + "    token: |\n      abc\n",
+            srv + "    token: >\n      abc\n",
+            "---\n" + srv,
+            srv + "---\n    token: b\n",
+            srv + "\ttoken: abc\n",
+            srv + "    token:\tabc\n",
+            srv + "    <<: {token: x}\n",
+            srv + "    token: [a, b]\n",
+            srv + "    token: a: b\n",
+            srv + "    token: 'abc\n",
+            srv + '    token: "a\\x41"\n',
+            srv + "    token: 'a' junk\n",
+            srv + "  token: abc\n",
+            srv + "      token: abc\n",
+            srv + "    users:\n    - - nested\n",
+            srv + "    users:\n    -\n      user: {}\n",
+            srv + "    just a scalar line\n",
+            _KC_OK.replace("    server:", "    proxy-url: http://p\n    server:"),
+            _KC_OK.replace("  context:\n", "  context:\n    as-uid: \"0\"\n"),
+            _KC_OK.replace("    client-key-data: S0VZ\n", "    client-key-data: S0VZ\n    exec:\n      command: x\n"),
+            _KC_OK + "users:\n- name: other\n",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(mod.GateError):
+                    mod.parse_kubeconfig_text(bad, self.tmp)
+
+    def test_r3_p1_8_real_world_block_kubeconfigs_still_parse(self) -> None:
+        info = mod.parse_kubeconfig_text(_KC_OK, self.tmp)
+        self.assertEqual((info.server, info.ca_pem, info.client_cert_pem, info.client_key_pem),
+                         ("https://127.0.0.1:6443", b"CA", b"CERT", b"KEY"))
+        k3s_style = (
+            "# k3s-style, CRLF line endings, comments and empty flow preferences\r\n"
+            "apiVersion: v1\r\nclusters:\r\n- cluster:\r\n    certificate-authority-data: Q0E=\r\n"
+            "    server: 'https://[::1]:6443'   # loopback\r\n  name: default\r\ncontexts:\r\n- context:\r\n"
+            "    cluster: default\r\n    user: default\r\n  name: default\r\ncurrent-context: default\r\n"
+            "kind: Config\r\npreferences: {}\r\nusers:\r\n- name: default\r\n  user:\r\n"
+            '    token: "abc.def"\r\n'
+        )
+        info2 = mod.parse_kubeconfig_text(k3s_style, self.tmp)
+        self.assertEqual((info2.host, info2.port, info2.token, info2.ca_pem), ("::1", 6443, "abc.def", b"CA"))
+        doc = mod.parse_kubeconfig_yaml("a:\n  b:\n  - x\n  - 'y''z'\n  c: \"q\\\"r\"\nd: []\n")
+        self.assertEqual(doc, {"a": {"b": ["x", "y'z"], "c": 'q"r'}, "d": []})
 
 
 # ---------------------------------------------------------------------------
@@ -2720,8 +2955,8 @@ def _k_p1_11_on_spawn(m: types.ModuleType) -> bool:
         fake_ksm = p / "ksm"
         fake_ksm.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(1)\n", encoding="utf-8")
         os.chmod(fake_ksm, 0o755)
-        kc = p / "kc"
-        kc.write_text("server: https://127.0.0.1:1\n", encoding="utf-8")
+        pin = m.make_workdir(d)
+        kc = m.materialize_pinned_kubeconfig(PLAIN_INFO, pin)
         seen: list[Any] = []
         try:
             try:
@@ -2732,6 +2967,8 @@ def _k_p1_11_on_spawn(m: types.ModuleType) -> bool:
         finally:
             for k in seen:
                 k.stop()
+            kc.close()
+            m.close_workdir_pin(pin)
 
 
 def _k_p1_12_already_crashed(m: types.ModuleType) -> bool:
@@ -2906,7 +3143,7 @@ def _k_r2_p1_4_exited_path(m: types.ModuleType) -> bool:
     proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        if not m._wait_leader_exit(proc, 10):
+        if m._wait_leader_exit(proc, 10) != m.LEADER_EXITED_UNREAPED:
             return False
         calls = _spy_killpg_during(lambda: m.stop_process_group(proc), proc)
         return bool(calls) and all(rc is None for rc, _ in calls) and proc.returncode == 0
@@ -2930,7 +3167,7 @@ def _k_r2_p1_4_alive_does_not_reap(m: types.ModuleType) -> bool:
     proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        if not m._wait_leader_exit(proc, 10):
+        if m._wait_leader_exit(proc, 10) != m.LEADER_EXITED_UNREAPED:
             return False
         with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
             ksm = m.KsmProcess("probe", proc, 1, 2, pathlib.Path(d) / "x.log")
@@ -2978,7 +3215,9 @@ def _k_r2_p1_6_pinned_for_both(m: types.ModuleType) -> bool:
         return (
             rep["verdict"] == "prep-pass"
             and pinned.name == m.PINNED_KUBECONFIG_NAME
-            and deps.ksm_kubeconfigs == [("watch", pinned), ("relist", pinned)]
+            and [(lbl, getattr(k, "path", None)) for lbl, k in deps.ksm_kubeconfigs]
+            == [("watch", pinned), ("relist", pinned)]
+            and all(isinstance(k, m.PinnedFile) for _, k in deps.ksm_kubeconfigs)
         )
 
 
@@ -2992,6 +3231,507 @@ def _k_r2_p1_6_proxy_url_refused(m: types.ModuleType) -> bool:
 
 def _k_r2_p1_6_env_proxy_stripped(m: types.ModuleType) -> bool:
     return m.build_ksm_env({"PATH": "/bin", "HTTPS_PROXY": "http://p", "no_proxy": "x"}) == {"PATH": "/bin"}
+
+
+# Astra R3 P1-1..P1-8 killers
+
+
+def _k_r3_p1_1_bind_mount_not_descended(m: types.ModuleType) -> bool:
+    """A same-device bind mount (same st_dev, different mount ID) under the work dir is never descended."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        pin = m.make_workdir(d)
+        try:
+            (pin.path / "bind").mkdir()
+            (pin.path / "bind" / "precious").write_text("host data")
+            bind_ino = os.stat(pin.path / "bind").st_ino
+            real = m._fd_mount_id
+
+            def fake(fd: int) -> int:
+                return real(fd) + (1 if os.fstat(fd).st_ino == bind_ino else 0)
+
+            with mock.patch.object(m, "_fd_mount_id", fake):
+                res = m.remove_workdir(pin)
+            return (not res["ok"] and not res["removed"] and "mount" in res.get("error", "")
+                    and (pin.path / "bind" / "precious").exists())
+        finally:
+            m.close_workdir_pin(pin)
+
+
+def _k_r3_p1_1_mount_id_fail_closed(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        pin = m.make_workdir(d)
+        try:
+            (pin.path / "f").write_text("x")
+            with mock.patch.object(m, "FDINFO_DIR", str(pathlib.Path(d) / "no-fdinfo")):
+                res = m.remove_workdir(pin)
+            return not res["removed"] and not res["ok"] and (pin.path / "f").exists()
+        finally:
+            m.close_workdir_pin(pin)
+
+
+def _k_r3_p1_1_fdinfo_without_mnt_id(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            info = pathlib.Path(d) / str(fd)
+            info.write_bytes(b"pos:\t0\nflags:\t02300000\n")
+            with mock.patch.object(m, "FDINFO_DIR", d):
+                try:
+                    m._fd_mount_id(fd)
+                    return False
+                except OSError:
+                    pass
+                info.write_bytes(b"pos:\t0\nmnt_id:\t42\n")
+                return m._fd_mount_id(fd) == 42
+        finally:
+            os.close(fd)
+
+
+def _k_r3_p1_2_final_rmdir_swap(m: types.ModuleType) -> bool:
+    """An empty dir swapped in between the identity check and rmdir: the pinned dir is still linked."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        pin = m.make_workdir(d)
+        moved = pin.path.with_name(pin.path.name + "-orig")
+        real_rmdir = os.rmdir
+
+        def swap_then_rmdir(name: Any, *a: Any, **kw: Any) -> None:
+            if name == pin.path.name and not moved.exists():
+                os.rename(pin.path, moved)
+                os.mkdir(pin.path)
+            real_rmdir(name, *a, **kw)
+
+        try:
+            with mock.patch.object(os, "rmdir", swap_then_rmdir):
+                res = m.remove_workdir(pin)
+        finally:
+            m.close_workdir_pin(pin)
+        return not res["removed"] and not res["ok"] and moved.is_dir() and "still linked" in res.get("error", "")
+
+
+def _k_r3_p1_2_child_rmdir_swap(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        pin = m.make_workdir(d)
+        (pin.path / "sub").mkdir()
+        (pin.path / "sub" / "f").write_text("x")
+        moved = pathlib.Path(d) / "sub-orig"
+        real_rmdir = os.rmdir
+
+        def swap_then_rmdir(name: Any, *a: Any, **kw: Any) -> None:
+            if name == "sub" and not moved.exists():
+                os.rename(pin.path / "sub", moved)
+                os.mkdir(pin.path / "sub")
+            real_rmdir(name, *a, **kw)
+
+        try:
+            with mock.patch.object(os, "rmdir", swap_then_rmdir):
+                res = m.remove_workdir(pin)
+        finally:
+            m.close_workdir_pin(pin)
+        return not res["removed"] and not res["ok"] and moved.is_dir() and "swapped" in res.get("error", "")
+
+
+def _k_r3_p1_3_tls_via_pinned_fd(m: types.ModuleType) -> bool:
+    """Work dir pathname re-pointed at an impostor: TLS creds still land (only) in the pinned dir."""
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        pin = m.make_workdir(d)
+        moved = pin.path.with_name(pin.path.name + "-pinned")
+        os.rename(pin.path, moved)
+        pin.path.mkdir()
+        seen: dict[str, Any] = {}
+
+        def capture(certfile: Any = None, keyfile: Any = None, password: Any = None) -> None:
+            seen["paths"] = (str(certfile), str(keyfile))
+            seen["data"] = (pathlib.Path(certfile).read_bytes(), pathlib.Path(keyfile).read_bytes())
+            seen["impostor"] = sorted(os.listdir(pin.path))
+            seen["pinned"] = sorted(os.listdir(moved))
+
+        info = m.KubeconfigInfo("https://127.0.0.1:1", "127.0.0.1", 1, None, b"CERT PEM", b"KEY PEM", None, True)
+        try:
+            with mock.patch("ssl.SSLContext.load_cert_chain", side_effect=capture):
+                m.build_ssl_context(info, pin)
+            try:
+                m.build_ssl_context(info, pin.path)
+                return False
+            except m.GateError:
+                pass
+        finally:
+            m.close_workdir_pin(pin)
+        return (
+            all(p.startswith("/proc/self/fd/") for p in seen.get("paths", ("",)))
+            and seen.get("data") == (b"CERT PEM", b"KEY PEM")
+            and seen.get("impostor") == []
+            and seen.get("pinned") == ["tls-client.crt", "tls-client.key"]
+            and os.listdir(moved) == []
+        )
+
+
+def _k_r3_p1_3_csr_key_not_written(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        seen: list[list[str]] = []
+
+        def run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+            seen.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, FAKE_CSR.encode(), b"")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/openssl"), mock.patch("subprocess.run", run):
+            pem = m.RealDeps().make_csr_pem(pathlib.Path(d), "ksm-x-csr")
+        argv = seen[0] if seen else []
+        keyout = argv[argv.index("-keyout") + 1] if "-keyout" in argv else None
+        return pem == FAKE_CSR and keyout == os.devnull and os.listdir(d) == []
+
+
+def _fake_ksm_reader(tmp: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """A fake KSM that records `--kubeconfig=<path>` and what it read there, then exits."""
+    marker = tmp / "ksm-read"
+    fake = tmp / "fake-ksm"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "kc = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--kubeconfig=')][0]\n"
+        "try:\n"
+        "    data = open(kc, 'rb').read()\n"
+        "except OSError as e:\n"
+        "    data = ('ERR ' + str(e)).encode()\n"
+        f"open({str(marker)!r}, 'wb').write(kc.encode() + b'\\n' + data)\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake, 0o755)
+    return fake, marker
+
+
+def _k_r3_p1_3_ksm_reads_pinned_fd(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        tmp = pathlib.Path(d)
+        pin = m.make_workdir(d)
+        pf = m.materialize_pinned_kubeconfig(PLAIN_INFO, pin)
+        want = os.pread(pf.fd, 1 << 20, 0)
+        # The directory entry is replaced after pinning: KSM must still read the pinned inode.
+        os.unlink(pf.path)
+        pf.path.write_text("server: https://203.0.113.9:6443\n", encoding="utf-8")
+        fake, marker = _fake_ksm_reader(tmp)
+        seen: list[Any] = []
+        try:
+            try:
+                m.start_ksm_process(fake, pf, tmp, "watch", 10, on_spawn=seen.append)
+            except m.VerificationError:
+                pass
+        finally:
+            for k in seen:
+                k.stop()
+            pf.close()
+            m.close_workdir_pin(pin)
+        path, _, data = (marker.read_bytes() if marker.exists() else b"").partition(b"\n")
+        return len(seen) == 1 and path.startswith(b"/proc/self/fd/") and bool(want) and data == want
+
+
+def _k_r3_p1_3_launch_verifies_identity(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        tmp = pathlib.Path(d)
+        pin = m.make_workdir(d)
+        pf = m.materialize_pinned_kubeconfig(PLAIN_INFO, pin)
+        other = os.open(tmp / "other", os.O_RDWR | os.O_CREAT, 0o400)
+        os.dup2(other, pf.fd)  # the FD number now refers to a different file
+        os.close(other)
+        fake, marker = _fake_ksm_reader(tmp)
+        seen: list[Any] = []
+        try:
+            try:
+                m.start_ksm_process(fake, pf, tmp, "watch", 10, on_spawn=seen.append)
+            except m.GateError as exc:
+                return not seen and not marker.exists() and not isinstance(exc, m.VerificationError)
+            return False
+        finally:
+            for k in seen:
+                k.stop()
+            pf.close()
+            m.close_workdir_pin(pin)
+
+
+def _k_r3_p1_3_reopen_identity(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        pin = m.make_workdir(d)
+        try:
+            m.write_pinned_file(pin, "kc", b"x")
+            try:
+                m.open_pinned_file(pin, "kc", (0, 0)).close()
+                return False
+            except m.GateError:
+                pass
+            pf = m.open_pinned_file(pin, "kc")
+            ok = pf.fd >= 0
+            pf.close()
+            return ok
+        finally:
+            m.close_workdir_pin(pin)
+
+
+def _reap_behind_back_on(proc: subprocess.Popen[Any], at_sig: int, sigs: list[int]) -> Callable[[int, int], None]:
+    real_killpg = os.killpg
+    done = {"reaped": False}
+
+    def spy(pgid: int, sig: int) -> None:
+        sigs.append(int(sig))
+        real_killpg(pgid, sig)
+        if int(sig) == int(at_sig) and not done["reaped"]:
+            done["reaped"] = True
+            os.waitpid(proc.pid, 0)  # reaped behind Popen's back: PID / PGID now reusable
+
+    return spy
+
+
+def _k_r3_p1_4_lost_after_sigterm(m: types.ModuleType) -> bool:
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sigs: list[int] = []
+    try:
+        with mock.patch.object(os, "killpg", side_effect=_reap_behind_back_on(proc, signal.SIGTERM, sigs)):
+            res = m.stop_process_group(proc, grace_s=5)
+        return (sigs == [int(signal.SIGTERM)] and res.get("lost_child") is True and res.get("ok") is False
+                and res.get("stopped") is False)
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(proc.pid, signal.SIGKILL) if proc.poll() is None else None
+        proc.wait(timeout=5)
+
+
+def _k_r3_p1_4_lost_after_sigkill(m: types.ModuleType) -> bool:
+    proc = subprocess.Popen(
+        [sys.executable, "-c",
+         "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"],
+        start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    sigs: list[int] = []
+    try:
+        if proc.stdout is not None:
+            proc.stdout.readline()
+        with mock.patch.object(os, "killpg", side_effect=_reap_behind_back_on(proc, signal.SIGKILL, sigs)):
+            res = m.stop_process_group(proc, grace_s=0.3)
+        return (sigs == [int(signal.SIGTERM), int(signal.SIGKILL)] and res.get("lost_child") is True
+                and res.get("ok") is False)
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(proc.pid, signal.SIGKILL) if proc.poll() is None else None
+        proc.wait(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+
+class _StubApi:
+    def __init__(self, status: int, data: Any) -> None:
+        self.status, self.data = status, data
+
+    def request(self, method: str, path: str, body: Any = None, **_kw: Any) -> tuple[int, Any]:
+        return self.status, copy.deepcopy(self.data)
+
+
+def _k_r3_p1_5a_own_label_without_uid(m: types.ModuleType) -> bool:
+    label = (m.RUN_LABEL_KEY, "ksm-t0k3n")
+    for meta in ({"labels": {label[0]: label[1]}}, {"labels": {label[0]: label[1]}, "uid": ""},
+                 {"labels": {label[0]: label[1]}, "uid": 7}):
+        state = m.RunState()
+        intent = m.CreateIntent("storageclasses", "ksm-t0k3n-sc", None, label)
+        state.pending_creates.append(intent)
+        res = m._reconcile_intent(_StubApi(200, {"metadata": meta}), state, intent)
+        if res.get("ok") or intent not in state.pending_creates or state.created:
+            return False
+    state = m.RunState()
+    intent = m.CreateIntent("storageclasses", "ksm-t0k3n-sc", None, label)
+    state.pending_creates.append(intent)
+    res = m._reconcile_intent(_StubApi(200, {"metadata": {"uid": "u", "labels": {}}}), state, intent)
+    return res.get("outcome") == "foreign_object_left_alone" and intent not in state.pending_creates
+
+
+def _k_r3_p1_5b_absence_never_certified(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        api = FakeApi(late_commit={"storageclasses": 10**9})
+        rep = m.run_gate(fast_cfg(owned=False), FakeDeps(api, d, harness=m))
+        return (
+            rep["verdict"] == "fail"
+            and not rep["teardown"]["ok"]
+            and rep["counts_for_gate"] is False
+            and rep["teardown"].get("unresolved_creates")
+            == [{"resource": "storageclasses", "name": "ksm-t0k3n-sc", "namespace": None}]
+        )
+
+
+@contextlib.contextmanager
+def _noop_sigterm() -> Any:
+    """Never let a broken mutant's SIGTERM kill the test runner."""
+    prev = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, lambda *_a: None)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev)
+
+
+def _run_main(m: types.ModuleType, d: Any, deps: Any) -> tuple[int, dict[str, Any] | None]:
+    out = pathlib.Path(d) / "rep.json"
+    rc = m.main(["--kubeconfig", "/nonexistent/kc", "--report-out", str(out), "--startup-timeout", "5",
+                 "--sync-timeout", "5", "--converge-timeout", "5"], deps)
+    return rc, (json.loads(out.read_text(encoding="utf-8")) if out.exists() else None)
+
+
+def _k_r3_p1_6_signal_overrides_verdict(m: types.ModuleType) -> bool:
+    with _noop_sigterm(), tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        base = pathlib.Path(d) / "wb"
+        base.mkdir()
+
+        class D(FakeDeps):
+            def remove_workdir(self, pin: Any) -> dict[str, Any]:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return super().remove_workdir(pin)
+
+        rc, rep = _run_main(m, d, D(FakeApi(), str(base), harness=m,
+                                    ksm_opts={"watch": {"list_errors": {"*v1.Pod": 1}}}))
+        return (
+            rep is not None
+            and rc == 128 + signal.SIGTERM
+            and rep["verdict"] == "error"
+            and rep.get("interrupted") is True
+            and rep.get("exit_code") == rc
+            and rep.get("signal") == "SIGTERM"
+            and rep["counts_for_gate"] is False
+            and m.report_exit_code(rep) == rc
+        )
+
+
+def _k_r3_p1_6_signal_during_publication(m: types.ModuleType) -> bool:
+    """SIGTERM while the report temp file is being written -> the PUBLISHED report carries it."""
+    with _noop_sigterm(), tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        real_fsync = os.fsync
+        fired: list[int] = []
+
+        def fsync(fd: int) -> None:
+            if not fired and ".rep.json." in os.readlink(f"/proc/self/fd/{fd}"):
+                fired.append(fd)
+                os.kill(os.getpid(), signal.SIGTERM)
+            real_fsync(fd)
+
+        with mock.patch.object(os, "fsync", fsync):
+            rc, rep = _run_main(m, d, FakeDeps(FakeApi(), d, harness=m))
+        return (
+            bool(fired)
+            and rep is not None
+            and rc == 128 + signal.SIGTERM
+            and rep.get("interrupted") is True
+            and rep["verdict"] == "error"
+            and rep["interrupted_signals"][-1]["during"] == "report publication"
+            and m.report_exit_code(rep) == rc
+        )
+
+
+def _k_r3_p1_6_late_signal_absorbed(m: types.ModuleType) -> bool:
+    """SIGTERM right after the atomic commit: absorbed, the exit code matches the published report."""
+    with _noop_sigterm(), tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        real_replace = os.replace
+        fired: list[str] = []
+
+        def replace(src: Any, dst: Any, *a: Any, **kw: Any) -> None:
+            real_replace(src, dst, *a, **kw)
+            if str(dst) == "rep.json" and not fired:
+                fired.append(str(dst))
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        with mock.patch.object(os, "replace", replace):
+            rc, rep = _run_main(m, d, FakeDeps(FakeApi(), d, harness=m))
+        return (bool(fired) and rep is not None and rep["verdict"] == "prep-pass" and not rep.get("interrupted")
+                and rc == m.report_exit_code(rep) == 0)
+
+
+def _k_r3_p1_6_absorb_mode(m: types.ModuleType) -> bool:
+    prev_t, prev_i = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+    try:
+        with m._install_signal_handlers(absorb_late=True):
+            pass
+        return signal.getsignal(signal.SIGTERM) == signal.SIG_IGN and signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, prev_t)
+        signal.signal(signal.SIGINT, prev_i)
+
+
+@contextlib.contextmanager
+def _dir_fsync_fails() -> Any:
+    real = os.fsync
+
+    def fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "injected directory writeback error")
+        real(fd)
+
+    with mock.patch.object(os, "fsync", fsync):
+        yield
+
+
+def _k_r3_p1_7_dir_fsync_propagates(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        with _dir_fsync_fails():
+            try:
+                m.write_report({"verdict": "prep-pass", "errors": []}, str(pathlib.Path(d) / "rep.json"))
+                return False
+            except (m.GateError, OSError):
+                return True
+
+
+def _k_r3_p1_7_no_pass_left_on_disk(m: types.ModuleType) -> bool:
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        with _dir_fsync_fails():
+            rc, rep = _run_main(m, d, FakeDeps(FakeApi(), d, harness=m))
+        return rc == m.EXIT_ERROR and (
+            rep is None or (rep["verdict"] == "error" and rep["counts_for_gate"] is False
+                            and rep.get("exit_code") == m.EXIT_ERROR and bool(rep.get("report_publication_error")))
+        )
+
+
+_KC_OK = (
+    "apiVersion: v1\nkind: Config\ncurrent-context: \"rk\"\nclusters:\n- name: \"rk\"\n  cluster:\n"
+    "    server: \"https://127.0.0.1:6443\"\n    certificate-authority-data: Q0E=\ncontexts:\n- name: \"rk\"\n"
+    "  context:\n    cluster: \"rk\"\n    user: \"admin\"\nusers:\n- name: \"admin\"\n  user:\n"
+    "    client-certificate-data: Q0VSVA==\n    client-key-data: S0VZ\npreferences: {}\n"
+)
+
+
+def _kc_refused(m: types.ModuleType, text: str) -> bool:
+    try:
+        m.parse_kubeconfig_text(text, pathlib.Path("."))
+    except m.GateError:
+        return True
+    return False
+
+
+def _kc_ok(m: types.ModuleType) -> bool:
+    info = m.parse_kubeconfig_text(_KC_OK, pathlib.Path("."))
+    return (info.server, info.ca_pem, info.client_cert_pem, info.client_key_pem) == (
+        "https://127.0.0.1:6443", b"CA", b"CERT", b"KEY")
+
+
+def _k_r3_p1_8_flow_mapping(m: types.ModuleType) -> bool:
+    block_user = "  user:\n    client-certificate-data: Q0VSVA==\n    client-key-data: S0VZ\n"
+    flows = (
+        '  user: {"as":"admin","client-certificate-data":"Q0VSVA==","client-key-data":"S0VZ"}\n',
+        "  user: {as: admin, client-certificate-data: Q0VSVA==, client-key-data: S0VZ}\n",
+    )
+    return _kc_ok(m) and block_user in _KC_OK and all(_kc_refused(m, _KC_OK.replace(block_user, f)) for f in flows)
+
+
+def _k_r3_p1_8_duplicate_keys(m: types.ModuleType) -> bool:
+    return _kc_ok(m) and _kc_refused(m, "    server: https://127.0.0.1:1\n    token: a\n    token: a\n")
+
+
+def _k_r3_p1_8_nested_keys_checked(m: types.ModuleType) -> bool:
+    nested = _KC_OK.replace("    client-key-data: S0VZ\n", "    client-key-data: S0VZ\n    as: system:admin\n")
+    return _kc_ok(m) and nested != _KC_OK and _kc_refused(m, nested)
+
+
+def _k_r3_p1_8_allowlist(m: types.ModuleType) -> bool:
+    odd = _KC_OK.replace("    client-key-data: S0VZ\n", "    client-key-data: S0VZ\n    act-as: admin\n")
+    return _kc_ok(m) and odd != _KC_OK and _kc_refused(m, odd)
+
+
+def _k_r3_p1_8_tagged_key(m: types.ModuleType) -> bool:
+    return _kc_ok(m) and all(
+        _kc_refused(m, "    server: https://127.0.0.1:1\n    " + k + ": admin\n") for k in ("!!str as", "&a as")
+    )
 
 
 MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleType], bool]], ...] = (
@@ -3120,10 +3860,7 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
        '                return cached, {**info, "source": "cache", "path": str(cached), "cache_path": str(cached)}'),),
      _k_p1_13_run_owned_copy),
     ("P1-14: write_report accepts symlink destination",
-     (
-         ("        st = os.lstat(dest)", "        st = None"),
-         ("            st2 = os.lstat(dest)", "            st2 = None"),
-     ),
+     (("        st = os.lstat(name, dir_fd=dfd)", "        raise FileNotFoundError(name)"),),
      _k_p1_14_report_refuses_symlink),
     ("P1-15a: pinned workdir dev/ino check disabled",
      (("    if (st.st_dev, st.st_ino) != (target.dev, target.ino):", "    if False:"),),
@@ -3140,8 +3877,9 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
      (("    return namespaced + namespaces + cluster", "    return cluster + namespaced + namespaces"),),
      _k_r2_p1_1_claim_before_volume),
     ("R2 P1-2a: first 404 after an ambiguous POST drops the create intent",
-     (("    if status == 404 and now is not None and settle_s is not None and now >= intent.issued_at + settle_s:",
-       "    if status == 404:"),),
+     (("    if status == 404:\n        return {\"ok\": False, \"status\": 404, \"outcome\": \"absent_unproven\",",
+       "    if status == 404:\n        state.pending_creates.remove(intent)\n"
+       "        return {\"ok\": True, \"status\": 404, \"outcome\": \"foreign_object_left_alone\","),),
      _k_r2_p1_2_late_commit),
     ("R2 P1-2b: teardown checks an ambiguous create only once",
      (("        if now >= deadline:\n            return {\n                \"ok\": False,\n                \"outcome\": \"unresolved\",",
@@ -3152,7 +3890,7 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
        "            return {\n                \"ok\": True,\n                \"outcome\": \"unresolved\","),),
      _k_r2_p1_2_unresolved),
     ("R2 P1-3a: path-based shutil.rmtree re-resolves the work dir name",
-     (("            _rmtree_contents_fd(wfd, target.dev)",
+     (("            _rmtree_contents_fd(wfd, target.dev, wmnt)",
        "            shutil.rmtree(path)\n            return {\"removed\": True, \"ok\": True}"),),
      _replacement_race),
     ("R2 P1-3b: final unlink does not re-verify the pinned dev/ino",
@@ -3170,17 +3908,18 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
        "        rc = _reap_leader(proc)\n        _kill_group_quietly(proc.pid)"),),
      _k_r2_p1_4_exited_path),
     ("R2 P1-4c: group of a leader reaped elsewhere still signalled",
-     (("    if exited and (proc.returncode is not None or peek_rc is None):", "    if False:"),),
+     (("    if initial == LEADER_LOST:", "    if False:"),),
      _k_r2_p1_4_reaped_never_signalled),
     ("R2 P1-4d: KSM liveness check reaps the group leader",
      (("        return not _peek_leader(self.proc)[0]", "        return self.proc.poll() is None"),),
      _k_r2_p1_4_alive_does_not_reap),
     ("R2 P1-5a: signal deferred during teardown is dropped",
-     (("    sig = _take_pending_signal()", "    sig = None"),),
+     (("                    apply_interrupt(report, sig, \"teardown\")", "                    pass"),),
      _k_p1_5_teardown_signal),
-    ("R2 P1-5b: handler restore clears the deferred teardown signal",
-     (("        _SIGNAL_DEFER_DEPTH += 1\n        try:\n            signal.signal(signal.SIGTERM, prev_term)",
-       "        _PENDING_SIGNAL = None\n        _SIGNAL_DEFER_DEPTH += 1\n        try:\n            signal.signal(signal.SIGTERM, prev_term)"),),
+    ("R2 P1-5b: deferred teardown signal discarded before the final verdict",
+     (("                sig = _take_pending_signal()\n                if sig is not None:\n                    apply_interrupt(report, sig, \"teardown\")",
+       "                _take_pending_signal()\n                sig = _take_pending_signal()\n                if sig is not None:\n"
+       "                    apply_interrupt(report, sig, \"teardown\")"),),
      _k_p1_5_teardown_signal),
     ("R2 P1-5c: interrupted run exits with its verdict code instead of 128+signum",
      (("    if report.get(\"interrupted\"):\n        return int(", "    if False:\n        return int("),),
@@ -3198,6 +3937,116 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
      (("    return {k: v for k, v in environ.items() if k.upper() not in KSM_STRIPPED_ENV}",
        "    return {k: v for k, v in environ.items() if k != \"KUBECONFIG\"}"),),
      _k_r2_p1_6_env_proxy_stripped),
+    # Astra R3 P1-1..P1-8 mutation kills
+    ("R3 P1-1a: subdirectory mount ID never compared (same-device bind mount descended)",
+     (("                if _fd_mount_id(sub) != mnt_id:", "                if False:"),),
+     _k_r3_p1_1_bind_mount_not_descended),
+    ("R3 P1-1b: unreadable work dir mount ID fails open",
+     (("            return refuse(f\"refusing to remove {path}: cannot read its mount ID ({exc})\")",
+       "            wmnt = -1"),),
+     _k_r3_p1_1_mount_id_fail_closed),
+    ("R3 P1-1c: fdinfo without mnt_id treated as mount 0",
+     (("    raise OSError(errno.ENOTSUP, f\"no mnt_id for fd {fd} in {FDINFO_DIR}\")", "    return 0"),),
+     _k_r3_p1_1_fdinfo_without_mnt_id),
+    ("R3 P1-2a: final rmdir success not proven by st_nlink == 0 on the pinned FD",
+     (("        if os.fstat(wfd).st_nlink != 0:", "        if False:"),),
+     _k_r3_p1_2_final_rmdir_swap),
+    ("R3 P1-2b: child rmdir success not proven by st_nlink == 0 on the child FD",
+     (("                if os.fstat(sub).st_nlink != 0:", "                if False:"),),
+     _k_r3_p1_2_child_rmdir_swap),
+    ("R3 P1-3a: TLS credentials written through the work dir pathname",
+     (("            fd = os.open(name, flags, 0o600, dir_fd=dfd)\n            made.append",
+       "            fd = os.open(str(target.path / name), flags, 0o600)\n            made.append"),),
+     _k_r3_p1_3_tls_via_pinned_fd),
+    ("R3 P1-3f: CSR seed private key written through the work dir pathname",
+     (("        keyout = os.devnull", "        keyout = str(workdir / \"csr.key\")"),),
+     _k_r3_p1_3_csr_key_not_written),
+    ("R3 P1-3b: KSM re-resolves the pinned kubeconfig pathname",
+     (("    argv = build_ksm_argv(str(binary), kubeconfig.proc_path(), port, tport)",
+       "    argv = build_ksm_argv(str(binary), str(kubeconfig.path), port, tport)"),),
+     _k_r3_p1_3_ksm_reads_pinned_fd),
+    ("R3 P1-3c: pinned kubeconfig FD not inherited by KSM",
+     (("start_new_session=True, env=env, pass_fds=(kubeconfig.fd,))", "start_new_session=True, env=env)"),),
+     _k_r3_p1_3_ksm_reads_pinned_fd),
+    ("R3 P1-3d: pinned kubeconfig FD identity not verified at launch",
+     (("    kubeconfig.verify()\n    port, tport = pick_free_ports(2)", "    port, tport = pick_free_ports(2)"),),
+     _k_r3_p1_3_launch_verifies_identity),
+    ("R3 P1-3e: reopened kubeconfig not checked against the written inode",
+     (("        if expect is not None and (st.st_dev, st.st_ino) != expect:", "        if False:"),),
+     _k_r3_p1_3_reopen_identity),
+    ("R3 P1-4a: ECHILD after SIGTERM treated as an exited (zombie) leader",
+     (("    if after_term == LEADER_LOST:\n        return _lost_leader(out, \"after SIGTERM\")",
+       "    if after_term == LEADER_LOST:\n        after_term = LEADER_EXITED_UNREAPED"),),
+     _k_r3_p1_4_lost_after_sigterm),
+    ("R3 P1-4b: ECHILD after SIGKILL still followed by a straggler killpg",
+     (("        if after_kill == LEADER_LOST:\n            return _lost_leader(out, \"after SIGKILL\")",
+       "        if False:\n            return _lost_leader(out, \"after SIGKILL\")"),),
+     _k_r3_p1_4_lost_after_sigkill),
+    ("R3 P1-4c: leader wait collapses ECHILD into exited-unreaped (2-state)",
+     (("    if proc.returncode is not None or rc is None:\n        return LEADER_LOST",
+       "    if proc.returncode is not None:\n        return LEADER_LOST"),),
+     _k_r3_p1_4_lost_after_sigterm),
+    ("R3 P1-5a: own-label object without metadata.uid treated as foreign",
+     (("            return {\"ok\": False, \"status\": status, \"outcome\": \"owned_without_uid\",",
+       "            state.pending_creates.remove(intent)\n"
+       "            return {\"ok\": True, \"status\": status, \"outcome\": \"foreign_object_left_alone\","),),
+     _k_r3_p1_5a_own_label_without_uid),
+    ("R3 P1-5b: absence after the settle window certified as never created",
+     (("    status, data = api.request(\"GET\", path)\n    if status == 404:\n",
+       "    status, data = api.request(\"GET\", path)\n"
+       "    if status == 404 and now is not None and settle_s is not None and now >= intent.issued_at + settle_s:\n"
+       "        state.pending_creates.remove(intent)\n"
+       "        return {\"ok\": True, \"status\": 404, \"outcome\": \"foreign_object_left_alone\"}\n"
+       "    if status == 404:\n"),),
+     _k_r3_p1_5b_absence_never_certified),
+    ("R3 P1-6a: teardown signal only overrides pass / prep-pass verdicts",
+     (("    report[\"verdict\"] = \"error\"\n    report[\"counts_for_gate\"] = False\n    report[\"errors\"].append(f\"interrupted by",
+       "    if report.get(\"verdict\") in (VERDICT_PASS, VERDICT_PREP_PASS):\n        report[\"verdict\"] = \"error\"\n"
+       "    report[\"counts_for_gate\"] = False\n    report[\"errors\"].append(f\"interrupted by"),),
+     _k_r3_p1_6_signal_overrides_verdict),
+    ("R3 P1-6b: report published after the signal handlers are restored",
+     (("                if publish is not None:\n                    publish(report)\n", ""),
+      ("    return report\n\n\ndef _check_report_dest(",
+       "    if publish is not None:\n        publish(report)\n    return report\n\n\ndef _check_report_dest(")),
+     _k_r3_p1_6_signal_during_publication),
+    ("R3 P1-6c: pending signal not re-checked right before os.replace",
+     (("                sig = _take_pending_signal()\n                if sig is not None:\n"
+       "                    apply_interrupt(report, sig, \"report publication\")",
+       "                sig = None\n                if sig is not None:\n"
+       "                    apply_interrupt(report, sig, \"report publication\")"),),
+     _k_r3_p1_6_signal_during_publication),
+    ("R3 P1-6d: signal after the commit rewrites the in-memory verdict (exit code != published report)",
+     (("                if late is not None:\n                    log(",
+       "                if late is not None:\n                    apply_interrupt(report, late, \"late\")\n                    log("),),
+     _k_r3_p1_6_late_signal_absorbed),
+    ("R3 P1-6e: CLI restores default handlers after publication (signal gap before exit)",
+     (("            if absorb_late:\n", "            if False:\n"),),
+     _k_r3_p1_6_absorb_mode),
+    ("R3 P1-7a: destination directory not fsynced after os.replace",
+     (("        try:\n            os.fsync(dfd)\n        except OSError as exc:\n            _retract_report(",
+       "        try:\n            pass\n        except OSError as exc:\n            _retract_report("),),
+     _k_r3_p1_7_dir_fsync_propagates),
+    ("R3 P1-7b: passing report left on disk after a failed directory fsync",
+     (("            _retract_report(dfd, name, report, f\"fsync of", "            0 and _retract_report(dfd, name, report, f\"fsync of"),),
+     _k_r3_p1_7_no_pass_left_on_disk),
+    ("R3 P1-8a: YAML flow mappings accepted as plain scalars",
+     (("    if plain[:1] in _YAML_PLAIN_FORBIDDEN_START:\n        raise _yaml_error(",
+       "    if False:\n        raise _yaml_error("),),
+     _k_r3_p1_8_flow_mapping),
+    ("R3 P1-8b: duplicate kubeconfig keys accepted",
+     (("        if key in out:\n            raise _yaml_error(", "        if False:\n            raise _yaml_error("),),
+     _k_r3_p1_8_duplicate_keys),
+    ("R3 P1-8c: unsupported keys only checked on the top-level mapping",
+     (("    for parent, d in _kc_dicts(doc):\n        found.extend(",
+       "    for parent, d in ([(None, doc)] if isinstance(doc, dict) else []):\n        found.extend("),),
+     _k_r3_p1_8_nested_keys_checked),
+    ("R3 P1-8d: unknown cluster/user/context keys accepted",
+     (("        if allowed is not None:\n            found.extend(", "        if False:\n            found.extend("),),
+     _k_r3_p1_8_allowlist),
+    ("R3 P1-8e: tagged / anchored mapping keys accepted",
+     (("            if not key or key[:1] in _YAML_PLAIN_FORBIDDEN_START or key == \"<<\" or key.startswith(\"- \"):",
+       "            if not key:"),),
+     _k_r3_p1_8_tagged_key),
 )
 
 
