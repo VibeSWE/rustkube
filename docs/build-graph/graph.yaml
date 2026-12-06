@@ -2967,7 +2967,7 @@
   title: Aya socket LB fast path (completes `hybrid` mode)
   phase: 3
   track: 08
-  status: todo
+  status: done
   depends_on:
   - rk-proxy
   - spike-tailscale-hybrid-proxy
