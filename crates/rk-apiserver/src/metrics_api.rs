@@ -243,11 +243,14 @@ where
                 verb: verb.as_str(),
                 resource_request: true,
                 api_group: GROUP,
+                api_version: info.api_version,
                 resource: info.resource,
                 subresource: "",
                 namespace: if namespaced { info.namespace } else { "" },
                 name: &info.name,
                 path: info.path,
+                field_selector: "",
+                label_selector: "",
             },
         )?;
         let endpoint = match verb {

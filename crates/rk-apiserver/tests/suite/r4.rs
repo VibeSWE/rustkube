@@ -803,22 +803,39 @@ fn percent_encoded_named_watch_is_a_watch() {
     let a = ApiPipeline::new(MvccCacher::new()).with_authorizer(WatchOnly);
     let cm = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a"}});
     assert_eq!(req(&a, Method::Post, CMS, cm).0, 201);
+    // Upstream single-object watch uses collection `?fieldSelector=metadata.name=a&watch=...`
+    // (`requestinfo.go:221-251`); percent-encoded `watch` keys classify as `watch`.
     for q in [
         "%77atch=true&timeoutSeconds=bad",
         "w%61tch=1&timeoutSeconds=bad",
         "%77%61%74%63%68=%74rue&timeoutSeconds=bad",
     ] {
-        let reply = call(&a, Method::Get, &format!("{CMS}/a?{q}"), &Value::Null);
+        let reply = call(
+            &a,
+            Method::Get,
+            &format!("{CMS}?fieldSelector=metadata.name%3Da&{q}"),
+            &Value::Null,
+        );
         assert!(!matches!(reply, RestReply::Watch(_)), "{q}");
         let (c, o) = json_of(reply);
         assert_eq!(c, 400, "{q}: {o}");
     }
     for q in ["%77atch=true&timeoutSeconds=5", "w%61tch=1"] {
-        let reply = call(&a, Method::Get, &format!("{CMS}/a?{q}"), &Value::Null);
+        let reply = call(
+            &a,
+            Method::Get,
+            &format!("{CMS}?fieldSelector=metadata.name%3Da&{q}"),
+            &Value::Null,
+        );
         assert!(matches!(reply, RestReply::Watch(_)), "{q}");
     }
-    // `%77atch=false` / `=0` is not a watch: a plain GET (denied here).
-    for q in ["%77atch=false&timeoutSeconds=bad", "%77atch=%30"] {
+    // Named GET carrying `?%77atch=true` keeps verb `get` (upstream `requestinfo.go:222`),
+    // so `WatchOnly` denies it with 403.
+    for q in [
+        "%77atch=true",
+        "%77atch=false&timeoutSeconds=bad",
+        "%77atch=%30",
+    ] {
         let (c, o) = json_of(call(&a, Method::Get, &format!("{CMS}/a?{q}"), &Value::Null));
         assert_eq!(c, 403, "{q}: {o}");
     }

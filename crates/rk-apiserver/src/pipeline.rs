@@ -1045,15 +1045,19 @@ impl<S: KvStore> ApiPipeline<S> {
             crate::ssa::track::<K>(None, &mut obj, manager, "", self.now());
         }
         let name = obj.meta().name.clone();
-        self.check_rbac_write::<K>(ns, "", None, &obj, w.identity)
-            .await?;
         let a = Admit {
             op: AdmissionOperation::Create,
             ns,
             name: &name,
             sub: "",
         };
+        // Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go:202-209`:
+        // mutating admission runs BEFORE `policybased.Storage.Create` (RBAC
+        // escalation/bind check), so a mutating webhook may rewrite `roleRef`
+        // before escalation is checked on the resulting object.
         self.admit_mutate::<K>(&a, &mut obj, None, w).await?;
+        self.check_rbac_write::<K>(ns, "", None, &obj, w.identity)
+            .await?;
         let _alloc = if K::DEF.id == ResourceId::Services {
             Some(self.svc_alloc.lock().await)
         } else {
@@ -1312,10 +1316,6 @@ impl<S: KvStore> ApiPipeline<S> {
                     self.now(),
                 );
             }
-            if mode == UpdateMode::Main {
-                self.check_rbac_write::<K>(ns, name, Some(&old), &attempt, w.identity)
-                    .await?;
-            }
             let (mut new, plan) = match self.prepare_update(ns, name, &old, attempt, mode, w).await
             {
                 Ok(v) => v,
@@ -1392,6 +1392,13 @@ impl<S: KvStore> ApiPipeline<S> {
         if mode != UpdateMode::Scale {
             self.admit_mutate::<K>(&a, &mut new, Some(old), w).await?;
         }
+        // Upstream `handlers/update.go:180-211` + `policybased/storage.go:107-143`:
+        // mutating admission transformers run BEFORE the policybased RBAC
+        // escalation/bind check on the resulting object.
+        if mode == UpdateMode::Main {
+            self.check_rbac_write::<K>(ns, name, Some(old), &new, w.identity)
+                .await?;
+        }
         let mut plan = SvcPlan::default();
         if matches!(mode, UpdateMode::Main | UpdateMode::Scale) {
             // An update that removes the last finalizer of a deleting
@@ -1449,11 +1456,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 verb,
                 resource_request: true,
                 api_group: "certificates.k8s.io",
+                api_version: "*",
                 resource: "signers",
                 subresource: "",
                 namespace: "",
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             }) == crate::auth::Decision::Allow
         };
         if attrs(signer) {
@@ -1482,11 +1492,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 verb: "create",
                 resource_request: true,
                 api_group: K::DEF.group,
+                api_version: K::DEF.version,
                 resource: K::DEF.resource,
                 subresource: "",
                 namespace: ns,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             },
         )
     }
@@ -1693,11 +1706,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 verb: "unsafe-delete-ignore-read-errors",
                 resource_request: true,
                 api_group: K::DEF.group,
+                api_version: K::DEF.version,
                 resource: K::DEF.resource,
                 subresource: "",
                 namespace: ns,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             },
         )?;
         if !w.dry_run {

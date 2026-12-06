@@ -48,7 +48,6 @@ use crate::audit::{AuditCompletion, AuditDecision, AuditSink, scope_audit_captur
 use crate::error::{ServerError, err_server};
 
 const WATCH_BUFFER: usize = 64;
-const IMPERSONATE_PREFIX: &str = "impersonate-";
 
 /// Response body: complete buffer, streamed watch frames, or a response relayed
 /// from the node (`pods/log`; its error is the upstream connection failing
@@ -645,11 +644,14 @@ fn handle_metrics(
         verb: "get",
         resource_request: false,
         api_group: "",
+        api_version: "",
         resource: "",
         subresource: "",
         namespace: "",
         name: "",
         path: "/metrics",
+        field_selector: "",
+        label_selector: "",
     };
     if let Decision::Deny(reason) = authz.authorize(&attrs) {
         let msg = if reason.is_empty() {
@@ -704,11 +706,14 @@ fn handle_readyz_not_ready(
         verb: method_verb(method),
         resource_request: false,
         api_group: "",
+        api_version: "",
         resource: "",
         subresource: "",
         namespace: "",
         name: "",
         path,
+        field_selector: "",
+        label_selector: "",
     };
     if let Decision::Deny(reason) = authz.authorize(&attrs) {
         let msg = if reason.is_empty() {
@@ -778,27 +783,10 @@ where
 
     let authorization = extract_authorization_header(req.headers());
     let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
-    let mut imp = ImpersonationRequest::default();
-    let mut imp_err: Option<ApiError> = None;
-    for (name, value) in req.headers() {
-        let name = name.as_str();
-        if !name.starts_with(IMPERSONATE_PREFIX) {
-            continue;
-        }
-        let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            if imp_err.is_none() {
-                imp_err = Some(ApiError::bad_request(format!(
-                    "invalid {name} header value"
-                )));
-            }
-            continue;
-        };
-        if let Err(e) = imp.add_header(name, v) {
-            if imp_err.is_none() {
-                imp_err = Some(e);
-            }
-        }
-    }
+    let (imp, imp_err) = match ImpersonationRequest::from_http_headers(req.headers()) {
+        Ok(i) => (i, None),
+        Err(e) => (ImpersonationRequest::default(), Some(e)),
+    };
     let creds = Credentials {
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
@@ -823,10 +811,7 @@ where
                     .impersonate_for_request(&caller, &imp, method, target)
                     .await
                 {
-                    Ok(o) => {
-                        crate::audit::record_impersonation_constraint(o.constraint);
-                        o.identity
-                    }
+                    Ok(o) => o.identity,
                     Err(e) => {
                         let code = e.code();
                         let reason = e.status().message.clone();
@@ -1083,16 +1068,25 @@ where
         scope_audit_capture(handle_inner(&shared, &certs, req, method, &target, &path)).await;
     let duration = started.elapsed();
 
-    let completion = match captured {
+    let (imp_caller, impersonated_user, impersonation_constraint) = match captured.impersonation {
+        Some(imp) => (
+            Some((imp.caller.username, imp.caller.groups)),
+            Some(imp.impersonated),
+            imp.constraint.to_owned(),
+        ),
+        None => (None, None, String::new()),
+    };
+    let completion = match captured.authz {
         Some(c) => {
+            let (username, groups) = imp_caller.unwrap_or((c.username, c.groups));
             let reason = if !c.reason.is_empty() {
                 c.reason
             } else {
                 outcome.reason
             };
             AuditCompletion {
-                username: c.username,
-                groups: c.groups,
+                username,
+                groups,
                 verb: c.verb,
                 resource_request: c.resource_request,
                 api_group: c.api_group,
@@ -1105,14 +1099,15 @@ where
                 status_code: outcome.status_code,
                 duration,
                 reason,
-                impersonation_constraint: c.impersonation_constraint,
+                impersonated_user,
+                impersonation_constraint,
             }
         }
         None => {
-            let (username, groups) = match outcome.identity {
+            let (username, groups) = imp_caller.unwrap_or_else(|| match outcome.identity {
                 Some(id) => (id.username, id.groups),
                 None => (String::new(), Vec::new()),
-            };
+            });
             AuditCompletion {
                 username,
                 groups,
@@ -1128,7 +1123,8 @@ where
                 status_code: outcome.status_code,
                 duration,
                 reason: outcome.reason,
-                impersonation_constraint: String::new(),
+                impersonated_user,
+                impersonation_constraint,
             }
         }
     };

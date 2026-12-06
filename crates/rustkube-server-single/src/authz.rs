@@ -2021,7 +2021,11 @@ pub struct ChainAuthorizerAdapter {
 }
 
 impl ChainAuthorizerAdapter {
-    fn full_attrs<'a>(attrs: &'a AuthzAttributes<'a>) -> Attributes<'a> {
+    fn full_attrs<'a>(
+        attrs: &'a AuthzAttributes<'a>,
+        field_sel: Option<&'a rk_authz::selectors::FieldSelectorAttributes>,
+        label_sel: Option<&'a rk_authz::selectors::LabelSelectorAttributes>,
+    ) -> Attributes<'a> {
         let user = UserInfo::new(&attrs.identity.username, &attrs.identity.groups);
         let target = if attrs.resource_request {
             Target::Resource(ResourceAttrs {
@@ -2042,18 +2046,54 @@ impl ChainAuthorizerAdapter {
         let mut full = Attributes::new(req);
         full.uid = &attrs.identity.uid;
         full.extra = rk_authz::sar::Extra::Identity(&attrs.identity.extra);
+        full.api_version = attrs.api_version;
+        if let Some(fs) = field_sel {
+            full.field_selector = Some(fs);
+            full.field_selector_status = rk_authz::selectors::field_selector_status(Some(fs));
+        }
+        if let Some(ls) = label_sel {
+            full.label_selector = Some(ls);
+            full.label_selector_status = rk_authz::selectors::label_selector_status(Some(ls));
+        }
         full
+    }
+
+    fn selector_attrs(
+        attrs: &AuthzAttributes<'_>,
+    ) -> (
+        Option<rk_authz::selectors::FieldSelectorAttributes>,
+        Option<rk_authz::selectors::LabelSelectorAttributes>,
+    ) {
+        let fs = (!attrs.field_selector.is_empty()).then(|| {
+            rk_authz::selectors::FieldSelectorAttributes {
+                raw_selector: attrs.field_selector.to_owned(),
+                requirements: Vec::new(),
+            }
+        });
+        let ls = (!attrs.label_selector.is_empty()).then(|| {
+            rk_authz::selectors::LabelSelectorAttributes {
+                raw_selector: attrs.label_selector.to_owned(),
+                requirements: Vec::new(),
+            }
+        });
+        (fs, ls)
     }
 
     /// Evaluates `attrs` directly (also usable by the HTTPS `/metrics` handler).
     #[must_use]
     pub fn evaluate(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
-        let full = Self::full_attrs(attrs);
+        let (fs, ls) = Self::selector_attrs(attrs);
+        let full = Self::full_attrs(attrs, fs.as_ref(), ls.as_ref());
         match self.chain.decide(&full) {
             RbacDecision::Allow => ApiDecision::Allow,
             RbacDecision::Deny | RbacDecision::NoOpinion => {
                 let res = self.chain.explain(&full);
-                ApiDecision::Deny(res.reason)
+                // Upstream `mode.go:559-580`: preserve authorizer evaluation
+                // errors even when `reason` is empty.
+                ApiDecision::Deny(rk_apiserver::auth::format_authz_denial_reason(
+                    &res.reason,
+                    &res.error,
+                ))
             }
         }
     }
@@ -2065,7 +2105,9 @@ impl ApiserverAuthorizer for ChainAuthorizerAdapter {
     }
 
     fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> AuthorizerResult {
-        self.chain.explain(&Self::full_attrs(attrs))
+        let (fs, ls) = Self::selector_attrs(attrs);
+        self.chain
+            .explain(&Self::full_attrs(attrs, fs.as_ref(), ls.as_ref()))
     }
 
     fn rules_for(&self, identity: &Identity, namespace: &str) -> rk_authz::RuleResolution {
@@ -2216,11 +2258,14 @@ mod tests {
             verb: "list",
             resource_request: true,
             api_group: "",
+            api_version: "v1",
             resource: "configmaps",
             subresource: "",
             namespace: "demo",
             name: "",
             path: "/api/v1/namespaces/demo/configmaps",
+            field_selector: "",
+            label_selector: "",
         };
         assert_eq!(
             adapter.explain_authz(&allow_attrs).decision,
@@ -2552,11 +2597,14 @@ mod tests {
                 verb,
                 resource_request: true,
                 api_group,
+                api_version: "v1",
                 resource,
                 subresource,
                 namespace,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             })
         };
 
@@ -2678,15 +2726,72 @@ mod tests {
             verb: "get",
             resource_request: false,
             api_group: "",
+            api_version: "",
             resource: "",
             subresource: "",
             namespace: "",
             name: "",
             path: "/readyz",
+            field_selector: "",
+            label_selector: "",
         };
         assert!(matches!(
             authz.authorize(&non_resource),
             ApiDecision::Deny(_)
         ));
+    }
+
+    /// P2-3 + P0-3: `ChainAuthorizerAdapter::evaluate` preserves evaluation
+    /// errors when `reason` is empty (`mode.go:559-580`) and forwards
+    /// `apiVersion`, `fieldSelector`, and `labelSelector` into `Attributes`.
+    #[test]
+    fn p2_3_chain_adapter_preserves_eval_error_and_p0_3_forwards_selectors() {
+        struct ErrorOnlyAuthorizer;
+        impl rk_authz::Authorizer for ErrorOnlyAuthorizer {
+            fn decide(&self, _attrs: &Attributes<'_>) -> RbacDecision {
+                RbacDecision::Deny
+            }
+
+            fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+                assert_eq!(attrs.api_version, "v1");
+                assert_eq!(
+                    attrs.field_selector.map(|f| f.raw_selector.as_str()),
+                    Some("spec.nodeName=n1")
+                );
+                assert_eq!(
+                    attrs.label_selector.map(|l| l.raw_selector.as_str()),
+                    Some("app=web")
+                );
+                AuthorizerResult {
+                    decision: RbacDecision::Deny,
+                    reason: String::new(),
+                    error: "upstream webhook failed".to_owned(),
+                }
+            }
+        }
+        let chain = AuthorizerChain::new(vec![Arc::new(ErrorOnlyAuthorizer)]);
+        let adapter = ChainAuthorizerAdapter { chain };
+        let id = Identity::new("alice");
+        let attrs = AuthzAttributes {
+            identity: &id,
+            verb: "list",
+            resource_request: true,
+            api_group: "",
+            api_version: "v1",
+            resource: "pods",
+            subresource: "",
+            namespace: "default",
+            name: "",
+            path: "/api/v1/namespaces/default/pods",
+            field_selector: "spec.nodeName=n1",
+            label_selector: "app=web",
+        };
+        let ApiDecision::Deny(msg) = adapter.evaluate(&attrs) else {
+            panic!("expected deny");
+        };
+        assert!(
+            msg.contains("upstream webhook failed"),
+            "evaluation error with empty reason must surface: {msg}"
+        );
     }
 }

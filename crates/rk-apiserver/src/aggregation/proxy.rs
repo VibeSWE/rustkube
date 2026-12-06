@@ -398,11 +398,14 @@ where
             verb: &attrs.verb,
             resource_request: attrs.resource_request,
             api_group: &attrs.api_group,
+            api_version: "",
             resource: &attrs.resource,
             subresource: &attrs.subresource,
             namespace: &attrs.namespace,
             name: &attrs.name,
             path: &attrs.path,
+            field_selector: "",
+            label_selector: "",
         },
     )
 }
@@ -717,11 +720,14 @@ mod tests {
                 verb: &attrs.verb,
                 resource_request: attrs.resource_request,
                 api_group: &attrs.api_group,
+                api_version: "",
                 resource: &attrs.resource,
                 subresource: &attrs.subresource,
                 namespace: &attrs.namespace,
                 name: &attrs.name,
                 path: &attrs.path,
+                field_selector: "",
+                label_selector: "",
             },
         );
         assert!(stale.is_ok(), "the snapshot must be stale for this test");

@@ -622,6 +622,17 @@ fn rb4_http_constrained_impersonation_user_info() {
             "{msg}"
         );
 
+        // P1-4: repeated Impersonate-User / Impersonate-Uid uses first value.
+        let (code, _, b) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/cimp/pods",
+                &[("impersonate-user", "carol"), ("impersonate-user", "dave")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "repeated Impersonate-User must use first value: {}", String::from_utf8_lossy(&b));
+
         // CI3: dave lacks impersonate:user-info -> 403 on authentication.k8s.io/users.
         let (code, _, b) = c
             .req(
@@ -1378,7 +1389,7 @@ fn apf_r4_p1_1_classifies_from_canonical_wire_request_info() {
             "/api/v1/namespaces/%64efault/%63onfigmaps?%77atch=true&timeoutSeconds=1",
             "/api/v1/watch/namespaces/default/configmaps?timeoutSeconds=1",
             "/api/v1/watch/namespaces/%64efault/%63onfigmaps?timeoutSeconds=1",
-            "/api/v1/namespaces/default/configmaps/cm1?watch=true&timeoutSeconds=1",
+            "/api/v1/namespaces/default/configmaps?watch=true&fieldSelector=metadata.name%3Dcm1&timeoutSeconds=1",
             "/api/v1/watch/namespaces/default/configmaps/cm1?timeoutSeconds=1",
         ];
         let expected_watch = (
