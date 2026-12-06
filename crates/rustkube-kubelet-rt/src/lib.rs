@@ -1482,6 +1482,13 @@ impl PodRuntime for RtPodRuntime {
         .await
     }
 
+    /// Exactly the isolation checks of [`Self::create_sandbox`]
+    /// ([`sandbox_spec`]): a `hostUsers: false` Pod's existing sandbox is
+    /// never adopted (Astra R3 P1-1).
+    fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        sandbox_spec(cfg).map(drop)
+    }
+
     async fn stop_sandbox(&self, pod: &str, grace: Duration) -> Result<()> {
         self.blocking(Self::stop_sandbox_job(pod, grace)?).await
     }

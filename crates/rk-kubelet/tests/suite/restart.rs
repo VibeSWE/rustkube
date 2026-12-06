@@ -156,3 +156,60 @@ async fn pods_deleted_while_the_kubelet_was_down_are_torn_down() {
     assert!(h.net.teardowns().contains(&uid));
     h.kubelet.shutdown().await;
 }
+
+/// Astra R3 P1-1: a Ready sandbox of a `hostUsers: false` Pod left behind
+/// by a kubelet that never checked isolation (running in the host user
+/// namespace) is NOT adopted after the upgrade to a runtime that refuses
+/// `hostUsers: false`: it is torn down with its containers and CNI
+/// attachment, `FailedCreatePodSandBox` is reported, and no container is
+/// ever started again (no new sandbox is created either).
+#[tokio::test(start_paused = true)]
+async fn upgrade_never_adopts_a_host_userns_sandbox_of_a_host_users_false_pod() {
+    let mut h = Harness::start().await;
+    h.rt.script("app", ContainerScript::default());
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.host_users = Some(false);
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    wait_until(
+        "running before the upgrade",
+        Duration::from_secs(10),
+        || h.pod("web").is_some_and(|p| p.status.phase == "Running"),
+    )
+    .await;
+    assert_eq!(h.rt.sandbox_ready(&uid), Some(true));
+    assert!(h.net.attached().contains(&uid), "pod network attached");
+    h.kubelet.shutdown().await;
+
+    // Upgrade: the node runtime cannot establish user namespaces.
+    h.rt.reject_user_namespaces(true);
+    let starts = h.ops_matching("start ").len();
+    let creates = h.ops_matching("create_sandbox").len();
+    h.restart_kubelet().await;
+    wait_until("adoption refused", Duration::from_secs(30), || {
+        h.has_event("FailedCreatePodSandBox", "hostUsers")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+
+    assert_eq!(
+        h.ops_matching("start ").len(),
+        starts,
+        "zero containers (re)started in the incompatible sandbox"
+    );
+    assert_eq!(
+        h.ops_matching("create_sandbox").len(),
+        creates,
+        "no replacement sandbox is ever created"
+    );
+    assert_eq!(h.rt.sandbox_ready(&uid), None, "sandbox torn down");
+    assert!(
+        h.rt.containers()
+            .iter()
+            .all(|c| c.pod_uid != uid || !c.is_running()),
+        "every container of the adopted-candidate sandbox stopped"
+    );
+    assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+    assert!(!h.net.attached().contains(&uid));
+    h.kubelet.shutdown().await;
+}

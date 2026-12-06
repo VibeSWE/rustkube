@@ -398,6 +398,20 @@ pub fn quota_v1_pod(pod: &Pod, now: Time) -> bool {
     }
 }
 
+/// Whether `pod` stopped consuming compute quota by **time alone**: it is
+/// not terminal, but `now` is strictly past `deletionTimestamp +
+/// deletionGracePeriodSeconds` ([`quota_v1_pod`] is `false`).
+///
+/// No write marks that transition, so the delta charge of such a Pod's next
+/// write or removal sees zero compute to release while
+/// `ResourceQuota.status.used` may still carry its pre-expiry charge: the
+/// apiserver follows any such write with an authoritative recount of the
+/// namespace's quotas (upstream's quota controller replenishment).
+#[must_use]
+pub fn pod_released_by_deadline(pod: &Pod, now: Time) -> bool {
+    !matches!(pod.status.phase.as_str(), "Succeeded" | "Failed") && !quota_v1_pod(pod, now)
+}
+
 fn is_native(name: &str) -> bool {
     !name.contains('/') || name.starts_with("kubernetes.io/")
 }

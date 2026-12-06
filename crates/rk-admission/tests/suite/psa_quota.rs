@@ -1165,16 +1165,31 @@ fn quota_r2_pod_status_resources_are_charged() {
     resource_quota::accumulate(&quotas[0], "", "pods", &p, &mut used, NOW).unwrap();
     assert_eq!(used["requests.cpu"], q("500m"));
     assert_eq!(used["limits.cpu"], q("1"));
-    // Exceeding through status-reported allocations is still enforced.
+    // Astra R3 P1-4: upstream never handles Pod `/status` in quota
+    // admission (pods.go `Handles`), so the apiserver charges it unenforced:
+    // usage the kubelet reports is accounted even past `hard` ...
     let tight = [quota(
         "t",
         &json!({"requests.cpu": "400m"}),
         &json!({"requests.cpu": "100m"}),
     )];
+    let out = charge(&tight, "pods", Some(&p), Some(&spec_only), false).unwrap();
+    assert_eq!(out[0].1["requests.cpu"], q("500m"));
+    // ... and every later increase is then denied against the true usage.
+    let mut over = tight[0].clone();
+    over.status.used = Some(out[0].1.clone());
+    let small = AdmissionObject::pod(pod(&json!({"containers": [{"name": "c",
+        "image": "i", "resources": {"requests": {"cpu": "10m"}}}]})));
     assert!(
-        charge(&tight, "pods", Some(&p), Some(&spec_only), true)
-            .unwrap_err()
-            .contains("exceeded quota: t")
+        charge(
+            core::slice::from_ref(&over),
+            "pods",
+            Some(&small),
+            None,
+            true
+        )
+        .unwrap_err()
+        .contains("exceeded quota: t")
     );
 }
 
@@ -1214,11 +1229,34 @@ fn quota_r2_pods_stuck_terminating_release_compute_after_grace() {
         &json!({"pods": "1", "count/pods": "5", "requests.cpu": "1"}),
         &json!({"pods": "1", "count/pods": "1", "requests.cpu": "1"}),
     )];
-    // The stuck Pod's next write (e.g. a finalizer update) releases compute.
-    let out = charge(&quotas, "pods", Some(&past), Some(&within), true).unwrap();
-    assert_eq!(out[0].1["pods"], q("0"));
-    assert_eq!(out[0].1["requests.cpu"], q("0"));
-    assert_eq!(out[0].1["count/pods"], q("1"));
+    // Astra R3 P1-3: a real finalizer removal never changes
+    // `deletionTimestamp` — old and removed object are the same expired Pod,
+    // so the delta alone only releases `count/pods`: the stored `pods` /
+    // compute charge from before the deadline is untouched. The apiserver
+    // therefore follows any write of a Pod released by its deadline with an
+    // authoritative recount (`pod_released_by_deadline`).
+    let out = charge(&quotas, "pods", None, Some(&past), false).unwrap();
+    assert_eq!(out[0].1["count/pods"], q("0"));
+    assert_eq!(
+        out[0].1["pods"],
+        q("1"),
+        "delta cannot see the stale charge"
+    );
+    assert_eq!(out[0].1["requests.cpu"], q("1"));
+    let past_pod = past.as_pod().unwrap();
+    assert!(resource_quota::pod_released_by_deadline(past_pod, NOW));
+    for o in [&at_deadline, &within] {
+        assert!(!resource_quota::pod_released_by_deadline(
+            o.as_pod().unwrap(),
+            NOW
+        ));
+    }
+    let mut done = past_pod.clone();
+    done.status.phase = "Succeeded".to_owned();
+    assert!(
+        !resource_quota::pod_released_by_deadline(&done, NOW),
+        "terminal Pods are released by their (charged) phase transition"
+    );
     // A recount at `now` excludes it from `pods` / compute.
     let mut used = resource_quota::zero_used(&quotas[0]);
     resource_quota::accumulate(&quotas[0], "", "pods", &past, &mut used, NOW).unwrap();

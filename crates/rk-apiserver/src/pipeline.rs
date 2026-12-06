@@ -1321,6 +1321,29 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(crate::quota::QuotaStage::default())
     }
 
+    /// Post-commit quota work of an update: the authoritative recount a
+    /// write of a deadline-released Pod owes (`recount_after`, see
+    /// [`crate::quota::QuotaCharge::finish`]), then the immediate recount of
+    /// a staged `ResourceQuota` (adopted into `out`).
+    async fn after_update_quota<K: ApiKind>(
+        &self,
+        ns: &str,
+        entry_key: &str,
+        stage: crate::quota::QuotaStage,
+        recount_after: bool,
+        out: &mut K,
+    ) -> ApiResult<()> {
+        Box::pin(self.recount_quota_usage(ns, recount_after)).await;
+        if stage.needs_reconcile {
+            if let Some(reconciled) = Box::pin(self.reconcile_quota_by_key(ns, entry_key)).await? {
+                if let Some(q) = out.resource_quota_mut() {
+                    *q = reconciled;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The `GuaranteedUpdate` loop of [`Self::update`] (holding the Service
     /// allocation lock `alloc`, if any).
     #[allow(clippy::too_many_arguments)]
@@ -1415,7 +1438,8 @@ impl<S: KvStore> ApiPipeline<S> {
             // `ResourceQuota`: a quota's `spec` update stages a recount and
             // bumps the namespace's quota generation key; any usage or scope
             // change is charged (or released) in the update's batch, enforcing
-            // positive deltas on both main and `/status` transitions.
+            // positive deltas (except on Pod `/status`, see
+            // [`enforce_quota_on_update`]).
             let removing = should_delete_during_update(&new, &old);
             let stage = if mode == UpdateMode::Main && !removing {
                 self.stage_update_quota(ns, &entry_key, &mut new, &old, w.dry_run)
@@ -1427,7 +1451,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 ns,
                 name,
                 key: &entry_key,
-                enforce: !removing,
+                enforce: enforce_quota_on_update::<K>(removing, mode),
                 dry_run: w.dry_run,
                 bump_gen: stage.bump_gen,
             };
@@ -1438,18 +1462,12 @@ impl<S: KvStore> ApiPipeline<S> {
             let committed = self
                 .commit_update(ns, name, &key, &entry_key, &entry, &old, &mut new, w, &plan)
                 .await;
-            drop(charge);
+            let recount_after = charge.finish();
             match committed? {
                 Commit::Done(mut out) => {
-                    if stage.needs_reconcile {
-                        if let Some(reconciled) =
-                            Box::pin(self.reconcile_quota_by_key(ns, &entry_key)).await?
-                        {
-                            if let Some(q) = out.resource_quota_mut() {
-                                *q = reconciled;
-                            }
-                        }
-                    }
+                    let after =
+                        self.after_update_quota(ns, &entry_key, stage, recount_after, &mut out);
+                    Box::pin(after).await?;
                     return Ok((out, false));
                 }
                 Commit::Changed if want.is_some() => {
@@ -1869,6 +1887,11 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
     ) -> ApiResult<Option<DeleteOutcome<K>>> {
         let now = self.now();
+        // The stored Pod, before its deletion metadata is rewritten: its
+        // compute usage depends on `deletionTimestamp +
+        // deletionGracePeriodSeconds`, so the rewrite is a quota transition
+        // charged against exactly this object (Astra R3 P1-2).
+        let stored = (K::DEF.id == ResourceId::Pods && !w.dry_run).then(|| obj.clone());
         let plan = before_delete(&mut obj, opts, now);
         if plan.pending {
             obj.stamp_type_meta();
@@ -1876,6 +1899,7 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let gc_changed = apply_gc_finalizers(obj.meta_mut(), opts);
         let mut expect = entry.mod_rev;
+        let mut recount_after = false;
         if plan.graceful || gc_changed || !obj.meta().finalizers.is_empty() {
             let pending_finalizers = !obj.meta().finalizers.is_empty();
             if !plan.graceful && !pending_finalizers {
@@ -1887,26 +1911,23 @@ impl<S: KvStore> ApiPipeline<S> {
                 let rev = if w.dry_run {
                     entry.mod_rev
                 } else {
-                    let value = encode_stored(&mut obj)?;
-                    if value == entry.value {
-                        entry.mod_rev
-                    } else {
-                        match self
-                            .write::<K>(
-                                name,
-                                key,
-                                ExpectRev::Exact(entry.mod_rev),
-                                put_value::<K>(value),
-                            )
-                            .await?
-                        {
-                            Some(r) => r,
-                            None => return Ok(None),
-                        }
-                    }
+                    let rewrite = self.write_deletion_rewrite(
+                        ns,
+                        name,
+                        key,
+                        entry,
+                        &mut obj,
+                        stored.as_ref(),
+                    );
+                    let Some((rev, recount)) = Box::pin(rewrite).await? else {
+                        return Ok(None);
+                    };
+                    recount_after = recount;
+                    rev
                 };
                 obj.meta_mut().resource_version = rv_string(rev);
                 if pending_finalizers || plan.grace > 0 {
+                    Box::pin(self.recount_quota_usage(ns, recount_after)).await;
                     obj.stamp_type_meta();
                     return Ok(Some(DeleteOutcome::Pending(obj)));
                 }
@@ -1936,6 +1957,10 @@ impl<S: KvStore> ApiPipeline<S> {
             let out = self
                 .write_with::<K>(name, key, ExpectRev::Exact(expect), WriteOp::Delete, &side)
                 .await;
+            recount_after |= charge.finish();
+            // Also after a lost race: a committed deletion-metadata rewrite
+            // still owes its recount (recounting is valid at any time).
+            Box::pin(self.recount_quota_usage(ns, recount_after)).await;
             match out {
                 Ok(Some(_)) => {}
                 // CAS race (the object or a reservation moved): re-read;
@@ -1947,6 +1972,52 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         obj.stamp_type_meta();
         Ok(Some(DeleteOutcome::Deleted(obj)))
+    }
+
+    /// Persists the deletion-metadata rewrite of `obj` (graceful deletion,
+    /// pending finalizers) over `entry`: `Some((revision, recount_after))`,
+    /// or `None` when the object moved (CAS race; nothing written).
+    ///
+    /// A Pod's rewrite is charged against the `stored` Pod in the same
+    /// batch, never enforced (a delete is never refused): its compute usage
+    /// depends on `deletionTimestamp + deletionGracePeriodSeconds`, e.g. a
+    /// `gracePeriodSeconds=0` delete of a Pod already past its deadline
+    /// moves `deletionTimestamp` to `now` and makes it consume quota again
+    /// for that second. The release when it leaves storage is then exactly
+    /// what was charged — never a replacement Pod's charge (Astra R3 P1-2).
+    async fn write_deletion_rewrite<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        key: &str,
+        entry: &KvEntry,
+        obj: &mut K,
+        stored: Option<&K>,
+    ) -> ApiResult<Option<(Revision, bool)>> {
+        let value = encode_stored(obj)?;
+        if value == entry.value {
+            return Ok(Some((entry.mod_rev, false)));
+        }
+        let charge = match stored {
+            Some(stored) => {
+                let req = ChargeReq {
+                    ns,
+                    name,
+                    key,
+                    enforce: false,
+                    dry_run: false,
+                    bump_gen: false,
+                };
+                Box::pin(self.quota_charge::<K>(&req, Some(&*obj), Some(stored))).await?
+            }
+            None => crate::quota::QuotaCharge::none(),
+        };
+        let expect = ExpectRev::Exact(entry.mod_rev);
+        let written = self
+            .write_with::<K>(name, key, expect, put_value::<K>(value), &charge.ops)
+            .await;
+        let recount_after = charge.finish();
+        Ok(written?.map(|rev| (rev, recount_after)))
     }
 
     /// DELETE on a collection: deletes every selected object (missing ones
@@ -2764,6 +2835,15 @@ pub(crate) fn should_delete_during_update<K: ApiKind>(new: &K, old: &K) -> bool 
             .deletion_grace_period_seconds
             .is_none_or(|g| g == 0)
         && new.deletable_on_update()
+}
+
+/// Whether an update's quota charge is enforced against `hard`: removals
+/// only release, and a Pod `/status` write is never rejected — upstream's
+/// Pod evaluator does not handle that subresource (the kubelet reports
+/// resources already in use) — while its observed usage is still accounted
+/// (Astra R3 P1-4).
+fn enforce_quota_on_update<K: ApiKind>(removing: bool, mode: UpdateMode) -> bool {
+    !removing && !(K::DEF.id == ResourceId::Pods && mode == UpdateMode::Status)
 }
 
 /// DELETE preconditions (`storage.Preconditions.Check`).

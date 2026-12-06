@@ -847,6 +847,13 @@ impl<E: KubeletEnv> Worker<E> {
     /// runtime reports it `Ready`; a not-ready leftover is removed first. A
     /// freshly created sandbox always gets a fresh CNI attachment (any
     /// cached / journaled attachment of a previous sandbox is torn down).
+    ///
+    /// Before anything is adopted or created, the runtime must confirm it
+    /// can honour the Pod's isolation ([`PodRuntime::check_sandbox`]): an
+    /// existing sandbox of a Pod it cannot isolate (e.g. `hostUsers: false`
+    /// on a runtime without user namespaces, left over from a kubelet that
+    /// did not check) is torn down — never adopted — and no container is
+    /// (re)started.
     async fn ensure_sandbox(&mut self) -> Result<bool> {
         if let Some(at) = self.st.sandbox_retry_at {
             let now = Instant::now();
@@ -854,6 +861,11 @@ impl<E: KubeletEnv> Worker<E> {
                 self.set_wake(at - now);
                 return Ok(false);
             }
+        }
+        let cfg = sandbox_config(&self.uid, &self.pod);
+        if let Err(e) = self.sh.deps.runtime.check_sandbox(&cfg) {
+            Box::pin(self.refuse_sandbox(&e)).await?;
+            return Ok(false);
         }
         if !self.setup_volumes().await? {
             return Ok(false);
@@ -897,7 +909,6 @@ impl<E: KubeletEnv> Worker<E> {
                 self.retry_sandbox();
                 return Ok(false);
             }
-            let cfg = sandbox_config(&self.uid, &pod);
             self.st.sandbox_attempted = true;
             let created = match rt.create_sandbox(&cfg).await {
                 Ok(()) => match self.observe_sandbox().await {
@@ -929,6 +940,36 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.sandbox_retry_at = None;
         self.sh.backoff.reset(&format!("sandbox/{}/pod", self.uid));
         Ok(true)
+    }
+
+    /// The runtime cannot honour this Pod's isolation (`e` from
+    /// [`PodRuntime::check_sandbox`]): fail closed. Any existing sandbox
+    /// (and its CNI attachment) is torn down with every container in it —
+    /// it is never adopted — and sandbox creation is retried with back-off
+    /// (reporting `FailedCreatePodSandBox` each time), so no container of
+    /// the Pod ever runs.
+    async fn refuse_sandbox(&mut self, e: &Error) -> Result<()> {
+        let observed = self.observe_sandbox().await?;
+        let stale_net = !self.pod.spec.host_network && self.network_attached().await;
+        if observed.is_some() || stale_net {
+            // Containers are listed (and reported terminated) from now on.
+            self.st.sandbox_attempted = true;
+            let rt = Arc::clone(&self.sh.deps.runtime);
+            if let Ok(list) = rt.list_containers(Some(&self.uid)).await {
+                for c in &list {
+                    self.sh.probes.stop(&c.id);
+                }
+            }
+            self.st.post_started.clear();
+            // A failed teardown (`FailedKillPod`) is retried with the
+            // back-off below; the sandbox is still never adopted.
+            let _released = Box::pin(self.release_stale_sandbox()).await;
+        }
+        let msg = format!("Failed to create pod sandbox: {e}");
+        self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+            .await;
+        self.retry_sandbox();
+        Ok(())
     }
 
     /// CNI `ADD` (or, for an adopted sandbox, reuse of its observed IPs);

@@ -394,6 +394,30 @@ pub type TeardownHold = Arc<dyn core::any::Any + Send + Sync>;
 pub trait PodRuntime: Send + Sync + 'static {
     /// Creates (idempotently) the pod sandbox. Must succeed if it already exists.
     fn create_sandbox(&self, cfg: &SandboxConfig) -> impl Future<Output = Result<()>> + Send;
+    /// Verifies — without creating or touching anything — that this runtime
+    /// can honour every isolation requirement of `cfg`, i.e. that
+    /// [`Self::create_sandbox`] would not refuse it for its isolation.
+    ///
+    /// The kubelet calls this before **adopting** an existing sandbox (e.g.
+    /// after a kubelet upgrade), so a sandbox established without a
+    /// required isolation (a `hostUsers: false` Pod in the host user
+    /// namespace) is torn down instead of having containers (re)started
+    /// in it. Default: fail closed on `hostUsers: false`
+    /// ([`SandboxConfig::user_namespace`]); runtimes that do establish user
+    /// namespaces override it.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Config`] when a required isolation is unsupported.
+    fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        if cfg.user_namespace {
+            return Err(err(
+                ErrorKind::Config,
+                "hostUsers: false requires user-namespace isolation, which this runtime \
+                 cannot establish; refusing to run the pod in the host user namespace",
+            ));
+        }
+        Ok(())
+    }
     /// Stops the sandbox after every container exited (`grace` bounds stragglers).
     fn stop_sandbox(
         &self,

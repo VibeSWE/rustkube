@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use rk_admission::{AdmissionChain, AdmissionConfig, BuiltinPlugin, PodSecurityExemptions};
 use rk_apiserver::rest::{RestReply, RestRequest};
@@ -1594,4 +1594,220 @@ fn quota_r2_event_counts_are_consistent_across_groups() {
     quota(&a, "ev", "fresh", &hard);
     assert_eq!(used(&a, "fresh"), both("1"));
     assert_eq!(used(&a, "q"), both("1"));
+}
+
+/// Settable wall clock (seconds) for deletion-deadline scenarios.
+struct StepClock(Arc<AtomicI64>);
+
+impl rk_apiserver::Clock for StepClock {
+    fn now(&self) -> rk_api_meta::Time {
+        rk_api_meta::Time::from_unix_seconds(self.0.load(Ordering::SeqCst))
+    }
+}
+
+const T0: i64 = 1_800_000_000;
+
+/// [`api`] on a [`StepClock`] starting at [`T0`].
+fn clocked_api() -> (Api, Arc<AtomicI64>) {
+    let now = Arc::new(AtomicI64::new(T0));
+    (api().with_clock(StepClock(Arc::clone(&now))), now)
+}
+
+/// A [`plain_pod`] bound to a node (graceful deletion applies).
+fn bound_pod(name: &str) -> Value {
+    let mut p = plain_pod(name);
+    p["spec"]["nodeName"] = json!("n1");
+    p
+}
+
+/// Astra R3 P1-4: upstream's Pod evaluator never handles `/status`, so a
+/// kubelet status report of resources already in use is never rejected by
+/// quota — but the observed usage is accounted, so later creations cannot
+/// bypass the quota.
+#[test]
+fn quota_r3_pod_status_report_commits_and_is_accounted() {
+    let a = api();
+    namespace(&a, "st", &json!({}));
+    quota(
+        &a,
+        "st",
+        "q",
+        &json!({"requests.cpu": "400m", "limits.cpu": "2"}),
+    );
+    let mut spec = plain_pod("p");
+    spec["spec"]["containers"][0]["resources"] =
+        json!({"requests": {"cpu": "100m"}, "limits": {"cpu": "200m"}});
+    let (c, mut p) = req(&a, Method::Post, &pods("st"), &spec);
+    assert_eq!(c, 201, "{p}");
+    assert_eq!(
+        quota_status(&a, "st", "q")["used"],
+        json!({"requests.cpu": "100m", "limits.cpu": "200m"})
+    );
+    // The kubelet reports a larger allocation (500m) than `hard` (400m).
+    p["status"] = json!({"phase": "Running", "containerStatuses": [{"name": "c",
+        "image": "busybox", "imageID": "", "ready": true, "restartCount": 0,
+        "allocatedResources": {"cpu": "500m"},
+        "resources": {"requests": {"cpu": "300m"}, "limits": {"cpu": "1"}}}]});
+    let (c, b) = req(&a, Method::Put, &format!("{}/p/status", pods("st")), &p);
+    assert_eq!(c, 200, "the status report commits: {b}");
+    assert_eq!(
+        b["status"]["containerStatuses"][0]["allocatedResources"]["cpu"], "500m",
+        "{b}"
+    );
+    let (c, got) = req(&a, Method::Get, &format!("{}/p", pods("st")), &Value::Null);
+    assert_eq!(c, 200, "{got}");
+    assert_eq!(
+        got["status"]["containerStatuses"][0]["allocatedResources"]["cpu"], "500m",
+        "the new status is visible: {got}"
+    );
+    assert_eq!(
+        quota_status(&a, "st", "q")["used"],
+        json!({"requests.cpu": "500m", "limits.cpu": "1"}),
+        "the observed usage is accounted"
+    );
+    // A new Pod exceeding `hard` against the true usage is denied.
+    let mut p2 = plain_pod("p2");
+    p2["spec"]["containers"][0]["resources"] =
+        json!({"requests": {"cpu": "10m"}, "limits": {"cpu": "10m"}});
+    let (c, b) = req(&a, Method::Post, &pods("st"), &p2);
+    assert_eq!(c, 403, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("exceeded quota: q"),
+        "{b}"
+    );
+}
+
+/// Astra R3 P1-3: finalizer-held Pods pass their deletion deadlines; the
+/// finalizers are then removed by real updates (`deletionTimestamp`
+/// unchanged). `status.used` drops to zero right away in a namespace well
+/// below quota — no `403` is needed to trigger the recount — and stays
+/// exact through the final (force) deletion.
+#[test]
+fn quota_r3_expired_pod_finalizer_removal_recounts_usage() {
+    let (a, now) = clocked_api();
+    namespace(&a, "fin", &json!({}));
+    quota(
+        &a,
+        "fin",
+        "q",
+        &json!({"pods": "10", "requests.cpu": "8", "limits.cpu": "8"}),
+    );
+    let held_pod = |name: &str| {
+        let mut p = bound_pod(name);
+        p["metadata"]["finalizers"] = json!(["example.com/hold"]);
+        p["spec"]["terminationGracePeriodSeconds"] = json!(30);
+        p["spec"]["containers"][0]["resources"] =
+            json!({"requests": {"cpu": "1"}, "limits": {"cpu": "1"}});
+        p
+    };
+    for name in ["now", "slow"] {
+        let (c, b) = req(&a, Method::Post, &pods("fin"), &held_pod(name));
+        assert_eq!(c, 201, "{b}");
+    }
+    let stale = json!({"pods": "2", "requests.cpu": "2", "limits.cpu": "2"});
+    assert_eq!(quota_status(&a, "fin", "q")["used"], stale);
+    let path = |name: &str| format!("{}/{name}", pods("fin"));
+    // `now`: deleted with `gracePeriodSeconds=0` (finalizer pending), so
+    // removing its finalizer removes it; `slow`: a 30 s graceful deletion.
+    let (c, b) = req(
+        &a,
+        Method::Delete,
+        &format!("{}?gracePeriodSeconds=0", path("now")),
+        &Value::Null,
+    );
+    assert_eq!(c, 200, "{b}");
+    assert!(b["metadata"]["deletionTimestamp"].is_string(), "{b}");
+    let (c, b) = req(&a, Method::Delete, &path("slow"), &Value::Null);
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(b["metadata"]["deletionGracePeriodSeconds"], 30, "{b}");
+    assert_eq!(quota_status(&a, "fin", "q")["used"], stale);
+
+    // Strictly past both `deletionTimestamp + deletionGracePeriodSeconds`;
+    // nothing has recounted yet.
+    now.store(T0 + 61, Ordering::SeqCst);
+    assert_eq!(quota_status(&a, "fin", "q")["used"], stale);
+    let remove_finalizers = |name: &str| {
+        let (c, mut cur) = req(&a, Method::Get, &path(name), &Value::Null);
+        assert_eq!(c, 200, "{cur}");
+        let ts = cur["metadata"]["deletionTimestamp"].clone();
+        cur["metadata"]["finalizers"] = json!([]);
+        let (c, b) = req(&a, Method::Put, &path(name), &cur);
+        assert_eq!(c, 200, "{b}");
+        assert_eq!(b["metadata"]["deletionTimestamp"], ts, "unchanged: {b}");
+    };
+    let zero = json!({"pods": "0", "requests.cpu": "0", "limits.cpu": "0"});
+    remove_finalizers("now");
+    let (c, b) = req(&a, Method::Get, &path("now"), &Value::Null);
+    assert_eq!(c, 404, "the Pod left storage: {b}");
+    assert_eq!(
+        quota_status(&a, "fin", "q")["used"],
+        zero,
+        "no stale usage once expired Pods are written or gone"
+    );
+    // `slow` stays (grace 30) until its final deletion; usage stays exact.
+    remove_finalizers("slow");
+    assert_eq!(quota_status(&a, "fin", "q")["used"], zero);
+    let (c, b) = req(
+        &a,
+        Method::Delete,
+        &format!("{}?gracePeriodSeconds=0", path("slow")),
+        &Value::Null,
+    );
+    assert_eq!(c, 200, "{b}");
+    let (c, b) = req(&a, Method::Get, &path("slow"), &Value::Null);
+    assert_eq!(c, 404, "{b}");
+    assert_eq!(quota_status(&a, "fin", "q")["used"], zero);
+}
+
+/// Astra R3 P1-2: with `pods: 1`, an expired terminating Pod is recounted
+/// out and its replacement admitted; force-deleting the old Pod in the same
+/// second rewrites its deletion metadata (making it consume quota for that
+/// second) — the delete releases exactly that, never the replacement's
+/// charge, so a third Pod is still denied.
+#[test]
+fn quota_r3_force_delete_of_expired_pod_keeps_replacement_charge() {
+    let (a, now) = clocked_api();
+    namespace(&a, "fd", &json!({}));
+    quota(&a, "fd", "q", &json!({"pods": "1"}));
+    let (c, b) = req(&a, Method::Post, &pods("fd"), &bound_pod("old"));
+    assert_eq!(c, 201, "{b}");
+    let old = format!("{}/old", pods("fd"));
+    let (c, b) = req(&a, Method::Delete, &old, &Value::Null);
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(b["metadata"]["deletionGracePeriodSeconds"], 30, "{b}");
+    assert_eq!(quota_status(&a, "fd", "q")["used"], json!({"pods": "1"}));
+
+    now.store(T0 + 61, Ordering::SeqCst);
+    let (c, b) = req(&a, Method::Post, &pods("fd"), &plain_pod("replacement"));
+    assert_eq!(c, 201, "the expired Pod is recounted out: {b}");
+    assert_eq!(quota_status(&a, "fd", "q")["used"], json!({"pods": "1"}));
+
+    // Force delete in the same second.
+    let (c, b) = req(
+        &a,
+        Method::Delete,
+        &format!("{old}?gracePeriodSeconds=0"),
+        &Value::Null,
+    );
+    assert_eq!(c, 200, "{b}");
+    let (c, b) = req(&a, Method::Get, &old, &Value::Null);
+    assert_eq!(c, 404, "{b}");
+    assert_eq!(
+        quota_status(&a, "fd", "q")["used"],
+        json!({"pods": "1"}),
+        "the replacement's charge is intact"
+    );
+    let (c, b) = req(&a, Method::Post, &pods("fd"), &plain_pod("third"));
+    assert_eq!(c, 403, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("exceeded quota: q"),
+        "{b}"
+    );
+    assert_eq!(quota_status(&a, "fd", "q")["used"], json!({"pods": "1"}));
 }

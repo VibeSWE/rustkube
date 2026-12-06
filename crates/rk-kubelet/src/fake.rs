@@ -1212,6 +1212,11 @@ struct RtState {
     /// so the next inventory attributes it to the pod again (and reports
     /// zero unreadable markers).
     transient_unreadable_on_remove: HashSet<String>,
+    /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
+    /// `check_sandbox` / `create_sandbox` (see
+    /// [`FakeRuntime::reject_user_namespaces`]). Default `false`: the fake
+    /// establishes user namespaces.
+    reject_user_namespaces: bool,
 }
 
 struct RtInner {
@@ -1236,6 +1241,13 @@ impl core::fmt::Debug for FakeRuntime {
 
 fn rt_err(msg: impl Into<String>) -> crate::error::Error {
     err(ErrorKind::Runtime, msg)
+}
+
+fn user_namespace_unsupported() -> crate::error::Error {
+    err(
+        ErrorKind::Config,
+        "hostUsers: false requires user-namespace isolation, which this runtime cannot establish",
+    )
 }
 
 impl RtInner {
@@ -1319,6 +1331,7 @@ impl FakeRuntime {
                     unreadable_markers: 0,
                     unreadable_on_remove: HashSet::new(),
                     transient_unreadable_on_remove: HashSet::new(),
+                    reject_user_namespaces: false,
                 }),
                 clock,
             }),
@@ -1328,6 +1341,15 @@ impl FakeRuntime {
     /// Scripts every container named `name`.
     pub fn script(&self, name: &str, s: ContainerScript) {
         lock(&self.inner.state).scripts.insert(name.to_owned(), s);
+    }
+
+    /// `reject = true`: the runtime cannot establish user namespaces (like
+    /// `RtPodRuntime`), so `hostUsers: false` sandboxes fail
+    /// `check_sandbox` and `create_sandbox` with [`ErrorKind::Config`].
+    /// Existing sandboxes are kept (an upgrade over a sandbox created
+    /// before the check existed).
+    pub fn reject_user_namespaces(&self, reject: bool) {
+        lock(&self.inner.state).reject_user_namespaces = reject;
     }
 
     /// Fails the next `n` sandbox creations.
@@ -1569,7 +1591,9 @@ impl PodRuntime for FakeRuntime {
         let now = self.inner.now_ns();
         let mut st = lock(&self.inner.state);
         RtInner::op(&mut st, format!("create_sandbox {}", cfg.pod_uid));
-        let out = if st.fail_sandbox > 0 {
+        let out = if st.reject_user_namespaces && cfg.user_namespace {
+            Err(user_namespace_unsupported())
+        } else if st.fail_sandbox > 0 {
             st.fail_sandbox -= 1;
             Err(rt_err("injected sandbox creation failure"))
         } else {
@@ -1581,6 +1605,13 @@ impl PodRuntime for FakeRuntime {
         };
         drop(st);
         ready(out)
+    }
+
+    fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        if cfg.user_namespace && lock(&self.inner.state).reject_user_namespaces {
+            return Err(user_namespace_unsupported());
+        }
+        Ok(())
     }
 
     fn stop_sandbox(

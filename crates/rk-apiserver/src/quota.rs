@@ -66,6 +66,13 @@ pub(crate) struct QuotaCharge<'a> {
     /// Conditional `Put`s of every charged quota and the namespace generation
     /// fence op (append to the write's batch).
     pub(crate) ops: Vec<BatchOp>,
+    /// The write replaces or removes a Pod whose compute usage was released
+    /// by time alone ([`resource_quota::pod_released_by_deadline`]): its
+    /// delta sees nothing to release while `status.used` may still carry
+    /// the pre-expiry charge. Once the write committed (and this charge —
+    /// with its lock — was released by [`Self::finish`]), the caller runs
+    /// [`ApiPipeline::recount_quota_usage`].
+    pub(crate) recount_after: bool,
     /// Held until the write committed (or failed).
     _guard: Option<tokio::sync::MutexGuard<'a, ()>>,
 }
@@ -74,15 +81,23 @@ impl core::fmt::Debug for QuotaCharge<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("QuotaCharge")
             .field("ops", &self.ops.len())
+            .field("recount_after", &self.recount_after)
             .finish_non_exhaustive()
     }
 }
 
 impl QuotaCharge<'_> {
+    /// Releases the charge (and its lock) once the write committed or
+    /// failed; returns [`Self::recount_after`].
+    pub(crate) fn finish(self) -> bool {
+        self.recount_after
+    }
+
     /// Nothing to charge.
     pub(crate) fn none() -> Self {
         Self {
             ops: Vec::new(),
+            recount_after: false,
             _guard: None,
         }
     }
@@ -121,6 +136,13 @@ fn quota_view<K: ApiKind>(obj: &K) -> AdmissionObject {
     } else {
         AdmissionObject::other(ObjectMeta::default())
     }
+}
+
+/// Whether `old` is a Pod whose compute usage was released by its deletion
+/// deadline alone ([`resource_quota::pod_released_by_deadline`]).
+fn released_by_deadline(old: Option<&AdmissionObject>, now: rk_api_meta::Time) -> bool {
+    old.and_then(AdmissionObject::as_pod)
+        .is_some_and(|p| resource_quota::pod_released_by_deadline(p, now))
 }
 
 fn rejected(e: &rk_admission::AdmissionError) -> ApiError {
@@ -287,7 +309,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 _ => true,
             };
             if new_u == old_u && same_scopes {
-                return Ok(QuotaCharge::none());
+                let mut none = QuotaCharge::none();
+                none.recount_after = !r.dry_run && released_by_deadline(old, now);
+                return Ok(none);
             }
         }
         let (quotas, gen_expect) = self.quota_entries_and_gen(r.ns).await?;
@@ -300,6 +324,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     Bytes::copy_from_slice(quota_gen_key(r.ns).as_bytes()),
                     gen_expect,
                 )],
+                recount_after: false,
                 _guard: None,
             });
         }
@@ -337,6 +362,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let ops = build_quota_ops(r, &quotas, charged, gen_expect)?;
         Ok(QuotaCharge {
             ops,
+            recount_after: released_by_deadline(old, now),
             _guard: Some(guard),
         })
     }
@@ -396,6 +422,69 @@ impl<S: KvStore> ApiPipeline<S> {
             out.push(fresh);
         }
         Ok(changed.then_some(out))
+    }
+
+    /// Authoritative recount of every initialized quota of `ns` after a
+    /// committed write flagged [`QuotaCharge::recount_after`] (a Pod whose
+    /// compute usage was released by its deletion deadline alone was
+    /// rewritten or removed): `status.used` is set to the usage of the live
+    /// objects at the pipeline clock, so `kubectl describe quota` never keeps
+    /// reporting the expired Pod — without waiting for a `403`.
+    ///
+    /// Best effort and fail-safe: the write it follows already committed, and
+    /// the stored usage it replaces can only be *higher* than the recount
+    /// (deadline expiry only ever releases usage), so a failed recount leaves
+    /// an over- (never under-) count that the next recount repairs. Each
+    /// recounted quota commits fenced on the `mod_revision` read *before*
+    /// the objects were listed (every charging write moves it), so it can
+    /// never drop a concurrent charge; a lost race re-reads and recounts.
+    ///
+    /// No-op unless `needed` (the [`QuotaCharge::finish`] flag).
+    pub(crate) async fn recount_quota_usage(&self, ns: &str, needed: bool) {
+        if !needed || !self.quota_enabled() || ns.is_empty() {
+            return;
+        }
+        let _guard = self.quota_lock.lock().await;
+        for _ in 0..MAX_RETRIES {
+            match Box::pin(self.recount_quota_usage_once(ns)).await {
+                Ok(false) => {}
+                // Done, or failed safe (usage stays over-counted, see above).
+                Ok(true) | Err(_) => return,
+            }
+        }
+    }
+
+    /// One fenced recount pass; `Ok(false)` when a quota moved concurrently.
+    async fn recount_quota_usage_once(&self, ns: &str) -> ApiResult<bool> {
+        let (quotas, _) = self.quota_entries_and_gen(ns).await?;
+        if quotas.is_empty() {
+            return Ok(true);
+        }
+        let objs: Vec<ResourceQuota> = quotas.iter().map(|(_, q)| q.clone()).collect();
+        let Some(fresh) = Box::pin(self.replenished_quotas(ns, &quotas, &objs)).await? else {
+            return Ok(true);
+        };
+        let mut done = true;
+        for ((entry, stored), mut q) in quotas.iter().zip(fresh) {
+            if q.status.used == stored.status.used {
+                continue;
+            }
+            let Ok(key) = core::str::from_utf8(&entry.key) else {
+                continue;
+            };
+            let encoded = encode_stored(&mut q)?;
+            let name = q.metadata.name.clone();
+            let wrote = self
+                .write::<ResourceQuota>(
+                    &name,
+                    key,
+                    ExpectRev::Exact(entry.mod_rev),
+                    put_value::<ResourceQuota>(encoded),
+                )
+                .await?;
+            done &= wrote.is_some();
+        }
+        Ok(done)
     }
 
     /// Initializes one stored uninitialized `ResourceQuota` (`needs_recount`)
