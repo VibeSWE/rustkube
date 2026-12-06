@@ -794,6 +794,12 @@ fn strs(v: &[&str]) -> Vec<String> {
 ///   `rules`, `aggregationRule`, `subjects` and `roleRef` can never change,
 ///   yet a foreground-deleted RBAC object (and its namespace) always
 ///   finishes deleting.
+/// * `apiservices.apiregistration.k8s.io` gets the GC verbs like every
+///   monitored kind, but the shipped pipeline confines this identity's
+///   `patch` / `update` on them to the same garbage-collection metadata
+///   removal (`ApiPipeline::with_gc_only_rbac_writer`): any `spec` change
+///   (backend `service`, `caBundle`, ...) is `403`, so the controller
+///   manager can never redirect an aggregated API.
 /// * `create` is granted only for [`CONTROLLER_MANAGER_CREATES`] (no
 ///   cluster-wide `create` on jobs, networkpolicies, ...).
 #[must_use]

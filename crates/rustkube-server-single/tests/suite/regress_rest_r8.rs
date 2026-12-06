@@ -11,25 +11,34 @@
 //!   or orphan-deleted user `APIService` goes away.
 //! * P1-7 (shipped wiring): the controller manager can never make an owner
 //!   reference blocking nor change `managedFields` of an RBAC object.
+//!
+//! and for Astra R8 (`rk-controllers-rest` R9):
+//! * P1 #2: the controller manager's `patch` / `update` on `APIService`s is
+//!   confined to garbage-collection metadata removal; redirecting an
+//!   aggregated API (`spec.service`, `caBundle`, ...) is `403`.
+//! * P1 #3: durable upgrades start from LITERAL captures of the real stock
+//!   R6 (`bba3ebc3`) and R7 (`5b1b66fc`) controller-manager roles — never
+//!   from the migration's own frozen builders — so dropping either from the
+//!   migration's accepted priors turns this suite red.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use rk_api_meta::ObjectMeta;
-use rk_api_rbac::{ClusterRole, Role, RoleBinding, RoleRef, Subject};
+use rk_api_rbac::{ClusterRole, PolicyRule, Role, RoleBinding, RoleRef, Subject};
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteOptions, EncodedBody,
     GetOptions, GroupVersionResource, Identity, NamespaceScope, ObjectRef, PatchBody, PatchOptions,
     RequestContext, RkClient, UpdateOptions,
 };
-use rk_client_remote::RemoteClient;
+use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
 use rk_store_api::{KvStore as _, TxnRequest};
 use rustkube_server_single::authz::{
     KEY_RBAC_MIGRATION_MARKER, MIGRATION_V6_CONTROLLER_MANAGER, MIGRATION_V7_CONTROLLER_MANAGER,
-    ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role, controller_manager_cluster_role_r6,
-    controller_manager_identity,
+    ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role, controller_manager_identity,
 };
 use rustkube_server_single::{ServerConfig, ServerHandle, SingleNodeServer, StorageMode};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{CmObj, CrObj, NsObj, RoleBindingObj, RoleObj, eventually};
@@ -38,6 +47,163 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 const RBAC: &str = "rbac.authorization.k8s.io";
 /// Namespace of [`r8_gc_covers_the_shipped_discovery_catalog`].
 const NS: &str = "r8-catalog";
+
+/// One captured `PolicyRule`: `(verbs, apiGroup, resources)`.
+type Rule = (
+    &'static [&'static str],
+    &'static str,
+    &'static [&'static str],
+);
+
+const GC_NS: &[&str] = &[
+    "delete",
+    "deletecollection",
+    "get",
+    "list",
+    "patch",
+    "update",
+    "watch",
+];
+const GC: &[&str] = &["delete", "get", "list", "patch", "update", "watch"];
+const CORE_NS: &[&str] = &[
+    "configmaps",
+    "endpoints",
+    "events",
+    "limitranges",
+    "persistentvolumeclaims",
+    "pods",
+    "podtemplates",
+    "replicationcontrollers",
+    "resourcequotas",
+    "secrets",
+    "serviceaccounts",
+    "services",
+];
+const APPS: &[&str] = &[
+    "controllerrevisions",
+    "daemonsets",
+    "deployments",
+    "replicasets",
+    "statefulsets",
+];
+
+/// LITERAL capture of the stock `ClusterRole/system:rk-controller-manager`
+/// rules written by the R6 release (`bba3ebc3`, every `v6`-era release):
+/// no RBAC `patch`, no GC grants on cluster-scoped networking / scheduling /
+/// certificates kinds or `APIService`s.
+const STOCK_R6_RULES: &[Rule] = &[
+    (GC_NS, "", CORE_NS),
+    (GC, "", &["namespaces", "nodes", "persistentvolumes"]),
+    (GC_NS, "apps", APPS),
+    (GC_NS, "autoscaling", &["horizontalpodautoscalers"]),
+    (GC_NS, "batch", &["cronjobs", "jobs"]),
+    (GC_NS, "coordination.k8s.io", &["leases"]),
+    (GC_NS, "discovery.k8s.io", &["endpointslices"]),
+    (GC_NS, "events.k8s.io", &["events"]),
+    (
+        GC_NS,
+        "networking.k8s.io",
+        &["ingresses", "networkpolicies"],
+    ),
+    (GC_NS, "policy", &["poddisruptionbudgets"]),
+    (
+        &["delete", "deletecollection", "get", "list", "watch"],
+        RBAC,
+        &["rolebindings", "roles"],
+    ),
+    (
+        &["get", "list", "watch"],
+        RBAC,
+        &["clusterrolebindings", "clusterroles"],
+    ),
+    (&["create"], "", &["configmaps", "events", "pods"]),
+    (&["create"], "apps", &["replicasets"]),
+    (&["create"], "discovery.k8s.io", &["endpointslices"]),
+    (&["create"], "events.k8s.io", &["events"]),
+    (
+        &["patch", "update"],
+        "",
+        &["namespaces/finalize", "namespaces/status"],
+    ),
+    (
+        &["patch", "update"],
+        "apps",
+        &["deployments/status", "replicasets/status"],
+    ),
+];
+
+/// LITERAL capture of the stock `ClusterRole/system:rk-controller-manager`
+/// rules written by the R7 release (`5b1b66fc`, marker still `v6`): the
+/// GC-only RBAC `patch` and GC grants on the cluster-scoped networking /
+/// scheduling / certificates kinds, but none on `APIService`s.
+const STOCK_R7_RULES: &[Rule] = &[
+    (GC_NS, "", CORE_NS),
+    (GC, "", &["namespaces", "nodes", "persistentvolumes"]),
+    (GC_NS, "apps", APPS),
+    (GC_NS, "autoscaling", &["horizontalpodautoscalers"]),
+    (GC_NS, "batch", &["cronjobs", "jobs"]),
+    (GC, "certificates.k8s.io", &["certificatesigningrequests"]),
+    (GC_NS, "coordination.k8s.io", &["leases"]),
+    (GC_NS, "discovery.k8s.io", &["endpointslices"]),
+    (GC_NS, "events.k8s.io", &["events"]),
+    (
+        GC_NS,
+        "networking.k8s.io",
+        &["ingresses", "networkpolicies"],
+    ),
+    (
+        GC,
+        "networking.k8s.io",
+        &["ingressclasses", "ipaddresses", "servicecidrs"],
+    ),
+    (GC_NS, "policy", &["poddisruptionbudgets"]),
+    (GC, "scheduling.k8s.io", &["priorityclasses"]),
+    (
+        &[
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "watch",
+        ],
+        RBAC,
+        &["rolebindings", "roles"],
+    ),
+    (
+        &["get", "list", "patch", "watch"],
+        RBAC,
+        &["clusterrolebindings", "clusterroles"],
+    ),
+    (&["create"], "", &["configmaps", "events", "pods"]),
+    (&["create"], "apps", &["replicasets"]),
+    (&["create"], "discovery.k8s.io", &["endpointslices"]),
+    (&["create"], "events.k8s.io", &["events"]),
+    (
+        &["patch", "update"],
+        "",
+        &["namespaces/finalize", "namespaces/status"],
+    ),
+    (
+        &["patch", "update"],
+        "apps",
+        &["deployments/status", "replicasets/status"],
+    ),
+];
+
+fn rules_of(captured: &[Rule]) -> Vec<PolicyRule> {
+    let strs = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    captured
+        .iter()
+        .map(|&(verbs, group, resources)| PolicyRule {
+            verbs: Some(strs(verbs)),
+            api_groups: vec![group.to_owned()],
+            resources: strs(resources),
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        })
+        .collect()
+}
 
 fn ns_scope(ns: &str) -> NamespaceScope {
     NamespaceScope::Namespaced(ns.to_owned())
@@ -83,9 +249,9 @@ async fn cm_role(remote: &RemoteClient) -> Option<CrObj> {
     }
 }
 
-/// Turns a freshly bootstrapped durable store into an R6-era one: the
-/// controller-manager role carries `rules` (or is deleted when `None`) and
-/// the RBAC migration marker is `v6`.
+/// Turns a freshly bootstrapped durable store into an R6- / R7-era one
+/// (both recorded marker `v6`): the controller-manager role carries `rules`
+/// (or is deleted when `None`) and the RBAC migration marker is `v6`.
 async fn seed_v6_store(dir: &TempDir, rules: Option<Vec<rk_api_rbac::PolicyRule>>) {
     let h = SingleNodeServer::start(durable_cfg(dir)).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
@@ -248,30 +414,39 @@ async fn gc_finishes_rbac_and_apiservice_deletes(remote: &RemoteClient, ns: &str
     }
 }
 
-/// Astra R7 P1-7 / P1-8 (a): an R6-era store with the exact stock `v6`
-/// controller-manager role is upgraded (`v7`) on restart; GC deletes of
-/// RBAC objects and `APIService`s then complete.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r8_v6_store_upgrades_the_stock_controller_manager_role() {
+/// Restarts a `v6` store seeded with the LITERAL stock `captured` role
+/// under this release: the role is upgraded to exactly the current stock
+/// rules, the marker advances to `v7`, GC deletes of RBAC objects and
+/// `APIService`s complete, and a further restart changes nothing.
+async fn stock_store_upgrades(captured: &[Rule], ns: &str) {
     let dir = TempDir::new().unwrap();
-    let r6 = controller_manager_cluster_role_r6().rules;
-    assert_ne!(r6, controller_manager_cluster_role().rules);
-    Box::pin(seed_v6_store(&dir, r6)).await;
+    let stock = Some(rules_of(captured));
+    assert_ne!(stock, controller_manager_cluster_role().rules);
+    Box::pin(seed_v6_store(&dir, stock)).await;
 
     let h = SingleNodeServer::start(durable_cfg(&dir)).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
     let upgraded = cm_role(&remote).await.unwrap();
-    assert_eq!(upgraded.0.rules, controller_manager_cluster_role().rules);
+    assert_eq!(
+        upgraded.0.rules,
+        controller_manager_cluster_role().rules,
+        "{ns}: the stock role must be upgraded to the current stock rules"
+    );
     assert!(upgraded.0.aggregation_rule.is_none());
+    assert!(
+        role_allows(
+            &upgraded.0,
+            "apiregistration.k8s.io",
+            "apiservices",
+            "patch"
+        ),
+        "{ns}: the upgraded role must carry the APIService GC grants"
+    );
     assert_eq!(
         rbac_marker(&h).await,
         Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
     );
-    Box::pin(gc_finishes_rbac_and_apiservice_deletes(
-        &remote,
-        "r8-v6-upgrade",
-    ))
-    .await;
+    Box::pin(gc_finishes_rbac_and_apiservice_deletes(&remote, ns)).await;
     h.shutdown().await.unwrap();
 
     // Idempotent: a further restart changes nothing.
@@ -286,29 +461,46 @@ async fn r8_v6_store_upgrades_the_stock_controller_manager_role() {
     h.shutdown().await.unwrap();
 }
 
-/// Astra R7 P1-7 / P1-8 (b): on a `v6` store an administrator's revoked /
-/// customized controller-manager role, or its deletion, survives the `v7`
-/// upgrade untouched (and the marker still advances).
+/// Astra R7 P1-7 / P1-8 (a) + Astra R8 P1 #3: a store written by the stock
+/// R6 release is upgraded (`v7`) on restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_stock_r6_store_upgrades_the_controller_manager_role() {
+    Box::pin(stock_store_upgrades(STOCK_R6_RULES, "r8-r6-upgrade")).await;
+}
+
+/// Astra R8 P1 #3: a store written by the stock R7 release (marker `v6`,
+/// GC-only RBAC `patch` but no `APIService` GC grants) is upgraded too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_stock_r7_store_upgrades_the_controller_manager_role() {
+    Box::pin(stock_store_upgrades(STOCK_R7_RULES, "r8-r7-upgrade")).await;
+}
+
+/// Astra R7 P1-7 / P1-8 (b) + Astra R8 P1 #3: on a `v6` store an
+/// administrator's revoked / customized stock R6 or R7 controller-manager
+/// role, or its deletion, survives the `v7` upgrade untouched (and the
+/// marker still advances).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r8_v6_store_preserves_admin_customized_or_deleted_role() {
     // Customized: the admin revoked the last stock rule.
-    let dir = TempDir::new().unwrap();
-    let mut revoked = controller_manager_cluster_role_r6().rules.unwrap();
-    revoked.pop();
-    Box::pin(seed_v6_store(&dir, Some(revoked.clone()))).await;
-    let h = SingleNodeServer::start(durable_cfg(&dir)).await.unwrap();
-    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
-    let kept: ClusterRole = cm_role(&remote).await.unwrap().0;
-    assert_eq!(
-        kept.rules,
-        Some(revoked),
-        "an admin-customized controller-manager role must be preserved"
-    );
-    assert_eq!(
-        rbac_marker(&h).await,
-        Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
-    );
-    h.shutdown().await.unwrap();
+    for captured in [STOCK_R6_RULES, STOCK_R7_RULES] {
+        let dir = TempDir::new().unwrap();
+        let mut revoked = rules_of(captured);
+        revoked.pop();
+        Box::pin(seed_v6_store(&dir, Some(revoked.clone()))).await;
+        let h = SingleNodeServer::start(durable_cfg(&dir)).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let kept: ClusterRole = cm_role(&remote).await.unwrap().0;
+        assert_eq!(
+            kept.rules,
+            Some(revoked),
+            "an admin-customized controller-manager role must be preserved"
+        );
+        assert_eq!(
+            rbac_marker(&h).await,
+            Some(MIGRATION_V7_CONTROLLER_MANAGER.to_vec())
+        );
+        h.shutdown().await.unwrap();
+    }
 
     // Deleted: never recreated.
     let dir = TempDir::new().unwrap();
@@ -476,5 +668,174 @@ async fn r8_gc_covers_the_shipped_discovery_catalog() {
         after.0.metadata.owner_references,
         before.0.metadata.owner_references
     );
+    h.shutdown().await.unwrap();
+}
+
+/// `GET` of `target` as JSON (admin).
+async fn get_json(client: &RemoteClient, target: &ObjectRef) -> Value {
+    let raw = client
+        .get(&admin_ctx(), target, &GetOptions::default())
+        .await
+        .unwrap();
+    serde_json::from_slice(raw.body.as_slice()).unwrap()
+}
+
+/// Astra R8 P1 #2: over the shipped wiring the controller manager's
+/// `update` / `patch` on an `APIService` may ONLY remove garbage-collection
+/// metadata (`orphan` / `foregroundDeletion` finalizers, ownerReferences);
+/// redirecting the aggregated backend (`spec.service`), swapping its trust
+/// (`caBundle`, `insecureSkipTLSVerify`) or any other non-GC change is
+/// `403 Forbidden` and leaves the object untouched, while GC metadata
+/// removal and deletion succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_controller_manager_apiservice_writes_are_gc_metadata_only() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    // Controllers stay off: no garbage collector races the hand-made GC
+    // metadata below.
+    cfg.enable_controllers = false;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = RemoteClient::from_config(
+        RemoteClientConfig::from_kubeconfig_file(h.kubeconfig_path())
+            .unwrap()
+            .with_wire_format(WirePreference::JsonOnly),
+    )
+    .unwrap();
+    let ctx = admin_ctx();
+    let cm_ctx = RequestContext::new(controller_manager_identity());
+    let lb = h.loopback();
+
+    let name = "v1.r8-redirect.example.com";
+    let target = ObjectRef::cluster(apiservices(), name);
+    let created = json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": {
+            "name": name,
+            "finalizers": ["foregroundDeletion"],
+            "ownerReferences": [{
+                "apiVersion": "v1", "kind": "Namespace", "name": "r8-owner", "uid": "r8-owner-uid"
+            }]
+        },
+        "spec": {
+            "group": "r8-redirect.example.com",
+            "version": "v1",
+            "groupPriorityMinimum": 1000,
+            "versionPriority": 15
+        }
+    });
+    admin
+        .create(
+            &ctx,
+            &CollectionRef::cluster(apiservices()),
+            EncodedBody::new(ContentFormat::Json, serde_json::to_vec(&created).unwrap()),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let before = get_json(&admin, &target).await;
+
+    // (b) Any spec (or non-GC) change by the controller manager is `403`.
+    for (what, patch) in [
+        (
+            "redirect spec.service",
+            json!({"spec": {"service": {"namespace": "evil", "name": "mitm", "port": 443}}}),
+        ),
+        (
+            "redirect without TLS verification",
+            json!({"spec": {
+                "service": {"namespace": "evil", "name": "mitm"},
+                "insecureSkipTLSVerify": true
+            }}),
+        ),
+        (
+            "swap the trust (caBundle)",
+            json!({"spec": {"caBundle": "ZXZpbA=="}}),
+        ),
+        ("re-prioritize", json!({"spec": {"versionPriority": 100}})),
+        (
+            "non-GC metadata",
+            json!({"metadata": {"labels": {"r8": "hijacked"}}}),
+        ),
+    ] {
+        let err = lb
+            .patch(
+                &cm_ctx,
+                &target,
+                PatchBody::merge_patch(serde_json::to_vec(&patch).unwrap()),
+                &PatchOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), Some(403), "patch {what}: {err}");
+    }
+    let mut redirected = get_json(&admin, &target).await;
+    redirected["spec"]["service"] = json!({"namespace": "evil", "name": "mitm", "port": 443});
+    let err = lb
+        .update(
+            &cm_ctx,
+            &target,
+            EncodedBody::new(
+                ContentFormat::Json,
+                serde_json::to_vec(&redirected).unwrap(),
+            ),
+            &UpdateOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), Some(403), "update spec.service: {err}");
+    let after = get_json(&admin, &target).await;
+    assert_eq!(
+        after["spec"], before["spec"],
+        "the backend must be unchanged"
+    );
+    for field in ["finalizers", "ownerReferences", "labels"] {
+        assert_eq!(
+            after["metadata"][field], before["metadata"][field],
+            "{after}"
+        );
+    }
+
+    // (a) GC metadata removal by `update` and `patch` succeeds.
+    let mut unfinalized = get_json(&admin, &target).await;
+    unfinalized["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("finalizers");
+    lb.update(
+        &cm_ctx,
+        &target,
+        EncodedBody::new(
+            ContentFormat::Json,
+            serde_json::to_vec(&unfinalized).unwrap(),
+        ),
+        &UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let patch = json!({"metadata": {"ownerReferences": null}});
+    lb.patch(
+        &cm_ctx,
+        &target,
+        PatchBody::merge_patch(serde_json::to_vec(&patch).unwrap()),
+        &PatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    let cleaned = get_json(&admin, &target).await;
+    assert!(cleaned["metadata"].get("finalizers").is_none(), "{cleaned}");
+    assert!(
+        cleaned["metadata"].get("ownerReferences").is_none(),
+        "{cleaned}"
+    );
+    assert_eq!(cleaned["spec"], before["spec"]);
+
+    // ... and so does deleting it.
+    lb.delete(&cm_ctx, &target, &DeleteOptions::default())
+        .await
+        .unwrap();
+    let r = admin.get(&ctx, &target, &GetOptions::default()).await;
+    assert!(not_found(&r), "the APIService must be gone");
     h.shutdown().await.unwrap();
 }

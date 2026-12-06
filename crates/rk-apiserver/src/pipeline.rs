@@ -65,7 +65,7 @@ const GENERATE_NAME_ATTEMPTS: usize = 8;
 /// Attempts of a namespaced create whose namespace kept changing between
 /// the observation of its revision and the commit (see
 /// [`ApiPipeline::create`]).
-const NS_FENCE_ATTEMPTS: usize = 8;
+pub(crate) const NS_FENCE_ATTEMPTS: usize = 8;
 /// `generateName` random suffix length.
 const GENERATED_SUFFIX_LEN: usize = 5;
 /// `maxGeneratedNameLength` (63 - 5).
@@ -195,14 +195,16 @@ tokio::task_local! {
 /// state the create transaction asserts: an `Absent` compare can only pass
 /// when admission itself saw no namespace (and `NamespaceLifecycle` then
 /// rejected the create with `404`).
+///
+/// Custom-resource creates (`ApiPipeline::cr_create`) take the same fence.
 #[derive(Debug)]
-struct NamespaceFence {
+pub(crate) struct NamespaceFence {
     /// Storage key of the namespace.
-    key: String,
+    pub(crate) key: String,
     /// Its observed storage revision.
-    expect: ExpectRev,
+    pub(crate) expect: ExpectRev,
     /// Its observed lifecycle state (`None`: absent), handed to admission.
-    pin: NamespacePin,
+    pub(crate) pin: NamespacePin,
 }
 
 /// Why one create attempt wrote nothing and must be retried.
@@ -635,6 +637,14 @@ impl<S: KvStore> ApiPipeline<S> {
     /// Lets a garbage collector clear `foregroundDeletion` / `orphan` on
     /// RBAC objects (granted `patch` on them) without ever being able to
     /// grant, widen or re-target a permission.
+    ///
+    /// The same confinement covers `apiservices.apiregistration.k8s.io`
+    /// (whose `patch` / `update` the garbage collector is granted): a
+    /// create, or any update changing `spec` (the aggregated backend
+    /// `service`, `caBundle`, `insecureSkipTLSVerify`, ...) or any non-GC
+    /// metadata, is `403 Forbidden`, so this identity can never redirect
+    /// an aggregated API; deleting an `APIService` stays a plain
+    /// authorization decision.
     #[must_use]
     pub fn with_gc_only_rbac_writer(mut self, username: impl Into<String>) -> Self {
         self.gc_only_rbac_writers.push(username.into());
@@ -1214,13 +1224,29 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         w: &WriteOpts<'_>,
     ) -> ApiResult<Option<NamespaceFence>> {
-        if !K::DEF.namespaced || ns.is_empty() || w.dry_run || self.cfg.admission.is_none() {
+        if !K::DEF.namespaced || w.dry_run {
+            return Ok(None);
+        }
+        self.namespace_fence_in(qr::<K>(), ns).await
+    }
+
+    /// The single pinned read behind every namespace fence (see
+    /// [`Self::create`]) of a create of a namespaced `gr` in `ns`; `None`
+    /// without a namespace or without built-in admission (nothing consults
+    /// the namespace then). The caller rules out cluster-scoped kinds and
+    /// dry runs.
+    pub(crate) async fn namespace_fence_in(
+        &self,
+        gr: GroupResource<'_>,
+        ns: &str,
+    ) -> ApiResult<Option<NamespaceFence>> {
+        if ns.is_empty() || self.cfg.admission.is_none() {
             return Ok(None);
         }
         let found = self
             .fetch_entry::<rk_api_core::Namespace>("", ns)
             .await
-            .map_err(|e| ApiError::store(qr::<K>(), ns, &e))?;
+            .map_err(|e| ApiError::store(gr, ns, &e))?;
         Ok(Some(match found {
             Some((key, entry)) => {
                 let live = decode_stored::<rk_api_core::Namespace>(&entry)?;

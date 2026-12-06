@@ -788,7 +788,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 ))
             })?;
             next.stamp_type_meta();
-            if a.sub.is_empty() && next.rbac().is_some() {
+            if a.sub.is_empty() && crate::rbac::gc_guarded(&next) {
                 let (url_name, old) = match a.op {
                     AdmissionOperation::Update => (a.name, old),
                     _ => ("", None),

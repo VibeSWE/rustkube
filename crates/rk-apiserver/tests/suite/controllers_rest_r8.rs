@@ -11,6 +11,14 @@
 //!   (merge / JSON patch, reset, apply), while the server's own field
 //!   tracking of its permitted writes keeps working.
 //!
+//! and for the Astra R8 review (R9):
+//!
+//! * P1 #1 — a namespaced CUSTOM RESOURCE create takes the same single
+//!   pinned namespace read: admission evaluates it and the create
+//!   transaction asserts its revision next to the object and CRD revisions,
+//!   so a namespace that starts terminating between admission and commit
+//!   rejects the create (`403`) instead of leaving an orphaned object.
+//!
 //! Read / write races are made deterministic with
 //! [`GetHookStore`](crate::ssa_r1::GetHookStore).
 
@@ -25,7 +33,8 @@ use rk_store_api::{KvStore as _, TxnRequest};
 use rk_wire::Method;
 use serde_json::{Value, json};
 
-use crate::ssa_r1::{APPLY, GetHookStore, MERGE, Reply, admin, get, send_as, send_json};
+use crate::crd::{create_crd, widget};
+use crate::ssa_r1::{APPLY, GetHookStore, MERGE, Reply, admin, get, send, send_as, send_json};
 
 // ---------------------------------------------------------------------------
 // [P1-6] Admission evaluates the pinned namespace read
@@ -100,6 +109,59 @@ fn p1_6_a_namespace_appearing_after_the_pinned_read_is_never_admitted() {
     assert_eq!(r.code, 404, "{}", r.body);
     let (orphan, _) = block_on(store.inner.get(cm_key.as_bytes(), None)).unwrap();
     assert!(orphan.is_none(), "no orphan under a deleted namespace");
+}
+
+// ---------------------------------------------------------------------------
+// [R8 P1 #1] A namespaced custom-resource create fences its namespace
+// ---------------------------------------------------------------------------
+
+/// Astra R8 P1 #1: the namespace is live when the custom-resource create
+/// reads it (admission admits exactly that read) and starts terminating
+/// right after it, i.e. between admission and commit. Before R9 the CR
+/// create committed with only the object and CRD revisions checked: an
+/// orphaned `Widget` survived in the terminating namespace. Now the commit's
+/// namespace-revision compare fails, re-admission sees the terminating
+/// namespace and rejects the create with `403`; nothing is written.
+#[test]
+fn r8_p1_1_namespaced_custom_resource_create_is_fenced_on_its_namespace() {
+    let store = GetHookStore::default();
+    let cfg = AdmissionConfig::none().with_plugin(BuiltinPlugin::NamespaceLifecycle, true);
+    let api = ApiPipeline::new(store.clone())
+        .with_config(PipelineConfig {
+            elide_noop_updates: true,
+            admission: Some(AdmissionChain::with_config(cfg)),
+        })
+        .with_crds();
+    create_crd(&api);
+    let ns = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "race"}});
+    let r = send_json(&api, Method::Post, "/api/v1/namespaces", &ns);
+    assert_eq!(r.code, 201, "{}", r.body);
+    let side = Arc::new(ApiPipeline::new(store.inner.clone()));
+    let side2 = Arc::clone(&side);
+    store.arm(registry::NAMESPACES.key("", "race"), move || {
+        // The namespace starts terminating right after the create's single
+        // (pinned) read of it.
+        let r = send(&*side2, Method::Delete, "/api/v1/namespaces/race", b"", "");
+        assert!(matches!(r.code, 200 | 202), "{}", r.body);
+    });
+    let widgets = "/apis/example.com/v1/namespaces/race/widgets";
+    let r = send_json(&api, Method::Post, widgets, &widget("orphan", 1));
+    assert!(
+        !store.armed(),
+        "the namespace started terminating between admission and commit"
+    );
+    assert_eq!(r.code, 403, "{}", r.body);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("being terminated")),
+        "{}",
+        r.body
+    );
+    let live = get(&*side, "/api/v1/namespaces/race");
+    assert!(live["metadata"]["deletionTimestamp"].is_string(), "{live}");
+    let r = send(&api, Method::Get, &format!("{widgets}/orphan"), b"", "");
+    assert_eq!(r.code, 404, "no orphaned custom resource: {}", r.body);
 }
 
 // ---------------------------------------------------------------------------

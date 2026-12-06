@@ -1708,7 +1708,8 @@ fn new_pipeline(
         // ONLY so its garbage collector can clear `foregroundDeletion` /
         // `orphan` finalizers (and dangling ownerReferences): any other RBAC
         // write by it (rules, aggregationRule, subjects, roleRef, a create)
-        // is rejected.
+        // is rejected; likewise its GC `patch` / `update` on APIServices can
+        // never change their `spec` (aggregated backend, caBundle).
         .with_gc_only_rbac_writer(USER_CONTROLLER_MANAGER)
 }
 
