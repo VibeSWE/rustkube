@@ -179,6 +179,24 @@ impl<K> DeleteOutcome<K> {
     }
 }
 
+/// How a create reached the shared create path (`create_via`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateVia {
+    /// `POST` to the collection (request name `""`).
+    Post,
+    /// `PUT` on a missing object of an `AllowCreateOnUpdate` kind: upstream
+    /// `Store.Update`'s create branch
+    /// (`staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:714-772`
+    /// at v1.37.3). It is the full create path (`BeginCreate` allocation,
+    /// `BeforeCreate`, admission as `CREATE`, `201`), plus two differences:
+    /// the RBAC escalation check sees the URL name (`RoleEscalationAuthorized`
+    /// reads `RequestInfo.Name`), and the caller must also be allowed to
+    /// `create` the object. Upstream checks that between strategy validation
+    /// and validating admission (`withAuthorization`,
+    /// `endpoints/handlers/update.go:192-215,258`).
+    Update,
+}
+
 /// List request parameters.
 #[derive(Clone, Debug, Default)]
 pub struct ListParams {
@@ -1022,11 +1040,18 @@ impl<S: KvStore> ApiPipeline<S> {
     // -----------------------------------------------------------------------
 
     /// POST (create).
-    pub async fn create<K: ApiKind>(
+    pub async fn create<K: ApiKind>(&self, ns: &str, obj: K, w: &WriteOpts<'_>) -> ApiResult<K> {
+        // Boxed: callers' futures stay under `clippy::large_futures`.
+        Box::pin(self.create_via(ns, obj, w, CreateVia::Post)).await
+    }
+
+    /// The create path shared by `POST` and create-on-update `PUT` (`via`).
+    async fn create_via<K: ApiKind>(
         &self,
         ns: &str,
         mut obj: K,
         w: &WriteOpts<'_>,
+        via: CreateVia,
     ) -> ApiResult<K> {
         ensure_namespace::<K>(ns, &mut obj)?;
         if !obj.meta().resource_version.is_empty() {
@@ -1045,7 +1070,13 @@ impl<S: KvStore> ApiPipeline<S> {
             crate::ssa::track::<K>(None, &mut obj, manager, "", self.now());
         }
         let name = obj.meta().name.clone();
-        self.check_rbac_write::<K>(ns, "", None, &obj, w.identity)
+        // The escalation check's request name: `""` on a collection POST,
+        // the URL name (== `metadata.name`) on a create-on-update PUT.
+        let request_name = match via {
+            CreateVia::Post => "",
+            CreateVia::Update => name.as_str(),
+        };
+        self.check_rbac_write::<K>(ns, request_name, None, &obj, w.identity)
             .await?;
         let a = Admit {
             op: AdmissionOperation::Create,
@@ -1059,7 +1090,7 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             None
         };
-        Box::pin(self.create_allocated(&a, obj, w)).await
+        Box::pin(self.create_allocated(&a, obj, w, via)).await
     }
 
     /// CREATE after mutating admission: `BeforeCreate` identity (`uid`,
@@ -1072,12 +1103,13 @@ impl<S: KvStore> ApiPipeline<S> {
         a: &Admit<'_>,
         mut obj: K,
         w: &WriteOpts<'_>,
+        via: CreateVia,
     ) -> ApiResult<K> {
         let generated = obj.meta().name.is_empty() && !obj.meta().generate_name.is_empty();
         self.prepare_create(&mut obj, w.tracking.is_on());
         obj.stamp_requester(w.identity);
         let requested = obj.service().is_some().then(|| obj.clone());
-        let mut plan = self.allocate_and_validate(a, &mut obj, w).await?;
+        let mut plan = self.allocate_and_validate(a, &mut obj, w, via).await?;
         let (mut renames, mut reallocs) = (0, 0);
         loop {
             match self.store_create(&mut obj, w.dry_run, &plan).await {
@@ -1105,18 +1137,22 @@ impl<S: KvStore> ApiPipeline<S> {
                 let name = core::mem::take(&mut obj.meta_mut().name);
                 obj = req.clone();
                 obj.meta_mut().name = name;
-                plan = self.allocate_and_validate(a, &mut obj, w).await?;
+                plan = self.allocate_and_validate(a, &mut obj, w, via).await?;
             }
         }
     }
 
     /// Service allocation (planning the reservation ops), `BeforeCreate`
-    /// validation and validating admission of a create.
+    /// validation and validating admission of a create. The planned
+    /// reservations commit only with the object, so a later failure leaks
+    /// nothing. A create-on-update also checks the `create` permission
+    /// between validation and validating admission (see [`CreateVia::Update`]).
     async fn allocate_and_validate<K: ApiKind>(
         &self,
         a: &Admit<'_>,
         obj: &mut K,
         w: &WriteOpts<'_>,
+        via: CreateVia,
     ) -> ApiResult<SvcPlan> {
         let plan = match obj.service_mut() {
             Some(svc) => {
@@ -1130,6 +1166,10 @@ impl<S: KvStore> ApiPipeline<S> {
             None => SvcPlan::default(),
         };
         validate_create(obj)?;
+        if via == CreateVia::Update {
+            self.authorize_create_on_update::<K>(a.ns, a.name, w.identity)
+                .await?;
+        }
         self.admit_validate::<K>(a, obj, None, w).await?;
         Ok(plan)
     }
@@ -1232,15 +1272,47 @@ impl<S: KvStore> ApiPipeline<S> {
     // UPDATE
     // -----------------------------------------------------------------------
 
-    /// PUT on the main resource, `/status` or `/finalize`. Returns the stored
-    /// object and whether it was created (`AllowCreateOnUpdate`).
+    /// Update of the main resource, `/status`, `/finalize`, `/approval` or
+    /// `/scale`. Returns the stored object and whether it was created
+    /// (`AllowCreateOnUpdate`, only without a `resourceVersion`: a pinned
+    /// revision of a missing object is `404`, so a PATCH / apply racing a
+    /// delete never re-creates it). A client `PUT` goes through [`Self::update_put`].
     pub async fn update<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        obj: K,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(K, bool)> {
+        self.update_with(ns, name, obj, mode, w, false).await
+    }
+
+    /// A client `PUT`: [`Self::update`], except that on a missing object of
+    /// an `AllowCreateOnUpdate` kind it creates the object even when the
+    /// body carries a `resourceVersion`. Upstream `Store.Update` checks
+    /// only whether the object exists
+    /// (`registry/generic/registry/store.go:714-718` at v1.37.3), and the
+    /// stored object gets a fresh revision.
+    pub async fn update_put<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        obj: K,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(K, bool)> {
+        self.update_with(ns, name, obj, mode, w, true).await
+    }
+
+    async fn update_with<K: ApiKind>(
         &self,
         ns: &str,
         name: &str,
         mut obj: K,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
+        put: bool,
     ) -> ApiResult<(K, bool)> {
         ensure_namespace::<K>(ns, &mut obj)?;
         if obj.meta().name != name {
@@ -1255,7 +1327,7 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             None
         };
-        Box::pin(self.update_locked(ns, name, obj, mode, w, want, alloc)).await
+        Box::pin(self.update_locked(ns, name, obj, mode, w, want, put, alloc)).await
     }
 
     /// The `GuaranteedUpdate` loop of [`Self::update`] (holding the Service
@@ -1269,6 +1341,7 @@ impl<S: KvStore> ApiPipeline<S> {
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         want: Option<Revision>,
+        put: bool,
         alloc: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> ApiResult<(K, bool)> {
         let key = K::DEF.key(ns, name);
@@ -1279,13 +1352,19 @@ impl<S: KvStore> ApiPipeline<S> {
                 .await
                 .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
             let Some((entry_key, entry)) = found else {
-                if mode == UpdateMode::Main && K::DEF.create_on_update && want.is_none() {
-                    // `rest.Update` create-on-update: the caller must also
-                    // be authorized to `create` this object.
-                    self.authorize_create_on_update::<K>(ns, name, w.identity)
-                        .await?;
+                if mode == UpdateMode::Main && K::DEF.create_on_update && (put || want.is_none()) {
+                    // `rest.Update` create-on-update: the full create path,
+                    // and the caller must also be authorized to `create`
+                    // this object. Only the main resource: upstream's
+                    // Service `/status` store would also create, but it
+                    // stores a Service with no ClusterIP allocated. That
+                    // looks like an upstream defect and is not reproduced.
                     drop(alloc);
-                    return Box::pin(self.create(ns, obj, w)).await.map(|o| (o, true));
+                    let mut obj = obj;
+                    obj.meta_mut().resource_version.clear();
+                    return Box::pin(self.create_via(ns, obj, w, CreateVia::Update))
+                        .await
+                        .map(|o| (o, true));
                 }
                 return Err(ApiError::not_found(qr::<K>(), name).storage_race());
             };

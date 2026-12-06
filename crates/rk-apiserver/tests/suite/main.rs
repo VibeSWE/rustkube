@@ -9,6 +9,9 @@
 //! * [`http`] — hyper HTTP/1.1 + HTTP/2 (+ TLS / mTLS) end-to-end.
 //! * [`conformance`] — regression tests for the upstream-conformance and
 //!   security fixes (authn/authz, admission, lifecycle, strategies).
+//! * [`create_on_update`] — `PUT` on a missing object creates it for every
+//!   upstream `AllowCreateOnUpdate` kind, through the full create path
+//!   (allocation, RBAC escalation / bind, admission as `CREATE`).
 //! * [`r3`] — regression tests for the R3 review findings (pinned RBAC
 //!   snapshots, eviction reconciliation, shared-storage Service
 //!   allocation, watch options, status invariants, legacy Secrets).
@@ -105,6 +108,7 @@ mod crd_r3;
 mod crd_r4;
 mod crd_r5;
 mod crd_r6;
+mod create_on_update;
 mod csr_signer;
 mod discovery_openapi;
 mod http;

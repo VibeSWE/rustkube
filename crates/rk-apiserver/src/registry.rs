@@ -103,7 +103,13 @@ pub struct ResourceDef {
     pub tracks_generation: bool,
     /// DELETE answers with the deleted object instead of a `Status`.
     pub return_deleted: bool,
-    /// PUT on a missing object creates it (`AllowCreateOnUpdate`).
+    /// PUT on a missing object creates it (`AllowCreateOnUpdate`). Matches
+    /// the upstream v1.37.3 strategies: `true` only for `services`
+    /// (`pkg/registry/core/service/strategy.go:103-105`), `endpoints`,
+    /// both `events` APIs, `limitranges`
+    /// (`core/limitrange/strategy.go:69-71`), `leases` and the four RBAC
+    /// kinds (`rbac/{role,rolebinding,clusterrole,clusterrolebinding}/strategy.go`).
+    /// Pinned by the `create_on_update_matches_upstream` test.
     pub create_on_update: bool,
     /// PUT without `metadata.resourceVersion` overwrites the latest stored
     /// state (`AllowUnconditionalUpdate`). `false` rejects it with `422`
@@ -260,7 +266,7 @@ def!(PODS, Pods, "", "v1", "pods", "pod", "Pod", "PodList", ns = true, prefix = 
     "spec.serviceAccountName", "spec.hostNetwork", "status.phase", "status.podIP",
     "status.nominatedNodeName"]);
 def!(SERVICES, Services, "", "v1", "services", "service", "Service", "ServiceList", ns = true,
-    prefix = "/registry/services/specs/", sub = SUB_STATUS, gen = false, ret = true, cou = false, uu = true,
+    prefix = "/registry/services/specs/", sub = SUB_STATUS, gen = false, ret = true, cou = true, uu = true,
     ttl = 0, short = ["svc"], fields = ["spec.clusterIP", "spec.type"]);
 def!(ENDPOINTS, Endpoints, "", "v1", "endpoints", "endpoints", "Endpoints", "EndpointsList",
     ns = true, prefix = "/registry/services/endpoints/", sub = 0, gen = false, ret = false,
@@ -295,7 +301,7 @@ def!(EVENTS, Events, "", "v1", "events", "event", "Event", "EventList", ns = tru
     "reportingComponent", "source", "type"]);
 def!(LIMITRANGES, LimitRanges, "", "v1", "limitranges", "limitrange", "LimitRange",
     "LimitRangeList", ns = true, prefix = "/registry/limitranges/", sub = 0, gen = false,
-    ret = false, cou = false, uu = true, ttl = 0, short = ["limits"], fields = []);
+    ret = false, cou = true, uu = true, ttl = 0, short = ["limits"], fields = []);
 def!(RESOURCEQUOTAS, ResourceQuotas, "", "v1", "resourcequotas", "resourcequota",
     "ResourceQuota", "ResourceQuotaList", ns = true, prefix = "/registry/resourcequotas/",
     sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["quota"],
@@ -343,18 +349,18 @@ def!(EVENTS_V1, EventsV1, "events.k8s.io", "v1", "events", "event", "Event", "Ev
 
 // ---- rbac.authorization.k8s.io/v1 ------------------------------------------
 def!(ROLES, Roles, "rbac.authorization.k8s.io", "v1", "roles", "role", "Role", "RoleList",
-    ns = true, prefix = "/registry/roles/", sub = 0, gen = false, ret = false, cou = false, uu = true,
+    ns = true, prefix = "/registry/roles/", sub = 0, gen = false, ret = false, cou = true, uu = true,
     ttl = 0, short = [], fields = []);
 def!(ROLEBINDINGS, RoleBindings, "rbac.authorization.k8s.io", "v1", "rolebindings",
     "rolebinding", "RoleBinding", "RoleBindingList", ns = true, prefix = "/registry/rolebindings/",
-    sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+    sub = 0, gen = false, ret = false, cou = true, uu = true, ttl = 0, short = [], fields = []);
 def!(CLUSTERROLES, ClusterRoles, "rbac.authorization.k8s.io", "v1", "clusterroles",
     "clusterrole", "ClusterRole", "ClusterRoleList", ns = false, prefix = "/registry/clusterroles/",
-    sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+    sub = 0, gen = false, ret = false, cou = true, uu = true, ttl = 0, short = [], fields = []);
 def!(CLUSTERROLEBINDINGS, ClusterRoleBindings, "rbac.authorization.k8s.io", "v1",
     "clusterrolebindings", "clusterrolebinding", "ClusterRoleBinding", "ClusterRoleBindingList",
     ns = false, prefix = "/registry/clusterrolebindings/", sub = 0, gen = false, ret = false,
-    cou = false, uu = true, ttl = 0, short = [], fields = []);
+    cou = true, uu = true, ttl = 0, short = [], fields = []);
 
 // ---- networking.k8s.io/v1 ----------------------------------------------------
 def!(INGRESSES, Ingresses, "networking.k8s.io", "v1", "ingresses", "ingress", "Ingress",
@@ -716,5 +722,75 @@ mod tests {
         assert_eq!(PODS.collection_prefix("a"), "/registry/pods/a/");
         assert!(PODS.supports_field("spec.nodeName") && !PODS.supports_field("spec.bogus"));
         assert!(lookup("", "v1", "bogus").is_none());
+    }
+
+    /// Upstream v1.37.3 `AllowCreateOnUpdate()` per served resource
+    /// (`pkg/registry/**/strategy.go`; `kube-aggregator` / `apiextensions`
+    /// registries for the opt-in kinds). The exhaustive `match` makes every
+    /// new [`ResourceId`] pick a value.
+    const fn upstream_allow_create_on_update(id: ResourceId) -> bool {
+        match id {
+            // core/service/strategy.go:103-105, core/endpoint/strategy.go:71-73,
+            // core/event/strategy.go:74-76 (both Event APIs),
+            // core/limitrange/strategy.go:69-71, coordination/lease/strategy.go:85-87,
+            // rbac/{role,rolebinding,clusterrolebinding}/strategy.go:53-55,
+            // rbac/clusterrole/strategy.go:54-56.
+            ResourceId::Services
+            | ResourceId::Endpoints
+            | ResourceId::Events
+            | ResourceId::EventsV1
+            | ResourceId::LimitRanges
+            | ResourceId::Leases
+            | ResourceId::Roles
+            | ResourceId::RoleBindings
+            | ResourceId::ClusterRoles
+            | ResourceId::ClusterRoleBindings => true,
+            ResourceId::Pods
+            | ResourceId::ConfigMaps
+            | ResourceId::Secrets
+            | ResourceId::ServiceAccounts
+            | ResourceId::Namespaces
+            | ResourceId::Nodes
+            | ResourceId::PersistentVolumes
+            | ResourceId::PersistentVolumeClaims
+            | ResourceId::ResourceQuotas
+            | ResourceId::ReplicationControllers
+            | ResourceId::PodTemplates
+            | ResourceId::Deployments
+            | ResourceId::ReplicaSets
+            | ResourceId::DaemonSets
+            | ResourceId::StatefulSets
+            | ResourceId::ControllerRevisions
+            | ResourceId::EndpointSlices
+            | ResourceId::Ingresses
+            | ResourceId::NetworkPolicies
+            | ResourceId::IngressClasses
+            | ResourceId::IpAddresses
+            | ResourceId::ServiceCidrs
+            | ResourceId::PodDisruptionBudgets
+            | ResourceId::HorizontalPodAutoscalers
+            | ResourceId::PriorityClasses
+            | ResourceId::CertificateSigningRequests
+            | ResourceId::CustomResourceDefinitions
+            | ResourceId::ApiServices => false,
+        }
+    }
+
+    #[test]
+    fn create_on_update_matches_upstream() {
+        for d in ALL
+            .iter()
+            .copied()
+            .chain([&CUSTOMRESOURCEDEFINITIONS, &APISERVICES])
+        {
+            assert_eq!(
+                d.create_on_update,
+                upstream_allow_create_on_update(d.id),
+                "{}/{} {}: AllowCreateOnUpdate differs from upstream v1.37.3",
+                d.group,
+                d.version,
+                d.resource
+            );
+        }
     }
 }
