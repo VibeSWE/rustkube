@@ -61,7 +61,7 @@ use rk_api_core::{
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_policy::PodDisruptionBudget;
-use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
+use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_client_api::{
     CreateOptions, GroupVersionResource, Identity, NamespaceScope, RequestContext, ResourceObject,
     RkClient,
@@ -92,7 +92,7 @@ use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, Term
 use crate::storage::{
     AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
     DEFAULT_MAX_WAIT_FOR_UNMOUNT, PersistentVolumeController, PvObj, PvProtectionController,
-    PvcObj, PvcProtectionController,
+    PvcObj, PvcProtectionController, VacProtectionController,
 };
 use crate::util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder};
 use crate::workloads::disruption::DEFAULT_DELETION_TIMEOUT;
@@ -126,6 +126,8 @@ pub enum ControllerName {
     PvcProtection,
     /// `persistentvolume-protection` (Track 09; opt-in).
     PvProtection,
+    /// `volumeattributesclass-protection` (opt-in).
+    VacProtection,
     /// `persistentvolume-attach-detach` (Track 09; opt-in).
     AttachDetach,
     /// `daemonset`.
@@ -142,7 +144,7 @@ pub enum ControllerName {
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -158,6 +160,7 @@ impl ControllerName {
         Self::PersistentVolumeBinder,
         Self::PvcProtection,
         Self::PvProtection,
+        Self::VacProtection,
         Self::AttachDetach,
     ];
 
@@ -189,6 +192,7 @@ impl ControllerName {
             Self::PersistentVolumeBinder
                 | Self::PvcProtection
                 | Self::PvProtection
+                | Self::VacProtection
                 | Self::AttachDetach
         )
     }
@@ -207,6 +211,7 @@ impl ControllerName {
             Self::PersistentVolumeBinder => "persistentvolume-binder-controller",
             Self::PvcProtection => "persistentvolumeclaim-protection-controller",
             Self::PvProtection => "persistentvolume-protection-controller",
+            Self::VacProtection => "volumeattributesclass-protection-controller",
             Self::AttachDetach => "persistentvolume-attach-detach-controller",
             Self::DaemonSet => "daemonset-controller",
             Self::StatefulSet => "statefulset-controller",
@@ -741,6 +746,7 @@ struct StorageInformers {
     pvs: Option<SharedIndexInformer<PvObj>>,
     pvcs: Option<SharedIndexInformer<PvcObj>>,
     classes: Option<SharedIndexInformer<Kube<StorageClass>>>,
+    vacs: Option<SharedIndexInformer<Kube<VolumeAttributesClass>>>,
     attach: Option<AttachDetachInformers>,
 }
 
@@ -765,6 +771,11 @@ impl StorageInformers {
         } else {
             None
         };
+        let vacs = if on(ControllerName::VacProtection) {
+            Some(f.informer()?)
+        } else {
+            None
+        };
         let attach = if on(ControllerName::AttachDetach) {
             Some(AttachDetachInformers {
                 nodes: nodes.clone(),
@@ -782,6 +793,7 @@ impl StorageInformers {
             pvs: Some(pvs),
             pvcs: Some(pvcs),
             classes,
+            vacs,
             attach,
         })
     }
@@ -1288,6 +1300,11 @@ where
             let r = PvProtectionController::new(ctx.clone(), pvs);
             entry(name, r.into_controller(config, pvs)?)
         }
+        ControllerName::VacProtection => {
+            let vacs = s.vacs.as_ref().ok_or_else(missing)?;
+            let r = VacProtectionController::new(ctx.clone(), vacs, pvcs, pvs);
+            entry(name, r.into_controller(config, vacs, pvcs, pvs)?)
+        }
         _ => {
             let a = s.attach.as_ref().ok_or_else(missing)?;
             let r = AttachDetachController::new(ctx.clone(), a)
@@ -1738,7 +1755,7 @@ mod tests {
         assert!(!without.contains(&ControllerName::NodeLifecycle));
         assert!(star.iter().all(|c| !c.is_storage()));
         let with = parse_controllers(
-            "*,persistentvolume-binder,persistentvolumeclaim-protection,persistentvolume-protection,persistentvolume-attach-detach",
+            "*,persistentvolume-binder,persistentvolumeclaim-protection,persistentvolume-protection,volumeattributesclass-protection,persistentvolume-attach-detach",
         )
         .unwrap_or_default();
         assert_eq!(with, ControllerName::ALL.to_vec());

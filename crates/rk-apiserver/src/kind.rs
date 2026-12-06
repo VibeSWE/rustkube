@@ -195,6 +195,18 @@ pub trait ApiKind:
         validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
     }
 
+    /// Strategy `WarningsOnCreate`: non-fatal `Warning` response headers on
+    /// successful create (and create-on-update).
+    fn warnings_on_create(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Strategy `WarningsOnUpdate`: non-fatal `Warning` response headers on
+    /// successful main-resource update.
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// `/status` `ValidateUpdate` (`ValidateObjectMetaUpdate` plus the
     /// kind's status rules, e.g. non-negative replica counts).
     fn validate_status_update(&self, old: &Self) -> ErrorList {
@@ -2107,7 +2119,20 @@ api_kind!(Job, rk_api_batch::JobList, JOBS {
         rk_api_batch::validation::validate_job,
         rk_api_batch::validation::validate_job_update
     );
-    spec_eq!();
+
+    /// `jobStrategy.PrepareForUpdate` uses `apiequality.Semantic.DeepEqual`
+    /// to decide whether `metadata.generation` bumps.
+    fn spec_eq(&self, old: &Self) -> bool {
+        rk_api_meta::semantic::semantic_eq(&self.spec, &old.spec)
+    }
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_api_batch::warnings::warnings_on_create_job(self)
+    }
+
+    fn warnings_on_update(&self, old: &Self) -> Vec<String> {
+        rk_api_batch::warnings::warnings_on_update_job(self, old)
+    }
 
     /// `jobStatusStrategy`: only `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
@@ -2181,6 +2206,14 @@ api_kind!(StorageClass, rk_api_storage::StorageClassList, STORAGECLASSES {
         rk_api_storage::validation::validate_storage_class_update
     );
 
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_for_storage_class(self)
+    }
+
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_for_storage_class(self)
+    }
+
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
@@ -2200,9 +2233,17 @@ api_kind!(CSIDriver, rk_api_storage::CSIDriverList, CSIDRIVERS {
     /// `csiDriverStrategy.PrepareForUpdate`: a spec change bumps
     /// `metadata.generation` (which create leaves unset, like upstream).
     fn prepare_for_update(&mut self, old: &Self) {
-        if self.spec != old.spec {
+        if !rk_api_meta::semantic::semantic_eq(&self.spec, &old.spec) {
             self.metadata.generation = old.metadata.generation + 1;
         }
+    }
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_on_create_csi_driver(self)
+    }
+
+    fn warnings_on_update(&self, old: &Self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_on_update_csi_driver(self, old)
     }
 
     fn table(
@@ -2262,6 +2303,15 @@ api_kind!(
         rk_api_storage::validation::validate_csi_storage_capacity,
         rk_api_storage::validation::validate_csi_storage_capacity_update
     );
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_for_csi_storage_capacity(self)
+    }
+
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        rk_api_storage::warnings::warnings_for_csi_storage_capacity(self)
+    }
+
     default_table!();
 });
 
@@ -2269,6 +2319,7 @@ api_kind!(
     VolumeAttachment,
     rk_api_storage::VolumeAttachmentList,
     VOLUMEATTACHMENTS {
+    defaults!(rk_api_storage::defaults::apply_defaults_volume_attachment);
     validators!(
         rk_api_storage::validation::validate_volume_attachment,
         rk_api_storage::validation::validate_volume_attachment_update
@@ -2319,6 +2370,14 @@ api_kind!(RuntimeClass, rk_api_node::RuntimeClassList, RUNTIMECLASSES {
         rk_api_node::validation::validate_runtime_class,
         rk_api_node::validation::validate_runtime_class_update
     );
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_api_node::warnings::warnings_for_runtime_class(self)
+    }
+
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        rk_api_node::warnings::warnings_for_runtime_class(self)
+    }
 
     fn table(
         items: &[Self],

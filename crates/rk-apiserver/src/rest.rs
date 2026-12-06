@@ -1620,9 +1620,12 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         check_write_options("CreateOptions", c.q().field_manager)?;
-        let (obj, warnings) = decode_object::<K>(c.req, c.q())?;
+        let (obj, mut warnings) = decode_object::<K>(c.req, c.q())?;
         check_type_meta(&obj_type_meta(&obj), K::DEF)?;
-        let out = self.create::<K>(ns, obj, &c.write_opts()).await?;
+        let (out, strategy_warnings) = self
+            .create_with_warnings::<K>(ns, obj, &c.write_opts())
+            .await?;
+        warnings.extend(strategy_warnings);
         self.object_reply(c, n, 201, &out, warnings)
     }
 
@@ -1660,7 +1663,7 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
-        let (obj, warnings) = decode_object::<K>(c.req, c.q())?;
+        let (obj, mut warnings) = decode_object::<K>(c.req, c.q())?;
         check_type_meta(&obj_type_meta(&obj), K::DEF)?;
         let mode = match c.info.subresource {
             "status" => UpdateMode::Status,
@@ -1668,9 +1671,10 @@ where
             "approval" => UpdateMode::Approval,
             _ => UpdateMode::Main,
         };
-        let (out, created) = self
-            .update::<K>(ns, c.name(), obj, mode, &c.write_opts())
+        let (out, created, strategy_warnings) = self
+            .update_with_warnings::<K>(ns, c.name(), obj, mode, &c.write_opts())
             .await?;
+        warnings.extend(strategy_warnings);
         self.object_reply(c, n, if created { 201 } else { 200 }, &out, warnings)
     }
 
@@ -1723,12 +1727,15 @@ where
             // create-on-update if the object is concurrently deleted.
             new.meta_mut().resource_version = rv_string(read_rev);
             match self
-                .update::<K>(ns, c.name(), new, mode, &c.write_opts())
+                .update_with_warnings::<K>(ns, c.name(), new, mode, &c.write_opts())
                 .await
             {
                 Err(e) if e.code() == 409 && e.is_storage_race() => {}
                 Err(e) => return Err(e),
-                Ok((out, _)) => return self.object_reply(c, n, 200, &out, warnings),
+                Ok((out, _, strategy_warnings)) => {
+                    warnings.extend(strategy_warnings);
+                    return self.object_reply(c, n, 200, &out, warnings);
+                }
             }
         }
         Err(ApiError::conflict_modified(qr::<K>(), c.name()))
@@ -1791,12 +1798,15 @@ where
             Err(e) => return Err(e),
         };
         let out = crate::ssa::apply::<K>(live.as_ref().map(|(_, cur)| cur), req)?;
-        let (mut new, warnings) = (out.obj, out.warnings);
+        let (mut new, mut warnings) = (out.obj, out.warnings);
         let Some((entry, _)) = live else {
             check_create_uid(qr::<K>(), c.name(), &new.meta().uid)?;
             let new = self.apply_create_prepare::<K>(ns, c.name(), new, w).await?;
-            return match self.create::<K>(ns, new, w).await {
-                Ok(o) => Ok(ApplyRound::Done(o, warnings, 201)),
+            return match self.create_with_warnings::<K>(ns, new, w).await {
+                Ok((o, strategy_warnings)) => {
+                    warnings.extend(strategy_warnings);
+                    Ok(ApplyRound::Done(o, warnings, 201))
+                }
                 Err(e) if e.is_storage_race() => Ok(ApplyRound::Retry),
                 Err(e) => Err(e),
             };
@@ -1804,8 +1814,14 @@ where
         let read_rv = rv_string(entry.mod_rev);
         let pinned = check_apply_rv(qr::<K>(), c.name(), out.pinned.as_deref(), entry.mod_rev)?;
         new.meta_mut().resource_version = read_rv;
-        match self.update::<K>(ns, c.name(), new, mode, w).await {
-            Ok((o, _)) => Ok(ApplyRound::Done(o, warnings, 200)),
+        match self
+            .update_with_warnings::<K>(ns, c.name(), new, mode, w)
+            .await
+        {
+            Ok((o, _, strategy_warnings)) => {
+                warnings.extend(strategy_warnings);
+                Ok(ApplyRound::Done(o, warnings, 200))
+            }
             Err(e) if !pinned && e.is_storage_race() => Ok(ApplyRound::Retry),
             Err(e) => Err(e),
         }

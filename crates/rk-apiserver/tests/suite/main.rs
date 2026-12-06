@@ -115,6 +115,7 @@ mod r5;
 mod r6;
 mod r7;
 mod semantics;
+mod served_r2;
 mod ssa;
 mod ssa_r1;
 mod ssa_r2;

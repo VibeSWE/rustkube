@@ -1,12 +1,13 @@
 //! `storage.k8s.io/v1` defaulting: ports of
-//! `k8s.io/kubernetes/pkg/apis/storage/v1` `SetDefaults_StorageClass` and
-//! `SetDefaults_CSIDriver` (Kubernetes v1.37.3; `SELinuxMountReadWriteOncePod`
+//! `k8s.io/kubernetes/pkg/apis/storage/v1` `SetDefaults_StorageClass`,
+//! `SetDefaults_CSIDriver` and the generated
+//! `SetObjectDefaults_VolumeAttachment` (Kubernetes v1.37.3; `SELinuxMountReadWriteOncePod`
 //! is GA and `VolumeLimitScaling` beta-on, so both gated defaults apply).
 //!
 //! Every `apply_defaults_*` function is idempotent and only fills unset
 //! fields.
 
-use crate::storage_v1::{CSIDriver, StorageClass};
+use crate::storage_v1::{CSIDriver, StorageClass, VolumeAttachment};
 
 fn set_if_none<T>(slot: &mut Option<T>, value: T) {
     if slot.is_none() {
@@ -40,6 +41,14 @@ pub fn apply_defaults_csi_driver(d: &mut CSIDriver) {
     set_if_none(&mut spec.requires_republish, false);
     set_if_none(&mut spec.se_linux_mount, false);
     set_if_none(&mut spec.prevent_pod_scheduling_if_missing, false);
+}
+
+/// `SetObjectDefaults_VolumeAttachment`: the nested defaults of
+/// `spec.source.inlineVolumeSpec`.
+pub fn apply_defaults_volume_attachment(va: &mut VolumeAttachment) {
+    if let Some(spec) = va.spec.source.inline_volume_spec.as_deref_mut() {
+        rk_api_core::defaults::apply_defaults_inline_persistent_volume_spec(spec);
+    }
 }
 
 #[cfg(test)]

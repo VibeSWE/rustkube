@@ -3095,6 +3095,18 @@ pub fn validate_pod_template_spec_with_options(
     ));
     let sp = path.child("spec");
     errs.append(validate_pod_spec_with_options(&t.spec, opts, &sp));
+    errs.append(super::validate_seccomp_annotations_and_fields(
+        t.metadata.annotations.as_ref(),
+        &t.spec,
+        &sp,
+    ));
+    errs.append(
+        super::validate_app_armor_annotations_and_fields_match_on_create(
+            t.metadata.annotations.as_ref(),
+            &t.spec,
+            &sp,
+        ),
+    );
     if !t.spec.ephemeral_containers.is_empty() {
         errs.push(FieldError::forbidden(
             &sp.child("ephemeralContainers"),

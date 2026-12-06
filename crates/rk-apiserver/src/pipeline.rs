@@ -1018,12 +1018,18 @@ impl<S: KvStore> ApiPipeline<S> {
     // -----------------------------------------------------------------------
 
     /// POST (create).
-    pub async fn create<K: ApiKind>(
+    pub async fn create<K: ApiKind>(&self, ns: &str, obj: K, w: &WriteOpts<'_>) -> ApiResult<K> {
+        let (out, _warnings) = self.create_with_warnings(ns, obj, w).await?;
+        Ok(out)
+    }
+
+    /// POST (create), also returning strategy `WarningsOnCreate`.
+    pub(crate) async fn create_with_warnings<K: ApiKind>(
         &self,
         ns: &str,
         mut obj: K,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<K> {
+    ) -> ApiResult<(K, Vec<String>)> {
         ensure_namespace::<K>(ns, &mut obj)?;
         if !obj.meta().resource_version.is_empty() {
             return Err(ApiError::internal(
@@ -1065,7 +1071,7 @@ impl<S: KvStore> ApiPipeline<S> {
         a: &Admit<'_>,
         mut obj: K,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<K> {
+    ) -> ApiResult<(K, Vec<String>)> {
         let generated = obj.meta().name.is_empty() && !obj.meta().generate_name.is_empty();
         self.prepare_create(&mut obj, w.tracking.is_on());
         obj.stamp_requester(w.identity);
@@ -1074,7 +1080,10 @@ impl<S: KvStore> ApiPipeline<S> {
         let (mut renames, mut reallocs) = (0, 0);
         loop {
             match self.store_create(&mut obj, w.dry_run, &plan).await {
-                Ok(Some(out)) => return Ok(out),
+                Ok(Some(out)) => {
+                    let warnings = out.warnings_on_create();
+                    return Ok((out, warnings));
+                }
                 Ok(None) => {
                     reallocs += 1;
                     if reallocs >= ALLOC_ATTEMPTS {
@@ -1234,10 +1243,24 @@ impl<S: KvStore> ApiPipeline<S> {
         &self,
         ns: &str,
         name: &str,
-        mut obj: K,
+        obj: K,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(K, bool)> {
+        let (out, created, _warnings) = self.update_with_warnings(ns, name, obj, mode, w).await?;
+        Ok((out, created))
+    }
+
+    /// PUT on the main resource, `/status` or `/finalize`, also returning
+    /// strategy `WarningsOnUpdate` (or `WarningsOnCreate` on create-on-update).
+    pub(crate) async fn update_with_warnings<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        mut obj: K,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(K, bool, Vec<String>)> {
         ensure_namespace::<K>(ns, &mut obj)?;
         if obj.meta().name != name {
             return Err(ApiError::bad_request(format!(
@@ -1266,7 +1289,7 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
         want: Option<Revision>,
         alloc: Option<tokio::sync::MutexGuard<'_, ()>>,
-    ) -> ApiResult<(K, bool)> {
+    ) -> ApiResult<(K, bool, Vec<String>)> {
         let key = K::DEF.key(ns, name);
         let mut reallocs = 0;
         for _ in 0..MAX_RETRIES {
@@ -1281,7 +1304,9 @@ impl<S: KvStore> ApiPipeline<S> {
                     self.authorize_create_on_update::<K>(ns, name, w.identity)
                         .await?;
                     drop(alloc);
-                    return Box::pin(self.create(ns, obj, w)).await.map(|o| (o, true));
+                    return Box::pin(self.create_with_warnings(ns, obj, w))
+                        .await
+                        .map(|(o, warnings)| (o, true, warnings));
                 }
                 return Err(ApiError::not_found(qr::<K>(), name).storage_race());
             };
@@ -1347,7 +1372,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 .commit_update(ns, name, &key, &entry_key, &entry, &old, &mut new, w, &plan)
                 .await?
             {
-                Commit::Done(out) => return Ok((out, false)),
+                Commit::Done(out) => {
+                    let warnings = if mode == UpdateMode::Main {
+                        out.warnings_on_update(&old)
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok((out, false, warnings));
+                }
                 Commit::Changed if want.is_some() => {
                     return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
                 }
@@ -2910,5 +2942,88 @@ mod tests {
         assert_eq!(n.len(), 9);
         assert!(n.starts_with("web-"));
         assert_eq!(p.generate_name(&"x".repeat(80)).len(), 63);
+    }
+
+    /// Served-surface R2 finding 2 (`rest.BeforeUpdate` ->
+    /// `validateCommonFields`): on every registered kind and every update
+    /// mode, a write never changes `metadata.uid` and never adds a finalizer
+    /// to an object being deleted. `KNOWN_GAPS` is the explicit ledger of
+    /// kinds registered before the served-surface change whose update
+    /// validator omits `ValidateObjectMetaUpdate`: an entry must still fail
+    /// (ratchet), and no kind outside it may.
+    #[test]
+    fn every_kind_runs_common_object_meta_update_validation() {
+        const KNOWN_GAPS: &[(&str, &str, &str)] = &[];
+
+        fn stored<K: ApiKind>() -> K {
+            let mut old = K::default();
+            let m = old.meta_mut();
+            m.name = "x".to_owned();
+            if K::DEF.namespaced {
+                m.namespace = "ns".to_owned();
+            }
+            m.uid = "11111111-1111-4111-8111-111111111111".to_owned();
+            m.resource_version = "7".to_owned();
+            old
+        }
+
+        fn audit<K: ApiKind>(gaps: &mut Vec<(String, String, String)>) {
+            let mut modes = vec![(UpdateMode::Main, "")];
+            // `/status` of a kind without `STATUS_RESET` is written onto a
+            // copy of the stored object ([`status_base`]): its metadata
+            // cannot change by construction.
+            if K::DEF.sub & crate::registry::SUB_STATUS != 0 && K::STATUS_RESET.is_some() {
+                modes.push((UpdateMode::Status, "status"));
+            }
+            if K::DEF.sub & crate::registry::SUB_FINALIZE != 0 {
+                modes.push((UpdateMode::Finalize, "finalize"));
+            }
+            if K::DEF.sub & crate::registry::SUB_APPROVAL != 0 {
+                modes.push((UpdateMode::Approval, "approval"));
+            }
+            for (mode, sub) in modes {
+                // 1. A different, non-empty UID.
+                let old = stored::<K>();
+                let mut new = old.clone();
+                new.meta_mut().uid = "22222222-2222-4222-8222-222222222222".to_owned();
+                let kept = match before_update(&old, new, mode) {
+                    Ok(n) => n.meta().uid == old.meta().uid,
+                    Err(e) => e.message().contains("metadata.uid: Invalid value"),
+                };
+                if !kept {
+                    gaps.push((K::DEF.resource.to_owned(), sub.to_owned(), "uid".to_owned()));
+                }
+                // 2. A new finalizer while the object is being deleted.
+                let mut old = stored::<K>();
+                old.meta_mut().deletion_timestamp = Some(Time::default());
+                old.meta_mut().finalizers = vec!["example.com/a".to_owned()];
+                let mut new = old.clone();
+                new.meta_mut().finalizers.push("example.com/b".to_owned());
+                let kept = match before_update(&old, new, mode) {
+                    Ok(n) => n.meta().finalizers == old.meta().finalizers,
+                    Err(e) => e.message().contains("metadata.finalizers: Forbidden"),
+                };
+                if !kept {
+                    gaps.push((
+                        K::DEF.resource.to_owned(),
+                        sub.to_owned(),
+                        "finalizers".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let mut gaps = Vec::new();
+        for def in crate::registry::ALL {
+            crate::with_kind!(def.id, |K| audit::<K>(&mut gaps));
+        }
+        let known: Vec<(String, String, String)> = KNOWN_GAPS
+            .iter()
+            .map(|(r, s, w)| ((*r).to_owned(), (*s).to_owned(), (*w).to_owned()))
+            .collect();
+        assert_eq!(
+            gaps, known,
+            "(resource, subresource, check) without ValidateObjectMetaUpdate"
+        );
     }
 }

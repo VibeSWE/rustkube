@@ -728,6 +728,16 @@ impl AdmissionObject {
         }
     }
 
+    /// Returns `Some(&mut PersistentVolumeClaim)` if this object is a [`PersistentVolumeClaim`].
+    #[inline]
+    #[must_use]
+    pub fn as_pvc_mut(&mut self) -> Option<&mut PersistentVolumeClaim> {
+        match self {
+            Self::PersistentVolumeClaim(p) => Some(p),
+            _ => None,
+        }
+    }
+
     /// Returns `Some(&TokenRequest)` if this object is a [`TokenRequest`].
     #[inline]
     #[must_use]
