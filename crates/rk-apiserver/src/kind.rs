@@ -161,6 +161,20 @@ pub trait ApiKind:
     /// adopt the status of `new`.
     fn adopt_status(&mut self, _new: &Self) {}
 
+    /// `/status` `PrepareForUpdate` steps that run on the object the write
+    /// will store, after the generic status / metadata reset (e.g. a
+    /// DaemonSet keeps its stored `templateGeneration` annotation).
+    fn finish_status_update(&mut self, _old: &Self) {}
+
+    /// The versioned -> internal conversion of a decoded **request** body
+    /// failing (`<Kind> in version "<v>" cannot be handled as a <Kind>:
+    /// <err>`, 400): `Err(err)` when the body cannot convert (e.g. a
+    /// DaemonSet `deprecated.daemonset.template.generation` that is not an
+    /// integer).
+    fn check_incoming(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Extra `ShouldDeleteDuringUpdate` gate (namespaces also require empty
     /// `spec.finalizers`).
     fn deletable_on_update(&self) -> bool {
@@ -171,6 +185,15 @@ pub trait ApiKind:
     fn spec_eq(&self, _old: &Self) -> bool {
         true
     }
+
+    /// Whether the upstream strategy embeds `rest.DeclarativeValidation`
+    /// (every in-tree registry this server serves does; the apiextensions
+    /// and kube-aggregator stores do not). Its handwritten errors then pass
+    /// through `validate.FilterCoveredHandwrittenErrors`, whose
+    /// `ErrorList.Filter` drops repeated messages
+    /// (`apiserver/pkg/registry/rest/validate.go:421`):
+    /// [`ErrorList::dedup_by_message`].
+    const DECLARATIVE_VALIDATION: bool = true;
 
     /// `Validate`.
     fn validate(&self) -> ErrorList {
@@ -1278,7 +1301,36 @@ api_kind!(DaemonSet, rk_api_apps::DaemonSetList, DAEMONSETS {
     );
     printer_table!();
     admission_variant!(DaemonSet);
-    status_kind!(reset);
+
+    /// `daemonSetStrategy.PrepareForCreate`: status reset, and
+    /// `templateGeneration` (the `deprecated.daemonset.template.generation`
+    /// annotation) at least `1`.
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+        rk_api_apps::strategy::prepare_daemon_set_create(self);
+    }
+
+    /// `daemonSetStrategy.PrepareForUpdate`: status kept, the stored
+    /// `templateGeneration` kept (`+ 1` on a template change).
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        rk_api_apps::strategy::prepare_daemon_set_update(self, old);
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
+
+    /// `daemonSetStatusStrategy.PrepareForUpdate` resets the internal spec,
+    /// `templateGeneration` included.
+    fn finish_status_update(&mut self, old: &Self) {
+        rk_api_apps::strategy::prepare_daemon_set_status_update(self, old);
+    }
+
+    /// `Convert_v1_DaemonSet_To_apps_DaemonSet` parses the annotation.
+    fn check_incoming(&self) -> Result<(), String> {
+        rk_api_apps::strategy::template_generation(self).map(drop)
+    }
 
     /// `daemonSetStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
@@ -1334,6 +1386,10 @@ api_kind!(StatefulSet, rk_api_apps::StatefulSetList, STATEFULSETS {
 });
 
 api_kind!(ControllerRevision, rk_api_apps::ControllerRevisionList, CONTROLLERREVISIONS {
+    validators!(
+        rk_api_apps::validation::validate_controller_revision,
+        rk_api_apps::validation::validate_controller_revision_update
+    );
     printer_table!();
 });
 
@@ -2146,6 +2202,9 @@ api_kind!(
         rk_crd::validation::validate_crd_update
     );
     spec_eq!();
+
+    /// The apiextensions `strategy` has no declarative validation.
+    const DECLARATIVE_VALIDATION: bool = false;
     default_table!();
 
     /// Strategy `PrepareForCreate`: status reset, `storedVersions =
@@ -2216,6 +2275,9 @@ api_kind!(APIService, rk_api_apiregistration::APIServiceList, APISERVICES {
         crate::aggregation::validation::validate_api_service_update
     );
     spec_eq!();
+
+    /// The kube-aggregator `apiServerStrategy` has no declarative validation.
+    const DECLARATIVE_VALIDATION: bool = false;
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,

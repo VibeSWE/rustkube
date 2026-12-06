@@ -63,7 +63,7 @@ pub fn validate_lease_spec(spec: &LeaseSpec, path: &FieldPath) -> ErrorList {
 /// `ValidateLease`: namespaced DNS-subdomain name and a valid spec.
 #[must_use]
 pub fn validate_lease(lease: &Lease) -> ErrorList {
-    let mut errs = validate_object_meta(
+    let mut errs = validate_generic_object_meta(
         &lease.metadata,
         true,
         name_is_dns_subdomain,
@@ -76,8 +76,11 @@ pub fn validate_lease(lease: &Lease) -> ErrorList {
 /// `ValidateLeaseUpdate`.
 #[must_use]
 pub fn validate_lease_update(new: &Lease, old: &Lease) -> ErrorList {
-    let mut errs =
-        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let mut errs = validate_generic_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &FieldPath::new("metadata"),
+    );
     errs.append(validate_lease_spec(&new.spec, &FieldPath::new("spec")));
     errs
 }

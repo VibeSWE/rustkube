@@ -164,6 +164,32 @@ impl ApiError {
         ))
     }
 
+    /// A PUT whose body `metadata.uid` names another object: the storage UID
+    /// precondition (`rest.defaultUpdatedObjectInfo.Preconditions`,
+    /// `registry/rest/update.go:201`) fails in `storage.Preconditions.Check`
+    /// (`storage/interfaces.go:145`) with `ErrCodeInvalidObj`, which
+    /// `storeerr.InterpretUpdateError` reports as `errors.NewConflict` on the
+    /// resource. `key` is the object's etcd key; `have` is empty when the
+    /// object does not exist (create-on-update).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn update_precondition_uid(
+        qr: GroupResource<'_>,
+        name: &str,
+        key: &str,
+        want: &str,
+        have: &str,
+    ) -> Self {
+        boxed(Status::conflict(
+            qr,
+            name,
+            &format!(
+                "StorageError: invalid object, Code: 4, Key: {key}, ResourceVersion: 0, AdditionalErrorMsg: Precondition failed: UID in precondition: {want}, UID in object meta: {have}"
+            ),
+        ))
+    }
+
     /// `errors.NewBadRequest`.
     #[cold]
     #[inline(never)]

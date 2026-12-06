@@ -1,0 +1,178 @@
+//! `apps/v1` registry-strategy bookkeeping that upstream keeps in internal
+//! fields and only surfaces through the `apps/v1` conversion: the DaemonSet
+//! `spec.templateGeneration`, rendered as the
+//! `deprecated.daemonset.template.generation` annotation.
+//!
+//! RustKube stores `apps/v1` objects directly, so the annotation **is** the
+//! stored `TemplateGeneration`:
+//!
+//! * `Convert_v1_DaemonSet_To_apps_DaemonSet`
+//!   (`pkg/apis/apps/v1/conversion.go:102-116`) parses it with
+//!   `strconv.ParseInt(value, 10, 64)` (a parse failure rejects the request
+//!   body) and `Convert_apps_DaemonSet_To_v1_DaemonSet` (`:83-92`) always
+//!   writes it back;
+//! * `daemonSetStrategy.PrepareForCreate`
+//!   (`pkg/registry/apps/daemonset/strategy.go:69-79`) raises it to at least
+//!   `1`;
+//! * `daemonSetStrategy.PrepareForUpdate` (`:82-110`) ignores the request's
+//!   value: it keeps the stored one, `+ 1` when `spec.template` changed;
+//! * `daemonSetStatusStrategy.PrepareForUpdate` (`:183-187`) resets the whole
+//!   internal spec, so a `/status` write keeps the stored value too.
+
+use std::num::IntErrorKind;
+
+use crate::apps_v1::DaemonSet;
+
+/// `appsv1.DeprecatedTemplateGeneration`.
+pub const DEPRECATED_TEMPLATE_GENERATION: &str = "deprecated.daemonset.template.generation";
+
+/// The `TemplateGeneration` an incoming `apps/v1` DaemonSet converts to: `0`
+/// without the annotation, else its `strconv.ParseInt(v, 10, 64)` value.
+///
+/// # Errors
+///
+/// The `strconv.ParseInt` error text (`strconv.ParseInt: parsing "abc":
+/// invalid syntax` / `value out of range`) for a malformed annotation.
+pub fn template_generation(ds: &DaemonSet) -> Result<i64, String> {
+    let Some(v) = ds
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(DEPRECATED_TEMPLATE_GENERATION))
+    else {
+        return Ok(0);
+    };
+    // Go accepts an optional sign and decimal digits only (no `_` in base 10).
+    let digits = v.strip_prefix(['+', '-']).unwrap_or(v);
+    let parsed = if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        Err("invalid syntax")
+    } else {
+        v.parse::<i64>().map_err(|e| match e.kind() {
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => "value out of range",
+            _ => "invalid syntax",
+        })
+    };
+    parsed.map_err(|why| {
+        format!(
+            "strconv.ParseInt: parsing {}: {why}",
+            rk_api_meta::validation::json_quote(v)
+        )
+    })
+}
+
+/// Stored `TemplateGeneration` of an object already accepted by the server
+/// (a malformed value, never written by this server, reads as `0`).
+fn stored_template_generation(ds: &DaemonSet) -> i64 {
+    template_generation(ds).unwrap_or(0)
+}
+
+fn set_template_generation(ds: &mut DaemonSet, generation: i64) {
+    ds.metadata
+        .annotations
+        .get_or_insert_with(Default::default)
+        .insert(
+            DEPRECATED_TEMPLATE_GENERATION.to_owned(),
+            generation.to_string(),
+        );
+}
+
+/// `daemonSetStrategy.PrepareForCreate`: `TemplateGeneration = max(v, 1)`.
+pub fn prepare_daemon_set_create(ds: &mut DaemonSet) {
+    let generation = stored_template_generation(ds).max(1);
+    set_template_generation(ds, generation);
+}
+
+/// `daemonSetStrategy.PrepareForUpdate`: the stored `TemplateGeneration`,
+/// bumped when `spec.template` changed.
+pub fn prepare_daemon_set_update(new: &mut DaemonSet, old: &DaemonSet) {
+    let mut generation = stored_template_generation(old);
+    if new.spec.template != old.spec.template {
+        generation = generation.saturating_add(1);
+    }
+    set_template_generation(new, generation);
+}
+
+/// `daemonSetStatusStrategy.PrepareForUpdate`: a `/status` write keeps the
+/// stored `TemplateGeneration`.
+pub fn prepare_daemon_set_status_update(new: &mut DaemonSet, old: &DaemonSet) {
+    set_template_generation(new, stored_template_generation(old));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ds(ann: Option<&str>) -> DaemonSet {
+        let mut d = DaemonSet::default();
+        if let Some(v) = ann {
+            d.metadata.annotations =
+                Some([(DEPRECATED_TEMPLATE_GENERATION.to_owned(), v.to_owned())].into());
+        }
+        d
+    }
+
+    fn tg(d: &DaemonSet) -> Option<&str> {
+        d.metadata
+            .annotations
+            .as_ref()?
+            .get(DEPRECATED_TEMPLATE_GENERATION)
+            .map(String::as_str)
+    }
+
+    #[test]
+    fn parse_matches_strconv_parse_int() {
+        assert_eq!(template_generation(&ds(None)), Ok(0));
+        assert_eq!(template_generation(&ds(Some("007"))), Ok(7));
+        assert_eq!(template_generation(&ds(Some("+3"))), Ok(3));
+        assert_eq!(template_generation(&ds(Some("-3"))), Ok(-3));
+        assert_eq!(
+            template_generation(&ds(Some("abc"))),
+            Err(r#"strconv.ParseInt: parsing "abc": invalid syntax"#.to_owned())
+        );
+        assert_eq!(
+            template_generation(&ds(Some(""))),
+            Err(r#"strconv.ParseInt: parsing "": invalid syntax"#.to_owned())
+        );
+        assert_eq!(
+            template_generation(&ds(Some("1_0"))),
+            Err(r#"strconv.ParseInt: parsing "1_0": invalid syntax"#.to_owned())
+        );
+        assert_eq!(
+            template_generation(&ds(Some("99999999999999999999"))),
+            Err(
+                r#"strconv.ParseInt: parsing "99999999999999999999": value out of range"#
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn create_sets_at_least_one() {
+        for (input, want) in [
+            (None, "1"),
+            (Some("0"), "1"),
+            (Some("-3"), "1"),
+            (Some("5"), "5"),
+            (Some("007"), "7"),
+        ] {
+            let mut d = ds(input);
+            prepare_daemon_set_create(&mut d);
+            assert_eq!(tg(&d), Some(want), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn update_keeps_stored_value_and_bumps_on_template_change() {
+        let old = ds(Some("5"));
+        let mut same = ds(Some("99"));
+        prepare_daemon_set_update(&mut same, &old);
+        assert_eq!(tg(&same), Some("5"));
+        let mut changed = ds(Some("1"));
+        changed.spec.template.spec.hostname = "x".to_owned();
+        prepare_daemon_set_update(&mut changed, &old);
+        assert_eq!(tg(&changed), Some("6"));
+        let mut status = ds(Some("77"));
+        prepare_daemon_set_status_update(&mut status, &old);
+        assert_eq!(tg(&status), Some("5"));
+    }
+}

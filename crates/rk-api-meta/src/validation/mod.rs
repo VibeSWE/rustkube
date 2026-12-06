@@ -46,3 +46,7 @@ pub use self::object::{
     validate_nonnegative_field, validate_object_meta, validate_object_meta_update,
     validate_owner_references, validate_positive_field, validate_qualified_name,
 };
+pub use self::object::{
+    STANDARD_FINALIZERS, is_standard_finalizer_name, validate_generic_object_meta,
+    validate_generic_object_meta_update, validate_kube_finalizer_name,
+};
