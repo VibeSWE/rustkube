@@ -12,17 +12,18 @@ use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice
 use rk_api_meta::{IntOrString, ObjectMeta};
 use rk_proxy_model::{LABEL_SERVICE_NAME, Protocol, ProxyConfig, ProxyState, diff};
 use rk_proxy_nft::{
-    ApplyKind, BatchAckOutcome, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_ENOENT, FakeNftBackend,
-    NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING,
+    ApplyKind, BatchAckOutcome, BatchReplyFilter, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_ENOENT,
+    FakeNftBackend, NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING,
     NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET, NFT_MSG_GETGEN, NFT_MSG_NEWGEN,
-    NFT_MSG_NEWTABLE, NLM_F_ACK, NLMSG_ERROR, NLMSG_HDRLEN, NftBatch, NftError, NftErrorKind,
-    NftOp, PRIO_DSTNAT, PRIO_FILTER, PRIO_MANGLE_FORWARD, PRIO_SRCNAT, ProxyNftApplier,
-    RUSTKUBE_MASQ_MARK, RUSTKUBE_MASQ_MASK, RUSTKUBE_TABLE, SET_HAIRPIN_V4, SET_NODEPORT_VMAP_V4,
-    SET_SVC_DNAT_SINGLE_V4, SET_SVC_REJECT_V4, SET_SVC_VMAP_V4, TAILSCALE_BYPASS_MARK,
-    TAILSCALE_RESERVED_MASK, TAILSCALE_SUBNET_MARK, align4, decode_batch_headers,
-    encode_endpoint_v4, encode_getgen_request, encode_hairpin_v4, encode_ifname16,
-    encode_svc_key_v4, nft_bitwise_and_params, nft_bitwise_or_params, nft_msg_type, nla_iter,
-    parse_batch_ack, parse_genid_reply,
+    NFT_MSG_NEWTABLE, NLM_F_ACK, NLM_F_REQUEST, NLMSG_ERROR, NLMSG_HDRLEN, NftBatch, NftError,
+    NftErrorKind, NftOp, PRIO_DSTNAT, PRIO_FILTER, PRIO_MANGLE_FORWARD, PRIO_SRCNAT,
+    ProxyNftApplier, RUSTKUBE_MASQ_MARK, RUSTKUBE_MASQ_MASK, RUSTKUBE_TABLE, SET_HAIRPIN_V4,
+    SET_NODEPORT_VMAP_V4, SET_SVC_DNAT_SINGLE_V4, SET_SVC_REJECT_V4, SET_SVC_VMAP_V4,
+    TAILSCALE_BYPASS_MARK, TAILSCALE_RESERVED_MASK, TAILSCALE_SUBNET_MARK, align4,
+    decode_batch_headers, encode_endpoint_v4, encode_getgen_request, encode_hairpin_v4,
+    encode_ifname16, encode_svc_key_v4, nft_bitwise_and_params, nft_bitwise_or_params,
+    nft_msg_type, nla_iter, parse_batch_ack, parse_batch_commit_reply, parse_genid_reply,
+    parse_genid_reply_for_pid,
 };
 
 /// R5 P1-2: a restarted (or same-owner restoring) applier must adopt the
@@ -44,15 +45,33 @@ fn adopt_live_marker<B: rk_proxy_nft::NftBackend>(
 }
 
 fn build_nlmsg_error(seq: u32, errno: i32) -> Vec<u8> {
+    build_nlmsg_error_pid(seq, 0, errno)
+}
+
+fn build_nlmsg_error_pid(seq: u32, pid: u32, errno: i32) -> Vec<u8> {
     let mut out = Vec::with_capacity(36);
     out.extend_from_slice(&36u32.to_ne_bytes());
     out.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
     out.extend_from_slice(&0u16.to_ne_bytes());
     out.extend_from_slice(&seq.to_ne_bytes());
-    out.extend_from_slice(&0u32.to_ne_bytes());
+    out.extend_from_slice(&pid.to_ne_bytes());
     out.extend_from_slice(&errno.to_ne_bytes());
     out.extend_from_slice(&[0u8; 16]);
     out
+}
+
+fn build_newgen_reply(seq: u32, pid: u32, genid: u32) -> Vec<u8> {
+    let mut reply = Vec::with_capacity(28);
+    reply.extend_from_slice(&28u32.to_ne_bytes());
+    reply.extend_from_slice(&nft_msg_type(NFT_MSG_NEWGEN).to_ne_bytes());
+    reply.extend_from_slice(&0u16.to_ne_bytes());
+    reply.extend_from_slice(&seq.to_ne_bytes());
+    reply.extend_from_slice(&pid.to_ne_bytes());
+    reply.extend_from_slice(&[0u8, 0, 0, 0]); // nfgenmsg
+    reply.extend_from_slice(&8u16.to_ne_bytes()); // nla_len
+    reply.extend_from_slice(&1u16.to_ne_bytes()); // NFTA_GEN_ID
+    reply.extend_from_slice(&genid.to_be_bytes());
+    reply
 }
 
 #[test]
@@ -76,9 +95,11 @@ fn netlink_batch_wire_format_and_headers_are_byte_exact() {
     assert_eq!(headers[1].msg_type, nft_msg_type(NFT_MSG_NEWTABLE));
     assert_eq!(headers[1].flags & NLM_F_ACK, 0);
 
-    // Frame 2: NFNL_MSG_BATCH_END (NLM_F_ACK set!)
+    // Frame 2: NFNL_MSG_BATCH_END (NLM_F_REQUEST only; NLM_F_ACK omitted so Linux < 6.10
+    // and >= 6.10 behave uniformly, with commit confirmed via trailing NFT_MSG_GETGEN).
     assert_eq!(headers[2].msg_type, NFNL_MSG_BATCH_END);
-    assert_eq!(headers[2].flags & NLM_F_ACK, NLM_F_ACK);
+    assert_eq!(headers[2].flags, NLM_F_REQUEST);
+    assert_eq!(headers[2].flags & NLM_F_ACK, 0);
     assert_eq!(headers[2].seq, finalized.end_seq);
     assert_eq!(headers[2].len, 20);
 
@@ -181,6 +202,121 @@ fn nlmsg_ack_and_abort_handling_and_tailscale_non_overlap() {
     assert!(encode_ifname16("bad/iface").is_err());
     assert!(encode_ifname16("1234567890123456").is_err());
     assert_eq!(align4(NLMSG_HDRLEN + 1), NLMSG_HDRLEN + 4);
+}
+
+#[test]
+fn e1_parse_batch_commit_reply_handles_lt_6_10_ge_6_10_errors_wrapping_and_pid() {
+    let filter = BatchReplyFilter {
+        begin_seq: 100,
+        end_seq: 102,
+        gen_seq: 103,
+        expected_pid: Some(5555),
+    };
+    let labels = vec![(101, "NEWSET rustkube_proxy.svc_vmap_v4".to_owned())];
+
+    // 1. Kernel < 6.10 success: ONLY `NFT_MSG_NEWGEN(gen_seq)` arrives.
+    let mut err = None;
+    let newgen = build_newgen_reply(103, 5555, 42);
+    assert!(
+        parse_batch_commit_reply(&newgen, filter, &labels, &mut err).expect("lt 6.10 newgen"),
+        "NFT_MSG_NEWGEN completes batch"
+    );
+    assert!(err.is_none());
+
+    // 2. Kernel >= 6.10: `NLMSG_ERROR(0, end_seq)` does NOT complete early; waits for NEWGEN.
+    let mut err = None;
+    let end_ack = build_nlmsg_error_pid(102, 5555, 0);
+    assert!(
+        !parse_batch_commit_reply(&end_ack, filter, &labels, &mut err).expect("end ack pending"),
+        "BATCH_END ACK alone must stay pending until NEWGEN arrives"
+    );
+    assert!(err.is_none());
+    assert!(
+        parse_batch_commit_reply(&newgen, filter, &labels, &mut err).expect("trailing newgen"),
+        "trailing NEWGEN completes batch"
+    );
+    assert!(err.is_none());
+
+    // 3. Inner batch error arrives before `NFT_MSG_NEWGEN` (split buffers): must stay pending
+    //    until NEWGEN is drained, then report the inner error with label.
+    let mut err = None;
+    let inner_eexist = build_nlmsg_error_pid(101, 5555, -ERRNO_EEXIST);
+    assert!(
+        !parse_batch_commit_reply(&inner_eexist, filter, &labels, &mut err)
+            .expect("inner err pending"),
+        "inner error alone must not complete before NEWGEN is drained"
+    );
+    assert!(err.is_some());
+    assert!(
+        parse_batch_commit_reply(&newgen, filter, &labels, &mut err).expect("newgen drains"),
+        "NEWGEN completes after inner error"
+    );
+    let captured = err.expect("captured EEXIST");
+    assert_eq!(
+        captured.kind(),
+        NftErrorKind::Kernel {
+            errno: ERRNO_EEXIST
+        }
+    );
+    assert!(captured.context().contains("NEWSET"));
+
+    // 4. Coalesced inner error + `NFT_MSG_NEWGEN` in one buffer.
+    let mut coalesced = inner_eexist;
+    coalesced.extend_from_slice(&newgen);
+    let mut err = None;
+    assert!(parse_batch_commit_reply(&coalesced, filter, &labels, &mut err).expect("coalesced"));
+    assert_eq!(
+        err.expect("coalesced EEXIST").kind(),
+        NftErrorKind::Kernel {
+            errno: ERRNO_EEXIST
+        }
+    );
+
+    // 5. Mismatched `nlmsg_pid` frames (both error and NEWGEN) are ignored.
+    let mut err = None;
+    let wrong_pid_err = build_nlmsg_error_pid(101, 9999, -ERRNO_ENOENT);
+    let wrong_pid_gen = build_newgen_reply(103, 9999, 77);
+    let mut wrong_pid_buf = wrong_pid_err;
+    wrong_pid_buf.extend_from_slice(&wrong_pid_gen);
+    assert!(
+        !parse_batch_commit_reply(&wrong_pid_buf, filter, &labels, &mut err)
+            .expect("wrong pid ignored")
+    );
+    assert!(err.is_none());
+
+    // 6. Wrapping sequence numbers across `u32::MAX`.
+    let wrap_filter = BatchReplyFilter {
+        begin_seq: u32::MAX - 1,
+        end_seq: 0,
+        gen_seq: 1,
+        expected_pid: Some(42),
+    };
+    let wrap_labels = vec![(u32::MAX, "DELTABLE rustkube_proxy".to_owned())];
+    let mut wrap_buf = build_nlmsg_error_pid(u32::MAX, 42, -ERRNO_ENOENT);
+    wrap_buf.extend_from_slice(&build_newgen_reply(1, 42, 88));
+    let mut wrap_err = None;
+    assert!(
+        parse_batch_commit_reply(&wrap_buf, wrap_filter, &wrap_labels, &mut wrap_err)
+            .expect("wrap")
+    );
+    let wrap_err = wrap_err.expect("captured wrapped ENOENT");
+    assert_eq!(
+        wrap_err.kind(),
+        NftErrorKind::Kernel {
+            errno: ERRNO_ENOENT
+        }
+    );
+    assert!(wrap_err.context().contains("DELTABLE"));
+
+    // 7. Malformed `NFT_MSG_NEWGEN` missing `NFTA_GEN_ID` fails closed.
+    let mut bad_newgen = Vec::with_capacity(20);
+    bad_newgen.extend_from_slice(&20u32.to_ne_bytes());
+    bad_newgen.extend_from_slice(&nft_msg_type(NFT_MSG_NEWGEN).to_ne_bytes());
+    bad_newgen.extend_from_slice(&0u16.to_ne_bytes());
+    bad_newgen.extend_from_slice(&103u32.to_ne_bytes());
+    bad_newgen.extend_from_slice(&5555u32.to_ne_bytes());
+    bad_newgen.extend_from_slice(&[0u8; 4]); // nfgenmsg only, missing NFTA_GEN_ID
+    assert!(parse_batch_commit_reply(&bad_newgen, filter, &labels, &mut None).is_err());
 }
 
 #[test]
@@ -448,7 +584,20 @@ proptest! {
     ) {
         let mut err = None;
         drop(parse_batch_ack(&data, seq.wrapping_sub(2), seq, &[], &mut err));
+        let mut commit_err = None;
+        drop(parse_batch_commit_reply(
+            &data,
+            BatchReplyFilter {
+                begin_seq: seq.wrapping_sub(3),
+                end_seq: seq.wrapping_sub(1),
+                gen_seq: seq,
+                expected_pid: None,
+            },
+            &[],
+            &mut commit_err,
+        ));
         drop(parse_genid_reply(&data, seq));
+        drop(parse_genid_reply_for_pid(&data, seq, Some(seq)));
         drop(decode_batch_headers(&data));
         for _item in nla_iter(&data) {}
     }

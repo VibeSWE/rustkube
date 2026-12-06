@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::fd::OwnedFd;
 use rustix::net::netlink::SocketAddrNetlink;
@@ -18,11 +18,11 @@ use crate::error::{
 };
 use crate::transaction::{NftOp, NftTransaction};
 use crate::wire::{
-    BaseChainHook, BatchAckOutcome, DEFAULT_MAX_NETLINK_DATAGRAM_BYTES, NFNL_MSG_BATCH_BEGIN,
+    BaseChainHook, BatchReplyFilter, DEFAULT_MAX_NETLINK_DATAGRAM_BYTES, NFNL_MSG_BATCH_BEGIN,
     NFNL_MSG_BATCH_END, NFPROTO_INET, NftExpr, SetElemData, SetSpec, TableOwnerProbe,
     decode_batch_headers, encode_getchain_dump_request, encode_getgen_request,
-    encode_getset_dump_request, encode_gettable_dump_request, parse_batch_ack,
-    parse_chain_dump_datagram, parse_genid_reply, parse_set_dump_datagram,
+    encode_getset_dump_request, encode_gettable_dump_request, parse_batch_commit_reply,
+    parse_chain_dump_datagram, parse_genid_reply_for_pid, parse_set_dump_datagram,
     parse_table_dump_datagram, validate_nft_name,
 };
 
@@ -32,8 +32,11 @@ pub const NFNETLINK_RECV_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum number of generation-ID conflict retries before returning the error.
 pub const DEFAULT_MAX_GENID_RETRIES: usize = 3;
 
-/// Upper bound on non-blocking drain reads after an aborted kernel batch.
+/// Upper bound on non-blocking drain reads after a failed post-batch send or decode error.
 const MAX_ABORT_DRAIN_READS: usize = 512;
+
+/// Maximum consecutive `EINTR` retries on a single netlink `send()` call.
+const MAX_SEND_EINTR_RETRIES: usize = 16;
 
 /// Inventory of chains and named sets currently present in an `inet <table>` table,
 /// returned by [`NftBackend::list_table_objects`] to allocate collision-free generations
@@ -160,11 +163,13 @@ const PREFERRED_NETLINK_BUF_BYTES: usize = 2 * 1024 * 1024;
 /// Uses pure-Rust netlink framing via `rustix` (zero `unsafe`, zero `libnftnl`,
 /// zero `nft` subprocesses) with complete single-datagram `NFNL_MSG_BATCH_BEGIN..END`
 /// commits (NEVER splitting a single batch across multiple `send()` calls, because Linux
-/// `net/netfilter/nfnetlink.c` processes each datagram independently!), `BATCH_END`-only
-/// `NLM_F_ACK` verification, prompt abort detection + `MSG_DONTWAIT` drain, ambiguous
-/// post-`send` commit detection, and optimistic generation-ID conflict retry.
+/// `net/netfilter/nfnetlink.c` processes each datagram independently!), trailing
+/// `NFT_MSG_GETGEN` commit-fence confirmation (uniform across Linux `< 6.10` and
+/// `>= 6.10`), strict `nlmsg_seq`/`nlmsg_pid` correlation, ambiguous post-`send`
+/// commit detection, and optimistic generation-ID conflict retry.
 pub struct NetlinkNftBackend {
     sock: Mutex<OwnedFd>,
+    local_pid: Option<u32>,
     use_genid_guard: bool,
     max_genid_retries: usize,
     max_datagram_bytes: usize,
@@ -202,8 +207,15 @@ impl NetlinkNftBackend {
         rustix::net::bind(&sock, &addr)
             .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "bind NETLINK_NETFILTER"))?;
 
+        let local_pid = rustix::net::getsockname(&sock)
+            .ok()
+            .and_then(|sa| SocketAddrNetlink::try_from(sa).ok())
+            .map(|nl| nl.pid())
+            .filter(|&pid| pid != 0);
+
         Ok(Self {
             sock: Mutex::new(sock),
+            local_pid,
             use_genid_guard: true,
             max_genid_retries: DEFAULT_MAX_GENID_RETRIES,
             max_datagram_bytes,
@@ -236,8 +248,19 @@ impl NetlinkNftBackend {
         } else {
             NftErrorKind::Io
         };
-        let sent = rustix::net::send(sock, msg, SendFlags::empty())
-            .map_err(|e| NftError::from_os_errno(e, err_kind, ctx))?;
+        let mut sent = None;
+        for _ in 0..MAX_SEND_EINTR_RETRIES {
+            match rustix::net::send(sock, msg, SendFlags::empty()) {
+                Ok(n) => {
+                    sent = Some(n);
+                    break;
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(NftError::from_os_errno(e, err_kind, ctx)),
+            }
+        }
+        let sent =
+            sent.ok_or_else(|| NftError::from_os_errno(rustix::io::Errno::INTR, err_kind, ctx))?;
         if sent != msg.len() {
             return Err(NftError::new(
                 err_kind,
@@ -248,25 +271,58 @@ impl NetlinkNftBackend {
         Ok(())
     }
 
-    fn get_genid_locked(sock: &OwnedFd) -> Result<u32, NftError> {
+    fn recv_deadline(sock: &OwnedFd) -> Instant {
+        let timeout = sockopt::socket_timeout(sock, Timeout::Recv)
+            .ok()
+            .flatten()
+            .unwrap_or(NFNETLINK_RECV_TIMEOUT);
+        Instant::now() + timeout
+    }
+
+    fn recv_with_deadline(
+        sock: &OwnedFd,
+        recv_buf: &mut [u8],
+        deadline: Instant,
+        ctx: &str,
+        err_kind: NftErrorKind,
+        eof_kind: NftErrorKind,
+        eof_detail: &str,
+    ) -> Result<usize, NftError> {
+        loop {
+            match rustix::net::recv(sock, &mut *recv_buf, RecvFlags::empty()) {
+                Ok((0, _)) => return Err(NftError::new(eof_kind, ctx, eof_detail)),
+                Ok((n, _)) => return Ok(n),
+                Err(rustix::io::Errno::INTR) if Instant::now() < deadline => continue,
+                Err(e) => return Err(NftError::new(err_kind, ctx, e.to_string())),
+            }
+        }
+    }
+
+    fn get_genid_locked(sock: &OwnedFd, local_pid: Option<u32>) -> Result<u32, NftError> {
         let (req, seq) = encode_getgen_request()?;
         Self::send_exact(sock, &req, "NFT_MSG_GETGEN send", false)?;
+        let deadline = Self::recv_deadline(sock);
         let mut recv_buf = vec![0u8; 4096];
         loop {
-            let (n, _) =
-                rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty()).map_err(|e| {
-                    NftError::new(NftErrorKind::Io, "NFT_MSG_GETGEN recv", e.to_string())
-                })?;
-            if n == 0 {
-                return Err(NftError::new(
-                    NftErrorKind::Protocol,
-                    "NFT_MSG_GETGEN recv",
-                    "unexpected EOF",
-                ));
-            }
+            let n = Self::recv_with_deadline(
+                sock,
+                &mut recv_buf,
+                deadline,
+                "NFT_MSG_GETGEN recv",
+                NftErrorKind::Io,
+                NftErrorKind::Protocol,
+                "unexpected EOF",
+            )?;
             let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-            if let Some(genid) = parse_genid_reply(slice, seq)? {
+            if let Some(genid) = parse_genid_reply_for_pid(slice, seq, local_pid)? {
                 return Ok(genid);
+            }
+            if Instant::now() >= deadline {
+                return Err(NftError::new(
+                    NftErrorKind::Io,
+                    "NFT_MSG_GETGEN recv",
+                    "timed out awaiting NFT_MSG_NEWGEN reply",
+                ));
             }
         }
     }
@@ -436,6 +492,7 @@ impl NetlinkNftBackend {
 
     fn commit_once_locked(
         sock: &OwnedFd,
+        local_pid: Option<u32>,
         txn: &NftTransaction,
         expected_genid: Option<u32>,
         max_datagram_bytes: usize,
@@ -456,10 +513,12 @@ impl NetlinkNftBackend {
                 ),
             ));
         }
+        let (getgen_wire, gen_seq) = encode_getgen_request()?;
 
-        // Send the ENTIRE `NFNL_MSG_BATCH_BEGIN..END` batch in ONE single `send()` datagram!
-        // Linux `net/netfilter/nfnetlink.c:575` processes each `send()` datagram independently
-        // and aborts any batch missing `NFNL_MSG_BATCH_END`.
+        // 1. Send the ENTIRE `NFNL_MSG_BATCH_BEGIN..END` batch in ONE single `send()` datagram!
+        // Linux `net/netfilter/nfnetlink.c` processes each `send()` datagram independently,
+        // aborts any batch missing `NFNL_MSG_BATCH_END`, and stops parsing the datagram at
+        // `NFNL_MSG_BATCH_END`.
         Self::send_exact(
             sock,
             &finalized.wire,
@@ -467,94 +526,83 @@ impl NetlinkNftBackend {
             ambiguous_on_send_err,
         )?;
 
+        // 2. Immediately send a trailing `NFT_MSG_GETGEN` fence datagram.
+        // Linux kernels `< 6.10` never ACK `NFNL_MSG_BATCH_END` on success; because both
+        // `send()` calls execute synchronously in kernel order onto this socket's FIFO
+        // receive queue, all batch `NLMSG_ERROR` messages (if any) are guaranteed to
+        // precede `NFT_MSG_NEWGEN(seq = gen_seq)` on BOTH kernels `< 6.10` and `>= 6.10`.
+        if let Err(err) =
+            Self::send_exact(sock, &getgen_wire, "NFT_MSG_GETGEN batch fence send", true)
+        {
+            let mut drain_buf = vec![0u8; 32_768];
+            Self::drain_nonblocking(sock, &mut drain_buf);
+            return Err(err);
+        }
+
+        let filter = BatchReplyFilter {
+            begin_seq: finalized.begin_seq,
+            end_seq: finalized.end_seq,
+            gen_seq,
+            expected_pid: local_pid,
+        };
+        let deadline = Self::recv_deadline(sock);
         let mut recv_buf = vec![0u8; 32_768];
         let mut first_err: Option<NftError> = None;
 
         loop {
             // Post-`send` receive failure: kernel may already have committed the batch!
-            let (n, _) =
-                rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty()).map_err(|e| {
-                    NftError::new(
+            let n = Self::recv_with_deadline(
+                sock,
+                &mut recv_buf,
+                deadline,
+                "nft batch recv",
+                NftErrorKind::AmbiguousCommit,
+                NftErrorKind::AmbiguousCommit,
+                "unexpected EOF while awaiting NFT_MSG_NEWGEN batch fence",
+            )?;
+            let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
+            let complete = match parse_batch_commit_reply(
+                slice,
+                filter,
+                &finalized.msg_labels,
+                &mut first_err,
+            ) {
+                Ok(done) => done,
+                Err(e) => {
+                    Self::drain_nonblocking(sock, &mut recv_buf);
+                    return Err(NftError::new(
                         NftErrorKind::AmbiguousCommit,
-                        "nft batch recv",
+                        "nft batch reply decode",
                         e.to_string(),
-                    )
-                })?;
-            if n == 0 {
+                    ));
+                }
+            };
+            if complete {
+                return match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(wire_len),
+                };
+            }
+            if Instant::now() >= deadline {
                 return Err(NftError::new(
                     NftErrorKind::AmbiguousCommit,
                     "nft batch recv",
-                    "unexpected EOF while awaiting batch ACK",
+                    "timed out awaiting NFT_MSG_NEWGEN batch fence",
                 ));
-            }
-            let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-            let outcome = parse_batch_ack(
-                slice,
-                finalized.begin_seq,
-                finalized.end_seq,
-                &finalized.msg_labels,
-                &mut first_err,
-            )
-            .map_err(|e| {
-                NftError::new(
-                    NftErrorKind::AmbiguousCommit,
-                    "nft batch ack decode",
-                    e.to_string(),
-                )
-            })?;
-            match outcome {
-                BatchAckOutcome::Complete => {
-                    return match first_err {
-                        Some(err) => Err(err),
-                        None => Ok(wire_len),
-                    };
-                }
-                BatchAckOutcome::Aborted => {
-                    Self::drain_aborted(
-                        sock,
-                        finalized.begin_seq,
-                        finalized.end_seq,
-                        &finalized.msg_labels,
-                        &mut first_err,
-                        &mut recv_buf,
-                    );
-                    return Err(first_err.unwrap_or_else(|| {
-                        NftError::new(
-                            NftErrorKind::AmbiguousCommit,
-                            "nft batch commit",
-                            "batch aborted without kernel errno",
-                        )
-                    }));
-                }
-                BatchAckOutcome::Pending => {}
             }
         }
     }
 
-    fn drain_aborted(
-        sock: &OwnedFd,
-        begin_seq: u32,
-        end_seq: u32,
-        labels: &[(u32, String)],
-        first_err: &mut Option<NftError>,
-        recv_buf: &mut [u8],
-    ) {
+    fn drain_nonblocking(sock: &OwnedFd, recv_buf: &mut [u8]) {
         for _ in 0..MAX_ABORT_DRAIN_READS {
             match rustix::net::recv(sock, &mut *recv_buf, RecvFlags::DONTWAIT) {
-                Ok((n, _)) if n > 0 => {
-                    let slice = recv_buf.get(..n).unwrap_or(recv_buf);
-                    if matches!(
-                        parse_batch_ack(slice, begin_seq, end_seq, labels, first_err),
-                        Ok(BatchAckOutcome::Complete) | Err(_)
-                    ) {
-                        break;
-                    }
-                }
+                Ok((n, _)) if n > 0 => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Ok(_) | Err(_) => break,
             }
         }
     }
+
     fn commit_single_with_retry_locked(
         &self,
         sock: &OwnedFd,
@@ -564,7 +612,7 @@ impl NetlinkNftBackend {
         let mut retries = 0usize;
         loop {
             let genid = if self.use_genid_guard {
-                Some(Self::get_genid_locked(sock).map_err(|err| {
+                Some(Self::get_genid_locked(sock, self.local_pid).map_err(|err| {
                     if prior_batches_committed {
                         NftError::new(
                             NftErrorKind::AmbiguousCommit,
@@ -580,6 +628,7 @@ impl NetlinkNftBackend {
             };
             match Self::commit_once_locked(
                 sock,
+                self.local_pid,
                 txn,
                 genid,
                 self.max_datagram_bytes,
@@ -656,8 +705,14 @@ impl NftBackend for NetlinkNftBackend {
         }
         let (elements_added, elements_removed) = txn.element_counts();
         let sock = self.sock.lock().unwrap_or_else(PoisonError::into_inner);
-        let wire_bytes =
-            Self::commit_once_locked(&sock, txn, Some(genid), self.max_datagram_bytes, false)?;
+        let wire_bytes = Self::commit_once_locked(
+            &sock,
+            self.local_pid,
+            txn,
+            Some(genid),
+            self.max_datagram_bytes,
+            false,
+        )?;
         Ok(CommitStats {
             ops: txn.len(),
             elements_added,
@@ -669,7 +724,7 @@ impl NftBackend for NetlinkNftBackend {
 
     fn get_genid(&self) -> Result<u32, NftError> {
         let sock = self.sock.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::get_genid_locked(&sock)
+        Self::get_genid_locked(&sock, self.local_pid)
     }
 
     fn list_table_objects(&self, table: &str) -> Result<TableInventory, NftError> {
@@ -1491,11 +1546,58 @@ mod tests {
     use crate::error::ERRNO_EINVAL;
     use crate::transaction::split_transaction_into_batches;
     use crate::wire::{
-        NFPROTO_INET, NFT_MSG_NEWCHAIN, NFT_MSG_NEWSET, NFT_MSG_NEWTABLE, NFTA_TABLE_USERDATA,
-        NLMSG_DONE, NLMSG_ERROR, NLMSG_HDRLEN, SetElem, finalize_nlmsg_at, nft_msg_type,
-        push_nfgenmsg, push_nla, push_nla_str, push_nlmsghdr,
+        AF_UNSPEC, NFPROTO_INET, NFT_MSG_GETGEN, NFT_MSG_NEWCHAIN, NFT_MSG_NEWGEN, NFT_MSG_NEWSET,
+        NFT_MSG_NEWTABLE, NFTA_TABLE_USERDATA, NLM_F_ACK, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR,
+        NLMSG_HDRLEN, SetElem, finalize_nlmsg_at, nft_msg_type, push_nfgenmsg, push_nla,
+        push_nla_be32, push_nla_str, push_nlmsghdr,
     };
     use rustix::net::SocketFlags;
+
+    fn build_nlmsg_err_with_pid(seq: u32, pid: u32, errno: i32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(36);
+        out.extend_from_slice(&36u32.to_ne_bytes());
+        out.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        out.extend_from_slice(&0u16.to_ne_bytes());
+        out.extend_from_slice(&seq.to_ne_bytes());
+        out.extend_from_slice(&pid.to_ne_bytes());
+        out.extend_from_slice(&errno.to_ne_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+        out
+    }
+
+    fn build_newgen_with_pid(seq: u32, pid: u32, genid: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(28);
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(&nft_msg_type(NFT_MSG_NEWGEN).to_ne_bytes());
+        out.extend_from_slice(&0u16.to_ne_bytes());
+        out.extend_from_slice(&seq.to_ne_bytes());
+        out.extend_from_slice(&pid.to_ne_bytes());
+        push_nfgenmsg(&mut out, AF_UNSPEC, 0);
+        push_nla_be32(&mut out, 1, genid).expect("NFTA_GEN_ID");
+        finalize_nlmsg_at(&mut out, 0).expect("finalize NEWGEN");
+        out
+    }
+
+    fn recv_datagram_headers(
+        fd: &OwnedFd,
+        buf: &mut [u8],
+    ) -> Option<Vec<crate::wire::DecodedFrameHeader>> {
+        let (n, _) = rustix::net::recv(fd, &mut *buf, RecvFlags::empty()).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let dgram = buf.get(..n).unwrap_or(&[]);
+        Some(decode_batch_headers(dgram).expect("valid nlmsghdr framing"))
+    }
+
+    fn simple_table_txn(name: &str) -> NftTransaction {
+        let mut txn = NftTransaction::new();
+        txn.push(NftOp::AddTable {
+            family: NFPROTO_INET,
+            name: name.to_owned(),
+        });
+        txn
+    }
 
     #[test]
     fn netlink_backend_sends_complete_batch_begin_to_end_per_datagram_and_rejects_oversized() {
@@ -1509,6 +1611,7 @@ mod tests {
         let max_dgram = 4096usize;
         let backend = NetlinkNftBackend {
             sock: Mutex::new(client_fd),
+            local_pid: None,
             use_genid_guard: false,
             max_genid_retries: 0,
             max_datagram_bytes: max_dgram,
@@ -1585,20 +1688,30 @@ mod tests {
                 let end_hdr = headers.last().expect("end header");
                 assert_eq!(
                     end_hdr.msg_type, NFNL_MSG_BATCH_END,
-                    "every send() datagram MUST end with NFNL_MSG_BATCH_END"
+                    "every batch datagram MUST end with NFNL_MSG_BATCH_END"
+                );
+                assert_eq!(
+                    end_hdr.flags & NLM_F_ACK,
+                    0,
+                    "NFNL_MSG_BATCH_END omits NLM_F_ACK for uniform < 6.10 / >= 6.10 behavior"
                 );
                 datagram_count += 1;
 
-                // Reply with NLMSG_ERROR errno=0 for `end_hdr.seq`.
-                let mut ack = Vec::with_capacity(36);
-                ack.extend_from_slice(&36u32.to_ne_bytes());
-                ack.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
-                ack.extend_from_slice(&0u16.to_ne_bytes());
-                ack.extend_from_slice(&end_hdr.seq.to_ne_bytes());
-                ack.extend_from_slice(&0u32.to_ne_bytes());
-                ack.extend_from_slice(&0i32.to_ne_bytes());
-                ack.extend_from_slice(&[0u8; 16]);
-                rustix::net::send(&server_fd, &ack, SendFlags::empty()).expect("send ack");
+                // Immediately receives the trailing `NFT_MSG_GETGEN` fence datagram.
+                let gen_hdrs = recv_datagram_headers(&server_fd, &mut buf)
+                    .expect("expected trailing NFT_MSG_GETGEN fence datagram");
+                assert_eq!(gen_hdrs.len(), 1);
+                let gen_hdr = gen_hdrs.first().expect("getgen header");
+                assert_eq!(gen_hdr.msg_type, nft_msg_type(NFT_MSG_GETGEN));
+                assert_eq!(gen_hdr.flags, NLM_F_REQUEST);
+
+                // Simulate Linux < 6.10: NO `BATCH_END` ACK, only `NFT_MSG_NEWGEN`.
+                let reply = build_newgen_with_pid(
+                    gen_hdr.seq,
+                    0,
+                    u32::try_from(datagram_count).unwrap_or(1),
+                );
+                rustix::net::send(&server_fd, &reply, SendFlags::empty()).expect("send newgen");
             }
             datagram_count
         });
@@ -1653,6 +1766,7 @@ mod tests {
             .expect("socketpair");
             let backend = NetlinkNftBackend {
                 sock: Mutex::new(client_fd),
+                local_pid: None,
                 use_genid_guard: false,
                 max_genid_retries: 1,
                 max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
@@ -1708,6 +1822,7 @@ mod tests {
             .expect("socketpair");
             let backend = NetlinkNftBackend {
                 sock: Mutex::new(client_fd),
+                local_pid: None,
                 use_genid_guard: false,
                 max_genid_retries: 1,
                 max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
@@ -1738,6 +1853,7 @@ mod tests {
             .expect("socketpair");
             let backend = NetlinkNftBackend {
                 sock: Mutex::new(client_fd),
+                local_pid: None,
                 use_genid_guard: true,
                 max_genid_retries: 1,
                 max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
@@ -1779,6 +1895,7 @@ mod tests {
             .expect("socketpair");
             let backend = NetlinkNftBackend {
                 sock: Mutex::new(client_fd),
+                local_pid: None,
                 use_genid_guard: false,
                 max_genid_retries: 1,
                 max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
@@ -1838,6 +1955,356 @@ mod tests {
                 .expect("complete dump probes cleanly");
             t.join().expect("server");
             assert_eq!(probe, expect);
+        }
+    }
+
+    #[test]
+    fn e1_kernel_lt_6_10_success_without_batch_end_ack_drains_socket_cleanly() {
+        let (client_fd, server_fd) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socketpair");
+        let port_id = 4242u32;
+        let backend = NetlinkNftBackend {
+            sock: Mutex::new(client_fd),
+            local_pid: Some(port_id),
+            use_genid_guard: false,
+            max_genid_retries: 0,
+            max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
+        };
+
+        let server = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            for genid in [11u32, 12u32] {
+                let batch_hdrs =
+                    recv_datagram_headers(&server_fd, &mut buf).expect("batch datagram");
+                assert_eq!(
+                    batch_hdrs.first().map(|h| h.msg_type),
+                    Some(NFNL_MSG_BATCH_BEGIN)
+                );
+                let end_hdr = batch_hdrs.last().expect("end header");
+                assert_eq!(end_hdr.msg_type, NFNL_MSG_BATCH_END);
+                assert_eq!(end_hdr.flags & NLM_F_ACK, 0);
+
+                let gen_hdrs = recv_datagram_headers(&server_fd, &mut buf).expect("getgen fence");
+                assert_eq!(gen_hdrs.len(), 1);
+                let gen_hdr = gen_hdrs.first().expect("getgen header");
+                assert_eq!(gen_hdr.msg_type, nft_msg_type(NFT_MSG_GETGEN));
+                assert_eq!(gen_hdr.flags, NLM_F_REQUEST);
+
+                // Kernel < 6.10 emits NO `BATCH_END` ACK, only `NFT_MSG_NEWGEN`.
+                let newgen = build_newgen_with_pid(gen_hdr.seq, port_id, genid);
+                rustix::net::send(&server_fd, &newgen, SendFlags::empty()).expect("send newgen");
+            }
+            // Follow-up standalone `get_genid()` proves the socket has zero leftover bytes.
+            let standalone = recv_datagram_headers(&server_fd, &mut buf).expect("standalone gen");
+            let standalone_hdr = standalone.first().expect("standalone header");
+            assert_eq!(standalone_hdr.msg_type, nft_msg_type(NFT_MSG_GETGEN));
+            let reply = build_newgen_with_pid(standalone_hdr.seq, port_id, 12);
+            rustix::net::send(&server_fd, &reply, SendFlags::empty()).expect("send standalone");
+        });
+
+        let txn = simple_table_txn("rk_lt610");
+        backend
+            .apply_transaction(&txn)
+            .expect("first <6.10 batch commits without BATCH_END ACK");
+        backend
+            .apply_transaction(&txn)
+            .expect("second <6.10 batch commits on same socket");
+        assert_eq!(backend.get_genid().expect("get_genid"), 12);
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn e1_kernel_ge_6_10_batch_end_ack_plus_newgen_coalesced_and_split_drains_cleanly() {
+        let (client_fd, server_fd) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socketpair");
+        let port_id = 6100u32;
+        let backend = NetlinkNftBackend {
+            sock: Mutex::new(client_fd),
+            local_pid: Some(port_id),
+            use_genid_guard: false,
+            max_genid_retries: 0,
+            max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
+        };
+
+        let server = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+
+            // Batch 1: `BATCH_END` ACK (errno=0) + `NFT_MSG_NEWGEN` arrive in SEPARATE `recv`s.
+            let b1 = recv_datagram_headers(&server_fd, &mut buf).expect("batch 1");
+            let end1 = b1.last().expect("end 1").seq;
+            let g1 = recv_datagram_headers(&server_fd, &mut buf).expect("getgen 1");
+            let g1_seq = g1.first().expect("g1 hdr").seq;
+            let ack1 = build_nlmsg_err_with_pid(end1, port_id, 0);
+            let newgen1 = build_newgen_with_pid(g1_seq, port_id, 21);
+            rustix::net::send(&server_fd, &ack1, SendFlags::empty()).expect("send ack 1");
+            rustix::net::send(&server_fd, &newgen1, SendFlags::empty()).expect("send newgen 1");
+
+            // Batch 2: `BATCH_END` ACK (errno=0) + `NFT_MSG_NEWGEN` COALESCED in ONE `recv`.
+            let b2 = recv_datagram_headers(&server_fd, &mut buf).expect("batch 2");
+            let end2 = b2.last().expect("end 2").seq;
+            let g2 = recv_datagram_headers(&server_fd, &mut buf).expect("getgen 2");
+            let g2_seq = g2.first().expect("g2 hdr").seq;
+            let mut coalesced = build_nlmsg_err_with_pid(end2, port_id, 0);
+            coalesced.extend_from_slice(&build_newgen_with_pid(g2_seq, port_id, 22));
+            rustix::net::send(&server_fd, &coalesced, SendFlags::empty()).expect("send coalesced");
+
+            // Follow-up `get_genid()` proves neither split nor coalesced left unread bytes.
+            let g3 = recv_datagram_headers(&server_fd, &mut buf).expect("standalone getgen");
+            let g3_seq = g3.first().expect("g3 hdr").seq;
+            let newgen3 = build_newgen_with_pid(g3_seq, port_id, 22);
+            rustix::net::send(&server_fd, &newgen3, SendFlags::empty()).expect("send newgen 3");
+        });
+
+        let txn = simple_table_txn("rk_ge610");
+        backend
+            .apply_transaction(&txn)
+            .expect("split BATCH_END ACK + NEWGEN succeeds");
+        backend
+            .apply_transaction(&txn)
+            .expect("coalesced BATCH_END ACK + NEWGEN succeeds");
+        assert_eq!(backend.get_genid().expect("get_genid"), 22);
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn e1_inner_batch_errors_surface_cleanly_and_drain_trailing_newgen_without_desync() {
+        for (coalesced, errno) in [
+            (false, ERRNO_EEXIST),
+            (true, ERRNO_ENOENT),
+            (false, ERRNO_EINVAL),
+        ] {
+            let (client_fd, server_fd) = rustix::net::socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .expect("socketpair");
+            let port_id = 7777u32;
+            let backend = NetlinkNftBackend {
+                sock: Mutex::new(client_fd),
+                local_pid: Some(port_id),
+                use_genid_guard: false,
+                max_genid_retries: 0,
+                max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
+            };
+
+            let server = std::thread::spawn(move || {
+                let mut buf = vec![0u8; 4096];
+
+                // Batch 1 fails on inner op (index 1), followed by `NFT_MSG_NEWGEN`.
+                let b1 = recv_datagram_headers(&server_fd, &mut buf).expect("batch 1");
+                let inner_seq = b1.get(1).expect("inner op header").seq;
+                let g1 = recv_datagram_headers(&server_fd, &mut buf).expect("getgen 1");
+                let g1_seq = g1.first().expect("g1 hdr").seq;
+                let err_msg = build_nlmsg_err_with_pid(inner_seq, port_id, -errno);
+                let newgen1 = build_newgen_with_pid(g1_seq, port_id, 50);
+                if coalesced {
+                    let mut combined = err_msg;
+                    combined.extend_from_slice(&newgen1);
+                    rustix::net::send(&server_fd, &combined, SendFlags::empty())
+                        .expect("send combined err + newgen");
+                } else {
+                    rustix::net::send(&server_fd, &err_msg, SendFlags::empty())
+                        .expect("send inner err");
+                    rustix::net::send(&server_fd, &newgen1, SendFlags::empty())
+                        .expect("send trailing newgen");
+                }
+
+                // Batch 2 on the SAME socket must receive its own reply with zero desync.
+                let _b2 = recv_datagram_headers(&server_fd, &mut buf).expect("batch 2");
+                let g2 = recv_datagram_headers(&server_fd, &mut buf).expect("getgen 2");
+                let g2_seq = g2.first().expect("g2 hdr").seq;
+                let newgen2 = build_newgen_with_pid(g2_seq, port_id, 51);
+                rustix::net::send(&server_fd, &newgen2, SendFlags::empty()).expect("send newgen 2");
+            });
+
+            let txn = simple_table_txn("rk_err_test");
+            let err = backend
+                .apply_transaction(&txn)
+                .expect_err("inner batch error must fail commit");
+            assert_eq!(err.kind(), NftErrorKind::Kernel { errno });
+            assert!(
+                err.context().contains("NEWTABLE rk_err_test"),
+                "expected inner op label in error context, got: {}",
+                err.context()
+            );
+
+            // Second commit on the same socket proves trailing `NEWGEN` was drained!
+            backend
+                .apply_transaction(&txn)
+                .expect("next batch on same socket succeeds without desync");
+            server.join().expect("server thread");
+        }
+    }
+
+    #[test]
+    fn e1_pid_and_stale_seq_filtering_and_genid_conflict_retry_on_same_socket() {
+        let (client_fd, server_fd) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socketpair");
+        let port_id = 9001u32;
+        let backend = NetlinkNftBackend {
+            sock: Mutex::new(client_fd),
+            local_pid: Some(port_id),
+            use_genid_guard: true,
+            max_genid_retries: 2,
+            max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
+        };
+
+        let server = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+
+            // Attempt 1: pre-batch GETGEN -> genid = 100.
+            let pre1 = recv_datagram_headers(&server_fd, &mut buf).expect("pre getgen 1");
+            let pre1_seq = pre1.first().expect("pre1 hdr").seq;
+            // Send wrong-pid NEWGEN first (must be ignored), then matching-pid NEWGEN.
+            let wrong_pid_gen = build_newgen_with_pid(pre1_seq, port_id + 1, 999);
+            rustix::net::send(&server_fd, &wrong_pid_gen, SendFlags::empty())
+                .expect("send wrong pid gen");
+            let ok_pre1 = build_newgen_with_pid(pre1_seq, port_id, 100);
+            rustix::net::send(&server_fd, &ok_pre1, SendFlags::empty()).expect("send pre1 gen");
+
+            // Attempt 1 batch -> kernel rejects BATCH_BEGIN with -ERESTART + trailing NEWGEN.
+            let b1 = recv_datagram_headers(&server_fd, &mut buf).expect("batch 1");
+            let begin1 = b1.first().expect("begin 1").seq;
+            let fence1 = recv_datagram_headers(&server_fd, &mut buf).expect("fence 1");
+            let fence1_seq = fence1.first().expect("fence1 hdr").seq;
+            let erestart = build_nlmsg_err_with_pid(begin1, port_id, -ERRNO_ERESTART);
+            let fence1_reply = build_newgen_with_pid(fence1_seq, port_id, 101);
+            rustix::net::send(&server_fd, &erestart, SendFlags::empty()).expect("send erestart");
+            rustix::net::send(&server_fd, &fence1_reply, SendFlags::empty())
+                .expect("send fence1 newgen");
+
+            // Attempt 2: pre-batch GETGEN -> genid = 101.
+            let pre2 = recv_datagram_headers(&server_fd, &mut buf).expect("pre getgen 2");
+            let pre2_seq = pre2.first().expect("pre2 hdr").seq;
+            let ok_pre2 = build_newgen_with_pid(pre2_seq, port_id, 101);
+            rustix::net::send(&server_fd, &ok_pre2, SendFlags::empty()).expect("send pre2 gen");
+
+            // Attempt 2 batch -> inject wrong-pid error + stale-seq error + wrong-pid NEWGEN,
+            // then real matching-pid NEWGEN!
+            let b2 = recv_datagram_headers(&server_fd, &mut buf).expect("batch 2");
+            let inner2 = b2.get(1).expect("inner 2").seq;
+            let fence2 = recv_datagram_headers(&server_fd, &mut buf).expect("fence 2");
+            let fence2_seq = fence2.first().expect("fence2 hdr").seq;
+            let noise_wrong_pid_err = build_nlmsg_err_with_pid(inner2, port_id + 1, -ERRNO_ENOENT);
+            let noise_stale_seq_err =
+                build_nlmsg_err_with_pid(begin1.wrapping_sub(10), port_id, -ERRNO_EEXIST);
+            let noise_wrong_pid_gen = build_newgen_with_pid(fence2_seq, port_id + 1, 777);
+            let real_fence2 = build_newgen_with_pid(fence2_seq, port_id, 102);
+            rustix::net::send(&server_fd, &noise_wrong_pid_err, SendFlags::empty())
+                .expect("send wrong pid err");
+            rustix::net::send(&server_fd, &noise_stale_seq_err, SendFlags::empty())
+                .expect("send stale seq err");
+            rustix::net::send(&server_fd, &noise_wrong_pid_gen, SendFlags::empty())
+                .expect("send wrong pid newgen");
+            rustix::net::send(&server_fd, &real_fence2, SendFlags::empty())
+                .expect("send real fence2");
+        });
+
+        let txn = simple_table_txn("rk_retry");
+        let stats = backend
+            .apply_transaction(&txn)
+            .expect("genid conflict retries and succeeds cleanly");
+        assert_eq!(stats.retries, 1);
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn e1_respects_recv_timeout_and_handles_getgen_fence_error() {
+        // 1. Timeout when mock kernel never replies to `NFT_MSG_GETGEN`.
+        {
+            let (client_fd, server_fd) = rustix::net::socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .expect("socketpair");
+            sockopt::set_socket_timeout(&client_fd, Timeout::Recv, Some(Duration::from_millis(80)))
+                .expect("set short recv timeout");
+            let backend = NetlinkNftBackend {
+                sock: Mutex::new(client_fd),
+                local_pid: None,
+                use_genid_guard: false,
+                max_genid_retries: 0,
+                max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
+            };
+            let start = Instant::now();
+            let err = backend
+                .apply_transaction(&simple_table_txn("rk_timeout"))
+                .expect_err("missing NEWGEN must time out");
+            assert_eq!(err.kind(), NftErrorKind::AmbiguousCommit);
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "timeout should trigger promptly per SO_RCVTIMEO"
+            );
+            drop(server_fd);
+        }
+
+        // 2. `NFT_MSG_GETGEN` fence returning `NLMSG_ERROR(err != 0)` terminates without hanging:
+        //    - without preceding batch error -> AmbiguousCommit
+        //    - with preceding inner batch error -> preserves inner Kernel error
+        for has_inner_err in [false, true] {
+            let (client_fd, server_fd) = rustix::net::socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .expect("socketpair");
+            let backend = NetlinkNftBackend {
+                sock: Mutex::new(client_fd),
+                local_pid: None,
+                use_genid_guard: false,
+                max_genid_retries: 0,
+                max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
+            };
+            let server = std::thread::spawn(move || {
+                let mut buf = vec![0u8; 4096];
+                let b = recv_datagram_headers(&server_fd, &mut buf).expect("batch");
+                let inner_seq = b.get(1).expect("inner").seq;
+                let g = recv_datagram_headers(&server_fd, &mut buf).expect("getgen");
+                let g_seq = g.first().expect("g hdr").seq;
+                if has_inner_err {
+                    let inner_err = build_nlmsg_err_with_pid(inner_seq, 0, -ERRNO_ENOENT);
+                    rustix::net::send(&server_fd, &inner_err, SendFlags::empty())
+                        .expect("send inner err");
+                }
+                let fence_err = build_nlmsg_err_with_pid(g_seq, 0, -ERRNO_EINVAL);
+                rustix::net::send(&server_fd, &fence_err, SendFlags::empty())
+                    .expect("send fence err");
+            });
+
+            let err = backend
+                .apply_transaction(&simple_table_txn("rk_fence_err"))
+                .expect_err("fence error must fail");
+            server.join().expect("server thread");
+            if has_inner_err {
+                assert_eq!(
+                    err.kind(),
+                    NftErrorKind::Kernel {
+                        errno: ERRNO_ENOENT
+                    }
+                );
+            } else {
+                assert_eq!(err.kind(), NftErrorKind::AmbiguousCommit);
+            }
         }
     }
 }
