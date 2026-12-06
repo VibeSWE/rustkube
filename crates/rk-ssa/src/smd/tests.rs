@@ -1774,3 +1774,99 @@ fn empty_manager_defaults_to_unknown_like_upstream_build_manager_info() {
     assert_eq!(applied.managed_fields[0].manager, "unknown");
     assert_eq!(applied.managed_fields[0].operation, "Apply");
 }
+
+/// R4 P1 (`customresource_handler.go:708`, `scalehandler.go:62-162`):
+/// multi-version `/scale` maps the replicas path of every served CRD version
+/// so an owner recorded under `v1beta1` is projected into `Scale`, loses its
+/// version's replicas path when displaced by a `v1` `/scale` write, and is
+/// retained without duplication on a no-op write.
+#[test]
+fn scale_versions_transfers_ownership_across_parent_api_versions() {
+    let parent_paths: &[(&str, &[&str])] = &[
+        ("example.io/v1beta1", &["spec", "replicas"]),
+        ("example.io/v1", &["spec", "replicas"]),
+    ];
+    let mut v1beta1_applier = dep_entry(
+        "applier",
+        "Apply",
+        r#"{"f:spec":{"f:color":{},"f:replicas":{}}}"#,
+    );
+    v1beta1_applier.api_version = "example.io/v1beta1".into();
+    let parent = vec![v1beta1_applier.clone()];
+
+    // 1. Projection includes the v1beta1 replicas owner.
+    let scale = scale_to_subresource_versions(&parent, parent_paths).unwrap();
+    assert_eq!(scale.len(), 1, "{scale:?}");
+    assert_eq!(scale[0].manager, "applier");
+    assert_eq!(scale[0].api_version, SCALE_API_VERSION);
+
+    // 2. Displaced by `hpa` Update on `/v1/.../scale`: `applier` loses
+    //    `spec.replicas` (keeps `spec.color` at v1beta1) and `hpa` is recorded
+    //    at `example.io/v1` with `time: None`.
+    let hpa_scale = vec![ManagedFieldsEntry {
+        manager: "hpa".into(),
+        operation: "Update".into(),
+        api_version: SCALE_API_VERSION.into(),
+        time: Some(NOW),
+        fields_type: "FieldsV1".into(),
+        fields_v1: Some(FieldsV1::new(br#"{"f:spec":{"f:replicas":{}}}"#.to_vec())),
+        subresource: "scale".into(),
+    }];
+    let back = scale_from_subresource_versions(
+        &parent,
+        &hpa_scale,
+        "example.io/v1",
+        REPLICAS,
+        parent_paths,
+    )
+    .unwrap();
+    let applier = back.iter().find(|e| e.manager == "applier").unwrap();
+    assert_eq!(applier.api_version, "example.io/v1beta1");
+    assert_eq!(
+        fields(&back, "applier", "Apply"),
+        r#"{"f:spec":{"f:color":{}}}"#
+    );
+    let hpa = back.iter().find(|e| e.manager == "hpa").unwrap();
+    assert_eq!(hpa.api_version, "example.io/v1");
+    assert_eq!(hpa.subresource, "scale");
+    assert_eq!(hpa.time, None);
+    assert_eq!(
+        fields(&back, "hpa", "Update"),
+        r#"{"f:spec":{"f:replicas":{}}}"#
+    );
+
+    // 3. No-op `/scale` write (applier stays in `scale`): keeps the single
+    //    `v1beta1` entry without duplicating it under `v1`.
+    let noop =
+        scale_from_subresource_versions(&parent, &scale, "example.io/v1", REPLICAS, parent_paths)
+            .unwrap();
+    assert_eq!(noop.len(), 1, "{noop:?}");
+    assert_eq!(noop[0].api_version, "example.io/v1beta1");
+    assert_eq!(
+        fields(&noop, "applier", "Apply"),
+        r#"{"f:spec":{"f:color":{},"f:replicas":{}}}"#
+    );
+
+    // 4. Different `specReplicasPath` per version (`v1beta1` `.spec.count`,
+    //    `v1` `.spec.replicas`): strips `.spec.count` from `v1beta1` and
+    //    records `.spec.replicas` under `v1`.
+    let diff_paths: &[(&str, &[&str])] = &[
+        ("example.io/v1beta1", &["spec", "count"]),
+        ("example.io/v1", &["spec", "replicas"]),
+    ];
+    let mut old_owner = dep_entry("legacy", "Apply", r#"{"f:spec":{"f:count":{}}}"#);
+    old_owner.api_version = "example.io/v1beta1".into();
+    let projected = scale_to_subresource_versions(&[old_owner.clone()], diff_paths).unwrap();
+    assert_eq!(projected.len(), 1, "{projected:?}");
+    let transferred = scale_from_subresource_versions(
+        &[old_owner],
+        &hpa_scale,
+        "example.io/v1",
+        REPLICAS,
+        diff_paths,
+    )
+    .unwrap();
+    assert_eq!(transferred.len(), 1, "{transferred:?}");
+    assert_eq!(transferred[0].manager, "hpa");
+    assert_eq!(transferred[0].api_version, "example.io/v1");
+}

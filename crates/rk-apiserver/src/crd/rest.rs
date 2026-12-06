@@ -623,6 +623,32 @@ fn check_preconditions(c: &CrRef, meta: &ObjectMeta, opts: &DeleteOptions) -> Ap
     Ok(())
 }
 
+/// Split a CRD `specReplicasPath` (e.g. `.spec.replicas`) into field segments.
+fn scale_path_segments(spec_replicas_path: &str) -> Vec<&str> {
+    spec_replicas_path
+        .trim_start_matches('.')
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Per-version `(apiVersion, specReplicasPath segments)` map across every CRD
+/// version that declares `subresources.scale`
+/// (`apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708`).
+fn cr_scale_version_paths(r: &CrRef) -> Vec<(String, Vec<&str>)> {
+    r.crd
+        .versions
+        .iter()
+        .filter_map(|v| {
+            let scale = v.scale.as_ref()?;
+            Some((
+                r.crd.api_version(&v.name),
+                scale_path_segments(&scale.spec_replicas_path),
+            ))
+        })
+        .collect()
+}
+
 /// The `Scale` of a custom resource (`scaleFromCustomResource`); `strict`
 /// (GET) fails when the `specReplicasPath` field does not exist, a write
 /// reads it as `0`.
@@ -2079,15 +2105,16 @@ where
         if !scale.metadata.resource_version.is_empty() && !post_pinned {
             return Err(cr_unconditional_update_invalid(r, c.name()));
         }
-        // Upstream `apiextensions-apiserver/pkg/registry/customresource/etcd.go:316-367`:
-        // track `/scale` updates in `autoscaling/v1.Scale` space via
-        // `ScaleHandler` so unowned replicas stay untracked and new entries
-        // sort without a timestamp.
-        let segs: Vec<&str> = paths
-            .spec_replicas_path
-            .trim_start_matches('.')
-            .split('.')
-            .filter(|s| !s.is_empty())
+        // Upstream `apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708`
+        // + `etcd.go:316-367`: track `/scale` updates in `autoscaling/v1.Scale`
+        // space via `ScaleHandler` mapping the replicas path of every served
+        // CRD version so cross-version ownership transfers cleanly, unowned
+        // replicas stay untracked, and new entries sort without a timestamp.
+        let segs = scale_path_segments(&paths.spec_replicas_path);
+        let version_paths_owned = cr_scale_version_paths(r);
+        let version_paths: Vec<(&str, &[&str])> = version_paths_owned
+            .iter()
+            .map(|(v, p)| (v.as_str(), p.as_slice()))
             .collect();
         let api_version = r.crd.api_version(&r.ver.name);
         let mut new_scale = old.clone();
@@ -2101,6 +2128,7 @@ where
             &c.manager,
             self.now(),
             &segs,
+            &version_paths,
         ) {
             Some(m) => {
                 meta.managed_fields = m;
@@ -2133,11 +2161,11 @@ where
         let Some(paths) = r.ver.scale.as_ref() else {
             return Err(ApiError::route_not_found());
         };
-        let segs: Vec<&str> = paths
-            .spec_replicas_path
-            .trim_start_matches('.')
-            .split('.')
-            .filter(|s| !s.is_empty())
+        let segs = scale_path_segments(&paths.spec_replicas_path);
+        let version_paths_owned = cr_scale_version_paths(r);
+        let version_paths: Vec<(&str, &[&str])> = version_paths_owned
+            .iter()
+            .map(|(v, p)| (v.as_str(), p.as_slice()))
             .collect();
         let api_version = r.crd.api_version(&r.ver.name);
         let name = c.name();
@@ -2159,8 +2187,14 @@ where
             let mut meta = stored_meta(&obj)?;
             let mut live = scale_of(r, &obj, false)?;
             live.metadata.managed_fields.clear();
-            let out =
-                crate::ssa::apply_scale_at(&api_version, &meta.managed_fields, &live, &req, &segs)?;
+            let out = crate::ssa::apply_scale_at(
+                &api_version,
+                &meta.managed_fields,
+                &live,
+                &req,
+                &segs,
+                &version_paths,
+            )?;
             let scale = &out.obj.scale;
             validate_scale(r, scale)?;
             if !scale.metadata.name.is_empty() && scale.metadata.name != name {
@@ -2283,8 +2317,8 @@ where
                     .await?
                 {
                     // Upstream `etcd3/store.go:462`: stamp the deleted object
-                    // with the delete transaction's revision (observable in
-                    // DeleteCollection list items).
+                    // with the delete transaction's revision (for named DELETE;
+                    // `DeleteCollection` returns items as originally listed).
                     Some(put) => set_rv(&mut obj, &rv_string(put.rev)),
                     None => continue,
                 }
@@ -2359,7 +2393,10 @@ where
                 )
                 .await
             {
-                Ok((o, _)) => out.push(o),
+                // Upstream `registry/generic/registry/store.go:1431`
+                // (`DeleteCollection`): return each item as originally listed
+                // (snapshot RV <= list RV), not re-stamped with the delete RV.
+                Ok(_) => out.push(it),
                 Err(e) if e.code() == 404 => {}
                 Err(e) => return Err(e),
             }
