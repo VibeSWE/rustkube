@@ -1317,6 +1317,54 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// Creates the pod sandbox from `pod`'s spec and verifies the runtime
+    /// reports it ready with exactly the requested user namespace and
+    /// runtime handler. Marks the sandbox as attempted before creating it.
+    async fn create_verified_sandbox(
+        &mut self,
+        pod: &PodObj,
+        rt: &Arc<E::Runtime>,
+        user_ns: Option<crate::runtime::UserNsMapping>,
+        runtime_handler: &str,
+    ) -> Result<()> {
+        let cfg = SandboxConfig {
+            pod_uid: self.uid.clone(),
+            name: pod.metadata.name.clone(),
+            namespace: pod.metadata.namespace.clone(),
+            hostname: if pod.spec.hostname.is_empty() {
+                pod.metadata.name.clone()
+            } else {
+                pod.spec.hostname.clone()
+            },
+            host_network: pod.spec.host_network,
+            share_pid: pod.spec.share_process_namespace.unwrap_or(false),
+            user_ns,
+            runtime_handler: runtime_handler.to_owned(),
+        };
+        self.st.sandbox_attempted = true;
+        match rt.create_sandbox(&cfg).await {
+            Ok(()) => match self.observe_sandbox().await {
+                Ok(Some(s))
+                    if s.ready
+                        && s.user_ns == cfg.user_ns
+                        && s.runtime_handler == cfg.runtime_handler =>
+                {
+                    Ok(())
+                }
+                Ok(Some(s)) if s.ready => Err(err(
+                    ErrorKind::Runtime,
+                    "sandbox runtime handler or user namespace does not match requested isolation",
+                )),
+                Ok(_) => Err(err(
+                    ErrorKind::Runtime,
+                    "sandbox is not ready after creation",
+                )),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
     async fn ensure_sandbox(&mut self) -> Result<bool> {
         if let Some(at) = self.st.sandbox_retry_at {
             let now = Instant::now();
@@ -1405,42 +1453,9 @@ impl<E: KubeletEnv> Worker<E> {
                 self.retry_sandbox();
                 return Ok(false);
             }
-            let cfg = SandboxConfig {
-                pod_uid: self.uid.clone(),
-                name: pod.metadata.name.clone(),
-                namespace: pod.metadata.namespace.clone(),
-                hostname: if pod.spec.hostname.is_empty() {
-                    pod.metadata.name.clone()
-                } else {
-                    pod.spec.hostname.clone()
-                },
-                host_network: pod.spec.host_network,
-                share_pid: pod.spec.share_process_namespace.unwrap_or(false),
-                user_ns,
-                runtime_handler: runtime_handler.clone(),
-            };
-            self.st.sandbox_attempted = true;
-            let created = match rt.create_sandbox(&cfg).await {
-                Ok(()) => match self.observe_sandbox().await {
-                    Ok(Some(s))
-                        if s.ready
-                            && s.user_ns == cfg.user_ns
-                            && s.runtime_handler == cfg.runtime_handler =>
-                    {
-                        Ok(())
-                    }
-                    Ok(Some(s)) if s.ready => Err(err(
-                        ErrorKind::Runtime,
-                        "sandbox runtime handler or user namespace does not match requested isolation",
-                    )),
-                    Ok(_) => Err(err(
-                        ErrorKind::Runtime,
-                        "sandbox is not ready after creation",
-                    )),
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            };
+            let created = self
+                .create_verified_sandbox(&pod, &rt, user_ns, &runtime_handler)
+                .await;
             if let Err(e) = created {
                 let msg = format!("Failed to create pod sandbox: {e}");
                 self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)

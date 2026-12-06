@@ -982,6 +982,28 @@ async fn collect_orphan_inventory<E: KubeletEnv>(
     Ok((candidates, inventory_incomplete))
 }
 
+/// Queues every checkpointed UID (user-ID range, allocation, or pending
+/// release) that neither the API cache nor the node inventory knows as a
+/// checkpoint-only orphan candidate. Only called after a complete inventory.
+fn queue_checkpoint_only<E: KubeletEnv>(
+    sh: &Arc<Shared<E>>,
+    known: &HashSet<String>,
+    pending_releases: &Mutex<HashSet<String>>,
+    candidates: &mut BTreeMap<String, Option<(String, String)>>,
+) -> HashSet<String> {
+    let mut checkpoint_only: HashSet<String> = HashSet::new();
+    let mut stale_ckpts: Vec<String> = sh.userns.uids();
+    stale_ckpts.extend(sh.alloc.uids());
+    stale_ckpts.extend(lock(pending_releases).iter().cloned());
+    for uid in stale_ckpts {
+        if !known.contains(&uid) && !candidates.contains_key(&uid) {
+            checkpoint_only.insert(uid.clone());
+            candidates.insert(uid, None);
+        }
+    }
+    checkpoint_only
+}
+
 async fn sweep_orphans<E: KubeletEnv>(
     sh: &Arc<Shared<E>>,
     informer: &SharedIndexInformer<PodObj>,
@@ -1019,18 +1041,11 @@ async fn sweep_orphans<E: KubeletEnv>(
     // inventory is incomplete. Only when the full node inventory succeeded,
     // queue individual checkpoint-only UIDs for per-UID reap claim +
     // confirmed teardown + release below.
-    let mut checkpoint_only: HashSet<String> = HashSet::new();
-    if !inventory_incomplete {
-        let mut stale_ckpts: Vec<String> = sh.userns.uids();
-        stale_ckpts.extend(sh.alloc.uids());
-        stale_ckpts.extend(lock(pending_releases).iter().cloned());
-        for uid in stale_ckpts {
-            if !known.contains(&uid) && !candidates.contains_key(&uid) {
-                checkpoint_only.insert(uid.clone());
-                candidates.insert(uid, None);
-            }
-        }
-    }
+    let checkpoint_only: HashSet<String> = if inventory_incomplete {
+        HashSet::new()
+    } else {
+        queue_checkpoint_only(sh, &known, pending_releases, &mut candidates)
+    };
     let mut incomplete = inventory_incomplete;
     let mut cleaned = 0usize;
     let mut released_any = false;

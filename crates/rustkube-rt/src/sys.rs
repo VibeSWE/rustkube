@@ -410,7 +410,7 @@ pub const RUNTIME_DEFAULT_SECCOMP_PROG_LEN: usize =
 
 // Every conditional jump offset must fit the 8-bit `jt` field.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const _: () = assert!(RUNTIME_DEFAULT_DENIED_SYSCALLS.len() + 1 <= 255);
+const _: () = assert!(RUNTIME_DEFAULT_DENIED_SYSCALLS.len() < 255);
 
 /// Builds the static classic-BPF program for Kubernetes `RuntimeDefault`.
 ///

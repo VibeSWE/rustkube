@@ -812,8 +812,8 @@ mod pin_tests {
                 .contains(&digest.hex())
         };
 
-        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
-        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(4);
+        let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(4);
         let caller = tokio::spawn(async move {
             spawn_blocking_pinned(pin, move || {
                 started_tx.send(()).ok();

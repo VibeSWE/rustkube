@@ -1454,6 +1454,7 @@ fn seccomp_probe_script() -> String {
 ///    inherited host filter denies it), while the `RuntimeDefault` targeted
 ///    ephemeral container gets `EPERM` for it (and for its x32-ABI variant), on
 ///    top of `Seccomp: 2`; unsupported `Localhost` fails closed explicitly.
+#[allow(clippy::too_many_lines)]
 fn ephemeral_target_confinement_and_seccomp() {
     let mut s = stack("ephem-confine", &[]);
     let mut c = s.client();

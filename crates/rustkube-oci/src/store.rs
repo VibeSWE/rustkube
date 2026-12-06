@@ -1540,7 +1540,7 @@ mod load_tests {
         // GC holds the store-wide lock: a pull starting now must not create
         // its `.pin` until GC is done.
         let gc = store.acquire_gc_lock().expect("gc lock");
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
         let store2 = store.clone();
         let puller = std::thread::spawn(move || {
             let pin = store2.begin_pull_pin();
