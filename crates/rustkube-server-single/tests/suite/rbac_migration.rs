@@ -1184,6 +1184,23 @@ async fn v9_volume_controllers_binding_revocation_stops_binding_until_restored()
         Some(200)
     );
 
+    // Pre-create VOLUME before revoking so the binder transitions it to
+    // `Available` (required by `find_matching_in`), ensuring the post-revoke
+    // claim hits `bind()` -> `update persistentvolumes/rm-v9-pv-b` directly.
+    admin
+        .post("/api/v1/persistentvolumes", &v9_static_pv(VOLUME))
+        .await
+        .expect(201);
+    wait_until("rm-v9-pv-b becomes Available before revocation", || async {
+        admin
+            .get(&format!("/api/v1/persistentvolumes/{VOLUME}"))
+            .await
+            .expect(200)
+            .json["status"]["phase"]
+            == json!("Available")
+    })
+    .await;
+
     // Revoke the V9 binding: the controllers' identity is denied.
     Box::pin(set_object::<CrbObj>(&remote, ROLE_VOLUME_CONTROLLERS, None)).await;
     admin.get(&crb_path).await.expect(404);
@@ -1199,12 +1216,9 @@ async fn v9_volume_controllers_binding_revocation_stops_binding_until_restored()
         .max()
         .unwrap_or(0);
 
-    // A new PV + claim: the binder's own requests are RBAC-denied and the
-    // claim is not bound while revoked.
-    admin
-        .post("/api/v1/persistentvolumes", &v9_static_pv(VOLUME))
-        .await
-        .expect(201);
+    // A new claim matching the Available PV: the binder's own `update` on
+    // `persistentvolumes/rm-v9-pv-b` (writing `spec.claimRef`) is RBAC-denied
+    // and the claim is not bound while revoked.
     admin
         .post(
             "/api/v1/namespaces/default/persistentvolumeclaims",
@@ -1218,15 +1232,17 @@ async fn v9_volume_controllers_binding_revocation_stops_binding_until_restored()
             r.seq > revoked_at
                 && r.username == VOLUME_CONTROLLERS_USER
                 && r.decision == AuditDecision::Deny
-                && r.verb != "get"
-                && (r.resource == "persistentvolumes" || r.resource == "persistentvolumeclaims")
+                && r.verb == "update"
+                && r.resource == "persistentvolumes"
+                && r.name == VOLUME
+                && r.subresource.is_empty()
         });
         if denied {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "no RBAC-denied volume-controller request after revoking the V9 binding"
+            "no RBAC-denied volume-controller update on persistentvolumes/{VOLUME} after revoking the V9 binding"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
