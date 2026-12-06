@@ -395,9 +395,11 @@ fn custom_resource_crud_validation_and_defaults() {
     );
     let mut wrong_kind = widget("f", 2);
     wrong_kind["kind"] = json!("Gadget");
+    // Upstream decodes a mismatched CR kind and rejects it in
+    // `ValidateTypeMeta` (`customresource_handler.go`): 422.
     assert_eq!(
         json_of(call(&api, Method::Post, WIDGETS, &wrong_kind)).0,
-        400
+        422
     );
     let (code, _) = json_of(call(&api, Method::Post, WIDGETS, &widget("b", 2)));
     assert_eq!(code, 409);
@@ -843,4 +845,113 @@ fn crds_are_opt_in() {
     assert_eq!(json_of(call(&plain, Method::Post, CRDS, &crd())).0, 404);
     let (_, groups) = get_json(&plain, "/apis", "application/json");
     assert!(!groups.to_string().contains("apiextensions.k8s.io"));
+}
+
+/// R2 (c): custom resource create / update bodies are read like upstream's
+/// unstructured serializer (`schemaCoercingDecoder`) with the
+/// `transformDecodeError` framing (`handlers/rest.go:244-256`), then the
+/// `apiVersion` check (`handlers/create.go:145`) and the validator's `kind`
+/// check (`422`).
+#[test]
+fn r2_cr_decode_errors_are_framed_like_upstream() {
+    let a = api();
+    create_crd(&a);
+    let send = |m: Method, target: &str, body: &[u8]| {
+        json_of(call_raw(
+            &a,
+            m,
+            target,
+            body,
+            "application/json",
+            "application/json",
+        ))
+    };
+    let (code, _) = send(
+        Method::Post,
+        WIDGETS,
+        br#"{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"a"}}"#,
+    );
+    assert_eq!(code, 201);
+    let unrec = "the object provided is unrecognized (must be of type Widget): ";
+    let peek = |t: &str| {
+        format!(
+            r#"couldn't get version/kind; json parse error: json: cannot unmarshal {t} into Go value of type struct {{ APIVersion string "json:\"apiVersion,omitempty\""; Kind string "json:\"kind,omitempty\"" }}"#
+        )
+    };
+    let no_kind = br#"{"apiVersion":"example.com/v1","metadata":{"name":"b"}}"#;
+    let cases: Vec<(&[u8], String)> = vec![
+        (
+            b"",
+            format!("{unrec}couldn't get version/kind; json parse error: unexpected end of JSON input (<empty>)"),
+        ),
+        (b"[]", format!("{unrec}{} (5b5d)", peek("array"))),
+        (br#""x""#, format!("{unrec}{} (227822)", peek("string"))),
+        (b"null", format!("{unrec}Object 'Kind' is missing in 'null' (6e756c6c)")),
+        (b"{}", format!("{unrec}Object 'Kind' is missing in '{{}}' ({{}})")),
+        (
+            no_kind,
+            format!(
+                "{unrec}Object 'Kind' is missing in '{}' ({} ...)",
+                String::from_utf8_lossy(no_kind),
+                String::from_utf8_lossy(&no_kind[..30])
+            ),
+        ),
+        (
+            br#"{"apiVersion":"example.com/v1","kind":7}"#,
+            format!(
+                "{unrec}couldn't get version/kind; json parse error: json: cannot unmarshal number into Go struct field .kind of type string ({{\"apiVersion\":\"example.com/v1\" ...)"
+            ),
+        ),
+        (
+            br#"{"apiVersion":"example.com/v1","kind":"Widget","metadata":"x"}"#,
+            "Widget in version \"v1\" cannot be handled as a Widget: json: cannot unmarshal string into Go value of type v1.ObjectMeta".to_owned(),
+        ),
+        (
+            br#"{"kind":"Widget","metadata":{"name":"b"}}"#,
+            "the API version in the data () does not match the expected API version (example.com/v1)".to_owned(),
+        ),
+        (
+            br#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"b"}}"#,
+            "the API version in the data (v1) does not match the expected API version (example.com/v1)".to_owned(),
+        ),
+    ];
+    for (body, want) in &cases {
+        for (m, target) in [
+            (Method::Post, WIDGETS.to_owned()),
+            (Method::Put, format!("{WIDGETS}/b")),
+        ] {
+            let (code, s) = send(m, &target, body);
+            assert_eq!(code, 400, "{m:?} {}: {s}", String::from_utf8_lossy(body));
+            assert_eq!(
+                s["message"],
+                want.as_str(),
+                "{m:?} {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+    // A wrong `kind` with the right `apiVersion` decodes; validation rejects it.
+    let (code, s) = send(
+        Method::Post,
+        WIDGETS,
+        br#"{"apiVersion":"example.com/v1","kind":"Gadget","metadata":{"name":"b"}}"#,
+    );
+    assert_eq!(code, 422, "{s}");
+    assert_eq!(
+        s["message"],
+        "Gadget.example.com \"b\" is invalid: kind: Invalid value: \"Gadget\": must be Widget"
+    );
+    assert_eq!(s["details"]["kind"], "Gadget");
+    assert_eq!(s["details"]["causes"][0]["field"], "kind");
+    // On update the unconditional-update `422` comes first.
+    let (code, s) = send(
+        Method::Put,
+        &format!("{WIDGETS}/a"),
+        br#"{"apiVersion":"example.com/v1","kind":"Gadget","metadata":{"name":"a"}}"#,
+    );
+    assert_eq!(code, 422, "{s}");
+    assert!(
+        s["message"].as_str().unwrap().contains("resourceVersion"),
+        "{s}"
+    );
 }

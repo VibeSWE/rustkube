@@ -1335,11 +1335,20 @@ pub fn serve_v3(
             serve_opts(MIME_JSON, None),
         ));
     }
+    let d = docs(snap)?;
+    let Some(doc) = d.v3.get(key) else {
+        // An unknown group-version is a bare `404` (no body, no
+        // `Content-Type`), decided before `Accept` is looked at
+        // (`kube-aggregator/pkg/controllers/openapiv3/aggregator/aggregator.go:281-294`).
+        return Ok(RestResponse {
+            code: 404,
+            content_type: "",
+            ..RestResponse::default()
+        });
+    };
     let Some(choice) = httpcache::negotiate(req.accept, &V3_OFFERS) else {
         return Err(not_acceptable(&format!("{MIME_JSON}, {MIME_V3_PROTOBUF}")));
     };
-    let d = docs(snap)?;
-    let doc = d.v3.get(key).ok_or_else(ApiError::route_not_found)?;
     // `?hash=` is the JSON content hash, whatever representation is sent.
     let current = doc.json.etag();
     let hash = query_param(req.target, "hash").filter(|h| !h.is_empty());

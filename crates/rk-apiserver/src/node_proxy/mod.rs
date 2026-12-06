@@ -950,6 +950,11 @@ fn validate_names(route: &ProxyRoute) -> ApiResult<()> {
         return Err(ApiError::not_found(gr("", "namespaces"), &route.namespace));
     }
     let name = route.target()?.name;
+    // The storage `KeyFunc` the connect handlers' pod / node / service read
+    // goes through (`staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:290,302`).
+    if let Some(why) = crate::rest::path_segment_name_invalid(name) {
+        return Err(crate::rest::name_parameter_invalid(name, why));
+    }
     let ok = match route.kind {
         ProxyKind::ServiceProxy => is_dns1123_label(name),
         _ => is_dns1123_subdomain(name),

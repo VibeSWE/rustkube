@@ -240,6 +240,22 @@ impl ApiError {
         boxed(s)
     }
 
+    /// go-restful's route-level `406` (no `Produces` matches `Accept`),
+    /// rendered by `serviceErrorHandler` as a generic server response
+    /// (`staging/src/k8s.io/apiserver/pkg/server/handler.go:176-184`).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn not_acceptable_route(available: &str) -> Self {
+        let mut s = Status::failure(
+            406,
+            "NotAcceptable",
+            format!("406: Not Acceptable\n\nAvailable representations: {available}"),
+        );
+        s.details = Some(Box::new(StatusDetails::default()));
+        boxed(s)
+    }
+
     /// `errors.NewForbidden`.
     #[cold]
     #[inline(never)]
