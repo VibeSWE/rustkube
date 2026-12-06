@@ -1222,6 +1222,8 @@ struct RtState {
     /// Pod UID -> provenance of a Ready sandbox that "appears" (created by
     /// another actor) right before that pod's next `create_sandbox` runs.
     create_races: BTreeMap<String, Option<String>>,
+    /// Remaining injected transient `list_sandboxes` failures.
+    fail_list_sandboxes: u32,
 }
 
 /// Side effect of another actor run when a `create_races` sandbox appears.
@@ -1337,6 +1339,7 @@ impl FakeRuntime {
                     transient_unreadable_on_remove: HashSet::new(),
                     supported_handlers: BTreeSet::new(),
                     create_races: BTreeMap::new(),
+                    fail_list_sandboxes: 0,
                 }),
                 clock,
                 race_hooks: Mutex::new(HashMap::new()),
@@ -1352,6 +1355,60 @@ impl FakeRuntime {
     /// Fails the next `n` sandbox creations.
     pub fn fail_sandbox_creates(&self, n: u32) {
         lock(&self.inner.state).fail_sandbox = n;
+    }
+
+    /// Fails the next `n` `list_sandboxes` calls (a transient runtime
+    /// observation error).
+    pub fn fail_list_sandboxes(&self, n: u32) {
+        lock(&self.inner.state).fail_list_sandboxes = n;
+    }
+
+    /// Inserts a Running container out of band (another actor started it in
+    /// an already-existing sandbox): not recorded as a kubelet `create` /
+    /// `start`. Returns its [`crate::runtime::container_id`].
+    #[must_use]
+    pub fn start_container_out_of_band(
+        &self,
+        pod_uid: &str,
+        pod_name: &str,
+        pod_namespace: &str,
+        name: &str,
+        image: &str,
+    ) -> String {
+        let now = self.inner.now_ns();
+        let id = crate::runtime::container_id(pod_uid, name, 0);
+        let cfg = ContainerConfig {
+            pod_uid: pod_uid.to_owned(),
+            pod_name: pod_name.to_owned(),
+            pod_namespace: pod_namespace.to_owned(),
+            name: name.to_owned(),
+            attempt: 0,
+            id: id.clone(),
+            image: FakeImages::image_ref(image),
+            argv: vec!["/bin/entry".to_owned()],
+            working_dir: "/".to_owned(),
+            log_path: format!("/fake/logs/{pod_uid}/{name}-0.log"),
+            ..ContainerConfig::default()
+        };
+        let mut st = lock(&self.inner.state);
+        st.containers.insert(
+            id.clone(),
+            FakeContainer {
+                info: ContainerInfo {
+                    id: id.clone(),
+                    pod_uid: pod_uid.to_owned(),
+                    name: name.to_owned(),
+                    attempt: 0,
+                    state: ContainerRunState::Running,
+                    created_ns: now,
+                    started_ns: now,
+                    exit: None,
+                },
+                cfg,
+                exit_task: None,
+            },
+        );
+        id
     }
 
     /// Configures a non-default CRI runtime handler as supported by this fake
@@ -1747,11 +1804,15 @@ impl PodRuntime for FakeRuntime {
     }
 
     fn list_sandboxes(&self) -> impl Future<Output = Result<Vec<SandboxInfo>>> + Send {
-        let st = lock(&self.inner.state);
+        let mut st = lock(&self.inner.state);
         let out = if st.wedged {
             None
         } else if st.unhealthy {
             Some(Err(rt_err("runtime is down")))
+        } else if st.fail_list_sandboxes > 0 {
+            st.fail_list_sandboxes -= 1;
+            RtInner::op(&mut st, "list_sandboxes_failed".to_owned());
+            Some(Err(rt_err("injected list_sandboxes failure")))
         } else {
             Some(Ok(st
                 .sandboxes
@@ -2477,6 +2538,12 @@ impl FakeNetwork {
         };
         drop(n);
         lock(&self.attached).insert(pod_uid.to_owned(), ips);
+    }
+
+    /// Current IPs attached to `pod_uid`, if any.
+    #[must_use]
+    pub fn ips(&self, pod_uid: &str) -> Option<Vec<String>> {
+        lock(&self.attached).get(pod_uid).map(|p| p.ips.clone())
     }
 
     /// Forgets `pod_uid`'s attachment out of band (e.g. CNI state wiped).

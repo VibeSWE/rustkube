@@ -177,6 +177,28 @@ pub(crate) fn sandbox_matches_required_handler(
     }
 }
 
+/// Returns `true` iff a post-create sandbox observation positively confirms
+/// that a stale/unusable sandbox is present (`!ready` or handler mismatch) and
+/// should therefore be torn down via [`Worker::release_stale_sandbox`].
+///
+/// Returns `false` for:
+/// - `Ok(None)`: no sandbox exists;
+/// - `Ok(Some(s))` when `s.ready && sandbox_matches_required_handler(s, required_handler)`:
+///   a healthy matching sandbox (e.g. raced into existence with its own
+///   network and running containers before a transient post-create
+///   observation error) must be retried through the existing adoption checks;
+/// - `Err(_)`: an inconclusive observation must never destroy a potentially
+///   healthy pod.
+fn post_create_sandbox_confirmed_stale(
+    observed: &Result<Option<SandboxInfo>>,
+    required_handler: &str,
+) -> bool {
+    matches!(
+        observed,
+        Ok(Some(s)) if !s.ready || !sandbox_matches_required_handler(s, required_handler)
+    )
+}
+
 fn field_path(c: &v1::Container, init: bool) -> String {
     if init {
         format!("spec.initContainers{{{}}}", c.name)
@@ -1034,13 +1056,19 @@ impl<E: KubeletEnv> Worker<E> {
                 let msg = format!("Failed to create pod sandbox: {e}");
                 self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
                     .await;
-                // A sandbox left behind (e.g. a handler-mismatched one that
-                // another actor created and possibly network-attached) is
-                // torn down in `StopPodSandbox` order: CNI `DEL` BEFORE
-                // `remove_sandbox`. A failed `DEL` keeps it (and its netns)
-                // pinned; the retry re-observes it and repeats the teardown
-                // first. Never a bare `remove_sandbox` here.
-                if !matches!(self.observe_sandbox().await, Ok(None)) {
+                // Reserve ordered teardown (`StopPodSandbox`: stop/remove
+                // containers, CNI `DEL`, then stop/remove sandbox) for a
+                // follow-up observation that positively confirms a stale
+                // sandbox (NotReady or handler mismatch). A healthy Ready
+                // matching sandbox (e.g. raced into existence before a
+                // transient post-create `list_sandboxes` error) or an
+                // inconclusive `Err(_)` observation must NOT be torn down
+                // here — retry through the existing adoption checks instead.
+                // A failed `DEL` keeps a stale sandbox (and its netns) pinned
+                // so the retry repeats the teardown first. Never a bare
+                // `remove_sandbox` here.
+                let follow_up = self.observe_sandbox().await;
+                if post_create_sandbox_confirmed_stale(&follow_up, &cfg.runtime_handler) {
                     let _released = Box::pin(self.release_stale_sandbox()).await;
                 }
                 self.retry_sandbox();
@@ -2368,6 +2396,54 @@ mod tests {
         ));
         assert!(!sandbox_matches_required_handler(&sb(Some("")), "runsc"));
         assert!(!sandbox_matches_required_handler(&sb(None), "runsc"));
+    }
+
+    /// R7 served P1: post-create error cleanup tears down ONLY a positively
+    /// confirmed stale sandbox (`NotReady` or wrong/unknown handler) — never
+    /// a healthy matching Ready sandbox, `Ok(None)`, or an inconclusive `Err`.
+    #[test]
+    fn r7_served_p1_post_create_stale_predicate() {
+        let sb = |ready: bool, h: Option<&str>| SandboxInfo {
+            pod_uid: "u".to_owned(),
+            name: "p".to_owned(),
+            namespace: "ns".to_owned(),
+            ready,
+            created_ns: 0,
+            runtime_handler: h.map(str::to_owned),
+        };
+        assert!(!post_create_sandbox_confirmed_stale(&Ok(None), "runsc"));
+        assert!(!post_create_sandbox_confirmed_stale(
+            &Err(err(ErrorKind::Runtime, "transient")),
+            "runsc"
+        ));
+        assert!(!post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, Some("runsc")))),
+            "runsc"
+        ));
+        assert!(!post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, Some("")))),
+            ""
+        ));
+        assert!(!post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, None))),
+            ""
+        ));
+        assert!(post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(false, Some("runsc")))),
+            "runsc"
+        ));
+        assert!(post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, Some("kata")))),
+            "runsc"
+        ));
+        assert!(post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, None))),
+            "runsc"
+        ));
+        assert!(post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, Some("runsc")))),
+            ""
+        ));
     }
 
     #[test]

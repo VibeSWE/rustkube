@@ -15,7 +15,7 @@ use rk_kubelet::runtime::{
     NetworkAttachment, PodNetwork as _, PodRuntime as _, SandboxConfig, TeardownHold,
 };
 
-use crate::harness::{Harness, NS, container, pod, wait_until};
+use crate::harness::{Harness, NS, container, pod, status_of, wait_until};
 use crate::regressions_r5::write_plugin;
 use crate::regressions_r6::CniFixture;
 
@@ -884,6 +884,182 @@ async fn r6_served_p1_2_post_create_mismatch_cleanup_dels_before_remove() {
         "FailedKillPod",
         "failed to tear down pod network"
     ));
+
+    h.kubelet.shutdown().await;
+}
+
+// ----------------------------- R7 served P1 (transient post-create observation error)
+
+/// R7 served P1: another actor creates a matching Ready sandbox (`runsc`),
+/// attaches its network, and starts a running container after the worker's
+/// initial empty observation. Idempotent `create_sandbox` succeeds, then the
+/// first post-create `list_sandboxes()` fails transiently:
+/// - `fail_count = 1`: the cleanup read returns the healthy matching sandbox
+///   (`Ok(Some(sb))`);
+/// - `fail_count = 2`: the cleanup read is also inconclusive (`Err(_)`).
+///
+/// In both cases, post-create cleanup must NOT call `release_stale_sandbox()`
+/// (no container stop/remove, no CNI `DEL`, no sandbox stop/remove). The retry
+/// adopts the healthy sandbox, original network attachment, and original
+/// running container untouched.
+#[tokio::test(start_paused = true)]
+async fn r7_served_p1_transient_post_create_observation_error_preserves_healthy_pod() {
+    let h = Harness::start().await;
+    h.net.log_ops_to(Arc::clone(&h.rt));
+    gvisor_runtime(&h);
+
+    for (name, fail_count) in [
+        ("race-healthy-once", 1_u32),
+        ("race-healthy-inconclusive", 2_u32),
+    ] {
+        let uid = format!("uid-{name}");
+        let app = format!("app-{name}");
+        let ctr = container(&app);
+        let image = ctr.image.clone();
+
+        let orig_id_slot: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let orig_ip_slot: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        let base = h.rt.op_names().len();
+        let net = Arc::clone(&h.net);
+        let rt = Arc::clone(&h.rt);
+        let hook_uid = uid.clone();
+        let hook_app = app.clone();
+        let hook_id = Arc::clone(&orig_id_slot);
+        let hook_ip = Arc::clone(&orig_ip_slot);
+        h.rt.race_sandbox_on_next_create_then(&uid, Some("runsc".to_owned()), move || {
+            net.attach_out_of_band(&hook_uid);
+            let ip = net
+                .ips(&hook_uid)
+                .and_then(|ips| ips.into_iter().next())
+                .expect("out-of-band IP allocated");
+            *hook_ip.lock().expect("ip slot") = Some(ip);
+            let id = rt.start_container_out_of_band(&hook_uid, name, NS, &hook_app, &image);
+            *hook_id.lock().expect("id slot") = Some(id);
+            rt.fail_list_sandboxes(fail_count);
+        });
+
+        let mut p = pod(name, vec![ctr]);
+        p.spec.runtime_class_name = Some("gvisor".to_owned());
+        h.api.force_next_uid("pods", &uid);
+        let _created = h.create_pod(&p);
+
+        wait_until(
+            "healthy raced sandbox and container adopted without teardown",
+            Duration::from_secs(120),
+            || {
+                let Some(ip) = orig_ip_slot.lock().expect("ip slot").clone() else {
+                    return false;
+                };
+                has_pod_event(
+                    &h,
+                    name,
+                    "FailedCreatePodSandBox",
+                    "injected list_sandboxes failure",
+                ) && h
+                    .pod(name)
+                    .is_some_and(|p| p.status.phase == "Running" && p.status.pod_ip == ip)
+            },
+        )
+        .await;
+
+        let orig_id = orig_id_slot
+            .lock()
+            .expect("id slot")
+            .clone()
+            .expect("orig container id");
+        let orig_ip = orig_ip_slot
+            .lock()
+            .expect("ip slot")
+            .clone()
+            .expect("orig IP");
+
+        let ops: Vec<String> = h.rt.op_names().into_iter().skip(base).collect();
+        let race_op = format!("race_sandbox {uid}");
+        let create_op = format!("create_sandbox {uid}");
+        assert!(ops.contains(&race_op), "{name}: race injected: {ops:?}");
+        assert_eq!(
+            ops.iter().filter(|o| **o == create_op).count(),
+            1,
+            "{name}: idempotent create ran once and retry adopted instead of recreating: {ops:?}"
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|o| o.as_str() == "list_sandboxes_failed")
+                .count(),
+            usize::try_from(fail_count).expect("u32 fits usize"),
+            "{name}: transient list_sandboxes failure(s) exercised: {ops:?}"
+        );
+        for forbidden in [
+            format!("stop {app}#"),
+            format!("remove {app}#"),
+            format!("create {app}#"),
+            format!("start {app}#"),
+            format!("cni_del {uid}"),
+            format!("cni_add {uid}"),
+            format!("stop_sandbox {uid}"),
+            format!("remove_sandbox {uid}"),
+        ] {
+            assert!(
+                !ops.iter().any(|o| o.starts_with(&forbidden)),
+                "{name}: transient post-create observation error triggered forbidden op {forbidden:?}: {ops:?}"
+            );
+        }
+
+        assert!(
+            !h.net.teardowns().contains(&uid),
+            "{name}: CNI DEL must not run for healthy sandbox"
+        );
+        assert!(
+            !h.net.setups().contains(&uid),
+            "{name}: CNI ADD must not re-run when original attachment survived"
+        );
+        assert_eq!(
+            h.net.ips(&uid),
+            Some(vec![orig_ip.clone()]),
+            "{name}: original network attachment survived"
+        );
+
+        let ctrs = h.containers_named(&uid, &app);
+        assert_eq!(ctrs.len(), 1, "{name}: only original container exists");
+        let cur = ctrs.first().expect("original container");
+        assert_eq!(cur.id, orig_id, "{name}: original container id survived");
+        assert_eq!(cur.attempt, 0, "{name}: original attempt survived");
+        assert!(
+            cur.is_running(),
+            "{name}: original container stayed running"
+        );
+
+        let final_pod = h.pod(name).expect("pod exists");
+        assert_eq!(final_pod.status.pod_ip, orig_ip, "{name}: pod IP preserved");
+        let cs = status_of(&final_pod, &app).expect("container status");
+        assert_eq!(
+            cs.container_id,
+            format!("{}{orig_id}", rk_kubelet::status::CONTAINER_ID_PREFIX),
+            "{name}: pod status reports original container id"
+        );
+        assert_eq!(cs.restart_count, 0, "{name}: no container restart");
+        assert!(
+            cs.state.running.is_some(),
+            "{name}: container status is running"
+        );
+
+        let observed =
+            h.rt.list_sandboxes()
+                .await
+                .expect("list")
+                .into_iter()
+                .find(|s| s.pod_uid == uid)
+                .expect("sandbox");
+        assert!(observed.ready, "{name}: sandbox stayed Ready");
+        assert_eq!(
+            observed.runtime_handler.as_deref(),
+            Some("runsc"),
+            "{name}: sandbox kept required handler"
+        );
+    }
 
     h.kubelet.shutdown().await;
 }
