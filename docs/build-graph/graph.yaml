@@ -695,7 +695,7 @@
   title: rk-scheduler as secondary scheduler on live K3s
   phase: 1
   track: '05'
-  status: todo
+  status: done
   depends_on:
   - rk-scheduler-core
   - rk-client-remote
