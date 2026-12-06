@@ -14,10 +14,14 @@
 //!   8. `DefaultTolerationSeconds` (inject 300s `not-ready` / `unreachable` tolerations)
 //!   9. `StorageObjectInUseProtection` (opt-in: `kubernetes.io/pvc-protection` /
 //!      `kubernetes.io/pv-protection` finalizers on PVC / PV Create)
+//!   10. `DefaultIngressClass` (set `spec.ingressClassName` from cluster default
+//!       `IngressClass` on `Ingress` Create when neither field nor legacy annotation is set)
 //! * **Phase 2 — Validating (`admit_validate`):**
 //!   1. `LimitRanger` (enforce `Container`, `Pod`, and `PersistentVolumeClaim` bounds)
 //!   2. `ServiceAccount` (validate mirror pods, SA existence, mountable secrets, ephemeral containers)
 //!   3. `Priority` (enforce unique `globalDefault` on `PriorityClass` Create/Update)
+//!   4. `CertificateSubjectRestriction` (reject `kubernetes.io/kube-apiserver-client`
+//!      CSRs requesting `O=system:masters` on Create)
 
 use core::fmt;
 
@@ -26,8 +30,9 @@ use crate::error::AdmissionError;
 use crate::lookup::ClusterStateLookup;
 use crate::object::{AdmissionAttributes, AdmissionObject};
 use crate::plugins::{
-    default_toleration_seconds, limit_ranger, namespace_lifecycle, node_restriction, priority,
-    service_account, storage_object_in_use_protection, taint_nodes_by_condition,
+    certificate_subject_restriction, default_ingress_class, default_toleration_seconds,
+    limit_ranger, namespace_lifecycle, node_restriction, priority, service_account,
+    storage_object_in_use_protection, taint_nodes_by_condition,
 };
 
 /// Identifiers for every built-in admission plugin and hook.
@@ -53,6 +58,12 @@ pub enum BuiltinPlugin {
     /// `StorageObjectInUseProtection` (PVC / PV protection finalizers on Create).
     /// Opt-in: not part of [`AdmissionConfig::all`].
     StorageObjectInUseProtection = 8,
+    /// `CertificateSubjectRestriction` (reject `kubernetes.io/kube-apiserver-client`
+    /// CSRs carrying `O=system:masters`).
+    CertificateSubjectRestriction = 9,
+    /// `DefaultIngressClass` (default `Ingress.spec.ingressClassName` from cluster
+    /// default `IngressClass`).
+    DefaultIngressClass = 10,
 }
 
 const _: () = assert!(core::mem::size_of::<BuiltinPlugin>() == 1);
@@ -72,6 +83,8 @@ impl BuiltinPlugin {
             Self::DefaultTolerationSeconds => default_toleration_seconds::PLUGIN_NAME,
             Self::NodeRestriction => node_restriction::PLUGIN_NAME,
             Self::StorageObjectInUseProtection => storage_object_in_use_protection::PLUGIN_NAME,
+            Self::CertificateSubjectRestriction => certificate_subject_restriction::PLUGIN_NAME,
+            Self::DefaultIngressClass => default_ingress_class::PLUGIN_NAME,
         }
     }
 
@@ -106,8 +119,13 @@ pub struct AdmissionConfig {
 
 const _: () = assert!(core::mem::size_of::<AdmissionConfig>() <= 32);
 
-/// The 8 Phase-1 plugins [`AdmissionConfig::all`] enables.
-const PHASE1_MASK: u16 = 0x00FF;
+/// Default-enabled built-in plugins [`AdmissionConfig::all`] activates: the 8
+/// Phase-1 plugins plus `CertificateSubjectRestriction` and
+/// `DefaultIngressClass` (opt-in plugins such as
+/// [`BuiltinPlugin::StorageObjectInUseProtection`] stay disabled).
+const DEFAULT_ENABLED_MASK: u16 = 0x00FF
+    | BuiltinPlugin::CertificateSubjectRestriction.bit()
+    | BuiltinPlugin::DefaultIngressClass.bit();
 
 impl Default for AdmissionConfig {
     fn default() -> Self {
@@ -116,13 +134,13 @@ impl Default for AdmissionConfig {
 }
 
 impl AdmissionConfig {
-    /// Configuration with all Phase-1 built-in plugins enabled and upstream
+    /// Configuration with all default-on built-in plugins enabled and upstream
     /// defaults (opt-in plugins such as
     /// [`BuiltinPlugin::StorageObjectInUseProtection`] stay disabled).
     #[must_use]
     pub const fn all() -> Self {
         Self {
-            enabled_mask: PHASE1_MASK,
+            enabled_mask: DEFAULT_ENABLED_MASK,
             limit_secret_references: false,
             default_not_ready_toleration_seconds:
                 default_toleration_seconds::DEFAULT_TOLERATION_SECONDS,
@@ -302,6 +320,10 @@ impl AdmissionChain {
             storage_object_in_use_protection::mutate(attrs, obj);
         }
 
+        if self.config.is_enabled(BuiltinPlugin::DefaultIngressClass) {
+            default_ingress_class::mutate(attrs, obj, state)?;
+        }
+
         Ok(outcome)
     }
 
@@ -327,6 +349,13 @@ impl AdmissionChain {
 
         if self.config.is_enabled(BuiltinPlugin::Priority) {
             priority::validate(attrs, obj, state)?;
+        }
+
+        if self
+            .config
+            .is_enabled(BuiltinPlugin::CertificateSubjectRestriction)
+        {
+            certificate_subject_restriction::validate(attrs, obj)?;
         }
 
         Ok(outcome)

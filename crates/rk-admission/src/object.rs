@@ -18,6 +18,7 @@ use rk_api_core::{
     ServiceAccount, ServiceProxyOptions,
 };
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata};
+use rk_api_networking::Ingress;
 use rk_api_policy::Eviction;
 use rk_client_api::{GroupVersionResource, Identity, Subresource};
 
@@ -388,6 +389,8 @@ pub enum AdmissionObject {
     PriorityClass(Box<PriorityClass>),
     /// `certificates.k8s.io/v1` `CertificateSigningRequest`.
     CertificateSigningRequest(Box<CertificateSigningRequest>),
+    /// `networking.k8s.io/v1` `Ingress`.
+    Ingress(Box<Ingress>),
     /// `apps/v1` `Deployment`.
     Deployment(Box<Deployment>),
     /// `apps/v1` `ReplicaSet`.
@@ -523,6 +526,18 @@ impl AdmissionObject {
         Self::PriorityClass(Box::new(pc))
     }
 
+    /// Wraps a [`CertificateSigningRequest`].
+    #[must_use]
+    pub fn certificate_signing_request(csr: CertificateSigningRequest) -> Self {
+        Self::CertificateSigningRequest(Box::new(csr))
+    }
+
+    /// Wraps a `networking.k8s.io/v1` [`Ingress`].
+    #[must_use]
+    pub fn ingress(ingress: Ingress) -> Self {
+        Self::Ingress(Box::new(ingress))
+    }
+
     /// Wraps a [`Deployment`].
     #[must_use]
     pub fn deployment(deploy: Deployment) -> Self {
@@ -633,6 +648,7 @@ impl AdmissionObject {
             Self::Eviction(o) => &o.metadata,
             Self::PriorityClass(o) => &o.metadata,
             Self::CertificateSigningRequest(o) => &o.metadata,
+            Self::Ingress(o) => &o.metadata,
             Self::Deployment(o) => &o.metadata,
             Self::ReplicaSet(o) => &o.metadata,
             Self::DaemonSet(o) => &o.metadata,
@@ -668,6 +684,7 @@ impl AdmissionObject {
             Self::Eviction(o) => &mut o.metadata,
             Self::PriorityClass(o) => &mut o.metadata,
             Self::CertificateSigningRequest(o) => &mut o.metadata,
+            Self::Ingress(o) => &mut o.metadata,
             Self::Deployment(o) => &mut o.metadata,
             Self::ReplicaSet(o) => &mut o.metadata,
             Self::DaemonSet(o) => &mut o.metadata,
@@ -898,6 +915,26 @@ impl AdmissionObject {
         }
     }
 
+    /// Returns `Some(&Ingress)` for a `networking.k8s.io/v1` `Ingress`.
+    #[inline]
+    #[must_use]
+    pub fn as_ingress(&self) -> Option<&Ingress> {
+        match self {
+            Self::Ingress(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut Ingress)` for a `networking.k8s.io/v1` `Ingress`.
+    #[inline]
+    #[must_use]
+    pub fn as_ingress_mut(&mut self) -> Option<&mut Ingress> {
+        match self {
+            Self::Ingress(i) => Some(i),
+            _ => None,
+        }
+    }
+
     /// Returns `Some(&ConnectOptions)` for a `CONNECT` object.
     #[inline]
     #[must_use]
@@ -1030,5 +1067,17 @@ impl From<ReplicaSet> for AdmissionObject {
 impl From<DaemonSet> for AdmissionObject {
     fn from(v: DaemonSet) -> Self {
         Self::daemon_set(v)
+    }
+}
+
+impl From<CertificateSigningRequest> for AdmissionObject {
+    fn from(v: CertificateSigningRequest) -> Self {
+        Self::certificate_signing_request(v)
+    }
+}
+
+impl From<Ingress> for AdmissionObject {
+    fn from(v: Ingress) -> Self {
+        Self::ingress(v)
     }
 }

@@ -36,6 +36,8 @@ use crate::error::{AuthError, AuthResult};
 
 /// PEM label of a PKCS#10 request.
 pub const CSR_PEM_LABEL: &str = "CERTIFICATE REQUEST";
+/// `kubernetes.io/kube-apiserver-client` signer.
+pub const SIGNER_KUBE_APISERVER_CLIENT: &str = "kubernetes.io/kube-apiserver-client";
 /// `kubernetes.io/kube-apiserver-client-kubelet` signer.
 pub const SIGNER_KUBE_APISERVER_CLIENT_KUBELET: &str =
     "kubernetes.io/kube-apiserver-client-kubelet";
@@ -108,6 +110,15 @@ const OID_SHA384_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0
 const OID_SHA512_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D];
 /// `id-Ed25519` (1.3.101.112).
 const OID_ED25519: &[u8] = &[0x2B, 0x65, 0x70];
+
+/// Subject fields extracted from a PKCS#10 CSR (`CN` and `O` values).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CsrSubject {
+    /// Subject `CN`, if present.
+    pub common_name: Option<String>,
+    /// Subject `O` (`Organization`) values in request order.
+    pub organizations: Vec<String>,
+}
 
 /// A strictly parsed, signature-verified PKCS#10 request.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -319,6 +330,74 @@ pub fn parse_csr_der(der_bytes: &[u8]) -> AuthResult<ParsedCsr> {
     };
     parse_attributes(attributes, &mut parsed)?;
     Ok(parsed)
+}
+
+/// Parses a PEM-encoded PKCS#10 `CERTIFICATE REQUEST` (any key or signature
+/// algorithm) and extracts its X.509 `Subject` (`CN` and `O` values).
+///
+/// Mirrors upstream `pkg/apis/certificates/helpers.go:ParseCSR` for admission
+/// plugins (such as `CertificateSubjectRestriction`) that must inspect CSR
+/// subjects regardless of key type (RSA, ECDSA P-256/P-384, Ed25519, …).
+///
+/// # Errors
+/// [`AuthError`] when the PEM block is missing / not `CERTIFICATE REQUEST` or
+/// the PKCS#10 DER structure is malformed.
+pub fn parse_csr_subject_pem(pem: &[u8]) -> AuthResult<CsrSubject> {
+    let text = core::str::from_utf8(pem).map_err(|_err| {
+        AuthError::invalid_certificate("PEM block type must be CERTIFICATE REQUEST")
+    })?;
+    let first_header = text
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("-----BEGIN ") && line.ends_with("-----"));
+    if first_header != Some("-----BEGIN CERTIFICATE REQUEST-----") {
+        return Err(AuthError::invalid_certificate(
+            "PEM block type must be CERTIFICATE REQUEST",
+        ));
+    }
+    let blocks = der::decode_pem_all(text, CSR_PEM_LABEL)?;
+    let [der_bytes] = blocks.as_slice() else {
+        return Err(AuthError::invalid_certificate(
+            "expected exactly one CERTIFICATE REQUEST PEM block",
+        ));
+    };
+    parse_csr_subject_der(der_bytes)
+}
+
+/// Parses a DER-encoded PKCS#10 `CertificationRequest` (any key or signature
+/// algorithm) and extracts its X.509 `Subject` (`CN` and `O` values).
+///
+/// # Errors
+/// [`AuthError`] when the DER structure or subject RDNs are malformed.
+pub fn parse_csr_subject_der(der_bytes: &[u8]) -> AuthResult<CsrSubject> {
+    if der_bytes.is_empty() || der_bytes.len() > MAX_CSR_DER_BYTES {
+        return Err(AuthError::invalid_certificate(
+            "CSR DER is empty or exceeds size limit",
+        ));
+    }
+    let mut outer = DerReader::new(der_bytes);
+    let csr_body = outer.expect_tag(TAG_SEQUENCE)?;
+    outer.ensure_empty()?;
+    let mut csr = DerReader::new(csr_body);
+    let cri_body = csr.expect_tag(TAG_SEQUENCE)?;
+    let _sig_alg = csr.expect_tag(TAG_SEQUENCE)?;
+    let _sig_bits = csr.expect_tag(TAG_BIT_STRING)?;
+    csr.ensure_empty()?;
+
+    let mut cri = DerReader::new(cri_body);
+    if cri.expect_tag(TAG_INTEGER)? != [0] {
+        return Err(AuthError::invalid_certificate("unsupported CSR version"));
+    }
+    let subject = cri.expect_tag(TAG_SEQUENCE)?;
+    let _spki = cri.expect_tag(TAG_SEQUENCE)?;
+    let attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
+    cri.ensure_empty()?;
+    validate_attributes(attributes)?;
+    let (common_name, organizations) = parse_subject_fields(subject, true)?;
+    Ok(CsrSubject {
+        common_name,
+        organizations,
+    })
 }
 
 /// Strict PKCS#10 structure check + self-signature verification of a PEM
@@ -568,6 +647,13 @@ fn parse_p256_spki(spki: &[u8]) -> AuthResult<Vec<u8>> {
 }
 
 fn parse_subject(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>)> {
+    parse_subject_fields(body, false)
+}
+
+fn parse_subject_fields(
+    body: &[u8],
+    allow_multiple_cn: bool,
+) -> AuthResult<(Option<String>, Vec<String>)> {
     let mut r = DerReader::new(body);
     let mut cn = None;
     let mut orgs = Vec::new();
@@ -583,7 +669,7 @@ fn parse_subject(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>)> {
             if oid == OID_COMMON_NAME || oid == OID_ORGANIZATION {
                 let text = der::decode_directory_string_pub(tag, value)?;
                 if oid == OID_COMMON_NAME {
-                    if cn.is_some() {
+                    if !allow_multiple_cn && cn.is_some() {
                         return Err(AuthError::invalid_certificate(
                             "CSR subject carries more than one CN",
                         ));
@@ -964,5 +1050,64 @@ mod tests {
         let two = format!("{}{}", g.csr_pem, g.csr_pem);
         assert!(parse_csr_pem(two.as_bytes()).is_err());
         assert!(parse_csr_der(&[0x30, 0x00]).is_err());
+    }
+
+    #[test]
+    fn parse_csr_subject_handles_any_algorithm_and_multiple_orgs() {
+        // Standard ECDSA CSR with multiple organizations.
+        let g = generate_csr(
+            "alice",
+            &["developers".to_owned(), "system:masters".to_owned()],
+        )
+        .unwrap();
+        let subj = parse_csr_subject_pem(g.csr_pem.as_bytes()).unwrap();
+        assert_eq!(subj.common_name.as_deref(), Some("alice"));
+        assert_eq!(subj.organizations, vec!["developers", "system:masters"]);
+
+        // Synthetic Ed25519 CSR without CN (mirrors upstream subjectrestriction_test.go).
+        let org_atv = der::encode_sequence(
+            &[
+                der::encode_oid(OID_ORGANIZATION),
+                der::encode_tlv(der::TAG_UTF8_STRING, b"system:masters"),
+            ]
+            .concat(),
+        );
+        let subject_der = der::encode_sequence(&der::encode_set(&org_atv));
+        let spki = der::encode_sequence(
+            &[
+                der::encode_sequence(&der::encode_oid(OID_ED25519)),
+                der::encode_bit_string(&[0x42; 32], 0),
+            ]
+            .concat(),
+        );
+        let cri = der::encode_sequence(
+            &[
+                der::encode_integer_unsigned(&[0]),
+                subject_der,
+                spki,
+                der::encode_tlv(TAG_CTX_CONSTRUCTED_0, &[]),
+            ]
+            .concat(),
+        );
+        let csr_der = der::encode_sequence(
+            &[
+                cri,
+                der::encode_sequence(&der::encode_oid(OID_ED25519)),
+                der::encode_bit_string(&[0x11; 64], 0),
+            ]
+            .concat(),
+        );
+        let ed_pem = der::encode_pem(CSR_PEM_LABEL, &csr_der);
+        let ed_subj = parse_csr_subject_pem(ed_pem.as_bytes()).unwrap();
+        assert_eq!(ed_subj.common_name, None);
+        assert_eq!(ed_subj.organizations, vec!["system:masters"]);
+
+        // Non-CSR PEM and garbage are rejected with upstream message.
+        let wrong_label = der::encode_pem("CERTIFICATE", &csr_der);
+        let err = parse_csr_subject_pem(wrong_label.as_bytes()).unwrap_err();
+        assert_eq!(err.message(), "PEM block type must be CERTIFICATE REQUEST");
+        let err2 = parse_csr_subject_pem(b"this is not a CSR").unwrap_err();
+        assert_eq!(err2.message(), "PEM block type must be CERTIFICATE REQUEST");
+        assert!(parse_csr_subject_der(&[0x30, 0x00]).is_err());
     }
 }

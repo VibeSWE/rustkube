@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rk_api_core::{LimitRange, Namespace, Node, Pod, ServiceAccount};
+use rk_api_meta::Time;
+use rk_api_networking::IngressClass;
 
 /// Built-in `system-cluster-critical` `PriorityClass` name.
 pub const SYSTEM_CLUSTER_CRITICAL_CLASS: &str = "system-cluster-critical";
@@ -191,6 +193,64 @@ impl PriorityClassInfo {
     }
 }
 
+/// Annotation on an `IngressClass` marking it as the cluster default
+/// (`"ingressclass.kubernetes.io/is-default-class": "true"`).
+pub const ANNOTATION_IS_DEFAULT_INGRESS_CLASS: &str = "ingressclass.kubernetes.io/is-default-class";
+
+/// Minimal read-only projection of a `networking.k8s.io/v1` `IngressClass`
+/// needed by the `DefaultIngressClass` admission plugin.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IngressClassInfo {
+    /// `IngressClass.metadata.name`.
+    pub name: String,
+    /// `IngressClass.metadata.creationTimestamp`.
+    pub creation_timestamp: Time,
+    /// Whether `ingressclass.kubernetes.io/is-default-class: "true"` is set.
+    pub is_default: bool,
+}
+
+impl IngressClassInfo {
+    /// Constructs a non-default [`IngressClassInfo`] with a zero creation timestamp.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            creation_timestamp: Time::ZERO,
+            is_default: false,
+        }
+    }
+
+    /// Extracts [`IngressClassInfo`] from a live `networking.k8s.io/v1` [`IngressClass`].
+    #[must_use]
+    pub fn from_ingress_class(ic: &IngressClass) -> Self {
+        let is_default = ic
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(ANNOTATION_IS_DEFAULT_INGRESS_CLASS))
+            .is_some_and(|v| v == "true");
+        Self {
+            name: ic.metadata.name.clone(),
+            creation_timestamp: ic.metadata.creation_timestamp,
+            is_default,
+        }
+    }
+
+    /// Sets `creation_timestamp` for default tie-breaking (newest wins).
+    #[must_use]
+    pub const fn with_creation_timestamp(mut self, timestamp: Time) -> Self {
+        self.creation_timestamp = timestamp;
+        self
+    }
+
+    /// Marks whether this `IngressClass` carries `is-default-class: "true"`.
+    #[must_use]
+    pub const fn with_is_default(mut self, is_default: bool) -> Self {
+        self.is_default = is_default;
+        self
+    }
+}
+
 /// Pluggable read-only cluster state lookup consumed by built-in admission plugins.
 ///
 /// Implemented by in-memory watch-cache snapshots in Tier 2 (`rk-apiserver`)
@@ -242,6 +302,12 @@ pub trait ClusterStateLookup: Send + Sync {
     ) -> bool {
         false
     }
+
+    /// Returns all `networking.k8s.io/v1` `IngressClass` objects in the cluster
+    /// for the `DefaultIngressClass` admission plugin.
+    fn list_ingress_classes(&self) -> Vec<IngressClassInfo> {
+        Vec::new()
+    }
 }
 
 /// Deterministic, `BTreeMap`-backed in-memory [`ClusterStateLookup`] for tests
@@ -256,6 +322,7 @@ pub struct FakeClusterState {
     nodes: BTreeMap<String, Node>,
     csi_driver_token_audiences: BTreeMap<String, BTreeSet<String>>,
     authorized_node_token_audiences: BTreeSet<(String, String, String, String)>,
+    ingress_classes: BTreeMap<String, IngressClassInfo>,
 }
 
 impl FakeClusterState {
@@ -400,6 +467,17 @@ impl FakeClusterState {
         ));
         self
     }
+
+    /// Inserts or updates an [`IngressClassInfo`] keyed by `ic.name`.
+    pub fn add_ingress_class(&mut self, ic: IngressClassInfo) -> &mut Self {
+        self.ingress_classes.insert(ic.name.clone(), ic);
+        self
+    }
+
+    /// Removes an [`IngressClassInfo`] by name.
+    pub fn remove_ingress_class(&mut self, name: &str) -> Option<IngressClassInfo> {
+        self.ingress_classes.remove(name)
+    }
 }
 
 impl ClusterStateLookup for FakeClusterState {
@@ -461,5 +539,9 @@ impl ClusterStateLookup for FakeClusterState {
             sa_name.to_owned(),
             audience.to_owned(),
         ))
+    }
+
+    fn list_ingress_classes(&self) -> Vec<IngressClassInfo> {
+        self.ingress_classes.values().cloned().collect()
     }
 }

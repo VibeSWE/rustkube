@@ -21,11 +21,12 @@
 
 use rk_admission::{
     AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, ClusterStateLookup,
-    ConnectOptions, NamespaceState, PriorityClassInfo, ServiceAccountInfo,
+    ConnectOptions, IngressClassInfo, NamespaceState, PriorityClassInfo, ServiceAccountInfo,
 };
 use rk_api_authentication::TokenRequest;
 use rk_api_core::{LimitRange, Namespace, Node, Pod, ServiceAccount};
 use rk_api_meta::ObjectMeta;
+use rk_api_networking::IngressClass;
 use rk_api_scheduling::PriorityClass;
 use rk_client_api::Identity;
 use rk_client_api::{GroupVersionResource, Subresource};
@@ -104,6 +105,7 @@ pub(crate) struct Snapshot {
     node: Option<Box<Node>>,
     limit_ranges: Vec<LimitRange>,
     priority_classes: Option<Vec<PriorityClassInfo>>,
+    ingress_classes: Vec<IngressClassInfo>,
 }
 
 fn pc_info(pc: &PriorityClass) -> PriorityClassInfo {
@@ -174,6 +176,10 @@ impl ClusterStateLookup for Snapshot {
             .filter(|n| n.metadata.name == name)
             .map(|n| (**n).clone())
     }
+
+    fn list_ingress_classes(&self) -> Vec<IngressClassInfo> {
+        self.ingress_classes.clone()
+    }
 }
 
 fn subresource(sub: &str) -> Option<Subresource> {
@@ -196,12 +202,33 @@ impl<S: KvStore> ApiPipeline<S> {
         self.cfg.admission.is_some() || !self.admission_plugins.is_empty()
     }
 
-    async fn snapshot(&self, ns: &str, obj: &AdmissionObject) -> ApiResult<Snapshot> {
+    async fn snapshot(
+        &self,
+        ns: &str,
+        obj: &AdmissionObject,
+        prefetch_ingress_classes: bool,
+    ) -> ApiResult<Snapshot> {
         let mut snap = Snapshot::default();
         if !ns.is_empty() {
             if let Some(n) = self.lookup::<Namespace>("", ns).await? {
                 snap.namespace = Some((ns.to_owned(), NamespaceState::from_namespace(&n)));
             }
+        }
+        if prefetch_ingress_classes
+            && obj.as_ingress().is_some_and(|ing| {
+                ing.spec.ingress_class_name.is_none()
+                    && !ing.metadata.annotations.as_ref().is_some_and(|a| {
+                        a.contains_key(
+                            rk_admission::plugins::default_ingress_class::ANNOTATION_INGRESS_CLASS,
+                        )
+                    })
+            })
+        {
+            let ics = Box::pin(self.list_all::<IngressClass>("")).await?;
+            snap.ingress_classes = ics
+                .iter()
+                .map(IngressClassInfo::from_ingress_class)
+                .collect();
         }
         let pod = obj.as_pod();
         if pod.is_some() || obj.as_priority_class().is_some() {
@@ -290,7 +317,8 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(a.ns, obj).await?;
+            let prefetch_ingress_classes = a.op == AdmissionOperation::Create && a.sub.is_empty();
+            let snap = self.snapshot(a.ns, obj, prefetch_ingress_classes).await?;
             chain
                 .admit_mutate(&attrs, obj, old, &snap)
                 .map_err(|e| rejected(&e))?;
@@ -329,7 +357,7 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(a.ns, obj).await?;
+            let snap = self.snapshot(a.ns, obj, false).await?;
             chain
                 .admit_validate(&attrs, obj, old, &snap)
                 .map_err(|e| rejected(&e))?;
@@ -520,7 +548,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .with_name(obj.metadata().name.as_str())
             .with_dry_run(w.dry_run);
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(ns, &obj).await?;
+            let snap = self.snapshot(ns, &obj, false).await?;
             chain
                 .admit_mutate(&attrs, &mut obj, None, &snap)
                 .map_err(|e| rejected(&e))?;
@@ -529,7 +557,7 @@ impl<S: KvStore> ApiPipeline<S> {
             p.admit(&attrs, &mut obj, None).map_err(|e| rejected(&e))?;
         }
         if let Some(chain) = self.cfg.admission {
-            let snap = self.snapshot(ns, &obj).await?;
+            let snap = self.snapshot(ns, &obj, false).await?;
             chain
                 .admit_validate(&attrs, &obj, None, &snap)
                 .map_err(|e| rejected(&e))?;

@@ -14,6 +14,8 @@
     clippy::cognitive_complexity
 )]
 
+#[path = "suite/cert_and_ingress.rs"]
+mod cert_and_ingress;
 #[path = "suite/policy.rs"]
 mod policy;
 

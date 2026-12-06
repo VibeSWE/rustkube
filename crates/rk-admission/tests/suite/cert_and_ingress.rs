@@ -1,0 +1,422 @@
+//! Tests for `CertificateSubjectRestriction` (N4) and `DefaultIngressClass` (W5).
+
+use std::collections::BTreeMap;
+
+use rk_admission::plugins::certificate_subject_restriction::{
+    KUBE_APISERVER_CLIENT_SIGNER_NAME, PLUGIN_NAME as CERT_SUBJECT_PLUGIN, SYSTEM_MASTERS_GROUP,
+};
+use rk_admission::plugins::default_ingress_class::{
+    ANNOTATION_INGRESS_CLASS, ANNOTATION_IS_DEFAULT_INGRESS_CLASS,
+    PLUGIN_NAME as DEFAULT_INGRESS_PLUGIN,
+};
+use rk_admission::{
+    AdmissionAttributes, AdmissionChain, AdmissionConfig, AdmissionErrorKind, AdmissionObject,
+    AdmissionOperation, BuiltinPlugin, FakeClusterState, IngressClassInfo,
+};
+use rk_api_certificates::{CertificateSigningRequest, CertificateSigningRequestSpec};
+use rk_api_meta::{ObjectMeta, Time};
+use rk_api_networking::{Ingress, IngressClass, IngressSpec};
+use rk_client_api::{GroupVersionResource, Identity, Subresource};
+
+fn csr_attrs(name: &str, op: AdmissionOperation) -> AdmissionAttributes {
+    AdmissionAttributes::new(
+        GroupVersionResource::new("certificates.k8s.io", "v1", "certificatesigningrequests"),
+        op,
+        Identity::apiserver(),
+    )
+    .with_name(name)
+}
+
+fn csr_object(name: &str, signer_name: &str, request_pem: Vec<u8>) -> AdmissionObject {
+    AdmissionObject::certificate_signing_request(CertificateSigningRequest {
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: CertificateSigningRequestSpec {
+            request: Some(request_pem),
+            signer_name: signer_name.to_owned(),
+            usages: vec!["client auth".to_owned()],
+            ..CertificateSigningRequestSpec::default()
+        },
+        ..CertificateSigningRequest::default()
+    })
+}
+
+fn ingress_attrs(ns: &str, name: &str, op: AdmissionOperation) -> AdmissionAttributes {
+    AdmissionAttributes::new(
+        GroupVersionResource::new("networking.k8s.io", "v1", "ingresses"),
+        op,
+        Identity::apiserver(),
+    )
+    .with_namespace(ns)
+    .with_name(name)
+}
+
+fn ingress_object(
+    ns: &str,
+    name: &str,
+    class_name: Option<&str>,
+    legacy_annotation: Option<&str>,
+) -> AdmissionObject {
+    let annotations = legacy_annotation.map(|val| {
+        let mut m = BTreeMap::new();
+        m.insert(ANNOTATION_INGRESS_CLASS.to_owned(), val.to_owned());
+        m
+    });
+    AdmissionObject::ingress(Ingress {
+        metadata: ObjectMeta {
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+            annotations,
+            ..ObjectMeta::default()
+        },
+        spec: IngressSpec {
+            ingress_class_name: class_name.map(str::to_owned),
+            ..IngressSpec::default()
+        },
+        ..Ingress::default()
+    })
+}
+
+#[test]
+fn default_config_enables_n4_and_w5_while_keeping_storage_protection_opt_in() {
+    let cfg = AdmissionConfig::all();
+    assert!(cfg.is_enabled(BuiltinPlugin::CertificateSubjectRestriction));
+    assert!(cfg.is_enabled(BuiltinPlugin::DefaultIngressClass));
+    assert!(!cfg.is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
+    assert_eq!(
+        BuiltinPlugin::CertificateSubjectRestriction.as_str(),
+        CERT_SUBJECT_PLUGIN
+    );
+    assert_eq!(
+        BuiltinPlugin::DefaultIngressClass.as_str(),
+        DEFAULT_INGRESS_PLUGIN
+    );
+}
+
+#[test]
+fn certificate_subject_restriction_matches_upstream_cases() {
+    let chain = AdmissionChain::with_config(AdmissionConfig::only(
+        BuiltinPlugin::CertificateSubjectRestriction,
+    ));
+    let state = FakeClusterState::with_defaults();
+
+    // 1. Ignored resource passes.
+    let other_attrs = AdmissionAttributes::new(
+        GroupVersionResource::new("foo", "v1", "bar"),
+        AdmissionOperation::Create,
+        Identity::apiserver(),
+    );
+    let mut other_obj = AdmissionObject::other(ObjectMeta::default());
+    chain
+        .admit(&other_attrs, &mut other_obj, None, &state)
+        .unwrap();
+
+    // 2. Ignored subresource (`approval`, `status`) passes even without CSR payload.
+    let approval_attrs = csr_attrs("csr-sub", AdmissionOperation::Create)
+        .with_subresource(Subresource::Custom("approval".to_owned()));
+    let mut dummy = AdmissionObject::other(ObjectMeta::default());
+    chain
+        .admit(&approval_attrs, &mut dummy, None, &state)
+        .unwrap();
+
+    // 3. Wrong object type on CSR Create -> 403 Forbidden.
+    let attrs = csr_attrs("panda", AdmissionOperation::Create);
+    let err = chain.admit(&attrs, &mut dummy, None, &state).unwrap_err();
+    assert_eq!(err.kind(), AdmissionErrorKind::Forbidden);
+    assert_eq!(err.status_code(), 403);
+    assert_eq!(err.plugin(), CERT_SUBJECT_PLUGIN);
+    assert!(
+        err.message()
+            .contains("expected type CertificateSigningRequest"),
+        "unexpected error: {}",
+        err.message()
+    );
+
+    // 4. Other signer with `O=system:masters` is NOT restricted by this plugin.
+    let masters_pem = rk_authn::generate_csr("system:masters", &[SYSTEM_MASTERS_GROUP.to_owned()])
+        .unwrap()
+        .csr_pem
+        .into_bytes();
+    let mut other_signer_csr = csr_object(
+        "kubelet-signer-csr",
+        rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+        masters_pem.clone(),
+    );
+    chain
+        .admit(
+            &csr_attrs("kubelet-signer-csr", AdmissionOperation::Create),
+            &mut other_signer_csr,
+            None,
+            &state,
+        )
+        .unwrap();
+
+    // 5. Invalid CSR bytes with kube-apiserver-client signer -> 403 Forbidden.
+    let mut bad_csr = csr_object(
+        "bear",
+        KUBE_APISERVER_CLIENT_SIGNER_NAME,
+        b"this is not a CSR".to_vec(),
+    );
+    let err = chain
+        .admit(
+            &csr_attrs("bear", AdmissionOperation::Create),
+            &mut bad_csr,
+            None,
+            &state,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), AdmissionErrorKind::Forbidden);
+    assert_eq!(err.status_code(), 403);
+    assert_eq!(err.plugin(), CERT_SUBJECT_PLUGIN);
+    assert_eq!(
+        err.message(),
+        r#"certificatesigningrequests.certificates.k8s.io "bear" is forbidden: failed to parse CSR: PEM block type must be CERTIFICATE REQUEST"#
+    );
+
+    // 6. Non-masters group with kube-apiserver-client signer -> allowed.
+    let ok_pem = rk_authn::generate_csr("alice", &["system:admin".to_owned()])
+        .unwrap()
+        .csr_pem
+        .into_bytes();
+    let mut ok_csr = csr_object("ok-csr", KUBE_APISERVER_CLIENT_SIGNER_NAME, ok_pem);
+    chain
+        .admit(
+            &csr_attrs("ok-csr", AdmissionOperation::Create),
+            &mut ok_csr,
+            None,
+            &state,
+        )
+        .unwrap();
+
+    // 7. Single `O=system:masters` with kube-apiserver-client signer -> 403 Forbidden.
+    let mut masters_csr = csr_object(
+        "pooh",
+        KUBE_APISERVER_CLIENT_SIGNER_NAME,
+        masters_pem.clone(),
+    );
+    let err = chain
+        .admit(
+            &csr_attrs("pooh", AdmissionOperation::Create),
+            &mut masters_csr,
+            None,
+            &state,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), AdmissionErrorKind::Forbidden);
+    assert_eq!(err.status_code(), 403);
+    assert_eq!(err.plugin(), CERT_SUBJECT_PLUGIN);
+    assert_eq!(
+        err.message(),
+        r#"certificatesigningrequests.certificates.k8s.io "pooh" is forbidden: use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed"#
+    );
+
+    // 8. Multiple `O` values including `system:masters` -> 403 Forbidden.
+    let multi_org_pem = rk_authn::generate_csr(
+        "sneaky",
+        &[
+            "developers".to_owned(),
+            SYSTEM_MASTERS_GROUP.to_owned(),
+            "ops".to_owned(),
+        ],
+    )
+    .unwrap()
+    .csr_pem
+    .into_bytes();
+    let mut multi_csr = csr_object(
+        "multi-org",
+        KUBE_APISERVER_CLIENT_SIGNER_NAME,
+        multi_org_pem,
+    );
+    let err = chain
+        .admit(
+            &csr_attrs("multi-org", AdmissionOperation::Create),
+            &mut multi_csr,
+            None,
+            &state,
+        )
+        .unwrap_err();
+    assert_eq!(err.status_code(), 403);
+    assert_eq!(err.plugin(), CERT_SUBJECT_PLUGIN);
+
+    // 9. Update/Delete operations are ignored (upstream Create-only handler).
+    let mut update_csr = csr_object("pooh-upd", KUBE_APISERVER_CLIENT_SIGNER_NAME, masters_pem);
+    chain
+        .admit(
+            &csr_attrs("pooh-upd", AdmissionOperation::Update),
+            &mut update_csr,
+            None,
+            &state,
+        )
+        .unwrap();
+    chain
+        .admit(
+            &csr_attrs("pooh-upd", AdmissionOperation::Delete),
+            &mut update_csr,
+            None,
+            &state,
+        )
+        .unwrap();
+}
+
+#[test]
+fn default_ingress_class_matches_upstream_cases_and_tiebreaking() {
+    let chain =
+        AdmissionChain::with_config(AdmissionConfig::only(BuiltinPlugin::DefaultIngressClass));
+
+    let make_ic = |name: &str, annotation: Option<&str>, ts: Time| {
+        let annotations = annotation.map(|v| {
+            let mut m = BTreeMap::new();
+            m.insert(ANNOTATION_IS_DEFAULT_INGRESS_CLASS.to_owned(), v.to_owned());
+            m
+        });
+        IngressClassInfo::from_ingress_class(&IngressClass {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                creation_timestamp: ts,
+                annotations,
+                ..ObjectMeta::default()
+            },
+            ..IngressClass::default()
+        })
+    };
+
+    let non_default_false = make_ic(
+        "nondefault-false",
+        Some("false"),
+        Time::from_unix_seconds(10),
+    );
+    let non_default_empty = make_ic("nondefault-empty", Some(""), Time::from_unix_seconds(10));
+    let non_default_caps = make_ic("nondefault-caps", Some("TRUE"), Time::from_unix_seconds(10));
+    let non_default_none = make_ic("nondefault-none", None, Time::from_unix_seconds(10));
+
+    // 1. No default IngressClass -> spec.ingressClassName stays None.
+    let mut state = FakeClusterState::with_defaults();
+    for ic in [
+        &non_default_false,
+        &non_default_empty,
+        &non_default_caps,
+        &non_default_none,
+    ] {
+        state.add_ingress_class(ic.clone());
+    }
+    let attrs = ingress_attrs("default", "ing-none", AdmissionOperation::Create);
+    let mut ing = ingress_object("default", "ing-none", None, None);
+    chain.admit(&attrs, &mut ing, None, &state).unwrap();
+    assert_eq!(ing.as_ingress().unwrap().spec.ingress_class_name, None);
+
+    // 2. Single default -> sets spec.ingressClassName; idempotent on second run.
+    let default1 = make_ic("default1", Some("true"), Time::ZERO);
+    state.add_ingress_class(default1);
+    let mut ing = ingress_object("default", "ing-one", None, None);
+    chain.admit(&attrs, &mut ing, None, &state).unwrap();
+    assert_eq!(
+        ing.as_ingress().unwrap().spec.ingress_class_name.as_deref(),
+        Some("default1")
+    );
+    let snapshot = ing.clone();
+    chain.admit(&attrs, &mut ing, None, &state).unwrap();
+    assert_eq!(ing, snapshot);
+
+    // 3. Explicit spec.ingressClassName == Some("") -> NOT overwritten.
+    let mut ing_empty = ingress_object("default", "ing-empty", Some(""), None);
+    chain.admit(&attrs, &mut ing_empty, None, &state).unwrap();
+    assert_eq!(
+        ing_empty
+            .as_ingress()
+            .unwrap()
+            .spec
+            .ingress_class_name
+            .as_deref(),
+        Some("")
+    );
+
+    // 4. Explicit spec.ingressClassName == Some("foo") -> NOT overwritten.
+    let mut ing_explicit = ingress_object("default", "ing-foo", Some("foo"), None);
+    chain
+        .admit(&attrs, &mut ing_explicit, None, &state)
+        .unwrap();
+    assert_eq!(
+        ing_explicit
+            .as_ingress()
+            .unwrap()
+            .spec
+            .ingress_class_name
+            .as_deref(),
+        Some("foo")
+    );
+
+    // 5. Legacy annotation `kubernetes.io/ingress.class` (value "foo" or "") -> NOT overwritten.
+    for val in ["foo", ""] {
+        let mut ing_ann = ingress_object("default", "ing-ann", None, Some(val));
+        chain.admit(&attrs, &mut ing_ann, None, &state).unwrap();
+        assert_eq!(ing_ann.as_ingress().unwrap().spec.ingress_class_name, None);
+    }
+
+    // 6. Two defaults with identical creationTimestamp -> lowest alphabetical name wins.
+    let default2 = make_ic("default2", Some("true"), Time::ZERO);
+    state.add_ingress_class(default2);
+    let mut ing_tie = ingress_object("default", "ing-tie", None, None);
+    chain.admit(&attrs, &mut ing_tie, None, &state).unwrap();
+    assert_eq!(
+        ing_tie
+            .as_ingress()
+            .unwrap()
+            .spec
+            .ingress_class_name
+            .as_deref(),
+        Some("default1")
+    );
+
+    // 7. Two defaults with different creationTimestamps (even by 1ns) -> newest wins,
+    //    even if its name is alphabetically greater!
+    let mut timed_state = FakeClusterState::with_defaults();
+    timed_state.add_ingress_class(make_ic(
+        "aaa-older",
+        Some("true"),
+        Time::from_unix(1_640_995_200, 0),
+    ));
+    timed_state.add_ingress_class(make_ic(
+        "zzz-newer",
+        Some("true"),
+        Time::from_unix(1_640_995_200, 1),
+    ));
+    let mut ing_newest = ingress_object("default", "ing-newest", None, None);
+    chain
+        .admit(&attrs, &mut ing_newest, None, &timed_state)
+        .unwrap();
+    assert_eq!(
+        ing_newest
+            .as_ingress()
+            .unwrap()
+            .spec
+            .ingress_class_name
+            .as_deref(),
+        Some("zzz-newer")
+    );
+
+    // 8. Update / Delete / status subresource are untouched.
+    for (op, sub) in [
+        (AdmissionOperation::Update, None),
+        (AdmissionOperation::Delete, None),
+        (AdmissionOperation::Create, Some(Subresource::Status)),
+    ] {
+        let mut a = ingress_attrs("default", "ing-skip", op);
+        if let Some(s) = sub {
+            a = a.with_subresource(s);
+        }
+        let mut ing_skip = ingress_object("default", "ing-skip", None, None);
+        chain.admit(&a, &mut ing_skip, None, &timed_state).unwrap();
+        assert_eq!(ing_skip.as_ingress().unwrap().spec.ingress_class_name, None);
+    }
+
+    // 9. Wrong AdmissionObject type for ingresses Create -> 500 InternalError.
+    let mut wrong_obj = AdmissionObject::other(ObjectMeta::default());
+    let err = chain
+        .admit(&attrs, &mut wrong_obj, None, &timed_state)
+        .unwrap_err();
+    assert_eq!(err.kind(), AdmissionErrorKind::Internal);
+    assert_eq!(err.status_code(), 500);
+    assert_eq!(err.plugin(), DEFAULT_INGRESS_PLUGIN);
+}
