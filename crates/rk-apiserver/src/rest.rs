@@ -1817,7 +1817,7 @@ where
             _ => UpdateMode::Main,
         };
         let (out, created) = self
-            .update::<K>(ns, c.name(), obj, mode, &c.write_opts())
+            .update_put::<K>(ns, c.name(), obj, mode, &c.write_opts())
             .await?;
         self.object_reply(c, n, if created { 201 } else { 200 }, &out, warnings)
     }
