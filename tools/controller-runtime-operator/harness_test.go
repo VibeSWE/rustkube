@@ -185,16 +185,38 @@ func keepArtifacts(t *testing.T, paths ...string) {
 // managedProcess tracks a spawned child process group tied to the test binary
 // lifetime (via Linux Pdeathsig=SIGKILL on a locked OS thread + a
 // SIGINT/SIGTERM handler that tears down active child process groups before
-// exit).
+// exit). Only the spawning process ever signals or reaps it.
 type managedProcess struct {
-	pid      int
-	done     chan struct{}
-	waitErr  error
-	sigMu    sync.Mutex
-	reaping  bool
-	handle   *processHandle
-	termOnce sync.Once
-	killOnce sync.Once
+	pid     int
+	done    chan struct{}
+	waitErr error
+	sigMu   sync.Mutex
+	// reaping is set (under sigMu) only once termination is CONFIRMED before
+	// cmd.Wait reaps (pidfd readable or waitid WNOWAIT), or after cmd.Wait
+	// returned; from then on no signal is ever sent.
+	reaping bool
+	// reapUnconfirmed is set when cmd.Wait runs without a prior confirmed
+	// exit (both pidfd poll and waitid WNOWAIT failed): signaling stays armed
+	// but only through the identity-stable pidfd, never by numeric PGID.
+	reapUnconfirmed bool
+	// exitObservedVia records how termination was confirmed before reaping:
+	// "pidfd", "waitid", or "" (unconfirmed; cmd.Wait only).
+	exitObservedVia string
+	// exitPollErr is the pidfd poll error that forced the waitid fallback.
+	exitPollErr error
+	handle      *processHandle
+	termOnce    sync.Once
+	killOnce    sync.Once
+}
+
+// managedProcessOptions tweaks startManagedProcessOpts for regressions.
+type managedProcessOptions struct {
+	// noPdeathsig spawns the child without Linux Pdeathsig so a regression can
+	// prove the portable parent-death pipe works on its own.
+	noPdeathsig bool
+	// pollErr, when non-nil, injects a pidfd poll failure into the pre-reap
+	// exit watch (unit tests only).
+	pollErr error
 }
 
 const signalShutdownGrace = 5 * time.Second
@@ -253,8 +275,12 @@ func terminateAllActiveProcesses(grace time.Duration) {
 }
 
 func startManagedProcess(cmd *exec.Cmd) (*managedProcess, error) {
+	return startManagedProcessOpts(cmd, managedProcessOptions{})
+}
+
+func startManagedProcessOpts(cmd *exec.Cmd, opts managedProcessOptions) (*managedProcess, error) {
 	installProcessSignalHandler()
-	configureChildSysProcAttr(cmd)
+	configureChildSysProcAttr(cmd, !opts.noPdeathsig)
 
 	started := make(chan error, 1)
 	p := &managedProcess{done: make(chan struct{})}
@@ -270,22 +296,52 @@ func startManagedProcess(cmd *exec.Cmd) (*managedProcess, error) {
 		}
 		pid := cmd.Process.Pid
 		p.pid = pid
+		// Opened by the parent before cmd.Wait, so the child cannot have been
+		// reaped yet and the pidfd names exactly this process.
 		if h, err := openProcessHandle(pid); err == nil {
+			if opts.pollErr != nil {
+				h.injectPollErr(opts.pollErr)
+			}
 			p.handle = h
 		}
 		registerActiveProcess(p)
 		started <- nil
 
-		// On Linux, wait on the pidfd before cmd.Wait() reaps the child so
-		// signaling is disarmed while the PID/PGID is still guaranteed unreaped
-		// and cannot be reused by an unrelated process.
+		// Confirm termination BEFORE cmd.Wait reaps the child so signaling is
+		// disarmed while the PID/PGID is still guaranteed unreaped and cannot
+		// be reused. Disarm ONLY on confirmed exit: if the pidfd poll fails,
+		// fall back to waitid(WEXITED|WNOWAIT), keeping terminate() armed the
+		// whole time so a stalled child can still be SIGTERMed / SIGKILLed.
+		via := ""
+		var pollErr error
 		if p.handle != nil && p.handle.supportsExitPoll() {
-			p.handle.waitUntilExited()
-			p.sigMu.Lock()
-			p.reaping = true
-			p.handle.disarm()
-			p.sigMu.Unlock()
+			exited, err := p.handle.waitUntilExited()
+			if exited {
+				via = "pidfd"
+			} else {
+				pollErr = err
+				p.sigMu.Lock()
+				p.exitPollErr = err
+				p.sigMu.Unlock()
+			}
 		}
+		if via == "" {
+			if err := waitChildExitNoReap(pid); err == nil {
+				via = "waitid"
+			}
+		}
+		p.sigMu.Lock()
+		p.exitObservedVia = via
+		p.exitPollErr = pollErr
+		if via != "" {
+			p.reaping = true
+			if p.handle != nil {
+				p.handle.disarm()
+			}
+		} else {
+			p.reapUnconfirmed = true
+		}
+		p.sigMu.Unlock()
 
 		err := cmd.Wait()
 		p.sigMu.Lock()
@@ -333,7 +389,21 @@ func (p *managedProcess) signalGroup(sig syscall.Signal) {
 	if p.reaping || p.exited() {
 		return
 	}
+	if p.reapUnconfirmed && p.handle != nil && p.handle.supportsExitPoll() {
+		// cmd.Wait may reap at any moment: a numeric PGID could be reused,
+		// so only the identity-stable pidfd may be signaled.
+		_ = p.handle.signal(sig)
+		return
+	}
 	_ = syscall.Kill(-p.pid, sig)
+}
+
+// exitWatch returns how pre-reap termination was observed and the pidfd poll
+// error (if any) that forced a fallback.
+func (p *managedProcess) exitWatch() (via string, pollErr error, reaping bool) {
+	p.sigMu.Lock()
+	defer p.sigMu.Unlock()
+	return p.exitObservedVia, p.exitPollErr, p.reaping
 }
 
 func (p *managedProcess) terminate(grace time.Duration) (error, bool) {

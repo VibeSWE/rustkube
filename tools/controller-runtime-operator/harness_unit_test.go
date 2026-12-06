@@ -1,10 +1,12 @@
 package operator
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -37,6 +39,9 @@ func TestMain(m *testing.M) {
 	case "outer-harness-interrupt":
 		runOuterHarnessInterruptHelper()
 		return
+	case "subreaper":
+		runSubreaperHelper()
+		return
 	case "exit-immediately":
 		os.Exit(0)
 		return
@@ -55,6 +60,28 @@ func writeReadyFile(path, payload string) error {
 	return nil
 }
 
+// pollReadyFile waits until path holds at least minLines lines (written
+// atomically by writeReadyFile), aborting early if abort is closed.
+func pollReadyFile(path string, minLines int, timeout time.Duration, abort <-chan struct{}) ([]string, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		if raw, err := os.ReadFile(path); err == nil {
+			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if len(lines) >= minLines {
+				return lines, nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("ready file %s not written within %s", path, timeout)
+		}
+		select {
+		case <-abort:
+			return nil, fmt.Errorf("process exited before writing ready file %s", path)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
 // takeParentDeathPipe claims the inherited read end of a parent death-watch
 // pipe (ExtraFiles[0] -> fd 3) and immediately marks it close-on-exec so
 // child processes spawned by this helper do not inherit it.
@@ -71,6 +98,10 @@ func takeParentDeathPipe() *os.File {
 	return os.NewFile(uintptr(fd), "parent-death-pipe")
 }
 
+// watchDeathPipe returns a channel closed on EOF of the parent death pipe:
+// the only write end lives in the immediate parent, so the kernel closes it
+// when that parent exits for ANY reason (including SIGKILL), on every OS.
+// A nil pipe yields a channel that never closes.
 func watchDeathPipe(pipe *os.File) <-chan struct{} {
 	closed := make(chan struct{})
 	if pipe == nil {
@@ -79,63 +110,89 @@ func watchDeathPipe(pipe *os.File) <-chan struct{} {
 	go func() {
 		defer close(closed)
 		defer pipe.Close()
-		var buf [1]byte
-		_, _ = pipe.Read(buf[:])
+		_, _ = io.Copy(io.Discard, pipe)
 	}()
 	return closed
 }
 
-// startHelperWithDeathPipe starts a test-binary helper via startManagedProcess
-// (Linux Pdeathsig=SIGKILL on a locked OS thread + SIGINT/SIGTERM cleanup) AND
-// attaches an inherited death-watch pipe whose EOF notifies the helper if the
-// caller exits or closes the pipe.
-func startHelperWithDeathPipe(helperMode string, extraEnv ...string) (*managedProcess, *os.File, error) {
-	pipeR, pipeW, err := os.Pipe()
-	if err != nil {
-		return nil, nil, fmt.Errorf("create death pipe: %w", err)
-	}
+// spawnHelper starts this test binary in helperMode via
+// startManagedProcessOpts (own process group, Linux Pdeathsig=SIGKILL unless
+// opts.noPdeathsig, SIGINT/SIGTERM cleanup). With withDeathPipe it also
+// attaches a parent-death pipe whose write end only the caller holds (it is
+// O_CLOEXEC, so no other child inherits it): EOF tells the helper its
+// immediate parent is gone even where Pdeathsig does not exist (Darwin).
+// The caller must keep the returned write end reachable until teardown.
+func spawnHelper(helperMode string, withDeathPipe bool, opts managedProcessOptions, extraEnv ...string) (*managedProcess, *os.File, error) {
 	cmd := exec.Command(os.Args[0])
-	cmd.ExtraFiles = []*os.File{pipeR}
-	env := append(os.Environ(),
-		"RK_HARNESS_TEST_HELPER="+helperMode,
-		"RK_PARENT_DEATH_PIPE_FD=3",
-	)
-	env = append(env, extraEnv...)
-	cmd.Env = env
+	env := append(os.Environ(), "RK_HARNESS_TEST_HELPER="+helperMode)
+	var pipeR, pipeW *os.File
+	if withDeathPipe {
+		var err error
+		pipeR, pipeW, err = os.Pipe()
+		if err != nil {
+			return nil, nil, fmt.Errorf("create death pipe: %w", err)
+		}
+		cmd.ExtraFiles = []*os.File{pipeR}
+		env = append(env, "RK_PARENT_DEATH_PIPE_FD=3")
+	} else {
+		env = append(env, "RK_PARENT_DEATH_PIPE_FD=")
+	}
+	cmd.Env = append(env, extraEnv...)
 
-	proc, err := startManagedProcess(cmd)
-	_ = pipeR.Close()
+	proc, err := startManagedProcessOpts(cmd, opts)
+	if pipeR != nil {
+		_ = pipeR.Close()
+	}
 	if err != nil {
-		_ = pipeW.Close()
+		if pipeW != nil {
+			_ = pipeW.Close()
+		}
 		return nil, nil, err
 	}
 	return proc, pipeW, nil
 }
 
-func startParentHarnessHelper(addr, childReadyFile, parentReadyFile string, ignoreSIGTERM bool) (*managedProcess, *os.File, error) {
-	ignoreVal := "0"
-	if ignoreSIGTERM {
-		ignoreVal = "1"
+// startHelperWithDeathPipe starts a test-binary helper with the default
+// managed-process options and a parent-death pipe.
+func startHelperWithDeathPipe(helperMode string, extraEnv ...string) (*managedProcess, *os.File, error) {
+	return spawnHelper(helperMode, true, managedProcessOptions{}, extraEnv...)
+}
+
+func boolEnv(b bool) string {
+	if b {
+		return "1"
 	}
+	return "0"
+}
+
+func mockEnv(addr, readyFile string, ignoreSIGTERM bool) []string {
+	return []string{
+		"RK_MOCK_BIND_ADDR=" + addr,
+		"RK_MOCK_READY_FILE=" + readyFile,
+		"RK_MOCK_IGNORE_SIGTERM=" + boolEnv(ignoreSIGTERM),
+	}
+}
+
+func startParentHarnessHelper(addr, childReadyFile, parentReadyFile string, ignoreSIGTERM bool) (*managedProcess, *os.File, error) {
 	return startHelperWithDeathPipe(
 		"parent-harness-interrupt",
 		"RK_MOCK_BIND_ADDR="+addr,
 		"RK_MOCK_READY_FILE="+childReadyFile,
 		"RK_PARENT_READY_FILE="+parentReadyFile,
-		"RK_MOCK_IGNORE_SIGTERM="+ignoreVal,
+		"RK_MOCK_IGNORE_SIGTERM="+boolEnv(ignoreSIGTERM),
 	)
 }
 
+// runMockListeningServer stands in for the release server: it listens on
+// RK_MOCK_BIND_ADDR and exits on SIGTERM/SIGINT (unless
+// RK_MOCK_IGNORE_SIGTERM=1), on EOF of its parent-death pipe (immediately,
+// even when ignoring SIGTERM), or after a bounded lifetime.
 func runMockListeningServer() {
-	var bindAddr string
-	for i := 1; i < len(os.Args); i++ {
-		if os.Args[i] == "--bind-addr" && i+1 < len(os.Args) {
-			bindAddr = os.Args[i+1]
-			i++
-		}
-	}
+	parentGone := watchDeathPipe(takeParentDeathPipe())
+
+	bindAddr := os.Getenv("RK_MOCK_BIND_ADDR")
 	if bindAddr == "" {
-		fmt.Fprintln(os.Stderr, "mock-server-listen: missing --bind-addr")
+		fmt.Fprintln(os.Stderr, "mock-server-listen: missing RK_MOCK_BIND_ADDR")
 		os.Exit(2)
 	}
 
@@ -176,50 +233,90 @@ func runMockListeningServer() {
 	}()
 
 	const maxMockLifetime = 2 * time.Minute
-	if ignoreSIGTERM {
-		time.Sleep(maxMockLifetime)
-		_ = ln.Close()
-		os.Exit(0)
-	}
-
 	select {
-	case <-sigCh:
+	case <-sigCh: // nil (never ready) when ignoring SIGTERM
+	case <-parentGone:
 	case <-time.After(maxMockLifetime):
 	}
 	_ = ln.Close()
 	os.Exit(0)
 }
 
+// probeMockIgnoresSIGTERM is run by the mock's OWN parent (the only process
+// allowed to signal it): it proves the mock ignores SIGTERM, so a case can
+// only pass if Pdeathsig or the parent-death pipe ends it.
+func probeMockIgnoresSIGTERM(mock *managedProcess, addr string) error {
+	if err := mock.signal(syscall.SIGTERM); err != nil {
+		return fmt.Errorf("probe SIGTERM to mock pid %d: %w", mock.pid, err)
+	}
+	select {
+	case <-mock.done:
+		return fmt.Errorf("stubborn mock pid %d exited on SIGTERM probe: %v", mock.pid, mock.waitErr)
+	case <-time.After(75 * time.Millisecond):
+	}
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		return fmt.Errorf("stubborn mock stopped listening after SIGTERM probe: %w", err)
+	}
+	_ = conn.Close()
+	return nil
+}
+
+// runParentHarnessInterruptHelper plays the harness that owns the mock
+// server. It is the ONLY process that signals or reaps the mock. Knobs:
+// RK_MOCK_DEATH_PIPE=0 drops the mock's parent-death pipe (so a case can
+// prove Linux Pdeathsig alone); RK_MOCK_PDEATHSIG=0 drops Pdeathsig (so a
+// case can prove the death pipe alone); RK_PARENT_PROBE_SIGTERM=1 probes a
+// SIGTERM-ignoring mock before announcing readiness. The parent-ready file
+// holds "<parent pid>\n<mock pid>\n<probe result>\n".
 func runParentHarnessInterruptHelper() {
-	deathPipe := takeParentDeathPipe()
-	pipeClosed := watchDeathPipe(deathPipe)
+	pipeClosed := watchDeathPipe(takeParentDeathPipe())
 
 	bindAddr := os.Getenv("RK_MOCK_BIND_ADDR")
 	readyFile := os.Getenv("RK_MOCK_READY_FILE")
 	parentReadyFile := os.Getenv("RK_PARENT_READY_FILE")
-	ignoreSIGTERM := os.Getenv("RK_MOCK_IGNORE_SIGTERM")
+	ignoreSIGTERM := os.Getenv("RK_MOCK_IGNORE_SIGTERM") == "1"
 	if bindAddr == "" || readyFile == "" {
 		fmt.Fprintln(os.Stderr, "parent-harness-interrupt: missing RK_MOCK_BIND_ADDR or RK_MOCK_READY_FILE")
 		os.Exit(2)
 	}
-	cmd := exec.Command(os.Args[0], "--bind-addr", bindAddr)
-	cmd.Env = append(os.Environ(),
-		"RK_HARNESS_TEST_HELPER=mock-server-listen",
-		"RK_MOCK_READY_FILE="+readyFile,
-		"RK_MOCK_IGNORE_SIGTERM="+ignoreSIGTERM,
-		"RK_PARENT_DEATH_PIPE_FD=",
-		"RK_PARENT_READY_FILE=",
+	mockProc, mockPipeW, err := spawnHelper(
+		"mock-server-listen",
+		os.Getenv("RK_MOCK_DEATH_PIPE") != "0",
+		managedProcessOptions{noPdeathsig: os.Getenv("RK_MOCK_PDEATHSIG") == "0"},
+		append(mockEnv(bindAddr, readyFile, ignoreSIGTERM), "RK_PARENT_READY_FILE=")...,
 	)
-	mockProc, err := startManagedProcess(cmd)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "parent-harness-interrupt: startManagedProcess: %v\n", err)
+		fmt.Fprintf(os.Stderr, "parent-harness-interrupt: start mock: %v\n", err)
 		os.Exit(2)
 	}
+	closeMockPipe := func() {
+		if mockPipeW != nil {
+			_ = mockPipeW.Close()
+		}
+	}
+	fail := func(format string, args ...any) {
+		fmt.Fprintf(os.Stderr, "parent-harness-interrupt: "+format+"\n", args...)
+		closeMockPipe()
+		_, _ = mockProc.terminate(signalShutdownGrace)
+		os.Exit(2)
+	}
+
+	mockLines, err := pollReadyFile(readyFile, 2, 10*time.Second, mockProc.done)
+	if err != nil {
+		fail("mock never became ready: %v", err)
+	}
+	probe := "no-probe"
+	if ignoreSIGTERM && os.Getenv("RK_PARENT_PROBE_SIGTERM") == "1" {
+		if err := probeMockIgnoresSIGTERM(mockProc, bindAddr); err != nil {
+			fail("%v", err)
+		}
+		probe = "sigterm-probe-ok"
+	}
 	if parentReadyFile != "" {
-		if err := writeReadyFile(parentReadyFile, fmt.Sprintf("%d\n", os.Getpid())); err != nil {
-			fmt.Fprintf(os.Stderr, "parent-harness-interrupt: %v\n", err)
-			_, _ = mockProc.terminate(signalShutdownGrace)
-			os.Exit(2)
+		payload := fmt.Sprintf("%d\n%s\n%s\n", os.Getpid(), strings.TrimSpace(mockLines[0]), probe)
+		if err := writeReadyFile(parentReadyFile, payload); err != nil {
+			fail("%v", err)
 		}
 	}
 
@@ -229,19 +326,21 @@ func runParentHarnessInterruptHelper() {
 
 	select {
 	case <-pipeClosed:
+		closeMockPipe()
 		_, _ = mockProc.terminate(signalShutdownGrace)
 		os.Exit(0)
 	case <-timer.C:
+		closeMockPipe()
 		_, _ = mockProc.terminate(signalShutdownGrace)
 		os.Exit(1)
 	case <-mockProc.done:
+		closeMockPipe()
 		os.Exit(0)
 	}
 }
 
 func runOuterHarnessInterruptHelper() {
-	deathPipe := takeParentDeathPipe()
-	pipeClosed := watchDeathPipe(deathPipe)
+	pipeClosed := watchDeathPipe(takeParentDeathPipe())
 
 	bindAddr := os.Getenv("RK_MOCK_BIND_ADDR")
 	childReadyFile := os.Getenv("RK_MOCK_READY_FILE")
@@ -275,6 +374,243 @@ func runOuterHarnessInterruptHelper() {
 		_ = parentPipeW.Close()
 		os.Exit(0)
 	}
+}
+
+func describeWaitStatus(ws syscall.WaitStatus) string {
+	switch {
+	case ws.Exited():
+		return fmt.Sprintf("exit=%d", ws.ExitStatus())
+	case ws.Signaled():
+		return fmt.Sprintf("signal=%d", int(ws.Signal()))
+	default:
+		return fmt.Sprintf("status=%#x", uint32(ws))
+	}
+}
+
+// runSubreaperHelper is a short-lived, test-owned reaper. On Linux it marks
+// itself PR_SET_CHILD_SUBREAPER, so every descendant orphaned by a hard kill
+// is reparented to it and reaped here (zero zombies even under a container
+// PID 1 that never reaps). It spawns RK_SUBREAPER_CHILD_HELPER with a
+// parent-death pipe and Pdeathsig, and reaps every child until none is left
+// (ECHILD), which proves the whole subtree has exited and been reaped; it
+// then writes RK_SUBREAPER_REPORT ("subreaper <bool>", "child <pid>",
+// "reaped <pid> <status>"..., "complete") and exits 0.
+//
+// Its own parent-death pipe doubles as the control channel from the test:
+// "sig <n>" signals the direct child, "close-child-pipe" closes the child's
+// death pipe, and EOF (test gone or cleanup) SIGKILLs the remaining subtree.
+// One locked goroutine does all signaling and all reaping, so it never
+// signals a PID it has already reaped, and the test never signals any
+// descendant by PID.
+func runSubreaperHelper() {
+	goruntime.LockOSThread() // Pdeathsig of the child is tied to this thread.
+
+	ctl := takeParentDeathPipe()
+	childMode := os.Getenv("RK_SUBREAPER_CHILD_HELPER")
+	reportPath := os.Getenv("RK_SUBREAPER_REPORT")
+	if ctl == nil || childMode == "" || reportPath == "" {
+		fmt.Fprintln(os.Stderr, "subreaper: missing control pipe, RK_SUBREAPER_CHILD_HELPER or RK_SUBREAPER_REPORT")
+		os.Exit(2)
+	}
+	cmds := make(chan string, 8)
+	go func() {
+		defer close(cmds)
+		defer ctl.Close()
+		sc := bufio.NewScanner(ctl)
+		for sc.Scan() {
+			cmds <- sc.Text()
+		}
+	}()
+
+	subreaperErr := enableChildSubreaper()
+	sigchld := make(chan os.Signal, 8)
+	signal.Notify(sigchld, syscall.SIGCHLD)
+
+	pipeR, pipeW, err := os.Pipe()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "subreaper: create child death pipe: %v\n", err)
+		os.Exit(2)
+	}
+	cmd := exec.Command(os.Args[0])
+	cmd.ExtraFiles = []*os.File{pipeR}
+	cmd.Env = append(os.Environ(),
+		"RK_HARNESS_TEST_HELPER="+childMode,
+		"RK_PARENT_DEATH_PIPE_FD=3",
+		"RK_SUBREAPER_CHILD_HELPER=",
+		"RK_SUBREAPER_REPORT=",
+	)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	configureChildSysProcAttr(cmd, true)
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "subreaper: start %s: %v\n", childMode, err)
+		os.Exit(2)
+	}
+	_ = pipeR.Close()
+	childPID := cmd.Process.Pid
+
+	var report strings.Builder
+	fmt.Fprintf(&report, "subreaper %t\nchild %d\n", subreaperErr == nil, childPID)
+	childReaped, tearingDown, expired := false, false, false
+	teardown := func() {
+		tearingDown = true
+		_ = pipeW.Close()
+		if !childReaped {
+			// Unreaped group leader: its PGID cannot have been reused.
+			_ = syscall.Kill(-childPID, syscall.SIGKILL)
+		}
+		// Our own unreaped children (incl. adopted orphans): only this
+		// goroutine reaps, so these PIDs are still theirs.
+		for _, pid := range listOwnChildren() {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+
+	lifetime := time.NewTimer(60 * time.Second)
+	tick := time.NewTicker(50 * time.Millisecond)
+	for {
+		for {
+			var ws syscall.WaitStatus
+			pid, err := syscall.Wait4(-1, &ws, syscall.WNOHANG, nil)
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			if errors.Is(err, syscall.ECHILD) && childReaped {
+				report.WriteString("complete\n")
+				if werr := writeReadyFile(reportPath, report.String()); werr != nil {
+					fmt.Fprintf(os.Stderr, "subreaper: %v\n", werr)
+					os.Exit(2)
+				}
+				if expired {
+					os.Exit(1)
+				}
+				os.Exit(0)
+			}
+			if err != nil || pid <= 0 {
+				break
+			}
+			fmt.Fprintf(&report, "reaped %d %s\n", pid, describeWaitStatus(ws))
+			if pid == childPID {
+				childReaped = true
+			}
+		}
+		select {
+		case line, ok := <-cmds:
+			if !ok {
+				cmds = nil
+				teardown()
+				continue
+			}
+			switch {
+			case line == "close-child-pipe":
+				_ = pipeW.Close()
+			case strings.HasPrefix(line, "sig "):
+				n, err := strconv.Atoi(strings.TrimPrefix(line, "sig "))
+				if err == nil && !childReaped {
+					_ = syscall.Kill(childPID, syscall.Signal(n))
+				}
+			}
+		case <-sigchld:
+		case <-tick.C:
+			if tearingDown {
+				teardown()
+			}
+		case <-lifetime.C:
+			expired = true
+			teardown()
+		}
+	}
+}
+
+// subreaperTree is a helper subtree run under a test-owned subreaper. The
+// test only talks to its direct child (the subreaper) and never signals,
+// opens or reaps any descendant by PID.
+type subreaperTree struct {
+	proc   *managedProcess
+	ctl    *os.File
+	report string
+}
+
+type subreaperReport struct {
+	subreaper bool
+	childPID  int
+	complete  bool
+	reaped    map[int]string
+	raw       string
+}
+
+func startSubreaperTree(t *testing.T, childMode string, env ...string) *subreaperTree {
+	t.Helper()
+	report := filepath.Join(t.TempDir(), "subreaper-report.txt")
+	env = append([]string{
+		"RK_SUBREAPER_CHILD_HELPER=" + childMode,
+		"RK_SUBREAPER_REPORT=" + report,
+	}, env...)
+	proc, ctl, err := startHelperWithDeathPipe("subreaper", env...)
+	if err != nil {
+		t.Fatalf("start subreaper for %s: %v", childMode, err)
+	}
+	tree := &subreaperTree{proc: proc, ctl: ctl, report: report}
+	t.Cleanup(func() {
+		// EOF: the subreaper SIGKILLs and reaps whatever is left.
+		_ = ctl.Close()
+		select {
+		case <-proc.done:
+		case <-time.After(10 * time.Second):
+			_, _ = proc.terminate(signalShutdownGrace)
+		}
+	})
+	return tree
+}
+
+func (r *subreaperTree) command(t *testing.T, line string) {
+	t.Helper()
+	if _, err := io.WriteString(r.ctl, line+"\n"); err != nil {
+		t.Fatalf("send %q to subreaper: %v", line, err)
+	}
+}
+
+func (r *subreaperTree) signalChild(t *testing.T, sig syscall.Signal) {
+	t.Helper()
+	r.command(t, fmt.Sprintf("sig %d", int(sig)))
+}
+
+// waitAllReaped waits until the subreaper has reaped its entire subtree
+// (ECHILD) and returns its report.
+func (r *subreaperTree) waitAllReaped(t *testing.T, timeout time.Duration) subreaperReport {
+	t.Helper()
+	select {
+	case <-r.proc.done:
+	case <-time.After(timeout):
+		t.Fatalf("subreaper pid %d did not reap its whole subtree within %s", r.proc.pid, timeout)
+	}
+	raw, err := os.ReadFile(r.report)
+	if err != nil {
+		t.Fatalf("read subreaper report (subreaper exit: %v): %v", r.proc.waitErr, err)
+	}
+	rep := subreaperReport{reaped: map[int]string{}, raw: string(raw)}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		f := strings.Fields(line)
+		switch {
+		case len(f) == 2 && f[0] == "subreaper":
+			rep.subreaper = f[1] == "true"
+		case len(f) == 2 && f[0] == "child":
+			rep.childPID, _ = strconv.Atoi(f[1])
+		case len(f) == 3 && f[0] == "reaped":
+			if pid, err := strconv.Atoi(f[1]); err == nil {
+				rep.reaped[pid] = f[2]
+			}
+		case len(f) == 1 && f[0] == "complete":
+			rep.complete = true
+		}
+	}
+	if r.proc.waitErr != nil || !rep.complete {
+		t.Fatalf("subreaper did not complete cleanly (exit: %v); report:\n%s", r.proc.waitErr, rep.raw)
+	}
+	if _, ok := rep.reaped[rep.childPID]; !ok {
+		t.Fatalf("subreaper never reaped its direct child pid %d; report:\n%s", rep.childPID, rep.raw)
+	}
+	return rep
 }
 
 type fakeDiscovery struct {
@@ -583,25 +919,23 @@ func TestWaitForAdmissionWebhooksReady(t *testing.T) {
 	})
 }
 
+func waitForReadyLines(t *testing.T, readyFile string, minLines int, timeout time.Duration, desc string) []string {
+	t.Helper()
+	lines, err := pollReadyFile(readyFile, minLines, timeout, nil)
+	if err != nil {
+		t.Fatalf("%s never became ready: %v", desc, err)
+	}
+	return lines
+}
+
 func waitForReadyPID(t *testing.T, readyFile string, minLines int, timeout time.Duration, desc string) int {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for {
-		raw, err := os.ReadFile(readyFile)
-		if err == nil {
-			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-			if len(lines) >= minLines {
-				pid, parseErr := strconv.Atoi(strings.TrimSpace(lines[0]))
-				if parseErr == nil && pid > 0 {
-					return pid
-				}
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s never became ready (file %s)", desc, readyFile)
-		}
-		time.Sleep(25 * time.Millisecond)
+	lines := waitForReadyLines(t, readyFile, minLines, timeout, desc)
+	pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	if err != nil || pid <= 0 {
+		t.Fatalf("%s wrote invalid pid line %q", desc, lines[0])
 	}
+	return pid
 }
 
 func assertListening(t *testing.T, addr, desc string) {
@@ -631,16 +965,46 @@ func waitForListenerReleased(t *testing.T, addr string, timeout time.Duration, d
 	}
 }
 
+// TestHarnessInterruptReleasesListener runs every interrupt / hard-kill case
+// under a test-owned subreaper. The test signals only its own direct child
+// (the subreaper, via pidfd) and the subreaper signals only ITS direct child;
+// every other process is signaled and reaped solely by its own spawner, or
+// (once orphaned) reaped by the subreaper. PIDs read from ready files are
+// only compared against the subreaper's reap log, never signaled or opened.
 func TestHarnessInterruptReleasesListener(t *testing.T) {
+	const (
+		parentMode = "parent-harness-interrupt"
+		outerMode  = "outer-harness-interrupt"
+	)
 	cases := []struct {
-		name          string
+		name      string
+		childMode string
+		// sig is sent to the subreaper's direct child; 0 instead closes that
+		// child's parent-death pipe.
 		sig           syscall.Signal
 		ignoreSIGTERM bool
+		mockDeathPipe bool
+		mockPdeathsig bool
 		linuxOnly     bool
+		// wantMockReap is the mock's exit status as reaped by the subreaper
+		// after it was orphaned ("" = reaped by its own parent; "any").
+		wantMockReap      string
+		wantParentOrphans bool
 	}{
-		{name: "SIGINT", sig: syscall.SIGINT},
-		{name: "SIGTERM", sig: syscall.SIGTERM},
-		{name: "SIGKILL_Pdeathsig", sig: syscall.SIGKILL, ignoreSIGTERM: true, linuxOnly: true},
+		{name: "SIGINT", childMode: parentMode, sig: syscall.SIGINT, mockDeathPipe: true, mockPdeathsig: true},
+		{name: "SIGTERM", childMode: parentMode, sig: syscall.SIGTERM, mockDeathPipe: true, mockPdeathsig: true},
+		// Kernel Pdeathsig alone (death pipe opted out) must SIGKILL a mock
+		// that ignores SIGTERM when its parent is SIGKILLed.
+		{name: "SIGKILL_Pdeathsig", childMode: parentMode, sig: syscall.SIGKILL, ignoreSIGTERM: true,
+			mockPdeathsig: true, linuxOnly: true, wantMockReap: "signal=9"},
+		// The parent-death pipe alone (no Pdeathsig, as on Darwin) must end a
+		// SIGTERM-ignoring mock as soon as its immediate parent is SIGKILLed:
+		// the mock exits 0 on EOF, so no signal reached it.
+		{name: "SIGKILL_MockDeathPipeWithoutPdeathsig", childMode: parentMode, sig: syscall.SIGKILL, ignoreSIGTERM: true,
+			mockDeathPipe: true, wantMockReap: "exit=0"},
+		{name: "ParentDeathPipeEOF", childMode: parentMode, mockDeathPipe: true, mockPdeathsig: true},
+		{name: "OuterSIGKILL_CleansUpParentAndMock", childMode: outerMode, sig: syscall.SIGKILL, ignoreSIGTERM: true,
+			mockDeathPipe: true, mockPdeathsig: true, wantMockReap: "any", wantParentOrphans: true},
 	}
 
 	for _, tc := range cases {
@@ -651,198 +1015,84 @@ func TestHarnessInterruptReleasesListener(t *testing.T) {
 
 			port := pickFreePort(t, "127.0.0.1")
 			addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-			readyFile := filepath.Join(t.TempDir(), "ready.txt")
+			tmp := t.TempDir()
+			mockReadyFile := filepath.Join(tmp, "mock-ready.txt")
+			parentReadyFile := filepath.Join(tmp, "parent-ready.txt")
 
-			parentProc, parentPipeW, err := startParentHarnessHelper(addr, readyFile, "", tc.ignoreSIGTERM)
-			if err != nil {
-				t.Fatalf("start parent harness helper: %v", err)
+			tree := startSubreaperTree(t, tc.childMode,
+				"RK_MOCK_BIND_ADDR="+addr,
+				"RK_MOCK_READY_FILE="+mockReadyFile,
+				"RK_PARENT_READY_FILE="+parentReadyFile,
+				"RK_MOCK_IGNORE_SIGTERM="+boolEnv(tc.ignoreSIGTERM),
+				"RK_MOCK_DEATH_PIPE="+boolEnv(tc.mockDeathPipe),
+				"RK_MOCK_PDEATHSIG="+boolEnv(tc.mockPdeathsig),
+				"RK_PARENT_PROBE_SIGTERM=1",
+			)
+
+			// The parent harness announces itself only after its mock listens
+			// (and, if stubborn, after it proved the mock ignores SIGTERM).
+			lines := waitForReadyLines(t, parentReadyFile, 3, 15*time.Second, "parent harness helper")
+			parentPID, _ := strconv.Atoi(strings.TrimSpace(lines[0]))
+			mockPID, _ := strconv.Atoi(strings.TrimSpace(lines[1]))
+			if parentPID <= 0 || mockPID <= 0 {
+				t.Fatalf("parent harness wrote invalid ready file %q", lines)
 			}
-
-			var childHandle *processHandle
-			t.Cleanup(func() {
-				_ = parentPipeW.Close()
-				if !parentProc.exited() {
-					_, _ = parentProc.terminate(signalShutdownGrace)
-				}
-				if childHandle != nil {
-					childHandle.killIfArmed()
-					childHandle.close()
-				}
-			})
-
-			// Wait for the spawned mock server to announce its PID and listen on addr.
-			childPID := waitForReadyPID(t, readyFile, 2, 10*time.Second, "mock child listener")
-			childHandle, err = openProcessHandle(childPID)
-			if err != nil {
-				t.Fatalf("open process handle for mock child pid %d: %v", childPID, err)
-			}
-
-			// Confirm the mock server is actively listening and alive before interrupting parent.
 			assertListening(t, addr, "mock server before interrupt")
-			if childHandle.hasExited() {
-				t.Fatalf("mock child pid %d already exited before parent interrupt", childPID)
+			if tc.ignoreSIGTERM && lines[2] != "sigterm-probe-ok" {
+				t.Fatalf("parent harness did not prove the mock ignores SIGTERM: %q", lines[2])
 			}
 
-			if tc.ignoreSIGTERM {
-				// Prove the mock server genuinely ignores SIGTERM so this case
-				// cannot pass unless Pdeathsig delivers SIGKILL.
-				if err := childHandle.signal(syscall.SIGTERM); err != nil {
-					t.Fatalf("probe SIGTERM to stubborn mock pid %d: %v", childPID, err)
+			if tc.sig != 0 {
+				tree.signalChild(t, tc.sig)
+			} else {
+				tree.command(t, "close-child-pipe")
+			}
+
+			waitForListenerReleased(t, addr, 10*time.Second,
+				fmt.Sprintf("%s (parent pid %d, mock pid %d)", tc.name, parentPID, mockPID))
+			rep := tree.waitAllReaped(t, 20*time.Second)
+
+			if goruntime.GOOS != "linux" {
+				return
+			}
+			if !rep.subreaper {
+				t.Fatalf("PR_SET_CHILD_SUBREAPER failed on Linux; report:\n%s", rep.raw)
+			}
+			if tc.wantMockReap != "" {
+				got, ok := rep.reaped[mockPID]
+				if !ok {
+					t.Fatalf("orphaned mock pid %d was not reaped by the test-owned subreaper; report:\n%s", mockPID, rep.raw)
 				}
-				time.Sleep(75 * time.Millisecond)
-				if childHandle.hasExited() {
-					t.Fatalf("stubborn mock pid %d unexpectedly exited on SIGTERM probe", childPID)
+				if tc.wantMockReap != "any" && got != tc.wantMockReap {
+					t.Fatalf("orphaned mock pid %d reaped with %s, want %s; report:\n%s", mockPID, got, tc.wantMockReap, rep.raw)
 				}
-				assertListening(t, addr, "stubborn mock server after SIGTERM probe")
 			}
-
-			// Interrupt the parent harness process via its identity-stable handle.
-			if err := parentProc.signal(tc.sig); err != nil {
-				t.Fatalf("send %v to parent harness pid %d: %v", tc.sig, parentProc.pid, err)
-			}
-
-			select {
-			case <-parentProc.done:
-			case <-time.After(10 * time.Second):
-				t.Fatalf("parent harness pid %d did not exit after %v", parentProc.pid, tc.sig)
-			}
-
-			// Verify both that the listener port is released (re-bindable) and the
-			// child process has exited (detected via pidfd POLLIN on Linux, even if
-			// unreaped as a zombie; also disarms childHandle so cleanup sends no signal).
-			waitForListenerReleased(t, addr, 5*time.Second, fmt.Sprintf("interrupting parent with %v (child pid %d)", tc.sig, childPID))
-			if err := childHandle.waitExit(5 * time.Second); err != nil {
-				t.Fatalf("mock server child pid %d did not exit after parent received %v: %v", childPID, tc.sig, err)
-			}
-			if !childHandle.isDisarmed() {
-				t.Fatalf("expected child process handle to be disarmed after confirmed exit")
+			if tc.wantParentOrphans {
+				if _, ok := rep.reaped[parentPID]; !ok {
+					t.Fatalf("orphaned parent harness pid %d was not reaped by the test-owned subreaper; report:\n%s", parentPID, rep.raw)
+				}
 			}
 		})
 	}
+}
 
-	t.Run("ParentDeathPipeEOF", func(t *testing.T) {
-		port := pickFreePort(t, "127.0.0.1")
-		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-		readyFile := filepath.Join(t.TempDir(), "ready.txt")
-
-		parentProc, parentPipeW, err := startParentHarnessHelper(addr, readyFile, "", false)
-		if err != nil {
-			t.Fatalf("start parent harness helper: %v", err)
-		}
-
-		var childHandle *processHandle
-		t.Cleanup(func() {
-			_ = parentPipeW.Close()
-			if !parentProc.exited() {
-				_, _ = parentProc.terminate(signalShutdownGrace)
-			}
-			if childHandle != nil {
-				childHandle.killIfArmed()
-				childHandle.close()
-			}
-		})
-
-		childPID := waitForReadyPID(t, readyFile, 2, 10*time.Second, "mock child listener")
-		childHandle, err = openProcessHandle(childPID)
-		if err != nil {
-			t.Fatalf("open process handle for mock child pid %d: %v", childPID, err)
-		}
-		assertListening(t, addr, "mock server before closing death pipe")
-
-		// Closing the outer death pipe simulates outer test process death on
-		// platforms without Pdeathsig; parent helper must tear down the mock and exit.
-		if err := parentPipeW.Close(); err != nil {
-			t.Fatalf("close parent death pipe: %v", err)
-		}
-
-		select {
-		case <-parentProc.done:
-		case <-time.After(10 * time.Second):
-			t.Fatalf("parent harness pid %d did not exit after death-pipe EOF", parentProc.pid)
-		}
-		waitForListenerReleased(t, addr, 5*time.Second, "parent death-pipe EOF")
-		if err := childHandle.waitExit(5 * time.Second); err != nil {
-			t.Fatalf("mock server child pid %d did not exit after death-pipe EOF: %v", childPID, err)
+// startMockWithDeathPipe starts the mock server as a direct managed child of
+// the test binary WITH a parent-death pipe, so even where Pdeathsig does not
+// exist (Darwin) killing the test binary closes the pipe and the mock exits
+// and frees its port immediately.
+func startMockWithDeathPipe(t *testing.T, addr, readyFile string, ignoreSIGTERM bool, opts managedProcessOptions) *managedProcess {
+	t.Helper()
+	proc, pipeW, err := spawnHelper("mock-server-listen", true, opts, mockEnv(addr, readyFile, ignoreSIGTERM)...)
+	if err != nil {
+		t.Fatalf("start mock server: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = pipeW.Close()
+		if !proc.exited() {
+			_, _ = proc.terminate(signalShutdownGrace)
 		}
 	})
-
-	t.Run("OuterSIGKILL_CleansUpParentAndMock", func(t *testing.T) {
-		port := pickFreePort(t, "127.0.0.1")
-		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-		tmp := t.TempDir()
-		parentReadyFile := filepath.Join(tmp, "parent-ready.txt")
-		childReadyFile := filepath.Join(tmp, "child-ready.txt")
-
-		outerProc, outerPipeW, err := startHelperWithDeathPipe(
-			"outer-harness-interrupt",
-			"RK_MOCK_BIND_ADDR="+addr,
-			"RK_PARENT_READY_FILE="+parentReadyFile,
-			"RK_MOCK_READY_FILE="+childReadyFile,
-			"RK_MOCK_IGNORE_SIGTERM=1",
-		)
-		if err != nil {
-			t.Fatalf("start outer harness helper: %v", err)
-		}
-
-		var parentHandle, childHandle *processHandle
-		t.Cleanup(func() {
-			_ = outerPipeW.Close()
-			if !outerProc.exited() {
-				_, _ = outerProc.terminate(signalShutdownGrace)
-			}
-			if parentHandle != nil {
-				parentHandle.killIfArmed()
-				parentHandle.close()
-			}
-			if childHandle != nil {
-				childHandle.killIfArmed()
-				childHandle.close()
-			}
-		})
-
-		parentPID := waitForReadyPID(t, parentReadyFile, 1, 10*time.Second, "intermediate parent helper")
-		parentHandle, err = openProcessHandle(parentPID)
-		if err != nil {
-			t.Fatalf("open process handle for intermediate parent pid %d: %v", parentPID, err)
-		}
-
-		childPID := waitForReadyPID(t, childReadyFile, 2, 10*time.Second, "mock child listener")
-		childHandle, err = openProcessHandle(childPID)
-		if err != nil {
-			t.Fatalf("open process handle for mock child pid %d: %v", childPID, err)
-		}
-
-		assertListening(t, addr, "mock server before outer SIGKILL")
-		if parentHandle.hasExited() {
-			t.Fatalf("intermediate parent pid %d already exited before outer SIGKILL", parentPID)
-		}
-		if childHandle.hasExited() {
-			t.Fatalf("mock child pid %d already exited before outer SIGKILL", childPID)
-		}
-
-		// Hard-kill the outer helper (simulating SIGKILL of the outer `go test` binary).
-		if err := outerProc.signal(syscall.SIGKILL); err != nil {
-			t.Fatalf("send SIGKILL to outer helper pid %d: %v", outerProc.pid, err)
-		}
-		select {
-		case <-outerProc.done:
-		case <-time.After(10 * time.Second):
-			t.Fatalf("outer helper pid %d did not exit after SIGKILL", outerProc.pid)
-		}
-
-		// Both the intermediate parent helper AND the SIGTERM-ignoring mock server
-		// must exit and free the listening socket.
-		waitForListenerReleased(t, addr, 10*time.Second, fmt.Sprintf("outer SIGKILL (parent pid %d, child pid %d)", parentPID, childPID))
-		if err := parentHandle.waitExit(10 * time.Second); err != nil {
-			t.Fatalf("intermediate parent pid %d did not exit after outer SIGKILL: %v", parentPID, err)
-		}
-		if err := childHandle.waitExit(10 * time.Second); err != nil {
-			t.Fatalf("mock server child pid %d did not exit after outer SIGKILL: %v", childPID, err)
-		}
-		if !parentHandle.isDisarmed() || !childHandle.isDisarmed() {
-			t.Fatalf("expected both handles to be disarmed after confirmed exit")
-		}
-	})
+	return proc
 }
 
 func TestManagedProcessTerminateEscalatesAfterSIGTERM(t *testing.T) {
@@ -851,21 +1101,7 @@ func TestManagedProcessTerminateEscalatesAfterSIGTERM(t *testing.T) {
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		readyFile := filepath.Join(t.TempDir(), "ready.txt")
 
-		cmd := exec.Command(os.Args[0], "--bind-addr", addr)
-		cmd.Env = append(os.Environ(),
-			"RK_HARNESS_TEST_HELPER=mock-server-listen",
-			"RK_MOCK_READY_FILE="+readyFile,
-			"RK_MOCK_IGNORE_SIGTERM=0",
-		)
-		proc, err := startManagedProcess(cmd)
-		if err != nil {
-			t.Fatalf("startManagedProcess: %v", err)
-		}
-		t.Cleanup(func() {
-			if !proc.exited() {
-				_, _ = proc.terminate(signalShutdownGrace)
-			}
-		})
+		proc := startMockWithDeathPipe(t, addr, readyFile, false, managedProcessOptions{})
 
 		_ = waitForReadyPID(t, readyFile, 2, 10*time.Second, "cooperative mock")
 		assertListening(t, addr, "cooperative mock")
@@ -885,21 +1121,7 @@ func TestManagedProcessTerminateEscalatesAfterSIGTERM(t *testing.T) {
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		readyFile := filepath.Join(t.TempDir(), "ready.txt")
 
-		cmd := exec.Command(os.Args[0], "--bind-addr", addr)
-		cmd.Env = append(os.Environ(),
-			"RK_HARNESS_TEST_HELPER=mock-server-listen",
-			"RK_MOCK_READY_FILE="+readyFile,
-			"RK_MOCK_IGNORE_SIGTERM=1",
-		)
-		proc, err := startManagedProcess(cmd)
-		if err != nil {
-			t.Fatalf("startManagedProcess: %v", err)
-		}
-		t.Cleanup(func() {
-			if !proc.exited() {
-				_, _ = proc.terminate(signalShutdownGrace)
-			}
-		})
+		proc := startMockWithDeathPipe(t, addr, readyFile, true, managedProcessOptions{})
 
 		_ = waitForReadyPID(t, readyFile, 2, 10*time.Second, "stubborn mock")
 		assertListening(t, addr, "stubborn mock")
@@ -913,6 +1135,76 @@ func TestManagedProcessTerminateEscalatesAfterSIGTERM(t *testing.T) {
 		}
 		waitForListenerReleased(t, addr, 5*time.Second, "stubborn SIGKILL escalation")
 	})
+}
+
+// TestManagedProcessPidfdPollErrorKeepsSignalingArmed injects a pidfd poll
+// failure into the pre-reap exit watch: signaling must stay armed (no
+// disarm, no "reaping"), terminate() must still SIGTERM then SIGKILL the
+// stubborn child, and teardown must finish (exit confirmed via waitid
+// WNOWAIT before reaping) instead of hanging in an unbounded cmd.Wait.
+func TestManagedProcessPidfdPollErrorKeepsSignalingArmed(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("pidfd exit polling is Linux-specific")
+	}
+	port := pickFreePort(t, "127.0.0.1")
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	readyFile := filepath.Join(t.TempDir(), "ready.txt")
+
+	proc := startMockWithDeathPipe(t, addr, readyFile, true, managedProcessOptions{pollErr: syscall.EIO})
+	if proc.handle == nil || !proc.handle.supportsExitPoll() {
+		t.Skip("kernel does not support pidfd_open")
+	}
+	_ = waitForReadyPID(t, readyFile, 2, 10*time.Second, "stubborn mock")
+	assertListening(t, addr, "stubborn mock")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, pollErr, _ := proc.exitWatch(); pollErr != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("injected pidfd poll error was never observed by the exit watch")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	via, pollErr, reaping := proc.exitWatch()
+	if !errors.Is(pollErr, syscall.EIO) {
+		t.Fatalf("exit watch recorded %v, want injected EIO", pollErr)
+	}
+	if via != "" || reaping {
+		t.Fatalf("poll error must not be treated as exit (via=%q reaping=%v)", via, reaping)
+	}
+	if proc.handle.isDisarmed() {
+		t.Fatalf("poll error disarmed the process handle")
+	}
+	if exited, err := proc.handle.waitUntilExited(); exited || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("waitUntilExited() = (%v, %v), want (false, EIO)", exited, err)
+	}
+	if err := proc.signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("signaling must stay armed after a poll error: %v", err)
+	}
+
+	type result struct {
+		err    error
+		killed bool
+	}
+	done := make(chan result, 1)
+	go func() {
+		err, killed := proc.terminate(150 * time.Millisecond)
+		done <- result{err, killed}
+	}()
+	select {
+	case r := <-done:
+		if !r.killed {
+			t.Fatalf("expected SIGKILL escalation for SIGTERM-ignoring child, got err=%v", r.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatalf("teardown hung after pidfd poll error (signaling disarmed?)")
+	}
+	if via, _, _ := proc.exitWatch(); via != "waitid" {
+		t.Fatalf("exit must be confirmed via waitid WNOWAIT before reaping, got %q", via)
+	}
+	waitForListenerReleased(t, addr, 5*time.Second, "terminate after pidfd poll error")
 }
 
 func TestProcessHandleZombieExitAndDisarmedCleanup(t *testing.T) {
@@ -963,12 +1255,12 @@ func TestProcessHandleZombieExitAndDisarmedCleanup(t *testing.T) {
 		t.Fatalf("expected unreaped zombie pid %d to still answer kill(0)==nil, got: %v", pid, err)
 	}
 
-	// Confirmed exit must disarm cleanup so killIfArmed issues zero signals.
+	// Confirmed exit must disarm cleanup so signal() becomes a no-op.
 	if !h.isDisarmed() {
 		t.Fatalf("expected processHandle to be disarmed after waitExit")
 	}
-	if h.killIfArmed() {
-		t.Fatalf("disarmed processHandle unexpectedly issued a signal in killIfArmed")
+	if err := h.signal(syscall.SIGKILL); err != nil || !h.isDisarmed() {
+		t.Fatalf("disarmed processHandle must not signal (err=%v)", err)
 	}
 
 	// Now reap the zombie and verify pidfd_send_signal returns ESRCH (and

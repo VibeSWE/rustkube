@@ -19,6 +19,10 @@ type processHandle struct {
 	closed   bool
 }
 
+// errNoExitPoll reports that this platform has no pidfd-style exit poll or
+// non-reaping wait, so exit can only be confirmed by cmd.Wait itself.
+var errNoExitPoll = errors.New("pidfd exit observation unsupported on this platform")
+
 func openProcessHandle(pid int) (*processHandle, error) {
 	if pid <= 0 {
 		return nil, fmt.Errorf("invalid pid %d", pid)
@@ -32,6 +36,8 @@ func openProcessHandle(pid int) (*processHandle, error) {
 func (h *processHandle) supportsExitPoll() bool {
 	return false
 }
+
+func (h *processHandle) injectPollErr(error) {}
 
 func (h *processHandle) disarm() {
 	h.mu.Lock()
@@ -58,17 +64,6 @@ func (h *processHandle) signal(sig syscall.Signal) error {
 	return err
 }
 
-func (h *processHandle) killIfArmed() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.disarmed || h.closed {
-		return false
-	}
-	_ = syscall.Kill(h.pid, syscall.SIGKILL)
-	h.disarmed = true
-	return true
-}
-
 func (h *processHandle) close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -84,7 +79,9 @@ func (h *processHandle) hasExited() bool {
 	return false
 }
 
-func (h *processHandle) waitUntilExited() {}
+func (h *processHandle) waitUntilExited() (bool, error) { return false, errNoExitPoll }
+
+func waitChildExitNoReap(int) error { return errNoExitPoll }
 
 func (h *processHandle) waitExit(timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
