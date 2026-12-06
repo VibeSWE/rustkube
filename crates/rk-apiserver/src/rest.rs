@@ -387,11 +387,11 @@ pub(crate) fn patch_decode_invalid(submitted_patch: &[u8], detail: impl Into<Str
 /// patched document for JSON and merge patches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MissingApiVersionPolicy {
-    /// Typed resource endpoints: missing/empty/null `apiVersion` returns
-    /// `422 Invalid` under `fieldValidation=Strict` and `400 BadRequest` under
-    /// `Warn` / `Ignore`.
+    /// Built-in typed resource endpoints (including built-in `/scale`):
+    /// missing/empty/null `apiVersion` returns `422 Invalid` under
+    /// `fieldValidation=Strict` and `400 BadRequest` under `Warn` / `Ignore`.
     Reject,
-    /// `/scale` endpoints (built-in and CRD): missing/empty/null `apiVersion`
+    /// Custom-resource `/scale` endpoints: missing/empty/null `apiVersion`
     /// is accepted and stamped with canonical `autoscaling/v1`.
     StampCanonical,
 }
@@ -420,7 +420,7 @@ fn map_wire_patch_err(submitted_patch: &[u8], err: &rk_wire::WireError) -> ApiEr
 /// merge patch, validates `apiVersion` / `kind` for JSON and merge patches
 /// (upstream `jsonPatcher.applyPatchToCurrentObject` in `patch.go:349`:
 /// missing/empty/null `apiVersion` -> `422 Invalid` under `Strict` or
-/// `400 BadRequest` under `Warn`/`Ignore`, or stamped on `/scale`;
+/// `400 BadRequest` under `Warn`/`Ignore`, or stamped on CR `/scale`;
 /// missing/empty/null `kind` -> `200 OK`; non-empty mismatch -> `422 Invalid`
 /// without echoing merged field values), ignores top-level `TypeMeta`
 /// mismatches on strategic merge patches (upstream
@@ -1598,7 +1598,7 @@ where
                 &mut warnings,
                 |s: &mut rk_api_autoscaling::Scale| &mut s.type_meta,
                 ("autoscaling/v1", "Scale"),
-                MissingApiVersionPolicy::StampCanonical,
+                MissingApiVersionPolicy::Reject,
             )?;
             let patched_rv = scale.metadata.resource_version.as_str();
             if !patched_rv.is_empty() {

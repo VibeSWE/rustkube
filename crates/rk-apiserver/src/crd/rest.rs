@@ -1810,23 +1810,35 @@ where
             let (entry, cur) = self.cr_fetch(r, ns, c.name()).await?;
             let cur_json = json(&cur, false)?;
             let (patched, mut warnings) = patch::apply_untyped(kind, &cur_json, c.req.body, fv)?;
-            let (mut obj, w2) = decode_body(&r.ver, &patched, fv).map_err(|e| {
+            let (submitted_av, submitted_kind) = inspect_cr_patch_type_meta(&patched, c.req.body)?;
+            let decode_ver = if c.info.subresource == "status" {
+                resolve_status_patch_version(&r.crd, &r.ver, &submitted_av)
+            } else {
+                r.ver.as_ref()
+            };
+            let (mut obj, w2) = decode_body(decode_ver, &patched, fv).map_err(|e| {
                 map_cr_patch_decode_err(c.req.body, "failed to decode patched object", e)
             })?;
             warnings.extend(w2);
-            if c.info.subresource == "status" {
-                stamp_cr_gvk(&mut obj, &r.crd, &r.ver);
-            } else {
-                check_cr_patch_gvk(&obj, &r.crd, &r.ver, c.req.body)?;
-            }
-            let mut meta = meta_of(&obj, fv, &mut warnings).map_err(|e| {
+            let meta = meta_of(&obj, fv, &mut warnings).map_err(|e| {
                 map_cr_patch_decode_err(c.req.body, "failed to decode patched object metadata", e)
             })?;
+            if c.info.subresource == "status" {
+                if !core::ptr::eq(decode_ver, r.ver.as_ref()) {
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("kind".to_owned(), Value::from(r.crd.names.kind.clone()));
+                    }
+                    obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver)).await?;
+                } else {
+                    stamp_cr_gvk(&mut obj, &r.crd, &r.ver);
+                }
+            } else {
+                check_cr_patch_gvk(&submitted_av, &submitted_kind, &r.crd, &r.ver, c.req.body)?;
+            }
             let read_rv = rv_string(entry.mod_rev);
-            if pinned && meta.resource_version != read_rv {
+            if !meta.resource_version.is_empty() && meta.resource_version != read_rv {
                 return Err(ApiError::conflict_modified(r.gr(), c.name()));
             }
-            meta.resource_version = read_rv;
             match self
                 .cr_update(r, ns, c.name(), obj, meta, c.info.subresource, w)
                 .await
@@ -2361,6 +2373,103 @@ fn foreign_prefix(prefix: &str, crd: &str) -> ApiError {
     ))
 }
 
+/// Validates that `av` is a non-empty `<version>` or `<group>/<version>`
+/// (matching upstream `schema.ParseGroupVersion` non-empty version rules).
+fn is_valid_cr_api_version(av: &str) -> bool {
+    match av.split_once('/') {
+        None => !av.is_empty(),
+        Some((group, ver)) => !group.is_empty() && !ver.is_empty() && !ver.contains('/'),
+    }
+}
+
+/// Validates the patched custom-resource document's root object shape and
+/// `TypeMeta` (`kind` and `apiVersion` types and non-emptiness) before
+/// schema pruning/defaulting, returning `(apiVersion, kind)` without ever
+/// echoing merged-document values into `422` diagnostics.
+fn inspect_cr_patch_type_meta(
+    patched: &[u8],
+    submitted_patch: &[u8],
+) -> ApiResult<(String, String)> {
+    let raw: Value = serde_json::from_slice(patched).map_err(|_decode_err| {
+        crate::rest::patch_decode_invalid(submitted_patch, "failed to decode patched object")
+    })?;
+    let Some(map) = raw.as_object() else {
+        return Err(crate::rest::patch_decode_invalid(
+            submitted_patch,
+            "the patched object must be a JSON object",
+        ));
+    };
+    let kind = match map.get("kind") {
+        None | Some(Value::Null) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'Kind' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) if s.is_empty() => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'Kind' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "failed to decode patched object: field 'kind' must be a string",
+            ));
+        }
+    };
+    let api_version = match map.get("apiVersion") {
+        None | Some(Value::Null) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'apiVersion' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) if s.is_empty() => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "Object 'apiVersion' is missing in patched object",
+            ));
+        }
+        Some(Value::String(s)) => {
+            if !is_valid_cr_api_version(s) {
+                return Err(crate::rest::patch_decode_invalid(
+                    submitted_patch,
+                    "failed to decode patched object: invalid 'apiVersion'",
+                ));
+            }
+            s.clone()
+        }
+        Some(_) => {
+            return Err(crate::rest::patch_decode_invalid(
+                submitted_patch,
+                "failed to decode patched object: field 'apiVersion' must be a string",
+            ));
+        }
+    };
+    Ok((api_version, kind))
+}
+
+/// Resolves the served CRD version schema matching `submitted_av` for
+/// `/status` PATCH decoding/defaulting, falling back to `endpoint_ver` when
+/// `submitted_av` does not match a served version of `crd`.
+fn resolve_status_patch_version<'a>(
+    crd: &'a CompiledCrd,
+    endpoint_ver: &'a CompiledVersion,
+    submitted_av: &str,
+) -> &'a CompiledVersion {
+    if let Some((group, ver_name)) = submitted_av.split_once('/') {
+        if group == crd.group {
+            if let Some(served) = crd.served_version(ver_name) {
+                return served;
+            }
+        }
+    }
+    endpoint_ver
+}
+
 /// Stamps the endpoint's canonical `apiVersion` / `kind` onto a patched CR
 /// object (used for `/status` PATCH, where upstream preserves the stored
 /// object's TypeMeta and updates only status).
@@ -2377,25 +2486,12 @@ fn stamp_cr_gvk(obj: &mut Value, crd: &CompiledCrd, ver: &CompiledVersion) {
 /// Validates `apiVersion` / `kind` of a patched main custom resource without
 /// ever echoing merged-document field values into the `422` response.
 fn check_cr_patch_gvk(
-    obj: &Value,
+    av: &str,
+    kind: &str,
     crd: &CompiledCrd,
     ver: &CompiledVersion,
     submitted_patch: &[u8],
 ) -> ApiResult<()> {
-    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
-    let av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
-    if kind.is_empty() {
-        return Err(crate::rest::patch_decode_invalid(
-            submitted_patch,
-            "Object 'Kind' is missing in patched object",
-        ));
-    }
-    if av.is_empty() {
-        return Err(crate::rest::patch_decode_invalid(
-            submitted_patch,
-            "Object 'apiVersion' is missing in patched object",
-        ));
-    }
     let want_av = crd.api_version(&ver.name);
     if av != want_av {
         return Err(crate::rest::patch_decode_invalid(

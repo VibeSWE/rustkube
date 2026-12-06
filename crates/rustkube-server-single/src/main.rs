@@ -298,10 +298,18 @@ fn main() -> ExitCode {
         }
         Command::RunSingleNode(cfg) => {
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+            // Debug builds (`opt-level = 0`) do not coalesce async poll stack slots, so
+            // nested controller -> loopback -> API server frames exceed 512 KiB; keep
+            // the tight 512 KiB worker stack in release builds.
+            let worker_stack_size = if cfg!(debug_assertions) {
+                4 * 1024 * 1024
+            } else {
+                512 * 1024
+            };
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(workers)
                 .max_blocking_threads(16)
-                .thread_stack_size(512 * 1024)
+                .thread_stack_size(worker_stack_size)
                 .enable_all()
                 .build()
             {

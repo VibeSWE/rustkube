@@ -933,7 +933,8 @@ fn patch_cleared_api_version_strict_returns_422_and_default_returns_400() {
     assert_eq!(cur["data"]["secret_key"], "cm-strict-sentinel", "{cur}");
     assert!(cur["data"].get("k").is_none(), "{cur}");
 
-    // Built-in Deployment /scale JSON patch root replace with omitted apiVersion succeeds (200 OK).
+    // Built-in Deployment /scale JSON patch root replace with omitted apiVersion is
+    // rejected: 400 BadRequest under Ignore/Warn and 422 Invalid under Strict.
     let deps = "/apis/apps/v1/namespaces/ns/deployments";
     let (c, dep) = req(
         &a,
@@ -954,21 +955,48 @@ fn patch_cleared_api_version_strict_returns_422_and_default_returns_400() {
         }),
     );
     assert_eq!(c, 201, "{dep}");
-    let (c, scaled) = json_of(call_raw(
-        &a,
-        Method::Patch,
-        &format!("{deps}/dep-scale-av/scale"),
-        br#"[{"op":"replace","path":"","value":{"kind":"Scale","metadata":{"name":"dep-scale-av"},"spec":{"replicas":4}}}]"#,
-        "application/json-patch+json",
-        "application/json",
-    ));
-    assert_eq!(
-        c, 200,
-        "Deployment /scale missing apiVersion expected 200 OK: {scaled}"
-    );
-    assert_eq!(scaled["apiVersion"], "autoscaling/v1", "{scaled}");
-    assert_eq!(scaled["kind"], "Scale", "{scaled}");
-    assert_eq!(scaled["spec"]["replicas"], 4, "{scaled}");
+    let scale_path = format!("{deps}/dep-scale-av/scale");
+    let scale_omit_av = br#"[{"op":"replace","path":"","value":{"kind":"Scale","metadata":{"name":"dep-scale-av"},"spec":{"replicas":4}}}]"#;
+    for (label, target, want_code, want_reason) in [
+        (
+            "Ignore",
+            format!("{scale_path}?fieldValidation=Ignore"),
+            400,
+            "BadRequest",
+        ),
+        (
+            "Warn",
+            format!("{scale_path}?fieldValidation=Warn"),
+            400,
+            "BadRequest",
+        ),
+        (
+            "Strict",
+            format!("{scale_path}?fieldValidation=Strict"),
+            422,
+            "Invalid",
+        ),
+    ] {
+        let (c, err) = json_of(call_raw(
+            &a,
+            Method::Patch,
+            &target,
+            scale_omit_av,
+            "application/json-patch+json",
+            "application/json",
+        ));
+        assert_eq!(
+            c, want_code,
+            "Deployment /scale missing apiVersion ({label}) expected {want_code}: {err}"
+        );
+        assert_eq!(
+            err["reason"], want_reason,
+            "Deployment /scale missing apiVersion ({label}): {err}"
+        );
+    }
+    let (c, cur_scale) = req(&a, Method::Get, &scale_path, Value::Null);
+    assert_eq!(c, 200, "{cur_scale}");
+    assert_eq!(cur_scale["spec"]["replicas"], 2, "{cur_scale}");
 }
 
 #[test]

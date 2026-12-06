@@ -974,25 +974,34 @@ fn crd_scale_patch_missing_api_version_succeeds_and_stamps_canonical() {
     let scale = format!("{WIDGETS}/w-scale-av/scale");
     let jp = "application/json-patch+json";
 
-    let (code, out) = json_of(call_raw(
-        &api,
-        Method::Patch,
-        &scale,
-        br#"[{"op":"replace","path":"","value":{"kind":"Scale","metadata":{"name":"w-scale-av"},"spec":{"replicas":4}}}]"#,
-        jp,
-        JSON,
-    ));
-    assert_eq!(
-        code, 200,
-        "CR /scale JSON patch root replace omitting apiVersion expected 200 OK: {out}"
-    );
-    assert_eq!(out["apiVersion"], "autoscaling/v1", "{out}");
-    assert_eq!(out["kind"], "Scale", "{out}");
-    assert_eq!(out["spec"]["replicas"], 4, "{out}");
+    for (label, target, replicas) in [
+        ("Ignore", format!("{scale}?fieldValidation=Ignore"), 3),
+        ("Warn", format!("{scale}?fieldValidation=Warn"), 4),
+        ("Strict", format!("{scale}?fieldValidation=Strict"), 5),
+    ] {
+        let body = format!(
+            r#"[{{"op":"replace","path":"","value":{{"kind":"Scale","metadata":{{"name":"w-scale-av"}},"spec":{{"replicas":{replicas}}}}}}}]"#
+        );
+        let (code, out) = json_of(call_raw(
+            &api,
+            Method::Patch,
+            &target,
+            body.as_bytes(),
+            jp,
+            JSON,
+        ));
+        assert_eq!(
+            code, 200,
+            "CR /scale JSON patch root replace omitting apiVersion ({label}) expected 200 OK: {out}"
+        );
+        assert_eq!(out["apiVersion"], "autoscaling/v1", "{label}: {out}");
+        assert_eq!(out["kind"], "Scale", "{label}: {out}");
+        assert_eq!(out["spec"]["replicas"], replicas, "{label}: {out}");
+    }
 
     let (code, cur_scale) = get_json(&api, &scale, JSON);
     assert_eq!(code, 200);
-    assert_eq!(cur_scale["spec"]["replicas"], 4, "{cur_scale}");
+    assert_eq!(cur_scale["spec"]["replicas"], 5, "{cur_scale}");
 }
 
 #[test]
@@ -1044,28 +1053,102 @@ fn crd_main_and_status_patch_type_meta_and_array_root_semantics() {
         );
     }
 
-    // CR /status rejects array root with 422 Invalid (no leak).
-    let (code, err) = json_of(call_raw(
-        &api,
-        Method::Patch,
-        &w_status,
-        br#"[{"op":"replace","path":"","value":[]}]"#,
-        jp,
-        JSON,
-    ));
-    assert_eq!(code, 422, "CR /status array-root expected 422: {err}");
-    assert_eq!(err["reason"], "Invalid", "{err}");
-    assert!(
-        !err.to_string().contains("sentinel-cr-secret-color"),
-        "CR /status array-root leaked stored CR field: {err}"
-    );
+    // CR /status rejects array root and malformed TypeMeta (removed/empty/non-string kind or apiVersion) with 422 Invalid (no leak).
+    let status_bad_cases: &[(&str, &str, &[u8])] = &[
+        (
+            "array-root",
+            jp,
+            br#"[{"op":"replace","path":"","value":[]}]"#,
+        ),
+        (
+            "mp-remove-kind",
+            mp,
+            br#"{"kind":null,"status":{"phase":"ShouldReject"}}"#,
+        ),
+        (
+            "mp-empty-kind",
+            mp,
+            br#"{"kind":"","status":{"phase":"ShouldReject"}}"#,
+        ),
+        (
+            "mp-nonstring-kind",
+            mp,
+            br#"{"kind":17,"status":{"phase":"ShouldReject"}}"#,
+        ),
+        (
+            "mp-remove-apiVersion",
+            mp,
+            br#"{"apiVersion":null,"status":{"phase":"ShouldReject"}}"#,
+        ),
+        (
+            "mp-nonstring-apiVersion",
+            mp,
+            br#"{"apiVersion":17,"status":{"phase":"ShouldReject"}}"#,
+        ),
+    ];
+    for (label, ct, body) in status_bad_cases {
+        let (code, err) = json_of(call_raw(&api, Method::Patch, &w_status, body, ct, JSON));
+        assert_eq!(
+            code, 422,
+            "CR /status {label} expected 422 Invalid, got {code}: {err}"
+        );
+        assert_eq!(err["reason"], "Invalid", "CR /status {label}: {err}");
+        assert!(
+            !err.to_string().contains("sentinel-cr-secret-color"),
+            "CR /status {label} leaked stored CR field: {err}"
+        );
+    }
+
+    // CR /status root replacement omitting metadata.resourceVersion returns 422 Invalid
+    // with cause field metadata.resourceVersion (and removing RV via merge/JSON patch does too).
+    let status_missing_rv_cases: &[(&str, &str, &[u8])] = &[
+        (
+            "jp-root-omit-rv",
+            jp,
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"example.com/v1beta1","kind":"Widget","metadata":{"name":"w-patch"},"status":{"replicas":7,"phase":"Ready"}}}]"#,
+        ),
+        (
+            "mp-clear-rv",
+            mp,
+            br#"{"metadata":{"resourceVersion":null},"status":{"phase":"ShouldReject"}}"#,
+        ),
+        (
+            "jp-remove-rv",
+            jp,
+            br#"[{"op":"remove","path":"/metadata/resourceVersion"},{"op":"add","path":"/status","value":{"phase":"ShouldReject"}}]"#,
+        ),
+    ];
+    for (label, ct, body) in status_missing_rv_cases {
+        let (code, err) = json_of(call_raw(&api, Method::Patch, &w_status, body, ct, JSON));
+        assert_eq!(
+            code, 422,
+            "CR /status {label} expected 422 Invalid, got {code}: {err}"
+        );
+        assert_eq!(err["reason"], "Invalid", "CR /status {label}: {err}");
+        let causes = err["details"]["causes"]
+            .as_array()
+            .unwrap_or_else(|| panic!("CR /status {label} 422 must include details.causes: {err}"));
+        assert!(
+            causes
+                .iter()
+                .any(|c| c["field"] == "metadata.resourceVersion"),
+            "CR /status {label} expected cause field metadata.resourceVersion: {err}"
+        );
+    }
 
     // CR /status accepts mismatched non-empty kind (200 OK), preserving stored TypeMeta and spec.
+    let cur_rv = get_json(&api, &w, JSON).1["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bad_kind_root = format!(
+        r#"[{{"op":"replace","path":"","value":{{"apiVersion":"example.com/v1","kind":"NoSuchKind","metadata":{{"name":"w-patch","resourceVersion":"{cur_rv}"}},"status":{{"phase":"FromBadKindRoot"}}}}}}]"#
+    );
     let status_bad_kind_cases: &[(&str, &str, &[u8], &str)] = &[
         (
             "jp-bad-kind-root",
             jp,
-            br#"[{"op":"replace","path":"","value":{"apiVersion":"example.com/v1","kind":"NoSuchKind","metadata":{"name":"w-patch"},"status":{"phase":"FromBadKindRoot"}}}]"#,
+            bad_kind_root.as_bytes(),
             "FromBadKindRoot",
         ),
         (
@@ -1096,12 +1179,36 @@ fn crd_main_and_status_patch_type_meta_and_array_root_semantics() {
         );
     }
 
-    // CR /status accepts alternate served version (v1beta1 on v1 endpoint) and updates status.replicas: 7.
+    // CR /status root replacement with stale resourceVersion returns 409 Conflict.
+    let stale_body = format!(
+        r#"[{{"op":"replace","path":"","value":{{"apiVersion":"example.com/v1beta1","kind":"Widget","metadata":{{"name":"w-patch","resourceVersion":"{cur_rv}"}},"status":{{"replicas":7,"phase":"Ready"}}}}}}]"#
+    );
+    let (code, conflict) = json_of(call_raw(
+        &api,
+        Method::Patch,
+        &w_status,
+        stale_body.as_bytes(),
+        jp,
+        JSON,
+    ));
+    assert_eq!(
+        code, 409,
+        "CR /status stale RV root replace expected 409 Conflict: {conflict}"
+    );
+
+    // CR /status accepts alternate served version (v1beta1 on v1 endpoint) when supplying current RV and updates status.replicas: 7.
+    let fresh_rv = get_json(&api, &w, JSON).1["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let alt_ver_body = format!(
+        r#"[{{"op":"replace","path":"","value":{{"apiVersion":"example.com/v1beta1","kind":"Widget","metadata":{{"name":"w-patch","resourceVersion":"{fresh_rv}"}},"status":{{"replicas":7,"phase":"Ready"}}}}}}]"#
+    );
     let (code, out) = json_of(call_raw(
         &api,
         Method::Patch,
         &w_status,
-        br#"[{"op":"replace","path":"","value":{"apiVersion":"example.com/v1beta1","kind":"Widget","metadata":{"name":"w-patch"},"status":{"replicas":7,"phase":"Ready"}}}]"#,
+        alt_ver_body.as_bytes(),
         jp,
         JSON,
     ));
@@ -1119,6 +1226,59 @@ fn crd_main_and_status_patch_type_meta_and_array_root_semantics() {
     assert_eq!(code, 200);
     assert_eq!(cur["spec"]["color"], "sentinel-cr-secret-color", "{cur}");
     assert_eq!(cur["status"]["replicas"], 7, "{cur}");
+}
+
+#[test]
+fn crd_status_cross_version_patch_applies_submitted_version_default() {
+    let api = api();
+    let mut c = crd();
+    // Give v1 and v1beta1 distinct defaults for status.phase ("stable" vs "beta").
+    for ver in c["spec"]["versions"].as_array_mut().unwrap() {
+        let default_phase = if ver["name"] == "v1beta1" {
+            "beta"
+        } else {
+            "stable"
+        };
+        ver["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"]["phase"] = json!({
+            "type": "string",
+            "default": default_phase
+        });
+    }
+    assert_eq!(post(&api, CRDS, &c).0, 201);
+    assert_eq!(post(&api, WIDGETS, &widget("w-xver-def", 2)).0, 201);
+    let w = format!("{WIDGETS}/w-xver-def");
+    let w_status = format!("{w}/status");
+    let cur_rv = get_json(&api, &w, JSON).1["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Submit a v1beta1 root replacement with status: {} and current RV to the v1 /status endpoint.
+    let body = format!(
+        r#"[{{"op":"replace","path":"","value":{{"apiVersion":"example.com/v1beta1","kind":"Widget","metadata":{{"name":"w-xver-def","resourceVersion":"{cur_rv}"}},"status":{{}}}}}}]"#
+    );
+    let (code, out) = json_of(call_raw(
+        &api,
+        Method::Patch,
+        &w_status,
+        body.as_bytes(),
+        "application/json-patch+json",
+        JSON,
+    ));
+    assert_eq!(
+        code, 200,
+        "cross-version CR /status patch expected 200 OK: {out}"
+    );
+    assert_eq!(out["apiVersion"], "example.com/v1", "{out}");
+    assert_eq!(out["kind"], "Widget", "{out}");
+    assert_eq!(
+        out["status"]["phase"], "beta",
+        "cross-version CR /status patch must apply v1beta1 default ('beta'), not v1 default ('stable'): {out}"
+    );
+
+    let (code, persisted) = get_json(&api, &w, JSON);
+    assert_eq!(code, 200, "{persisted}");
+    assert_eq!(persisted["status"]["phase"], "beta", "{persisted}");
 }
 
 #[test]

@@ -1107,6 +1107,7 @@ where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     R: Reconciler<K>,
 {
+    let mut fut = Box::pin(reconciler.reconcile(key, ctx));
     if let Some(term) = lease_term {
         tokio::select! {
             biased;
@@ -1116,7 +1117,7 @@ where
             () = term.wait_until_lost() => {
                 Err(ControllerError::lease_lost("lease term lost while reconciling"))
             }
-            out = reconciler.reconcile(key, ctx) => out,
+            out = &mut fut => out,
         }
     } else if !drain_mode {
         tokio::select! {
@@ -1124,10 +1125,10 @@ where
             () = shutdown.cancelled() => {
                 Err(ControllerError::cancelled("controller abort shutdown while reconciling"))
             }
-            out = reconciler.reconcile(key, ctx) => out,
+            out = &mut fut => out,
         }
     } else {
-        reconciler.reconcile(key, ctx).await
+        fut.await
     }
 }
 
