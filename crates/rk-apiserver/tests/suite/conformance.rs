@@ -1670,9 +1670,25 @@ fn unsafe_delete_of_corrupt_object_requires_extra_verb() {
     assert_eq!(c, 200, "{body}");
     let (c, _) = req_as(&a, &admin, Method::Get, &path, &Value::Null, JSON);
     assert_eq!(c, 404);
-    // On a decodable object the flag is a normal DELETE.
+    // On a decodable (healthy) object, upstream authorizes
+    // `unsafe-delete-ignore-read-errors` up front (403 for ordinary deleter)
+    // and returns 409 Conflict even for a fully authorized caller
+    // (`endpoints/handlers/delete.go:157`, `storage/etcd3/store.go:1234`).
     let (c, body) = req_as(&a, &admin, Method::Post, CMS, &cm("ok"), JSON);
     assert_eq!(c, 201, "{body}");
+    let (c, body) = req_as(
+        &a,
+        &bob,
+        Method::Delete,
+        &format!("{CMS}/ok"),
+        &unsafe_opts,
+        JSON,
+    );
+    assert_eq!(c, 403, "{body}");
+    assert!(
+        msg(&body).contains("unsafe-delete-ignore-read-errors"),
+        "{body}"
+    );
     let (c, body) = req_as(
         &a,
         &admin,
@@ -1681,7 +1697,24 @@ fn unsafe_delete_of_corrupt_object_requires_extra_verb() {
         &unsafe_opts,
         JSON,
     );
-    assert_eq!(c, 200, "{body}");
+    assert_eq!(c, 409, "{body}");
+    assert_eq!(body["reason"], "Conflict", "{body}");
+    assert_eq!(body["details"]["kind"], "configmaps", "{body}");
+    assert!(
+        msg(&body).contains(
+            "unsafe deletion is not allowed because the object is decodable from storage"
+        ),
+        "{body}"
+    );
+    let (c, _) = req_as(
+        &a,
+        &admin,
+        Method::Get,
+        &format!("{CMS}/ok"),
+        &Value::Null,
+        JSON,
+    );
+    assert_eq!(c, 200, "healthy object must survive unsafe-delete refusal");
 }
 
 // ---------------------------------------------------------------------------
@@ -3373,15 +3406,39 @@ fn p2d_pod_binding_uid_mismatch_keeps_storage_wording() {
     );
     assert_eq!(c, 409, "{o}");
     assert_eq!(o["reason"], "Conflict");
+    assert_eq!(o["details"]["kind"], "pods", "{o}");
+    assert_eq!(o["details"]["name"], "bind-p", "{o}");
     assert!(
         msg(&o).contains(&format!(
-            "Precondition failed: UID in precondition: stale-uid, UID in object meta: {actual_uid}"
+            "StorageError: invalid object, Code: 4, Key: /registry/pods/ns/bind-p, ResourceVersion: 0, AdditionalErrorMsg: Precondition failed: UID in precondition: stale-uid, UID in object meta: {actual_uid}"
         )),
         "{o}"
     );
     assert!(
         !msg(&o).contains("might have been deleted and then recreated"),
         "pod binding must not use DELETE-specific wording: {o}"
+    );
+
+    // Stale resourceVersion on binding also uses details.kind "pods" + StorageError context.
+    let actual_rv = rv(&created);
+    let (c, o) = req(
+        &a,
+        Method::Post,
+        &format!("{PODS}/bind-p/binding"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Binding",
+            "metadata": {"name": "bind-p", "resourceVersion": "999999"},
+            "target": {"kind": "Node", "name": "node-1"},
+        }),
+    );
+    assert_eq!(c, 409, "{o}");
+    assert_eq!(o["details"]["kind"], "pods", "{o}");
+    assert!(
+        msg(&o).contains(&format!(
+            "StorageError: invalid object, Code: 4, Key: /registry/pods/ns/bind-p, ResourceVersion: 0, AdditionalErrorMsg: Precondition failed: ResourceVersion in precondition: 999999, ResourceVersion in object meta: {actual_rv}"
+        )),
+        "{o}"
     );
 }
 
@@ -3518,4 +3575,603 @@ fn p2e_delete_collection_returns_original_list_snapshot() {
         "CRD collection delete must return original snapshot: {cr_item}"
     );
     assert_eq!(cr_item["metadata"]["resourceVersion"], orig_cr_rv);
+}
+
+// ---------------------------------------------------------------------------
+// A2-B1 R4 regression suite (Astra R2 blocking P0s + P2a / P2b / P2d)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r4_p0_unsafe_delete_healthy_object_authz_and_409_builtin_and_crd() {
+    use rk_store_api::{KvStore as _, TxnRequest};
+
+    let a = api().with_crds().with_authorizer(Rules(vec![
+        ("admin", "*", "*", "*"),
+        ("bob", "delete", "configmaps", "*"),
+        ("bob", "delete", "widgets", "*"),
+    ]));
+    let admin = Identity::new("admin");
+    let bob = Identity::new("bob");
+
+    // 1. Built-in healthy ConfigMap via query flag: 403 for ordinary deleter,
+    // 409 for admin (including dryRun=All), object stays intact.
+    assert_eq!(
+        req_as(&a, &admin, Method::Post, CMS, &cm("healthy-q"), JSON).0,
+        201
+    );
+    let q_path = format!("{CMS}/healthy-q?ignoreStoreReadErrorWithClusterBreakingPotential=true");
+    let (c, o) = json_of(call_as(&a, &bob, Method::Delete, &q_path, b"", JSON));
+    assert_eq!(c, 403, "{o}");
+    assert!(msg(&o).contains("unsafe-delete-ignore-read-errors"), "{o}");
+
+    for path in [
+        q_path.as_str(),
+        &format!(
+            "{CMS}/healthy-q?ignoreStoreReadErrorWithClusterBreakingPotential=true&dryRun=All"
+        ),
+    ] {
+        let (c, o) = json_of(call_as(&a, &admin, Method::Delete, path, b"", JSON));
+        assert_eq!(c, 409, "{path}: {o}");
+        assert_eq!(o["reason"], "Conflict", "{path}: {o}");
+        assert_eq!(o["details"]["kind"], "configmaps", "{path}: {o}");
+        assert!(
+            msg(&o).contains(
+                "StorageError: invalid object, Code: 4, Key: /registry/configmaps/ns/healthy-q, ResourceVersion: 0, AdditionalErrorMsg: unsafe deletion is not allowed because the object is decodable from storage"
+            ),
+            "{path}: {o}"
+        );
+    }
+    // Missing object still fails with 403 for ordinary deleter before storage lookup.
+    let (c, o) = json_of(call_as(
+        &a,
+        &bob,
+        Method::Delete,
+        &format!("{CMS}/does-not-exist?ignoreStoreReadErrorWithClusterBreakingPotential=true"),
+        b"",
+        JSON,
+    ));
+    assert_eq!(c, 403, "{o}");
+    assert_eq!(
+        req_as(
+            &a,
+            &admin,
+            Method::Get,
+            &format!("{CMS}/healthy-q"),
+            &Value::Null,
+            JSON
+        )
+        .0,
+        200
+    );
+
+    // 2. Custom resource healthy & corrupt paths.
+    assert_eq!(
+        req_as(
+            &a,
+            &admin,
+            Method::Post,
+            CRDS_PATH,
+            &widget_scale_crd(),
+            JSON
+        )
+        .0,
+        201
+    );
+    let w_obj = json!({
+        "apiVersion": "example.com/v1",
+        "kind": "Widget",
+        "metadata": {"name": "w-ok"},
+        "spec": {"replicas": 1},
+    });
+    assert_eq!(
+        req_as(&a, &admin, Method::Post, WIDGETS_PATH, &w_obj, JSON).0,
+        201
+    );
+    let w_q = format!("{WIDGETS_PATH}/w-ok?ignoreStoreReadErrorWithClusterBreakingPotential=true");
+    let (c, o) = json_of(call_as(&a, &bob, Method::Delete, &w_q, b"", JSON));
+    assert_eq!(c, 403, "CR ordinary deleter: {o}");
+    assert!(msg(&o).contains("unsafe-delete-ignore-read-errors"), "{o}");
+
+    let (c, o) = json_of(call_as(&a, &admin, Method::Delete, &w_q, b"", JSON));
+    assert_eq!(c, 409, "CR admin healthy: {o}");
+    assert_eq!(o["reason"], "Conflict", "{o}");
+    assert_eq!(o["details"]["group"], "example.com", "{o}");
+    assert_eq!(o["details"]["kind"], "widgets", "{o}");
+    assert!(
+        msg(&o).contains(
+            "unsafe deletion is not allowed because the object is decodable from storage"
+        ),
+        "{o}"
+    );
+    assert_eq!(
+        req_as(
+            &a,
+            &admin,
+            Method::Get,
+            &format!("{WIDGETS_PATH}/w-ok"),
+            &Value::Null,
+            JSON
+        )
+        .0,
+        200
+    );
+
+    // Corrupt CR bytes can be deleted by admin (not bob) with the flag.
+    block_on(a.store().txn(TxnRequest::put(
+        b"/registry/crds/example.com/widgets/ns/w-corrupt".as_slice(),
+        b"{not-valid-json".as_slice(),
+    )))
+    .unwrap();
+    let corrupt_q =
+        format!("{WIDGETS_PATH}/w-corrupt?ignoreStoreReadErrorWithClusterBreakingPotential=true");
+    assert_eq!(
+        json_of(call_as(&a, &bob, Method::Delete, &corrupt_q, b"", JSON)).0,
+        403
+    );
+    let (c, o) = json_of(call_as(&a, &admin, Method::Delete, &corrupt_q, b"", JSON));
+    assert_eq!(c, 200, "corrupt CR unsafe delete: {o}");
+    assert_eq!(
+        req_as(
+            &a,
+            &admin,
+            Method::Get,
+            &format!("{WIDGETS_PATH}/w-corrupt"),
+            &Value::Null,
+            JSON
+        )
+        .0,
+        404
+    );
+}
+
+#[test]
+fn r4_p0_delete_options_ignore_read_error_combinations_422() {
+    let a = api().with_crds();
+    assert_eq!(req(&a, Method::Post, CMS, cm("combo")).0, 201);
+    assert_eq!(req(&a, Method::Post, CRDS_PATH, widget_scale_crd()).0, 201);
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            WIDGETS_PATH,
+            json!({
+                "apiVersion": "example.com/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w-combo"},
+                "spec": {"replicas": 1},
+            })
+        )
+        .0,
+        201
+    );
+
+    let cases = [
+        (
+            "gracePeriodSeconds",
+            json!({"ignoreStoreReadErrorWithClusterBreakingPotential": true, "gracePeriodSeconds": 0}),
+            "cannot be set together with .gracePeriodSeconds",
+        ),
+        (
+            "preconditions",
+            json!({"ignoreStoreReadErrorWithClusterBreakingPotential": true, "preconditions": {"resourceVersion": "1"}}),
+            "cannot be set together with .preconditions",
+        ),
+        (
+            "propagationPolicy",
+            json!({"ignoreStoreReadErrorWithClusterBreakingPotential": true, "propagationPolicy": "Background"}),
+            "cannot be set together with .propagationPolicy",
+        ),
+        (
+            "orphanDependents",
+            json!({"ignoreStoreReadErrorWithClusterBreakingPotential": true, "orphanDependents": true}),
+            "cannot be set together with .orphanDependents",
+        ),
+    ];
+
+    // Single DELETE and collection DELETE (built-in + CRD) must all return 422
+    // with the exact ValidateIgnoreStoreReadError cause (not DELETECOLLECTION's
+    // standalone cause) before touching storage.
+    for (label, body, want) in cases {
+        for path in [
+            format!("{CMS}/combo"),
+            CMS.to_owned(),
+            format!("{WIDGETS_PATH}/w-combo"),
+            WIDGETS_PATH.to_owned(),
+        ] {
+            let (c, o) = req(&a, Method::Delete, &path, body.clone());
+            assert_eq!(c, 422, "{label} {path}: {o}");
+            assert_eq!(o["reason"], "Invalid", "{label} {path}: {o}");
+            assert_eq!(o["details"]["kind"], "DeleteOptions", "{label} {path}: {o}");
+            assert!(msg(&o).contains(want), "{label} {path}: {o}");
+            assert!(
+                !msg(&o).contains("is not allowed with DELETECOLLECTION"),
+                "collection must report combination cause first for {label} {path}: {o}"
+            );
+        }
+    }
+
+    // Query-param combination on single and collection DELETE.
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!(
+            "{CMS}/combo?ignoreStoreReadErrorWithClusterBreakingPotential=true&gracePeriodSeconds=0"
+        ),
+        Value::Null,
+    );
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o).contains("cannot be set together with .gracePeriodSeconds"),
+        "{o}"
+    );
+
+    // Objects must survive every rejected request.
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/combo"), Value::Null).0,
+        200
+    );
+    assert_eq!(
+        req(
+            &a,
+            Method::Get,
+            &format!("{WIDGETS_PATH}/w-combo"),
+            Value::Null
+        )
+        .0,
+        200
+    );
+}
+
+#[test]
+fn r4_p0_case_insensitive_gvk_in_delete_options_body() {
+    let a = api();
+    assert_eq!(req(&a, Method::Post, CMS, cm("ci-gvk")).0, 201);
+
+    for body in [
+        json!({"apiVersion": "v1", "Kind": "Pod"}),
+        json!({"APIVERSION": "v1", "KIND": "ConfigMap"}),
+        json!({"ApiVersion": "meta.k8s.io/v1", "Kind": "ListOptions"}),
+        json!({"APIVERSION": "apps/", "kind": "DeleteOptions"}),
+    ] {
+        for path in [format!("{CMS}/ci-gvk"), CMS.to_owned()] {
+            let (c, o) = req(&a, Method::Delete, &path, body.clone());
+            assert_eq!(c, 400, "{path} {body}: {o}");
+            assert_eq!(o["reason"], "BadRequest", "{path} {body}: {o}");
+        }
+    }
+    // ConfigMap must still exist.
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/ci-gvk"), Value::Null).0,
+        200
+    );
+    // Mixed-case valid DeleteOptions succeeds.
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}/ci-gvk"),
+        json!({"APIVERSION": "v1", "Kind": "DeleteOptions"}),
+    );
+    assert_eq!(c, 200, "{o}");
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/ci-gvk"), Value::Null).0,
+        404
+    );
+}
+
+#[test]
+fn r4_p0_delete_collection_list_options_validation() {
+    let a = api().with_crds();
+    assert_eq!(req(&a, Method::Post, CMS, cm("keep-me")).0, 201);
+    assert_eq!(req(&a, Method::Post, CRDS_PATH, widget_scale_crd()).0, 201);
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            WIDGETS_PATH,
+            json!({
+                "apiVersion": "example.com/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w-keep"},
+                "spec": {"replicas": 1},
+            })
+        )
+        .0,
+        201
+    );
+
+    let bad_queries = [
+        (
+            "sendInitialEvents=false&fieldSelector=metadata.name%3Dkeep-me",
+            "sendInitialEvents is forbidden for list",
+        ),
+        (
+            "sendInitialEvents=true",
+            "sendInitialEvents is forbidden for list",
+        ),
+        (
+            "resourceVersionMatch=Exact",
+            "resourceVersionMatch is forbidden unless resourceVersion is provided",
+        ),
+        (
+            "resourceVersion=0&resourceVersionMatch=Exact",
+            "resourceVersionMatch \"exact\" is forbidden for resourceVersion \"0\"",
+        ),
+        (
+            "watch=true&resourceVersion=1&resourceVersionMatch=Exact",
+            "resourceVersionMatch is forbidden for watch unless sendInitialEvents is provided",
+        ),
+    ];
+
+    for (q, want) in bad_queries {
+        for base in [CMS, WIDGETS_PATH] {
+            let path = format!("{base}?{q}");
+            let (c, o) = req(&a, Method::Delete, &path, Value::Null);
+            assert_eq!(c, 422, "{path}: {o}");
+            assert_eq!(o["reason"], "Invalid", "{path}: {o}");
+            assert_eq!(o["details"]["kind"], "ListOptions", "{path}: {o}");
+            assert!(msg(&o).contains(want), "{path}: {o}");
+        }
+    }
+
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/keep-me"), Value::Null).0,
+        200
+    );
+    assert_eq!(
+        req(
+            &a,
+            Method::Get,
+            &format!("{WIDGETS_PATH}/w-keep"),
+            Value::Null
+        )
+        .0,
+        200
+    );
+}
+
+#[test]
+fn r4_p0_empty_propagation_policy_query_422() {
+    let a = api().with_crds();
+    assert_eq!(req(&a, Method::Post, CMS, cm("pp-empty")).0, 201);
+    assert_eq!(req(&a, Method::Post, CRDS_PATH, widget_scale_crd()).0, 201);
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            WIDGETS_PATH,
+            json!({
+                "apiVersion": "example.com/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w-pp"},
+                "spec": {"replicas": 1},
+            })
+        )
+        .0,
+        201
+    );
+
+    for path in [
+        format!("{CMS}/pp-empty?propagationPolicy="),
+        format!("{CMS}/pp-empty?propagationPolicy"),
+        format!("{CMS}?propagationPolicy="),
+        format!("{WIDGETS_PATH}/w-pp?propagationPolicy="),
+    ] {
+        let (c, o) = req(&a, Method::Delete, &path, Value::Null);
+        assert_eq!(c, 422, "{path}: {o}");
+        assert_eq!(o["reason"], "Invalid", "{path}: {o}");
+        assert!(msg(&o).contains("propagationPolicy"), "{path}: {o}");
+    }
+
+    // Objects survive.
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/pp-empty"), Value::Null).0,
+        200
+    );
+    assert_eq!(
+        req(
+            &a,
+            Method::Get,
+            &format!("{WIDGETS_PATH}/w-pp"),
+            Value::Null
+        )
+        .0,
+        200
+    );
+
+    // Non-empty body ignores `?propagationPolicy=` query param.
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}/pp-empty?propagationPolicy="),
+        json!({}),
+    );
+    assert_eq!(c, 200, "{o}");
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/pp-empty"), Value::Null).0,
+        404
+    );
+}
+
+#[test]
+fn r4_p0_typed_scope_mismatch_all_entry_points() {
+    use std::sync::Arc;
+
+    use rk_api_core::{ConfigMap, Node};
+    use rk_api_meta::{DeleteOptions, ObjectMeta};
+    use rk_apiserver::pipeline::{ListParams, UpdateMode, WriteOpts};
+    use rk_apiserver::{LoopbackClient, WatchParams};
+    use rk_client_api::{
+        GroupVersionResource, ObjectRef, PatchBody, PatchOptions, RequestContext, RkClient,
+    };
+
+    let a = Arc::new(api());
+    let admin = Identity::new("admin");
+    let w = WriteOpts::new(&admin, false);
+
+    // Seed a cluster-scoped Node.
+    let node = Node {
+        metadata: ObjectMeta {
+            name: "node-safe".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Node::default()
+    };
+    block_on(a.create::<Node>("", node.clone(), &w)).unwrap();
+
+    // Every typed entry point on a cluster-scoped kind with a non-empty
+    // namespace MUST fail with 404 and never widen to cluster scope.
+    assert_eq!(
+        block_on(a.delete_collection::<Node>(
+            "review",
+            &ListParams::default(),
+            &DeleteOptions::default(),
+            &w
+        ))
+        .unwrap_err()
+        .code(),
+        404
+    );
+    assert_eq!(
+        block_on(a.list::<Node>("review", &ListParams::default()))
+            .unwrap_err()
+            .code(),
+        404
+    );
+    match block_on(a.watch::<Node>("review", &WatchParams::default())) {
+        Err(e) => assert_eq!(e.code(), 404),
+        Ok(_) => panic!("watch with namespace on cluster-scoped kind must fail"),
+    }
+    assert_eq!(
+        block_on(a.get::<Node>("review", "node-safe", ""))
+            .unwrap_err()
+            .code(),
+        404
+    );
+    assert_eq!(
+        block_on(a.lookup::<Node>("review", "node-safe"))
+            .unwrap_err()
+            .code(),
+        404
+    );
+    assert_eq!(
+        block_on(a.create::<Node>("review", node.clone(), &w))
+            .unwrap_err()
+            .code(),
+        404
+    );
+    assert_eq!(
+        block_on(a.update::<Node>("review", "node-safe", node, UpdateMode::Main, &w))
+            .unwrap_err()
+            .code(),
+        404
+    );
+    assert_eq!(
+        block_on(a.delete::<Node>("review", "node-safe", &DeleteOptions::default(), &w))
+            .unwrap_err()
+            .code(),
+        404
+    );
+
+    // LoopbackClient::patch on a namespaced Node ref also returns 404.
+    let client = LoopbackClient::new(Arc::clone(&a));
+    let ctx = RequestContext::new(admin.clone());
+    let bad_node_ref = ObjectRef::namespaced(
+        GroupVersionResource::core_v1("nodes"),
+        "review",
+        "node-safe",
+    );
+    let patch_err = block_on(client.patch(
+        &ctx,
+        &bad_node_ref,
+        PatchBody::merge_patch(b"{}".as_slice()),
+        &PatchOptions::default(),
+    ))
+    .unwrap_err();
+    assert_eq!(patch_err.status_code(), Some(404), "{patch_err:?}");
+
+    // Empty namespace on namespaced single-object entry points also fails 404.
+    assert_eq!(
+        block_on(a.get::<ConfigMap>("", "x", ""))
+            .unwrap_err()
+            .code(),
+        404
+    );
+    assert_eq!(
+        block_on(a.delete::<ConfigMap>("", "x", &DeleteOptions::default(), &w))
+            .unwrap_err()
+            .code(),
+        404
+    );
+
+    // Cluster-scoped Node was never modified or deleted.
+    assert!(block_on(a.get::<Node>("", "node-safe", "")).is_ok());
+}
+
+#[test]
+fn r4_p2a_crd_collection_patch_strategic_merge_415_before_bad_query() {
+    let a = api().with_crds();
+    assert_eq!(req(&a, Method::Post, CRDS_PATH, widget_scale_crd()).0, 201);
+
+    // Strategic-merge collection PATCH with ?dryRun=bad -> 415 (not 422).
+    let (c, o) = patch(
+        &a,
+        "/apis/example.com/v1/namespaces/review/widgets?dryRun=bad",
+        "application/strategic-merge-patch+json",
+        "{}",
+    );
+    assert_eq!(c, 415, "{o}");
+    assert_eq!(o["reason"], "UnsupportedMediaType", "{o}");
+
+    // Merge collection PATCH with ?dryRun=bad -> 400 "name must be provided" (not 422).
+    let (c, o) = patch(
+        &a,
+        "/apis/example.com/v1/namespaces/review/widgets?dryRun=bad",
+        "application/merge-patch+json",
+        "{}",
+    );
+    assert_eq!(c, 400, "{o}");
+    assert_eq!(msg(&o), "name must be provided", "{o}");
+
+    // Built-in item PATCH with unsupported Content-Type and ?dryRun=bad -> 415 (not 422).
+    assert_eq!(req(&a, Method::Post, CMS, cm("p2a-cm")).0, 201);
+    let (c, o) = patch(&a, &format!("{CMS}/p2a-cm?dryRun=bad"), "text/plain", "{}");
+    assert_eq!(c, 415, "{o}");
+}
+
+#[test]
+fn r4_p2b_subresource_405_before_bad_query_and_crd_cluster_delete_404() {
+    let a = api().with_crds();
+    assert_eq!(req(&a, Method::Post, PODS, pod("p2b-pod", "")).0, 201);
+    assert_eq!(req(&a, Method::Post, CRDS_PATH, widget_scale_crd()).0, 201);
+
+    // Built-in subresource unsupported method with bad query -> 405 (not 400).
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{PODS}/p2b-pod/status?gracePeriodSeconds=bad"),
+        Value::Null,
+    );
+    assert_eq!(c, 405, "{o}");
+    assert_eq!(o["reason"], "MethodNotAllowed", "{o}");
+
+    // CRD subresource unsupported method with bad query -> 405 (not 400).
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        "/apis/example.com/v1/namespaces/default/widgets/w1/status?gracePeriodSeconds=bad",
+        Value::Null,
+    );
+    assert_eq!(c, 405, "{o}");
+    assert_eq!(o["reason"], "MethodNotAllowed", "{o}");
+
+    // Installed namespaced CRD cluster-wide DELETE -> 404 (not 405), matching
+    // upstream `customresource_handler.go:278`.
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        "/apis/example.com/v1/widgets",
+        Value::Null,
+    );
+    assert_eq!(c, 404, "{o}");
+    assert_eq!(o["reason"], "NotFound", "{o}");
 }

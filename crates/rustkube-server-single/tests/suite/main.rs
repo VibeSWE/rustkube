@@ -13464,5 +13464,109 @@ async fn a2_b1_delete_patch_verb_safety_over_https() {
         assert_eq!(o["details"], serde_json::json!({}));
     }
 
+    // 6. R4 P0/P2 delete safety over shipped HTTPS server:
+    let (st, _) = https_send(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"r4-cm"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // Healthy object + ignoreStoreReadErrorWithClusterBreakingPotential=true -> 409.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/r4-cm?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 409, "{o}");
+
+    // Flag + gracePeriodSeconds -> 422.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/r4-cm",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"ignoreStoreReadErrorWithClusterBreakingPotential":true,"gracePeriodSeconds":0}"#),
+    )
+    .await;
+    assert_eq!(st, 422, "{o}");
+
+    // Mixed-case wrong kind in DeleteOptions body -> 400.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/r4-cm",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"v1","Kind":"Pod"}"#),
+    )
+    .await;
+    assert_eq!(st, 400, "{o}");
+
+    // deletecollection with sendInitialEvents=false -> 422.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps?sendInitialEvents=false&fieldSelector=metadata.name%3Dr4-cm",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 422, "{o}");
+
+    // Explicit empty ?propagationPolicy= -> 422.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/r4-cm?propagationPolicy=",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 422, "{o}");
+
+    // r4-cm survived every rejected request.
+    let (st, _) = https_send(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/r4-cm",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // P2b: DELETE .../pods/x/status?gracePeriodSeconds=bad -> 405.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/pods/x/status?gracePeriodSeconds=bad",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 405, "{o}");
+
     handle.shutdown().await.unwrap();
 }
