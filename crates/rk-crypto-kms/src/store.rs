@@ -973,6 +973,13 @@ impl<W: WatchCursor> WatchCursor for EncryptedWatch<W> {
     fn is_closed(&self) -> bool {
         self.inner.is_closed()
     }
+
+    fn confirmed_progress(&self, store_progress: Revision) -> Option<Revision> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.inner.confirmed_progress(store_progress)
+    }
 }
 
 #[cfg(test)]

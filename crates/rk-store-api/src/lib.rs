@@ -790,6 +790,27 @@ pub trait WatchCursor: Send {
         false
     }
 
+    /// Highest revision `<= store_progress` that this cursor explicitly
+    /// confirms drained: every event at or below that revision has already been
+    /// returned by [`Self::poll_event`] (or skipped by the cursor's floor),
+    /// with no buffered or queued event remaining at or below it.
+    ///
+    /// Callers sample `store_progress` from [`KvStore::watch_progress_revision`]
+    /// **before** polling the cursor to `Poll::Pending`, then query this method
+    /// before advancing an idle progress bookmark.
+    ///
+    /// Returns `None` by default (event-only progress): a generic or buffering
+    /// cursor that can hold an undelivered event across `Poll::Pending` cannot
+    /// prove it has drained through `store_progress`, so idle bookmarks must
+    /// not advance past delivered events. Cursors that maintain an exact
+    /// empty-queue drain watermark (such as `MvccWatch`) override this;
+    /// transparent wrappers that preserve the invariant forward it (returning
+    /// `None` whenever they hold a retained/undelivered event).
+    fn confirmed_progress(&self, store_progress: Revision) -> Option<Revision> {
+        let _ = store_progress;
+        None
+    }
+
     /// Non-blocking pull: `Ok(None)` when caught up.
     fn try_next(&mut self) -> Result<Option<WatchEvent>, StoreError> {
         let mut cx = Context::from_waker(Waker::noop());

@@ -897,6 +897,286 @@ fn progress_bookmarks_wait_for_the_initial_snapshot() {
     assert_eq!(b.resource_version, end_rv);
 }
 
+/// Regression (`test-kube-state-metrics`): a periodic bookmark on an idle
+/// collection advertises the store's watch progress revision (etcd
+/// `progress_notify` semantics) once every queued event was delivered, so
+/// a reflector resuming after a compaction to the head does not `410`.
+#[test]
+fn progress_bookmarks_follow_store_progress_on_idle_collections() {
+    use rk_apiserver::pipeline::rv_string;
+    use rk_store_api::KvStore;
+
+    let a = api();
+    let (code, created) = req(&a, Method::Post, CMS, cm("a"));
+    assert_eq!(code, 201);
+    let rv = created["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let RestReply::Watch(mut w) = call(
+        &a,
+        Method::Get,
+        &format!("{CMS}?watch=true&resourceVersion={rv}&allowWatchBookmarks=true"),
+        &Value::Null,
+    ) else {
+        panic!("not a watch");
+    };
+    // Writes outside the watched collection only.
+    for n in ["x", "y"] {
+        let (code, _) = req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces/other/configmaps",
+            cm(n),
+        );
+        assert_eq!(code, 201);
+    }
+    let progress = a.store().watch_progress_revision();
+    assert!(progress.get() > rv.parse::<u64>().unwrap());
+    // Event-only progress stays at the watch RV ...
+    assert_eq!(w.stream.progress_bookmark().unwrap().resource_version, rv);
+    // ... store progress advances the idle watch.
+    let b = w.stream.progress_bookmark_at(progress).unwrap();
+    assert_eq!(b.event, rk_wire::EventType::Bookmark);
+    assert_eq!(b.resource_version, rv_string(progress));
+
+    // An event already queued is delivered before any bookmark covering it.
+    assert_eq!(req(&a, Method::Post, CMS, cm("b")).0, 201);
+    let p2 = a.store().watch_progress_revision();
+    let ev = w.stream.progress_bookmark_at(p2).unwrap();
+    assert_eq!(ev.event, rk_wire::EventType::Added);
+    assert_eq!(ev.resource_version, rv_string(p2));
+    let b = w.stream.progress_bookmark_at(p2).unwrap();
+    assert_eq!(b.event, rk_wire::EventType::Bookmark);
+    assert_eq!(b.resource_version, rv_string(p2));
+
+    // Resuming from the bookmark after compacting to it succeeds.
+    let (code, _) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/other/configmaps",
+        cm("z"),
+    );
+    assert_eq!(code, 201);
+    let p3 = a.store().watch_progress_revision();
+    let b = w.stream.progress_bookmark_at(p3).unwrap();
+    assert_eq!(b.event, rk_wire::EventType::Bookmark);
+    assert_eq!(b.resource_version, rv_string(p3));
+    a.store().compact_sync(p3);
+    let RestReply::Watch(mut resumed) = call(
+        &a,
+        Method::Get,
+        &format!(
+            "{CMS}?watch=true&resourceVersion={}&allowWatchBookmarks=true",
+            b.resource_version
+        ),
+        &Value::Null,
+    ) else {
+        panic!("not a watch");
+    };
+    let mut cx = Context::from_waker(core::task::Waker::noop());
+    assert!(
+        matches!(resumed.stream.poll_out(&mut cx), Poll::Pending),
+        "resume at the bookmarked RV must not expire"
+    );
+}
+
+/// Edge-case hardening for `progress_bookmark_at`:
+/// - `allowWatchBookmarks=false` never emits a bookmark and never consumes/drops a queued event.
+/// - `sendInitialEvents=true` does not advance or emit a bookmark while the initial snapshot is pending.
+#[test]
+fn progress_bookmark_at_respects_opt_out_and_initial_snapshot() {
+    use rk_apiserver::pipeline::rv_string;
+    use rk_store_api::KvStore;
+
+    let a = api();
+    let (code, created) = req(&a, Method::Post, CMS, cm("seed"));
+    assert_eq!(code, 201);
+    let rv = created["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut cx = Context::from_waker(core::task::Waker::noop());
+
+    // 1. allowWatchBookmarks=false: never emits a bookmark and never consumes
+    //    or drops a queued event on Tick.
+    let RestReply::Watch(mut no_bm) = call(
+        &a,
+        Method::Get,
+        &format!("{CMS}?watch=true&resourceVersion={rv}&allowWatchBookmarks=false"),
+        &Value::Null,
+    ) else {
+        panic!("not a watch");
+    };
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces/other/configmaps",
+            cm("o1")
+        )
+        .0,
+        201
+    );
+    let p1 = a.store().watch_progress_revision();
+    assert!(
+        no_bm.stream.progress_bookmark_at(p1).is_none(),
+        "allowWatchBookmarks=false must not emit a bookmark"
+    );
+    // Queue a real event on the watched collection; Tick must NOT eat it.
+    assert_eq!(req(&a, Method::Post, CMS, cm("queued")).0, 201);
+    let p2 = a.store().watch_progress_revision();
+    assert!(
+        no_bm.stream.progress_bookmark_at(p2).is_none(),
+        "allowWatchBookmarks=false must not emit or consume on Tick"
+    );
+    let Poll::Ready(Some(ev)) = no_bm.stream.poll_out(&mut cx) else {
+        panic!("queued event must still be intact for poll_out");
+    };
+    assert_eq!(ev.event, rk_wire::EventType::Added);
+    let obj: Value = serde_json::from_slice(&ev.body).unwrap();
+    assert_eq!(obj["metadata"]["name"], "queued");
+
+    // 2. sendInitialEvents=true while initial snapshot is still in progress:
+    //    must not advance last_rev, emit a premature bookmark, or consume a
+    //    snapshot item.
+    let RestReply::Watch(mut wl) = call(
+        &a,
+        Method::Get,
+        &format!(
+            "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan"
+        ),
+        &Value::Null,
+    ) else {
+        panic!("not a watch");
+    };
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces/other/configmaps",
+            cm("o2")
+        )
+        .0,
+        201
+    );
+    let p_ahead = a.store().watch_progress_revision();
+    assert!(!wl.stream.initial_events_done());
+    assert!(
+        wl.stream.progress_bookmark_at(p_ahead).is_none(),
+        "must not emit or consume while initial snapshot is pending"
+    );
+    let mut added_names = Vec::new();
+    let mut end_rv = String::new();
+    while let Poll::Ready(Some(ev)) = wl.stream.poll_out(&mut cx) {
+        if ev.initial_events_end {
+            end_rv = ev.resource_version;
+        } else if ev.event == rk_wire::EventType::Added {
+            let v: Value = serde_json::from_slice(&ev.body).unwrap();
+            added_names.push(v["metadata"]["name"].as_str().unwrap().to_owned());
+        }
+    }
+    added_names.sort();
+    assert_eq!(added_names, vec!["queued", "seed"]);
+    assert!(!end_rv.is_empty());
+    assert!(end_rv.parse::<u64>().unwrap() < p_ahead.get());
+    assert!(wl.stream.initial_events_done());
+    // Event-only bookmark still sits at the snapshot end RV (not p_ahead)...
+    assert_eq!(
+        wl.stream.progress_bookmark().unwrap().resource_version,
+        end_rv
+    );
+    // ...and once drained, store progress advances the bookmark to p_ahead.
+    let b = wl.stream.progress_bookmark_at(p_ahead).unwrap();
+    assert_eq!(b.event, rk_wire::EventType::Bookmark);
+    assert_eq!(b.resource_version, rv_string(p_ahead));
+}
+
+/// Edge-case hardening for `progress_bookmark_at`:
+/// - Dual-prefix watches (`Events`) retain event-only progress.
+/// - Closed / terminated cursors never advance or emit a bookmark.
+#[test]
+fn progress_bookmark_at_keeps_dual_event_only_and_stops_when_closed() {
+    use rk_apiserver::pipeline::rv_string;
+    use rk_store_api::KvStore;
+
+    let a = api();
+    assert_eq!(req(&a, Method::Post, CMS, cm("seed")).0, 201);
+    let mut cx = Context::from_waker(core::task::Waker::noop());
+
+    // 1. Dual-prefix watch (Events) keeps event-only progress.
+    let ev_rv = rv_string(a.store().current_revision());
+    let RestReply::Watch(mut dual) = call(
+        &a,
+        Method::Get,
+        &format!(
+            "/api/v1/namespaces/default/events?watch=true&resourceVersion={ev_rv}&allowWatchBookmarks=true"
+        ),
+        &Value::Null,
+    ) else {
+        panic!("not a dual watch");
+    };
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            "/api/v1/namespaces/other/configmaps",
+            cm("o3")
+        )
+        .0,
+        201
+    );
+    let p_dual = a.store().watch_progress_revision();
+    assert!(p_dual.get() > ev_rv.parse::<u64>().unwrap());
+    let dual_bm = dual.stream.progress_bookmark_at(p_dual).unwrap();
+    assert_eq!(dual_bm.event, rk_wire::EventType::Bookmark);
+    assert_eq!(
+        dual_bm.resource_version, ev_rv,
+        "dual-prefix watch must keep event-only progress"
+    );
+
+    // 2. Closed cursor / Poll::Ready(None): never advances or emits a bookmark
+    //    once closed or terminated.
+    let RestReply::Watch(mut closed_w) = call(
+        &a,
+        Method::Get,
+        &format!(
+            "{CMS}?watch=true&resourceVersion={}&allowWatchBookmarks=true",
+            rv_string(a.store().current_revision())
+        ),
+        &Value::Null,
+    ) else {
+        panic!("not a watch");
+    };
+    let closed_before = a.store().watch_progress_revision();
+    assert!(a.store().close_watches() >= 1);
+    let future_p = rk_store_api::Revision(closed_before.get() + 10);
+    assert!(
+        closed_w.stream.progress_bookmark_at(future_p).is_none(),
+        "closed cursor must not advance or emit a bookmark"
+    );
+    assert!(
+        closed_w.stream.progress_bookmark().is_none(),
+        "closed cursor must not emit an event-only bookmark"
+    );
+    let Poll::Ready(Some(err_ev)) = closed_w.stream.poll_out(&mut cx) else {
+        panic!("expected terminal error from closed cursor");
+    };
+    assert_eq!(err_ev.event, rk_wire::EventType::Error);
+    assert!(matches!(
+        closed_w.stream.poll_out(&mut cx),
+        Poll::Ready(None)
+    ));
+    assert!(
+        closed_w.stream.progress_bookmark_at(future_p).is_none(),
+        "terminated watch must not emit a bookmark"
+    );
+    assert!(
+        closed_w.stream.progress_bookmark().is_none(),
+        "terminated watch must not emit an event-only bookmark"
+    );
+}
+
 #[test]
 fn watch_honours_table_and_partial_metadata_negotiation() {
     let a = api();

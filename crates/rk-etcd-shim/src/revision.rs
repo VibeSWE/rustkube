@@ -181,6 +181,12 @@ impl<W: WatchCursor> WatchCursor for EtcdWatch<W> {
         self.0.is_closed()
     }
 
+    fn confirmed_progress(&self, store_progress: Revision) -> Option<Revision> {
+        self.0
+            .confirmed_progress(to_store(store_progress))
+            .map(|r| to_etcd(r).min(store_progress))
+    }
+
     fn try_next_batch(
         &mut self,
         out: &mut Vec<WatchEvent>,

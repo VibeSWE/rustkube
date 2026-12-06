@@ -57,7 +57,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rk_apf::{ApfConfig, ApfController, ApfError, Permit, WorkEstimate};
-use rk_store_api::KvStore;
+use rk_store_api::{KvStore, Revision};
 use rk_wire::{EventType, Method, WireFormat};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -1086,9 +1086,11 @@ fn stream_watch<S: KvStore>(
     } else {
         Some(permit)
     };
+    let pipeline = Arc::clone(&shared.pipeline);
     tokio::spawn(pump(
         w,
         tx,
+        move || pipeline.store().watch_progress_revision(),
         shared.bookmark_interval,
         shared.stop.clone(),
         init_permit,
@@ -1152,6 +1154,7 @@ enum Step {
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
+    progress: impl Fn() -> Revision + Send + 'static,
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
     mut init_permit: Option<Permit>,
@@ -1202,7 +1205,8 @@ async fn pump(
                 }
                 continue;
             }
-            Step::Tick => match w.stream.progress_bookmark() {
+            // Sampled before the drain check inside `progress_bookmark_at`.
+            Step::Tick => match w.stream.progress_bookmark_at(progress()) {
                 Some(ev) => ev,
                 None => continue,
             },

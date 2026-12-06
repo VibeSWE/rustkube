@@ -77,7 +77,7 @@ pub(crate) enum WatchTarget {
 }
 
 enum Item {
-    Obj(EventType, Value),
+    Obj(EventType, Revision, Value),
     Bookmark { rev: Revision, end: bool },
     Error(Box<Status>),
 }
@@ -173,6 +173,12 @@ struct Binding<W> {
 }
 
 impl<W: WatchCursor> Binding<W> {
+    /// Whether the CRD binding is currently serving (neither recovering nor
+    /// ended/failed).
+    fn is_serving(&self) -> bool {
+        self.cursor.is_some() && self.recovering.is_none() && self.retry_at.is_none()
+    }
+
     /// Starts (or restarts) the overflow recovery: a point read of the key.
     /// The recovery window starts with the first attempt.
     fn recover(&mut self) {
@@ -376,6 +382,10 @@ pub(crate) struct CrWatch<W> {
     initial_done: bool,
     pending_error: Option<Box<Status>>,
     last_rev: Revision,
+    /// Highest live RV emitted to the client (objects or bookmarks after
+    /// `initial_done`): periodic progress bookmarks never move backwards below
+    /// this revision.
+    last_emitted_rv: Revision,
     min_rev: Revision,
     target: WatchTarget,
     /// An event of a `strategy: Webhook` CRD waiting for its conversion
@@ -471,9 +481,13 @@ impl<W: WatchCursor> CrWatch<W> {
             prev_obj.as_ref().map(|o| self.sel.matches(&self.r.ver, o))
         };
         match (prev_match, cur_match) {
-            (Some(true), Some(true)) => cur_obj.map(|o| Item::Obj(EventType::Modified, o)),
-            (None | Some(false), Some(true)) => cur_obj.map(|o| Item::Obj(EventType::Added, o)),
-            (Some(true), None | Some(false)) => prev_obj.map(|o| Item::Obj(EventType::Deleted, o)),
+            (Some(true), Some(true)) => cur_obj.map(|o| Item::Obj(EventType::Modified, rev, o)),
+            (None | Some(false), Some(true)) => {
+                cur_obj.map(|o| Item::Obj(EventType::Added, rev, o))
+            }
+            (Some(true), None | Some(false)) => {
+                prev_obj.map(|o| Item::Obj(EventType::Deleted, rev, o))
+            }
             _ => None,
         }
     }
@@ -580,10 +594,18 @@ impl<W: WatchCursor> CrWatch<W> {
         }
     }
 
-    fn encode(&self, item: Item) -> WatchOut {
+    fn encode(&mut self, item: Item) -> WatchOut {
         match item {
-            Item::Obj(ev, o) => self.encode_obj(ev, &o, false, false),
+            Item::Obj(ev, rev, o) => {
+                if self.initial_done {
+                    self.last_emitted_rv = self.last_emitted_rv.max(rev);
+                }
+                self.encode_obj(ev, &o, false, false)
+            }
             Item::Bookmark { rev, end } => {
+                if self.initial_done {
+                    self.last_emitted_rv = self.last_emitted_rv.max(rev);
+                }
                 let b = self.bookmark_object(rev, end);
                 self.encode_obj(EventType::Bookmark, &b, true, end)
             }
@@ -728,22 +750,68 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
 
     fn progress_bookmark(&mut self) -> Option<WatchOut> {
         if !(self.allow_bookmarks && self.initial_done)
-            || self.cursor.is_none()
+            || self
+                .cursor
+                .as_ref()
+                .is_none_or(|c| c.is_closed() || c.rev_has_more())
+            || self.pending_error.is_some()
             || self.wait_fresh.is_some()
             || self.last_rev < self.min_rev
         {
             return None;
         }
         // `last_rev` never advances for an event still parked for
-        // conversion ([`Self::map_converted`]); and when an earlier event of
-        // the parked event's own (multi-key) revision was delivered, the
-        // bookmark stays just below that revision: it promises only events
-        // already delivered.
-        let rev = match &self.converting {
-            Some((ev, _, _)) => self.last_rev.min(Revision(ev.rev().0.saturating_sub(1))),
-            None => self.last_rev,
-        };
+        // conversion ([`Self::map_converted`]). When an earlier event of
+        // the parked event's own (multi-key) revision already advanced
+        // `last_rev` / `last_emitted_rv`, neither `last_rev` (which would
+        // acknowledge the undelivered parked event) nor `ev.rev() - 1`
+        // (which would move backwards below an already-emitted RV) is safe:
+        // suppress the bookmark until conversion completes.
+        if self
+            .converting
+            .as_ref()
+            .is_some_and(|(ev, _, _)| ev.rev() <= self.last_rev.max(self.last_emitted_rv))
+        {
+            return None;
+        }
+        let rev = self.last_rev;
+        if rev < self.last_emitted_rv {
+            return None;
+        }
         Some(self.encode(Item::Bookmark { rev, end: false }))
+    }
+
+    fn progress_bookmark_at(&mut self, progress: Revision) -> Option<WatchOut> {
+        if !self.allow_bookmarks
+            || !self.initial_done
+            || self.wait_fresh.is_some()
+            || self.pending_error.is_some()
+            || self.cursor.as_ref().is_none_or(WatchCursor::is_closed)
+        {
+            return None;
+        }
+        if self.converting.is_some() || !self.binding.is_serving() {
+            return self.progress_bookmark();
+        }
+        // The pump re-polls with its own waker right after the tick.
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        match self.poll_out(&mut cx) {
+            Poll::Ready(Some(ev)) => return Some(ev),
+            Poll::Ready(None) => return None,
+            Poll::Pending => {}
+        }
+        if self.converting.is_some() || !self.binding.is_serving() || self.pending_error.is_some() {
+            return self.progress_bookmark();
+        }
+        if let Some(confirmed) = self
+            .cursor
+            .as_ref()
+            .filter(|c| !c.rev_has_more() && !c.is_closed())
+            .and_then(|c| c.confirmed_progress(progress))
+        {
+            self.last_rev = self.last_rev.max(confirmed.min(progress));
+        }
+        self.progress_bookmark()
     }
 
     fn initial_events_done(&self) -> bool {
@@ -861,6 +929,7 @@ where
                 initial_done: false,
                 pending_error: None,
                 last_rev: Revision(0),
+                last_emitted_rv: Revision(0),
                 min_rev: Revision(0),
                 target,
                 converting: None,
@@ -936,6 +1005,7 @@ where
             initial_done,
             pending_error,
             last_rev,
+            last_emitted_rv: Revision(0),
             min_rev,
             target,
             converting: None,
