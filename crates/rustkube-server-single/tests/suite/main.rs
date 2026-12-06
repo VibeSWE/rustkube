@@ -12879,6 +12879,94 @@ async fn a2_b1_delete_patch_verb_safety_over_https() {
     .await;
     assert_eq!(st, 200);
 
+    // 3b. P0-2 (DL9): DELETE with ?dryRun=All and wrong-kind body (Pod) must
+    // fail 400 and leave q1 intact (both single and non-matching collection).
+    for path in [
+        "/api/v1/namespaces/default/configmaps/q1?dryRun=All",
+        "/api/v1/namespaces/default/configmaps?labelSelector=match%3Dnone&dryRun=All",
+    ] {
+        let (st, o) = https_send(
+            addr,
+            "DELETE",
+            path,
+            &ca_pem,
+            cert,
+            Some("application/json"),
+            Some(r#"{"apiVersion":"v1","kind":"Pod"}"#),
+        )
+        .await;
+        assert_eq!(st, 400, "{path}: {o}");
+        assert_eq!(o["reason"], "BadRequest", "{path}: {o}");
+        assert_eq!(
+            o["message"],
+            r#"no kind "Pod" is registered for version "v1" in scheme "pkg/apis/meta/internalversion/scheme/register.go:27""#,
+            "{path}: {o}"
+        );
+    }
+
+    // 3c. P0-3: ignoreStoreReadErrorWithClusterBreakingPotential on collection
+    // DELETE must fail 422 on both body and query paths, leaving q1 intact.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps?labelSelector=dl1%3Dy",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"v1","kind":"DeleteOptions","ignoreStoreReadErrorWithClusterBreakingPotential":true}"#),
+    )
+    .await;
+    assert_eq!(st, 422, "body ignoreStoreReadError: {o}");
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps?labelSelector=dl1%3Dy&ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 422, "query ignoreStoreReadError: {o}");
+
+    // 3d. P2(b): authorized DELETE /api/v1/namespaces?limit=bad returns 405 (not 400).
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces?limit=bad",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 405, "{o}");
+    assert_eq!(o["reason"], "MethodNotAllowed");
+
+    // 3e. P2(e): dryRun collection DELETE with propagationPolicy=Orphan returns
+    // original list snapshot (no deletionTimestamp, no simulated orphan finalizer).
+    let (st, list) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps?labelSelector=dl1%3Dy&dryRun=All&propagationPolicy=Orphan",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{list}");
+    assert!(
+        list["items"][0]["metadata"]
+            .get("deletionTimestamp")
+            .is_none(),
+        "{list}"
+    );
+    assert!(
+        list["items"][0]["metadata"].get("finalizers").is_none(),
+        "{list}"
+    );
+
     // 4. DL10: DELETE body ignores ?dryRun=All -> object is really deleted.
     let (st, o) = https_send(
         addr,

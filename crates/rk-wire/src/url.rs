@@ -276,6 +276,8 @@ const F_FORCE_SET: u16 = 1 << 6;
 const F_FORCE: u16 = 1 << 7;
 const F_ORPHAN_SET: u16 = 1 << 8;
 const F_ORPHAN: u16 = 1 << 9;
+const F_IGNORE_READ_ERR_SET: u16 = 1 << 10;
+const F_IGNORE_READ_ERR: u16 = 1 << 11;
 
 /// Structured query parameters (`metav1.ListOptions` + write/delete/table
 /// options). String values borrow from the query or its decode buffer; an
@@ -394,6 +396,14 @@ impl QueryOptions<'_> {
     #[must_use]
     pub const fn orphan_dependents(&self) -> Option<bool> {
         self.tri(F_ORPHAN_SET, F_ORPHAN)
+    }
+
+    /// `ignoreStoreReadErrorWithClusterBreakingPotential` (`None` = not
+    /// specified; upstream `metav1.DeleteOptions` query conversion at
+    /// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/zz_generated.conversion.go:342`).
+    #[must_use]
+    pub const fn ignore_store_read_error_with_cluster_breaking_potential(&self) -> Option<bool> {
+        self.tri(F_IGNORE_READ_ERR_SET, F_IGNORE_READ_ERR)
     }
 
     /// `timeoutSeconds` (`None` = not specified).
@@ -525,6 +535,28 @@ pub fn parse_request_with_body<'a>(
     has_body: bool,
     scratch: &'a mut UrlScratch,
 ) -> Result<RequestInfo<'a>, WireError> {
+    let (info, query_err) = parse_request_with_body_lenient(method, target, has_body, scratch)?;
+    if let Some(err) = query_err {
+        return Err(err);
+    }
+    Ok(info)
+}
+
+/// Parses one request target (`/path?query`) into `(RequestInfo, query_err)`,
+/// deferring query option conversion errors until after authorization and
+/// route/method checks (matching upstream
+/// `staging/src/k8s.io/apiserver/pkg/server/config.go:1040` and
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/installer.go:529`).
+///
+/// Path-decoding and routing errors still fail immediately. When query option
+/// conversion fails, `info.query` holds the lenient routing view (`watch` and
+/// `fieldSelector`) and the conversion error is returned in the second slot.
+pub fn parse_request_with_body_lenient<'a>(
+    method: Method,
+    target: &'a str,
+    has_body: bool,
+    scratch: &'a mut UrlScratch,
+) -> Result<(RequestInfo<'a>, Option<WireError>), WireError> {
     let target = target.split_once('#').map_or(target, |(t, _)| t);
     let (raw_path, raw_query) = target.split_once('?').unwrap_or((target, ""));
     let UrlScratch {
@@ -543,8 +575,13 @@ pub fn parse_request_with_body<'a>(
     } else {
         scope_for(info.kind, info.verb)
     };
-    info.query = raw.convert(scope)?;
-    Ok(info)
+    match raw.convert(scope) {
+        Ok(q) => {
+            info.query = q;
+            Ok((info, None))
+        }
+        Err(e) => Ok((info, Some(e))),
+    }
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -863,7 +900,7 @@ fn resource_parts<'a>(
 // Query parameters.
 // ---------------------------------------------------------------------------
 
-const PARAMS: [&str; 21] = [
+const PARAMS: [&str; 22] = [
     "watch",
     "resourceVersion",
     "resourceVersionMatch",
@@ -885,7 +922,16 @@ const PARAMS: [&str; 21] = [
     "includeObject",
     "timeout",
     "uid",
+    "ignoreStoreReadErrorWithClusterBreakingPotential",
 ];
+const MAX_PARAM_KEY_LEN: usize = 64;
+const _: () = {
+    let mut rest: &[&str] = &PARAMS;
+    while let Some((first, tail)) = rest.split_first() {
+        assert!(first.len() <= MAX_PARAM_KEY_LEN);
+        rest = tail;
+    }
+};
 const P_WATCH: usize = 0;
 const P_RESOURCE_VERSION: usize = 1;
 const P_FIELD_SELECTOR: usize = 9;
@@ -900,6 +946,7 @@ const P_ORPHAN: usize = 17;
 const P_INCLUDE_OBJECT: usize = 18;
 const P_TIMEOUT: usize = 19;
 const P_UID: usize = 20;
+const P_IGNORE_STORE_READ_ERROR: usize = 21;
 
 const fn bit(p: usize) -> u32 {
     1 << p
@@ -920,14 +967,16 @@ const SCOPE_WRITE: u32 =
 /// `metav1.PatchOptions`.
 const SCOPE_PATCH: u32 = SCOPE_WRITE | bit(P_FORCE);
 /// `metav1.DeleteOptions` (`Convert_url_Values_To_v1_DeleteOptions` in
-/// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/conversion.go:320-346`).
+/// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/conversion.go:320-346` and
+/// `zz_generated.conversion.go:342`).
 const SCOPE_DELETE: u32 = SCOPE_COMMON
     | bit(P_RESOURCE_VERSION)
     | bit(P_DRY_RUN)
     | bit(P_GRACE_PERIOD)
     | bit(P_PROPAGATION)
     | bit(P_ORPHAN)
-    | bit(P_UID);
+    | bit(P_UID)
+    | bit(P_IGNORE_STORE_READ_ERROR);
 
 /// The parameters the handler routed for `(kind, verb)` decodes.
 const fn scope_for(kind: RequestKind, verb: Verb) -> u32 {
@@ -972,7 +1021,7 @@ struct RawQuery<'a> {
 
 /// Decodes a short query key into `tmp`; `None` if it is malformed or
 /// longer than any known parameter.
-fn decode_key<'k>(raw: &'k str, tmp: &'k mut [u8; 32]) -> Option<&'k [u8]> {
+fn decode_key<'k>(raw: &'k str, tmp: &'k mut [u8; MAX_PARAM_KEY_LEN]) -> Option<&'k [u8]> {
     if !raw.contains(['%', '+']) {
         return Some(raw.as_bytes());
     }
@@ -1004,7 +1053,7 @@ fn collect_query<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> RawQuery<'a> {
     let mut dry_run = DryRun::Unset;
     for pair in raw.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let mut tmp = [0_u8; 32];
+        let mut tmp = [0_u8; MAX_PARAM_KEY_LEN];
         let Some(key) = decode_key(k, &mut tmp) else {
             continue;
         };
@@ -1124,7 +1173,7 @@ pub fn parse_query_for<'a>(
 
 /// `dryRun` must only ever be `All` (`ValidateDryRun`).
 fn is_dry_run_all(raw: &str) -> bool {
-    let mut tmp = [0_u8; 32];
+    let mut tmp = [0_u8; MAX_PARAM_KEY_LEN];
     matches!(decode_key(raw, &mut tmp), Some(b"All"))
 }
 
@@ -1258,6 +1307,7 @@ impl<'a> QueryOptions<'a> {
             },
             19 => self.timeout = v,
             20 => self.uid = v,
+            21 => self.set(F_IGNORE_READ_ERR_SET, F_IGNORE_READ_ERR, parse_bool(v)),
             _ => {}
         }
         Ok(())
@@ -1878,5 +1928,68 @@ mod tests {
         assert!(!r.query.dry_run());
         assert_eq!(r.query.grace_period_seconds(), None);
         assert_eq!(r.query.uid, "");
+    }
+
+    /// P0-3 / P2(b): empty-body DELETE / DELETECOLLECTION decodes
+    /// `ignoreStoreReadErrorWithClusterBreakingPotential` (including percent-encoded
+    /// keys > 32 bytes), non-empty body ignores it, and lenient parsing preserves
+    /// route info alongside a deferred query error.
+    #[test]
+    fn delete_ignore_store_read_error_and_lenient_parse() {
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(
+            r.query
+                .ignore_store_read_error_with_cluster_breaking_potential(),
+            Some(true)
+        );
+
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps?%69gnoreStoreReadErrorWithClusterBreakingPotential=false",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(
+            r.query
+                .ignore_store_read_error_with_cluster_breaking_potential(),
+            Some(false)
+        );
+
+        // Non-empty body ignores DeleteOptions query params.
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+            true,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(
+            r.query
+                .ignore_store_read_error_with_cluster_breaking_potential(),
+            None
+        );
+
+        // Lenient parsing preserves route + verb alongside deferred query error.
+        let mut s = UrlScratch::new();
+        let (info, qerr) = parse_request_with_body_lenient(
+            Method::Delete,
+            "/api/v1/namespaces?limit=bad",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(info.verb, Verb::DeleteCollection);
+        assert_eq!(info.resource, "namespaces");
+        assert!(qerr.is_some());
     }
 }

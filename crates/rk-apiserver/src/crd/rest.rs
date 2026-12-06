@@ -37,7 +37,7 @@ use rk_store_api::{
 };
 use rk_wire::{
     EndpointKind, Negotiated, NegotiationContext, RequestInfo, ServedFormats, Target, Verb,
-    WireFormat,
+    WireError, WireFormat,
 };
 use serde_json::{Map, Value};
 
@@ -55,12 +55,13 @@ use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
     ApiPipeline, ListParams, MAX_RETRIES, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
-    encode_continue, mark_as_deleting, parse_rv, rel_key, rv_string, validate_list_params,
+    check_delete_collection_options, encode_continue, mark_as_deleting, parse_rv, rel_key,
+    rv_string, validate_list_params,
 };
 use crate::rest::{
     Call, RawItem, RawList, RestReply, RestRequest, RestResponse, WatchResponse, check_apply_rv,
     check_create_uid, decode_body as decode_typed, delete_options, encode_msg,
-    list_options_invalid, list_params, named_watch_info, named_watch_selector, patch_kind,
+    list_options_invalid, list_params, named_watch_info_lenient, named_watch_selector, patch_kind,
     request_dry_run, validate_watch, with_warnings,
 };
 use crate::selector::FieldSelector;
@@ -605,7 +606,7 @@ fn check_preconditions(c: &CrRef, meta: &ObjectMeta, opts: &DeleteOptions) -> Ap
         return Ok(());
     };
     if let Some(uid) = p.uid.as_deref().filter(|u| *u != meta.uid) {
-        return Err(ApiError::precondition_uid(
+        return Err(ApiError::delete_precondition_uid(
             &c.crd.group,
             &c.crd.names.kind,
             &meta.name,
@@ -699,6 +700,7 @@ where
     pub(crate) async fn cr_resource(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<WireError>,
         req: &RestRequest<'_>,
         c: CrRef,
     ) -> ApiResult<RestReply> {
@@ -708,8 +710,10 @@ where
             "scale" => c.ver.scale.is_some(),
             _ => false,
         };
-        let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection)
-            || (info.verb == Verb::Patch && info.name.is_empty());
+        // Upstream `staging/src/k8s.io/apiextensions-apiserver/pkg/apiserver/customresource_handler.go:226,278`:
+        // for namespaced CRDs, omitting the namespace segment on PATCH leads to 404
+        // (only list/watch — plus our DeleteCollection 405 — pass scope_ok without a namespace).
+        let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection);
         let scope_ok = if c.crd.namespaced {
             collection || !info.namespace.is_empty()
         } else {
@@ -720,23 +724,14 @@ where
         }
         let mut qbuf = Vec::new();
         let watch_info;
-        let info = match named_watch_info(info, req.target, &mut qbuf)? {
-            Some(w) => {
+        let (info, query_err) = match named_watch_info_lenient(info, req.target, &mut qbuf) {
+            Some((w, werr)) => {
                 watch_info = w;
-                &watch_info
+                (&watch_info, werr)
             }
-            None => info,
+            None => (info, query_err),
         };
         let verb = info.verb;
-        let not_allowed = match verb {
-            Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
-            Verb::Patch => info.name.is_empty(),
-            Verb::DeleteCollection => c.crd.namespaced && info.namespace.is_empty(),
-            _ => false,
-        };
-        if not_allowed {
-            return Err(ApiError::method_not_allowed());
-        }
         let ns = if c.crd.namespaced { info.namespace } else { "" };
         check(
             &*self.authz,
@@ -752,6 +747,17 @@ where
                 path: info.path,
             },
         )?;
+        let not_allowed = match verb {
+            Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
+            Verb::DeleteCollection => c.crd.namespaced && info.namespace.is_empty(),
+            _ => false,
+        };
+        if not_allowed {
+            return Err(ApiError::method_not_allowed());
+        }
+        if let Some(e) = query_err {
+            return Err(ApiError::wire(&e));
+        }
         let call = Call {
             info,
             req,
@@ -1781,13 +1787,21 @@ where
     // PATCH / APPLY
     // -----------------------------------------------------------------------
 
+    /// Upstream `staging/src/k8s.io/apiextensions-apiserver/pkg/apiserver/customresource_handler.go:397`
+    /// -> `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go:86-96`:
+    /// check patch content-type (`415` for strategic-merge or unsupported) first,
+    /// then require a non-empty object name (`400 "name must be provided"`),
+    /// before negotiating output and validating `PatchOptions`.
     async fn cr_patch_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
-        let n = negotiate(c.req.accept, EndpointKind::Other)?;
         let kind = patch_kind(c.req.content_type)?;
         if kind == Some(PatchKind::Strategic) {
             // Before anything is read: an absent object is `415`, not `404`.
             return Err(ApiError::unsupported_patch(NO_STRATEGIC_MERGE));
         }
+        if c.name().is_empty() {
+            return Err(ApiError::bad_request("name must be provided"));
+        }
+        let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_patch_options(kind.is_none(), c.q().field_manager, c.q().force())?;
         match kind {
             Some(kind) => self.cr_merge_patch(c, r, n, kind).await,
@@ -2284,11 +2298,11 @@ where
     ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
         let opts = delete_options(c.req, c.q())?;
+        check_delete_collection_options(&opts)?;
         let dry_run = !opts.dry_run.is_empty();
         let (meta, items) = self.cr_list(r, c.ns, &list_params(c.q())).await?;
-        let mut out = Vec::with_capacity(items.len());
-        for it in items {
-            let m = stored_meta(&it)?;
+        for it in &items {
+            let m = stored_meta(it)?;
             match self
                 .cr_delete(
                     r,
@@ -2300,12 +2314,14 @@ where
                 )
                 .await
             {
-                Ok((o, _)) => out.push(o),
+                Ok(_) => {}
                 Err(e) if e.code() == 404 => {}
                 Err(e) => return Err(e),
             }
         }
-        self.cr_items_reply(c, r, n, &meta, out)
+        // Return the original list snapshot (upstream
+        // `staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:1353,1452`).
+        self.cr_items_reply(c, r, n, &meta, items)
     }
 
     /// Whether any custom resource is stored under `crd`'s own isolated

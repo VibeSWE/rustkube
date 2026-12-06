@@ -118,6 +118,7 @@ where
     pub(crate) fn try_empty_crd_list(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<&rk_wire::WireError>,
         req: &RestRequest<'_>,
     ) -> ApiResult<Option<RestReply>> {
         if !(info.api_group == "apiextensions.k8s.io"
@@ -152,6 +153,9 @@ where
                 path: info.path,
             },
         )?;
+        if let Some(e) = query_err {
+            return Err(ApiError::wire(e));
+        }
         let rv = crate::pipeline::rv_string(self.store.current_revision());
         let body = serde_json::json!({
             "apiVersion": "apiextensions.k8s.io/v1",
@@ -176,6 +180,7 @@ where
     pub(crate) async fn try_auth_review(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<&rk_wire::WireError>,
         req: &RestRequest<'_>,
     ) -> ApiResult<Option<RestReply>> {
         let (group, namespaced) = match (info.api_group, info.api_version, info.resource) {
@@ -207,9 +212,6 @@ where
         {
             return Err(ApiError::route_not_found());
         }
-        if info.verb != Verb::Create {
-            return Err(ApiError::method_not_allowed());
-        }
         let ns = if namespaced { info.namespace } else { "" };
         check(
             &*self.authz,
@@ -225,6 +227,12 @@ where
                 path: info.path,
             },
         )?;
+        if info.verb != Verb::Create {
+            return Err(ApiError::method_not_allowed());
+        }
+        if let Some(e) = query_err {
+            return Err(ApiError::wire(e));
+        }
         let n = negotiate_for_review(req.accept, EndpointKind::Other)?;
         let pretty = n.pretty() || info.query.pretty();
         check_write_options("CreateOptions", info.query.field_manager)?;
