@@ -14,6 +14,7 @@
 
 pub mod backend;
 pub mod client;
+pub mod compaction;
 pub mod error;
 pub mod ha;
 pub mod lease;
@@ -32,6 +33,7 @@ use tokio::net::TcpListener;
 
 pub use backend::{ETCD_SERVER_VERSION, ETCD_STORAGE_VERSION, EtcdBackend, ShimConfig};
 pub use client::EtcdClient;
+pub use compaction::{CompactorHandle, spawn_compactor, spawn_ha_compactor};
 pub use ha::{ClusterMemberInfo, DelayBlockStore, HaClusterHook};
 #[cfg(unix)]
 pub use service::serve_on_unix_path;

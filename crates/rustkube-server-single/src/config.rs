@@ -33,6 +33,10 @@ pub const DEFAULT_DATA_DIR: &str = "/var/lib/rustkube";
 pub const DEFAULT_RUNTIME_SOCKET: &str = "/run/rustkube/rt.sock";
 /// Default maximum wait for kubelet health and Node `Ready=True` during startup.
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default `--compaction-interval` (upstream `kube-apiserver` default: `5m`).
+pub const DEFAULT_COMPACTION_INTERVAL: Duration = rk_apiserver::DEFAULT_COMPACTION_INTERVAL;
+/// Default `--compaction-retention` (upstream `etcd` / `kube-apiserver` retention: `5m`).
+pub const DEFAULT_COMPACTION_RETENTION: Duration = rk_apiserver::DEFAULT_COMPACTION_RETENTION;
 /// Default ClusterIP range (`10.96.0.0/12`, matching
 /// [`rk_apiserver::alloc::DEFAULT_SERVICE_CIDR`]).
 pub const APISERVER_SERVICE_RANGE: Ipv4Cidr = Ipv4Cidr {
@@ -380,6 +384,11 @@ pub struct ServerConfig {
     /// Upstream `kube-aggregator` dials it (metrics-server's stock manifest
     /// relies on that): set this to accept that risk.
     pub allow_insecure_apiservice_tls: bool,
+    /// Periodic time-based MVCC history compaction policy
+    /// (`--compaction-interval`, `--compaction-retention`). Defaults to `5m`
+    /// interval and `5m` retention; setting `interval = 0` disables periodic
+    /// compaction.
+    pub compaction: rk_apiserver::CompactionConfig,
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -505,6 +514,7 @@ impl ServerConfig {
             service_account_issuers: Vec::new(),
             service_account_jwks_uri: None,
             allow_insecure_apiservice_tls: false,
+            compaction: rk_apiserver::CompactionConfig::default(),
         }
     }
 
@@ -822,6 +832,16 @@ impl ServerConfig {
             rk_authn::validate_jwks_uri(uri)
                 .map_err(|e| err_config(format!("--service-account-jwks-uri: {e}")))?;
         }
+        if self.compaction.interval > rk_apiserver::MAX_COMPACTION_DURATION {
+            return Err(err_config(
+                "--compaction-interval exceeds maximum supported duration (365d)",
+            ));
+        }
+        if self.compaction.retention > rk_apiserver::MAX_COMPACTION_DURATION {
+            return Err(err_config(
+                "--compaction-retention exceeds maximum supported duration (365d)",
+            ));
+        }
         Ok(())
     }
 }
@@ -1132,6 +1152,14 @@ mod tests {
             prefix: 16,
         };
         assert!(c.validate().is_err(), "host bits set");
+        c.service_cidr = APISERVER_SERVICE_RANGE;
+        c.compaction.interval = Duration::ZERO;
+        assert!(c.validate().is_ok());
+        c.compaction.interval = rk_apiserver::MAX_COMPACTION_DURATION + Duration::from_secs(1);
+        assert!(c.validate().is_err());
+        c.compaction = rk_apiserver::CompactionConfig::default();
+        c.compaction.retention = rk_apiserver::MAX_COMPACTION_DURATION + Duration::from_secs(1);
+        assert!(c.validate().is_err());
     }
 
     /// Opus P2 (rk-controllers-workloads): with the controller manager the

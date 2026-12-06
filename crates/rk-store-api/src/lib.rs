@@ -26,6 +26,8 @@ use core::task::{Context, Poll, Waker};
 
 pub use bytes::Bytes;
 
+pub mod compaction;
+
 /// First revision of every RustKube store: `10^12` (13 ASCII digits, ADR-013).
 ///
 /// An empty store reports `current_revision() == INITIAL_REVISION`; the first
@@ -896,6 +898,21 @@ pub trait KvStore: Send + Sync + 'static {
 
     /// Compaction floor: reads/watches at revisions below this fail with `410`.
     fn compacted_revision(&self) -> Revision;
+
+    /// Durable (replicated) compaction floor: the highest compaction this store
+    /// is guaranteed to reproduce after any crash recovery path.
+    ///
+    /// It can lag [`Self::compacted_revision`]: a Raft store restored from a newer
+    /// checkpoint raises its live floor to the checkpoint head without logging a
+    /// `Compact` entry, so a fallback to an older checkpoint + WAL replay would make
+    /// those revisions readable again. Periodic compactors
+    /// ([`compaction::run_compaction_loop`]) plan against this floor and keep
+    /// proposing `compact(rev)` until it covers every aged revision. Raft stores
+    /// return their replicated floor (`0` = never compacted); wrappers forward it.
+    /// The default (the live floor) is correct for stores without such a split.
+    fn durable_compacted_revision(&self) -> Revision {
+        self.compacted_revision()
+    }
 
     /// Linearizable read barrier (Raft `ReadIndex`): returns a revision at least as
     /// new as every write acknowledged before the call.

@@ -4652,3 +4652,432 @@ async fn stream_progress_never_trails_events_already_sent() {
     assert_eq!(p2.header.unwrap().revision, rev - 1);
     handle.shutdown().await;
 }
+
+/// `txn` put retried while the HA replica is not (yet) a ready leader: a
+/// retryable error never mutated state.
+async fn ha_put(
+    store: &rk_raft_store::ha::HaRaftStore,
+    key: &str,
+    value: &str,
+) -> rk_store_api::Revision {
+    use rk_store_api::KvStore as _;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match store
+            .txn(rk_store_api::TxnRequest::put(
+                key.to_owned(),
+                value.to_owned(),
+            ))
+            .await
+        {
+            Ok(out) => return out.committed_rev().expect("put commits"),
+            Err(e) if e.is_retryable() && std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => {
+                return other
+                    .expect("ha_put succeeds")
+                    .committed_rev()
+                    .expect("put commits");
+            }
+        }
+    }
+}
+
+/// Index of the live replica that currently sees itself as the Raft leader.
+async fn ha_wait_leader(
+    stores: &[Arc<rk_raft_store::ha::HaRaftStore>],
+    alive: &[bool],
+    not: Option<usize>,
+) -> usize {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let leader = stores
+            .iter()
+            .zip(alive)
+            .enumerate()
+            .find(|&(i, (s, &up))| up && Some(i) != not && s.leader_hint() == s.id())
+            .map(|(i, _)| i);
+        if let Some(i) = leader {
+            return i;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no leader elected among the live replicas"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until replica `store`'s replicated compaction floor reaches `rev`.
+async fn ha_wait_floor(store: &rk_raft_store::ha::HaRaftStore, rev: rk_store_api::Revision) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while store.compacted_rev() < rev && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        store.compacted_rev() >= rev,
+        "replica {} replicated floor {} never reached {rev}",
+        store.id(),
+        store.compacted_rev()
+    );
+}
+
+/// Astra R1 P1-2: the shipped `--backend=raft-ha --auto-compaction-retention`
+/// compactor (`spawn_ha_compactor`, started on every member) on a real 3-voter
+/// `HaRaftStore` cluster: (a) the initial leader advances the replicated compaction
+/// floor on aged writes, (b) after that leader is killed the newly elected leader
+/// keeps advancing it on later aged writes, and (c) reads and watches below the
+/// floor fail with `410 Expired` on the new leader.
+///
+/// The compactor applies the etcd boundary (Astra R2 P1): an aged revision `R`
+/// compacts the store through `R - 1`, so the replicated floor settles at exactly
+/// `r4 - 1` and `r4` stays replayable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_ha_periodic_compaction_advances_replicated_floor_across_failover() {
+    use rk_etcd_shim::compaction::{CompactionConfig, CompactionHooks};
+    use rk_raft_store::ha::{HaConfig, HaRaftStore, HaStoreConfig};
+    use rk_store_api::{KvStore as _, StoreError, WatchCursor as _};
+
+    const CLUSTER: u64 = 0xc0_4ac7;
+    let voters = [1u64, 2, 3];
+    let net = LoopbackRaft::default();
+    let mut stores: Vec<Arc<HaRaftStore>> = Vec::new();
+    for &id in &voters {
+        let mut ha = HaConfig::new(CLUSTER, id, &voters);
+        ha.node.seed = 0xC0A7 ^ id;
+        let mut cfg = HaStoreConfig::new(ha);
+        cfg.tick = Duration::from_millis(10);
+        let wal = rk_wal::MemStore::new(rk_wal::Geometry {
+            segment_len: 1 << 20,
+            slots: 8,
+        })
+        .unwrap();
+        let routes = net.clone();
+        let store = HaRaftStore::open(
+            cfg,
+            wal,
+            rk_raft_store::MemCheckpointStore::default(),
+            move |inbound| {
+                routes.0.lock().unwrap().insert(id, inbound);
+                Ok(routes)
+            },
+        )
+        .unwrap();
+        stores.push(Arc::new(store));
+    }
+    let policy = CompactionConfig::new(Duration::from_millis(20), Duration::from_millis(150));
+    let mut compactors: Vec<_> = stores
+        .iter()
+        .map(|s| {
+            Some(rk_etcd_shim::spawn_ha_compactor(
+                Arc::clone(s),
+                policy,
+                CompactionHooks::default(),
+            ))
+        })
+        .collect();
+    let mut alive = vec![true; voters.len()];
+
+    // The store floor that keeps the aged revision `r` replayable.
+    let below = |r: rk_store_api::Revision| rk_store_api::Revision(r.get() - 1);
+
+    // (a) The initial leader compacts aged history; the floor replicates.
+    let first = ha_wait_leader(&stores, &alive, None).await;
+    let r1 = ha_put(&stores[first], "/hc/a", "v1").await;
+    let r2 = ha_put(&stores[first], "/hc/a", "v2").await;
+    ha_wait_floor(&stores[first], below(r2)).await;
+    for s in &stores {
+        ha_wait_floor(s, below(r2)).await;
+    }
+    let first_stats = compactors[first].as_ref().unwrap().stats();
+    assert!(first_stats.compactions >= 1, "{first_stats:?}");
+
+    // Kill the initial leader: stop its compactor, cut it off, close the replica.
+    let stopped = compactors[first].take().unwrap().shutdown().await;
+    assert!(stopped.compactions >= 1);
+    net.0.lock().unwrap().remove(&voters[first]);
+    alive[first] = false;
+    {
+        let s = Arc::clone(&stores[first]);
+        tokio::task::spawn_blocking(move || s.shutdown())
+            .await
+            .unwrap();
+    }
+
+    // (b) The newly elected leader keeps compacting later aged writes.
+    let second = ha_wait_leader(&stores, &alive, Some(first)).await;
+    assert_ne!(second, first);
+    let r3 = ha_put(&stores[second], "/hc/a", "v3").await;
+    let r4 = ha_put(&stores[second], "/hc/b", "v1").await;
+    assert!(r4 > r3 && r3 > r2);
+    for (s, _) in stores.iter().zip(&alive).filter(|&(_, &up)| up) {
+        ha_wait_floor(s, below(r4)).await;
+    }
+    let second_stats = compactors[second].as_ref().unwrap().stats();
+    assert!(
+        second_stats.compactions >= 1,
+        "the new leader must propose Compact: {second_stats:?}"
+    );
+
+    // (c) Below the floor: reads, lists and watches are `410 Expired` on the new
+    // leader; the latest state stays readable. The floor never passes `r4 - 1`, so
+    // the event at `r4` stays replayable (etcd `Watch(start_revision = r4)`).
+    let leader = &stores[second];
+    assert_eq!(leader.compacted_rev(), below(r4));
+    assert!(leader.get(b"/hc/b", Some(below(r4))).await.is_ok());
+    let mut replay = leader
+        .subscribe(b"/hc/", below(r4))
+        .expect("watch from the floor replays r4");
+    let ev = timeout(Duration::from_secs(5), replay.next_event())
+        .await
+        .expect("replay of r4")
+        .expect("replay of r4");
+    assert_eq!(ev.rev(), r4, "{ev:?}");
+    for at in [r1, r2] {
+        let err = leader
+            .get(b"/hc/a", Some(at))
+            .await
+            .expect_err("read below floor");
+        assert!(matches!(err, StoreError::Compacted { .. }), "{err:?}");
+        assert_eq!((err.http_status(), err.reason()), (410, "Expired"));
+        let err = leader
+            .list_page(b"/hc/", None, 10, Some(at))
+            .await
+            .expect_err("list below floor");
+        assert!(matches!(err, StoreError::Compacted { .. }), "{err:?}");
+        let err = leader
+            .subscribe(b"/hc/", at)
+            .expect_err("watch below floor");
+        assert!(matches!(err, StoreError::Compacted { .. }), "{err:?}");
+    }
+    let (latest, _) = leader.get(b"/hc/a", None).await.unwrap();
+    assert_eq!(latest.unwrap().value.as_ref(), b"v3");
+
+    for c in compactors.into_iter().flatten() {
+        let _stats = c.shutdown().await;
+    }
+    for (s, up) in stores.into_iter().zip(alive) {
+        if up {
+            tokio::task::spawn_blocking(move || s.shutdown())
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// Astra R2 P1 (Rule 3): shim periodic auto-compaction applies the same etcd
+/// boundary as a client `Compact(R)`. Once the shipped compactor
+/// (`spawn_compactor`, as `--backend=raft --auto-compaction-retention` runs it)
+/// reaches the aged etcd revision `R = 10`, over gRPC `Watch(start_revision = 10)`
+/// still replays the event at `10`, `Watch(start_revision = 9)` is canceled with
+/// `compact_revision = 10`, and the store is compacted through exactly `R - 1`
+/// (never one revision further, and never re-proposed on later ticks). The same
+/// boundary holds after a restart of the data dir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_auto_compaction_keeps_the_aged_revision_watchable_over_grpc() {
+    use rk_etcd_shim::compaction::{CompactionConfig, CompactionHooks};
+    use rk_etcd_shim::revision::to_store;
+    use rk_store_api::Revision;
+
+    /// The aged etcd revision the compactor reaches (the head after 9 writes).
+    const R: i64 = 10;
+
+    /// `Watch(R)` replays the event at `R`; `Watch(R - 1)` and `Range(R - 1)` are
+    /// compacted with floor `R`; `Range(R)` and a repeat `Compact(R)` behave as
+    /// on etcd after `Compact(R)`.
+    async fn assert_etcd_floor(client: &mut EtcdClient, r: i64) {
+        let (_wtx, mut stream) = open_watch(client, b"/registry/", b"/registry0", r).await;
+        let events = collect_watch_events(&mut stream, 1).await;
+        let first = events.first().and_then(|e| e.kv.as_ref());
+        assert_eq!(first.map(|kv| kv.mod_revision), Some(r), "{events:?}");
+        assert_eq!(first.map(|kv| kv.value.as_slice()), Some(&b"v9"[..]));
+        drop(stream);
+        assert_eq!(watch_compacted_revision(client, r - 1).await, r);
+        let err = client
+            .range(registry_at(r - 1))
+            .await
+            .expect_err("range below the floor");
+        assert_eq!(err.message(), MSG_COMPACTED);
+        let kvs = client.range(registry_at(r)).await.expect("range at R").kvs;
+        assert!(kvs.iter().any(|kv| kv.mod_revision == r), "{kvs:?}");
+        let again = client
+            .compact(CompactionRequest {
+                revision: r,
+                physical: true,
+            })
+            .await
+            .expect_err("Compact(R) after periodic compaction to R");
+        assert_eq!(again.message(), MSG_COMPACTED);
+    }
+
+    let root = unique_temp_dir("raft-periodic-boundary");
+    let store = open_raft(&root);
+    let (mut client, handle) = serve_raft(&store).await;
+    let mut head = 0;
+    for i in 1..=9 {
+        head = put_rev(&mut client, "/registry/pods/a", &format!("v{i}")).await;
+    }
+    assert_eq!(head, R);
+    let store_floor = Revision(to_store(Revision(R.unsigned_abs())).get() - 1);
+
+    // Every write precedes the compactor's startup sample, so the only aged
+    // target is the head `R`.
+    let policy = CompactionConfig::new(Duration::from_millis(20), Duration::from_millis(150));
+    let compactor =
+        rk_etcd_shim::spawn_compactor(Arc::clone(&store), policy, CompactionHooks::default());
+    // The planner works in etcd-boundary terms: it reports the covered boundary
+    // `R` (store floor `R - 1`) once `compact` returned.
+    let boundary = to_store(Revision(R.unsigned_abs())).get();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while (store.compacted_rev() < store_floor || compactor.stats().last_compacted_rev < boundary)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        store.compacted_rev(),
+        store_floor,
+        "{:?}",
+        compactor.stats()
+    );
+    assert_eq!(compactor.stats().last_compacted_rev, boundary);
+    // Let the counters of the final attempt settle before comparing them.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = compactor.stats();
+    assert!(settled.compactions >= 1, "{settled:?}");
+    // Later ticks neither compact past `R - 1` nor re-propose the covered boundary.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let later = compactor.stats();
+    assert_eq!(later.compactions, settled.compactions, "{later:?}");
+    assert_eq!(later.errors, 0, "{later:?}");
+    assert!(later.ticks > settled.ticks, "{later:?}");
+    assert_eq!(store.compacted_rev(), store_floor);
+
+    Box::pin(assert_etcd_floor(&mut client, R)).await;
+    let _stats = compactor.shutdown().await;
+    shutdown_raft(handle, store).await;
+
+    // The durable floor reproduces the same etcd boundary after a restart, and a
+    // restarted compactor does not compact further on the idle store.
+    let store = open_raft(&root);
+    assert_eq!(store.compacted_rev(), store_floor);
+    let compactor =
+        rk_etcd_shim::spawn_compactor(Arc::clone(&store), policy, CompactionHooks::default());
+    let (mut client, handle) = serve_raft(&store).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let restarted = compactor.stats();
+    assert_eq!(restarted.compactions, 0, "{restarted:?}");
+    assert_eq!(store.compacted_rev(), store_floor);
+    Box::pin(assert_etcd_floor(&mut client, R)).await;
+    let _stats = compactor.shutdown().await;
+    shutdown_raft(handle, store).await;
+    drop(std::fs::remove_dir_all(&root));
+}
+
+/// Astra R3 P1 (Rule 3): on a fresh (never-compacted) `--backend=raft` store the
+/// shim's periodic compactor must not skip the first write. After a single `Put`
+/// (etcd revision `2`) ages out it compacts to etcd revision `2` — store floor
+/// `INITIAL_REVISION`, exactly like a client `Compact(2)` — so over gRPC
+/// `Watch(2)` replays the put, `Watch(1)` is canceled with `compact_revision = 2`,
+/// and `Range(1)` / a repeat `Compact(2)` are compacted. Later ticks (and a
+/// restarted compactor on the reopened data dir) never re-propose it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_auto_compaction_compacts_the_first_write_over_grpc() {
+    use rk_etcd_shim::compaction::{CompactionConfig, CompactionHooks};
+    use rk_store_api::{INITIAL_REVISION, Revision};
+
+    /// etcd revision of the single write.
+    const FIRST: i64 = 2;
+
+    /// The etcd floor after `Compact(2)`: `Watch(2)` replays the put,
+    /// `Watch(1)` / `Range(1)` are compacted with floor `2`, `Range(2)` reads
+    /// the put, and a repeat `Compact(2)` is refused as compacted.
+    async fn assert_floor_at_first_write(client: &mut EtcdClient) {
+        let (_wtx, mut stream) = open_watch(client, b"/registry/", b"/registry0", FIRST).await;
+        let events = collect_watch_events(&mut stream, 1).await;
+        let first = events.first().and_then(|e| e.kv.as_ref());
+        assert_eq!(first.map(|kv| kv.mod_revision), Some(FIRST), "{events:?}");
+        assert_eq!(first.map(|kv| kv.value.as_slice()), Some(&b"v1"[..]));
+        drop(stream);
+        assert_compacted_below_two(client).await;
+        let kvs = client
+            .range(registry_at(FIRST))
+            .await
+            .expect("range at 2")
+            .kvs;
+        assert_eq!(
+            kvs.iter().map(|kv| kv.mod_revision).collect::<Vec<_>>(),
+            [FIRST]
+        );
+        let again = client
+            .compact(CompactionRequest {
+                revision: FIRST,
+                physical: true,
+            })
+            .await
+            .expect_err("Compact(2) after periodic compaction to 2");
+        assert_eq!(again.message(), MSG_COMPACTED);
+    }
+
+    let root = unique_temp_dir("raft-periodic-first-write");
+    let store = open_raft(&root);
+    // Never compacted: the replicated floor is below the revision space.
+    assert!(store.compacted_rev() < Revision::INITIAL);
+    let (mut client, handle) = serve_raft(&store).await;
+    assert_eq!(put_rev(&mut client, "/registry/pods/a", "v1").await, FIRST);
+
+    // The write precedes the compactor's startup sample, so the only aged target
+    // is etcd revision `2` (raw `INITIAL_REVISION + 1`), compacting the store
+    // through `INITIAL_REVISION`.
+    let store_floor = Revision::INITIAL;
+    let boundary = INITIAL_REVISION + 1;
+    let policy = CompactionConfig::new(Duration::from_millis(20), Duration::from_millis(150));
+    let compactor =
+        rk_etcd_shim::spawn_compactor(Arc::clone(&store), policy, CompactionHooks::default());
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while (store.compacted_rev() < store_floor || compactor.stats().last_compacted_rev < boundary)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        store.compacted_rev(),
+        store_floor,
+        "the first write was never compacted: {:?}",
+        compactor.stats()
+    );
+    assert_eq!(compactor.stats().last_compacted_rev, boundary);
+    // Let the counters of the final attempt settle before comparing them.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = compactor.stats();
+    assert!(settled.compactions >= 1, "{settled:?}");
+    // Later ticks neither compact further nor re-propose etcd revision `2`.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let later = compactor.stats();
+    assert_eq!(later.compactions, settled.compactions, "{later:?}");
+    assert_eq!(later.errors, 0, "{later:?}");
+    assert!(later.ticks > settled.ticks, "{later:?}");
+    assert_eq!(store.compacted_rev(), store_floor);
+
+    Box::pin(assert_floor_at_first_write(&mut client)).await;
+    let _stats = compactor.shutdown().await;
+    shutdown_raft(handle, store).await;
+
+    // The durable floor reproduces the same boundary after a restart, and a
+    // restarted compactor does not re-propose it on the idle store.
+    let store = open_raft(&root);
+    assert_eq!(store.compacted_rev(), store_floor);
+    let compactor =
+        rk_etcd_shim::spawn_compactor(Arc::clone(&store), policy, CompactionHooks::default());
+    let (mut client, handle) = serve_raft(&store).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let restarted = compactor.stats();
+    assert_eq!(restarted.compactions, 0, "{restarted:?}");
+    assert_eq!(restarted.errors, 0, "{restarted:?}");
+    assert_eq!(store.compacted_rev(), store_floor);
+    Box::pin(assert_floor_at_first_write(&mut client)).await;
+    let _stats = compactor.shutdown().await;
+    shutdown_raft(handle, store).await;
+    drop(std::fs::remove_dir_all(&root));
+}
