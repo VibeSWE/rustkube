@@ -591,17 +591,17 @@ fn namespace_deletion_goes_through_admission_and_finalization() {
         req(&a, Method::Get, &format!("{nss}/x"), Value::Null).0,
         200
     );
-    // DeleteCollection uses the same lifecycle.
+    // DeleteCollection is not supported on namespaces (upstream 405; DL2).
     let (c, o) = req(
         &a,
         Method::Delete,
         &format!("{nss}?labelSelector=kubernetes.io%2Fmetadata.name%3Dy"),
         Value::Null,
     );
-    assert_eq!(c, 200, "{o}");
+    assert_eq!(c, 405, "{o}");
     let (c, o) = req(&a, Method::Get, &format!("{nss}/y"), Value::Null);
     assert_eq!(c, 200);
-    assert_eq!(o["status"]["phase"], "Terminating");
+    assert_eq!(o["status"]["phase"], "Active");
     // Binding / eviction run CREATE admission: no new content in a
     // terminating namespace.
     assert_eq!(
@@ -1969,5 +1969,377 @@ fn r2_p3_malformed_and_overflow_rv_create_vs_update() {
             cr_obj,
         );
         assert_eq!(c, 400, "Update CR with RV={bad_rv} must fail 400: {err}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audit batch A2-B1: DELETE / PATCH verb safety (DL2, DL1, DL10, PA-5 = EK9)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dl2_namespace_deletecollection_refused_without_touching_namespaces() {
+    use rk_api_core::Namespace;
+    use rk_api_meta::DeleteOptions;
+    use rk_apiserver::pipeline::{ListParams, WriteOpts};
+
+    let a = api();
+    let nss = "/api/v1/namespaces";
+    for name in ["aaa-dl2-victim", "default", "zzz-dl2-survivor"] {
+        assert_eq!(
+            req(
+                &a,
+                Method::Post,
+                nss,
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Namespace",
+                    "metadata": {"name": name, "labels": {"dl2": "dc"}},
+                }),
+            )
+            .0,
+            201,
+            "{name}"
+        );
+    }
+
+    // 1. Typed pipeline path: delete_collection::<Namespace> must refuse 405
+    // with upstream's Status shape and touch zero namespaces.
+    let admin = Identity::new("system:admin").with_group("system:masters");
+    let err = block_on(a.delete_collection::<Namespace>(
+        "",
+        &ListParams::default(),
+        &DeleteOptions::default(),
+        &WriteOpts::new(&admin, false),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), 405);
+    assert_eq!(err.reason(), "MethodNotAllowed");
+    assert_eq!(
+        err.message(),
+        "the server does not allow this method on the requested resource"
+    );
+    assert_eq!(
+        err.status().details.as_deref(),
+        Some(&rk_api_meta::StatusDetails::default())
+    );
+
+    // 2. REST path: unselected DELETE /api/v1/namespaces and selected variant.
+    for path in [nss, "/api/v1/namespaces?labelSelector=dl2%3Ddc"] {
+        let (c, o) = req(&a, Method::Delete, path, Value::Null);
+        assert_eq!(c, 405, "{path}: {o}");
+        assert_eq!(o["reason"], "MethodNotAllowed");
+        assert_eq!(
+            o["message"],
+            "the server does not allow this method on the requested resource"
+        );
+        assert_eq!(o["details"], json!({}));
+    }
+
+    // 3. Every namespace stays Active with no deletionTimestamp.
+    for name in ["aaa-dl2-victim", "default", "zzz-dl2-survivor"] {
+        let (c, o) = req(&a, Method::Get, &format!("{nss}/{name}"), Value::Null);
+        assert_eq!(c, 200, "{name}: {o}");
+        assert_eq!(o["status"]["phase"], "Active", "{name}: {o}");
+        assert!(
+            o["metadata"].get("deletionTimestamp").is_none(),
+            "{name}: {o}"
+        );
+    }
+
+    // 4. Discovery (/api/v1 and aggregated /api) omits deletecollection for namespaces.
+    let (c, disc) = req(&a, Method::Get, "/api/v1", Value::Null);
+    assert_eq!(c, 200);
+    let ns_res = disc["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "namespaces")
+        .unwrap();
+    let verbs: Vec<&str> = ns_res["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!verbs.contains(&"deletecollection"), "{verbs:?}");
+
+    let agg_reply = block_on(a.handle(&rk_apiserver::rest::RestRequest {
+        method: Method::Get,
+        target: "/api",
+        accept: "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+        content_type: "",
+        body: &[],
+        identity: &admin,
+        user_agent: "test",
+        raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
+    }));
+    let agg: Value = match agg_reply {
+        RestReply::Response(r) => {
+            assert_eq!(r.code, 200);
+            serde_json::from_slice(&r.body).unwrap()
+        }
+        _ => panic!("expected response"),
+    };
+    let agg_ns = agg["items"][0]["versions"][0]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resource"] == "namespaces")
+        .unwrap();
+    let agg_verbs: Vec<&str> = agg_ns["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!agg_verbs.contains(&"deletecollection"), "{agg_verbs:?}");
+}
+
+#[test]
+fn dl1_delete_query_preconditions_single_and_collection() {
+    let a = api();
+    let (c, q1) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "q1", "labels": {"dl1": "y"}},
+        }),
+    );
+    assert_eq!(c, 201, "{q1}");
+    let q1_rv = q1["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let q1_uid = q1["metadata"]["uid"].as_str().unwrap().to_owned();
+
+    // Stale ?resourceVersion=1 -> 409 Conflict with upstream details & message; object survives.
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}/q1?resourceVersion=1"),
+        Value::Null,
+    );
+    assert_eq!(c, 409, "{o}");
+    assert_eq!(o["reason"], "Conflict");
+    assert_eq!(o["details"]["name"], "q1");
+    assert_eq!(o["details"]["kind"], "ConfigMap");
+    assert!(
+        msg(&o).contains(&format!(
+            "the ResourceVersion in the precondition (1) does not match the ResourceVersion in record ({q1_rv})"
+        )),
+        "{o}"
+    );
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/q1"), Value::Null).0,
+        200
+    );
+
+    // Wrong ?uid= -> 409 Conflict with upstream rest.BeforeDelete message; object survives.
+    let bad_uid = "00000000-0000-0000-0000-000000000000";
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}/q1?uid={bad_uid}"),
+        Value::Null,
+    );
+    assert_eq!(c, 409, "{o}");
+    assert_eq!(o["reason"], "Conflict");
+    assert_eq!(o["details"]["name"], "q1");
+    assert_eq!(o["details"]["kind"], "ConfigMap");
+    assert!(
+        msg(&o).contains(&format!(
+            "the UID in the precondition ({bad_uid}) does not match the UID in record ({q1_uid}). The object might have been deleted and then recreated"
+        )),
+        "{o}"
+    );
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/q1"), Value::Null).0,
+        200
+    );
+
+    // DeleteCollection with ?resourceVersion=0 (and NotOlderThan) / ?uid= -> 409, untouched.
+    for query in [
+        "labelSelector=dl1%3Dy&resourceVersion=0",
+        "labelSelector=dl1%3Dy&resourceVersion=0&resourceVersionMatch=NotOlderThan",
+        "labelSelector=dl1%3Dy&uid=00000000-0000-0000-0000-000000000000",
+    ] {
+        let (c, o) = req(&a, Method::Delete, &format!("{CMS}?{query}"), Value::Null);
+        assert_eq!(c, 409, "{query}: {o}");
+        assert_eq!(o["reason"], "Conflict");
+        assert_eq!(
+            req(&a, Method::Get, &format!("{CMS}/q1"), Value::Null).0,
+            200,
+            "{query}"
+        );
+    }
+
+    // Matching ?resourceVersion & ?uid deletes the object.
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}/q1?resourceVersion={q1_rv}&uid={q1_uid}"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{o}");
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/q1"), Value::Null).0,
+        404
+    );
+
+    // Namespace single DELETE query preconditions use upstream namespaces storage wording.
+    let (c, ns_o) = req(&a, Method::Post, "/api/v1/namespaces", ns_obj("dl1-ns"));
+    assert_eq!(c, 201, "{ns_o}");
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        "/api/v1/namespaces/dl1-ns?uid=x",
+        Value::Null,
+    );
+    assert_eq!(c, 409, "{o}");
+    assert_eq!(o["details"]["kind"], "namespaces");
+    assert!(
+        msg(&o).contains("Precondition failed: UID in precondition: x"),
+        "{o}"
+    );
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        "/api/v1/namespaces/dl1-ns?resourceVersion=1",
+        Value::Null,
+    );
+    assert_eq!(c, 409, "{o}");
+    assert_eq!(o["details"]["kind"], "namespaces");
+    assert!(
+        msg(&o).contains("Precondition failed: ResourceVersion in precondition: 1"),
+        "{o}"
+    );
+}
+
+#[test]
+fn dl10_delete_body_ignores_query_parameters() {
+    let a = api();
+    let empty_opts = json!({"apiVersion": "v1", "kind": "DeleteOptions"});
+
+    // ?dryRun=All ignored when body is present -> object is really deleted.
+    assert_eq!(req(&a, Method::Post, CMS, cm("q3")).0, 201);
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}/q3?dryRun=All"),
+        empty_opts.clone(),
+    );
+    assert_eq!(c, 200, "{o}");
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/q3"), Value::Null).0,
+        404
+    );
+
+    // ?propagationPolicy=Orphan ignored when body is present -> no orphan finalizer added.
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            CMS,
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "q4", "finalizers": ["example.com/x"]},
+            }),
+        )
+        .0,
+        201
+    );
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}/q4?propagationPolicy=Orphan"),
+        empty_opts.clone(),
+    );
+    assert_eq!(c, 200, "{o}");
+    assert_eq!(o["metadata"]["finalizers"], json!(["example.com/x"]));
+
+    // Stale ?resourceVersion, wrong ?uid, and even invalid ?dryRun=Bogus are ignored with body.
+    assert_eq!(req(&a, Method::Post, CMS, cm("q5")).0, 201);
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}/q5?resourceVersion=1&uid=wrong&dryRun=Bogus"),
+        empty_opts.clone(),
+    );
+    assert_eq!(c, 200, "{o}");
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/q5"), Value::Null).0,
+        404
+    );
+
+    // DeleteCollection with body honours ListOptions (?labelSelector) but ignores
+    // DeleteOptions query params (?dryRun=All, ?resourceVersion precondition).
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
+            CMS,
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "dc1", "labels": {"dl10": "y"}},
+            }),
+        )
+        .0,
+        201
+    );
+    let (c, o) = req(
+        &a,
+        Method::Delete,
+        &format!("{CMS}?labelSelector=dl10%3Dy&resourceVersion=0&dryRun=All"),
+        empty_opts,
+    );
+    assert_eq!(c, 200, "{o}");
+    assert_eq!(
+        req(&a, Method::Get, &format!("{CMS}/dc1"), Value::Null).0,
+        404
+    );
+}
+
+#[test]
+fn pa5_ek9_patch_on_collection_returns_405() {
+    let a = api();
+    for (ct, path, body) in [
+        ("application/merge-patch+json", CMS, r#"{"data":{"a":"1"}}"#),
+        (
+            "application/strategic-merge-patch+json",
+            CMS,
+            r#"{"data":{"a":"1"}}"#,
+        ),
+        ("application/json-patch+json", CMS, "[]"),
+        (
+            "application/apply-patch+yaml",
+            "/api/v1/namespaces/ns/configmaps?fieldManager=m",
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: z\n",
+        ),
+        (
+            "application/merge-patch+json",
+            "/api/v1/configmaps",
+            r#"{"data":{"a":"1"}}"#,
+        ),
+        (
+            "application/merge-patch+json",
+            "/api/v1/namespaces",
+            r#"{"metadata":{"labels":{"a":"1"}}}"#,
+        ),
+    ] {
+        let (c, o) = patch(&a, path, ct, body);
+        assert_eq!(c, 405, "{ct} {path}: {o}");
+        assert_eq!(o["reason"], "MethodNotAllowed");
+        assert_eq!(
+            o["message"],
+            "the server does not allow this method on the requested resource"
+        );
+        assert_eq!(o["details"], json!({}));
     }
 }

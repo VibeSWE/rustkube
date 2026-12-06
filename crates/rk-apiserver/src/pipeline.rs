@@ -1839,6 +1839,10 @@ impl<S: KvStore> ApiPipeline<S> {
 
     /// DELETE on a collection: deletes every selected object (missing ones
     /// are skipped) and returns them.
+    ///
+    /// Refuses resources without a `CollectionDeleter` (`namespaces`, upstream
+    /// `pkg/registry/core/namespace/storage/storage.go:44-308`) with
+    /// `405 MethodNotAllowed` without listing or modifying any object.
     pub async fn delete_collection<K: ApiKind>(
         &self,
         ns: &str,
@@ -1846,6 +1850,9 @@ impl<S: KvStore> ApiPipeline<S> {
         opts: &DeleteOptions,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(ListMeta, Vec<K>)> {
+        if !K::DEF.allows_delete_collection() {
+            return Err(ApiError::method_not_allowed());
+        }
         let (meta, items) = self.list::<K>(ns, list).await?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
@@ -2654,14 +2661,28 @@ pub(crate) fn should_delete_during_update<K: ApiKind>(new: &K, old: &K) -> bool 
         && new.deletable_on_update()
 }
 
-/// DELETE preconditions (`storage.Preconditions.Check`).
+/// DELETE preconditions (`rest.BeforeDelete` at
+/// `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:84-91`;
+/// `namespaces` uses its own storage wording at
+/// `pkg/registry/core/namespace/storage/storage.go:154-170`).
 pub(crate) fn check_preconditions<K: ApiKind>(obj: &K, opts: &DeleteOptions) -> ApiResult<()> {
     let Some(p) = opts.preconditions.as_deref() else {
         return Ok(());
     };
     let m = obj.meta();
+    let is_ns = K::DEF.id == ResourceId::Namespaces;
     if let Some(uid) = p.uid.as_deref() {
         if uid != m.uid {
+            if is_ns {
+                return Err(ApiError::conflict(
+                    qr::<K>(),
+                    &m.name,
+                    &format!(
+                        "Precondition failed: UID in precondition: {uid}, UID in object meta: {}",
+                        m.uid
+                    ),
+                ));
+            }
             return Err(ApiError::precondition_uid(
                 K::DEF.group,
                 K::DEF.kind,
@@ -2673,6 +2694,16 @@ pub(crate) fn check_preconditions<K: ApiKind>(obj: &K, opts: &DeleteOptions) -> 
     }
     if let Some(rv) = p.resource_version.as_deref() {
         if rv != m.resource_version {
+            if is_ns {
+                return Err(ApiError::conflict(
+                    qr::<K>(),
+                    &m.name,
+                    &format!(
+                        "Precondition failed: ResourceVersion in precondition: {rv}, ResourceVersion in object meta: {}",
+                        m.resource_version
+                    ),
+                ));
+            }
             return Err(ApiError::precondition_rv(
                 K::DEF.group,
                 K::DEF.kind,
