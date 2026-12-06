@@ -7459,8 +7459,9 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
     assert_eq!(ep_json["subsets"][0]["addresses"][0]["ip"], "192.0.2.10");
     h.shutdown().await.unwrap();
 
-    // Loopback-only restart: the stale `--node-ip` (192.0.2.10) is NOT reachable ->
-    // replaced (never kept), while both Endpoints and EndpointSlice stay present.
+    // Loopback-only restart: no reachable non-loopback IPv4 listener exists ->
+    // stale `--node-ip` (192.0.2.10) is cleared and both Endpoints and EndpointSlice
+    // stay present with empty backends (never publishing an unreachable host IP).
     let h = SingleNodeServer::start(cfg(false)).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
     let slice = get(remote).await.expect("slice still published").0;
@@ -7471,8 +7472,8 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
         .flat_map(|e| e.addresses.clone().unwrap_or_default())
         .collect();
     assert!(
-        !addrs.iter().any(|ip| ip == "192.0.2.10"),
-        "stale --node-ip must not remain advertised on loopback restart: {addrs:?}"
+        addrs.is_empty(),
+        "loopback-only restart must leave EndpointSlice/default/kubernetes empty: {addrs:?}"
     );
     let (ep_status, ep_body) = raw_https_get(
         h.local_addr(),
@@ -7482,9 +7483,10 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
     )
     .await;
     assert_eq!(ep_status, 200, "Endpoints/default/kubernetes: {ep_body}");
+    let ep_json: serde_json::Value = serde_json::from_str(&ep_body).unwrap();
     assert!(
-        !ep_body.contains("192.0.2.10"),
-        "stale --node-ip must not remain in Endpoints on loopback restart: {ep_body}"
+        ep_json["subsets"].as_array().is_none_or(Vec::is_empty),
+        "loopback-only restart must leave Endpoints/default/kubernetes subsets empty: {ep_body}"
     );
     h.shutdown().await.unwrap();
 }
@@ -7507,13 +7509,52 @@ async fn coredns_r1_p2_kubernetes_slice_tracks_listener_reachability() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn audit_batch1_a2_a7_k1_a6_spawned_binary_and_http1_smoke() {
     use std::io::{BufRead as _, BufReader};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::Mutex;
 
-    struct ChildGuard(Child);
+    const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+    fn append_capped(buf: &Mutex<String>, line: &str) {
+        let mut s = buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.len() < MAX_CAPTURE_BYTES {
+            let rem = MAX_CAPTURE_BYTES - s.len();
+            if line.len() <= rem {
+                s.push_str(line);
+            } else {
+                let mut end = rem;
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s.push_str(&line[..end]);
+            }
+        }
+    }
+
+    struct ChildGuard {
+        child: Child,
+        reaped: bool,
+    }
+    impl ChildGuard {
+        fn new(child: Child) -> Self {
+            Self {
+                child,
+                reaped: false,
+            }
+        }
+        fn terminate_and_wait(&mut self) -> Option<ExitStatus> {
+            if self.reaped {
+                return None;
+            }
+            let _ignored = self.child.kill();
+            let status = self.child.wait().ok();
+            self.reaped = true;
+            status
+        }
+    }
     impl Drop for ChildGuard {
         fn drop(&mut self) {
-            let _ignored = self.0.kill();
-            let _ignored = self.0.wait();
+            let _ = self.terminate_and_wait();
         }
     }
 
@@ -7536,22 +7577,69 @@ async fn audit_batch1_a2_a7_k1_a6_spawned_binary_and_http1_smoke() {
         .spawn()
         .expect("spawn rustkube-server-single binary");
     let stdout = child.stdout.take().unwrap();
-    let mut guard = ChildGuard(child);
+    let stderr = child.stderr.take().unwrap();
+    let mut guard = ChildGuard::new(child);
 
-    let ready_line = tokio::task::spawn_blocking(move || {
+    let stdout_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<String>();
+
+    let out_cap = Arc::clone(&stdout_buf);
+    let stdout_drain = std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut ready_tx = Some(ready_tx);
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    append_capped(&out_cap, &line);
+                    if line.contains("ready in") {
+                        if let Some(tx) = ready_tx.take() {
+                            let _ignored = tx.send(line.clone());
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let err_cap = Arc::clone(&stderr_buf);
+    let stderr_drain = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
         let mut line = String::new();
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).unwrap();
-            assert!(n > 0, "rustkube-server-single exited before becoming ready");
-            if line.contains("ready in") {
-                return line;
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => append_capped(&err_cap, &line),
             }
         }
-    })
-    .await
-    .unwrap();
+    });
+
+    let ready_line = match tokio::time::timeout(Duration::from_secs(30), ready_rx).await {
+        Ok(Ok(line)) => line,
+        Ok(Err(_)) => {
+            let status = guard.terminate_and_wait();
+            let _ignored = stdout_drain.join();
+            let _ignored = stderr_drain.join();
+            let out = stdout_buf.lock().unwrap().clone();
+            let err = stderr_buf.lock().unwrap().clone();
+            panic!(
+                "rustkube-server-single exited before becoming ready (status={status:?})\n--- stdout ---\n{out}\n--- stderr ---\n{err}"
+            );
+        }
+        Err(_) => {
+            let status = guard.terminate_and_wait();
+            let _ignored = stdout_drain.join();
+            let _ignored = stderr_drain.join();
+            let out = stdout_buf.lock().unwrap().clone();
+            let err = stderr_buf.lock().unwrap().clone();
+            panic!(
+                "timed out waiting 30s for rustkube-server-single readiness (status={status:?})\n--- stdout ---\n{out}\n--- stderr ---\n{err}"
+            );
+        }
+    };
 
     let api_url = ready_line
         .split_whitespace()
@@ -7650,13 +7738,16 @@ async fn audit_batch1_a2_a7_k1_a6_spawned_binary_and_http1_smoke() {
     assert_eq!(items[0]["ports"][0]["name"], "https");
     assert_eq!(items[0]["ports"][0]["protocol"], "TCP");
     assert_eq!(items[0]["ports"][0]["port"], port);
-    if let Some(ep_ip) = ep["subsets"][0]["addresses"][0]["ip"].as_str() {
-        assert_eq!(ep["subsets"][0]["ports"][0]["name"], "https");
-        assert_eq!(ep["subsets"][0]["ports"][0]["protocol"], "TCP");
-        assert_eq!(ep["subsets"][0]["ports"][0]["port"], port);
-        assert_eq!(items[0]["endpoints"][0]["addresses"][0], ep_ip);
-        assert_eq!(items[0]["endpoints"][0]["conditions"]["ready"], true);
-    }
+    // Bound to 127.0.0.1:0 with --advertise-host=127.0.0.1: no reachable non-loopback IPv4
+    // listener exists, so both Endpoints.subsets and EndpointSlice.endpoints stay empty.
+    assert!(
+        ep["subsets"].as_array().is_none_or(Vec::is_empty),
+        "loopback-bound binary must keep Endpoints.subsets empty: {ep_body}"
+    );
+    assert!(
+        items[0]["endpoints"].as_array().is_none_or(Vec::is_empty),
+        "loopback-bound binary must keep EndpointSlice.endpoints empty: {es_body}"
+    );
 
     // --- A2: default ServiceAccount omits automountServiceAccountToken -> pods mount token ---
     let (st, sa_body) = raw_https_get(
@@ -7765,8 +7856,9 @@ async fn audit_batch1_a2_a7_k1_a6_spawned_binary_and_http1_smoke() {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         assert!(
-            guard.0.try_wait().unwrap().is_none(),
-            "rustkube-server-single aborted during pod scheduling / kubelet status write"
+            guard.child.try_wait().unwrap().is_none(),
+            "rustkube-server-single aborted during pod scheduling / kubelet status write\n--- stderr ---\n{}",
+            stderr_buf.lock().unwrap()
         );
         let (st, body) = raw_https_get(
             addr,
@@ -7839,11 +7931,15 @@ async fn audit_batch1_a2_a7_k1_a6_spawned_binary_and_http1_smoke() {
 
     // Server is still alive and ready after all debug workload writes.
     assert!(
-        guard.0.try_wait().unwrap().is_none(),
-        "rustkube-server-single exited unexpectedly after HTTP/1.1 workload writes"
+        guard.child.try_wait().unwrap().is_none(),
+        "rustkube-server-single exited unexpectedly after HTTP/1.1 workload writes\n--- stderr ---\n{}",
+        stderr_buf.lock().unwrap()
     );
     let (st, ready_body) = raw_https_get(addr, "/readyz", &ca_pem, auth).await;
     assert_eq!(st, 200, "/readyz after K1 smoke: {ready_body}");
+    let _ = guard.terminate_and_wait();
+    let _ignored = stdout_drain.join();
+    let _ignored = stderr_drain.join();
 }
 
 /// Upgrade / idempotent restart safety for A2, A6, A7:
@@ -7907,4 +8003,563 @@ async fn audit_batch1_upgrade_preserves_existing_sa_and_reconciles_bootstrap_obj
         assert_eq!(st, 200, "GET {path} after upgrade restart: {body}");
     }
     h2.shutdown().await.unwrap();
+}
+
+/// Helper: GET over HTTPS validating the server certificate against the target IP SAN directly.
+async fn raw_https_get_to_ip(
+    addr: SocketAddr,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+) -> Result<(u16, String), String> {
+    let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())?;
+    let mut roots = rustls::RootCertStore::empty();
+    for der in ca_ders {
+        roots
+            .add(CertificateDer::from(der))
+            .map_err(|e| e.to_string())?;
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots);
+    let mut tls_cfg = match client_cert_pem {
+        Some((cert_pem, key_pem)) => {
+            let certs: Vec<CertificateDer<'static>> =
+                rk_authn::decode_pem_all(cert_pem, "CERTIFICATE")
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(CertificateDer::from)
+                    .collect();
+            let key = rk_authn::decode_pem_single_secret(key_pem, "PRIVATE KEY")
+                .map_err(|e| e.to_string())?;
+            builder
+                .with_client_auth_cert(
+                    certs,
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+                )
+                .map_err(|e| e.to_string())?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let server_name = ServerName::IpAddress(addr.ip().into());
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ignored = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", addr.to_string())
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| e.to_string())?;
+    let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?
+        .to_bytes();
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+/// P1-1 (A7): Wildcard `0.0.0.0:0` bind publishes a reachable non-loopback IPv4
+/// endpoint whose `https://<published-ip>:<published-port>/readyz` serves HTTP 200
+/// with valid IP SAN TLS; loopback `127.0.0.1:0` bind on the very same host
+/// (which has that non-loopback interface) MUST NOT publish the unreachable host IPv4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_a7_loopback_vs_wildcard_endpoint_reachability() {
+    // 1. Wildcard 0.0.0.0:0 bind (default loopback node_ip, no advertise_host):
+    //    discovers host non-loopback IPv4 and serves /readyz on it.
+    let dir_wc = TempDir::new().unwrap();
+    let mut wc_cfg = ServerConfig::for_tests(dir_wc.path());
+    wc_cfg.bind_addr = "0.0.0.0:0".parse().unwrap();
+    wc_cfg.advertise_host = None;
+    let wc = SingleNodeServer::start(wc_cfg).await.unwrap();
+    let wc_ca = std::fs::read_to_string(dir_wc.path().join("pki/ca.crt")).unwrap();
+    let wc_cert = std::fs::read_to_string(dir_wc.path().join("pki/admin.crt")).unwrap();
+    let wc_key = std::fs::read_to_string(dir_wc.path().join("pki/admin.key")).unwrap();
+    let wc_auth = Some((wc_cert.as_str(), wc_key.as_str()));
+    let wc_local = SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        wc.local_addr().port(),
+    );
+
+    let (st, ep_body) = raw_https_get(
+        wc_local,
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        &wc_ca,
+        wc_auth,
+    )
+    .await;
+    assert_eq!(st, 200, "wildcard Endpoints: {ep_body}");
+    let ep_json: serde_json::Value = serde_json::from_str(&ep_body).unwrap();
+
+    let (st, es_body) = raw_https_get(
+        wc_local,
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &wc_ca,
+        wc_auth,
+    )
+    .await;
+    assert_eq!(st, 200, "wildcard EndpointSlice: {es_body}");
+    let es_json: serde_json::Value = serde_json::from_str(&es_body).unwrap();
+
+    let published_ip_str = ep_json["subsets"][0]["addresses"][0]["ip"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!("wildcard 0.0.0.0 bind on host with non-loopback NIC must publish IP: {ep_body}")
+        });
+    let published_ip: std::net::Ipv4Addr = published_ip_str.parse().unwrap();
+    let published_port =
+        u16::try_from(ep_json["subsets"][0]["ports"][0]["port"].as_u64().unwrap()).unwrap();
+    assert_eq!(published_port, wc.local_addr().port());
+    assert_eq!(
+        es_json["endpoints"][0]["addresses"][0].as_str(),
+        Some(published_ip_str)
+    );
+    assert_eq!(es_json["endpoints"][0]["conditions"]["ready"], true);
+    assert_eq!(
+        es_json["ports"][0]["port"].as_u64(),
+        Some(u64::from(published_port))
+    );
+
+    // Actually connect to https://<published-ip>:<published-port>/readyz with IP SAN validation.
+    let published_addr = SocketAddr::new(std::net::IpAddr::V4(published_ip), published_port);
+    let (ready_st, ready_body) = raw_https_get_to_ip(published_addr, "/readyz", &wc_ca, wc_auth)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "failed to reach published wildcard endpoint https://{published_addr}/readyz: {e}"
+            )
+        });
+    assert_eq!(
+        ready_st, 200,
+        "published wildcard endpoint /readyz failed: {ready_body}"
+    );
+    wc.shutdown().await.unwrap();
+
+    // 2. Loopback 127.0.0.1:0 bind on the SAME host (known to have `published_ip`!):
+    //    MUST NOT publish the unreachable host IPv4; subsets and endpoints stay empty.
+    let dir_lo = TempDir::new().unwrap();
+    let mut lo_cfg = ServerConfig::for_tests(dir_lo.path());
+    lo_cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+    lo_cfg.advertise_host = None;
+    let lo = SingleNodeServer::start(lo_cfg).await.unwrap();
+    let lo_ca = std::fs::read_to_string(dir_lo.path().join("pki/ca.crt")).unwrap();
+    let lo_cert = std::fs::read_to_string(dir_lo.path().join("pki/admin.crt")).unwrap();
+    let lo_key = std::fs::read_to_string(dir_lo.path().join("pki/admin.key")).unwrap();
+    let lo_auth = Some((lo_cert.as_str(), lo_key.as_str()));
+
+    let (st, ep_body) = raw_https_get(
+        lo.local_addr(),
+        "/api/v1/namespaces/default/endpoints/kubernetes",
+        &lo_ca,
+        lo_auth,
+    )
+    .await;
+    assert_eq!(st, 200, "loopback Endpoints: {ep_body}");
+    let ep_json: serde_json::Value = serde_json::from_str(&ep_body).unwrap();
+    assert!(
+        ep_json["subsets"].as_array().is_none_or(Vec::is_empty),
+        "loopback 127.0.0.1 bind must NOT publish unreachable host IP {published_ip} in Endpoints: {ep_body}"
+    );
+    assert!(
+        !ep_body.contains(published_ip_str),
+        "unreachable host IP {published_ip_str} leaked into Endpoints: {ep_body}"
+    );
+
+    let (st, es_body) = raw_https_get(
+        lo.local_addr(),
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &lo_ca,
+        lo_auth,
+    )
+    .await;
+    assert_eq!(st, 200, "loopback EndpointSlice: {es_body}");
+    let es_json: serde_json::Value = serde_json::from_str(&es_body).unwrap();
+    assert!(
+        es_json["endpoints"].as_array().is_none_or(Vec::is_empty),
+        "loopback 127.0.0.1 bind must NOT publish unreachable host IP {published_ip} in EndpointSlice: {es_body}"
+    );
+    assert!(
+        !es_body.contains(published_ip_str),
+        "unreachable host IP {published_ip_str} leaked into EndpointSlice: {es_body}"
+    );
+    lo.shutdown().await.unwrap();
+}
+
+/// P1-2 (A7/A6): After startup, `system:rk-bootstrap` (both direct client-cert and
+/// HTTPS impersonation) is DENIED (`403`) on creating/updating unrelated `Endpoints`
+/// (`default/other`, `kube-public/kubernetes`) and creating/getting `PriorityClass`
+/// objects, because those grants live ONLY in the startup-only `BootstrapPhaseAuthorizer`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_bootstrap_identity_denied_endpoints_and_priorityclasses_after_startup() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(ServerConfig::for_tests(dir.path()))
+        .await
+        .unwrap();
+    let ca_pem = std::fs::read_to_string(dir.path().join("pki/ca.crt")).unwrap();
+    let admin = RequestContext::new(Identity::default());
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+
+    // Seed an existing `default/other` Endpoints as admin so PUT tests update authz cleanly.
+    let admin_cert = std::fs::read_to_string(dir.path().join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(dir.path().join("pki/admin.key")).unwrap();
+    let (st, seed_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/default/endpoints",
+        &ca_pem,
+        Some((&admin_cert, &admin_key)),
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"other","namespace":"default"}}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "seed default/other Endpoints: {seed_body}");
+
+    // Grant `mallory` permission to impersonate `system:rk-bootstrap`.
+    remote
+        .create_typed(
+            &admin,
+            &CrObj(ClusterRole {
+                type_meta: ClusterRole::type_meta(),
+                metadata: ObjectMeta {
+                    name: "p1-2-impersonate-bootstrap".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                rules: Some(vec![
+                    rule(&["impersonate"], "", &["users"], &["system:rk-bootstrap"]),
+                    rule(&["impersonate"], "", &["groups"], &["system:authenticated"]),
+                ]),
+                aggregation_rule: None,
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote
+        .create_typed(
+            &admin,
+            &user_binding(
+                "p1-2-impersonate-bootstrap",
+                "mallory-p1-2",
+                "p1-2-impersonate-bootstrap",
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mallory_cert = handle
+        .pki()
+        .issue_client_cert("mallory-p1-2", vec!["system:authenticated".to_owned()])
+        .unwrap();
+    let mallory = remote_for_cert(&handle, &mallory_cert);
+    let as_bootstrap =
+        RequestContext::new(Identity::default()).with_impersonate(bootstrap_identity());
+    wait_until("mallory impersonate rk-bootstrap active", || async {
+        mallory
+            .get_typed::<NsObj>(
+                &as_bootstrap,
+                NamespaceScope::Cluster,
+                "default",
+                &GetOptions::default(),
+            )
+            .await
+            .is_ok()
+    })
+    .await;
+
+    let bootstrap_cert = handle
+        .pki()
+        .issue_client_cert(
+            "system:rk-bootstrap",
+            vec!["system:authenticated".to_owned()],
+        )
+        .unwrap();
+    let boot_auth = Some((
+        bootstrap_cert.cert_pem.as_str(),
+        bootstrap_cert.key_pem.as_str(),
+    ));
+
+    // Direct `system:rk-bootstrap` client-cert checks over HTTPS:
+    let (st, body) = raw_https_http1_write(
+        handle.local_addr(),
+        "POST",
+        "/api/v1/namespaces/default/endpoints",
+        "application/json",
+        &ca_pem,
+        boot_auth,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"unauthorized-ep","namespace":"default"}}"#,
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "create default/unauthorized-ep must be 403: {body}"
+    );
+
+    let (st, body) = raw_https_http1_write(
+        handle.local_addr(),
+        "PUT",
+        "/api/v1/namespaces/default/endpoints/other",
+        "application/json",
+        &ca_pem,
+        boot_auth,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"other","namespace":"default"}}"#,
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "update default/other Endpoints must be 403: {body}"
+    );
+
+    let (st, body) = raw_https_http1_write(
+        handle.local_addr(),
+        "POST",
+        "/api/v1/namespaces/kube-public/endpoints",
+        "application/json",
+        &ca_pem,
+        boot_auth,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"kubernetes","namespace":"kube-public"}}"#,
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "create kube-public/kubernetes Endpoints must be 403: {body}"
+    );
+
+    let (st, body) = raw_https_http1_write(
+        handle.local_addr(),
+        "POST",
+        "/apis/scheduling.k8s.io/v1/priorityclasses",
+        "application/json",
+        &ca_pem,
+        boot_auth,
+        r#"{"apiVersion":"scheduling.k8s.io/v1","kind":"PriorityClass","metadata":{"name":"unauthorized-pc"},"value":100}"#,
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "create unrelated PriorityClass must be 403: {body}"
+    );
+
+    let (st, body) = raw_https_get(
+        handle.local_addr(),
+        "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
+        &ca_pem,
+        boot_auth,
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "get system-cluster-critical PriorityClass via persisted bootstrap role must be 403: {body}"
+    );
+
+    // Impersonated HTTPS caller (`mallory` impersonating `system:rk-bootstrap`) is also denied:
+    let mallory_auth = Some((
+        mallory_cert.cert_pem.as_str(),
+        mallory_cert.key_pem.as_str(),
+    ));
+    let imp_headers = [
+        ("Impersonate-User", "system:rk-bootstrap"),
+        ("Impersonate-Group", "system:authenticated"),
+    ];
+    for path in [
+        "/api/v1/namespaces/default/endpoints/other",
+        "/apis/scheduling.k8s.io/v1/priorityclasses/system-cluster-critical",
+    ] {
+        let (st, body) = raw_https_request(
+            handle.local_addr(),
+            "GET",
+            path,
+            &ca_pem,
+            mallory_auth,
+            &imp_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st, 403,
+            "impersonated system:rk-bootstrap GET {path} must be 403: {body}"
+        );
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// P1-3 (A7): On restart/upgrade, bootstrap:
+/// 1. Preserves a foreign/administrator-managed `default/kubernetes` EndpointSlice
+///    (including an `IPv6` slice!) without overwriting its endpoints or ownership label;
+/// 2. Replaces a RustKube-owned `default/kubernetes` EndpointSlice whose `addressType`
+///    differs (`IPv6` -> `IPv4`) by deleting it with UID + resourceVersion preconditions
+///    and recreating it cleanly instead of failing with immutable-field `422`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_batch1_a7_preserves_foreign_endpointslice_and_replaces_owned_ipv6_slice() {
+    let dir = TempDir::new().unwrap();
+
+    // Boot 1: initialize durable store, then replace default/kubernetes EndpointSlice
+    // with a foreign/admin-managed IPv6 slice.
+    let h1 = SingleNodeServer::start(durable_cfg(dir.path(), "es-upgrade-node"))
+        .await
+        .unwrap();
+    let ca_pem = std::fs::read_to_string(dir.path().join("pki/ca.crt")).unwrap();
+    let admin_cert = std::fs::read_to_string(dir.path().join("pki/admin.crt")).unwrap();
+    let admin_key = std::fs::read_to_string(dir.path().join("pki/admin.key")).unwrap();
+    let auth = Some((admin_cert.as_str(), admin_key.as_str()));
+
+    let (st, body) = raw_https_request(
+        h1.local_addr(),
+        "DELETE",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, 200, "delete initial slice: {body}");
+
+    let foreign_payload = r#"{
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "labels": {
+                "kubernetes.io/service-name": "kubernetes",
+                "endpointslice.kubernetes.io/managed-by": "admin-controller",
+                "custom": "keep"
+            }
+        },
+        "addressType": "IPv6",
+        "endpoints": [{"addresses": ["2001:db8::1"], "conditions": {"ready": true}}],
+        "ports": [{"name": "https", "protocol": "TCP", "port": 8443}]
+    }"#;
+    let (st, created_foreign) = raw_https_post_json(
+        h1.local_addr(),
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+        &ca_pem,
+        auth,
+        foreign_payload,
+    )
+    .await;
+    assert_eq!(st, 201, "create foreign IPv6 slice: {created_foreign}");
+    let foreign_uid =
+        serde_json::from_str::<serde_json::Value>(&created_foreign).unwrap()["metadata"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    h1.shutdown().await.unwrap();
+
+    // Boot 2 (loopback restart): foreign IPv6 slice must NOT block startup and must remain untouched.
+    let h2 = SingleNodeServer::start(durable_cfg(dir.path(), "es-upgrade-node"))
+        .await
+        .expect("restart with foreign IPv6 EndpointSlice must succeed");
+    let (st, after_foreign) = raw_https_get(
+        h2.local_addr(),
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "GET foreign slice after restart: {after_foreign}");
+    let fj: serde_json::Value = serde_json::from_str(&after_foreign).unwrap();
+    assert_eq!(fj["metadata"]["uid"], foreign_uid);
+    assert_eq!(fj["addressType"], "IPv6");
+    assert_eq!(
+        fj["metadata"]["labels"]["endpointslice.kubernetes.io/managed-by"],
+        "admin-controller"
+    );
+    assert_eq!(fj["metadata"]["labels"]["custom"], "keep");
+    assert_eq!(fj["endpoints"][0]["addresses"][0], "2001:db8::1");
+    assert_eq!(fj["ports"][0]["port"], 8443);
+
+    // Now replace with a RustKube-owned IPv6 slice to test owned IPv6 -> IPv4 upgrade.
+    let (st, body) = raw_https_request(
+        h2.local_addr(),
+        "DELETE",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, 200, "delete foreign slice: {body}");
+
+    let owned_v6_payload = r#"{
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "labels": {
+                "kubernetes.io/service-name": "kubernetes",
+                "endpointslice.kubernetes.io/managed-by": "rustkube-apiserver"
+            }
+        },
+        "addressType": "IPv6",
+        "endpoints": [{"addresses": ["2001:db8::2"], "conditions": {"ready": true}}],
+        "ports": [{"name": "https", "protocol": "TCP", "port": 6443}]
+    }"#;
+    let (st, created_owned_v6) = raw_https_post_json(
+        h2.local_addr(),
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+        &ca_pem,
+        auth,
+        owned_v6_payload,
+    )
+    .await;
+    assert_eq!(st, 201, "create owned IPv6 slice: {created_owned_v6}");
+    let owned_v6_uid =
+        serde_json::from_str::<serde_json::Value>(&created_owned_v6).unwrap()["metadata"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    h2.shutdown().await.unwrap();
+
+    // Boot 3 (wildcard with node_ip 192.0.2.10): owned IPv6 slice is deleted with
+    // UID + RV preconditions and recreated as IPv4 with 192.0.2.10.
+    let mut cfg3 = durable_cfg(dir.path(), "es-upgrade-node");
+    cfg3.bind_addr = "0.0.0.0:0".parse().unwrap();
+    cfg3.node_ip = "192.0.2.10".parse().unwrap();
+    let h3 = SingleNodeServer::start(cfg3)
+        .await
+        .expect("restart replacing owned IPv6 EndpointSlice with IPv4 must succeed");
+    let h3_local = SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        h3.local_addr().port(),
+    );
+    let (st, after_owned) = raw_https_get(
+        h3_local,
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        &ca_pem,
+        auth,
+    )
+    .await;
+    assert_eq!(st, 200, "GET recreated IPv4 slice: {after_owned}");
+    let oj: serde_json::Value = serde_json::from_str(&after_owned).unwrap();
+    assert_ne!(
+        oj["metadata"]["uid"].as_str(),
+        Some(owned_v6_uid.as_str()),
+        "owned IPv6 -> IPv4 upgrade must delete and recreate the slice (new UID)"
+    );
+    assert_eq!(oj["addressType"], "IPv4");
+    assert_eq!(
+        oj["metadata"]["labels"]["endpointslice.kubernetes.io/managed-by"],
+        "rustkube-apiserver"
+    );
+    assert_eq!(oj["endpoints"][0]["addresses"][0], "192.0.2.10");
+    assert_eq!(oj["ports"][0]["port"], i64::from(h3.local_addr().port()));
+    h3.shutdown().await.unwrap();
 }

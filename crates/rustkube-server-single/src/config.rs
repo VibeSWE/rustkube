@@ -494,8 +494,8 @@ impl ServerConfig {
     }
 
     /// Non-loopback IPv4 endpoint address published in `Endpoints/default/kubernetes`
-    /// and `EndpointSlice/default/kubernetes`, matching upstream Kubernetes v1.37.3
-    /// `ResolveBindAddress`:
+    /// and `EndpointSlice/default/kubernetes`, only when reachable on the bound
+    /// listener:
     ///
     /// 1. Explicit `--advertise-host` if it parses as a usable IPv4 address.
     /// 2. Explicit `--bind-addr` if it is a specific usable IPv4 address.
@@ -503,12 +503,19 @@ impl ServerConfig {
     ///    `--node-ip` is a usable IPv4 address (never advertising an unreachable
     ///    `--node-ip` on a loopback-only listener).
     /// 4. Host primary non-loopback IPv4 interface address (default-route lookup,
-    ///    matching upstream `utilnet.ChooseHostInterface`), returning `None` only
-    ///    in a loopback-only network namespace with no non-loopback IPv4 address.
+    ///    matching upstream `utilnet.ChooseHostInterface`), **strictly** when
+    ///    `--bind-addr` is the IPv4 wildcard `0.0.0.0` (which accepts IPv4 on
+    ///    that interface). Loopback (`127.0.0.1`) and IPv6-only listeners never
+    ///    fall back to host IPv4 discovery and instead return `None` so both
+    ///    `Endpoints` and `EndpointSlice` stay empty rather than advertising an
+    ///    unreachable backend.
     #[must_use]
     pub fn kubernetes_endpoint_ip(&self) -> Option<Ipv4Addr> {
-        self.configured_kubernetes_endpoint_ip()
-            .or_else(choose_host_ipv4)
+        self.configured_kubernetes_endpoint_ip().or_else(|| {
+            (self.bind_addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+                .then(choose_host_ipv4)
+                .flatten()
+        })
     }
 
     /// Deterministic config-derived endpoint IP without inspecting host interfaces.
@@ -727,14 +734,10 @@ mod tests {
             c.configured_kubernetes_endpoint_ip(),
             Some(Ipv4Addr::new(192, 0, 2, 10))
         );
-        // Loopback-only listener: the configured `--node-ip` is NOT advertised;
-        // fallback uses the host's primary non-loopback IPv4 (never 192.0.2.10).
+        // Loopback-only listener: neither `--node-ip` nor host IPv4 discovery is advertised.
         c.bind_addr = "127.0.0.1:6443".parse().unwrap();
         assert_eq!(c.configured_kubernetes_endpoint_ip(), None);
-        assert_ne!(
-            c.kubernetes_endpoint_ip(),
-            Some(Ipv4Addr::new(192, 0, 2, 10))
-        );
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
         // Explicit usable advertise-host wins (like upstream --advertise-address).
         c.advertise_host = Some("203.0.113.5".to_owned());
         assert_eq!(
@@ -751,6 +754,40 @@ mod tests {
         c.bind_addr = "0.0.0.0:6443".parse().unwrap();
         c.node_ip = "127.0.0.1".parse().unwrap();
         assert_eq!(c.configured_kubernetes_endpoint_ip(), None);
+    }
+
+    #[test]
+    fn kubernetes_endpoint_ip_loopback_and_ipv6_never_advertise_host_ipv4() {
+        let host_ipv4 = choose_host_ipv4();
+        let mut c = ServerConfig::new("/d");
+        c.node_ip = "127.0.0.1".parse().unwrap();
+        c.advertise_host = None;
+
+        // Default loopback bind must NEVER fall back to the host's non-loopback IPv4.
+        c.bind_addr = "127.0.0.1:6443".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+        if let Some(ip) = host_ipv4 {
+            assert_ne!(c.kubernetes_endpoint_ip(), Some(ip));
+        }
+
+        // Loopback bind + loopback advertise-host also has no reachable non-loopback IPv4.
+        c.advertise_host = Some("127.0.0.1".to_owned());
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+        c.advertise_host = None;
+
+        // Specific IPv6-only binds must NEVER fall back to the host's IPv4 address.
+        c.bind_addr = "[::1]:6443".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+        c.bind_addr = "[2001:db8::1]:6443".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+
+        // IPv6 wildcard bind without an explicit IPv4 node_ip must NOT fall back to IPv4 discovery.
+        c.bind_addr = "[::]:6443".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+
+        // IPv4 wildcard bind accepts IPv4 on every host interface -> host IPv4 discovery allowed.
+        c.bind_addr = "0.0.0.0:6443".parse().unwrap();
+        assert_eq!(c.kubernetes_endpoint_ip(), host_ipv4);
     }
 
     #[test]

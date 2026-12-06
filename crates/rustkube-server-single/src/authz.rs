@@ -478,7 +478,7 @@ pub fn bootstrap_cluster_role() -> ClusterRole {
                     "update".to_owned(),
                 ]),
                 api_groups: vec![String::new()],
-                resources: vec!["endpoints".to_owned(), "services".to_owned()],
+                resources: vec!["services".to_owned()],
                 resource_names: Vec::new(),
                 non_resource_urls: Vec::new(),
             },
@@ -490,13 +490,6 @@ pub fn bootstrap_cluster_role() -> ClusterRole {
                 ]),
                 api_groups: vec!["discovery.k8s.io".to_owned()],
                 resources: vec!["endpointslices".to_owned()],
-                resource_names: Vec::new(),
-                non_resource_urls: Vec::new(),
-            },
-            PolicyRule {
-                verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
-                api_groups: vec!["scheduling.k8s.io".to_owned()],
-                resources: vec!["priorityclasses".to_owned()],
                 resource_names: Vec::new(),
                 non_resource_urls: Vec::new(),
             },
@@ -956,16 +949,24 @@ impl BootstrapPhaseAuthorizer {
             return false;
         }
         match (res.group, res.resource, attrs.request.verb) {
-            ("", "services" | "endpoints", "create" | "get" | "update")
-            | ("discovery.k8s.io", "endpointslices", "create" | "get" | "update") => {
+            ("", "services" | "endpoints", "create")
+            | ("discovery.k8s.io", "endpointslices", "create") => {
                 attrs.request.namespace == "default"
                     && (res.name.is_empty() || res.name == "kubernetes")
             }
-            ("scheduling.k8s.io", "priorityclasses", "create" | "get") => {
+            ("", "services" | "endpoints", "get" | "update")
+            | ("discovery.k8s.io", "endpointslices", "get" | "update" | "delete") => {
+                attrs.request.namespace == "default" && res.name == "kubernetes"
+            }
+            ("scheduling.k8s.io", "priorityclasses", "create") => {
                 attrs.request.namespace.is_empty()
                     && (res.name.is_empty()
                         || res.name == "system-cluster-critical"
                         || res.name == "system-node-critical")
+            }
+            ("scheduling.k8s.io", "priorityclasses", "get") => {
+                attrs.request.namespace.is_empty()
+                    && (res.name == "system-cluster-critical" || res.name == "system-node-critical")
             }
             ("", "namespaces" | "serviceaccounts", "create" | "get")
             | (
@@ -1959,5 +1960,123 @@ mod tests {
                 .any(|r| r.resources.iter().any(|res| res == "configmaps")),
             "expected configmaps rule in rules_for output: {rules:?}"
         );
+    }
+
+    #[test]
+    fn bootstrap_cluster_role_has_no_persisted_endpoints_or_priorityclasses() {
+        let role = bootstrap_cluster_role();
+        for verb in [
+            "create", "get", "update", "patch", "delete", "list", "watch",
+        ] {
+            assert!(
+                !role_allows(&role, "", "endpoints", verb),
+                "persisted system:rk-bootstrap must not grant {verb} on endpoints"
+            );
+            assert!(
+                !role_allows(&role, "scheduling.k8s.io", "priorityclasses", verb),
+                "persisted system:rk-bootstrap must not grant {verb} on priorityclasses"
+            );
+        }
+
+        let gate = BootstrapPhaseGate::new();
+        let authz = BootstrapPhaseAuthorizer { gate: gate.clone() };
+        let user = UserInfo::new(USER_BOOTSTRAP, &[]);
+        let mk = |verb: &'static str,
+                  group: &'static str,
+                  resource: &'static str,
+                  namespace: &'static str,
+                  name: &'static str| {
+            Attributes::new(AuthzRequest {
+                user,
+                verb,
+                namespace,
+                target: Target::Resource(ResourceAttrs {
+                    group,
+                    resource,
+                    subresource: "",
+                    name,
+                }),
+            })
+        };
+
+        // Inactive gate denies everything.
+        assert_eq!(
+            authz.decide(&mk("create", "", "endpoints", "default", "")),
+            RbacDecision::NoOpinion
+        );
+
+        let _active = gate.activate();
+        // Allowed exact bootstrap targets during active phase.
+        assert_eq!(
+            authz.decide(&mk("create", "", "endpoints", "default", "")),
+            RbacDecision::Allow
+        );
+        assert_eq!(
+            authz.decide(&mk("get", "", "endpoints", "default", "kubernetes")),
+            RbacDecision::Allow
+        );
+        assert_eq!(
+            authz.decide(&mk("update", "", "endpoints", "default", "kubernetes")),
+            RbacDecision::Allow
+        );
+        assert_eq!(
+            authz.decide(&mk(
+                "delete",
+                "discovery.k8s.io",
+                "endpointslices",
+                "default",
+                "kubernetes"
+            )),
+            RbacDecision::Allow
+        );
+        assert_eq!(
+            authz.decide(&mk(
+                "create",
+                "scheduling.k8s.io",
+                "priorityclasses",
+                "",
+                ""
+            )),
+            RbacDecision::Allow
+        );
+        assert_eq!(
+            authz.decide(&mk(
+                "get",
+                "scheduling.k8s.io",
+                "priorityclasses",
+                "",
+                "system-cluster-critical"
+            )),
+            RbacDecision::Allow
+        );
+        // Unrelated names, namespaces, or empty names on get/update/delete are denied.
+        for denied in [
+            mk("get", "", "endpoints", "default", ""),
+            mk("update", "", "endpoints", "default", ""),
+            mk("get", "", "endpoints", "default", "other"),
+            mk("create", "", "endpoints", "kube-public", ""),
+            mk(
+                "delete",
+                "discovery.k8s.io",
+                "endpointslices",
+                "default",
+                "",
+            ),
+            mk(
+                "delete",
+                "discovery.k8s.io",
+                "endpointslices",
+                "default",
+                "other",
+            ),
+            mk("get", "scheduling.k8s.io", "priorityclasses", "", ""),
+            mk("get", "scheduling.k8s.io", "priorityclasses", "", "custom"),
+        ] {
+            assert_eq!(
+                authz.decide(&denied),
+                RbacDecision::NoOpinion,
+                "unexpected allow for {denied:?}"
+            );
+        }
     }
 }

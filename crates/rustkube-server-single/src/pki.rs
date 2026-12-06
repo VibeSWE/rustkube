@@ -749,6 +749,12 @@ fn apiserver_sans(config: &ServerConfig) -> (Vec<String>, Vec<IpAddr>) {
     if !config.node_ip.is_unspecified() && !ips.contains(&config.node_ip) {
         ips.push(config.node_ip);
     }
+    if let Some(ep_ip) = config.kubernetes_endpoint_ip() {
+        let ip = IpAddr::V4(ep_ip);
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
     if let Some(adv) = &config.advertise_host {
         let stripped = adv.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = stripped.parse::<IpAddr>() {
