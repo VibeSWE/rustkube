@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy outside the repo, replace every REPLACE_ME (preflight refuses leftovers), chmod 0600. Keys are shadow_soak.py flag names; flags override. Switches must be JSON true/false (never strings). Source credentials must be a get/list/watch-only ServiceAccount in every namespace whose ClusterRole lists its resources explicitly: a `*` resource also grants nodes/proxy, pods/exec etc. and is refused. SLO integers must be JSON integers, other SLOs finite numbers.",
+  "_comment": "Copy outside the repo, replace every REPLACE_ME (preflight refuses leftovers), chmod 0600. Keys are shadow_soak.py flag names; flags override. Switches must be JSON true/false (never strings). Source credentials must be a get/list/watch-only ServiceAccount in every namespace whose ClusterRole lists its resources explicitly: a `*` resource also grants nodes/proxy, pods/exec etc. and is refused. SLO integers must be JSON integers, other SLOs finite numbers. There is NO source-RBAC override. target_wal_dir must be the populated (non-empty) local target WAL (an unmeasured zero is refused). control_plane_pss: exactly 3 NODE=URL entries, each URL serving that voter's RustKube server /proc/<pid>/smaps_rollup. max_commit_p95_secs may not exceed 0.25 (graph gate).",
   "mirror_bin": "/REPLACE_ME/bin/rk-shadow-mirror",
   "source_kubeconfig": "/REPLACE_ME/source-readonly.kubeconfig",
   "source_context": null,
@@ -7,19 +7,23 @@
   "target_context": null,
   "status_addr": "127.0.0.1:9474",
   "exclusive_passive_target": false,
-  "allow_writable_source_credentials": false,
   "exclude_gvr": [],
   "include_gvr": [],
   "max_concurrency": 16,
   "list_page_size": 500,
   "reconcile_interval_secs": 300,
   "state_dir": "/REPLACE_ME/state/rk-shadow-soak",
-  "target_wal_dir": null,
+  "target_wal_dir": "/REPLACE_ME/rustkube/data/store/wal",
   "run_as_user": "rk-shadow",
   "mirror_unit": "rk-shadow-mirror.service",
   "systemd_scope": "system",
   "verify_drift": true,
   "verify_every_secs": 3600,
+  "control_plane_pss": [
+    "cp-1=http://REPLACE_ME-cp-1:PORT/smaps_rollup",
+    "cp-2=http://REPLACE_ME-cp-2:PORT/smaps_rollup",
+    "cp-3=http://REPLACE_ME-cp-3:PORT/smaps_rollup"
+  ],
   "slo": {
     "soak_target_days": 30,
     "max_snapshot_gap_secs": 900,
@@ -36,6 +40,9 @@
     "max_wal_bytes": 34359738368,
     "min_wal_free_pct": 5.0,
     "min_state_free_pct": 2.0,
-    "max_clock_skew_secs": 60
+    "max_clock_skew_secs": 60,
+    "max_target_write_stall_secs": 1800,
+    "max_commit_p95_secs": 0.25,
+    "max_node_pss_bytes": 2147483648
   }
 }

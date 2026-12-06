@@ -14,12 +14,15 @@ from __future__ import annotations
 import ast
 import collections
 import contextlib
+import errno
+import inspect
 import io
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -61,6 +64,12 @@ def ss_reason(status: int) -> str:
             404: "Not Found", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "Unknown")
 
 
+def smaps_rollup(pss_kib: int) -> str:
+    return (f"55d0c0000000-7ffd00000000 ---p 00000000 00:00 0                          [rollup]\n"
+            f"Rss:              {pss_kib + 64} kB\nPss:              {pss_kib} kB\nPss_Anon:         {pss_kib} kB\n"
+            "Private_Dirty:      1024 kB\n")
+
+
 def metrics_text(**overrides: float) -> str:
     """The pinned exposition with selected values replaced."""
     out = []
@@ -86,7 +95,13 @@ class Cluster:
                                                    for v in ("get", "list", "watch", *ss.SOURCE_FORBIDDEN_VERBS)}
         )
         self.readyz = (True, "ok")
-        self.metrics = "apiserver_storage_db_total_size_in_bytes{cluster=\"a\"} 1048576\napiserver_storage_objects{resource=\"pods\"} 12\n"
+        self._metrics_override: Optional[str] = None
+        #: target write commits so far; every /metrics scrape sees 40 more
+        #: (`commit_latency_ms` sets where they land in the histogram).
+        self.commits = 0
+        self.commit_step = 40
+        self.commit_latency_ms = 20.0
+        self.commit_buckets: dict[str, int] = {}
         self.items: dict[str, list[dict[str, Any]]] = {p: [] for p in ss.DEFAULT_QUIESCE_PATHS}
         self.rv = 100
         self.bump_on_list = False
@@ -117,6 +132,35 @@ class Cluster:
         #: non-string continue, "endless" never stops.
         self.ns_page_size = 2
         self.ns_page_fault = ""
+
+    @property
+    def metrics(self) -> str:
+        if self._metrics_override is not None:
+            return self._metrics_override
+        return ("apiserver_storage_db_total_size_in_bytes{cluster=\"a\"} 1048576\n"
+                "apiserver_storage_objects{resource=\"pods\"} 12\n" + self.commit_histogram_text())
+
+    @metrics.setter
+    def metrics(self, text: str) -> None:
+        self._metrics_override = text
+
+    def commit_histogram_text(self) -> str:
+        """RustKube-shaped cumulative `etcd_request_duration_seconds` buckets:
+        each scrape adds `commit_step` write commits at `commit_latency_ms`
+        (plus an unrelated read series the harness must ignore)."""
+        bounds = ["0.005", "0.025", "0.1", "0.25", "0.5", "1", "+Inf"]
+        for bound in bounds:
+            if bound == "+Inf" or self.commit_latency_ms / 1000.0 <= float(bound):
+                self.commit_buckets[bound] = self.commit_buckets.get(bound, 0) + self.commit_step
+        self.commits += self.commit_step
+        out = ["# TYPE etcd_request_duration_seconds histogram"]
+        for bound in bounds:
+            out.append('etcd_request_duration_seconds_bucket{operation="update",group="coordination.k8s.io",'
+                       f'resource="leases",le="{bound}"}} {self.commit_buckets.get(bound, 0)}')
+        out.append('etcd_request_duration_seconds_bucket{operation="get",group="",resource="pods",le="+Inf"} 999999')
+        out.append('etcd_request_duration_seconds_count{operation="update",group="coordination.k8s.io",'
+                   f'resource="leases"}} {self.commits}')
+        return "\n".join(out) + "\n"
 
     def can_i_list(self, ns: str) -> tuple[int, str, str]:
         """`kubectl auth can-i --list` table, tabwriter-shaped like kubectl's."""
@@ -221,7 +265,9 @@ class World:
         self.http_seq: dict[str, list[tuple[Optional[int], str]]] = {}
         self.help_text = USAGE
         self.verify_results: list[tuple[int, str]] = []
-        self.unit = {"ActiveState": "active", "MainPID": "4242", "NRestarts": "0"}
+        self.unit = {"ActiveState": "active", "MainPID": "4242", "NRestarts": "0", "Id": "rk-shadow-mirror.service"}
+        #: systemd unit search path the harness sees (both scopes).
+        self.unit_dirs = [os.path.join(tmp, "systemd-units")]
         self.tcp_open_result = False
         self.free = 500 * ss.GIB
         self.total = 1000 * ss.GIB
@@ -327,7 +373,7 @@ class World:
                       now=lambda: self.now, sleep=self.slept.append, proc_root=self.proc_root,
                       disk_usage=lambda p: DiskUsage(self.total, self.total - self.free, self.free),
                       execv=lambda path, argv: self.execs.append((path, list(argv))),
-                      stdout=self.out, stderr=self.err)
+                      unit_dirs=lambda scope: list(self.unit_dirs), stdout=self.out, stderr=self.err)
 
     def kubectl_subcommands(self) -> list[list[str]]:
         out = []
@@ -364,8 +410,33 @@ class Base(unittest.TestCase):
         self.readyz_url = "http://127.0.0.1:9474/readyz"
         self.w.http[self.metrics_url] = (200, METRICS)
         self.w.http[self.readyz_url] = (200, "ok\n")
+        #: three control-plane voters serving their RustKube smaps_rollup
+        self.cp_urls = {f"cp-{i}": f"http://cp-{i}.cluster.invalid:9100/smaps_rollup" for i in (1, 2, 3)}
+        for url in self.cp_urls.values():
+            self.w.http[url] = (200, smaps_rollup(300 * 1024))
         self.ledger = os.path.join(self.state, "soak-ledger.jsonl")
         ss.write_identity_pin(self.state, self.live_identity(), self.w.now)
+        # the locally installed, render-unit-generated mirror unit rollback authenticates
+        self.unit_file = self.install_unit(ss.render_mirror_unit(ss.parse_args(["render-unit", *self.common()])))
+
+    def install_unit(self, text: str, name: str = "rk-shadow-mirror.service") -> str:
+        d = self.w.unit_dirs[0]
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, name)
+        with open(path, "w") as fh:
+            fh.write(text)
+        os.chmod(path, 0o644)
+        self.w.unit["FragmentPath"] = path
+        return path
+
+    def cp_args(self) -> list[str]:
+        out = []
+        for name, url in self.cp_urls.items():
+            out += ["--control-plane-pss", f"{name}={url}"]
+        return out
+
+    def health_common(self) -> list[str]:
+        return [*self.common(), *self.cp_args()]
 
     @staticmethod
     def cluster_ident(cl: Cluster) -> dict[str, Any]:
@@ -590,14 +661,14 @@ class PreflightTests(Base):
         self.assertEqual(rc, 1)
         self.assertFalse(checks["source_not_rustkube"]["ok"])
 
-    def test_refuses_writable_source_credentials_unless_overridden(self) -> None:
+    def test_refuses_writable_source_credentials_without_override(self) -> None:
         self.src.can_i["delete"] = True
         rc, checks = self.preflight()
         self.assertEqual(rc, 1)
         self.assertFalse(checks["source_credentials_readonly"]["ok"])
-        rc, checks = self.preflight("--allow-writable-source-credentials")
-        self.assertEqual(rc, 0)
-        self.assertTrue(checks["source_credentials_readonly"].get("warning"))
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+            self.run_main(["preflight", *self.common(), "--allow-writable-source-credentials"])
+        self.assertEqual(cm.exception.code, 2, "the RBAC override no longer exists")
 
     def test_refuses_source_without_watch(self) -> None:
         self.src.can_i["watch"] = False
@@ -819,13 +890,13 @@ class HealthHelpers(Base):
         self.w.now += advance
         if metric_overrides:
             self.w.http[self.metrics_url] = (200, metrics_text(**metric_overrides))
-        rc, out, _ = self.run_main(["check-health", *self.common(), "--mirror-unit", "rk-shadow-mirror.service",
+        rc, out, _ = self.run_main(["check-health", *self.health_common(), "--mirror-unit", "rk-shadow-mirror.service",
                                     "--target-wal-dir", self.wal, *extra])
         self.assert_never_mutates_clusters()
         return rc, json.loads(out)
 
     def progress(self, i: int, **kw: float) -> dict[str, float]:
-        base = {"source_gets_total": 1200 + i, "bookmarks_total": 300 + i}
+        base = {"source_gets_total": 1200 + i, "bookmarks_total": 300 + i, "updates_total": 4000 + i}
         base.update(kw)
         return base
 
@@ -985,7 +1056,8 @@ class CheckHealthTests(HealthHelpers):
         self.w.verify_results = [(2, "")]
         rc, rec = self.sample("--verify-drift")
         self.assertIn("drift_verify", self.slos(rec))
-        self.w.verify_results = [(0, json.dumps({"diffs": [{"gvr": "v1/x"}]}))]
+        self.w.verify_results = [(0, json.dumps({"checked_gvrs": 3, "checked_source_objects": 9,
+                                                  "checked_target_objects": 9, "diffs": [{"gvr": "v1/x"}]}))]
         rc, rec = self.sample("--verify-drift", "--verify-every-secs", "0", **self.progress(3))
         self.assertIn("drift_verify", self.slos(rec), "exit 0 with diffs is incoherent")
 
@@ -1018,22 +1090,36 @@ IDENT_B = {"source": IDENT_A["source"],
            "target": {"endpoint": "https://tgt.cluster.invalid:6443", "anchor_uids": {"kube-system": "uid-tgt-NEW"}}}
 
 
+#: Every `rk_shadow_mirror_*` value of the pinned exposition (a complete scrape).
+FULL_MIRROR_METRICS = ss.mirror_metrics(ss.parse_prometheus(METRICS))[0]
+DEFAULT_SLO_DIGEST = ss.slo_digest(ss.merge_slo(ss.DEFAULT_SLO, None))
+
+
 def synth_record(ts: float, healthy: bool = True, errors: float = 3, rss: int = 200 * ss.MIB,
                  drift: Optional[int] = None, restart: bool = False, slo: str = "unhealthy_watchers",
                  identity: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """A ledger sample carrying COMPLETE sign-off evidence (what
+    `check-health` writes for a healthy 3-voter control plane under load)."""
+    metrics = dict(FULL_MIRROR_METRICS)
+    metrics.update({"rk_shadow_mirror_errors_total": errors, "rk_shadow_mirror_pending_gvrs": 0,
+                    "rk_shadow_mirror_held_objects": 0,
+                    "rk_shadow_mirror_unhealthy_watchers": 0 if healthy else 2})
     return {
         "schema": ss.LEDGER_SCHEMA, "ts": ts, "time": ss.iso(ts), "healthy": healthy,
         "identity": IDENT_A if identity is None else identity,
+        "slo_digest": DEFAULT_SLO_DIGEST,
         "violations": [] if healthy else [{"slo": slo, "detail": "x"}],
-        "mirror": {"readyz_status": 200 if healthy else 503,
-                   "metrics": {"rk_shadow_mirror_errors_total": errors, "rk_shadow_mirror_pending_gvrs": 0,
-                               "rk_shadow_mirror_held_objects": 0,
-                               "rk_shadow_mirror_unhealthy_watchers": 0 if healthy else 2}},
+        "mirror": {"readyz_status": 200 if healthy else 503, "metrics": metrics},
         "process": {"rss_bytes": rss, "open_fds": 40},
-        "storage": {"wal_bytes": 4096},
-        "target": {},
-        "drift": {"checked": True, "persistent_objects": 0, "transient_objects": drift} if drift is not None else None,
-        "derived": {"restart_detected": restart, "watch_stall_secs": 0.0},
+        "storage": {"wal_bytes": 4096, "wal_source": "target_wal_dir", "state_free_bytes": 500 * ss.GIB},
+        "target": {"version": {"compiler": "rustc", "gitCommit": "rustkube", "gitVersion": "v1.37.3"},
+                   "readyz_ok": True},
+        "control_plane": {"pss_bytes": {"cp-1": 300 * ss.MIB, "cp-2": 310 * ss.MIB, "cp-3": 305 * ss.MIB}},
+        "drift": ({"checked": True, "passes": 1, "checked_gvrs": 40, "checked_source_objects": 900,
+                   "checked_target_objects": 900, "persistent_objects": 0, "transient_objects": drift}
+                  if drift is not None else None),
+        "derived": {"restart_detected": restart, "watch_stall_secs": 0.0, "target_write_stall_secs": 0.0,
+                    "commit_window_writes": 40, "commit_p95_secs": 0.02, "mirror_writes_delta": 12},
     }
 
 
@@ -1154,7 +1240,8 @@ class SoakReportTests(ReportHelpers):
         self.assertEqual(rep["verdict"], "IN_PROGRESS")
         self.assertFalse(rep["drift"]["cadence_ok"])
         rc, rep = self.report("--slo", "drift_verify_max_interval_secs=0")
-        self.assertEqual(rep["verdict"], "PASS")
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"), "drift coverage can never be switched off for sign-off")
+        self.assertTrue(any("drift_verify_max_interval_secs=0" in r for r in rep["reasons"]))
 
     def test_empty_or_missing_ledger(self) -> None:
         rc, _, _ = self.run_main(["soak-report", "--state-dir", self.state])
@@ -1206,8 +1293,7 @@ class RollbackTests(RollbackHelpers):
             self.assertTrue(steps[name]["ok"], name)
         fdir = rep["forensics_dir"]
         self.assertTrue(fdir.startswith(os.path.join(self.state, "forensics", "rollback-")))
-        for f in ("soak-ledger.jsonl", "pre-stop-metrics.prom", "pre-stop-readyz.txt", "journal.txt",
-                  "target-wal/seg-000001", "rollback-report.json"):
+        for f in ("soak-ledger.jsonl", "journal.txt", "target-wal/seg-000001", "rollback-report.json"):
             self.assertTrue(os.path.isfile(os.path.join(fdir, f)), f)
         self.assertEqual(rep["manifest"]["target-wal/seg-000001"]["bytes"], 4096)
         self.assertEqual(read(os.path.join(fdir, "soak-ledger.jsonl")), read(self.ledger))
@@ -1465,9 +1551,6 @@ class P1SourceRbacTests(Base):
         c = checks["source_credentials_readonly"]
         self.assertFalse(c["ok"])
         self.assertIn("x: ['patch'] on configmaps", c["detail"])
-        rc, checks = self.preflight("--allow-writable-source-credentials")
-        self.assertEqual(rc, 0)
-        self.assertTrue(checks["source_credentials_readonly"]["warning"])
 
     def test_every_non_read_verb_refused(self) -> None:
         for resource, names, verb in (("secrets", "[]", "create"), ("deployments.apps", "[web]", "update"),
@@ -1509,9 +1592,6 @@ class P1SourceRbacTests(Base):
             self.assertEqual(rc, 1)
             self.assertFalse(checks["source_credentials_readonly"]["ok"])
             self.assertIn("cannot verify", checks["source_credentials_readonly"]["detail"])
-        rc, checks = self.preflight("--allow-writable-source-credentials")
-        self.assertEqual(rc, 0, "explicit override downgrades to a warning")
-        self.assertTrue(checks["source_credentials_readonly"]["warning"])
 
     def test_can_i_list_parser(self) -> None:
         text = ("Resources                                       Non-Resource URLs   Resource Names   Verbs\n"
@@ -1541,8 +1621,7 @@ class P1StrictBooleanConfigTests(Base):
         return self._file("strict.json", json.dumps(base))
 
     def test_truthy_non_booleans_refused(self) -> None:
-        for key, cmd in (("exclusive_passive_target", "render-unit"), ("allow_writable_source_credentials", "preflight"),
-                         ("allow_writable_source_credentials", "render-unit"), ("verify_drift", "check-health")):
+        for key, cmd in (("exclusive_passive_target", "render-unit"), ("verify_drift", "check-health")):
             for val in ("false", "true", 0, 1, None, [], {}):
                 with self.subTest(key=key, val=val):
                     rc, out, err = self.run_main([cmd, "--config", self.cfg(**{key: val})])
@@ -1575,9 +1654,8 @@ class P1StrictBooleanConfigTests(Base):
         ns.exclusive_passive_target = "false"
         with self.assertRaises(ss.SoakError):
             ss.mirror_flag_args(ns, "mirror")
-        src = ss.ReadOnlyKubectl(self.w.env(), "kubectl", self.src_kc)
         with self.assertRaises(ss.SoakError):
-            ss.check_source_readonly(src, "true")  # type: ignore[arg-type]
+            ss.start_verified_argv(ns)
 
 
 class P1HealthProbeTests(HealthHelpers):
@@ -1633,7 +1711,7 @@ class P1HealthProbeTests(HealthHelpers):
 
     def test_persistent_drift_keyed_by_object_not_kind(self) -> None:
         def report(kind: str) -> tuple[int, str]:
-            return 1, json.dumps({"checked_gvrs": 1, "checked_source_objects": 1, "diffs": [
+            return 1, json.dumps({"checked_gvrs": 1, "checked_source_objects": 1, "checked_target_objects": 1, "diffs": [
                 {"gvr": "v1/configmaps", "namespace": "d", "name": "a", "detail": {"kind": kind}}]})
 
         self.w.verify_results = [report("missing"), report("content_mismatch")]
@@ -1646,7 +1724,7 @@ class P1HealthProbeTests(HealthHelpers):
 
     def test_wal_size_must_be_measurable(self) -> None:
         self.tgt.metrics = "apiserver_storage_objects{resource=\"pods\"} 12\n"
-        rc, out, _ = self.run_main(["check-health", *self.common(), "--mirror-unit", "rk-shadow-mirror.service"])
+        rc, out, _ = self.run_main(["check-health", *self.health_common(), "--mirror-unit", "rk-shadow-mirror.service"])
         rec = json.loads(out)
         self.assertEqual(rc, 1)
         self.assertIn("wal_unmonitored", self.slos(rec))
@@ -1654,18 +1732,18 @@ class P1HealthProbeTests(HealthHelpers):
         for bad in ("NaN", "-5", "+Inf"):
             self.w.now += 300
             self.tgt.metrics = f"apiserver_storage_db_total_size_in_bytes {bad}\n"
-            rc, out, _ = self.run_main(["check-health", *self.common(), "--mirror-unit", "rk-shadow-mirror.service"])
+            rc, out, _ = self.run_main(["check-health", *self.health_common(), "--mirror-unit", "rk-shadow-mirror.service"])
             self.assertIn("wal_unmonitored", self.slos(json.loads(out)), bad)
         self.w.now += 300
         self.tgt.metrics = "apiserver_storage_db_total_size_in_bytes 2048\n"
-        rc, out, _ = self.run_main(["check-health", *self.common(), "--mirror-unit", "rk-shadow-mirror.service"])
+        rc, out, _ = self.run_main(["check-health", *self.health_common(), "--mirror-unit", "rk-shadow-mirror.service"])
         rec = json.loads(out)
         self.assertNotIn("wal_unmonitored", self.slos(rec))
         self.assertEqual((rec["storage"]["wal_bytes"], rec["storage"]["wal_source"]),
                          (2048, "apiserver_storage_db_total_size_in_bytes"))
         self.w.now += 300
         self.tgt.metrics = ""
-        rc, out, _ = self.run_main(["check-health", *self.common(), "--mirror-unit", "rk-shadow-mirror.service",
+        rc, out, _ = self.run_main(["check-health", *self.health_common(), "--mirror-unit", "rk-shadow-mirror.service",
                                     "--slo", "require_wal_probe=false"])
         self.assertNotIn("wal_unmonitored", self.slos(json.loads(out)), "explicit opt-out only")
 
@@ -2115,12 +2193,12 @@ class R2MainPidTests(HealthHelpers):
 
     def test_no_process_source_is_unhealthy(self) -> None:
         self.w.now += 300
-        rc, out, _ = self.run_main(["check-health", *self.common(), "--target-wal-dir", self.wal,
+        rc, out, _ = self.run_main(["check-health", *self.health_common(), "--target-wal-dir", self.wal,
                                     "--slo", "require_rss_probe=false"])
         self.assertEqual(rc, 1)
         self.assertIn("mirror_process_unmonitored", self.slos(json.loads(out)))
         self.w.now += 300
-        rc, out, _ = self.run_main(["check-health", *self.common(), "--target-wal-dir", self.wal,
+        rc, out, _ = self.run_main(["check-health", *self.health_common(), "--target-wal-dir", self.wal,
                                     "--mirror-pid", "4242"])
         self.assertEqual(rc, 0, out)
 
@@ -2130,7 +2208,7 @@ class R2DriftTwoPassTests(HealthHelpers):
 
     @staticmethod
     def report(*names: str) -> tuple[int, str]:
-        return (1 if names else 0), json.dumps({"checked_gvrs": 3, "checked_source_objects": 9, "diffs": [
+        return (1 if names else 0), json.dumps({"checked_gvrs": 3, "checked_source_objects": 9, "checked_target_objects": 9, "diffs": [
             {"gvr": "v1/configmaps", "namespace": "d", "name": n, "detail": {"kind": "content_mismatch"}}
             for n in names]})
 
@@ -2358,7 +2436,7 @@ class R2HttpStatusTests(RollbackHelpers):
 
     def test_target_version_206_is_a_health_violation(self) -> None:
         self.tgt.http_status["/version"] = 206
-        rc, out, _ = self.run_main(["check-health", *self.common(), "--mirror-unit", "rk-shadow-mirror.service",
+        rc, out, _ = self.run_main(["check-health", *self.health_common(), "--mirror-unit", "rk-shadow-mirror.service",
                                     "--target-wal-dir", self.wal])
         self.assertIn("target_identity", {v["slo"] for v in json.loads(out)["violations"]})
 
@@ -2547,7 +2625,7 @@ class R3DriftCoverageTests(HealthHelpers):
 
     @staticmethod
     def diff_report(*diffs: dict[str, Any]) -> tuple[int, str]:
-        return (1 if diffs else 0), json.dumps({"checked_gvrs": 3, "checked_source_objects": 9, "diffs": list(diffs)})
+        return (1 if diffs else 0), json.dumps({"checked_gvrs": 3, "checked_source_objects": 9, "checked_target_objects": 9, "diffs": list(diffs)})
 
     def test_pass1_incomplete_coverage_never_certifies(self) -> None:
         for kind in ("target_gvr_unavailable", "source_discovery_failed"):
@@ -2656,7 +2734,7 @@ class R3MirrorPidLivenessTests(HealthHelpers):
         self.w.now += 300
         i = len(ss.read_ledger(self.ledger).records) + 1
         self.w.http[self.metrics_url] = (200, metrics_text(**self.progress(i)))
-        rc, out, _ = self.run_main(["check-health", *self.common(), "--target-wal-dir", self.wal,
+        rc, out, _ = self.run_main(["check-health", *self.health_common(), "--target-wal-dir", self.wal,
                                     "--mirror-pid", str(pid), *extra])
         return rc, json.loads(out)
 
@@ -2844,6 +2922,503 @@ class R3NumericOverflowTests(HealthHelpers):
         rep = json.loads(out_rep)
         self.assertEqual((rc_rep, rep["verdict"]), (1, "FAIL"))
         self.assertEqual(rep["malformed_lines"], 5)
+
+
+
+# ---------------------------------------------------------------------------
+# Astra R4 P1 blockers (one class per blocker; each is also a mutant target)
+# ---------------------------------------------------------------------------
+
+
+class R4RollbackUnitAuthTests(RollbackHelpers):
+    """R4 P1-1: rollback authenticates the LOCAL unit file before any
+    `systemctl` call; `k3s.service` and unverified units are never touched."""
+
+    def systemctl_calls(self) -> list[list[str]]:
+        return [c for c in self.w.calls if c and c[0] == "systemctl"]
+
+    def refused(self, *extra: str) -> str:
+        self.w.calls.clear()
+        rc, out, err = self.run_main(["rollback", "--target-kubeconfig", self.tgt_kc, "--state-dir", self.state,
+                                      *extra])
+        self.assertEqual(rc, 2, (extra, out, err))
+        self.assertEqual(self.systemctl_calls(), [], "refused BEFORE any systemctl call")
+        self.assertEqual(self.w.calls, [], "nothing at all runs for an unauthenticated unit")
+        self.assertEqual(self.w.unit["ActiveState"], "active")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "forensics")))
+        return err
+
+    def test_k3s_and_non_shadow_names_refused_before_systemctl(self) -> None:
+        genuine = read(self.unit_file)
+        for name in ("k3s.service", "k3s-agent.service", "kubelet.service", "sshd.service",
+                     "rk-shadow-mirror2.service", "rk-shadow-mirror@x.service", "x-rk-shadow-mirror.service"):
+            with self.subTest(name=name):
+                # even a byte-identical copy of the managed unit under that name
+                self.install_unit(genuine, name)
+                err = self.refused("--mirror-unit", name)
+                self.assertIn("rollback only stops rk-shadow-mirror units", err)
+                err = self.refused("--mirror-unit", name, "--dry-run")
+
+    def test_unverified_shadow_named_unit_refused_before_systemctl(self) -> None:
+        genuine = read(self.unit_file)
+        k3s_unit = ("[Unit]\nDescription=Lightweight Kubernetes\n[Service]\nType=notify\n"
+                    "ExecStart=/usr/local/bin/k3s server\n[Install]\nWantedBy=multi-user.target\n")
+        variants = {
+            "k3s-content": k3s_unit,
+            "no-header": genuine.split("\n", 1)[1],
+            "no-marker": genuine.replace(f"{ss.SHADOW_UNIT_MARKER_KEY}={ss.SHADOW_UNIT_MARKER_VALUE}\n", ""),
+            "wrong-marker": genuine.replace(ss.SHADOW_UNIT_MARKER_VALUE, "rk-shadow-soak.unit/v0"),
+            "two-markers": genuine.replace("[Unit]\n", f"[Unit]\n{ss.SHADOW_UNIT_MARKER_KEY}={ss.SHADOW_UNIT_MARKER_VALUE}\n"),
+            "exec-k3s": re.sub(r"(?ms)^ExecStart=.*?(?=^KillSignal)", "ExecStart=/usr/local/bin/k3s server\n", genuine),
+            "exec-not-start-verified": genuine.replace("start-verified", "check-health"),
+            "exec-other-binary": genuine.replace(self.bin, "/usr/local/bin/k3s"),
+            "second-execstart": genuine.replace("KillSignal=SIGTERM", "ExecStart=/usr/local/bin/k3s server\nKillSignal=SIGTERM"),
+        }
+        for label, text in variants.items():
+            with self.subTest(variant=label):
+                self.install_unit(text)
+                err = self.refused()
+                self.assertIn("cannot authenticate", err)
+                self.refused("--dry-run")
+        with self.subTest(variant="missing"):
+            os.unlink(self.unit_file)
+            self.assertIn("no unit file", self.refused())
+        with self.subTest(variant="alias-symlink-to-k3s"):
+            k3s_path = self.install_unit(k3s_unit, "k3s.service")
+            os.symlink(k3s_path, self.unit_file)
+            self.assertIn("alias", self.refused())
+            os.unlink(self.unit_file)
+        with self.subTest(variant="world-writable"):
+            self.install_unit(genuine)
+            os.chmod(self.unit_file, 0o666)
+            self.assertIn("world-writable", self.refused())
+            os.chmod(self.unit_file, 0o644)
+        # control: the genuine render-unit output is authenticated and stopped
+        self.install_unit(genuine)
+        rc, rep = self.rollback()
+        self.assertEqual(rc, 0, rep["steps"])
+        self.assertTrue({s["name"]: s for s in rep["steps"]}["unit_authenticated"]["ok"])
+
+    def test_loaded_unit_must_come_from_the_authenticated_file(self) -> None:
+        for field, value in (("Id", "k3s.service"), ("FragmentPath", "/etc/systemd/system/k3s.service"),
+                             ("FragmentPath", "")):
+            with self.subTest(field=field, value=value):
+                good = self.w.unit[field]
+                self.w.unit[field] = value
+                self.w.calls.clear()
+                rc, _, err = self.run_main(["rollback", "--target-kubeconfig", self.tgt_kc, "--state-dir", self.state])
+                self.w.unit[field] = good
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(any("stop" in c or "disable" in c for c in self.systemctl_calls()))
+                self.assertEqual(self.w.unit["ActiveState"], "active")
+
+    def test_authentication_precedes_stop(self) -> None:
+        rc, rep = self.rollback("--disable")
+        self.assertEqual(rc, 0, rep["steps"])
+        calls = self.systemctl_calls()
+        self.assertIn("--property=Id", calls[0], "first systemctl call is the read-only loaded-unit check")
+        self.assertEqual(calls[1], ["systemctl", "stop", "rk-shadow-mirror.service"])
+        self.assertEqual(calls[2], ["systemctl", "disable", "rk-shadow-mirror.service"])
+
+    def test_render_unit_refuses_non_shadow_names_and_carries_marker(self) -> None:
+        rc, _, err = self.run_main(["render-unit", *self.common(), "--mirror-unit", "k3s.service"])
+        self.assertEqual(rc, 2, err)
+        unit = read(self.unit_file)
+        self.assertTrue(unit.startswith(ss.UNIT_HEADER + "\n"))
+        self.assertIn(f"\n{ss.SHADOW_UNIT_MARKER_KEY}={ss.SHADOW_UNIT_MARKER_VALUE}\n", unit)
+        self.assertEqual(ss.authenticate_shadow_unit(self.w.env(), "system", "rk-shadow-mirror.service")[0],
+                         os.path.realpath(self.unit_file))
+
+
+class R4SourceRbacNoBypassTests(RenderHelpers):
+    """R4 P1-2: a confirmed write grant AND an incomplete/failed authorization
+    review both fail closed; no bypass exists or reaches the unit."""
+
+    def preflight_check(self) -> tuple[int, dict[str, Any]]:
+        rc, out, _ = self.run_main(["preflight", *self.common(), "--target-wal-dir", self.wal])
+        return rc, {c["name"]: c for c in json.loads(out)["checks"]}["source_credentials_readonly"]
+
+    def test_write_grant_and_incomplete_review_never_pass(self) -> None:
+        rc, unit, err = self.render()
+        self.assertEqual(rc, 0, err)
+        cases = {
+            "write-grant": (lambda: self.src.ns_rules.update({"default": [("configmaps", "[]", "[]", "[get patch]")]}), 2),
+            "incomplete-review": (lambda: self.src.list_incomplete.add("default"), 1),
+            "failed-review": (lambda: self.src.list_fail.add("kube-public"), 1),
+            "failed-ssar": (lambda: self.src.can_i.update({"delete": None}), 1),
+        }
+        for label, (mutate, start_rc) in cases.items():
+            with self.subTest(case=label):
+                self.src.ns_rules, self.src.list_incomplete, self.src.list_fail = {}, set(), set()
+                self.src.can_i = {v: v in ("get", "list", "watch") for v in ("get", "list", "watch",
+                                                                              *ss.SOURCE_FORBIDDEN_VERBS)}
+                mutate()
+                rc, check = self.preflight_check()
+                self.assertEqual(rc, 1)
+                self.assertFalse(check["ok"])
+                self.assertNotIn("warning", check)
+                self.assertEqual(self.exec_via_wrapper(unit), (start_rc, []), "never exec'd")
+
+    def test_no_bypass_flag_anywhere(self) -> None:
+        rc, unit, _ = self.render("--exclusive-passive-target")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("allow-writable", unit)
+        self.assertNotIn("allow_writable", unit)
+        self.assertFalse([a for a in unit_exec_argv(unit) if a.startswith("--allow")])
+        self.assertEqual(list(inspect.signature(ss.check_source_readonly).parameters), ["src"])
+        for cmd in ("preflight", "start-verified", "render-unit"):
+            cfg = self._file(f"{cmd}.json", json.dumps({"allow_writable_source_credentials": True}))
+            rc, _, err = self.run_main([cmd, "--config", cfg, *self.common()])
+            self.assertEqual(rc, 2, cmd)
+            self.assertIn("unknown --config keys", err)
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                ss.build_parser().parse_args([cmd, *self.common(), "--allow-writable-source-credentials"])
+
+
+class R4DriftCoverageCounterTests(HealthHelpers):
+    """R4 P1-3: a verify pass must prove coverage (`checked_gvrs > 0`, integer counters)."""
+
+    @staticmethod
+    def report(diffs: Optional[list[dict[str, Any]]] = None, **counters: Any) -> tuple[int, str]:
+        doc: dict[str, Any] = {"checked_gvrs": 3, "checked_source_objects": 9, "checked_target_objects": 9,
+                               "diffs": diffs or []}
+        for k, v in counters.items():
+            if v is ...:
+                doc.pop(k)
+            else:
+                doc[k] = v
+        return (1 if diffs else 0), json.dumps(doc)
+
+    def test_zero_or_invalid_counters_never_certify(self) -> None:
+        for bad in ({"checked_gvrs": 0}, {"checked_gvrs": 0, "checked_source_objects": 0, "checked_target_objects": 0},
+                    {"checked_gvrs": True}, {"checked_gvrs": 3.0}, {"checked_gvrs": "3"}, {"checked_gvrs": ...},
+                    {"checked_source_objects": -1}, {"checked_target_objects": False},
+                    {"checked_target_objects": ...}):
+            with self.subTest(counters=bad):
+                self.w.verify_results = [self.report(**bad)]
+                rc, rec = self.sample("--verify-drift", "--verify-every-secs", "0",
+                                      **self.progress(len(ss.read_ledger(self.ledger).records) + 1))
+                self.assertEqual(rc, 1)
+                self.assertIn("drift_verify", self.slos(rec))
+                self.assertIs(rec["drift"]["checked"], False)
+        drift = [{"gvr": "v1/configmaps", "namespace": "d", "name": "a", "detail": {"kind": "content_mismatch"}}]
+        self.w.verify_results = [self.report(drift), self.report(drift, checked_gvrs=0)]
+        rc, rec = self.sample("--verify-drift", "--verify-every-secs", "0", **self.progress(50))
+        self.assertIs(rec["drift"]["checked"], False, "pass 2 is validated too")
+        self.w.verify_results = [self.report()]
+        rc, rec = self.sample("--verify-drift", "--verify-every-secs", "0", **self.progress(51))
+        self.assertEqual(rc, 0, rec["violations"])
+        self.assertEqual((rec["drift"]["checked"], rec["drift"]["checked_gvrs"]), (True, 3))
+
+    def test_report_ignores_zero_coverage_drift_records(self) -> None:
+        drift = {"checked": True, "checked_gvrs": 0, "persistent_objects": 0}
+        self.assertFalse(ss.valid_drift_check(drift, ss.DEFAULT_SLO))
+        self.assertTrue(ss.valid_drift_check(dict(drift, checked_gvrs=1), ss.DEFAULT_SLO))
+
+
+class R4ReportEvidenceTests(ReportHelpers):
+    """R4 P1-4: PASS needs complete non-null evidence, re-evaluated against
+    the report's ACTIVE SLOs, plus real drift coverage."""
+
+    def pass_ledger(self, mutate: Any = None, every: bool = True) -> tuple[int, dict[str, Any]]:
+        recs = self.series(30.0)
+        for i, r in enumerate(recs):
+            if mutate is not None and (every or i == len(recs) - 1):
+                mutate(r)
+        self.write(recs)
+        self.w.now = recs[-1]["ts"] + 60
+        return self.report()
+
+    def test_control_full_evidence_passes(self) -> None:
+        rc, rep = self.pass_ledger()
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"), rep["reasons"])
+        self.assertGreater(rep["drift"]["verify_runs"], 0)
+
+    def test_null_rss_wal_and_no_verify_runs_refused(self) -> None:
+        mutations = {
+            "null-rss": lambda r: r["process"].update(rss_bytes=None),
+            "null-wal": lambda r: r["storage"].update(wal_bytes=None, wal_source=None),
+            "zero-wal": lambda r: r["storage"].update(wal_bytes=0),
+            "no-verify-runs": lambda r: r.update(drift=None),
+            "null-everything": lambda r: r.update(process={}, storage={}, drift=None, control_plane={}),
+            "missing-target-readyz": lambda r: r["target"].pop("readyz_ok"),
+            "missing-mirror-metrics": lambda r: r["mirror"].update(metrics={}),
+            "missing-slo-digest": lambda r: r.pop("slo_digest"),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(case=label):
+                rc, rep = self.pass_ledger(mutate)
+                self.assertNotEqual(rep["verdict"], "PASS", label)
+                self.assertNotEqual(rc, 0)
+                if label == "no-verify-runs":
+                    self.assertEqual(rep["drift"]["verify_runs"], 0)
+                    self.assertFalse(rep["drift"]["cadence_ok"])
+                else:
+                    self.assertEqual(rep["current_healthy_streak_secs"], 0.0)
+
+    def test_latest_sample_without_evidence_fails(self) -> None:
+        rc, rep = self.pass_ledger(lambda r: r["process"].update(rss_bytes=None), every=False)
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
+        self.assertTrue(any("lacks sign-off evidence" in r and "rss" in r for r in rep["reasons"]))
+
+    def test_samples_rejudged_under_active_slos(self) -> None:
+        loose = ss.merge_slo(ss.DEFAULT_SLO, {"max_rss_bytes": 64 * ss.GIB})
+        rc, rep = self.pass_ledger(lambda r: r.update(slo_digest=ss.slo_digest(loose)))
+        self.assertNotEqual(rep["verdict"], "PASS", "collected under looser SLOs")
+        self.assertIn("slo_digest", rep["evidence_rejections"])
+        # a healthy-flagged sample whose RSS breaks the ACTIVE limit never counts
+        rc, rep = self.pass_ledger(lambda r: r["process"].update(rss_bytes=3 * ss.GIB))
+        self.assertNotEqual(rep["verdict"], "PASS")
+        self.assertIn("rss", rep["evidence_rejections"])
+        # report-only keys may differ without invalidating samples
+        rc, rep = self.pass_ledger()
+        self.assertEqual(self.report("--slo", "max_snapshot_gap_secs=1200")[1]["verdict"], "PASS")
+        self.assertNotEqual(self.report("--slo", "max_open_fds=10")[1]["verdict"], "PASS")
+
+
+class R4ControlPlaneGateTests(HealthHelpers):
+    """R4 P1-5: sign-off needs target writes, a measured p95 commit latency
+    <= 250 ms and 3-node control-plane PSS - source GETs/bookmarks are not enough."""
+
+    def test_idle_target_with_live_source_watch(self) -> None:
+        self.tgt.commit_step = 0
+        self.sample(**self.progress(0))
+        for i in range(1, 8):
+            # source GETs/bookmarks keep moving, mirror writes and target commits do not
+            rc, rec = self.sample(source_gets_total=2000 + i, bookmarks_total=500 + i)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("watch_stall", self.slos(rec))
+        self.assertTrue({"target_write_stall", "commit_p95_unmeasured"} <= self.slos(rec))
+        self.assertEqual(rec["derived"]["commit_window_writes"], 0)
+
+    def test_commit_latency_missing_or_over_slo(self) -> None:
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 0, rec["violations"])
+        self.assertLessEqual(rec["derived"]["commit_p95_secs"], 0.025)
+        self.tgt.commit_latency_ms = 400.0
+        rc, rec = self.sample(**self.progress(2))
+        self.assertIn("commit_p95", self.slos(rec))
+        self.assertGreater(rec["derived"]["commit_p95_secs"], 0.25)
+        self.tgt.commit_latency_ms = 5000.0
+        rc, rec = self.sample(**self.progress(3))
+        self.assertIn("commit_p95", self.slos(rec), "p95 in the +Inf bucket is unbounded")
+        self.assertIsNone(rec["derived"]["commit_p95_secs"])
+        self.tgt.metrics = "apiserver_storage_db_total_size_in_bytes 1048576\n"
+        rc, rec = self.sample(**self.progress(4))
+        self.assertIn("commit_latency_unmonitored", self.slos(rec))
+        with self.assertRaises(ss.SoakError):
+            ss.merge_slo(ss.DEFAULT_SLO, {"max_commit_p95_secs": 0.5})
+
+    def test_three_node_pss_required(self) -> None:
+        cases = {
+            "two-nodes": lambda: self.cp_urls.pop("cp-3"),
+            "unreachable": lambda: self.w.http.pop(self.cp_urls["cp-2"]),
+            "not-smaps": lambda: self.w.http.update({self.cp_urls["cp-1"]: (200, "VmRSS: 1 kB\n")}),
+            "duplicate-url": lambda: self.cp_urls.update({"cp-3": self.cp_urls["cp-1"]}),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(case=label):
+                saved_urls, saved_http = dict(self.cp_urls), dict(self.w.http)
+                mutate()
+                rc, rec = self.sample(**self.progress(len(ss.read_ledger(self.ledger).records) + 1))
+                self.cp_urls, self.w.http = saved_urls, saved_http
+                self.assertEqual(rc, 1, label)
+                self.assertIn("control_plane_pss_unmonitored", self.slos(rec))
+        rc, rec = self.sample("--slo", f"max_node_pss_bytes={200 * ss.MIB}", **self.progress(90))
+        self.assertIn("control_plane_pss", self.slos(rec))
+        rc, rec = self.sample(**self.progress(91))
+        self.assertEqual(rc, 0, rec["violations"])
+        self.assertEqual(rec["control_plane"]["pss_bytes"], {n: 300 * 1024 * 1024 for n in self.cp_urls})
+
+    def test_report_refuses_samples_missing_the_gate(self) -> None:
+        rh = R4ReportEvidenceTests("test_control_full_evidence_passes")
+        rh.setUp()
+        self.addCleanup(rh.doCleanups)
+        for label, mutate in {
+            "idle": lambda r: r["derived"].update(commit_window_writes=0, commit_p95_secs=None),
+            "no-p95": lambda r: r["derived"].pop("commit_p95_secs"),
+            "slow-p95": lambda r: r["derived"].update(commit_p95_secs=0.3),
+            "write-stall": lambda r: r["derived"].update(target_write_stall_secs=4000.0),
+            "two-node-pss": lambda r: r["control_plane"]["pss_bytes"].pop("cp-3"),
+            "null-pss": lambda r: r["control_plane"]["pss_bytes"].update({"cp-2": None}),
+        }.items():
+            with self.subTest(case=label):
+                rc, rep = rh.pass_ledger(mutate)
+                self.assertNotEqual(rep["verdict"], "PASS", label)
+
+
+class R4WalZeroTests(HealthHelpers):
+    """R4 P1-6: an unconfigured dir or an unpopulated 0 gauge is never a WAL size."""
+
+    def empty_wal(self) -> None:
+        os.unlink(os.path.join(self.wal, "seg-000001"))
+
+    def test_zero_wal_refused_in_health_preflight_and_template(self) -> None:
+        self.empty_wal()
+        self.tgt.metrics = "apiserver_storage_db_total_size_in_bytes 0\n" + self.tgt.commit_histogram_text()
+        rc, rec = self.sample()
+        self.assertIn("wal_unmonitored", self.slos(rec))
+        self.assertIsNone(rec["storage"]["wal_bytes"])
+        self.assertIn("0 bytes", rec["storage"]["wal_dir_error"])
+        rc, out, _ = self.run_main(["preflight", *self.common(), "--target-wal-dir", self.wal])
+        checks = {c["name"]: c for c in json.loads(out)["checks"]}
+        self.assertEqual(rc, 1)
+        self.assertIn("0 bytes", checks["target_wal_size"]["detail"])
+        rc, out, _ = self.run_main(["preflight", *self.common()])
+        checks = {c["name"]: c for c in json.loads(out)["checks"]}
+        self.assertEqual(rc, 1, "no dir + an unpopulated 0 gauge")
+        self.assertFalse(checks["target_wal_size"]["ok"])
+        tmpl = json.loads(read(os.path.join(HERE, "soak-config.template.json")))
+        self.assertIn(ss.PLACEHOLDER_MARK, tmpl["target_wal_dir"], "template must make the operator set it")
+        # a populated WAL (dir or > 0 gauge) is a measurement
+        self._file("data/store/wal/seg-000002", "y" * 10)
+        rc, rec = self.sample(**self.progress(2))
+        self.assertEqual((rec["storage"]["wal_bytes"], rec["storage"]["wal_source"]), (10, "target_wal_dir"))
+
+
+class R4RollbackStopFirstTests(RollbackHelpers):
+    """R4 P1-7: the authenticated unit is stopped BEFORE any forensic I/O;
+    an interrupt or a full disk during forensics never leaves it running."""
+
+    def stopped(self) -> bool:
+        return self.w.unit["ActiveState"] == "inactive" and any(
+            c[:2] == ["systemctl", "stop"] for c in self.w.calls)
+
+    def test_stop_precedes_any_forensic_io(self) -> None:
+        orig = self.w.run
+        seen: dict[str, Any] = {}
+
+        def spy(argv: list[str], timeout: float) -> tuple[int, str, str]:
+            if argv[:2] == ["systemctl", "stop"]:
+                seen["forensics_existed"] = os.path.exists(os.path.join(self.state, "forensics"))
+                seen["http_before"] = bool(seen.get("http"))
+            return orig(argv, timeout)
+
+        def http(url: str, timeout: float, accept: str = "") -> tuple[Optional[int], str]:
+            seen["http"] = True
+            return (None, "refused")
+
+        self.w.run = spy  # type: ignore[method-assign]
+        self.w.http_get = http  # type: ignore[method-assign]
+        rc, rep = self.rollback()
+        self.assertEqual(rc, 0, rep["steps"])
+        self.assertEqual(seen["forensics_existed"], False)
+        self.assertFalse(seen["http_before"], "no scrape before the stop")
+
+    def test_disk_full_during_forensics_still_stopped(self) -> None:
+        def enospc(*_a: Any, **_k: Any) -> Any:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        for target in ("mkdir", "copy2", "write"):
+            with self.subTest(failing=target):
+                shutil.rmtree(os.path.join(self.state, "forensics"), ignore_errors=True)
+                self.w.unit.update({"ActiveState": "active", "MainPID": "4242"})
+                self.w.set_proc(4242, rss_kib=1, fds=1, argv=["/opt/rk/bin/rk-shadow-mirror", "mirror"])
+                self.w.calls.clear()
+                mod = ss.shutil if target == "copy2" else ss.os
+                with unittest.mock.patch.object(mod, target, enospc):
+                    rc, rep = self.rollback()
+                self.assertEqual(rc, 1)
+                self.assertTrue(self.stopped(), target)
+                steps = {s["name"]: s for s in rep["steps"]}
+                self.assertTrue(steps["systemctl_stop"]["ok"])
+                self.assertTrue(steps["unit_inactive"]["ok"])
+                self.assertIn("No space left", json.dumps(rep["steps"]) + json.dumps(rep.get("report_write_error")))
+                self.w.now += 1
+
+    def test_interrupt_during_forensics_after_stop(self) -> None:
+        orig = self.w.run
+
+        def interrupted(argv: list[str], timeout: float) -> tuple[int, str, str]:
+            if argv[:1] == ["journalctl"]:
+                raise KeyboardInterrupt
+            return orig(argv, timeout)
+
+        self.w.run = interrupted  # type: ignore[method-assign]
+        with self.assertRaises(KeyboardInterrupt):
+            self.rollback()
+        self.assertTrue(self.stopped())
+
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask"), "needs pthread_sigmask")
+    def test_sigterm_during_stop_is_deferred_until_stop_returns(self) -> None:
+        orig = self.w.run
+        delivered: list[str] = []
+
+        class Terminated(Exception):
+            pass
+
+        def on_term(_sig: int, _frame: Any) -> None:
+            delivered.append(self.w.unit["ActiveState"])
+            raise Terminated
+
+        old = signal.signal(signal.SIGTERM, on_term)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+
+        def stop_with_sigterm(argv: list[str], timeout: float) -> tuple[int, str, str]:
+            if argv[:2] == ["systemctl", "stop"]:
+                os.kill(os.getpid(), signal.SIGTERM)  # arrives while `systemctl stop` runs
+            return orig(argv, timeout)
+
+        self.w.run = stop_with_sigterm  # type: ignore[method-assign]
+        with self.assertRaises(Terminated):
+            self.rollback()
+        self.assertEqual(delivered, ["inactive"], "SIGTERM handled only after the stop completed")
+        self.assertTrue(self.stopped())
+
+
+class R4AtomicPublishTests(ReportHelpers):
+    """R4 P1-8: every byte written (short writes looped), atomic publish,
+    and a failed publish is a non-zero exit with a FAIL verdict."""
+
+    def pass_ledger(self) -> None:
+        recs = self.series(30.0)
+        self.write(recs)
+        self.w.now = recs[-1]["ts"] + 60
+
+    def test_short_writes_are_completed(self) -> None:
+        self.pass_ledger()
+        real = os.write
+        sizes: list[int] = []
+
+        def short(fd: int, data: Any) -> int:
+            sizes.append(len(data))
+            return real(fd, bytes(data[:7]))
+
+        out = os.path.join(self.tmp, "report.json")
+        with unittest.mock.patch.object(ss.os, "write", short):
+            rc, stdout, _ = self.run_main(["soak-report", "--state-dir", self.state, "--report-out", out])
+        self.assertEqual(rc, 0)
+        self.assertEqual(read(out), stdout, "the published file is the complete report")
+        self.assertGreater(len(sizes), 10)
+        fd = os.open(os.path.join(self.tmp, "zero"), os.O_WRONLY | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        with unittest.mock.patch.object(ss.os, "write", lambda _fd, _d: 0), self.assertRaises(OSError):
+            ss.write_all(fd, b"abc")
+
+    def test_failed_publish_cleans_up_and_exits_non_zero(self) -> None:
+        self.pass_ledger()
+        outdir = os.path.join(self.tmp, "published")
+        os.makedirs(outdir)
+        out = os.path.join(outdir, "report.json")
+        with open(out, "w") as fh:
+            fh.write("PREVIOUS REPORT\n")
+
+        def enospc(_fd: int, _data: Any) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        for label, patch in (("write", unittest.mock.patch.object(ss.os, "write", enospc)),
+                             ("replace", unittest.mock.patch.object(ss.os, "replace", lambda *_a: enospc(0, b"")))):
+            with self.subTest(failing=label):
+                with patch:
+                    rc, stdout, err = self.run_main(["soak-report", "--state-dir", self.state, "--report-out", out])
+                self.assertEqual(rc, 1)
+                rep = json.loads(stdout)
+                self.assertEqual(rep["verdict"], "FAIL", "verdict and exit status agree")
+                self.assertTrue(any("cannot publish" in r for r in rep["reasons"]))
+                self.assertEqual(read(out), "PREVIOUS REPORT\n", "destination untouched")
+                self.assertEqual(sorted(os.listdir(outdir)), ["report.json"], "temp file removed")
+        rc, stdout, _ = self.run_main(["soak-report", "--state-dir", self.state, "--report-out", out])
+        self.assertEqual((rc, read(out)), (0, stdout))
 
 
 if __name__ == "__main__":
