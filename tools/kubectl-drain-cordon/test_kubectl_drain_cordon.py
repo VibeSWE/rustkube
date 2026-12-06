@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -61,6 +62,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -229,7 +231,7 @@ def pdb_status(pdb: dict) -> dict:
     st = pdb.get("status") or {}
     gen = (pdb.get("metadata") or {}).get("generation") or 0
     return {
-        "observed": int(st.get("observedGeneration") or 0) >= int(gen) and int(gen) > 0,
+        "observed": int(st.get("observedGeneration") or 0) == int(gen) and int(gen) > 0,
         "disruptionsAllowed": int(st.get("disruptionsAllowed") or 0),
         "currentHealthy": int(st.get("currentHealthy") or 0),
         "desiredHealthy": int(st.get("desiredHealthy") or 0),
@@ -387,9 +389,9 @@ def verify_drain_output(parsed: dict, original_web: dict[str, str], worker_ds_na
     return sum(pdb_retry_counts_by_pod(parsed["retries"]).values())
 
 
-_SECRET_FLAG_RE = re.compile(r"(--(?:token|bootstrap-token|password)=)(\S+)")
+_SECRET_FLAG_RE = re.compile(r"(--(?:token|bootstrap-token|password)(?:=|\s+))(\S+)")
 _BEARER_RE = re.compile(r"(Authorization:\s*Bearer\s+)(\S+)", re.IGNORECASE)
-_YAML_TOKEN_RE = re.compile(r"(\btoken:\s*)(\S+)")
+_YAML_TOKEN_RE = re.compile(r"(\b(?:token|password|client-key-data):\s*)(\S+)")
 
 
 def redact_secrets(text: str, secrets_to_mask: Iterable[str] = ()) -> str:
@@ -655,24 +657,110 @@ def pdb_doc(name: str, app: str, min_available: int) -> dict:
 
 
 class Proc:
-    """A child in its own session (process group), logs to a private exclusive file."""
+    """A child in its own session (process group), streaming stdout/stderr through an
+    in-memory secret redactor into a private exclusive 0600 log file so credentials
+    never hit disk unredacted."""
 
-    def __init__(self, name: str, argv: list[str], log_path: Path, env: dict[str, str]) -> None:
+    _MAX_LINE_BYTES: int = 65536
+    _MAX_TAIL_CARRY: int = 512
+
+    def __init__(self, name: str, argv: list[str], log_path: Path, env: dict[str, str],
+                 secrets_to_mask: Iterable[str] = ()) -> None:
         self.name = name
         self.argv = argv
         self.log_path = log_path
+        self._secrets: list[str] = (
+            secrets_to_mask if isinstance(secrets_to_mask, list) else list(secrets_to_mask)
+        )
+        self._log_lock = threading.Lock()
+        self._log_closed = False
         self._log = open_exclusive_private(log_path, "wb", 0o600)  # noqa: SIM115 - closed in stop()
         try:
-            self.p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=self._log, stderr=subprocess.STDOUT,
-                                      env=env, start_new_session=True)
+            self.p = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
         except BaseException:
-            self._log.close()
+            self._close_log()
             raise
+        self._reader = threading.Thread(
+            target=self._pump_output,
+            name=f"proc-log-{name}",
+            daemon=True,
+        )
+        try:
+            self._reader.start()
+        except BaseException:
+            self.stop()
+            raise
+
+    def _close_log(self) -> None:
+        with self._log_lock:
+            if not self._log_closed:
+                self._log_closed = True
+                try:
+                    self._log.close()
+                except OSError:
+                    pass
+
+    def _write_raw(self, text: str) -> None:
+        if not text:
+            return
+        data = text.encode("utf-8", errors="replace")
+        with self._log_lock:
+            if not self._log_closed:
+                try:
+                    self._log.write(data)
+                    self._log.flush()
+                except OSError:
+                    pass
+
+    def _write_redacted(self, text: str) -> None:
+        if not text:
+            return
+        self._write_raw(redact_secrets(text, tuple(self._secrets)))
+
+    def _pump_output(self) -> None:
+        pipe = self.p.stdout
+        if pipe is None:
+            return
+        carry = ""
+        try:
+            while True:
+                raw = pipe.readline(self._MAX_LINE_BYTES)
+                if not raw:
+                    break
+                chunk = carry + raw.decode("utf-8", errors="replace")
+                carry = ""
+                if chunk.endswith("\n"):
+                    self._write_redacted(chunk)
+                elif len(chunk) > self._MAX_TAIL_CARRY:
+                    safe = redact_secrets(chunk, tuple(self._secrets))
+                    if len(safe) > self._MAX_TAIL_CARRY:
+                        self._write_raw(safe[: -self._MAX_TAIL_CARRY])
+                        carry = safe[-self._MAX_TAIL_CARRY :]
+                    else:
+                        carry = safe
+                else:
+                    carry = chunk
+            if carry:
+                self._write_redacted(carry)
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
 
     def alive(self) -> bool:
         return self.p.poll() is None
 
     def tail(self, n: int = 40) -> str:
+        if not self.alive() and self._reader.is_alive():
+            self._reader.join(timeout=2.0)
         try:
             return "\n".join(read_text_nofollow(self.log_path).splitlines()[-n:])
         except (OSError, GateError):
@@ -697,18 +785,19 @@ class Proc:
                 self.p.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+            if self._reader.is_alive():
+                self._reader.join(timeout=5.0)
             return self.p.poll()
         finally:
-            try:
-                self._log.close()
-            except OSError:
-                pass
+            self._close_log()
 
 
 class Kubectl:
     def __init__(self, binary: Path, kubeconfig: Path, home: Path,
                  secrets_to_mask: Iterable[str] = ()) -> None:
-        self.binary = binary
+        binary_path = Path(binary)
+        check(binary_path.is_absolute(), f"kubectl binary path must be absolute: {binary!r}")
+        self.binary = binary_path
         self.kubeconfig = kubeconfig
         self.secrets: list[str] = secrets_to_mask if isinstance(secrets_to_mask, list) else list(secrets_to_mask)
         self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "KUBECONFIG": str(kubeconfig),
@@ -796,7 +885,7 @@ class Cluster:
         data = self.work / "server"
         log(f"starting rustkube-server-single (node {CP_NODE}, https://127.0.0.1:{api_port}, agent-join)")
         self.server = Proc("server", server_argv(self.bin_dir, data, api_port, metrics_port, token_file),
-                           self.work / "server.log", env)
+                           self.work / "server.log", env, secrets_to_mask=self.secrets)
         kubeconfig = data / "admin.kubeconfig"
 
         def server_up() -> bool:
@@ -826,7 +915,8 @@ class Cluster:
         write_bootstrap_kubeconfig(bk, server_url, ca_b64, token)
 
         log(f"starting rustkube agent (node {WORKER_NODE}, CSR TLS bootstrap)")
-        self.agent = Proc("agent", agent_argv(self.bin_dir, self.work / "agent", bk), self.work / "agent.log", env)
+        self.agent = Proc("agent", agent_argv(self.bin_dir, self.work / "agent", bk), self.work / "agent.log",
+                          env, secrets_to_mask=self.secrets)
 
         def both_ready() -> bool:
             if not self.agent or not self.agent.alive():
@@ -883,6 +973,7 @@ class Cluster:
 
 class Gate:
     DRAIN_POLL_INTERVAL_S: float = 0.25
+    DRAIN_BLOCKED_TIMEOUT_S: float = 60.0
 
     def __init__(self, k: Kubectl, work: Path) -> None:
         self.k = k
@@ -1129,39 +1220,70 @@ class Gate:
                 surviving_uid = surviving_pod["metadata"]["uid"]
                 surviving_ref = f"{NS}/{surviving_pod['metadata']['name']}"
                 rep1_name = rep1["metadata"]["name"]
+                rep1_uid = rep1["metadata"]["uid"]
                 baseline_429 = pdb_retry_counts_by_pod(
                     parse_drain_output(read_text_nofollow(out_path), read_text_nofollow(err_path))["retries"]
                 ).get(surviving_ref, 0)
 
                 # Phase 3: While holding rep1 unready, prove the second eviction stays
-                # actively blocked by PDB 429 (disruptionsAllowed == 0, surviving Pod
-                # stays Ready, ready_count >= 1).
+                # actively blocked by PDB 429 with ALL THREE holding simultaneously:
+                # (a) PDB status.observedGeneration == metadata.generation,
+                # (b) PDB status.disruptionsAllowed == 0, AND
+                # (c) rep1 is still present and NOT Ready while surviving_ref receives
+                #     its next 429 rejection.
                 def second_eviction_blocked_by_pdb() -> bool:
-                    snap = check_drain_availability(self.k.pods("app=web"), original_uids, min_available=1)
+                    nonlocal baseline_429
                     if drain.poll() is not None:
                         raise InvariantError(
                             f"kubectl drain exited rc={drain.returncode} while {rep1_name} was still unready "
                             "(concurrent eviction)"
                         )
+                    cur_429 = pdb_retry_counts_by_pod(
+                        parse_drain_output(read_text_nofollow(out_path), read_text_nofollow(err_path))["retries"]
+                    ).get(surviving_ref, 0)
+                    snap = check_drain_availability(self.k.pods("app=web"), original_uids, min_available=1)
                     if surviving_uid not in {p["metadata"]["uid"] for p in snap["ready_originals"]}:
                         raise InvariantError(
                             f"second original web Pod {surviving_ref} was evicted while {rep1_name} was unready"
                         )
+                    rep1_live = next(
+                        (
+                            p for p in snap["replacements"]
+                            if (p.get("metadata") or {}).get("name") == rep1_name
+                            and (p.get("metadata") or {}).get("uid") == rep1_uid
+                        ),
+                        None,
+                    )
+                    if rep1_live is None:
+                        raise InvariantError(
+                            f"first replacement Pod {rep1_name} disappeared before its readiness gate was released"
+                        )
+                    if pod_running_ready(rep1_live):
+                        raise InvariantError(
+                            f"first replacement Pod {rep1_name} became Ready before its readiness gate was released"
+                        )
                     st_now = self.pdb("web-pdb")
-                    if st_now["observed"] and st_now["disruptionsAllowed"] != 0:
+                    if not st_now["observed"]:
+                        # Do not count 429s observed before PDB status catches up to metadata.generation.
+                        if cur_429 > baseline_429:
+                            baseline_429 = cur_429
+                        return False
+                    if st_now["disruptionsAllowed"] != 0:
                         raise InvariantError(
                             f"web-pdb disruptionsAllowed={st_now['disruptionsAllowed']} != 0 while "
                             f"{rep1_name} is unready ({st_now})"
                         )
-                    cur_429 = pdb_retry_counts_by_pod(
-                        parse_drain_output(read_text_nofollow(out_path), read_text_nofollow(err_path))["retries"]
-                    ).get(surviving_ref, 0)
-                    return cur_429 > baseline_429
+                    return (
+                        st_now["observed"]
+                        and st_now["disruptionsAllowed"] == 0
+                        and not pod_running_ready(rep1_live)
+                        and cur_429 > baseline_429
+                    )
 
                 wait_until(
                     f"second original Pod {surviving_ref} to stay blocked by PDB 429 while {rep1_name} is unready",
                     second_eviction_blocked_by_pdb,
-                    60.0,
+                    self.DRAIN_BLOCKED_TIMEOUT_S,
                     self.DRAIN_POLL_INTERVAL_S,
                 )
 
@@ -1273,24 +1395,75 @@ def expected_kubectl_sha256(plat: str | None = None) -> str:
     return str(art["sha256"])
 
 
+def _canonical_kubectl_path(raw: str | Path) -> Path:
+    """Resolve `raw` to an absolute canonical path before hashing/execution so relative
+    paths like `./kubectl` never degrade to bare `"kubectl"` and search `PATH`."""
+    try:
+        resolved = Path(raw).resolve(strict=True)
+    except OSError as e:
+        raise GateError(f"kubectl binary not found: {raw}: {e}") from e
+    check(resolved.is_absolute(), f"kubectl binary path is not absolute: {resolved}")
+    check(resolved.is_file(), f"kubectl binary not found: {resolved}")
+    check(os.access(resolved, os.X_OK), f"kubectl binary is not executable: {resolved}")
+    return resolved
+
+
 def verify_kubectl_pin(path: Path, plat: str | None = None) -> str:
     """Verify `path` is an executable regular file matching the pinned `KUBECTL_VERSION` SHA-256."""
-    check(path.is_file(), f"kubectl binary not found: {path}")
-    check(os.access(path, os.X_OK), f"kubectl binary is not executable: {path}")
+    resolved = _canonical_kubectl_path(path)
     expected = expected_kubectl_sha256(plat=plat)
-    got = _skew_install().sha256_file(path)
+    got = _skew_install().sha256_file(resolved)
     check(got == expected,
-          f"kubectl binary {path} SHA-256 {got} does not match pinned {KUBECTL_VERSION} digest {expected}")
+          f"kubectl binary {resolved} SHA-256 {got} does not match pinned {KUBECTL_VERSION} digest {expected}")
     return got
 
 
-def resolve_kubectl(explicit: str | None, plat: str | None = None) -> tuple[Path, str]:
+def _stage_verified_kubectl(src: Path, stage_dir: Path, plat: str | None = None) -> tuple[Path, str]:
+    """Copy `src` into a private immutable 0500 file in `stage_dir` while computing
+    SHA-256 over the exact staged bytes, preventing TOCTOU and PATH lookup."""
+    expected = expected_kubectl_sha256(plat=plat)
+    staged = stage_dir / "kubectl"
+    h = hashlib.sha256()
+    try:
+        with src.open("rb") as fin, open_exclusive_private(staged, "wb", 0o700) as fout:
+            while True:
+                buf = fin.read(65536)
+                if not buf:
+                    break
+                h.update(buf)
+                fout.write(buf)
+            fout.flush()
+            os.fsync(fout.fileno())
+            os.fchmod(fout.fileno(), 0o500)
+    except BaseException:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    got = h.hexdigest()
+    if got != expected:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise GateError(
+            f"kubectl binary {src} SHA-256 {got} does not match pinned {KUBECTL_VERSION} digest {expected}"
+        )
+    return staged.resolve(strict=True), got
+
+
+def resolve_kubectl(explicit: str | None, plat: str | None = None,
+                    *, stage_dir: Path | None = None) -> tuple[Path, str]:
     if explicit:
-        p = Path(explicit)
-        return p, verify_kubectl_pin(p, plat=plat)
-    skew_install = _skew_install()
-    p = skew_install.resolve(skew_install.default_cache_dir(), "kubectl", KUBECTL_SLOT)
-    return p, verify_kubectl_pin(p, plat=plat)
+        resolved = _canonical_kubectl_path(explicit)
+    else:
+        skew_install = _skew_install()
+        raw = skew_install.resolve(skew_install.default_cache_dir(), "kubectl", KUBECTL_SLOT)
+        resolved = _canonical_kubectl_path(raw)
+    if stage_dir is not None:
+        return _stage_verified_kubectl(resolved, stage_dir, plat=plat)
+    return resolved, verify_kubectl_pin(resolved, plat=plat)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1340,7 +1513,7 @@ def main(argv: list[str] | None = None) -> int:
                 report_out_rejected = True
                 raise
         run_dir, run_id = create_run_dir(args.work_dir)
-        kubectl, kubectl_sha256 = resolve_kubectl(args.kubectl)
+        kubectl, kubectl_sha256 = resolve_kubectl(args.kubectl, stage_dir=run_dir)
         cluster = Cluster(Path(args.bin_dir).resolve(), kubectl, run_dir)
         k = cluster.start()
         gate = Gate(k, run_dir)
@@ -1368,93 +1541,184 @@ def main(argv: list[str] | None = None) -> int:
         in_teardown = True
         active_secrets = cluster.secrets if cluster is not None else ()
 
+        def absorb_deferred_signal(phase: str) -> bool:
+            nonlocal aborted_signum, deferred_signal, ok
+            if deferred_signal is not None:
+                sig = deferred_signal
+                deferred_signal = None
+                if aborted_signum is None:
+                    aborted_signum = sig
+                msg = f"interrupted by signal {sig} during {phase}"
+                if msg not in teardown_errors:
+                    teardown_errors.append(msg)
+                    log(f"FAIL (teardown): {msg}")
+                ok = False
+                return True
+            return False
+
         # 1. Stop every child process in its own isolated try/except.
         if cluster is not None:
             try:
                 stop_errors, stop_sig = cluster.stop()
-                teardown_errors.extend(redact_secrets(err, active_secrets) for err in stop_errors)
+                for err in stop_errors:
+                    safe_err = redact_secrets(err, active_secrets)
+                    teardown_errors.append(safe_err)
+                    log(f"FAIL (teardown): {safe_err}")
                 if stop_sig is not None and aborted_signum is None:
                     aborted_signum = stop_sig
             except BaseException as e:  # noqa: BLE001
                 if isinstance(e, Interrupted) and aborted_signum is None:
                     aborted_signum = e.signum
-                teardown_errors.append(redact_secrets(f"cluster.stop() failed: {e}", active_secrets))
+                safe_err = redact_secrets(f"cluster.stop() failed: {e}", active_secrets)
+                teardown_errors.append(safe_err)
+                log(f"FAIL (teardown): {safe_err}")
 
-        # Capture any signal that arrived while teardown was running.
-        if deferred_signal is not None:
-            if aborted_signum is None:
-                aborted_signum = deferred_signal
-            teardown_errors.append(f"interrupted by signal {deferred_signal} during teardown")
+        # Capture any signal that arrived while stopping child processes.
+        absorb_deferred_signal("teardown")
 
-        # 2. Finalize PASS ONLY AFTER teardown completes cleanly.
         ok = gate_ok and aborted_signum is None and not teardown_errors
-        if not ok and teardown_errors:
-            for err in teardown_errors:
-                log(f"FAIL (teardown): {err}")
-            if cluster is not None and not diagnostics_printed:
-                try:
-                    print(cluster.diagnostics(), file=sys.stderr)
-                    diagnostics_printed = True
-                except Exception:
-                    pass
+        if not ok and teardown_errors and cluster is not None and not diagnostics_printed:
+            try:
+                print(cluster.diagnostics(), file=sys.stderr)
+                diagnostics_printed = True
+            except Exception:
+                pass
 
-        # 3. Write summary.json and --report-out ONLY AFTER teardown completes.
         finished_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         steps = gate.results if gate is not None else []
-        report_obj: dict = {
-            "gate": GATE,
-            "run_id": run_id,
-            "work_dir": str(run_dir) if run_dir is not None else "",
-            "started_at": started_at,
-            "finished_at": finished_at,
-            "kubectl": KUBECTL_VERSION,
-            "kubectl_sha256": kubectl_sha256,
-            "status": "PASS" if ok else "FAIL",
-            "steps": [
-                {"name": n, "status": s, "detail": redact_secrets(d, active_secrets)}
-                for n, s, d in steps
-            ],
-            "teardown_errors": teardown_errors,
-        }
-        if failure_reason is not None:
-            report_obj["error"] = redact_secrets(failure_reason, active_secrets)
-        if aborted_signum is not None:
-            report_obj["aborted_signal"] = aborted_signum
-        report_text = json.dumps(report_obj, indent=2) + "\n"
+        redacted_steps = [
+            {"name": n, "status": s, "detail": redact_secrets(d, active_secrets)}
+            for n, s, d in steps
+        ]
+        redacted_failure = redact_secrets(failure_reason, active_secrets) if failure_reason is not None else None
 
-        if run_dir is not None:
-            try:
-                with open_exclusive_private(run_dir / "summary.json", "w", 0o600) as f:
-                    f.write(report_text)
-                    f.flush()
-                    os.fsync(f.fileno())
-            except Exception as e:
-                err_msg = redact_secrets(f"failed writing summary.json: {e}", active_secrets)
-                teardown_errors.append(err_msg)
-                ok = False
-                report_obj["status"] = "FAIL"
-                report_obj["teardown_errors"] = teardown_errors
-                report_text = json.dumps(report_obj, indent=2) + "\n"
-                log(f"FAIL (teardown): {err_msg}")
+        def build_report_text() -> str:
+            nonlocal ok
+            ok = gate_ok and aborted_signum is None and not teardown_errors
+            report_obj: dict = {
+                "gate": GATE,
+                "run_id": run_id,
+                "work_dir": str(run_dir) if run_dir is not None else "",
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "kubectl": KUBECTL_VERSION,
+                "kubectl_sha256": kubectl_sha256,
+                "status": "PASS" if ok else "FAIL",
+                "cancelled": aborted_signum is not None,
+                "steps": redacted_steps,
+                "teardown_errors": list(teardown_errors),
+            }
+            if redacted_failure is not None:
+                report_obj["error"] = redacted_failure
+            if aborted_signum is not None:
+                report_obj["aborted_signal"] = aborted_signum
+            return json.dumps(report_obj, indent=2) + "\n"
 
+        report_out_written_text: str | None = None
+        report_out_failed = False
+        summary_created = False
+        summary_written_text: str | None = None
+        summary_failed = False
+        run_dir_removed = False
+
+        # 2. Publish --report-out before writing summary.json (so if --report-out fails,
+        # summary.json records FAIL instead of stale PASS, and run_dir is retained).
         if report_out is not None and not report_out_rejected:
+            text = build_report_text()
             try:
-                write_report_atomic(report_out, report_text)
+                write_report_atomic(report_out, text)
+                report_out_written_text = text
             except Exception as e:
+                report_out_failed = True
                 err_msg = redact_secrets(f"failed writing --report-out {report_out}: {e}", active_secrets)
                 teardown_errors.append(err_msg)
                 ok = False
                 log(f"FAIL (teardown): {err_msg}")
+            absorb_deferred_signal("report writing")
 
-        # 4. Workdir cleanup in its own isolated try/except.
-        if run_dir is not None:
-            if ok and not args.keep and not args.work_dir:
+        # 3. Run work-directory cleanup BEFORE finalizing PASS (when not keeping workdir).
+        # If cleanup fails (e.g. PermissionError) or a signal arrives during cleanup, fail
+        # the run, retain/report the work directory, and rewrite reports to FAIL below.
+        ok = gate_ok and aborted_signum is None and not teardown_errors
+        if run_dir is not None and ok and not args.keep and not args.work_dir:
+            try:
+                shutil.rmtree(run_dir)
+                run_dir_removed = True
+            except Exception as e:
+                err_msg = redact_secrets(f"failed removing work dir {run_dir}: {e}", active_secrets)
+                teardown_errors.append(err_msg)
+                ok = False
+                log(f"FAIL (teardown): {err_msg}")
+            absorb_deferred_signal("cleanup")
+
+        # 4. Write summary.json (if run_dir is retained) and converge both summary.json
+        # and --report-out so any failure or deferred signal during cleanup or report
+        # writing is reflected as status="FAIL" (with cancelled=true on signal).
+        for _ in range(3):
+            absorb_deferred_signal("teardown")
+            text = build_report_text()
+            changed = False
+
+            if run_dir is not None and not run_dir_removed and not summary_failed and run_dir.exists():
+                if summary_written_text != text:
+                    summary_path = run_dir / "summary.json"
+                    try:
+                        if not summary_created:
+                            with open_exclusive_private(summary_path, "w", 0o600) as f:
+                                f.write(text)
+                                f.flush()
+                                os.fsync(f.fileno())
+                            summary_created = True
+                        else:
+                            write_report_atomic(summary_path, text)
+                        summary_written_text = text
+                    except Exception as e:
+                        summary_failed = True
+                        err_msg = redact_secrets(f"failed writing summary.json: {e}", active_secrets)
+                        teardown_errors.append(err_msg)
+                        ok = False
+                        log(f"FAIL (teardown): {err_msg}")
+                        changed = True
+                    if absorb_deferred_signal("summary writing"):
+                        changed = True
+
+            text = build_report_text()
+            if report_out is not None and not report_out_rejected and not report_out_failed:
+                if report_out_written_text != text:
+                    try:
+                        write_report_atomic(report_out, text)
+                        report_out_written_text = text
+                    except Exception as e:
+                        report_out_failed = True
+                        err_msg = redact_secrets(f"failed writing --report-out {report_out}: {e}", active_secrets)
+                        teardown_errors.append(err_msg)
+                        ok = False
+                        log(f"FAIL (teardown): {err_msg}")
+                        changed = True
+                    if absorb_deferred_signal("report writing"):
+                        changed = True
+
+            if not changed and build_report_text() == text:
+                break
+
+        if run_dir is not None and not run_dir_removed:
+            log(f"work dir kept: {run_dir}")
+
+        # Final deferred-signal check before restoring original signal handlers.
+        if absorb_deferred_signal("teardown"):
+            final_text = build_report_text()
+            if run_dir is not None and not run_dir_removed and not summary_failed and run_dir.exists():
                 try:
-                    shutil.rmtree(run_dir)
-                except Exception as e:
-                    log(f"WARN: failed removing work dir {run_dir}: {e}")
-            else:
-                log(f"work dir kept: {run_dir}")
+                    write_report_atomic(run_dir / "summary.json", final_text)
+                except Exception:
+                    pass
+            if report_out is not None and not report_out_rejected and not report_out_failed:
+                try:
+                    write_report_atomic(report_out, final_text)
+                except Exception:
+                    pass
+
+        ok = gate_ok and aborted_signum is None and not teardown_errors
 
         # 5. Restore original signal handlers.
         for s, h in old.items():
