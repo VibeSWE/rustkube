@@ -226,6 +226,8 @@ pub struct ServerHandle {
     /// Degraded-boot background bringup (cancel + task returning its spawned
     /// tasks and the add-ons it started).
     bringup: Option<(ShutdownController, JoinHandle<BringupOutput>)>,
+    /// Live per-component health tracker (`scheduler`, `controller-manager`, `etcd-0`).
+    component_health: Arc<ComponentHealthTracker>,
 }
 
 /// What a degraded-boot bringup hands back to [`ServerHandle::shutdown`].
@@ -362,11 +364,26 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
-        let pipeline = Arc::new(
+        // `apiextensions.k8s.io/v1` CustomResourceDefinitions and the custom
+        // resources they declare are served by the external pipeline only
+        // (bootstrap never touches them).
+        // It also serves the two storage-less legacy core resources of a
+        // stock apiserver: `bindings` and the deprecated `componentstatuses`.
+        let controllers_enabled = config.enable_controllers;
+        let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
+        component_health.mark_etcd_running();
+        let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<RaftStore>>| {
+            let this = this.clone();
+            let health = Arc::clone(&component_health);
             new_pipeline(&store, audited_authz)
                 .with_auth_apis()
-                .with_token_issuer(Arc::clone(&sa_issuer)),
-        );
+                .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_crds()
+                .with_legacy_core_apis(Arc::new(move || {
+                    let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
+                    health.snapshot(store_fenced)
+                }))
+        });
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
         // kubelet health, and Node Ready=True all succeed.
         pipeline.mark_not_ready();
@@ -472,6 +489,12 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
+
+        // Reload persisted CRDs (and resume interrupted CRD finalizations)
+        // before any HTTPS accept. A failure does not abort startup: custom
+        // resources and discovery answer `503` and the load is retried by
+        // the next request, while built-in resources stay served.
+        let _retried_lazily = pipeline.load_crds().await;
 
         // Refresh SnapshotStore atomically from storage at ONE single consistent revision
         // so persisted RBAC (including restrictions and deletions) is 100% authoritative.
@@ -724,6 +747,7 @@ impl SingleNodeServer {
                 pki.ca_cert_pem().to_owned(),
                 Arc::clone(&kubelet),
                 Arc::clone(&pipeline),
+                Arc::clone(&component_health),
                 rbac_ready_rx,
                 bg_shutdown.signal(),
                 bringup_ctl.signal(),
@@ -751,6 +775,7 @@ impl SingleNodeServer {
                 bg_tasks,
                 addons: Addons::none(),
                 bringup: Some((bringup_ctl, bringup)),
+                component_health,
             });
         }
 
@@ -795,7 +820,9 @@ impl SingleNodeServer {
 
         // Only now that all abandoned former Nodes are durably tainted, start `rk-scheduler`.
         let sched_sig = bg_shutdown.signal();
+        let sched_alive = component_health.start_scheduler();
         bg_tasks.push(tokio::spawn(async move {
+            let _guard = ComponentTaskGuard(sched_alive);
             let _stats = scheduler.run(sched_sig).await;
         }));
 
@@ -820,6 +847,9 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
+        if config.enable_controllers {
+            component_health.attach_controller_manager(addons.controller_liveness());
+        }
 
         // 9. Start in-process kubelet over authenticated Loopback (`system:node:<node-name>`).
         let (kubelet, kubelet_api) = match build_kubelet(&config, loopback.clone(), kubelet_setup) {
@@ -890,6 +920,7 @@ impl SingleNodeServer {
             bg_tasks,
             addons,
             bringup: None,
+            component_health,
         })
     }
 }
@@ -1056,6 +1087,7 @@ impl ServerHandle {
         self.api_https.shutdown().await;
 
         // 4. Flush and close RaftStore (releases exclusive WAL flock).
+        self.component_health.mark_etcd_stopped();
         shutdown_store(self.store).await;
         teardown.and(addons_stopped)
     }
@@ -1393,6 +1425,7 @@ async fn degraded_bringup(
     root_ca_pem: String,
     kubelet: Arc<KubeletInstance>,
     pipeline: Arc<ApiPipeline<RaftStore>>,
+    component_health: Arc<ComponentHealthTracker>,
     rbac_ready_rx: oneshot::Receiver<bool>,
     bg_signal: ShutdownSignal,
     mut cancel: ShutdownSignal,
@@ -1428,7 +1461,9 @@ async fn degraded_bringup(
         return (tasks, Addons::none());
     }
     let sched_sig = bg_signal.clone();
+    let sched_alive = component_health.start_scheduler();
     tasks.push(tokio::spawn(async move {
+        let _guard = ComponentTaskGuard(sched_alive);
         let _stats = scheduler.run(sched_sig).await;
     }));
 
@@ -1454,6 +1489,9 @@ async fn degraded_bringup(
             }
         }
     };
+    if config.enable_controllers {
+        component_health.attach_controller_manager(addons.controller_liveness());
+    }
 
     // Stage 4: kubelet start (Node registration) + Node schedulable.
     let mut backoff = DEGRADED_RETRY_INITIAL;
@@ -1539,16 +1577,244 @@ async fn shutdown_store(store: RaftStore) {
     .await;
 }
 
+struct ComponentTaskGuard(Arc<AtomicBool>);
+
+impl Drop for ComponentTaskGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Debug)]
+enum ComponentProbe {
+    /// Component has not started or its probe is unavailable (`Unknown`).
+    Unknown(String),
+    /// Component is disabled or explicitly unhealthy (`False`).
+    Unhealthy(String),
+    /// Live task liveness flags: healthy iff every flag stays `true`.
+    Live(Vec<Arc<AtomicBool>>, &'static str),
+}
+
+impl ComponentProbe {
+    fn evaluate(&self, name: &str) -> rk_apiserver::ComponentHealth {
+        match self {
+            Self::Unknown(why) => rk_apiserver::ComponentHealth {
+                name: name.to_owned(),
+                healthy: None,
+                message: String::new(),
+                error: why.clone(),
+            },
+            Self::Unhealthy(why) => rk_apiserver::ComponentHealth {
+                name: name.to_owned(),
+                healthy: Some(false),
+                message: String::new(),
+                error: why.clone(),
+            },
+            Self::Live(flags, exit_reason) => {
+                if flags.is_empty() {
+                    rk_apiserver::ComponentHealth {
+                        name: name.to_owned(),
+                        healthy: None,
+                        message: String::new(),
+                        error: "component liveness probe unavailable".to_owned(),
+                    }
+                } else if flags.iter().all(|f| f.load(Ordering::Acquire)) {
+                    rk_apiserver::ComponentHealth {
+                        name: name.to_owned(),
+                        healthy: Some(true),
+                        message: "ok".to_owned(),
+                        error: String::new(),
+                    }
+                } else {
+                    rk_apiserver::ComponentHealth {
+                        name: name.to_owned(),
+                        healthy: Some(false),
+                        message: String::new(),
+                        error: (*exit_reason).to_owned(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ComponentHealthState {
+    scheduler: ComponentProbe,
+    controller_manager: ComponentProbe,
+    etcd: ComponentProbe,
+}
+
+/// Live per-component health tracker for `v1` `componentstatuses`
+/// (`scheduler`, `controller-manager`, `etcd-0`): reports `Healthy` while a
+/// component's tasks are alive, `Unhealthy` if any component task exits (or is
+/// disabled/fenced), and `Unknown` when a probe is not yet attached or
+/// unavailable.
+#[derive(Debug)]
+pub(crate) struct ComponentHealthTracker {
+    state: std::sync::Mutex<ComponentHealthState>,
+}
+
+impl ComponentHealthTracker {
+    pub(crate) fn new(controllers_enabled: bool) -> Self {
+        let controller_manager = if controllers_enabled {
+            ComponentProbe::Unknown("controller-manager probe unavailable: not started".to_owned())
+        } else {
+            ComponentProbe::Unhealthy(
+                "the in-process controller manager is disabled (--no-controllers)".to_owned(),
+            )
+        };
+        Self {
+            state: std::sync::Mutex::new(ComponentHealthState {
+                scheduler: ComponentProbe::Unknown(
+                    "scheduler probe unavailable: not started".to_owned(),
+                ),
+                controller_manager,
+                etcd: ComponentProbe::Unknown("storage probe unavailable: not started".to_owned()),
+            }),
+        }
+    }
+
+    pub(crate) fn start_scheduler(&self) -> Arc<AtomicBool> {
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.scheduler = ComponentProbe::Live(vec![Arc::clone(&alive)], "scheduler task exited");
+        alive
+    }
+
+    pub(crate) fn attach_controller_manager(&self, flags: Vec<Arc<AtomicBool>>) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.controller_manager = ComponentProbe::Live(flags, "controller-manager task exited");
+    }
+
+    pub(crate) fn mark_etcd_running(&self) {
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.etcd = ComponentProbe::Live(vec![alive], "storage engine stopped");
+    }
+
+    pub(crate) fn mark_etcd_stopped(&self) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.etcd = ComponentProbe::Unhealthy("storage engine shut down".to_owned());
+    }
+
+    /// Evaluates live health for `scheduler`, `controller-manager` and `etcd-0`.
+    /// `store_fenced`: `None` when the storage probe handle is unavailable
+    /// (`Unknown`), `Some(true)` when fenced (`Unhealthy`), `Some(false)` when
+    /// healthy.
+    pub(crate) fn snapshot(
+        &self,
+        store_fenced: Option<bool>,
+    ) -> Vec<rk_apiserver::ComponentHealth> {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let etcd = match (&st.etcd, store_fenced) {
+            (ComponentProbe::Unhealthy(_), _) | (_, Some(false)) => st.etcd.evaluate("etcd-0"),
+            (_, None) => rk_apiserver::ComponentHealth {
+                name: "etcd-0".to_owned(),
+                healthy: None,
+                message: String::new(),
+                error: "storage probe unavailable".to_owned(),
+            },
+            (_, Some(true)) => rk_apiserver::ComponentHealth {
+                name: "etcd-0".to_owned(),
+                healthy: Some(false),
+                message: String::new(),
+                error: "storage engine is fenced".to_owned(),
+            },
+        };
+        vec![
+            st.scheduler.evaluate("scheduler"),
+            st.controller_manager.evaluate("controller-manager"),
+            etcd,
+        ]
+    }
+}
+
+/// Every resource the external pipeline serves that a controller can list,
+/// watch and delete — built-in groups and established custom resources, in
+/// every served version — as the controller manager's authoritative
+/// discovery ([`rk_controller_manager::ResourceRegistry::set_discovery_source`]).
+///
+/// Upstream's namespace deleter and garbage collector read exactly this
+/// from discovery (`ServerPreferredNamespacedResources` /
+/// `GetDeletableResources`, filtered by verbs). A surface that cannot be
+/// read (CRDs not loaded or not reconciled) is an error, never "empty".
+async fn served_deletable_resources(
+    pipeline: &ApiPipeline<RaftStore>,
+) -> Result<Vec<rk_controller_manager::ResourceInfo>, String> {
+    let snapshot = Box::pin(pipeline.discovery_snapshot())
+        .await
+        .map_err(|e| format!("unable to read the served API resources: {}", e.message()))?;
+    let mut out = Vec::new();
+    for group in snapshot.served_groups() {
+        for version in &group.versions {
+            for r in &version.resources {
+                let has = |verb: &str| r.verbs.iter().any(|v| v == verb);
+                if !r.resource.contains('/') && has("delete") && has("list") && has("watch") {
+                    out.push(rk_controller_manager::ResourceInfo::new(
+                        &group.name,
+                        &version.version,
+                        &r.resource,
+                        &r.kind,
+                        r.namespaced,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn start_core_controllers(
     loopback: &SingleNodeLoopback,
     root_ca_pem: &str,
 ) -> Result<ManagerHandle, ServerError> {
+    use rk_controller_manager::ControllerName;
+    // The registry starts from the built-in kinds and follows what the
+    // server really serves (other groups, custom resources): at start-up, on
+    // every CustomResourceDefinition change, and before each namespace
+    // deletion pass.
+    let registry = rk_controller_manager::ResourceRegistry::builtin();
+    let pipeline = Arc::clone(loopback.inner().pipeline());
+    registry.set_discovery_source(Arc::new(move || {
+        let pipeline = Arc::clone(&pipeline);
+        Box::pin(async move { served_deletable_resources(&pipeline).await })
+    }));
     let cfg = ControllerManagerConfig {
         // NEVER `ServiceAccount`: `run_default_sa_controller` is the single
         // owner of `default` ServiceAccounts (see `CORE_CONTROLLERS`).
         controllers: CORE_CONTROLLERS.to_vec(),
         root_ca_pem: Some(root_ca_pem.to_owned()),
         request: RequestContext::new(controller_manager_identity()),
+        // The two controllers that act on every served resource run under
+        // their own upstream-shaped roles (wildcard rules no other
+        // controller holds).
+        controller_requests: vec![
+            (
+                ControllerName::GarbageCollector,
+                RequestContext::new(crate::authz::garbage_collector_identity()),
+            ),
+            (
+                ControllerName::Namespace,
+                RequestContext::new(crate::authz::namespace_controller_identity()),
+            ),
+        ],
+        registry,
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)
@@ -1627,6 +1893,7 @@ fn build_kubelet(
                 event_buffer: 1024,
                 pod_cgroup_parent: config.rt_pod_cgroup_parent.clone(),
                 pod_cgroup_root: config.rt_pod_cgroup_root.clone(),
+                ..RtRuntimeConfig::default()
             };
             let runtime = Arc::new(RtPodRuntime::new(rt_cfg));
             let registry = RegistryConfig {
@@ -1709,5 +1976,67 @@ async fn wait_node_schedulable(
             }
             () = tokio::time::sleep(sleep_for) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod component_health_tests {
+    use super::*;
+
+    #[test]
+    fn component_health_tracks_live_task_exits_and_unknown_probes() {
+        let tracker = ComponentHealthTracker::new(true);
+
+        // Before tasks start / probe unavailable: all report Unknown (healthy == None).
+        let before = tracker.snapshot(None);
+        assert_eq!(before.len(), 3);
+        assert!(before.iter().all(|c| c.healthy.is_none()), "{before:?}");
+
+        // Start all three components.
+        let sched_flag = tracker.start_scheduler();
+        let cm_core = Arc::new(AtomicBool::new(true));
+        let cm_prot = Arc::new(AtomicBool::new(true));
+        tracker.attach_controller_manager(vec![Arc::clone(&cm_core), Arc::clone(&cm_prot)]);
+        tracker.mark_etcd_running();
+
+        let running = tracker.snapshot(Some(false));
+        assert!(
+            running
+                .iter()
+                .all(|c| c.healthy == Some(true) && c.message == "ok"),
+            "{running:?}"
+        );
+
+        // Scheduler task exits -> ONLY scheduler becomes Unhealthy.
+        {
+            let _guard = ComponentTaskGuard(sched_flag);
+        }
+        let after_sched_exit = tracker.snapshot(Some(false));
+        assert_eq!(after_sched_exit[0].name, "scheduler");
+        assert_eq!(after_sched_exit[0].healthy, Some(false));
+        assert!(after_sched_exit[0].error.contains("exited"));
+        assert_eq!(after_sched_exit[1].healthy, Some(true));
+        assert_eq!(after_sched_exit[2].healthy, Some(true));
+
+        // Storage-protection task exits -> controller-manager becomes Unhealthy.
+        cm_prot.store(false, Ordering::Release);
+        let after_cm_exit = tracker.snapshot(Some(false));
+        assert_eq!(after_cm_exit[1].name, "controller-manager");
+        assert_eq!(after_cm_exit[1].healthy, Some(false));
+        assert!(after_cm_exit[1].error.contains("exited"));
+        assert_eq!(after_cm_exit[2].healthy, Some(true));
+
+        // Storage fenced -> etcd-0 becomes Unhealthy; probe unavailable -> Unknown.
+        assert_eq!(tracker.snapshot(Some(true))[2].healthy, Some(false));
+        assert_eq!(tracker.snapshot(None)[2].healthy, None);
+
+        // Disabled controller-manager reports Unhealthy explicitly.
+        let no_cm = ComponentHealthTracker::new(false);
+        assert_eq!(no_cm.snapshot(Some(false))[1].healthy, Some(false));
+        assert!(
+            no_cm.snapshot(Some(false))[1]
+                .error
+                .contains("--no-controllers")
+        );
     }
 }

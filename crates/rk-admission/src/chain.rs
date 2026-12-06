@@ -12,15 +12,19 @@
 //!   6. `TaintNodesByCondition` (add `not-ready:NoSchedule` taint to new Nodes)
 //!   7. `Priority` (resolve `priorityClassName` / default class on Create; preserve on Update)
 //!   8. `DefaultTolerationSeconds` (inject 300s `not-ready` / `unreachable` tolerations)
-//!   9. `StorageObjectInUseProtection` (opt-in: `kubernetes.io/pvc-protection` /
-//!      `kubernetes.io/pv-protection` finalizers on PVC / PV Create)
-//!   10. `DefaultIngressClass` (set `spec.ingressClassName` from cluster default
-//!       `IngressClass` on `Ingress` Create when neither field nor legacy annotation is set)
+//!   9. `DefaultStorageClass` (default `spec.storageClassName` on PVC Create when omitted)
+//!  10. `StorageObjectInUseProtection` (`kubernetes.io/pvc-protection` /
+//!      `kubernetes.io/pv-protection` / `kubernetes.io/vac-protection` on Create)
+//!  11. `RuntimeClass` (resolve `spec.runtimeClassName`, apply overhead and merge scheduling)
+//!  12. `DefaultIngressClass` (set `spec.ingressClassName` from cluster default
+//!      `IngressClass` on `Ingress` Create when neither field nor legacy annotation is set)
 //! * **Phase 2 — Validating (`admit_validate`):**
 //!   1. `LimitRanger` (enforce `Container`, `Pod`, and `PersistentVolumeClaim` bounds)
 //!   2. `ServiceAccount` (validate mirror pods, SA existence, mountable secrets, ephemeral containers)
 //!   3. `Priority` (enforce unique `globalDefault` on `PriorityClass` Create/Update)
-//!   4. `CertificateSubjectRestriction` (reject `kubernetes.io/kube-apiserver-client`
+//!   4. `PersistentVolumeClaimResize` (allow expansion only on bound PVCs whose StorageClass allows it)
+//!   5. `RuntimeClass` (validate `pod.spec.overhead` matches the selected RuntimeClass)
+//!   6. `CertificateSubjectRestriction` (reject `kubernetes.io/kube-apiserver-client`
 //!      CSRs requesting `O=system:masters` on Create)
 
 use core::fmt;
@@ -30,9 +34,10 @@ use crate::error::AdmissionError;
 use crate::lookup::ClusterStateLookup;
 use crate::object::{AdmissionAttributes, AdmissionObject};
 use crate::plugins::{
-    certificate_subject_restriction, default_ingress_class, default_toleration_seconds,
-    limit_ranger, namespace_lifecycle, node_restriction, priority, service_account,
-    storage_object_in_use_protection, taint_nodes_by_condition,
+    certificate_subject_restriction, default_ingress_class, default_storage_class,
+    default_toleration_seconds, limit_ranger, namespace_lifecycle, node_restriction, priority,
+    pvc_resize, runtime_class, service_account, storage_object_in_use_protection,
+    taint_nodes_by_condition,
 };
 
 /// Identifiers for every built-in admission plugin and hook.
@@ -55,15 +60,20 @@ pub enum BuiltinPlugin {
     DefaultTolerationSeconds = 6,
     /// `NodeRestriction` (`system:node:<name>` node/label/taint/pod/token/lease/PVC isolation).
     NodeRestriction = 7,
-    /// `StorageObjectInUseProtection` (PVC / PV protection finalizers on Create).
-    /// Opt-in: not part of [`AdmissionConfig::all`].
+    /// `StorageObjectInUseProtection` (PVC / PV / VAC protection finalizers on Create).
     StorageObjectInUseProtection = 8,
+    /// `DefaultStorageClass` (apply default `StorageClass` to PVCs omitting `storageClassName`).
+    DefaultStorageClass = 9,
+    /// `PersistentVolumeClaimResize` (require bound PVC and `allowVolumeExpansion: true`).
+    PersistentVolumeClaimResize = 10,
+    /// `RuntimeClass` (resolve class, apply overhead & scheduling, validate overhead).
+    RuntimeClass = 11,
     /// `CertificateSubjectRestriction` (reject `kubernetes.io/kube-apiserver-client`
     /// CSRs carrying `O=system:masters`).
-    CertificateSubjectRestriction = 9,
+    CertificateSubjectRestriction = 12,
     /// `DefaultIngressClass` (default `Ingress.spec.ingressClassName` from cluster
     /// default `IngressClass`).
-    DefaultIngressClass = 10,
+    DefaultIngressClass = 13,
 }
 
 const _: () = assert!(core::mem::size_of::<BuiltinPlugin>() == 1);
@@ -83,6 +93,9 @@ impl BuiltinPlugin {
             Self::DefaultTolerationSeconds => default_toleration_seconds::PLUGIN_NAME,
             Self::NodeRestriction => node_restriction::PLUGIN_NAME,
             Self::StorageObjectInUseProtection => storage_object_in_use_protection::PLUGIN_NAME,
+            Self::DefaultStorageClass => default_storage_class::PLUGIN_NAME,
+            Self::PersistentVolumeClaimResize => pvc_resize::PLUGIN_NAME,
+            Self::RuntimeClass => runtime_class::PLUGIN_NAME,
             Self::CertificateSubjectRestriction => certificate_subject_restriction::PLUGIN_NAME,
             Self::DefaultIngressClass => default_ingress_class::PLUGIN_NAME,
         }
@@ -119,13 +132,8 @@ pub struct AdmissionConfig {
 
 const _: () = assert!(core::mem::size_of::<AdmissionConfig>() <= 32);
 
-/// Default-enabled built-in plugins [`AdmissionConfig::all`] activates: the 8
-/// Phase-1 plugins plus `CertificateSubjectRestriction` and
-/// `DefaultIngressClass` (opt-in plugins such as
-/// [`BuiltinPlugin::StorageObjectInUseProtection`] stay disabled).
-const DEFAULT_ENABLED_MASK: u16 = 0x00FF
-    | BuiltinPlugin::CertificateSubjectRestriction.bit()
-    | BuiltinPlugin::DefaultIngressClass.bit();
+/// All 14 default-on built-in plugins [`AdmissionConfig::all`] enables.
+const DEFAULT_ON_MASK: u16 = 0x3FFF;
 
 impl Default for AdmissionConfig {
     fn default() -> Self {
@@ -135,12 +143,11 @@ impl Default for AdmissionConfig {
 
 impl AdmissionConfig {
     /// Configuration with all default-on built-in plugins enabled and upstream
-    /// defaults (opt-in plugins such as
-    /// [`BuiltinPlugin::StorageObjectInUseProtection`] stay disabled).
+    /// defaults.
     #[must_use]
     pub const fn all() -> Self {
         Self {
-            enabled_mask: DEFAULT_ENABLED_MASK,
+            enabled_mask: DEFAULT_ON_MASK,
             limit_secret_references: false,
             default_not_ready_toleration_seconds:
                 default_toleration_seconds::DEFAULT_TOLERATION_SECONDS,
@@ -313,11 +320,19 @@ impl AdmissionChain {
             );
         }
 
+        if self.config.is_enabled(BuiltinPlugin::DefaultStorageClass) {
+            default_storage_class::mutate(attrs, obj, state);
+        }
+
         if self
             .config
             .is_enabled(BuiltinPlugin::StorageObjectInUseProtection)
         {
             storage_object_in_use_protection::mutate(attrs, obj);
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::RuntimeClass) {
+            runtime_class::mutate(attrs, obj, state)?;
         }
 
         if self.config.is_enabled(BuiltinPlugin::DefaultIngressClass) {
@@ -349,6 +364,17 @@ impl AdmissionChain {
 
         if self.config.is_enabled(BuiltinPlugin::Priority) {
             priority::validate(attrs, obj, state)?;
+        }
+
+        if self
+            .config
+            .is_enabled(BuiltinPlugin::PersistentVolumeClaimResize)
+        {
+            pvc_resize::validate(attrs, obj, old_obj, state)?;
+        }
+
+        if self.config.is_enabled(BuiltinPlugin::RuntimeClass) {
+            runtime_class::validate(attrs, obj, state)?;
         }
 
         if self

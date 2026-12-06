@@ -66,6 +66,7 @@
 
 pub mod csr;
 pub mod deployment;
+pub mod discovery;
 pub mod endpointslice;
 pub mod gc;
 mod gc_monitor;
@@ -89,7 +90,9 @@ pub use manager::{
     default_holder_identity,
 };
 pub use namespace::NamespaceController;
-pub use registry::{RegisterHookGuard, ResourceInfo, ResourceRegistry};
+pub use registry::{
+    DiscoveryFuture, DiscoverySource, RegisterHookGuard, ResourceInfo, ResourceRegistry,
+};
 pub use replicaset::{DeletionTracker, ReplicaSetController};
 pub use resource::{ApiKind, Kube};
 pub use rootca::RootCaPublisher;

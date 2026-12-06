@@ -45,6 +45,7 @@ mod r2;
 mod r3;
 mod r4;
 mod r5;
+mod r8;
 
 const ZONE: &str = "topology.kubernetes.io/zone";
 const SHORT: Duration = Duration::from_millis(300);

@@ -80,11 +80,14 @@ fn ingress_object(
 }
 
 #[test]
-fn default_config_enables_n4_and_w5_while_keeping_storage_protection_opt_in() {
+fn default_config_enables_n4_w5_and_storage_protection() {
     let cfg = AdmissionConfig::all();
     assert!(cfg.is_enabled(BuiltinPlugin::CertificateSubjectRestriction));
     assert!(cfg.is_enabled(BuiltinPlugin::DefaultIngressClass));
-    assert!(!cfg.is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
+    assert!(cfg.is_enabled(BuiltinPlugin::StorageObjectInUseProtection));
+    assert!(cfg.is_enabled(BuiltinPlugin::DefaultStorageClass));
+    assert!(cfg.is_enabled(BuiltinPlugin::PersistentVolumeClaimResize));
+    assert!(cfg.is_enabled(BuiltinPlugin::RuntimeClass));
     assert_eq!(
         BuiltinPlugin::CertificateSubjectRestriction.as_str(),
         CERT_SUBJECT_PLUGIN

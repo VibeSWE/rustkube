@@ -12,6 +12,7 @@ use rk_api_core::core_v1 as v1;
 use rk_api_meta::schema::Message;
 use rk_api_meta::wellknown::{MicroTime, Time};
 use rk_api_meta::{ObjectMeta, TypeMeta};
+use rk_api_node::RuntimeClass;
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
 };
@@ -93,6 +94,14 @@ kube_kind!(
     "TokenRequest",
     true
 );
+kube_kind!(
+    RuntimeClass,
+    "node.k8s.io",
+    "v1",
+    "runtimeclasses",
+    "RuntimeClass",
+    false
+);
 
 /// A generated API object usable with every typed [`rk_client_api::RkClient`] verb.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -116,6 +125,8 @@ pub type PvcObj = Typed<v1::PersistentVolumeClaim>;
 pub type PvObj = Typed<v1::PersistentVolume>;
 /// `Typed<TokenRequest>`.
 pub type TokenRequestObj = Typed<TokenRequest>;
+/// `Typed<RuntimeClass>`.
+pub type RuntimeClassObj = Typed<RuntimeClass>;
 
 impl<T> Deref for Typed<T> {
     type Target = T;

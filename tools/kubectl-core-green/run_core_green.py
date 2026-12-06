@@ -210,13 +210,17 @@ DISCOVERY_SERVED_API_VERSIONS: frozenset[str] = frozenset(
         "authentication.k8s.io/v1",
         "authorization.k8s.io/v1",
         "autoscaling/v1",
+        "batch/v1",
+        "certificates.k8s.io/v1",
         "coordination.k8s.io/v1",
         "discovery.k8s.io/v1",
         "events.k8s.io/v1",
         "networking.k8s.io/v1",
+        "node.k8s.io/v1",
         "policy/v1",
         "rbac.authorization.k8s.io/v1",
         "scheduling.k8s.io/v1",
+        "storage.k8s.io/v1",
         "v1",
     }
 )
@@ -276,9 +280,34 @@ _EXPLAIN_FIELD_PHASE1_BLOCK = (
     "    RollingUpdate.\n"
 )
 
-_API_RESOURCES_VERBS_EMPTY_WIDE_HEADER = (
-    "NAME   SHORTNAMES   APIVERSION   NAMESPACED   KIND   VERBS   CATEGORIES\n"
-)
+# `batch/v1` resources K3s v1.37.3 serves and the harness does not yet
+# (`cronjobs`: owning build-graph node `rk-controllers-rest` is not done).
+DISCOVERY_UNSERVED_BATCH_RESOURCES: frozenset[str] = frozenset({"cronjobs"})
+
+
+def _project_wide_table_rows(stdout: str, drop_names: frozenset[str]) -> tuple[str | None, str | None]:
+    """Drop the rows named in `drop_names` from a `kubectl ... -o wide` table
+    and re-render it the way kubectl's tabwriter does (each column padded to
+    its widest cell plus three spaces, the last column unpadded)."""
+    lines = stdout.splitlines()
+    if not lines:
+        return None, "empty table"
+    header = lines[0]
+    starts = [m.start() for m in re.finditer(r"\S+", header)]
+    if not starts or starts[0] != 0:
+        return None, f"unexpected table header {header!r}"
+    bounds = list(zip(starts, starts[1:] + [None]))
+    rows = [[ln[a:b].rstrip() for a, b in bounds] for ln in lines]
+    names = {r[0] for r in rows[1:]}
+    if not drop_names <= names:
+        return None, f"golden table misses rows {sorted(drop_names - names)}"
+    kept = [r for i, r in enumerate(rows) if i == 0 or r[0] not in drop_names]
+    widths = [max(len(r[c]) for r in kept) for c in range(len(bounds))]
+    out = []
+    for r in kept:
+        cells = [cell.ljust(widths[c] + 3) for c, cell in enumerate(r[:-1])] + [r[-1]]
+        out.append("".join(cells).rstrip())
+    return "\n".join(out) + "\n", None
 _EXPLAIN_API_VERSION_EXPECTED_STDERR = (
     'error: couldn\'t find resource for "autoscaling/v2, Resource=horizontalpodautoscalers"\n'
 )
@@ -1508,9 +1537,15 @@ def _compare_projected_discovery_step(
             return [
                 f"{prefix}: unexpected status/checks status={s_act.get('status')!r} checks={act_checks!r}"
             ]
-        if s_act.get("stdout") != _API_RESOURCES_VERBS_EMPTY_WIDE_HEADER:
+        proj_stdout, proj_err = _project_wide_table_rows(
+            str(s_exp.get("stdout") or ""), DISCOVERY_UNSERVED_BATCH_RESOURCES
+        )
+        if proj_err is not None:
+            return [f"{prefix}: projection error: {proj_err}"]
+        if s_act.get("stdout") != proj_stdout:
             return [
-                f"{prefix}: unexpected stdout for unserved batch/v1 api-resources: got {s_act.get('stdout')!r}"
+                f"{prefix}: batch/v1 api-resources stdout differs from the K3s golden without "
+                f"{sorted(DISCOVERY_UNSERVED_BATCH_RESOURCES)}: expected {proj_stdout!r} got {s_act.get('stdout')!r}"
             ]
         return []
 

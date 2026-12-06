@@ -35,6 +35,8 @@ pub struct SandboxConfig {
     pub host_network: bool,
     /// `spec.shareProcessNamespace`.
     pub share_pid: bool,
+    /// CRI runtime handler resolved from `spec.runtimeClassName` (`""` = default handler).
+    pub runtime_handler: String,
 }
 
 /// Sandbox as listed by the runtime.
@@ -50,6 +52,10 @@ pub struct SandboxInfo {
     pub ready: bool,
     /// Creation time (ns since epoch).
     pub created_ns: u64,
+    /// Observed CRI runtime handler that created this sandbox (`Some("")` for
+    /// the default handler, `Some(h)` for a named handler, `None` for legacy
+    /// sandboxes whose handler provenance was not recorded).
+    pub runtime_handler: Option<String>,
 }
 
 /// Runtime container state.
@@ -393,6 +399,14 @@ pub type TeardownHold = Arc<dyn core::any::Any + Send + Sync>;
 /// Container runtime boundary (zero-pause sandbox + containers, keyed by pod UID).
 pub trait PodRuntime: Send + Sync + 'static {
     /// Creates (idempotently) the pod sandbox. Must succeed if it already exists.
+    ///
+    /// "Already exists" includes a sandbox for the same pod UID created by
+    /// someone else in between — possibly with a DIFFERENT runtime handler
+    /// than `cfg.runtime_handler` (or with unknown `None` provenance). Success
+    /// therefore proves nothing about the handler: callers re-observe the
+    /// sandbox ([`Self::list_sandboxes`], [`SandboxInfo::runtime_handler`]) and
+    /// refuse a provenance mismatch before attaching networking or starting
+    /// containers.
     fn create_sandbox(&self, cfg: &SandboxConfig) -> impl Future<Output = Result<()>> + Send;
     /// Stops the sandbox after every container exited (`grace` bounds stragglers).
     fn stop_sandbox(

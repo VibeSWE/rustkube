@@ -7,14 +7,17 @@
 
 use rk_api_apiregistration::APIService;
 use rk_api_autoscaling::HorizontalPodAutoscaler;
+use rk_api_batch::Job;
 use rk_api_events::Event as EventV1;
 use rk_api_meta::{ListMeta, Table};
 use rk_api_networking::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR};
+use rk_api_node::RuntimeClass;
 use rk_api_policy::PodDisruptionBudget;
 use rk_api_scheduling::PriorityClass;
+use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_wire::table::{
-    AGE, Column, EVENT_COLUMNS, NAME, Row, col, format_label_selector, since, since_micro,
-    table_for_list_with, table_for_object_with,
+    AGE, Column, EVENT_COLUMNS, NAME, Row, col, format_label_selector, human_duration, since,
+    since_micro, table_for_list_with, table_for_object_with, wide,
 };
 use rk_wire::{TableOptions, WireError};
 
@@ -738,6 +741,389 @@ pub(crate) fn api_service(
             None => row.push_str("Unknown"),
         }
         row.push_str(&since(&a.metadata.creation_timestamp, now));
+    })
+}
+
+// ===========================================================================
+// batch/v1 Job
+// ===========================================================================
+
+const JOB_COLUMNS: &[Column] = &[
+    NAME,
+    col("Status", "string", "Status of the job."),
+    col(
+        "Completions",
+        "string",
+        "The number of pods which reached phase Succeeded. The value increases monotonically for a given spec. However, it may decrease in reaction to scale down of elastic indexed jobs.",
+    ),
+    col("Duration", "string", "Time required to complete the job."),
+    AGE,
+    wide(
+        "Containers",
+        "string",
+        "Names of each container in the template.",
+    ),
+    wide(
+        "Images",
+        "string",
+        "Images referenced by each container in the template.",
+    ),
+    wide(
+        "Selector",
+        "string",
+        "A label query over pods that should match the pod count. Normally, the system sets this field for you. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+    ),
+];
+
+/// `hasJobCondition`: the first condition of `type_` is `True`.
+fn has_job_condition(job: &Job, type_: &str) -> bool {
+    job.status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == type_)
+        .is_some_and(|c| c.status == "True")
+}
+
+/// Server-side `Table` for `batch/v1` `Job` (upstream `printJob`).
+pub(crate) fn job(
+    items: &[Job],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, JOB_COLUMNS, opts, |j, now, row| {
+        let succeeded = j.status.succeeded;
+        let completions = match j.spec.completions {
+            Some(c) => format!("{succeeded}/{c}"),
+            None => match j.spec.parallelism {
+                Some(p) if p > 1 => format!("{succeeded}/1 of {p}"),
+                _ => format!("{succeeded}/1"),
+            },
+        };
+        let duration = match (&j.status.start_time, &j.status.completion_time) {
+            (None, _) => String::new(),
+            (Some(start), None) => human_duration(now.saturating_sub(start.unix_seconds())),
+            (Some(start), Some(done)) => {
+                human_duration(done.unix_seconds().saturating_sub(start.unix_seconds()))
+            }
+        };
+        let status = if has_job_condition(j, "Complete") {
+            "Complete"
+        } else if has_job_condition(j, "Failed") {
+            "Failed"
+        } else if j.metadata.deletion_timestamp.is_some() {
+            "Terminating"
+        } else if has_job_condition(j, "Suspended") {
+            "Suspended"
+        } else if has_job_condition(j, "FailureTarget") {
+            "FailureTarget"
+        } else if has_job_condition(j, "SuccessCriteriaMet") {
+            "SuccessCriteriaMet"
+        } else {
+            "Running"
+        };
+        let containers = j
+            .spec
+            .template
+            .spec
+            .containers
+            .as_deref()
+            .unwrap_or_default();
+        let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+        let images: Vec<&str> = containers.iter().map(|c| c.image.as_str()).collect();
+        row.push_str(&j.metadata.name);
+        row.push_str(status);
+        row.push_str(&completions);
+        row.push_str(&duration);
+        row.push_str(&since(&j.metadata.creation_timestamp, now));
+        row.push_str(&names.join(","));
+        row.push_str(&images.join(","));
+        row.push_str(&format_label_selector(j.spec.selector.as_deref()));
+    })
+}
+
+// ===========================================================================
+// storage.k8s.io/v1
+// ===========================================================================
+
+const STORAGE_CLASS_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "Provisioner",
+        "string",
+        "provisioner indicates the type of the provisioner.",
+    ),
+    col(
+        "ReclaimPolicy",
+        "string",
+        "reclaimPolicy controls the reclaimPolicy for dynamically provisioned PersistentVolumes of this storage class. Defaults to Delete.",
+    ),
+    col(
+        "VolumeBindingMode",
+        "string",
+        "volumeBindingMode indicates how PersistentVolumeClaims should be provisioned and bound.  When unset, VolumeBindingImmediate is used. This field is only honored by servers that enable the VolumeScheduling feature.",
+    ),
+    col(
+        "AllowVolumeExpansion",
+        "string",
+        "allowVolumeExpansion shows whether the storage class allow volume expand.",
+    ),
+    AGE,
+];
+
+/// `storageutil.IsDefaultAnnotation`.
+fn is_default_storage_class(sc: &StorageClass) -> bool {
+    let annotation = |k: &str| {
+        sc.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(k))
+            .is_some_and(|v| v == "true")
+    };
+    annotation("storageclass.kubernetes.io/is-default-class")
+        || annotation("storageclass.beta.kubernetes.io/is-default-class")
+}
+
+/// `getEffectiveDefaultStorageClass`: of the classes carrying the default
+/// annotation, the most recently created one (ties: the smallest name).
+fn effective_default_storage_class(items: &[StorageClass]) -> Option<&str> {
+    let mut best: Option<&StorageClass> = None;
+    for sc in items.iter().filter(|sc| is_default_storage_class(sc)) {
+        let newer = best.is_none_or(|b| {
+            let (t, bt) = (
+                sc.metadata.creation_timestamp.unix_seconds(),
+                b.metadata.creation_timestamp.unix_seconds(),
+            );
+            t > bt || (t == bt && sc.metadata.name < b.metadata.name)
+        });
+        if newer {
+            best = Some(sc);
+        }
+    }
+    best.map(|sc| sc.metadata.name.as_str())
+}
+
+/// Server-side `Table` for `storage.k8s.io/v1` `StorageClass` (upstream
+/// `printStorageClass` / `printStorageClassList`: only a LIST marks the
+/// effective default class with ` (default)`).
+pub(crate) fn storage_class(
+    items: &[StorageClass],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    let default = match list {
+        Some(_) => effective_default_storage_class(items),
+        None => None,
+    };
+    dispatch(items, list, STORAGE_CLASS_COLUMNS, opts, |sc, now, row| {
+        if default == Some(sc.metadata.name.as_str()) {
+            row.push_str(&format!("{} (default)", sc.metadata.name));
+        } else {
+            row.push_str(&sc.metadata.name);
+        }
+        row.push_str(&sc.provisioner);
+        row.push_str(sc.reclaim_policy.as_deref().unwrap_or("Delete"));
+        row.push_str(sc.volume_binding_mode.as_deref().unwrap_or("Immediate"));
+        row.push_bool(sc.allow_volume_expansion.unwrap_or(false));
+        row.push_str(&since(&sc.metadata.creation_timestamp, now));
+    })
+}
+
+const CSI_DRIVER_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "AttachRequired",
+        "boolean",
+        "attachRequired indicates this CSI volume driver requires an attach operation (because it implements the CSI ControllerPublishVolume() method), and that the Kubernetes attach detach controller should call the attach volume interface which checks the volumeattachment status and waits until the volume is attached before proceeding to mounting. The CSI external-attacher coordinates with CSI volume driver and updates the volumeattachment status when the attach operation is complete. If the value is specified to false, the attach operation will be skipped. Otherwise the attach operation will be called.\n\nThis field is immutable.",
+    ),
+    col(
+        "PodInfoOnMount",
+        "boolean",
+        "podInfoOnMount indicates this CSI volume driver requires additional pod information (like podName, podUID, etc.) during mount operations, if set to true. If set to false, pod information will not be passed on mount. Default is false.\n\nThe CSI driver specifies podInfoOnMount as part of driver deployment. If true, Kubelet will pass pod information as VolumeContext in the CSI NodePublishVolume() calls. The CSI driver is responsible for parsing and validating the information passed in as VolumeContext.\n\nThe following VolumeContext will be passed if podInfoOnMount is set to true. This list might grow, but the prefix will be used. \"csi.storage.k8s.io/pod.name\": pod.Name \"csi.storage.k8s.io/pod.namespace\": pod.Namespace \"csi.storage.k8s.io/pod.uid\": string(pod.UID) \"csi.storage.k8s.io/ephemeral\": \"true\" if the volume is an ephemeral inline volume\n                                defined by a CSIVolumeSource, otherwise \"false\"\n\n\"csi.storage.k8s.io/ephemeral\" is a new feature in Kubernetes 1.16. It is only required for drivers which support both the \"Persistent\" and \"Ephemeral\" VolumeLifecycleMode. Other drivers can leave pod info disabled and/or ignore this field. As Kubernetes 1.15 doesn't support this field, drivers can only support one mode when deployed on such a cluster and the deployment determines which mode that is, for example via a command line parameter of the driver.\n\nThis field was immutable in Kubernetes < 1.29 and now is mutable.",
+    ),
+    col(
+        "StorageCapacity",
+        "boolean",
+        "storageCapacity indicates that the CSI volume driver wants pod scheduling to consider the storage capacity that the driver deployment will report by creating CSIStorageCapacity objects with capacity information, if set to true.\n\nThe check can be enabled immediately when deploying a driver. In that case, provisioning new volumes with late binding will pause until the driver deployment has published some suitable CSIStorageCapacity object.\n\nAlternatively, the driver can be deployed with the field unset or false and it can be flipped later when storage capacity information has been published.\n\nThis field was immutable in Kubernetes <= 1.22 and now is mutable.",
+    ),
+    col(
+        "TokenRequests",
+        "string",
+        "tokenRequests indicates the CSI driver needs pods' service account tokens it is mounting volume for to do necessary authentication. Kubelet will pass the tokens in VolumeContext in the CSI NodePublishVolume calls. The CSI driver should parse and validate the following VolumeContext: \"csi.storage.k8s.io/serviceAccount.tokens\": {\n  \"<audience>\": {\n    \"token\": <token>,\n    \"expirationTimestamp\": <expiration timestamp in RFC3339>,\n  },\n  ...\n}\n\nNote: Audience in each TokenRequest should be different and at most one token is empty string. To receive a new token after expiry, RequiresRepublish can be used to trigger NodePublishVolume periodically.",
+    ),
+    col(
+        "RequiresRepublish",
+        "boolean",
+        "requiresRepublish indicates the CSI driver wants `NodePublishVolume` being periodically called to reflect any possible change in the mounted volume. This field defaults to false.\n\nNote: After a successful initial NodePublishVolume call, subsequent calls to NodePublishVolume should only update the contents of the volume. New mount points will not be seen by a running container.",
+    ),
+    col(
+        "Modes",
+        "string",
+        "volumeLifecycleModes defines what kind of volumes this CSI volume driver supports. The default if the list is empty is \"Persistent\", which is the usage defined by the CSI specification and implemented in Kubernetes via the usual PV/PVC mechanism.\n\nThe other mode is \"Ephemeral\". In this mode, volumes are defined inline inside the pod spec with CSIVolumeSource and their lifecycle is tied to the lifecycle of that pod. A driver has to be aware of this because it is only going to get a NodePublishVolume call for such a volume.\n\nFor more information about implementing this mode, see https://kubernetes-csi.github.io/docs/ephemeral-local-volumes.html A driver can support one or more of these modes and more modes may be added in the future.\n\nThis field is beta. This field is immutable.",
+    ),
+    AGE,
+];
+
+/// Server-side `Table` for `storage.k8s.io/v1` `CSIDriver` (upstream
+/// `printCSIDriver`).
+pub(crate) fn csi_driver(
+    items: &[CSIDriver],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, CSI_DRIVER_COLUMNS, opts, |d, now, row| {
+        let spec = &d.spec;
+        row.push_str(&d.metadata.name);
+        row.push_bool(spec.attach_required.unwrap_or(true));
+        row.push_bool(spec.pod_info_on_mount.unwrap_or(false));
+        row.push_bool(spec.storage_capacity.unwrap_or(false));
+        if spec.token_requests.is_empty() {
+            row.push_str("<unset>");
+        } else {
+            let audiences: Vec<&str> = spec
+                .token_requests
+                .iter()
+                .map(|t| t.audience.as_str())
+                .collect();
+            row.push_str(&audiences.join(","));
+        }
+        row.push_bool(spec.requires_republish.unwrap_or(false));
+        if spec.volume_lifecycle_modes.is_empty() {
+            row.push_str("<none>");
+        } else {
+            row.push_str(&spec.volume_lifecycle_modes.join(","));
+        }
+        row.push_str(&since(&d.metadata.creation_timestamp, now));
+    })
+}
+
+const CSI_NODE_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "Drivers",
+        "integer",
+        "Drivers indicates the number of CSI drivers registered on the node",
+    ),
+    AGE,
+];
+
+/// Server-side `Table` for `storage.k8s.io/v1` `CSINode` (upstream
+/// `printCSINode`).
+pub(crate) fn csi_node(
+    items: &[CSINode],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, CSI_NODE_COLUMNS, opts, |n, now, row| {
+        let drivers = n.spec.drivers.as_deref().map_or(0, <[_]>::len);
+        row.push_str(&n.metadata.name);
+        row.push_int(i64::try_from(drivers).unwrap_or(i64::MAX));
+        row.push_str(&since(&n.metadata.creation_timestamp, now));
+    })
+}
+
+const VOLUME_ATTACHMENT_COLUMNS: &[Column] = &[
+    NAME,
+    Column {
+        name: "Attacher",
+        type_: "string",
+        format: "name",
+        description: "attacher indicates the name of the volume driver that MUST handle this request. This is the name returned by GetPluginName().",
+        priority: 0,
+    },
+    col(
+        "PV",
+        "string",
+        "persistentVolumeName represents the name of the persistent volume to attach.",
+    ),
+    col(
+        "Node",
+        "string",
+        "nodeName represents the node that the volume should be attached to.",
+    ),
+    col(
+        "Attached",
+        "boolean",
+        "attached indicates the volume is successfully attached. This field must only be set by the entity completing the attach operation, i.e. the external-attacher.",
+    ),
+    AGE,
+];
+
+/// Server-side `Table` for `storage.k8s.io/v1` `VolumeAttachment`
+/// (upstream `printVolumeAttachment`).
+pub(crate) fn volume_attachment(
+    items: &[VolumeAttachment],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(
+        items,
+        list,
+        VOLUME_ATTACHMENT_COLUMNS,
+        opts,
+        |va, now, row| {
+            row.push_str(&va.metadata.name);
+            row.push_str(&va.spec.attacher);
+            row.push_str(
+                va.spec
+                    .source
+                    .persistent_volume_name
+                    .as_deref()
+                    .unwrap_or(""),
+            );
+            row.push_str(&va.spec.node_name);
+            row.push_bool(va.status.attached);
+            row.push_str(&since(&va.metadata.creation_timestamp, now));
+        },
+    )
+}
+
+const VOLUME_ATTRIBUTES_CLASS_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "DriverName",
+        "string",
+        "driverName is the name of the CSI driver This field is immutable.",
+    ),
+    AGE,
+];
+
+/// Server-side `Table` for `storage.k8s.io/v1` `VolumeAttributesClass`
+/// (upstream `printVolumeAttributesClass`).
+pub(crate) fn volume_attributes_class(
+    items: &[VolumeAttributesClass],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(
+        items,
+        list,
+        VOLUME_ATTRIBUTES_CLASS_COLUMNS,
+        opts,
+        |c, now, row| {
+            row.push_str(&c.metadata.name);
+            row.push_str(&c.driver_name);
+            row.push_str(&since(&c.metadata.creation_timestamp, now));
+        },
+    )
+}
+
+// ===========================================================================
+// node.k8s.io/v1 RuntimeClass
+// ===========================================================================
+
+const RUNTIME_CLASS_COLUMNS: &[Column] = &[NAME, col("Handler", "string", ""), AGE];
+
+/// Server-side `Table` for `node.k8s.io/v1` `RuntimeClass` (upstream
+/// `printRuntimeClass`).
+pub(crate) fn runtime_class(
+    items: &[RuntimeClass],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, RUNTIME_CLASS_COLUMNS, opts, |rc, now, row| {
+        row.push_str(&rc.metadata.name);
+        row.push_str(&rc.handler);
+        row.push_str(&since(&rc.metadata.creation_timestamp, now));
     })
 }
 
