@@ -15,7 +15,7 @@
 #   tools/shadow-soak/run.sh kill-switch-sh  [--purge-data] [--host SSH_DEST]... [NODE...]  # no python needed
 #   tools/shadow-soak/run.sh watchdog-arm|watchdog-tick --home <home>  # per-host K3s-health kill switch
 #   tools/shadow-soak/run.sh unit-tests   # stdlib unittest, normal + PYTHONOPTIMIZE=1 and =2
-#   tools/shadow-soak/run.sh mutation     # proves the tests catch safety regressions
+#   tools/shadow-soak/run.sh mutation [--workers N] [ID_PREFIX...]  # tests catch safety regressions
 #
 # unit-tests / mutation run inside a capped user scope (never starve K3s on a
 # shared host): CPUQuota=600%, MemoryMax=12G, nice 15, idle I/O class.
@@ -37,7 +37,8 @@ case "${1:-}" in
     PYTHONOPTIMIZE=2 capped python3 -m unittest discover -s "$script_dir" -p 'test_unit.py'
     ;;
   mutation)
-    capped python3 "$script_dir/mutation_check.py"
+    shift
+    capped python3 "$script_dir/mutation_check.py" "$@"
     ;;
   kill-switch-sh)
     shift

@@ -3,12 +3,15 @@
 disables one safety check, SLO rule or co-resident voter guardrail;
 `test_unit.py` must fail ("KILLED") for every one of them.
 
-Run: ``python3 tools/shadow-soak/mutation_check.py`` (exit 0 = all killed).
+Run: ``python3 tools/shadow-soak/mutation_check.py [--workers N] [ID_PREFIX...]``
+(exit 0 = all selected mutants killed; e.g. ``--workers 2 r7-`` runs only the
+R7 mutants).
 Each mutant runs in a private temporary copy; the checkout is never modified.
 """
 
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import os
 import shutil
@@ -520,7 +523,8 @@ MUTATIONS: list[tuple[str, ...]] = [
     ("v-coresident-status-port-unprobed", "    checks.append(check_ports_free_ss(env, here, status))\n", ""),
     # -- Guardrails 1+2: exact capped user unit, --disable-agent, never root/sudo/K3s
     ("v-disable-agent-optional", "    if VOTER_DISABLE_AGENT_FLAG not in server[1:]:", "    if False:"),
-    ("v-disable-agent-dropped", "VOTER_DISABLE_AGENT_FLAG, \"--no-metrics\",\n", "\"--no-metrics\",\n"),
+    ("v-disable-agent-dropped", "*plan.server_subcommand, VOTER_HA_FLAG, VOTER_DISABLE_AGENT_FLAG,\n",
+     "*plan.server_subcommand, VOTER_HA_FLAG,\n"),
     ("v-system-scope-ok", '    if head[:2] != ["systemd-run", "--user"]:', '    if head[:1] != ["systemd-run"]:'),
     ("v-launch-system-scope", '["systemd-run", "--user", f"--unit={node.unit}"', '["systemd-run", f"--unit={node.unit}"'),
     ("v-identity-options-ok", '    if any(a in ("--system", "-M", "--machine",', '    if False and any(a in ("--system", "-M", "--machine",'),
@@ -589,20 +593,20 @@ MUTATIONS: list[tuple[str, ...]] = [
      'newest = min(usable, key=lambda e: e["created"])'),
     ("v-snapshot-missing-ok", 'checks.append(Check(name, False, f"{err} (fail closed)"))',
      'checks.append(Check(name, True, f"{err} (fail closed)"))'),
-    ("v-snapshot-dir-follows-symlinks", "                st = de.stat(follow_symlinks=False)",
-     "                st = de.stat(follow_symlinks=True)"),
+    ("v-snapshot-dir-follows-symlinks", "            st = de.stat(follow_symlinks=False)",
+     "            st = de.stat(follow_symlinks=True)"),
     ("v-voter-snapshots-skipped", "    checks += check_k3s_snapshots(env, ns, plan, skew)", "    pass"),
     ("v-coresident-snapshots-skipped",
      '    checks += check_k3s_snapshots(env, ns, plan, float(slo["max_clock_skew_secs"]))\n    return checks',
      "    return checks"),
     ("v-snapshot-cmd-privileged-ok",
-     '            return f"k3s_snapshot argv carries forbidden (privileged / K3s / kubectl) words: {bad}"', "            pass"),
+     '        return f"k3s_snapshot `cmd` carries privilege-escalation words: {bad}"', "        pass"),
     # -- Guardrail 3: kill switch (Python)
     ("v-kill-switch-any-unit", "    if not KILL_SWITCH_UNIT.match(unit):\n        raise SoakError(f\"refusing to touch unit",
      "    if False:\n        raise SoakError(f\"refusing to touch unit"),
     ("v-kill-switch-units-unchecked", "    bad = [u for u in units if not KILL_SWITCH_UNIT.match(u)]", "    bad = []"),
     ("v-kill-switch-regex-wide",
-     'KILL_SWITCH_UNIT = re.compile(r"^rk-shadow-[a-z0-9][a-z0-9.-]*\\.(?:service|timer)$")',
+     'KILL_SWITCH_UNIT = re.compile(rf"^rk-shadow-[{SHADOW_UNIT_CHARS}][{SHADOW_UNIT_CHARS}.-]*\\.(?:service|timer)$")',
      'KILL_SWITCH_UNIT = re.compile(r"^[A-Za-z0-9./_-]+$")'),
     ("v-kill-switch-root-ok", '    if env.geteuid() == 0 or any(env.getenv(k) for k in ("SUDO_UID", "SUDO_USER", "SUDO_COMMAND")):\n'
      '        raise SoakError("kill-switch refuses root', '    if False:\n        raise SoakError("kill-switch refuses root'),
@@ -611,7 +615,7 @@ MUTATIONS: list[tuple[str, ...]] = [
      "    units = [mirror_unit, *HEALTH_UNITS, *WATCHDOG_UNITS]"),
     ("v-kill-switch-skips-mirror", '    units = [f"{node.unit}.service", mirror_unit, *HEALTH_UNITS, *WATCHDOG_UNITS]',
      '    units = [f"{node.unit}.service", *HEALTH_UNITS, *WATCHDOG_UNITS]'),
-    ("v-kill-switch-active-ok", '            stopped = state in ("inactive", "failed", "unknown")', "            stopped = True"),
+    ("v-kill-switch-active-ok", '    return rc == 3 and out.strip() in ("inactive", "failed")', "    return True"),
     ("v-purge-without-flag", "        if not purge:\n            continue", "        if False:\n            continue"),
     ("v-purge-while-active", "        if not node_ok:\n", "        if False:\n"),
     ("v-purge-home-unchecked", "        live = check_node_home(env, node)\n        if not live.ok:",
@@ -637,18 +641,18 @@ MUTATIONS: list[tuple[str, ...]] = [
     ("sh-root-check-removed", "if ((EUID == 0)) || [[ -n ${SUDO_UID:-} || -n ${SUDO_USER:-} ]]; then", "if false; then",
      "kill-switch.sh"),
     ("sh-home-check-removed", '  [[ ${HOME:-} == /* && ${HOME} != / ]] || die', "  true || die", "kill-switch.sh"),
-    ("sh-rm-guard-removed", 'rm -rf --one-file-system -- "${target:?}"', 'rm -rf --one-file-system -- "${target}"',
+    ("sh-rm-guard-removed", 'rm -rf --one-file-system -- "${real:?}"', 'rm -rf --one-file-system -- "${real}"',
      "kill-switch.sh"),
     ("sh-target-guard-removed", 'target="${root:?}/${n:?}"', 'target="${root}/${n}"', "kill-switch.sh"),
-    ("sh-purge-without-flag", "if ((purge)); then\n  [[", "if true; then\n  [[", "kill-switch.sh"),
-    ("sh-purge-active-ok", '    if systemctl --user is-active --quiet -- "rk-shadow-${n}.service"; then',
-     "    if false; then", "kill-switch.sh"),
-    ("sh-symlink-ok", "    if [[ -L $target ]]; then", "    if false; then", "kill-switch.sh"),
+    ("sh-purge-without-flag", "if ((purge)); then\n  ((safe))", "if true; then\n  ((safe))", "kill-switch.sh"),
+    ("sh-purge-active-ok", '  ((safe)) || { echo "kill-switch: refusing --purge-data', '  true || { echo "kill-switch: refusing --purge-data',
+     "kill-switch.sh"),
+    ("sh-symlink-ok", "      if [[ -L $p ]]; then", "      if false; then", "kill-switch.sh"),
     ("sh-node-name-unchecked", '[[ $1 =~ $node_re && $1 != mirror* && $1 != soak* && $1 != watchdog* ]] || die', "true || die",
      "kill-switch.sh"),
     ("sh-host-option-injection", '[[ $2 != -* && -n $2 ]] || die', "true || die", "kill-switch.sh"),
-    ("sh-still-active-ok", '    echo "kill-switch: ${u} is STILL active" >&2\n    rc=1',
-     '    echo "kill-switch: ${u} is STILL active" >&2', "kill-switch.sh"),
+    ("sh-still-active-ok", '    echo "kill-switch: ${u} is STILL active (or its state is unprovable)" >&2\n    safe=0\n    rc=1',
+     '    echo "kill-switch: ${u} is STILL active (or its state is unprovable)" >&2\n    safe=0', "kill-switch.sh"),
     # -- R6 P1-1: exact le="0.25" bucket + exact-count (>= 95 %) commit SLO sign-off
     ("r6-1-slo-rule-90pct", "return total > 0 and 0 <= within <= total and 20 * (total - within) <= total",
      "return total > 0 and 0 <= within <= total and 10 * (total - within) <= total"),
@@ -722,9 +726,9 @@ MUTATIONS: list[tuple[str, ...]] = [
      '        env.flush_out()\n    env.log("K3S WATCHDOG'),
     ("wd-existing-trip-ignored", "    tstatus, previous = _read_local_json(tripped_path)",
      '    tstatus, previous = "missing", None'),
-    ("wd-stops-itself", "        if u not in units and u != WATCHDOG_UNITS[1] and KILL_SWITCH_UNIT.match(u):",
+    ("wd-stops-itself", "        if u not in units and u not in WATCHDOG_UNITS and KILL_SWITCH_UNIT.match(u):",
      "        if u not in units and KILL_SWITCH_UNIT.match(u):"),
-    ("wd-only-listed-units", '    for u in [*extra, *listed, "rk-shadow-mirror.service", *HEALTH_UNITS, WATCHDOG_UNITS[0]]:',
+    ("wd-only-listed-units", '    for u in [*extra, *listed, "rk-shadow-mirror.service", *HEALTH_UNITS]:',
      "    for u in [*listed]:"),
     ("wd-root-ok", '    if env.geteuid() == 0 or any(env.getenv(k) for k in ("SUDO_UID", "SUDO_USER", "SUDO_COMMAND")):\n        raise SoakError(f"{what}',
      '    if False:\n        raise SoakError(f"{what}'),
@@ -747,13 +751,66 @@ MUTATIONS: list[tuple[str, ...]] = [
     ("wd-kill-switch-skips-watchdog", "*HEALTH_UNITS, *WATCHDOG_UNITS]", "*HEALTH_UNITS]"),
     ("wd-deploy-no-arm", "            rc, out, err = env.run(node_argv(node, watchdog_arm_argv(plan, node)), 60.0)",
      '            rc, out, err = 0, "", ""'),
-    ("wd-deploy-no-timer", "            rc, out, err = env.run(node_argv(node, watchdog_timer_argv(plan, node)), 60.0)",
-     '            rc, out, err = 0, "", ""'),
-    ("wd-refused-arm-continues", '            steps.append(Check(f"{node.name}:watchdog_arm", rc == 0, (err or out).strip()[:300]))\n            if rc != 0:\n                break',
+    ("wd-deploy-no-timer", "        rc, out, err = env.run(node_argv(node, watchdog_timer_argv(plan, node)), 60.0)",
+     '        rc, out, err = 0, "", ""'),
+    ("wd-refused-arm-continues", '            steps.append(Check(f"{node.name}:watchdog_arm", rc == 0, (err or out).strip()[:300]))\n            if rc != 0:\n                failed = True\n                break',
      '            steps.append(Check(f"{node.name}:watchdog_arm", rc == 0, (err or out).strip()[:300]))'),
     ("wd-reserved-name-ok", 'VOTER_RESERVED_NODE_PREFIXES = ("mirror", "soak", "watchdog")', 'VOTER_RESERVED_NODE_PREFIXES = ("mirror", "soak")'),
     ("wd-harness-any-file", "    if basename is not None and posixpath.basename(path) != basename:", "    if False:"),
     ("sh-watchdog-node-ok", "&& $1 != soak* && $1 != watchdog* ]]", "&& $1 != soak* ]]", "kill-switch.sh"),
+    # == Astra R7 P1 blockers (shadow soak #3) ==
+    # -- P1 #1: the shipped rustkube-server-ha HA voter CLI
+    ("r7-1-ha-flags-dropped", '"--node-id", str(node.node_id), "--initial-cluster", plan.initial_cluster, "--pki-dir", node.pki_dir,',
+     '"--pki-dir", node.pki_dir,'),
+    ("r7-1-required-flags-unchecked", "    if missing:\n        problems.append(f\"voter argv must carry each HA",
+     "    if False:\n        problems.append(f\"voter argv must carry each HA"),
+    ("r7-1-help-gate-off", "    return Check(name, not missing, f\"server does not advertise {missing}; refusing (HA voter mode",
+     "    return Check(name, True, f\"server does not advertise {missing}; refusing (HA voter mode"),
+    ("r7-1-subcommand-any", "    if tuple(sub) != VOTER_SERVER_SUBCOMMAND:", "    if False:"),
+    ("r7-1-peer-loopback-ok", "    if host.lower() in _NON_PEER_HOSTS or", "    if False and host.lower() in _NON_PEER_HOSTS or"),
+    ("r7-1-pki-overlap-ok", "            if _nested(pki_dir, other) or", "            if False and _nested(pki_dir, other) or"),
+    ("r7-1-peer-dup-ok", "    if len({n.peer_host.lower() for n in nodes}) != len(nodes):", "    if False:"),
+    # -- P1 #2: watchdog proven active before the voter; trip keeps the timer until all stopped
+    ("r7-2-timer-unverified", "    if not confirmed_active(rc, out):\n        return Check(f\"{node.name}:watchdog_timer\", False,\n                     f\"{timer} not proven",
+     "    if False:\n        return Check(f\"{node.name}:watchdog_timer\", False,\n                     f\"{timer} not proven"),
+    ("r7-2-timer-failure-continues", "            steps.append(timer)\n            if not timer.ok:\n                failed = True\n                break",
+     "            steps.append(timer)"),
+    ("r7-2-no-rollback", "    if failed:\n        # never leave", "    if False:\n        # never leave"),
+    ("r7-2-trip-stops-timer-anyway", "    if not all(c.ok for c in steps):\n        return steps, False", "    if False:\n        return steps, False"),
+    ("r7-2-list-failure-ignored", "    if rc != 0:\n        steps.append(Check(\"list-units\", False,", "    if False:\n        steps.append(Check(\"list-units\", False,"),
+    # -- P1 #3: systemd errors fail closed (Python + shell)
+    ("r7-3-stop-failure-ignored", "    if rc not in (0, 5):  # 5 = unit not loaded: nothing to stop\n        steps.append(Check(f\"{label}stop:{unit}\"",
+     "    if False:  # 5 = unit not loaded: nothing to stop\n        steps.append(Check(f\"{label}stop:{unit}\""),
+    ("r7-3-is-active-any-exit", '    return rc == 3 and out.strip() in ("inactive", "failed")', '    return out.strip() in ("inactive", "failed", "")'),
+    ("r7-3-sh-list-failure-ignored", "  safe=0\n  rc=1\nfi\nwhile read", "  rc=1\nfi\nwhile read", "kill-switch.sh"),
+    ("r7-3-sh-stop-failure-ignored", '    echo "kill-switch: systemctl --user stop ${u} exited ${stop_st}" >&2\n    safe=0',
+     '    echo "kill-switch: systemctl --user stop ${u} exited ${stop_st}" >&2', "kill-switch.sh"),
+    ("r7-3-sh-is-active-exit-only", "  [[ $st -eq 3 && ( $out == inactive || $out == failed ) ]]", "  [[ $st -eq 3 ]]", "kill-switch.sh"),
+    ("r7-3-sh-is-active-swallowed", '  out=$(systemctl --user is-active -- "$1") || st=$?', '  out=inactive; st=3', "kill-switch.sh"),
+    # -- P1 #4: purge walks every component from the canonical $HOME (Python + shell)
+    ("r7-4-py-symlink-walk-off", "        if os.path.islink(cur):\n            return None,", "        if False:\n            return None,"),
+    ("r7-4-py-home-not-canonical", "    if not home.startswith(\"/\") or os.path.realpath(home) != canon_home:", "    if False:"),
+    ("r7-4-py-purge-local-rm", "    return node_argv(node, host_helper_argv(plan.python, \"purge\", node.home, node.data_dir))",
+     "    return node_argv(node, [\"rm\", \"-rf\", \"--one-file-system\", \"--\", node.data_dir])"),
+    ("r7-4-sh-home-not-canonical", 'home_real=$(realpath -e -- "$HOME")', 'home_real=$HOME', "kill-switch.sh"),
+    # -- P1 #5: remote dir probe on the voter host; read-only kubectl cmd only
+    ("r7-5-remote-dir-local", "        if not node.local:\n            return remote_snapshot_dir_entries(", "        if False:\n            return remote_snapshot_dir_entries("),
+    ("r7-5-cmd-unvalidated-before-exec", "        if problem:  # re-validated right before exec", "        if False:  # re-validated right before exec"),
+    ("r7-5-cmd-allowlist-open", '        return snapshot_cmd_problem(spec.get("argv"))', '        return ""'),
+    ("r7-5-cmd-any-subcommand", "    if words[:1] != [\"get\"] or", "    if False or"),
+    # -- P1 #6: sign-off derived from distinct canonical sources
+    ("r7-6-dedupe-off", "        if canon in seen:", "        if False:"),
+    ("r7-6-report-trusts-counters", "    if armed != CONTROL_PLANE_NODES or len(sources) != CONTROL_PLANE_NODES or len(canon) != CONTROL_PLANE_NODES \\\n            or bad or errors:",
+     "    if ev.get(\"armed\") != CONTROL_PLANE_NODES or errors:"),
+    ("r7-6-fresh-from-counter", "    if require_fresh and fresh != CONTROL_PLANE_NODES:", "    if require_fresh and ev.get(\"fresh\") != CONTROL_PLANE_NODES:"),
+    ("r7-6-canonical-unchecked", "        if tuple(c) in canon:", "        if False:"),
+    ("r7-6-expected-voters-unchecked", "    if missing:\n        bad.append(f\"expected voter", "    if False:\n        bad.append(f\"expected voter"),
+    # -- P1 #7: one unit-name rule everywhere
+    ("r7-7-renderer-wide", 'SHADOW_UNIT_NAME = re.compile(rf"^rk-shadow-mirror(?:-[{SHADOW_UNIT_CHARS}]+)*\\.service$")',
+     'SHADOW_UNIT_NAME = re.compile(r"^rk-shadow-mirror(?:-[A-Za-z0-9_]+)*\\.service$")'),
+    ("r7-7-config-validation-off", "    if mu is not None and not (SHADOW_UNIT_NAME.match(mu) and KILL_SWITCH_UNIT.match(mu)):", "    if False:"),
+    ("r7-7-sh-regex-drift", "unit_re='^rk-shadow-[a-z0-9][a-z0-9.-]*\\.(service|timer)$'", "unit_re='^rk-shadow-[a-zA-Z0-9_][a-zA-Z0-9_.-]*\\.(service|timer)$'",
+     "kill-switch.sh"),
 ]
 
 
@@ -784,20 +841,28 @@ def make_copy(root: str, name: str, mutate: tuple[str, ...] | None) -> str:
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--workers", type=int, default=0, help="parallel test suites (default 2; cap it on shared hosts)")
+    ap.add_argument("ids", nargs="*", help="only mutants whose id starts with one of these prefixes")
+    args = ap.parse_args()
+    selected = [m for m in MUTATIONS if not args.ids or m[0].startswith(tuple(args.ids))]
+    if not selected:
+        raise SystemExit(f"no mutation id starts with {args.ids}")
     with tempfile.TemporaryDirectory(prefix="shadow-soak-mut-") as root:
         rc, summary = run_tests(make_copy(root, "baseline", None))
         print(f"baseline: rc={rc} {summary}")
         if rc != 0:
             print("baseline must pass before mutants mean anything")
             return 1
-        ids = [m[0] for m in MUTATIONS]
-        if len(set(ids)) != len(ids):
+        all_ids = [m[0] for m in MUTATIONS]
+        if len(set(all_ids)) != len(all_ids):
             raise SystemExit("duplicate mutation ids")
-        dirs = {m[0]: make_copy(root, m[0], tuple(m[1:])) for m in MUTATIONS}
+        ids = [m[0] for m in selected]
+        dirs = {m[0]: make_copy(root, m[0], tuple(m[1:])) for m in selected}
         survived = []
         # At most 2 test suites at once by default (shared hosts also run K3s;
         # run it capped: `run.sh mutation`); SHADOW_SOAK_MUT_WORKERS overrides.
-        workers = int(os.environ.get("SHADOW_SOAK_MUT_WORKERS", "0")) or 2
+        workers = args.workers or int(os.environ.get("SHADOW_SOAK_MUT_WORKERS", "0")) or 2
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {mid: pool.submit(run_tests, d) for mid, d in dirs.items()}
             for mid in ids:
@@ -806,7 +871,7 @@ def main() -> int:
                 if rc == 0:
                     survived.append(mid)
                 print(f"{status:8} {mid:40} {summary}")
-        print(f"mutants: {len(MUTATIONS)} killed: {len(MUTATIONS) - len(survived)} survived: {len(survived)}")
+        print(f"mutants: {len(selected)} killed: {len(selected) - len(survived)} survived: {len(survived)}")
         return 1 if survived else 0
 
 

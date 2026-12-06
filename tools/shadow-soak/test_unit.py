@@ -1165,6 +1165,16 @@ FULL_MIRROR_METRICS = ss.mirror_metrics(ss.parse_prometheus(METRICS))[0]
 DEFAULT_SLO_DIGEST = ss.slo_digest(ss.merge_slo(ss.DEFAULT_SLO, None))
 
 
+def synth_watchdog() -> dict[str, Any]:
+    """check-health's watchdog evidence for 3 armed, fresh, untripped voter
+    watchdogs on 3 distinct hosts (the sign-off is derived from `sources`)."""
+    return {"armed": 3, "fresh": 3, "tripped": [], "errors": [], "expected": ["node-1", "node-2", "node-3"],
+            "sources": {f"node-{i}": {"dir": f"/home/op/rk-shadow/watchdog", "armed": True, "fresh": True,
+                                      "heartbeat_age_secs": 12.0,
+                                      "canonical": [f"machine-id:{i:032x}", "/home/op/rk-shadow/watchdog"]}
+                        for i in (1, 2, 3)}}
+
+
 def synth_record(ts: float, healthy: bool = True, errors: float = 3, rss: int = 200 * ss.MIB,
                  drift: Optional[int] = None, restart: bool = False, slo: str = "unhealthy_watchers",
                  identity: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -1183,7 +1193,7 @@ def synth_record(ts: float, healthy: bool = True, errors: float = 3, rss: int = 
         "schema": ss.LEDGER_SCHEMA, "ts": ts, "time": ss.iso(ts), "healthy": healthy,
         "identity": IDENT_A if identity is None else identity,
         "slo_digest": DEFAULT_SLO_DIGEST,
-        "watchdog": {"armed": 3, "fresh": 3, "tripped": [], "errors": [], "sources": {}},
+        "watchdog": synth_watchdog(),
         "violations": [] if healthy else [{"slo": slo, "detail": "x"}],
         "mirror": {"readyz_status": 200 if healthy else 503, "metrics": metrics},
         "process": {"rss_bytes": rss, "open_fds": 40},
@@ -4404,6 +4414,8 @@ class WatchdogHelpers(Base):
                       "rk-shadow-extra.service": "active"}
         self.wd_calls: list[list[str]] = []
         self.on_stop: Any = None
+        self.stop_fail: set[str] = set()
+        self.list_rc = 0
         self.w.env_extra = {"geteuid": lambda: self.euid, "getenv": self.envvars.get, "home": lambda: self.whome,
                             "loadavg": lambda: self.load, "cpu_count": lambda: self.ncpu}
         self._orig_run = self.w.run
@@ -4418,12 +4430,16 @@ class WatchdogHelpers(Base):
         if tuple(argv) == ss.K3S_ACTIVE_ARGV:
             return (0 if self.k3s_active == "active" else 3), f"{self.k3s_active}\n", ""
         if argv[:3] == ["systemctl", "--user", "list-units"]:
+            if self.list_rc:
+                return self.list_rc, "", "Failed to list units: Connection timed out"
             return 0, "".join(f"{u} loaded {st} running x\n" for u, st in self.units.items()), ""
         if argv[:2] == ["systemctl", "--user"] and argv[3:4] == ["--"]:
             verb, unit = argv[2], argv[4]
             if verb == "stop":
                 if self.on_stop:
                     self.on_stop(unit)
+                if unit in self.stop_fail:
+                    return 1, "", f"Failed to stop {unit}: Transport endpoint is not connected"
                 self.units[unit] = "inactive"
             if verb == "is-active":
                 st = self.units.get(unit, "inactive")
@@ -4822,17 +4838,15 @@ class R5RollbackReportPublishTests(RollbackHelpers):
 K3S_PORTS = (6443, 2379, 2380, 10250, 10259, 10257, 8472, 51820, 51821)
 REMOTE = {n: ["ssh", "-o", "BatchMode=yes", f"node-{n}.example.invalid"] for n in (2, 3)}
 SERVER_BIN = "/opt/rk/bin/rustkube-server-single"
-SERVER_HELP = """Usage: rustkube-server-single server [OPTIONS]
-
-Options:
-  --disable-agent              Control plane only (no kubelet, no proxy)
-  --data-dir <PATH>            Data root
-  --bind-addr <ADDR:PORT>      HTTPS API listen address
-  --raft-bind-addr <ADDR:PORT> Raft listen address
-  --no-metrics                 Disable dedicated metrics listener
-  --node-name <NAME>           Node name
-  -h, --help                   Show this help message
-"""
+#: `rustkube-server-single --help` of the shipped `rustkube-server-ha` build:
+#: copied verbatim from its `crates/rustkube-server-single/src/cli.rs` USAGE
+#: (re-checked against that source whenever it carries the HA CLI).
+SERVER_HELP = read(os.path.join(FIXTURES, "rustkube-server-ha-usage.txt"))
+#: The pre-HA single-node binary's help: no --ha-cluster / --node-id /
+#: --initial-cluster / --pki-dir / --raft-bind-addr.
+LEGACY_SERVER_HELP = "".join(
+    ln + "\n" for ln in SERVER_HELP.splitlines()
+    if not re.match(r"^\s{2}--(?:ha-cluster|node-id|initial-cluster|pki-dir|raft-bind-addr)\b", ln))
 SS_HEADER = "Netid State  Recv-Q Send-Q      Local Address:Port    Peer Address:Port Process\n"
 #: K3s owns its own ports on the shared host: those never conflict with ours.
 SS_CLEAN = SS_HEADER + (
@@ -4876,9 +4890,14 @@ class VoterHelpers(Base):
                             "port_bindable": lambda p: self.bindable.get(p, (True, "bindable")),
                             "loadavg": lambda: self.load, "cpu_count": lambda: 4}
         self.hosts: dict[tuple[str, ...], dict[str, Any]] = {}
+        #: each remote host's "/home/op" is its own real directory here
+        self.rhomes = {n: os.path.join(self.tmp, f"rhome-{n}") for n in (2, 3)}
+        for d in self.rhomes.values():
+            os.makedirs(d)
         for prefix, home in (((), self.home), (tuple(REMOTE[2]), "/home/op"), (tuple(REMOTE[3]), "/home/op")):
             self.hosts[prefix] = {"uid": "1000", "home": home, "ss": SS_CLEAN, "ss_rc": 0, "help": SERVER_HELP,
-                                  "units": {}, "stay_active": set()}
+                                  "units": {}, "stay_active": set(), "machine_id": f"machine-id:{len(self.hosts)}",
+                                  "path_map": {} if not prefix else {"/home/op": self.rhomes[int(prefix[-1][5])]}}
         self.voter_calls: list[tuple[tuple[str, ...], list[str]]] = []
         self.snap_ages = {1: 3600.0, 2: 7200.0, 3: 0.0}
         self.snap_override: dict[int, Any] = {}
@@ -4887,13 +4906,37 @@ class VoterHelpers(Base):
         self.w.run = self.voter_run  # type: ignore[method-assign]
 
     # -- fake hosts
-    VOTER_PROGS = ("id", "printenv", "ss", "systemd-run", "mkdir", "rm", "snapshot-probe")
+    VOTER_PROGS = ("id", "printenv", "ss", "systemd-run", "mkdir", "rm")
+
+    def run_helper(self, host: dict[str, Any], inner: list[str]) -> tuple[int, str, str]:
+        """`<python> -I -c HOST_HELPERS_PY <op> ...` REALLY executed, as that
+        host would: its $HOME, its paths (`path_map`: what this host's path
+        is on the shared test filesystem), its machine identity."""
+        def remap(path: str, table: dict[str, str]) -> str:
+            for src, dst in table.items():
+                if path == src or path.startswith(src + "/"):
+                    return dst + path[len(src):]
+            return path
+
+        pmap = host["path_map"]
+        op, args = inner[4], [remap(a, pmap) for a in inner[5:]]
+        proc = subprocess.run([sys.executable, "-I", "-c", inner[3], op, *args], capture_output=True, text=True,
+                              env={"HOME": remap(host["home"], pmap), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                              timeout=60)
+        out = proc.stdout
+        if op == "canon" and proc.returncode == 0:
+            doc = json.loads(out)
+            doc["host"] = host["machine_id"]
+            doc["realpath"] = remap(doc["realpath"], {os.path.realpath(v): k for k, v in pmap.items()})
+            out = json.dumps(doc)
+        return proc.returncode, out, proc.stderr
 
     def voter_run(self, argv: list[str], timeout: float) -> tuple[int, str, str]:
         if argv[0] == "ssh":
             prefix, inner = tuple(argv[:-1]), shlex.split(argv[-1])
         elif argv[0] in self.VOTER_PROGS or argv[0] in (SERVER_BIN, ss.WATCHDOG_DEFAULT_PYTHON) or \
-                (argv[:2] == ["systemctl", "--user"] and "--" in argv):
+                (argv[:2] == ["systemctl", "--user"] and "--" in argv) or \
+                (os.path.basename(argv[0]) == "kubectl" and "etcdsnapshotfiles" in argv):
             prefix, inner = (), list(argv)
         else:
             return self._orig_run(argv, timeout)
@@ -4901,8 +4944,22 @@ class VoterHelpers(Base):
         host = self.hosts.get(prefix)
         if host is None:
             return 255, "", "ssh: Could not resolve hostname"
-        if inner == ["snapshot-probe"]:
+        if os.path.basename(inner[0]) == "kubectl":
             return self.probe_out
+        if inner[:2] == ["cat", "--"] and len(inner) == 3:
+            path = inner[2]
+            for src, dst in host["path_map"].items():
+                if path == src or path.startswith(src + "/"):
+                    path = dst + path[len(src):]
+                    break
+            try:
+                return 0, read(path), ""
+            except FileNotFoundError:
+                return 1, "", f"cat: {inner[2]}: No such file or directory"
+            except OSError as exc:
+                return 1, "", f"cat: {inner[2]}: {exc.strerror}"
+        if inner[:3] == [ss.WATCHDOG_DEFAULT_PYTHON, "-I", "-c"]:
+            return self.run_helper(host, inner)
         if inner == ["id", "-u"]:
             return 0, host["uid"] + "\n", ""
         if inner == ["printenv", "HOME"]:
@@ -4916,10 +4973,14 @@ class VoterHelpers(Base):
             return 0, host["help"], ""
         if inner[:2] == ["systemctl", "--user"]:
             verb, unit = inner[2], inner[-1]
+            if host.get("manager_down"):
+                return 1, "", "Failed to connect to bus: No medium found"
             if verb == "is-active":
                 state = host["units"].get(unit, "inactive")
                 return (0 if state == "active" else 3), state + "\n", ""
             if verb == "stop":
+                if unit in host.get("stop_fail", ()):
+                    return 1, "", f"Failed to stop {unit}: Access denied"
                 if unit not in host["stay_active"]:
                     host["units"][unit] = "inactive"
                 return 0, "", ""
@@ -4928,8 +4989,12 @@ class VoterHelpers(Base):
             return 1, "", "unsupported"
         if inner[0] == "systemd-run":
             unit = next(a.split("=", 1)[1] for a in inner if a.startswith("--unit="))
-            host["units"][unit + ".service"] = "active"
-            return 0, f"Running as unit: {unit}.service\n", ""
+            kind = ".timer" if any(a.startswith("--on-active=") for a in inner) else ".service"
+            if host.get(f"fail{kind}"):
+                return 1, "", f"Failed to start transient {kind[1:]} unit: Unit {unit}{kind} already exists."
+            if not host.get(f"dead{kind}"):
+                host["units"][unit + kind] = "active"
+            return 0, f"Running {'timer as unit' if kind == '.timer' else 'as unit'}: {unit}{kind}\n", ""
         if inner[0] in ("mkdir", "rm"):
             return 0, "", ""
         return 127, "", f"unexpected voter command {inner!r}"
@@ -4948,6 +5013,7 @@ class VoterHelpers(Base):
 
     def node_cfg(self, n: int) -> dict[str, Any]:
         return {"name": f"node-{n}", "exec_prefix": [] if n == 1 else list(REMOTE[n]),
+                "peer_host": f"node-{n}.example.invalid",
                 "home": self.home if n == 1 else "/home/op",
                 "k3s_snapshot": {"kind": "json", "path": self.snap_file(n), "node_name": f"k3s-{n}"}}
 
@@ -4982,6 +5048,10 @@ class VoterHelpers(Base):
 
     def wd_launches(self) -> list[tuple[tuple[str, ...], list[str]]]:
         return [(p, a) for p, a in self.voter_calls if a[:1] == ["systemd-run"] and f"--unit={ss.WATCHDOG_UNIT}" in a]
+
+    def running_voters(self) -> list[str]:
+        return [u for h in self.hosts.values() for u, st in h["units"].items()
+                if st == "active" and u.endswith(".service") and not u.startswith(ss.WATCHDOG_UNIT)]
 
     def all_argvs(self) -> list[list[str]]:
         return [list(c) for c in self.w.calls] + [list(p) + a for p, a in self.voter_calls]
@@ -5170,11 +5240,16 @@ class VoterLaunchGuardrailTests(VoterHelpers):
     """Guardrails 1+2: the exact capped user-unit launch, --disable-agent,
     non-root, never sudo / K3s / system scope."""
 
+    INITIAL_CLUSTER = ("1=node-1.example.invalid:27101,2=node-2.example.invalid:27101,"
+                       "3=node-3.example.invalid:27101")
+
     def expected_launch(self, n: int, home: str, quota: str = "200%") -> list[str]:
+        """The shipped rustkube-server-ha HA voter CLI, flag for flag."""
         return ["systemd-run", "--user", f"--unit=rk-shadow-node-{n}", "-p", f"CPUQuota={quota}", "-p", "MemoryMax=2G",
-                "--", "nice", "-n", "10", "ionice", "-c2", "-n7", SERVER_BIN, "server", "--disable-agent",
-                "--no-metrics", "--data-dir", f"{home}/rk-shadow/node-{n}", "--bind-addr", "0.0.0.0:26543",
-                "--raft-bind-addr", "0.0.0.0:27101"]
+                "--", "nice", "-n", "10", "ionice", "-c2", "-n7", SERVER_BIN, "server", "--ha-cluster",
+                "--disable-agent", "--node-id", str(n), "--initial-cluster", self.INITIAL_CLUSTER,
+                "--pki-dir", f"{home}/rk-shadow/pki", "--data-dir", f"{home}/rk-shadow/node-{n}",
+                "--bind-addr", "0.0.0.0:26543", "--raft-bind-addr", "0.0.0.0:27101", "--no-metrics"]
 
     def test_launch_argv_is_exact(self) -> None:
         plan = self.plan()
@@ -5188,9 +5263,12 @@ class VoterLaunchGuardrailTests(VoterHelpers):
         self.hosts[tuple(REMOTE[2])]["arm_rc"] = 1  # e.g. K3s not active there
         rc, doc, _ = self.voter_cmd("voter-deploy")
         self.assertEqual(rc, 1)
-        self.assertEqual(doc["started"], ["rk-shadow-node-1", "node-1:rk-shadow-watchdog"])
+        self.assertEqual(doc["started"], ["node-1:rk-shadow-watchdog", "rk-shadow-node-1"])
         self.assertEqual([p for p, _ in self.launches()], [()], "no voter on the host whose watchdog refused")
         self.assertFalse(self.hosts[tuple(REMOTE[2])]["units"])
+        # the sub-quorum voter already started is stopped (and proven inactive)
+        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1"])
+        self.assertEqual(self.running_voters(), [])
 
     def test_watchdog_paths_validated(self) -> None:
         for key, bad in (("harness_path", "relative/shadow_soak.py"), ("harness_path", "/opt/x/other.py"),
@@ -5239,8 +5317,8 @@ class VoterLaunchGuardrailTests(VoterHelpers):
     def test_deploy_starts_exactly_the_capped_user_units(self) -> None:
         rc, doc, err = self.voter_cmd("voter-deploy")
         self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
-        self.assertEqual(doc["started"], [u for n in (1, 2, 3) for u in (f"rk-shadow-node-{n}",
-                                                                          f"node-{n}:rk-shadow-watchdog")])
+        self.assertEqual(doc["started"], [u for n in (1, 2, 3) for u in (f"node-{n}:rk-shadow-watchdog",
+                                                                          f"rk-shadow-node-{n}")])
         launches = self.launches()
         self.assertEqual([p for p, _ in launches], [(), tuple(REMOTE[2]), tuple(REMOTE[3])])
         for (prefix, argv), n in zip(launches, (1, 2, 3)):
@@ -5250,8 +5328,13 @@ class VoterLaunchGuardrailTests(VoterHelpers):
         order = [a[3] if a[0] == ss.WATCHDOG_DEFAULT_PYTHON else a[2] if a[0] == "systemd-run" else a[0]
                  for p, a in self.voter_calls if p == tuple(REMOTE[2])
                  and a[0] in ("mkdir", "systemd-run", ss.WATCHDOG_DEFAULT_PYTHON)]
-        # data dir, THEN the K3s baseline, THEN the voter, THEN its 30 s K3s-health watchdog timer
-        self.assertEqual(order, ["mkdir", "watchdog-arm", "--unit=rk-shadow-node-2", "--unit=rk-shadow-watchdog"])
+        # data dir, THEN the K3s baseline, THEN its 30 s K3s-health watchdog timer, THEN the voter
+        self.assertEqual(order, ["mkdir", "watchdog-arm", "--unit=rk-shadow-watchdog", "--unit=rk-shadow-node-2"])
+        # ... and the timer is PROVEN active before the voter starts
+        calls = [a for p, a in self.voter_calls if p == tuple(REMOTE[2])]
+        i_timer = next(i for i, a in enumerate(calls) if a[:1] == ["systemd-run"] and "--unit=rk-shadow-watchdog" in a)
+        i_voter = next(i for i, a in enumerate(calls) if a[:1] == ["systemd-run"] and "--unit=rk-shadow-node-2" in a)
+        self.assertIn(["systemctl", "--user", "is-active", "--", "rk-shadow-watchdog.timer"], calls[i_timer:i_voter])
         harness = os.path.abspath(ss.__file__)
         for (prefix, argv), n in zip(self.wd_launches(), (1, 2, 3)):
             home = self.hosts[prefix]["home"]
@@ -5328,6 +5411,8 @@ class VoterLaunchGuardrailTests(VoterHelpers):
         for label, argv in cases.items():
             with self.subTest(label):
                 self.assertTrue(ss.voter_argv_problems(argv), label)
+        self.assertIn("voter argv lacks --disable-agent (no kubelet, no proxy)",
+                      ss.voter_argv_problems(cases["no --disable-agent"]))
 
     def test_config_refuses_privileged_k3s_or_harness_owned_values(self) -> None:
         bad_nodes = [
@@ -5339,7 +5424,7 @@ class VoterLaunchGuardrailTests(VoterHelpers):
             {"exec_prefix": "ssh node-2"},
             {"name": "mirror"}, {"name": "soak-health"}, {"name": "Node-2"}, {"name": "../x"}, {"name": ""},
             {"k3s_snapshot": {"kind": "cmd", "argv": ["sudo", "k3s", "etcd-snapshot", "ls", "-o", "json"]}},
-            {"k3s_snapshot": {"kind": "cmd", "argv": ["kubectl", "get", "etcdsnapshotfiles", "-o", "json"]}},
+            {"k3s_snapshot": {"kind": "cmd", "argv": ["kubectl", "delete", "etcdsnapshotfiles", "--all"]}},
             {"k3s_snapshot": {"kind": "cmd", "argv": ["ssh", "node-2.example.invalid", "k3s", "etcd-snapshot"]}},
             {"k3s_snapshot": {"kind": "api"}}, {"k3s_snapshot": {"kind": "dir", "path": "relative"}},
             {"k3s_snapshot": {"kind": "s3"}}, {"k3s_snapshot": None},
@@ -5578,7 +5663,9 @@ class VoterSnapshotGuardrailTests(VoterHelpers):
 
     def test_cmd_probe(self) -> None:
         cfg = self.voters()
-        cfg["nodes"][2]["k3s_snapshot"] = {"kind": "cmd", "argv": ["snapshot-probe"], "node_name": "k3s-3"}
+        cfg["nodes"][2]["k3s_snapshot"] = {"kind": "cmd", "node_name": "k3s-3",
+                                           "argv": ["/usr/local/bin/kubectl", f"--kubeconfig={self.src_kc}",
+                                                    "get", "etcdsnapshotfiles", "-o", "json"]}
         self.probe_out = (0, json.dumps({"items": [snapshot_item("k3s-3", self.w.now - 60)]}), "")
         rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
         self.assertEqual(rc, 0, self.failed(doc))
@@ -5640,7 +5727,7 @@ class KillSwitchTests(VoterHelpers):
             reset = [a[4] for p, a in calls if p == prefix and a[2] == "reset-failed"]
             self.assertEqual(reset, stopped)
             self.assertEqual(self.hosts[prefix]["units"].get(f"rk-shadow-node-{n}.service", "inactive"), "inactive")
-        self.assertFalse([a for _, a in self.voter_calls if a[0] == "rm"], "no --purge-data: data kept")
+        self.assertFalse(self.purge_calls(), "no --purge-data: data kept")
         self.assertFalse([c for c in self.w.calls if os.path.basename(c[0]) == "systemctl"])
         self.assertEqual(doc["purge_data"], False)
 
@@ -5667,34 +5754,51 @@ class KillSwitchTests(VoterHelpers):
         self.assertEqual(rc, 1)
         bad = {s["name"] for s in doc["steps"] if not s["ok"]}
         self.assertEqual(bad, {"node-3:inactive:rk-shadow-node-3.service", "node-3:purge"})
-        rms = [(p, a) for p, a in self.voter_calls if a[0] == "rm"]
-        self.assertNotIn(tuple(REMOTE[3]), [p for p, _ in rms], "an active voter's data is never purged")
-        self.assertEqual(len(rms), 2)
+        purges = self.purge_calls()
+        self.assertNotIn(tuple(REMOTE[3]), [p for p, _ in purges], "an active voter's data is never purged")
+        self.assertEqual(len(purges), 2)
+
+    def purge_calls(self) -> list[tuple[tuple[str, ...], list[str]]]:
+        return [(p, a) for p, a in self.voter_calls if a[:3] == [ss.WATCHDOG_DEFAULT_PYTHON, "-I", "-c"]
+                and a[4] == "purge"]
 
     def test_purge_only_on_request_only_under_home_rk_shadow(self) -> None:
+        dirs = {1: os.path.join(self.home, "rk-shadow", "node-1"),
+                2: os.path.join(self.rhomes[2], "rk-shadow", "node-2"),
+                3: os.path.join(self.rhomes[3], "rk-shadow", "node-3")}
+        for d in dirs.values():
+            os.makedirs(os.path.join(d, "store"))
+        keep = os.path.join(self.rhomes[2], "rk-shadow", "pki", "ca.crt")
+        self._file(os.path.relpath(keep, self.tmp), "pki")
         rc, doc, _ = self.voter_cmd("kill-switch", "--purge-data")
         self.assertEqual(rc, 0, doc)
-        rms = [(p, a) for p, a in self.voter_calls if a[0] == "rm"]
-        self.assertEqual(rms, [((), ["rm", "-rf", "--one-file-system", "--", f"{self.home}/rk-shadow/node-1"]),
-                               (tuple(REMOTE[2]), ["rm", "-rf", "--one-file-system", "--", "/home/op/rk-shadow/node-2"]),
-                               (tuple(REMOTE[3]), ["rm", "-rf", "--one-file-system", "--", "/home/op/rk-shadow/node-3"])])
+        purges = self.purge_calls()
+        self.assertEqual([(p, a[5:]) for p, a in purges],
+                         [((), [self.home, f"{self.home}/rk-shadow/node-1"]),
+                          (tuple(REMOTE[2]), ["/home/op", "/home/op/rk-shadow/node-2"]),
+                          (tuple(REMOTE[3]), ["/home/op", "/home/op/rk-shadow/node-3"])])
+        self.assertTrue(all(a[3] == ss.HOST_HELPERS_PY for _, a in purges), "the ONE shared host-side purge")
+        for d in dirs.values():
+            self.assertFalse(os.path.exists(d), d)
+        self.assertTrue(os.path.exists(keep), "only the voter data dir, never its siblings")
         # purge happens only after the node's units are proven stopped
         idx_stop = max(i for i, (p, a) in enumerate(self.voter_calls) if p == () and a[2:3] == ["is-active"])
-        idx_rm = next(i for i, (p, a) in enumerate(self.voter_calls) if p == () and a[0] == "rm")
+        idx_rm = next(i for i, (p, a) in enumerate(self.voter_calls) if p == () and a[4:5] == ["purge"])
         self.assertLess(idx_stop, idx_rm)
+        plan = self.plan()
         for bad in ("/", "", self.home, f"{self.home}/rk-shadow", "/var/lib/rancher/k3s", f"{self.home}/x"):
             node = ss.VoterNode("node-1", (), self.home, bad, {})
             with self.subTest(bad=bad), self.assertRaises(ss.SoakError):
-                ss.purge_argv(node)
+                ss.purge_argv(plan, node)
         with self.assertRaises(ss.SoakError):
-            ss.purge_argv(ss.VoterNode("node-1", (), "/", "/rk-shadow/node-1", {}))
+            ss.purge_argv(plan, ss.VoterNode("node-1", (), "/", "/rk-shadow/node-1", {}))
 
     def test_purge_refused_when_remote_home_differs(self) -> None:
         self.hosts[tuple(REMOTE[2])]["home"] = "/home/other"
         rc, doc, _ = self.voter_cmd("kill-switch", "--purge-data")
         self.assertEqual(rc, 1)
         self.assertEqual({s["name"] for s in doc["steps"] if not s["ok"]}, {"node-2:purge"})
-        self.assertNotIn(tuple(REMOTE[2]), [p for p, a in self.voter_calls if a[0] == "rm"])
+        self.assertNotIn(tuple(REMOTE[2]), [p for p, a in self.purge_calls()])
 
     def test_kill_switch_refuses_root_or_sudo(self) -> None:
         self.euid = 0
@@ -5733,8 +5837,13 @@ class KillSwitchShellTests(unittest.TestCase):
         self.script = self.SCRIPT
         self._exe("systemctl", f"""#!/bin/sh
 echo "systemctl $*" >> "{self.log}"
+if [ -n "$MANAGER_DOWN" ]; then
+  echo "Failed to connect to bus: No medium found" >&2
+  exit 1
+fi
 case "$*" in
   *list-units*)
+    if [ -n "$LIST_FAIL" ]; then echo "Failed to list units: Connection timed out" >&2; exit 1; fi
     printf '%s\\n' 'rk-shadow-node-1.service loaded active running voter' \\
       'k3s.service loaded active running Lightweight Kubernetes' \\
       'rk-shadow-mirror.service loaded failed failed mirror' \\
@@ -5742,8 +5851,13 @@ case "$*" in
       'containerd.service loaded active running containerd'
     exit 0 ;;
   *is-active*)
-    for u in $STILL_ACTIVE; do case "$*" in *" $u") exit 0 ;; esac; done
+    for u in $STILL_ACTIVE; do case "$*" in *" $u") echo active; exit 0 ;; esac; done
+    for u in $ACTIVATING; do case "$*" in *" $u") echo activating; exit 3 ;; esac; done
+    echo inactive
     exit 3 ;;
+  *" stop "*)
+    for u in $STOP_FAIL; do case "$*" in *" $u") echo "Failed to stop $u: Access denied" >&2; exit 1 ;; esac; done
+    exit 0 ;;
 esac
 exit 0
 """)
@@ -5767,7 +5881,8 @@ exit 0
         os.chmod(path, 0o755)
 
     def run_ks(self, *args: str, **env_over: str) -> tuple[int, str, list[str]]:
-        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": self.home, "STILL_ACTIVE": ""}
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": self.home, "STILL_ACTIVE": "", "ACTIVATING": "",
+               "STOP_FAIL": "", "LIST_FAIL": "", "MANAGER_DOWN": ""}
         env.update(env_over)
         proc = subprocess.run(["bash", self.script, *args], capture_output=True, text=True, env=env, timeout=60)
         calls = read(self.log).splitlines() if os.path.exists(self.log) else []
@@ -5780,10 +5895,12 @@ exit 0
         self.assertTrue(os.access(self.SCRIPT, os.X_OK))
         text = read(self.SCRIPT)
         rm_lines = [ln.strip() for ln in text.splitlines() if re.match(r"\s*rm\s", ln)]
-        self.assertEqual(rm_lines, ['rm -rf --one-file-system -- "${target:?}"'])
+        self.assertEqual(rm_lines, ['rm -rf --one-file-system -- "${real:?}"'])
         self.assertIn('target="${root:?}/${n:?}"', text)
-        self.assertIn('root="${HOME:?}/rk-shadow"', text)
-        self.assertIn("unit_re='^rk-shadow-[a-z0-9][a-z0-9.-]*\\.(service|timer)$'", text)
+        self.assertIn('home_real=$(realpath -e -- "$HOME")', text)
+        self.assertIn('root="${home_real:?}/rk-shadow"', text)
+        self.assertIn(f"unit_re='{ss.KILL_SWITCH_UNIT_ERE}'", text)
+        self.assertNotIn("2>/dev/null || true)", text, "unit discovery errors are never swallowed")
         self.assertIn("((EUID == 0))", text)
         code = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
         for word in ("sudo", "k3s", "containerd", "iptables", "nft", "docker", "--system"):
@@ -5812,6 +5929,7 @@ exit 0
         cases = [((("--purge-data", "../escape"),), {}, 2), ((("--purge-data", "mirror"),), {}, 2),
                  ((("--purge-data", "watchdog"),), {}, 2),
                  ((("--purge-data", "node-1"),), {"HOME": "/"}, 2), ((("--purge-data", "node-1"),), {"HOME": ""}, 2),
+                 ((("--purge-data", "node-1"),), {"HOME": os.path.relpath(self.home)}, 2),
                  ((("--purge-data", "node-1"),), {"SUDO_UID": "1000"}, 2),
                  ((("--purge-data", "node-1"),), {"STILL_ACTIVE": "rk-shadow-node-1.service"}, 1)]
         for (args,), env_over, want in cases:
@@ -5907,6 +6025,681 @@ class ContentionReportingTests(VoterHelpers, HealthHelpers):
         self.assertEqual(rep["evidence_rejections"].get("contention_warning"), 1)
         self.assertEqual(rep["violation_counts"], {"commit_p95": 1})
         self.assertLess(rep["current_healthy_streak_secs"], 5 * 600)
+
+
+# ---------------------------------------------------------------------------
+# Astra R7 P1 blockers (shadow soak #3)
+# ---------------------------------------------------------------------------
+
+
+class R7HaVoterCliTests(VoterHelpers):
+    """R7 P1 #1: the voter argv, --help gate, template and fixture all match
+    the shipped `rustkube-server-ha` HA voter CLI exactly."""
+
+    def test_fixture_is_the_shipped_usage(self) -> None:
+        src_path = os.path.join(REPO, "crates", "rustkube-server-single", "src", "cli.rs")
+        src = read(src_path) if os.path.exists(src_path) else ""
+        if "--ha-cluster" not in src:
+            self.skipTest("rustkube-server-ha CLI source not on this branch yet")
+        start = src.index('pub const USAGE: &str = "\\\n') + len('pub const USAGE: &str = "\\\n')
+        self.assertEqual(src[start:src.index('";\n', start)], SERVER_HELP)
+
+    def test_every_required_flag_is_advertised_by_the_shipped_help(self) -> None:
+        advertised = ss.parse_usage_flags(SERVER_HELP)
+        self.assertEqual(set(ss.VOTER_REQUIRED_SERVER_FLAGS) - advertised, set())
+        self.assertEqual(ss.VOTER_REQUIRED_SERVER_FLAGS,
+                         ("--ha-cluster", "--disable-agent", "--node-id", "--initial-cluster", "--pki-dir",
+                          "--data-dir", "--bind-addr", "--raft-bind-addr", "--no-metrics"))
+        for flag in ss.VOTER_FORBIDDEN_SERVER_FLAGS:
+            self.assertNotIn(flag, ss.VOTER_REQUIRED_SERVER_FLAGS)
+        argv = ss.voter_server_argv(self.plan(), self.plan().nodes[1])
+        self.assertEqual(argv[:2], [SERVER_BIN, "server"])
+        flags = [a for a in argv[2:] if a.startswith("--")]
+        self.assertEqual(flags, list(ss.VOTER_REQUIRED_SERVER_FLAGS), "exact shipped flag order")
+        self.assertEqual(argv[argv.index("--node-id") + 1], "2")
+        self.assertEqual(argv[argv.index("--initial-cluster") + 1], VoterLaunchGuardrailTests.INITIAL_CLUSTER)
+
+    def test_preflight_refuses_when_any_required_flag_is_missing(self) -> None:
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual(rc, 0, self.failed(doc))
+        for flag in ss.VOTER_REQUIRED_SERVER_FLAGS:
+            with self.subTest(flag=flag):
+                self.hosts[tuple(REMOTE[3])]["help"] = "".join(
+                    ln + "\n" for ln in SERVER_HELP.splitlines() if not re.match(rf"^\s{{2}}{re.escape(flag)}\b", ln))
+                self.assertNotIn(flag, ss.parse_usage_flags(self.hosts[tuple(REMOTE[3])]["help"]))
+                rc, doc, _ = self.voter_cmd("voter-deploy")
+                self.assertEqual(rc, 1)
+                self.assertEqual(self.failed(doc), {"node-3:server_flags"})
+                self.assertIn(flag, self.vchecks(doc)["node-3:server_flags"]["detail"])
+                self.assertIn("rustkube-server-ha", self.vchecks(doc)["node-3:server_flags"]["detail"])
+                self.assertEqual(self.launches(), [])
+        self.hosts[tuple(REMOTE[3])]["help"] = LEGACY_SERVER_HELP
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual(self.failed(doc), {"node-3:server_flags"}, "a pre-HA binary is refused")
+
+    def test_argv_validator_requires_every_ha_flag_once(self) -> None:
+        plan = self.plan()
+        good = ss.voter_launch_argv(plan, plan.nodes[0])
+        self.assertEqual(ss.voter_argv_problems(good), [])
+        for flag in ss.VOTER_REQUIRED_SERVER_FLAGS:
+            with self.subTest(flag=flag):
+                i = good.index(flag)
+                takes_value = flag not in ("--ha-cluster", "--disable-agent", "--no-metrics")
+                bad = good[:i] + good[i + 1 + takes_value:]
+                self.assertTrue(ss.voter_argv_problems(bad))
+                self.assertTrue(ss.voter_argv_problems(good + [flag] + (["x"] if takes_value else [])))
+        cut = good.index("server")
+        self.assertTrue(ss.voter_argv_problems(good[:cut] + ["serve"] + good[cut + 1:]))
+
+    def test_config_refusals(self) -> None:
+        for sub in (["serve"], [], ["server", "--ha-voter"]):
+            with self.assertRaisesRegex(ss.SoakError, r"server_subcommand must be \['server'\]"):
+                ss.parse_voter_plan(self.voters(server_subcommand=sub), ss.DEFAULT_STATUS_ADDR)
+        for over in ({"server_subcommand": ["serve"]}, {"server_subcommand": []},
+                     {"server_subcommand": ["server", "--ha-voter"]}, {"api_bind_flag": "--bind-addr"},
+                     {"raft_bind_flag": "--raft-bind-addr"}, {"extra_args": ["--ha-voter"]},
+                     {"extra_args": ["--node-id=7"]}, {"extra_args": ["--initial-cluster", "1=a:1"]},
+                     {"extra_args": ["--pki-dir=/tmp/x"]}, {"extra_args": ["--ha-cluster"]},
+                     {"extra_args": ["--single-node"]}, {"extra_args": ["--ephemeral"]}):
+            with self.subTest(over=over), self.assertRaises(ss.SoakError):
+                ss.parse_voter_plan(self.voters(**over), ss.DEFAULT_STATUS_ADDR)
+        for over in ({"peer_host": None}, {"peer_host": "127.0.0.1"}, {"peer_host": "localhost"},
+                     {"peer_host": "0.0.0.0"}, {"peer_host": "[::1]"}, {"peer_host": "a b"},
+                     {"peer_host": "node-1.example.invalid"}, {"node_id": 1}, {"node_id": 0}, {"node_id": True},
+                     {"node_id": "2"}, {"pki_dir": "/home/op/rk-shadow/node-2"},
+                     {"pki_dir": "/home/op/rk-shadow/node-2/pki"}, {"pki_dir": "/home/op/rk-shadow/watchdog"},
+                     {"pki_dir": "/home/op/pki"}, {"pki_dir": "/etc/rustkube/pki"}):
+            with self.subTest(node=over):
+                cfg = self.voters()
+                cfg["nodes"][1].update(over)
+                if over.get("peer_host", "") is None:
+                    del cfg["nodes"][1]["peer_host"]
+                with self.assertRaises(ss.SoakError):
+                    ss.parse_voter_plan(cfg, ss.DEFAULT_STATUS_ADDR)
+        cfg = self.voters()
+        for i, n in enumerate(cfg["nodes"]):
+            n["node_id"] = 10 + i
+        cfg["nodes"][2]["pki_dir"] = "/home/op/rk-shadow/cluster-pki"
+        plan = ss.parse_voter_plan(cfg, ss.DEFAULT_STATUS_ADDR)
+        self.assertEqual(plan.initial_cluster, "10=node-1.example.invalid:27101,11=node-2.example.invalid:27101,"
+                                               "12=node-3.example.invalid:27101")
+        self.assertEqual(plan.nodes[2].pki_dir, "/home/op/rk-shadow/cluster-pki")
+
+    def test_template_matches_the_shipped_cli(self) -> None:
+        doc = json.loads(read(os.path.join(HERE, "soak-config.template.json")))
+        voters = doc["voters"]
+        self.assertNotIn("api_bind_flag", voters)
+        self.assertNotIn("raft_bind_flag", voters)
+        self.assertEqual(voters["server_subcommand"], ["server"])
+        self.assertIn("rustkube-server-ha", voters["_comment"])
+        for flag in ss.VOTER_REQUIRED_SERVER_FLAGS:
+            self.assertIn(flag, voters["_comment"])
+        for i, node in enumerate(voters["nodes"], 1):
+            self.assertEqual(node["node_id"], i)
+            self.assertIn("REPLACE_ME", node["peer_host"])
+            self.assertTrue(node["pki_dir"].endswith("/rk-shadow/pki"))
+        # a filled-in template parses into the exact shipped argv
+        filled = json.loads(json.dumps(voters).replace("/home/REPLACE_ME/REPLACE_ME/tools", "/srv/rk/tools")
+                            .replace("/home/REPLACE_ME", "/home/op").replace("/REPLACE_ME/bin", "/opt/rk/bin")
+                            .replace("REPLACE_ME-", "x-"))
+        plan = ss.parse_voter_plan(filled, ss.DEFAULT_STATUS_ADDR)
+        self.assertEqual([a for a in ss.voter_server_argv(plan, plan.nodes[0]) if a.startswith("--")],
+                         list(ss.VOTER_REQUIRED_SERVER_FLAGS))
+
+
+class R7WatchdogLifecycleDeployTests(VoterHelpers):
+    """R7 P1 #2a: the watchdog timer is started AND proven active before the
+    voter; any failure leaves zero running voters."""
+
+    def test_timer_start_failure_leaves_zero_running_voters(self) -> None:
+        for mode in ("fail.timer", "dead.timer"):
+            with self.subTest(mode=mode):
+                for h in self.hosts.values():
+                    h["units"].clear()
+                    h.pop("fail.timer", None)
+                    h.pop("dead.timer", None)
+                self.voter_calls.clear()
+                self.hosts[tuple(REMOTE[2])][mode] = True
+                rc, doc, _ = self.voter_cmd("voter-deploy")
+                self.assertEqual(rc, 1)
+                self.assertEqual(self.running_voters(), [], "no voter ever runs unmonitored")
+                self.assertEqual([p for p, _ in self.launches()], [()], "node-2/3 voters never launched")
+                self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1"])
+                self.assertFalse(any(s["ok"] for s in doc["steps"] if s["name"] == "node-2:watchdog_timer"))
+
+    def test_first_host_timer_failure_starts_no_voter_at_all(self) -> None:
+        self.hosts[()]["fail.timer"] = True
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.launches(), [])
+        self.assertEqual(self.running_voters(), [])
+
+    def test_voter_launch_failure_rolls_back_every_started_voter(self) -> None:
+        self.hosts[tuple(REMOTE[3])]["fail.service"] = True
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2", "rk-shadow-node-3"])
+        self.assertEqual(self.running_voters(), [])
+        # every host that ran a voter still has its watchdog timer (kill-switch removes it)
+        for prefix in ((), tuple(REMOTE[2]), tuple(REMOTE[3])):
+            self.assertEqual(self.hosts[prefix]["units"].get("rk-shadow-watchdog.timer"), "active")
+
+    def test_unstoppable_voter_on_rollback_is_reported(self) -> None:
+        self.hosts[tuple(REMOTE[3])]["fail.timer"] = True
+        self.hosts[()]["stay_active"].add("rk-shadow-node-1.service")
+        rc, doc, err = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-2"])
+        self.assertIn("node-1:rollback:inactive:rk-shadow-node-1.service",
+                      {s["name"] for s in doc["steps"] if not s["ok"]})
+        self.assertIn("kill-switch", err)
+
+    def test_already_active_timer_is_kept_not_restarted(self) -> None:
+        self.hosts[tuple(REMOTE[2])]["units"]["rk-shadow-watchdog.timer"] = "active"
+        self.hosts[tuple(REMOTE[2])]["fail.timer"] = True  # a second systemd-run would fail
+        rc, doc, err = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
+        self.assertEqual(len(self.wd_launches()), 2)
+
+
+class R7WatchdogTripTeardownTests(WatchdogHelpers):
+    """R7 P1 #2b: on a trip the record comes first, then every voter/mirror
+    unit is stopped and PROVEN inactive; only then does the watchdog stop its
+    own timer - otherwise it keeps it to retry in 30 s."""
+
+    def test_failed_voter_stop_keeps_watchdog_timer_active(self) -> None:
+        self.arm()
+        self.nrestarts = 3
+        self.stop_fail.add("rk-shadow-node-1.service")
+        rc, doc = self.tick()
+        self.assertEqual(rc, 1)
+        self.assertTrue(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_TRIPPED)), "record first")
+        self.assertNotIn("rk-shadow-watchdog.timer", self.stops())
+        self.assertEqual(self.units["rk-shadow-watchdog.timer"], "active", "retries in 30 s")
+        self.assertEqual((doc["watchdog_timer_kept"], doc["all_stopped"]), (True, False))
+        self.assertEqual(self.units["rk-shadow-mirror.service"], "inactive", "everything else still stopped")
+        # the next tick (the voter now stoppable) finishes the teardown
+        self.stop_fail.clear()
+        self.wd_calls.clear()
+        rc, doc = self.tick()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.units["rk-shadow-node-1.service"], "inactive")
+        self.assertEqual(self.units["rk-shadow-watchdog.timer"], "inactive")
+        self.assertEqual(self.stops()[-1], "rk-shadow-watchdog.timer", "own timer strictly last")
+        self.assertTrue(doc["all_stopped"])
+
+    def test_still_active_or_unprovable_unit_keeps_timer(self) -> None:
+        for label, setup in (("stays active", lambda: setattr(self, "on_stop", self._resurrect)),
+                             ("list-units fails", lambda: setattr(self, "list_rc", 1))):
+            with self.subTest(label):
+                self.tearDown_reset()
+                self.arm()
+                self.nrestarts = 3
+                setup()
+                rc, doc = self.tick()
+                self.assertEqual(rc, 1)
+                self.assertNotIn("rk-shadow-watchdog.timer", self.stops())
+                self.assertEqual(self.units["rk-shadow-watchdog.timer"], "active")
+                self.assertTrue(doc["watchdog_timer_kept"])
+
+    def _resurrect(self, unit: str) -> None:
+        if unit == "rk-shadow-extra.service":
+            self.stop_fail.add(unit)  # stop "succeeds" at the manager but the unit is still active
+
+    def tearDown_reset(self) -> None:
+        for name in os.listdir(self.wdir) if os.path.isdir(self.wdir) else []:
+            os.unlink(os.path.join(self.wdir, name))
+        self.wd_calls.clear()
+        self.stop_fail.clear()
+        self.on_stop, self.list_rc, self.nrestarts = None, 0, 2
+        for u in self.units:
+            self.units[u] = "active"
+
+    def test_record_is_written_before_any_stop(self) -> None:
+        self.arm()
+        self.nrestarts = 3
+        seen: list[bool] = []
+        self.on_stop = lambda unit: seen.append(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_TRIPPED)))
+        self.tick()
+        self.assertTrue(seen and all(seen))
+
+
+class R7KillSwitchFailClosedTests(VoterHelpers):
+    """R7 P1 #3 (Python): an unreachable user manager, a failed stop or an
+    unprovable state never lets --purge-data delete anything."""
+
+    def test_confirmed_inactive_semantics(self) -> None:
+        self.assertTrue(ss.confirmed_inactive(3, "inactive\n"))
+        self.assertTrue(ss.confirmed_inactive(3, "failed\n"))
+        for rc, out in ((0, "active\n"), (3, "activating\n"), (3, "deactivating\n"), (1, ""), (3, "unknown\n"),
+                        (4, "inactive\n"), (0, "inactive\n"), (3, ""), (1, "inactive\n")):
+            self.assertFalse(ss.confirmed_inactive(rc, out), (rc, out))
+
+    def _seed(self) -> dict[int, str]:
+        dirs = {1: os.path.join(self.home, "rk-shadow", "node-1"),
+                2: os.path.join(self.rhomes[2], "rk-shadow", "node-2"),
+                3: os.path.join(self.rhomes[3], "rk-shadow", "node-3")}
+        for d in dirs.values():
+            self._file(os.path.relpath(os.path.join(d, "store", "wal"), self.tmp), "data")
+        return dirs
+
+    def test_unreachable_manager_or_failed_stop_purges_nothing_there(self) -> None:
+        for label, key, value in (("manager down", "manager_down", True),
+                                  ("stop fails", "stop_fail", {"rk-shadow-node-2.service"})):
+            with self.subTest(label):
+                self.hosts[tuple(REMOTE[2])].pop("manager_down", None)
+                self.hosts[tuple(REMOTE[2])].pop("stop_fail", None)
+                dirs = self._seed()
+                self.hosts[tuple(REMOTE[2])][key] = value
+                rc, doc, _ = self.voter_cmd("kill-switch", "--purge-data")
+                self.assertEqual(rc, 1)
+                self.assertTrue(os.path.exists(os.path.join(dirs[2], "store", "wal")), "node-2 data kept")
+                self.assertFalse(os.path.exists(dirs[1]))
+                self.assertFalse(os.path.exists(dirs[3]))
+                self.assertIn("node-2:purge", {s["name"] for s in doc["steps"] if not s["ok"]})
+
+    def test_unknown_state_is_not_proof(self) -> None:
+        dirs = self._seed()
+        self.hosts[tuple(REMOTE[3])]["units"]["rk-shadow-mirror.service"] = "unknown"
+        self.hosts[tuple(REMOTE[3])]["stay_active"].add("rk-shadow-mirror.service")
+        rc, doc, _ = self.voter_cmd("kill-switch", "--purge-data")
+        self.assertEqual(rc, 1)
+        self.assertTrue(os.path.exists(dirs[3]))
+
+
+class R7PurgePathEscapeTests(VoterHelpers):
+    """R7 P1 #4 (Python): the host-side purge canonicalizes $HOME there and
+    refuses any symlinked component / escape - the outside canary survives."""
+
+    def outside_canary(self, rel: str) -> tuple[str, str]:
+        outside = os.path.join(self.tmp, "outside")
+        canary = os.path.join(outside, rel, "canary")
+        self._file(os.path.relpath(canary, self.tmp), "precious")
+        return outside, canary
+
+    def test_symlinked_rk_shadow_ancestor_on_remote_voter_is_refused(self) -> None:
+        outside, canary = self.outside_canary("node-2")
+        os.symlink(outside, os.path.join(self.rhomes[2], "rk-shadow"))
+        rc, doc, _ = self.voter_cmd("kill-switch", "--purge-data")
+        self.assertEqual(rc, 1)
+        step = {s["name"]: s for s in doc["steps"]}["node-2:purge"]
+        self.assertFalse(step["ok"])
+        self.assertIn("symlink", step["detail"])
+        self.assertEqual(read(canary), "precious")
+
+    def test_symlinked_deeper_ancestor_is_refused(self) -> None:
+        outside, canary = self.outside_canary("node-3")
+        os.makedirs(os.path.join(self.rhomes[3], "rk-shadow"))
+        os.symlink(outside, os.path.join(self.rhomes[3], "rk-shadow", "nested"))
+        cfg = self.voters()
+        cfg["nodes"][2]["data_dir"] = "/home/op/rk-shadow/nested/node-3"
+        rc, doc, _ = self.voter_cmd("kill-switch", "--purge-data", voters=cfg)
+        self.assertEqual(rc, 1)
+        self.assertFalse({s["name"]: s for s in doc["steps"]}["node-3:purge"]["ok"])
+        self.assertEqual(read(canary), "precious")
+
+    def test_symlinked_leaf_and_local_ancestor_refused(self) -> None:
+        outside, canary = self.outside_canary("node-1")
+        os.symlink(outside, os.path.join(self.home, "rk-shadow"))
+        os.makedirs(os.path.join(self.rhomes[2], "rk-shadow"))
+        os.symlink(os.path.join(outside, "node-1"), os.path.join(self.rhomes[2], "rk-shadow", "node-2"))
+        rc, doc, _ = self.voter_cmd("kill-switch", "--purge-data")
+        self.assertEqual(rc, 1)
+        bad = {s["name"] for s in doc["steps"] if not s["ok"]}
+        self.assertEqual(bad, {"node-1:purge", "node-2:purge"})
+        self.assertEqual(read(canary), "precious")
+
+    def test_purge_plan_rules(self) -> None:
+        home = os.path.join(self.tmp, "ph")
+        os.makedirs(os.path.join(home, "rk-shadow", "n1", "store"))
+        link_home = os.path.join(self.tmp, "ph-link")
+        os.symlink(home, link_home)
+        real_home = os.path.realpath(home)
+        # $HOME itself may be a symlink: it is canonicalized first
+        self.assertEqual(ss.purge_plan(link_home, link_home, f"{link_home}/rk-shadow/n1"),
+                         (f"{real_home}/rk-shadow/n1", ""))
+        self.assertEqual(ss.purge_plan(home, home, f"{home}/rk-shadow/absent")[0], "")
+        for live, cfg_home, target in (("/", "/", "/rk-shadow/n1"), ("", home, f"{home}/rk-shadow/n1"),
+                                       ("relative", home, f"{home}/rk-shadow/n1"),
+                                       (home, "/home/other", "/home/other/rk-shadow/n1"),
+                                       (home, home, f"{home}/rk-shadow"), (home, home, f"{home}/rk-shadow/"),
+                                       (home, home, f"{home}/rk-shadow/../x"), (home, home, f"{home}/x/n1"),
+                                       (home, home, f"{home}/rk-shadow//n1"), (home, home, f"{home}/rk-shadow/./n1")):
+            with self.subTest(live=live, target=target):
+                self.assertIsNone(ss.purge_plan(live, cfg_home, target)[0])
+
+
+class R7KillSwitchShellSafetyTests(KillSwitchShellTests):
+    """R7 P1 #3/#4/#7 (`kill-switch.sh`): systemd errors fail closed, the
+    purge walks every component from the canonical $HOME, one unit rule."""
+
+    def assert_nothing_purged(self, calls: list[str]) -> None:
+        self.assertFalse([c for c in calls if c.startswith("rm ")], calls)
+        self.assertTrue(os.path.isdir(os.path.join(self.home, "rk-shadow", "node-1", "store")))
+
+    def test_systemd_errors_refuse_purge(self) -> None:
+        for env_over in ({"MANAGER_DOWN": "1"}, {"LIST_FAIL": "1"}, {"STOP_FAIL": "rk-shadow-node-1.service"},
+                         {"STOP_FAIL": "rk-shadow-mirror.service"}, {"ACTIVATING": "rk-shadow-soak-health.timer"}):
+            with self.subTest(env=env_over):
+                if os.path.exists(self.log):
+                    os.unlink(self.log)
+                rc, out, calls = self.run_ks("--purge-data", "node-1", **env_over)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn("refusing --purge-data", out)
+                self.assert_nothing_purged(calls)
+
+    def test_symlinked_ancestor_never_followed(self) -> None:
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(os.path.join(outside, "node-1"))
+        canary = os.path.join(outside, "node-1", "canary")
+        with open(canary, "w") as fh:
+            fh.write("precious")
+        os.rename(os.path.join(self.home, "rk-shadow"), os.path.join(self.tmp, "moved"))
+        os.symlink(outside, os.path.join(self.home, "rk-shadow"))
+        rc, out, calls = self.run_ks("--purge-data", "node-1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("symlink", out)
+        self.assertFalse([c for c in calls if c.startswith("rm ")])
+        self.assertEqual(read(canary), "precious")
+
+    def test_symlinked_home_is_canonicalized(self) -> None:
+        link = os.path.join(self.tmp, "home-link")
+        os.symlink(self.home, link)
+        rc, out, calls = self.run_ks("--purge-data", "node-1", HOME=link)
+        self.assertEqual(rc, 0, out)
+        real = os.path.join(os.path.realpath(self.home), "rk-shadow", "node-1")
+        self.assertEqual([c for c in calls if c.startswith("rm ")], [f"rm -rf --one-file-system -- {real}"])
+        self.assertTrue(os.path.isdir(os.path.join(self.home, "rk-shadow", "node-2", "store")))
+
+    def test_absent_target_is_not_an_error(self) -> None:
+        rc, out, calls = self.run_ks("--purge-data", "node-9")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("nothing to purge", out)
+        self.assertFalse([c for c in calls if c.startswith("rm ")])
+
+
+class R7SnapshotProbeTests(VoterHelpers):
+    """R7 P1 #5: a remote voter's snapshot dir is inspected ON that host; a
+    `cmd` probe is strictly a read-only `kubectl get etcdsnapshotfiles`."""
+
+    def test_remote_dir_probe_runs_on_the_voter_host(self) -> None:
+        path = "/var/lib/rancher/k3s/server/db/snapshots"
+        local = os.path.join(self.tmp, "coordinator-snaps")
+        remote = os.path.join(self.tmp, "node-2-snaps")
+        for d in (local, remote):
+            os.makedirs(d)
+        fresh = os.path.join(local, "etcd-snapshot-k3s-2-1")
+        with open(fresh, "wb") as fh:
+            fh.write(b"\0" * 64)
+        os.utime(fresh, (self.w.now - 60, self.w.now - 60))
+        self.hosts[tuple(REMOTE[2])]["path_map"][path] = remote
+        cfg = self.voters()
+        cfg["nodes"][1]["k3s_snapshot"] = {"kind": "dir", "path": path}
+        with unittest.mock.patch.object(ss, "snapshot_entries_from_dir",
+                                        lambda p: ss._HOST["snapshot_dir_entries"](local)):  # coordinator: fresh
+            rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
+            self.assertEqual(self.failed(doc), {"node-2:k3s_snapshot_fresh"}, "the remote host has none")
+            calls = [(p, a) for p, a in self.voter_calls if a[:3] == [ss.WATCHDOG_DEFAULT_PYTHON, "-I", "-c"]
+                     and a[4] == "snapdir"]
+            self.assertEqual([(p, a[5:]) for p, a in calls], [(tuple(REMOTE[2]), [path])])
+            rfresh = os.path.join(remote, "etcd-snapshot-k3s-2-2")
+            with open(rfresh, "wb") as fh:
+                fh.write(b"\0" * 64)
+            os.utime(rfresh, (self.w.now - 120, self.w.now - 120))
+            os.unlink(fresh)  # the coordinator has none now; the voter host does
+            rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
+            self.assertEqual(rc, 0, self.failed(doc))
+
+    def test_remote_helper_failure_or_garbage_fails_closed(self) -> None:
+        cfg = self.voters()
+        cfg["nodes"][2]["k3s_snapshot"] = {"kind": "dir", "path": "/no/such/snapshot/dir"}
+        rc, doc, _ = self.voter_cmd("voter-preflight", voters=cfg)
+        self.assertEqual(self.failed(doc), {"node-3:k3s_snapshot_fresh"})
+        node = ss.parse_voter_plan(cfg, ss.DEFAULT_STATUS_ADDR).nodes[2]
+        for out in ("not json", "{}", '[{"name": 1}]', '[{"name": "x", "created": 1, "size": true, "ready": true}]'):
+            with self.subTest(out=out):
+                env = self.w.env()
+                env.run = lambda argv, t, o=out: (0, o, "")
+                self.assertIsNone(ss.remote_snapshot_dir_entries(env, "/usr/bin/python3", node, "/x")[0])
+
+    BAD_CMDS = (["sudo", "kubectl", "get", "etcdsnapshotfiles", "-o", "json"],
+                ["doas", "kubectl", "get", "etcdsnapshotfiles", "-o", "json"],
+                ["/usr/local/bin/k3s", "etcd-snapshot", "ls", "-o", "json"],
+                ["k3s", "kubectl", "get", "etcdsnapshotfiles", "-o", "json"],
+                ["kubectl", "delete", "etcdsnapshotfiles", "--all"],
+                ["kubectl", "delete", "etcdsnapshotfiles", "-o", "json"],
+                ["kubectl", "patch", "etcdsnapshotfiles", "-o", "json"],
+                ["kubectl", "get", "secrets", "-o", "json"],
+                ["kubectl", "get", "etcdsnapshotfiles", "-o", "yaml"],
+                ["kubectl", "get", "etcdsnapshotfiles", "-o", "json", "--raw=/api"],
+                ["kubectl", "get", "etcdsnapshotfiles", "-o", "json", "-A"],
+                ["kubectl", "--as=system:admin", "get", "etcdsnapshotfiles", "-o", "json"],
+                ["kubectl", "--kubeconfig=/a", "--kubeconfig=/b", "get", "etcdsnapshotfiles", "-o", "json"],
+                ["kubectl", "edit", "etcdsnapshotfiles"], ["kubectl", "get", "-o", "json"],
+                ["/bin/sh", "-c", "kubectl get etcdsnapshotfiles -o json"], ["snapshot-probe"],
+                ["relative/kubectl", "get", "etcdsnapshotfiles", "-o", "json"],
+                ["/opt/x/../kubectl", "get", "etcdsnapshotfiles", "-o", "json"],
+                ["kubectl", "--kubeconfig=/usr/bin/sudo", "get", "etcdsnapshotfiles", "-o", "json"], [])
+
+    def test_non_read_only_cmd_rejected_at_config_and_before_execution(self) -> None:
+        for argv in self.BAD_CMDS:
+            with self.subTest(argv=argv):
+                self.assertTrue(ss.snapshot_cmd_problem(argv))
+                cfg = self.voters()
+                cfg["nodes"][2]["k3s_snapshot"] = {"kind": "cmd", "argv": argv}
+                with self.assertRaises(ss.SoakError):
+                    ss.parse_voter_plan(cfg, ss.DEFAULT_STATUS_ADDR)
+                # even a node that bypassed config validation never executes it
+                node = ss.VoterNode("node-3", (), "/home/op", "/home/op/rk-shadow/node-3",
+                                    {"kind": "cmd", "argv": argv})
+                ran: list[list[str]] = []
+                env = self.w.env()
+                env.run = lambda a, t: ran.append(a) or (0, "[]", "")
+                entries, err = ss.snapshot_entries(env, argparse_ns(), node)
+                self.assertIsNone(entries)
+                self.assertIn("refusing snapshot probe", err)
+                self.assertEqual(ran, [])
+        for good in (["kubectl", "get", "etcdsnapshotfiles", "-o", "json"],
+                     ["/usr/local/bin/kubectl", "--kubeconfig=/home/op/.kube/ro", "--context=k3s-ro",
+                      "--request-timeout=30s", "get", "etcdsnapshotfiles.k3s.cattle.io", "--output=json"]):
+            self.assertEqual(ss.snapshot_cmd_problem(good), "", good)
+
+
+def argparse_ns(**kw: Any) -> Any:
+    import argparse
+    return argparse.Namespace(**kw)
+
+
+class R7WatchdogSignOffTests(HealthHelpers):
+    """R7 P1 #6 (check-health): sources are deduplicated by canonical
+    (host, realpath); aliased dirs never count one heartbeat 3 times."""
+
+    def test_symlinked_aliases_of_one_watchdog_are_unhealthy(self) -> None:
+        self.prime()
+        rc, rec = self.sample(**self.progress(1))
+        self.assertEqual(rc, 0, rec["violations"])
+        self.assertEqual(len({tuple(s["canonical"]) for s in rec["watchdog"]["sources"].values()}), 3)
+        real = self.wd_dirs[0]
+        aliases = [os.path.join(self.tmp, f"alias-{i}") for i in (1, 2)]
+        for a in aliases:
+            os.symlink(real, a)
+        self.wd_dirs = [real, *aliases]
+        rc, rec = self.sample(**self.progress(2))
+        self.assertEqual(rc, 1)
+        self.assertIn("k3s_watchdog_unmonitored", self.slos(rec))
+        self.assertEqual(len(rec["watchdog"]["sources"]), 1)
+        self.assertIn("SAME state dir", " ".join(rec["watchdog"]["errors"]))
+        # a non-normalized spelling of the same dir is an alias too
+        self.wd_dirs = [real, real + "/", os.path.join(real, "..", "watchdog")]
+        rc, rec = self.sample(**self.progress(3))
+        self.assertIn("k3s_watchdog_unmonitored", self.slos(rec))
+
+    def test_watchdog_problems_derive_from_sources_only(self) -> None:
+        good = synth_watchdog()
+        self.assertEqual(ss.watchdog_problems(good, True), [])
+        empty = dict(good, sources={})
+        self.assertTrue(ss.watchdog_problems(empty, True), "aggregate 3/3 with no sources is never trusted")
+        self.assertTrue(ss.watchdog_problems(empty, False))
+        aliased = json.loads(json.dumps(good))
+        aliased["sources"]["node-3"]["canonical"] = list(aliased["sources"]["node-1"]["canonical"])
+        self.assertIn("node-3: aliases another watchdog source", " ".join(ss.watchdog_problems(aliased, False)))
+        two = json.loads(json.dumps(good))
+        del two["sources"]["node-2"]
+        self.assertTrue(ss.watchdog_problems(two, False))
+        renamed = json.loads(json.dumps(good))
+        renamed["sources"]["dir:x"] = renamed["sources"].pop("node-2")
+        self.assertTrue(ss.watchdog_problems(renamed, False), "an expected voter is missing")
+        for field, value in (("armed", False), ("fresh", False), ("canonical", None), ("canonical", ["", "/x"]),
+                             ("canonical", ["h", "relative"]), ("trip", {"trigger": "k3s_restarted"})):
+            with self.subTest(field=field, value=value):
+                bad = json.loads(json.dumps(good))
+                bad["sources"]["node-2"][field] = value
+                self.assertTrue(ss.watchdog_problems(bad, True))
+        stale = json.loads(json.dumps(good))
+        stale["sources"]["node-2"]["fresh"] = False
+        self.assertEqual(ss.watchdog_problems(stale, False), [], "freshness only for live samples")
+
+
+class R7WatchdogVoterSourcesTests(VoterHelpers):
+    """R7 P1 #6: voter watchdog sources are canonicalized ON each host; two
+    ssh aliases of one host sharing a state dir count once."""
+
+    def evidence(self) -> dict[str, Any]:
+        for n, home in ((1, self.home), (2, self.rhomes[2]), (3, self.rhomes[3])):
+            d = os.path.join(home, "rk-shadow", "watchdog")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, ss.WATCHDOG_BASELINE), "w") as fh:
+                json.dump({"k3s_nrestarts": 1}, fh)
+            with open(os.path.join(d, ss.WATCHDOG_HEARTBEAT), "w") as fh:
+                json.dump({"ts": self.w.now}, fh)
+        ns = argparse_ns(voters_config=self.voters(), status_addr=ss.DEFAULT_STATUS_ADDR, watchdog_dir=[])
+        return ss.watchdog_evidence(self.w.env(), ns, True)
+
+    def test_three_distinct_hosts_pass_and_aliased_host_fails(self) -> None:
+        ev = self.evidence()
+        self.assertEqual(ss.watchdog_problems(ev, True), [], ev)
+        self.assertEqual(sorted(ev["sources"]), ["node-1", "node-2", "node-3"])
+        # node-3's "host" is really node-2 (same machine identity, same dir)
+        h3 = self.hosts[tuple(REMOTE[3])]
+        h3["machine_id"] = self.hosts[tuple(REMOTE[2])]["machine_id"]
+        h3["path_map"] = dict(self.hosts[tuple(REMOTE[2])]["path_map"])
+        ev = self.evidence()
+        self.assertTrue(ss.watchdog_problems(ev, True))
+        self.assertNotIn("node-3", ev["sources"])
+        self.assertIn("SAME state dir", " ".join(ev["errors"]))
+
+    def test_uncanonicalizable_remote_source_fails_closed(self) -> None:
+        self.hosts[tuple(REMOTE[2])]["machine_id"] = ""
+        ev = self.evidence()
+        self.assertTrue(ss.watchdog_problems(ev, True))
+        self.assertNotIn("node-2", ev["sources"])
+
+
+class R7WatchdogReportTests(ReportHelpers):
+    """R7 P1 #6 (soak-report): the sign-off is derived from populated
+    `sources`; empty or aliased sources never PASS."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.recs = self.series(30.0)
+        self.w.now = self.recs[-1]["ts"] + 60
+
+    def test_full_sources_pass(self) -> None:
+        self.write(self.recs)
+        rc, rep = self.report()
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"), rep["reasons"])
+
+    def test_empty_or_aliased_sources_in_ledger_never_pass(self) -> None:
+        for label in ("empty", "aliased"):
+            with self.subTest(label):
+                recs = json.loads(json.dumps(self.recs))
+                for r in recs:
+                    if label == "empty":
+                        r["watchdog"]["sources"] = {}  # aggregate counters still claim 3/3
+                    else:
+                        src = r["watchdog"]["sources"]
+                        src["node-2"]["canonical"] = list(src["node-1"]["canonical"])
+                        src["node-3"]["canonical"] = list(src["node-1"]["canonical"])
+                self.write(recs)
+                rc, rep = self.report()
+                self.assertNotEqual(rep["verdict"], "PASS")
+                self.assertIn("k3s_watchdog", rep["evidence_rejections"])
+
+    def test_aliased_watchdog_dirs_at_report_time_fail(self) -> None:
+        self.write(self.recs)
+        aliases = [os.path.join(self.tmp, f"alias-{i}") for i in (1, 2)]
+        for a in aliases:
+            os.symlink(self.wd_dirs[0], a)
+        self.wd_dirs = [self.wd_dirs[0], *aliases]
+        rc, rep = self.report()
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertIn("SAME state dir", " ".join(rep["reasons"]))
+
+
+class R7UnitNameRuleTests(WatchdogHelpers):
+    """R7 P1 #7: ONE unit-name rule - every name the renderer accepts is
+    stopped by the watchdog/Python filter AND kill-switch.sh; every other
+    name is refused at config validation."""
+
+    ACCEPTED = ("rk-shadow-mirror.service", "rk-shadow-mirror-a.service", "rk-shadow-mirror-prod-2.service",
+                "rk-shadow-mirror-0-1-x.service")
+    REJECTED = ("rk-shadow-mirror-Prod.service", "rk-shadow-mirror_x.service", "rk-shadow-mirror-a_b.service",
+                "rk-shadow-mirror-.service", "rk-shadow-mirror--a.service", "rk-shadow-mirror-A.service",
+                "rk-shadow-mirror.timer", "k3s.service")
+
+    def bash_matches(self, name: str) -> bool:
+        text = read(os.path.join(HERE, "kill-switch.sh"))
+        line = next(ln for ln in text.splitlines() if ln.startswith("unit_re="))
+        proc = subprocess.run(["bash", "-c", f'{line}\n[[ $1 =~ $unit_re ]]', "x", name], timeout=30)
+        return proc.returncode == 0
+
+    def test_one_shared_character_class(self) -> None:
+        for rx in (ss.SHADOW_UNIT_NAME, ss.VOTER_UNIT_NAME, ss.KILL_SWITCH_UNIT):
+            self.assertIn(f"[{ss.SHADOW_UNIT_CHARS}]", rx.pattern)
+        self.assertNotIn("A-Z", ss.SHADOW_UNIT_NAME.pattern)
+        self.assertNotIn("_", ss.SHADOW_UNIT_NAME.pattern)
+        import random
+        rng = random.Random(7)
+        alphabet = "abcXYZ019_.-"
+        for _ in range(3000):
+            name = "rk-shadow-mirror" + "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 6))) + ".service"
+            if ss.SHADOW_UNIT_NAME.match(name):
+                self.assertTrue(ss.KILL_SWITCH_UNIT.match(name), name)
+            vname = "rk-shadow-" + "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 6)))
+            if ss.VOTER_UNIT_NAME.match(vname):
+                self.assertTrue(ss.KILL_SWITCH_UNIT.match(vname + ".service"), vname)
+
+    def test_accepted_names_are_rendered_and_stopped_by_both_kill_switches(self) -> None:
+        for name in self.ACCEPTED:
+            with self.subTest(name=name):
+                rc, out, err = self.run_main(["render-unit", *self.common(), "--mirror-unit", name])
+                self.assertEqual(rc, 0, err)
+                self.assertTrue(self.bash_matches(name))
+                node = ss.VoterNode("node-1", (), self.whome, os.path.join(self.whome, "rk-shadow", "node-1"), {})
+                self.assertIn(name, ss.kill_switch_units(node, name))
+                # the watchdog's stop filter stops it when the user manager lists it
+                self.units = {name: "active", "rk-shadow-watchdog.timer": "active"}
+                self.wd_calls.clear()
+                for f in os.listdir(self.wdir) if os.path.isdir(self.wdir) else []:
+                    os.unlink(os.path.join(self.wdir, f))
+                self.tick()
+                self.assertIn(name, self.stops())
+                self.assertEqual(self.units[name], "inactive")
+
+    def test_rejected_names_refused_at_config_validation(self) -> None:
+        for name in self.REJECTED:
+            with self.subTest(name=name):
+                self.assertFalse(ss.SHADOW_UNIT_NAME.match(name))
+                for cmd in (["render-unit", *self.common()], ["check-health", *self.health_common()],
+                            ["rollback", "--target-kubeconfig", self.tgt_kc, "--state-dir", self.state, "--dry-run"],
+                            ["kill-switch"]):
+                    with self.assertRaises(ss.SoakError):
+                        ss.parse_args([*cmd, "--mirror-unit", name])
+                rc, _, _ = self.run_main(["render-unit", *self.common(), "--mirror-unit", name])
+                self.assertEqual(rc, 2)
+        with self.assertRaises(ss.SoakError):
+            ss.parse_args(["watchdog-tick", "--voter-unit", "rk-shadow-Node_1.service"])
+        self.assertEqual(self.wd_calls, [])
 
 
 if __name__ == "__main__":

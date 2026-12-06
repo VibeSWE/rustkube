@@ -1,0 +1,96 @@
+Usage: rustkube-server-single server --single-node [OPTIONS]
+       rustkube-server-single server --disable-agent [OPTIONS]
+       rustkube-server-single server --ha-cluster --disable-agent --node-id <ID> --initial-cluster <SPEC> --pki-dir <DIR> [OPTIONS]
+       rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA VOTER OPTIONS]
+       rustkube-server-single ha-pki --out <DIR> [--voters 1,2,3] [--dns-suffix <SUFFIX>] [--san <HOST|IP>]...
+
+Options:
+  --single-node                Run single-node control plane + kubelet
+  --disable-agent              Control-plane only: skip kubelet, runtime, CNI, proxy, and local node
+                               (mandatory with --ha-cluster)
+  --data-dir <PATH>            Data root (default: /var/lib/rustkube)
+  --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
+  --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 127.0.0.1:6443)
+  --advertise-host <HOST>      Host written into admin.kubeconfig server URL
+  --metrics-bind-addr <ADDR>   Dedicated HTTPS metrics address (default: 127.0.0.1:10260)
+  --no-metrics                 Disable dedicated metrics listener
+  --node-name <NAME>           Kubernetes Node name (default: rustkube-node)
+  --node-ip <IP>               Node InternalIP (default: 127.0.0.1)
+  --service-cidr <CIDR>        Service ClusterIP range (default: 10.96.0.0/12)
+  --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16)
+  --cluster-dns <IP>           Cluster DNS IP for pod /etc/resolv.conf (default: 10.96.0.10)
+  --cluster-domain <DOMAIN>    Cluster DNS domain suffix (default: cluster.local)
+  --resolv-conf <PATH>         Host resolv.conf for dnsPolicy=Default (default: /etc/resolv.conf)
+  --no-controllers             Disable in-process rk-controller-manager core controllers
+  --no-proxy                   Disable in-process rk-proxy nftables service proxy
+  --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
+  --ephemeral                  Use volatile in-memory storage instead of durable RaftStore
+  --kms-key-file <PATH>        Encrypt Secrets at rest via rk-crypto-kms LocalKms (0600 32B/64-hex KEK)
+  --kms-provider-name <NAME>   KMS v2 envelope provider name (default: local-kms / kmsv2)
+  --kms-key-id <ID>            KMS KEK key_id for --kms-key-file (default: key-1)
+  --kms-socket <PATH>          Encrypt Secrets at rest via external KMS v2 gRPC Unix socket
+  --kms-config <PATH>          JSON KMS encryption-at-rest config file (local keyFile/keyId may
+                               list decrypt-only `previousKeys` for a KEK rotation)
+  --reseal-encryption-marker   KMS key rotation: open the store with the same flags, re-seal the
+                               cluster KMS canary under the CURRENT KMS write key, then exit
+                               without serving (HA: stop every voter, run each once with this)
+  --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock); with
+                               --spawn-runtime its directory must be a dedicated 0700 dir
+  --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
+  --spawn-runtime              Start and own rustkube-anchor + rustkube-rt (stopped, with
+                               every container, on shutdown)
+  --runtime-bin-dir <PATH>     Dir of rustkube-anchor/-rt/-launch (default: this binary's dir)
+  --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); the server
+                               creates and owns <PATH>/rk-managed-<pid>-<nonce> for its pods
+  --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d)
+  --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
+  --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
+  --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
+  --audit-log <PATH>           Append JSON-lines audit log to PATH
+  --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
+  --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
+  --wal-slots <N>              Number of WAL ring slots (default: 4 single-node, 8 HA)
+  --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
+  --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
+                               keep renewing their certs, but no new node can enroll
+  --bootstrap-token <ID.SECRET>
+                               Admit remote `rustkube agent` workers that TLS-bootstrap
+                               with this token (repeatable; enables multi-node join;
+                               visible on argv: prefer --bootstrap-token-file)
+  --bootstrap-token-file <PATH>
+                               Read bootstrap tokens (one per line, `#` comments) from a
+                               regular file without group/other access (repeatable)
+  --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
+  --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
+  --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
+  -h, --help                   Show this help message
+
+HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-cluster`, or `--ha-voter`):
+  --ha-cluster                 Enable 3-voter HA Kubernetes control plane over HaRaftStore.
+                               REQUIRES --disable-agent: HA voters are control-plane only and
+                               never run an in-process kubelet; worker nodes join via
+                               `rustkube agent` (--bootstrap-token / --enable-agent-join).
+                               REQUIRES the provisioned shared cluster PKI (`ha-pki --out <DIR>`:
+                               ca.crt/ca.key, apiserver.crt/.key, admin.crt/.key, sa.key) in
+                               --pki-dir on every voter; a voter never generates its own CA/sa.key.
+                               Leader-election timings must be whole seconds (multiples of 1000 ms)
+                               with lease > renew deadline > 1.2 x retry period.
+  --node-id <ID>               This voter's id (a member of --initial-cluster)
+  --initial-cluster <SPEC>     Every voter's peer address as seen by this voter:
+                               `1=HOST:PORT,2=HOST:PORT,3=HOST:PORT`
+  --cluster-id <TOKEN>         Cluster identity token (default: rustkube-ha)
+  --raft-bind-addr <ADDR:PORT> Peer mTLS listener (default: own --initial-cluster entry)
+  --raft-tls-dir <PATH>        `ha-pki` output (default: --pki-dir if ca.der exists, else <data-dir>/raft-tls)
+  --raft-dns-suffix <SUFFIX>   Peer certificate SAN suffix (default: raft.rustkube.local)
+  --raft-tick-ms <N>           Raft tick (default: 100; election timeout 10-20 ticks)
+  --leader-elect-lease-duration-ms <N>
+                               HA controller/scheduler Lease duration ms (default: 15000)
+  --leader-elect-renew-deadline-ms <N>
+                               HA controller/scheduler Lease renew deadline ms (default: 10000)
+  --leader-elect-retry-period-ms <N>
+                               HA controller/scheduler Lease retry period ms (default: 2000)
+  --client-bind-addr <ADDR>    (`--ha-voter` only) Loopback-only HTTP KV API (default: 127.0.0.1:2379)
+  --write-timeout-ms <N>       (`--ha-voter` only) Client write deadline, then 504 (default: 5000)
+  --fault-wal-stall-file <PATH>
+                               Chaos hook: durable WAL writes block while PATH exists
+  -V, --version                Show version
