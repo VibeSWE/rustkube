@@ -2031,6 +2031,21 @@ where
             let (raw, mut warnings) = patch::apply::<K>(kind, &cur_json, c.req.body, fv)?;
             let mut new: K = decode_patched_kind(kind, &raw, c.req.body, &opts, &mut warnings)?;
             new.apply_defaults();
+            if let Err(e) = new.check_incoming() {
+                return Err(match kind {
+                    // `jsonPatcher.applyPatchToCurrentObject`
+                    // (`apiserver/pkg/endpoints/handlers/patch.go:349-358`):
+                    // `runtime.DecodeInto` runs `versioning.codec.Decode` ->
+                    // `Convert_v1_*_To_*` and wraps any non-strict error in
+                    // `422 Invalid` on field `"patch"`.
+                    PatchKind::Json | PatchKind::Merge => patch_decode_invalid(c.req.body, e),
+                    // `smpPatcher.applyPatchToCurrentObject`
+                    // (`apiserver/pkg/endpoints/handlers/patch.go:472-475`):
+                    // `unsafeConvertor.ConvertToVersion` returns the raw
+                    // conversion error (`ErrorToAPIStatus` -> 500, `reason: ""`).
+                    PatchKind::Strategic => ApiError::unknown_internal(e),
+                });
+            }
             mark_managed_fields_reset(&mut new, &raw);
             let patched_rv = new.meta().resource_version.as_str();
             let pinned = check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
@@ -2111,6 +2126,22 @@ where
         };
         let out = crate::ssa::apply::<K>(live.as_ref().map(|(_, cur)| cur), req)?;
         let (mut new, warnings) = (out.obj, out.warnings);
+        if let Err(e) = new.check_incoming() {
+            // `structuredMergeManager.Apply`
+            // (`apimachinery/pkg/util/managedfields/internal/structuredmerge.go:177-180`):
+            // `toUnversioned` fails with `failed to convert to unversioned (...)`
+            // (`ErrorToAPIStatus` -> 500, `reason: ""`).
+            let gvk = format!("{}, Kind={}", K::DEF.api_version(), K::DEF.kind);
+            let scope = if new.meta().namespace.is_empty() {
+                ""
+            } else {
+                ns
+            };
+            return Err(ApiError::unknown_internal(format!(
+                "failed to convert to unversioned ({scope}/{}; {gvk}): {e}",
+                c.name()
+            )));
+        }
         let Some((entry, _)) = live else {
             check_create_uid(qr::<K>(), c.name(), &new.meta().uid)?;
             let new = self.apply_create_prepare::<K>(ns, c.name(), new, w).await?;

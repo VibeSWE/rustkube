@@ -11,12 +11,19 @@
 //! * WV6: StatefulSet `volumeClaimTemplates[]` carry `apiVersion` / `kind`;
 //! * WV5 / DL12: DaemonSet `deprecated.daemonset.template.generation`.
 
+use bytes::Bytes;
+use rk_api_apps::DaemonSet;
+use rk_api_core::core_v1::{Container, PodSpec, PodTemplateSpec};
+use rk_api_meta::{LabelSelector, ObjectMeta, Time};
 use rk_apiserver::ApiPipeline;
+use rk_dst::block_on;
 use rk_mvcc_cacher::MvccCacher;
+use rk_store_api::{ExpectRev, KvStore, TxnRequest, TxnReturnFlags, WriteOp};
 use rk_wire::Method;
 use serde_json::{Value, json};
 
 use crate::common::{call, call_raw, json_of};
+use crate::crd::{WIDGETS, api as crd_api, create_crd, widget};
 
 type Api = ApiPipeline<MvccCacher>;
 
@@ -445,4 +452,356 @@ fn controller_revision_is_validated() {
     let mut o = live;
     o["metadata"]["labels"] = json!({"x": "y"});
     assert_eq!(req(&a, Method::Put, &format!("{CRS}/ok"), o).0, 200);
+}
+
+#[test]
+fn cr_put_uid_mismatch_is_a_uid_precondition_conflict() {
+    let a = crd_api();
+    create_crd(&a);
+    let (c, _) = req(&a, Method::Post, WIDGETS, widget("w1", 2));
+    assert_eq!(c, 201);
+    let path = format!("{WIDGETS}/w1");
+    let (_, live) = req(&a, Method::Get, &path, Value::Null);
+    let uid = live["metadata"]["uid"].as_str().unwrap().to_owned();
+    let want = |pre: &str, have: &str| {
+        format!(
+            "Operation cannot be fulfilled on widgets.example.com \"w1\": StorageError: invalid object, Code: 4, Key: /registry/crds/example.com/widgets/default/w1, ResourceVersion: 0, AdditionalErrorMsg: Precondition failed: UID in precondition: {pre}, UID in object meta: {have}"
+        )
+    };
+
+    // Main CR PUT with wrong uid -> 409 Conflict UID precondition.
+    let mut bad = live.clone();
+    bad["metadata"]["uid"] = json!("00000000-0000-0000-0000-000000000000");
+    let (c, st) = req(&a, Method::Put, &path, bad.clone());
+    assert_eq!(c, 409, "{st}");
+    assert_eq!(st["reason"], "Conflict");
+    assert_eq!(
+        st["message"],
+        want("00000000-0000-0000-0000-000000000000", &uid)
+    );
+    assert_eq!(
+        st["details"],
+        json!({"name": "w1", "group": "example.com", "kind": "widgets"})
+    );
+
+    // Precondition runs before stale-RV and missing-RV checks.
+    bad["metadata"]["resourceVersion"] = json!("1");
+    let (c, st) = req(&a, Method::Put, &path, bad.clone());
+    assert_eq!(
+        (c, st["message"].clone()),
+        (
+            409,
+            json!(want("00000000-0000-0000-0000-000000000000", &uid))
+        )
+    );
+    bad["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resourceVersion");
+    bad["metadata"]["uid"] = json!("wrong-uid");
+    let (c, st) = req(&a, Method::Put, &path, bad);
+    assert_eq!(
+        (c, st["message"].clone()),
+        (409, json!(want("wrong-uid", &uid)))
+    );
+
+    // `/status` PUT enforces the same UID precondition.
+    let mut status_bad = live.clone();
+    status_bad["metadata"]["uid"] = json!("status-wrong");
+    status_bad["status"] = json!({"phase": "Ready"});
+    let (c, st) = req(&a, Method::Put, &format!("{path}/status"), status_bad);
+    assert_eq!(
+        (c, st["message"].clone()),
+        (409, json!(want("status-wrong", &uid)))
+    );
+
+    // `/scale` PUT enforces the same UID precondition.
+    let (c, st) = req(
+        &a,
+        Method::Put,
+        &format!("{path}/scale"),
+        json!({
+            "apiVersion": "autoscaling/v1",
+            "kind": "Scale",
+            "metadata": {"name": "w1", "namespace": "default", "uid": "scale-wrong"},
+            "spec": {"replicas": 4}
+        }),
+    );
+    assert_eq!(
+        (c, st["message"].clone()),
+        (409, json!(want("scale-wrong", &uid)))
+    );
+
+    // Matching UID and empty UID still update cleanly.
+    let (c, updated) = req(&a, Method::Put, &path, live);
+    assert_eq!(c, 200, "{updated}");
+    let mut no_uid = updated;
+    no_uid["metadata"].as_object_mut().unwrap().remove("uid");
+    no_uid["spec"]["size"] = json!(5);
+    let (c, st) = req(&a, Method::Put, &path, no_uid);
+    assert_eq!(c, 200, "{st}");
+
+    // Missing CR with wrong UID stays 404 (AllowCreateOnUpdate = false).
+    let (c, _) = req(
+        &a,
+        Method::Put,
+        &format!("{WIDGETS}/missing"),
+        json!({"apiVersion": "example.com/v1", "kind": "Widget",
+               "metadata": {"name": "missing", "uid": "zzz", "resourceVersion": "1"},
+               "spec": {"size": 1}}),
+    );
+    assert_eq!(c, 404);
+
+    // PATCH carries no UID precondition: changing metadata.uid is 422 immutable.
+    let (c, st) = merge_patch(&a, &path, &json!({"metadata": {"uid": "zzz"}}));
+    assert_eq!(c, 422, "{st}");
+    assert_eq!(
+        st["message"],
+        r#"Widget.example.com "w1" is invalid: metadata.uid: Invalid value: "zzz": field is immutable"#
+    );
+}
+
+#[test]
+fn daemonset_patch_unparsable_template_generation_rejected() {
+    let a = api();
+    let (c, _) = req(&a, Method::Post, DSS, ds("pbad", Some("3")));
+    assert_eq!(c, 201);
+    let path = format!("{DSS}/pbad");
+
+    // Merge PATCH and JSON PATCH -> 422 Invalid on field "patch"
+    // (upstream `jsonPatcher.applyPatchToCurrentObject`, `patch.go:349-358`).
+    for bad in ["abc", "", "99999999999999999999"] {
+        let (c, st) = merge_patch(
+            &a,
+            &path,
+            &json!({"metadata": {"annotations": {"deprecated.daemonset.template.generation": bad}}}),
+        );
+        assert_eq!(c, 422, "merge {bad:?}: {st}");
+        assert_eq!(st["reason"], "Invalid");
+        let got = causes(&st);
+        assert_eq!(got.len(), 1, "{st}");
+        assert_eq!(got[0].0, "patch");
+        assert!(
+            got[0]
+                .1
+                .contains(&format!("strconv.ParseInt: parsing {bad:?}:")),
+            "{st}"
+        );
+    }
+
+    let jpatch = json!([
+        {"op": "replace", "path": "/metadata/annotations/deprecated.daemonset.template.generation", "value": "abc"}
+    ]);
+    let (c, st) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &path,
+        jpatch.to_string().as_bytes(),
+        "application/json-patch+json",
+        "application/json",
+    ));
+    assert_eq!(c, 422, "{st}");
+    assert_eq!(st["reason"], "Invalid");
+    assert_eq!(causes(&st)[0].0, "patch");
+    assert!(
+        causes(&st)[0]
+            .1
+            .contains(r#"strconv.ParseInt: parsing "abc": invalid syntax"#),
+        "{st}"
+    );
+
+    // `/status` merge PATCH also rejects an unparsable annotation with 422.
+    let (c, st) = merge_patch(
+        &a,
+        &format!("{path}/status"),
+        &json!({"metadata": {"annotations": {"deprecated.daemonset.template.generation": "abc"}}}),
+    );
+    assert_eq!(c, 422, "{st}");
+    assert_eq!(st["reason"], "Invalid");
+
+    // Strategic Merge PATCH -> 500 raw conversion error
+    // (upstream `smpPatcher.applyPatchToCurrentObject`, `patch.go:472-475`).
+    let smp =
+        json!({"metadata": {"annotations": {"deprecated.daemonset.template.generation": "abc"}}});
+    let (c, st) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &path,
+        smp.to_string().as_bytes(),
+        "application/strategic-merge-patch+json",
+        "application/json",
+    ));
+    assert_eq!(c, 500, "{st}");
+    assert_eq!(
+        st["message"],
+        r#"strconv.ParseInt: parsing "abc": invalid syntax"#
+    );
+
+    // Server-Side Apply -> 500 conversion error
+    // (upstream `structuredMergeManager.Apply`, `structuredmerge.go:177-180`).
+    let ssa = json!({
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": {
+            "name": "pbad",
+            "namespace": "ns",
+            "annotations": {"deprecated.daemonset.template.generation": "abc"}
+        }
+    });
+    let (c, st) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &format!("{path}?fieldManager=tester&force=true"),
+        ssa.to_string().as_bytes(),
+        "application/apply-patch+yaml",
+        "application/json",
+    ));
+    assert_eq!(c, 500, "{st}");
+    assert!(
+        st["message"]
+            .as_str()
+            .unwrap()
+            .contains(r#"strconv.ParseInt: parsing "abc": invalid syntax"#),
+        "{st}"
+    );
+
+    // Stored DaemonSet is untouched after all rejected patches.
+    let (c, got) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(c, 200, "{got}");
+    assert_eq!(template_generation(&got), "3");
+}
+
+#[test]
+fn daemonset_template_generation_uses_semantic_equality() {
+    let a = api();
+    let mut body = ds("dsem", None);
+    body["spec"]["template"]["spec"]["containers"][0]["resources"] = json!({
+        "requests": {"cpu": "1000m"},
+        "limits": {"memory": "1Gi"}
+    });
+    let (c, created) = req(&a, Method::Post, DSS, body);
+    assert_eq!(c, 201, "{created}");
+    assert_eq!(template_generation(&created), "1");
+    assert_eq!(created["metadata"]["generation"], 1);
+
+    // Semantically equivalent PUT ("1000m" == "1", "1Gi" == "1024Mi",
+    // nil vs empty annotations/nodeSelector) must NOT bump templateGeneration
+    // or metadata.generation.
+    let path = format!("{DSS}/dsem");
+    let mut equiv = created;
+    equiv["spec"]["template"]["metadata"]["annotations"] = json!({});
+    equiv["spec"]["template"]["spec"]["nodeSelector"] = json!({});
+    equiv["spec"]["template"]["spec"]["containers"][0]["resources"] = json!({
+        "requests": {"cpu": "1"},
+        "limits": {"memory": "1024Mi"}
+    });
+    let (c, out) = req(&a, Method::Put, &path, equiv);
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(template_generation(&out), "1");
+    assert_eq!(out["metadata"]["generation"], 1);
+
+    // Real quantity change bumps both templateGeneration and metadata.generation.
+    let mut changed = out;
+    changed["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]["cpu"] =
+        json!("500m");
+    let (c, out) = req(&a, Method::Put, &path, changed);
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(template_generation(&out), "2");
+    assert_eq!(out["metadata"]["generation"], 2);
+}
+
+#[test]
+fn legacy_daemonset_without_template_generation_annotation() {
+    let a = api();
+    let labels = [("a".to_owned(), "b".to_owned())];
+    let mut legacy = DaemonSet {
+        metadata: ObjectMeta {
+            name: "leg".to_owned(),
+            namespace: "ns".to_owned(),
+            uid: "11111111-1111-1111-1111-111111111111".to_owned(),
+            generation: 1,
+            creation_timestamp: Time::from_unix_seconds(1_700_000_000),
+            annotations: None,
+            ..ObjectMeta::default()
+        },
+        spec: rk_api_apps::apps_v1::DaemonSetSpec {
+            selector: Some(Box::new(LabelSelector {
+                match_labels: Some(labels.clone().into()),
+                ..LabelSelector::default()
+            })),
+            template: PodTemplateSpec {
+                metadata: ObjectMeta {
+                    labels: Some(labels.into()),
+                    ..ObjectMeta::default()
+                },
+                spec: PodSpec {
+                    containers: Some(vec![Container {
+                        name: "c".to_owned(),
+                        image: "nginx".to_owned(),
+                        ..Container::default()
+                    }]),
+                    ..PodSpec::default()
+                },
+            },
+            ..rk_api_apps::apps_v1::DaemonSetSpec::default()
+        },
+        ..DaemonSet::default()
+    };
+    rk_api_apps::defaults::apply_defaults_daemon_set(&mut legacy);
+    assert!(legacy.metadata.annotations.is_none());
+
+    let mut raw = Vec::new();
+    rk_wire::encode_protobuf(&legacy, &mut raw).unwrap();
+    block_on(a.store().txn(TxnRequest {
+        key: Bytes::from_static(b"/registry/daemonsets/ns/leg"),
+        expect: ExpectRev::Absent,
+        op: WriteOp::Put {
+            value: Bytes::from(raw),
+            ttl_secs: None,
+            rv_offset: None,
+        },
+        return_flags: TxnReturnFlags {
+            return_prev: false,
+            return_current: false,
+        },
+    }))
+    .unwrap();
+
+    let path = format!("{DSS}/leg");
+    // GET surfaces "0" (Convert_v1_DaemonSet_To_apps_DaemonSet reads missing
+    // as 0, Convert_apps_DaemonSet_To_v1_DaemonSet always writes it).
+    let (c, mut got) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(c, 200, "{got}");
+    assert_eq!(template_generation(&got), "0");
+
+    // PUT without template change keeps "0" (even if client sends "99"),
+    // matching upstream PrepareForUpdate (strategy.go:93, 106-113).
+    got["metadata"]["annotations"]["deprecated.daemonset.template.generation"] = json!("99");
+    let (c, out) = req(&a, Method::Put, &path, got);
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(template_generation(&out), "0");
+    assert_eq!(out["metadata"]["generation"], 1);
+
+    // `/status` PUT keeps "0".
+    let mut st_upd = out;
+    st_upd["metadata"]["annotations"]["deprecated.daemonset.template.generation"] = json!("77");
+    let (c, out) = req(&a, Method::Put, &format!("{path}/status"), st_upd);
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(template_generation(&out), "0");
+
+    // Non-template spec change bumps metadata.generation but keeps "0".
+    let mut spec_upd = out;
+    spec_upd["spec"]["minReadySeconds"] = json!(5);
+    let (c, out) = req(&a, Method::Put, &path, spec_upd);
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(template_generation(&out), "0");
+    assert_eq!(out["metadata"]["generation"], 2);
+
+    // Template change bumps 0 -> "1" and metadata.generation 2 -> 3.
+    let mut tpl_upd = out;
+    tpl_upd["spec"]["template"]["spec"]["containers"][0]["image"] = json!("nginx:2");
+    let (c, out) = req(&a, Method::Put, &path, tpl_upd);
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(template_generation(&out), "1");
+    assert_eq!(out["metadata"]["generation"], 3);
 }

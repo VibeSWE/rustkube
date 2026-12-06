@@ -266,6 +266,18 @@ impl ApiError {
         boxed(Status::internal_error(msg.as_ref()))
     }
 
+    /// `responsewriters.ErrorToAPIStatus`
+    /// (`apiserver/pkg/endpoints/handlers/responsewriters/status.go:72-80`):
+    /// HTTP 500 with `reason: ""` (`StatusReasonUnknown`) and raw error text
+    /// when an unwrapped error (such as SMP / SSA version conversion) escapes
+    /// a REST handler.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn unknown_internal(msg: impl Into<String>) -> Self {
+        boxed(Status::failure(500, "", msg))
+    }
+
     /// `errors.NewServiceUnavailable`.
     #[cold]
     #[inline(never)]

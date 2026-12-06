@@ -76,24 +76,58 @@ fn set_template_generation(ds: &mut DaemonSet, generation: i64) {
         );
 }
 
-/// `daemonSetStrategy.PrepareForCreate`: `TemplateGeneration = max(v, 1)`.
+/// `daemonSetStrategy.PrepareForCreate`
+/// (`pkg/registry/apps/daemonset/strategy.go:70-80`):
+/// `TemplateGeneration = max(v, 1)`.
 pub fn prepare_daemon_set_create(ds: &mut DaemonSet) {
     let generation = stored_template_generation(ds).max(1);
     set_template_generation(ds, generation);
 }
 
-/// `daemonSetStrategy.PrepareForUpdate`: the stored `TemplateGeneration`,
-/// bumped when `spec.template` changed.
+/// `daemonSetStrategy.PrepareForUpdate`
+/// (`pkg/registry/apps/daemonset/strategy.go:83-114`): starts from the stored
+/// `TemplateGeneration` (`0` for a legacy object stored without the
+/// annotation, per `Convert_v1_DaemonSet_To_apps_DaemonSet` in
+/// `pkg/apis/apps/v1/conversion.go:106-114`) and increments by `1` iff
+/// `!apiequality.Semantic.DeepEqual(old.Spec.Template, new.Spec.Template)`.
 pub fn prepare_daemon_set_update(new: &mut DaemonSet, old: &DaemonSet) {
     let mut generation = stored_template_generation(old);
-    if new.spec.template != old.spec.template {
+    if !rk_api_meta::semantic_eq(&old.spec.template, &new.spec.template) {
         generation = generation.saturating_add(1);
     }
     set_template_generation(new, generation);
 }
 
-/// `daemonSetStatusStrategy.PrepareForUpdate`: a `/status` write keeps the
-/// stored `TemplateGeneration`.
+/// `apiequality.Semantic.DeepEqual(old.Spec, new.Spec)` for DaemonSet
+/// `metadata.generation` bumps (`pkg/registry/apps/daemonset/strategy.go:106-113`).
+#[must_use]
+pub fn daemon_set_spec_semantic_eq(a: &DaemonSet, b: &DaemonSet) -> bool {
+    rk_api_meta::semantic_eq(&a.spec, &b.spec)
+}
+
+/// Normalizes a DaemonSet decoded from storage to match upstream's
+/// `Convert_v1_DaemonSet_To_apps_DaemonSet` ->
+/// `Convert_apps_DaemonSet_To_v1_DaemonSet` round-trip
+/// (`pkg/apis/apps/v1/conversion.go:83-91, 102-116`): a legacy object stored
+/// without `deprecated.daemonset.template.generation` has internal
+/// `TemplateGeneration = 0` and always surfaces `"0"` on the wire.
+pub fn normalize_stored_daemon_set(ds: &mut DaemonSet) {
+    let generation = stored_template_generation(ds);
+    let canonical = generation.to_string();
+    let matches = ds
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(DEPRECATED_TEMPLATE_GENERATION))
+        .is_some_and(|v| v == &canonical);
+    if !matches {
+        set_template_generation(ds, generation);
+    }
+}
+
+/// `daemonSetStatusStrategy.PrepareForUpdate`
+/// (`pkg/registry/apps/daemonset/strategy.go:183-187`): a `/status` write keeps
+/// the stored `TemplateGeneration` (`0` for a legacy object without it).
 pub fn prepare_daemon_set_status_update(new: &mut DaemonSet, old: &DaemonSet) {
     set_template_generation(new, stored_template_generation(old));
 }
@@ -174,5 +208,95 @@ mod tests {
         let mut status = ds(Some("77"));
         prepare_daemon_set_status_update(&mut status, &old);
         assert_eq!(tg(&status), Some("5"));
+    }
+
+    #[test]
+    fn update_uses_semantic_equality_for_template_changes() {
+        use std::collections::BTreeMap;
+
+        use rk_api_core::core_v1::{Container, PodSecurityContext, ResourceRequirements};
+        use rk_api_meta::Quantity;
+
+        let mut old = ds(Some("5"));
+        old.spec.template.spec.containers = Some(vec![Container {
+            name: "c".to_owned(),
+            image: "nginx".to_owned(),
+            resources: ResourceRequirements {
+                requests: Some([("cpu".to_owned(), Quantity::parse("1000m").unwrap())].into()),
+                limits: Some([("memory".to_owned(), Quantity::parse("1Gi").unwrap())].into()),
+                ..ResourceRequirements::default()
+            },
+            ..Container::default()
+        }]);
+
+        // Semantically identical: "1000m" == "1", "1Gi" == "1024Mi",
+        // nil annotations/nodeSelector == empty maps.
+        let mut equiv = old.clone();
+        equiv.spec.template.metadata.annotations = Some(BTreeMap::new());
+        equiv.spec.template.spec.node_selector = Some(BTreeMap::new());
+        let c = equiv
+            .spec
+            .template
+            .spec
+            .containers
+            .as_mut()
+            .unwrap()
+            .first_mut()
+            .unwrap();
+        c.resources.requests = Some([("cpu".to_owned(), Quantity::parse("1").unwrap())].into());
+        c.resources.limits =
+            Some([("memory".to_owned(), Quantity::parse("1024Mi").unwrap())].into());
+        assert_ne!(old.spec.template, equiv.spec.template);
+        assert!(daemon_set_spec_semantic_eq(&old, &equiv));
+        prepare_daemon_set_update(&mut equiv, &old);
+        assert_eq!(tg(&equiv), Some("5"));
+
+        // Distinct quantity bumps templateGeneration and spec equality fails.
+        let mut diff_qty = old.clone();
+        diff_qty
+            .spec
+            .template
+            .spec
+            .containers
+            .as_mut()
+            .unwrap()
+            .first_mut()
+            .unwrap()
+            .resources
+            .requests = Some([("cpu".to_owned(), Quantity::parse("500m").unwrap())].into());
+        assert!(!daemon_set_spec_semantic_eq(&old, &diff_qty));
+        prepare_daemon_set_update(&mut diff_qty, &old);
+        assert_eq!(tg(&diff_qty), Some("6"));
+
+        // Nil vs non-nil struct pointer differs (Go DeepEqual pointer semantics).
+        let mut ptr_diff = old.clone();
+        ptr_diff.spec.template.spec.security_context =
+            Some(Box::new(PodSecurityContext::default()));
+        assert!(!daemon_set_spec_semantic_eq(&old, &ptr_diff));
+        prepare_daemon_set_update(&mut ptr_diff, &old);
+        assert_eq!(tg(&ptr_diff), Some("6"));
+    }
+
+    #[test]
+    fn legacy_daemon_set_without_annotation_starts_at_zero() {
+        let mut legacy = ds(None);
+        // Stored without annotation: PrepareForUpdate keeps 0 when template is
+        // unchanged (unlike PrepareForCreate which floors at 1), bumps 0 -> 1
+        // on template change, and /status keeps 0.
+        let mut unchanged = ds(Some("99"));
+        prepare_daemon_set_update(&mut unchanged, &legacy);
+        assert_eq!(tg(&unchanged), Some("0"));
+
+        let mut changed = ds(None);
+        changed.spec.template.spec.hostname = "x".to_owned();
+        prepare_daemon_set_update(&mut changed, &legacy);
+        assert_eq!(tg(&changed), Some("1"));
+
+        let mut status = ds(Some("77"));
+        prepare_daemon_set_status_update(&mut status, &legacy);
+        assert_eq!(tg(&status), Some("0"));
+
+        normalize_stored_daemon_set(&mut legacy);
+        assert_eq!(tg(&legacy), Some("0"));
     }
 }
