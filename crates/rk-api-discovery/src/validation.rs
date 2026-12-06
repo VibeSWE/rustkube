@@ -4,9 +4,7 @@
 
 use std::net::IpAddr;
 
-use rk_api_core::validation::{
-    is_valid_ip_for_legacy_field, is_valid_ip_strict, validate_non_special_ip,
-};
+use rk_api_core::validation::validate_non_special_ip;
 
 use crate::discovery_v1::{Endpoint, EndpointHints, EndpointPort, EndpointSlice};
 
@@ -68,17 +66,21 @@ fn validate_address(address_type: &str, address: &str, ap: &FieldPath, i: usize)
     let (ip_errs, want_v6, msg) = match address_type {
         // `IsValidIPForLegacyField` (strict: no leading 0s / IPv4-mapped).
         "IPv4" => (
-            is_valid_ip_for_legacy_field(address),
+            is_valid_ip_for_legacy_field(&path, address, &[]),
             false,
             "must be an IPv4 address",
         ),
         // `IsValidIP` (strict and canonical).
-        "IPv6" => (is_valid_ip_strict(address), true, "must be an IPv6 address"),
+        "IPv6" => (
+            is_valid_ip_strict(&path, address),
+            true,
+            "must be an IPv6 address",
+        ),
         "FQDN" => return validate_fqdn(address, &path),
         _ => return ErrorList::new(),
     };
     if !ip_errs.is_empty() {
-        return invalid_each(&path, address, ip_errs);
+        return ip_errs;
     }
     let mut errs = ErrorList::new();
     if matches!(address.parse::<IpAddr>(), Ok(IpAddr::V6(_))) != want_v6 {

@@ -2610,11 +2610,7 @@ pub(crate) fn validate_create_with<K: ApiKind>(
 }
 
 #[cfg(test)]
-pub(crate) fn before_update<K: ApiKind>(
-    old: &K,
-    new: K,
-    mode: UpdateMode,
-) -> ApiResult<K> {
+pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> ApiResult<K> {
     before_update_with(
         old,
         new,
