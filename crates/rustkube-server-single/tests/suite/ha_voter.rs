@@ -412,6 +412,11 @@ fn ha_voters_elect_replicate_and_survive_leader_sigkill() {
     let (st, body) = http(c.client(follower), "GET", "/kv/kill/w-00039", b"").unwrap();
     assert_eq!(st, 200, "{body}");
     assert_eq!(json_of(&body)["value"], "v39");
+    // Non-UTF-8 PUT bodies are rejected with 400 and never appear in point or list reads.
+    let (st, body) = http(c.client(leader), "PUT", "/kv/kill/bad-utf8", &[0xff]).unwrap();
+    assert_eq!(st, 400, "invalid UTF-8 PUT must be rejected: {body}");
+    let (st, body) = http(c.client(leader), "GET", "/kv/kill/bad-utf8", b"").unwrap();
+    assert_eq!(st, 404, "rejected invalid UTF-8 key must not exist: {body}");
     c.wait_converged(&IDS, "kill", &acked);
 
     // SIGKILL the leader: the survivors elect a new one and keep committing.

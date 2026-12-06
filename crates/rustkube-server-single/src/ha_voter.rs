@@ -18,7 +18,7 @@
 //! | :--- | :--- |
 //! | `GET /healthz` | `200 ok` while the replica is open and not poisoned |
 //! | `GET /raft/status` | JSON `{id, role, term, leader, commit, applied, revision, voters, wal_stalls}` |
-//! | `PUT /kv/<key>` (body = value) | `200 {"revision"}` only once the write is quorum-durable and applied; `503 {"error","leader"}` on a follower; `504` when the outcome is unknown |
+//! | `PUT /kv/<key>` (body = UTF-8 value) | `200 {"revision"}` only once the write is quorum-durable and applied; `400` on invalid UTF-8; `503 {"error","leader"}` on a follower; `504` when the outcome is unknown |
 //! | `GET /kv/<key>[?consistency=serializable]` | linearizable (ReadIndex) by default; `404` when absent |
 //! | `GET /kv?prefix=<p>[&consistency=serializable]` | JSON `{revision, count, items}` of every key under `<p>` at one revision |
 //!
@@ -31,6 +31,8 @@
 
 use core::convert::Infallible;
 use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::net::{SocketAddr, TcpListener as StdTcpListener, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,6 +44,7 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use ring::rand::{SecureRandom as _, SystemRandom};
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
 use rk_raft_store::ha::tls::{TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name};
 use rk_raft_store::ha::{
@@ -58,7 +61,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::{DEFAULT_DATA_DIR, WalSync, WalTuning};
 use crate::error::{ServerError, err_config, err_io, err_pki, err_server, err_storage};
-use crate::pki::ensure_private_dir;
+use crate::pki::{acquire_init_lock, ensure_private_dir};
 
 /// Default SAN suffix of the peer certificates (`node-<id>.<suffix>`).
 pub const DEFAULT_RAFT_DNS_SUFFIX: &str = "raft.rustkube.local";
@@ -283,10 +286,96 @@ fn resolve_addr(raw: &str) -> Result<SocketAddr, ServerError> {
 
 // ---------------------------------------------------------------------------------- PKI
 
+fn path_exists_no_follow(path: &Path) -> Result<bool, ServerError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(err_io(format!("stat {}: {e}", path.display()))),
+    }
+}
+
+fn hex_suffix_8() -> Result<String, ServerError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut raw = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_err| err_pki("failed to sample random temp filename"))?;
+    let mut out = String::with_capacity(16);
+    for b in raw {
+        if let (Some(&hi), Some(&lo)) =
+            (HEX.get(usize::from(b >> 4)), HEX.get(usize::from(b & 0x0f)))
+        {
+            out.push(char::from(hi));
+            out.push(char::from(lo));
+        }
+    }
+    Ok(out)
+}
+
+/// Atomically writes `data` to `dir/file_name` with no-overwrite semantics:
+/// creates an `O_CREAT | O_EXCL` temp file with `mode`, writes and `fsync`s it,
+/// publishes it via `hard_link` (atomic `EEXIST` if `dest` already exists),
+/// unlinks the temp file, and `fsync`s `dir`.
+fn write_file_exclusive_atomic(
+    dir: &Path,
+    file_name: &str,
+    data: &[u8],
+    mode: u32,
+) -> Result<(), ServerError> {
+    let dest = dir.join(file_name);
+    let tmp = dir.join(format!(".{file_name}.{}.tmp", hex_suffix_8()?));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        drop(fs::remove_file(&tmp));
+        return Err(err_io(format!("write temp file {}: {e}", tmp.display())));
+    }
+
+    // POSIX `link(2)` is atomic and never replaces an existing `dest`.
+    let link_res = fs::hard_link(&tmp, &dest);
+    drop(fs::remove_file(&tmp));
+    match link_res {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(err_pki(format!(
+                "{} already exists; refusing to overwrite existing PKI file",
+                dest.display()
+            )));
+        }
+        Err(e) => {
+            return Err(err_io(format!("publish {}: {e}", dest.display())));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| err_io(format!("fsync directory {}: {e}", dir.display())))?;
+    }
+    Ok(())
+}
+
 /// Mints a fresh peer CA plus one `clientAuth + serverAuth` leaf per voter into `out`
 /// (`ca.der` `0644`, `node-<id>.cert.der` `0644`, `node-<id>.key.der` `0600`). The CA
 /// private key is never written: adding a voter later means re-running this command
-/// for the whole cluster. Refuses to overwrite an existing `ca.der`.
+/// for the whole cluster. Serialized under `<out>/.init.lock` and published with
+/// no-overwrite semantics so an existing CA or voter leaf is never silently replaced.
 ///
 /// # Errors
 /// [`crate::ErrorKind::Pki`] / [`crate::ErrorKind::Io`] on failure.
@@ -296,16 +385,33 @@ pub fn write_ha_pki(out: &Path, voters: &[NodeId], dns_suffix: &str) -> Result<(
             "ha-pki needs 1..={MAX_VOTERS} non-zero voter ids"
         )));
     }
+    let mut unique = voters.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.len() != voters.len() {
+        return Err(err_config("ha-pki voter ids must be unique"));
+    }
     if !is_dns_suffix(dns_suffix) {
         return Err(err_config(format!("invalid --dns-suffix {dns_suffix:?}")));
     }
-    ensure_private_dir(out)?;
+    let _lock = acquire_init_lock(out)?;
     let ca_path = out.join("ca.der");
-    if ca_path.exists() {
+    if path_exists_no_follow(&ca_path)? {
         return Err(err_pki(format!(
             "{} already exists; refusing to replace a cluster's peer CA",
             ca_path.display()
         )));
+    }
+    for &id in voters {
+        for name in [format!("node-{id}.cert.der"), format!("node-{id}.key.der")] {
+            let p = out.join(name);
+            if path_exists_no_follow(&p)? {
+                return Err(err_pki(format!(
+                    "{} already exists; refusing to overwrite peer identity",
+                    p.display()
+                )));
+            }
+        }
     }
     let cfg = CaBootstrapConfig {
         common_name: "rustkube-raft-ca".to_owned(),
@@ -313,6 +419,7 @@ pub fn write_ha_pki(out: &Path, voters: &[NodeId], dns_suffix: &str) -> Result<(
     };
     let ca = ClusterCa::generate(&cfg, &SystemClock)
         .map_err(|e| err_pki(format!("generate raft CA: {e}")))?;
+    let mut leaves = Vec::with_capacity(voters.len());
     for &id in voters {
         let mut spec = LeafCertSpec::server(
             format!("node-{id}"),
@@ -323,20 +430,19 @@ pub fn write_ha_pki(out: &Path, voters: &[NodeId], dns_suffix: &str) -> Result<(
         let leaf = ca
             .sign_leaf(&spec, &SystemClock)
             .map_err(|e| err_pki(format!("sign raft peer cert for node {id}: {e}")))?;
-        rk_authn::write_public_file_atomic(
-            &out.join(format!("node-{id}.cert.der")),
-            &leaf.cert_der,
-        )
-        .map_err(|e| err_io(format!("write node-{id}.cert.der: {e}")))?;
-        rk_authn::write_secret_file_atomic(
-            &out.join(format!("node-{id}.key.der")),
-            &leaf.key_pkcs8_der,
-        )
-        .map_err(|e| err_io(format!("write node-{id}.key.der: {e}")))?;
+        leaves.push((id, leaf));
     }
-    // The CA certificate last: its presence marks a complete directory.
-    rk_authn::write_public_file_atomic(&ca_path, ca.cert_der())
-        .map_err(|e| err_io(format!("write ca.der: {e}")))
+    for (id, leaf) in &leaves {
+        write_file_exclusive_atomic(out, &format!("node-{id}.cert.der"), &leaf.cert_der, 0o644)?;
+        write_file_exclusive_atomic(
+            out,
+            &format!("node-{id}.key.der"),
+            &leaf.key_pkcs8_der,
+            0o600,
+        )?;
+    }
+    // The CA certificate last (no-replace): its presence marks a complete directory.
+    write_file_exclusive_atomic(out, "ca.der", ca.cert_der(), 0o644)
 }
 
 /// Loads voter `id`'s DER identity from `dir` (the [`write_ha_pki`] layout). The key
@@ -742,6 +848,10 @@ async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Full<By
     }
 }
 
+fn validate_utf8_value(body: &[u8]) -> Result<&str, &'static str> {
+    core::str::from_utf8(body).map_err(|_err| "value must be valid UTF-8")
+}
+
 async fn put(shared: &Shared, key: &str, req: Request<Incoming>) -> Response<Full<Bytes>> {
     let body = match Limited::new(req.into_body(), MAX_VALUE_BYTES)
         .collect()
@@ -755,6 +865,9 @@ async fn put(shared: &Shared, key: &str, req: Request<Incoming>) -> Response<Ful
             );
         }
     };
+    if let Err(msg) = validate_utf8_value(&body) {
+        return bad_request(msg);
+    }
     let fut = shared.store.txn(TxnRequest::put(
         Bytes::copy_from_slice(key.as_bytes()),
         body,
@@ -777,24 +890,41 @@ async fn put(shared: &Shared, key: &str, req: Request<Incoming>) -> Response<Ful
     }
 }
 
-fn entry_json(e: &KvEntry) -> serde_json::Value {
-    json!({
-        "key": String::from_utf8_lossy(&e.key),
-        "value": String::from_utf8_lossy(&e.value),
+fn entry_json(e: &KvEntry) -> Result<serde_json::Value, &'static str> {
+    let key = core::str::from_utf8(&e.key).map_err(|_err| "stored key is not valid UTF-8")?;
+    let value = core::str::from_utf8(&e.value).map_err(|_err| "stored value is not valid UTF-8")?;
+    Ok(json!({
+        "key": key,
+        "value": value,
         "mod_rev": e.mod_rev.get(),
         "version": e.version,
-    })
+    }))
+}
+
+fn append_list_entries(
+    items: &mut serde_json::Map<String, serde_json::Value>,
+    entries: &[KvEntry],
+) -> Result<(), &'static str> {
+    for e in entries {
+        let key = core::str::from_utf8(&e.key).map_err(|_err| "stored key is not valid UTF-8")?;
+        let value =
+            core::str::from_utf8(&e.value).map_err(|_err| "stored value is not valid UTF-8")?;
+        items.insert(key.to_owned(), json!(value));
+    }
+    Ok(())
 }
 
 async fn get(shared: &Shared, key: &str, c: ReadConsistency) -> Response<Full<Bytes>> {
     match shared.store.get_with(key.as_bytes(), None, c).await {
-        Ok((Some(e), rev)) => {
-            let mut v = entry_json(&e);
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("revision".to_owned(), json!(rev.get()));
+        Ok((Some(e), rev)) => match entry_json(&e) {
+            Ok(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("revision".to_owned(), json!(rev.get()));
+                }
+                reply(StatusCode::OK, &v)
             }
-            reply(StatusCode::OK, &v)
-        }
+            Err(msg) => reply(StatusCode::INTERNAL_SERVER_ERROR, &json!({"error": msg})),
+        },
         Ok((None, rev)) => reply(
             StatusCode::NOT_FOUND,
             &json!({"error": "not found", "revision": rev.get()}),
@@ -820,11 +950,8 @@ async fn list(shared: &Shared, prefix: &str, c: ReadConsistency) -> Response<Ful
             Ok(p) => p,
             Err(e) => return store_err(shared, &e),
         };
-        for e in &page.entries {
-            items.insert(
-                String::from_utf8_lossy(&e.key).into_owned(),
-                json!(String::from_utf8_lossy(&e.value)),
-            );
+        if let Err(msg) = append_list_entries(&mut items, &page.entries) {
+            return reply(StatusCode::INTERNAL_SERVER_ERROR, &json!({"error": msg}));
         }
         if items.len() > MAX_LIST_ENTRIES {
             return reply(
@@ -997,6 +1124,146 @@ mod tests {
             );
         }
         assert!(write_ha_pki(&dir.path().join("x"), &[0], DEFAULT_RAFT_DNS_SUFFIX).is_err());
+        assert!(write_ha_pki(&dir.path().join("dup"), &[1, 1], DEFAULT_RAFT_DNS_SUFFIX).is_err());
+
+        // A pre-existing leaf without `ca.der` must never be overwritten.
+        let partial = dir.path().join("partial");
+        std::fs::create_dir_all(&partial).unwrap();
+        let sentinel = b"existing-leaf-cert";
+        std::fs::write(partial.join("node-1.cert.der"), sentinel).unwrap();
+        assert!(
+            write_ha_pki(&partial, &[1, 2, 3], DEFAULT_RAFT_DNS_SUFFIX).is_err(),
+            "pre-existing leaf must block ha-pki"
+        );
+        assert_eq!(
+            std::fs::read(partial.join("node-1.cert.der")).unwrap(),
+            sentinel,
+            "pre-existing leaf was overwritten"
+        );
+    }
+
+    #[test]
+    fn pki_concurrent_generation_only_one_succeeds_and_leaves_match_ca() {
+        use rk_authn::Clock as _;
+        use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+        use std::sync::Barrier;
+
+        const THREADS: usize = 8;
+        const VOTERS: [NodeId; 3] = [1, 2, 3];
+
+        for _round in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let out = Arc::new(dir.path().join("pki"));
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let mut handles = Vec::with_capacity(THREADS);
+            for _ in 0..THREADS {
+                let out = Arc::clone(&out);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    write_ha_pki(&out, &VOTERS, DEFAULT_RAFT_DNS_SUFFIX)
+                }));
+            }
+            let mut ok_count = 0usize;
+            let mut err_count = 0usize;
+            for h in handles {
+                match h.join().unwrap() {
+                    Ok(()) => ok_count += 1,
+                    Err(_) => err_count += 1,
+                }
+            }
+            assert_eq!(
+                ok_count, 1,
+                "exactly one concurrent ha-pki run must succeed"
+            );
+            assert_eq!(
+                err_count,
+                THREADS - 1,
+                "all other concurrent ha-pki runs must fail"
+            );
+
+            let now = SystemClock.now_unix_secs();
+            let now_time = UnixTime::since_unix_epoch(Duration::from_secs(now.unsigned_abs()));
+            for id in VOTERS {
+                let ident = load_ha_identity(&out, id).unwrap();
+                let ca_cert = CertificateDer::from(ident.ca_der.as_slice());
+                let anchor = webpki::anchor_from_trusted_cert(&ca_cert).unwrap();
+                let leaf_der = ident.cert_chain_der.first().unwrap().as_slice();
+                let leaf_cert = CertificateDer::from(leaf_der);
+                let ee = webpki::EndEntityCert::try_from(&leaf_cert).unwrap();
+                ee.verify_for_usage(
+                    rk_authn::x509::SUPPORTED_X509_ALGS,
+                    core::slice::from_ref(&anchor),
+                    &[],
+                    now_time,
+                    webpki::KeyUsage::server_auth(),
+                    None,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("node-{id} serverAuth chain failed: {e}"));
+                ee.verify_for_usage(
+                    rk_authn::x509::SUPPORTED_X509_ALGS,
+                    core::slice::from_ref(&anchor),
+                    &[],
+                    now_time,
+                    webpki::KeyUsage::client_auth(),
+                    None,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("node-{id} clientAuth chain failed: {e}"));
+                let name =
+                    ServerName::try_from(peer_dns_name(id, DEFAULT_RAFT_DNS_SUFFIX)).unwrap();
+                ee.verify_is_valid_for_subject_name(&name)
+                    .unwrap_or_else(|e| panic!("node-{id} SAN verification failed: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn kv_utf8_validation_rejects_invalid_bytes_on_put_point_and_list() {
+        use rk_store_api::Revision;
+
+        assert_eq!(validate_utf8_value(b""), Ok(""));
+        assert_eq!(validate_utf8_value("hello".as_bytes()), Ok("hello"));
+        assert!(
+            validate_utf8_value(&[0xff]).is_err(),
+            "invalid UTF-8 PUT body must be rejected"
+        );
+        assert!(
+            validate_utf8_value(b"prefix\xffsuffix").is_err(),
+            "embedded invalid UTF-8 PUT body must be rejected"
+        );
+
+        let good = KvEntry {
+            key: Bytes::from_static(b"k/good"),
+            value: Bytes::from_static(b"val"),
+            create_rev: Revision(1),
+            mod_rev: Revision(2),
+            version: 1,
+        };
+        let point = entry_json(&good).unwrap();
+        assert_eq!(point.get("key"), Some(&json!("k/good")));
+        assert_eq!(point.get("value"), Some(&json!("val")));
+        let mut items = serde_json::Map::new();
+        append_list_entries(&mut items, core::slice::from_ref(&good)).unwrap();
+        assert_eq!(items.get("k/good"), Some(&json!("val")));
+
+        let bad_val = KvEntry {
+            key: Bytes::from_static(b"k/bad"),
+            value: Bytes::from_static(&[0xff]),
+            create_rev: Revision(1),
+            mod_rev: Revision(3),
+            version: 1,
+        };
+        assert!(
+            entry_json(&bad_val).is_err(),
+            "point read must never lossily replace invalid UTF-8"
+        );
+        let mut bad_items = serde_json::Map::new();
+        assert!(
+            append_list_entries(&mut bad_items, core::slice::from_ref(&bad_val)).is_err(),
+            "list read must never lossily replace invalid UTF-8"
+        );
     }
 
     #[test]

@@ -72,6 +72,18 @@ class GateError(Exception):
     """A gate assertion failed (never `assert`: the gate must hold under -O/-OO)."""
 
 
+class SignalInterrupt(BaseException):
+    """Raised by SIGTERM/SIGINT handlers so `finally:` teardown always runs."""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = f"signal {signum}"
+        super().__init__(f"interrupted by {name}")
+
+
 def check(cond: bool, msg: str) -> None:
     if not cond:
         raise GateError(msg)
@@ -224,11 +236,41 @@ class Voter:
     log_path: pathlib.Path
     stall_file: pathlib.Path
     proc: Optional[subprocess.Popen[bytes]] = None
+    pgid: Optional[int] = None
     stopped: bool = False
 
     @property
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+
+def _voter_pgrp(v: Voter) -> Optional[int]:
+    """Returns the voter's own process group id if it is separate from ours."""
+    my_pgrp = os.getpgrp()
+    if v.pgid is not None and v.pgid != my_pgrp:
+        return v.pgid
+    if v.proc is not None:
+        try:
+            pgid = os.getpgid(v.proc.pid)
+        except OSError:
+            return None
+        if pgid == v.proc.pid and pgid != my_pgrp:
+            return pgid
+    return None
+
+
+def _signal_voter(v: Voter, sig: signal.Signals) -> None:
+    pgid = _voter_pgrp(v)
+    if pgid is not None:
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            pass
+    if v.proc is not None:
+        try:
+            os.kill(v.proc.pid, sig)
+        except OSError:
+            pass
 
 
 class Cluster:
@@ -290,6 +332,7 @@ class Cluster:
         try:
             v.proc = subprocess.Popen(self.argv(i), stdout=log, stderr=subprocess.STDOUT,
                                       stdin=subprocess.DEVNULL, start_new_session=True)
+            v.pgid = v.proc.pid
         finally:
             log.close()
         v.stopped = False
@@ -317,9 +360,18 @@ class Cluster:
         v = self.voters[i]
         check(v.proc is not None, f"voter {i} not running")
         if v.proc is not None:
-            os.kill(v.proc.pid, signal.SIGKILL)
+            pgid = _voter_pgrp(v)
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                os.kill(v.proc.pid, signal.SIGKILL)
             v.proc.wait(timeout=10)
         v.proc = None
+        v.pgid = None
+        v.stopped = False
 
     def sigstop(self, i: int) -> None:
         v = self.voters[i]
@@ -339,19 +391,34 @@ class Cluster:
                 link.set_blocked(on)
 
     def teardown(self) -> None:
-        for v in self.voters.values():
-            if v.proc is None:
-                continue
-            try:
-                os.kill(v.proc.pid, signal.SIGCONT)
-            except OSError:
-                pass
-            try:
-                v.proc.kill()
-                v.proc.wait(timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+        active = [v for v in self.voters.values() if v.proc is not None or v.pgid is not None]
+        for v in active:
+            _signal_voter(v, signal.SIGCONT)
+            _signal_voter(v, signal.SIGTERM)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if all(v.proc is None or v.proc.poll() is not None for v in active):
+                break
+            time.sleep(0.02)
+        for v in active:
+            if v.proc is not None and v.proc.poll() is None:
+                _signal_voter(v, signal.SIGCONT)
+                _signal_voter(v, signal.SIGKILL)
+            if v.proc is not None:
+                try:
+                    v.proc.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            pgid = _voter_pgrp(v)
+            if pgid is not None:
+                for sig in (signal.SIGCONT, signal.SIGKILL):
+                    try:
+                        os.killpg(pgid, sig)
+                    except OSError:
+                        pass
             v.proc = None
+            v.pgid = None
+            v.stopped = False
         for link in self.links.values():
             link.close()
         self.links.clear()
@@ -506,6 +573,8 @@ class Workload:
         attempts = 0
         while not self._stop.is_set() or attempts == 0:
             for node in self._targets():
+                if self._stop.is_set() and attempts > 0:
+                    return None
                 attempts += 1
                 t_attempt = time.monotonic()
                 r = self.call(self.ports[node], "PUT", f"/kv/{key}", value.encode(),
@@ -535,18 +604,39 @@ class Workload:
         return None
 
     def probe(self, rec: WriteRecord) -> None:
-        """Linearizable read of an acknowledged key on another voter: a `200` must
-        never show an older value (errors during elections are fine)."""
+        """Linearizable read of an acknowledged key on another voter: a `404` or
+        malformed `200` is an immediate stale-read failure, and a valid `200` must
+        never show an older value (transport/503/504 errors during faults are transient)."""
         others = [n for n in self.ports if n != rec.node]
         if not others:
             return
         node = random.choice(others)
         r = self.call(self.ports[node], "GET", f"/kv/{rec.key}", timeout=3.0)
-        if r is None or r[0] != 200 or not isinstance(r[1], dict):
+        if r is None:
             return
-        self.probes_ok += 1
-        if int(r[1].get("mod_rev", 0)) < rec.revision or r[1].get("value") != rec.value:
-            self.stale_reads.append(f"{rec.key}@{rec.revision} read on {node}: {r[1]}")
+        status, body = r
+        if status == 404:
+            with self._lock:
+                self.stale_reads.append(
+                    f"{rec.key}@{rec.revision} read on {node}: HTTP 404 {body!r}")
+            return
+        if status != 200:
+            return
+        if (not isinstance(body, dict)
+                or "value" not in body
+                or "mod_rev" not in body
+                or not isinstance(body["mod_rev"], int)
+                or isinstance(body["mod_rev"], bool)):
+            with self._lock:
+                self.stale_reads.append(
+                    f"{rec.key}@{rec.revision} read on {node}: malformed 200 {body!r}")
+            return
+        if body["mod_rev"] < rec.revision or body["value"] != rec.value:
+            with self._lock:
+                self.stale_reads.append(f"{rec.key}@{rec.revision} read on {node}: {body}")
+            return
+        with self._lock:
+            self.probes_ok += 1
 
     def _run(self) -> None:
         seq = 0
@@ -564,12 +654,14 @@ class Workload:
     def _probe_loop(self) -> None:
         """Off the writer thread (a stalled voter must never slow the writer down):
         reads back the newest acknowledged write on another voter."""
-        last = -1
+        last = 0
         while not self._stop.is_set():
             recs = self.snapshot()
-            if len(recs) >= last + self.probe_every and recs:
+            if recs and (self.probes_ok == 0 or len(recs) >= last + self.probe_every):
                 last = len(recs)
                 self.probe(recs[-1])
+                if self.probes_ok == 0:
+                    time.sleep(0.02)
             else:
                 time.sleep(0.01)
 
@@ -578,6 +670,37 @@ def latencies_between(recs: list[WriteRecord], t0: float, t1: float) -> list[flo
     """Latencies of the writes that STARTED or were in flight within `[t0, t1]`."""
     return [r.latency_ms for r in recs
             if r.started <= t1 and r.started + r.latency_ms / 1000.0 >= t0]
+
+
+def acked_during(
+    recs: list[WriteRecord],
+    t0: float,
+    t1: float,
+    *,
+    exclude_node: Optional[int] = None,
+) -> list[WriteRecord]:
+    """Writes acknowledged strictly inside `(t0, t1)` (optionally excluding a stalled voter)."""
+    out: list[WriteRecord] = []
+    for r in recs:
+        finished = r.started + r.latency_ms / 1000.0
+        if t0 < finished < t1 and (exclude_node is None or r.node != exclude_node):
+            out.append(r)
+    return out
+
+
+def verify_workload(name: str, wl: Workload) -> None:
+    check(not wl.errors, f"{name}: workload errors: {wl.errors[:5]}")
+    check(not wl.stale_reads, f"{name}: stale linearizable reads: {wl.stale_reads[:5]}")
+    if wl.probe_every and len(wl.ports) > 1:
+        check(wl.probes_ok > 0,
+              f"{name}: zero successful follower linearizable probes")
+
+
+def verify_stall_progress(name: str, metrics: dict[str, Any]) -> None:
+    check(metrics["writes_in_stall_window"] > 0,
+          f"{name}: quorum wrote nothing during the stall")
+    check(metrics["writes_acked_during_stall"] > 0,
+          f"{name}: no write acknowledged strictly before the stall ended")
 
 
 class LeaderObserver:
@@ -643,14 +766,16 @@ def run_with_workload(ctx: Ctx, name: str, fault: Callable[[Workload], dict[str,
     wl.start()
     try:
         time.sleep(ctx.args.warmup_seconds)
-        check(len(wl.snapshot()) > 0, f"{name}: no write acknowledged during warm-up")
+        recs = wl.snapshot()
+        check(len(recs) > 0, f"{name}: no write acknowledged during warm-up")
+        if wl.probe_every and wl.probes_ok == 0:
+            wl.probe(recs[-1])
         metrics = fault(wl)
         ctx.partial.update(metrics)
         time.sleep(ctx.args.settle_seconds)
     finally:
         wl.stop()
-    check(not wl.errors, f"{name}: workload errors: {wl.errors[:5]}")
-    check(not wl.stale_reads, f"{name}: stale linearizable reads: {wl.stale_reads[:5]}")
+    verify_workload(name, wl)
     acked = wl.acked_map()
     metrics["acked_writes"] = len(acked)
     metrics["failed_attempts"] = wl.attempts_failed
@@ -704,18 +829,27 @@ def scenario_leader_kill(ctx: Ctx) -> dict[str, Any]:
     return m
 
 
-def _stall_metrics(wl: Workload, t0: float, t1: float, budget_ms: float) -> dict[str, Any]:
+def _stall_metrics(
+    wl: Workload,
+    t0: float,
+    t1: float,
+    budget_ms: float,
+    *,
+    exclude_node: Optional[int] = None,
+) -> dict[str, Any]:
     # Let a write that was in flight at the end of the window finish first.
     deadline = time.monotonic() + wl.write_deadline
     while time.monotonic() < deadline and not any(r.started > t1 for r in wl.snapshot()):
         time.sleep(0.02)
     recs = wl.snapshot()
     lat = latencies_between(recs, t0, t1)
+    acked_in = acked_during(recs, t0, t1, exclude_node=exclude_node)
     p95 = percentile(lat, 95.0)
     base = [r.latency_ms for r in recs if r.started + r.latency_ms / 1000.0 < t0]
     near = [(round(r.started - t0, 3), round(r.latency_ms, 1), r.node, r.attempts)
             for r in recs if t0 - 1.0 <= r.started <= t1 + 1.0][:40]
-    return {"writes_in_stall_window": len(lat), "p95_ms": round(p95, 2),
+    return {"writes_in_stall_window": len(lat), "writes_acked_during_stall": len(acked_in),
+            "p95_ms": round(p95, 2),
             "baseline_p50_ms": round(percentile(base, 50.0), 2),
             "baseline_p95_ms": round(percentile(base, 95.0), 2), "baseline_writes": len(base),
             "timeline_near_window": near,
@@ -743,22 +877,33 @@ def _stall(ctx: Ctx, name: str, target: str, how: str) -> tuple[Workload, dict[s
             stall.write_text("stall\n")
         held = None
         elected = None
+        t1: Optional[float] = None
         try:
             if how == "sigstop" and target == "leader":
                 others = [i for i in VOTER_IDS if i != victim]
                 c.wait_leader(others, timeout=ctx.args.failover_sla_seconds * 3, exclude=victim)
                 elected = round(time.monotonic() - t0, 3)
+                # Require at least one write acknowledged by the surviving majority
+                # strictly BEFORE resuming the SIGSTOPped leader.
+                ack_deadline = t0 + ctx.args.failover_sla_seconds * 3
+                while time.monotonic() < ack_deadline:
+                    if acked_during(wl.snapshot(), t0, time.monotonic(), exclude_node=victim):
+                        break
+                    time.sleep(0.02)
             time.sleep(max(0.0, ctx.args.stall_seconds - (time.monotonic() - t0)))
             if how == "wal":
                 st = c.status(victim)
                 held = None if st is None else st.get("wal_stalls")
+            t1 = time.monotonic()
         finally:
+            if t1 is None:
+                t1 = time.monotonic()
             if how == "sigstop":
                 c.sigcont(victim)
             else:
                 stall.unlink(missing_ok=True)
-        t1 = time.monotonic()
-        m = _stall_metrics(wl, t0, t1, ctx.args.stall_p95_ms)
+        excl = victim if (how == "sigstop" and target == "leader") else None
+        m = _stall_metrics(wl, t0, t1, ctx.args.stall_p95_ms, exclude_node=excl)
         others = [i for i in VOTER_IDS if i != victim]
         m.update({"stalled_voter": victim, "stalled_role": target, "leader_before": leader,
                   "leader_after": c.agreed_leader(others) or c.agreed_leader(list(VOTER_IDS)),
@@ -767,7 +912,7 @@ def _stall(ctx: Ctx, name: str, target: str, how: str) -> tuple[Workload, dict[s
         return m
 
     wl, m = run_with_workload(ctx, name, fault)
-    check(m["writes_in_stall_window"] > 0, f"{name}: quorum wrote nothing during the stall")
+    verify_stall_progress(name, m)
     moved = m["leader_after"] != m["leader_before"]
     m["leadership_moved"] = moved
     if how == "wal" and target == "leader" and moved and not ctx.args.strict_leader_disk_stall:
@@ -941,20 +1086,34 @@ def verify_global(ctx: Ctx, observer: LeaderObserver) -> dict[str, Any]:
 def run_gate(args: argparse.Namespace) -> dict[str, Any]:
     binary = pathlib.Path(args.bin_dir) / BIN_NAME
     check(binary.is_file() and os.access(binary, os.X_OK), f"{binary} is not an executable")
-    work = args.work_dir or pathlib.Path(tempfile.mkdtemp(prefix="rk-ha-chaos-"))
-    work.mkdir(parents=True, exist_ok=True)
+    work: Optional[pathlib.Path] = None
+    cluster: Optional[Cluster] = None
+    observer: Optional[LeaderObserver] = None
+    ctx: Optional[Ctx] = None
     report: dict[str, Any] = {
         "gate": GATE, "binary": str(binary), "binary_sha256": sha256_file(binary),
-        "work_dir": str(work), "voters": list(VOTER_IDS), "scenarios": [],
+        "work_dir": "", "voters": list(VOTER_IDS), "scenarios": [],
         "settings": {k: v for k, v in vars(args).items() if isinstance(v, (int, float, str, list))},
         "started_unix": time.time(), "passed": False,
     }
-    cluster = Cluster(binary, work, tick_ms=args.raft_tick_ms,
-                      write_timeout_ms=args.write_timeout_ms)
-    observer = LeaderObserver(cluster)
-    ctx = Ctx(cluster, args)
     started = time.monotonic()
+    prev_sig: dict[int, Any] = {}
+    is_main = threading.current_thread() is threading.main_thread()
+    if is_main:
+        def _on_signal(signum: int, _frame: Any) -> None:
+            raise SignalInterrupt(signum)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            prev_sig[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
     try:
+        work = args.work_dir or pathlib.Path(tempfile.mkdtemp(prefix="rk-ha-chaos-"))
+        work.mkdir(parents=True, exist_ok=True)
+        report["work_dir"] = str(work)
+        cluster = Cluster(binary, work, tick_ms=args.raft_tick_ms,
+                          write_timeout_ms=args.write_timeout_ms)
+        observer = LeaderObserver(cluster)
+        ctx = Ctx(cluster, args)
         cluster.bootstrap()
         leader = cluster.wait_leader(list(VOTER_IDS))
         report["initial_leader"] = leader
@@ -977,16 +1136,49 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         report["passed"] = True
     except GateError as e:
         report["error"] = str(e)
-        for i in VOTER_IDS:
-            report.setdefault("voter_log_tails", {})[str(i)] = cluster.tail_log(i)
+        if cluster is not None:
+            for i in VOTER_IDS:
+                report.setdefault("voter_log_tails", {})[str(i)] = cluster.tail_log(i)
+    except SignalInterrupt as e:
+        report["error"] = str(e)
+        report["signal"] = e.signum
     finally:
-        observer.stop()
-        report["findings"] = ctx.findings
-        cluster.teardown()
-        report["duration_seconds"] = round(time.monotonic() - started, 3)
-        if not args.keep_work_dir and args.work_dir is None:
-            shutil.rmtree(work, ignore_errors=True)
-            report["work_dir_removed"] = True
+        if is_main:
+            for sig in prev_sig:
+                signal.signal(sig, signal.SIG_IGN)
+        try:
+            if observer is not None:
+                observer._stop.set()
+            report["findings"] = ctx.findings if ctx is not None else []
+            if cluster is not None:
+                cluster.teardown()
+            if observer is not None:
+                observer.stop()
+            report["duration_seconds"] = round(time.monotonic() - started, 3)
+            if work is not None and not args.keep_work_dir and args.work_dir is None:
+                try:
+                    shutil.rmtree(work)
+                except OSError as rm_err:
+                    report["work_dir_removed"] = False
+                    report["passed"] = False
+                    msg = f"failed to remove temporary work dir {work}: {rm_err}"
+                    report["error"] = (
+                        f"{report['error']}; {msg}" if report.get("error") else msg
+                    )
+                else:
+                    if work.exists():
+                        report["work_dir_removed"] = False
+                        report["passed"] = False
+                        msg = f"temporary work dir {work} still exists after removal"
+                        report["error"] = (
+                            f"{report['error']}; {msg}" if report.get("error") else msg
+                        )
+                    else:
+                        report["work_dir_removed"] = True
+        finally:
+            if is_main:
+                for sig, handler in prev_sig.items():
+                    signal.signal(sig, handler)
     return report
 
 
@@ -1000,7 +1192,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(text, flush=True)
     status = "PASS" if report["passed"] else f"FAIL: {report.get('error')}"
     print(f"[{GATE}] {status}", flush=True)
-    return 0 if report["passed"] else 1
+    if report["passed"]:
+        return 0
+    if "signal" in report:
+        return 128 + int(report["signal"])
+    return 1
 
 
 def load_tests(loader: Any, standard_tests: Any, pattern: Any) -> Any:

@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import pathlib
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -13,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -302,6 +306,102 @@ class TestWorkload(unittest.TestCase):
         self.assertEqual(wl2.uncertain, {"p/w-000005": "v5"})
         self.assertEqual(len(wl2.errors), 1)
 
+    def test_probe_flags_404_and_malformed_200_as_stale_reads(self) -> None:
+        rec = mod.WriteRecord("p/w-000000", "v0", 7, 1, 0.0, 5.0, 1)
+
+        def return_404(port: int, method: str, path: str, body: bytes = b"", timeout: float = 1.0):
+            return 404, {"error": "not found"}
+
+        wl_404 = mod.Workload({1: 1, 2: 2}, "p", call=return_404)
+        wl_404.probe(rec)
+        self.assertEqual(wl_404.probes_ok, 0)
+        self.assertEqual(len(wl_404.stale_reads), 1)
+        self.assertIn("404", wl_404.stale_reads[0])
+        with self.assertRaises(mod.GateError):
+            mod.verify_workload("unit-404", wl_404)
+
+        for bad_body in (
+            None,
+            "not-a-dict",
+            {},
+            {"value": "v0"},
+            {"mod_rev": 7},
+            {"value": "v0", "mod_rev": "7"},
+            {"value": "v0", "mod_rev": True},
+        ):
+            def return_bad(port: int, method: str, path: str, body: bytes = b"",
+                           timeout: float = 1.0, payload: object = bad_body):
+                return 200, payload
+
+            wl_bad = mod.Workload({1: 1, 2: 2}, "p", call=return_bad)
+            wl_bad.probe(rec)
+            self.assertEqual(wl_bad.probes_ok, 0, f"bad body {bad_body!r} counted as ok")
+            self.assertEqual(len(wl_bad.stale_reads), 1, f"bad body {bad_body!r} ignored")
+            with self.assertRaises(mod.GateError):
+                mod.verify_workload("unit-bad", wl_bad)
+
+    def test_zero_follower_probes_and_404_fail_run_with_workload(self) -> None:
+        rec = mod.WriteRecord("p/w-000000", "v0", 7, 1, 0.0, 5.0, 1)
+
+        def return_503(port: int, method: str, path: str, body: bytes = b"", timeout: float = 1.0):
+            return 503, {"error": "unavailable"}
+
+        wl_zero = mod.Workload({1: 1, 2: 2}, "p", call=return_503)
+        wl_zero.probe(rec)
+        self.assertEqual(wl_zero.stale_reads, [])
+        self.assertEqual(wl_zero.probes_ok, 0)
+        with self.assertRaises(mod.GateError):
+            mod.verify_workload("unit-zero", wl_zero)
+
+        # End-to-end through `run_with_workload`: both 404 and all-503 follower reads fail.
+        for status, payload in ((404, {"error": "not found"}), (503, {"error": "unavailable"})):
+            fc = FakeCluster(leader=1)
+            fc.get = lambda _key, st=status, body=payload: (st, body)  # type: ignore[method-assign]
+            try:
+                with tempfile.TemporaryDirectory() as d:
+                    cluster = mod.Cluster(pathlib.Path("/bin/true"), pathlib.Path(d))
+                    for i, v in fc.voters.items():
+                        cluster.voters[i].client_port = v.port
+                    args = mod.parse_args([
+                        "--bin-dir", d, "--warmup-seconds", "0.15", "--settle-seconds", "0.05",
+                    ])
+                    ctx = mod.Ctx(cluster, args)
+                    with self.assertRaises(mod.GateError):
+                        mod.run_with_workload(ctx, f"unit-{status}", lambda _wl: {})
+            finally:
+                fc.close()
+
+    def test_leader_sigstop_write_only_finishing_after_sigcont_fails_progress(self) -> None:
+        t0, t1 = 10.0, 12.0
+        pre = mod.WriteRecord("k0", "v0", 1, 1, 9.0, 50.0, 1)            # finished 9.05 < t0
+        spans = mod.WriteRecord("k1", "v1", 2, 2, 9.95, 2500.0, 2)       # finished 12.45 > t1
+        started_in = mod.WriteRecord("k2", "v2", 3, 2, 10.5, 2000.0, 2)  # finished 12.50 > t1
+        post = mod.WriteRecord("k3", "v3", 4, 2, 12.6, 10.0, 1)          # started > t1
+
+        # Overlapping writes remain included for latency measurement...
+        recs = [pre, spans, started_in, post]
+        self.assertEqual(mod.latencies_between(recs, t0, t1), [2500.0, 2000.0])
+        # ...but none were acknowledged strictly before SIGCONT (`t1`).
+        self.assertEqual(mod.acked_during(recs, t0, t1, exclude_node=1), [])
+
+        wl = mod.Workload({1: 1, 2: 2, 3: 3}, "p", acked=list(recs))
+        metrics = mod._stall_metrics(wl, t0, t1, 250.0, exclude_node=1)
+        self.assertEqual(metrics["writes_in_stall_window"], 2)
+        self.assertEqual(metrics["writes_acked_during_stall"], 0)
+        with self.assertRaises(mod.GateError):
+            mod.verify_stall_progress("leader-stall", metrics)
+
+        # A write attributed to the SIGSTOPped leader itself does not count as majority progress.
+        old_leader_rec = mod.WriteRecord("k_old", "v", 5, 1, 10.2, 50.0, 1)
+        self.assertEqual(mod.acked_during([pre, old_leader_rec, post], t0, t1, exclude_node=1), [])
+
+        # A write acknowledged by a surviving majority voter strictly before SIGCONT passes.
+        in_window = mod.WriteRecord("k_ok", "v", 6, 2, 10.4, 100.0, 1)  # finished 10.5 < t1
+        wl_ok = mod.Workload({1: 1, 2: 2, 3: 3}, "p", acked=[pre, spans, in_window, post])
+        metrics_ok = mod._stall_metrics(wl_ok, t0, t1, 250.0, exclude_node=1)
+        self.assertEqual(metrics_ok["writes_acked_during_stall"], 1)
+        mod.verify_stall_progress("leader-stall", metrics_ok)
+
 
 class TestTeardown(unittest.TestCase):
     def test_teardown_resumes_and_kills_stopped_processes(self) -> None:
@@ -327,6 +427,195 @@ class TestTeardown(unittest.TestCase):
             args = mod.parse_args(["--bin-dir", d])
             with self.assertRaises(mod.GateError):
                 mod.run_gate(args)
+
+    def test_work_dir_removal_failure_fails_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            bin_dir = pathlib.Path(d)
+            fake_bin = bin_dir / mod.BIN_NAME
+            fake_bin.write_text("#!/bin/sh\nexit 1\n")
+            fake_bin.chmod(0o755)
+            args = mod.parse_args(["--bin-dir", str(bin_dir), "--scenarios", "process-stall"])
+            created: list[pathlib.Path] = []
+            real_rmtree = shutil.rmtree
+
+            def fail_rmtree(path: object, *a: object, **kw: object) -> None:
+                created.append(pathlib.Path(str(path)))
+                raise PermissionError("simulated rmtree failure")
+
+            try:
+                with mock.patch.object(mod.shutil, "rmtree", side_effect=fail_rmtree):
+                    report = mod.run_gate(args)
+                self.assertFalse(report["passed"])
+                self.assertFalse(report["work_dir_removed"])
+                self.assertIn("failed to remove temporary work dir", str(report.get("error", "")))
+            finally:
+                for p in created:
+                    if p.exists():
+                        real_rmtree(p)
+
+    def test_sigterm_reaps_running_and_sigstopped_children_and_removes_work_dir(self) -> None:
+        fake_binary_src = f"""#!{sys.executable}
+import http.server
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import threading
+
+if len(sys.argv) > 1 and sys.argv[1] == "ha-pki":
+    out = pathlib.Path(sys.argv[sys.argv.index("--out") + 1])
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "ca.der").write_bytes(b"ca")
+    sys.exit(0)
+
+node_id = int(sys.argv[sys.argv.index("--node-id") + 1])
+addr = sys.argv[sys.argv.index("--client-bind-addr") + 1]
+port = int(addr.rsplit(":", 1)[1])
+data_dir = pathlib.Path(sys.argv[sys.argv.index("--data-dir") + 1])
+pid_dir = pathlib.Path(os.environ["RK_TEST_PID_DIR"])
+(pid_dir / f"voter-{{node_id}}.pid").write_text(str(os.getpid()))
+(pid_dir / "work_dir.txt").write_text(str(data_dir.parent))
+grandchild = subprocess.Popen(["sleep", "60"])
+(pid_dir / f"grandchild-{{node_id}}.pid").write_text(str(grandchild.pid))
+
+rev = 0
+kv = {{}}
+lock = threading.Lock()
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _send(self, st, body):
+        raw = json.dumps(body).encode()
+        self.send_response(st)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if self.path == "/healthz":
+            self._send(200, {{"ok": True}})
+        elif self.path == "/raft/status":
+            self._send(200, {{"id": node_id, "role": "leader" if node_id == 1 else "follower",
+                             "leader": 1, "term": 1, "revision": rev}})
+        elif self.path.startswith("/kv/"):
+            k = self.path[len("/kv/"):]
+            with lock:
+                v, r = kv.get(k, ("v0", 1))
+            self._send(200, {{"value": v, "mod_rev": r}})
+        else:
+            self._send(200, {{"revision": rev, "count": 0, "items": {{}}}})
+
+    def do_PUT(self):
+        global rev
+        n = int(self.headers.get("Content-Length", "0"))
+        val = self.rfile.read(n).decode()
+        if node_id != 1:
+            self._send(503, {{"error": "not leader", "leader": 1}})
+            return
+        with lock:
+            rev += 1
+            kv[self.path[len("/kv/"):]] = (val, rev)
+            r = rev
+        self._send(200, {{"revision": r, "node": node_id}})
+
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+"""
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            bin_dir = root / "bin"
+            pid_dir = root / "pids"
+            bin_dir.mkdir()
+            pid_dir.mkdir()
+            fake_bin = bin_dir / mod.BIN_NAME
+            fake_bin.write_text(fake_binary_src)
+            fake_bin.chmod(0o755)
+
+            env = os.environ.copy()
+            env["RK_TEST_PID_DIR"] = str(pid_dir)
+            harness = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "test_ha_chaos.py"),
+                    "--bin-dir", str(bin_dir),
+                    "--scenarios", "process-stall",
+                    "--warmup-seconds", "0.2",
+                    "--stall-seconds", "15.0",
+                    "--settle-seconds", "0.2",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            child_pids: list[int] = []
+            try:
+                # Wait for all 3 fake voters + grandchildren to register and one voter to be SIGSTOPped.
+                deadline = time.monotonic() + 15.0
+                stopped_seen = False
+                while time.monotonic() < deadline:
+                    self.assertIsNone(harness.poll(), "harness exited prematurely before SIGTERM")
+                    v_files = [pid_dir / f"voter-{i}.pid" for i in mod.VOTER_IDS]
+                    g_files = [pid_dir / f"grandchild-{i}.pid" for i in mod.VOTER_IDS]
+                    if all(p.exists() for p in v_files + g_files):
+                        v_pids = [int(p.read_text().strip()) for p in v_files]
+                        g_pids = [int(p.read_text().strip()) for p in g_files]
+                        child_pids = v_pids + g_pids
+                        for pid in v_pids:
+                            proc_status = pathlib.Path(f"/proc/{pid}/status")
+                            if proc_status.exists():
+                                txt = proc_status.read_text(errors="replace")
+                                if "\nState:\tT" in txt or txt.startswith("State:\tT"):
+                                    stopped_seen = True
+                                    break
+                        if stopped_seen:
+                            break
+                        if not pathlib.Path("/proc").is_dir():
+                            os.kill(v_pids[1], signal.SIGSTOP)
+                            stopped_seen = True
+                            break
+                    time.sleep(0.05)
+                self.assertTrue(stopped_seen, "expected one voter to be SIGSTOPped before SIGTERM")
+                work_dir = pathlib.Path((pid_dir / "work_dir.txt").read_text().strip())
+                self.assertTrue(work_dir.exists(), f"expected work dir {work_dir} to exist")
+
+                # Send SIGTERM to the harness while voters are running + one is SIGSTOPped.
+                harness.send_signal(signal.SIGTERM)
+                harness.wait(timeout=15.0)
+                self.assertNotEqual(harness.returncode, 0)
+
+                # Every voter and grandchild in their process groups must be dead & reaped.
+                reap_deadline = time.monotonic() + 5.0
+                alive = list(child_pids)
+                while alive and time.monotonic() < reap_deadline:
+                    still = []
+                    for pid in alive:
+                        try:
+                            os.kill(pid, 0)
+                            still.append(pid)
+                        except ProcessLookupError:
+                            pass
+                    alive = still
+                    if alive:
+                        time.sleep(0.05)
+                self.assertEqual(alive, [], f"orphaned child/grandchild PIDs survived SIGTERM: {alive}")
+                self.assertFalse(work_dir.exists(), f"temp work dir was not removed: {work_dir}")
+            finally:
+                if harness.poll() is None:
+                    harness.kill()
+                    harness.wait(timeout=5)
+                for stream in (harness.stdout, harness.stderr):
+                    if stream is not None:
+                        stream.close()
+                for pid in child_pids:
+                    for sig in (signal.SIGCONT, signal.SIGKILL):
+                        try:
+                            os.kill(pid, sig)
+                        except OSError:
+                            pass
 
 
 if __name__ == "__main__":
