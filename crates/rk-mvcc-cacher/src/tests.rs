@@ -2638,3 +2638,77 @@ fn mvcc_watch_confirmed_progress_watchlist_future_overflow_and_close() {
     assert!(s.close_watches() >= 1);
     assert_eq!(w.confirmed_progress(r3), None);
 }
+
+#[test]
+fn list_page_counted_opts_inclusive_and_unleased() {
+    use rk_store_api::{ListBound, ListPageOpts};
+
+    let s = MvccCacher::new();
+    for k in ["/ns/a", "/ns/b", "/ns/c", "/ns/d"] {
+        put(&s, k, "v");
+    }
+    let rev = s.current_revision();
+
+    // Clean inclusive cursor (`From("/ns/b")`) includes `/ns/b` itself and sets
+    // `ListPage::remaining_item_count` from the same snapshot without needing a lease.
+    let inc = s
+        .list_page_counted_opts(
+            b"/ns/",
+            ListPageOpts {
+                bound: ListBound::From(b"/ns/b"),
+                limit: 2,
+                at: Some(rev),
+                require_lease: false,
+            },
+        )
+        .unwrap();
+    let keys: Vec<&[u8]> = inc.page.entries.iter().map(|e| e.key.as_ref()).collect();
+    assert_eq!(keys, [b"/ns/b".as_slice(), b"/ns/c".as_slice()]);
+    assert_eq!(inc.page.remaining_item_count, Some(1));
+    assert_eq!(inc.remaining_item_count, 1);
+
+    // NUL-terminated inclusive cursor (`From("/ns/b\0")`) skips `/ns/b`.
+    let nul = s
+        .list_page_counted_opts(
+            b"/ns/",
+            ListPageOpts {
+                bound: ListBound::From(b"/ns/b\0"),
+                limit: 2,
+                at: Some(rev),
+                require_lease: false,
+            },
+        )
+        .unwrap();
+    let keys: Vec<&[u8]> = nul.page.entries.iter().map(|e| e.key.as_ref()).collect();
+    assert_eq!(keys, [b"/ns/c".as_slice(), b"/ns/d".as_slice()]);
+    assert_eq!(nul.page.remaining_item_count, Some(0));
+
+    // After unpinning `rev`, `require_lease: true` returns Compacted, while
+    // `require_lease: false` still serves from the snapshot/overlay.
+    s.unpin(rev);
+    assert!(matches!(
+        s.list_page_counted_opts(
+            b"/ns/",
+            ListPageOpts {
+                bound: ListBound::From(b"/ns/b\0"),
+                limit: 1,
+                at: Some(rev),
+                require_lease: true,
+            },
+        ),
+        Err(StoreError::Compacted { .. })
+    ));
+    let unleased = s
+        .list_page_counted_opts(
+            b"/ns/",
+            ListPageOpts {
+                bound: ListBound::From(b"/ns/b\0"),
+                limit: 1,
+                at: Some(rev),
+                require_lease: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(unleased.page.entries[0].key.as_ref(), b"/ns/c");
+    assert_eq!(unleased.page.remaining_item_count, Some(1));
+}

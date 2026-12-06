@@ -598,6 +598,41 @@ pub struct BatchTxnResponse {
     pub results: Vec<BatchOpResult>,
 }
 
+/// Starting cursor bound for [`KvStore::list_page_opts`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ListBound<'a> {
+    /// Start at the beginning of `prefix` (`key >= prefix`).
+    Prefix,
+    /// Inclusive seek (`key >= start`), matching upstream `btreeStore.OrderedListPrefix`
+    /// (`staging/src/k8s.io/apiserver/pkg/storage/cacher/store/store_btree.go:264`).
+    /// For a NUL-terminated continue cursor (`<last_key>\0`), `key >= <last_key>\0`
+    /// excludes `<last_key>` and includes every key strictly after it; for a clean
+    /// cursor (`<key>`), it includes `<key>` itself.
+    From(&'a [u8]),
+    /// Exclusive seek (`key > start`), matching [`KvStore::list_page`]'s `start_after`.
+    After(&'a [u8]),
+}
+
+/// Options for [`KvStore::list_page_opts`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ListPageOpts<'a> {
+    /// Lower key bound inside `prefix`.
+    pub bound: ListBound<'a>,
+    /// Maximum number of entries to return (`0` = unbounded).
+    pub limit: usize,
+    /// Snapshot revision to read at (`None` = current head).
+    pub at: Option<Revision>,
+    /// Require an active continuation lease for `at` (returning
+    /// [`StoreError::Compacted`] when the lease was evicted, expired, unpinned,
+    /// or compacted).
+    ///
+    /// Upstream requires an exact pinned snapshot/lease only for positive-RV
+    /// continuations (`continueRV > 0`); negative-RV (`rv < 0`) inconsistent
+    /// continuations and fresh lists never require a lease
+    /// (`staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go:428-438`).
+    pub require_lease: bool,
+}
+
 /// One page of an atomic, revision-pinned range read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListPage {
@@ -608,6 +643,10 @@ pub struct ListPage {
     /// `Some(last_key)` when more entries remain; pass back as `start_after`
     /// together with `at = Some(rev)` to continue at the same snapshot.
     pub continue_after: Option<Bytes>,
+    /// Exact number of remaining live keys in the prefix strictly after the
+    /// last entry of this page at `rev`, computed from the same snapshot with
+    /// no second read (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:843`).
+    pub remaining_item_count: Option<u64>,
 }
 
 /// A change notification. `Modified`/`Deleted` always carry `prev` so the API layer
@@ -909,6 +948,26 @@ pub trait KvStore: Send + Sync + 'static {
         limit: usize,
         at: Option<Revision>,
     ) -> impl Future<Output = Result<ListPage, StoreError>> + Send;
+
+    /// Atomic, revision-pinned, paginated range read of `prefix` with explicit
+    /// cursor bound (`From` inclusive vs `After` exclusive) and lease-enforcement
+    /// control (`require_lease`).
+    ///
+    /// Production stores override this to honor [`ListBound::From`] and
+    /// `require_lease = false` natively; the default delegates to
+    /// [`Self::list_page`] for lightweight test wrappers.
+    fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let start_after = match opts.bound {
+            ListBound::Prefix => None,
+            ListBound::After(s) => Some(s),
+            ListBound::From(s) => s.strip_suffix(b"\0").or_else(|| (s != prefix).then_some(s)),
+        };
+        self.list_page(prefix, start_after, opts.limit, opts.at)
+    }
 
     /// Single-key conditional transaction.
     fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send;
