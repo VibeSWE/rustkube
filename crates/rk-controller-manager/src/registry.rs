@@ -9,6 +9,16 @@
 //! surfaces as `NamespaceDeletionDiscoveryFailure` exactly like a partial
 //! upstream discovery error.
 //!
+//! A manager embedded in a real API server installs that server's discovery
+//! as the AUTHORITATIVE source ([`ResourceRegistry::set_discovery_source`]):
+//! [`ResourceRegistry::refresh`] then registers every served resource the
+//! registry does not know yet (other built-in groups, custom resources) and
+//! records a failed read as a discovery failure. The Namespace controller
+//! refreshes before every deletion pass, so a namespace is never finalized
+//! against a stale or incomplete inventory (upstream `discoverResourcesFn`
+//! per pass); the embedder refreshes on CRD changes so the collector's
+//! monitors follow them (upstream `GarbageCollector.Sync`).
+//!
 //! Every [`ResourceRegistry::register`] bumps a generation published on a
 //! [`tokio::sync::watch`] channel ([`ResourceRegistry::subscribe`]) so the
 //! garbage collector attaches a metadata monitor for kinds registered at any
@@ -29,6 +39,8 @@
 //! garbage-collector graph). Dead hooks are also pruned on every
 //! registration.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use rk_client_api::GroupVersionResource;
@@ -160,6 +172,14 @@ pub const BUILTIN_RESOURCES: &[(&str, &str, &str, &str, bool)] = &[
     ),
 ];
 
+/// One read of the server's discovery: every resource a controller may have
+/// to list, watch or delete (all served versions), or why it is unknown.
+pub type DiscoveryFuture = Pin<Box<dyn Future<Output = Result<Vec<ResourceInfo>, String>> + Send>>;
+
+/// The authoritative discovery source of a registry (see
+/// [`ResourceRegistry::set_discovery_source`]).
+pub type DiscoverySource = Arc<dyn Fn() -> DiscoveryFuture + Send + Sync>;
+
 /// Hook invoked synchronously by [`ResourceRegistry::register`] (with the
 /// registry write lock held) for every registered resource.
 pub type RegisterHook = Arc<HookFn>;
@@ -171,6 +191,10 @@ pub type HookFn = dyn Fn(&ResourceInfo) + Send + Sync;
 struct RegistryState {
     resources: Vec<ResourceInfo>,
     discovery_error: Option<String>,
+    /// Authoritative discovery, when the embedder installed one.
+    source: Option<DiscoverySource>,
+    /// Why the last [`ResourceRegistry::refresh`] could not read `source`.
+    source_error: Option<String>,
     /// `(id, hook)`; weak: owned by the [`RegisterHookGuard`] returned at
     /// installation, which removes its `id` when dropped.
     hooks: Vec<(u64, Weak<HookFn>)>,
@@ -218,6 +242,8 @@ impl core::fmt::Debug for RegistryState {
         f.debug_struct("RegistryState")
             .field("resources", &self.resources)
             .field("discovery_error", &self.discovery_error)
+            .field("source", &self.source.is_some())
+            .field("source_error", &self.source_error)
             .field("hooks", &self.hooks.len())
             .finish()
     }
@@ -323,14 +349,77 @@ impl ResourceRegistry {
             .discovery_error = err;
     }
 
-    /// Current discovery failure, if any.
+    /// Current discovery failure, if any: the simulated one, else the
+    /// failure of the last [`Self::refresh`].
     #[must_use]
     pub fn discovery_error(&self) -> Option<String> {
+        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        st.discovery_error
+            .clone()
+            .or_else(|| st.source_error.clone())
+    }
+
+    /// Installs the authoritative discovery source read by
+    /// [`Self::refresh`]. Until the first successful refresh the registry
+    /// reports a discovery failure: an inventory that was never read is
+    /// unknown, not empty.
+    pub fn set_discovery_source(&self, source: DiscoverySource) {
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        st.source = Some(source);
+        st.source_error = Some("the served API resources have not been read yet".to_owned());
+    }
+
+    /// `true` once a discovery source is installed.
+    #[must_use]
+    pub fn has_discovery_source(&self) -> bool {
         self.state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .discovery_error
-            .clone()
+            .source
+            .is_some()
+    }
+
+    /// Re-reads the discovery source (a no-op without one) and registers
+    /// every resource that is new or changed; already known resources are
+    /// left alone (no generation bump, no collector gate). Kinds that are no
+    /// longer served stay registered: their lists answer `404`, which both
+    /// consumers treat as "not served".
+    ///
+    /// # Errors
+    /// The source's error; it is also reported by
+    /// [`Self::discovery_error`] until a later refresh succeeds.
+    pub async fn refresh(&self) -> Result<(), String> {
+        let source = self
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .source
+            .clone();
+        let Some(source) = source else {
+            return Ok(());
+        };
+        match source().await {
+            Ok(served) => {
+                let known = self.all();
+                for info in served {
+                    if !known.contains(&info) {
+                        self.register(info);
+                    }
+                }
+                self.state
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .source_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.state
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .source_error = Some(e.clone());
+                Err(e)
+            }
+        }
     }
 
     /// All namespaced resources (`ServerPreferredNamespacedResources`).
@@ -374,6 +463,60 @@ mod tests {
         );
         assert!(reg.lookup_kind("v2", "Pod").is_none());
         assert!(reg.namespaced().iter().all(|r| r.namespaced));
+        reg.set_discovery_error(Some("boom".to_owned()));
+        assert_eq!(reg.discovery_error().as_deref(), Some("boom"));
+    }
+
+    /// The discovery source is authoritative: unread means unknown (a
+    /// discovery failure), a read registers only what is new, a failed read
+    /// is reported until the next good one.
+    #[tokio::test]
+    async fn refresh_registers_new_resources_and_reports_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reg = ResourceRegistry::builtin();
+        assert!(!reg.has_discovery_source());
+        assert_eq!(reg.refresh().await, Ok(()));
+        assert_eq!(reg.discovery_error(), None);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::clone(&calls);
+        reg.set_discovery_source(Arc::new(move || {
+            let n = c2.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                match n {
+                    1 => Err("apiextensions.k8s.io/v1: not loaded".to_owned()),
+                    _ => Ok(vec![
+                        ResourceInfo::new("", "v1", "pods", "Pod", true),
+                        ResourceInfo::new("example.com", "v1", "widgets", "Widget", true),
+                    ]),
+                }
+            })
+        }));
+        assert!(reg.has_discovery_source());
+        assert!(reg.discovery_error().is_some(), "unread is unknown");
+        let mut rx = reg.subscribe();
+        rx.borrow_and_update();
+
+        assert_eq!(reg.refresh().await, Ok(()));
+        assert_eq!(reg.discovery_error(), None);
+        assert!(reg.lookup_kind("example.com/v1", "Widget").is_some());
+        // Built-ins the source does not list stay registered.
+        assert!(reg.lookup_kind("apps/v1", "ReplicaSet").is_some());
+        assert!(rx.has_changed().unwrap_or(false));
+        let generation = *rx.borrow_and_update();
+
+        assert!(reg.refresh().await.is_err());
+        assert_eq!(
+            reg.discovery_error().as_deref(),
+            Some("apiextensions.k8s.io/v1: not loaded")
+        );
+        assert!(reg.lookup_kind("example.com/v1", "Widget").is_some());
+
+        // An unchanged surface registers nothing (no collector gate).
+        assert_eq!(reg.refresh().await, Ok(()));
+        assert_eq!(reg.discovery_error(), None);
+        assert_eq!(*rx.borrow_and_update(), generation);
+        // The simulated failure still wins.
         reg.set_discovery_error(Some("boom".to_owned()));
         assert_eq!(reg.discovery_error().as_deref(), Some("boom"));
     }

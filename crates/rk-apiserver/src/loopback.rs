@@ -180,7 +180,15 @@ where
         content_type: &str,
         raw_items: bool,
     ) -> RestReply {
-        let accept = self.format.content_type();
+        // Prefer `self.format`, falling back to JSON for JSON-only resources
+        // (custom resources, metrics, aggregated APIs) like upstream client-go.
+        let accept = match self.format {
+            ContentFormat::Protobuf => {
+                "application/vnd.kubernetes.protobuf, application/json;q=0.9"
+            }
+            ContentFormat::Cbor => "application/cbor, application/json;q=0.9",
+            ContentFormat::Json => "application/json",
+        };
         let impersonated: Identity;
         let identity = match ctx.impersonate.as_ref() {
             None => &ctx.identity,
@@ -223,10 +231,28 @@ where
         }
     }
 
+    fn format_for(content_type: &str, fallback: ContentFormat) -> ContentFormat {
+        if content_type.starts_with("application/json") {
+            ContentFormat::Json
+        } else if content_type.starts_with("application/vnd.kubernetes.protobuf") {
+            ContentFormat::Protobuf
+        } else {
+            fallback
+        }
+    }
+
+    fn content_format(wf: WireFormat) -> ContentFormat {
+        match wf {
+            WireFormat::Protobuf => ContentFormat::Protobuf,
+            WireFormat::Cbor => ContentFormat::Cbor,
+            WireFormat::Json | WireFormat::Yaml => ContentFormat::Json,
+        }
+    }
+
     fn object(&self, reply: RestReply) -> Result<RawObject, ClientError> {
         match reply {
             RestReply::Response(r) if r.code < 300 => Ok(RawObject {
-                body: EncodedBody::new(self.format, r.body),
+                body: EncodedBody::new(Self::format_for(r.content_type, self.format), r.body),
                 resource_version: r.resource_version,
             }),
             RestReply::Response(r) => Err(self.status_error(&r)),
@@ -238,16 +264,23 @@ where
 
     fn raw_list(&self, reply: RestReply) -> Result<ListResult<RawObject>, ClientError> {
         match reply {
-            RestReply::List(RawList { meta, items }) => Ok(ListResult::new(
+            RestReply::List(RawList {
+                format,
                 meta,
-                items
-                    .into_iter()
-                    .map(|i| RawObject {
-                        body: EncodedBody::new(self.format, i.body),
-                        resource_version: i.resource_version,
-                    })
-                    .collect(),
-            )),
+                items,
+            }) => {
+                let fmt = Self::content_format(format);
+                Ok(ListResult::new(
+                    meta,
+                    items
+                        .into_iter()
+                        .map(|i| RawObject {
+                            body: EncodedBody::new(fmt, i.body),
+                            resource_version: i.resource_version,
+                        })
+                        .collect(),
+                ))
+            }
             RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
             RestReply::Response(_) | RestReply::Watch(_) => {
                 Ok(ListResult::new(ListMeta::default(), Vec::new()))
@@ -566,7 +599,7 @@ where
             .await
         {
             RestReply::Response(r) if r.code < 300 && r.is_status => {
-                let b = EncodedBody::new(self.format, r.body);
+                let b = EncodedBody::new(Self::format_for(r.content_type, self.format), r.body);
                 Ok(DeleteResult::Status(Box::new(b.decode_status()?)))
             }
             other => self.object(other).map(DeleteResult::Object),
@@ -614,7 +647,7 @@ where
             RestReply::Watch(w) => Ok(LoopbackWatch {
                 deadline: w.timeout.map(|t| Instant::now() + t),
                 stream: w.stream,
-                format: self.format,
+                format: Self::content_format(w.format),
                 done: false,
                 timer: None,
                 deadline_waker: None,

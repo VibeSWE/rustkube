@@ -1884,7 +1884,7 @@
       "*": "rk-apiserver-core",
       "pods/attach": "rk-apiserver-node-proxy",
       "pods/exec": "rk-apiserver-node-proxy",
-      "pods/log": "test-kubectl-krew-plugins",
+      "pods/log": "rk-apiserver-node-proxy",
       "pods/portforward": "rk-apiserver-node-proxy",
       "pods/proxy": "rk-apiserver-node-proxy",
       "nodes/proxy": "rk-apiserver-node-proxy",
@@ -1963,90 +1963,44 @@
       "*": "rk-controllers-rest"
     }
   },
-  "reopen": {
-    "admissionregistration.k8s.io/v1/mutatingadmissionpolicies": {
-      "node": "rk-admission-policy-webhooks",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/admissionregistration.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get validatingadmissionpolicy` -> error: the server doesn't have a resource type \"validatingadmissionpolicy\". rk-apiserver has no REST storage for the six kinds (only programmatic `AdmissionHooks::set_*` installers), so nothing a client stores can reach the admission chain."
-    },
-    "admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings": {
-      "node": "rk-admission-policy-webhooks",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/admissionregistration.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get validatingadmissionpolicy` -> error: the server doesn't have a resource type \"validatingadmissionpolicy\". rk-apiserver has no REST storage for the six kinds (only programmatic `AdmissionHooks::set_*` installers), so nothing a client stores can reach the admission chain."
-    },
-    "admissionregistration.k8s.io/v1/mutatingwebhookconfigurations": {
-      "node": "rk-admission-policy-webhooks",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/admissionregistration.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get validatingadmissionpolicy` -> error: the server doesn't have a resource type \"validatingadmissionpolicy\". rk-apiserver has no REST storage for the six kinds (only programmatic `AdmissionHooks::set_*` installers), so nothing a client stores can reach the admission chain."
-    },
-    "admissionregistration.k8s.io/v1/validatingadmissionpolicies": {
-      "node": "rk-admission-policy-webhooks",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/admissionregistration.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get validatingadmissionpolicy` -> error: the server doesn't have a resource type \"validatingadmissionpolicy\". rk-apiserver has no REST storage for the six kinds (only programmatic `AdmissionHooks::set_*` installers), so nothing a client stores can reach the admission chain."
-    },
-    "admissionregistration.k8s.io/v1/validatingadmissionpolicies/status": {
-      "node": "rk-admission-policy-webhooks",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/admissionregistration.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get validatingadmissionpolicy` -> error: the server doesn't have a resource type \"validatingadmissionpolicy\". rk-apiserver has no REST storage for the six kinds (only programmatic `AdmissionHooks::set_*` installers), so nothing a client stores can reach the admission chain."
-    },
-    "admissionregistration.k8s.io/v1/validatingadmissionpolicybindings": {
-      "node": "rk-admission-policy-webhooks",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/admissionregistration.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get validatingadmissionpolicy` -> error: the server doesn't have a resource type \"validatingadmissionpolicy\". rk-apiserver has no REST storage for the six kinds (only programmatic `AdmissionHooks::set_*` installers), so nothing a client stores can reach the admission chain."
-    },
-    "admissionregistration.k8s.io/v1/validatingwebhookconfigurations": {
-      "node": "rk-admission-policy-webhooks",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/admissionregistration.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get validatingadmissionpolicy` -> error: the server doesn't have a resource type \"validatingadmissionpolicy\". rk-apiserver has no REST storage for the six kinds (only programmatic `AdmissionHooks::set_*` installers), so nothing a client stores can reach the admission chain."
-    },
-    "apiregistration.k8s.io/v1/apiservices": {
-      "node": "rk-apiserver-aggregation",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/apiregistration.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get apiservices` -> error: the server doesn't have a resource type \"apiservices\". The server never calls `ApiPipeline::with_aggregation` (no front-proxy PKI, no APIService auto-registration)."
-    },
-    "apiregistration.k8s.io/v1/apiservices/status": {
-      "node": "rk-apiserver-aggregation",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/apiregistration.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get apiservices` -> error: the server doesn't have a resource type \"apiservices\". The server never calls `ApiPipeline::with_aggregation` (no front-proxy PKI, no APIService auto-registration)."
-    },
-    "flowcontrol.apiserver.k8s.io/v1/flowschemas": {
-      "node": "rk-apf",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/flowcontrol.apiserver.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get flowschemas` -> error: the server doesn't have a resource type \"flowschemas\". The server never calls `ApiServer::with_apf` and rk-apiserver has no REST storage for FlowSchema / PriorityLevelConfiguration."
-    },
-    "flowcontrol.apiserver.k8s.io/v1/flowschemas/status": {
-      "node": "rk-apf",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/flowcontrol.apiserver.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get flowschemas` -> error: the server doesn't have a resource type \"flowschemas\". The server never calls `ApiServer::with_apf` and rk-apiserver has no REST storage for FlowSchema / PriorityLevelConfiguration."
-    },
-    "flowcontrol.apiserver.k8s.io/v1/prioritylevelconfigurations": {
-      "node": "rk-apf",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/flowcontrol.apiserver.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get flowschemas` -> error: the server doesn't have a resource type \"flowschemas\". The server never calls `ApiServer::with_apf` and rk-apiserver has no REST storage for FlowSchema / PriorityLevelConfiguration."
-    },
-    "flowcontrol.apiserver.k8s.io/v1/prioritylevelconfigurations/status": {
-      "node": "rk-apf",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /apis/flowcontrol.apiserver.k8s.io/v1` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get flowschemas` -> error: the server doesn't have a resource type \"flowschemas\". The server never calls `ApiServer::with_apf` and rk-apiserver has no REST storage for FlowSchema / PriorityLevelConfiguration."
-    },
-    "v1/bindings": {
-      "node": "rk-apiserver-core",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /api/v1/namespaces/default/bindings` -> Error from server (NotFound): the server could not find the requested resource; `/api/v1` lists no `bindings` resource (only `pods/binding`)."
-    },
-    "v1/componentstatuses": {
-      "node": "rk-apiserver-core",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /api/v1/componentstatuses` -> Error from server (NotFound): the server could not find the requested resource; `kubectl get componentstatuses` -> error: the server doesn't have a resource type \"componentstatuses\"."
-    },
-    "v1/nodes/proxy": {
-      "node": "rk-apiserver-node-proxy",
-      "evidence": "release rustkube-server-single: `kubectl get --raw /api/v1/nodes/rustkube-node/proxy/healthz` -> Error from server (NotFound): the server could not find the requested resource"
-    },
-    "v1/pods/attach": {
-      "node": "rk-apiserver-node-proxy",
-      "evidence": "release rustkube-server-single: `/api/v1` lists no `pods/attach` (same unwired `ApiServer::with_node_proxy` as `pods/exec`: `kubectl exec` -> error: unable to upgrade connection: the server could not find the requested resource)"
-    },
-    "v1/pods/exec": {
-      "node": "rk-apiserver-node-proxy",
-      "evidence": "release rustkube-server-single: `kubectl exec plain -n default -- true` -> error: unable to upgrade connection: the server could not find the requested resource"
-    },
-    "v1/pods/portforward": {
-      "node": "rk-apiserver-node-proxy",
-      "evidence": "release rustkube-server-single: `/api/v1` lists no `pods/portforward` (same unwired `ApiServer::with_node_proxy` as `pods/exec`: `kubectl exec` -> error: unable to upgrade connection: the server could not find the requested resource)"
-    },
-    "v1/pods/proxy": {
-      "node": "rk-apiserver-node-proxy",
-      "evidence": "release rustkube-server-single: `/api/v1` lists no `pods/proxy`; `kubectl get --raw /api/v1/namespaces/default/pods/plain/proxy/` -> Error from server (NotFound): the server could not find the requested resource"
-    },
-    "v1/services/proxy": {
-      "node": "rk-apiserver-node-proxy",
-      "evidence": "release rustkube-server-single: `/api/v1` lists no `services/proxy`; `kubectl get --raw /api/v1/namespaces/default/services/kubernetes/proxy/` -> Error from server (NotFound): the server could not find the requested resource"
-    }
-  }
+  "missing": [
+    "admissionregistration.k8s.io/v1/mutatingadmissionpolicies",
+    "admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings",
+    "admissionregistration.k8s.io/v1/mutatingwebhookconfigurations",
+    "admissionregistration.k8s.io/v1/validatingadmissionpolicies",
+    "admissionregistration.k8s.io/v1/validatingadmissionpolicies/status",
+    "admissionregistration.k8s.io/v1/validatingadmissionpolicybindings",
+    "admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+    "apiregistration.k8s.io/v1/apiservices",
+    "apiregistration.k8s.io/v1/apiservices/status",
+    "autoscaling/v2/horizontalpodautoscalers",
+    "autoscaling/v2/horizontalpodautoscalers/status",
+    "batch/v1/cronjobs",
+    "batch/v1/cronjobs/status",
+    "certificates.k8s.io/v1/clustertrustbundles",
+    "certificates.k8s.io/v1/podcertificaterequests",
+    "certificates.k8s.io/v1/podcertificaterequests/status",
+    "flowcontrol.apiserver.k8s.io/v1/flowschemas",
+    "flowcontrol.apiserver.k8s.io/v1/flowschemas/status",
+    "flowcontrol.apiserver.k8s.io/v1/prioritylevelconfigurations",
+    "flowcontrol.apiserver.k8s.io/v1/prioritylevelconfigurations/status",
+    "resource.k8s.io/v1/deviceclasses",
+    "resource.k8s.io/v1/devicetaintrules",
+    "resource.k8s.io/v1/devicetaintrules/status",
+    "resource.k8s.io/v1/resourceclaims",
+    "resource.k8s.io/v1/resourceclaims/status",
+    "resource.k8s.io/v1/resourceclaimtemplates",
+    "resource.k8s.io/v1/resourceslices",
+    "storagemigration.k8s.io/v1/storageversionmigrations",
+    "storagemigration.k8s.io/v1/storageversionmigrations/status",
+    "v1/nodes/proxy",
+    "v1/pods/attach",
+    "v1/pods/ephemeralcontainers",
+    "v1/pods/exec",
+    "v1/pods/log",
+    "v1/pods/portforward",
+    "v1/pods/proxy",
+    "v1/pods/resize",
+    "v1/services/proxy"
+  ]
 }

@@ -253,6 +253,14 @@ pub struct ControllerManagerConfig {
     pub clock: RuntimeClock,
     /// Request identity for every API call.
     pub request: RequestContext,
+    /// Controllers that act as their OWN principal instead of
+    /// [`Self::request`] (upstream runs each controller under its own
+    /// `system:controller:*` role). Honoured for the Namespace controller
+    /// and the garbage collector — the two that work on every served
+    /// resource, custom ones included, and therefore need wildcard rules no
+    /// other controller should hold. Their shared informers (built-in kinds)
+    /// and Events still use [`Self::request`].
+    pub controller_requests: Vec<(ControllerName, RequestContext)>,
     /// Resource registry (namespace deleter + GC).
     pub registry: ResourceRegistry,
     /// Upper bound on draining a controller once its leadership term is lost
@@ -288,6 +296,7 @@ impl Default for ControllerManagerConfig {
             namespace_requeue: DEFAULT_CONTENT_REQUEUE,
             clock: RuntimeClock::System,
             request: RequestContext::new(Identity::kube_controller_manager()),
+            controller_requests: Vec::new(),
             registry: ResourceRegistry::builtin(),
             lease_shutdown_grace: DEFAULT_LEASE_SHUTDOWN_GRACE,
             max_wait_for_unmount: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
@@ -521,6 +530,16 @@ impl ControllerManagerConfig {
             cfg.leader_election = Some(c);
         }
         Ok(cfg)
+    }
+
+    /// The request identity `name` acts with: its entry in
+    /// [`Self::controller_requests`], else [`Self::request`].
+    #[must_use]
+    pub fn request_for(&self, name: ControllerName) -> RequestContext {
+        self.controller_requests
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or_else(|| self.request.clone(), |(_, r)| r.clone())
     }
 
     /// `true` if `name` is enabled (the root-CA publisher additionally needs a bundle).
@@ -961,7 +980,8 @@ where
                     )
                 }
                 ControllerName::Namespace => {
-                    let r = NamespaceController::new(ctx.clone(), &inf.nss, cfg.registry.clone())
+                    let ctx = ctx.clone().with_request(cfg.request_for(name));
+                    let r = NamespaceController::new(ctx, &inf.nss, cfg.registry.clone())
                         .with_requeue(cfg.namespace_requeue);
                     entry(name, r.into_controller(config, &inf.nss)?)
                 }
@@ -975,7 +995,8 @@ where
                     entry(name, r.into_controller(config, &inf.nss, &inf.cms)?)
                 }
                 ControllerName::GarbageCollector => {
-                    let gc = GarbageCollector::new(ctx.clone(), cfg.registry.clone());
+                    let ctx = ctx.clone().with_request(cfg.request_for(name));
+                    let gc = GarbageCollector::new(ctx, cfg.registry.clone());
                     let state = gc.state();
                     let ctrl = gc.into_controller(config)?;
                     let mut typed = Vec::new();
@@ -1019,6 +1040,7 @@ where
     /// forever, starving a healthy standby.
     ///
     /// Must be called within a Tokio runtime.
+    #[allow(clippy::too_many_lines)]
     pub fn start(self) -> Result<ManagerHandle, ControllerError> {
         if self.config.leader_election.is_some()
             && !self.config.dry_run
@@ -1064,7 +1086,7 @@ where
             ));
             tokio::spawn(gc_monitor::supervise(
                 self.client.clone(),
-                self.config.request.clone(),
+                self.config.request_for(ControllerName::GarbageCollector),
                 self.config.registry.clone(),
                 w.state.clone(),
                 w.typed.clone(),
@@ -1072,6 +1094,24 @@ where
             ))
         });
         let gc_state = gc_wiring.map(|w| w.state);
+        // With an authoritative discovery source the registry follows the
+        // server's served resources (see `discovery`); the CRD watch runs as
+        // the collector, the one principal that may read every resource.
+        // Raise the collector gate synchronously BEFORE any controller starts
+        // so GC never acts before the first discovery refresh registers all
+        // served CRDs and non-builtin groups.
+        let discovery_sync = self.config.registry.has_discovery_source().then(|| {
+            if let Some(state) = &gc_state {
+                state.monitor_started();
+            }
+            tokio::spawn(crate::discovery::run(
+                self.client.clone(),
+                self.config.request_for(ControllerName::GarbageCollector),
+                self.config.registry.clone(),
+                gc_state.clone(),
+                global.signal(),
+            ))
+        });
         let entries: Arc<[Entry]> = Arc::from(entries);
         let elector = match (&self.config.leader_election, self.config.dry_run) {
             (Some(le), false) => {
@@ -1133,6 +1173,7 @@ where
             dry_run: self.config.dry_run.then_some(dry_run),
             gc_state,
             gc_monitors,
+            discovery_sync,
             gc_gate,
             event_recorder,
             slot,
@@ -1466,6 +1507,8 @@ pub struct ManagerHandle {
     dry_run: Option<DryRunWriteSink>,
     gc_state: Option<GcState>,
     gc_monitors: Option<JoinHandle<()>>,
+    /// The registry's discovery sync (only with a discovery source).
+    discovery_sync: Option<JoinHandle<()>>,
     /// Owns the collector's registry hook; dropped on shutdown (or with the
     /// handle) so the shared registry releases this manager's graph.
     gc_gate: Option<RegisterHookGuard>,
@@ -1597,6 +1640,15 @@ impl ManagerHandle {
                 if let Some(r) = e.last.lock().unwrap_or_else(PoisonError::into_inner).take() {
                     report.controllers.push((e.name, r));
                 }
+            }
+        }
+        if let Some(d) = self.discovery_sync.take() {
+            if let Err(e) = d.await {
+                report
+                    .informer_errors
+                    .push(ControllerError::cancelled(format!(
+                        "discovery sync failed: {e}"
+                    )));
             }
         }
         if let Some(m) = self.gc_monitors.take() {

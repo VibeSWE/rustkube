@@ -1272,6 +1272,7 @@ where
                 ..rk_api_meta::ListMeta::default()
             };
             return Ok(RestReply::List(RawList {
+                format: WireFormat::Json,
                 meta: lm,
                 items: raw,
             }));

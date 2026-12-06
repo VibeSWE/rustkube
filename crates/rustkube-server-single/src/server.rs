@@ -357,12 +357,20 @@ impl SingleNodeServer {
         // `apiextensions.k8s.io/v1` CustomResourceDefinitions and the custom
         // resources they declare are served by the external pipeline only
         // (bootstrap never touches them).
-        let pipeline = Arc::new(
+        // It also serves the two storage-less legacy core resources of a
+        // stock apiserver: `bindings` and the deprecated `componentstatuses`.
+        let controllers_enabled = config.enable_controllers;
+        let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<RaftStore>>| {
+            let this = this.clone();
             new_pipeline(&store, audited_authz)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
-                .with_crds(),
-        );
+                .with_crds()
+                .with_legacy_core_apis(Arc::new(move || {
+                    let serving = this.upgrade().is_some_and(|p| p.is_ready());
+                    component_statuses(serving, controllers_enabled)
+                }))
+        });
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
         // kubelet health, and Node Ready=True all succeed.
         pipeline.mark_not_ready();
@@ -1441,16 +1449,108 @@ async fn shutdown_store(store: RaftStore) {
     .await;
 }
 
+/// `v1` `componentstatuses` of the single binary: the scheduler, the
+/// controller manager and the store all run in THIS process, so they are
+/// healthy exactly while the server finished startup and is serving
+/// (`serving`); a controller manager switched off by `--no-controllers` is
+/// reported unhealthy, like upstream's failed health probe of an absent
+/// component.
+fn component_statuses(
+    serving: bool,
+    controllers_enabled: bool,
+) -> Vec<rk_apiserver::ComponentHealth> {
+    let probe = |name: &str, running: bool, why: &str| rk_apiserver::ComponentHealth {
+        name: name.to_owned(),
+        healthy: Some(running),
+        message: if running { "ok" } else { "" }.to_owned(),
+        error: if running { "" } else { why }.to_owned(),
+    };
+    let starting = "the server is not ready";
+    vec![
+        probe("scheduler", serving, starting),
+        probe(
+            "controller-manager",
+            serving && controllers_enabled,
+            if controllers_enabled {
+                starting
+            } else {
+                "the in-process controller manager is disabled (--no-controllers)"
+            },
+        ),
+        probe("etcd-0", serving, starting),
+    ]
+}
+
+/// Every resource the external pipeline serves that a controller can list,
+/// watch and delete — built-in groups and established custom resources, in
+/// every served version — as the controller manager's authoritative
+/// discovery ([`rk_controller_manager::ResourceRegistry::set_discovery_source`]).
+///
+/// Upstream's namespace deleter and garbage collector read exactly this
+/// from discovery (`ServerPreferredNamespacedResources` /
+/// `GetDeletableResources`, filtered by verbs). A surface that cannot be
+/// read (CRDs not loaded or not reconciled) is an error, never "empty".
+async fn served_deletable_resources(
+    pipeline: &ApiPipeline<RaftStore>,
+) -> Result<Vec<rk_controller_manager::ResourceInfo>, String> {
+    let snapshot = Box::pin(pipeline.discovery_snapshot())
+        .await
+        .map_err(|e| format!("unable to read the served API resources: {}", e.message()))?;
+    let mut out = Vec::new();
+    for group in snapshot.served_groups() {
+        for version in &group.versions {
+            for r in &version.resources {
+                let has = |verb: &str| r.verbs.iter().any(|v| v == verb);
+                if !r.resource.contains('/') && has("delete") && has("list") && has("watch") {
+                    out.push(rk_controller_manager::ResourceInfo::new(
+                        &group.name,
+                        &version.version,
+                        &r.resource,
+                        &r.kind,
+                        r.namespaced,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn start_core_controllers(
     loopback: &SingleNodeLoopback,
     root_ca_pem: &str,
 ) -> Result<ManagerHandle, ServerError> {
+    use rk_controller_manager::ControllerName;
+    // The registry starts from the built-in kinds and follows what the
+    // server really serves (other groups, custom resources): at start-up, on
+    // every CustomResourceDefinition change, and before each namespace
+    // deletion pass.
+    let registry = rk_controller_manager::ResourceRegistry::builtin();
+    let pipeline = Arc::clone(loopback.inner().pipeline());
+    registry.set_discovery_source(Arc::new(move || {
+        let pipeline = Arc::clone(&pipeline);
+        Box::pin(async move { served_deletable_resources(&pipeline).await })
+    }));
     let cfg = ControllerManagerConfig {
         // NEVER `ServiceAccount`: `run_default_sa_controller` is the single
         // owner of `default` ServiceAccounts (see `CORE_CONTROLLERS`).
         controllers: CORE_CONTROLLERS.to_vec(),
         root_ca_pem: Some(root_ca_pem.to_owned()),
         request: RequestContext::new(controller_manager_identity()),
+        // The two controllers that act on every served resource run under
+        // their own upstream-shaped roles (wildcard rules no other
+        // controller holds).
+        controller_requests: vec![
+            (
+                ControllerName::GarbageCollector,
+                RequestContext::new(crate::authz::garbage_collector_identity()),
+            ),
+            (
+                ControllerName::Namespace,
+                RequestContext::new(crate::authz::namespace_controller_identity()),
+            ),
+        ],
+        registry,
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)

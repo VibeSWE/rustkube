@@ -7,22 +7,25 @@
 //!
 //! * `upstream`: what a stock `kube-apiserver` v1.37.3 serves by default
 //!   (recorded once by `tools/served-surface/record_upstream.py`);
-//! * `owners`: the build-graph node owning each resource;
-//! * `reopen`: the explicit ledger of resources whose owner is marked `done`
-//!   in `docs/build-graph/graph.yaml` but which the shipped server does not
-//!   serve yet.
+//! * `owners`: the build-graph node owning each resource (the only place
+//!   ownership is recorded; a node's status is read from
+//!   `docs/build-graph/graph.yaml` at test time);
+//! * `missing`: the upstream resources the shipped server does not serve
+//!   yet. Everything else in `upstream` is the served baseline.
 //!
 //! Rules (the same as `tools/served-surface/surface.py`, which the release
 //! binary gate `tools/served-surface/run.sh` applies):
 //!
-//! * a resource owned by a `done` node is served with exactly the upstream
+//! * a resource of the served baseline is served with exactly the upstream
 //!   scope, kind, singular name, verbs, short names, categories and
-//!   subresource response kind;
-//! * a resource owned by a node that is not `done` is expected-missing and
-//!   must NOT be served;
-//! * nothing outside the upstream surface is served;
-//! * a `reopen` entry is legal only while its owner is still `done` and the
-//!   resource is still unserved.
+//!   subresource response kind, whatever the status of its owner;
+//! * a resource listed in `missing` passes only while it is not served AND
+//!   its owner is not `done`;
+//! * a resource that is served but still listed in `missing` fails: the
+//!   change that starts serving it deletes its line in the same commit;
+//! * nothing outside the upstream surface is served.
+//!
+//! There is no ledger of exceptions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -159,9 +162,37 @@ impl Admin<'_> {
         self.send("GET", path, "application/json", None).await
     }
 
+    async fn get_with_headers(self, path: &str) -> (u16, Vec<(String, String)>, Value) {
+        let (code, headers, body) = raw_https_exchange(
+            self.addr,
+            "GET",
+            path,
+            self.ca,
+            Some((self.cert, self.key)),
+            &[("accept", "application/json")],
+        )
+        .await
+        .unwrap();
+        let out = String::from_utf8_lossy(&body).into_owned();
+        let doc = serde_json::from_str(&out).unwrap_or(Value::String(out));
+        let hdrs = headers
+            .iter()
+            .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
+            .collect();
+        (code, hdrs, doc)
+    }
+
     async fn post(self, path: &str, body: &Value) -> (u16, Value) {
         self.send("POST", path, "application/json", Some(body))
             .await
+    }
+
+    async fn put(self, path: &str, body: &Value) -> (u16, Value) {
+        self.send("PUT", path, "application/json", Some(body)).await
+    }
+
+    async fn delete(self, path: &str, body: Option<&Value>) -> (u16, Value) {
+        self.send("DELETE", path, "application/json", body).await
     }
 }
 
@@ -218,19 +249,47 @@ async fn fetch_served(admin: Admin<'_>) -> Value {
 #[allow(clippy::too_many_lines)]
 fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>) -> Vec<String> {
     let upstream = &fixture["upstream"];
-    let empty = Map::new();
-    let reopen = fixture["reopen"].as_object().unwrap_or(&empty);
     let up_res = upstream["resources"].as_object().unwrap();
     let served_res = served["resources"].as_object().unwrap();
     let mut failures = Vec::new();
-    let mut seen_reopen = BTreeSet::new();
     let mut expect_gvs = BTreeSet::new();
+
+    // The `missing` list is a plain sorted list of upstream resource keys.
+    if fixture.get("reopen").is_some() {
+        failures.push(
+            "fixture: the `reopen` ledger is gone; list unserved resources in `missing`".to_owned(),
+        );
+    }
+    let listed: Vec<&str> = fixture["missing"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let missing: BTreeSet<&str> = listed.iter().copied().collect();
+    if listed != missing.iter().copied().collect::<Vec<_>>() {
+        failures.push("fixture: `missing` must be sorted and free of duplicates".to_owned());
+    }
+    for key in &listed {
+        let known = up_res.iter().any(|(gv, rs)| {
+            key.strip_prefix(gv.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|name| rs.get(name).is_some())
+        });
+        if !known {
+            failures.push(format!(
+                "{key}: listed in `missing` but not an upstream resource"
+            ));
+        }
+    }
 
     for (gv, rs) in up_res {
         let rules = fixture["owners"].get(gv).and_then(Value::as_object);
         for (name, want) in rs.as_object().unwrap() {
             let key = format!("{gv}/{name}");
             let got = served_res.get(gv).and_then(|m| m.get(name));
+            let is_missing = missing.contains(key.as_str());
+            if !is_missing {
+                expect_gvs.insert(gv.clone());
+            }
             let Some(node) = owner_rule(rules, name) else {
                 failures.push(format!("{key}: no owner rule in the fixture"));
                 continue;
@@ -241,55 +300,31 @@ fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>)
                 ));
                 continue;
             };
-            if let Some(gap) = reopen.get(&key) {
-                seen_reopen.insert(key.clone());
-                if gap["node"] != json!(node) {
+            if is_missing {
+                if got.is_some() {
                     failures.push(format!(
-                        "{key}: reopen entry names {} but the owner is {node:?}",
-                        gap["node"]
+                        "{key}: served but listed in `missing` (owner {node}): delete its line from `missing` in tools/served-surface/surface.json in the same change"
                     ));
-                }
-                if gap["evidence"].as_str().unwrap_or("").trim().is_empty() {
-                    failures.push(format!("{key}: reopen entry without evidence"));
-                }
-                if status != "done" {
-                    failures.push(format!(
-                        "{key}: reopen entry is stale, owner {node} is {status}: delete the entry"
-                    ));
-                } else if got.is_some() {
-                    failures.push(format!(
-                        "{key}: listed in reopen but served: delete the entry (owner {node})"
-                    ));
+                } else if status == "done" {
+                    failures.push(format!("{key}: owned by done node {node} but NOT served"));
                 }
                 continue;
             }
-            if status == "done" {
-                let Some(got) = got else {
-                    failures.push(format!("{key}: owned by done node {node} but NOT served"));
-                    continue;
-                };
-                for f in COMPARED {
-                    if want.get(f) != got.get(f) {
-                        failures.push(format!(
-                            "{key}: {f} differs from upstream (owner {node}): served {}, upstream {}",
-                            got.get(f).unwrap_or(&Value::Null),
-                            want.get(f).unwrap_or(&Value::Null),
-                        ));
-                    }
-                }
-                expect_gvs.insert(gv.clone());
-            } else if got.is_some() {
+            let Some(got) = got else {
                 failures.push(format!(
-                    "{key}: expected-missing (owner {node} is {status}) but served: mark the owner done or fix the owner rule"
+                    "{key}: in the served baseline (owner {node}, {status}) but NOT served"
                 ));
+                continue;
+            };
+            for f in COMPARED {
+                if want.get(f) != got.get(f) {
+                    failures.push(format!(
+                        "{key}: {f} differs from upstream (owner {node}): served {}, upstream {}",
+                        got.get(f).unwrap_or(&Value::Null),
+                        want.get(f).unwrap_or(&Value::Null),
+                    ));
+                }
             }
-        }
-    }
-    for key in reopen.keys() {
-        if !seen_reopen.contains(key) {
-            failures.push(format!(
-                "{key}: reopen entry does not name an upstream resource"
-            ));
         }
     }
     for (gv, rs) in served_res {
@@ -303,7 +338,8 @@ fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>)
         }
     }
 
-    // A group-version is served exactly when one of its resources is.
+    // A group-version is served exactly when one of its resources is in the
+    // served baseline.
     let want_core: Vec<&Value> = upstream["coreVersions"]
         .as_array()
         .unwrap()
@@ -357,11 +393,11 @@ fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>)
     failures
 }
 
-/// The gate itself, its negative controls (a done node's resource that is
-/// not served, a different verb set, an expected-missing resource that is
-/// served, a stale `reopen` entry) and a smoke of what the newly served
-/// kinds need from the shipped server: the system PriorityClasses, the Job
-/// strategy + controller, StorageClass update validation, CRDs.
+/// The gate itself, negative controls on the committed fixture (derived
+/// from it, so they keep working as the `missing` list shrinks) and a smoke
+/// of what the newly served kinds need from the shipped server: the system
+/// PriorityClasses, the Job strategy + controller, StorageClass update
+/// validation, CRDs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn served_surface_matches_upstream_for_done_nodes() {
@@ -400,24 +436,32 @@ async fn served_surface_matches_upstream_for_done_nodes() {
         assert!(removed.is_some(), "{gv}/{name} is served");
         s
     };
-    let f = compare(&fixture, &without("batch/v1", "jobs"), &statuses);
-    assert!(
-        f.contains(
-            &"batch/v1/jobs: owned by done node rk-controllers-workloads but NOT served".to_owned()
-        ),
-        "{f:?}"
-    );
-    let f = compare(
-        &fixture,
-        &without("storage.k8s.io/v1", "volumeattachments/status"),
-        &statuses,
-    );
-    assert_eq!(
-        f,
-        [
-            "storage.k8s.io/v1/volumeattachments/status: owned by done node rk-controllers-storage but NOT served"
-        ]
-    );
+    // (a) A baseline resource must stay served whatever its owner's status:
+    // with the owner reopened, in progress or done alike.
+    for status in ["todo", "in-progress", "done"] {
+        let mut st = statuses.clone();
+        st.insert("rk-controllers-workloads".to_owned(), status.to_owned());
+        assert_eq!(
+            compare(&fixture, &without("batch/v1", "jobs"), &st),
+            [format!(
+                "batch/v1/jobs: in the served baseline (owner rk-controllers-workloads, {status}) but NOT served"
+            )]
+        );
+    }
+    for (gv, name) in [
+        ("storage.k8s.io/v1", "volumeattachments/status"),
+        ("v1", "bindings"),
+        ("v1", "componentstatuses"),
+    ] {
+        let f = compare(&fixture, &without(gv, name), &statuses);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(
+            f.first()
+                .unwrap()
+                .starts_with(&format!("{gv}/{name}: in the served baseline (owner ")),
+            "{f:?}"
+        );
+    }
     let mut wrong = served.clone();
     wrong["resources"]["node.k8s.io/v1"]["runtimeclasses"]["verbs"] = json!(["get", "list"]);
     let f = compare(&fixture, &wrong, &statuses);
@@ -428,43 +472,49 @@ async fn served_surface_matches_upstream_for_done_nodes() {
         ),
         "{f:?}"
     );
-    let mut extra = served.clone();
-    extra["resources"]["batch/v1"]["cronjobs"] =
-        fixture["upstream"]["resources"]["batch/v1"]["cronjobs"].clone();
-    let f = compare(&fixture, &extra, &statuses);
-    assert_eq!(f.len(), 1, "{f:?}");
-    assert!(
-        f.first().unwrap().starts_with(
-            "batch/v1/cronjobs: expected-missing (owner rk-controllers-rest is todo) but served"
-        ),
-        "{f:?}"
-    );
     let mut unknown = served.clone();
     unknown["resources"]["v1"]["widgets"] = json!({});
     assert_eq!(
         compare(&fixture, &unknown, &statuses),
         ["v1/widgets: served but not part of the upstream \"v1.37.3\" surface"]
     );
-    // A `reopen` entry never hides a served resource, a regression of
-    // another resource or a reopened (no longer `done`) owner.
-    let mut ledger = fixture.clone();
-    ledger["reopen"]["batch/v1/jobs"] =
-        json!({ "node": "rk-controllers-workloads", "evidence": "GET -> 404" });
-    let f = compare(&ledger, &served, &statuses);
-    assert_eq!(
-        f,
-        [
-            "batch/v1/jobs: listed in reopen but served: delete the entry (owner rk-controllers-workloads)"
-        ]
-    );
-    let mut reopened = statuses.clone();
-    reopened.insert("rk-controllers-workloads".to_owned(), "todo".to_owned());
-    let f = compare(&ledger, &without("batch/v1", "jobs"), &reopened);
-    assert!(
-        f.iter().any(|m| m
-            == "batch/v1/jobs: reopen entry is stale, owner rk-controllers-workloads is todo: delete the entry"),
-        "{f:?}"
-    );
+    // (b) + (c) on every resource still listed as missing: serving it
+    // without deleting its line fails, and so does marking its owner done.
+    for key in fixture["missing"].as_array().unwrap() {
+        let key = key.as_str().unwrap();
+        let (gv, name) = fixture["upstream"]["resources"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter_map(|gv| {
+                Some((
+                    gv.as_str(),
+                    key.strip_prefix(gv.as_str())?.strip_prefix('/')?,
+                ))
+            })
+            .max_by_key(|(gv, _)| gv.len())
+            .unwrap();
+        let node = owner_rule(fixture["owners"].get(gv).and_then(Value::as_object), name).unwrap();
+        let mut extra = served.clone();
+        if extra["resources"].get(gv).is_none() {
+            extra["resources"][gv] = json!({});
+        }
+        extra["resources"][gv][name] = fixture["upstream"]["resources"][gv][name].clone();
+        let f = compare(&fixture, &extra, &statuses);
+        assert!(
+            f.iter().any(|m| m.starts_with(&format!(
+                "{key}: served but listed in `missing` (owner {node}): delete its line"
+            ))),
+            "{f:?}"
+        );
+        let mut done = statuses.clone();
+        done.insert(node.to_owned(), "done".to_owned());
+        let f = compare(&fixture, &served, &done);
+        assert!(
+            f.contains(&format!("{key}: owned by done node {node} but NOT served")),
+            "{f:?}"
+        );
+    }
 
     // --- what the newly served kinds need from the shipped server --------
     // Bootstrap: the two system PriorityClasses, as upstream creates them.
@@ -703,6 +753,142 @@ async fn served_surface_matches_upstream_for_done_nodes() {
     h.shutdown().await.unwrap();
 }
 
+/// The four rules on a SYNTHETIC fixture and graph, independent of the
+/// committed ones (the same scenario as `CompareTest` in
+/// `tools/served-surface/test_unit.py`): `core` is done, `workloads` was
+/// reopened but `batch/v1/jobs` is in the served baseline, `logs` and `rest`
+/// are unfinished and own the `missing` resources.
+#[test]
+fn comparison_rules_on_a_synthetic_fixture() {
+    let res = |kind: &str| json!({ "kind": kind, "namespaced": true, "singularName": "", "verbs": ["get", "list"] });
+    let fixture = json!({
+        "upstream": {
+            "kubernetesVersion": "v9.9.9",
+            "coreVersions": ["v1"],
+            "groups": [
+                { "name": "apps", "versions": ["v1"], "preferredVersion": "v1" },
+                { "name": "batch", "versions": ["v1"], "preferredVersion": "v1" },
+                { "name": "rest.example", "versions": ["v1"], "preferredVersion": "v1" },
+            ],
+            "resources": {
+                "v1": { "pods": res("Pod"), "pods/log": res("Pod"), "pods/status": res("Pod") },
+                "apps/v1": { "deployments": res("Deployment") },
+                "batch/v1": { "cronjobs": res("CronJob"), "jobs": res("Job") },
+                "rest.example/v1": { "things": res("Thing") },
+            },
+        },
+        "owners": {
+            "v1": { "*": "core", "pods/log": "logs" },
+            "apps/v1": { "*": "core" },
+            "batch/v1": { "jobs": "workloads", "cronjobs": "rest" },
+            "rest.example/v1": { "*": "rest" },
+        },
+        "missing": ["batch/v1/cronjobs", "rest.example/v1/things", "v1/pods/log"],
+    });
+    let served = json!({
+        "coreVersions": ["v1"],
+        "groups": [
+            { "name": "apps", "versions": ["v1"], "preferredVersion": "v1" },
+            { "name": "batch", "versions": ["v1"], "preferredVersion": "v1" },
+        ],
+        "resources": {
+            "v1": { "pods": res("Pod"), "pods/status": res("Pod") },
+            "apps/v1": { "deployments": res("Deployment") },
+            "batch/v1": { "jobs": res("Job") },
+        },
+    });
+    let statuses: BTreeMap<String, String> = [
+        ("core", "done"),
+        ("workloads", "todo"),
+        ("logs", "in-progress"),
+        ("rest", "todo"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let with = |node: &str, status: &str| {
+        let mut st = statuses.clone();
+        st.insert(node.to_owned(), status.to_owned());
+        st
+    };
+    assert_eq!(compare(&fixture, &served, &statuses), [] as [&str; 0]);
+
+    // (a) a baseline resource stays served whatever its owner's status.
+    let mut s = served.clone();
+    s["resources"]["batch/v1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("jobs");
+    assert_eq!(
+        compare(&fixture, &s, &statuses),
+        ["batch/v1/jobs: in the served baseline (owner workloads, todo) but NOT served"]
+    );
+    let mut s = served.clone();
+    s["resources"]["v1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pods/status");
+    assert_eq!(
+        compare(&fixture, &s, &statuses),
+        ["v1/pods/status: in the served baseline (owner core, done) but NOT served"]
+    );
+    // (b) an unserved resource passes only while its owner is not done.
+    assert_eq!(
+        compare(&fixture, &served, &with("logs", "done")),
+        ["v1/pods/log: owned by done node logs but NOT served"]
+    );
+    assert_eq!(
+        compare(&fixture, &served, &with("logs", "blocked")),
+        [] as [&str; 0]
+    );
+    // (c) served but listed as missing: the fixture changes in the same
+    // commit, by exactly one deleted line.
+    let mut s = served.clone();
+    s["resources"]["batch/v1"]["cronjobs"] = res("CronJob");
+    let f = compare(&fixture, &s, &statuses);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(
+        f.first().unwrap().starts_with(
+            "batch/v1/cronjobs: served but listed in `missing` (owner rest): delete its line"
+        ),
+        "{f:?}"
+    );
+    let mut fixed = fixture.clone();
+    fixed["missing"] = json!(["rest.example/v1/things", "v1/pods/log"]);
+    assert_eq!(compare(&fixed, &s, &statuses), [] as [&str; 0]);
+    // (d) the list is not a ledger: sorted upstream keys, nothing else.
+    let mut bad = fixture.clone();
+    bad["missing"] = json!(["v1/pods/log", "batch/v1/cronjobs", "rest.example/v1/things"]);
+    assert_eq!(
+        compare(&bad, &served, &statuses),
+        ["fixture: `missing` must be sorted and free of duplicates"]
+    );
+    bad["missing"] = json!([
+        "batch/v1/cronjobs",
+        "batch/v1/nope",
+        "rest.example/v1/things",
+        "v1/pods/log"
+    ]);
+    assert_eq!(
+        compare(&bad, &served, &statuses),
+        ["batch/v1/nope: listed in `missing` but not an upstream resource"]
+    );
+    let mut bad = fixture.clone();
+    bad["reopen"] = json!({});
+    assert_eq!(
+        compare(&bad, &served, &statuses),
+        ["fixture: the `reopen` ledger is gone; list unserved resources in `missing`"]
+    );
+    // A group whose every resource is missing is not served at all.
+    let mut s = served.clone();
+    s["groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "name": "rest.example", "versions": ["v1"], "preferredVersion": "v1" }));
+    let f = compare(&fixture, &s, &statuses);
+    assert!(f.iter().any(|m| m.starts_with("/apis groups:")), "{f:?}");
+}
+
 #[test]
 fn owner_rules_pick_the_most_specific_rule() {
     let rules = json!({
@@ -718,4 +904,617 @@ fn owner_rules_pick_the_most_specific_rule() {
     let statuses = graph_statuses("- id: a\n  title: x\n  status: done\n- id: b\n  status: todo\n");
     assert_eq!(statuses.get("a").map(String::as_str), Some("done"));
     assert_eq!(statuses.get("b").map(String::as_str), Some("todo"));
+}
+
+async fn poll_until(what: &str, timeout: Duration, mut pred: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if pred().await {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Finding 4 (P0) + legacy core `v1` endpoints through `SingleNodeServer::start`:
+///
+/// 1. Namespace deletion empties custom resources and `CSIStorageCapacity` so
+///    recreating the namespace never exposes old objects.
+/// 2. When listing a resource fails (e.g. RBAC revoked), the Namespace
+///    controller sets `NamespaceDeletionContentFailure=True` and holds the
+///    `kubernetes` finalizer until listing succeeds again.
+/// 3. Garbage collection handles Background, Foreground (holding the owner
+///    while a CR dependent carries a custom finalizer) and Orphan deletion of
+///    a ConfigMap owning a CustomResource dependent.
+/// 4. `v1/componentstatuses` (deprecated `Warning` header) and legacy
+///    `POST /api/v1/namespaces/{ns}/bindings` work end-to-end over HTTPS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finding_4_namespace_reuse_incomplete_listing_gc_and_legacy_core() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = h.local_addr();
+    let kc_yaml = std::fs::read_to_string(h.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Admin {
+        addr,
+        ca: &kc.ca_cert_pem,
+        cert: &kc.client_cert_pem,
+        key: &kc.client_key_pem,
+    };
+
+    // --- legacy core v1: componentstatuses + bindings ---------------------
+    let (code, headers, cs_list) = admin.get_with_headers("/api/v1/componentstatuses").await;
+    assert_eq!(code, 200, "{cs_list}");
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("warning")
+                && v.contains("v1 ComponentStatus is deprecated in v1.19+")),
+        "missing deprecation Warning header: {headers:?}"
+    );
+    let cs_items = cs_list["items"].as_array().unwrap();
+    let cs_names: Vec<&str> = cs_items
+        .iter()
+        .map(|c| c["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(cs_names, ["controller-manager", "etcd-0", "scheduler"]);
+    for item in cs_items {
+        assert_eq!(item["conditions"][0]["status"], "True", "{item}");
+    }
+
+    // Legacy `POST /api/v1/namespaces/default/bindings` binds a pod using a
+    // non-default schedulerName so the in-process scheduler never races us.
+    let (code, created_pod) = admin
+        .post(
+            "/api/v1/namespaces/default/pods",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": { "name": "legacy-bind-pod" },
+                "spec": {
+                    "schedulerName": "manual-test-scheduler",
+                    "containers": [{ "name": "c", "image": "registry.invalid/pause:1" }],
+                },
+            }),
+        )
+        .await;
+    assert_eq!(code, 201, "{created_pod}");
+    assert!(
+        created_pod["spec"]["nodeName"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+    let (code, bind_resp) = admin
+        .post(
+            "/api/v1/namespaces/default/bindings",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Binding",
+                "metadata": { "name": "legacy-bind-pod", "namespace": "default" },
+                "target": { "apiVersion": "v1", "kind": "Node", "name": h.node_name() },
+            }),
+        )
+        .await;
+    assert_eq!(code, 201, "{bind_resp}");
+    assert_eq!(bind_resp["status"], "Success");
+    let (code, bound_pod) = admin
+        .get("/api/v1/namespaces/default/pods/legacy-bind-pod")
+        .await;
+    assert_eq!(code, 200);
+    assert_eq!(bound_pod["spec"]["nodeName"], h.node_name());
+
+    // --- establish a custom resource definition ---------------------------
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": { "name": "widgets.f4.example.com" },
+        "spec": {
+            "group": "f4.example.com",
+            "scope": "Namespaced",
+            "names": { "plural": "widgets", "singular": "widget", "kind": "Widget", "listKind": "WidgetList" },
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "schema": { "openAPIV3Schema": { "type": "object", "properties": {
+                    "spec": { "type": "object", "properties": { "tag": { "type": "string" } } },
+                } } },
+            }],
+        },
+    });
+    let (code, resp) = admin
+        .post(
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            &crd,
+        )
+        .await;
+    assert_eq!(code, 201, "{resp}");
+    poll_until("CRD Established", Duration::from_secs(10), || async {
+        let (c, doc) = admin
+            .get("/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.f4.example.com")
+            .await;
+        c == 200
+            && doc["status"]["conditions"].as_array().is_some_and(|cs| {
+                cs.iter()
+                    .any(|x| x["type"] == "Established" && x["status"] == "True")
+            })
+    })
+    .await;
+
+    // --- (1) Namespace reuse with CR + CSIStorageCapacity -----------------
+    let (code, resp) = admin
+        .post(
+            "/api/v1/namespaces",
+            &json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": "f4-reuse" } }),
+        )
+        .await;
+    assert_eq!(code, 201, "{resp}");
+    let (code, resp) = admin
+        .post(
+            "/apis/f4.example.com/v1/namespaces/f4-reuse/widgets",
+            &json!({
+                "apiVersion": "f4.example.com/v1",
+                "kind": "Widget",
+                "metadata": { "name": "stale-widget" },
+                "spec": { "tag": "before-delete" },
+            }),
+        )
+        .await;
+    assert_eq!(code, 201, "{resp}");
+    let (code, resp) = admin
+        .post(
+            "/apis/storage.k8s.io/v1/namespaces/f4-reuse/csistoragecapacities",
+            &json!({
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "CSIStorageCapacity",
+                "metadata": { "name": "stale-cap" },
+                "storageClassName": "fast",
+                "capacity": "1Gi",
+            }),
+        )
+        .await;
+    assert_eq!(code, 201, "{resp}");
+    let (code, resp) = admin.delete("/api/v1/namespaces/f4-reuse", None).await;
+    assert_eq!(code, 200, "{resp}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (c, ns) = admin.get("/api/v1/namespaces/f4-reuse").await;
+        if c == 404 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for namespace f4-reuse finalized; last status ({c}): {ns}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Recreate the namespace and verify neither old object is exposed.
+    let (code, resp) = admin
+        .post(
+            "/api/v1/namespaces",
+            &json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": "f4-reuse" } }),
+        )
+        .await;
+    assert_eq!(code, 201, "{resp}");
+    let (code, widgets) = admin
+        .get("/apis/f4.example.com/v1/namespaces/f4-reuse/widgets")
+        .await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        widgets["items"].as_array().unwrap().len(),
+        0,
+        "stale CR exposed after namespace reuse: {widgets}"
+    );
+    let (code, caps) = admin
+        .get("/apis/storage.k8s.io/v1/namespaces/f4-reuse/csistoragecapacities")
+        .await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        caps["items"].as_array().unwrap().len(),
+        0,
+        "stale CSIStorageCapacity exposed after namespace reuse: {caps}"
+    );
+
+    // --- (2) Incomplete listing holds namespace finalization --------------
+    let ns_role_path =
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:controller:namespace-controller";
+    let (code, saved_ns_role) = admin.get(ns_role_path).await;
+    assert_eq!(code, 200, "{saved_ns_role}");
+    // Strip the wildcard rule so listing `f4.example.com/v1/widgets` gets 403.
+    let mut narrowed = saved_ns_role.clone();
+    narrowed["rules"] = json!([
+        { "apiGroups": [""], "resources": ["namespaces"], "verbs": ["delete", "get", "list", "watch"] },
+        { "apiGroups": [""], "resources": ["namespaces/finalize", "namespaces/status"], "verbs": ["update"] },
+    ]);
+    let (code, updated) = admin.put(ns_role_path, &narrowed).await;
+    assert_eq!(code, 200, "{updated}");
+
+    let (code, resp) = admin
+        .post(
+            "/api/v1/namespaces",
+            &json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": "f4-hold" } }),
+        )
+        .await;
+    assert_eq!(code, 201, "{resp}");
+    let (code, resp) = admin
+        .post(
+            "/apis/f4.example.com/v1/namespaces/f4-hold/widgets",
+            &json!({
+                "apiVersion": "f4.example.com/v1",
+                "kind": "Widget",
+                "metadata": { "name": "must-hold" },
+                "spec": { "tag": "hold" },
+            }),
+        )
+        .await;
+    assert_eq!(code, 201, "{resp}");
+    let (code, resp) = admin.delete("/api/v1/namespaces/f4-hold", None).await;
+    assert_eq!(code, 200, "{resp}");
+    poll_until(
+        "NamespaceDeletionContentFailure=True on f4-hold",
+        Duration::from_secs(15),
+        || async {
+            let (c, ns) = admin.get("/api/v1/namespaces/f4-hold").await;
+            c == 200
+                && ns["status"]["conditions"].as_array().is_some_and(|cs| {
+                    cs.iter().any(|x| {
+                        x["type"] == "NamespaceDeletionContentFailure" && x["status"] == "True"
+                    })
+                })
+        },
+    )
+    .await;
+    // Namespace stays Terminating with `kubernetes` finalizer and CR intact.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (code, held_ns) = admin.get("/api/v1/namespaces/f4-hold").await;
+    assert_eq!(code, 200, "namespace finalized despite listing failure!");
+    assert_eq!(held_ns["status"]["phase"], "Terminating");
+    assert_eq!(held_ns["spec"]["finalizers"], json!(["kubernetes"]));
+    assert_eq!(
+        admin
+            .get("/apis/f4.example.com/v1/namespaces/f4-hold/widgets/must-hold")
+            .await
+            .0,
+        200
+    );
+
+    // Restore the namespace-controller role -> namespace empties & finalizes.
+    let (code, latest_ns_role) = admin.get(ns_role_path).await;
+    assert_eq!(code, 200);
+    let mut restored = latest_ns_role;
+    restored["rules"] = saved_ns_role["rules"].clone();
+    let (code, resp) = admin.put(ns_role_path, &restored).await;
+    assert_eq!(code, 200, "{resp}");
+    poll_until(
+        "f4-hold finalized after restoring role",
+        Duration::from_secs(20),
+        || async { admin.get("/api/v1/namespaces/f4-hold").await.0 == 404 },
+    )
+    .await;
+
+    // --- (3) GC Background, Foreground, and Orphan with CR dependents -----
+    let make_owner_and_cr = |owner_name: &'static str,
+                             cr_name: &'static str,
+                             block: bool,
+                             finalizers: Vec<&'static str>| async move {
+        let (code, cm) = admin
+            .post(
+                "/api/v1/namespaces/default/configmaps",
+                &json!({
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": { "name": owner_name },
+                }),
+            )
+            .await;
+        assert_eq!(code, 201, "{cm}");
+        let owner_uid = cm["metadata"]["uid"].as_str().unwrap().to_owned();
+        let (code, cr) = admin
+            .post(
+                "/apis/f4.example.com/v1/namespaces/default/widgets",
+                &json!({
+                    "apiVersion": "f4.example.com/v1",
+                    "kind": "Widget",
+                    "metadata": {
+                        "name": cr_name,
+                        "finalizers": finalizers,
+                        "ownerReferences": [{
+                            "apiVersion": "v1",
+                            "kind": "ConfigMap",
+                            "name": owner_name,
+                            "uid": owner_uid,
+                            "controller": true,
+                            "blockOwnerDeletion": block,
+                        }],
+                    },
+                    "spec": { "tag": cr_name },
+                }),
+            )
+            .await;
+        assert_eq!(code, 201, "{cr}");
+    };
+
+    // 3a. Background deletion: owner removed, GC deletes CR dependent.
+    make_owner_and_cr("f4-owner-bg", "f4-dep-bg", true, vec![]).await;
+    let (code, resp) = admin
+        .delete(
+            "/api/v1/namespaces/default/configmaps/f4-owner-bg",
+            Some(&json!({ "apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background" })),
+        )
+        .await;
+    assert_eq!(code, 200, "{resp}");
+    poll_until(
+        "GC background deletes CR dependent",
+        Duration::from_secs(20),
+        || async {
+            admin
+                .get("/apis/f4.example.com/v1/namespaces/default/widgets/f4-dep-bg")
+                .await
+                .0
+                == 404
+        },
+    )
+    .await;
+
+    // 3b. Foreground deletion: owner held by `foregroundDeletion` while CR
+    // dependent carries a custom finalizer, then both finish once released.
+    make_owner_and_cr(
+        "f4-owner-fg",
+        "f4-dep-fg",
+        true,
+        vec!["example.com/block-gc"],
+    )
+    .await;
+    let (code, resp) = admin
+        .delete(
+            "/api/v1/namespaces/default/configmaps/f4-owner-fg",
+            Some(&json!({ "apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Foreground" })),
+        )
+        .await;
+    assert_eq!(code, 200, "{resp}");
+    poll_until(
+        "GC foreground marks CR dependent for deletion",
+        Duration::from_secs(20),
+        || async {
+            let (c, w) = admin
+                .get("/apis/f4.example.com/v1/namespaces/default/widgets/f4-dep-fg")
+                .await;
+            c == 200 && w["metadata"]["deletionTimestamp"].is_string()
+        },
+    )
+    .await;
+    // Owner MUST still exist with `foregroundDeletion` finalizer while dep-fg lives.
+    let (code, owner_fg) = admin
+        .get("/api/v1/namespaces/default/configmaps/f4-owner-fg")
+        .await;
+    assert_eq!(code, 200, "foreground owner vanished before CR dependent!");
+    assert!(
+        owner_fg["metadata"]["finalizers"]
+            .as_array()
+            .is_some_and(|fs| fs.iter().any(|f| f == "foregroundDeletion")),
+        "{owner_fg}"
+    );
+    // Release the CR dependent's custom finalizer -> both dependent and owner disappear.
+    let (code, mut dep_fg) = admin
+        .get("/apis/f4.example.com/v1/namespaces/default/widgets/f4-dep-fg")
+        .await;
+    assert_eq!(code, 200);
+    dep_fg["metadata"]["finalizers"] = json!([]);
+    let (code, resp) = admin
+        .put(
+            "/apis/f4.example.com/v1/namespaces/default/widgets/f4-dep-fg",
+            &dep_fg,
+        )
+        .await;
+    assert_eq!(code, 200, "{resp}");
+    poll_until(
+        "foreground owner and CR dependent both deleted",
+        Duration::from_secs(20),
+        || async {
+            admin
+                .get("/apis/f4.example.com/v1/namespaces/default/widgets/f4-dep-fg")
+                .await
+                .0
+                == 404
+                && admin
+                    .get("/api/v1/namespaces/default/configmaps/f4-owner-fg")
+                    .await
+                    .0
+                    == 404
+        },
+    )
+    .await;
+
+    // 3c. Orphan deletion: owner deleted, CR dependent survives with ownerRef stripped.
+    make_owner_and_cr("f4-owner-orphan", "f4-dep-orphan", true, vec![]).await;
+    let (code, resp) = admin
+        .delete(
+            "/api/v1/namespaces/default/configmaps/f4-owner-orphan",
+            Some(&json!({ "apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Orphan" })),
+        )
+        .await;
+    assert_eq!(code, 200, "{resp}");
+    poll_until(
+        "GC orphan removes owner and strips CR ownerReferences",
+        Duration::from_secs(20),
+        || async {
+            let owner_gone = admin
+                .get("/api/v1/namespaces/default/configmaps/f4-owner-orphan")
+                .await
+                .0
+                == 404;
+            let (c, w) = admin
+                .get("/apis/f4.example.com/v1/namespaces/default/widgets/f4-dep-orphan")
+                .await;
+            let no_refs = w["metadata"]["ownerReferences"]
+                .as_array()
+                .is_none_or(Vec::is_empty);
+            owner_gone && c == 200 && no_refs
+        },
+    )
+    .await;
+
+    h.shutdown().await.unwrap();
+}
+
+/// Finding 17 (P1): Tier-1 smoke through the real `rustkube-server-single` CLI
+/// entry point with production defaults (controllers ON by default, NOT
+/// `ServerConfig::for_tests`). Turning controllers off in `ServerConfig::new`
+/// or breaking CLI default parsing fails this test immediately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finding_17_cli_production_defaults_smoke() {
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                drop(c.kill());
+                drop(c.wait());
+            }
+        }
+    }
+
+    let fixture: Value =
+        serde_json::from_str(&repo_file("tools/served-surface/surface.json")).unwrap();
+    let statuses = graph_statuses(&repo_file("docs/build-graph/graph.yaml"));
+
+    // Pick a free loopback port.
+    let port = {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap().port()
+    };
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_rustkube-server-single");
+    let child = std::process::Command::new(bin)
+        .args([
+            "server",
+            "--single-node",
+            "--fake-runtime",
+            "--ephemeral",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--bind-addr",
+            &format!("127.0.0.1:{port}"),
+            "--no-metrics",
+            "--no-proxy",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {bin}: {e}"));
+    let mut guard = ChildGuard(Some(child));
+    let kc_path = data_dir.join("admin.kubeconfig");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !kc_path.exists() {
+        if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
+            panic!("CLI server exited early with {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for kubeconfig"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kc_yaml = std::fs::read_to_string(&kc_path).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let admin = Admin {
+        addr,
+        ca: &kc.ca_cert_pem,
+        cert: &kc.client_cert_pem,
+        key: &kc.client_key_pem,
+    };
+
+    poll_until(
+        "CLI server /readyz 200",
+        Duration::from_secs(30),
+        || async {
+            raw_https_request(
+                addr,
+                "GET",
+                "/readyz",
+                admin.ca,
+                Some((admin.cert, admin.key)),
+                &[],
+            )
+            .await
+            .is_ok_and(|(c, _)| c == 200)
+        },
+    )
+    .await;
+
+    // 1. Discovery matches the committed upstream fixture.
+    let served = fetch_served(admin).await;
+    let failures = compare(&fixture, &served, &statuses);
+    assert!(
+        failures.is_empty(),
+        "CLI server discovery differs from fixture:\n  {}",
+        failures.join("\n  ")
+    );
+
+    // 2. Production controller defaults are active: `componentstatuses` reports
+    //    `controller-manager` Healthy and the Job controller creates a Pod.
+    let (code, cm_status) = admin
+        .get("/api/v1/componentstatuses/controller-manager")
+        .await;
+    assert_eq!(code, 200, "{cm_status}");
+    assert_eq!(
+        cm_status["conditions"][0]["status"], "True",
+        "controller-manager not Healthy under production CLI defaults: {cm_status}"
+    );
+    let (code, created_job) = admin
+        .post(
+            "/apis/batch/v1/namespaces/default/jobs",
+            &json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": { "name": "cli-smoke" },
+                "spec": { "template": { "spec": {
+                    "restartPolicy": "Never",
+                    "containers": [{ "name": "c", "image": "registry.invalid/busybox:1" }],
+                } } },
+            }),
+        )
+        .await;
+    assert_eq!(code, 201, "{created_job}");
+    poll_until(
+        "production-default Job controller creates Pod",
+        Duration::from_secs(20),
+        || async {
+            let (c, j) = admin
+                .get("/apis/batch/v1/namespaces/default/jobs/cli-smoke")
+                .await;
+            c == 200 && j["status"]["active"] == 1
+        },
+    )
+    .await;
+
+    // Graceful SIGTERM shutdown.
+    let mut child = guard.0.take().unwrap();
+    let pid = child.id().to_string();
+    let _sig = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM to CLI server");
+    let stop_deadline = Instant::now() + Duration::from_secs(20);
+    let exit = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= stop_deadline {
+            drop(child.kill());
+            drop(child.wait());
+            panic!("CLI server did not exit within 20s of SIGTERM");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        exit.success(),
+        "CLI server exited non-zero on SIGTERM: {exit}"
+    );
 }

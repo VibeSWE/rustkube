@@ -3,32 +3,43 @@
 
 Rule 1 of the definition of done: a build-graph node is `done` only when what
 it built is reachable through the shipped server. This gate starts the release
-binary exactly as an operator would (`server --single-node`), and with the real
-pinned `kubectl` v1.37:
+binary as an operator would (`server --single-node`, durable storage,
+production controller defaults), and with the real pinned `kubectl` v1.37:
 
 1. reads legacy discovery and applies `surface.compare` against
    `surface.json` (the same rules as the tier-1 test
    `crates/rustkube-server-single/tests/suite/served_surface.rs`);
-2. re-checks every `reopen` ledger entry live (its group-version or resource
-   must still answer 404 / be absent from discovery);
-3. proves each newly served group with real requests: `kubectl api-resources`
-   lists it and a representative object makes a create + get + delete round
-   trip (a Job reconciled to completion by the in-process Job controller, a
-   StorageClass, a RuntimeClass, a CustomResourceDefinition plus one custom
-   resource, the two system PriorityClasses and a pod using
-   `system-cluster-critical`), together with the rejected writes that show
-   the upstream validation is wired (not metadata-only).
+2. proves each served group with real requests:
+   - `core-legacy`: `v1/componentstatuses` (list, get, short name `cs`,
+     v1.19+ deprecation `Warning` header, read-only enforcement) and legacy
+     `POST /api/v1/namespaces/{ns}/bindings`;
+   - `batch`: Job defaulting, controller Pod creation and completion, matching
+     AND non-matching `status.successful` field selectors, `/status` spec
+     isolation, immutable template rejection, and GC cleanup;
+   - `storage.k8s.io`: client requests for all 6 advertised kinds
+     (`StorageClass`, `VolumeAttachment`, `CSIDriver`, `CSINode`,
+     `CSIStorageCapacity`, `VolumeAttributesClass`) and both status endpoints
+     (`volumeattachments/status`, `csinodes/status`);
+   - `node.k8s.io`: `RuntimeClass` round-trip and validation;
+   - `apiextensions.k8s.io`: CRD establishment, CR round-trip & schema check,
+     namespace deletion with a live CR and `CSIStorageCapacity` (namespace
+     reuse exposes neither), GC deletion of a CR dependent, and a DURABLE
+     restart with a live CRD + CR still present;
+   - `scheduling.k8s.io`: system `PriorityClass` bootstrap, delete protection,
+     and Pod priority admission;
+   - `worker-a-checks`: client checks for Worker A's R2 findings (default
+     StorageClass on a PVC, RuntimeClass applied to a Pod, strategy `Warning:`
+     header, and empty `inlineVolumeSpec` rejection on `VolumeAttachment`).
 
 The sandbox this gate runs in cannot start containers (no root, no user
 namespaces), so the server runs with `--fake-runtime`: the Job's pod is
 created, scheduled and reported Running by the real scheduler + kubelet over
 the fake runtime, and the gate then plays the container's part by writing
 `status.phase: Succeeded` through `pods/status`. Everything else (API,
-admission, Job controller, garbage collection) is the shipped code. The
-report states this as `jobCompletion`.
+admission, controllers, durable WAL/RaftStore, garbage collection) is the
+shipped code.
 
-Writes a JSON report (`--report`); exit status 0 only when every check
-passed.
+Writes a JSON report (`--report`); exit status 0 only when every check passed.
 """
 
 from __future__ import annotations
@@ -53,8 +64,6 @@ import surface  # noqa: E402
 
 sys.path.insert(0, str(REPO_ROOT / "tools" / "kubectl-skew-harness"))
 from skewharness import install  # noqa: E402
-
-NOT_FOUND = "the server could not find the requested resource"
 
 
 class Failure(Exception):
@@ -90,11 +99,21 @@ class Kubectl:
             raise Failure(f"kubectl {' '.join(args)}: exit {r.returncode}: {r.stderr.strip() or r.stdout.strip()}")
         return r.stdout
 
-    def fails(self, *args: str, needle: str, stdin: str | None = None) -> str:
+    def ok_with_stderr(self, *args: str, stdin: str | None = None, timeout: int = 60) -> tuple[str, str]:
+        r = self.run(*args, stdin=stdin, timeout=timeout)
+        if r.returncode != 0:
+            raise Failure(f"kubectl {' '.join(args)}: exit {r.returncode}: {r.stderr.strip() or r.stdout.strip()}")
+        return r.stdout, r.stderr
+
+    def fails(self, *args: str, needle: str | None = None, stdin: str | None = None) -> str:
         r = self.run(*args, stdin=stdin)
         out = r.stderr + r.stdout
-        if r.returncode == 0 or needle not in out:
-            raise Failure(f"kubectl {' '.join(args)}: expected failure containing {needle!r}, got exit {r.returncode}: {out.strip()}")
+        if r.returncode == 0 or (needle is not None and needle not in out):
+            raise Failure(
+                f"kubectl {' '.join(args)}: expected failure"
+                + (f" containing {needle!r}" if needle is not None else "")
+                + f", got exit {r.returncode}: {out.strip()}"
+            )
         return out.strip()
 
     def json(self, *args: str) -> dict:
@@ -141,22 +160,65 @@ def api_resources(k: Kubectl, group: str) -> set[str]:
 # --- per-group proofs ---------------------------------------------------------
 
 
-def check_reopen(k: Kubectl, fixture: dict, served: dict) -> list[dict]:
-    """Every `reopen` entry is still unserved; record the live response."""
-    out = []
-    probed: dict[str, str] = {}
-    for key, entry in fixture.get("reopen", {}).items():
-        gv, name = surface.split_key(key, fixture["upstream"]["resources"])
-        expect(name not in served["resources"].get(gv, {}), f"{key}: in the reopen ledger but served")
-        if gv not in served["resources"]:
-            path = f"/apis/{gv}" if "/" in gv else f"/api/{gv}"
-            if path not in probed:
-                probed[path] = k.fails("get", "--raw", path, needle=NOT_FOUND)
-            live = f"GET {path} -> {probed[path]}"
-        else:
-            live = f"absent from the served {gv} discovery document"
-        out.append({"resource": key, "node": entry["node"], "live": live})
-    return out
+def prove_core_legacy(k: Kubectl) -> dict:
+    core_res = api_resources(k, "")
+    expect("componentstatuses" in core_res, f"componentstatuses missing from core api-resources: {sorted(core_res)}")
+    expect("bindings" in core_res, f"bindings missing from core api-resources: {sorted(core_res)}")
+
+    # `v1/componentstatuses`: list + short name `cs` + deprecation warning + named get + read-only.
+    out, err = k.ok_with_stderr("get", "cs", "--no-headers")
+    expect(
+        "v1 ComponentStatus is deprecated in v1.19+" in err,
+        f"expected deprecation Warning on `kubectl get cs`, stderr was: {err!r}",
+    )
+    rows = {line.split()[0]: line.split()[1] for line in out.splitlines() if line.strip()}
+    expect(
+        rows == {"controller-manager": "Healthy", "etcd-0": "Healthy", "scheduler": "Healthy"},
+        f"unexpected `kubectl get cs` rows: {rows}",
+    )
+    etcd = k.json("get", "componentstatus", "etcd-0")
+    expect(
+        etcd["kind"] == "ComponentStatus"
+        and etcd["metadata"]["name"] == "etcd-0"
+        and etcd["conditions"][0]["status"] == "True",
+        f"unexpected componentstatus etcd-0: {etcd}",
+    )
+    k.fails("delete", "cs", "etcd-0", needle="MethodNotAllowed")
+
+    # Legacy `POST /api/v1/namespaces/default/bindings`: bind a pod whose
+    # schedulerName is not the default scheduler so it stays Pending until we bind it.
+    nodes = k.json("get", "nodes")["items"]
+    expect(bool(nodes), "expected at least one Node for legacy binding proof")
+    node_name = nodes[0]["metadata"]["name"]
+    pod_yaml = """\
+apiVersion: v1
+kind: Pod
+metadata:
+  name: surface-legacy-bind
+  namespace: default
+spec:
+  schedulerName: manual-surface-scheduler
+  containers:
+  - name: c
+    image: registry.invalid/surface/pause:1
+"""
+    k.ok("create", "-f", "-", stdin=pod_yaml)
+    try:
+        before = k.json("get", "pod", "surface-legacy-bind", "-n", "default")
+        expect(not before["spec"].get("nodeName"), f"pod already bound before legacy binding: {before['spec']}")
+        binding = {
+            "apiVersion": "v1",
+            "kind": "Binding",
+            "metadata": {"name": "surface-legacy-bind", "namespace": "default"},
+            "target": {"apiVersion": "v1", "kind": "Node", "name": node_name},
+        }
+        resp = json.loads(k.ok("create", "--raw", "/api/v1/namespaces/default/bindings", "-f", "-", stdin=json.dumps(binding)))
+        expect(resp.get("status") == "Success", f"legacy binding reply: {resp}")
+        after = k.json("get", "pod", "surface-legacy-bind", "-n", "default")
+        expect(after["spec"].get("nodeName") == node_name, f"pod not bound to {node_name}: {after['spec']}")
+    finally:
+        k.run("delete", "pod", "surface-legacy-bind", "-n", "default", "--wait=true", "--timeout=60s")
+    return {}
 
 
 JOB = """\
@@ -247,12 +309,29 @@ def prove_batch(k: Kubectl) -> dict:
     row = k.ok("get", "job", "surface-pi", "-n", "default", "--no-headers").split()
     expect(row[:3] == ["surface-pi", "Complete", "1/1"], f"kubectl get job (complete): {row}")
     k.ok("wait", "--for=condition=complete", "job/surface-pi", "-n", "default", "--timeout=30s")
+
+    # Field selector proof: BOTH matching AND non-matching `status.successful`
+    # queries (so an ignored selector fails).
     hits = k.ok("get", "jobs", "-n", "default", "--field-selector=status.successful=1", "-o", "name").split()
     expect(hits == ["job.batch/surface-pi"], f"field selector status.successful=1: {hits}")
+    misses = k.ok("get", "jobs", "-n", "default", "--field-selector=status.successful=0", "-o", "name").split()
+    expect(misses == [], f"non-matching field selector status.successful=0 must be empty, got: {misses}")
 
-    # A status write cannot change the spec; a main write cannot change the template.
-    j["spec"]["template"]["spec"]["containers"][0]["image"] = "registry.invalid/other:2"
-    k.fails("replace", "-f", "-", stdin=json.dumps(j), needle="spec.template: Invalid value")
+    # `/status` subresource write attempting to alter `spec` MUST leave `spec` unchanged.
+    status_attempt = json.loads(json.dumps(j))
+    status_attempt["spec"]["backoffLimit"] = 99
+    status_attempt["spec"]["template"]["spec"]["containers"][0]["image"] = "registry.invalid/status-mutated:9"
+    k.ok("replace", "--subresource=status", "-f", "-", stdin=json.dumps(status_attempt))
+    after_status = k.json("get", "job", "surface-pi", "-n", "default")
+    expect(
+        after_status["spec"]["backoffLimit"] == 6
+        and after_status["spec"]["template"]["spec"]["containers"][0]["image"] == "registry.invalid/surface/pi:1",
+        f"/status write mutated Job spec: {after_status['spec']}",
+    )
+
+    # Main write cannot change the immutable template.
+    after_status["spec"]["template"]["spec"]["containers"][0]["image"] = "registry.invalid/other:2"
+    k.fails("replace", "-f", "-", stdin=json.dumps(after_status), needle="spec.template: Invalid value")
 
     k.ok("delete", "job", "surface-pi", "-n", "default", "--wait=true", "--timeout=60s")
     k.fails("get", "job", "surface-pi", "-n", "default", needle='jobs.batch "surface-pi" not found')
@@ -274,6 +353,8 @@ def prove_storage(k: Kubectl) -> dict:
         for r in ("csidrivers", "csinodes", "csistoragecapacities", "storageclasses", "volumeattachments", "volumeattributesclasses")
     }
     expect(names == want, f"kubectl api-resources --api-group=storage.k8s.io: {sorted(names)}")
+
+    # 1. StorageClass
     sc = (
         "apiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata:\n  name: surface-fast\n"
         "provisioner: example.com/fast\nparameters:\n  tier: gold\n"
@@ -295,15 +376,91 @@ def prove_storage(k: Kubectl) -> dict:
         stdin=sc.replace("surface-fast", "surface-bad").replace("example.com/fast", ""),
         needle="provisioner: Required value",
     )
+
+    # 2. VolumeAttachment + `volumeattachments/status`
     va = (
         "apiVersion: storage.k8s.io/v1\nkind: VolumeAttachment\nmetadata:\n  name: surface-va\n"
         "spec:\n  attacher: csi.example.com\n  nodeName: node-a\n  source:\n    persistentVolumeName: pv-a\n"
     )
     k.ok("create", "-f", "-", stdin=va)
     got_va = k.json("get", "volumeattachment", "surface-va")
-    got_va["spec"]["nodeName"] = "node-b"
-    k.fails("replace", "-f", "-", stdin=json.dumps(got_va), needle="spec: Invalid value")
+    bad_va = json.loads(json.dumps(got_va))
+    bad_va["spec"]["nodeName"] = "node-b"
+    k.fails("replace", "-f", "-", stdin=json.dumps(bad_va), needle="spec: Invalid value")
+    # Write `/status` with both a valid status update and an illicit spec edit -> status updates, spec stays intact.
+    va_status = json.loads(json.dumps(got_va))
+    va_status["spec"]["nodeName"] = "mutated-by-status"
+    va_status["status"] = {"attached": True}
+    k.ok("replace", "--subresource=status", "-f", "-", stdin=json.dumps(va_status))
+    after_va = k.json("get", "volumeattachment", "surface-va")
+    expect(
+        after_va.get("status", {}).get("attached") is True and after_va["spec"]["nodeName"] == "node-a",
+        f"volumeattachments/status write failed or mutated spec: {after_va}",
+    )
     k.ok("delete", "volumeattachment", "surface-va")
+
+    # 3. CSIDriver
+    cd = (
+        "apiVersion: storage.k8s.io/v1\nkind: CSIDriver\nmetadata:\n  name: csi.surface.example.com\n"
+        "spec:\n  attachRequired: true\n  podInfoOnMount: false\n"
+    )
+    k.ok("create", "-f", "-", stdin=cd)
+    got_cd = k.json("get", "csidriver", "csi.surface.example.com")
+    expect(got_cd["spec"].get("attachRequired") is True, f"CSIDriver round-trip: {got_cd}")
+    k.ok("delete", "csidriver", "csi.surface.example.com")
+    k.fails("get", "csidriver", "csi.surface.example.com", needle="not found")
+
+    # 4. CSINode + `csinodes/status`
+    cn = (
+        "apiVersion: storage.k8s.io/v1\nkind: CSINode\nmetadata:\n  name: surface-csinode\n"
+        "spec:\n  drivers:\n  - name: csi.surface.example.com\n    nodeID: surface-node-1\n"
+        "    topologyKeys: ['topology.example.com/zone']\n"
+    )
+    k.ok("create", "-f", "-", stdin=cn)
+    got_cn = k.json("get", "csinode", "surface-csinode")
+    expect(
+        len(got_cn["spec"].get("drivers") or []) == 1 and got_cn["spec"]["drivers"][0]["nodeID"] == "surface-node-1",
+        f"CSINode round-trip: {got_cn}",
+    )
+    cn_status = json.loads(json.dumps(got_cn))
+    cn_status["spec"]["drivers"] = []
+    k.ok("replace", "--subresource=status", "-f", "-", stdin=json.dumps(cn_status))
+    after_cn = k.json("get", "csinode", "surface-csinode")
+    expect(
+        len(after_cn["spec"].get("drivers") or []) == 1,
+        f"csinodes/status write mutated spec: {after_cn}",
+    )
+    k.ok("delete", "csinode", "surface-csinode")
+    k.fails("get", "csinode", "surface-csinode", needle="not found")
+
+    # 5. CSIStorageCapacity
+    cap = (
+        "apiVersion: storage.k8s.io/v1\nkind: CSIStorageCapacity\nmetadata:\n  name: surface-cap\n  namespace: default\n"
+        "storageClassName: surface-fast\ncapacity: 1Gi\n"
+    )
+    k.ok("create", "-f", "-", stdin=cap)
+    got_cap = k.json("get", "csistoragecapacity", "surface-cap", "-n", "default")
+    expect(
+        got_cap["storageClassName"] == "surface-fast" and got_cap["capacity"] == "1Gi",
+        f"CSIStorageCapacity round-trip: {got_cap}",
+    )
+    k.ok("delete", "csistoragecapacity", "surface-cap", "-n", "default")
+    k.fails("get", "csistoragecapacity", "surface-cap", "-n", "default", needle="not found")
+
+    # 6. VolumeAttributesClass
+    vac = (
+        "apiVersion: storage.k8s.io/v1\nkind: VolumeAttributesClass\nmetadata:\n  name: surface-vac\n"
+        "driverName: csi.surface.example.com\nparameters:\n  iops: '3000'\n"
+    )
+    k.ok("create", "-f", "-", stdin=vac)
+    got_vac = k.json("get", "volumeattributesclass", "surface-vac")
+    expect(
+        got_vac["driverName"] == "csi.surface.example.com" and got_vac["parameters"] == {"iops": "3000"},
+        f"VolumeAttributesClass round-trip: {got_vac}",
+    )
+    k.ok("delete", "volumeattributesclass", "surface-vac")
+    k.fails("get", "volumeattributesclass", "surface-vac", needle="not found")
+
     k.ok("delete", "storageclass", "surface-fast")
     k.fails("get", "storageclass", "surface-fast", needle='storageclasses.storage.k8s.io "surface-fast" not found')
     return {}
@@ -351,7 +508,7 @@ spec:
 """
 
 
-def prove_crd(k: Kubectl) -> dict:
+def prove_crd(k: Kubectl, restart_server) -> dict:
     expect(
         api_resources(k, "apiextensions.k8s.io") == {"customresourcedefinitions.apiextensions.k8s.io"},
         "kubectl api-resources --api-group=apiextensions.k8s.io does not list exactly customresourcedefinitions",
@@ -363,11 +520,82 @@ def prove_crd(k: Kubectl) -> dict:
     k.ok("create", "-f", "-", stdin=widget)
     expect(k.json("get", "wd", "w1", "-n", "default")["spec"] == {"size": 3}, "custom resource round trip")
     k.fails("create", "-f", "-", stdin=widget.replace("w1", "w2").replace("size: 3", "size: 0"), needle="spec.size: Invalid value")
-    k.ok("delete", "widget", "w1", "-n", "default")
-    k.fails("get", "widget", "w1", "-n", "default", needle='widgets.surface.example.com "w1" not found')
+
+    # Finding 4 live proof: namespace deletion with a CR and CSIStorageCapacity,
+    # then recreating the namespace exposes neither old object.
+    k.ok("create", "namespace", "surface-ns-cr")
+    k.ok(
+        "create",
+        "-f",
+        "-",
+        stdin=widget.replace("name: w1", "name: w-ns").replace("namespace: default", "namespace: surface-ns-cr"),
+    )
+    k.ok(
+        "create",
+        "-f",
+        "-",
+        stdin=(
+            "apiVersion: storage.k8s.io/v1\nkind: CSIStorageCapacity\n"
+            "metadata:\n  name: cap-ns\n  namespace: surface-ns-cr\n"
+            "storageClassName: fast\ncapacity: 1Gi\n"
+        ),
+    )
+    k.ok("delete", "namespace", "surface-ns-cr", "--wait=true", "--timeout=60s")
+    k.fails("get", "namespace", "surface-ns-cr", needle="not found")
+    k.ok("create", "namespace", "surface-ns-cr")
+    expect(
+        k.json("get", "widgets", "-n", "surface-ns-cr")["items"] == [],
+        "stale CR survived namespace deletion and reuse",
+    )
+    expect(
+        k.json("get", "csistoragecapacities", "-n", "surface-ns-cr")["items"] == [],
+        "stale CSIStorageCapacity survived namespace deletion and reuse",
+    )
+    k.ok("delete", "namespace", "surface-ns-cr", "--wait=true", "--timeout=60s")
+
+    # Finding 4 live proof: GC deletes a custom-resource dependent when its ConfigMap owner is deleted.
+    k.ok("create", "configmap", "surface-gc-owner", "-n", "default")
+    cm = k.json("get", "configmap", "surface-gc-owner", "-n", "default")
+    gc_widget = {
+        "apiVersion": "surface.example.com/v1",
+        "kind": "Widget",
+        "metadata": {
+            "name": "w-gc",
+            "namespace": "default",
+            "ownerReferences": [
+                {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "name": "surface-gc-owner",
+                    "uid": cm["metadata"]["uid"],
+                    "controller": True,
+                    "blockOwnerDeletion": True,
+                }
+            ],
+        },
+        "spec": {"size": 2},
+    }
+    k.ok("create", "-f", "-", stdin=json.dumps(gc_widget))
+    k.ok("delete", "configmap", "surface-gc-owner", "-n", "default")
+    wait_for(
+        "GC to delete the Widget CR dependent",
+        lambda: k.run("get", "widget", "w-gc", "-n", "default").returncode != 0,
+        timeout=60,
+    )
+
+    # Finding 18 live proof: durable restart with CRD and live CR (`w1`) still present.
+    restart_server()
+    k.ok("wait", "--for=condition=established", "crd/widgets.surface.example.com", "--timeout=30s")
+    after_restart = k.json("get", "wd", "w1", "-n", "default")
+    expect(
+        after_restart["spec"] == {"size": 3},
+        f"live CR did not survive durable restart: {after_restart}",
+    )
+
+    # Delete the CRD while `w1` is still live (tests CRD deletion cleanup, not pre-deleted CR).
     k.ok("delete", "crd", "widgets.surface.example.com", "--wait=true", "--timeout=60s")
     k.fails("get", "crd", "widgets.surface.example.com", needle="not found")
-    return {}
+    return {"durableRestartWithLiveCR": True}
 
 
 def prove_scheduling(k: Kubectl) -> dict:
@@ -407,32 +635,128 @@ def prove_scheduling(k: Kubectl) -> dict:
     return {}
 
 
-PROOFS = (
-    ("batch", prove_batch),
-    ("storage.k8s.io", prove_storage),
-    ("node.k8s.io", prove_node),
-    ("apiextensions.k8s.io", prove_crd),
-    ("scheduling.k8s.io", prove_scheduling),
-)
+def prove_worker_a_checks(k: Kubectl) -> dict:
+    """Release-gate checks that verify Worker A's R2 findings (3, 7, 11, 14).
+
+    Runs all four independently and fails clearly naming each missing behavior
+    so combining Worker A's and Worker B's commits turns the whole gate green.
+    """
+    errs: list[str] = []
+
+    # 1. Default StorageClass on a PVC (Worker A Finding 11)
+    default_sc = (
+        "apiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata:\n  name: surface-default-sc\n"
+        "  annotations:\n    storageclass.kubernetes.io/is-default-class: 'true'\n"
+        "provisioner: example.com/default\n"
+    )
+    pvc_yaml = (
+        "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: surface-default-pvc\n  namespace: default\n"
+        "spec:\n  accessModes: [ReadWriteOnce]\n  resources:\n    requests:\n      storage: 1Gi\n"
+    )
+    try:
+        k.ok("create", "-f", "-", stdin=default_sc)
+        k.ok("create", "-f", "-", stdin=pvc_yaml)
+        pvc = k.json("get", "pvc", "surface-default-pvc", "-n", "default")
+        if pvc["spec"].get("storageClassName") != "surface-default-sc":
+            errs.append(
+                f"default StorageClass on PVC not applied (needs worker A Finding 11): got storageClassName={pvc['spec'].get('storageClassName')!r}"
+            )
+    except Failure as e:
+        errs.append(f"default StorageClass check (needs worker A Finding 11): {e}")
+    finally:
+        k.run("delete", "pvc", "surface-default-pvc", "-n", "default", "--ignore-not-found=true")
+        k.run("delete", "storageclass", "surface-default-sc", "--ignore-not-found=true")
+
+    # 2. RuntimeClass on a Pod (Worker A Finding 7)
+    rc_yaml = (
+        "apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: surface-rc-pod\n"
+        "handler: runc\noverhead:\n  podFixed:\n    cpu: 100m\n"
+    )
+    bad_rc_pod = (
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: surface-bad-rc-pod\n  namespace: default\n"
+        "spec:\n  runtimeClassName: does-not-exist-rc\n  containers:\n  - name: c\n    image: registry.invalid/surface/pause:1\n"
+    )
+    good_rc_pod = (
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: surface-good-rc-pod\n  namespace: default\n"
+        "spec:\n  schedulerName: manual-surface-scheduler\n  runtimeClassName: surface-rc-pod\n"
+        "  containers:\n  - name: c\n    image: registry.invalid/surface/pause:1\n"
+    )
+    try:
+        k.ok("create", "-f", "-", stdin=rc_yaml)
+        r_bad = k.run("create", "-f", "-", stdin=bad_rc_pod)
+        if r_bad.returncode == 0:
+            errs.append("Pod referencing missing RuntimeClass was accepted (needs worker A Finding 7)")
+            k.run("delete", "pod", "surface-bad-rc-pod", "-n", "default", "--ignore-not-found=true")
+        k.ok("create", "-f", "-", stdin=good_rc_pod)
+        pod = k.json("get", "pod", "surface-good-rc-pod", "-n", "default")
+        if pod["spec"].get("overhead", {}).get("cpu") != "100m":
+            errs.append(
+                f"RuntimeClass overhead not applied to Pod (needs worker A Finding 7): got overhead={pod['spec'].get('overhead')!r}"
+            )
+    except Failure as e:
+        errs.append(f"RuntimeClass Pod check (needs worker A Finding 7): {e}")
+    finally:
+        k.run("delete", "pod", "surface-good-rc-pod", "-n", "default", "--ignore-not-found=true")
+        k.run("delete", "pod", "surface-bad-rc-pod", "-n", "default", "--ignore-not-found=true")
+        k.run("delete", "runtimeclass", "surface-rc-pod", "--ignore-not-found=true")
+
+    # 3. Strategy `Warning:` header on CSIDriver tokenRequests without serviceAccountTokenInSecrets (Worker A Finding 14)
+    warn_cd = (
+        "apiVersion: storage.k8s.io/v1\nkind: CSIDriver\nmetadata:\n  name: warn.surface.example.com\n"
+        "spec:\n  tokenRequests:\n  - audience: warn.example.com\n"
+    )
+    try:
+        _, err = k.ok_with_stderr("create", "-f", "-", stdin=warn_cd)
+        if "Warning:" not in err:
+            errs.append(f"missing HTTP Warning header on CSIDriver create (needs worker A Finding 14): stderr={err!r}")
+    except Failure as e:
+        errs.append(f"Warning header check (needs worker A Finding 14): {e}")
+    finally:
+        k.run("delete", "csidriver", "warn.surface.example.com", "--ignore-not-found=true")
+
+    # 4. Empty `inlineVolumeSpec: {}` rejected on VolumeAttachment (Worker A Finding 3)
+    bad_inline_va = (
+        "apiVersion: storage.k8s.io/v1\nkind: VolumeAttachment\nmetadata:\n  name: surface-bad-inline-va\n"
+        "spec:\n  attacher: csi.example.com\n  nodeName: node-a\n  source:\n    inlineVolumeSpec: {}\n"
+    )
+    try:
+        r_inline = k.run("create", "-f", "-", stdin=bad_inline_va)
+        if r_inline.returncode == 0:
+            errs.append("VolumeAttachment with empty inlineVolumeSpec: {} was accepted (needs worker A Finding 3)")
+            k.run("delete", "volumeattachment", "surface-bad-inline-va", "--ignore-not-found=true")
+    except Failure as e:
+        errs.append(f"inline-volume rejection check (needs worker A Finding 3): {e}")
+    finally:
+        k.run("delete", "volumeattachment", "surface-bad-inline-va", "--ignore-not-found=true")
+
+    if errs:
+        raise Failure("; ".join(errs))
+    return {"checks": ["defaultStorageClassOnPVC", "runtimeClassOnPod", "strategyWarningHeader", "inlineVolumeSpecRejected"]}
 
 
-def start_server(binary: Path, work: Path) -> tuple[subprocess.Popen, Path]:
+def start_server(binary: Path, work: Path, port: int, boot_idx: int) -> tuple[subprocess.Popen, Path]:
     data = work / "data"
-    data.mkdir(parents=True)
+    data.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(binary),
         "server",
         "--single-node",
         "--fake-runtime",
-        "--ephemeral",
         "--data-dir",
         str(data),
         "--bind-addr",
-        f"127.0.0.1:{free_port()}",
+        f"127.0.0.1:{port}",
+        "--wal-fdatasync",
+        "--allow-volatile-wal",
+        "--wal-segment-mib",
+        "4",
+        "--wal-slots",
+        "4",
         "--no-metrics",
         "--no-proxy",
     ]
-    log = open(work / "server.log", "wb")
+    log_path = work / (f"server.log" if boot_idx == 0 else f"server-{boot_idx}.log")
+    log = open(log_path, "wb")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     return proc, data / "admin.kubeconfig"
 
@@ -475,7 +799,10 @@ def main() -> int:
         "failures": [],
         "groups": {},
     }
-    proc, kubeconfig = start_server(binary, work)
+    port = free_port()
+    state = {"proc": None, "boot": 0}
+    proc, kubeconfig = start_server(binary, work, port, 0)
+    state["proc"] = proc
     started = time.monotonic()
     try:
         k = Kubectl(kubectl, kubeconfig, work / "kubectl-cache", kube_log)
@@ -483,12 +810,25 @@ def main() -> int:
             subprocess.run([str(kubectl), "version", "--client", "-o", "json"], capture_output=True, text=True, check=True).stdout
         )["clientVersion"]["gitVersion"]
 
-        def ready():
-            if proc.poll() is not None:
-                raise Failure(f"server exited with {proc.returncode}: see {work / 'server.log'}")
-            return kubeconfig.exists() and k.run("get", "--raw", "/readyz").returncode == 0
+        def wait_ready():
+            p = state["proc"]
+            log_file = work / ("server.log" if state["boot"] == 0 else f"server-{state['boot']}.log")
 
-        wait_for("the server to be ready", ready, timeout=60)
+            def ready():
+                if p.poll() is not None:
+                    raise Failure(f"server exited with {p.returncode}: see {log_file}")
+                return kubeconfig.exists() and k.run("get", "--raw", "/readyz").returncode == 0
+
+            wait_for("the server to be ready", ready, timeout=60)
+
+        def restart_server():
+            stop_server(state["proc"])
+            state["boot"] += 1
+            new_proc, _ = start_server(binary, work, port, state["boot"])
+            state["proc"] = new_proc
+            wait_ready()
+
+        wait_ready()
         kube_log.clear()
         report["serverVersion"] = k.raw("/version")["gitVersion"]
 
@@ -496,16 +836,22 @@ def main() -> int:
         failures, tally = surface.compare(fixture, served, statuses)
         report["surface"] = {
             "served": len(tally["served"]),
-            "expectedMissing": tally["expectedMissing"],
-            "reopen": tally["reopen"],
+            "missing": tally["missing"],
+            "missingByOwner": tally["missingByOwner"],
             "byGroupVersion": tally["byGroupVersion"],
         }
         report["failures"] += [f"surface: {f}" for f in failures]
-        try:
-            report["reopenLive"] = check_reopen(k, fixture, served)
-        except Failure as e:
-            report["failures"].append(f"reopen: {e}")
-        for group, proof in PROOFS:
+
+        proofs = (
+            ("core-legacy", lambda kk: prove_core_legacy(kk)),
+            ("batch", lambda kk: prove_batch(kk)),
+            ("storage.k8s.io", lambda kk: prove_storage(kk)),
+            ("node.k8s.io", lambda kk: prove_node(kk)),
+            ("apiextensions.k8s.io", lambda kk: prove_crd(kk, restart_server)),
+            ("scheduling.k8s.io", lambda kk: prove_scheduling(kk)),
+            ("worker-a-checks", lambda kk: prove_worker_a_checks(kk)),
+        )
+        for group, proof in proofs:
             mark = len(kube_log)
             entry: dict = {"ok": False}
             try:
@@ -518,14 +864,15 @@ def main() -> int:
     except Failure as e:
         report["failures"].append(str(e))
     finally:
-        stop_server(proc)
+        if state["proc"] is not None:
+            stop_server(state["proc"])
         report["seconds"] = round(time.monotonic() - started, 1)
         report["ok"] = not report["failures"]
         if args.report:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             args.report.write_text(json.dumps(report, indent=2) + "\n")
         if not report["ok"]:
-            log = work / "server.log"
+            log = work / ("server.log" if state["boot"] == 0 else f"server-{state['boot']}.log")
             if log.exists():
                 sys.stderr.write(f"--- last lines of {log} ---\n" + "\n".join(log.read_text(errors="replace").splitlines()[-30:]) + "\n")
         if args.work_dir is None and report["ok"]:
@@ -533,8 +880,7 @@ def main() -> int:
 
     s = report.get("surface", {})
     print(
-        f"served-surface: {s.get('served', '?')} served, {len(s.get('expectedMissing', []))} expected-missing, "
-        f"{len(s.get('reopen', []))} in the reopen ledger; proofs: "
+        f"served-surface: {s.get('served', '?')} served, {len(s.get('missing', []))} missing; proofs: "
         + ", ".join(f"{g}={'ok' if e['ok'] else 'FAIL'}" for g, e in report["groups"].items())
         + f" ({report['seconds']}s)"
     )

@@ -211,13 +211,20 @@ pub const MIGRATION_V3_CONTROLLER_MANAGER: &[u8] = b"v3-controller-manager";
 /// -> current store must still be checked once; administrator deletions and
 /// customisations are preserved either way.
 pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
-/// Migration marker (current): on top of [`MIGRATION_V4_CONTROLLER_MANAGER`],
+/// Migration marker: on top of [`MIGRATION_V4_CONTROLLER_MANAGER`],
 /// an **exact** v4 controller-manager `ClusterRole`
-/// ([`controller_manager_cluster_role_v4`]) was upgraded in place to the
+/// ([`crate::rbac_migration::controller_manager_rules_v4`]) was upgraded in place to the
 /// role that also covers the Job controller (`batch` `jobs/status`), which
 /// the server runs since `batch/v1` Jobs are served. Administrator deletions
 /// and customisations are preserved, as before.
 pub const MIGRATION_V5_CONTROLLER_MANAGER: &[u8] = b"v5-controller-manager";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V5_CONTROLLER_MANAGER`], the garbage collector and the
+/// Namespace controller were granted their own upstream-shaped roles
+/// ([`garbage_collector_cluster_role`],
+/// [`namespace_controller_cluster_role`]) once. The ordered table of all
+/// migrations is [`crate::rbac_migration::MIGRATIONS`].
+pub const MIGRATION_V6_CONTROLLER_IDENTITIES: &[u8] = b"v6-controller-identities";
 
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
@@ -275,6 +282,16 @@ pub const ROLE_BOOTSTRAP: &str = "system:rk-bootstrap";
 pub const USER_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
 /// ClusterRole / ClusterRoleBinding name for the in-process core controller manager.
 pub const ROLE_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
+/// Username the in-process garbage collector acts as (upstream runs it as
+/// the `generic-garbage-collector` service account bound to the role of the
+/// same name).
+pub const USER_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
+/// `ClusterRole` (and binding) of [`USER_GARBAGE_COLLECTOR`].
+pub const ROLE_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
+/// Username the in-process Namespace controller acts as.
+pub const USER_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
+/// `ClusterRole` (and binding) of [`USER_NAMESPACE_CONTROLLER`].
+pub const ROLE_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
 
 pub(crate) const PREFIX_CLUSTERROLES: &[u8] = b"/registry/clusterroles/";
 pub(crate) const PREFIX_CLUSTERROLEBINDINGS: &[u8] = b"/registry/clusterrolebindings/";
@@ -311,6 +328,20 @@ pub fn serviceaccount_controller_identity() -> Identity {
 #[must_use]
 pub fn controller_manager_identity() -> Identity {
     Identity::new(USER_CONTROLLER_MANAGER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Identity of the in-process garbage collector
+/// ([`garbage_collector_cluster_role`]).
+#[must_use]
+pub fn garbage_collector_identity() -> Identity {
+    Identity::new(USER_GARBAGE_COLLECTOR).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Identity of the in-process Namespace controller
+/// ([`namespace_controller_cluster_role`]).
+#[must_use]
+pub fn namespace_controller_identity() -> Identity {
+    Identity::new(USER_NAMESPACE_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -548,16 +579,6 @@ pub const CONTROLLER_MANAGER_SUBRESOURCES: &[(&str, &str)] = &[
     ("batch", "jobs/status"),
 ];
 
-/// [`CONTROLLER_MANAGER_SUBRESOURCES`] of the v4 role (before the Job
-/// controller ran in the server): frozen, see
-/// [`controller_manager_cluster_role_v4`].
-const CONTROLLER_MANAGER_SUBRESOURCES_V4: &[(&str, &str)] = &[
-    ("", "namespaces/finalize"),
-    ("", "namespaces/status"),
-    ("apps", "deployments/status"),
-    ("apps", "replicasets/status"),
-];
-
 fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -583,19 +604,6 @@ fn strs(v: &[&str]) -> Vec<String> {
 #[must_use]
 pub fn controller_manager_cluster_role() -> ClusterRole {
     derive_controller_manager_cluster_role(CONTROLLER_MANAGER_SUBRESOURCES)
-}
-
-/// The **exact** `ClusterRole/system:rk-controller-manager` every server
-/// from the least-privilege rewrite up to the one that started the Job
-/// controller created (migration marker
-/// [`MIGRATION_V4_CONTROLLER_MANAGER`]): the current role without the
-/// `batch` `jobs/status` grant. Kept only so the one-time v5 migration can
-/// recognise an untouched v4 role (rules equal **exactly**) and replace it
-/// in place; any other rule set is an administrator's decision and is
-/// preserved.
-#[must_use]
-pub fn controller_manager_cluster_role_v4() -> ClusterRole {
-    derive_controller_manager_cluster_role(CONTROLLER_MANAGER_SUBRESOURCES_V4)
 }
 
 fn derive_controller_manager_cluster_role(subresources: &[(&str, &str)]) -> ClusterRole {
@@ -810,6 +818,97 @@ pub fn controller_manager_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_CONTROLLER_MANAGER, USER_CONTROLLER_MANAGER)
 }
 
+fn wildcard_rule(verbs: &[&str], groups: &[&str], resources: &[&str]) -> PolicyRule {
+    PolicyRule {
+        verbs: Some(strs(verbs)),
+        api_groups: strs(groups),
+        resources: strs(resources),
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    }
+}
+
+/// `ClusterRole/system:controller:generic-garbage-collector`, rule for rule
+/// upstream v1.37.3 `bootstrappolicy/controller_policy.go`:
+///
+/// ```text
+/// NewRule("get", "list", "watch", "patch", "update", "delete").Groups("*").Resources("*")
+/// eventsRule() = NewRule("create", "update", "patch").Groups("", "events.k8s.io").Resources("events")
+/// ```
+///
+/// (stored with sorted verbs, as `RuleOrDie` does — byte for byte upstream's
+/// `testdata/controller-roles.yaml`).
+///
+/// The collector lists and watches EVERY served resource (custom resources
+/// included), reads owners and patches or deletes dependents; a narrower
+/// role would leave dependents of kinds it cannot see behind.
+#[must_use]
+pub fn garbage_collector_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_GARBAGE_COLLECTOR),
+        rules: Some(vec![
+            wildcard_rule(
+                &["delete", "get", "list", "patch", "update", "watch"],
+                &["*"],
+                &["*"],
+            ),
+            wildcard_rule(
+                &["create", "patch", "update"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`garbage_collector_cluster_role`] to [`USER_GARBAGE_COLLECTOR`].
+#[must_use]
+pub fn garbage_collector_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_GARBAGE_COLLECTOR, USER_GARBAGE_COLLECTOR)
+}
+
+/// `ClusterRole/system:controller:namespace-controller`, rule for rule
+/// upstream v1.37.3 `bootstrappolicy/controller_policy.go`:
+///
+/// ```text
+/// NewRule("get", "list", "watch", "delete").Groups("").Resources("namespaces")
+/// NewRule("update").Groups("").Resources("namespaces/finalize", "namespaces/status")
+/// NewRule("get", "list", "watch", "delete", "deletecollection").Groups("*").Resources("*")
+/// ```
+///
+/// The controller empties a terminating namespace of EVERY namespaced
+/// resource the server serves, custom resources included.
+#[must_use]
+pub fn namespace_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_NAMESPACE_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(&["delete", "get", "list", "watch"], &[""], &["namespaces"]),
+            wildcard_rule(
+                &["update"],
+                &[""],
+                &["namespaces/finalize", "namespaces/status"],
+            ),
+            wildcard_rule(
+                &["delete", "deletecollection", "get", "list", "watch"],
+                &["*"],
+                &["*"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`namespace_controller_cluster_role`] to
+/// [`USER_NAMESPACE_CONTROLLER`].
+#[must_use]
+pub fn namespace_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_NAMESPACE_CONTROLLER, USER_NAMESPACE_CONTROLLER)
+}
+
 fn is_node_graph_scoped_resource(resource: &str) -> bool {
     let base = resource.split_once('/').map_or(resource, |(b, _)| b);
     matches!(
@@ -890,7 +989,6 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     roles.push(sa_controller_cluster_role());
     roles.push(rbac_syncer_cluster_role());
     roles.push(bootstrap_cluster_role());
-    roles.push(controller_manager_cluster_role());
     roles
 }
 
@@ -915,7 +1013,6 @@ pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBindin
     bindings.push(sa_controller_cluster_role_binding());
     bindings.push(rbac_syncer_cluster_role_binding());
     bindings.push(bootstrap_cluster_role_binding());
-    bindings.push(controller_manager_cluster_role_binding());
     bindings
 }
 

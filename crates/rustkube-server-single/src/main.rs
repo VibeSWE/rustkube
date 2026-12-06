@@ -298,10 +298,17 @@ fn main() -> ExitCode {
         }
         Command::RunSingleNode(cfg) => {
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+            // Release builds use a tight 512 KiB worker stack; unoptimized
+            // debug frames are much larger and overflow 512 KiB under controllers.
+            let stack_size = if cfg!(debug_assertions) {
+                4 * 1024 * 1024
+            } else {
+                512 * 1024
+            };
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(workers)
                 .max_blocking_threads(16)
-                .thread_stack_size(512 * 1024)
+                .thread_stack_size(stack_size)
                 .enable_all()
                 .build()
             {

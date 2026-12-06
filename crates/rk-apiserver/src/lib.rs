@@ -57,6 +57,7 @@ pub mod discovery;
 pub mod error;
 pub mod httpcache;
 pub mod kind;
+pub mod legacy_core;
 pub mod loopback;
 pub mod metrics_api;
 pub mod node_proxy;
@@ -91,6 +92,7 @@ pub use catalog::{
 pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};
 pub use kind::ApiKind;
+pub use legacy_core::{COMPONENT_STATUS_DEPRECATION, ComponentHealth, ComponentStatusSource};
 pub use loopback::{LoopbackClient, LoopbackWatch};
 pub use node_proxy::{KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig};
 pub use openapi::{BundleError, OpenApiBundle};
