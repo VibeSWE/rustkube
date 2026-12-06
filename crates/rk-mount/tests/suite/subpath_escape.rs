@@ -292,12 +292,18 @@ fn ensure_dir_beneath_strict_creates_nested_and_refuses_all_symlinks() {
     assert!(!t.join("outside/newdir").exists());
 }
 
-/// `ensure_dir_beneath` `fchmod`s every directory it creates, so the
-/// process umask cannot strip bits (setgid survives too, which `mkdir`
-/// never applies from `mode`).
+/// `ensure_dir_beneath` creates every directory with a single umask-free
+/// `mkdirat` (thread-private umask, no `fchmod`), so the process umask
+/// cannot strip bits; setgid is inherited from the `setgid` volume root by
+/// every created component.
 #[test]
 fn ensure_dir_beneath_is_umask_proof() {
     let t = fixture();
+    std::fs::set_permissions(
+        t.join("vol"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o2775),
+    )
+    .unwrap();
     let vol = t.open("vol");
     let want = 0o2777;
     ensure_dir_beneath(&vol, "u/v/w", Mode::from_raw_mode(want)).unwrap();
