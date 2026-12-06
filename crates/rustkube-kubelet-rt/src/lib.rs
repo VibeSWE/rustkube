@@ -1039,12 +1039,39 @@ pub fn nodev_remount_flags(inherited: rustkube_oci::MountFlags) -> rustkube_oci:
     inherited | rustkube_oci::MountFlags::BIND | rustkube_oci::MountFlags::NODEV
 }
 
+/// Verifies the effective `fstatvfs` flags of a prepared container rootfs
+/// overlay: requires `ST_NODEV` and rejects `ST_RDONLY` (catching Linux
+/// `ovl_fill_super` silent `SB_RDONLY` downgrades when `ovl_make_workdir`
+/// fails).
+///
+/// # Errors
+/// [`ErrorKind::Runtime`] when `ST_NODEV` is absent or `ST_RDONLY` is set.
+pub fn check_rootfs_overlay_flags(flags: rustix::fs::StatVfsMountFlags) -> Result<()> {
+    use rustix::fs::StatVfsMountFlags;
+    if !flags.contains(StatVfsMountFlags::NODEV) {
+        return Err(err(
+            ErrorKind::Runtime,
+            "prepare rootfs",
+            "container rootfs overlay is not ST_NODEV",
+        ));
+    }
+    if flags.contains(StatVfsMountFlags::RDONLY) {
+        return Err(err(
+            ErrorKind::Runtime,
+            "prepare rootfs",
+            "container rootfs overlay mounted read-only unexpectedly (kernel overlayfs downgraded to SB_RDONLY)",
+        ));
+    }
+    Ok(())
+}
+
 /// Makes the mounted rootfs at `merged` `nodev` (remounting it through a
-/// pinned `O_PATH` fd when needed) and verifies `ST_NODEV`. R4 P1-2: the
-/// remount flags come from the pinned fd via [`rk_mount::inherited_mount_flags`]
-/// so `MS_NOSYMFOLLOW` (and every other restriction) is kept.
+/// pinned `O_PATH` fd when needed) and verifies `ST_NODEV` and writability
+/// (not `ST_RDONLY`). R4 P1-2: the remount flags come from the pinned fd via
+/// [`rk_mount::inherited_mount_flags`] so `MS_NOSYMFOLLOW` (and every other
+/// restriction) is kept.
 fn ensure_rootfs_nodev(merged: &Path) -> Result<()> {
-    use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
+    use rustix::fs::{Mode, OFlags};
     let io_err = |what: &str, e: rustix::io::Errno| rt_err(what, &io::Error::from(e));
     let fd = rustix::fs::open(
         merged,
@@ -1062,14 +1089,7 @@ fn ensure_rootfs_nodev(merged: &Path) -> Result<()> {
     let now = rustix::fs::fstatvfs(&fd)
         .map_err(|e| io_err("fstatvfs rootfs", e))?
         .f_flag;
-    if !now.contains(StatVfsMountFlags::NODEV) {
-        return Err(err(
-            ErrorKind::Runtime,
-            "prepare rootfs",
-            "container rootfs overlay is not ST_NODEV",
-        ));
-    }
-    Ok(())
+    check_rootfs_overlay_flags(now)
 }
 
 fn is_mount_point(p: &Path) -> bool {
@@ -2163,6 +2183,18 @@ mod tests {
             "{f:?}"
         );
         assert!(!f.contains(M::RDONLY));
+    }
+
+    #[test]
+    fn rootfs_overlay_flags_reject_silent_rdonly_downgrade() {
+        use rustix::fs::StatVfsMountFlags as S;
+        check_rootfs_overlay_flags(S::NODEV).expect("rw nodev overlay passes");
+        let e = check_rootfs_overlay_flags(S::NODEV | S::RDONLY).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Runtime);
+        assert!(e.to_string().contains("SB_RDONLY"), "{e}");
+        let e = check_rootfs_overlay_flags(S::empty()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Runtime);
+        assert!(e.to_string().contains("ST_NODEV"), "{e}");
     }
 
     fn container_cfg() -> ContainerConfig {

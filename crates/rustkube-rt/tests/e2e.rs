@@ -1458,6 +1458,7 @@ fn userns_idmapped_rootfs_and_volume() {
         echo READY; trap 'exit 0' TERM; sleep 60 & wait";
     let app = s.run_sh(&mut c, &pod, "app", script, |sp| {
         sp.rootfs = root.to_string_lossy().into_owned();
+        sp.capabilities = 1; // CAP_CHOWN inside the pod userns
         sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
         sp.mounts = vec![vol_mount(&vol, "", "/work", false)];
     });

@@ -2260,6 +2260,45 @@ fn setup_rootfs(
     })
 }
 
+/// Verifies that an overlayfs rootfs prepared for a user-namespaced pod
+/// (`hostUsers: false`) reflects `expected.host_start` on its root inode
+/// `(uid, gid)` and is writable when `readonly_rootfs` is `false`.
+///
+/// Linux `ovl_fs_type` does not set `FS_ALLOW_IDMAP`; the caller mounts
+/// overlayfs over idmapped read-only lower layers and a non-idmapped writable
+/// upperdir chowned to `host_start:host_start` (idmapping upperdir/workdir
+/// causes `ovl_make_workdir` under host root `creator_cred` to fail with
+/// `EOVERFLOW` and silently downgrade the overlay superblock to `SB_RDONLY`).
+///
+/// # Errors
+/// Ownership mismatch against `expected.host_start`, or unexpected `ST_RDONLY`
+/// when `readonly_rootfs` is `false`.
+pub fn check_userns_overlay_rootfs(
+    root: &Path,
+    expected: crate::api::UserNsMapping,
+    uid: u32,
+    gid: u32,
+    flags: rustix::fs::StatVfsMountFlags,
+    readonly_rootfs: bool,
+) -> io::Result<()> {
+    if uid != expected.host_start || gid != expected.host_start {
+        return Err(bad(&format!(
+            "overlayfs rootfs {} is not mapped to userns host_start {}:{} (observed {uid}:{gid})",
+            root.display(),
+            expected.host_start,
+            expected.host_start
+        )));
+    }
+    if !readonly_rootfs && flags.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
+        return Err(bad(&format!(
+            "overlayfs rootfs {} is unexpectedly read-only (ST_RDONLY) while readonly_rootfs is false \
+             (kernel overlayfs may have downgraded to SB_RDONLY during workdir setup)",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
 fn build_mounts(
     spec: &LaunchSpec,
     vroot: Option<&PinnedVolumeRoot>,
@@ -2287,19 +2326,16 @@ fn build_mounts(
             )?;
             let sfs = step("fstatfs rootfs", rustix::fs::fstatfs(&src))?;
             if u64::try_from(sfs.f_type).unwrap_or(0) == OVERLAYFS_SUPER_MAGIC {
-                // Linux `ovl_fs_type` does not set `FS_ALLOW_IDMAP`; overlayfs
-                // rootfs must have its underlying lower/upper mounts idmapped
-                // before overlayfs creation. Verify the root inode reflects
-                // `m.host_start` and fail closed otherwise.
                 let st = step("fstat overlay rootfs", rustix::fs::fstat(&src))?;
-                if st.st_uid != m.host_start {
-                    return Err(bad(&format!(
-                        "overlayfs rootfs {} is not idmapped to userns host_start {} (observed uid {})",
-                        root.display(),
-                        m.host_start,
-                        st.st_uid
-                    )));
-                }
+                let svfs = step("fstatvfs overlay rootfs", rustix::fs::fstatvfs(&src))?;
+                check_userns_overlay_rootfs(
+                    root,
+                    m,
+                    st.st_uid,
+                    st.st_gid,
+                    svfs.f_flag,
+                    spec.readonly_rootfs,
+                )?;
                 None
             } else {
                 let what = format!("idmapped rootfs {}", root.display());
@@ -4276,6 +4312,28 @@ mod tests {
         check_root_nodev(F::NODEV | F::NOSUID).unwrap();
         let e = check_root_nodev(F::NOSUID | F::RDONLY).unwrap_err();
         assert!(e.to_string().contains("ST_NODEV"), "{e}");
+    }
+
+    #[test]
+    fn userns_overlay_rootfs_check_enforces_owner_and_writability() {
+        use rustix::fs::StatVfsMountFlags as F;
+        let m = crate::api::UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        };
+        let root = Path::new("/var/lib/rustkube/kubelet-rt/containers/c1/merged");
+        check_userns_overlay_rootfs(root, m, 65_536, 65_536, F::NODEV, false).unwrap();
+        check_userns_overlay_rootfs(root, m, 65_536, 65_536, F::NODEV, true).unwrap();
+        check_userns_overlay_rootfs(root, m, 65_536, 65_536, F::NODEV | F::RDONLY, true).unwrap();
+        // Owner mismatch must fail closed.
+        for (uid, gid) in [(0, 0), (65_536, 0), (0, 65_536), (131_072, 131_072)] {
+            let e = check_userns_overlay_rootfs(root, m, uid, gid, F::NODEV, false).unwrap_err();
+            assert!(e.to_string().contains("host_start"), "{e}");
+        }
+        // Unexpected ST_RDONLY when readonly_rootfs is false must fail closed.
+        let e = check_userns_overlay_rootfs(root, m, 65_536, 65_536, F::NODEV | F::RDONLY, false)
+            .unwrap_err();
+        assert!(e.to_string().contains("ST_RDONLY"), "{e}");
     }
 
     /// P1-1: `proc`, `dev` and `sys` are created/pinned strictly beneath the

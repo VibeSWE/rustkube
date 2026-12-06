@@ -1309,9 +1309,45 @@ pub fn verify_erofs_mount(erofs_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens a pinned sandbox user-namespace fd (`<run_dir>/sandboxes/<uid>/user`).
-fn open_userns_pin(pin: &Path) -> io::Result<OwnedFd> {
-    rustix::fs::open(
+/// Verified sandbox user-namespace handle and its KEP-127 host ID start.
+#[derive(Debug)]
+struct OpenedUserNs {
+    fd: OwnedFd,
+    host_start: u32,
+}
+
+/// Opens a pinned sandbox user-namespace fd (`<run_dir>/sandboxes/<uid>/user`)
+/// and verifies its sibling `userns.map` and nsfs pin identity (fail-closed).
+fn open_userns_pin(pin: &Path) -> io::Result<OpenedUserNs> {
+    let sandbox_dir = pin.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "userns pin {} has no parent sandbox directory",
+                pin.display()
+            ),
+        )
+    })?;
+    let mapping = rustkube_rt::userns::read_sandbox_map_file(sandbox_dir).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "missing or invalid {} beside userns pin {}",
+                rustkube_rt::userns::USERNS_MAP_FILE,
+                pin.display()
+            ),
+        )
+    })?;
+    if !rustkube_rt::userns::verify_sandbox_userns_pin(sandbox_dir, mapping) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "userns pin {} is not a verified nsfs user namespace distinct from host",
+                pin.display()
+            ),
+        ));
+    }
+    let fd = rustix::fs::open(
         pin,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
@@ -1321,7 +1357,75 @@ fn open_userns_pin(pin: &Path) -> io::Result<OwnedFd> {
             io::Error::from(e).kind(),
             format!("open userns pin {}: {e}", pin.display()),
         )
+    })?;
+    Ok(OpenedUserNs {
+        fd,
+        host_start: mapping.host_start,
     })
+}
+
+/// Verifies `fstatvfs` flags for a newly mounted writable container overlayfs:
+/// requires `ST_NODEV` and rejects `ST_RDONLY` (catching Linux `ovl_fill_super`
+/// silent `SB_RDONLY` downgrades when `ovl_make_workdir` fails).
+///
+/// # Errors
+/// Missing `ST_NODEV` or unexpected `ST_RDONLY`.
+pub fn check_overlay_mount_flags(flags: StatVfsMountFlags) -> io::Result<()> {
+    if !flags.contains(StatVfsMountFlags::NODEV) {
+        return Err(io::Error::other("overlayfs rootfs is missing ST_NODEV"));
+    }
+    if flags.contains(StatVfsMountFlags::RDONLY) {
+        return Err(io::Error::other(
+            "overlayfs rootfs mounted read-only unexpectedly (kernel overlayfs downgraded to SB_RDONLY)",
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies the root inode ownership `(uid, gid)` of a mounted overlayfs
+/// rootfs matches `expected_host_start` when running in a pod user namespace.
+///
+/// # Errors
+/// Ownership mismatch against `expected_host_start`.
+pub fn check_overlay_root_owner(
+    uid: u32,
+    gid: u32,
+    expected_host_start: Option<u32>,
+) -> io::Result<()> {
+    if let Some(host_start) = expected_host_start {
+        if uid != host_start || gid != host_start {
+            return Err(io::Error::other(format!(
+                "overlayfs rootfs owner {uid}:{gid} does not match userns host_start {host_start}:{host_start}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `merged` is a live writable `nodev` overlayfs (`OVERLAYFS_SUPER_MAGIC`,
+/// `ST_NODEV`, not `ST_RDONLY`), and for user-namespaced pods that its root
+/// inode is owned by `host_start:host_start`.
+fn verify_overlay_mount(merged: &Path, expected_host_start: Option<u32>) -> io::Result<()> {
+    let fd = rustix::fs::open(
+        merged,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let sfs = rustix::fs::fstatfs(&fd).map_err(io::Error::from)?;
+    let f_type = u32::try_from(sfs.f_type).unwrap_or(0);
+    if f_type != OVERLAYFS_SUPER_MAGIC {
+        return Err(io::Error::other(format!(
+            "overlayfs mount {} has f_type {:#x}, expected OVERLAYFS_SUPER_MAGIC ({:#x})",
+            merged.display(),
+            f_type,
+            OVERLAYFS_SUPER_MAGIC
+        )));
+    }
+    let svfs = rustix::fs::fstatvfs(&fd).map_err(io::Error::from)?;
+    check_overlay_mount_flags(svfs.f_flag)?;
+    let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+    check_overlay_root_owner(st.st_uid, st.st_gid, expected_host_start)
 }
 
 /// Clones `src` into a detached mount tree, applies `MOUNT_ATTR_IDMAP | extra`
@@ -1498,32 +1602,72 @@ fn rollback_mounts(paths: &[PathBuf]) {
     }
 }
 
-/// Prepares idmapped `<container_dir>/rw/{upper,work}` for a user-namespaced
-/// overlayfs mount (creating `upper`/`work` on the host filesystem BEFORE
-/// attaching the idmapped bind onto `<container_dir>/rw`).
-fn prepare_idmapped_rw(
+/// Prepares plain (non-idmapped) `<container_dir>/{upper,work}` directories
+/// for an overlayfs rootfs.
+///
+/// For `hostUsers: false` pods (`userns_host_start = Some(host_start)`), only
+/// the read-only lower layers (`erofs` + `objects-idmap` or `lowers/*`) are
+/// idmapped with `MOUNT_ATTR_IDMAP`. `upper` and `work` stay plain host
+/// directories so OverlayFS's host-root `creator_cred` (`fsuid=0, fsgid=0`)
+/// can create `work/work`, copy up files, and create whiteouts without
+/// hitting `-EOVERFLOW` (which causes Linux `ovl_make_workdir` to silently
+/// downgrade the overlay superblock to `SB_RDONLY`). `upper` is `fchown`ed to
+/// `host_start:host_start` (`0755`) through a `O_NOFOLLOW | O_DIRECTORY` fd so
+/// the container root `/` is owned by container `0:0`.
+fn prepare_upper_work(
     container_dir: &Path,
-    userns_fd: BorrowedFd<'_>,
-    rollback: &mut Vec<PathBuf>,
+    userns_host_start: Option<u32>,
 ) -> io::Result<(PathBuf, PathBuf)> {
-    let rw = container_dir.join("rw");
-    let upper = rw.join("upper");
-    let work = rw.join("work");
+    let upper = container_dir.join("upper");
+    let work = container_dir.join("work");
     std::fs::create_dir_all(&upper)?;
     std::fs::create_dir_all(&work)?;
-    if !is_mount_point(&rw) {
-        bind_idmapped_dir(&rw, &rw, userns_fd, 0)?;
-        rollback.push(rw);
+    if let Some(host_start) = userns_host_start {
+        let ufd = rustix::fs::open(
+            &upper,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            io::Error::new(
+                io::Error::from(e).kind(),
+                format!("open upperdir {}: {e}", upper.display()),
+            )
+        })?;
+        rustix::fs::fchown(
+            &ufd,
+            Some(rustix::fs::Uid::from_raw(host_start)),
+            Some(rustix::fs::Gid::from_raw(host_start)),
+        )
+        .map_err(|e| {
+            io::Error::new(
+                io::Error::from(e).kind(),
+                format!(
+                    "fchown upperdir {} to {host_start}:{host_start}: {e}",
+                    upper.display()
+                ),
+            )
+        })?;
+        rustix::fs::fchmod(&ufd, Mode::from_raw_mode(0o755)).map_err(|e| {
+            io::Error::new(
+                io::Error::from(e).kind(),
+                format!("fchmod upperdir {} 0755: {e}", upper.display()),
+            )
+        })?;
     }
     Ok((upper, work))
 }
 
 /// Prepares a ComposeFS/EROFS container rootfs under `container_dir`.
 ///
-/// When `userns_pin` is `Some` (a `hostUsers: false` pod), the EROFS mount,
-/// `objects-idmap` data layer, and `rw/{upper,work}` mount are idmapped to the
-/// pod's user namespace before mounting overlayfs (`ovl_fs_type` supports
-/// idmapped layers rather than `MOUNT_ATTR_IDMAP` on overlayfs itself).
+/// When `userns_pin` is `Some` (a `hostUsers: false` pod), the read-only EROFS
+/// mount and `objects-idmap` data layer are idmapped to the pod's user
+/// namespace before mounting overlayfs, while `<container_dir>/{upper,work}`
+/// remain non-idmapped host directories with `upper` chowned to
+/// `host_start:host_start` (Linux `ovl_fs_type` supports idmapped lower layers
+/// with a non-idmapped upper layer; idmapping `workdir`/`upperdir` makes
+/// `ovl_make_workdir` under host `creator_cred` fail with `EOVERFLOW` and
+/// silently mount read-only).
 ///
 /// Rolls back every newly mounted path on any partial failure.
 ///
@@ -1537,7 +1681,8 @@ pub fn mount_rootfs(
     layers: &[PathBuf],
     userns_pin: Option<&Path>,
 ) -> io::Result<ComposeFsOutcome> {
-    let userns_fd = userns_pin.map(open_userns_pin).transpose()?;
+    let userns = userns_pin.map(open_userns_pin).transpose()?;
+    let host_start = userns.as_ref().map(|u| u.host_start);
     let image_path = build_image_from_layers(state_dir, layers)?;
     let objects_dir = state_dir.join("objects");
     let erofs_dir = container_dir.join("erofs");
@@ -1546,38 +1691,34 @@ pub fn mount_rootfs(
     std::fs::create_dir_all(&merged)?;
 
     let mut rollback: Vec<PathBuf> = Vec::new();
-    let (data_dir, upper, work) = if let Some(ufd) = userns_fd.as_ref() {
+    let data_dir = if let Some(u) = userns.as_ref() {
         let obj_idmap = container_dir.join("objects-idmap");
         if !is_mount_point(&obj_idmap) {
             bind_idmapped_dir(
                 &objects_dir,
                 &obj_idmap,
-                ufd.as_fd(),
+                u.fd.as_fd(),
                 rustkube_rt::sys::MOUNT_ATTR_RDONLY | rustkube_rt::sys::MOUNT_ATTR_NODEV,
             )?;
             rollback.push(obj_idmap.clone());
         }
-        let (u, w) = match prepare_idmapped_rw(container_dir, ufd.as_fd(), &mut rollback) {
-            Ok(pair) => pair,
-            Err(e) => {
-                rollback_mounts(&rollback);
-                return Err(e);
-            }
-        };
-        (obj_idmap, u, w)
+        obj_idmap
     } else {
-        let upper = container_dir.join("upper");
-        let work = container_dir.join("work");
-        std::fs::create_dir_all(&upper)?;
-        std::fs::create_dir_all(&work)?;
-        (objects_dir, upper, work)
+        objects_dir
+    };
+    let (upper, work) = match prepare_upper_work(container_dir, host_start) {
+        Ok(pair) => pair,
+        Err(e) => {
+            rollback_mounts(&rollback);
+            return Err(e);
+        }
     };
 
     if !is_mount_point(&erofs_dir) {
         match mount_erofs_file(
             &image_path,
             &erofs_dir,
-            userns_fd.as_ref().map(OwnedFd::as_fd),
+            userns.as_ref().map(|u| u.fd.as_fd()),
         ) {
             Ok(()) => rollback.push(erofs_dir.clone()),
             Err((msg, errno)) if is_feature_unavailable(errno) => {
@@ -1605,7 +1746,12 @@ pub fn mount_rootfs(
         }
         return Err(io::Error::new(io::Error::from(errno).kind(), msg));
     }
-    rollback.push(merged);
+    rollback.push(merged.clone());
+
+    if let Err(e) = verify_overlay_mount(&merged, host_start) {
+        rollback_mounts(&rollback);
+        return Err(e);
+    }
 
     if let Err(e) = std::fs::write(
         container_dir.join(ROOTFS_BACKEND_MARKER),
@@ -1618,23 +1764,27 @@ pub fn mount_rootfs(
 }
 
 /// Mounts standard multi-layer overlayfs at `<container_dir>/merged`, idmapping
-/// every lower layer and `rw/{upper,work}` when `userns_pin` is `Some`.
+/// every read-only lower layer when `userns_pin` is `Some` and keeping
+/// `<container_dir>/{upper,work}` non-idmapped with `upper` chowned to
+/// `host_start:host_start`.
 ///
 /// # Errors
-/// Returns an I/O error if any idmap or overlayfs mount fails (rolling back
-/// newly attached mounts on failure).
+/// Returns an I/O error if any idmap, ownership, overlayfs mount, or
+/// writability verification fails (rolling back newly attached mounts on
+/// failure).
 pub fn mount_overlay_rootfs(
     container_dir: &Path,
     layers: &[PathBuf],
     userns_pin: Option<&Path>,
     flags: rustkube_oci::MountFlags,
 ) -> io::Result<()> {
-    let userns_fd = userns_pin.map(open_userns_pin).transpose()?;
+    let userns = userns_pin.map(open_userns_pin).transpose()?;
+    let host_start = userns.as_ref().map(|u| u.host_start);
     let merged = container_dir.join("merged");
     std::fs::create_dir_all(&merged)?;
     let mut rollback: Vec<PathBuf> = Vec::new();
 
-    let (eff_layers, upper, work) = if let Some(ufd) = userns_fd.as_ref() {
+    let eff_layers = if let Some(u) = userns.as_ref() {
         let lowers_root = container_dir.join("lowers");
         std::fs::create_dir_all(&lowers_root)?;
         let mut mapped = Vec::with_capacity(layers.len());
@@ -1644,7 +1794,7 @@ pub fn mount_overlay_rootfs(
                 if let Err(e) = bind_idmapped_dir(
                     layer,
                     &dst,
-                    ufd.as_fd(),
+                    u.fd.as_fd(),
                     rustkube_rt::sys::MOUNT_ATTR_RDONLY | rustkube_rt::sys::MOUNT_ATTR_NODEV,
                 ) {
                     rollback_mounts(&rollback);
@@ -1654,20 +1804,16 @@ pub fn mount_overlay_rootfs(
             }
             mapped.push(dst);
         }
-        let (u, w) = match prepare_idmapped_rw(container_dir, ufd.as_fd(), &mut rollback) {
-            Ok(pair) => pair,
-            Err(e) => {
-                rollback_mounts(&rollback);
-                return Err(e);
-            }
-        };
-        (mapped, u, w)
+        mapped
     } else {
-        let upper = container_dir.join("upper");
-        let work = container_dir.join("work");
-        std::fs::create_dir_all(&upper)?;
-        std::fs::create_dir_all(&work)?;
-        (layers.to_vec(), upper, work)
+        layers.to_vec()
+    };
+    let (upper, work) = match prepare_upper_work(container_dir, host_start) {
+        Ok(pair) => pair,
+        Err(e) => {
+            rollback_mounts(&rollback);
+            return Err(e);
+        }
     };
 
     let mounted = rustkube_oci::mount_overlayfs_with_options(
@@ -1682,7 +1828,11 @@ pub fn mount_overlay_rootfs(
         io::Error::other(e.to_string())
     })?;
     let _merged = mounted.disarm();
-    rollback.push(merged);
+    rollback.push(merged.clone());
+    if let Err(e) = verify_overlay_mount(&merged, host_start) {
+        rollback_mounts(&rollback);
+        return Err(e);
+    }
     if let Err(e) = std::fs::write(
         container_dir.join(ROOTFS_BACKEND_MARKER),
         BACKEND_LABEL_OVERLAY,
@@ -2125,6 +2275,67 @@ mod tests {
         );
         assert!(fm.mounted.is_empty());
         assert!(!cdir.exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn overlay_mount_flags_require_nodev_and_reject_rdonly() {
+        check_overlay_mount_flags(StatVfsMountFlags::NODEV).expect("rw nodev overlay passes");
+        let ro_err =
+            check_overlay_mount_flags(StatVfsMountFlags::NODEV | StatVfsMountFlags::RDONLY)
+                .unwrap_err();
+        assert!(
+            ro_err.to_string().contains("SB_RDONLY"),
+            "unexpected error: {ro_err}"
+        );
+        let nodev_err = check_overlay_mount_flags(StatVfsMountFlags::empty()).unwrap_err();
+        assert!(
+            nodev_err.to_string().contains("ST_NODEV"),
+            "unexpected error: {nodev_err}"
+        );
+    }
+
+    #[test]
+    fn overlay_root_owner_enforces_userns_host_start() {
+        check_overlay_root_owner(0, 0, None).expect("host-userns accepts 0:0");
+        check_overlay_root_owner(65_536, 65_536, Some(65_536)).expect("matching host_start passes");
+        assert!(check_overlay_root_owner(0, 0, Some(65_536)).is_err());
+        assert!(check_overlay_root_owner(65_536, 0, Some(65_536)).is_err());
+        assert!(check_overlay_root_owner(0, 65_536, Some(65_536)).is_err());
+    }
+
+    #[test]
+    fn open_userns_pin_fails_closed_without_valid_map_or_nsfs_pin() {
+        let root = scratch("userns-pin-fail-closed");
+        let pin = root.join(rustkube_rt::userns::USERNS_PIN_NAME);
+        std::fs::write(&pin, b"").unwrap();
+        // Missing userns.map must fail closed.
+        let e1 = open_userns_pin(&pin).unwrap_err();
+        assert!(e1.to_string().contains("userns.map"), "{e1}");
+        // Valid userns.map with a plain regular file (not an nsfs pin) must fail closed.
+        rustkube_rt::userns::write_sandbox_map_file(
+            &root,
+            rustkube_rt::api::UserNsMapping {
+                host_start: 65_536,
+                length: 65_536,
+            },
+        )
+        .unwrap();
+        let e2 = open_userns_pin(&pin).unwrap_err();
+        assert!(e2.to_string().contains("nsfs"), "{e2}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn prepare_upper_work_uses_plain_dirs_not_rw_submount() {
+        let root = scratch("upper-work");
+        let cdir = root.join("ctr-0");
+        let (upper, work) = prepare_upper_work(&cdir, None).expect("prepare upper/work");
+        assert_eq!(upper, cdir.join("upper"));
+        assert_eq!(work, cdir.join("work"));
+        assert!(upper.is_dir());
+        assert!(work.is_dir());
+        assert!(!cdir.join("rw").exists());
         std::fs::remove_dir_all(&root).ok();
     }
 }
