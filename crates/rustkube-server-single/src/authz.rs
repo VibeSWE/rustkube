@@ -287,13 +287,12 @@ pub const MIGRATION_V8_WORKLOAD_CONTROLLERS: &[u8] = b"v8-workload-controllers";
 /// preserved, as before.
 pub const MIGRATION_V9_VOLUME_CONTROLLERS: &[u8] = b"v9-volume-controllers";
 /// Migration marker: on top of [`MIGRATION_V9_VOLUME_CONTROLLERS`], the DRA
-/// device taint eviction controller
-/// ([`rk_controller_manager::devicetainteviction`], KEP-5055, default-on
-/// upstream in v1.37) was granted upstream's
-/// `system:controller:device-taint-eviction-controller` role and binding
-/// ([`device_taint_eviction_controller_cluster_role`]) once — the V7 / V9
-/// pattern: its own identity, never a patch of a shared role.
-/// Administrator deletions and customisations are preserved, as before.
+/// device taint eviction controller ([`rk_controller_manager::devicetainteviction`],
+/// KEP-5055, default-on upstream in v1.37) was granted its role and binding
+/// once (originally under upstream's
+/// `system:controller:device-taint-eviction-controller` name, migrated to
+/// private `system:rk-device-taint-eviction-controller` by
+/// [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
 pub const MIGRATION_V10_DEVICE_TAINT_EVICTION: &[u8] = b"v10-device-taint-eviction";
 /// Migration marker: on top of [`MIGRATION_V10_DEVICE_TAINT_EVICTION`], the
 /// `rk-controllers-rest` controllers ([`REST_CONTROLLERS`]) were granted
@@ -306,9 +305,8 @@ pub const MIGRATION_V10_DEVICE_TAINT_EVICTION: &[u8] = b"v10-device-taint-evicti
 /// binding fails the start without writing anything. Administrator
 /// deletions and customisations are preserved, as before.
 pub const MIGRATION_V11_CONTROLLERS_REST: &[u8] = b"v11-controllers-rest";
-/// Migration marker: on top of
-/// [`MIGRATION_V11_CONTROLLERS_REST`], the revocable CSR auto-approval
-/// bindings ([`BINDING_NODE_AUTOAPPROVE_ROTATION`],
+/// Migration marker: on top of [`MIGRATION_V11_CONTROLLERS_REST`], the
+/// revocable CSR auto-approval bindings ([`BINDING_NODE_AUTOAPPROVE_ROTATION`],
 /// [`BINDING_NODE_AUTOAPPROVE_BOOTSTRAP`]) were created once, each ONLY
 /// while its target bootstrap `ClusterRole` still carries its exact stock
 /// rules with no `aggregationRule` (verified in storage and fenced on that
@@ -316,15 +314,37 @@ pub const MIGRATION_V11_CONTROLLERS_REST: &[u8] = b"v11-controllers-rest";
 /// deleted target is skipped with a warning. Administrator revocations are
 /// preserved, as before.
 pub const MIGRATION_V12_CSR_AUTOAPPROVE: &[u8] = b"v12-csr-autoapprove";
-/// Migration marker (current): on top of [`MIGRATION_V12_CSR_AUTOAPPROVE`],
-/// the storage version migrator
-/// ([`rk_controller_manager::storageversionmigrator`], KEP-4192, GA and
-/// default-on upstream in v1.37) was granted upstream's
-/// `system:controller:storage-version-migrator-controller` role and binding
-/// ([`storage_version_migrator_controller_cluster_role`]) once — the V7 /
-/// V9 / V10 pattern: its own identity, never a patch of a shared role.
-/// Administrator deletions and customisations are preserved, as before.
+/// Migration marker: on top of [`MIGRATION_V12_CSR_AUTOAPPROVE`], the storage
+/// version migrator ([`rk_controller_manager::storageversionmigrator`],
+/// KEP-4192, GA and default-on upstream in v1.37) was granted its role and
+/// binding once (originally under upstream's
+/// `system:controller:storage-version-migrator-controller` name, migrated to
+/// private `system:rk-storage-version-migrator-controller` by
+/// [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
 pub const MIGRATION_V13_STORAGE_VERSION_MIGRATOR: &[u8] = b"v13-storage-version-migrator";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V13_STORAGE_VERSION_MIGRATOR`], the in-process garbage
+/// collector, Namespace controller, DRA ResourceClaim controller, DRA device
+/// taint eviction controller, and storage version migrator moved to private
+/// identities (`system:rk-generic-garbage-collector`,
+/// `system:rk-namespace-controller`, `system:rk-resource-claim-controller`,
+/// `system:rk-device-taint-eviction-controller`,
+/// `system:rk-storage-version-migrator-controller`) and untouched legacy
+/// `User`-bound pairs at upstream `system:controller:*` names were atomically
+/// migrated out so upstream's `ServiceAccount`-bound `system:controller:*`
+/// defaults reconcile at 41/41 parity.
+pub const MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES: &[u8] = b"v14-private-controller-identities";
+/// Server-private key recording newline-separated legacy `User`-bound
+/// controller names (`system:controller:generic-garbage-collector`,
+/// `system:controller:namespace-controller`,
+/// `system:controller:resource-claim-controller`,
+/// `system:controller:device-taint-eviction-controller`,
+/// `system:controller:storage-version-migrator-controller`) that
+/// [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`] classified as
+/// admin-customised and preserved untouched, so Wave 6 skips them across
+/// subsequent restarts until both legacy objects are deleted.
+pub const KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES: &[u8] =
+    b"/registry/rustkube.internal/single-node-rbac-private-id-preserved-legacy-controllers";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -614,6 +634,21 @@ pub async fn write_rbac_controller_roles_marker<S: KvStore>(
     }
 }
 
+/// Reads [`KEY_RBAC_MIGRATION_MARKER`] together with its MVCC `mod_rev`
+/// (`None` when never written), for compare-and-swap updates.
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_rbac_migration_marker_with_rev<S: KvStore>(
+    store: &S,
+) -> Result<Option<(Vec<u8>, Revision)>, ServerError> {
+    store
+        .get(KEY_RBAC_MIGRATION_MARKER, None)
+        .await
+        .map(|(entry, _)| entry.map(|e| (e.value.to_vec(), e.mod_rev)))
+        .map_err(|e| err_storage(format!("read RBAC migration marker: {e}")))
+}
+
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
 /// # Errors
@@ -621,11 +656,161 @@ pub async fn write_rbac_controller_roles_marker<S: KvStore>(
 pub async fn read_rbac_migration_marker<S: KvStore>(
     store: &S,
 ) -> Result<Option<Vec<u8>>, ServerError> {
-    store
-        .get(KEY_RBAC_MIGRATION_MARKER, None)
+    read_rbac_migration_marker_with_rev(store)
         .await
-        .map(|(entry, _)| entry.map(|e| e.value.to_vec()))
-        .map_err(|e| err_storage(format!("read RBAC migration marker: {e}")))
+        .map(|opt| opt.map(|(v, _)| v))
+}
+
+/// Atomically commits [`KEY_RBAC_MIGRATION_MARKER`] guarded by `expect_rev`
+/// (`Absent` when `None`, else `Exact(rev)`), returning the committed
+/// `Revision` or `Err(current)` on precondition conflict.
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn cas_rbac_migration_marker<S: KvStore>(
+    store: &S,
+    expect_rev: Option<Revision>,
+    payload: &[u8],
+) -> Result<Result<Revision, Option<(Vec<u8>, Revision)>>, ServerError> {
+    let expect = expect_rev.map_or(ExpectRev::Absent, ExpectRev::Exact);
+    let ops = vec![BatchOp::put(KEY_RBAC_MIGRATION_MARKER, payload.to_vec()).with_expect(expect)];
+    match store.batch_txn(BatchTxnRequest::new(ops)).await {
+        Ok(resp) => Ok(Ok(resp.rev)),
+        Err(StoreError::Conflict { .. }) => {
+            let current = read_rbac_migration_marker_with_rev(store).await?;
+            Ok(Err(current))
+        }
+        Err(e) => Err(err_storage(format!(
+            "compare-and-swap RBAC migration marker: {e}"
+        ))),
+    }
+}
+
+/// Reads the persisted set of legacy controller names preserved as
+/// admin-customised during [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]
+/// together with its MVCC `mod_rev` (`None` when never written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_private_id_preserved_legacy_roles_with_rev<S: KvStore>(
+    store: &S,
+) -> Result<(BTreeSet<String>, Option<Revision>), ServerError> {
+    let (entry, _) = store
+        .get(KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES, None)
+        .await
+        .map_err(|e| {
+            err_storage(format!(
+                "read private-id preserved legacy controller roles: {e}"
+            ))
+        })?;
+    Ok(match entry {
+        None => (BTreeSet::new(), None),
+        Some(e) => {
+            let names = core::str::from_utf8(e.value.as_ref())
+                .unwrap_or("")
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect();
+            (names, Some(e.mod_rev))
+        }
+    })
+}
+
+/// Reads the persisted set of legacy controller names preserved as
+/// admin-customised during [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`].
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_private_id_preserved_legacy_roles<S: KvStore>(
+    store: &S,
+) -> Result<BTreeSet<String>, ServerError> {
+    read_private_id_preserved_legacy_roles_with_rev(store)
+        .await
+        .map(|(names, _)| names)
+}
+
+/// Atomically updates (or deletes when empty)
+/// [`KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES`] guarded by BOTH a
+/// compare-only check that [`KEY_RBAC_MIGRATION_MARKER`] is still at
+/// `marker_rev` and the observed `preserved_rev`.
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn cas_private_id_preserved_legacy_roles_with_marker_check<S: KvStore>(
+    store: &S,
+    marker_rev: Revision,
+    preserved_rev: Option<Revision>,
+    preserved_legacy: &BTreeSet<String>,
+) -> Result<Result<(), Option<(Vec<u8>, Revision)>>, ServerError> {
+    let preserved_expect = preserved_rev.map_or(ExpectRev::Absent, ExpectRev::Exact);
+    let mutation = if preserved_legacy.is_empty() {
+        BatchOp::delete(KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES).with_expect(preserved_expect)
+    } else {
+        let encoded = preserved_legacy
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+        BatchOp::put(KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES, encoded)
+            .with_expect(preserved_expect)
+    };
+    let ops = vec![
+        BatchOp::check(KEY_RBAC_MIGRATION_MARKER, ExpectRev::Exact(marker_rev)),
+        mutation,
+    ];
+    match store.batch_txn(BatchTxnRequest::new(ops)).await {
+        Ok(_) => Ok(Ok(())),
+        Err(StoreError::Conflict { .. }) => {
+            let current = read_rbac_migration_marker_with_rev(store).await?;
+            Ok(Err(current))
+        }
+        Err(e) => Err(err_storage(format!(
+            "compare-and-swap private-id preserved legacy controller roles: {e}"
+        ))),
+    }
+}
+
+/// Atomically commits [`KEY_RBAC_MIGRATION_MARKER`] (guarded by `expect_rev`)
+/// together with [`KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES`] in one
+/// single MVCC batch transaction.
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn cas_rbac_migration_marker_with_private_id_preserved<S: KvStore>(
+    store: &S,
+    expect_rev: Option<Revision>,
+    payload: &[u8],
+    preserved_legacy: &BTreeSet<String>,
+) -> Result<Result<Revision, Option<(Vec<u8>, Revision)>>, ServerError> {
+    let marker_expect = expect_rev.map_or(ExpectRev::Absent, ExpectRev::Exact);
+    let mut ops = Vec::with_capacity(2);
+    ops.push(BatchOp::put(KEY_RBAC_MIGRATION_MARKER, payload.to_vec()).with_expect(marker_expect));
+    if preserved_legacy.is_empty() {
+        ops.push(BatchOp::delete(KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES));
+    } else {
+        let encoded = preserved_legacy
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+        ops.push(BatchOp::put(
+            KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES,
+            encoded,
+        ));
+    }
+    match store.batch_txn(BatchTxnRequest::new(ops)).await {
+        Ok(resp) => Ok(Ok(resp.rev)),
+        Err(StoreError::Conflict { .. }) => {
+            let current = read_rbac_migration_marker_with_rev(store).await?;
+            Ok(Err(current))
+        }
+        Err(e) => Err(err_storage(format!(
+            "compare-and-swap RBAC migration marker with private-id preserved legacy roles: {e}"
+        ))),
+    }
 }
 
 /// Persists `payload` under [`KEY_RBAC_MIGRATION_MARKER`].
@@ -776,27 +961,63 @@ pub const USER_CLUSTERROLE_AGGREGATION: &str = "system:rk-clusterrole-aggregatio
 /// ClusterRole / ClusterRoleBinding name for the clusterrole-aggregation controller.
 pub const ROLE_CLUSTERROLE_AGGREGATION: &str = "system:rk-clusterrole-aggregation-controller";
 
-/// Username of the in-process DRA ResourceClaim lifecycle controller.
-pub const USER_RESOURCE_CLAIM_CONTROLLER: &str = "system:controller:resource-claim-controller";
-/// ClusterRole / ClusterRoleBinding name for the DRA ResourceClaim lifecycle controller.
-pub const ROLE_RESOURCE_CLAIM_CONTROLLER: &str = "system:controller:resource-claim-controller";
+/// Private username of the in-process DRA ResourceClaim lifecycle controller
+/// (outside upstream's `system:controller:` namespace so upstream's
+/// `ServiceAccount` `ClusterRoleBinding/system:controller:resource-claim-controller`
+/// reconciles verbatim).
+pub const USER_RESOURCE_CLAIM_CONTROLLER: &str = "system:rk-resource-claim-controller";
+/// Private `ClusterRole` / `ClusterRoleBinding` name for the DRA ResourceClaim
+/// lifecycle controller.
+pub const ROLE_RESOURCE_CLAIM_CONTROLLER: &str = "system:rk-resource-claim-controller";
+/// Historical wave5 username of the in-process DRA ResourceClaim lifecycle
+/// controller (migrated once by [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+pub const LEGACY_USER_RESOURCE_CLAIM_CONTROLLER: &str =
+    "system:controller:resource-claim-controller";
+/// Historical wave5 `ClusterRole` / `ClusterRoleBinding` name of the in-process
+/// DRA ResourceClaim lifecycle controller (migrated once by
+/// [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+pub const LEGACY_ROLE_RESOURCE_CLAIM_CONTROLLER: &str =
+    "system:controller:resource-claim-controller";
 
-/// Username of the in-process DRA device taint eviction controller
-/// (upstream `system:controller:device-taint-eviction-controller`).
+/// Private username of the in-process DRA device taint eviction controller
+/// (outside upstream's `system:controller:` namespace so upstream's
+/// `ServiceAccount`
+/// `ClusterRoleBinding/system:controller:device-taint-eviction-controller`
+/// reconciles verbatim).
 pub const USER_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
-    "system:controller:device-taint-eviction-controller";
-/// ClusterRole / ClusterRoleBinding name for the DRA device taint eviction
-/// controller.
+    "system:rk-device-taint-eviction-controller";
+/// Private `ClusterRole` / `ClusterRoleBinding` name for the DRA device taint
+/// eviction controller.
 pub const ROLE_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
+    "system:rk-device-taint-eviction-controller";
+/// Historical V10 username of the in-process DRA device taint eviction
+/// controller (migrated once by [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+pub const LEGACY_USER_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
+    "system:controller:device-taint-eviction-controller";
+/// Historical V10 `ClusterRole` / `ClusterRoleBinding` name of the in-process
+/// DRA device taint eviction controller (migrated once by
+/// [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+pub const LEGACY_ROLE_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
     "system:controller:device-taint-eviction-controller";
 
-/// Username of the in-process storage version migrator (upstream
-/// `system:controller:storage-version-migrator-controller`; the API server
-/// never elides its rewrites as no-ops).
+/// Private username of the in-process storage version migrator (outside
+/// upstream's `system:controller:` namespace so upstream's `ServiceAccount`
+/// `ClusterRoleBinding/system:controller:storage-version-migrator-controller`
+/// reconciles verbatim while the API server never elides its rewrites).
 pub const USER_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
-    rk_apiserver::STORAGE_VERSION_MIGRATOR_USER;
-/// ClusterRole / ClusterRoleBinding name for the storage version migrator.
+    rk_apiserver::RK_STORAGE_VERSION_MIGRATOR_USER;
+/// Private `ClusterRole` / `ClusterRoleBinding` name for the storage version
+/// migrator.
 pub const ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
+    "system:rk-storage-version-migrator-controller";
+/// Historical V13 username of the in-process storage version migrator
+/// (migrated once by [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+pub const LEGACY_USER_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
+    rk_apiserver::STORAGE_VERSION_MIGRATOR_USER;
+/// Historical V13 `ClusterRole` / `ClusterRoleBinding` name of the in-process
+/// storage version migrator (migrated once by
+/// [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+pub const LEGACY_ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
     "system:controller:storage-version-migrator-controller";
 
 /// Username of the in-process RBAC snapshot syncer.
@@ -813,16 +1034,31 @@ pub const ROLE_BOOTSTRAP: &str = "system:rk-bootstrap";
 pub const USER_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
 /// ClusterRole / ClusterRoleBinding name for the in-process core controller manager.
 pub const ROLE_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
-/// Username the in-process garbage collector acts as (upstream runs it as
-/// the `generic-garbage-collector` service account bound to the role of the
-/// same name).
-pub const USER_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
-/// `ClusterRole` (and binding) of [`USER_GARBAGE_COLLECTOR`].
-pub const ROLE_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
-/// Username the in-process Namespace controller acts as.
-pub const USER_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
-/// `ClusterRole` (and binding) of [`USER_NAMESPACE_CONTROLLER`].
-pub const ROLE_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
+/// Private username the in-process garbage collector acts as (outside
+/// upstream's `system:controller:` namespace so upstream's `ServiceAccount`
+/// `ClusterRoleBinding/system:controller:generic-garbage-collector` reconciles
+/// verbatim).
+pub const USER_GARBAGE_COLLECTOR: &str = "system:rk-generic-garbage-collector";
+/// Private `ClusterRole` (and binding) of [`USER_GARBAGE_COLLECTOR`].
+pub const ROLE_GARBAGE_COLLECTOR: &str = "system:rk-generic-garbage-collector";
+/// Historical wave5 V6 username of the in-process garbage collector (migrated
+/// once by [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+pub const LEGACY_USER_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
+/// Historical wave5 V6 `ClusterRole` / `ClusterRoleBinding` name of the
+/// in-process garbage collector (migrated once by
+/// [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+pub const LEGACY_ROLE_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
+/// Private username the in-process Namespace controller acts as.
+pub const USER_NAMESPACE_CONTROLLER: &str = "system:rk-namespace-controller";
+/// Private `ClusterRole` (and binding) of [`USER_NAMESPACE_CONTROLLER`].
+pub const ROLE_NAMESPACE_CONTROLLER: &str = "system:rk-namespace-controller";
+/// Historical wave5 V6 username of the in-process Namespace controller
+/// (migrated once by [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+pub const LEGACY_USER_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
+/// Historical wave5 V6 `ClusterRole` / `ClusterRoleBinding` name of the
+/// in-process Namespace controller (migrated once by
+/// [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+pub const LEGACY_ROLE_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
 /// `ClusterRole` (and binding) of
 /// [`crate::storage_protection::STORAGE_PROTECTION_USER`].
 pub const ROLE_STORAGE_PROTECTION: &str = crate::storage_protection::STORAGE_PROTECTION_USER;
@@ -1117,98 +1353,125 @@ pub fn sa_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_SA_CONTROLLER, USER_SA_CONTROLLER)
 }
 
-/// Returns the narrow `ClusterRole` for the in-process DRA ResourceClaim
-/// lifecycle controller (upstream `system:controller:resource-claim-controller`
-/// plus read-only watch of `resourceclaimtemplates`).
+fn resourceclaim_controller_rules() -> Vec<PolicyRule> {
+    vec![
+        PolicyRule {
+            verbs: Some(vec![
+                "get".to_owned(),
+                "list".to_owned(),
+                "watch".to_owned(),
+            ]),
+            api_groups: vec![String::new()],
+            resources: vec!["pods".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        },
+        PolicyRule {
+            verbs: Some(vec!["update".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["pods/finalizers".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        },
+        PolicyRule {
+            verbs: Some(vec!["patch".to_owned(), "update".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["pods/status".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        },
+        PolicyRule {
+            verbs: Some(vec![
+                "create".to_owned(),
+                "delete".to_owned(),
+                "get".to_owned(),
+                "list".to_owned(),
+                "patch".to_owned(),
+                "update".to_owned(),
+                "watch".to_owned(),
+            ]),
+            api_groups: vec!["resource.k8s.io".to_owned()],
+            resources: vec!["resourceclaims".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        },
+        PolicyRule {
+            verbs: Some(vec!["patch".to_owned(), "update".to_owned()]),
+            api_groups: vec!["resource.k8s.io".to_owned()],
+            resources: vec![
+                "resourceclaims/binding".to_owned(),
+                "resourceclaims/status".to_owned(),
+            ],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        },
+        PolicyRule {
+            verbs: Some(vec![
+                "get".to_owned(),
+                "list".to_owned(),
+                "watch".to_owned(),
+            ]),
+            api_groups: vec!["resource.k8s.io".to_owned()],
+            resources: vec!["resourceclaimtemplates".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        },
+        PolicyRule {
+            verbs: Some(vec![
+                "create".to_owned(),
+                "patch".to_owned(),
+                "update".to_owned(),
+            ]),
+            api_groups: vec![String::new(), "events.k8s.io".to_owned()],
+            resources: vec!["events".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        },
+    ]
+}
+
+/// Returns the narrow private `ClusterRole` for the in-process DRA
+/// ResourceClaim lifecycle controller (upstream
+/// `system:controller:resource-claim-controller` plus read-only watch of
+/// `resourceclaimtemplates`).
 #[must_use]
 pub fn resourceclaim_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_RESOURCE_CLAIM_CONTROLLER),
-        rules: Some(vec![
-            PolicyRule {
-                verbs: Some(vec![
-                    "get".to_owned(),
-                    "list".to_owned(),
-                    "watch".to_owned(),
-                ]),
-                api_groups: vec![String::new()],
-                resources: vec!["pods".to_owned()],
-                resource_names: Vec::new(),
-                non_resource_urls: Vec::new(),
-            },
-            PolicyRule {
-                verbs: Some(vec!["update".to_owned()]),
-                api_groups: vec![String::new()],
-                resources: vec!["pods/finalizers".to_owned()],
-                resource_names: Vec::new(),
-                non_resource_urls: Vec::new(),
-            },
-            PolicyRule {
-                verbs: Some(vec!["patch".to_owned(), "update".to_owned()]),
-                api_groups: vec![String::new()],
-                resources: vec!["pods/status".to_owned()],
-                resource_names: Vec::new(),
-                non_resource_urls: Vec::new(),
-            },
-            PolicyRule {
-                verbs: Some(vec![
-                    "create".to_owned(),
-                    "delete".to_owned(),
-                    "get".to_owned(),
-                    "list".to_owned(),
-                    "patch".to_owned(),
-                    "update".to_owned(),
-                    "watch".to_owned(),
-                ]),
-                api_groups: vec!["resource.k8s.io".to_owned()],
-                resources: vec!["resourceclaims".to_owned()],
-                resource_names: Vec::new(),
-                non_resource_urls: Vec::new(),
-            },
-            PolicyRule {
-                verbs: Some(vec!["patch".to_owned(), "update".to_owned()]),
-                api_groups: vec!["resource.k8s.io".to_owned()],
-                resources: vec![
-                    "resourceclaims/binding".to_owned(),
-                    "resourceclaims/status".to_owned(),
-                ],
-                resource_names: Vec::new(),
-                non_resource_urls: Vec::new(),
-            },
-            PolicyRule {
-                verbs: Some(vec![
-                    "get".to_owned(),
-                    "list".to_owned(),
-                    "watch".to_owned(),
-                ]),
-                api_groups: vec!["resource.k8s.io".to_owned()],
-                resources: vec!["resourceclaimtemplates".to_owned()],
-                resource_names: Vec::new(),
-                non_resource_urls: Vec::new(),
-            },
-            PolicyRule {
-                verbs: Some(vec![
-                    "create".to_owned(),
-                    "patch".to_owned(),
-                    "update".to_owned(),
-                ]),
-                api_groups: vec![String::new(), "events.k8s.io".to_owned()],
-                resources: vec!["events".to_owned()],
-                resource_names: Vec::new(),
-                non_resource_urls: Vec::new(),
-            },
-        ]),
+        rules: Some(resourceclaim_controller_rules()),
         aggregation_rule: None,
     }
 }
 
-/// Returns the `ClusterRoleBinding` binding `User("system:controller:resource-claim-controller")`.
+/// Returns the `ClusterRoleBinding` binding `User("system:rk-resource-claim-controller")`.
 #[must_use]
 pub fn resourceclaim_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(
         ROLE_RESOURCE_CLAIM_CONTROLLER,
         USER_RESOURCE_CLAIM_CONTROLLER,
+    )
+}
+
+/// Frozen wave5 `ClusterRole/system:controller:resource-claim-controller`
+/// (migrated once by [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+#[must_use]
+pub fn legacy_resourceclaim_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(LEGACY_ROLE_RESOURCE_CLAIM_CONTROLLER),
+        rules: Some(resourceclaim_controller_rules()),
+        aggregation_rule: None,
+    }
+}
+
+/// Frozen wave5 `ClusterRoleBinding/system:controller:resource-claim-controller`
+/// binding `User("system:controller:resource-claim-controller")`.
+#[must_use]
+pub fn legacy_resourceclaim_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        LEGACY_ROLE_RESOURCE_CLAIM_CONTROLLER,
+        LEGACY_USER_RESOURCE_CLAIM_CONTROLLER,
     )
 }
 
@@ -1858,8 +2121,24 @@ fn wildcard_rule(verbs: &[&str], groups: &[&str], resources: &[&str]) -> PolicyR
     }
 }
 
-/// `ClusterRole/system:controller:generic-garbage-collector`, rule for rule
-/// upstream v1.37.3 `bootstrappolicy/controller_policy.go`:
+fn garbage_collector_rules() -> Vec<PolicyRule> {
+    vec![
+        wildcard_rule(
+            &["delete", "get", "list", "patch", "update", "watch"],
+            &["*"],
+            &["*"],
+        ),
+        wildcard_rule(
+            &["create", "patch", "update"],
+            &["", "events.k8s.io"],
+            &["events"],
+        ),
+    ]
+}
+
+/// `ClusterRole/system:rk-generic-garbage-collector`, copying the wave5 V6
+/// rules verbatim (rule for rule upstream v1.37.3
+/// `bootstrappolicy/controller_policy.go`):
 ///
 /// ```text
 /// NewRule("get", "list", "watch", "patch", "update", "delete").Groups("*").Resources("*")
@@ -1867,28 +2146,13 @@ fn wildcard_rule(verbs: &[&str], groups: &[&str], resources: &[&str]) -> PolicyR
 /// ```
 ///
 /// (stored with sorted verbs, as `RuleOrDie` does — byte for byte upstream's
-/// `testdata/controller-roles.yaml`).
-///
-/// The collector lists and watches EVERY served resource (custom resources
-/// included), reads owners and patches or deletes dependents; a narrower
-/// role would leave dependents of kinds it cannot see behind.
+/// `testdata/controller-roles.yaml`, with no extra rules).
 #[must_use]
 pub fn garbage_collector_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_GARBAGE_COLLECTOR),
-        rules: Some(vec![
-            wildcard_rule(
-                &["delete", "get", "list", "patch", "update", "watch"],
-                &["*"],
-                &["*"],
-            ),
-            wildcard_rule(
-                &["create", "patch", "update"],
-                &["", "events.k8s.io"],
-                &["events"],
-            ),
-        ]),
+        rules: Some(garbage_collector_rules()),
         aggregation_rule: None,
     }
 }
@@ -1899,8 +2163,45 @@ pub fn garbage_collector_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_GARBAGE_COLLECTOR, USER_GARBAGE_COLLECTOR)
 }
 
-/// `ClusterRole/system:controller:namespace-controller`, rule for rule
-/// upstream v1.37.3 `bootstrappolicy/controller_policy.go`:
+/// Frozen wave5 V6 `ClusterRole/system:controller:generic-garbage-collector`
+/// (matched exactly and migrated once by
+/// [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+#[must_use]
+pub fn legacy_v6_garbage_collector_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(LEGACY_ROLE_GARBAGE_COLLECTOR),
+        rules: Some(garbage_collector_rules()),
+        aggregation_rule: None,
+    }
+}
+
+/// Frozen wave5 V6 `ClusterRoleBinding/system:controller:generic-garbage-collector`
+/// binding `User("system:controller:generic-garbage-collector")`.
+#[must_use]
+pub fn legacy_v6_garbage_collector_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(LEGACY_ROLE_GARBAGE_COLLECTOR, LEGACY_USER_GARBAGE_COLLECTOR)
+}
+
+fn namespace_controller_rules() -> Vec<PolicyRule> {
+    vec![
+        wildcard_rule(&["delete", "get", "list", "watch"], &[""], &["namespaces"]),
+        wildcard_rule(
+            &["update"],
+            &[""],
+            &["namespaces/finalize", "namespaces/status"],
+        ),
+        wildcard_rule(
+            &["delete", "deletecollection", "get", "list", "watch"],
+            &["*"],
+            &["*"],
+        ),
+    ]
+}
+
+/// `ClusterRole/system:rk-namespace-controller`, copying the wave5 V6 rules
+/// verbatim (rule for rule upstream v1.37.3
+/// `bootstrappolicy/controller_policy.go`):
 ///
 /// ```text
 /// NewRule("get", "list", "watch", "delete").Groups("").Resources("namespaces")
@@ -1909,25 +2210,13 @@ pub fn garbage_collector_cluster_role_binding() -> ClusterRoleBinding {
 /// ```
 ///
 /// The controller empties a terminating namespace of EVERY namespaced
-/// resource the server serves, custom resources included.
+/// resource the server serves, custom resources included (with no extra rules).
 #[must_use]
 pub fn namespace_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_NAMESPACE_CONTROLLER),
-        rules: Some(vec![
-            wildcard_rule(&["delete", "get", "list", "watch"], &[""], &["namespaces"]),
-            wildcard_rule(
-                &["update"],
-                &[""],
-                &["namespaces/finalize", "namespaces/status"],
-            ),
-            wildcard_rule(
-                &["delete", "deletecollection", "get", "list", "watch"],
-                &["*"],
-                &["*"],
-            ),
-        ]),
+        rules: Some(namespace_controller_rules()),
         aggregation_rule: None,
     }
 }
@@ -1937,6 +2226,29 @@ pub fn namespace_controller_cluster_role() -> ClusterRole {
 #[must_use]
 pub fn namespace_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_NAMESPACE_CONTROLLER, USER_NAMESPACE_CONTROLLER)
+}
+
+/// Frozen wave5 V6 `ClusterRole/system:controller:namespace-controller`
+/// (matched exactly and migrated once by
+/// [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+#[must_use]
+pub fn legacy_v6_namespace_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(LEGACY_ROLE_NAMESPACE_CONTROLLER),
+        rules: Some(namespace_controller_rules()),
+        aggregation_rule: None,
+    }
+}
+
+/// Frozen wave5 V6 `ClusterRoleBinding/system:controller:namespace-controller`
+/// binding `User("system:controller:namespace-controller")`.
+#[must_use]
+pub fn legacy_v6_namespace_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        LEGACY_ROLE_NAMESPACE_CONTROLLER,
+        LEGACY_USER_NAMESPACE_CONTROLLER,
+    )
 }
 
 /// Narrowly scoped, revocable `ClusterRole` for the in-process
@@ -2041,8 +2353,45 @@ pub fn volume_controllers_cluster_role_binding() -> ClusterRoleBinding {
     )
 }
 
-/// Upstream `system:controller:device-taint-eviction-controller`
-/// (`bootstrappolicy/controller_policy.go`, `DRADeviceTaints` +
+fn device_taint_eviction_controller_rules() -> Vec<PolicyRule> {
+    vec![
+        wildcard_rule(&["delete", "get", "list", "watch"], &[""], &["pods"]),
+        wildcard_rule(&["patch", "update"], &[""], &["pods/status"]),
+        wildcard_rule(
+            &["get", "list", "watch"],
+            &["resource.k8s.io"],
+            &["resourceclaims"],
+        ),
+        wildcard_rule(
+            &["get", "list", "watch"],
+            &["resource.k8s.io"],
+            &["resourceslices"],
+        ),
+        wildcard_rule(
+            &["get", "list", "watch"],
+            &["resource.k8s.io"],
+            &["deviceclasses"],
+        ),
+        wildcard_rule(
+            &["create", "patch", "update"],
+            &["", "events.k8s.io"],
+            &["events"],
+        ),
+        wildcard_rule(
+            &["patch", "update"],
+            &["resource.k8s.io"],
+            &["devicetaintrules/status"],
+        ),
+        wildcard_rule(
+            &["get", "list", "watch"],
+            &["resource.k8s.io"],
+            &["devicetaintrules"],
+        ),
+    ]
+}
+
+/// Private `ClusterRole` for the in-process DRA device taint eviction
+/// controller (`bootstrappolicy/controller_policy.go`, `DRADeviceTaints` +
 /// `DRADeviceTaintRules`, both default-on in v1.37): evicts pods (`delete`,
 /// `pods/status` for the `DisruptionTarget` condition), reads claims,
 /// slices, classes and rules, writes `devicetaintrules/status` and events.
@@ -2051,40 +2400,7 @@ pub fn device_taint_eviction_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_DEVICE_TAINT_EVICTION_CONTROLLER),
-        rules: Some(vec![
-            wildcard_rule(&["delete", "get", "list", "watch"], &[""], &["pods"]),
-            wildcard_rule(&["patch", "update"], &[""], &["pods/status"]),
-            wildcard_rule(
-                &["get", "list", "watch"],
-                &["resource.k8s.io"],
-                &["resourceclaims"],
-            ),
-            wildcard_rule(
-                &["get", "list", "watch"],
-                &["resource.k8s.io"],
-                &["resourceslices"],
-            ),
-            wildcard_rule(
-                &["get", "list", "watch"],
-                &["resource.k8s.io"],
-                &["deviceclasses"],
-            ),
-            wildcard_rule(
-                &["create", "patch", "update"],
-                &["", "events.k8s.io"],
-                &["events"],
-            ),
-            wildcard_rule(
-                &["patch", "update"],
-                &["resource.k8s.io"],
-                &["devicetaintrules/status"],
-            ),
-            wildcard_rule(
-                &["get", "list", "watch"],
-                &["resource.k8s.io"],
-                &["devicetaintrules"],
-            ),
-        ]),
+        rules: Some(device_taint_eviction_controller_rules()),
         aggregation_rule: None,
     }
 }
@@ -2099,47 +2415,64 @@ pub fn device_taint_eviction_controller_cluster_role_binding() -> ClusterRoleBin
     )
 }
 
-/// `ClusterRole/system:controller:storage-version-migrator-controller`,
-/// rule for rule upstream v1.37.3 `bootstrappolicy/controller_policy.go`:
-///
-/// ```text
-/// NewRule("list", "patch").Groups("*").Resources("*")
-/// NewRule("get").Groups("apiextensions.k8s.io").Resources("customresourcedefinitions")
-/// NewRule("patch").Groups("apiextensions.k8s.io").Resources("customresourcedefinitions/status")
-/// NewRule("update").Groups("storagemigration.k8s.io").Resources("storageversionmigrations/status")
-/// ```
-///
-/// plus `get` / `list` / `watch` on `storageversionmigrations`: upstream
-/// reads them through the kube-controller-manager's shared informers, this
-/// server lists and watches them as the controller itself.
+/// Frozen V10 `ClusterRole/system:controller:device-taint-eviction-controller`
+/// (migrated once by [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+#[must_use]
+pub fn legacy_v10_device_taint_eviction_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(LEGACY_ROLE_DEVICE_TAINT_EVICTION_CONTROLLER),
+        rules: Some(device_taint_eviction_controller_rules()),
+        aggregation_rule: None,
+    }
+}
+
+/// Frozen V10
+/// `ClusterRoleBinding/system:controller:device-taint-eviction-controller`
+/// binding `User("system:controller:device-taint-eviction-controller")`.
+#[must_use]
+pub fn legacy_v10_device_taint_eviction_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        LEGACY_ROLE_DEVICE_TAINT_EVICTION_CONTROLLER,
+        LEGACY_USER_DEVICE_TAINT_EVICTION_CONTROLLER,
+    )
+}
+
+fn storage_version_migrator_controller_rules() -> Vec<PolicyRule> {
+    vec![
+        wildcard_rule(&["list", "patch"], &["*"], &["*"]),
+        wildcard_rule(
+            &["get"],
+            &["apiextensions.k8s.io"],
+            &["customresourcedefinitions"],
+        ),
+        wildcard_rule(
+            &["patch"],
+            &["apiextensions.k8s.io"],
+            &["customresourcedefinitions/status"],
+        ),
+        wildcard_rule(
+            &["update"],
+            &["storagemigration.k8s.io"],
+            &["storageversionmigrations/status"],
+        ),
+        wildcard_rule(
+            &["get", "list", "watch"],
+            &["storagemigration.k8s.io"],
+            &["storageversionmigrations"],
+        ),
+    ]
+}
+
+/// Private `ClusterRole` for the in-process storage version migrator
+/// (`bootstrappolicy/controller_policy.go` + `get`/`list`/`watch` on
+/// `storageversionmigrations`).
 #[must_use]
 pub fn storage_version_migrator_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER),
-        rules: Some(vec![
-            wildcard_rule(&["list", "patch"], &["*"], &["*"]),
-            wildcard_rule(
-                &["get"],
-                &["apiextensions.k8s.io"],
-                &["customresourcedefinitions"],
-            ),
-            wildcard_rule(
-                &["patch"],
-                &["apiextensions.k8s.io"],
-                &["customresourcedefinitions/status"],
-            ),
-            wildcard_rule(
-                &["update"],
-                &["storagemigration.k8s.io"],
-                &["storageversionmigrations/status"],
-            ),
-            wildcard_rule(
-                &["get", "list", "watch"],
-                &["storagemigration.k8s.io"],
-                &["storageversionmigrations"],
-            ),
-        ]),
+        rules: Some(storage_version_migrator_controller_rules()),
         aggregation_rule: None,
     }
 }
@@ -2151,6 +2484,30 @@ pub fn storage_version_migrator_controller_cluster_role_binding() -> ClusterRole
     single_user_binding(
         ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER,
         USER_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+    )
+}
+
+/// Frozen V13
+/// `ClusterRole/system:controller:storage-version-migrator-controller`
+/// (migrated once by [`MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES`]).
+#[must_use]
+pub fn legacy_v13_storage_version_migrator_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(LEGACY_ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER),
+        rules: Some(storage_version_migrator_controller_rules()),
+        aggregation_rule: None,
+    }
+}
+
+/// Frozen V13
+/// `ClusterRoleBinding/system:controller:storage-version-migrator-controller`
+/// binding `User("system:controller:storage-version-migrator-controller")`.
+#[must_use]
+pub fn legacy_v13_storage_version_migrator_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        LEGACY_ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+        LEGACY_USER_STORAGE_VERSION_MIGRATOR_CONTROLLER,
     )
 }
 
@@ -2540,12 +2897,9 @@ impl BootstrapPhaseAuthorizer {
             // `ClusterRoleBinding` whose immutable `roleRef` changed, and
             // the one-time controller-role migration removes the untouched
             // legacy RustKube objects (both precondition-guarded).
-            (
-                "rbac.authorization.k8s.io",
-                "clusterroles" | "clusterrolebindings",
-                "",
-                "delete",
-            ) => attrs.request.namespace.is_empty() && !res.name.is_empty(),
+            ("rbac.authorization.k8s.io", "clusterroles" | "clusterrolebindings", "", "delete") => {
+                attrs.request.namespace.is_empty() && !res.name.is_empty()
+            }
             _ => false,
         }
     }

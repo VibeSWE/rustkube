@@ -93,8 +93,8 @@ use crate::authz::{
 };
 pub use crate::authz::{
     clusterrole_aggregation_identity, device_taint_eviction_controller_identity,
-    node_controller_identity, rbac_syncer_identity,
-    resourceclaim_controller_identity, serviceaccount_controller_identity,
+    node_controller_identity, rbac_syncer_identity, resourceclaim_controller_identity,
+    serviceaccount_controller_identity,
 };
 use crate::bootstrap::{ClusterRoleObj, NamespaceObj, ServiceAccountObj, default_service_account};
 use crate::config::Ipv4Cidr;

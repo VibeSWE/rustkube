@@ -119,8 +119,9 @@ pub use node_proxy::{
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
     ApiPipeline, Clock, CommitObserver, CreatePreconditions, DeleteOutcome, ListParams,
-    PipelineConfig, Readiness, STORAGE_VERSION_MIGRATOR_USER, StorageCommit, SystemClock,
-    UpdateMode, WriteOpts, with_create_preconditions,
+    PipelineConfig, RK_STORAGE_VERSION_MIGRATOR_USER, Readiness, STORAGE_VERSION_MIGRATOR_USER,
+    StorageCommit, SystemClock, UpdateMode, WriteOpts, is_storage_version_migrator_user,
+    with_create_preconditions,
 };
 pub use registry::{ResourceDef, ResourceId};
 pub use rest::{

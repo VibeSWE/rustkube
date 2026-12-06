@@ -199,7 +199,7 @@ impl<'a> WriteOpts<'a> {
     /// writes when the transformer reports the stored value `stale`).
     #[must_use]
     pub fn storage_rewrite(&self) -> bool {
-        self.identity.username == STORAGE_VERSION_MIGRATOR_USER
+        is_storage_version_migrator_user(&self.identity.username)
     }
 }
 
@@ -209,6 +209,20 @@ impl<'a> WriteOpts<'a> {
 /// ([`WriteOpts::storage_rewrite`]).
 pub const STORAGE_VERSION_MIGRATOR_USER: &str =
     "system:controller:storage-version-migrator-controller";
+
+/// Private username of RustKube's in-process storage version migrator
+/// (`system:rk-storage-version-migrator-controller`), kept outside upstream's
+/// `system:controller:` namespace so upstream's `ServiceAccount`-bound default
+/// reconciles verbatim while [`WriteOpts::storage_rewrite`] still applies.
+pub const RK_STORAGE_VERSION_MIGRATOR_USER: &str = "system:rk-storage-version-migrator-controller";
+
+/// `true` when `username` is the storage version migrator (either upstream's
+/// [`STORAGE_VERSION_MIGRATOR_USER`] or RustKube's private
+/// [`RK_STORAGE_VERSION_MIGRATOR_USER`]).
+#[must_use]
+pub fn is_storage_version_migrator_user(username: &str) -> bool {
+    username == STORAGE_VERSION_MIGRATOR_USER || username == RK_STORAGE_VERSION_MIGRATOR_USER
+}
 
 /// Extra compare-only store preconditions committed atomically with ONE
 /// create of the object stored under [`Self::key`].

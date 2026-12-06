@@ -246,7 +246,7 @@ impl<'a> CrWrite<'a> {
     /// [`WriteOpts::storage_rewrite`] for a custom resource write.
     fn storage_rewrite(&self) -> bool {
         self.identity
-            .is_some_and(|id| id.username == crate::pipeline::STORAGE_VERSION_MIGRATOR_USER)
+            .is_some_and(|id| crate::pipeline::is_storage_version_migrator_user(&id.username))
     }
 }
 

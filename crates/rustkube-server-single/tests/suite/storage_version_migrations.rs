@@ -199,8 +199,8 @@ async fn storage_version_migrations_are_served_and_migrated() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v13_refuses_a_preexisting_binding_naming_other_subjects() {
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V12_CSR_AUTOAPPROVE,
-        ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER as ROLE,
+        KEY_RBAC_MIGRATION_MARKER, LEGACY_ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER as ROLE,
+        MIGRATION_V12_CSR_AUTOAPPROVE,
     };
 
     let dir = TempDir::new().unwrap();

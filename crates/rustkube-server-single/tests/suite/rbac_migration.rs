@@ -18,13 +18,18 @@ use std::path::Path;
 
 use rk_api_rbac::PolicyRule;
 use rustkube_server_single::authz::{
-    KEY_RBAC_MIGRATION_MARKER, ROLE_CONTROLLER_MANAGER, ROLE_GARBAGE_COLLECTOR,
-    ROLE_NAMESPACE_CONTROLLER, ROLE_STORAGE_PROTECTION, ROLE_VOLUME_CONTROLLERS,
-    controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    garbage_collector_cluster_role, garbage_collector_cluster_role_binding,
-    namespace_controller_cluster_role, namespace_controller_cluster_role_binding,
-    storage_protection_cluster_role, volume_controllers_cluster_role,
-    volume_controllers_cluster_role_binding,
+    KEY_RBAC_MIGRATION_MARKER, KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES,
+    LEGACY_ROLE_GARBAGE_COLLECTOR, LEGACY_ROLE_NAMESPACE_CONTROLLER, LEGACY_USER_GARBAGE_COLLECTOR,
+    LEGACY_USER_NAMESPACE_CONTROLLER, MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES,
+    ROLE_CONTROLLER_MANAGER, ROLE_GARBAGE_COLLECTOR, ROLE_NAMESPACE_CONTROLLER,
+    ROLE_STORAGE_PROTECTION, ROLE_VOLUME_CONTROLLERS, USER_GARBAGE_COLLECTOR,
+    USER_NAMESPACE_CONTROLLER, controller_manager_cluster_role,
+    controller_manager_cluster_role_binding, garbage_collector_cluster_role,
+    garbage_collector_cluster_role_binding, legacy_v6_garbage_collector_cluster_role,
+    legacy_v6_garbage_collector_cluster_role_binding, legacy_v6_namespace_controller_cluster_role,
+    legacy_v6_namespace_controller_cluster_role_binding, namespace_controller_cluster_role,
+    namespace_controller_cluster_role_binding, storage_protection_cluster_role,
+    volume_controllers_cluster_role, volume_controllers_cluster_role_binding,
 };
 use rustkube_server_single::rbac_migration::{
     controller_manager_rules_r1, controller_manager_rules_v4, controller_manager_rules_v5,
@@ -178,12 +183,22 @@ fn frozen_defaults_equal_the_recorded_roles_and_new_roles_equal_upstream() {
         (
             garbage_collector_cluster_role_binding(),
             ROLE_GARBAGE_COLLECTOR,
-            "system:controller:generic-garbage-collector",
+            USER_GARBAGE_COLLECTOR,
         ),
         (
             namespace_controller_cluster_role_binding(),
             ROLE_NAMESPACE_CONTROLLER,
-            "system:controller:namespace-controller",
+            USER_NAMESPACE_CONTROLLER,
+        ),
+        (
+            legacy_v6_garbage_collector_cluster_role_binding(),
+            LEGACY_ROLE_GARBAGE_COLLECTOR,
+            LEGACY_USER_GARBAGE_COLLECTOR,
+        ),
+        (
+            legacy_v6_namespace_controller_cluster_role_binding(),
+            LEGACY_ROLE_NAMESPACE_CONTROLLER,
+            LEGACY_USER_NAMESPACE_CONTROLLER,
         ),
     ] {
         assert_eq!(binding.role_ref.name, role);
@@ -312,8 +327,11 @@ fn cases() -> Vec<Case> {
     const V8: &[u8] = b"v8-workload-controllers";
     const V9: &[u8] = b"v9-volume-controllers";
     const V10: &[u8] = b"v10-device-taint-eviction";
-    const LATEST: &[u8] = b"v13-storage-version-migrator";
-    const FUTURE: &[u8] = b"v14-written-by-a-newer-server";
+    const V11: &[u8] = b"v11-controllers-rest";
+    const V12: &[u8] = b"v12-csr-autoapprove";
+    const V13: &[u8] = b"v13-storage-version-migrator";
+    const LATEST: &[u8] = MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES;
+    const FUTURE: &[u8] = b"v99-from-the-future";
     let r1 = fixture_rules("controller-manager-role.127db85.json");
     let v4 = fixture_rules("controller-manager-role.381ebd1.json");
     let v5 = fixture_rules("controller-manager-role.bbdcad8.json");
@@ -610,7 +628,7 @@ fn cases() -> Vec<Case> {
             Some(LATEST),
         ),
         case(
-            "v8 store: the v8 role is not touched (v9 grants only its own role)",
+            "v8 store: v8 role untouched, v9/v10 grant own roles, latest migrates legacy pairs",
             steady,
             Some(V8),
             &now,
@@ -622,7 +640,7 @@ fn cases() -> Vec<Case> {
             Some(LATEST),
         ),
         case(
-            "v8 store, operator-edited v8 role: preserved by v9",
+            "v8 store, operator-edited v8 role: preserved by v9, v10, and latest",
             steady,
             Some(V8),
             &rules(&edited(&v8_rules())),
@@ -634,7 +652,7 @@ fn cases() -> Vec<Case> {
             Some(LATEST),
         ),
         case(
-            "v9 store: the v8 role is not touched (v10..v13 grant only their own roles)",
+            "v9 store: v10..v13 grant own roles, latest migrates untouched legacy pairs",
             steady,
             Some(V9),
             &now,
@@ -646,7 +664,7 @@ fn cases() -> Vec<Case> {
             Some(LATEST),
         ),
         case(
-            "v10 store: the v8 role is not touched (v11..v13 grant only their own roles)",
+            "v10 store: v11..v13 grant own roles, latest migrates untouched legacy pairs",
             steady,
             Some(V10),
             &now,
@@ -655,6 +673,66 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
+            Some(LATEST),
+        ),
+        case(
+            "v11 store: v12..v13 grant own roles, latest migrates untouched legacy pairs",
+            steady,
+            Some(V11),
+            &now,
+            true,
+            true,
+            &now,
+            true,
+            true,
+            Some(LATEST),
+        ),
+        case(
+            "v12 store: v13 grants storage-version-migrator, latest migrates untouched legacy pairs",
+            steady,
+            Some(V12),
+            &now,
+            true,
+            true,
+            &now,
+            true,
+            true,
+            Some(LATEST),
+        ),
+        case(
+            "v13 store: migrates untouched legacy pairs to private identities",
+            steady,
+            Some(V13),
+            &now,
+            true,
+            true,
+            &now,
+            true,
+            true,
+            Some(LATEST),
+        ),
+        case(
+            "steady (latest): nothing is touched",
+            steady,
+            Some(LATEST),
+            &now,
+            true,
+            true,
+            &now,
+            true,
+            true,
+            Some(LATEST),
+        ),
+        case(
+            "steady (latest), operator deleted private identities and upstream system:controller:*: private stay absent, upstream recreated",
+            steady,
+            Some(LATEST),
+            &now,
+            true,
+            false,
+            &now,
+            true,
+            false,
             Some(LATEST),
         ),
         // --- a marker this server does not know ----------------------------
@@ -804,30 +882,112 @@ async fn role_migration_table_preserves_operator_edits_for_every_plan() {
         ))
         .await;
         let on = case.identities;
-        Box::pin(set_object(
-            &remote,
-            ROLE_GARBAGE_COLLECTOR,
-            on.then(|| CrObj(garbage_collector_cluster_role())),
-        ))
-        .await;
-        Box::pin(set_object(
-            &remote,
-            ROLE_GARBAGE_COLLECTOR,
-            on.then(|| CrbObj(garbage_collector_cluster_role_binding())),
-        ))
-        .await;
-        Box::pin(set_object(
-            &remote,
-            ROLE_NAMESPACE_CONTROLLER,
-            on.then(|| CrObj(namespace_controller_cluster_role())),
-        ))
-        .await;
-        Box::pin(set_object(
-            &remote,
-            ROLE_NAMESPACE_CONTROLLER,
-            on.then(|| CrbObj(namespace_controller_cluster_role_binding())),
-        ))
-        .await;
+        let is_legacy_v6_to_v13 = matches!(
+            case.marker,
+            Some(
+                b"v6-controller-identities"
+                    | b"v7-storage-protection"
+                    | b"v8-workload-controllers"
+                    | b"v9-volume-controllers"
+                    | b"v10-device-taint-eviction"
+                    | b"v11-controllers-rest"
+                    | b"v12-csr-autoapprove"
+                    | b"v13-storage-version-migrator"
+            )
+        );
+        let is_pre_v6 = matches!(
+            case.marker,
+            None | Some(
+                b"v3-controller-manager" | b"v4-controller-manager" | b"v5-controller-manager"
+            )
+        );
+        if is_legacy_v6_to_v13 {
+            // Historical V6..V13 store: legacy `system:controller:*` User-bound
+            // pairs (present iff `on`); private `system:rk-*` did not exist yet.
+            Box::pin(set_object(
+                &remote,
+                LEGACY_ROLE_GARBAGE_COLLECTOR,
+                on.then(|| CrObj(legacy_v6_garbage_collector_cluster_role())),
+            ))
+            .await;
+            Box::pin(set_object(
+                &remote,
+                LEGACY_ROLE_GARBAGE_COLLECTOR,
+                on.then(|| CrbObj(legacy_v6_garbage_collector_cluster_role_binding())),
+            ))
+            .await;
+            Box::pin(set_object(
+                &remote,
+                LEGACY_ROLE_NAMESPACE_CONTROLLER,
+                on.then(|| CrObj(legacy_v6_namespace_controller_cluster_role())),
+            ))
+            .await;
+            Box::pin(set_object(
+                &remote,
+                LEGACY_ROLE_NAMESPACE_CONTROLLER,
+                on.then(|| CrbObj(legacy_v6_namespace_controller_cluster_role_binding())),
+            ))
+            .await;
+            for priv_name in [ROLE_GARBAGE_COLLECTOR, ROLE_NAMESPACE_CONTROLLER] {
+                Box::pin(set_object::<CrObj>(&remote, priv_name, None)).await;
+                Box::pin(set_object::<CrbObj>(&remote, priv_name, None)).await;
+            }
+        } else if is_pre_v6 {
+            // Pre-V6 store: neither legacy V6 nor private V9 identities existed yet.
+            for name in [
+                LEGACY_ROLE_GARBAGE_COLLECTOR,
+                LEGACY_ROLE_NAMESPACE_CONTROLLER,
+                ROLE_GARBAGE_COLLECTOR,
+                ROLE_NAMESPACE_CONTROLLER,
+            ] {
+                Box::pin(set_object::<CrObj>(&remote, name, None)).await;
+                Box::pin(set_object::<CrbObj>(&remote, name, None)).await;
+            }
+        } else {
+            // V9 or unknown-newer store: private `system:rk-*` match `on`; when
+            // `!on` also delete upstream `system:controller:*` to verify Wave 6
+            // recreates upstream defaults while deleted private grants stay absent.
+            Box::pin(set_object(
+                &remote,
+                ROLE_GARBAGE_COLLECTOR,
+                on.then(|| CrObj(garbage_collector_cluster_role())),
+            ))
+            .await;
+            Box::pin(set_object(
+                &remote,
+                ROLE_GARBAGE_COLLECTOR,
+                on.then(|| CrbObj(garbage_collector_cluster_role_binding())),
+            ))
+            .await;
+            Box::pin(set_object(
+                &remote,
+                ROLE_NAMESPACE_CONTROLLER,
+                on.then(|| CrObj(namespace_controller_cluster_role())),
+            ))
+            .await;
+            Box::pin(set_object(
+                &remote,
+                ROLE_NAMESPACE_CONTROLLER,
+                on.then(|| CrbObj(namespace_controller_cluster_role_binding())),
+            ))
+            .await;
+            if !on {
+                for up_name in [
+                    LEGACY_ROLE_GARBAGE_COLLECTOR,
+                    LEGACY_ROLE_NAMESPACE_CONTROLLER,
+                ] {
+                    Box::pin(set_object::<CrObj>(&remote, up_name, None)).await;
+                    Box::pin(set_object::<CrbObj>(&remote, up_name, None)).await;
+                }
+            }
+        }
+        let _ignored = prev
+            .store()
+            .txn(TxnRequest::delete(
+                KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES,
+                None,
+            ))
+            .await;
         let marker = match case.marker {
             Some(m) => TxnRequest::put(KEY_RBAC_MIGRATION_MARKER, m.to_vec()),
             None => TxnRequest::delete(KEY_RBAC_MIGRATION_MARKER, None),
@@ -859,8 +1019,50 @@ async fn role_migration_table_preserves_operator_edits_for_every_plan() {
             assert_eq!(
                 identities(&remote).await,
                 Some(case.want_identities),
-                "{name}: controller identities ({boot})"
+                "{name}: private controller identities ({boot})"
             );
+            // Upstream `system:controller:{generic-garbage-collector,namespace-controller}`
+            // are always reconciled by Wave 6 with ServiceAccount subjects.
+            for (up_name, sa_name) in [
+                (LEGACY_ROLE_GARBAGE_COLLECTOR, "generic-garbage-collector"),
+                (LEGACY_ROLE_NAMESPACE_CONTROLLER, "namespace-controller"),
+            ] {
+                let ctx = RequestContext::new(Identity::apiserver());
+                assert!(
+                    remote
+                        .get_typed::<CrObj>(
+                            &ctx,
+                            NamespaceScope::Cluster,
+                            up_name,
+                            &GetOptions::default()
+                        )
+                        .await
+                        .is_ok(),
+                    "{name}: upstream ClusterRole/{up_name} must exist ({boot})"
+                );
+                let crb = remote
+                    .get_typed::<CrbObj>(
+                        &ctx,
+                        NamespaceScope::Cluster,
+                        up_name,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{name}: upstream ClusterRoleBinding/{up_name} must exist ({boot}): {e}"
+                        )
+                    });
+                assert_eq!(
+                    crb.0.subjects.len(),
+                    1,
+                    "{name}: upstream binding {up_name} subjects ({boot}): {:?}",
+                    crb.0.subjects
+                );
+                assert_eq!(crb.0.subjects[0].kind, "ServiceAccount");
+                assert_eq!(crb.0.subjects[0].namespace, "kube-system");
+                assert_eq!(crb.0.subjects[0].name, sa_name);
+            }
             assert_eq!(
                 bootstrap_and_migration_markers(cur.store()).await,
                 (
@@ -896,6 +1098,9 @@ async fn role_migration_table_preserves_operator_edits_for_every_plan() {
 async fn v8_store_upgrades_to_v9_volume_controllers_preserving_operator_choices() {
     const V8: &[u8] = b"v8-workload-controllers";
     const V9: &[u8] = b"v9-volume-controllers";
+    // V10..V12 and the private controller-identity migration run on top and
+    // never touch the volume controllers' role.
+    assert_eq!(latest_marker(), MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES);
     let dir = TempDir::new().unwrap();
     let durable = || {
         let mut cfg = ServerConfig::for_tests(dir.path());
@@ -983,7 +1188,7 @@ async fn v8_store_upgrades_to_v9_volume_controllers_preserving_operator_choices(
             bootstrap_and_migration_markers(srv.store()).await,
             (
                 Some(MARKER_V3_COMPLETE.to_vec()),
-                Some(latest_marker().to_vec())
+                Some(latest_marker().to_vec()),
             )
         );
     }
@@ -1052,7 +1257,7 @@ async fn v8_store_upgrades_to_v9_volume_controllers_preserving_operator_choices(
                 bootstrap_and_migration_markers(cur.store()).await,
                 (
                     Some(MARKER_V3_COMPLETE.to_vec()),
-                    Some(latest_marker().to_vec())
+                    Some(latest_marker().to_vec()),
                 ),
                 "{name}: markers ({boot})"
             );
