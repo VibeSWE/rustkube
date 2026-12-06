@@ -33,15 +33,16 @@ use rk_client_api::{
     USER_AGENT_KUBE_APISERVER, USER_AGENT_KUBE_CONTROLLER_MANAGER, UpdateOptions,
 };
 use rk_informer::ShutdownSignal;
+#[cfg(test)]
 use rk_raft_store::RaftStore;
-use rk_store_api::{KvStore as _, WatchCursor as _};
+use rk_store_api::{KvStore, WatchCursor as _};
 use tokio::task::JoinSet;
 
 use crate::authz::{
     BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V3_COMPLETE, MIGRATION_V1_BOOTSTRAP_ROLE_NARROW,
     MIGRATION_V1_KUBELET_CLIENT, ROLE_BOOTSTRAP, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
     ROLE_SA_CONTROLLER, apiserver_kubelet_client_cluster_role_binding,
-    bootstrap_cluster_role_bindings, bootstrap_cluster_roles, bootstrap_identity,
+    bootstrap_cluster_role_bindings_for_mode, bootstrap_cluster_roles, bootstrap_identity,
     narrow_r1_service_account_rules, rbac_syncer_identity, read_bootstrap_rbac_migration_marker,
     read_kubelet_client_migration_marker, strip_node_scoped_resources,
     strip_r1_bootstrap_role_grants, write_bootstrap_marker, write_bootstrap_rbac_migration_marker,
@@ -888,18 +889,20 @@ async fn try_reconcile_pending_kubernetes_slice<C: RkClient>(
 /// recreates the `IPv4` `default/kubernetes` slice over `client` once deletion
 /// finishes, while preserving any foreign-managed slice untouched if one
 /// replaced it in the meantime.
-pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C>(
-    store: RaftStore,
+pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C, S>(
+    store: S,
     client: C,
     pending: PendingKubernetesSlice,
     mut shutdown: ShutdownSignal,
 ) where
     C: RkClient + Send + Sync + 'static,
+    S: KvStore + 'static,
+    S::Watch: 'static,
 {
     let ctx = RequestContext::new(bootstrap_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
     let desired = kubernetes_endpoint_slice(pending.endpoint_ip, pending.apiserver_port);
     let mut backoff = SLICE_RECONCILE_RETRY_INITIAL;
-    let mut watch: Option<<RaftStore as rk_store_api::KvStore>::Watch> = None;
+    let mut watch: Option<<S as KvStore>::Watch> = None;
 
     loop {
         if shutdown.is_triggered() {
@@ -1161,8 +1164,8 @@ pub(crate) async fn ensure_default_service_cidr<C: RkClient>(
 /// Waits for the next store watch event (or shutdown), draining any queued
 /// burst events. Returns `false` if the watch stream broke and must be
 /// re-anchored.
-async fn wait_for_watch_change(
-    watch: &mut <RaftStore as rk_store_api::KvStore>::Watch,
+async fn wait_for_watch_change<W: rk_store_api::WatchCursor>(
+    watch: &mut W,
     shutdown: &mut ShutdownSignal,
 ) -> bool {
     let ev = tokio::select! {
@@ -1186,12 +1189,13 @@ async fn wait_for_watch_change(
 /// `/registry/servicecidrs/kubernetes` on `store` and recreates
 /// `ServiceCIDR/kubernetes` (with `Ready=True`) if it is deleted or its
 /// `Ready` condition is cleared.
-pub(crate) async fn run_default_service_cidr_reconciler<C>(
-    store: RaftStore,
+pub(crate) async fn run_default_service_cidr_reconciler<S, C>(
+    store: S,
     client: C,
     cidrs: Vec<String>,
     mut shutdown: ShutdownSignal,
 ) where
+    S: KvStore,
     C: RkClient + Send + Sync + 'static,
 {
     if cidrs.is_empty() {
@@ -1199,7 +1203,7 @@ pub(crate) async fn run_default_service_cidr_reconciler<C>(
     }
     let ctx = RequestContext::new(bootstrap_identity());
     let mut backoff = SLICE_RECONCILE_RETRY_INITIAL;
-    let mut watch: Option<<RaftStore as rk_store_api::KvStore>::Watch> = None;
+    let mut watch: Option<S::Watch> = None;
 
     while !shutdown.is_triggered() {
         if watch.is_none() {
@@ -1242,6 +1246,36 @@ pub(crate) async fn run_default_service_cidr_reconciler<C>(
     }
 }
 
+/// HA Lease takeover: re-publishes `Service`, `Endpoints`, and `EndpointSlice`
+/// `default/kubernetes` for THIS voter's apiserver listener so in-cluster
+/// clients dialing the `kubernetes` Service reach the surviving leader instead
+/// of a dead bootstrap voter, even when the bootstrap marker is already
+/// complete. Runs as `system:rk-bootstrap` over a dedicated, Lease-term-fenced
+/// loopback.
+///
+/// # Errors
+/// [`ServerError`] on API failure (the caller retries while the term lasts).
+pub(crate) async fn reconcile_kubernetes_service_endpoints<C: RkClient>(
+    client: &C,
+    config: &ServerConfig,
+    apiserver_port: u16,
+) -> Result<Option<PendingKubernetesSlice>, ServerError> {
+    let ctx = RequestContext::new(bootstrap_identity());
+    let endpoint_ip = config.kubernetes_endpoint_ip();
+    ensure_kubernetes_service(client, &ctx, config, apiserver_port).await?;
+    ensure_kubernetes_endpoints(client, &ctx, endpoint_ip, apiserver_port).await?;
+    let outcome =
+        ensure_kubernetes_endpoint_slice(client, &ctx, endpoint_ip, apiserver_port).await?;
+    Ok(
+        (outcome == KubernetesSliceOutcome::PendingFinalization).then_some(
+            PendingKubernetesSlice {
+                endpoint_ip,
+                apiserver_port,
+            },
+        ),
+    )
+}
+
 /// One-time, idempotent R1-to-R2 upgrade migration for
 /// `ClusterRole/system:rk-bootstrap`.
 ///
@@ -1256,10 +1290,10 @@ pub(crate) async fn run_default_service_cidr_reconciler<C>(
 ///
 /// # Errors
 /// [`ServerError`] on API or storage failure.
-pub(crate) async fn migrate_r1_bootstrap_cluster_role<C: RkClient>(
+pub(crate) async fn migrate_r1_bootstrap_cluster_role<C: RkClient, S: KvStore>(
     client: &C,
     ctx: &RequestContext,
-    store: &RaftStore,
+    store: &S,
     created_by_full_bootstrap: bool,
 ) -> Result<(), ServerError> {
     let marker = read_bootstrap_rbac_migration_marker(store).await?;
@@ -1390,6 +1424,27 @@ async fn reconcile_system_node_binding<C: RkClient>(
             .update_typed(ctx, &existing, &UpdateOptions::default())
             .await
             .map_err(|e| err_bootstrap(format!("update ClusterRoleBinding/system:node: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Steady-state (`v3-complete`) HA restart / Lease-less leader takeover:
+/// reconciles ONLY `ClusterRoleBinding/system:node` to the mode's desired node
+/// subjects (none under `--disable-agent`), stripping every retired
+/// `system:node:<name>` subject while preserving operator-added subjects.
+/// Never creates the binding. Must run with the bootstrap phase gate active.
+///
+/// # Errors
+/// [`ServerError`] on any read / update failure (the caller retries).
+pub(crate) async fn reconcile_steady_system_node_binding<C: RkClient>(
+    client: &C,
+    config: &ServerConfig,
+) -> Result<(), ServerError> {
+    let ctx = RequestContext::new(bootstrap_identity());
+    for crb in bootstrap_cluster_role_bindings_for_mode(&config.node_name, config.disable_agent) {
+        if crb.metadata.name == "system:node" {
+            return reconcile_system_node_binding(client, &ctx, crb, false).await;
+        }
     }
     Ok(())
 }
@@ -1566,15 +1621,16 @@ async fn migrate_v3_system_node_role<C: RkClient>(
 /// # Errors
 /// [`ServerError`] if any bootstrap API call, marker write, or config validation fails.
 #[allow(clippy::too_many_lines)]
-pub async fn bootstrap_cluster<C>(
+pub async fn bootstrap_cluster<C, S>(
     client: &C,
-    store: &RaftStore,
+    store: &S,
     config: &ServerConfig,
     apiserver_port: u16,
     plan: BootstrapPlan,
 ) -> Result<(), ServerError>
 where
     C: RkClient + Clone + Send + Sync + 'static,
+    S: KvStore,
 {
     bootstrap_cluster_with_outcome(client, store, config, apiserver_port, plan)
         .await
@@ -1582,15 +1638,16 @@ where
 }
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-pub(crate) async fn bootstrap_cluster_with_outcome<C>(
+pub(crate) async fn bootstrap_cluster_with_outcome<C, S>(
     client: &C,
-    store: &RaftStore,
+    store: &S,
     config: &ServerConfig,
     apiserver_port: u16,
     plan: BootstrapPlan,
 ) -> Result<BootstrapOutcome, ServerError>
 where
     C: RkClient + Clone + Send + Sync + 'static,
+    S: KvStore,
 {
     let ctx = RequestContext::new(bootstrap_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
     let needs_full_bootstrap = plan == BootstrapPlan::Full;
@@ -1727,10 +1784,14 @@ where
     // pre-marker upgrade, reconcile only the `system:node` subject if the binding
     // exists so deleted bootstrap bindings are never resurrected).
     let mut wave3 = JoinSet::new();
-    for crb in bootstrap_cluster_role_bindings(&config.node_name) {
+    for crb in bootstrap_cluster_role_bindings_for_mode(&config.node_name, config.disable_agent) {
         let c = client.clone();
         let ctx = ctx.clone();
         if crb.metadata.name == "system:node" {
+            // ALWAYS reconcile, including `--disable-agent` (desired node
+            // subjects EMPTY): a server switched to control-plane-only mode must
+            // strip the retired `system:node:<name>` subject (Pod / Node mutation
+            // grants) while preserving operator-added subjects.
             wave3.spawn(async move {
                 reconcile_system_node_binding(&c, &ctx, crb, needs_full_bootstrap).await
             });
@@ -1796,10 +1857,10 @@ where
 /// upgraded from before the API server's kubelet client dropped `O=system:masters`.
 /// Once [`MIGRATION_V1_KUBELET_CLIENT`] is committed, admin deletions are preserved
 /// across every subsequent restart.
-async fn migrate_kubelet_client_rbac<C: RkClient>(
+async fn migrate_kubelet_client_rbac<C: RkClient, S: KvStore>(
     client: &C,
     ctx: &RequestContext,
-    store: &RaftStore,
+    store: &S,
     created_by_full_bootstrap: bool,
 ) -> Result<(), ServerError> {
     let marker = read_kubelet_client_migration_marker(store).await?;
@@ -2028,6 +2089,166 @@ mod kubernetes_slice_tests {
         let owned_v6_before = owned_v6.clone();
         assert!(!reconcile_kubernetes_slice(&mut owned_v6, &desired));
         assert_eq!(owned_v6, owned_v6_before);
+    }
+
+    fn mem_pipeline_client() -> (RaftStore, rk_apiserver::LoopbackClient<RaftStore>) {
+        use rk_apiserver::ApiPipeline;
+        use rk_raft_store::{MemCheckpointStore, RaftConfig};
+        use rk_wal::{Geometry, MemStore};
+
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (store, _) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let client = rk_apiserver::LoopbackClient::new(Arc::new(ApiPipeline::new(store.clone())));
+        (store, client)
+    }
+
+    #[tokio::test]
+    async fn switching_to_disable_agent_strips_retired_node_subject_but_keeps_operator_subjects() {
+        let (store, client) = mem_pipeline_client();
+        let ctx = RequestContext::new(bootstrap_identity());
+
+        // 1. First boot WITH the local agent: `system:node:cp-1` is bound.
+        let mut cfg = ServerConfig::for_tests("/tmp/rk-unused");
+        cfg.node_name = "cp-1".to_owned();
+        Box::pin(bootstrap_cluster_with_outcome(
+            &client,
+            &store,
+            &cfg,
+            6443,
+            BootstrapPlan::Full,
+        ))
+        .await
+        .unwrap();
+        async fn get_binding(
+            client: &rk_apiserver::LoopbackClient<RaftStore>,
+            ctx: &RequestContext,
+        ) -> ClusterRoleBindingObj {
+            client
+                .get_typed::<ClusterRoleBindingObj>(
+                    ctx,
+                    NamespaceScope::Cluster,
+                    "system:node",
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap()
+        }
+        let mut binding = get_binding(&client, &ctx).await;
+        let node_subject = format!("{NODE_USER_PREFIX}cp-1");
+        assert!(binding.0.subjects.iter().any(|s| s.name == node_subject));
+
+        // An operator attaches their own subject.
+        let operator = Subject {
+            kind: "Group".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: "ops:node-debuggers".to_owned(),
+            namespace: String::new(),
+        };
+        binding.0.subjects.push(operator.clone());
+        client
+            .update_typed(&ctx, &binding, &UpdateOptions::default())
+            .await
+            .unwrap();
+
+        // 2. Restart (steady state) with `--disable-agent`.
+        cfg.disable_agent = true;
+        Box::pin(bootstrap_cluster_with_outcome(
+            &client,
+            &store,
+            &cfg,
+            6443,
+            BootstrapPlan::Steady,
+        ))
+        .await
+        .unwrap();
+        let after = get_binding(&client, &ctx).await;
+        assert!(
+            !after
+                .0
+                .subjects
+                .iter()
+                .any(|s| s.kind == "User" && s.name.starts_with(NODE_USER_PREFIX)),
+            "retired node subject must be removed: {:?}",
+            after.0.subjects
+        );
+        assert!(
+            after.0.subjects.contains(&operator),
+            "operator-added subject must survive: {:?}",
+            after.0.subjects
+        );
+    }
+
+    #[tokio::test]
+    async fn takeover_reconcile_republishes_kubernetes_endpoints_for_the_new_leader() {
+        let (store, client) = mem_pipeline_client();
+        let ctx = RequestContext::new(bootstrap_identity());
+
+        // Voter 1 bootstraps the cluster and publishes ITS address.
+        let mut v1 = ServerConfig::for_tests("/tmp/rk-unused");
+        v1.disable_agent = true;
+        v1.bind_addr = "192.0.2.11:6443".parse().unwrap();
+        Box::pin(bootstrap_cluster_with_outcome(
+            &client,
+            &store,
+            &v1,
+            6443,
+            BootstrapPlan::Full,
+        ))
+        .await
+        .unwrap();
+
+        // Voter 2 takes over the Lease after voter 1 died (bootstrap marker complete).
+        let mut v2 = v1.clone();
+        v2.bind_addr = "192.0.2.12:7443".parse().unwrap();
+        let pending = Box::pin(reconcile_kubernetes_service_endpoints(&client, &v2, 7443))
+            .await
+            .unwrap();
+        assert!(pending.is_none());
+
+        let ns = || NamespaceScope::Namespaced("default".to_owned());
+        let ep = client
+            .get_typed::<EndpointsObj>(&ctx, ns(), "kubernetes", &GetOptions::default())
+            .await
+            .unwrap();
+        let subset = ep.0.subsets.first().unwrap();
+        assert_eq!(
+            subset
+                .addresses
+                .iter()
+                .map(|a| a.ip.as_str())
+                .collect::<Vec<_>>(),
+            vec!["192.0.2.12"]
+        );
+        assert_eq!(subset.ports.first().unwrap().port, 7443);
+        let slice = client
+            .get_typed::<EndpointSliceObj>(&ctx, ns(), "kubernetes", &GetOptions::default())
+            .await
+            .unwrap();
+        let addrs = slice
+            .0
+            .endpoints
+            .iter()
+            .flatten()
+            .flat_map(|e| e.addresses.iter().flatten())
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(addrs, vec!["192.0.2.12".to_owned()]);
+        let svc = client
+            .get_typed::<ServiceObj>(&ctx, ns(), "kubernetes", &GetOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.0.spec.ports.first().unwrap().target_port,
+            IntOrString::from_int(7443)
+        );
     }
 
     #[tokio::test]

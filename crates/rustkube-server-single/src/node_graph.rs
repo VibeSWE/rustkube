@@ -20,8 +20,10 @@ use rk_api_core::{PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_storage::VolumeAttachment;
 use rk_authz::NodeGraph;
 use rk_informer::ShutdownSignal;
-use rk_raft_store::{RaftStore, WatchProbe};
-use rk_store_api::{KvEntry, KvStore, WatchCursor, WatchEvent};
+use rk_raft_store::WatchProbe;
+use rk_store_api::{KvEntry, WatchCursor, WatchEvent};
+
+use crate::store::ControlPlaneStore;
 
 /// The Node authorizer's [`NodeGraph`] plus the probe of the watch feeding it.
 #[derive(Debug)]
@@ -140,22 +142,25 @@ fn apply_delete(graph: &NodeGraph, key: &[u8]) {
 }
 
 /// Feeds `feed`'s graph from `store` until `shutdown` fires.
-pub async fn run_node_graph_feeder(
-    store: RaftStore,
+pub async fn run_node_graph_feeder<S>(
+    store: S,
     feed: Arc<NodeGraphFeed>,
     mut shutdown: ShutdownSignal,
-) {
+) where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
     let graph = Arc::clone(feed.graph());
     loop {
         graph.clear();
         feed.set_probe(None);
-        if let Ok(mut cursor) = store.watch_list_prefixes(&[
+        if let Ok((mut cursor, probe)) = store.watch_list_prefixes_with_probe(&[
             PREFIX_PODS,
             PREFIX_PVCS,
             PREFIX_PVS,
             PREFIX_VOLUME_ATTACHMENTS,
         ]) {
-            feed.set_probe(Some(cursor.probe()));
+            feed.set_probe(Some(probe));
             let mut synced = false;
             loop {
                 let ev = tokio::select! {

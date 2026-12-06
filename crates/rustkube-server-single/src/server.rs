@@ -4,11 +4,12 @@
 //! audit, cluster bootstrap, in-process controllers, `rk-scheduler`, and
 //! `rk-kubelet` over `AuditingLoopback`.
 
+use core::marker::PhantomData;
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rk_admission::{AdmissionChain, AdmissionConfig, PodSecurityExemptions};
@@ -29,8 +30,10 @@ use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::runtime::DEFAULT_RUN_DIR;
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
+use rk_raft_store::ha::HaRaftStore;
 use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
 use rk_scheduler::{Scheduler, SchedulerOptions};
+use rk_store_api::KvStore;
 use rk_wal::{Geometry, LinuxStoreConfig, MemStore, ProbeConfig, SyncChoice, SyncMode};
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
@@ -41,10 +44,10 @@ use crate::addons::Addons;
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS,
-    DefaultServiceCidrReconcilerAuthorizer, KubernetesSliceReconcilerAuthorizer,
-    MARKER_UPGRADE_PENDING, StartupRbac, build_authorizer_with, controller_manager_identity,
-    load_rbac_for_startup, load_rbac_snapshot_from_store, node_controller_identity,
-    write_bootstrap_marker,
+    DefaultServiceCidrReconcilerAuthorizer, KubernetesServiceEndpointsAuthorizer,
+    KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, StartupRbac,
+    build_authorizer_with, controller_manager_identity, load_rbac_for_startup,
+    load_rbac_snapshot_from_store, node_controller_identity, write_bootstrap_marker,
 };
 use crate::bootstrap::{
     BootstrapOutcome, bootstrap_cluster_with_outcome, run_default_service_cidr_reconciler,
@@ -57,22 +60,30 @@ use crate::controllers::{
     run_node_controller_with_join, run_rbac_syncer_with_source,
 };
 use crate::error::{
-    ServerError, err_bootstrap, err_cancelled, err_kubelet, err_scheduler, err_server, err_storage,
+    ServerError, err_bootstrap, err_cancelled, err_config, err_kubelet, err_scheduler, err_server,
+    err_storage,
 };
+use crate::ha_server::{HaBringupArgs, admit_encryption_marker, build_ha_electors, run_ha_bringup};
+use crate::ha_voter::open_ha_replica_store;
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
 use crate::node_graph::run_node_graph_feeder;
 use crate::node_proxy::{KubeletEndpoint, KubeletEndpointSetup};
 use crate::node_stream::NodeRuntime;
 use crate::pki::{ClusterPki, acquire_init_lock_cancellable, ensure_private_dir};
+use crate::store::{ControlPlaneStore, ServerStore, build_encryption_config};
 use rk_controller_manager::csr::run_csr_controller;
 use rk_controller_manager::endpointslice::{
     endpointslice_controller_identity, run_endpointslice_controller,
 };
 
-/// In-process `RkClient` Loopback transport type used by all single-node
+/// In-process `RkClient` Loopback transport type used by single-node
 /// components (`bootstrap`, controllers, `rk-scheduler`, `rk-kubelet`),
 /// wrapped with complete request-outcome auditing and real latency metrics.
-pub type SingleNodeLoopback = AuditingLoopback;
+pub type SingleNodeLoopback = AuditingLoopback<RaftStore>;
+
+/// In-process `RkClient` Loopback transport type for [`ControlPlaneServer`]
+/// (single-node or HA Raft, plain or KMS-encrypted).
+pub type ControlPlaneLoopback = AuditingLoopback<ServerStore>;
 
 /// Production kubelet environment (`rustkube-rt` + `rustkube-oci` + `HostVolumeManager` + `rk-cni`).
 #[derive(Debug)]
@@ -114,6 +125,47 @@ impl KubeletEnv for CriKubeletEnv {
     type Network = crate::cri::CriRuntimeNetwork;
 }
 
+struct RtKubeletEnvFor<S>(PhantomData<fn() -> S>);
+
+impl<S: KvStore + 'static> KubeletEnv for RtKubeletEnvFor<S>
+where
+    S::Watch: 'static,
+{
+    type Client = AuditingLoopback<S>;
+    type Runtime = RtPodRuntime;
+    type Images = OciImageService;
+    type Volumes = HostVolumeManager;
+    type Network = CniNetwork;
+}
+
+struct FakeKubeletEnvFor<S>(PhantomData<fn() -> S>);
+
+impl<S: KvStore + 'static> KubeletEnv for FakeKubeletEnvFor<S>
+where
+    S::Watch: 'static,
+{
+    type Client = AuditingLoopback<S>;
+    type Runtime = FakeRuntime;
+    type Images = FakeImages;
+    type Volumes = FakeVolumes;
+    type Network = FakeNetwork;
+}
+
+#[cfg(feature = "cri")]
+struct CriKubeletEnvFor<S>(PhantomData<fn() -> S>);
+
+#[cfg(feature = "cri")]
+impl<S: KvStore + 'static> KubeletEnv for CriKubeletEnvFor<S>
+where
+    S::Watch: 'static,
+{
+    type Client = AuditingLoopback<S>;
+    type Runtime = rustkube_cri_client::CriPodRuntime;
+    type Images = OciImageService;
+    type Volumes = HostVolumeManager;
+    type Network = crate::cri::CriRuntimeNetwork;
+}
+
 /// Optional handles to the in-memory fake kubelet backends (populated when
 /// `RuntimeMode::Fake` is used, allowing tests to inspect runtime/network state).
 #[derive(Clone, Debug)]
@@ -130,14 +182,20 @@ pub struct FakeKubeletHandles {
     pub pods: rk_kubelet::KubeletPodLookup,
 }
 
-enum KubeletInstance {
-    Rt(Kubelet<RtKubeletEnv>),
-    Fake(Kubelet<FakeKubeletEnv>, FakeKubeletHandles),
+enum KubeletInstance<S: KvStore + 'static>
+where
+    S::Watch: 'static,
+{
+    Rt(Kubelet<RtKubeletEnvFor<S>>),
+    Fake(Kubelet<FakeKubeletEnvFor<S>>, FakeKubeletHandles),
     #[cfg(feature = "cri")]
-    Cri(Kubelet<CriKubeletEnv>),
+    Cri(Kubelet<CriKubeletEnvFor<S>>),
 }
 
-impl KubeletInstance {
+impl<S: KvStore + 'static> KubeletInstance<S>
+where
+    S::Watch: 'static,
+{
     async fn start(&self) -> Result<(), ServerError> {
         match self {
             Self::Rt(k) => Box::pin(k.start())
@@ -237,50 +295,68 @@ pub fn build_rt_volume_manager(config: &ServerConfig) -> HostVolumeManager {
     volumes.with_csi(host)
 }
 
-/// Single-node RustKube server entry point.
+/// Single-node RustKube server entry point (plain [`RaftStore`]).
 #[derive(Debug)]
 pub struct SingleNodeServer;
 
-/// Running single-node server handle with coordinated graceful shutdown.
-pub struct ServerHandle {
+/// Unified RustKube control-plane server entry point supporting single-node
+/// (`--single-node`), control-plane-only (`--disable-agent`), `rk-crypto-kms`
+/// Secrets encryption at rest (`--kms-*`), and 3-voter HA consensus over
+/// `HaRaftStore` (`--ha-cluster` / `--node-id` + `--initial-cluster`).
+#[derive(Debug)]
+pub struct ControlPlaneServer;
+
+/// Running server handle with coordinated graceful shutdown.
+pub struct ServerHandle<S: ControlPlaneStore = RaftStore>
+where
+    S::Watch: 'static,
+{
     data_dir: PathBuf,
     kubeconfig_path: PathBuf,
     server_url: String,
     node_name: String,
+    disable_agent: bool,
+    raft_addr: Option<SocketAddr>,
     boot_duration: Duration,
     pki: ClusterPki,
-    store: RaftStore,
-    pipeline: Arc<ApiPipeline<RaftStore>>,
-    loopback: SingleNodeLoopback,
+    store: S,
+    pipeline: Arc<ApiPipeline<S>>,
+    loopback: AuditingLoopback<S>,
     audit: Arc<AuditSink>,
     compaction_metrics: Arc<CompactionMetrics>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     bootstrap_reconciled: Arc<AtomicBool>,
     bootstrap_gate: BootstrapPhaseGate,
+    controllers_leading: Arc<AtomicBool>,
+    scheduler_leading: Arc<AtomicBool>,
     api_https: HttpsHandle,
     metrics_https: Option<HttpsHandle>,
-    kubelet: Arc<KubeletInstance>,
+    kubelet: Option<Arc<KubeletInstance<S>>>,
     /// The node's kubelet HTTPS endpoint (logs, exec, attach, port-forward,
-    /// `nodes/proxy`), dialed by the API server's node proxy.
-    kubelet_endpoint: KubeletEndpoint,
+    /// `nodes/proxy`), dialed by the API server's node proxy (`None` under
+    /// `--disable-agent`).
+    kubelet_endpoint: Option<KubeletEndpoint>,
     /// `--spawn-runtime`: the node runtime is stopped right after this
     /// server, so shutdown tears every pod's sandbox down first.
     owns_runtime: bool,
     bg_shutdown: ShutdownController,
     bg_tasks: Vec<JoinHandle<()>>,
     /// In-process add-ons (`rk-controller-manager`, `rk-proxy`).
-    addons: Addons,
+    addons: Addons<S>,
     /// Degraded-boot background bringup (cancel + task returning its spawned
     /// tasks and the add-ons it started).
-    bringup: Option<(ShutdownController, JoinHandle<BringupOutput>)>,
+    bringup: Option<(ShutdownController, JoinHandle<BringupOutput<S>>)>,
     /// Live per-component health tracker (`scheduler`, `controller-manager`, `etcd-0`).
     component_health: Arc<ComponentHealthTracker>,
 }
 
 /// What a degraded-boot bringup hands back to [`ServerHandle::shutdown`].
-type BringupOutput = (Vec<JoinHandle<()>>, Addons);
+type BringupOutput<S> = (Vec<JoinHandle<()>>, Addons<S>);
 
-impl core::fmt::Debug for ServerHandle {
+impl<S: ControlPlaneStore> core::fmt::Debug for ServerHandle<S>
+where
+    S::Watch: 'static,
+{
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ServerHandle")
             .field("local_addr", &self.api_https.local_addr())
@@ -288,8 +364,10 @@ impl core::fmt::Debug for ServerHandle {
                 "metrics_addr",
                 &self.metrics_https.as_ref().map(HttpsHandle::local_addr),
             )
+            .field("raft_addr", &self.raft_addr)
             .field("server_url", &self.server_url)
             .field("node_name", &self.node_name)
+            .field("disable_agent", &self.disable_agent)
             .field("boot_duration", &self.boot_duration)
             .finish_non_exhaustive()
     }
@@ -297,13 +375,13 @@ impl core::fmt::Debug for ServerHandle {
 
 impl SingleNodeServer {
     /// Boots the complete single-node RustKube server (PKI, storage, persisted
-    /// RBAC, bootstrap, HTTPS apiserver, RBAC/node/SA controllers, scheduler,
-    /// and kubelet) and returns once the Node is registered and ready.
+    /// RBAC, bootstrap, HTTPS apiserver with CRDs, RBAC/node/SA controllers,
+    /// scheduler, and optional kubelet) and returns once ready.
     ///
     /// # Errors
     /// [`ServerError`] on invalid config, PKI, storage, bootstrap, timeout, or
     /// component startup failure.
-    pub async fn start(config: ServerConfig) -> Result<ServerHandle, ServerError> {
+    pub async fn start(config: ServerConfig) -> Result<ServerHandle<RaftStore>, ServerError> {
         let ctl = ShutdownController::new();
         Box::pin(Self::start_with_shutdown(config, ctl.signal())).await
     }
@@ -318,7 +396,7 @@ impl SingleNodeServer {
     pub async fn start_with_shutdown(
         config: ServerConfig,
         shutdown: ShutdownSignal,
-    ) -> Result<ServerHandle, ServerError> {
+    ) -> Result<ServerHandle<RaftStore>, ServerError> {
         Box::pin(Self::start_inner(config, shutdown, RaftStore::clone)).await
     }
 
@@ -329,404 +407,513 @@ impl SingleNodeServer {
     /// # Errors
     /// [`ServerError`] on failure or [`crate::ErrorKind::Cancelled`] if
     /// `shutdown` fires before startup completes.
-    pub async fn start_with_rbac_source<S, F>(
+    pub async fn start_with_rbac_source<R, F>(
         config: ServerConfig,
         shutdown: ShutdownSignal,
         make_rbac_source: F,
-    ) -> Result<ServerHandle, ServerError>
+    ) -> Result<ServerHandle<RaftStore>, ServerError>
     where
-        S: RbacSnapshotSource,
-        F: FnOnce(&RaftStore) -> S,
+        R: RbacSnapshotSource,
+        F: FnOnce(&RaftStore) -> R,
     {
         Box::pin(Self::start_inner(config, shutdown, make_rbac_source)).await
     }
 
-    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-    async fn start_inner<S, F>(
+    async fn start_inner<R, F>(
         config: ServerConfig,
         mut shutdown: ShutdownSignal,
         make_rbac_source: F,
-    ) -> Result<ServerHandle, ServerError>
+    ) -> Result<ServerHandle<RaftStore>, ServerError>
     where
-        S: RbacSnapshotSource,
-        F: FnOnce(&RaftStore) -> S,
+        R: RbacSnapshotSource,
+        F: FnOnce(&RaftStore) -> R,
     {
+        if config.ha.is_some() || config.kms.is_some() {
+            return Err(err_config(
+                "SingleNodeServer::start only supports unencrypted single-node RaftStore; use ControlPlaneServer::start for HA or KMS",
+            ));
+        }
         let boot_started = Instant::now();
         if shutdown.is_triggered() {
             return Err(err_cancelled("startup cancelled before initialization"));
         }
         config.validate()?;
-        let owns_runtime = config.managed_runtime.is_some();
-
-        // 1–2. Acquire `.init.lock`, create 0700 dirs durably, load/bootstrap PKI, and open storage.
         let (pki, store) = prepare_pki_and_storage(&config, &mut shutdown).await?;
+        Box::pin(start_single_node_with_store(
+            config,
+            pki,
+            store,
+            boot_started,
+            shutdown,
+            make_rbac_source,
+        ))
+        .await
+    }
+}
 
-        // 3. Build empty SnapshotStore + authorizer chains + audit sink + not-yet-ready pipelines.
-        //    The live RBAC authorizer FAILS CLOSED (non-superusers denied) whenever
-        //    `rbac_syncer_healthy` is `false`; it is raised only once an authoritative
-        //    single-revision snapshot has been published (after bootstrap) and dropped
-        //    by the live syncer on any decode/refresh fault. It ALSO fails closed
-        //    while `bootstrap_reconciled` is `false` (a degraded boot whose deferred
-        //    bootstrap has not yet reconciled + published server-managed RBAC).
-        let rbac_syncer_healthy = Arc::new(AtomicBool::new(false));
-        let bootstrap_reconciled = Arc::new(AtomicBool::new(false));
-        let agent_join = config.agent_join.is_some();
-        let AuthorizerSet {
-            snapshot_store,
-            bootstrap_gate,
-            external: rbac_authz,
-            internal_bootstrap: bootstrap_authz,
-            node_graph,
-        } = match build_authorizer_with(
-            store.clone(),
-            config.node_name.clone(),
-            Arc::clone(&rbac_syncer_healthy),
-            Arc::clone(&bootstrap_reconciled),
-            agent_join,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        };
-        let audit = match AuditSink::new(config.audit_capacity, config.audit_log_path.as_deref()) {
-            Ok(a) => Arc::new(a),
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        };
-        let audited_authz = AuditingAuthorizer::new(rbac_authz.clone(), Arc::clone(&audit));
-        let metrics_authz: Arc<dyn rk_apiserver::Authorizer> =
-            Arc::new(AuditingAuthorizer::new(rbac_authz, Arc::clone(&audit)));
+impl ControlPlaneServer {
+    /// Starts the control-plane server in single-node or 3-voter HA mode (with
+    /// optional `--disable-agent` and `rk-crypto-kms` Secrets encryption).
+    ///
+    /// # Errors
+    /// [`ServerError`] on invalid config, PKI, KMS self-test, storage, bind, or
+    /// startup failure.
+    pub async fn start(config: ServerConfig) -> Result<ServerHandle<ServerStore>, ServerError> {
+        let ctl = ShutdownController::new();
+        Box::pin(Self::start_with_shutdown(config, ctl.signal())).await
+    }
 
-        // EXTERNAL pipeline: HTTPS listeners (requests + impersonation checks)
-        // and every long-running in-process component. Its authorizer chain
-        // NEVER contains the startup-only bootstrap authorizer.
-        let sa_issuer = match pki.service_account_token_authenticator_for(
-            &config.service_account_issuers,
-            config.service_account_jwks_uri.as_deref(),
-        ) {
-            Ok(i) => i,
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        };
-        // `apiextensions.k8s.io/v1` CustomResourceDefinitions and the custom
-        // resources they declare, the two storage-less legacy core resources
-        // (`bindings` and the deprecated `componentstatuses`), the aggregation
-        // layer (`apiregistration.k8s.io/v1`: APIService storage + discovery,
-        // the remote-APIService proxy with front-proxy client certificate +
-        // `X-Remote-*` headers, and the
-        // `kube-system/extension-apiserver-authentication` ConfigMap over the
-        // persistent front-proxy PKI), and built-in `metrics.k8s.io/v1beta1`
-        // (`node_metrics`) are served by the EXTERNAL pipeline only (bootstrap
-        // never touches them).
-        let metrics_api = config
-            .enable_metrics_api
-            .then(crate::node_metrics::metrics_api);
-        let service_alloc = config.service_alloc_config();
-        let controllers_enabled = config.enable_controllers;
-        let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
-        component_health.mark_etcd_running();
-        let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<RaftStore>>| {
-            let this = this.clone();
-            let health = Arc::clone(&component_health);
-            let mut external =
-                new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
-                    .with_auth_apis()
-                    .with_token_issuer(Arc::clone(&sa_issuer))
-                    .with_crds()
-                    .with_legacy_core_apis(Arc::new(move || {
-                        let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
-                        health.snapshot(store_fenced)
-                    }));
-            // Install the aggregation layer BEFORE the built-in metrics API so
-            // `v1beta1.metrics.k8s.io` registers as a local `onstart` APIService
-            // that a user APIService (metrics-server) can take over — and hand
-            // back by deleting it.
-            if config.enable_aggregation {
-                let mut agg_cfg = pki
-                    .aggregation_config()
-                    .with_resync_interval(AGGREGATION_RESYNC_INTERVAL)
-                    .with_allow_insecure_skip_tls_verify(config.allow_insecure_apiservice_tls);
-                if let Some(resolver) = &config.aggregation_resolver {
-                    agg_cfg.resolver = Arc::clone(resolver);
-                }
-                external = external.with_aggregation(agg_cfg);
-            }
-            if let Some(api) = &metrics_api {
-                external = external.with_metrics_api(Arc::clone(api));
-            }
-            external
-        });
-        if let Some(api) = &metrics_api {
-            api.set_sources(vec![local_node_metrics_source(&config, &pipeline)]);
+    /// Same as [`Self::start`], threading an external [`ShutdownSignal`] into
+    /// startup.
+    ///
+    /// # Errors
+    /// [`ServerError`] on failure or [`crate::ErrorKind::Cancelled`] if
+    /// `shutdown` fires before startup completes.
+    pub async fn start_with_shutdown(
+        config: ServerConfig,
+        mut shutdown: ShutdownSignal,
+    ) -> Result<ServerHandle<ServerStore>, ServerError> {
+        let boot_started = Instant::now();
+        if shutdown.is_triggered() {
+            return Err(err_cancelled("startup cancelled before initialization"));
         }
-        // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
-        // kubelet health, and Node Ready=True all succeed.
-        pipeline.mark_not_ready();
-        // `strategy: Webhook` CRD conversion, as in a stock kube-apiserver:
-        // without this transport every cross-version read or write of such a
-        // CRD's objects (and any `Webhook` CRD whose storage version differs
-        // from the requested one) fails closed with 500. Calls go through the
-        // pipeline's webhook destination policy (strict `caBundle` TLS).
-        if let Err(e) = pipeline.enable_conversion_webhooks() {
-            shutdown_store(store).await;
-            return Err(crate::error::err_server(format!(
-                "enable CRD conversion webhooks: {e}"
-            )));
+        config.validate()?;
+        if let Some(ha_cfg) = config.ha.clone() {
+            return Box::pin(start_ha_control_plane(
+                config,
+                ha_cfg,
+                boot_started,
+                shutdown,
+            ))
+            .await;
         }
-        let loopback = AuditingLoopback::new(
-            LoopbackClient::new(Arc::clone(&pipeline)),
-            Arc::clone(&audit),
-        );
-        // INTERNAL bootstrap pipeline over the SAME store (cross-pipeline write
-        // safety comes from conditional `batch_txn`s): the ONLY holder of the
-        // bootstrap authorizer, reachable solely through this in-process
-        // `Loopback` (never handed to an HTTPS listener or exposed on the handle).
-        let bootstrap_pipeline = Arc::new(new_pipeline(
-            &store,
-            service_alloc,
-            AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
-            &config.psa_exemptions,
-        ));
-        bootstrap_pipeline.mark_not_ready();
-        let bootstrap_loopback =
-            AuditingLoopback::new(LoopbackClient::new(bootstrap_pipeline), Arc::clone(&audit));
+        let (pki, store) = prepare_pki_and_server_store(&config, &mut shutdown).await?;
+        Box::pin(start_single_node_with_store(
+            config,
+            pki,
+            store,
+            boot_started,
+            shutdown,
+            ServerStore::clone,
+        ))
+        .await
+    }
+}
 
-        // 4. Load persisted RBAC + private bootstrap marker (-> `BootstrapPlan`) from
-        //    storage at ONE consistent revision BEFORE any HTTPS accept. An
-        //    undecodable RBAC entry does NOT abort startup: the server boots
-        //    DEGRADED (empty snapshot, RBAC fail-closed, `/readyz` 503) so a
-        //    `system:masters` admin can repair it over HTTPS.
-        let (bootstrap_plan, boot_degraded) = match load_rbac_for_startup(&store).await {
-            Ok(StartupRbac::Loaded(persisted_rbac, plan)) => {
-                snapshot_store.store(persisted_rbac.compile());
-                (plan, false)
-            }
-            Ok(StartupRbac::Corrupt { plan, .. }) => (plan, true),
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        };
-        // 4b. Durably pin an `UpgradePreMarker` plan BEFORE any HTTPS accept:
-        //     otherwise a restart after the admin deleted the LAST (corrupt)
-        //     RBAC entry but before `"v2-complete"` commits would see an empty
-        //     RBAC store with no marker and re-plan `Full` (recreating every
-        //     admin-deleted default role/binding).
-        if bootstrap_plan == BootstrapPlan::UpgradePreMarker {
-            if let Err(e) = write_bootstrap_marker(&store, MARKER_UPGRADE_PENDING).await {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        }
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+async fn start_single_node_with_store<St, R, F>(
+    config: ServerConfig,
+    pki: ClusterPki,
+    store: St,
+    boot_started: Instant,
+    mut shutdown: ShutdownSignal,
+    make_rbac_source: F,
+) -> Result<ServerHandle<St>, ServerError>
+where
+    St: ControlPlaneStore,
+    St::Watch: 'static,
+    R: RbacSnapshotSource,
+    F: FnOnce(&St) -> R,
+{
+    let owns_runtime = config.managed_runtime.is_some();
+    let disable_agent = config.disable_agent;
 
-        // 5. Reserve TCP listener sockets to discover ephemeral ports WITHOUT accepting yet.
-        let (api_listener, actual_addr) = match bind_tcp_listener(config.bind_addr).await {
-            Ok(v) => v,
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        };
-        // Upstream builds the ServiceAccount issuer discovery `jwks_uri` from
-        // `c.Generic.ExternalAddress` (`pkg/controlplane/apiserver/server.go:103`,
-        // `staging/src/k8s.io/apiserver/pkg/server/config.go:730-740`) only when
-        // `--service-account-jwks-uri` is unset (`openidmetadata.go:143-182`).
-        // If building the default JWKS URL fails, upstream logs the error and
-        // skips installing the OIDC endpoints without aborting startup
-        // (`pkg/controlplane/apiserver/server.go:109-129`).
-        if !sa_issuer.has_explicit_jwks_uri() {
-            let external_address = config.external_address(actual_addr.port());
-            if let Err(e) = sa_issuer.set_external_address(&external_address) {
-                let msg = format!(
-                    "warning: could not construct ServiceAccountIssuerDiscovery default jwks_uri \
-                     from external address {external_address:?} (OIDC endpoints disabled): {e}\n"
-                );
-                let _ignored =
-                    std::io::Write::write_all(&mut std::io::stderr().lock(), msg.as_bytes());
-            }
-        }
-        pipeline
-            .catalog()
-            .set_oidc_discovery(sa_issuer.oidc_discovery().is_some());
-        let metrics_listener = match config.metrics_bind_addr {
-            Some(maddr) => match bind_tcp_listener(maddr).await {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    shutdown_store(store).await;
-                    return Err(e);
-                }
-            },
-            None => None,
-        };
-        // The kubelet endpoint's socket too: its port is published with the Node.
-        let kubelet_listener = match crate::node_proxy::reserve(&config).await {
-            Ok(l) => l,
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        };
-
-        // 6. Run idempotent cluster bootstrap over the INTERNAL bootstrap Loopback
-        //    as least-privilege `system:rk-bootstrap` -- SKIPPED when booting
-        //    degraded: bootstrap reads RBAC objects (e.g.
-        //    `ClusterRoleBinding/system:node`) that may be the corrupt entry, so
-        //    it is deferred into `degraded_bringup` (after the admin repair) and
-        //    HTTPS binds immediately.
-        let bootstrap_res = if boot_degraded {
-            Ok(BootstrapOutcome::default())
-        } else {
-            // Lowered again when `_active` drops at the end of this block (also
-            // on cancellation or unwind), i.e. BEFORE external HTTPS opens.
-            let _active = bootstrap_gate.activate();
-            tokio::select! {
-                () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during bootstrap")),
-                res = Box::pin(bootstrap_cluster_with_outcome(
-                    &bootstrap_loopback,
-                    &store,
-                    &config,
-                    actual_addr.port(),
-                    bootstrap_plan,
-                )) => res,
-            }
-        };
-        debug_assert!(!bootstrap_gate.is_active());
-        let bootstrap_outcome = match bootstrap_res {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        };
-
-        // Reload persisted CRDs (and resume interrupted CRD finalizations)
-        // before any HTTPS accept. A failure does not abort startup: custom
-        // resources and discovery answer `503` and the load is retried by
-        // the next request, while built-in resources stay served.
-        let _retried_lazily = pipeline.load_crds().await;
-
-        // Refresh SnapshotStore atomically from storage at ONE single consistent revision
-        // so persisted RBAC (including restrictions and deletions) is 100% authoritative.
-        // A corrupt entry keeps `degraded_rbac` (empty snapshot, fail closed).
-        let degraded_rbac = if boot_degraded {
-            true
-        } else {
-            match load_rbac_for_startup(&store).await {
-                Ok(StartupRbac::Loaded(authoritative_rbac, _)) => {
-                    snapshot_store.store(authoritative_rbac.compile());
-                    false
-                }
-                Ok(StartupRbac::Corrupt { .. }) => {
-                    snapshot_store.store(rk_authz::RbacObjectCache::new().compile());
-                    true
-                }
-                Err(e) => {
-                    shutdown_store(store).await;
-                    return Err(e);
-                }
-            }
-        };
-        // The snapshot just published is authoritative at a single consistent
-        // revision: RBAC may now be evaluated (the live syncer drops this flag
-        // again on any refresh/decode fault, failing closed). On a healthy boot
-        // the pre-HTTPS bootstrap already reconciled server-managed RBAC into
-        // that snapshot; a degraded boot keeps `bootstrap_reconciled == false`
-        // until `degraded_bringup` reconciled AND published post-bootstrap RBAC.
-        rbac_syncer_healthy.store(!degraded_rbac, Ordering::Release);
-        bootstrap_reconciled.store(!degraded_rbac, Ordering::Release);
-        let rbac_authoritative = Arc::new(AtomicBool::new(true));
-
-        // 6b. Initialize any pre-existing ResourceQuotas whose `spec.hard` is
-        //     populated while `status.hard` is empty (e.g. after an upgrade or
-        //     restart) before accepting external HTTPS traffic. On-demand
-        //     reconciliation inside `ApiPipeline::quota_charge` also enforces
-        //     any quota that failed or arrived later.
-        if let Err(e) = Box::pin(pipeline.reconcile_uninitialized_quotas()).await {
-            let mut stderr = std::io::stderr().lock();
-            let _ignored = std::io::Write::write_fmt(
-                &mut stderr,
-                format_args!("warning: startup ResourceQuota reconciliation failed: {e}\n"),
-            );
-        }
-
-        // 7. Write admin.kubeconfig (0600, validated) and ONLY NOW start accepting external HTTPS.
-        let server_url = format!("https://{}", config.server_authority(actual_addr.port()));
-        let kubeconfig_path = config.kubeconfig_path();
-        if let Err(e) = pki.write_admin_kubeconfig(&kubeconfig_path, &server_url) {
+    // 3. Build empty SnapshotStore + authorizer chains + audit sink + not-yet-ready pipelines.
+    //    The live RBAC authorizer FAILS CLOSED (non-superusers denied) whenever
+    //    `rbac_syncer_healthy` is `false`; it is raised only once an authoritative
+    //    single-revision snapshot has been published (after bootstrap) and dropped
+    //    by the live syncer on any decode/refresh fault. It ALSO fails closed
+    //    while `bootstrap_reconciled` is `false` (a degraded boot whose deferred
+    //    bootstrap has not yet reconciled + published server-managed RBAC).
+    let rbac_syncer_healthy = Arc::new(AtomicBool::new(false));
+    let bootstrap_reconciled = Arc::new(AtomicBool::new(false));
+    let agent_join = config.agent_join.is_some();
+    let AuthorizerSet {
+        snapshot_store,
+        bootstrap_gate,
+        external: rbac_authz,
+        internal_bootstrap: bootstrap_authz,
+        node_graph,
+    } = match build_authorizer_with(
+        store.clone(),
+        config.node_name.clone(),
+        Arc::clone(&rbac_syncer_healthy),
+        Arc::clone(&bootstrap_reconciled),
+        agent_join,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
             shutdown_store(store).await;
             return Err(e);
         }
+    };
+    let audit = match AuditSink::new(config.audit_capacity, config.audit_log_path.as_deref()) {
+        Ok(a) => Arc::new(a),
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let audited_authz = AuditingAuthorizer::new(rbac_authz.clone(), Arc::clone(&audit));
+    let metrics_authz: Arc<dyn rk_apiserver::Authorizer> =
+        Arc::new(AuditingAuthorizer::new(rbac_authz, Arc::clone(&audit)));
 
-        let bootstrap_tokens = match parse_bootstrap_tokens(&config) {
-            Ok(t) => t,
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
+    // EXTERNAL pipeline: HTTPS listeners (requests + impersonation checks)
+    // and every long-running in-process component. Its authorizer chain
+    // NEVER contains the startup-only bootstrap authorizer.
+    let sa_issuer = match pki.service_account_token_authenticator_for(
+        &config.service_account_issuers,
+        config.service_account_jwks_uri.as_deref(),
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    // `apiextensions.k8s.io/v1` CustomResourceDefinitions and the custom
+    // resources they declare, the two storage-less legacy core resources
+    // (`bindings` and the deprecated `componentstatuses`), the aggregation
+    // layer (`apiregistration.k8s.io/v1`: APIService storage + discovery,
+    // the remote-APIService proxy with front-proxy client certificate +
+    // `X-Remote-*` headers, and the
+    // `kube-system/extension-apiserver-authentication` ConfigMap over the
+    // persistent front-proxy PKI), and built-in `metrics.k8s.io/v1beta1`
+    // (`node_metrics`) are served by the EXTERNAL pipeline only (bootstrap
+    // never touches them).
+    let metrics_api = config
+        .enable_metrics_api
+        .then(crate::node_metrics::metrics_api);
+    let service_alloc = config.service_alloc_config();
+    let controllers_enabled = config.enable_controllers;
+    let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
+    component_health.mark_etcd_running();
+    let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<St>>| {
+        let this = this.clone();
+        let health = Arc::clone(&component_health);
+        let mut external =
+            new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
+                .with_auth_apis()
+                .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_crds()
+                .with_legacy_core_apis(Arc::new(move || {
+                    let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
+                    health.snapshot(store_fenced)
+                }));
+        // Install the aggregation layer BEFORE the built-in metrics API so
+        // `v1beta1.metrics.k8s.io` registers as a local `onstart` APIService
+        // that a user APIService (metrics-server) can take over — and hand
+        // back by deleting it.
+        if config.enable_aggregation {
+            let mut agg_cfg = pki
+                .aggregation_config()
+                .with_resync_interval(AGGREGATION_RESYNC_INTERVAL)
+                .with_allow_insecure_skip_tls_verify(config.allow_insecure_apiservice_tls);
+            if let Some(resolver) = &config.aggregation_resolver {
+                agg_cfg.resolver = Arc::clone(resolver);
             }
-        };
-        let csr_ca = match config
-            .agent_join
-            .as_ref()
-            .map(|_| pki.signing_ca())
-            .transpose()
-        {
-            Ok(ca) => ca,
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        };
-        let authn_chain = match pki
-            .authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens)
-            .map(|chain| chain.with_allow_anonymous(config.anonymous_auth))
-        {
-            Ok(c) => c,
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        };
-        let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
-            Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
-        let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
-        pipeline.set_token_authenticator(chain_authn.authenticator_chain());
-        let authn: Arc<dyn rk_apiserver::Authenticator> = chain_authn;
-        pipeline.set_token_reviewer(Arc::downgrade(&authn));
+            external = external.with_aggregation(agg_cfg);
+        }
+        if let Some(api) = &metrics_api {
+            external = external.with_metrics_api(Arc::clone(api));
+        }
+        external
+    });
+    if let Some(api) = &metrics_api {
+        if !disable_agent {
+            api.set_sources(vec![local_node_metrics_source(&config, &pipeline)]);
+        }
+    }
+    // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
+    // kubelet health, and Node Ready=True all succeed.
+    pipeline.mark_not_ready();
+    // `strategy: Webhook` CRD conversion, as in a stock kube-apiserver:
+    // without this transport every cross-version read or write of such a
+    // CRD's objects (and any `Webhook` CRD whose storage version differs
+    // from the requested one) fails closed with 500. Calls go through the
+    // pipeline's webhook destination policy (strict `caBundle` TLS).
+    if let Err(e) = pipeline.enable_conversion_webhooks() {
+        shutdown_store(store).await;
+        return Err(err_server(format!("enable CRD conversion webhooks: {e}")));
+    }
+    let loopback = AuditingLoopback::new(
+        LoopbackClient::new(Arc::clone(&pipeline)),
+        Arc::clone(&audit),
+    );
+    // INTERNAL bootstrap pipeline over the SAME store (cross-pipeline write
+    // safety comes from conditional `batch_txn`s): the ONLY holder of the
+    // bootstrap authorizer, reachable solely through this in-process
+    // `Loopback` (never handed to an HTTPS listener or exposed on the handle).
+    let bootstrap_pipeline = Arc::new(new_pipeline(
+        &store,
+        service_alloc,
+        AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
+        &config.psa_exemptions,
+    ));
+    bootstrap_pipeline.mark_not_ready();
+    let bootstrap_loopback =
+        AuditingLoopback::new(LoopbackClient::new(bootstrap_pipeline), Arc::clone(&audit));
 
-        // Connect subresources (`pods/{log,exec,attach,portforward,proxy}`,
-        // `services/proxy`, `nodes/proxy`): the API listener relays them to the
-        // pod's node, whose kubelet endpoint starts with the kubelet (see
-        // `node_proxy`), and discovery / OpenAPI advertise them.
-        let node_proxy_setup =
-            crate::node_proxy::build_node_proxy(&pki, &config).and_then(|proxy| {
-                let authz = Arc::clone(&metrics_authz);
-                KubeletEndpointSetup::new(
-                    &config,
-                    &pki,
-                    kubelet_listener,
-                    Arc::clone(&authn),
-                    authz,
-                )
-                .map(|s| (proxy, s))
-            });
-        let (node_proxy, kubelet_setup) = match node_proxy_setup {
-            Ok(v) => v,
+    // 4. Load persisted RBAC + private bootstrap marker (-> `BootstrapPlan`) from
+    //    storage at ONE consistent revision BEFORE any HTTPS accept. An
+    //    undecodable RBAC entry does NOT abort startup: the server boots
+    //    DEGRADED (empty snapshot, RBAC fail-closed, `/readyz` 503) so a
+    //    `system:masters` admin can repair it over HTTPS.
+    let (bootstrap_plan, boot_degraded) = match load_rbac_for_startup(&store).await {
+        Ok(StartupRbac::Loaded(persisted_rbac, plan)) => {
+            snapshot_store.store(persisted_rbac.compile());
+            (plan, false)
+        }
+        Ok(StartupRbac::Corrupt { plan, .. }) => (plan, true),
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    // 4b. Durably pin an `UpgradePreMarker` plan BEFORE any HTTPS accept:
+    //     otherwise a restart after the admin deleted the LAST (corrupt)
+    //     RBAC entry but before `"v2-complete"` commits would see an empty
+    //     RBAC store with no marker and re-plan `Full` (recreating every
+    //     admin-deleted default role/binding).
+    if bootstrap_plan == BootstrapPlan::UpgradePreMarker {
+        if let Err(e) = write_bootstrap_marker(&store, MARKER_UPGRADE_PENDING).await {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    }
+
+    // 5. Reserve TCP listener sockets to discover ephemeral ports WITHOUT accepting yet.
+    let (api_listener, actual_addr) = match bind_tcp_listener(config.bind_addr).await {
+        Ok(v) => v,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    // Upstream builds the ServiceAccount issuer discovery `jwks_uri` from
+    // `c.Generic.ExternalAddress` (`pkg/controlplane/apiserver/server.go:103`,
+    // `staging/src/k8s.io/apiserver/pkg/server/config.go:730-740`) only when
+    // `--service-account-jwks-uri` is unset (`openidmetadata.go:143-182`).
+    // If building the default JWKS URL fails, upstream logs the error and
+    // skips installing the OIDC endpoints without aborting startup
+    // (`pkg/controlplane/apiserver/server.go:109-129`).
+    if !sa_issuer.has_explicit_jwks_uri() {
+        let external_address = config.external_address(actual_addr.port());
+        if let Err(e) = sa_issuer.set_external_address(&external_address) {
+            let msg = format!(
+                "warning: could not construct ServiceAccountIssuerDiscovery default jwks_uri \
+                 from external address {external_address:?} (OIDC endpoints disabled): {e}\n"
+            );
+            let _ignored = std::io::Write::write_all(&mut std::io::stderr().lock(), msg.as_bytes());
+        }
+    }
+    pipeline
+        .catalog()
+        .set_oidc_discovery(sa_issuer.oidc_discovery().is_some());
+    let metrics_listener = match config.metrics_bind_addr {
+        Some(maddr) => match bind_tcp_listener(maddr).await {
+            Ok(v) => Some(v),
             Err(e) => {
                 shutdown_store(store).await;
                 return Err(e);
             }
-        };
-        pipeline.catalog().set_connect_subresources(true);
+        },
+        None => None,
+    };
+    // The kubelet endpoint's socket too: its port is published with the Node
+    // (skipped when `--disable-agent` is set).
+    let kubelet_listener = if disable_agent {
+        None
+    } else {
+        match crate::node_proxy::reserve(&config).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        }
+    };
 
-        let api_https = match serve_https(
-            api_listener,
-            actual_addr,
+    // 6. Run idempotent cluster bootstrap over the INTERNAL bootstrap Loopback
+    //    as least-privilege `system:rk-bootstrap` -- SKIPPED when booting
+    //    degraded: bootstrap reads RBAC objects (e.g.
+    //    `ClusterRoleBinding/system:node`) that may be the corrupt entry, so
+    //    it is deferred into `degraded_bringup` (after the admin repair) and
+    //    HTTPS binds immediately.
+    let bootstrap_res = if boot_degraded {
+        Ok(BootstrapOutcome::default())
+    } else {
+        // Lowered again when `_active` drops at the end of this block (also
+        // on cancellation or unwind), i.e. BEFORE external HTTPS opens.
+        let _active = bootstrap_gate.activate();
+        tokio::select! {
+            () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during bootstrap")),
+            res = Box::pin(bootstrap_cluster_with_outcome(
+                &bootstrap_loopback,
+                &store,
+                &config,
+                actual_addr.port(),
+                bootstrap_plan,
+            )) => res,
+        }
+    };
+    debug_assert!(!bootstrap_gate.is_active());
+    let bootstrap_outcome = match bootstrap_res {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+
+    // Reload persisted CRDs (and resume interrupted CRD finalizations)
+    // before any HTTPS accept. A failure does not abort startup: custom
+    // resources and discovery answer `503` and the load is retried by
+    // the next request, while built-in resources stay served.
+    let _retried_lazily = pipeline.load_crds().await;
+
+    // Refresh SnapshotStore atomically from storage at ONE single consistent revision
+    // so persisted RBAC (including restrictions and deletions) is 100% authoritative.
+    // A corrupt entry keeps `degraded_rbac` (empty snapshot, fail closed).
+    let degraded_rbac = if boot_degraded {
+        true
+    } else {
+        match load_rbac_for_startup(&store).await {
+            Ok(StartupRbac::Loaded(authoritative_rbac, _)) => {
+                snapshot_store.store(authoritative_rbac.compile());
+                false
+            }
+            Ok(StartupRbac::Corrupt { .. }) => {
+                snapshot_store.store(rk_authz::RbacObjectCache::new().compile());
+                true
+            }
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        }
+    };
+    // The snapshot just published is authoritative at a single consistent
+    // revision: RBAC may now be evaluated (the live syncer drops this flag
+    // again on any refresh/decode fault, failing closed). On a healthy boot
+    // the pre-HTTPS bootstrap already reconciled server-managed RBAC into
+    // that snapshot; a degraded boot keeps `bootstrap_reconciled == false`
+    // until `degraded_bringup` reconciled AND published post-bootstrap RBAC.
+    rbac_syncer_healthy.store(!degraded_rbac, Ordering::Release);
+    bootstrap_reconciled.store(!degraded_rbac, Ordering::Release);
+    let rbac_authoritative = Arc::new(AtomicBool::new(true));
+
+    // 6b. Initialize any pre-existing ResourceQuotas whose `spec.hard` is
+    //     populated while `status.hard` is empty (e.g. after an upgrade or
+    //     restart) before accepting external HTTPS traffic. On-demand
+    //     reconciliation inside `ApiPipeline::quota_charge` also enforces
+    //     any quota that failed or arrived later.
+    if let Err(e) = Box::pin(pipeline.reconcile_uninitialized_quotas()).await {
+        let mut stderr = std::io::stderr().lock();
+        let _ignored = std::io::Write::write_fmt(
+            &mut stderr,
+            format_args!("warning: startup ResourceQuota reconciliation failed: {e}\n"),
+        );
+    }
+
+    // 7. Write admin.kubeconfig (0600, validated) and ONLY NOW start accepting external HTTPS.
+    let server_url = format!("https://{}", config.server_authority(actual_addr.port()));
+    let kubeconfig_path = config.kubeconfig_path();
+    if let Err(e) = pki.write_admin_kubeconfig(&kubeconfig_path, &server_url) {
+        shutdown_store(store).await;
+        return Err(e);
+    }
+
+    let bootstrap_tokens = match parse_bootstrap_tokens(&config) {
+        Ok(t) => t,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let csr_ca = match config
+        .agent_join
+        .as_ref()
+        .map(|_| pki.signing_ca())
+        .transpose()
+    {
+        Ok(ca) => ca,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let authn_chain = match pki
+        .authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens)
+        .map(|chain| chain.with_allow_anonymous(config.anonymous_auth))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
+        Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
+    let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
+    pipeline.set_token_authenticator(chain_authn.authenticator_chain());
+    let authn: Arc<dyn rk_apiserver::Authenticator> = chain_authn;
+    pipeline.set_token_reviewer(Arc::downgrade(&authn));
+
+    // Connect subresources (`pods/{log,exec,attach,portforward,proxy}`,
+    // `services/proxy`, `nodes/proxy`): the API listener relays them to the
+    // pod's node, whose kubelet endpoint starts with the kubelet (see
+    // `node_proxy`), and discovery / OpenAPI advertise them.
+    let node_proxy = match crate::node_proxy::build_node_proxy(&pki, &config) {
+        Ok(p) => p,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let kubelet_setup = match kubelet_listener {
+        Some(listener) => match KubeletEndpointSetup::new(
+            &config,
+            &pki,
+            listener,
+            Arc::clone(&authn),
+            Arc::clone(&metrics_authz),
+        ) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        },
+        None => None,
+    };
+    pipeline.catalog().set_connect_subresources(true);
+
+    let api_https = match serve_https(
+        api_listener,
+        actual_addr,
+        pki.tls_config(),
+        Arc::clone(&pipeline),
+        Arc::clone(&authn),
+        Arc::clone(&metrics_authz),
+        Arc::clone(&audit),
+        Arc::clone(&rbac_authoritative),
+        Arc::clone(&rbac_syncer_healthy),
+        store.ha_store().cloned(),
+        false,
+        Some(node_proxy),
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+
+    let metrics_https = match metrics_listener {
+        Some((ml, maddr)) => match serve_https(
+            ml,
+            maddr,
             pki.tls_config(),
             Arc::clone(&pipeline),
             Arc::clone(&authn),
@@ -734,235 +921,230 @@ impl SingleNodeServer {
             Arc::clone(&audit),
             Arc::clone(&rbac_authoritative),
             Arc::clone(&rbac_syncer_healthy),
-            false,
-            Some(node_proxy),
+            store.ha_store().cloned(),
+            true,
+            None,
         ) {
-            Ok(h) => h,
+            Ok(h) => Some(h),
             Err(e) => {
-                shutdown_store(store).await;
+                cleanup_listeners(api_https, None, store).await;
                 return Err(e);
             }
-        };
+        },
+        None => None,
+    };
 
-        let metrics_https = match metrics_listener {
-            Some((ml, maddr)) => match serve_https(
-                ml,
-                maddr,
-                pki.tls_config(),
-                Arc::clone(&pipeline),
-                Arc::clone(&authn),
-                Arc::clone(&metrics_authz),
-                Arc::clone(&audit),
-                Arc::clone(&rbac_authoritative),
-                Arc::clone(&rbac_syncer_healthy),
-                true,
-                None,
-            ) {
-                Ok(h) => Some(h),
+    // 8. Start in-process controllers FIRST (RBAC syncer + node reconciler + SA
+    //    controller) and wait for BOTH initial RBAC sync AND initial abandoned-node
+    //    reconciliation to complete BEFORE spawning `rk-scheduler` so the scheduler
+    //    can never observe an untainted abandoned former Node and bind a persisted
+    //    pending Pod onto it.
+    // `allowed_node` pins the ONLY admissible binding candidate to the active
+    // `local_node_name`, so an abandoned former Node can never receive a
+    // binding regardless of a Pod's tolerations or `nodeSelector`.
+    // Agent-join mode: joined `rustkube agent` Nodes are binding candidates
+    // too (the node controller still cordons nothing but abandoned names
+    // in single-node mode).
+    let sched_opts = SchedulerOptions {
+        allowed_node: (!agent_join && !disable_agent).then(|| config.node_name.clone()),
+        ..SchedulerOptions::default()
+    };
+    let scheduler = match Scheduler::new(loopback.clone(), sched_opts) {
+        Ok(s) => s,
+        Err(e) => {
+            cleanup_listeners(api_https, metrics_https, store).await;
+            return Err(err_scheduler(format!("configure scheduler: {e}")));
+        }
+    };
+    let rbac_source = make_rbac_source(&store);
+    let rbac_publisher = Arc::new(RbacSnapshotPublisher::new(snapshot_store));
+    let (rbac_ready_tx, rbac_ready_rx) = oneshot::channel();
+    let (node_init_tx, node_init_rx) = oneshot::channel();
+    let bg_shutdown = ShutdownController::new();
+    let compaction_metrics = Arc::new(CompactionMetrics::new());
+    let mut bg_tasks = vec![tokio::spawn(run_rbac_syncer_with_source(
+        store.clone(),
+        rbac_source,
+        Arc::clone(&rbac_publisher),
+        Arc::clone(&rbac_syncer_healthy),
+        Some(rbac_ready_tx),
+        bg_shutdown.signal(),
+    ))];
+    bg_tasks.push(tokio::spawn(run_node_graph_feeder(
+        store.clone(),
+        node_graph,
+        bg_shutdown.signal(),
+    )));
+    if config.compaction.is_enabled() {
+        bg_tasks.push(spawn_compactor(
+            store.clone(),
+            config.compaction,
+            Arc::clone(&compaction_metrics),
+            bg_shutdown.signal(),
+        ));
+    }
+    if let Some(pending) = bootstrap_outcome.pending_kubernetes_slice {
+        let slice_loopback = kubernetes_slice_reconciler_loopback(&store, &audit);
+        bg_tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
+            store.clone(),
+            slice_loopback,
+            pending,
+            bg_shutdown.signal(),
+        )));
+    }
+    if !degraded_rbac {
+        let cidr_loopback = default_service_cidr_reconciler_loopback(&store, &audit);
+        bg_tasks.push(tokio::spawn(run_default_service_cidr_reconciler(
+            store.clone(),
+            cidr_loopback,
+            config.default_service_cidrs(),
+            bg_shutdown.signal(),
+        )));
+    }
+    // Aggregation controllers (upstream `autoregister` +
+    // `AvailableConditionController` + `ClusterAuthenticationTrustController`):
+    // local APIServices registered, remote ones health-checked over verified
+    // mTLS (`Available`), routes and merged discovery published, and the
+    // extension authentication ConfigMap kept current.
+    if config.enable_aggregation {
+        bg_tasks.push(spawn_aggregation_controller(
+            Arc::clone(&pipeline),
+            bg_shutdown.signal(),
+        ));
+    }
+    // The reserved control-plane node name is part of the controller's
+    // config from its very first reconcile, so a bootstrap CSR for it is
+    // Denied even if it was created before the local Node registers.
+    if let (Some(ca), Some(csr_cfg)) = (csr_ca, config.csr_controller_config()) {
+        bg_tasks.push(tokio::spawn(run_csr_controller(
+            loopback.clone(),
+            ca,
+            csr_cfg,
+            None,
+            bg_shutdown.signal(),
+        )));
+    }
+    // Agent-join mode: joined workers' `rk-proxy` programs Services from
+    // EndpointSlices, maintained by the in-process EndpointSlice
+    // controller under its own least-privilege identity
+    // (`system:controller:endpointslice-controller`, see
+    // `AgentJoinAuthorizer`).
+    if config.agent_join.is_some() {
+        bg_tasks.push(tokio::spawn(run_endpointslice_controller(
+            loopback.clone(),
+            RequestContext::new(endpointslice_controller_identity())
+                .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            ENDPOINTSLICE_WORKERS,
+            None,
+            bg_shutdown.signal(),
+        )));
+    }
+
+    let controllers_leading = Arc::new(AtomicBool::new(true));
+    let scheduler_leading = Arc::new(AtomicBool::new(true));
+
+    // Degraded (corrupt RBAC at boot): HTTPS is already serving; return the
+    // not-ready handle NOW and finish bringup in the background once the
+    // syncer loads a clean snapshot after the admin repair.
+    if degraded_rbac {
+        let (kubelet, kubelet_endpoint) = match kubelet_setup {
+            Some(setup) => match build_kubelet(&config, loopback.clone(), setup) {
+                Ok((k, endpoint)) => (Some(Arc::new(k)), Some(endpoint)),
                 Err(e) => {
-                    cleanup_listeners(api_https, None, store).await;
+                    cleanup_bg_and_listeners(
+                        bg_shutdown,
+                        bg_tasks,
+                        api_https,
+                        metrics_https,
+                        store,
+                    )
+                    .await;
                     return Err(e);
                 }
             },
-            None => None,
+            None => (None, None),
         };
-
-        // 8. Start in-process controllers FIRST (RBAC syncer + node reconciler + SA
-        //    controller) and wait for BOTH initial RBAC sync AND initial abandoned-node
-        //    reconciliation to complete BEFORE spawning `rk-scheduler` so the scheduler
-        //    can never observe an untainted abandoned former Node and bind a persisted
-        //    pending Pod onto it.
-        // `allowed_node` pins the ONLY admissible binding candidate to the active
-        // `local_node_name`, so an abandoned former Node can never receive a
-        // binding regardless of a Pod's tolerations or `nodeSelector`.
-        // Agent-join mode: joined `rustkube agent` Nodes are binding candidates
-        // too (the node controller still cordons nothing but abandoned names
-        // in single-node mode).
-        let sched_opts = SchedulerOptions {
-            allowed_node: (!agent_join).then(|| config.node_name.clone()),
-            ..SchedulerOptions::default()
-        };
-        let scheduler = match Scheduler::new(loopback.clone(), sched_opts) {
-            Ok(s) => s,
-            Err(e) => {
-                cleanup_listeners(api_https, metrics_https, store).await;
-                return Err(err_scheduler(format!("configure scheduler: {e}")));
-            }
-        };
-        let rbac_source = make_rbac_source(&store);
-        let rbac_publisher = Arc::new(RbacSnapshotPublisher::new(snapshot_store));
-        let (rbac_ready_tx, rbac_ready_rx) = oneshot::channel();
-        let (node_init_tx, node_init_rx) = oneshot::channel();
-        let bg_shutdown = ShutdownController::new();
-        let compaction_metrics = Arc::new(CompactionMetrics::new());
-        let mut bg_tasks = vec![tokio::spawn(run_rbac_syncer_with_source(
-            store.clone(),
-            rbac_source,
-            Arc::clone(&rbac_publisher),
-            Arc::clone(&rbac_syncer_healthy),
-            Some(rbac_ready_tx),
-            bg_shutdown.signal(),
-        ))];
-        bg_tasks.push(tokio::spawn(run_node_graph_feeder(
-            store.clone(),
-            node_graph,
-            bg_shutdown.signal(),
-        )));
-        if config.compaction.is_enabled() {
-            bg_tasks.push(spawn_compactor(
-                store.clone(),
-                config.compaction,
-                Arc::clone(&compaction_metrics),
-                bg_shutdown.signal(),
-            ));
-        }
-        if let Some(pending) = bootstrap_outcome.pending_kubernetes_slice {
-            let slice_loopback = kubernetes_slice_reconciler_loopback(&store, &audit);
-            bg_tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
-                store.clone(),
-                slice_loopback,
-                pending,
-                bg_shutdown.signal(),
-            )));
-        }
-        if !degraded_rbac {
-            let cidr_loopback = default_service_cidr_reconciler_loopback(&store, &audit);
-            bg_tasks.push(tokio::spawn(run_default_service_cidr_reconciler(
-                store.clone(),
-                cidr_loopback,
-                config.default_service_cidrs(),
-                bg_shutdown.signal(),
-            )));
-        }
-        // Aggregation controllers (upstream `autoregister` +
-        // `AvailableConditionController` + `ClusterAuthenticationTrustController`):
-        // local APIServices registered, remote ones health-checked over verified
-        // mTLS (`Available`), routes and merged discovery published, and the
-        // extension authentication ConfigMap kept current.
-        if config.enable_aggregation {
-            bg_tasks.push(spawn_aggregation_controller(
-                Arc::clone(&pipeline),
-                bg_shutdown.signal(),
-            ));
-        }
-        // The reserved control-plane node name is part of the controller's
-        // config from its very first reconcile, so a bootstrap CSR for it is
-        // Denied even if it was created before the local Node registers.
-        if let (Some(ca), Some(csr_cfg)) = (csr_ca, config.csr_controller_config()) {
-            bg_tasks.push(tokio::spawn(run_csr_controller(
-                loopback.clone(),
-                ca,
-                csr_cfg,
-                None,
-                bg_shutdown.signal(),
-            )));
-        }
-        // Agent-join mode: joined workers' `rk-proxy` programs Services from
-        // EndpointSlices, maintained by the in-process EndpointSlice
-        // controller under its own least-privilege identity
-        // (`system:controller:endpointslice-controller`, see
-        // `AgentJoinAuthorizer`).
-        if config.agent_join.is_some() {
-            bg_tasks.push(tokio::spawn(run_endpointslice_controller(
-                loopback.clone(),
-                RequestContext::new(endpointslice_controller_identity())
-                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
-                ENDPOINTSLICE_WORKERS,
-                None,
-                bg_shutdown.signal(),
-            )));
-        }
-
-        // Degraded (corrupt RBAC at boot): HTTPS is already serving; return the
-        // not-ready handle NOW and finish bringup in the background once the
-        // syncer loads a clean snapshot after the admin repair.
-        if degraded_rbac {
-            let (kubelet, kubelet_endpoint) =
-                match build_kubelet(&config, loopback.clone(), kubelet_setup) {
-                    Ok((k, endpoint)) => (Arc::new(k), endpoint),
-                    Err(e) => {
-                        cleanup_bg_and_listeners(
-                            bg_shutdown,
-                            bg_tasks,
-                            api_https,
-                            metrics_https,
-                            store,
-                        )
-                        .await;
-                        return Err(e);
-                    }
-                };
-            let bringup_ctl = ShutdownController::new();
-            let bringup = tokio::spawn(degraded_bringup(
-                config.clone(),
-                loopback.clone(),
-                DeferredBootstrap {
-                    store: store.clone(),
-                    loopback: bootstrap_loopback,
-                    audit: Arc::clone(&audit),
-                    gate: bootstrap_gate.clone(),
-                    apiserver_port: actual_addr.port(),
-                    initial_plan: bootstrap_plan,
-                    publisher: rbac_publisher,
-                    reconciled: Arc::clone(&bootstrap_reconciled),
-                },
-                scheduler,
-                pki.ca_cert_pem().to_owned(),
-                Arc::clone(&kubelet),
-                Arc::clone(&pipeline),
-                Arc::clone(&component_health),
-                rbac_ready_rx,
-                bg_shutdown.signal(),
-                bringup_ctl.signal(),
-            ));
-            return Ok(ServerHandle {
-                data_dir: config.data_dir,
-                kubeconfig_path,
-                server_url,
-                node_name: config.node_name,
-                boot_duration: boot_started.elapsed(),
-                pki,
-                store,
-                pipeline,
-                loopback,
-                audit,
-                compaction_metrics,
-                rbac_syncer_healthy,
-                bootstrap_reconciled,
-                bootstrap_gate,
-                api_https,
-                metrics_https,
-                kubelet,
-                kubelet_endpoint,
-                owns_runtime,
-                bg_shutdown,
-                bg_tasks,
-                addons: Addons::none(),
-                bringup: Some((bringup_ctl, bringup)),
-                component_health,
-            });
-        }
-
-        // Wait for the live RBAC syncer's initial consistent snapshot FIRST (the
-        // RBAC authorizer fails closed while the syncer is unhealthy, e.g. during
-        // transient initial-sync retries), THEN start the node/SA controllers and
-        // wait for the initial abandoned-node reconciliation (all cancellable and
-        // bounded by `startup_timeout`).
-        let init_deadline = tokio::time::Instant::now() + config.startup_timeout;
-        let rbac_ready = tokio::select! {
-            () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during RBAC syncer sync")),
-            () = tokio::time::sleep_until(init_deadline) => Err(err_server("timed out waiting for RBAC syncer initial snapshot sync")),
-            res = rbac_ready_rx => if matches!(res, Ok(true)) {
-                Ok(())
-            } else {
-                Err(err_server("RBAC syncer failed initial snapshot sync"))
+        let bringup_ctl = ShutdownController::new();
+        let bringup = tokio::spawn(degraded_bringup(
+            config.clone(),
+            loopback.clone(),
+            DeferredBootstrap {
+                store: store.clone(),
+                loopback: bootstrap_loopback,
+                audit: Arc::clone(&audit),
+                gate: bootstrap_gate.clone(),
+                apiserver_port: actual_addr.port(),
+                initial_plan: bootstrap_plan,
+                publisher: rbac_publisher,
+                reconciled: Arc::clone(&bootstrap_reconciled),
             },
-        };
-        if let Err(e) = rbac_ready {
-            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
-            return Err(e);
-        }
-        bg_tasks.extend(spawn_controllers(
+            scheduler,
+            pki.ca_cert_pem().to_owned(),
+            kubelet.clone(),
+            Arc::clone(&pipeline),
+            Arc::clone(&component_health),
+            rbac_ready_rx,
+            bg_shutdown.signal(),
+            bringup_ctl.signal(),
+        ));
+        return Ok(ServerHandle {
+            data_dir: config.data_dir,
+            kubeconfig_path,
+            server_url,
+            node_name: config.node_name,
+            disable_agent,
+            raft_addr: None,
+            boot_duration: boot_started.elapsed(),
+            pki,
+            store,
+            pipeline,
+            loopback,
+            audit,
+            compaction_metrics,
+            rbac_syncer_healthy,
+            bootstrap_reconciled,
+            bootstrap_gate,
+            controllers_leading,
+            scheduler_leading,
+            api_https,
+            metrics_https,
+            kubelet,
+            kubelet_endpoint,
+            owns_runtime,
+            bg_shutdown,
+            bg_tasks,
+            addons: Addons::none(),
+            bringup: Some((bringup_ctl, bringup)),
+            component_health,
+        });
+    }
+
+    // Wait for the live RBAC syncer's initial consistent snapshot FIRST (the
+    // RBAC authorizer fails closed while the syncer is unhealthy, e.g. during
+    // transient initial-sync retries), THEN start the node/SA controllers and
+    // wait for the initial abandoned-node reconciliation (all cancellable and
+    // bounded by `startup_timeout`).
+    let init_deadline = tokio::time::Instant::now() + config.startup_timeout;
+    let rbac_ready = tokio::select! {
+        () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during RBAC syncer sync")),
+        () = tokio::time::sleep_until(init_deadline) => Err(err_server("timed out waiting for RBAC syncer initial snapshot sync")),
+        res = rbac_ready_rx => if matches!(res, Ok(true)) {
+            Ok(())
+        } else {
+            Err(err_server("RBAC syncer failed initial snapshot sync"))
+        },
+    };
+    if let Err(e) = rbac_ready {
+        cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+        return Err(e);
+    }
+    bg_tasks.push(spawn_sa_controller(
+        &config,
+        &loopback,
+        &bg_shutdown.signal(),
+    ));
+    if !disable_agent || agent_join {
+        bg_tasks.push(spawn_node_controller(
             &config,
             &loopback,
             node_init_tx,
@@ -981,43 +1163,50 @@ impl SingleNodeServer {
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
+    } else {
+        drop((node_init_tx, node_init_rx));
+    }
 
-        // Only now that all abandoned former Nodes are durably tainted, start `rk-scheduler`.
-        let sched_sig = bg_shutdown.signal();
-        let sched_alive = component_health.start_scheduler();
-        bg_tasks.push(tokio::spawn(async move {
-            let _guard = ComponentTaskGuard(sched_alive);
-            let _stats = scheduler.run(sched_sig).await;
-        }));
+    // Only now that all abandoned former Nodes are durably tainted, start `rk-scheduler`.
+    let sched_sig = bg_shutdown.signal();
+    let sched_alive = component_health.start_scheduler();
+    bg_tasks.push(tokio::spawn(async move {
+        let _guard = ComponentTaskGuard(sched_alive);
+        let _stats = scheduler.run(sched_sig).await;
+    }));
 
-        // 8b. Start the shared add-ons (Phase-1 `rk-controller-manager` core
-        //     controllers and, in production `RuntimeMode::Rt`, the `rk-proxy`
-        //     nftables Service proxy, waiting for its initial sync). The same
-        //     wiring runs in `degraded_bringup`; a failed start stops whatever
-        //     it started (removing the owned nftables table).
-        let addons = match Box::pin(Addons::start(
-            &config,
-            &loopback,
-            pki.ca_cert_pem(),
-            &mut shutdown,
-            init_deadline,
-        ))
-        .await
-        {
-            Ok(a) => a,
-            Err(e) => {
-                cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
-                    .await;
-                return Err(e);
-            }
-        };
-        if config.enable_controllers {
-            component_health.attach_controller_manager(addons.controller_liveness());
+    // 8b. Start the shared add-ons (Phase-1 `rk-controller-manager` core
+    //     controllers and, in production `RuntimeMode::Rt` / `Cri` when the
+    //     local agent is enabled, the `rk-proxy` nftables Service proxy,
+    //     waiting for its initial sync). The same wiring runs in
+    //     `degraded_bringup`; a failed start stops whatever it started
+    //     (removing the owned nftables table).
+    let addons = match Box::pin(Addons::start(
+        &config,
+        &loopback,
+        pki.ca_cert_pem(),
+        &mut shutdown,
+        init_deadline,
+    ))
+    .await
+    {
+        Ok(a) => a,
+        Err(e) => {
+            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+            return Err(e);
         }
+    };
+    if config.enable_controllers {
+        component_health.attach_controller_manager(addons.controller_liveness());
+    }
 
-        // 9. Start in-process kubelet over authenticated Loopback (`system:node:<node-name>`).
-        let (kubelet, kubelet_endpoint) =
-            match build_kubelet(&config, loopback.clone(), kubelet_setup) {
+    // 9–10. Start in-process kubelet over authenticated Loopback and wait
+    //       for Node Ready=True (skipped when `--disable-agent` is set).
+    let (kubelet, kubelet_endpoint) = match kubelet_setup {
+        None => (None, None),
+        Some(setup) => {
+            let (kubelet, kubelet_endpoint) = match build_kubelet(&config, loopback.clone(), setup)
+            {
                 Ok(v) => v,
                 Err(e) => {
                     let _teardown = Box::pin(addons.stop()).await;
@@ -1032,93 +1221,104 @@ impl SingleNodeServer {
                     return Err(e);
                 }
             };
-        let kubelet_start_res = tokio::select! {
-            () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during kubelet start")),
-            res = Box::pin(kubelet.start()) => res,
-        };
-        if let Err(e) = kubelet_start_res {
-            kubelet_endpoint.shutdown().await;
-            let _stopped = kubelet.stop(owns_runtime).await;
-            let _teardown = Box::pin(addons.stop()).await;
-            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
-            return Err(e);
-        }
-
-        // 10. Wait for current-process kubelet health + fresh node-status publication
-        //     + Node Ready=True + `not-ready` taint cleared.
-        // Timeout or cancellation propagates as Err with full coordinated cleanup.
-        if let Err(e) = Box::pin(wait_node_schedulable(
-            &loopback,
-            &kubelet,
-            &config.node_name,
-            config.startup_timeout,
-            config.enable_controllers,
-            &mut shutdown,
-        ))
-        .await
-        {
-            kubelet_endpoint.shutdown().await;
-            let _stopped = kubelet.stop(owns_runtime).await;
-            let _teardown = Box::pin(addons.stop()).await;
-            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
-            return Err(e);
-        }
-
-        // 10b. The local aggregation bootstrap gates `/readyz`: a client that
-        //      waited for readiness sees the local APIServices `Available`
-        //      and `kube-system/extension-apiserver-authentication`. It never
-        //      dials an extension (remote APIServices are probed by the
-        //      background controller); a failure is retried within the
-        //      budget, then fails startup with full cleanup.
-        let aggregation_res = tokio::select! {
-            () = shutdown.cancelled() => {
-                Err(err_cancelled("startup cancelled during aggregation bootstrap"))
+            let kubelet_start_res = tokio::select! {
+                () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during kubelet start")),
+                res = Box::pin(kubelet.start()) => res,
+            };
+            if let Err(e) = kubelet_start_res {
+                kubelet_endpoint.shutdown().await;
+                let _stopped = kubelet.stop(owns_runtime).await;
+                let _teardown = Box::pin(addons.stop()).await;
+                cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
+                    .await;
+                return Err(e);
             }
-            res = Box::pin(bootstrap_aggregation(&pipeline, AGGREGATION_READY_BUDGET)) => res,
-        };
-        if let Err(e) = aggregation_res {
-            kubelet_endpoint.shutdown().await;
-            let _stopped = kubelet.stop(owns_runtime).await;
-            let _teardown = Box::pin(addons.stop()).await;
-            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
-            return Err(e);
+            if let Err(e) = Box::pin(wait_node_schedulable(
+                &loopback,
+                &kubelet,
+                &config.node_name,
+                config.startup_timeout,
+                config.enable_controllers,
+                &mut shutdown,
+            ))
+            .await
+            {
+                kubelet_endpoint.shutdown().await;
+                let _stopped = kubelet.stop(owns_runtime).await;
+                let _teardown = Box::pin(addons.stop()).await;
+                cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
+                    .await;
+                return Err(e);
+            }
+            (Some(Arc::new(kubelet)), Some(kubelet_endpoint))
         }
+    };
 
-        // 11. All startup gates succeeded: flip `/readyz` from 503 -> 200 ok!
-        drop(bootstrap_loopback);
-        pipeline.mark_ready();
-
-        let boot_duration = boot_started.elapsed();
-        Ok(ServerHandle {
-            data_dir: config.data_dir,
-            kubeconfig_path,
-            server_url,
-            node_name: config.node_name,
-            boot_duration,
-            pki,
-            store,
-            pipeline,
-            loopback,
-            audit,
-            compaction_metrics,
-            rbac_syncer_healthy,
-            bootstrap_reconciled,
-            bootstrap_gate,
-            api_https,
-            metrics_https,
-            kubelet: Arc::new(kubelet),
-            kubelet_endpoint,
-            owns_runtime,
-            bg_shutdown,
-            bg_tasks,
-            addons,
-            bringup: None,
-            component_health,
-        })
+    // 10b. The local aggregation bootstrap gates `/readyz`: a client that
+    //      waited for readiness sees the local APIServices `Available`
+    //      and `kube-system/extension-apiserver-authentication`. It never
+    //      dials an extension (remote APIServices are probed by the
+    //      background controller); a failure is retried within the
+    //      budget, then fails startup with full cleanup.
+    let aggregation_res = tokio::select! {
+        () = shutdown.cancelled() => {
+            Err(err_cancelled("startup cancelled during aggregation bootstrap"))
+        }
+        res = Box::pin(bootstrap_aggregation(&pipeline, AGGREGATION_READY_BUDGET)) => res,
+    };
+    if let Err(e) = aggregation_res {
+        if let Some(ep) = kubelet_endpoint {
+            ep.shutdown().await;
+        }
+        if let Some(k) = kubelet {
+            let _stopped = k.stop(owns_runtime).await;
+        }
+        let _teardown = Box::pin(addons.stop()).await;
+        cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+        return Err(e);
     }
+
+    // 11. All startup gates succeeded: flip `/readyz` from 503 -> 200 ok!
+    drop(bootstrap_loopback);
+    pipeline.mark_ready();
+
+    let boot_duration = boot_started.elapsed();
+    Ok(ServerHandle {
+        data_dir: config.data_dir,
+        kubeconfig_path,
+        server_url,
+        node_name: config.node_name,
+        disable_agent,
+        raft_addr: None,
+        boot_duration,
+        pki,
+        store,
+        pipeline,
+        loopback,
+        audit,
+        compaction_metrics,
+        rbac_syncer_healthy,
+        bootstrap_reconciled,
+        bootstrap_gate,
+        controllers_leading,
+        scheduler_leading,
+        api_https,
+        metrics_https,
+        kubelet,
+        kubelet_endpoint,
+        owns_runtime,
+        bg_shutdown,
+        bg_tasks,
+        addons,
+        bringup: None,
+        component_health,
+    })
 }
 
-impl ServerHandle {
+impl<S: ControlPlaneStore> ServerHandle<S>
+where
+    S::Watch: 'static,
+{
     /// Bound HTTPS API server address.
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
@@ -1131,13 +1331,49 @@ impl ServerHandle {
     /// and port for `pods/{log,exec,attach,portforward}` and `nodes/proxy`.
     #[must_use]
     pub fn kubelet_addr(&self) -> Option<SocketAddr> {
-        self.kubelet_endpoint.local_addr()
+        self.kubelet_endpoint
+            .as_ref()
+            .and_then(KubeletEndpoint::local_addr)
     }
 
     /// Bound HTTPS metrics listener address, if enabled.
     #[must_use]
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
         self.metrics_https.as_ref().map(HttpsHandle::local_addr)
+    }
+
+    /// Bound Raft peer mTLS address when running in HA control-plane mode.
+    #[must_use]
+    pub const fn raft_addr(&self) -> Option<SocketAddr> {
+        self.raft_addr
+    }
+
+    /// `true` when started with `--disable-agent` (control-plane only).
+    #[must_use]
+    pub const fn disable_agent(&self) -> bool {
+        self.disable_agent
+    }
+
+    /// Underlying [`HaRaftStore`] when running in HA control-plane mode.
+    #[must_use]
+    pub fn ha_store(&self) -> Option<&Arc<HaRaftStore>> {
+        self.store.ha_store()
+    }
+
+    /// `true` while this instance holds the controller-manager leadership
+    /// (`kube-system/kube-controller-manager` Lease in HA mode; always `true`
+    /// in single-node mode).
+    #[must_use]
+    pub fn controllers_leading(&self) -> bool {
+        self.controllers_leading.load(Ordering::Acquire)
+    }
+
+    /// `true` while this instance holds scheduler leadership
+    /// (`kube-system/kube-scheduler` Lease in HA mode; always `true` in
+    /// single-node mode).
+    #[must_use]
+    pub fn scheduler_leading(&self) -> bool {
+        self.scheduler_leading.load(Ordering::Acquire)
     }
 
     /// HTTPS URL written to `admin.kubeconfig` (with bracketed IPv6 if applicable).
@@ -1172,7 +1408,7 @@ impl ServerHandle {
         self.pipeline.is_ready()
     }
 
-    /// Measured boot-to-Ready duration (boot-to-HTTPS when started degraded).
+    /// Measured boot-to-Ready duration (boot-to-HTTPS when started degraded or HA).
     #[must_use]
     pub const fn boot_duration(&self) -> Duration {
         self.boot_duration
@@ -1180,7 +1416,7 @@ impl ServerHandle {
 
     /// In-process `AuditingLoopback` (shares the exact same authz/admission/audit pipeline).
     #[must_use]
-    pub fn loopback(&self) -> SingleNodeLoopback {
+    pub fn loopback(&self) -> AuditingLoopback<S> {
         self.loopback.clone()
     }
 
@@ -1198,13 +1434,13 @@ impl ServerHandle {
 
     /// Underlying API pipeline.
     #[must_use]
-    pub fn pipeline(&self) -> &Arc<ApiPipeline<RaftStore>> {
+    pub fn pipeline(&self) -> &Arc<ApiPipeline<S>> {
         &self.pipeline
     }
 
-    /// Underlying `RaftStore` (e.g. for triggering explicit checkpoints in tests).
+    /// Underlying store (e.g. for triggering explicit checkpoints or inspecting ciphertext).
     #[must_use]
-    pub fn store(&self) -> &RaftStore {
+    pub fn store(&self) -> &S {
         &self.store
     }
 
@@ -1238,21 +1474,24 @@ impl ServerHandle {
         &self.bootstrap_gate
     }
 
-    /// Fake kubelet backend handles when running in [`RuntimeMode::Fake`].
+    /// Fake kubelet backend handles when running in [`RuntimeMode::Fake`] with
+    /// the local agent enabled.
     #[must_use]
     pub fn fake_kubelet(&self) -> Option<&FakeKubeletHandles> {
-        self.kubelet.fake_handles()
+        self.kubelet
+            .as_deref()
+            .and_then(KubeletInstance::fake_handles)
     }
 
     /// Coordinated graceful shutdown: enters the TERMINAL `SHUTTING_DOWN`
     /// readiness state FIRST (`/readyz` `503` forever: a degraded bringup that
     /// finishes concurrently can no longer flip it back to `200`), then ends
     /// every kubelet-endpoint stream (exec'd processes are killed), drains
-    /// kubelet, scheduler, and controllers, closes HTTPS listeners, and
-    /// flushes/closes `RaftStore` (releasing the WAL lock).
+    /// kubelet, scheduler, and controllers (releasing HA Leases), closes HTTPS
+    /// listeners, and flushes/closes the backing Raft store (releasing the WAL lock).
     ///
     /// # Errors
-    /// [`ServerError`] if storage shutdown fails to join.
+    /// [`ServerError`] if storage or kubelet/addon shutdown fails.
     pub async fn shutdown(self) -> Result<(), ServerError> {
         Box::pin(self.shutdown_inner()).await
     }
@@ -1273,12 +1512,17 @@ impl ServerHandle {
         //    port-forward / log stream ends (an exec'd process is killed), so
         //    no streaming session can hold runtime resources or delay the
         //    kubelet's own teardown below.
-        self.kubelet_endpoint.shutdown().await;
+        if let Some(ep) = self.kubelet_endpoint.take() {
+            ep.shutdown().await;
+        }
 
         // 2. Stop kubelet (drains workers & lease/status loops); with an
         //    owned runtime, also tear every sandbox down (CNI DEL, netns
         //    unpin, overlay unmount) while rt and the CNI plugins still run.
-        let teardown = self.kubelet.stop(self.owns_runtime).await;
+        let teardown = match self.kubelet {
+            Some(k) => k.stop(self.owns_runtime).await,
+            None => Ok(()),
+        };
 
         // 3. Stop the add-ons (controller manager; rk-proxy + removal of its
         //    owned nftables table), then scheduler and in-process controllers.
@@ -1294,10 +1538,421 @@ impl ServerHandle {
         }
         self.api_https.shutdown().await;
 
-        // 5. Flush and close RaftStore (releases exclusive WAL flock).
+        // 5. Flush and close the backing store (releases exclusive WAL flock).
         self.component_health.mark_etcd_stopped();
         shutdown_store(self.store).await;
         teardown.and(addons_stopped)
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+async fn start_ha_control_plane(
+    config: ServerConfig,
+    ha_cfg: crate::config::HaClusterConfig,
+    boot_started: Instant,
+    mut shutdown: ShutdownSignal,
+) -> Result<ServerHandle<ServerStore>, ServerError> {
+    let disable_agent = config.disable_agent;
+    let owns_runtime = config.managed_runtime.is_some();
+    let wal_stalls = Arc::new(AtomicU64::new(0));
+
+    // 1. Load the PROVISIONED shared cluster PKI (`--pki-dir`; never generating
+    //    an independent CA / `sa.key`), self-test KMS if enabled, and open the
+    //    durable `HaRaftStore` replica under `<data-dir>/.init.lock`.
+    let init_lock = acquire_init_lock_cancellable(&config.data_dir, &mut shutdown).await?;
+    let cfg_open = config.clone();
+    let ha_open = ha_cfg.clone();
+    let stalls = Arc::clone(&wal_stalls);
+    let mut open_task = tokio::task::spawn_blocking(move || {
+        let _init_lock = init_lock;
+        let pki = ClusterPki::load_provisioned_ha_locked(&cfg_open)?;
+        let encryption = cfg_open
+            .kms
+            .as_ref()
+            .map(build_encryption_config)
+            .transpose()?;
+        let voter_cfg =
+            ha_open.to_voter_config(&cfg_open.data_dir, &cfg_open.pki_dir(), cfg_open.wal);
+        let (ha_store, raft_addr) = open_ha_replica_store(&voter_cfg, &stalls)?;
+        let store = ServerStore::ha(ha_store, encryption);
+        Ok::<_, ServerError>((pki, store, raft_addr))
+    });
+    let (pki, store, raft_addr) = tokio::select! {
+        () = shutdown.cancelled() => {
+            if let Ok(Ok((_, store, _))) = open_task.await {
+                shutdown_store(store).await;
+            }
+            return Err(err_cancelled("startup cancelled during HA PKI/storage initialization"));
+        }
+        res = &mut open_task => {
+            res.map_err(|e| err_server(format!("HA PKI/storage init task failed: {e}")))??
+        }
+    };
+    let Some(ha_store) = store.raw_ha().cloned() else {
+        shutdown_store(store).await;
+        return Err(err_storage("HA store missing after open"));
+    };
+
+    // 1b. Fail closed on Secrets encryption drift BEFORE this voter binds HTTPS,
+    //     reports ready, or can accept any client write: verify (or, as Raft
+    //     leader of a brand-new cluster, compare-and-create) the durable cluster
+    //     encryption marker + KMS canary in the replicated store.
+    if let Err(e) = admit_encryption_marker(&store, &ha_store, &mut shutdown).await {
+        shutdown_store(store).await;
+        return Err(e);
+    }
+
+    // 2. Build fail-closed authorizers, audit sink, and `ApiPipeline<ServerStore>`
+    //    with `with_auth_apis()` + `with_crds()` + shared SA token issuer.
+    let rbac_syncer_healthy = Arc::new(AtomicBool::new(false));
+    let bootstrap_reconciled = Arc::new(AtomicBool::new(false));
+    let agent_join = config.agent_join.is_some();
+    let AuthorizerSet {
+        snapshot_store,
+        bootstrap_gate,
+        external: rbac_authz,
+        internal_bootstrap: bootstrap_authz,
+        node_graph,
+    } = match build_authorizer_with(
+        store.clone(),
+        config.node_name.clone(),
+        Arc::clone(&rbac_syncer_healthy),
+        Arc::clone(&bootstrap_reconciled),
+        agent_join,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let audit = match AuditSink::new(config.audit_capacity, config.audit_log_path.as_deref()) {
+        Ok(a) => Arc::new(a),
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let audited_authz = AuditingAuthorizer::new(rbac_authz.clone(), Arc::clone(&audit));
+    let metrics_authz: Arc<dyn rk_apiserver::Authorizer> =
+        Arc::new(AuditingAuthorizer::new(rbac_authz, Arc::clone(&audit)));
+    let sa_issuer = match pki.service_account_token_authenticator_for(
+        &config.service_account_issuers,
+        config.service_account_jwks_uri.as_deref(),
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let metrics_api = config
+        .enable_metrics_api
+        .then(crate::node_metrics::metrics_api);
+    let service_alloc = config.service_alloc_config();
+    let controllers_enabled = config.enable_controllers;
+    let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
+    component_health.mark_etcd_running();
+    let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<ServerStore>>| {
+        let this = this.clone();
+        let health = Arc::clone(&component_health);
+        let mut external =
+            new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
+                .with_auth_apis()
+                .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_crds()
+                .with_legacy_core_apis(Arc::new(move || {
+                    let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
+                    health.snapshot(store_fenced)
+                }));
+        if config.enable_aggregation {
+            let mut agg_cfg = pki
+                .aggregation_config()
+                .with_resync_interval(AGGREGATION_RESYNC_INTERVAL)
+                .with_allow_insecure_skip_tls_verify(config.allow_insecure_apiservice_tls);
+            if let Some(resolver) = &config.aggregation_resolver {
+                agg_cfg.resolver = Arc::clone(resolver);
+            }
+            external = external.with_aggregation(agg_cfg);
+        }
+        if let Some(api) = &metrics_api {
+            external = external.with_metrics_api(Arc::clone(api));
+        }
+        external
+    });
+    pipeline.mark_not_ready();
+    if let Err(e) = pipeline.enable_conversion_webhooks() {
+        shutdown_store(store).await;
+        return Err(err_server(format!("enable CRD conversion webhooks: {e}")));
+    }
+    let loopback = AuditingLoopback::new(
+        LoopbackClient::new(Arc::clone(&pipeline)),
+        Arc::clone(&audit),
+    );
+    let bootstrap_pipeline = Arc::new(new_pipeline(
+        &store,
+        service_alloc,
+        AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
+        &config.psa_exemptions,
+    ));
+    bootstrap_pipeline.mark_not_ready();
+    let bootstrap_loopback =
+        AuditingLoopback::new(LoopbackClient::new(bootstrap_pipeline), Arc::clone(&audit));
+
+    // Construct BOTH Lease electors (with the exact `LeaseElector` rules
+    // `ServerConfig::validate` already applied) BEFORE startup returns, so an
+    // elector construction error fails startup instead of being discarded
+    // after `/readyz` flips to ready.
+    let electors = match build_ha_electors(&config, &ha_cfg, &loopback) {
+        Ok(e) => e,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+
+    // 3. Bind API and metrics listeners and write `admin.kubeconfig`.
+    let (api_listener, actual_addr) = match bind_tcp_listener(config.bind_addr).await {
+        Ok(v) => v,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    if !sa_issuer.has_explicit_jwks_uri() {
+        let external_address = config.external_address(actual_addr.port());
+        if let Err(e) = sa_issuer.set_external_address(&external_address) {
+            let msg = format!(
+                "warning: could not construct ServiceAccountIssuerDiscovery default jwks_uri \
+                 from external address {external_address:?} (OIDC endpoints disabled): {e}\n"
+            );
+            let _ignored = std::io::Write::write_all(&mut std::io::stderr().lock(), msg.as_bytes());
+        }
+    }
+    pipeline
+        .catalog()
+        .set_oidc_discovery(sa_issuer.oidc_discovery().is_some());
+    let metrics_listener = match config.metrics_bind_addr {
+        Some(maddr) => match bind_tcp_listener(maddr).await {
+            Ok(v) => Some(v),
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        },
+        None => None,
+    };
+    let server_url = format!("https://{}", config.server_authority(actual_addr.port()));
+    let kubeconfig_path = config.kubeconfig_path();
+    if let Err(e) = pki.write_admin_kubeconfig(&kubeconfig_path, &server_url) {
+        shutdown_store(store).await;
+        return Err(e);
+    }
+
+    let bootstrap_tokens = match parse_bootstrap_tokens(&config) {
+        Ok(t) => t,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let csr_ca = match config
+        .agent_join
+        .as_ref()
+        .map(|_| pki.signing_ca())
+        .transpose()
+    {
+        Ok(ca) => ca,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let authn_chain = match pki
+        .authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens)
+        .map(|chain| chain.with_allow_anonymous(config.anonymous_auth))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
+        Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
+    let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
+    pipeline.set_token_authenticator(chain_authn.authenticator_chain());
+    let authn: Arc<dyn rk_apiserver::Authenticator> = chain_authn;
+    pipeline.set_token_reviewer(Arc::downgrade(&authn));
+
+    let node_proxy = match crate::node_proxy::build_node_proxy(&pki, &config) {
+        Ok(p) => p,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    pipeline.catalog().set_connect_subresources(true);
+
+    // HTTPS starts accepting immediately with `/readyz` returning `503` and
+    // external RBAC failing closed (`rbac_syncer_healthy = false`,
+    // `bootstrap_reconciled = false`) until Raft quorum + bootstrap + RBAC sync
+    // complete asynchronously.
+    let rbac_authoritative = Arc::new(AtomicBool::new(true));
+    let api_https = match serve_https(
+        api_listener,
+        actual_addr,
+        pki.tls_config(),
+        Arc::clone(&pipeline),
+        Arc::clone(&authn),
+        Arc::clone(&metrics_authz),
+        Arc::clone(&audit),
+        Arc::clone(&rbac_authoritative),
+        Arc::clone(&rbac_syncer_healthy),
+        Some(Arc::clone(&ha_store)),
+        false,
+        Some(node_proxy),
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
+    let metrics_https = match metrics_listener {
+        Some((ml, maddr)) => match serve_https(
+            ml,
+            maddr,
+            pki.tls_config(),
+            Arc::clone(&pipeline),
+            Arc::clone(&authn),
+            Arc::clone(&metrics_authz),
+            Arc::clone(&audit),
+            Arc::clone(&rbac_authoritative),
+            Arc::clone(&rbac_syncer_healthy),
+            Some(Arc::clone(&ha_store)),
+            true,
+            None,
+        ) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                cleanup_listeners(api_https, None, store).await;
+                return Err(e);
+            }
+        },
+        None => None,
+    };
+
+    let bg_shutdown = ShutdownController::new();
+    let compaction_metrics = Arc::new(CompactionMetrics::new());
+    let controllers_leading = Arc::new(AtomicBool::new(false));
+    let scheduler_leading = Arc::new(AtomicBool::new(false));
+    let rbac_publisher = Arc::new(RbacSnapshotPublisher::new(snapshot_store));
+
+    let mut bg_tasks = vec![tokio::spawn(run_node_graph_feeder(
+        store.clone(),
+        node_graph,
+        bg_shutdown.signal(),
+    ))];
+    if config.compaction.is_enabled() {
+        bg_tasks.push(spawn_compactor(
+            store.clone(),
+            config.compaction,
+            Arc::clone(&compaction_metrics),
+            bg_shutdown.signal(),
+        ));
+    }
+    if config.enable_aggregation {
+        bg_tasks.push(spawn_aggregation_controller(
+            Arc::clone(&pipeline),
+            bg_shutdown.signal(),
+        ));
+    }
+    bg_tasks.push(tokio::spawn(Box::pin(run_ha_bringup(Box::new(
+        HaBringupArgs {
+            config: config.clone(),
+            ha_store,
+            store: store.clone(),
+            pipeline: Arc::clone(&pipeline),
+            loopback: loopback.clone(),
+            bootstrap_loopback,
+            audit: Arc::clone(&audit),
+            bootstrap_gate: bootstrap_gate.clone(),
+            rbac_publisher,
+            rbac_syncer_healthy: Arc::clone(&rbac_syncer_healthy),
+            bootstrap_reconciled: Arc::clone(&bootstrap_reconciled),
+            controllers_leading: Arc::clone(&controllers_leading),
+            scheduler_leading: Arc::clone(&scheduler_leading),
+            component_health: Arc::clone(&component_health),
+            root_ca_pem: pki.ca_cert_pem().to_owned(),
+            csr_ca,
+            apiserver_port: actual_addr.port(),
+            electors,
+            bg_signal: bg_shutdown.signal(),
+        },
+    )))));
+
+    Ok(ServerHandle {
+        data_dir: config.data_dir,
+        kubeconfig_path,
+        server_url,
+        node_name: config.node_name,
+        disable_agent,
+        raft_addr: Some(raft_addr),
+        boot_duration: boot_started.elapsed(),
+        pki,
+        store,
+        pipeline,
+        loopback,
+        audit,
+        compaction_metrics,
+        rbac_syncer_healthy,
+        bootstrap_reconciled,
+        bootstrap_gate,
+        controllers_leading,
+        scheduler_leading,
+        api_https,
+        metrics_https,
+        kubelet: None,
+        kubelet_endpoint: None,
+        owns_runtime,
+        bg_shutdown,
+        bg_tasks,
+        addons: Addons::none(),
+        bringup: None,
+        component_health,
+    })
+}
+
+async fn prepare_pki_and_server_store(
+    config: &ServerConfig,
+    shutdown: &mut ShutdownSignal,
+) -> Result<(ClusterPki, ServerStore), ServerError> {
+    let init_lock = acquire_init_lock_cancellable(&config.data_dir, shutdown).await?;
+    let cfg = config.clone();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        let _init_lock = init_lock;
+        ensure_private_dir(&cfg.pki_dir())?;
+        ensure_private_dir(&cfg.store_dir())?;
+        if cfg.storage == StorageMode::Durable {
+            ensure_private_dir(&cfg.store_dir().join("wal"))?;
+            ensure_private_dir(&cfg.store_dir().join("checkpoints"))?;
+        }
+        let pki = ClusterPki::load_or_bootstrap_locked(&cfg)?;
+        let encryption = cfg.kms.as_ref().map(build_encryption_config).transpose()?;
+        let raft = open_storage_blocking(&cfg)?;
+        Ok::<_, ServerError>((pki, ServerStore::single(raft, encryption)))
+    });
+    tokio::select! {
+        () = shutdown.cancelled() => {
+            if let Ok(Ok((_, store))) = handle.await {
+                shutdown_store(store).await;
+            }
+            Err(err_cancelled("startup cancelled during PKI/storage initialization"))
+        }
+        res = &mut handle => {
+            res.map_err(|e| err_server(format!("storage/PKI init task failed: {e}")))?
+        }
     }
 }
 
@@ -1337,7 +1992,7 @@ async fn prepare_pki_and_storage(
     }
 }
 
-fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError> {
+pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError> {
     let store_dir = config.store_dir();
     let wal_tuning = config.wal;
     match config.storage {
@@ -1376,11 +2031,11 @@ fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError
     }
 }
 
-async fn cleanup_listeners(
-    api_https: HttpsHandle,
-    metrics_https: Option<HttpsHandle>,
-    store: RaftStore,
-) {
+async fn cleanup_listeners<S>(api_https: HttpsHandle, metrics_https: Option<HttpsHandle>, store: S)
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
     api_https.shutdown().await;
     if let Some(m) = metrics_https {
         m.shutdown().await;
@@ -1388,13 +2043,16 @@ async fn cleanup_listeners(
     shutdown_store(store).await;
 }
 
-async fn cleanup_bg_and_listeners(
+async fn cleanup_bg_and_listeners<S>(
     bg_shutdown: ShutdownController,
     bg_tasks: Vec<JoinHandle<()>>,
     api_https: HttpsHandle,
     metrics_https: Option<HttpsHandle>,
-    store: RaftStore,
-) {
+    store: S,
+) where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
     bg_shutdown.shutdown();
     for t in bg_tasks {
         let _joined = t.await;
@@ -1461,12 +2119,16 @@ fn spawn_compactor<S: rk_store_api::KvStore>(
 /// Spawns the node-lifecycle controller, reporting its initial
 /// abandoned-node reconciliation on `node_init_tx` (it exits after reporting
 /// `false`, so a failed attempt may simply be respawned).
-fn spawn_node_controller(
+fn spawn_node_controller<S>(
     config: &ServerConfig,
-    loopback: &SingleNodeLoopback,
+    loopback: &AuditingLoopback<S>,
     node_init_tx: oneshot::Sender<bool>,
     bg_signal: &ShutdownSignal,
-) -> JoinHandle<()> {
+) -> JoinHandle<()>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     // With the controller manager running, node health is the NodeLifecycle
     // controller's (see `CORE_CONTROLLERS`).
     let health = if config.enable_controllers {
@@ -1474,9 +2136,14 @@ fn spawn_node_controller(
     } else {
         crate::controllers::NodeHealthOwner::Server
     };
+    let local_name = if config.disable_agent {
+        String::new()
+    } else {
+        config.node_name.clone()
+    };
     tokio::spawn(run_node_controller_with_join(
         loopback.clone(),
-        config.node_name.clone(),
+        local_name,
         config.pod_cidr,
         config.agent_join.as_ref().map(|j| j.node_lease_grace),
         health,
@@ -1486,11 +2153,15 @@ fn spawn_node_controller(
 }
 
 /// Spawns the long-running default-ServiceAccount controller (retries internally).
-fn spawn_sa_controller(
+fn spawn_sa_controller<S>(
     config: &ServerConfig,
-    loopback: &SingleNodeLoopback,
+    loopback: &AuditingLoopback<S>,
     bg_signal: &ShutdownSignal,
-) -> JoinHandle<()> {
+) -> JoinHandle<()>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     tokio::spawn(run_default_sa_controller(
         loopback.clone(),
         config.automount_default_sa_token,
@@ -1498,22 +2169,8 @@ fn spawn_sa_controller(
     ))
 }
 
-/// Spawns the node-lifecycle and default-ServiceAccount controllers (started
-/// only after the RBAC syncer's initial healthy snapshot).
-fn spawn_controllers(
-    config: &ServerConfig,
-    loopback: &SingleNodeLoopback,
-    node_init_tx: oneshot::Sender<bool>,
-    bg_signal: &ShutdownSignal,
-) -> [JoinHandle<()>; 2] {
-    [
-        spawn_node_controller(config, loopback, node_init_tx, bg_signal),
-        spawn_sa_controller(config, loopback, bg_signal),
-    ]
-}
-
 /// Concurrent EndpointSlice syncs of agent-join mode.
-const ENDPOINTSLICE_WORKERS: usize = 2;
+pub(crate) const ENDPOINTSLICE_WORKERS: usize = 2;
 
 /// Initial backoff between failed degraded-bringup attempts.
 const DEGRADED_RETRY_INITIAL: Duration = Duration::from_millis(50);
@@ -1534,11 +2191,14 @@ async fn backoff_or_cancel(cancel: &mut ShutdownSignal, backoff: &mut Duration) 
 
 /// Inputs of the cluster bootstrap deferred (on a degraded boot) until the
 /// admin repaired persisted RBAC.
-struct DeferredBootstrap {
-    store: RaftStore,
+struct DeferredBootstrap<S: ControlPlaneStore>
+where
+    S::Watch: 'static,
+{
+    store: S,
     /// INTERNAL bootstrap `Loopback` (the only path whose authorizer chain
     /// contains the startup-only bootstrap authorizer).
-    loopback: SingleNodeLoopback,
+    loopback: AuditingLoopback<S>,
     /// Shared audit sink used if deferred bootstrap needs to spawn the
     /// narrowly scoped post-startup `default/kubernetes` EndpointSlice
     /// reconciler.
@@ -1560,7 +2220,10 @@ struct DeferredBootstrap {
     reconciled: Arc<AtomicBool>,
 }
 
-impl DeferredBootstrap {
+impl<S: ControlPlaneStore> DeferredBootstrap<S>
+where
+    S::Watch: 'static,
+{
     /// One attempt: requires the REPAIRED store to load cleanly at one
     /// consistent revision (ignoring the recomputed plan), then runs the
     /// idempotent bootstrap with [`Self::initial_plan`] while the bootstrap
@@ -1638,13 +2301,17 @@ impl DeferredBootstrap {
 /// Spawns the node controller until its initial abandoned-node
 /// reconciliation succeeds (`true`), retrying with cancellable bounded
 /// backoff; `false` once `cancel` fires. Every spawned task joins `tasks`.
-async fn reconcile_nodes_with_retry(
+async fn reconcile_nodes_with_retry<S>(
     config: &ServerConfig,
-    loopback: &SingleNodeLoopback,
+    loopback: &AuditingLoopback<S>,
     bg_signal: &ShutdownSignal,
     cancel: &mut ShutdownSignal,
     tasks: &mut Vec<JoinHandle<()>>,
-) -> bool {
+) -> bool
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     let mut backoff = DEGRADED_RETRY_INITIAL;
     loop {
         let (node_init_tx, node_init_rx) = oneshot::channel();
@@ -1689,19 +2356,23 @@ async fn reconcile_nodes_with_retry(
 /// Returns every task it spawned and the add-ons it started so
 /// [`ServerHandle::shutdown`] can join and stop them.
 #[allow(clippy::too_many_arguments)]
-async fn degraded_bringup(
+async fn degraded_bringup<S>(
     config: ServerConfig,
-    loopback: SingleNodeLoopback,
-    deferred: DeferredBootstrap,
-    scheduler: Scheduler<SingleNodeLoopback>,
+    loopback: AuditingLoopback<S>,
+    deferred: DeferredBootstrap<S>,
+    scheduler: Scheduler<AuditingLoopback<S>>,
     root_ca_pem: String,
-    kubelet: Arc<KubeletInstance>,
-    pipeline: Arc<ApiPipeline<RaftStore>>,
+    kubelet: Option<Arc<KubeletInstance<S>>>,
+    pipeline: Arc<ApiPipeline<S>>,
     component_health: Arc<ComponentHealthTracker>,
     rbac_ready_rx: oneshot::Receiver<bool>,
     bg_signal: ShutdownSignal,
     mut cancel: ShutdownSignal,
-) -> BringupOutput {
+) -> BringupOutput<S>
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
     let mut tasks = Vec::new();
     let rbac_ok = tokio::select! {
         () = cancel.cancelled() => false,
@@ -1739,7 +2410,10 @@ async fn degraded_bringup(
 
     // Stage 2: controllers + initial abandoned-node reconciliation (BEFORE the scheduler).
     tasks.push(spawn_sa_controller(&config, &loopback, &bg_signal));
-    if !reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks).await {
+    if (!config.disable_agent || config.agent_join.is_some())
+        && !reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks)
+            .await
+    {
         return (tasks, Addons::none());
     }
     let sched_sig = bg_signal.clone();
@@ -1775,7 +2449,12 @@ async fn degraded_bringup(
         component_health.attach_controller_manager(addons.controller_liveness());
     }
 
-    // Stage 4: kubelet start (Node registration) + Node schedulable.
+    // Stage 4: kubelet start (Node registration) + Node schedulable (skipped
+    // when `--disable-agent` is set).
+    let Some(kubelet) = kubelet else {
+        pipeline.mark_ready();
+        return (tasks, addons);
+    };
     let mut backoff = DEGRADED_RETRY_INITIAL;
     loop {
         let started = tokio::select! {
@@ -1840,10 +2519,14 @@ const AGGREGATION_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// [`ApiPipeline::bootstrap_aggregation`] until it succeeds within `budget`
 /// (an attempt cut by the budget is cancelled; its routes are left unloaded,
 /// never stale). The last error is reported, never discarded.
-async fn bootstrap_aggregation(
-    pipeline: &ApiPipeline<RaftStore>,
+async fn bootstrap_aggregation<S>(
+    pipeline: &ApiPipeline<S>,
     budget: Duration,
-) -> Result<(), ServerError> {
+) -> Result<(), ServerError>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     let deadline = tokio::time::Instant::now() + budget;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1865,10 +2548,14 @@ async fn bootstrap_aggregation(
 }
 
 /// Runs [`ApiPipeline::run_aggregation_controller`] until `signal` fires.
-fn spawn_aggregation_controller(
-    pipeline: Arc<ApiPipeline<RaftStore>>,
+fn spawn_aggregation_controller<S>(
+    pipeline: Arc<ApiPipeline<S>>,
     mut signal: ShutdownSignal,
-) -> JoinHandle<()> {
+) -> JoinHandle<()>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     tokio::spawn(async move {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
         let controller = pipeline.run_aggregation_controller(stop_rx);
@@ -1892,12 +2579,15 @@ fn spawn_aggregation_controller(
 /// operator's Pod Security Admission exemptions (`psa`); every pipeline over
 /// the shared store allocates Service ClusterIPs from the SAME
 /// `--service-cidr` / `--service-node-port-range` configuration.
-fn new_pipeline(
-    store: &RaftStore,
+fn new_pipeline<S>(
+    store: &S,
     service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
     authz: impl rk_apiserver::Authorizer + 'static,
     psa: &PodSecurityExemptions,
-) -> ApiPipeline<RaftStore> {
+) -> ApiPipeline<S>
+where
+    S: KvStore + Clone,
+{
     let mut admission = AdmissionConfig::default();
     if *psa != PodSecurityExemptions::default() {
         admission = admission.with_pod_security_exemptions(psa.clone());
@@ -1916,9 +2606,9 @@ fn new_pipeline(
 /// managed runtime's owned subtree with `--spawn-runtime`, an external
 /// runtime's `--rt-cgroup-parent`, else `rustkube-rt`'s default parent), or
 /// synthetic request-sized usage with `--fake-runtime`.
-fn local_node_metrics_source(
+fn local_node_metrics_source<S: KvStore + 'static>(
     config: &ServerConfig,
-    pipeline: &Arc<ApiPipeline<RaftStore>>,
+    pipeline: &Arc<ApiPipeline<S>>,
 ) -> Arc<dyn rk_metrics_api::MetricsSource> {
     use crate::node_metrics::{CGROUP_V2_ROOT, LocalNodeSource, pipeline_pod_lister, usage_mode};
     Arc::new(LocalNodeSource::new(
@@ -1934,10 +2624,14 @@ fn local_node_metrics_source(
 /// [`KubernetesSliceReconcilerAuthorizer`] (`get`/`create`/`update`/`delete`
 /// on `discovery.k8s.io/endpointslices` `default/kubernetes`) and never
 /// exposed to HTTPS or [`ServerHandle`].
-fn kubernetes_slice_reconciler_loopback(
-    store: &RaftStore,
+pub(crate) fn kubernetes_slice_reconciler_loopback<S>(
+    store: &S,
     audit: &Arc<AuditSink>,
-) -> SingleNodeLoopback {
+) -> AuditingLoopback<S>
+where
+    S: KvStore + Clone + 'static,
+    S::Watch: 'static,
+{
     let slice_pipeline = Arc::new(new_pipeline(
         store,
         rk_apiserver::alloc::ServiceAllocConfig::default(),
@@ -1954,10 +2648,14 @@ fn kubernetes_slice_reconciler_loopback(
 /// [`DefaultServiceCidrReconcilerAuthorizer`] (`get`/`create`/`update` on
 /// `networking.k8s.io/servicecidrs` `kubernetes` and `get`/`update`/`patch` on
 /// its `/status` subresource) and never exposed to HTTPS or [`ServerHandle`].
-fn default_service_cidr_reconciler_loopback(
-    store: &RaftStore,
+pub(crate) fn default_service_cidr_reconciler_loopback<S>(
+    store: &S,
     audit: &Arc<AuditSink>,
-) -> SingleNodeLoopback {
+) -> AuditingLoopback<S>
+where
+    S: KvStore + Clone + 'static,
+    S::Watch: 'static,
+{
     let cidr_pipeline = Arc::new(new_pipeline(
         store,
         rk_apiserver::alloc::ServiceAllocConfig::default(),
@@ -1969,14 +2667,42 @@ fn default_service_cidr_reconciler_loopback(
     AuditingLoopback::new(LoopbackClient::new(cidr_pipeline), Arc::clone(audit))
 }
 
-async fn shutdown_store(store: RaftStore) {
+/// Private internal `Loopback` for the HA Lease-takeover reconciler of
+/// `default/kubernetes` Service / Endpoints / EndpointSlice: authorized
+/// exclusively by [`KubernetesServiceEndpointsAuthorizer`] and never exposed
+/// to HTTPS or [`ServerHandle`] (callers additionally wrap it in a Lease-term
+/// fence).
+pub(crate) fn kubernetes_service_endpoints_loopback<S>(
+    store: &S,
+    service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
+    audit: &Arc<AuditSink>,
+) -> AuditingLoopback<S>
+where
+    S: KvStore + Clone + 'static,
+    S::Watch: 'static,
+{
+    let pipeline = Arc::new(new_pipeline(
+        store,
+        service_alloc,
+        AuditingAuthorizer::new(KubernetesServiceEndpointsAuthorizer, Arc::clone(audit)),
+        &PodSecurityExemptions::default(),
+    ));
+    pipeline.mark_not_ready();
+    AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))
+}
+
+pub(crate) async fn shutdown_store<S>(store: S)
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
     let _joined = tokio::task::spawn_blocking(move || {
-        store.shutdown();
+        store.shutdown_blocking();
     })
     .await;
 }
 
-struct ComponentTaskGuard(Arc<AtomicBool>);
+pub(crate) struct ComponentTaskGuard(pub(crate) Arc<AtomicBool>);
 
 impl Drop for ComponentTaskGuard {
     fn drop(&mut self) {
@@ -2153,9 +2879,13 @@ impl ComponentHealthTracker {
 /// from discovery (`ServerPreferredNamespacedResources` /
 /// `GetDeletableResources`, filtered by verbs). A surface that cannot be
 /// read (CRDs not loaded or not reconciled) is an error, never "empty".
-async fn served_deletable_resources(
-    pipeline: &ApiPipeline<RaftStore>,
-) -> Result<Vec<rk_controller_manager::ResourceInfo>, String> {
+async fn served_deletable_resources<S>(
+    pipeline: &ApiPipeline<S>,
+) -> Result<Vec<rk_controller_manager::ResourceInfo>, String>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     let snapshot = Box::pin(pipeline.discovery_snapshot())
         .await
         .map_err(|e| format!("unable to read the served API resources: {}", e.message()))?;
@@ -2179,18 +2909,24 @@ async fn served_deletable_resources(
     Ok(out)
 }
 
-pub(crate) fn start_core_controllers(
+pub(crate) fn start_core_controllers<C, S>(
     config: &ServerConfig,
-    loopback: &SingleNodeLoopback,
+    loopback: &C,
+    pipeline: &Arc<ApiPipeline<S>>,
     root_ca_pem: &str,
-) -> Result<ManagerHandle, ServerError> {
+) -> Result<ManagerHandle, ServerError>
+where
+    C: RkClient + Clone + 'static,
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     use rk_controller_manager::ControllerName;
     // The registry starts from the built-in kinds and follows what the
     // server really serves (other groups, custom resources): at start-up, on
     // every CustomResourceDefinition change, and before each namespace
     // deletion pass.
     let registry = rk_controller_manager::ResourceRegistry::builtin();
-    let pipeline = Arc::clone(loopback.inner().pipeline());
+    let pipeline = Arc::clone(pipeline);
     registry.set_discovery_source(Arc::new(move || {
         let pipeline = Arc::clone(&pipeline);
         Box::pin(async move { served_deletable_resources(&pipeline).await })
@@ -2271,11 +3007,15 @@ fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> Kub
 
 /// Builds the kubelet and starts its HTTPS endpoint (streams reach the same
 /// runtime the kubelet drives).
-fn build_kubelet(
+fn build_kubelet<S>(
     config: &ServerConfig,
-    loopback: SingleNodeLoopback,
+    loopback: AuditingLoopback<S>,
     endpoint: KubeletEndpointSetup,
-) -> Result<(KubeletInstance, KubeletEndpoint), ServerError> {
+) -> Result<(KubeletInstance<S>, KubeletEndpoint), ServerError>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     let kcfg = build_kubelet_config(config, endpoint.port());
     let log_root = kcfg.log_root.clone();
     let clock = Arc::new(SystemClock);
@@ -2286,7 +3026,7 @@ fn build_kubelet(
             let images = Arc::new(FakeImages::default());
             let volumes = Arc::new(FakeVolumes::default());
             let network = Arc::new(FakeNetwork::default());
-            let deps = Deps::<FakeKubeletEnv> {
+            let deps = Deps::<FakeKubeletEnvFor<S>> {
                 client: Arc::new(loopback),
                 runtime: Arc::clone(&runtime),
                 images: Arc::clone(&images),
@@ -2348,7 +3088,7 @@ fn build_kubelet(
                 ..CniRuntimeConfig::default()
             };
             let network = Arc::new(CniNetwork::new(CniRuntime::new(cni_cfg)));
-            let deps = Deps::<RtKubeletEnv> {
+            let deps = Deps::<RtKubeletEnvFor<S>> {
                 client: Arc::new(loopback),
                 runtime: Arc::clone(&runtime),
                 images,
@@ -2381,7 +3121,7 @@ fn build_kubelet(
             );
             let volumes = Arc::new(build_rt_volume_manager(config));
             let network = Arc::new(crate::cri::CriRuntimeNetwork::new(Arc::clone(&runtime)));
-            let deps = Deps::<CriKubeletEnv> {
+            let deps = Deps::<CriKubeletEnvFor<S>> {
                 client: Arc::new(loopback),
                 runtime: Arc::clone(&runtime),
                 images,
@@ -2409,14 +3149,18 @@ const LOCAL_NOT_READY_FALLBACK: Duration = Duration::from_secs(1);
 /// not turn into a control-plane startup outage, so once the local Node is
 /// `Ready=True` for [`LOCAL_NOT_READY_FALLBACK`] its stale `not-ready`
 /// taint is lifted by the independently authorized node controller.
-async fn wait_node_schedulable(
-    client: &SingleNodeLoopback,
-    kubelet: &KubeletInstance,
+async fn wait_node_schedulable<S>(
+    client: &AuditingLoopback<S>,
+    kubelet: &KubeletInstance<S>,
     node_name: &str,
     timeout: Duration,
     lifecycle_owns_health: bool,
     shutdown: &mut ShutdownSignal,
-) -> Result<(), ServerError> {
+) -> Result<(), ServerError>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     let ctx = RequestContext::new(node_controller_identity())
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let deadline = Instant::now() + timeout;

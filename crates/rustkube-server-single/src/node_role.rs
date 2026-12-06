@@ -21,7 +21,6 @@
 
 use rk_api_rbac::PolicyRule;
 use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions};
-use rk_raft_store::RaftStore;
 use rk_store_api::{KvStore, TxnOutcome, TxnRequest};
 
 use crate::bootstrap::ClusterRoleObj;
@@ -143,7 +142,7 @@ pub async fn narrow_persisted_node_role<C: RkClient>(
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn read_node_role_marker(store: &RaftStore) -> Result<Option<Vec<u8>>, ServerError> {
+pub async fn read_node_role_marker<S: KvStore>(store: &S) -> Result<Option<Vec<u8>>, ServerError> {
     store
         .get(KEY_NODE_ROLE_MIGRATION_MARKER, None)
         .await
@@ -151,7 +150,7 @@ pub async fn read_node_role_marker(store: &RaftStore) -> Result<Option<Vec<u8>>,
         .map_err(|e| err_storage(format!("read node-role migration marker: {e}")))
 }
 
-async fn write_node_role_marker(store: &RaftStore, payload: &[u8]) -> Result<(), ServerError> {
+async fn write_node_role_marker<S: KvStore>(store: &S, payload: &[u8]) -> Result<(), ServerError> {
     match store
         .txn(TxnRequest::put(
             KEY_NODE_ROLE_MIGRATION_MARKER,
@@ -181,10 +180,10 @@ async fn write_node_role_marker(store: &RaftStore, payload: &[u8]) -> Result<(),
 ///
 /// # Errors
 /// [`ServerError`] on API or storage failure.
-pub async fn migrate_node_role<C: RkClient>(
+pub async fn migrate_node_role<C: RkClient, S: KvStore>(
     client: &C,
     ctx: &RequestContext,
-    store: &RaftStore,
+    store: &S,
     created_by_full_bootstrap: bool,
 ) -> Result<(), ServerError> {
     if read_node_role_marker(store).await?.is_some() {

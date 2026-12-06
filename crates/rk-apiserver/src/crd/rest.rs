@@ -894,6 +894,9 @@ where
         let mut crd = Arc::clone(&r.crd);
         let mut ver = Arc::clone(&r.ver);
         let mut redone: Option<Redone> = None;
+        // Lease-fenced controller writes: the leader-election fence joins the
+        // same atomic batch (see `crate::fence`).
+        let lease_fence = crate::fence::current_storage_fence();
         for _ in 0..FENCE_RETRIES {
             // Storage encoding may call a conversion webhook: never under
             // the quota lock (taken just below, released after the commit).
@@ -914,7 +917,9 @@ where
                 }
                 None => QuotaCharge::none(),
             };
-            let mut ops = Vec::with_capacity(2 + side.len() + charge.ops.len());
+            let mut ops = Vec::with_capacity(
+                2 + usize::from(lease_fence.is_some()) + side.len() + charge.ops.len(),
+            );
             ops.push(BatchOp {
                 key: Bytes::copy_from_slice(key.as_bytes()),
                 op,
@@ -924,6 +929,13 @@ where
                 Bytes::copy_from_slice(crd.key.as_bytes()),
                 ExpectRev::Exact(Revision(crd.mod_rev)),
             ));
+            if let Some(f) = &lease_fence {
+                ops.push(f.check_op());
+                // Re-checked before EVERY attempt (CRD-race retries too): an
+                // expired / revoked term never proposes, even when the Lease
+                // revision is unchanged.
+                f.ensure_live(r.gr(), name)?;
+            }
             ops.extend_from_slice(side);
             ops.extend(charge.ops.iter().cloned());
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
@@ -938,6 +950,12 @@ where
                 }
                 Err(StoreError::Conflict { .. }) => {}
                 Err(e) => return Err(ApiError::store(r.gr(), name, &e)),
+            }
+            if let Some(f) = &lease_fence {
+                f.ensure_live(r.gr(), name)?;
+                if self.fence_lost(f).await? {
+                    return Err(crate::fence::fence_conflict(r.gr(), name));
+                }
             }
             if mode == Fence::Strict {
                 return Ok(PutOutcome::ObjectConflict);

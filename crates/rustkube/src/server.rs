@@ -47,23 +47,25 @@ pub fn server_program(self_exe: Option<&Path>) -> Result<PathBuf, String> {
     Ok(program)
 }
 
-/// The server argv (excluding argv\[0\]) for `rustkube <args>`: `server …` is
-/// passed through unchanged; a bare `--single-node …` gets `server` prepended.
+/// The server argv (excluding argv\[0\]) for `rustkube <args>`: `server …` and
+/// `ha-pki …` are passed through unchanged; a bare `--single-node …` gets
+/// `server` prepended.
 #[must_use]
 pub fn server_args(args: &[OsString]) -> Vec<OsString> {
     let mut v = Vec::with_capacity(args.len() + 1);
-    if args.first().is_none_or(|a| a != "server") {
+    if args.first().is_none_or(|a| a != "server" && a != "ha-pki") {
         v.push(OsString::from("server"));
     }
     v.extend(args.iter().cloned());
     v
 }
 
-/// `true` when `args` (excluding argv\[0\]) select the server.
+/// `true` when `args` (excluding argv\[0\]) select the server (`server`,
+/// `--single-node`, or `ha-pki`).
 #[must_use]
 pub fn is_server_invocation(args: &[OsString]) -> bool {
     args.first()
-        .is_some_and(|a| a == "server" || a == "--single-node")
+        .is_some_and(|a| a == "server" || a == "--single-node" || a == "ha-pki")
 }
 
 /// Replaces this process with `rustkube-server-single` (Unix) or runs it to
@@ -115,6 +117,19 @@ mod tests {
     #[test]
     fn forwards_both_spellings() {
         assert!(is_server_invocation(&os(&["server", "--single-node"])));
+        assert!(is_server_invocation(&os(&["server", "--disable-agent"])));
+        assert!(is_server_invocation(&os(&[
+            "server",
+            "--ha-cluster",
+            "--node-id",
+            "1",
+            "--initial-cluster",
+            "1=127.0.0.1:2380",
+            "--disable-agent",
+            "--kms-key-file",
+            "/etc/rk/kms.key",
+        ])));
+        assert!(is_server_invocation(&os(&["ha-pki", "--out", "/tmp/pki"])));
         assert!(is_server_invocation(&os(&["--single-node"])));
         assert!(!is_server_invocation(&os(&["ctl", "snapshot"])));
         assert!(!is_server_invocation(&[]));
@@ -123,9 +138,47 @@ mod tests {
             os(&["server", "--single-node", "--data-dir", "/d"])
         );
         assert_eq!(
+            server_args(&os(&[
+                "server",
+                "--disable-agent",
+                "--node-id",
+                "1",
+                "--initial-cluster",
+                "1=127.0.0.1:2380",
+                "--kms-key-file",
+                "/k",
+            ])),
+            os(&[
+                "server",
+                "--disable-agent",
+                "--node-id",
+                "1",
+                "--initial-cluster",
+                "1=127.0.0.1:2380",
+                "--kms-key-file",
+                "/k",
+            ])
+        );
+        assert_eq!(
+            server_args(&os(&["ha-pki", "--out", "/tmp/pki", "--voters", "1,2,3"])),
+            os(&["ha-pki", "--out", "/tmp/pki", "--voters", "1,2,3"])
+        );
+        assert_eq!(
             server_args(&os(&["--single-node", "--spawn-runtime"])),
             os(&["server", "--single-node", "--spawn-runtime"])
         );
+        // `rustkube server ... --reseal-encryption-marker` (KMS key rotation)
+        // reaches the server binary unchanged.
+        let reseal = os(&[
+            "server",
+            "--ha-cluster",
+            "--disable-agent",
+            "--kms-config",
+            "/etc/rk/kms.json",
+            "--reseal-encryption-marker",
+        ]);
+        assert!(is_server_invocation(&reseal));
+        assert_eq!(server_args(&reseal), reseal);
     }
 
     #[test]

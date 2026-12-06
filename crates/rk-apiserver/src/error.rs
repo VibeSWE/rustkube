@@ -333,7 +333,14 @@ impl ApiError {
                 requested.get(),
                 compacted.get()
             )),
-            StoreError::Transient(why) => Self::unavailable(*why),
+            StoreError::Transient(why) => {
+                let mut s = Status::service_unavailable(why);
+                s.details = Some(Box::new(StatusDetails {
+                    retry_after_seconds: 1,
+                    ..StatusDetails::default()
+                }));
+                boxed(s)
+            }
             StoreError::UncertainWrite => boxed(Status::failure(
                 504,
                 "Timeout",

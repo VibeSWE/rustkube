@@ -49,7 +49,7 @@ use rk_kubelet_streaming::stats::{
 use rk_metrics_api::{
     BoxFuture, MetricsApi, MetricsConfig, MetricsSource, ResourceSample, ScrapePermit, TextSource,
 };
-use rk_raft_store::RaftStore;
+use rk_store_api::KvStore;
 use rustkube_rt::ids::{ContainerId, PodUid, pod_cgroup, resolve_existing_leaf};
 
 use crate::config::{DEFAULT_RT_CGROUP_PARENT, RuntimeMode, ServerConfig};
@@ -372,7 +372,10 @@ pub type PodLister = Arc<dyn Fn() -> BoxFuture<'static, Option<Vec<Pod>>> + Send
 /// A [`PodLister`] reading the pipeline's storage directly (a `spec.nodeName`
 /// field-selected list; `None` once the server is gone or on a store error).
 #[must_use]
-pub fn pipeline_pod_lister(pipeline: Weak<ApiPipeline<RaftStore>>, node: String) -> PodLister {
+pub fn pipeline_pod_lister<S: KvStore + 'static>(
+    pipeline: Weak<ApiPipeline<S>>,
+    node: String,
+) -> PodLister {
     Arc::new(move || {
         let pipeline = pipeline.clone();
         let params = ListParams {

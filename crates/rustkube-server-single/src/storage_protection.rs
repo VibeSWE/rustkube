@@ -10,13 +10,13 @@
 //! [`crate::rbac_migration::MIGRATIONS`]) — never via an unrevocable external
 //! authorizer bypass.
 
-use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity, RequestContext};
+use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity, RequestContext, RkClient};
 use rk_controller_manager::storage::vac_protection::{
     StorageProtectionHandle as ManagerProtectionHandle, start_storage_protection,
 };
 
 use crate::error::{ServerError, err_server};
-use crate::server::SingleNodeLoopback;
+use crate::server::ControlPlaneLoopback;
 
 /// Username of the in-process storage-object protection controllers.
 pub const STORAGE_PROTECTION_USER: &str = "system:controller:storage-protection-controller";
@@ -29,16 +29,19 @@ pub fn storage_protection_identity() -> Identity {
 }
 
 /// Handle for the running in-process storage-protection controllers.
-pub(crate) type StorageProtectionHandle = ManagerProtectionHandle<SingleNodeLoopback>;
+pub(crate) type StorageProtectionHandle<C = ControlPlaneLoopback> = ManagerProtectionHandle<C>;
 
 /// Starts the in-process `pvc-protection`, `pv-protection` and
 /// `volumeattributesclass-protection` controllers over `loopback`.
 ///
 /// # Errors
 /// [`ServerError`] if informer or controller construction fails.
-pub(crate) fn start_storage_protection_controllers(
-    loopback: &SingleNodeLoopback,
-) -> Result<StorageProtectionHandle, ServerError> {
+pub(crate) fn start_storage_protection_controllers<C>(
+    loopback: &C,
+) -> Result<StorageProtectionHandle<C>, ServerError>
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
     start_storage_protection(
         loopback.clone(),
         RequestContext::new(storage_protection_identity()),

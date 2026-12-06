@@ -34,9 +34,12 @@ use rk_proxy::rk_proxy_nft::{
     NftBackend, NftError, OwnedTeardown, ProxyNftApplier, TableOwnership,
 };
 
+use rk_raft_store::RaftStore;
+use rk_store_api::KvStore;
+
+use crate::audit::AuditingLoopback;
 use crate::config::ServerConfig;
 use crate::error::ServerError;
-use crate::server::SingleNodeLoopback;
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
 
 #[cfg(target_os = "linux")]
@@ -55,12 +58,23 @@ use rk_proxy::{
 use tokio::task::JoinHandle;
 
 /// Running add-ons; [`Addons::none`] when nothing is enabled or started.
-#[derive(Default)]
-pub(crate) struct Addons {
+pub(crate) struct Addons<S: KvStore + 'static = RaftStore>
+where
+    S::Watch: 'static,
+{
     controller_mgr: Option<Box<ManagerHandle>>,
-    storage_protection: Option<Box<StorageProtectionHandle>>,
+    storage_protection: Option<Box<StorageProtectionHandle<AuditingLoopback<S>>>>,
     #[cfg(target_os = "linux")]
     proxy: Option<Box<ProxyRuntime>>,
+}
+
+impl<S: KvStore + 'static> Default for Addons<S>
+where
+    S::Watch: 'static,
+{
+    fn default() -> Self {
+        Self::none()
+    }
 }
 
 /// A started `rk-proxy` with everything needed to stop it and remove its
@@ -75,10 +89,18 @@ struct ProxyRuntime {
     ownership: TableOwnership,
 }
 
-impl Addons {
+impl<S: KvStore + 'static> Addons<S>
+where
+    S::Watch: 'static,
+{
     /// No add-ons running.
     pub(crate) fn none() -> Self {
-        Self::default()
+        Self {
+            controller_mgr: None,
+            storage_protection: None,
+            #[cfg(target_os = "linux")]
+            proxy: None,
+        }
     }
 
     /// Live liveness flags for the running controller-manager tasks (core
@@ -107,7 +129,7 @@ impl Addons {
     /// times out before its initial sync, or `cancel` fires.
     pub(crate) async fn start(
         config: &ServerConfig,
-        loopback: &SingleNodeLoopback,
+        loopback: &AuditingLoopback<S>,
         root_ca_pem: &str,
         cancel: &mut ShutdownSignal,
         deadline: tokio::time::Instant,
@@ -117,6 +139,7 @@ impl Addons {
             addons.controller_mgr = Some(Box::new(crate::server::start_core_controllers(
                 config,
                 loopback,
+                loopback.inner().pipeline(),
                 root_ca_pem,
             )?));
             match start_storage_protection_controllers(loopback) {
@@ -128,8 +151,9 @@ impl Addons {
             }
         }
         #[cfg(target_os = "linux")]
-        // A real node runtime (`rustkube-rt`, or an opt-in CRI runtime).
-        if config.enable_proxy && config.runtime != RuntimeMode::Fake {
+        // A real node runtime (`rustkube-rt`, or an opt-in CRI runtime) when
+        // the local agent is enabled.
+        if !config.disable_agent && config.enable_proxy && config.runtime != RuntimeMode::Fake {
             if let Err(e) = addons.start_proxy(config, loopback, cancel, deadline).await {
                 // Best effort: the startup error is the one worth reporting.
                 let _teardown = Box::pin(addons.stop()).await;
@@ -145,7 +169,7 @@ impl Addons {
     async fn start_proxy(
         &mut self,
         config: &ServerConfig,
-        loopback: &SingleNodeLoopback,
+        loopback: &AuditingLoopback<S>,
         cancel: &mut ShutdownSignal,
         deadline: tokio::time::Instant,
     ) -> Result<(), ServerError> {

@@ -57,6 +57,7 @@ pub mod compaction;
 pub(crate) mod crd;
 pub mod discovery;
 pub mod error;
+pub mod fence;
 pub mod httpcache;
 pub mod kind;
 pub mod legacy_core;
@@ -100,6 +101,7 @@ pub use compaction::{
 };
 pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};
+pub use fence::{FenceLiveness, StorageFence, current_storage_fence, with_storage_fence};
 pub use kind::ApiKind;
 pub use legacy_core::{COMPONENT_STATUS_DEPRECATION, ComponentHealth, ComponentStatusSource};
 pub use loopback::{LoopbackClient, LoopbackWatch};
