@@ -3,8 +3,9 @@
 //! `--cri-endpoint` wiring: `CriPodRuntime` with the production `/proc` probe,
 //! `rustkube-oci` images, host volumes) against a mock CRI v1 runtime on a
 //! real Unix socket. A Pod with a `hostPath` volume (never a kubelet-private
-//! path, so always staged) is scheduled; the server must refuse it before
-//! any `CreateContainer` reaches the runtime.
+//! path, so always staged) is scheduled; unless the runtime's own view
+//! proves the staged mount, the server must refuse it before any
+//! `CreateContainer` reaches the runtime.
 //!
 //! The runtime's identity is real: its listening socket is `listen()`ed by
 //! a helper child process (this test binary, [`cri_peer_helper`]), so the
@@ -15,8 +16,13 @@
 //! it to the kubelet's staged inode and let `CreateContainer` proceed; the
 //! `openat2(RESOLVE_IN_ROOT)` lookup resolves it inside the peer's root and
 //! the staged-entry verdict refuses the mount. Without those capabilities
-//! the bind staging itself is refused (still before `CreateContainer`);
-//! `RK_CRI_GATE_REQUIRE_PRIVILEGED=1` makes that a failure (gate runs).
+//! the outcome differs and is asserted as such ([`CapMode`], Astra R7 P1):
+//! with `CAP_SYS_ADMIN` alone the volume is staged but the un-chrooted peer
+//! legitimately resolves it in the server's root, so `CreateContainer` is
+//! issued and the Pod runs (then is torn down without a leaked mount);
+//! without `CAP_SYS_ADMIN` the bind staging itself is refused (still before
+//! `CreateContainer`). `RK_CRI_GATE_REQUIRE_PRIVILEGED=1` makes both a
+//! failure (the chroot-refusal gate must run).
 
 // The mock `tonic` server's futures are test-only.
 #![allow(clippy::large_futures)]
@@ -40,12 +46,13 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use rk_api_core::{
-    Container as PodContainer, HostPathVolumeSource, Pod, PodSpec, Volume, VolumeMount,
-    VolumeSource,
+    Container as PodContainer, ContainerState as PodContainerState, HostPathVolumeSource, Pod,
+    PodSpec, Volume, VolumeMount, VolumeSource,
 };
 use rk_api_meta::ObjectMeta;
 use rk_client_api::{
-    CreateOptions, GetOptions, Identity, NamespaceScope, RequestContext, RkClient as _,
+    CreateOptions, DeleteOptions, GetOptions, Identity, NamespaceScope, RequestContext,
+    RkClient as _,
 };
 use rk_client_remote::RemoteClient;
 use rk_kubelet::api::{PodObj, Typed};
@@ -53,7 +60,7 @@ use rustkube_cri_client::proto::{
     Container, ContainerFilter, ContainerState, ContainerStatus, ContainerStatusRequest,
     ContainerStatusResponse, CreateContainerRequest, CreateContainerResponse, Image,
     ImageStatusRequest, ImageStatusResponse, ListContainersRequest, ListContainersResponse,
-    ListImagesRequest, ListImagesResponse, ListPodSandboxRequest, ListPodSandboxResponse,
+    ListImagesRequest, ListImagesResponse, ListPodSandboxRequest, ListPodSandboxResponse, Mount,
     PodSandbox, PodSandboxNetworkStatus, PodSandboxState, PodSandboxStatus,
     PodSandboxStatusRequest, PodSandboxStatusResponse, PullImageRequest, PullImageResponse,
     RemoveContainerRequest, RemoveContainerResponse, RemovePodSandboxRequest,
@@ -212,6 +219,8 @@ struct MockState {
     sandboxes: BTreeMap<String, PodSandbox>,
     containers: BTreeMap<String, (Container, ContainerStatus)>,
     images: Vec<Image>,
+    /// Every mount any `CreateContainer` request handed over.
+    created_mounts: Vec<Mount>,
     calls: Vec<String>,
 }
 
@@ -248,6 +257,10 @@ impl Mock {
 
     fn calls(&self) -> Vec<String> {
         self.st().calls.clone()
+    }
+
+    fn created_mounts(&self) -> Vec<Mount> {
+        self.st().created_mounts.clone()
     }
 
     fn next_id(st: &mut MockState, prefix: &str) -> String {
@@ -366,7 +379,8 @@ impl Mock {
         Ok(ListPodSandboxResponse { items })
     }
 
-    /// Records the request; the gate under test must never get here.
+    /// Records the request: the gate under test must refuse before it
+    /// unless the runtime's own view proves the staged mount.
     fn create_container(
         &self,
         r: CreateContainerRequest,
@@ -376,6 +390,7 @@ impl Mock {
             .ok_or_else(|| Status::invalid_argument("config is required"))?;
         let mut st = self.st();
         let id = Self::next_id(&mut st, "ctr");
+        st.created_mounts.extend(cfg.mounts.iter().cloned());
         let c = Container {
             id: id.clone(),
             pod_sandbox_id: r.pod_sandbox_id,
@@ -759,8 +774,8 @@ fn hostpath_pod(image: &str, host_dir: &Path) -> PodObj {
     })
 }
 
-/// `(reason, message)` of the Pod's first waiting container.
-async fn waiting_state(remote: &RemoteClient, ctx: &RequestContext) -> Option<(String, String)> {
+/// The Pod's first container state (`None`: no status yet).
+async fn first_state(remote: &RemoteClient, ctx: &RequestContext) -> Option<PodContainerState> {
     let pod = remote
         .get_typed::<PodObj>(
             ctx,
@@ -770,22 +785,102 @@ async fn waiting_state(remote: &RemoteClient, ctx: &RequestContext) -> Option<(S
         )
         .await
         .ok()?;
-    let w = pod
-        .0
-        .status
-        .container_statuses
-        .first()?
-        .state
-        .waiting
-        .as_ref()?;
-    Some((w.reason.clone(), w.message.clone()))
+    Some(pod.0.status.container_statuses.first()?.state.clone())
+}
+
+/// `true` when `RK_CRI_GATE_REQUIRE_PRIVILEGED=1` (the gate must run).
+fn require_privileged() -> bool {
+    std::env::var("RK_CRI_GATE_REQUIRE_PRIVILEGED").as_deref() == Ok("1")
+}
+
+/// The real host-capability outcomes of the gate's peer / staging setup
+/// (Astra R7 P1, rule 5): each has its own correct server verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapMode {
+    /// `CAP_SYS_ADMIN` + `CAP_SYS_CHROOT`: the volume is staged and the peer
+    /// is chrooted into the escape-symlink root, so the staged-entry
+    /// verdict refuses it before `CreateContainer`.
+    Chroot,
+    /// `CAP_SYS_ADMIN` without `CAP_SYS_CHROOT`: the volume is staged, but
+    /// the peer stays in the server's root and legitimately resolves the
+    /// staged inode, so `CreateContainer` is correctly issued.
+    StageOnly,
+    /// No `CAP_SYS_ADMIN`: the bind staging itself is refused before
+    /// `CreateContainer`.
+    NoStage,
+}
+
+impl CapMode {
+    const fn of(sys_admin: bool, sys_chroot: bool) -> Self {
+        match (sys_admin, sys_chroot) {
+            (true, true) => Self::Chroot,
+            (true, false) => Self::StageOnly,
+            (false, _) => Self::NoStage,
+        }
+    }
+
+    fn detect() -> Self {
+        Self::of(has_cap(CAP_SYS_ADMIN), has_cap(CAP_SYS_CHROOT))
+    }
+
+    /// Why `RK_CRI_GATE_REQUIRE_PRIVILEGED=1` fails this mode (`None`: the
+    /// chroot-refusal gate runs).
+    const fn privileged_gap(self) -> Option<&'static str> {
+        match self {
+            Self::Chroot => None,
+            Self::StageOnly => Some(
+                "CAP_SYS_CHROOT is required for the chroot-refusal gate (CAP_SYS_ADMIN alone \
+                 stages the volume, but the peer stays in the server's root and resolves it)",
+            ),
+            Self::NoStage => Some(
+                "CAP_SYS_ADMIN (bind staging) and CAP_SYS_CHROOT (peer chroot) are required for \
+                 the chroot-refusal gate",
+            ),
+        }
+    }
+}
+
+#[test]
+fn cap_mode_classifies_the_three_host_outcomes() {
+    assert_eq!(CapMode::of(true, true), CapMode::Chroot);
+    assert_eq!(CapMode::of(true, false), CapMode::StageOnly);
+    assert_eq!(CapMode::of(false, true), CapMode::NoStage);
+    assert_eq!(CapMode::of(false, false), CapMode::NoStage);
+    assert!(CapMode::Chroot.privileged_gap().is_none());
+    assert!(
+        CapMode::StageOnly
+            .privileged_gap()
+            .is_some_and(|w| w.starts_with("CAP_SYS_CHROOT is required"))
+    );
+    assert!(CapMode::NoStage.privileged_gap().is_some());
+}
+
+/// Lines of `/proc/self/mountinfo` naming `staging_root`.
+fn staged_mounts(staging_root: &Path) -> Vec<String> {
+    let staged = staging_root.display().to_string();
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains(&staged))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Astra R6 P1 (rule 4): the shipped server, built `--features cri` and
 /// configured like `--cri-endpoint`, refuses a staged volume the CRI
 /// runtime's own view does not prove **before** `CreateContainer`.
+/// Astra R7 P1 (rule 5): when the runtime's view does prove it (staging
+/// possible, peer not chrooted), the same server creates the container.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cri_staging_gate_refuses_before_create_container_through_the_server() {
+    let mode = CapMode::detect();
+    if let Some(gap) = mode.privileged_gap() {
+        assert!(
+            !require_privileged(),
+            "RK_CRI_GATE_REQUIRE_PRIVILEGED=1 ({mode:?}): {gap}"
+        );
+    }
+
     let dir = tempfile::TempDir::new().unwrap();
     let base = std::fs::canonicalize(dir.path()).unwrap();
     let socket = base.join("cri.sock");
@@ -796,7 +891,7 @@ async fn cri_staging_gate_refuses_before_create_container_through_the_server() {
 
     // The runtime's root: `/<top>` is an absolute symlink to `/<top>`, so a
     // walk restarting at the kubelet's root reaches the staged host inode.
-    let privileged = has_cap(CAP_SYS_ADMIN) && has_cap(CAP_SYS_CHROOT);
+    let privileged = mode == CapMode::Chroot;
     let peer_root = base.join("peer-root");
     private_dir(&peer_root);
     let top = staging_root.components().nth(1).unwrap();
@@ -846,62 +941,109 @@ async fn cri_staging_gate_refuses_before_create_container_through_the_server() {
     .await
     .unwrap();
 
+    let mock = Arc::clone(&runtime.mock);
     let deadline = Instant::now() + Duration::from_secs(60);
-    let (reason, message) = loop {
-        let w = Box::pin(waiting_state(&remote, &ctx)).await;
-        if let Some((reason, message)) = w.as_ref() {
-            if reason == "CreateContainerError" {
-                break (reason.clone(), message.clone());
+    match mode {
+        CapMode::Chroot | CapMode::NoStage => {
+            let message = loop {
+                let s = Box::pin(first_state(&remote, &ctx)).await;
+                if let Some(w) = s.as_ref().and_then(|s| s.waiting.as_ref()) {
+                    if w.reason == "CreateContainerError" {
+                        break w.message.clone();
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode:?}: no CreateContainerError: state={s:?} CRI calls={:?}",
+                    mock.calls()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            // The CRI path ran up to the gate (sandbox, image pinned in
+            // the runtime), and nothing was ever created.
+            assert!(mock.count("RunPodSandbox") >= 1, "{:?}", mock.calls());
+            assert!(mock.count("PullImage") >= 1, "{:?}", mock.calls());
+            assert_eq!(
+                mock.count("CreateContainer"),
+                0,
+                "refused before CreateContainer: {:?}",
+                mock.calls()
+            );
+            if mode == CapMode::Chroot {
+                // The staged-entry verdict of the runtime's own view (pid
+                // named).
+                assert!(message.contains("would not be visible"), "{message}");
+                assert!(
+                    message.contains(&format!(
+                        "CRI runtime (pid {}) is not proven to resolve",
+                        runtime.pid()
+                    )),
+                    "{message}"
+                );
+            } else {
+                // Without CAP_SYS_ADMIN the bind staging itself fails
+                // closed first.
+                assert!(message.contains("cannot stage"), "{message}");
             }
         }
-        assert!(
-            Instant::now() < deadline,
-            "no CreateContainerError: waiting={w:?} CRI calls={:?}",
-            runtime.mock.calls()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert_eq!(reason, "CreateContainerError");
+        CapMode::StageOnly => {
+            // The un-chrooted peer resolves the staged inode in its (the
+            // server's) root: the container is created and started.
+            loop {
+                let s = Box::pin(first_state(&remote, &ctx)).await;
+                if s.as_ref().is_some_and(|s| s.running.is_some()) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode:?}: the staged Pod never ran: state={s:?} CRI calls={:?}",
+                    mock.calls()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(mock.count("RunPodSandbox") >= 1, "{:?}", mock.calls());
+            assert!(mock.count("PullImage") >= 1, "{:?}", mock.calls());
+            assert!(mock.count("CreateContainer") >= 1, "{:?}", mock.calls());
+            assert!(mock.count("StartContainer") >= 1, "{:?}", mock.calls());
+            // The runtime got the staged bind mount, not the host path.
+            let mounts = mock.created_mounts();
+            assert!(
+                mounts.iter().any(|m| m.container_path == "/data"
+                    && Path::new(&m.host_path).starts_with(&staging_root)),
+                "{mounts:?}"
+            );
+            assert!(!staged_mounts(&staging_root).is_empty());
 
-    // The CRI path ran up to the gate (sandbox, image pinned in the
-    // runtime), and nothing was ever created.
-    let mock = Arc::clone(&runtime.mock);
-    assert!(mock.count("RunPodSandbox") >= 1, "{:?}", mock.calls());
-    assert!(mock.count("PullImage") >= 1, "{:?}", mock.calls());
-    assert_eq!(
-        mock.count("CreateContainer"),
-        0,
-        "refused before CreateContainer: {:?}",
-        mock.calls()
-    );
-    if runtime.chrooted {
-        // The staged-entry verdict of the runtime's own view (pid named).
-        assert!(message.contains("would not be visible"), "{message}");
-        assert!(
-            message.contains(&format!(
-                "CRI runtime (pid {}) is not proven to resolve",
-                runtime.pid()
-            )),
-            "{message}"
-        );
-    } else {
-        assert!(
-            std::env::var("RK_CRI_GATE_REQUIRE_PRIVILEGED").as_deref() != Ok("1"),
-            "RK_CRI_GATE_REQUIRE_PRIVILEGED=1: the staged-entry verdict needs CAP_SYS_ADMIN + CAP_SYS_CHROOT: {message}"
-        );
-        // Unprivileged, the bind staging itself fails closed first.
-        assert!(message.contains("cannot stage"), "{message}");
+            // Clean teardown: deleting the Pod removes its sandbox and
+            // detaches every staged mount.
+            Box::pin(remote.delete_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "cri-staged",
+                &DeleteOptions::default(),
+            ))
+            .await
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while mock.count("RemovePodSandbox") == 0 || !staged_mounts(&staging_root).is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode:?}: no clean teardown: staged={:?} CRI calls={:?}",
+                    staged_mounts(&staging_root),
+                    mock.calls()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
     }
 
+    let created = mock.count("CreateContainer");
     Box::pin(handle.shutdown()).await.unwrap();
     runtime.stop().await;
-    assert_eq!(mock.count("CreateContainer"), 0, "{:?}", mock.calls());
+    assert_eq!(mock.count("CreateContainer"), created, "{:?}", mock.calls());
     registry.task.abort();
-    // Every refused attempt detached its staged mount.
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-    let staged = staging_root.display().to_string();
-    assert!(
-        !mountinfo.lines().any(|l| l.contains(&staged)),
-        "a staged mount leaked:\n{mountinfo}"
-    );
+    // Every refused attempt (and every removed container) detached its
+    // staged mount.
+    let leaked = staged_mounts(&staging_root);
+    assert!(leaked.is_empty(), "a staged mount leaked: {leaked:#?}");
 }
