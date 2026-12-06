@@ -1313,6 +1313,7 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         p: &WatchParams,
     ) -> ApiResult<KindWatch<K, S::Watch>> {
+        crate::pipeline::check_cluster_scope::<K>(ns)?;
         let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
             Some(
                 self.store
@@ -1335,6 +1336,7 @@ impl<S: KvStore> ApiPipeline<S> {
         p: &WatchParams,
         linear_rev: Option<Revision>,
     ) -> ApiResult<KindWatch<K, S::Watch>> {
+        crate::pipeline::check_cluster_scope::<K>(ns)?;
         let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
         let prefix = K::DEF.collection_prefix(ns);
         let parsed_rv = parse_rv(p.resource_version.as_str())?;

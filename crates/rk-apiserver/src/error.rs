@@ -127,6 +127,28 @@ impl ApiError {
         ))
     }
 
+    /// `storeerr.InterpretDeleteError` / `InterpretUpdateError` for
+    /// `storage.NewInvalidObjError(key, detail)` (`ErrCodeInvalidObj == 4`,
+    /// upstream `staging/src/k8s.io/apiserver/pkg/storage/errors.go:93-99,123-126`
+    /// and `staging/src/k8s.io/apiserver/pkg/storage/errors/storage.go:80-81,103-104`).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn storage_invalid_obj_conflict(
+        qr: GroupResource<'_>,
+        name: &str,
+        key: &str,
+        detail: &str,
+    ) -> Self {
+        boxed(Status::conflict(
+            qr,
+            name,
+            &format!(
+                "StorageError: invalid object, Code: 4, Key: {key}, ResourceVersion: 0, AdditionalErrorMsg: {detail}"
+            ),
+        ))
+    }
+
     /// `errors.NewConflict(qr, name, err)` with an explicit message.
     #[cold]
     #[inline(never)]

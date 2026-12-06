@@ -23,8 +23,8 @@ use rk_api_policy::Eviction;
 use rk_client_api::Identity;
 use rk_store_api::{KvStore, Revision, WatchCursor};
 use rk_wire::{
-    DecodeOptions, EndpointKind, EventType, IncludeObject, Method, Negotiated, NegotiationContext,
-    NonResourcePath, PropagationPolicy, QueryOptions, RequestInfo, RequestKind,
+    DecodeOptions, EndpointKind, EventType, FieldValidation, IncludeObject, Method, Negotiated,
+    NegotiationContext, NonResourcePath, PropagationPolicy, QueryOptions, RequestInfo, RequestKind,
     ResourceVersionMatch, ScratchBuf, ServedFormats, TableOptions, Target, UrlScratch, Verb,
     WireError, WireFormat,
 };
@@ -37,7 +37,8 @@ use crate::kind::ApiKind;
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
     ApiPipeline, DeleteOutcome, ListParams, MAX_RETRIES, UpdateMode, WriteOpts, clear_type_meta,
-    qr, rv_string, scope_ns, unconditional_update_invalid,
+    qr, rv_string, scope_ns, unconditional_update_invalid, validate_delete_options,
+    validate_list_params,
 };
 use crate::registry::{self, ResourceDef, ResourceId};
 use crate::ssa::{
@@ -543,6 +544,8 @@ pub(crate) fn list_params(q: &QueryOptions<'_>) -> ListParams {
         resource_version_match: q.resource_version_match,
         limit: q.limit.max(0),
         continue_token: q.continue_token.to_owned(),
+        send_initial_events: q.send_initial_events(),
+        watch: q.watch(),
     }
 }
 
@@ -681,9 +684,25 @@ fn validate_delete_options_type_meta(o: &DeleteOptions, raw_body: &[u8]) -> ApiR
 
 fn decode_delete_options_body(
     req: &RestRequest<'_>,
-    q: &QueryOptions<'_>,
+    _q: &QueryOptions<'_>,
 ) -> ApiResult<DeleteOptions> {
-    let (o, _) = decode_body::<DeleteOptions>(req, q)?;
+    if req.body.is_empty() {
+        return Err(ApiError::bad_request("the request body must not be empty"));
+    }
+    let format =
+        rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
+    let mut warnings = Vec::new();
+    // Upstream `endpoints/handlers/delete.go:108,273` negotiates a non-strict
+    // input serializer (`strict=false`) and `SimpleMetaFactory.Interpret`
+    // (`serializer/json/meta.go:48`), both using Go's case-insensitive JSON
+    // field matching.
+    let opts = DecodeOptions {
+        validation: FieldValidation::Ignore,
+        case_insensitive_fields: true,
+        ..DecodeOptions::default()
+    };
+    let o = rk_wire::decode::<DeleteOptions>(req.body, format, &opts, &mut warnings)
+        .map_err(|e| ApiError::wire(&e))?;
     validate_delete_options_type_meta(&o, req.body)?;
     Ok(o)
 }
@@ -731,35 +750,7 @@ pub(crate) fn delete_options(
     } else {
         decode_delete_options_body(req, q)?
     };
-    let mut errs = ErrorList::new();
-    if o.orphan_dependents.is_some() && o.propagation_policy.is_some() {
-        errs.push(FieldError::invalid(
-            &FieldPath::new("propagationPolicy"),
-            o.propagation_policy.as_deref().unwrap_or_default(),
-            "orphanDependents and deletionPropagation cannot be both set",
-        ));
-    }
-    if let Some(p) = o.propagation_policy.as_deref() {
-        if !matches!(p, "Orphan" | "Background" | "Foreground") {
-            errs.push(FieldError::not_supported(
-                &FieldPath::new("propagationPolicy"),
-                p,
-                &["Foreground", "Background", "Orphan", "nil"],
-            ));
-        }
-    }
-    for d in &o.dry_run {
-        if d != "All" {
-            errs.push(FieldError::not_supported(
-                &FieldPath::new("dryRun"),
-                d,
-                &["All"],
-            ));
-        }
-    }
-    if !errs.is_empty() {
-        return Err(ApiError::invalid("meta.k8s.io", "DeleteOptions", "", &errs));
-    }
+    validate_delete_options(&o)?;
     Ok(o)
 }
 
@@ -783,12 +774,13 @@ pub(crate) fn observed_dry_run(
             return false;
         };
         let mut warnings = Vec::new();
-        let Ok(opts) = rk_wire::decode::<DeleteOptions>(
-            body,
-            format,
-            &DecodeOptions::default(),
-            &mut warnings,
-        ) else {
+        let decode_opts = DecodeOptions {
+            validation: FieldValidation::Ignore,
+            case_insensitive_fields: true,
+            ..DecodeOptions::default()
+        };
+        let Ok(opts) = rk_wire::decode::<DeleteOptions>(body, format, &decode_opts, &mut warnings)
+        else {
             return false;
         };
         if validate_delete_options_type_meta(&opts, body).is_err() {
@@ -1694,21 +1686,44 @@ where
         )?;
         // Route-level 405s matching upstream `endpoints/installer.go` +
         // `server/handler.go:176-184` (`serviceErrorHandler`):
+        // - unsupported `(verb, subresource)` pairs (e.g. `DELETE .../status`)
         // - POST on a named main resource (`installer.go:539`)
-        // - PATCH on a collection URL (`installer.go:539,583`: itemPath only)
+        // - PUT / PATCH on a collection URL (`installer.go:538-539,582-583`)
         // - DELETECOLLECTION on a namespaced resource without a namespace, or
         //   on a resource with no `CollectionDeleter` (`namespaces`,
         //   `pkg/registry/core/namespace/storage/storage.go:44-308`)
-        let method_not_allowed = match verb {
-            Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
-            Verb::Patch => info.name.is_empty(),
-            Verb::DeleteCollection => {
-                !def.allows_delete_collection() || (def.namespaced && info.namespace.is_empty())
-            }
-            _ => false,
-        };
+        let verb_sub_ok = matches!(
+            (verb, info.subresource),
+            (
+                Verb::Get | Verb::Patch,
+                "" | "status" | "approval" | "scale"
+            ) | (
+                Verb::List | Verb::Watch | Verb::Delete | Verb::DeleteCollection,
+                ""
+            ) | (Verb::Create, "" | "binding" | "eviction")
+                | (
+                    Verb::Update,
+                    "" | "status" | "finalize" | "approval" | "scale"
+                )
+        ) || (verb == Verb::Create
+            && info.subresource == "token"
+            && def.id == ResourceId::ServiceAccounts);
+        let method_not_allowed = !verb_sub_ok
+            || match verb {
+                Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
+                Verb::Patch | Verb::Update => info.name.is_empty(),
+                Verb::DeleteCollection => {
+                    !def.allows_delete_collection() || (def.namespaced && info.namespace.is_empty())
+                }
+                _ => false,
+            };
         if method_not_allowed {
             return Err(ApiError::method_not_allowed());
+        }
+        // Upstream `endpoints/handlers/patch.go:86`: reject unsupported PATCH
+        // media types (`415`) before decoding query parameters (`PatchOptions`).
+        if verb == Verb::Patch {
+            let _ = patch_kind(req.content_type)?;
         }
         if let Some(e) = query_err {
             return Err(ApiError::wire(&e));
@@ -2052,14 +2067,6 @@ where
     async fn list_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
         Self::validate_table_opts(c, n)?;
-        if c.q().send_initial_events().is_some() {
-            let mut errs = ErrorList::new();
-            errs.push(FieldError::forbidden(
-                &FieldPath::new("sendInitialEvents"),
-                "sendInitialEvents is forbidden for list",
-            ));
-            return Err(list_options_invalid(&errs));
-        }
         let (meta, items) = self.list::<K>(ns, &list_params(c.q())).await?;
         self.items_reply(c, n, meta, items)
     }
@@ -2342,11 +2349,14 @@ where
     ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
         Self::validate_table_opts(c, n)?;
+        // Upstream `endpoints/handlers/delete.go:242-247` validates
+        // `ListOptions` (including `sendInitialEvents`) before decoding
+        // `DeleteOptions` and before listing.
+        let list = list_params(c.q());
+        validate_list_params(&list)?;
         let opts = delete_options(c.req, c.q())?;
         let w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
-        let (meta, mut items) = self
-            .delete_collection::<K>(ns, &list_params(c.q()), &opts, &w)
-            .await?;
+        let (meta, mut items) = self.delete_collection::<K>(ns, &list, &opts, &w).await?;
         items.iter_mut().for_each(clear_type_meta);
         self.items_reply(c, n, meta, items)
     }

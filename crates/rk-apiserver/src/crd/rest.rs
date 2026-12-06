@@ -56,13 +56,13 @@ use crate::patch::{self, PatchKind};
 use crate::pipeline::{
     ApiPipeline, ListParams, MAX_RETRIES, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
     check_delete_collection_options, encode_continue, mark_as_deleting, parse_rv, rel_key,
-    rv_string, validate_list_params,
+    rv_string, validate_delete_options, validate_list_params,
 };
 use crate::rest::{
     Call, RawItem, RawList, RestReply, RestRequest, RestResponse, WatchResponse, check_apply_rv,
-    check_create_uid, decode_body as decode_typed, delete_options, encode_msg,
-    list_options_invalid, list_params, named_watch_info_lenient, named_watch_selector, patch_kind,
-    request_dry_run, validate_watch, with_warnings,
+    check_create_uid, decode_body as decode_typed, delete_options, encode_msg, list_params,
+    named_watch_info_lenient, named_watch_selector, patch_kind, request_dry_run, validate_watch,
+    with_warnings,
 };
 use crate::selector::FieldSelector;
 use crate::ssa::{
@@ -711,11 +711,12 @@ where
             _ => false,
         };
         // Upstream `staging/src/k8s.io/apiextensions-apiserver/pkg/apiserver/customresource_handler.go:226,278`:
-        // for namespaced CRDs, omitting the namespace segment on PATCH leads to 404
-        // (only list/watch — plus our DeleteCollection 405 — pass scope_ok without a namespace).
-        let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection);
+        // for namespaced CRDs, only `list` and `watch` (`possiblyAcrossAllNamespacesVerbs`)
+        // are allowed without a namespace segment; every other verb (including
+        // `deletecollection` and `patch`) delegates to a `404`.
+        let across_all_namespaces = matches!(info.verb, Verb::List | Verb::Watch);
         let scope_ok = if c.crd.namespaced {
-            collection || !info.namespace.is_empty()
+            across_all_namespaces || !info.namespace.is_empty()
         } else {
             info.namespace.is_empty()
         };
@@ -747,13 +748,36 @@ where
                 path: info.path,
             },
         )?;
-        let not_allowed = match verb {
-            Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
-            Verb::DeleteCollection => c.crd.namespaced && info.namespace.is_empty(),
-            _ => false,
-        };
+        let verb_sub_ok = matches!(
+            (verb, info.subresource),
+            (
+                Verb::Get | Verb::Update | Verb::Patch,
+                "" | "status" | "scale"
+            ) | (
+                Verb::List | Verb::Watch | Verb::Create | Verb::Delete | Verb::DeleteCollection,
+                ""
+            )
+        );
+        let not_allowed = !verb_sub_ok
+            || match verb {
+                Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
+                Verb::Update => info.name.is_empty(),
+                _ => false,
+            };
         if not_allowed {
             return Err(ApiError::method_not_allowed());
+        }
+        // Upstream `endpoints/handlers/patch.go:86-96`: reject unsupported patch
+        // media types (`415`, including strategic-merge on CRDs) and missing
+        // object names (`400`) before converting query parameters (`PatchOptions`).
+        if verb == Verb::Patch {
+            let kind = patch_kind(req.content_type)?;
+            if kind == Some(PatchKind::Strategic) {
+                return Err(ApiError::unsupported_patch(NO_STRATEGIC_MERGE));
+            }
+            if info.name.is_empty() {
+                return Err(ApiError::bad_request("name must be provided"));
+            }
         }
         if let Some(e) = query_err {
             return Err(ApiError::wire(&e));
@@ -1409,14 +1433,6 @@ where
 
     async fn cr_list_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
-        if c.q().send_initial_events().is_some() {
-            let mut errs = ErrorList::new();
-            errs.push(FieldError::forbidden(
-                &FieldPath::new("sendInitialEvents"),
-                "sendInitialEvents is forbidden for list",
-            ));
-            return Err(list_options_invalid(&errs));
-        }
         let (meta, items) = self.cr_list(r, c.ns, &list_params(c.q())).await?;
         self.cr_items_reply(c, r, n, &meta, items)
     }
@@ -2196,6 +2212,53 @@ where
     // DELETE
     // -----------------------------------------------------------------------
 
+    /// Removes a corrupt (undecodable) custom resource entry under
+    /// `ignoreStoreReadErrorWithClusterBreakingPotential: true`; returns
+    /// `Ok(None)` on CAS race.
+    async fn cr_unsafe_delete_corrupt(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        key: &str,
+        entry: &KvEntry,
+        dry_run: bool,
+    ) -> ApiResult<Option<Value>> {
+        if !dry_run
+            && self
+                .cr_put(
+                    r,
+                    name,
+                    key,
+                    ExpectRev::Exact(entry.mod_rev),
+                    None,
+                    None,
+                    Fence::Write,
+                )
+                .await?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let mut meta = Map::new();
+        meta.insert("name".to_owned(), Value::from(name));
+        if !ns.is_empty() {
+            meta.insert("namespace".to_owned(), Value::from(ns));
+        }
+        meta.insert(
+            "resourceVersion".to_owned(),
+            Value::from(rv_string(entry.mod_rev)),
+        );
+        let mut synth = Map::new();
+        synth.insert(
+            "apiVersion".to_owned(),
+            Value::from(r.crd.api_version(&r.ver.name)),
+        );
+        synth.insert("kind".to_owned(), Value::from(r.crd.names.kind.clone()));
+        synth.insert("metadata".to_owned(), Value::Object(meta));
+        Ok(Some(Value::Object(synth)))
+    }
+
     /// DELETE of one custom resource: `(object, deleted)` (`false` =
     /// finalizers pending). `identity` is the admitted caller (`None`: the
     /// finalization controller).
@@ -2208,6 +2271,30 @@ where
         dry_run: bool,
         identity: Option<&Identity>,
     ) -> ApiResult<(Value, bool)> {
+        validate_delete_options(opts)?;
+        let unsafe_ignore_read_errors =
+            opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true);
+        // Upstream `endpoints/handlers/delete.go:157`: authorize
+        // `unsafe-delete-ignore-read-errors` up front before reading storage.
+        if unsafe_ignore_read_errors {
+            if let Some(id) = identity {
+                self.ensure_rbac_fresh().await?;
+                check(
+                    &*self.authz,
+                    &AuthzAttributes {
+                        identity: id,
+                        verb: "unsafe-delete-ignore-read-errors",
+                        resource_request: true,
+                        api_group: &r.crd.group,
+                        resource: &r.crd.names.plural,
+                        subresource: "",
+                        namespace: ns,
+                        name,
+                        path: "",
+                    },
+                )?;
+            }
+        }
         let key = r.key(ns, name);
         let w = CrWrite {
             dry_run,
@@ -2215,7 +2302,39 @@ where
             identity,
         };
         for _ in 0..MAX_RETRIES {
-            let (entry, mut obj) = self.cr_fetch(r, ns, name).await?;
+            let entry = self
+                .cr_entry(r, &key, name)
+                .await?
+                .ok_or_else(|| ApiError::not_found(r.gr(), name))?;
+            let rv = rv_string(entry.mod_rev);
+            let mut obj = match with_conversions(|| {
+                decode_storage(&entry.value, &r.crd, &r.ver, &rv)
+            })
+            .await
+            {
+                // Upstream `storage/etcd3/store.go:1233-1235` +
+                // `corrupt_obj_deleter.go:135`: a decodable object returns
+                // 409 Conflict even for a fully authorized caller.
+                Ok(_) if unsafe_ignore_read_errors => {
+                    return Err(ApiError::storage_invalid_obj_conflict(
+                        r.gr(),
+                        name,
+                        &key,
+                        "unsafe deletion is not allowed because the object is decodable from storage",
+                    ));
+                }
+                Ok(obj) => obj,
+                Err(_) if unsafe_ignore_read_errors => {
+                    match self
+                        .cr_unsafe_delete_corrupt(r, ns, name, &key, &entry, dry_run)
+                        .await?
+                    {
+                        Some(synth) => return Ok((synth, true)),
+                        None => continue,
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             let mut meta = stored_meta(&obj)?;
             check_preconditions(r, &meta, opts)?;
             self.cr_admit_delete(r, name, &obj, &meta, w).await?;
@@ -2297,10 +2416,15 @@ where
         r: &CrRef,
     ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
+        // Upstream `endpoints/handlers/delete.go:242-247` validates
+        // `ListOptions` (including `sendInitialEvents`) before decoding
+        // `DeleteOptions` and before listing.
+        let list = list_params(c.q());
+        validate_list_params(&list)?;
         let opts = delete_options(c.req, c.q())?;
         check_delete_collection_options(&opts)?;
         let dry_run = !opts.dry_run.is_empty();
-        let (meta, items) = self.cr_list(r, c.ns, &list_params(c.q())).await?;
+        let (meta, items) = self.cr_list(r, c.ns, &list).await?;
         for it in &items {
             let m = stored_meta(it)?;
             match self

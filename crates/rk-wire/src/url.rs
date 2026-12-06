@@ -1340,16 +1340,21 @@ fn parse_field_validation(v: &str) -> Result<FieldValidation, WireError> {
     }
 }
 
+/// Converts `propagationPolicy` query parameter matching upstream
+/// `apimachinery/pkg/apis/meta/v1/conversion.go:299` and
+/// `apimachinery/pkg/apis/meta/v1/validation/validation.go:165`:
+/// an explicitly supplied empty value (`?propagationPolicy=`) is preserved as
+/// a supplied policy (`""`), not treated as absent, and fails validation with
+/// `422 Invalid`.
 fn parse_propagation(v: &str) -> Result<PropagationPolicy, WireError> {
     match v {
-        "" => Ok(PropagationPolicy::Unset),
         "Orphan" => Ok(PropagationPolicy::Orphan),
         "Background" => Ok(PropagationPolicy::Background),
         "Foreground" => Ok(PropagationPolicy::Foreground),
         _ => Err(unsupported(
             "propagationPolicy",
             v,
-            &["Background", "Foreground", "Orphan"],
+            &["Foreground", "Background", "Orphan", "nil"],
         )),
     }
 }
@@ -1991,5 +1996,47 @@ mod tests {
         assert_eq!(info.verb, Verb::DeleteCollection);
         assert_eq!(info.resource, "namespaces");
         assert!(qerr.is_some());
+    }
+
+    /// Explicit empty `?propagationPolicy=` is a supplied value and fails
+    /// validation with 422 (`conversion.go:299`, `validation.go:165`), while
+    /// omitting it leaves `Unset` and a non-empty DELETE body ignores it.
+    #[test]
+    fn empty_propagation_policy_is_rejected_422() {
+        for target in [
+            "/api/v1/namespaces/ns/configmaps/x?propagationPolicy=",
+            "/api/v1/namespaces/ns/configmaps/x?propagationPolicy",
+            "/api/v1/namespaces/ns/configmaps?propagationPolicy=",
+        ] {
+            let mut s = UrlScratch::new();
+            let e = parse_request_with_body(Method::Delete, target, false, &mut s).unwrap_err();
+            assert_eq!(e.kind(), WireErrorKind::InvalidOptions, "{target}: {e}");
+            assert_eq!(e.http_status(), 422, "{target}: {e}");
+            assert!(
+                e.detail().contains("propagationPolicy") && e.detail().contains("\"\""),
+                "{target}: {e}"
+            );
+        }
+        // Omitted -> Unset.
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps/x",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.query.propagation_policy, PropagationPolicy::Unset);
+
+        // With non-empty body -> query propagationPolicy= is ignored.
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps/x?propagationPolicy=",
+            true,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.query.propagation_policy, PropagationPolicy::Unset);
     }
 }
