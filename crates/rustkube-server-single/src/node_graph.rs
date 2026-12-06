@@ -1,12 +1,12 @@
 //! Store-fed [`NodeGraph`] maintenance for the Node authorizer.
 //!
-//! [`run_node_graph_feeder`] runs ONE `watch_list` over the Pod, PVC and PV
-//! key prefixes and applies every event to the shared [`NodeGraph`] in
+//! [`run_node_graph_feeder`] runs ONE `watch_list` over the Pod, PVC, PV and
+//! VolumeAttachment key prefixes and applies every event to the shared [`NodeGraph`] in
 //! O(edges of the changed object). The graph's applied revision only
 //! advances on completed store revisions (never mid-batch).
 //!
 //! [`NodeGraphFeed::is_current`] compares that applied revision with the
-//! feeder watch's [`WatchProbe`] — the newest Pod / PVC / PV revision the
+//! feeder watch's [`WatchProbe`] — the newest Pod / PVC / PV / VolumeAttachment revision the
 //! store matched to it, recorded before the write is acknowledged — so
 //! [`crate::authz`] knows *exactly* when the graph may be stale (and only
 //! then pays for an authoritative single-snapshot check); unrelated writes
@@ -17,6 +17,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use rk_api_core::{PersistentVolume, PersistentVolumeClaim, Pod};
+use rk_api_storage::VolumeAttachment;
 use rk_authz::NodeGraph;
 use rk_informer::ShutdownSignal;
 use rk_raft_store::{RaftStore, WatchProbe};
@@ -74,6 +75,8 @@ pub const PREFIX_PODS: &[u8] = b"/registry/pods/";
 pub const PREFIX_PVCS: &[u8] = b"/registry/persistentvolumeclaims/";
 /// PV key prefix (`/registry/persistentvolumes/<name>`).
 pub const PREFIX_PVS: &[u8] = b"/registry/persistentvolumes/";
+/// VolumeAttachment key prefix (`/registry/volumeattachments/<name>`).
+pub const PREFIX_VOLUME_ATTACHMENTS: &[u8] = b"/registry/volumeattachments/";
 
 /// Pause between relist attempts after a cursor fault.
 const RELIST_BACKOFF: Duration = Duration::from_millis(100);
@@ -103,7 +106,17 @@ fn apply_upsert(graph: &NodeGraph, entry: &KvEntry) {
             Ok(pv) => graph.upsert_pv(&pv),
             Err(_) => apply_delete(graph, key),
         }
+    } else if key.starts_with(PREFIX_VOLUME_ATTACHMENTS) {
+        match rk_wire::decode_protobuf::<VolumeAttachment>(&entry.value, &opts) {
+            Ok(va) => apply_volume_attachment(graph, &va),
+            Err(_) => apply_delete(graph, key),
+        }
     }
+}
+
+/// Records the attachment -> node edge of `va` (`spec.nodeName`).
+pub(crate) fn apply_volume_attachment(graph: &NodeGraph, va: &VolumeAttachment) {
+    graph.upsert_volume_attachment(&va.metadata.name, &va.spec.node_name);
 }
 
 /// Applies a deletion of `key` (also used for undecodable values: an
@@ -118,6 +131,11 @@ fn apply_delete(graph: &NodeGraph, key: &[u8]) {
         .and_then(|n| core::str::from_utf8(n).ok())
     {
         graph.delete_pv(name);
+    } else if let Some(name) = key
+        .strip_prefix(PREFIX_VOLUME_ATTACHMENTS)
+        .and_then(|n| core::str::from_utf8(n).ok())
+    {
+        graph.delete_volume_attachment(name);
     }
 }
 
@@ -131,7 +149,12 @@ pub async fn run_node_graph_feeder(
     loop {
         graph.clear();
         feed.set_probe(None);
-        if let Ok(mut cursor) = store.watch_list_prefixes(&[PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS]) {
+        if let Ok(mut cursor) = store.watch_list_prefixes(&[
+            PREFIX_PODS,
+            PREFIX_PVCS,
+            PREFIX_PVS,
+            PREFIX_VOLUME_ATTACHMENTS,
+        ]) {
             feed.set_probe(Some(cursor.probe()));
             let mut synced = false;
             loop {

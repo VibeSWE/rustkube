@@ -6,18 +6,18 @@
 //!   `kubernetes.io/pvc-protection` finalizer.
 //! * On `PersistentVolume` `Create`, adds the `kubernetes.io/pv-protection`
 //!   finalizer.
+//! * On `storage.k8s.io` `VolumeAttributesClass` `Create`, adds the
+//!   `kubernetes.io/vac-protection` finalizer.
 //!
 //! The finalizer is therefore present from the object's very first
-//! revision: a claim deleted before the protection controller's first
-//! reconcile can never vanish while a pod still uses it. The PVC / PV
-//! protection controllers keep their own add-finalizer path (objects
-//! created while the plugin was disabled) and remain the only component
-//! that ever removes the finalizers.
+//! revision: an object deleted before its protection controller's first
+//! reconcile can never vanish while still in use. The protection controllers
+//! keep their own add-finalizer path (objects created while the plugin was
+//! disabled) and remain the only component that ever removes the finalizers.
 //!
-//! **Opt-in** (not part of [`crate::AdmissionConfig::all`]): enabling it
-//! without the protection controllers running would hold every PVC / PV
-//! delete forever. Strictly idempotent; `Update`, `Delete` and subresource
-//! requests are untouched.
+//! Enabled by default in [`crate::AdmissionConfig::all`] (matching upstream
+//! `DefaultOffAdmissionPlugins`). Strictly idempotent; `Update`, `Delete` and
+//! subresource requests are untouched.
 
 use crate::object::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
 
@@ -30,16 +30,17 @@ pub const PVC_PROTECTION_FINALIZER: &str = "kubernetes.io/pvc-protection";
 /// Finalizer protecting a `PersistentVolume` bound to a claim.
 pub const PV_PROTECTION_FINALIZER: &str = "kubernetes.io/pv-protection";
 
-/// The finalizer `StorageObjectInUseProtection` adds for `resource`
-/// (core `v1` only), if any.
+/// Finalizer protecting a `VolumeAttributesClass` referenced by a PV or PVC.
+pub const VAC_PROTECTION_FINALIZER: &str = "kubernetes.io/vac-protection";
+
+/// The finalizer `StorageObjectInUseProtection` adds for `(group, resource)`,
+/// if any.
 #[must_use]
 pub fn finalizer_for(group: &str, resource: &str) -> Option<&'static str> {
-    if !group.is_empty() {
-        return None;
-    }
-    match resource {
-        "persistentvolumeclaims" => Some(PVC_PROTECTION_FINALIZER),
-        "persistentvolumes" => Some(PV_PROTECTION_FINALIZER),
+    match (group, resource) {
+        ("", "persistentvolumeclaims") => Some(PVC_PROTECTION_FINALIZER),
+        ("", "persistentvolumes") => Some(PV_PROTECTION_FINALIZER),
+        ("storage.k8s.io", "volumeattributesclasses") => Some(VAC_PROTECTION_FINALIZER),
         _ => None,
     }
 }

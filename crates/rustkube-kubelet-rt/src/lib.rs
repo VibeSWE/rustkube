@@ -353,6 +353,11 @@ pub struct RtRuntimeConfig {
     /// the pathname, so a tree that replaced the root at its path is never
     /// killed or removed.
     pub pod_cgroup_root: Option<PinnedDir>,
+    /// Reserved for future per-handler runtime dispatch. `rustkube-rt`
+    /// currently implements only the default sandbox handler (`""`), so every
+    /// non-empty runtime handler is unconditionally rejected regardless of
+    /// entries in this set.
+    pub supported_runtime_handlers: std::collections::BTreeSet<String>,
 }
 
 impl Default for RtRuntimeConfig {
@@ -365,6 +370,7 @@ impl Default for RtRuntimeConfig {
             event_buffer: 1024,
             pod_cgroup_parent: None,
             pod_cgroup_root: None,
+            supported_runtime_handlers: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -447,9 +453,21 @@ pub fn grace_ms(grace: Duration) -> u32 {
 /// Maps a kubelet sandbox request onto the Phase-1 `SandboxSpec`.
 ///
 /// # Errors
-/// [`ErrorKind::Unsupported`] for `hostNetwork`, [`ErrorKind::Invalid`] for
-/// a UID `rustkube-rt` cannot use as a path component.
+/// [`ErrorKind::Unsupported`] for `hostNetwork` or any non-default
+/// `runtime_handler` (until per-handler runtime dispatch is implemented),
+/// [`ErrorKind::Invalid`] for a UID `rustkube-rt` cannot use as a path
+/// component.
 pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
+    if !cfg.runtime_handler.is_empty() {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "runtimeHandler",
+            &format!(
+                "runtime handler {:?} is not supported by rustkube-rt (only the default handler is implemented)",
+                cfg.runtime_handler
+            ),
+        ));
+    }
     if cfg.host_network {
         return Err(err(
             ErrorKind::Unsupported,
@@ -592,15 +610,26 @@ pub fn container_info(s: &ContainerStatus) -> ContainerInfo {
     }
 }
 
-/// Maps a runtime sandbox status.
+/// Maps a runtime sandbox status (without adapter-persisted handler metadata;
+/// `runtime_handler` is `None` / unknown provenance).
 #[must_use]
 pub fn sandbox_info(s: &SandboxStatus) -> SandboxInfo {
+    sandbox_info_with_handler(s, None)
+}
+
+/// Maps a runtime sandbox status together with its observed handler provenance.
+#[must_use]
+pub fn sandbox_info_with_handler(
+    s: &SandboxStatus,
+    runtime_handler: Option<String>,
+) -> SandboxInfo {
     SandboxInfo {
         pod_uid: s.spec.pod_uid.as_str().to_owned(),
         name: s.spec.name.clone(),
         namespace: s.spec.namespace.clone(),
         ready: s.state == SandboxState::Ready,
         created_ns: s.created_ns,
+        runtime_handler,
     }
 }
 
@@ -868,6 +897,34 @@ impl Inner {
         self.cfg.state_dir.join("containers")
     }
 
+    fn sandbox_meta_dir(&self, uid: &PodUid) -> PathBuf {
+        self.cfg.state_dir.join("sandboxes").join(uid.as_str())
+    }
+
+    fn sandbox_handler_path(&self, uid: &PodUid) -> PathBuf {
+        self.sandbox_meta_dir(uid).join("runtime-handler")
+    }
+
+    /// Persists the runtime handler provenance for a newly created sandbox so
+    /// kubelet restarts can verify handler identity before adopting it.
+    fn write_sandbox_handler(&self, uid: &PodUid, handler: &str) -> Result<()> {
+        let dir = self.sandbox_meta_dir(uid);
+        std::fs::create_dir_all(&dir).map_err(|e| rt_err("create sandbox metadata dir", &e))?;
+        std::fs::write(self.sandbox_handler_path(uid), handler)
+            .map_err(|e| rt_err("write sandbox runtime handler", &e))
+    }
+
+    /// Reads persisted handler provenance for `uid`, returning `None` for
+    /// legacy sandboxes created without a recorded handler marker.
+    fn read_sandbox_handler(&self, uid: &PodUid) -> Option<String> {
+        std::fs::read_to_string(self.sandbox_handler_path(uid)).ok()
+    }
+
+    /// Removes persisted handler metadata for `uid` (best-effort idempotent).
+    fn remove_sandbox_handler(&self, uid: &PodUid) {
+        drop(std::fs::remove_dir_all(self.sandbox_meta_dir(uid)));
+    }
+
     /// Records the owning pod of a container's rootfs directory (written
     /// before anything is mounted, removed last on release).
     fn track_rootfs(&self, id: &ContainerId, pod: &PodUid) -> Result<()> {
@@ -1077,6 +1134,7 @@ impl Inner {
             .collect();
         let r = self.call(REQUEST_TIMEOUT, |c| c.remove_sandbox(uid));
         tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("remove sandbox", &e))?;
+        self.remove_sandbox_handler(uid);
         // Listed containers *and* every rootfs still tracked on disk for the
         // pod: a release that failed on an earlier attempt (when the runtime
         // record was already gone) is retried until it succeeds.
@@ -1274,6 +1332,7 @@ impl Inner {
         if let Err(e) = self.release_pod_rootfs(uid, &[]) {
             first.get_or_insert(e);
         }
+        self.remove_sandbox_handler(uid);
         if let Some(root) = &self.cfg.pod_cgroup_root {
             // Relative to the PINNED root fd only: never the pathname.
             match pod_cgroup_name(uid) {
@@ -1460,10 +1519,20 @@ impl Drop for RtPodRuntime {
 
 impl PodRuntime for RtPodRuntime {
     async fn create_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        // Reject EVERY non-empty runtime handler unconditionally (even if
+        // listed in `supported_runtime_handlers`) until per-handler runtime
+        // dispatch is actually implemented in `rustkube-rt`.
         let spec = sandbox_spec(cfg)?;
+        let handler = cfg.runtime_handler.clone();
         self.blocking(move |i| {
-            let r = i.call(REQUEST_TIMEOUT, |c| c.create_sandbox(spec));
-            tolerate(r, io::ErrorKind::AlreadyExists).map_err(|e| rt_err("create sandbox", &e))
+            let uid = spec.pod_uid.clone();
+            match i.call(REQUEST_TIMEOUT, |c| c.create_sandbox(spec)) {
+                Ok(()) => i.write_sandbox_handler(&uid, &handler),
+                // Do NOT overwrite provenance for an already-existing sandbox
+                // (e.g. a legacy sandbox created without handler metadata).
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(e) => Err(rt_err("create sandbox", &e)),
+            }
         })
         .await
     }
@@ -1506,7 +1575,14 @@ impl PodRuntime for RtPodRuntime {
     async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
         self.blocking(|i| {
             i.call(REQUEST_TIMEOUT, Client::list_sandboxes)
-                .map(|v| v.iter().map(sandbox_info).collect())
+                .map(|v| {
+                    v.iter()
+                        .map(|s| {
+                            let h = i.read_sandbox_handler(&s.spec.pod_uid);
+                            sandbox_info_with_handler(s, h)
+                        })
+                        .collect()
+                })
                 .map_err(|e| rt_err("list sandboxes", &e))
         })
         .await
@@ -2294,5 +2370,71 @@ mod tests {
         let [out, _] = got.streams;
         assert_eq!(out, b"partial");
         assert!(child.wait().is_ok());
+    }
+
+    /// R4 P1-3: `rustkube-kubelet-rt` rejects EVERY non-default runtime
+    /// handler (both in `sandbox_spec` and `RtPodRuntime::create_sandbox`,
+    /// even when listed in `supported_runtime_handlers`) rather than silently
+    /// dropping the handler and starting on the default sandbox.
+    #[tokio::test]
+    async fn non_default_runtime_handler_is_rejected_even_when_configured() {
+        let cfg = SandboxConfig {
+            pod_uid: "pod-handler-reject".to_owned(),
+            name: "app".to_owned(),
+            namespace: "default".to_owned(),
+            runtime_handler: "runsc".to_owned(),
+            ..SandboxConfig::default()
+        };
+        let spec_err = sandbox_spec(&cfg).expect_err("sandbox_spec must reject non-empty handler");
+        assert_eq!(spec_err.kind(), ErrorKind::Unsupported);
+        assert!(spec_err.detail().contains("runsc"), "{}", spec_err.detail());
+
+        let dir = std::env::temp_dir().join(format!("rk-rt-handler-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let mut supported = std::collections::BTreeSet::new();
+        supported.insert("runsc".to_owned());
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            supported_runtime_handlers: supported,
+            ..RtRuntimeConfig::default()
+        });
+        let rt_err = rt
+            .create_sandbox(&cfg)
+            .await
+            .expect_err("create_sandbox must reject non-empty handler even if configured");
+        assert_eq!(rt_err.kind(), ErrorKind::Unsupported);
+        assert!(rt_err.detail().contains("runsc"), "{}", rt_err.detail());
+
+        // Empty (default) handler is accepted by `sandbox_spec`.
+        let default_cfg = SandboxConfig {
+            runtime_handler: String::new(),
+            ..cfg
+        };
+        assert!(sandbox_spec(&default_cfg).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R4 P1-4: handler provenance persists per sandbox under `state_dir`,
+    /// returns `None` for legacy sandboxes without a marker, and is cleaned up
+    /// on removal.
+    #[test]
+    fn sandbox_handler_provenance_round_trips_and_defaults_to_none_for_legacy() {
+        let dir = std::env::temp_dir().join(format!("rk-rt-prov-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        let legacy_uid = PodUid::new("pod-legacy").expect("uid");
+        assert_eq!(rt.inner.read_sandbox_handler(&legacy_uid), None);
+
+        let uid = PodUid::new("pod-tracked").expect("uid");
+        rt.inner.write_sandbox_handler(&uid, "").expect("write");
+        assert_eq!(rt.inner.read_sandbox_handler(&uid), Some(String::new()));
+        rt.inner.remove_sandbox_handler(&uid);
+        assert_eq!(rt.inner.read_sandbox_handler(&uid), None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -38,7 +38,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::api::{PodObj, SecretObj, system_time_ns, time_to_system, to_time};
+use crate::api::{PodObj, RuntimeClassObj, SecretObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::dns::{read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_resolv_conf};
@@ -156,6 +156,49 @@ pub(crate) fn go_duration(d: Duration) -> String {
     }
 }
 
+/// Whether `sandbox`'s OBSERVED runtime-handler provenance satisfies the
+/// Pod's resolved `required_handler` (`""` = default handler).
+///
+/// A Pod on the default handler accepts a default sandbox (`Some("")`) or a
+/// legacy one with unknown provenance (`None`); a Pod requesting a named
+/// `RuntimeClass` handler accepts ONLY a sandbox recorded with exactly that
+/// handler — never `None`. Enforced on the initial (restart-adoption)
+/// observation AND on the observation after the idempotent `create_sandbox`
+/// ([`crate::runtime::PodRuntime::create_sandbox`] also succeeds for a sandbox
+/// that appeared in between), before networking or any container start.
+pub(crate) fn sandbox_matches_required_handler(
+    sandbox: &SandboxInfo,
+    required_handler: &str,
+) -> bool {
+    if required_handler.is_empty() {
+        sandbox.runtime_handler.as_deref().is_none_or(str::is_empty)
+    } else {
+        sandbox.runtime_handler.as_deref() == Some(required_handler)
+    }
+}
+
+/// Returns `true` iff a post-create sandbox observation positively confirms
+/// that a stale/unusable sandbox is present (`!ready` or handler mismatch) and
+/// should therefore be torn down via [`Worker::release_stale_sandbox`].
+///
+/// Returns `false` for:
+/// - `Ok(None)`: no sandbox exists;
+/// - `Ok(Some(s))` when `s.ready && sandbox_matches_required_handler(s, required_handler)`:
+///   a healthy matching sandbox (e.g. raced into existence with its own
+///   network and running containers before a transient post-create
+///   observation error) must be retried through the existing adoption checks;
+/// - `Err(_)`: an inconclusive observation must never destroy a potentially
+///   healthy pod.
+fn post_create_sandbox_confirmed_stale(
+    observed: &Result<Option<SandboxInfo>>,
+    required_handler: &str,
+) -> bool {
+    matches!(
+        observed,
+        Ok(Some(s)) if !s.ready || !sandbox_matches_required_handler(s, required_handler)
+    )
+}
+
 fn field_path(c: &v1::Container, init: bool) -> String {
     if init {
         format!("spec.initContainers{{{}}}", c.name)
@@ -187,6 +230,10 @@ fn find_spec<'a>(pod: &'a v1::Pod, name: &str) -> Option<(&'a v1::Container, boo
 struct PodState {
     start_time: Option<Time>,
     sandbox_ready: bool,
+    /// The Pod's resolved `RuntimeClass` handler (`""` = default), cached
+    /// when the sandbox is created / adopted and re-validated against EVERY
+    /// later Ready observation ([`Worker::reconcile_sandbox`]).
+    required_handler: Option<String>,
     sandbox_attempted: bool,
     sandbox_retry_at: Option<Instant>,
     pod_ips: Vec<String>,
@@ -576,8 +623,39 @@ impl<E: KubeletEnv> Worker<E> {
     /// removed or not-ready sandbox (runtime restart, OOM of the pause-less
     /// holder, admin action) is torn down together with its now-stale CNI
     /// attachment so the regular path recreates both.
+    ///
+    /// A Ready sandbox must ALSO still carry the Pod's required handler
+    /// provenance ([`sandbox_matches_required_handler`]) on every
+    /// observation, not only at creation / adoption: a sandbox replaced
+    /// between syncs (or whose observed handler became wrong or `None` for a
+    /// named `RuntimeClass`) is refused with `FailedCreatePodSandBox` and
+    /// torn down (CNI `DEL` before `remove_sandbox`) before any container
+    /// (re)start; the regular path then recreates it with the right handler.
     async fn reconcile_sandbox(&mut self) -> Result<()> {
-        if self.observe_sandbox().await?.is_some_and(|s| s.ready) {
+        let observed = self.observe_sandbox().await?;
+        if let Some(s) = observed.as_ref().filter(|s| s.ready) {
+            if self.st.required_handler.is_none() {
+                let pod = Arc::clone(&self.pod);
+                let Some(h) = self.resolve_runtime_handler(&pod).await else {
+                    return Err(err(
+                        ErrorKind::Runtime,
+                        "cannot verify the sandbox runtime handler (RuntimeClass unresolved)",
+                    ));
+                };
+                self.st.required_handler = Some(h);
+            }
+            let required = self.st.required_handler.clone().unwrap_or_default();
+            if sandbox_matches_required_handler(s, &required) {
+                return Ok(());
+            }
+            let msg = format!(
+                "Failed to create pod sandbox: running sandbox has runtime handler {:?} but the \
+                 Pod requires {required:?}; refusing to start containers in it",
+                s.runtime_handler
+            );
+            self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                .await;
+            self.invalidate_sandbox().await;
             return Ok(());
         }
         self.record(
@@ -841,6 +919,50 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// Resolves `spec.runtimeClassName` to its `RuntimeClass.handler` (`""`
+    /// when unset). Records `FailedCreatePodSandBox` and returns `None` when
+    /// the class cannot be fetched or has an empty handler.
+    async fn resolve_runtime_handler(&self, pod: &v1::Pod) -> Option<String> {
+        let Some(rc_name) = pod
+            .spec
+            .runtime_class_name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+        else {
+            return Some(String::new());
+        };
+        match self
+            .sh
+            .deps
+            .client
+            .get_typed::<RuntimeClassObj>(
+                &self.sh.ctx,
+                NamespaceScope::Cluster,
+                rc_name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(rc) if !rc.0.handler.is_empty() => Some(rc.0.handler),
+            Ok(_) => {
+                let msg = format!(
+                    "Failed to create pod sandbox: RuntimeClass {rc_name:?} has empty handler"
+                );
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                None
+            }
+            Err(e) => {
+                let msg = format!(
+                    "Failed to create pod sandbox: failed to resolve RuntimeClass {rc_name:?}: {e}"
+                );
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                None
+            }
+        }
+    }
+
     /// Volumes → sandbox → network. `Ok(false)` = not ready yet (retry later).
     ///
     /// An existing sandbox (kubelet restart) is only adopted when the
@@ -859,12 +981,23 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(false);
         }
         let pod = Arc::clone(&self.pod);
-        let rt = Arc::clone(&self.sh.deps.runtime);
         let net = Arc::clone(&self.sh.deps.network);
         let observed = self.observe_sandbox().await?;
-        // Adoption needs a Ready sandbox *and* (unless hostNetwork) its
-        // observed pod IPs; a Ready but IP-less sandbox is stale and is
-        // recreated rather than re-`ADD`ed.
+        // Resolve the Pod's required runtime handler BEFORE adopting any
+        // existing sandbox: a Ready sandbox created with a different handler
+        // (or a legacy sandbox with unknown `None` provenance when the Pod
+        // requests a named `RuntimeClass`) must NOT survive restart.
+        let Some(runtime_handler) = self.resolve_runtime_handler(&pod).await else {
+            self.retry_sandbox();
+            return Ok(false);
+        };
+        self.st.required_handler = Some(runtime_handler.clone());
+        let handler_matches =
+            |s: &SandboxInfo| sandbox_matches_required_handler(s, &runtime_handler);
+        // Adoption needs a Ready sandbox whose observed handler provenance
+        // matches the Pod's resolved handler *and* (unless hostNetwork) its
+        // observed pod IPs; a Ready but IP-less or handler-mismatched sandbox
+        // is stale and is recreated rather than reused.
         //
         // `status` distinguishes a confirmed missing / unready attachment
         // (`Ok(None)`: e.g. no committed result, or an interrupted `DEL` in
@@ -873,8 +1006,8 @@ impl<E: KubeletEnv> Worker<E> {
         // latter never destroys a healthy Ready sandbox and its running
         // containers — the sync fails transiently and observation is retried.
         let adopted: Option<Vec<String>> = match &observed {
-            Some(s) if s.ready && pod.spec.host_network => Some(Vec::new()),
-            Some(s) if s.ready => match net.status(&self.uid).await {
+            Some(s) if s.ready && handler_matches(s) && pod.spec.host_network => Some(Vec::new()),
+            Some(s) if s.ready && handler_matches(s) => match net.status(&self.uid).await {
                 Ok(Some(ips)) if !ips.ips.is_empty() => Some(ips.ips),
                 Ok(_) => None,
                 Err(e) => {
@@ -908,24 +1041,36 @@ impl<E: KubeletEnv> Worker<E> {
                 },
                 host_network: pod.spec.host_network,
                 share_pid: pod.spec.share_process_namespace.unwrap_or(false),
+                runtime_handler,
             };
             self.st.sandbox_attempted = true;
-            let created = match rt.create_sandbox(&cfg).await {
-                Ok(()) => match self.observe_sandbox().await {
-                    Ok(Some(s)) if s.ready => Ok(()),
-                    Ok(_) => Err(err(
-                        ErrorKind::Runtime,
-                        "sandbox is not ready after creation",
-                    )),
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            };
+            // `create_sandbox` is idempotent: it also succeeds when a sandbox
+            // for this UID appeared since the observation above — possibly
+            // one created with ANOTHER handler (or with unknown `None`
+            // provenance). The handler provenance is therefore re-verified
+            // on the post-create observation too, before any CNI `ADD` or
+            // container start; a mismatch is refused (torn down below and
+            // retried), never adopted.
+            let created = self.create_and_verify_sandbox(&cfg).await;
             if let Err(e) = created {
                 let msg = format!("Failed to create pod sandbox: {e}");
                 self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
                     .await;
-                let _cleanup = rt.remove_sandbox(&self.uid).await.is_err();
+                // Reserve ordered teardown (`StopPodSandbox`: stop/remove
+                // containers, CNI `DEL`, then stop/remove sandbox) for a
+                // follow-up observation that positively confirms a stale
+                // sandbox (NotReady or handler mismatch). A healthy Ready
+                // matching sandbox (e.g. raced into existence before a
+                // transient post-create `list_sandboxes` error) or an
+                // inconclusive `Err(_)` observation must NOT be torn down
+                // here — retry through the existing adoption checks instead.
+                // A failed `DEL` keeps a stale sandbox (and its netns) pinned
+                // so the retry repeats the teardown first. Never a bare
+                // `remove_sandbox` here.
+                let follow_up = self.observe_sandbox().await;
+                if post_create_sandbox_confirmed_stale(&follow_up, &cfg.runtime_handler) {
+                    let _released = Box::pin(self.release_stale_sandbox()).await;
+                }
                 self.retry_sandbox();
                 return Ok(false);
             }
@@ -940,6 +1085,31 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.sandbox_retry_at = None;
         self.sh.backoff.reset(&format!("sandbox/{}/pod", self.uid));
         Ok(true)
+    }
+
+    /// Creates a sandbox and re-verifies that the observed Ready sandbox's
+    /// handler provenance matches `cfg.runtime_handler` before any CNI `ADD`
+    /// or container start.
+    async fn create_and_verify_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        rt.create_sandbox(cfg).await?;
+        match self.observe_sandbox().await? {
+            Some(s) if s.ready && sandbox_matches_required_handler(&s, &cfg.runtime_handler) => {
+                Ok(())
+            }
+            Some(s) if s.ready => Err(err(
+                ErrorKind::Runtime,
+                format!(
+                    "sandbox observed after creation has runtime handler {:?} but the \
+                     Pod requires {:?}; refusing to adopt it",
+                    s.runtime_handler, cfg.runtime_handler
+                ),
+            )),
+            _ => Err(err(
+                ErrorKind::Runtime,
+                "sandbox is not ready after creation",
+            )),
+        }
     }
 
     /// CNI `ADD` (or, for an adopted sandbox, reuse of its observed IPs);
@@ -2200,6 +2370,81 @@ mod tests {
             exit: None,
             logs_drained: Some(true),
         }
+    }
+
+    /// R5 served P1-2: the shared provenance predicate used on BOTH sandbox
+    /// observations (restart adoption and after the idempotent create).
+    #[test]
+    fn r5_served_p1_2_sandbox_handler_provenance_predicate() {
+        let sb = |h: Option<&str>| SandboxInfo {
+            pod_uid: "u".to_owned(),
+            name: "p".to_owned(),
+            namespace: "ns".to_owned(),
+            ready: true,
+            created_ns: 0,
+            runtime_handler: h.map(str::to_owned),
+        };
+        assert!(sandbox_matches_required_handler(&sb(Some("")), ""));
+        assert!(sandbox_matches_required_handler(&sb(None), ""));
+        assert!(!sandbox_matches_required_handler(&sb(Some("runsc")), ""));
+        assert!(sandbox_matches_required_handler(
+            &sb(Some("runsc")),
+            "runsc"
+        ));
+        assert!(!sandbox_matches_required_handler(
+            &sb(Some("kata")),
+            "runsc"
+        ));
+        assert!(!sandbox_matches_required_handler(&sb(Some("")), "runsc"));
+        assert!(!sandbox_matches_required_handler(&sb(None), "runsc"));
+    }
+
+    /// R7 served P1: post-create error cleanup tears down ONLY a positively
+    /// confirmed stale sandbox (`NotReady` or wrong/unknown handler) — never
+    /// a healthy matching Ready sandbox, `Ok(None)`, or an inconclusive `Err`.
+    #[test]
+    fn r7_served_p1_post_create_stale_predicate() {
+        let sb = |ready: bool, h: Option<&str>| SandboxInfo {
+            pod_uid: "u".to_owned(),
+            name: "p".to_owned(),
+            namespace: "ns".to_owned(),
+            ready,
+            created_ns: 0,
+            runtime_handler: h.map(str::to_owned),
+        };
+        assert!(!post_create_sandbox_confirmed_stale(&Ok(None), "runsc"));
+        assert!(!post_create_sandbox_confirmed_stale(
+            &Err(err(ErrorKind::Runtime, "transient")),
+            "runsc"
+        ));
+        assert!(!post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, Some("runsc")))),
+            "runsc"
+        ));
+        assert!(!post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, Some("")))),
+            ""
+        ));
+        assert!(!post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, None))),
+            ""
+        ));
+        assert!(post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(false, Some("runsc")))),
+            "runsc"
+        ));
+        assert!(post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, Some("kata")))),
+            "runsc"
+        ));
+        assert!(post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, None))),
+            "runsc"
+        ));
+        assert!(post_create_sandbox_confirmed_stale(
+            &Ok(Some(sb(true, Some("runsc")))),
+            ""
+        ));
     }
 
     #[test]

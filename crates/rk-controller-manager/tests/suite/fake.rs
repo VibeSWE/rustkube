@@ -34,7 +34,7 @@ use rk_api_meta::{
     ListMeta, ObjectMeta, PartialObjectMetadata, Status, StatusCause, StatusDetails, Time, TypeMeta,
 };
 use rk_api_policy::PodDisruptionBudget;
-use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
+use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_client_api::mock::{MockWatchHandle, MockWatchStream};
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
@@ -153,6 +153,7 @@ obj_impl!(StorageClass,);
 obj_impl!(CSINode, spec);
 obj_impl!(CSIDriver, spec);
 obj_impl!(VolumeAttachment, status);
+obj_impl!(VolumeAttributesClass,);
 obj_impl!(StatefulSet, status);
 obj_impl!(DaemonSet, status);
 obj_impl!(ControllerRevision,);
@@ -661,6 +662,12 @@ impl FakeServer {
             "storage.k8s.io",
             "volumeattachments",
             decode_box::<VolumeAttachment>,
+            false,
+        );
+        reg(
+            "storage.k8s.io",
+            "volumeattributesclasses",
+            decode_box::<VolumeAttributesClass>,
             false,
         );
         reg(

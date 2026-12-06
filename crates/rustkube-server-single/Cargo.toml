@@ -34,6 +34,7 @@ rk-api-discovery.workspace = true
 rk-api-meta.workspace = true
 rk-api-rbac.workspace = true
 rk-api-scheduling.workspace = true
+rk-api-storage.workspace = true
 rk-apiserver.workspace = true
 rk-authn.workspace = true
 rk-authz.workspace = true

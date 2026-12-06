@@ -17,7 +17,9 @@
 #![warn(missing_docs)]
 
 pub mod defaults;
+pub mod template;
 pub mod validation;
+pub mod warnings;
 #[rustfmt::skip]
 pub mod generated;
 

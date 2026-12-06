@@ -1387,6 +1387,7 @@ impl AgentKubelet {
                     event_buffer: 1024,
                     pod_cgroup_parent: None,
                     pod_cgroup_root: None,
+                    ..RtRuntimeConfig::default()
                 }));
                 let images = Arc::new(
                     OciImageService::new(cfg.data_dir.join("images"), RegistryConfig::default())

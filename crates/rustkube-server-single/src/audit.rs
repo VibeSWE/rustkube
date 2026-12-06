@@ -667,6 +667,16 @@ impl AuditingLoopback {
         }
     }
 
+    fn format_for(&self, content_type: &str) -> ContentFormat {
+        if content_type.starts_with("application/json") {
+            ContentFormat::Json
+        } else if content_type.starts_with("application/vnd.kubernetes.protobuf") {
+            ContentFormat::Protobuf
+        } else {
+            self.inner.preferred_format()
+        }
+    }
+
     async fn call_pipeline(
         &self,
         ctx: &RequestContext,
@@ -675,7 +685,13 @@ impl AuditingLoopback {
         body: &[u8],
         content_type: &str,
     ) -> RestReply {
-        let accept = self.inner.preferred_format().content_type();
+        let accept = match self.inner.preferred_format() {
+            ContentFormat::Protobuf => {
+                "application/vnd.kubernetes.protobuf, application/json;q=0.9"
+            }
+            ContentFormat::Cbor => "application/cbor, application/json;q=0.9",
+            ContentFormat::Json => "application/json",
+        };
         let pipeline = self.inner.pipeline();
         let impersonated: Identity;
         let identity = match ctx.impersonate.as_ref() {
@@ -941,7 +957,7 @@ impl RkClient for AuditingLoopback {
                 r.code,
                 String::new(),
                 Ok(RawObject {
-                    body: EncodedBody::new(self.inner.preferred_format(), r.body),
+                    body: EncodedBody::new(self.format_for(r.content_type), r.body),
                     resource_version: r.resource_version,
                 }),
             ),
@@ -1041,7 +1057,7 @@ impl RkClient for AuditingLoopback {
         let (status_code, err_reason, res) = match reply {
             RestReply::Response(r) if r.code < 300 && r.is_status => {
                 let code = r.code;
-                let b = EncodedBody::new(self.inner.preferred_format(), r.body);
+                let b = EncodedBody::new(self.format_for(r.content_type), r.body);
                 match b.decode_status() {
                     Ok(s) => (code, String::new(), Ok(DeleteResult::Status(Box::new(s)))),
                     Err(e) => {
@@ -1054,7 +1070,7 @@ impl RkClient for AuditingLoopback {
                 r.code,
                 String::new(),
                 Ok(DeleteResult::Object(RawObject {
-                    body: EncodedBody::new(self.inner.preferred_format(), r.body),
+                    body: EncodedBody::new(self.format_for(r.content_type), r.body),
                     resource_version: r.resource_version,
                 })),
             ),

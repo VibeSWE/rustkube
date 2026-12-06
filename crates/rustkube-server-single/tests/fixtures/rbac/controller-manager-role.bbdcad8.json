@@ -1,0 +1,317 @@
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "ClusterRole",
+  "metadata": {
+    "annotations": {
+      "rbac.authorization.kubernetes.io/autoupdate": "true"
+    },
+    "labels": {
+      "kubernetes.io/bootstrapping": "rbac-defaults"
+    },
+    "name": "system:rk-controller-manager"
+  },
+  "rules": [
+    {
+      "verbs": [
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ],
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "configmaps",
+        "endpoints",
+        "events",
+        "limitranges",
+        "persistentvolumeclaims",
+        "pods",
+        "podtemplates",
+        "replicationcontrollers",
+        "resourcequotas",
+        "secrets",
+        "serviceaccounts",
+        "services"
+      ]
+    },
+    {
+      "verbs": [
+        "delete",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ],
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "namespaces",
+        "nodes",
+        "persistentvolumes"
+      ]
+    },
+    {
+      "verbs": [
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ],
+      "apiGroups": [
+        "apps"
+      ],
+      "resources": [
+        "controllerrevisions",
+        "daemonsets",
+        "deployments",
+        "replicasets",
+        "statefulsets"
+      ]
+    },
+    {
+      "verbs": [
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ],
+      "apiGroups": [
+        "autoscaling"
+      ],
+      "resources": [
+        "horizontalpodautoscalers"
+      ]
+    },
+    {
+      "verbs": [
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ],
+      "apiGroups": [
+        "batch"
+      ],
+      "resources": [
+        "cronjobs",
+        "jobs"
+      ]
+    },
+    {
+      "verbs": [
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ],
+      "apiGroups": [
+        "coordination.k8s.io"
+      ],
+      "resources": [
+        "leases"
+      ]
+    },
+    {
+      "verbs": [
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ],
+      "apiGroups": [
+        "discovery.k8s.io"
+      ],
+      "resources": [
+        "endpointslices"
+      ]
+    },
+    {
+      "verbs": [
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ],
+      "apiGroups": [
+        "events.k8s.io"
+      ],
+      "resources": [
+        "events"
+      ]
+    },
+    {
+      "verbs": [
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ],
+      "apiGroups": [
+        "networking.k8s.io"
+      ],
+      "resources": [
+        "ingresses",
+        "networkpolicies"
+      ]
+    },
+    {
+      "verbs": [
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ],
+      "apiGroups": [
+        "policy"
+      ],
+      "resources": [
+        "poddisruptionbudgets"
+      ]
+    },
+    {
+      "verbs": [
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "watch"
+      ],
+      "apiGroups": [
+        "rbac.authorization.k8s.io"
+      ],
+      "resources": [
+        "rolebindings",
+        "roles"
+      ]
+    },
+    {
+      "verbs": [
+        "get",
+        "list",
+        "watch"
+      ],
+      "apiGroups": [
+        "rbac.authorization.k8s.io"
+      ],
+      "resources": [
+        "clusterrolebindings",
+        "clusterroles"
+      ]
+    },
+    {
+      "verbs": [
+        "create"
+      ],
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "configmaps",
+        "events",
+        "pods"
+      ]
+    },
+    {
+      "verbs": [
+        "create"
+      ],
+      "apiGroups": [
+        "apps"
+      ],
+      "resources": [
+        "replicasets"
+      ]
+    },
+    {
+      "verbs": [
+        "create"
+      ],
+      "apiGroups": [
+        "discovery.k8s.io"
+      ],
+      "resources": [
+        "endpointslices"
+      ]
+    },
+    {
+      "verbs": [
+        "create"
+      ],
+      "apiGroups": [
+        "events.k8s.io"
+      ],
+      "resources": [
+        "events"
+      ]
+    },
+    {
+      "verbs": [
+        "patch",
+        "update"
+      ],
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "namespaces/finalize",
+        "namespaces/status"
+      ]
+    },
+    {
+      "verbs": [
+        "patch",
+        "update"
+      ],
+      "apiGroups": [
+        "apps"
+      ],
+      "resources": [
+        "deployments/status",
+        "replicasets/status"
+      ]
+    },
+    {
+      "verbs": [
+        "patch",
+        "update"
+      ],
+      "apiGroups": [
+        "batch"
+      ],
+      "resources": [
+        "jobs/status"
+      ]
+    }
+  ]
+}

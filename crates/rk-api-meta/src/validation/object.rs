@@ -88,6 +88,26 @@ pub fn validate_immutable_field<T: PartialEq + ?Sized>(
     }
 }
 
+/// `ValidateImmutableField` with upstream's comparison,
+/// `apiequality.Semantic.DeepEqual` ([`crate::semantic::semantic_eq`]): a
+/// value that differs from the stored one only in nil-versus-empty slices
+/// or maps is unchanged.
+pub fn validate_immutable_field_semantic<T>(
+    new: &T,
+    old: &T,
+    path: &FieldPath,
+    value: impl FnOnce() -> BadValue,
+) -> ErrorList
+where
+    T: crate::schema::Value + Clone + PartialEq,
+{
+    if crate::semantic::semantic_eq(new, old) {
+        ErrorList::new()
+    } else {
+        FieldError::immutable(path, value()).into()
+    }
+}
+
 /// `ValidateLabelName` (`IsQualifiedName`).
 #[must_use]
 pub fn validate_label_name(name: &str, path: &FieldPath) -> ErrorList {
@@ -389,8 +409,18 @@ pub fn validate_object_meta_update(
     errs
 }
 
+/// `metav1validation.LabelSelectorValidationOptions`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LabelSelectorValidationOptions {
+    /// `AllowInvalidLabelValueInSelector`: values of `matchExpressions` are
+    /// not checked (a stored selector written before the check existed stays
+    /// updatable).
+    pub allow_invalid_label_value_in_selector: bool,
+}
+
 fn validate_label_selector_requirement(
     r: &LabelSelectorRequirement,
+    opts: LabelSelectorValidationOptions,
     path: &FieldPath,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
@@ -418,9 +448,11 @@ fn validate_label_selector_requirement(
         )),
     }
     errs.append(validate_label_name(&r.key, &path.child("key")));
-    let vp = path.child("values");
-    for (i, v) in r.values.iter().enumerate() {
-        errs.append(invalid_each(&vp.index(i), v, is_valid_label_value(v)));
+    if !opts.allow_invalid_label_value_in_selector {
+        let vp = path.child("values");
+        for (i, v) in r.values.iter().enumerate() {
+            errs.append(invalid_each(&vp.index(i), v, is_valid_label_value(v)));
+        }
     }
     errs
 }
@@ -429,6 +461,17 @@ fn validate_label_selector_requirement(
 /// `AllowInvalidLabelValueInSelector: false` (`None` is valid).
 #[must_use]
 pub fn validate_label_selector(sel: Option<&LabelSelector>, path: &FieldPath) -> ErrorList {
+    validate_label_selector_with_options(sel, LabelSelectorValidationOptions::default(), path)
+}
+
+/// `metav1validation.ValidateLabelSelector(sel, opts, path)` (`None` is
+/// valid).
+#[must_use]
+pub fn validate_label_selector_with_options(
+    sel: Option<&LabelSelector>,
+    opts: LabelSelectorValidationOptions,
+    path: &FieldPath,
+) -> ErrorList {
     let mut errs = ErrorList::new();
     let Some(sel) = sel else {
         return errs;
@@ -439,9 +482,21 @@ pub fn validate_label_selector(sel: Option<&LabelSelector>, path: &FieldPath) ->
     ));
     let ep = path.child("matchExpressions");
     for (i, r) in sel.match_expressions.iter().enumerate() {
-        errs.append(validate_label_selector_requirement(r, &ep.index(i)));
+        errs.append(validate_label_selector_requirement(r, opts, &ep.index(i)));
     }
     errs
+}
+
+/// `metav1validation.LabelSelectorHasInvalidLabelValue`: some
+/// `matchExpressions` value of `sel` is not a valid label value.
+#[must_use]
+pub fn label_selector_has_invalid_label_value(sel: Option<&LabelSelector>) -> bool {
+    sel.is_some_and(|s| {
+        s.match_expressions
+            .iter()
+            .flat_map(|r| r.values.iter())
+            .any(|v| !is_valid_label_value(v).is_empty())
+    })
 }
 
 #[cfg(test)]
