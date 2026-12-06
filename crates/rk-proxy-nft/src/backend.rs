@@ -32,11 +32,71 @@ pub const NFNETLINK_RECV_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum number of generation-ID conflict retries before returning the error.
 pub const DEFAULT_MAX_GENID_RETRIES: usize = 3;
 
-/// Upper bound on non-blocking drain reads after a failed post-batch send or decode error.
-const MAX_ABORT_DRAIN_READS: usize = 512;
+/// Upper bound on non-blocking drain reads after an unclean batch-commit exit.
+///
+/// Far above what a `2 MiB` (`4 MiB` effective) `SO_RCVBUF` can hold (every queued
+/// netlink `skb` costs `>= 256 B` of truesize), so the drain always reaches `EAGAIN`.
+const MAX_ABORT_DRAIN_READS: usize = 1 << 16;
+
+/// Initial receive buffer for batch-commit replies (`64 KiB`).
+///
+/// Without `NETLINK_CAP_ACK`, Linux echoes the WHOLE failed request after the
+/// `nlmsgerr` header, and one encoded `NFT_MSG_NEWSETELEM` may carry up to
+/// [`crate::wire::MAX_SET_ELEM_LIST_BYTES`] (`32 KiB`) of element payload plus
+/// headers. Larger replies are still received whole: see
+/// [`NetlinkNftBackend::recv_whole_datagram`].
+const BATCH_REPLY_RECV_BUF_BYTES: usize = 64 * 1024;
+const _: () = assert!(BATCH_REPLY_RECV_BUF_BYTES >= 2 * crate::wire::MAX_SET_ELEM_LIST_BYTES);
+
+/// Hard cap on one netlink reply datagram grown via `MSG_PEEK | MSG_TRUNC`.
+const MAX_REPLY_DATAGRAM_BYTES: usize = 16 * 1024 * 1024;
+
+/// Context of the trailing `NFT_MSG_GETGEN` commit-fence `send()`.
+const FENCE_SEND_CTX: &str = "NFT_MSG_GETGEN batch fence send";
+
+/// Context of the batch-commit reply `recv()`.
+const BATCH_RECV_CTX: &str = "nft batch recv";
 
 /// Maximum consecutive `EINTR` retries on a single netlink `send()` call.
 const MAX_SEND_EINTR_RETRIES: usize = 16;
+
+/// Test-only, per-thread netlink syscall fault injection: lets regressions
+/// fail a specific `send()` / `recv()` (`EACCES`, `ENOBUFS`, ...) at an exact
+/// point of a real socket exchange without touching any other test thread.
+#[cfg(test)]
+pub(crate) mod io_fault {
+    use std::cell::RefCell;
+
+    /// Netlink syscall site, tagged with its operation context.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub(crate) enum IoSite<'a> {
+        /// A `send()` (context such as `"NFT_MSG_GETGEN batch fence send"`).
+        Send(&'a str),
+        /// A blocking batch-commit reply `recv()` (`"nft batch recv"`).
+        Recv(&'a str),
+    }
+
+    type Hook = Box<dyn FnMut(IoSite<'_>) -> Option<rustix::io::Errno>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Installs `hook` for the current thread; `Some(errno)` fails that
+    /// syscall (without performing it), `None` lets it run.
+    pub(crate) fn install(hook: impl FnMut(IoSite<'_>) -> Option<rustix::io::Errno> + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Removes the current thread's hook.
+    pub(crate) fn clear() {
+        HOOK.with(|h| *h.borrow_mut() = None);
+    }
+
+    pub(super) fn check(site: IoSite<'_>) -> Option<rustix::io::Errno> {
+        HOOK.with(|h| h.borrow_mut().as_mut().and_then(|hook| hook.as_mut()(site)))
+    }
+}
 
 /// Inventory of chains and named sets currently present in an `inet <table>` table,
 /// returned by [`NftBackend::list_table_objects`] to allocate collision-free generations
@@ -178,6 +238,12 @@ pub struct NetlinkNftBackend {
 impl NetlinkNftBackend {
     /// Opens and binds a `NETLINK_NETFILTER` raw socket in the current netns
     /// with a bounded `SO_RCVTIMEO` timeout and tuned `SO_SNDBUF`/`SO_RCVBUF`.
+    ///
+    /// `NETLINK_CAP_ACK` is NOT set: `rustix` has no safe `SOL_NETLINK` setter and
+    /// this crate is `#![forbid(unsafe_code)]`. Error replies therefore echo the
+    /// whole failed request, and every batch-commit reply is received whole via
+    /// `MSG_PEEK | MSG_TRUNC` sizing (`recv_whole_datagram`), so an `NLMSG_ERROR`
+    /// header is never truncated away regardless of the echoed request size.
     pub fn open() -> Result<Self, NftError> {
         let sock = rustix::net::socket_with(
             AddressFamily::NETLINK,
@@ -237,38 +303,108 @@ impl NetlinkNftBackend {
         self.max_datagram_bytes
     }
 
+    /// Sends `msg` as ONE netlink datagram.
+    ///
+    /// With `ambiguous_on_err`, EVERY failure — including permanent-looking OS
+    /// errnos such as `EACCES` / `EPERM` — is [`NftErrorKind::AmbiguousCommit`]:
+    /// it is only set once an earlier datagram may already have committed, and
+    /// a failed later `send()` proves nothing about that earlier batch.
     fn send_exact(
         sock: &OwnedFd,
         msg: &[u8],
         ctx: &str,
         ambiguous_on_err: bool,
     ) -> Result<(), NftError> {
-        let err_kind = if ambiguous_on_err {
-            NftErrorKind::AmbiguousCommit
-        } else {
-            NftErrorKind::Io
+        let classify = |e: rustix::io::Errno| {
+            if ambiguous_on_err {
+                NftError::new(
+                    NftErrorKind::AmbiguousCommit,
+                    ctx,
+                    format!("send failed after a possibly committed batch: {e}"),
+                )
+            } else {
+                NftError::from_os_errno(e, NftErrorKind::Io, ctx)
+            }
         };
         let mut sent = None;
         for _ in 0..MAX_SEND_EINTR_RETRIES {
-            match rustix::net::send(sock, msg, SendFlags::empty()) {
+            match Self::sys_send(sock, msg, ctx) {
                 Ok(n) => {
                     sent = Some(n);
                     break;
                 }
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(e) => return Err(NftError::from_os_errno(e, err_kind, ctx)),
+                Err(e) => return Err(classify(e)),
             }
         }
-        let sent =
-            sent.ok_or_else(|| NftError::from_os_errno(rustix::io::Errno::INTR, err_kind, ctx))?;
+        let sent = sent.ok_or_else(|| classify(rustix::io::Errno::INTR))?;
         if sent != msg.len() {
             return Err(NftError::new(
-                err_kind,
+                if ambiguous_on_err {
+                    NftErrorKind::AmbiguousCommit
+                } else {
+                    NftErrorKind::Io
+                },
                 ctx,
                 format!("short netlink send: sent {sent} of {} bytes", msg.len()),
             ));
         }
         Ok(())
+    }
+
+    /// Raw `send()`; test builds consult [`io_fault`] first.
+    fn sys_send(sock: &OwnedFd, msg: &[u8], ctx: &str) -> rustix::io::Result<usize> {
+        #[cfg(test)]
+        if let Some(e) = io_fault::check(io_fault::IoSite::Send(ctx)) {
+            return Err(e);
+        }
+        let _ = ctx;
+        rustix::net::send(sock, msg, SendFlags::empty())
+    }
+
+    /// Receives exactly ONE whole datagram into `buf`, first growing `buf`
+    /// (`MSG_PEEK | MSG_TRUNC` reports the full datagram length) so a large
+    /// `NLMSG_ERROR` echoing its failed request is never truncated and its
+    /// error header never lost. Returns `Ok(0)` on EOF.
+    fn recv_whole_datagram(
+        sock: &OwnedFd,
+        buf: &mut Vec<u8>,
+        flags: RecvFlags,
+    ) -> rustix::io::Result<usize> {
+        let (_, full) = rustix::net::recv(
+            sock,
+            buf.as_mut_slice(),
+            flags | RecvFlags::PEEK | RecvFlags::TRUNC,
+        )?;
+        if full > buf.len() {
+            if full > MAX_REPLY_DATAGRAM_BYTES {
+                return Err(rustix::io::Errno::MSGSIZE);
+            }
+            buf.resize(full, 0);
+        }
+        // The peeked datagram is still at the head of the queue (this socket is
+        // only read under the backend mutex), so this consumes it whole.
+        let (n, _) = rustix::net::recv(sock, buf.as_mut_slice(), flags | RecvFlags::DONTWAIT)?;
+        Ok(n)
+    }
+
+    /// Blocking batch-commit reply receive bounded by `deadline` (`SO_RCVTIMEO`
+    /// surfaces as `EAGAIN`); test builds consult [`io_fault`] first.
+    fn recv_reply(
+        sock: &OwnedFd,
+        buf: &mut Vec<u8>,
+        deadline: Instant,
+    ) -> rustix::io::Result<usize> {
+        loop {
+            #[cfg(test)]
+            if let Some(e) = io_fault::check(io_fault::IoSite::Recv(BATCH_RECV_CTX)) {
+                return Err(e);
+            }
+            match Self::recv_whole_datagram(sock, buf, RecvFlags::empty()) {
+                Err(rustix::io::Errno::INTR) if Instant::now() < deadline => {}
+                other => return other,
+            }
+        }
     }
 
     fn recv_deadline(sock: &OwnedFd) -> Instant {
@@ -312,16 +448,20 @@ impl NetlinkNftBackend {
                 NftErrorKind::Io,
                 NftErrorKind::Protocol,
                 "unexpected EOF",
-            )?;
+            )
+            .map_err(|err| Self::drain_after_error(sock, err))?;
             let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
             if let Some(genid) = parse_genid_reply_for_pid(slice, seq, local_pid)? {
                 return Ok(genid);
             }
             if Instant::now() >= deadline {
-                return Err(NftError::new(
-                    NftErrorKind::Io,
-                    "NFT_MSG_GETGEN recv",
-                    "timed out awaiting NFT_MSG_NEWGEN reply",
+                return Err(Self::drain_after_error(
+                    sock,
+                    NftError::new(
+                        NftErrorKind::Io,
+                        "NFT_MSG_GETGEN recv",
+                        "timed out awaiting NFT_MSG_NEWGEN reply",
+                    ),
                 ));
             }
         }
@@ -338,7 +478,10 @@ impl NetlinkNftBackend {
         loop {
             let (n, _) =
                 rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty()).map_err(|e| {
-                    NftError::from_os_errno(e, NftErrorKind::Io, "NFT_MSG_GETCHAIN recv")
+                    Self::drain_after_error(
+                        sock,
+                        NftError::from_os_errno(e, NftErrorKind::Io, "NFT_MSG_GETCHAIN recv"),
+                    )
                 })?;
             if n == 0 {
                 return Err(NftError::new(
@@ -376,7 +519,10 @@ impl NetlinkNftBackend {
         loop {
             let (n, _) =
                 rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty()).map_err(|e| {
-                    NftError::from_os_errno(e, NftErrorKind::Io, "NFT_MSG_GETTABLE recv")
+                    Self::drain_after_error(
+                        sock,
+                        NftError::from_os_errno(e, NftErrorKind::Io, "NFT_MSG_GETTABLE recv"),
+                    )
                 })?;
             if n == 0 {
                 return Err(NftError::new(
@@ -404,8 +550,13 @@ impl NetlinkNftBackend {
         let mut sets = Vec::new();
         let mut recv_buf = vec![0u8; 32_768];
         loop {
-            let (n, _) = rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty())
-                .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "NFT_MSG_GETSET recv"))?;
+            let (n, _) =
+                rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty()).map_err(|e| {
+                    Self::drain_after_error(
+                        sock,
+                        NftError::from_os_errno(e, NftErrorKind::Io, "NFT_MSG_GETSET recv"),
+                    )
+                })?;
             if n == 0 {
                 return Err(NftError::new(
                     NftErrorKind::Protocol,
@@ -526,81 +677,157 @@ impl NetlinkNftBackend {
             ambiguous_on_send_err,
         )?;
 
-        // 2. Immediately send a trailing `NFT_MSG_GETGEN` fence datagram.
-        // Linux kernels `< 6.10` never ACK `NFNL_MSG_BATCH_END` on success; because both
-        // `send()` calls execute synchronously in kernel order onto this socket's FIFO
-        // receive queue, all batch `NLMSG_ERROR` messages (if any) are guaranteed to
-        // precede `NFT_MSG_NEWGEN(seq = gen_seq)` on BOTH kernels `< 6.10` and `>= 6.10`.
-        if let Err(err) =
-            Self::send_exact(sock, &getgen_wire, "NFT_MSG_GETGEN batch fence send", true)
-        {
-            let mut drain_buf = vec![0u8; 32_768];
-            Self::drain_nonblocking(sock, &mut drain_buf);
-            return Err(err);
-        }
-
         let filter = BatchReplyFilter {
             begin_seq: finalized.begin_seq,
             end_seq: finalized.end_seq,
             gen_seq,
             expected_pid: local_pid,
         };
-        let deadline = Self::recv_deadline(sock);
-        let mut recv_buf = vec![0u8; 32_768];
-        let mut first_err: Option<NftError> = None;
+        let labels = finalized.msg_labels.as_slice();
+        let mut recv_buf = vec![0u8; BATCH_REPLY_RECV_BUF_BYTES];
 
-        loop {
-            // Post-`send` receive failure: kernel may already have committed the batch!
-            let n = Self::recv_with_deadline(
+        // 2. Immediately send a trailing `NFT_MSG_GETGEN` fence datagram.
+        // Linux kernels `< 6.10` never ACK `NFNL_MSG_BATCH_END` on success; because both
+        // `send()` calls execute synchronously in kernel order onto this socket's FIFO
+        // receive queue, all batch `NLMSG_ERROR` messages (if any) are guaranteed to
+        // precede `NFT_MSG_NEWGEN(seq = gen_seq)` on BOTH kernels `< 6.10` and `>= 6.10`.
+        //
+        // R2 P1-1: the batch `send()` above succeeded, so the kernel may ALREADY have
+        // committed it. A failed fence `send()` (any errno, `EACCES` / `EPERM` included)
+        // says nothing about that batch: it is `AmbiguousCommit` unless a correlated batch
+        // `NLMSG_ERROR` already queued by the synchronous batch `send()` proves the batch
+        // itself failed.
+        if let Err(err) = Self::send_exact(sock, &getgen_wire, FENCE_SEND_CTX, true) {
+            return Err(Self::abandon_commit(
                 sock,
                 &mut recv_buf,
-                deadline,
-                "nft batch recv",
-                NftErrorKind::AmbiguousCommit,
-                NftErrorKind::AmbiguousCommit,
-                "unexpected EOF while awaiting NFT_MSG_NEWGEN batch fence",
-            )?;
-            let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-            let complete = match parse_batch_commit_reply(
-                slice,
                 filter,
-                &finalized.msg_labels,
-                &mut first_err,
-            ) {
-                Ok(done) => done,
-                Err(e) => {
-                    Self::drain_nonblocking(sock, &mut recv_buf);
-                    return Err(NftError::new(
-                        NftErrorKind::AmbiguousCommit,
-                        "nft batch reply decode",
-                        e.to_string(),
-                    ));
-                }
-            };
-            if complete {
-                return match first_err {
-                    Some(err) => Err(err),
-                    None => Ok(wire_len),
-                };
-            }
-            if Instant::now() >= deadline {
-                return Err(NftError::new(
+                labels,
+                None,
+                err,
+            ));
+        }
+
+        Self::await_commit_fence(sock, &mut recv_buf, filter, labels).map(|()| wire_len)
+    }
+
+    /// Reads batch replies until the `NFT_MSG_GETGEN` fence completes.
+    ///
+    /// R2 P1-2: every unclean exit (timeout, `ENOBUFS`, EOF, any other `recv`
+    /// error, or a reply decode failure) goes through [`Self::abandon_commit`],
+    /// which keeps any correlated batch error already observed (e.g. `ERESTART`,
+    /// so the generation-conflict retry still runs) and drains the receive queue
+    /// before the socket is reused.
+    fn await_commit_fence(
+        sock: &OwnedFd,
+        recv_buf: &mut Vec<u8>,
+        filter: BatchReplyFilter,
+        labels: &[(u32, String)],
+    ) -> Result<(), NftError> {
+        let deadline = Self::recv_deadline(sock);
+        let mut first_err: Option<NftError> = None;
+        loop {
+            // Post-`send` receive failure: kernel may already have committed the batch!
+            let fallback = match Self::recv_reply(sock, recv_buf, deadline) {
+                Ok(0) => NftError::new(
                     NftErrorKind::AmbiguousCommit,
-                    "nft batch recv",
-                    "timed out awaiting NFT_MSG_NEWGEN batch fence",
-                ));
-            }
+                    BATCH_RECV_CTX,
+                    "unexpected EOF while awaiting NFT_MSG_NEWGEN batch fence",
+                ),
+                Ok(n) => {
+                    let slice = recv_buf.get(..n).unwrap_or(&[]);
+                    match parse_batch_commit_reply(slice, filter, labels, &mut first_err) {
+                        Ok(true) => return first_err.map_or(Ok(()), Err),
+                        Ok(false) if Instant::now() < deadline => continue,
+                        Ok(false) => NftError::new(
+                            NftErrorKind::AmbiguousCommit,
+                            BATCH_RECV_CTX,
+                            "timed out awaiting NFT_MSG_NEWGEN batch fence",
+                        ),
+                        Err(e) => NftError::new(
+                            NftErrorKind::AmbiguousCommit,
+                            "nft batch reply decode",
+                            e.to_string(),
+                        ),
+                    }
+                }
+                // `ENOBUFS`: the kernel dropped replies (a batch error, or the fence
+                // reply itself) — success can no longer be proven.
+                Err(e) => NftError::new(
+                    NftErrorKind::AmbiguousCommit,
+                    BATCH_RECV_CTX,
+                    format!("receive failed awaiting NFT_MSG_NEWGEN batch fence: {e}"),
+                ),
+            };
+            return Err(Self::abandon_commit(
+                sock, recv_buf, filter, labels, first_err, fallback,
+            ));
         }
     }
 
-    fn drain_nonblocking(sock: &OwnedFd, recv_buf: &mut [u8]) {
+    /// Unclean batch-commit exit: drains the socket receive queue down to
+    /// `EAGAIN`, harvesting correlated batch errors from every drained reply, and
+    /// returns the first correlated batch error observed (before or during the
+    /// drain), else `fallback` (always [`NftErrorKind::AmbiguousCommit`]).
+    ///
+    /// Both batch-commit `send()`s run synchronously in the kernel, so every reply
+    /// they produce is already queued (or was dropped) when this runs. Emptying
+    /// the queue clears Linux `NETLINK_S_CONGESTED` (`netlink_rcv_wake()` runs on
+    /// every `recvmsg()`, the final `EAGAIN` one included), so the next request's
+    /// replies are not dropped on a still-congested socket.
+    fn abandon_commit(
+        sock: &OwnedFd,
+        recv_buf: &mut Vec<u8>,
+        filter: BatchReplyFilter,
+        labels: &[(u32, String)],
+        mut first_err: Option<NftError>,
+        fallback: NftError,
+    ) -> NftError {
+        let drained = Self::drain_nonblocking(sock, recv_buf, |dgram| {
+            // A malformed drained datagram cannot name a batch error; skip it.
+            let _ = parse_batch_commit_reply(dgram, filter, labels, &mut first_err).ok();
+        });
+        let err = first_err.unwrap_or(fallback);
+        if drained {
+            err
+        } else {
+            NftError::new(
+                err.kind(),
+                err.context().to_owned(),
+                format!("{} (receive queue not verified empty)", err.detail()),
+            )
+        }
+    }
+
+    /// Non-blocking drain of every queued datagram, passing each to `on_dgram`.
+    ///
+    /// `ENOBUFS` (a reported overrun) and `EINTR` keep draining. Returns `true`
+    /// once the queue is verified empty (`EAGAIN`) or the peer hung up (EOF).
+    fn drain_nonblocking(
+        sock: &OwnedFd,
+        recv_buf: &mut Vec<u8>,
+        mut on_dgram: impl FnMut(&[u8]),
+    ) -> bool {
         for _ in 0..MAX_ABORT_DRAIN_READS {
-            match rustix::net::recv(sock, &mut *recv_buf, RecvFlags::DONTWAIT) {
-                Ok((n, _)) if n > 0 => {}
-                Err(rustix::io::Errno::INTR) => continue,
-                Ok(_) | Err(_) => break,
+            match Self::recv_whole_datagram(sock, recv_buf, RecvFlags::DONTWAIT) {
+                Ok(0) | Err(rustix::io::Errno::AGAIN) => return true,
+                Ok(n) => on_dgram(recv_buf.get(..n).unwrap_or(&[])),
+                Err(rustix::io::Errno::INTR | rustix::io::Errno::NOBUFS) => {}
+                Err(_) => return false,
             }
         }
+        false
+    }
+
+    /// R2 P1-2: a request whose `recv` failed (timeout, `ENOBUFS`, ...) may leave
+    /// replies queued; drain them so the reused socket starts empty (and no
+    /// longer `NETLINK_S_CONGESTED`) for the next request.
+    #[cold]
+    #[inline(never)]
+    fn drain_after_error(sock: &OwnedFd, err: NftError) -> NftError {
+        let mut buf = vec![0u8; BATCH_REPLY_RECV_BUF_BYTES];
+        let _ = Self::drain_nonblocking(sock, &mut buf, |_| {});
+        err
     }
 
     fn commit_single_with_retry_locked(
@@ -2306,5 +2533,449 @@ mod tests {
                 assert_eq!(err.kind(), NftErrorKind::AmbiguousCommit);
             }
         }
+    }
+
+    // ---- Astra R2: GETGEN fence send / receive hardening -------------------
+
+    fn r2_backend(
+        local_pid: Option<u32>,
+        guard: bool,
+        retries: usize,
+    ) -> (NetlinkNftBackend, OwnedFd) {
+        let (client_fd, server_fd) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socketpair");
+        sockopt::set_socket_timeout(&server_fd, Timeout::Recv, Some(Duration::from_secs(5)))
+            .expect("server recv timeout");
+        let backend = NetlinkNftBackend {
+            sock: Mutex::new(client_fd),
+            local_pid,
+            use_genid_guard: guard,
+            max_genid_retries: retries,
+            max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
+        };
+        (backend, server_fd)
+    }
+
+    /// Asserts, directly on the backend's reused fd, that ZERO frames remain
+    /// queued (`MSG_PEEK | MSG_DONTWAIT` -> `EAGAIN`).
+    fn assert_recv_queue_empty(backend: &NetlinkNftBackend) {
+        let sock = backend.sock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut probe = [0u8; 64];
+        let peek = rustix::net::recv(&*sock, &mut probe, RecvFlags::PEEK | RecvFlags::DONTWAIT)
+            .map(|(_, full)| full);
+        // `EAGAIN`: nothing queued. `Ok(0)`: EOF from a mock peer that already
+        // hung up, which `SOCK_SEQPACKET` reports only once the queue is empty.
+        assert!(
+            matches!(peek, Err(rustix::io::Errno::AGAIN) | Ok(0)),
+            "stale frames remain queued on the reused netlink fd: {peek:?}"
+        );
+    }
+
+    /// Item 1 (R2 P1-1): once the batch `send()` succeeded, a fence `send()`
+    /// failing with `EACCES` / `EPERM` is `AmbiguousCommit` (never a permanent
+    /// `Kernel { EACCES | EPERM }`) unless a correlated batch error already
+    /// queued proves the batch failed; the queue is left empty either way.
+    #[test]
+    fn r2_p1_1_fence_send_eacces_eperm_is_ambiguous_unless_batch_error_observed() {
+        for (fence_errno, batch_err) in [
+            (rustix::io::Errno::ACCESS, false),
+            (rustix::io::Errno::PERM, false),
+            (rustix::io::Errno::ACCESS, true),
+            (rustix::io::Errno::PERM, true),
+        ] {
+            let port_id = 3131u32;
+            let (backend, server_fd) = r2_backend(Some(port_id), false, 0);
+            let (queued_tx, queued_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let server = std::thread::spawn(move || {
+                let mut buf = vec![0u8; 4096];
+                let b = recv_datagram_headers(&server_fd, &mut buf).expect("batch");
+                let inner_seq = b.get(1).expect("inner op").seq;
+                if batch_err {
+                    let err = build_nlmsg_err_with_pid(inner_seq, port_id, -ERRNO_ENOENT);
+                    rustix::net::send(&server_fd, &err, SendFlags::empty()).expect("send err");
+                }
+                queued_tx.send(()).expect("signal queued");
+                // The failed fence `send()` never reaches the kernel.
+                sockopt::set_socket_timeout(
+                    &server_fd,
+                    Timeout::Recv,
+                    Some(Duration::from_millis(100)),
+                )
+                .expect("short timeout");
+                recv_datagram_headers(&server_fd, &mut buf).is_none()
+            });
+            io_fault::install(move |site| match site {
+                io_fault::IoSite::Send(ctx) if ctx == FENCE_SEND_CTX => {
+                    queued_rx.recv().expect("batch replies queued");
+                    Some(fence_errno)
+                }
+                _ => None,
+            });
+            let res = backend.apply_transaction(&simple_table_txn("rk_fence_eacces"));
+            io_fault::clear();
+            let err = res.expect_err("failed fence send must not report success");
+            assert!(server.join().expect("server"), "fence datagram was sent");
+            if batch_err {
+                assert_eq!(
+                    err.kind(),
+                    NftErrorKind::Kernel {
+                        errno: ERRNO_ENOENT
+                    },
+                    "correlated batch error proves the batch failed"
+                );
+            } else {
+                assert_eq!(
+                    err.kind(),
+                    NftErrorKind::AmbiguousCommit,
+                    "fence {fence_errno:?} must stay ambiguous, got {err}"
+                );
+                assert!(!err.is_permanent());
+            }
+            assert_recv_queue_empty(&backend);
+        }
+    }
+
+    /// Forwards to [`NetlinkNftBackend`] without opening a live conntrack socket.
+    struct NoConntrack(NetlinkNftBackend);
+
+    impl NftBackend for NoConntrack {
+        fn apply_transaction(&self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
+            self.0.apply_transaction(txn)
+        }
+        fn get_genid(&self) -> Result<u32, NftError> {
+            self.0.get_genid()
+        }
+        fn list_table_objects(&self, table: &str) -> Result<TableInventory, NftError> {
+            self.0.list_table_objects(table)
+        }
+        fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
+            self.0.probe_table_owner(table)
+        }
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &NftTransaction,
+            genid: u32,
+        ) -> Result<CommitStats, NftError> {
+            self.0.apply_transaction_at_genid(txn, genid)
+        }
+        fn max_datagram_bytes(&self) -> usize {
+            self.0.max_datagram_bytes
+        }
+    }
+
+    /// Item 1 (R2 P1-1), end to end: the applier's exclusive table create hits
+    /// a fence-send `EACCES` on the PRODUCTION netlink backend. The commit is
+    /// ambiguous, so the applier probes ownership (`NFT_MSG_GETTABLE`), finds
+    /// its own marker on the table the batch created, and records `Owned` —
+    /// never `NotOwned` (which would forget a table it created).
+    #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+    fn r2_p1_1_applier_fence_send_eacces_on_exclusive_create_probes_ownership() {
+        use crate::applier::{ProxyNftApplier, TableOwnershipState};
+        use crate::transaction::RUSTKUBE_TABLE;
+        use crate::wire::NFT_MSG_GETTABLE;
+
+        let (mut backend, server_fd) = r2_backend(None, false, 0);
+        backend.max_datagram_bytes = 64 * 1024;
+        let mut applier = ProxyNftApplier::new(NoConntrack(backend))
+            .expect("applier")
+            .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
+        let marker = applier.owner_marker().to_vec();
+
+        let server = std::thread::spawn(move || {
+            let mut created = false;
+            let mut gettable_dumps = 0usize;
+            let mut buf = vec![0u8; 1 << 20];
+            while let Ok((n, _)) = rustix::net::recv(&server_fd, &mut buf, RecvFlags::empty()) {
+                if n == 0 {
+                    break;
+                }
+                let hdrs = decode_batch_headers(buf.get(..n).unwrap_or(&[])).expect("framing");
+                let first = *hdrs.first().expect("first header");
+                let mut reply = Vec::new();
+                if first.msg_type == NFNL_MSG_BATCH_BEGIN {
+                    // Kernel commits the batch (no reply on < 6.10).
+                    created |= hdrs
+                        .iter()
+                        .any(|h| h.msg_type == nft_msg_type(NFT_MSG_NEWTABLE));
+                } else if first.msg_type == nft_msg_type(NFT_MSG_GETGEN) {
+                    reply = build_newgen_with_pid(first.seq, 0, 7);
+                } else {
+                    if first.msg_type == nft_msg_type(NFT_MSG_GETTABLE) {
+                        gettable_dumps += 1;
+                        if created {
+                            let s = push_nlmsghdr(
+                                &mut reply,
+                                nft_msg_type(NFT_MSG_NEWTABLE),
+                                0,
+                                first.seq,
+                            );
+                            push_nfgenmsg(&mut reply, NFPROTO_INET, 0);
+                            push_nla_str(&mut reply, 1, RUSTKUBE_TABLE).expect("name");
+                            push_nla(&mut reply, NFTA_TABLE_USERDATA, &marker).expect("udata");
+                            finalize_nlmsg_at(&mut reply, s).expect("fin");
+                        }
+                    }
+                    // GETTABLE / GETCHAIN / GETSET dumps end with `NLMSG_DONE`.
+                    let s = push_nlmsghdr(&mut reply, NLMSG_DONE, 0, first.seq);
+                    reply.extend_from_slice(&0i32.to_ne_bytes());
+                    finalize_nlmsg_at(&mut reply, s).expect("done");
+                }
+                if !reply.is_empty() {
+                    rustix::net::send(&server_fd, &reply, SendFlags::empty()).expect("reply");
+                }
+            }
+            (created, gettable_dumps)
+        });
+
+        let mut fired = false;
+        io_fault::install(move |site| match site {
+            io_fault::IoSite::Send(ctx) if ctx == FENCE_SEND_CTX && !fired => {
+                fired = true;
+                Some(rustix::io::Errno::ACCESS)
+            }
+            _ => None,
+        });
+        let res = applier.bootstrap();
+        io_fault::clear();
+        let err = res.expect_err("ambiguous exclusive create fails the sync");
+        assert!(
+            err.is_ambiguous_commit(),
+            "expected AmbiguousCommit, got {err}"
+        );
+        assert_eq!(
+            applier.table_ownership(),
+            TableOwnershipState::Owned,
+            "ambiguous exclusive create must be resolved by the ownership probe"
+        );
+        drop(applier);
+        let (created, gettable_dumps) = server.join().expect("server");
+        assert!(created, "exclusive create batch reached the kernel");
+        assert!(
+            gettable_dumps >= 2,
+            "pre-create probe + post-ambiguity ownership probe, got {gettable_dumps}"
+        );
+    }
+
+    /// Item 2a (R2 P1-2): a matching `-ERESTART` followed by a fence timeout
+    /// keeps the batch error: the generation-conflict retry still runs (and,
+    /// without retries left, `ERESTART` itself is returned — never a bare
+    /// `AmbiguousCommit`).
+    #[test]
+    fn r2_p1_2_erestart_then_fence_timeout_preserves_first_err_and_retries() {
+        for retries in [0usize, 1] {
+            let port_id = 8585u32;
+            let (backend, server_fd) = r2_backend(Some(port_id), true, retries);
+            {
+                let sock = backend.sock.lock().unwrap_or_else(PoisonError::into_inner);
+                sockopt::set_socket_timeout(
+                    &*sock,
+                    Timeout::Recv,
+                    Some(Duration::from_millis(150)),
+                )
+                .expect("short client timeout");
+            }
+            let server = std::thread::spawn(move || {
+                let mut buf = vec![0u8; 4096];
+                for attempt in 0..=retries {
+                    let pre = recv_datagram_headers(&server_fd, &mut buf).expect("pre getgen");
+                    let pre_seq = pre.first().expect("pre hdr").seq;
+                    let genid = 100 + u32::try_from(attempt).unwrap_or(0);
+                    let gen_reply = build_newgen_with_pid(pre_seq, port_id, genid);
+                    rustix::net::send(&server_fd, &gen_reply, SendFlags::empty())
+                        .expect("pre newgen");
+                    let b = recv_datagram_headers(&server_fd, &mut buf).expect("batch");
+                    let begin = b.first().expect("begin").seq;
+                    let fence = recv_datagram_headers(&server_fd, &mut buf).expect("fence");
+                    let fence_seq = fence.first().expect("fence hdr").seq;
+                    if attempt == 0 {
+                        // Generation moved: `ERESTART`, then the fence reply never
+                        // arrives (the client times out).
+                        let restart = build_nlmsg_err_with_pid(begin, port_id, -ERRNO_ERESTART);
+                        rustix::net::send(&server_fd, &restart, SendFlags::empty())
+                            .expect("erestart");
+                    } else {
+                        let ok = build_newgen_with_pid(fence_seq, port_id, genid + 1);
+                        rustix::net::send(&server_fd, &ok, SendFlags::empty()).expect("newgen");
+                    }
+                }
+            });
+            let res = backend.apply_transaction(&simple_table_txn("rk_restart_timeout"));
+            server.join().expect("server");
+            if retries == 0 {
+                let err = res.expect_err("no retries left");
+                assert_eq!(
+                    err.kind(),
+                    NftErrorKind::Kernel {
+                        errno: ERRNO_ERESTART
+                    },
+                    "observed ERESTART must survive the fence timeout, got {err}"
+                );
+                assert!(err.is_genid_conflict());
+            } else {
+                let stats = res.expect("ERESTART + timeout retries and commits");
+                assert_eq!(stats.retries, 1);
+            }
+            assert_recv_queue_empty(&backend);
+        }
+    }
+
+    /// Item 2b (R2 P1-2): a batch-reply `recv` failing with `ENOBUFS` (or a
+    /// timeout) while replies are still queued drains the queue before the
+    /// socket is reused — verified directly on the fd — keeps any correlated
+    /// batch error, and the next request on the same socket succeeds.
+    #[test]
+    fn r2_p1_2_enobufs_or_timeout_exit_drains_queue_and_keeps_batch_error() {
+        for (recv_errno, batch_err) in [
+            (rustix::io::Errno::NOBUFS, false),
+            (rustix::io::Errno::NOBUFS, true),
+            (rustix::io::Errno::AGAIN, false),
+            (rustix::io::Errno::AGAIN, true),
+        ] {
+            let port_id = 4545u32;
+            let (backend, server_fd) = r2_backend(Some(port_id), false, 0);
+            let (queued_tx, queued_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let server = std::thread::spawn(move || {
+                let mut buf = vec![0u8; 4096];
+                let b = recv_datagram_headers(&server_fd, &mut buf).expect("batch");
+                let begin = b.first().expect("begin").seq;
+                let inner_seq = b.get(1).expect("inner").seq;
+                let fence = recv_datagram_headers(&server_fd, &mut buf).expect("fence");
+                let fence_seq = fence.first().expect("fence hdr").seq;
+                let mut frames = vec![
+                    // Stale, uncorrelated reply ahead of this batch's replies.
+                    build_nlmsg_err_with_pid(begin.wrapping_sub(50), port_id, -ERRNO_EEXIST),
+                ];
+                if batch_err {
+                    frames.push(build_nlmsg_err_with_pid(inner_seq, port_id, -ERRNO_ENOENT));
+                }
+                frames.push(build_newgen_with_pid(fence_seq, port_id, 60));
+                for f in &frames {
+                    rustix::net::send(&server_fd, f, SendFlags::empty()).expect("queue reply");
+                }
+                queued_tx.send(()).expect("signal queued");
+                // Follow-up `get_genid()` on the SAME socket.
+                let g = recv_datagram_headers(&server_fd, &mut buf).expect("standalone getgen");
+                let g_seq = g.first().expect("g hdr").seq;
+                let reply = build_newgen_with_pid(g_seq, port_id, 61);
+                rustix::net::send(&server_fd, &reply, SendFlags::empty()).expect("newgen");
+            });
+            let mut fired = false;
+            io_fault::install(move |site| match site {
+                io_fault::IoSite::Recv(ctx) if ctx == BATCH_RECV_CTX && !fired => {
+                    fired = true;
+                    queued_rx.recv().expect("replies queued");
+                    Some(recv_errno)
+                }
+                _ => None,
+            });
+            let res = backend.apply_transaction(&simple_table_txn("rk_enobufs"));
+            io_fault::clear();
+            let err = res.expect_err("overrun/timeout cannot prove success");
+            if batch_err {
+                assert_eq!(
+                    err.kind(),
+                    NftErrorKind::Kernel {
+                        errno: ERRNO_ENOENT
+                    },
+                    "{recv_errno:?}: drained correlated batch error must win, got {err}"
+                );
+            } else {
+                assert_eq!(err.kind(), NftErrorKind::AmbiguousCommit, "{recv_errno:?}");
+            }
+            // Zero stale frames remain on the reused fd ...
+            assert_recv_queue_empty(&backend);
+            // ... so the next request on the same socket gets its own reply.
+            assert_eq!(backend.get_genid().expect("get_genid after drain"), 61);
+            server.join().expect("server");
+        }
+    }
+
+    /// Item 3 (wire case A): a zero-errno `NLMSG_ERROR` for `gen_seq` arriving
+    /// before the batch error and `NFT_MSG_NEWGEN` must NOT complete the commit.
+    #[test]
+    fn r2_wire_a_zero_errno_ack_for_gen_seq_does_not_complete_fence() {
+        let port_id = 2626u32;
+        let (backend, server_fd) = r2_backend(Some(port_id), false, 0);
+        let server = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            let b = recv_datagram_headers(&server_fd, &mut buf).expect("batch");
+            let inner_seq = b.get(1).expect("inner").seq;
+            let fence = recv_datagram_headers(&server_fd, &mut buf).expect("fence");
+            let fence_seq = fence.first().expect("fence hdr").seq;
+            for f in [
+                build_nlmsg_err_with_pid(fence_seq, port_id, 0),
+                build_nlmsg_err_with_pid(inner_seq, port_id, -ERRNO_ENOENT),
+                build_newgen_with_pid(fence_seq, port_id, 9),
+            ] {
+                rustix::net::send(&server_fd, &f, SendFlags::empty()).expect("reply");
+            }
+        });
+        let err = backend
+            .apply_transaction(&simple_table_txn("rk_zero_ack"))
+            .expect_err("zero ACK for gen_seq must not confirm the commit");
+        server.join().expect("server");
+        assert_eq!(
+            err.kind(),
+            NftErrorKind::Kernel {
+                errno: ERRNO_ENOENT
+            }
+        );
+        assert_recv_queue_empty(&backend);
+    }
+
+    /// Item 4 (wire case B): without `NETLINK_CAP_ACK` the kernel echoes the
+    /// whole failed request; an `NLMSG_ERROR` larger than the initial 64 KiB
+    /// receive buffer (and far above the old 32 KiB one) is received whole and
+    /// still yields the labelled batch error, not a truncated-frame
+    /// `AmbiguousCommit`.
+    #[test]
+    fn r2_wire_b_oversized_nlmsg_error_echo_is_received_whole() {
+        const ECHO_BYTES: usize = 80 * 1024;
+        let port_id = 6464u32;
+        let (backend, server_fd) = r2_backend(Some(port_id), false, 0);
+        let pid_bytes = port_id.to_ne_bytes();
+        let server = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            let b = recv_datagram_headers(&server_fd, &mut buf).expect("batch");
+            let inner_seq = b.get(1).expect("inner").seq;
+            let fence = recv_datagram_headers(&server_fd, &mut buf).expect("fence");
+            let fence_seq = fence.first().expect("fence hdr").seq;
+            let mut big = Vec::with_capacity(NLMSG_HDRLEN + 4 + ECHO_BYTES);
+            let s = push_nlmsghdr(&mut big, NLMSG_ERROR, 0, inner_seq);
+            big.extend_from_slice(&(-ERRNO_EINVAL).to_ne_bytes());
+            // Echoed (failed) request: header + large element-list payload.
+            big.resize(NLMSG_HDRLEN + 4 + ECHO_BYTES, 0xab);
+            finalize_nlmsg_at(&mut big, s).expect("finalize big error");
+            // `nlmsg_pid` = this socket's port ID (correlated, not filtered out).
+            big.get_mut(s + 12..s + 16)
+                .expect("nlmsg_pid")
+                .copy_from_slice(&pid_bytes);
+            rustix::net::send(&server_fd, &big, SendFlags::empty()).expect("send big error");
+            let ng = build_newgen_with_pid(fence_seq, port_id, 5);
+            rustix::net::send(&server_fd, &ng, SendFlags::empty()).expect("send newgen");
+        });
+        let err = backend
+            .apply_transaction(&simple_table_txn("rk_big_echo"))
+            .expect_err("batch error must surface");
+        server.join().expect("server");
+        assert_eq!(
+            err.kind(),
+            NftErrorKind::Kernel {
+                errno: ERRNO_EINVAL
+            },
+            "large NLMSG_ERROR must not be truncated into AmbiguousCommit: {err}"
+        );
+        assert!(
+            err.context().contains("NEWTABLE rk_big_echo"),
+            "{}",
+            err.context()
+        );
+        assert_recv_queue_empty(&backend);
     }
 }

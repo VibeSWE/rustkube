@@ -12,14 +12,14 @@ use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice
 use rk_api_meta::{IntOrString, ObjectMeta};
 use rk_proxy_model::{LABEL_SERVICE_NAME, Protocol, ProxyConfig, ProxyState, diff};
 use rk_proxy_nft::{
-    ApplyKind, BatchAckOutcome, BatchReplyFilter, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_ENOENT,
-    FakeNftBackend, NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING,
-    NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET, NFT_MSG_GETGEN, NFT_MSG_NEWGEN,
-    NFT_MSG_NEWTABLE, NLM_F_ACK, NLM_F_REQUEST, NLMSG_ERROR, NLMSG_HDRLEN, NftBatch, NftError,
-    NftErrorKind, NftOp, PRIO_DSTNAT, PRIO_FILTER, PRIO_MANGLE_FORWARD, PRIO_SRCNAT,
-    ProxyNftApplier, RUSTKUBE_MASQ_MARK, RUSTKUBE_MASQ_MASK, RUSTKUBE_TABLE, SET_HAIRPIN_V4,
-    SET_NODEPORT_VMAP_V4, SET_SVC_DNAT_SINGLE_V4, SET_SVC_REJECT_V4, SET_SVC_VMAP_V4,
-    TAILSCALE_BYPASS_MARK, TAILSCALE_RESERVED_MASK, TAILSCALE_SUBNET_MARK, align4,
+    ApplyKind, BatchAckOutcome, BatchReplyFilter, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_EINVAL,
+    ERRNO_ENOENT, FakeNftBackend, NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING,
+    NF_INET_PRE_ROUTING, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET, NFT_MSG_GETGEN,
+    NFT_MSG_NEWGEN, NFT_MSG_NEWTABLE, NLM_F_ACK, NLM_F_REQUEST, NLMSG_ERROR, NLMSG_HDRLEN,
+    NftBatch, NftError, NftErrorKind, NftOp, PRIO_DSTNAT, PRIO_FILTER, PRIO_MANGLE_FORWARD,
+    PRIO_SRCNAT, ProxyNftApplier, RUSTKUBE_MASQ_MARK, RUSTKUBE_MASQ_MASK, RUSTKUBE_TABLE,
+    SET_HAIRPIN_V4, SET_NODEPORT_VMAP_V4, SET_SVC_DNAT_SINGLE_V4, SET_SVC_REJECT_V4,
+    SET_SVC_VMAP_V4, TAILSCALE_BYPASS_MARK, TAILSCALE_RESERVED_MASK, TAILSCALE_SUBNET_MARK, align4,
     decode_batch_headers, encode_endpoint_v4, encode_getgen_request, encode_hairpin_v4,
     encode_ifname16, encode_svc_key_v4, nft_bitwise_and_params, nft_bitwise_or_params,
     nft_msg_type, nla_iter, parse_batch_ack, parse_batch_commit_reply, parse_genid_reply,
@@ -317,6 +317,61 @@ fn e1_parse_batch_commit_reply_handles_lt_6_10_ge_6_10_errors_wrapping_and_pid()
     bad_newgen.extend_from_slice(&5555u32.to_ne_bytes());
     bad_newgen.extend_from_slice(&[0u8; 4]); // nfgenmsg only, missing NFTA_GEN_ID
     assert!(parse_batch_commit_reply(&bad_newgen, filter, &labels, &mut None).is_err());
+}
+
+/// Astra R2 wire case A: the fence `NFT_MSG_GETGEN` carries no `NLM_F_ACK`, so a
+/// zero-errno `NLMSG_ERROR` for `gen_seq` is absorbed — it never completes the
+/// commit ahead of a batch error or the real `NFT_MSG_NEWGEN`.
+#[test]
+fn r2_parse_batch_commit_reply_zero_errno_ack_for_gen_seq_never_completes_fence() {
+    let filter = BatchReplyFilter {
+        begin_seq: 200,
+        end_seq: 202,
+        gen_seq: 203,
+        expected_pid: Some(77),
+    };
+    let labels = vec![(201, "NEWTABLE rustkube_proxy".to_owned())];
+    let zero_ack_gen = build_nlmsg_error_pid(203, 77, 0);
+    let inner_enoent = build_nlmsg_error_pid(201, 77, -ERRNO_ENOENT);
+    let newgen = build_newgen_reply(203, 77, 9);
+
+    // 1. Split: zero ACK(gen_seq) -> pending; batch error -> pending; NEWGEN -> done.
+    let mut err = None;
+    assert!(
+        !parse_batch_commit_reply(&zero_ack_gen, filter, &labels, &mut err).expect("zero ack"),
+        "zero-errno NLMSG_ERROR for gen_seq must not complete the fence"
+    );
+    assert!(err.is_none());
+    assert!(
+        !parse_batch_commit_reply(&inner_enoent, filter, &labels, &mut err).expect("inner err"),
+        "batch error alone keeps waiting for NEWGEN"
+    );
+    assert!(parse_batch_commit_reply(&newgen, filter, &labels, &mut err).expect("newgen"));
+    assert_eq!(
+        err.expect("batch error preserved").kind(),
+        NftErrorKind::Kernel {
+            errno: ERRNO_ENOENT
+        }
+    );
+
+    // 2. Coalesced in ONE datagram: zero ACK(gen_seq) + batch error + NEWGEN.
+    let mut coalesced = zero_ack_gen;
+    coalesced.extend_from_slice(&inner_enoent);
+    coalesced.extend_from_slice(&newgen);
+    let mut err = None;
+    assert!(parse_batch_commit_reply(&coalesced, filter, &labels, &mut err).expect("coalesced"));
+    assert_eq!(
+        err.expect("coalesced batch error").kind(),
+        NftErrorKind::Kernel {
+            errno: ERRNO_ENOENT
+        }
+    );
+
+    // 3. A NON-ZERO `NLMSG_ERROR` for gen_seq still terminates the fence (ambiguous).
+    let mut err = None;
+    let failing_gen = build_nlmsg_error_pid(203, 77, -ERRNO_EINVAL);
+    assert!(parse_batch_commit_reply(&failing_gen, filter, &labels, &mut err).expect("fence err"));
+    assert!(err.expect("fence error").is_ambiguous_commit());
 }
 
 #[test]

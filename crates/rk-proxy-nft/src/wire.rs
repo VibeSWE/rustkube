@@ -2116,7 +2116,8 @@ fn build_getgen_fence_error(msg_seq: u32, errno: i32) -> NftError {
 ///   ACKs or inner ACKs) without terminating early so the trailing `NFT_MSG_NEWGEN`
 ///   is always drained and never desynchronizes the socket.
 /// * Returns `Ok(true)` once the fence reply for `filter.gen_seq` (`NFT_MSG_NEWGEN`
-///   or `NLMSG_ERROR`) has been observed, and `Ok(false)` while still awaiting it.
+///   or a NON-ZERO `NLMSG_ERROR`) has been observed, and `Ok(false)` while still
+///   awaiting it; a zero-errno `NLMSG_ERROR` for `filter.gen_seq` never completes it.
 pub fn parse_batch_commit_reply(
     buf: &[u8],
     filter: BatchReplyFilter,
@@ -2157,10 +2158,16 @@ pub fn parse_batch_commit_reply(
                     let _genid = parse_newgen_genid(payload, CTX)?;
                     saw_fence = true;
                 } else if msg_type == NLMSG_ERROR {
+                    // R2: the fence `NFT_MSG_GETGEN` carries no `NLM_F_ACK`, so ONLY
+                    // `NFT_MSG_NEWGEN` or a FAILING `NLMSG_ERROR` answers it. A zero-errno
+                    // `NLMSG_ERROR` for `gen_seq` is absorbed and never completes the
+                    // commit ahead of a batch error or the real `NFT_MSG_NEWGEN`.
                     let errno = parse_nlmsg_error_code(payload, CTX)?;
-                    saw_fence = true;
-                    if errno != 0 && first_err.is_none() {
-                        *first_err = Some(build_getgen_fence_error(msg_seq, errno));
+                    if errno != 0 {
+                        saw_fence = true;
+                        if first_err.is_none() {
+                            *first_err = Some(build_getgen_fence_error(msg_seq, errno));
+                        }
                     }
                 }
             } else if msg_type == NLMSG_ERROR {
