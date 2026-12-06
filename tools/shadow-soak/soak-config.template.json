@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy outside the repo, replace every REPLACE_ME (preflight refuses leftovers), chmod 0600. Keys are shadow_soak.py flag names; flags override. Switches must be JSON true/false (never strings). Source credentials must be a get/list/watch-only ServiceAccount in every namespace.",
+  "_comment": "Copy outside the repo, replace every REPLACE_ME (preflight refuses leftovers), chmod 0600. Keys are shadow_soak.py flag names; flags override. Switches must be JSON true/false (never strings). Source credentials must be a get/list/watch-only ServiceAccount in every namespace whose ClusterRole lists its resources explicitly: a `*` resource also grants nodes/proxy, pods/exec etc. and is refused. SLO integers must be JSON integers, other SLOs finite numbers.",
   "mirror_bin": "/REPLACE_ME/bin/rk-shadow-mirror",
   "source_kubeconfig": "/REPLACE_ME/source-readonly.kubeconfig",
   "source_context": null,
