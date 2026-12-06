@@ -24,7 +24,7 @@ use rk_api_core::{
     EndpointAddress, EndpointPort, EndpointSubset, Endpoints, ObjectReference, Pod, Service,
     ServicePort,
 };
-use rk_api_meta::DeleteOptions;
+use rk_api_meta::{DeleteOptions, Preconditions};
 use rk_client_api::{CreateOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -35,8 +35,8 @@ use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use crate::endpointslice::{HEADLESS_LABEL, find_port};
 use crate::resource::Kube;
 use crate::util::{
-    ControllerContext, is_namespace_terminating, is_not_found, is_pod_ready, is_pod_terminal,
-    labels_contain, object_ref,
+    ControllerContext, is_conflict, is_namespace_terminating, is_not_found, is_pod_ready,
+    is_pod_terminal, labels_contain, object_ref,
 };
 
 /// Maximum addresses stored in a single `v1/Endpoints` resource before
@@ -62,6 +62,20 @@ type EpObj = Kube<Endpoints>;
 #[must_use]
 pub fn service_wants_endpoints(svc: &Service) -> bool {
     svc.spec.type_ != "ExternalName" && svc.spec.selector.as_ref().is_some_and(|s| !s.is_empty())
+}
+
+/// `true` when `ep` is an observed controller-managed `Endpoints` resource
+/// eligible for cleanup on missing Service (carries
+/// `endpoints.kubernetes.io/managed-by: endpoint-controller` and is NOT a
+/// leader-election lock).
+#[must_use]
+pub fn is_managed_endpoints(ep: &Endpoints) -> bool {
+    let is_leader_lock = ep
+        .metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key(LEADER_ELECTION_ANNOTATION));
+    !is_leader_lock && ep.metadata.label(LABEL_MANAGED_BY) == Some(CONTROLLER_NAME)
 }
 
 /// Upstream `helper.IsServiceIPSet`: `true` when `clusterIP` is assigned and
@@ -642,20 +656,28 @@ where
         Ok(ctrl)
     }
 
-    async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
+    /// Reconciles one `namespace/name` Service/Endpoints key.
+    pub async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
         let Some(svc) = self.svc_lister.get(key.namespace(), key.name()) else {
-            // Service deleted: delete its corresponding Endpoints unless it is
-            // a leader-election lock Endpoints resource.
-            if let Some(existing) = self.ep_lister.get(key.namespace(), key.name()) {
-                if existing
-                    .metadata
-                    .annotations
-                    .as_ref()
-                    .is_some_and(|a| a.contains_key(LEADER_ELECTION_ANNOTATION))
-                {
-                    return Ok(ReconcileAction::Done);
-                }
+            // Service deleted: delete ONLY an observed controller-managed
+            // Endpoints object in cache (never issue a blind DELETE when cache
+            // is empty, and never delete leader-election locks or standalone /
+            // replacement manual Endpoints), pinned with exact UID + RV
+            // preconditions.
+            let Some(existing) = self.ep_lister.get(key.namespace(), key.name()) else {
+                return Ok(ReconcileAction::Done);
+            };
+            if !is_managed_endpoints(&existing) {
+                return Ok(ReconcileAction::Done);
             }
+            let opts = DeleteOptions {
+                preconditions: Some(Box::new(Preconditions {
+                    uid: (!existing.metadata.uid.is_empty()).then(|| existing.metadata.uid.clone()),
+                    resource_version: (!existing.metadata.resource_version.is_empty())
+                        .then(|| existing.metadata.resource_version.clone()),
+                })),
+                ..DeleteOptions::default()
+            };
             match self
                 .ctx
                 .sink
@@ -663,12 +685,12 @@ where
                     &self.ctx.request,
                     NamespaceScope::namespaced(key.namespace().to_owned()),
                     key.name(),
-                    &DeleteOptions::default(),
+                    &opts,
                 )
                 .await
             {
                 Ok(_) => {}
-                Err(e) if is_not_found(&e) => {}
+                Err(e) if is_not_found(&e) || is_conflict(&e) => {}
                 Err(e) => return Err(e),
             }
             return Ok(ReconcileAction::Done);

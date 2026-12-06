@@ -640,3 +640,519 @@ async fn endpointslice_mirroring_lifecycle_skip_and_selector_transition() {
 
     stop(handle).await;
 }
+
+/// Thin `WriteSink` wrapper around `LiveWriteSink` that records every `delete`
+/// call's `(ObjectRef, DeleteOptions)` for exact precondition assertions.
+#[derive(Clone)]
+struct RecordingDeleteSink<S> {
+    inner: S,
+    deletes: std::sync::Arc<
+        std::sync::Mutex<Vec<(rk_client_api::ObjectRef, rk_api_meta::DeleteOptions)>>,
+    >,
+}
+
+impl<S: rk_controller_runtime::WriteSink> rk_controller_runtime::WriteSink
+    for RecordingDeleteSink<S>
+{
+    fn preferred_format(&self) -> rk_client_api::ContentFormat {
+        self.inner.preferred_format()
+    }
+
+    fn create(
+        &self,
+        ctx: &rk_client_api::RequestContext,
+        collection: &rk_client_api::CollectionRef,
+        body: rk_client_api::EncodedBody,
+        opts: &rk_client_api::CreateOptions,
+    ) -> impl std::future::Future<
+        Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+    > + Send {
+        self.inner.create(ctx, collection, body, opts)
+    }
+
+    fn update(
+        &self,
+        ctx: &rk_client_api::RequestContext,
+        target: &rk_client_api::ObjectRef,
+        body: rk_client_api::EncodedBody,
+        opts: &rk_client_api::UpdateOptions,
+    ) -> impl std::future::Future<
+        Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+    > + Send {
+        self.inner.update(ctx, target, body, opts)
+    }
+
+    fn patch(
+        &self,
+        ctx: &rk_client_api::RequestContext,
+        target: &rk_client_api::ObjectRef,
+        patch: rk_client_api::PatchBody,
+        opts: &rk_client_api::PatchOptions,
+    ) -> impl std::future::Future<
+        Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+    > + Send {
+        self.inner.patch(ctx, target, patch, opts)
+    }
+
+    fn delete(
+        &self,
+        ctx: &rk_client_api::RequestContext,
+        target: &rk_client_api::ObjectRef,
+        opts: &rk_api_meta::DeleteOptions,
+    ) -> impl std::future::Future<
+        Output = Result<
+            rk_client_api::DeleteResult<rk_client_api::RawObject>,
+            rk_controller_runtime::ControllerError,
+        >,
+    > + Send {
+        self.deletes
+            .lock()
+            .unwrap()
+            .push((target.clone(), opts.clone()));
+        self.inner.delete(ctx, target, opts)
+    }
+
+    fn create_subresource(
+        &self,
+        ctx: &rk_client_api::RequestContext,
+        target: &rk_client_api::ObjectRef,
+        subresource: &rk_client_api::Subresource,
+        body: rk_client_api::EncodedBody,
+        opts: &rk_client_api::CreateOptions,
+    ) -> impl std::future::Future<
+        Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+    > + Send {
+        self.inner
+            .create_subresource(ctx, target, subresource, body, opts)
+    }
+
+    fn update_subresource(
+        &self,
+        ctx: &rk_client_api::RequestContext,
+        target: &rk_client_api::ObjectRef,
+        subresource: &rk_client_api::Subresource,
+        body: rk_client_api::EncodedBody,
+        opts: &rk_client_api::UpdateOptions,
+    ) -> impl std::future::Future<
+        Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+    > + Send {
+        self.inner
+            .update_subresource(ctx, target, subresource, body, opts)
+    }
+
+    fn patch_subresource(
+        &self,
+        ctx: &rk_client_api::RequestContext,
+        target: &rk_client_api::ObjectRef,
+        subresource: &rk_client_api::Subresource,
+        patch: rk_client_api::PatchBody,
+        opts: &rk_client_api::PatchOptions,
+    ) -> impl std::future::Future<
+        Output = Result<rk_client_api::RawObject, rk_controller_runtime::ControllerError>,
+    > + Send {
+        self.inner
+            .patch_subresource(ctx, target, subresource, patch, opts)
+    }
+}
+
+/// R3b P1-7: missing-Service cleanup in `EndpointsController` MUST:
+/// (a) send zero DELETE requests when the Endpoints cache is empty,
+/// (b) preserve a replacement manual Endpoints under the same `namespace/name`,
+/// (c) delete an observed controller-managed Endpoints with exact UID + RV
+///     preconditions (protecting against concurrent manual replacement too).
+#[tokio::test]
+async fn r3b_p1_7_endpoints_cleanup_guards_empty_cache_manual_replacement_and_pins_preconditions() {
+    use rk_controller_manager::Kube;
+    use rk_controller_manager::endpoints::{EndpointsController, EndpointsInformers};
+    use rk_controller_manager::util::ControllerContext;
+    use rk_controller_runtime::{LiveWriteSink, RuntimeClock};
+    use rk_informer::{ObjectKey, SharedInformerFactory};
+
+    let server = FakeServer::new();
+    make_ns(&server, "p17-ns").await;
+
+    // 1. Replacement manual Endpoints (no managed-by label, no Service).
+    let mut manual_ep = Endpoints {
+        metadata: meta("p17-ns", "replaced-manual"),
+        ..Endpoints::default()
+    };
+    manual_ep.subsets = vec![EndpointSubset {
+        addresses: vec![EndpointAddress {
+            ip: "10.99.0.1".to_owned(),
+            ..EndpointAddress::default()
+        }],
+        ..EndpointSubset::default()
+    }];
+    server.create_obj(manual_ep).await;
+
+    // 2. Observed controller-managed Endpoints (no Service).
+    let mut managed_ep = Endpoints {
+        metadata: meta("p17-ns", "orphaned-managed"),
+        ..Endpoints::default()
+    };
+    managed_ep.metadata.labels = Some(labels(&[(LABEL_MANAGED_BY, CONTROLLER_NAME)]));
+    let created_managed = server.create_obj(managed_ep).await;
+    let managed_uid = created_managed.metadata.uid.clone();
+    let managed_rv = created_managed.metadata.resource_version.clone();
+    assert!(!managed_uid.is_empty() && !managed_rv.is_empty());
+
+    // 3. Observed controller-managed Endpoints that will be concurrently replaced
+    //    on the server by a manual Endpoints before DELETE executes (stale cache).
+    let mut raced_ep = Endpoints {
+        metadata: meta("p17-ns", "raced-manual"),
+        ..Endpoints::default()
+    };
+    raced_ep.metadata.labels = Some(labels(&[(LABEL_MANAGED_BY, CONTROLLER_NAME)]));
+    let created_raced = server.create_obj(raced_ep).await;
+    let raced_uid = created_raced.metadata.uid.clone();
+    let raced_rv = created_raced.metadata.resource_version.clone();
+
+    let factory = SharedInformerFactory::new(server.clone());
+    let informers = EndpointsInformers {
+        services: factory.informer::<Kube<Service>>().unwrap(),
+        pods: factory.informer::<Kube<Pod>>().unwrap(),
+        endpoints: factory.informer::<Kube<Endpoints>>().unwrap(),
+    };
+    let factory_handle = factory.start().unwrap();
+    factory_handle
+        .wait_for_cache_sync()
+        .await
+        .expect("informers must sync");
+
+    let deletes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = RecordingDeleteSink {
+        inner: LiveWriteSink::new(server.clone()),
+        deletes: std::sync::Arc::clone(&deletes),
+    };
+    let ctx = ControllerContext::new(
+        server.clone(),
+        sink,
+        rk_client_api::RequestContext::default(),
+        RuntimeClock::System,
+    );
+    let ctrl = EndpointsController::new(ctx, &informers);
+
+    // (a) Empty Endpoints cache for "ghost-svc" -> ZERO DELETE requests!
+    ctrl.sync(&ObjectKey::namespaced("p17-ns", "ghost-svc"))
+        .await
+        .unwrap();
+    assert!(
+        deletes.lock().unwrap().is_empty(),
+        "empty Endpoints cache must emit zero DELETE requests, got {:?}",
+        deletes.lock().unwrap()
+    );
+
+    // (b) Replacement manual Endpoints under "replaced-manual" -> ZERO DELETE requests, preserved!
+    ctrl.sync(&ObjectKey::namespaced("p17-ns", "replaced-manual"))
+        .await
+        .unwrap();
+    assert!(
+        deletes.lock().unwrap().is_empty(),
+        "replacement manual Endpoints must emit zero DELETE requests"
+    );
+    assert_eq!(
+        server
+            .get::<Endpoints>("p17-ns", "replaced-manual")
+            .expect("replacement manual Endpoints must survive")
+            .subsets[0]
+            .addresses[0]
+            .ip,
+        "10.99.0.1"
+    );
+
+    // (c) Observed controller-managed Endpoints -> deleted with exact UID + RV preconditions!
+    ctrl.sync(&ObjectKey::namespaced("p17-ns", "orphaned-managed"))
+        .await
+        .unwrap();
+    {
+        let recorded = deletes.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0.name, "orphaned-managed");
+        let pre = recorded[0]
+            .1
+            .preconditions
+            .as_deref()
+            .expect("DELETE must carry Preconditions");
+        assert_eq!(pre.uid.as_deref(), Some(managed_uid.as_str()));
+        assert_eq!(pre.resource_version.as_deref(), Some(managed_rv.as_str()));
+    }
+    assert!(
+        server
+            .get::<Endpoints>("p17-ns", "orphaned-managed")
+            .is_none(),
+        "observed managed Endpoints must be deleted"
+    );
+
+    // (d) Concurrent replacement race: stop informer so cache stays stale with
+    //     old managed Endpoints, replace it on server with a manual Endpoints
+    //     (new UID + RV), then reconcile -> DELETE carries old UID+RV -> server
+    //     rejects with 409 Conflict -> manual replacement survives untouched!
+    let _ = factory_handle.shutdown_and_join().await;
+    server
+        .delete_obj::<Endpoints>("p17-ns", "raced-manual", None)
+        .await
+        .unwrap();
+    let mut replacement = Endpoints {
+        metadata: meta("p17-ns", "raced-manual"),
+        ..Endpoints::default()
+    };
+    replacement.subsets = vec![EndpointSubset {
+        addresses: vec![EndpointAddress {
+            ip: "10.99.0.99".to_owned(),
+            ..EndpointAddress::default()
+        }],
+        ..EndpointSubset::default()
+    }];
+    let created_replacement = server.create_obj(replacement).await;
+    assert_ne!(created_replacement.metadata.uid, raced_uid);
+
+    deletes.lock().unwrap().clear();
+    ctrl.sync(&ObjectKey::namespaced("p17-ns", "raced-manual"))
+        .await
+        .unwrap();
+    {
+        let recorded = deletes.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let pre = recorded[0]
+            .1
+            .preconditions
+            .as_deref()
+            .expect("raced DELETE must carry Preconditions");
+        assert_eq!(pre.uid.as_deref(), Some(raced_uid.as_str()));
+        assert_eq!(pre.resource_version.as_deref(), Some(raced_rv.as_str()));
+    }
+    let surviving = server
+        .get::<Endpoints>("p17-ns", "raced-manual")
+        .expect("replacement manual Endpoints must survive stale-cache DELETE");
+    assert_eq!(surviving.metadata.uid, created_replacement.metadata.uid);
+    assert_eq!(surviving.subsets[0].addresses[0].ip, "10.99.0.99");
+}
+
+/// R3b P1-8 (integration): EndpointSliceMirroring preserves two distinct
+/// endpoints sharing the same IP and ports with different target Pod UIDs and
+/// hostnames (one ready, one not ready).
+#[tokio::test]
+async fn r3b_p1_8_endpointslice_mirroring_preserves_distinct_endpoints_sharing_ip() {
+    use rk_api_core::ObjectReference;
+
+    let server = FakeServer::new();
+    make_ns(&server, "shared-ip-ns").await;
+    let handle = start(
+        &server,
+        base_config(&[ControllerName::EndpointSliceMirroring]),
+    )
+    .await;
+
+    let mut svc = Service {
+        metadata: meta("shared-ip-ns", "shared-svc"),
+        ..Service::default()
+    };
+    svc.spec.cluster_ip = "10.96.0.77".to_owned();
+    server.create_obj(svc).await;
+
+    let mut ep = Endpoints {
+        metadata: meta("shared-ip-ns", "shared-svc"),
+        ..Endpoints::default()
+    };
+    ep.subsets = vec![EndpointSubset {
+        addresses: vec![EndpointAddress {
+            ip: "10.10.0.5".to_owned(),
+            hostname: "pod-a".to_owned(),
+            node_name: Some("node-1".to_owned()),
+            target_ref: Some(Box::new(ObjectReference {
+                kind: "Pod".to_owned(),
+                namespace: "shared-ip-ns".to_owned(),
+                name: "pod-a".to_owned(),
+                uid: "uid-pod-a".to_owned(),
+                ..ObjectReference::default()
+            })),
+        }],
+        not_ready_addresses: vec![EndpointAddress {
+            ip: "10.10.0.5".to_owned(),
+            hostname: "pod-b".to_owned(),
+            node_name: Some("node-1".to_owned()),
+            target_ref: Some(Box::new(ObjectReference {
+                kind: "Pod".to_owned(),
+                namespace: "shared-ip-ns".to_owned(),
+                name: "pod-b".to_owned(),
+                uid: "uid-pod-b".to_owned(),
+                ..ObjectReference::default()
+            })),
+        }],
+        ports: vec![EndpointPort {
+            name: "http".to_owned(),
+            port: 8080,
+            protocol: "TCP".to_owned(),
+            ..EndpointPort::default()
+        }],
+    }];
+    server.create_obj(ep).await;
+
+    eventually(
+        &server,
+        "shared-ip-ns",
+        "mirrored slice keeps both shared-IP endpoints with exact readiness",
+        || {
+            let slices: Vec<EndpointSlice> = server
+                .list::<EndpointSlice>(Some("shared-ip-ns"))
+                .into_iter()
+                .filter(|s| s.metadata.label(SERVICE_NAME_LABEL) == Some("shared-svc"))
+                .collect();
+            if slices.len() != 1 {
+                return false;
+            }
+            let eps = slices[0].endpoints.as_deref().unwrap_or_default();
+            eps.len() == 2
+                && eps.iter().any(|e| {
+                    e.addresses.as_deref() == Some(&["10.10.0.5".to_owned()])
+                        && e.hostname.as_deref() == Some("pod-a")
+                        && e.target_ref.as_deref().map(|r| r.uid.as_str()) == Some("uid-pod-a")
+                        && e.conditions.ready == Some(true)
+                })
+                && eps.iter().any(|e| {
+                    e.addresses.as_deref() == Some(&["10.10.0.5".to_owned()])
+                        && e.hostname.as_deref() == Some("pod-b")
+                        && e.target_ref.as_deref().map(|r| r.uid.as_str()) == Some("uid-pod-b")
+                        && e.conditions.ready == Some(false)
+                })
+        },
+    )
+    .await;
+
+    stop(handle).await;
+}
+
+/// R3b P2-1 (integration): a PVC update changing ONLY its
+/// `VolumeAttributesClass` (`spec.volumeAttributesClassName` /
+/// `status.currentVolumeAttributesClassName`) immediately recalculates scoped
+/// `ResourceQuota` usage without waiting for the 5-minute resync.
+#[tokio::test]
+async fn r3b_p2_1_pvc_vac_only_update_immediately_updates_scoped_resourcequota() {
+    use rk_api_core::{
+        PersistentVolumeClaim, ResourceQuota, ScopeSelector, ScopedResourceSelectorRequirement,
+        VolumeResourceRequirements,
+    };
+    use rk_api_meta::wellknown::Quantity;
+
+    let server = FakeServer::new();
+    make_ns(&server, "vac-ns").await;
+    let handle = start(&server, base_config(&[ControllerName::ResourceQuota])).await;
+
+    let mut quota = ResourceQuota {
+        metadata: meta("vac-ns", "gold-vac-quota"),
+        ..ResourceQuota::default()
+    };
+    quota.spec.hard = Some(BTreeMap::from([
+        (
+            "persistentvolumeclaims".to_owned(),
+            Quantity::parse("5").unwrap(),
+        ),
+        (
+            "requests.storage".to_owned(),
+            Quantity::parse("20Gi").unwrap(),
+        ),
+    ]));
+    quota.spec.scope_selector = Some(Box::new(ScopeSelector {
+        match_expressions: vec![ScopedResourceSelectorRequirement {
+            scope_name: "VolumeAttributesClass".to_owned(),
+            operator: "In".to_owned(),
+            values: vec!["gold".to_owned()],
+        }],
+    }));
+    server.create_obj(quota).await;
+
+    // Create PVC initially in "silver" VAC -> gold quota used == 0.
+    let mut pvc = PersistentVolumeClaim {
+        metadata: meta("vac-ns", "data-0"),
+        ..PersistentVolumeClaim::default()
+    };
+    pvc.spec.volume_attributes_class_name = Some("silver".to_owned());
+    pvc.spec.resources = VolumeResourceRequirements {
+        requests: Some(BTreeMap::from([(
+            "storage".to_owned(),
+            Quantity::parse("5Gi").unwrap(),
+        )])),
+        ..VolumeResourceRequirements::default()
+    };
+    server.create_obj(pvc).await;
+
+    eventually(&server, "vac-ns", "initial gold quota used is 0", || {
+        server
+            .get::<ResourceQuota>("vac-ns", "gold-vac-quota")
+            .and_then(|q| q.status.used)
+            .is_some_and(|u| {
+                u.get("persistentvolumeclaims") == Some(&Quantity::parse("0").unwrap())
+            })
+    })
+    .await;
+
+    // Update ONLY `spec.volumeAttributesClassName` to "gold" -> quota MUST recalculate immediately!
+    let mut cur_pvc = server
+        .get::<PersistentVolumeClaim>("vac-ns", "data-0")
+        .unwrap();
+    cur_pvc.spec.volume_attributes_class_name = Some("gold".to_owned());
+    server.update_obj(cur_pvc).await.unwrap();
+
+    eventually(
+        &server,
+        "vac-ns",
+        "gold quota immediately reflects PVC after spec VAC-only update",
+        || {
+            server
+                .get::<ResourceQuota>("vac-ns", "gold-vac-quota")
+                .and_then(|q| q.status.used)
+                .is_some_and(|u| {
+                    u.get("persistentvolumeclaims") == Some(&Quantity::parse("1").unwrap())
+                        && u.get("requests.storage") == Some(&Quantity::parse("5Gi").unwrap())
+                })
+        },
+    )
+    .await;
+
+    // Move `spec.volumeAttributesClassName` back to "silver", keeping status empty -> used drops to 0.
+    let mut cur_pvc = server
+        .get::<PersistentVolumeClaim>("vac-ns", "data-0")
+        .unwrap();
+    cur_pvc.spec.volume_attributes_class_name = Some("silver".to_owned());
+    server.update_obj(cur_pvc).await.unwrap();
+
+    eventually(
+        &server,
+        "vac-ns",
+        "gold quota drops back to 0 when spec VAC changes away from gold",
+        || {
+            server
+                .get::<ResourceQuota>("vac-ns", "gold-vac-quota")
+                .and_then(|q| q.status.used)
+                .is_some_and(|u| {
+                    u.get("persistentvolumeclaims") == Some(&Quantity::parse("0").unwrap())
+                })
+        },
+    )
+    .await;
+
+    // Update ONLY `status.currentVolumeAttributesClassName` to "gold" -> quota MUST recalculate immediately!
+    let mut cur_pvc = server
+        .get::<PersistentVolumeClaim>("vac-ns", "data-0")
+        .unwrap();
+    cur_pvc.status.current_volume_attributes_class_name = Some("gold".to_owned());
+    server.update_status_now(cur_pvc);
+
+    eventually(
+        &server,
+        "vac-ns",
+        "gold quota immediately reflects PVC after status.currentVAC-only update",
+        || {
+            server
+                .get::<ResourceQuota>("vac-ns", "gold-vac-quota")
+                .and_then(|q| q.status.used)
+                .is_some_and(|u| {
+                    u.get("persistentvolumeclaims") == Some(&Quantity::parse("1").unwrap())
+                        && u.get("requests.storage") == Some(&Quantity::parse("5Gi").unwrap())
+                })
+        },
+    )
+    .await;
+
+    stop(handle).await;
+}

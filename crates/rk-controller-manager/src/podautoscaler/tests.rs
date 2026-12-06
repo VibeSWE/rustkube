@@ -2512,3 +2512,219 @@ fn r2_p2_3_custom_metrics_client_discovers_v1beta1_adapter() {
     assert_eq!(val, 42_000);
     assert_eq!(*seen.lock().unwrap(), vec!["v1beta1", "v1beta1"]);
 }
+
+/// R3b P1-6: malformed typed fields (`timestamp`, `window`, `windowSeconds`)
+/// in external and resource metrics responses must be strictly rejected so the
+/// HPA holds current replicas instead of downscaling on valid low values.
+#[test]
+fn r3b_p1_6_malformed_timestamp_and_window_rejected_and_hpa_holds_replicas() {
+    use super::metrics::{MetricsClient as _, MetricsFetch, MetricsQuery, RestMetricsClient};
+    use crate::registry::ResourceRegistry;
+
+    // Helper: run an HPA currently at 5 replicas against a `RestMetricsClient`
+    // backed by `fetch` (stabilization window 0 so any accepted low sample
+    // would immediately downscale to 1).
+    let run_hpa = |scenario: Scenario, fetch: MetricsFetch| -> Outcome {
+        let pods = scenario.pods();
+        let calc = ReplicaCalculator {
+            metrics: RestMetricsClient::new(fetch, ResourceRegistry::builtin()),
+            pods: Arc::new(move |_, _| pods.clone()),
+            cpu_initialization_period: Duration::from_secs(2 * 60),
+            delay_of_initial_readiness_status: Duration::from_secs(10),
+        };
+        let core = Horizontal::new(calc);
+        core.track("test-namespace", "test-hpa");
+        core.state()
+            .recommendations
+            .insert(KEY.to_owned(), Vec::new());
+        let control = scenario.control();
+        let hpa = scenario.hpa();
+        let mut events = Vec::new();
+        let result = block_on(core.reconcile_autoscaler(&control, &hpa, NOW, &mut events));
+        let statuses = control.status_updates.lock().unwrap();
+        Outcome {
+            result,
+            scale_updates: control.scale_updates.lock().unwrap().clone(),
+            status: statuses.last().cloned(),
+            status_writes: statuses.len(),
+            events,
+        }
+    };
+
+    // (a) External metric with valid low `value` ("100m" vs target "1000m",
+    // ratio 0.1 -> ceil(5 * 0.1) = 1) + malformed `timestamp` -> MUST reject & hold 5!
+    let ext_scenario = Scenario {
+        min_replicas: 1,
+        max_replicas: 10,
+        spec_replicas: 5,
+        status_replicas: 5,
+        metrics_target: vec![external_metric("qps", Some(1000), None)],
+        ..Scenario::default()
+    };
+    let bad_ext_ts = MetricsFetch::new(|_: MetricsQuery| {
+        Box::pin(async move {
+            Ok(vec![serde_json::json!({
+                "metricName": "qps",
+                "timestamp": "not-a-timestamp",
+                "value": "100m"
+            })])
+        })
+    });
+    let out = run_hpa(ext_scenario.clone(), bad_ext_ts);
+    assert!(
+        out.result.is_err(),
+        "external metric with malformed timestamp must error"
+    );
+    assert!(
+        out.scale_updates.is_empty(),
+        "HPA must not downscale on external metric with malformed timestamp: {:?}",
+        out.scale_updates
+    );
+    assert_eq!(out.status.as_ref().unwrap().status.desired_replicas, 5);
+    assert!(out.has_condition("ScalingActive", "False", "FailedGetExternalMetric"));
+
+    // Sanity: same low external metric with a valid RFC3339 timestamp DOES scale down 5 -> 1.
+    let good_ext = MetricsFetch::new(|_: MetricsQuery| {
+        Box::pin(async move {
+            Ok(vec![serde_json::json!({
+                "metricName": "qps",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "value": "100m"
+            })])
+        })
+    });
+    let out_good = run_hpa(ext_scenario, good_ext);
+    assert_eq!(out_good.result, Ok(()));
+    assert_eq!(out_good.scale_updates, vec![1]);
+
+    // (b) Resource metric with valid low CPU ("10m" vs 1000m request, 50% target,
+    // which would downscale 5 -> 1) + malformed `timestamp` OR malformed `window`
+    // -> MUST reject & hold 5!
+    let res_scenario = Scenario {
+        min_replicas: 1,
+        max_replicas: 10,
+        spec_replicas: 5,
+        status_replicas: 5,
+        cpu_target: 50,
+        reported_cpu_requests: Some(vec![1000; 5]),
+        ..Scenario::default()
+    };
+    for (label, ts, win) in [
+        (
+            "bad_timestamp_str",
+            serde_json::json!("not-a-timestamp"),
+            serde_json::json!("30s"),
+        ),
+        (
+            "bad_timestamp_num",
+            serde_json::json!(12345),
+            serde_json::json!("30s"),
+        ),
+        (
+            "bad_window_str",
+            serde_json::json!("2026-01-01T00:00:00Z"),
+            serde_json::json!("bogus"),
+        ),
+        (
+            "bad_window_no_unit",
+            serde_json::json!("2026-01-01T00:00:00Z"),
+            serde_json::json!("30"),
+        ),
+        (
+            "bad_window_neg",
+            serde_json::json!("2026-01-01T00:00:00Z"),
+            serde_json::json!("-5s"),
+        ),
+        (
+            "bad_window_num",
+            serde_json::json!("2026-01-01T00:00:00Z"),
+            serde_json::json!(30),
+        ),
+    ] {
+        let fetch = MetricsFetch::new(move |_: MetricsQuery| {
+            let ts = ts.clone();
+            let win = win.clone();
+            Box::pin(async move {
+                Ok((0..5)
+                    .map(|i| {
+                        serde_json::json!({
+                            "metadata": { "name": format!("test-pod-{i}") },
+                            "timestamp": ts,
+                            "window": win,
+                            "containers": [
+                                { "name": "container1", "usage": { "cpu": "5m" } },
+                                { "name": "container2", "usage": { "cpu": "5m" } }
+                            ]
+                        })
+                    })
+                    .collect())
+            })
+        });
+        let out = run_hpa(res_scenario.clone(), fetch);
+        assert!(out.result.is_err(), "{label}: must error");
+        assert!(
+            out.scale_updates.is_empty(),
+            "{label}: HPA must hold 5 replicas, got {:?}",
+            out.scale_updates
+        );
+        assert_eq!(
+            out.status.as_ref().unwrap().status.desired_replicas,
+            5,
+            "{label}"
+        );
+        assert!(
+            out.has_condition("ScalingActive", "False", "FailedGetResourceMetric"),
+            "{label}"
+        );
+    }
+    // Sanity: same low resource metric with valid timestamp & window DOES scale down 5 -> 1.
+    let good_res = MetricsFetch::new(|_: MetricsQuery| {
+        Box::pin(async move {
+            Ok((0..5)
+                .map(|i| {
+                    serde_json::json!({
+                        "metadata": { "name": format!("test-pod-{i}") },
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "window": "30s",
+                        "containers": [
+                            { "name": "container1", "usage": { "cpu": "5m" } },
+                            { "name": "container2", "usage": { "cpu": "5m" } }
+                        ]
+                    })
+                })
+                .collect())
+        })
+    });
+    let out_res_good = run_hpa(res_scenario, good_res);
+    assert_eq!(out_res_good.result, Ok(()));
+    assert_eq!(out_res_good.scale_updates, vec![1]);
+
+    // (c) Direct decoder checks for raw/object/external malformed `windowSeconds` & `timestamp`.
+    let bad_custom = MetricsFetch::new(|q: MetricsQuery| {
+        let item = match q.api {
+            "external" => serde_json::json!({
+                "metricName": "q",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "windowSeconds": "thirty",
+                "value": "1"
+            }),
+            _ => serde_json::json!({
+                "describedObject": { "name": "p1" },
+                "timestamp": "bad-ts",
+                "windowSeconds": -1,
+                "value": "1"
+            }),
+        };
+        Box::pin(async move { Ok(vec![item]) })
+    });
+    let client = RestMetricsClient::new(bad_custom, ResourceRegistry::builtin());
+    let sel = Selector::everything();
+    assert!(block_on(client.get_external_metric("q", "default", &sel)).is_err());
+    assert!(block_on(client.get_raw_metric("q", "default", &sel, &sel)).is_err());
+    let obj = CrossVersionObjectReference {
+        kind: "Service".to_owned(),
+        name: "svc".to_owned(),
+        api_version: "v1".to_owned(),
+    };
+    assert!(block_on(client.get_object_metric("q", "default", &obj, &sel)).is_err());
+}

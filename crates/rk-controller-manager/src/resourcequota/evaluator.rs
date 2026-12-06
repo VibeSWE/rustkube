@@ -473,8 +473,10 @@ fn pod_matches_priority_selector(
 }
 
 /// Upstream `getReferencedVolumeAttributesClassNames`
-/// (`pkg/quota/v1/evaluator/core/persistent_volume_claims.go:330`).
-fn referenced_volume_attributes_class_names(pvc: &PersistentVolumeClaim) -> Vec<&str> {
+/// (`pkg/quota/v1/evaluator/core/persistent_volume_claims.go:330`), returned in
+/// sorted deduplicated canonical order so sets can be compared directly.
+#[must_use]
+pub fn referenced_volume_attributes_class_names(pvc: &PersistentVolumeClaim) -> Vec<&str> {
     let mut names = Vec::with_capacity(3);
     if let Some(s) = pvc
         .spec
@@ -505,6 +507,7 @@ fn referenced_volume_attributes_class_names(pvc: &PersistentVolumeClaim) -> Vec<
             names.push(s);
         }
     }
+    names.sort_unstable();
     names
 }
 

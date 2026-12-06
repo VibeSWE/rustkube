@@ -166,6 +166,54 @@ struct PortSig {
     app_protocol: Option<String>,
 }
 
+/// Canonical identity tuple matching upstream
+/// `k8s.io/endpointslice/util/endpointset.go` (`EndpointSet`), so distinct
+/// endpoints sharing an IP (e.g., different `targetRef` UIDs or `hostname`s)
+/// never overwrite each other.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct TargetRefKey {
+    kind: String,
+    namespace: String,
+    name: String,
+    uid: String,
+    api_version: String,
+    resource_version: String,
+    field_path: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct EndpointKey {
+    addresses: Vec<String>,
+    hostname: Option<String>,
+    node_name: Option<String>,
+    zone: Option<String>,
+    target_ref: Option<TargetRefKey>,
+    ready: Option<bool>,
+    serving: Option<bool>,
+    terminating: Option<bool>,
+}
+
+fn endpoint_key(ep: &Endpoint) -> EndpointKey {
+    EndpointKey {
+        addresses: ep.addresses.clone().unwrap_or_default(),
+        hostname: ep.hostname.clone(),
+        node_name: ep.node_name.clone(),
+        zone: ep.zone.clone(),
+        target_ref: ep.target_ref.as_deref().map(|r| TargetRefKey {
+            kind: r.kind.clone(),
+            namespace: r.namespace.clone(),
+            name: r.name.clone(),
+            uid: r.uid.clone(),
+            api_version: r.api_version.clone(),
+            resource_version: r.resource_version.clone(),
+            field_path: r.field_path.clone(),
+        }),
+        ready: ep.conditions.ready,
+        serving: ep.conditions.serving,
+        terminating: ep.conditions.terminating,
+    }
+}
+
 fn port_sig(ports: &[EndpointPort]) -> Vec<PortSig> {
     ports
         .iter()
@@ -185,9 +233,9 @@ pub fn compute_mirrored_slices(endpoints: &Endpoints, max_per_subset: usize) -> 
     let subsets = repack_subsets(&endpoints.subsets);
     let mut plan = MirrorPlan::default();
 
-    // Keyed by (address_type, canonical port signature) -> (ports, ip -> Endpoint)
+    // Keyed by (address_type, canonical port signature) -> (ports, EndpointKey -> Endpoint)
     type GroupKey = (&'static str, Vec<PortSig>);
-    let mut groups: BTreeMap<GroupKey, (Vec<EndpointPort>, BTreeMap<String, Endpoint>)> =
+    let mut groups: BTreeMap<GroupKey, (Vec<EndpointPort>, BTreeMap<EndpointKey, Endpoint>)> =
         BTreeMap::new();
 
     for subset in &subsets {
@@ -210,27 +258,22 @@ pub fn compute_mirrored_slices(endpoints: &Endpoints, max_per_subset: usize) -> 
                 continue;
             };
             added_in_subset += 1;
-            let ip_key = ep
-                .addresses
-                .as_ref()
-                .and_then(|v| v.first())
-                .cloned()
-                .unwrap_or_default();
+            let key = endpoint_key(&ep);
             let entry = groups
                 .entry((addr_type, psig.clone()))
                 .or_insert_with(|| (ports.clone(), BTreeMap::new()));
-            entry.1.insert(ip_key, ep);
+            entry.1.insert(key, ep);
         }
     }
 
-    for ((address_type, _), (ports, by_ip)) in groups {
-        if by_ip.is_empty() {
+    for ((address_type, _), (ports, by_key)) in groups {
+        if by_key.is_empty() {
             continue;
         }
         plan.slices.push(DesiredMirroredSlice {
             address_type,
             ports,
-            endpoints: by_ip.into_values().collect(),
+            endpoints: by_key.into_values().collect(),
         });
     }
 
@@ -741,5 +784,85 @@ mod tests {
             "{}".to_owned(),
         )]));
         assert!(!should_mirror(&ep));
+    }
+
+    /// R3b P1-8: two addresses sharing the same IP and ports but different
+    /// target Pod UIDs and hostnames (one ready, one not ready) MUST both
+    /// survive in the mirrored EndpointSlice with exact readiness.
+    #[test]
+    fn r3b_p1_8_preserves_distinct_endpoints_sharing_ip_with_exact_readiness() {
+        let mut ep = Endpoints::default();
+        ep.metadata.name = "shared-ip-svc".to_owned();
+        ep.metadata.namespace = "default".to_owned();
+        ep.metadata.uid = "ep-shared-uid".to_owned();
+        ep.subsets = vec![EndpointSubset {
+            addresses: vec![EndpointAddress {
+                ip: "10.10.0.5".to_owned(),
+                hostname: "pod-a".to_owned(),
+                node_name: Some("node-1".to_owned()),
+                target_ref: Some(Box::new(ObjectReference {
+                    kind: "Pod".to_owned(),
+                    namespace: "default".to_owned(),
+                    name: "pod-a".to_owned(),
+                    uid: "uid-pod-a".to_owned(),
+                    ..ObjectReference::default()
+                })),
+            }],
+            not_ready_addresses: vec![EndpointAddress {
+                ip: "10.10.0.5".to_owned(),
+                hostname: "pod-b".to_owned(),
+                node_name: Some("node-1".to_owned()),
+                target_ref: Some(Box::new(ObjectReference {
+                    kind: "Pod".to_owned(),
+                    namespace: "default".to_owned(),
+                    name: "pod-b".to_owned(),
+                    uid: "uid-pod-b".to_owned(),
+                    ..ObjectReference::default()
+                })),
+            }],
+            ports: vec![CoreEndpointPort {
+                name: "http".to_owned(),
+                port: 8080,
+                protocol: "TCP".to_owned(),
+                app_protocol: None,
+            }],
+        }];
+
+        let plan = compute_mirrored_slices(&ep, DEFAULT_MAX_ENDPOINTS_PER_SUBSET);
+        assert_eq!(plan.invalid_addresses, 0);
+        assert_eq!(plan.over_limit_addresses, 0);
+        assert_eq!(plan.slices.len(), 1);
+        let eps = &plan.slices.first().unwrap().endpoints;
+        assert_eq!(
+            eps.len(),
+            2,
+            "both distinct endpoints sharing 10.10.0.5 must survive mirroring"
+        );
+        let pod_a = eps
+            .iter()
+            .find(|e| e.hostname.as_deref() == Some("pod-a"))
+            .expect("pod-a endpoint missing");
+        let pod_b = eps
+            .iter()
+            .find(|e| e.hostname.as_deref() == Some("pod-b"))
+            .expect("pod-b endpoint missing");
+        assert_eq!(
+            pod_a.addresses.as_deref(),
+            Some(&["10.10.0.5".to_owned()][..])
+        );
+        assert_eq!(pod_a.conditions.ready, Some(true));
+        assert_eq!(
+            pod_a.target_ref.as_deref().map(|r| r.uid.as_str()),
+            Some("uid-pod-a")
+        );
+        assert_eq!(
+            pod_b.addresses.as_deref(),
+            Some(&["10.10.0.5".to_owned()][..])
+        );
+        assert_eq!(pod_b.conditions.ready, Some(false));
+        assert_eq!(
+            pod_b.target_ref.as_deref().map(|r| r.uid.as_str()),
+            Some("uid-pod-b")
+        );
     }
 }
