@@ -110,7 +110,7 @@ def node_report(target: str, hostname: str, *, cp_pss: int, rt_pss: int, shim_co
             },
             "shim_accounting": {
                 "model": "zero_shim" if (target == "rustkube" and shim_count == 0) else "per_pod_shim",
-                "pod_count": pods, "pod_count_source": "metrics_kubelet_running_pods",
+                "pod_count": pods, "pod_count_source": "metrics_kubelet_running_pods", "pod_count_node_name": None,
                 "shim_process_count": shim_count, "shim_total_pss_bytes": shim_total,
                 "shim_total_rss_bytes": shim_total, "shim_total_private_dirty_bytes": shim_total // 2,
                 "per_pod_shim_pss_bytes": round(shim_total / pods, 2) if pods else None,
@@ -452,7 +452,199 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
         ("p1_4_measure_arg_allowed_reaches_live", lambda m: cli_report(
             m, live=True, extra=("--measure-arg=--metrics-url=http://127.0.0.1:1/metrics",
                                  "--measure-arg=--no-kubectl")), "FAIL", None),
+    ] + astra_r2_scenarios()
+
+
+# ---------------------------------------------------------------------------
+# Astra R2 P1 repro fixtures
+# ---------------------------------------------------------------------------
+
+
+def r2_per_pod_nodes(rt_pss: int = 2 * MIB) -> List[Dict[str, Any]]:
+    """3 nodes, 1 pod each: cluster per-pod overhead = rt_pss (2 MiB -> 2,048 KiB/pod FAIL)."""
+    return [rk_node(n, rt_pss=rt_pss, pods=1) for n in NODE_NAMES]
+
+
+def r2_cli_override_pods(source: str = "cli_override") -> List[Dict[str, Any]]:
+    """Astra R2 P1-1 repro: `--measure-arg=--pod-count=67` on node a -> 69 pods -> 89.04 KiB/pod."""
+    nodes = r2_per_pod_nodes()
+    sh = nodes[0]["summary"]["shim_accounting"]
+    sh.update(pod_count=67, pod_count_source=source,
+              per_pod_runtime_amortized_pss_bytes=round(2 * MIB / 67, 2), per_pod_shim_pss_bytes=0.0)
+    return nodes
+
+
+def r2_scoped(idx: int, source: str, node_name: Any) -> List[Dict[str, Any]]:
+    nodes = rk_nodes()
+    sh = nodes[idx]["summary"]["shim_accounting"]
+    sh["pod_count_source"] = source
+    sh["pod_count_node_name"] = node_name
+    return nodes
+
+
+def r2_same_short_label() -> List[Dict[str, Any]]:
+    """Distinct FQDN hostnames whose node-local pod scope (short label) is the same node."""
+    return [rk_node(h) for h in ("bench-node-a.zone-1", "bench-node-a.zone-2", "bench-node-c")]
+
+
+def r2_shim(idx: int, field: str, value: Any, nodes: Optional[List[Dict[str, Any]]] = None,
+            delete: bool = False) -> List[Dict[str, Any]]:
+    nodes = rk_nodes() if nodes is None else nodes
+    path = ("summary", "shim_accounting", field)
+    if delete:
+        del_path(nodes[idx], path)
+    else:
+        set_path(nodes[idx], path, value)
+    return nodes
+
+
+def r2_negative_runtime_peer() -> List[Dict[str, Any]]:
+    """Astra R2 P1-2 repro: peer runtime_daemon_pss_bytes = -2 MiB -> 682.67 KiB/pod."""
+    return r2_shim(2, "runtime_daemon_pss_bytes", -2 * MIB, r2_per_pod_nodes())
+
+
+def r2_null_pod_peer() -> List[Dict[str, Any]]:
+    """Astra R2 P1-2 repro: peer with null pod count and null amortized runtime PSS."""
+    nodes = r2_per_pod_nodes(rt_pss=MIB * 6 // 10)
+    sh = nodes[2]["summary"]["shim_accounting"]
+    sh.update(pod_count=None, per_pod_runtime_amortized_pss_bytes=None, per_pod_shim_pss_bytes=None)
+    return nodes
+
+
+def r2_runtime_mirror_zeroed() -> List[Dict[str, Any]]:
+    """shim_accounting hides a peer's runtime PSS that by_role still reports (1.2 MiB -> 0.8 MiB/pod)."""
+    nodes = r2_per_pod_nodes(rt_pss=MIB * 12 // 10)
+    return r2_shim(2, "runtime_daemon_pss_bytes", 0, nodes)
+
+
+def r2_core_nodes(excl: Optional[Any] = None, idx: int = 2) -> List[Dict[str, Any]]:
+    """Astra R2 P1-3 repro: 34 MiB control plane + 2 MiB runtime per node = 108 MiB (FAIL)."""
+    nodes = [rk_node(n, cp_pss=34 * MIB) for n in NODE_NAMES]
+    if excl is not None:
+        set_path(nodes[idx], ("summary", "memory_process", "total_plumbing_excl_dns_pss_bytes"), excl)
+    return nodes
+
+
+def r2_core_role(idx: int, role: str, pss: Any = None, delete: bool = False) -> List[Dict[str, Any]]:
+    nodes = rk_nodes()
+    if delete:
+        del_path(nodes[idx], ("summary", "memory_process", "by_role", role))
+    else:
+        set_path(nodes[idx], ("summary", "memory_process", "by_role", role, "pss_bytes"), pss)
+    return nodes
+
+
+def r2_dns_counted_outside_core() -> List[Dict[str, Any]]:
+    """Positive control: DNS/aux PSS is recorded in by_role but excluded from core PSS."""
+    nodes = rk_nodes()
+    for n in nodes:
+        mem = n["summary"]["memory_process"]
+        mem["by_role"]["dns"] = _role(1, 5 * MIB, 4 * MIB, MIB, 5 * MIB, 4 * MIB)
+        mem["by_role"]["aux_system"] = _role(1, 3 * MIB, 2 * MIB, MIB, 3 * MIB, 2 * MIB)
+        mem["total_plumbing_pss_bytes"] += 8 * MIB
+        mem["process_count"] += 2
+    return nodes
+
+
+def k3s_single_host_labeled_3node() -> Dict[str, Any]:
+    """Astra R2 P1-4 repro: ONE K3s host captured with --node-role cluster --cluster-nodes 3."""
+    rep = k3s_node(NODE_NAMES[0])
+    rep["target"]["node_count"] = 3
+    rep["target"]["node_role"] = "cluster"
+    return rep
+
+
+def k3s_single_host_forged_cluster_fields() -> Dict[str, Any]:
+    rep = k3s_single_host_labeled_3node()
+    rep["merged_nodes"] = list(NODE_NAMES)
+    rep["host"]["hostname"] = ",".join(NODE_NAMES)
+    return rep
+
+
+def k3s_merged_with(hosts: Tuple[str, ...], node_count: Optional[int] = None) -> Dict[str, Any]:
+    rep = measure.merge_node_reports([k3s_node(h) for h in hosts], allow_duplicate_nodes=True, allow_skips=False)
+    if node_count is not None:
+        rep["target"]["node_count"] = node_count
+    return rep
+
+
+def k3s_cluster_with_cli_override_node() -> Dict[str, Any]:
+    nodes = [k3s_node(n) for n in NODE_NAMES]
+    nodes[1]["summary"]["shim_accounting"]["pod_count_source"] = "cli_override"
+    return merged(nodes)
+
+
+def astra_r2_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optional[Tuple[str, str]]]]:
+    def c(mod: Any, base: Any, cand: Any) -> Dict[str, Any]:
+        return mod.compare(base, cand, mod.verify_rustkube_identity(RK_VERSION))
+
+    def n(mod: Any, nodes: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return cli_report(mod, nodes=nodes)
+
+    pp, pss = "bench_per_pod_overhead", "bench_3node_pss_hard_gate"
+    return [
+        # --- P1-1: live arguments / imported pod counts can never override the per-pod denominator ---
+        ("r2_p1_1_control_2048kib_fails", lambda m: n(m, r2_per_pod_nodes()), "FAIL", (pp, "FAIL")),
+        ("r2_p1_1_measure_arg_pod_count", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--pod-count=67",)), "EXIT2", None),
+        ("r2_p1_1_measure_arg_node_name", lambda m: cli_report(
+            m, live=True, extra=("--measure-arg=--node-name=bench-node-b",)), "EXIT2", None),
+        ("r2_p1_1_node_cli_override", lambda m: n(m, r2_cli_override_pods()), "FAIL", None),
+        ("r2_p1_1_candidate_cli_override", lambda m: c(m, k3s_cluster(), set_path(
+            rk_cluster(), ("summary", "shim_accounting", "pod_count_source"), "cli_override")), "FAIL", None),
+        ("r2_p1_1_baseline_node_cli_override", lambda m: c(m, k3s_cluster_with_cli_override_node(),
+                                                          rk_cluster()), "FAIL", None),
+        ("r2_p1_1_node_unknown_pod_source", lambda m: n(m, r2_scoped(1, None, None)), "FAIL", None),
+        ("r2_p1_1_node_scoped_to_peer", lambda m: n(m, r2_scoped(1, "kubectl_node_scoped", NODE_NAMES[0])),
+         "FAIL", None),
+        ("r2_p1_1_node_scoped_to_foreign_node", lambda m: n(m, r2_scoped(1, "kubectl_node_scoped",
+                                                                         "bench-node-z")), "FAIL", None),
+        ("r2_p1_1_metrics_scoped_to_foreign_node", lambda m: n(m, r2_scoped(
+            2, "metrics_kubelet_running_pods", "bench-node-z")), "FAIL", None),
+        ("r2_p1_1_kubectl_scoped_without_name", lambda m: n(m, r2_scoped(0, "kubectl_node_scoped", None)),
+         "FAIL", None),
+        ("r2_p1_1_scope_provenance_missing", lambda m: n(m, r2_shim(0, "pod_count_node_name", None,
+                                                                    delete=True)), "FAIL", None),
+        ("r2_p1_1_same_short_label_double_count", lambda m: n(m, r2_same_short_label()), "FAIL", None),
+        ("r2_p1_1_kubectl_scoped_to_self_ok", lambda m: n(m, r2_scoped(
+            1, "kubectl_node_scoped", NODE_NAMES[1].upper())), "PASS", (pp, "PASS")),
+        # --- P1-2: every node's raw shim/runtime/pod-count inputs validated before aggregation ---
+        ("r2_p1_2_negative_runtime_peer", lambda m: n(m, r2_negative_runtime_peer()), "FAIL", None),
+        ("r2_p1_2_null_pod_count_peer", lambda m: n(m, r2_null_pod_peer()), "FAIL", None),
+        ("r2_p1_2_runtime_hidden_from_shim_accounting", lambda m: n(m, r2_runtime_mirror_zeroed()), "FAIL",
+         None),
+        ("r2_p1_2_null_amortized_with_pods", lambda m: n(m, r2_shim(
+            1, "per_pod_runtime_amortized_pss_bytes", None)), "FAIL", None),
+        ("r2_p1_2_bool_pod_count", lambda m: n(m, r2_shim(1, "pod_count", True)), "FAIL", None),
+        ("r2_p1_2_fractional_pod_count", lambda m: n(m, r2_shim(1, "pod_count", 22.5)), "FAIL", None),
+        ("r2_p1_2_zero_pod_peer_allowed", lambda m: n(m, r2_shim(2, "per_pod_runtime_amortized_pss_bytes", None,
+                                                                 r2_shim(2, "pod_count", 0))), "PASS",
+         (pp, "PASS")),
+        # --- P1-3: core PSS present, > 0 and equal to its included roles on EVERY node ---
+        ("r2_p1_3_control_108mib_fails", lambda m: n(m, r2_core_nodes()), "FAIL", (pss, "FAIL")),
+        ("r2_p1_3_peer_core_pss_zero", lambda m: n(m, r2_core_nodes(excl=0)), "FAIL", None),
+        ("r2_p1_3_peer_core_pss_below_roles", lambda m: n(m, r2_core_nodes(excl=35 * MIB)), "FAIL", None),
+        ("r2_p1_3_peer_core_pss_above_roles", lambda m: n(m, _bump_core(rk_nodes(), 0, 1)), "FAIL", None),
+        ("r2_p1_3_peer_core_role_missing", lambda m: n(m, r2_core_role(1, "other", delete=True)), "FAIL", None),
+        ("r2_p1_3_peer_excluded_role_negative", lambda m: n(m, r2_core_role(1, "dns", -5 * MIB)), "FAIL", None),
+        ("r2_p1_3_dns_aux_excluded_from_core_ok", lambda m: n(m, r2_dns_counted_outside_core()), "PASS",
+         (pss, "PASS")),
+        # --- P1-4: baseline K3s topology must be 3 corroborated distinct nodes too ---
+        ("r2_p1_4_k3s_single_host_labeled_3node", lambda m: c(m, k3s_single_host_labeled_3node(), rk_cluster()),
+         "FAIL", None),
+        ("r2_p1_4_k3s_single_host_forged_fields", lambda m: c(m, k3s_single_host_forged_cluster_fields(),
+                                                             rk_cluster()), "FAIL", None),
+        ("r2_p1_4_k3s_duplicate_identities", lambda m: c(m, k3s_merged_with(
+            (NODE_NAMES[0], NODE_NAMES[0], NODE_NAMES[1])), rk_cluster()), "FAIL", None),
+        ("r2_p1_4_k3s_two_nodes_labeled_3", lambda m: c(m, k3s_merged_with(NODE_NAMES[:2], node_count=3),
+                                                       rk_cluster()), "FAIL", None),
     ]
+
+
+def _bump_core(nodes: List[Dict[str, Any]], idx: int, delta: int) -> List[Dict[str, Any]]:
+    mem = nodes[idx]["summary"]["memory_process"]
+    mem["total_plumbing_excl_dns_pss_bytes"] += delta
+    return nodes
 
 
 def _zero_write_node_set() -> List[Dict[str, Any]]:
@@ -646,7 +838,7 @@ class HarnessSchemaContractTests(unittest.TestCase):
                         cr, "/system.slice/rustkube.service", current=30 * MIB, anon=20 * MIB, file_b=8 * MIB,
                         shmem=512 * KIB, slab_unreclaimable=MIB, sock=64 * KIB, pagetables=128 * KIB)
                     common = ["--proc-root", None, "--cgroup-root", None, "--rate-window", "0.2s",
-                              "--no-kubectl", "--bpftool-bin", "nonexistent-bpftool-bin", "--pod-count", "10"]
+                              "--no-kubectl", "--bpftool-bin", "nonexistent-bpftool-bin"]
                     for target, proc, cg, port, outs in (("k3s", pk, ck, k3s_port, k3s_nodes),
                                                          ("rustkube", pr, cr, rk_port, rk_nodes)):
                         out = root / f"{target}-{i}.json"
@@ -1006,13 +1198,14 @@ class AstraR1BlockerTests(unittest.TestCase):
                 self.assertNotIn("secret-value-123", errs[0])
 
     def test_p1_4_allowlisted_forms(self) -> None:
-        ok = ["--metrics-url=https://127.0.0.1:6443/metrics", "--metrics-token-file=/run/t", "--pod-count=23",
-              "--node-name=n1", "--rate-window=2s", "--no-kubectl", "--insecure-skip-verify", "--probe-sched-yield",
+        ok = ["--metrics-url=https://127.0.0.1:6443/metrics", "--metrics-token-file=/run/t", "--rate-window=2s", "--no-kubectl", "--insecure-skip-verify", "--probe-sched-yield",
               "--metrics-url=--merge"]  # a value that merely looks like a flag stays a value (single token)
         self.assertEqual(cb.validate_measure_args(ok), [])
         bad = ["--metrics-url", "--metrics-url=", "--no-kubectl=true", "--metrics-u=x", "--kube=/x", "--out=/x",
                "--clus=3", "-ox", "x.json", "", "--", "--target", "--node-role=cluster",
-               "--cluster-nodes=3", "--merge", "--diff", "--kubeconfig=/k"]
+               "--cluster-nodes=3", "--merge", "--diff", "--kubeconfig=/k",
+               # Astra R2 P1-1: gate inputs are harness-owned
+               "--pod-count=67", "--pod-count", "--node-name=peer-b", "--node-name"]
         for i, tok in enumerate(bad):
             errs = cb.validate_measure_args([tok])
             self.assertEqual(len(errs), 1, tok)
@@ -1028,6 +1221,137 @@ class AstraR1BlockerTests(unittest.TestCase):
             out = pathlib.Path(tmp) / "o.json"
             self.assertIn("rejected", cb.run_live_capture(ns, out) or "")
             self.assertFalse(out.exists())
+
+
+class AstraR2BlockerTests(unittest.TestCase):
+    """Astra R2 P1 repros: the exact forged inputs, the numbers they used to produce, and the fix."""
+
+    def _merged_per_pod_kib(self, nodes: List[Dict[str, Any]]) -> float:
+        rep = merged(copy.deepcopy(nodes))
+        total, problem, _parts = cb.per_pod_overhead_bytes(rep)
+        self.assertIsNone(problem)
+        return (total or 0.0) / KIB
+
+    def test_p1_1_pod_count_override_would_flip_2048_to_89_kib(self) -> None:
+        self.assertAlmostEqual(self._merged_per_pod_kib(r2_per_pod_nodes()), 2048.0, places=2)
+        forged = r2_cli_override_pods()
+        self.assertAlmostEqual(self._merged_per_pod_kib(forged), 89.04, places=2)  # what R2 accepted
+        errs = cb.validate_node_reports(forged, 1)
+        self.assertTrue(any("cli_override" in e and "#0" in e for e in errs), errs)
+        self.assertEqual(cli_report(cb, nodes=forged)["verdict"], "FAIL")
+
+    def test_p1_1_gate_flags_rejected_as_measure_args(self) -> None:
+        for flag in ("--pod-count", "--node-name"):
+            self.assertNotIn(flag, cb.MEASURE_ARG_VALUE_FLAGS | cb.MEASURE_ARG_BOOL_FLAGS)
+            for tok in (flag, f"{flag}=secret-value-123"):
+                errs = cb.validate_measure_args([tok])
+                self.assertEqual(len(errs), 1, tok)
+                self.assertIn("gate input", errs[0])
+                self.assertNotIn("secret-value-123", errs[0])
+        self.assertNotIn("--pod-count", (TOOL_DIR / "run.sh").read_text(encoding="utf-8").split(
+            "--measure-arg=--metrics-url")[1].split("\n")[0])
+
+    def test_p1_1_harness_records_pod_count_scope(self) -> None:
+        mem = rk_node(NODE_NAMES[0])["summary"]["memory_process"]
+        sh = measure.compute_shim_accounting("rustkube", mem, None, 7, None, kubectl_node_scoped=True,
+                                             pod_count_node_name=NODE_NAMES[0])
+        self.assertEqual((sh["pod_count"], sh["pod_count_source"], sh["pod_count_node_name"]),
+                         (7, "kubectl_node_scoped", NODE_NAMES[0]))
+        sh = measure.compute_shim_accounting("rustkube", mem, None, None, 5)
+        self.assertIn("pod_count_node_name", sh)
+        self.assertIsNone(sh["pod_count_node_name"])
+        nodes = rk_nodes()
+        nodes[1]["summary"]["shim_accounting"]["pod_count_source"] = "cli_override"
+        m = merged(nodes)["summary"]["shim_accounting"]
+        self.assertEqual(m["node_pod_count_sources"],
+                         ["metrics_kubelet_running_pods", "cli_override", "metrics_kubelet_running_pods"])
+        self.assertEqual(m["node_pod_count_node_names"], [None, None, None])
+
+    def test_p1_1_peer_node_scope_never_double_counted(self) -> None:
+        for nodes, needle in ((r2_scoped(1, "kubectl_node_scoped", NODE_NAMES[0]), "different node"),
+                              (r2_scoped(1, "kubectl_node_scoped", "bench-node-z"), "different node"),
+                              (r2_scoped(2, "metrics_kubelet_running_pods", "bench-node-z"), "different node"),
+                              (r2_scoped(0, "kubectl_node_scoped", None), "without a recorded"),
+                              (r2_shim(0, "pod_count_node_name", None, delete=True), "pod_count_node_name missing"),
+                              (r2_same_short_label(), "double-counted")):
+            errs = cb.validate_node_reports(nodes, 1)
+            self.assertTrue(any(needle in e for e in errs), (needle, errs))
+            rep = cli_report(cb, nodes=nodes)
+            self.assertEqual(rep["verdict"], "FAIL")
+            text = json.dumps(rep)
+            for name in ("bench-node-z", "bench-node-a.zone-1"):
+                self.assertNotIn(name, text)
+        self.assertEqual(cb.validate_node_reports(r2_scoped(1, "kubectl_node_scoped", NODE_NAMES[1]), 1), [])
+
+    def test_p1_2_negative_runtime_peer_would_flip_2048_to_682_kib(self) -> None:
+        forged = r2_negative_runtime_peer()
+        self.assertAlmostEqual(self._merged_per_pod_kib(forged), 682.67, places=2)  # what R2 accepted
+        errs = cb.validate_node_reports(forged, 1)
+        self.assertIn("rustkube node report #2: shim_accounting.runtime_daemon_pss_bytes negative", errs)
+        self.assertEqual(cli_report(cb, nodes=forged)["verdict"], "FAIL")
+
+    def test_p1_2_null_pod_count_peer_rejected(self) -> None:
+        errs = cb.validate_node_reports(r2_null_pod_peer(), 1)
+        self.assertIn("rustkube node report #2: shim_accounting.pod_count null", errs)
+
+    def test_p1_2_every_raw_input_fails_closed(self) -> None:
+        fields = cb.SHIM_RAW_COUNT_FIELDS + cb.SHIM_RAW_BYTE_FIELDS
+        self.assertTrue({"pod_count", "runtime_daemon_pss_bytes", "shim_total_pss_bytes"} <= set(fields))
+        for field in fields:
+            for label, value, delete in (("missing", None, True), ("null", None, False), ("negative", -1, False),
+                                         ("nan", float("nan"), False), ("inf", float("inf"), False),
+                                         ("bool", True, False), ("non_numeric", "12", False)):
+                errs = cb.validate_node_reports(r2_shim(1, field, value, delete=delete), 1)
+                self.assertIn(f"rustkube node report #1: shim_accounting.{field} {label}", errs, (field, label))
+        for field in cb.SHIM_RAW_COUNT_FIELDS:
+            errs = cb.validate_node_reports(r2_shim(0, field, 2.5), 1)
+            self.assertIn(f"rustkube node report #0: shim_accounting.{field} non_integer", errs)
+        for field in ("per_pod_shim_pss_bytes", "per_pod_runtime_amortized_pss_bytes"):
+            errs = cb.validate_node_reports(r2_shim(0, field, None), 1)
+            self.assertTrue(any(f"{field} null with pod_count=23" in e for e in errs), errs)
+        errs = cb.validate_node_reports(r2_runtime_mirror_zeroed(), 1)
+        self.assertTrue(any("runtime_daemon_pss_bytes disagrees with by_role.runtime_daemon" in e
+                            for e in errs), errs)
+
+    def test_p1_3_zero_peer_core_pss_would_flip_108_to_72_mib(self) -> None:
+        forged = r2_core_nodes(excl=0)
+        pss = merged(copy.deepcopy(forged))["summary"]["memory_process"]["total_plumbing_excl_dns_pss_bytes"]
+        self.assertEqual(pss, 72 * MIB)  # what R2 accepted
+        honest = merged(r2_core_nodes())["summary"]["memory_process"]["total_plumbing_excl_dns_pss_bytes"]
+        self.assertEqual(honest, 108 * MIB)
+        errs = cb.validate_node_reports(forged, 1)
+        self.assertTrue(any("#2" in e and "== 0" in e for e in errs), errs)
+        self.assertTrue(any("#2" in e and "inconsistent with its process roles" in e for e in errs), errs)
+        self.assertEqual(cli_report(cb, nodes=forged)["verdict"], "FAIL")
+
+    def test_p1_3_core_pss_definition_matches_harness(self) -> None:
+        procs = [{"role": r, "comm": r, "memory": {"pss_bytes": v, "rss_bytes": v, "pss_anon_bytes": 0,
+                                                   "pss_file_bytes": 0, "private_dirty_bytes": 0},
+                  "memory_source": "smaps_rollup"}
+                 for r, v in (("control_plane", 30 * MIB), ("runtime_daemon", 2 * MIB), ("pod_shim", MIB),
+                              ("other", 512 * KIB), ("dns", 9 * MIB), ("aux_system", 4 * MIB))]
+        mem = measure.summarize_process_memory(procs)
+        node = rk_node(NODE_NAMES[0])
+        node["summary"]["memory_process"] = mem
+        self.assertEqual(cb.validate_node_core_pss(node, "n"), [])
+        mem["total_plumbing_excl_dns_pss_bytes"] -= 1
+        self.assertEqual(len(cb.validate_node_core_pss(node, "n")), 1)
+        for bad in (None, float("nan"), -1, True):
+            node["summary"]["memory_process"]["total_plumbing_excl_dns_pss_bytes"] = bad
+            self.assertTrue(cb.validate_node_core_pss(node, "n"))
+
+    def test_p1_4_single_host_k3s_baseline_rejected(self) -> None:
+        base = k3s_single_host_labeled_3node()
+        self.assertEqual(cb.distinct_node_identities(base)[0], 1)
+        rep = run_compare(base, rk_cluster())
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual([g["status"] for g in rep["exit_criteria"]], ["PASS"] * 3)  # only topology fails it
+        row = next(r for r in rep["parity"] if r["field"] == "distinct_node_identities")
+        self.assertEqual((row["baseline_k3s"], row["rustkube"], row["status"]), (1, 3, "MISMATCH_FATAL"))
+        self.assertTrue(any("distinct_node_identities mismatch" in e for e in rep["errors"]), rep["errors"])
+        ok = run_compare(k3s_cluster(), rk_cluster())
+        row = next(r for r in ok["parity"] if r["field"] == "distinct_node_identities")
+        self.assertEqual((row["baseline_k3s"], row["rustkube"], row["status"]), (3, 3, "MATCH"))
 
 
 class CliTests(unittest.TestCase):
@@ -1358,8 +1682,8 @@ MUTATIONS: List[Tuple[str, str, str]] = [
     ("zero-sample capture accepted", "    elif sc is not None and sc < 1:", "    elif False:"),
     ("schema version unchecked", "if isinstance(sv, bool) or sv != measure.SCHEMA_VERSION:", "if False:"),
     ("approx pss accepted", "        if unreliable:\n", "        if False:\n"),
-    ("topology parity not fatal", "add(\"topology\", \"target.node_count\", bn, cn, bn == cn, f\"k3s={bn} rustkube={cn}\", hard=True)",
-     "add(\"topology\", \"target.node_count\", bn, cn, bn == cn, f\"k3s={bn} rustkube={cn}\", hard=False)"),
+    # (R1 "topology parity not fatal" on the node_count row is now an equivalent mutant: the
+    # corroborated distinct-identity row below implies node_count == 3 on both sides.)
     ("parity strict flag ignored", "    if fail_on_parity_warnings and warnings:", "    if False:"),
     ("hardware tolerance ignored", "d <= tolerance_pct,\n            f\"k3s={bv:.0f}", "True,\n            f\"k3s={bv:.0f}"),
     ("metric failures ignored in verdict", "passed = not errors and not failed_gates and not failed_metrics",
@@ -1368,6 +1692,52 @@ MUTATIONS: List[Tuple[str, str, str]] = [
      "passed = not errors and not failed_metrics"),
     ("override ignored", "        thr = overrides.get(mid, threshold_pct)\n        row = _row(mid, label, unit, tier",
      "        thr = threshold_pct\n        row = _row(mid, label, unit, tier"),
+    # Astra R2 P1-1: pod count is measured on the captured host, never operator-typed.
+    ("R2 P1-1 --pod-count allowlisted", "    \"--probe-url\", \"--probe-count\", \"--probe-timeout\",\n",
+     "    \"--probe-url\", \"--probe-count\", \"--probe-timeout\", \"--pod-count\",\n"),
+    ("R2 P1-1 --node-name allowlisted", "    \"--probe-url\", \"--probe-count\", \"--probe-timeout\",\n",
+     "    \"--probe-url\", \"--probe-count\", \"--probe-timeout\", \"--node-name\",\n"),
+    ("R2 P1-1 cli_override source accepted", "    if src == CLI_OVERRIDE_POD_SOURCE:\n", "    if False:\n"),
+    ("R2 P1-1 merged per-node cli_override accepted",
+     "bad = [i for i, s in enumerate(per_node) if s == CLI_OVERRIDE_POD_SOURCE]", "bad = []"),
+    ("R2 P1-1 node pod source allowlist dropped", "    if src not in NODE_POD_SOURCES:\n", "    if False:\n"),
+    ("R2 P1-1 node-scoped name unchecked",
+     "        if not _valid_identity(scoped) or not _valid_identity(hn) or not _same_node(scoped, hn):",
+     "        if False:"),
+    ("R2 P1-1 node-name match always true",
+     "    return a == b or a == b.split(\".\", 1)[0] or b == a.split(\".\", 1)[0]", "    return True"),
+    ("R2 P1-1 kubectl-scoped without name accepted",
+     "    if src in NODE_NAME_SCOPED_POD_SOURCES and scoped is None:", "    if False:"),
+    ("R2 P1-1 scope provenance optional", "    if \"pod_count_node_name\" not in shim:\n", "    if False:\n"),
+    ("R2 P1-1 duplicate pod scope accepted", "            if scope in scopes:\n", "            if False:\n"),
+    # Astra R2 P1-2: raw per-node shim/runtime/pod-count inputs.
+    ("R2 P1-2 raw counts unchecked",
+     "        _v, problem = count_at(shim, (field,))\n        if problem is not None:",
+     "        _v, problem = count_at(shim, (field,))\n        if False:"),
+    ("R2 P1-2 raw bytes unchecked",
+     "        _v, problem = number_at(shim, (field,))\n        if problem is not None:\n            errors.append(f\"{role}: shim_accounting.{field} {problem}\")",
+     "        _v, problem = number_at(shim, (field,))\n        if False:\n            errors.append(f\"{role}: shim_accounting.{field} {problem}\")"),
+    ("R2 P1-2 by_role mirror unchecked",
+     "        if sp is None and (rp is not None or abs((sv or 0.0) - (rv or 0.0)) > 0.5):", "        if False:"),
+    ("R2 P1-2 per-pod inputs with pods unchecked",
+     "                errors.append(f\"{role}: shim_accounting.{field} {problem} with pod_count={pods}\")",
+     "                pass"),
+    # Astra R2 P1-3: per-node core PSS consistency.
+    ("R2 P1-3 core PSS vs roles unchecked", "    if excl is not None and abs(excl - included) > 0.5:", "    if False:"),
+    ("R2 P1-3 per-node core PSS validation skipped", "        errors.extend(validate_node_core_pss(node, role))\n",
+     ""),
+    ("R2 P1-3 dns/aux counted as core", "        elif r not in EXCLUDED_CORE_ROLES:", "        else:"),
+    ("R2 P1-3 core role presence unchecked", "        if not isinstance(by_role.get(r), dict):", "        if False:"),
+    ("R2 P1-3 role PSS validity unchecked",
+     "        if p is not None:\n            errors.append(f\"{role}: memory_process.by_role.{r}.pss_bytes {p}\")",
+     "        if False:\n            errors.append(f\"{role}: memory_process.by_role.{r}.pss_bytes {p}\")"),
+    # Astra R2 P1-4: baseline topology corroboration.
+    ("R2 P1-4 baseline identities unchecked", "    b_ok = bdp is None and bd == EXPECTED_NODE_COUNT", "    b_ok = True"),
+    # ("b_ok = bdp is None" without the == 3 check is equivalent: a corroborated report has
+    # node_count == distinct, and the fatal node_count row already pins it to the candidate's 3.)
+    ("R2 P1-4 identity topology not fatal",
+     "f\"requires {EXPECTED_NODE_COUNT} corroborated distinct nodes on both sides\", hard=True)",
+     "f\"requires {EXPECTED_NODE_COUNT} corroborated distinct nodes on both sides\", hard=False)"),
 ]
 
 

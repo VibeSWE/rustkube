@@ -30,9 +30,16 @@ required metrics, control-plane PSS > 0, distinct non-empty host identity), and 
 corroborated node identities (`merged_nodes` == `host.hostname` split ==
 `target.node_count`), never an uncorroborated `node_count` scalar.
 
+Every per-node report's raw inputs to the merged gates are validated too (Astra R2): the
+shim / runtime-daemon byte and count inputs `measure.merge_node_reports` sums must be present,
+finite, non-bool, >= 0 and agree with `by_role`; the pod count must be measured (never
+`cli_override`) and scoped to the measured host itself; and `total_plumbing_excl_dns_pss_bytes`
+must be > 0 and equal the sum of its included (non-DNS/aux) `by_role` PSS. Baseline topology
+parity likewise requires 3 corroborated distinct node identities on the K3s side.
+
 `--measure-arg` is restricted to `MEASURE_ARG_VALUE_FLAGS` / `MEASURE_ARG_BOOL_FLAGS`
-(metrics/probe tuning only); mode, target, identity, process-discovery and output
-flags of measure.py are harness-owned and rejected as usage errors.
+(metrics/probe tuning only); mode, target, identity, pod-count/node-scope, process-discovery
+and output flags of measure.py are harness-owned and rejected as usage errors.
 
 Exit criteria (verbatim from `docs/build-graph/graph.yaml`, see `EXIT_CRITERIA`):
   * `3-node PSS <= 96 MiB hard gate`
@@ -178,11 +185,35 @@ CONTROL_PLANE_PSS_PATH = ("memory_process", "by_role", "control_plane", "pss_byt
 # tokens, short options, argparse prefix abbreviations, and every harness-owned flag (`--merge`,
 # `--diff`, `--target`, `--node-role`, `--cluster-nodes`, `--kubeconfig`, `-o/--output`,
 # `--duration`, `--interval`, `--proc-root`, `--pid`, `--process-regex`, ...) -- is rejected.
+# `--pod-count` (overrides the per-pod denominator) and `--node-name` (re-scopes the pod count to
+# another node) are gate inputs, not tuning, so they are harness-owned too (Astra R2 P1-1).
 MEASURE_ARG_VALUE_FLAGS = frozenset({
     "--metrics-url", "--metrics-token-file", "--metrics-cacert", "--metrics-cert", "--metrics-key",
-    "--probe-url", "--probe-count", "--probe-timeout", "--pod-count", "--node-name",
+    "--probe-url", "--probe-count", "--probe-timeout",
     "--rate-window", "--checkpoint-every",
 })
+MEASURE_ARG_FORBIDDEN_GATE_FLAGS = frozenset({"--pod-count", "--node-name"})
+
+# Pod-count provenance (Astra R2 P1-1). An operator-typed `--pod-count` is never gate evidence.
+CLI_OVERRIDE_POD_SOURCE = "cli_override"
+MERGED_POD_SOURCE = "merged_nodes"
+NODE_POD_SOURCES = frozenset({"kubectl_node_scoped", "metrics_kubelet_running_pods", "shim_process_count"})
+# Sources whose node scope is chosen by measure.py `--node-name` (must be the measured host).
+NODE_NAME_SCOPED_POD_SOURCES = frozenset({"kubectl_node_scoped"})
+
+# Raw shim_accounting inputs `measure.merge_node_reports` sums (Astra R2 P1-2).
+SHIM_RAW_COUNT_FIELDS = ("pod_count", "shim_process_count", "runtime_daemon_process_count")
+SHIM_RAW_BYTE_FIELDS = ("shim_total_pss_bytes", "shim_total_rss_bytes",
+                        "runtime_daemon_pss_bytes", "runtime_daemon_rss_bytes")
+# shim_accounting byte field -> (by_role role, field) it must equal (measure.py keeps them in sync).
+SHIM_ROLE_MIRRORS = (
+    ("shim_total_pss_bytes", "pod_shim", "pss_bytes"),
+    ("shim_total_rss_bytes", "pod_shim", "rss_bytes"),
+    ("runtime_daemon_pss_bytes", "runtime_daemon", "pss_bytes"),
+    ("runtime_daemon_rss_bytes", "runtime_daemon", "rss_bytes"),
+)
+# measure.py: total_plumbing_excl_dns_pss_bytes = sum(by_role PSS) - dns - aux_system (Astra R2 P1-3).
+EXCLUDED_CORE_ROLES = frozenset({"dns", "aux_system"})
 MEASURE_ARG_BOOL_FLAGS = frozenset({"--insecure-skip-verify", "--no-kubectl", "--probe-sched-yield"})
 _FLAG_NAME_RE = re.compile(r"^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*$")
 
@@ -322,9 +353,33 @@ def validate_report(report: Any, role: str, expected_target: str) -> List[str]:
     invalid_nodes = report.get("invalid_merged_nodes") or []
     if invalid_nodes:
         errors.append(f"{role}: merged report contains {len(invalid_nodes)} invalid node report(s)")
+    errors.extend(_pod_source_errors(report, role))
     for key in ("shim_accounting", "latency"):
         if not isinstance(report["summary"].get(key), dict):
             errors.append(f"{role}: summary.{key} missing")
+    return errors
+
+
+def _pod_source_errors(report: Dict[str, Any], role: str) -> List[str]:
+    """A `--pod-count` (`cli_override`) pod count is operator-typed, never measured: reject it on
+    any report, including per-node provenance carried through a merge (Astra R2 P1-1)."""
+    summary = report.get("summary")
+    shim = summary.get("shim_accounting") if isinstance(summary, dict) else None
+    if not isinstance(shim, dict):
+        return []
+    errors: List[str] = []
+    src = shim.get("pod_count_source")
+    if src == CLI_OVERRIDE_POD_SOURCE:
+        errors.append(f"{role}: shim_accounting.pod_count_source == cli_override "
+                      "(operator-supplied --pod-count is not a measured pod count)")
+    per_node = shim.get("node_pod_count_sources")
+    if src == MERGED_POD_SOURCE and per_node is not None:
+        if not isinstance(per_node, list):
+            errors.append(f"{role}: shim_accounting.node_pod_count_sources is not a list")
+        else:
+            bad = [i for i, s in enumerate(per_node) if s == CLI_OVERRIDE_POD_SOURCE]
+            if bad:
+                errors.append(f"{role}: merged node(s) #{bad} used a cli_override pod count")
     return errors
 
 
@@ -365,6 +420,107 @@ def distinct_node_identities(report: Dict[str, Any]) -> Tuple[int, Optional[str]
     return distinct, None
 
 
+def _host_key(name: str) -> str:
+    return name.strip().rstrip(".").lower()
+
+
+def _same_node(node_name: str, hostname: str) -> bool:
+    """Kubernetes node name == host.hostname (case-insensitive; FQDN vs its short label allowed)."""
+    a, b = _host_key(node_name), _host_key(hostname)
+    if not a or not b:
+        return False
+    return a == b or a == b.split(".", 1)[0] or b == a.split(".", 1)[0]
+
+
+def validate_node_pod_accounting(node: Dict[str, Any], role: str) -> Tuple[List[str], Optional[str]]:
+    """Validate one node's shim/runtime/pod-count inputs to the merged per-pod metric.
+
+    Returns (errors, node-scope key used for the cross-node distinctness check).
+    """
+    errors: List[str] = []
+    summary = node.get("summary") if isinstance(node.get("summary"), dict) else {}
+    shim = summary.get("shim_accounting")
+    if not isinstance(shim, dict):
+        return [f"{role}: summary.shim_accounting missing"], None
+    for field in SHIM_RAW_COUNT_FIELDS:
+        _v, problem = count_at(shim, (field,))
+        if problem is not None:
+            errors.append(f"{role}: shim_accounting.{field} {problem}")
+    for field in SHIM_RAW_BYTE_FIELDS:
+        _v, problem = number_at(shim, (field,))
+        if problem is not None:
+            errors.append(f"{role}: shim_accounting.{field} {problem}")
+    if shim.get("shim_total_private_dirty_bytes") is not None:
+        _v, problem = number_at(shim, ("shim_total_private_dirty_bytes",))
+        if problem is not None:
+            errors.append(f"{role}: shim_accounting.shim_total_private_dirty_bytes {problem}")
+    mem = summary.get("memory_process") if isinstance(summary.get("memory_process"), dict) else {}
+    for field, brole, bfield in SHIM_ROLE_MIRRORS:
+        sv, sp = number_at(shim, (field,))
+        rv, rp = number_at(mem, ("by_role", brole, bfield))
+        if sp is None and (rp is not None or abs((sv or 0.0) - (rv or 0.0)) > 0.5):
+            errors.append(f"{role}: shim_accounting.{field} disagrees with by_role.{brole}.{bfield} "
+                          f"({rp or 'mismatch'})")
+    pods, pproblem = count_at(shim, ("pod_count",))
+    if pproblem is None and pods:
+        for field in ("per_pod_shim_pss_bytes", "per_pod_runtime_amortized_pss_bytes"):
+            _v, problem = number_at(shim, (field,))
+            if problem is not None:
+                errors.append(f"{role}: shim_accounting.{field} {problem} with pod_count={pods}")
+    src = shim.get("pod_count_source")
+    if src not in NODE_POD_SOURCES:
+        errors.append(f"{role}: shim_accounting.pod_count_source={src!r} is not a measured node-local "
+                      f"source ({', '.join(sorted(NODE_POD_SOURCES))})")
+    host = node.get("host")
+    hn = host.get("hostname") if isinstance(host, dict) else None
+    if "pod_count_node_name" not in shim:
+        errors.append(f"{role}: shim_accounting.pod_count_node_name missing (capture predates pod-count "
+                      "node-scope provenance; re-capture with the in-repo harness)")
+        return errors, None
+    scoped = shim.get("pod_count_node_name")
+    if src in NODE_NAME_SCOPED_POD_SOURCES and scoped is None:
+        errors.append(f"{role}: {src} pod count without a recorded pod_count_node_name")
+    if scoped is not None:
+        if not _valid_identity(scoped) or not _valid_identity(hn) or not _same_node(scoped, hn):
+            errors.append(f"{role}: pod count scoped to a different node than the measured host "
+                          "(pod_count_node_name != host.hostname)")
+            return errors, None
+    key = _host_key(scoped if isinstance(scoped, str) else hn) if _valid_identity(hn) else None
+    return errors, (key.split(".", 1)[0] if key else None)
+
+
+def validate_node_core_pss(node: Dict[str, Any], role: str) -> List[str]:
+    """`total_plumbing_excl_dns_pss_bytes` must be > 0 and equal its included by_role PSS (measure.py
+    definition: sum of every by_role PSS minus dns and aux_system)."""
+    summary = node.get("summary") if isinstance(node.get("summary"), dict) else {}
+    mem = summary.get("memory_process")
+    if not isinstance(mem, dict):
+        return []  # validate_report already reported it
+    errors: List[str] = []
+    excl, problem = number_at(mem, ("total_plumbing_excl_dns_pss_bytes",))
+    if problem is not None:
+        errors.append(f"{role}: memory_process.total_plumbing_excl_dns_pss_bytes {problem}")
+    elif not excl:
+        errors.append(f"{role}: memory_process.total_plumbing_excl_dns_pss_bytes == 0 (empty core PSS)")
+    by_role = mem.get("by_role")
+    if not isinstance(by_role, dict):
+        return errors + [f"{role}: memory_process.by_role missing"]
+    for r in sorted(measure.CORE_GATE_ROLES):
+        if not isinstance(by_role.get(r), dict):
+            errors.append(f"{role}: memory_process.by_role.{r} missing")
+    included = 0.0
+    for r, entry in sorted(by_role.items()):
+        v, p = number_at(entry, ("pss_bytes",))
+        if p is not None:
+            errors.append(f"{role}: memory_process.by_role.{r}.pss_bytes {p}")
+        elif r not in EXCLUDED_CORE_ROLES:
+            included += v or 0.0
+    if excl is not None and abs(excl - included) > 0.5:
+        errors.append(f"{role}: memory_process.total_plumbing_excl_dns_pss_bytes ({excl:.0f}) != sum of "
+                      f"included by_role PSS ({included:.0f}): core PSS inconsistent with its process roles")
+    return errors
+
+
 def validate_node_reports(nodes: Sequence[Any], min_samples: int) -> List[str]:
     """Validate EVERY per-node RustKube report before merging (merging hides per-node gaps).
 
@@ -372,6 +528,7 @@ def validate_node_reports(nodes: Sequence[Any], min_samples: int) -> List[str]:
     """
     errors: List[str] = []
     seen: Dict[str, int] = {}
+    scopes: Dict[str, int] = {}
     for i, node in enumerate(nodes):
         role = f"rustkube node report #{i}"
         errors.extend(validate_report(node, role, "rustkube"))
@@ -390,6 +547,15 @@ def validate_node_reports(nodes: Sequence[Any], min_samples: int) -> List[str]:
         summary = node.get("summary")
         if not isinstance(summary, dict):
             continue
+        pod_errors, scope = validate_node_pod_accounting(node, role)
+        errors.extend(pod_errors)
+        if scope is not None:
+            if scope in scopes:
+                errors.append(f"{role}: pod count node scope duplicates node report #{scopes[scope]} "
+                              "(peer pods would be double-counted)")
+            else:
+                scopes[scope] = i
+        errors.extend(validate_node_core_pss(node, role))
         api = (summary.get("latency") or {}).get("api") if isinstance(summary.get("latency"), dict) else None
         api_ok = isinstance(api, dict) and api.get("available") is True
         if not api_ok:
@@ -426,6 +592,9 @@ def validate_measure_args(tokens: Sequence[str]) -> List[str]:
         elif name in MEASURE_ARG_BOOL_FLAGS:
             if has_value:
                 errors.append(f"--measure-arg #{i} ({shown}) is a boolean flag and takes no value")
+        elif name in MEASURE_ARG_FORBIDDEN_GATE_FLAGS:
+            errors.append(f"--measure-arg #{i} ({shown}) overrides a gate input (pod count / node scope) "
+                          "and is harness-owned")
         else:
             errors.append(f"--measure-arg #{i} ({shown}) is not an allowed measure.py tuning flag "
                           "(harness-owned mode/target/identity/discovery/output flags and positional "
@@ -773,6 +942,15 @@ def parity_checks(baseline: Dict[str, Any], candidate: Dict[str, Any], tolerance
         errors.append("topology parity: target.node_count unreadable")
     else:
         add("topology", "target.node_count", bn, cn, bn == cn, f"k3s={bn} rustkube={cn}", hard=True)
+    # A node_count scalar is only a label: both sides must be merged captures of 3 corroborated,
+    # distinct node identities before topology parity is accepted (Astra R2 P1-4).
+    bd, bdp = distinct_node_identities(baseline)
+    cd, cdp = distinct_node_identities(candidate)
+    b_ok = bdp is None and bd == EXPECTED_NODE_COUNT
+    c_ok = cdp is None and cd == EXPECTED_NODE_COUNT
+    add("topology", "distinct_node_identities", bd, cd, b_ok and c_ok,
+        f"k3s={bd}{f' ({bdp})' if bdp else ''} rustkube={cd}{f' ({cdp})' if cdp else ''}; "
+        f"requires {EXPECTED_NODE_COUNT} corroborated distinct nodes on both sides", hard=True)
 
     for field in ("arch", "cgroup_version", "kernel"):
         b, c = bh.get(field), ch.get(field)
@@ -953,6 +1131,10 @@ def _hostnames(*reports: Any) -> List[str]:
         for n in rep.get("invalid_merged_nodes") or []:
             if isinstance(n, str) and n:
                 names.append(n)
+        summary = rep.get("summary") if isinstance(rep.get("summary"), dict) else {}
+        shim = summary.get("shim_accounting") if isinstance(summary.get("shim_accounting"), dict) else {}
+        scoped = [shim.get("pod_count_node_name")] + list(shim.get("node_pod_count_node_names") or [])
+        names.extend(n for n in scoped if isinstance(n, str) and n and n != "?")
     # longest first so substrings never leave a partial name behind
     return sorted(set(names), key=len, reverse=True)
 

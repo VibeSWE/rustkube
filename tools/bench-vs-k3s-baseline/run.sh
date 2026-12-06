@@ -20,13 +20,15 @@
 #
 #   # (a) live: verify the shipped release binary + serving identity, capture THIS
 #   #     node (single-node capture), merge with the 2 peer nodes' captures, compare.
-#   #     --measure-arg accepts only allowlisted --flag=VALUE tuning tokens.
+#   #     --measure-arg accepts only allowlisted --flag=VALUE tuning tokens; gate inputs
+#   #     (--pod-count, --node-name) are harness-owned: the pod count is always measured
+#   #     on the captured host itself.
 #   tools/bench-vs-k3s-baseline/run.sh \
 #       --baseline-report <k3s-3node.json> \
 #       --bin-dir <dir containing rustkube-server-single> \
 #       --kubeconfig <kubeconfig> \
 #       --rustkube-node-report <peer-b.json> --rustkube-node-report <peer-c.json> \
-#       --measure-arg=--metrics-url=<url> --measure-arg=--pod-count=<n> \
+#       --measure-arg=--metrics-url=<url> --measure-arg=--no-kubectl \
 #       --duration 24h --interval 60s \
 #       --report-out <comparison.json>
 #

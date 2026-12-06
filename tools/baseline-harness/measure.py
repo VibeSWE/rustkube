@@ -2358,6 +2358,7 @@ def compute_shim_accounting(
     kubectl_pod_count: Optional[int],
     metrics_pod_count: Optional[int],
     kubectl_node_scoped: bool = False,
+    pod_count_node_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     shim = mem_summary["by_role"]["pod_shim"]
     rt = mem_summary["by_role"]["runtime_daemon"]
@@ -2409,6 +2410,9 @@ def compute_shim_accounting(
         "model": model,
         "pod_count": pod_count,
         "pod_count_source": pod_source,
+        # `--node-name` that scoped the kubectl / kubelet_running_pods pod count (None = this host's
+        # own hostname). Lets consumers prove a node-scoped pod count belongs to the measured host.
+        "pod_count_node_name": pod_count_node_name,
         "ignored_cluster_pod_count": ignored_cluster_pods,
         "shim_process_count": shim_count,
         "shim_total_pss_bytes": shim["pss_bytes"],
@@ -3841,6 +3845,7 @@ class HarnessRunner:
             kubectl_pod_count=kubectl_meta.get("running_pods"),
             metrics_pod_count=curr_snap["raw_metrics"].get("running_pods_metric"),
             kubectl_node_scoped=bool(kubectl_meta.get("node_scoped")),
+            pod_count_node_name=self.args.node_name or None,
         )
         cpu = compute_cpu_and_scheduling(
             prev_snap["processes"] if prev_snap else None,
@@ -5016,6 +5021,11 @@ def merge_node_reports(
         "model": model,
         "pod_count": pod_count,
         "pod_count_source": "merged_nodes",
+        # Per-node pod-count provenance survives the merge (consumers reject cli_override counts).
+        "node_pod_count_sources": [r["summary"]["shim_accounting"].get("pod_count_source") for r in reports],
+        "node_pod_count_node_names": [
+            r["summary"]["shim_accounting"].get("pod_count_node_name") for r in reports
+        ],
         "shim_process_count": shim_count,
         "shim_total_pss_bytes": shim_pss,
         "shim_total_rss_bytes": shim_rss,
