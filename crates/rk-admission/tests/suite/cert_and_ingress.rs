@@ -258,6 +258,85 @@ fn certificate_subject_restriction_matches_upstream_cases() {
             &state,
         )
         .unwrap();
+
+    // 10. BMPString O="system:masters\0" (trailing U+0000 stripped per Go
+    //     encoding/asn1.parseBMPString) -> 403 Forbidden.
+    let synthetic_csr = |org_tag: u8, org_bytes: &[u8]| -> Vec<u8> {
+        fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(body.len() + 3);
+            out.push(tag);
+            if body.len() < 0x80 {
+                out.push(body.len() as u8);
+            } else {
+                out.push(0x81);
+                out.push(body.len() as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        }
+        let org_atv = tlv(
+            0x30,
+            &[tlv(0x06, &[0x55, 0x04, 0x0A]), tlv(org_tag, org_bytes)].concat(),
+        );
+        let subject = tlv(0x30, &tlv(0x31, &org_atv));
+        let ed_alg = tlv(0x30, &tlv(0x06, &[0x2B, 0x65, 0x70]));
+        let mut pub_bits = vec![0x00];
+        pub_bits.extend_from_slice(&[0x42; 32]);
+        let spki = tlv(0x30, &[ed_alg.clone(), tlv(0x03, &pub_bits)].concat());
+        let cri = tlv(
+            0x30,
+            &[tlv(0x02, &[0x00]), subject, spki, tlv(0xA0, &[])].concat(),
+        );
+        let mut sig_bits = vec![0x00];
+        sig_bits.extend_from_slice(&[0x11; 64]);
+        let der = tlv(0x30, &[cri, ed_alg, tlv(0x03, &sig_bits)].concat());
+        rk_authn::encode_pem("CERTIFICATE REQUEST", &der).into_bytes()
+    };
+
+    let mut bmp_masters = Vec::new();
+    for ch in SYSTEM_MASTERS_GROUP.encode_utf16() {
+        bmp_masters.extend_from_slice(&ch.to_be_bytes());
+    }
+    bmp_masters.extend_from_slice(&[0x00, 0x00]);
+    let mut bmp_csr = csr_object(
+        "bmp-masters",
+        KUBE_APISERVER_CLIENT_SIGNER_NAME,
+        synthetic_csr(0x1E, &bmp_masters),
+    );
+    let err = chain
+        .admit(
+            &csr_attrs("bmp-masters", AdmissionOperation::Create),
+            &mut bmp_csr,
+            None,
+            &state,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), AdmissionErrorKind::Forbidden);
+    assert_eq!(err.status_code(), 403);
+    assert_eq!(
+        err.message(),
+        r#"certificatesigningrequests.certificates.k8s.io "bmp-masters" is forbidden: use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed"#
+    );
+
+    // 11. Benign PrintableString ("R&D") and TeletexString Latin-1 ("Café") -> allowed.
+    for (name, tag, bytes) in [
+        ("printable-amp", 0x13u8, &b"R&D"[..]),
+        ("teletex-latin1", 0x14u8, &b"Caf\xe9"[..]),
+    ] {
+        let mut csr = csr_object(
+            name,
+            KUBE_APISERVER_CLIENT_SIGNER_NAME,
+            synthetic_csr(tag, bytes),
+        );
+        chain
+            .admit(
+                &csr_attrs(name, AdmissionOperation::Create),
+                &mut csr,
+                None,
+                &state,
+            )
+            .unwrap();
+    }
 }
 
 #[test]

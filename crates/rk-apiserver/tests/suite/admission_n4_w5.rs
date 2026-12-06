@@ -1,10 +1,17 @@
 //! API pipeline tests for built-in admission plugins `CertificateSubjectRestriction`
 //! (N4) and `DefaultIngressClass` (W5).
 
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use base64::Engine as _;
-use rk_admission::AdmissionChain;
+use rk_admission::{AdmissionChain, AdmissionConfig, BuiltinPlugin};
 use rk_apiserver::{ApiPipeline, PipelineConfig};
 use rk_mvcc_cacher::MvccCacher;
+use rk_store_api::{
+    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
+    TxnOutcome, TxnRequest,
+};
 use rk_wire::Method;
 use serde_json::{Value, json};
 
@@ -226,4 +233,163 @@ fn w5_default_ingress_class_defaults_and_tiebreaks_on_create() {
     ));
     assert_eq!(status, 201, "body: {body}");
     assert!(body["spec"]["ingressClassName"].is_null());
+}
+
+struct FailingIngressClassStore {
+    inner: MvccCacher,
+    fail_ingress_classes: AtomicBool,
+}
+
+impl FailingIngressClassStore {
+    fn new(fail_ingress_classes: bool) -> Self {
+        Self {
+            inner: MvccCacher::new(),
+            fail_ingress_classes: AtomicBool::new(fail_ingress_classes),
+        }
+    }
+}
+
+impl KvStore for FailingIngressClassStore {
+    type Watch = <MvccCacher as KvStore>::Watch;
+
+    fn current_revision(&self) -> Revision {
+        self.inner.current_revision()
+    }
+
+    fn compacted_revision(&self) -> Revision {
+        self.inner.compacted_revision()
+    }
+
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.read_index()
+    }
+
+    async fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> Result<(Option<KvEntry>, Revision), StoreError> {
+        self.inner.get(key, at).await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> Result<ListPage, StoreError> {
+        if self.fail_ingress_classes.load(Ordering::SeqCst)
+            && prefix
+                .windows(b"ingressclasses".len())
+                .any(|w| w == b"ingressclasses")
+        {
+            return Err(StoreError::Transient("ingressclass store unavailable"));
+        }
+        self.inner.list_page(prefix, start_after, limit, at).await
+    }
+
+    async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
+        self.inner.txn(req).await
+    }
+
+    async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        self.inner.batch_txn(req).await
+    }
+
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        self.inner.compact(rev)
+    }
+
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.inner.subscribe(prefix, from_rev)
+    }
+
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.inner.watch_list(prefix)
+    }
+}
+
+#[test]
+fn w5_gates_ingress_class_prefetch_and_maps_lookup_failure_to_403() {
+    let classless_ingress = |name: &str| {
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "Ingress",
+            "metadata": {"name": name},
+            "spec": {
+                "rules": [{"http": {"paths": [{"path": "/", "pathType": "Prefix",
+                    "backend": {"service": {"name": "svc", "port": {"number": 80}}}}]}}]
+            },
+        })
+    };
+    let ns_body = json!({
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {"name": "default"}
+    });
+
+    // 1. DefaultIngressClass disabled: failing IngressClass list must NOT block classless Ingress.
+    let disabled_chain = AdmissionChain::with_config(
+        AdmissionConfig::all().with_plugin(BuiltinPlugin::DefaultIngressClass, false),
+    );
+    let api_disabled =
+        ApiPipeline::new(FailingIngressClassStore::new(true)).with_config(PipelineConfig {
+            elide_noop_updates: true,
+            admission: Some(disabled_chain),
+        });
+    assert_eq!(
+        json_of(call(
+            &api_disabled,
+            Method::Post,
+            "/api/v1/namespaces",
+            &ns_body
+        ))
+        .0,
+        201
+    );
+    let (status, body) = json_of(call(
+        &api_disabled,
+        Method::Post,
+        INGRESSES,
+        &classless_ingress("ing-disabled-w5"),
+    ));
+    assert_eq!(status, 201, "body: {body}");
+    assert!(body["spec"]["ingressClassName"].is_null());
+
+    // 2. DefaultIngressClass enabled: IngressClass list failure maps to 403 Forbidden
+    //    on the incoming Ingress (matching upstream `admission.NewForbidden(attr, err)`).
+    let api_enabled =
+        ApiPipeline::new(FailingIngressClassStore::new(true)).with_config(PipelineConfig {
+            elide_noop_updates: true,
+            admission: Some(AdmissionChain::default()),
+        });
+    assert_eq!(
+        json_of(call(
+            &api_enabled,
+            Method::Post,
+            "/api/v1/namespaces",
+            &ns_body
+        ))
+        .0,
+        201
+    );
+    let (status, body) = json_of(call(
+        &api_enabled,
+        Method::Post,
+        INGRESSES,
+        &classless_ingress("ing-fail-lookup"),
+    ));
+    assert_eq!(status, 403, "expected 403 Forbidden, got body: {body}");
+    assert_eq!(body["reason"], "Forbidden");
+    assert_eq!(body["details"]["group"], "networking.k8s.io");
+    assert_eq!(body["details"]["kind"], "ingresses");
+    assert_eq!(body["details"]["name"], "ing-fail-lookup");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(r#"ingresses.networking.k8s.io "ing-fail-lookup" is forbidden:"#),
+        "unexpected message: {body}"
+    );
 }

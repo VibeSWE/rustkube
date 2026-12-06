@@ -10,6 +10,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use rk_api_certificates::{CertificateSigningRequest, CertificateSigningRequestSpec};
 use rk_api_meta::ObjectMeta;
 use rk_api_networking::{
@@ -169,6 +171,76 @@ fn default_ingress_class(name: &str) -> IngressClassObj {
     })
 }
 
+/// Builds a cryptographically valid ECDSA P-256 self-signed PKCS#10 CSR whose
+/// Subject `O` RDN uses an explicit ASN.1 string tag and raw value bytes (e.g.
+/// `0x1E` `BMPString` with a trailing `U+0000` terminator).
+fn signed_csr_with_org_tag(cn: &str, org_tag: u8, org_bytes: &[u8]) -> Vec<u8> {
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(body.len() + 4);
+        out.push(tag);
+        if body.len() < 0x80 {
+            out.push(body.len() as u8);
+        } else if body.len() <= 0xFF {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+
+    let org_rdn = tlv(
+        0x31,
+        &tlv(
+            0x30,
+            &[tlv(0x06, &[0x55, 0x04, 0x0A]), tlv(org_tag, org_bytes)].concat(),
+        ),
+    );
+    let cn_rdn = tlv(
+        0x31,
+        &tlv(
+            0x30,
+            &[tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0C, cn.as_bytes())].concat(),
+        ),
+    );
+    let subject = tlv(0x30, &[org_rdn, cn_rdn].concat());
+
+    let spki_alg = tlv(
+        0x30,
+        &[
+            tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
+            tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
+        ]
+        .concat(),
+    );
+    let mut pub_bits = Vec::with_capacity(1 + kp.public_key().as_ref().len());
+    pub_bits.push(0x00);
+    pub_bits.extend_from_slice(kp.public_key().as_ref());
+    let spki = tlv(0x30, &[spki_alg, tlv(0x03, &pub_bits)].concat());
+
+    let cri = tlv(
+        0x30,
+        &[tlv(0x02, &[0x00]), subject, spki, tlv(0xA0, &[])].concat(),
+    );
+    let sig = kp.sign(&rng, &cri).unwrap();
+    let sig_alg = tlv(
+        0x30,
+        &tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]),
+    );
+    let mut sig_bits = Vec::with_capacity(1 + sig.as_ref().len());
+    sig_bits.push(0x00);
+    sig_bits.extend_from_slice(sig.as_ref());
+    let csr_der = tlv(0x30, &[cri, sig_alg, tlv(0x03, &sig_bits)].concat());
+    rk_authn::encode_pem("CERTIFICATE REQUEST", &csr_der).into_bytes()
+}
+
 /// Shipped-server proof for N4 (`CertificateSubjectRestriction`) over real mTLS HTTPS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shipped_server_n4_certificate_subject_restriction() {
@@ -270,6 +342,68 @@ async fn shipped_server_n4_certificate_subject_restriction() {
         .await
         .unwrap();
     assert_eq!(other_signer.0.metadata.name, "n4-other-signer");
+
+    // 5. Valid signed CSR with BMPString O="system:masters\0" (trailing U+0000
+    //    stripped by Go encoding/asn1.parseBMPString) -> 403 Forbidden with the
+    //    restricted-group message (never bypassed!).
+    let mut bmp_masters = Vec::new();
+    for unit in "system:masters".encode_utf16() {
+        bmp_masters.extend_from_slice(&unit.to_be_bytes());
+    }
+    bmp_masters.extend_from_slice(&[0x00, 0x00]);
+    let bmp_csr = CsrObj(CertificateSigningRequest {
+        metadata: ObjectMeta {
+            name: "n4-bmp-masters-nul".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: CertificateSigningRequestSpec {
+            request: Some(signed_csr_with_org_tag("alice", 0x1E, &bmp_masters)),
+            signer_name: "kubernetes.io/kube-apiserver-client".to_owned(),
+            usages: vec!["client auth".to_owned()],
+            ..CertificateSigningRequestSpec::default()
+        },
+        ..CertificateSigningRequest::default()
+    });
+    let err_bmp = remote
+        .create_typed(&ctx, &bmp_csr, &CreateOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_bmp.status_code(),
+        Some(403),
+        "expected 403 for BMPString system:masters\\0, got {err_bmp}"
+    );
+    assert!(
+        err_bmp.to_string().contains(
+            "use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed"
+        ),
+        "unexpected error for BMPString system:masters\\0: {err_bmp}"
+    );
+
+    // 6. Valid signed CSRs with PrintableString "R&D" and TeletexString Latin-1 "Café" -> 201 Created.
+    for (name, tag, bytes) in [
+        ("n4-printable-amp", 0x13u8, &b"R&D"[..]),
+        ("n4-teletex-latin1", 0x14u8, &b"Caf\xe9"[..]),
+    ] {
+        let csr = CsrObj(CertificateSigningRequest {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: CertificateSigningRequestSpec {
+                request: Some(signed_csr_with_org_tag("bob", tag, bytes)),
+                signer_name: "kubernetes.io/kube-apiserver-client".to_owned(),
+                usages: vec!["client auth".to_owned()],
+                ..CertificateSigningRequestSpec::default()
+            },
+            ..CertificateSigningRequest::default()
+        });
+        let created = remote
+            .create_typed(&ctx, &csr, &CreateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(created.0.metadata.name, name);
+    }
 
     handle.shutdown().await.unwrap();
 }

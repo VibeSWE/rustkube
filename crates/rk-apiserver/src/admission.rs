@@ -20,8 +20,9 @@
 //! as "no state").
 
 use rk_admission::{
-    AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, ClusterStateLookup,
-    ConnectOptions, IngressClassInfo, NamespaceState, PriorityClassInfo, ServiceAccountInfo,
+    AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, BuiltinPlugin,
+    ClusterStateLookup, ConnectOptions, IngressClassInfo, NamespaceState, PriorityClassInfo,
+    ServiceAccountInfo,
 };
 use rk_api_authentication::TokenRequest;
 use rk_api_core::{LimitRange, Namespace, Node, Pod, ServiceAccount};
@@ -80,6 +81,17 @@ pub trait AdmissionPlugin: Send + Sync + 'static {
 
 fn rejected(e: &AdmissionError) -> ApiError {
     ApiError::from_status(e.to_status())
+}
+
+#[cold]
+#[inline(never)]
+fn ingress_class_lookup_forbidden(name: &str, err: &ApiError) -> ApiError {
+    rejected(&AdmissionError::forbidden(
+        rk_admission::plugins::default_ingress_class::PLUGIN_NAME,
+        rk_api_meta::GroupResource::new("networking.k8s.io", "ingresses"),
+        name,
+        err.message(),
+    ))
 }
 
 /// `(group, version, resource)` of an admitted request.
@@ -224,7 +236,11 @@ impl<S: KvStore> ApiPipeline<S> {
                     })
             })
         {
-            let ics = Box::pin(self.list_all::<IngressClass>("")).await?;
+            let ics = Box::pin(self.list_all::<IngressClass>(""))
+                .await
+                .map_err(|err| {
+                    ingress_class_lookup_forbidden(obj.metadata().name.as_str(), &err)
+                })?;
             snap.ingress_classes = ics
                 .iter()
                 .map(IngressClassInfo::from_ingress_class)
@@ -317,7 +333,11 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = self.cfg.admission {
-            let prefetch_ingress_classes = a.op == AdmissionOperation::Create && a.sub.is_empty();
+            let prefetch_ingress_classes = a.op == AdmissionOperation::Create
+                && a.sub.is_empty()
+                && chain
+                    .config()
+                    .is_enabled(BuiltinPlugin::DefaultIngressClass);
             let snap = self.snapshot(a.ns, obj, prefetch_ingress_classes).await?;
             chain
                 .admit_mutate(&attrs, obj, old, &snap)

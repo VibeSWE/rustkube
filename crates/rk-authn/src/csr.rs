@@ -332,93 +332,32 @@ pub fn parse_csr_der(der_bytes: &[u8]) -> AuthResult<ParsedCsr> {
     Ok(parsed)
 }
 
-/// Parses a PEM-encoded PKCS#10 `CERTIFICATE REQUEST` (any key or signature
-/// algorithm) and extracts its X.509 `Subject` (`CN` and `O` values).
-///
-/// Mirrors upstream `pkg/apis/certificates/helpers.go:ParseCSR` for admission
-/// plugins (such as `CertificateSubjectRestriction`) that must inspect CSR
-/// subjects regardless of key type (RSA, ECDSA P-256/P-384, Ed25519, …).
-///
-/// # Errors
-/// [`AuthError`] when the PEM block is missing / not `CERTIFICATE REQUEST` or
-/// the PKCS#10 DER structure is malformed.
-pub fn parse_csr_subject_pem(pem: &[u8]) -> AuthResult<CsrSubject> {
-    let text = core::str::from_utf8(pem).map_err(|_err| {
-        AuthError::invalid_certificate("PEM block type must be CERTIFICATE REQUEST")
-    })?;
-    let first_header = text
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("-----BEGIN ") && line.ends_with("-----"));
-    if first_header != Some("-----BEGIN CERTIFICATE REQUEST-----") {
-        return Err(AuthError::invalid_certificate(
+/// Decodes the first PEM block and requires its label to be
+/// `CERTIFICATE REQUEST`, matching upstream `pkg/apis/certificates/helpers.go:ParseCSR`.
+fn decode_csr_pem_first(pem: &[u8]) -> AuthResult<Vec<u8>> {
+    match der::decode_first_pem_block(pem)? {
+        Some((label, der_bytes)) if label == CSR_PEM_LABEL.as_bytes() => Ok(der_bytes),
+        _ => Err(AuthError::invalid_certificate(
             "PEM block type must be CERTIFICATE REQUEST",
-        ));
+        )),
     }
-    let blocks = der::decode_pem_all(text, CSR_PEM_LABEL)?;
-    let [der_bytes] = blocks.as_slice() else {
-        return Err(AuthError::invalid_certificate(
-            "expected exactly one CERTIFICATE REQUEST PEM block",
-        ));
-    };
-    parse_csr_subject_der(der_bytes)
 }
 
-/// Parses a DER-encoded PKCS#10 `CertificationRequest` (any key or signature
-/// algorithm) and extracts its X.509 `Subject` (`CN` and `O` values).
-///
-/// # Errors
-/// [`AuthError`] when the DER structure or subject RDNs are malformed.
-pub fn parse_csr_subject_der(der_bytes: &[u8]) -> AuthResult<CsrSubject> {
-    if der_bytes.is_empty() || der_bytes.len() > MAX_CSR_DER_BYTES {
-        return Err(AuthError::invalid_certificate(
-            "CSR DER is empty or exceeds size limit",
-        ));
-    }
-    let mut outer = DerReader::new(der_bytes);
-    let csr_body = outer.expect_tag(TAG_SEQUENCE)?;
-    outer.ensure_empty()?;
-    let mut csr = DerReader::new(csr_body);
-    let cri_body = csr.expect_tag(TAG_SEQUENCE)?;
-    let _sig_alg = csr.expect_tag(TAG_SEQUENCE)?;
-    let _sig_bits = csr.expect_tag(TAG_BIT_STRING)?;
-    csr.ensure_empty()?;
-
-    let mut cri = DerReader::new(cri_body);
-    if cri.expect_tag(TAG_INTEGER)? != [0] {
-        return Err(AuthError::invalid_certificate("unsupported CSR version"));
-    }
-    let subject = cri.expect_tag(TAG_SEQUENCE)?;
-    let _spki = cri.expect_tag(TAG_SEQUENCE)?;
-    let attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
-    cri.ensure_empty()?;
-    validate_attributes(attributes)?;
-    let (common_name, organizations) = parse_subject_fields(subject, true)?;
-    Ok(CsrSubject {
-        common_name,
-        organizations,
-    })
+/// Structurally validated PKCS#10 `CertificationRequest` envelope shared
+/// between algorithm-agnostic subject extraction and cryptographic signature
+/// verification.
+struct Pkcs10Envelope<'a> {
+    cri_raw: &'a [u8],
+    subject: &'a [u8],
+    key_oid: &'a [u8],
+    key_alg_params: DerReader<'a>,
+    public_key: &'a [u8],
+    sig_oid: &'a [u8],
+    sig_alg_params: DerReader<'a>,
+    signature: &'a [u8],
 }
 
-/// Strict PKCS#10 structure check + self-signature verification of a PEM
-/// request for ANY signer (upstream `x509.ParseCertificateRequest` +
-/// `CheckSignature`, run on `certificatesigningrequests` create): exactly one
-/// `CERTIFICATE REQUEST` block; a version-0 `CertificationRequestInfo`; and a
-/// valid signature by the embedded key with one of ECDSA P-256 / P-384
-/// (SHA-256 / SHA-384), RSA PKCS#1 v1.5 (2048–8192 bit, SHA-256 / 384 / 512)
-/// or Ed25519.
-///
-/// # Errors
-/// [`AuthError`] naming the first structural or cryptographic defect.
-pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
-    let text = core::str::from_utf8(pem)
-        .map_err(|_err| AuthError::invalid_certificate("CSR PEM is not valid UTF-8"))?;
-    let blocks = der::decode_pem_all(text, CSR_PEM_LABEL)?;
-    let [der_bytes] = blocks.as_slice() else {
-        return Err(AuthError::invalid_certificate(
-            "expected exactly one CERTIFICATE REQUEST PEM block",
-        ));
-    };
+fn parse_pkcs10_envelope(der_bytes: &[u8]) -> AuthResult<Pkcs10Envelope<'_>> {
     if der_bytes.is_empty() || der_bytes.len() > MAX_CSR_DER_BYTES {
         return Err(AuthError::invalid_certificate(
             "CSR DER is empty or exceeds size limit",
@@ -432,6 +371,25 @@ pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
     let sig_alg = csr.expect_tag(TAG_SEQUENCE)?;
     let sig_bits = csr.expect_tag(TAG_BIT_STRING)?;
     csr.ensure_empty()?;
+
+    let mut sig_alg_params = DerReader::new(sig_alg);
+    let sig_oid = sig_alg_params.expect_tag(TAG_OID)?;
+    if sig_oid.is_empty() {
+        return Err(AuthError::invalid_certificate(
+            "empty CSR signature algorithm OID",
+        ));
+    }
+    validate_der_elements(sig_alg_params.remaining(), MAX_NESTED_DER_DEPTH)?;
+
+    let (&sig_unused, signature) = sig_bits
+        .split_first()
+        .ok_or_else(|| AuthError::invalid_certificate("empty CSR signature"))?;
+    if sig_unused != 0 {
+        return Err(AuthError::invalid_certificate(
+            "non-zero unused bits in CSR signature",
+        ));
+    }
+
     let mut cri = DerReader::new(cri_body);
     if cri.expect_tag(TAG_INTEGER)? != [0] {
         return Err(AuthError::invalid_certificate("unsupported CSR version"));
@@ -440,24 +398,13 @@ pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
     let spki = cri.expect_tag(TAG_SEQUENCE)?;
     let attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
     cri.ensure_empty()?;
-    parse_subject(subject)?;
     validate_attributes(attributes)?;
 
-    let mut alg = DerReader::new(sig_alg);
-    let sig_oid = alg.expect_tag(TAG_OID)?;
-    let (&unused, sig) = sig_bits
-        .split_first()
-        .ok_or_else(|| AuthError::invalid_certificate("empty CSR signature"))?;
-    if unused != 0 {
-        return Err(AuthError::invalid_certificate(
-            "non-zero unused bits in CSR signature",
-        ));
-    }
     let mut sr = DerReader::new(spki);
     let key_alg = sr.expect_tag(TAG_SEQUENCE)?;
     let key_bits = sr.expect_tag(TAG_BIT_STRING)?;
     sr.ensure_empty()?;
-    let (&key_unused, key) = key_bits
+    let (&key_unused, public_key) = key_bits
         .split_first()
         .ok_or_else(|| AuthError::invalid_certificate("empty CSR public key"))?;
     if key_unused != 0 {
@@ -465,25 +412,91 @@ pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
             "non-zero unused bits in CSR public key",
         ));
     }
-    let mut kr = DerReader::new(key_alg);
-    let key_oid = kr.expect_tag(TAG_OID)?;
-    let curve = if key_oid == OID_ID_EC_PUBLIC_KEY {
-        Some(kr.expect_tag(TAG_OID)?)
+    if public_key.is_empty() {
+        return Err(AuthError::invalid_certificate("empty CSR public key"));
+    }
+    let mut key_alg_params = DerReader::new(key_alg);
+    let key_oid = key_alg_params.expect_tag(TAG_OID)?;
+    if key_oid.is_empty() {
+        return Err(AuthError::invalid_certificate(
+            "empty CSR public key algorithm OID",
+        ));
+    }
+    validate_der_elements(key_alg_params.remaining(), MAX_NESTED_DER_DEPTH)?;
+
+    Ok(Pkcs10Envelope {
+        cri_raw,
+        subject,
+        key_oid,
+        key_alg_params,
+        public_key,
+        sig_oid,
+        sig_alg_params,
+        signature,
+    })
+}
+
+/// Parses a PEM-encoded PKCS#10 `CERTIFICATE REQUEST` (any key or signature
+/// algorithm) and extracts its X.509 `Subject` (`CN` and `O` values).
+///
+/// Mirrors upstream `pkg/apis/certificates/helpers.go:ParseCSR` for admission
+/// plugins (such as `CertificateSubjectRestriction`) that must inspect CSR
+/// subjects regardless of key type (RSA, ECDSA P-256/P-384, Ed25519, …).
+///
+/// # Errors
+/// [`AuthError`] when the PEM block is missing / not `CERTIFICATE REQUEST` or
+/// the PKCS#10 DER structure is malformed.
+pub fn parse_csr_subject_pem(pem: &[u8]) -> AuthResult<CsrSubject> {
+    let der_bytes = decode_csr_pem_first(pem)?;
+    parse_csr_subject_der(&der_bytes)
+}
+
+/// Parses a DER-encoded PKCS#10 `CertificationRequest` (any key or signature
+/// algorithm) and extracts its X.509 `Subject` (`CN` and `O` values).
+///
+/// # Errors
+/// [`AuthError`] when the DER structure or subject RDNs are malformed.
+pub fn parse_csr_subject_der(der_bytes: &[u8]) -> AuthResult<CsrSubject> {
+    let env = parse_pkcs10_envelope(der_bytes)?;
+    let (common_name, organizations) = parse_subject_fields(env.subject, true)?;
+    Ok(CsrSubject {
+        common_name,
+        organizations,
+    })
+}
+
+/// Strict PKCS#10 structure check + self-signature verification of a PEM
+/// request for ANY signer (upstream `x509.ParseCertificateRequest` +
+/// `CheckSignature`, run on `certificatesigningrequests` create): the first PEM
+/// block must be `CERTIFICATE REQUEST` (any remainder ignored, matching Go's
+/// `pem.Decode`); a version-0 `CertificationRequestInfo`; and a valid
+/// signature by the embedded key with one of ECDSA P-256 / P-384 (SHA-256 /
+/// SHA-384), RSA PKCS#1 v1.5 (2048–8192 bit, SHA-256 / 384 / 512) or Ed25519.
+///
+/// # Errors
+/// [`AuthError`] naming the first structural or cryptographic defect.
+pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
+    let der_bytes = decode_csr_pem_first(pem)?;
+    let mut env = parse_pkcs10_envelope(&der_bytes)?;
+    parse_subject(env.subject)?;
+
+    let curve = if env.key_oid == OID_ID_EC_PUBLIC_KEY {
+        Some(env.key_alg_params.expect_tag(TAG_OID)?)
     } else {
         None
     };
     // Key parameters: the EC curve (read above) and nothing else; NULL (or
     // absent) for RSA; absent for Ed25519.
-    expect_alg_params(&mut kr, key_oid == OID_RSA_ENCRYPTION)?;
+    expect_alg_params(&mut env.key_alg_params, env.key_oid == OID_RSA_ENCRYPTION)?;
     // Signature parameters: NULL (or absent) for RSA PKCS#1 v1.5, absent
     // for ECDSA / Ed25519.
     expect_alg_params(
-        &mut alg,
-        sig_oid == OID_SHA256_WITH_RSA
-            || sig_oid == OID_SHA384_WITH_RSA
-            || sig_oid == OID_SHA512_WITH_RSA,
+        &mut env.sig_alg_params,
+        env.sig_oid == OID_SHA256_WITH_RSA
+            || env.sig_oid == OID_SHA384_WITH_RSA
+            || env.sig_oid == OID_SHA512_WITH_RSA,
     )?;
-    let algorithm: &'static dyn VerificationAlgorithm = match (key_oid, curve, sig_oid) {
+    let algorithm: &'static dyn VerificationAlgorithm = match (env.key_oid, curve, env.sig_oid) {
         (k, Some(c), s) if k == OID_ID_EC_PUBLIC_KEY && c == OID_PRIME256V1 => {
             if s == OID_ECDSA_WITH_SHA256 {
                 &ECDSA_P256_SHA256_ASN1
@@ -516,8 +529,8 @@ pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
         (k, None, s) if k == OID_ED25519 && s == OID_ED25519 => &ED25519,
         _ => return Err(unsupported_csr_algorithm()),
     };
-    UnparsedPublicKey::new(algorithm, key)
-        .verify(cri_raw, sig)
+    UnparsedPublicKey::new(algorithm, env.public_key)
+        .verify(env.cri_raw, env.signature)
         .map_err(|_err| AuthError::invalid_certificate("CSR signature verification failed"))
 }
 
@@ -1109,5 +1122,159 @@ mod tests {
         let err2 = parse_csr_subject_pem(b"this is not a CSR").unwrap_err();
         assert_eq!(err2.message(), "PEM block type must be CERTIFICATE REQUEST");
         assert!(parse_csr_subject_der(&[0x30, 0x00]).is_err());
+    }
+
+    fn sign_custom_org_csr(cn: &str, org_tag: u8, org_bytes: &[u8]) -> String {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let pub_key = kp.public_key().as_ref();
+
+        let org_atv = der::encode_sequence(
+            &[
+                der::encode_oid(OID_ORGANIZATION),
+                der::encode_tlv(org_tag, org_bytes),
+            ]
+            .concat(),
+        );
+        let cn_atv = der::encode_sequence(
+            &[
+                der::encode_oid(OID_COMMON_NAME),
+                der::encode_utf8_string(cn),
+            ]
+            .concat(),
+        );
+        let subject_der =
+            der::encode_sequence(&[der::encode_set(&org_atv), der::encode_set(&cn_atv)].concat());
+        let spki = der::encode_ec_p256_spki(pub_key).unwrap();
+        let cri = der::encode_sequence(
+            &[
+                der::encode_integer_unsigned(&[0]),
+                subject_der,
+                spki,
+                der::encode_tlv(TAG_CTX_CONSTRUCTED_0, &[]),
+            ]
+            .concat(),
+        );
+        let sig = kp.sign(&rng, &cri).unwrap();
+        let csr_der = der::encode_sequence(
+            &[
+                cri,
+                der::encode_ecdsa_sha256_alg_id(),
+                der::encode_bit_string(sig.as_ref(), 0),
+            ]
+            .concat(),
+        );
+        der::encode_pem(CSR_PEM_LABEL, &csr_der)
+    }
+
+    #[test]
+    fn csr_decodes_bmpstring_nul_teletex_latin1_printable_ampersand_and_first_pem() {
+        // 1. BMPString with trailing U+0000 terminator -> stripped to "system:masters".
+        let mut bmp = Vec::new();
+        for ch in "system:masters".encode_utf16() {
+            bmp.extend_from_slice(&ch.to_be_bytes());
+        }
+        bmp.extend_from_slice(&[0x00, 0x00]);
+        let bmp_pem = sign_custom_org_csr("alice", der::TAG_BMP_STRING, &bmp);
+        verify_pkcs10_pem(bmp_pem.as_bytes()).unwrap();
+        let subj = parse_csr_subject_pem(bmp_pem.as_bytes()).unwrap();
+        assert_eq!(subj.organizations, vec!["system:masters"]);
+
+        // 2. TeletexString with Latin-1 byte 0xE9 ("Café").
+        let t61_pem = sign_custom_org_csr("alice", der::TAG_TELETEX_STRING, b"Caf\xe9");
+        verify_pkcs10_pem(t61_pem.as_bytes()).unwrap();
+        let subj = parse_csr_subject_pem(t61_pem.as_bytes()).unwrap();
+        assert_eq!(subj.organizations, vec!["Caf\u{00E9}"]);
+
+        // 3. PrintableString with '&' ("R&D").
+        let prt_pem = sign_custom_org_csr("alice", der::TAG_PRINTABLE_STRING, b"R&D");
+        verify_pkcs10_pem(prt_pem.as_bytes()).unwrap();
+        let subj = parse_csr_subject_pem(prt_pem.as_bytes()).unwrap();
+        assert_eq!(subj.organizations, vec!["R&D"]);
+
+        // 4. First PEM block selection ignores trailing second CSR and non-UTF-8 trailer.
+        let mut combined = prt_pem.as_bytes().to_vec();
+        combined.extend_from_slice(bmp_pem.as_bytes());
+        combined.extend_from_slice(&[0xFF, 0xFE]);
+        verify_pkcs10_pem(&combined).unwrap();
+        let subj = parse_csr_subject_pem(&combined).unwrap();
+        assert_eq!(subj.organizations, vec!["R&D"]);
+
+        // First block wrong type followed by a CSR is rejected with upstream message.
+        let mut wrong_first = der::encode_pem("CERTIFICATE", &[0x30, 0x00]).into_bytes();
+        wrong_first.extend_from_slice(prt_pem.as_bytes());
+        assert_eq!(
+            parse_csr_subject_pem(&wrong_first).unwrap_err().message(),
+            "PEM block type must be CERTIFICATE REQUEST"
+        );
+        assert_eq!(
+            verify_pkcs10_pem(&wrong_first).unwrap_err().message(),
+            "PEM block type must be CERTIFICATE REQUEST"
+        );
+    }
+
+    #[test]
+    fn parse_csr_subject_der_rejects_malformed_envelopes() {
+        let valid_subject = der::encode_name("alice", &["devs".to_owned()]);
+        let valid_spki = der::encode_sequence(
+            &[
+                der::encode_sequence(&der::encode_oid(OID_ED25519)),
+                der::encode_bit_string(&[0x42; 32], 0),
+            ]
+            .concat(),
+        );
+        let valid_sig_alg = der::encode_sequence(&der::encode_oid(OID_ED25519));
+        let valid_sig_bits = der::encode_bit_string(&[0x11; 64], 0);
+        let mk_csr = |spki: &[u8], sig_alg: &[u8], sig_bits: &[u8]| {
+            let cri = der::encode_sequence(
+                &[
+                    der::encode_integer_unsigned(&[0]),
+                    valid_subject.clone(),
+                    spki.to_vec(),
+                    der::encode_tlv(TAG_CTX_CONSTRUCTED_0, &[]),
+                ]
+                .concat(),
+            );
+            der::encode_sequence(&[cri, sig_alg.to_vec(), sig_bits.to_vec()].concat())
+        };
+
+        // Empty SPKI SEQUENCE {}
+        assert!(
+            parse_csr_subject_der(&mk_csr(
+                &der::encode_sequence(&[]),
+                &valid_sig_alg,
+                &valid_sig_bits
+            ))
+            .is_err()
+        );
+        // Empty signatureAlgorithm SEQUENCE {}
+        assert!(
+            parse_csr_subject_der(&mk_csr(
+                &valid_spki,
+                &der::encode_sequence(&[]),
+                &valid_sig_bits
+            ))
+            .is_err()
+        );
+        // Empty signature BIT STRING
+        assert!(
+            parse_csr_subject_der(&mk_csr(
+                &valid_spki,
+                &valid_sig_alg,
+                &der::encode_tlv(TAG_BIT_STRING, &[])
+            ))
+            .is_err()
+        );
+        // Non-zero unused bits in signature BIT STRING
+        assert!(
+            parse_csr_subject_der(&mk_csr(
+                &valid_spki,
+                &valid_sig_alg,
+                &der::encode_bit_string(&[0x11; 64], 1)
+            ))
+            .is_err()
+        );
     }
 }

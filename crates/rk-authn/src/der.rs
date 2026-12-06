@@ -342,6 +342,10 @@ impl<'a> DerReader<'a> {
         self.rest.is_empty()
     }
 
+    pub(crate) const fn remaining(&self) -> &'a [u8] {
+        self.rest
+    }
+
     pub(crate) fn peek_tag(&self) -> Option<u8> {
         self.rest.first().copied()
     }
@@ -680,10 +684,19 @@ fn parse_name(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>, Option<St
 
 fn decode_directory_string(tag: u8, bytes: &[u8]) -> AuthResult<String> {
     match tag {
-        TAG_UTF8_STRING | TAG_TELETEX_STRING => {
+        TAG_UTF8_STRING => {
             let s = core::str::from_utf8(bytes)
                 .map_err(|_err| AuthError::invalid_certificate("invalid UTF-8 in X.509 Name"))?;
             Ok(s.to_owned())
+        }
+        TAG_TELETEX_STRING => {
+            // Match Go `encoding/asn1.parseT61String`: interpret TeletexString /
+            // T61String bytes directly as ISO-8859-1 (Latin-1) code points.
+            let mut out = String::with_capacity(bytes.len());
+            for &b in bytes {
+                out.push(char::from(b));
+            }
+            Ok(out)
         }
         TAG_PRINTABLE_STRING => {
             if !bytes.iter().copied().all(is_printable_string_byte) {
@@ -714,11 +727,24 @@ fn decode_directory_string(tag: u8, bytes: &[u8]) -> AuthResult<String> {
     }
 }
 
+/// Match Go `encoding/asn1.isPrintable(b, allowAsterisk, allowAmpersand)`.
 fn is_printable_string_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,
-            b' ' | b'\'' | b'(' | b')' | b'+' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?'
+            b' ' | b'\''
+                | b'('
+                | b')'
+                | b'+'
+                | b','
+                | b'-'
+                | b'.'
+                | b'/'
+                | b':'
+                | b'='
+                | b'?'
+                | b'*'
+                | b'&'
         )
 }
 
@@ -728,13 +754,20 @@ fn decode_bmp_string(bytes: &[u8]) -> AuthResult<String> {
             "X.509 BMPString has odd byte length",
         ));
     }
+    // Strip at most one trailing U+0000 terminator, matching Go's
+    // `encoding/asn1.parseBMPString`.
+    let bytes = bytes.strip_suffix(&[0x00, 0x00]).unwrap_or(bytes);
     let mut out = String::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
         let [hi, lo] = pair else { continue };
         let unit = u16::from_be_bytes([*hi, *lo]);
-        if (0xD800..=0xDFFF).contains(&unit) {
+        if (0xD800..=0xDFFF).contains(&unit)
+            || (0xFDD0..=0xFDEF).contains(&unit)
+            || unit == 0xFFFE
+            || unit == 0xFFFF
+        {
             return Err(AuthError::invalid_certificate(
-                "X.509 BMPString contains invalid UTF-16 surrogate code unit",
+                "X.509 BMPString contains invalid UTF-16 code unit",
             ));
         }
         let ch = char::from_u32(u32::from(unit)).ok_or_else(|| {
@@ -1116,6 +1149,132 @@ pub fn decode_pem_all(pem: &str, expected_label: &str) -> AuthResult<Vec<Vec<u8>
     Ok(results)
 }
 
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn rfind_begin_line(before_end: &[u8], begin_prefix: &[u8]) -> Option<usize> {
+    let mut pos = before_end.len();
+    while pos >= begin_prefix.len() {
+        let slice = before_end.get(..pos).unwrap_or_default();
+        let rel = slice
+            .windows(begin_prefix.len())
+            .rposition(|w| w == begin_prefix)?;
+        if rel == 0 || before_end.get(rel.saturating_sub(1)) == Some(&b'\n') {
+            return Some(rel);
+        }
+        pos = rel + begin_prefix.len() - 1;
+    }
+    None
+}
+
+fn split_pem_line(data: &[u8]) -> (&[u8], &[u8], usize) {
+    let (line_end, consumed) = match data.iter().position(|&b| b == b'\n') {
+        Some(i) => {
+            let trimmed_end = if i > 0 && data.get(i - 1) == Some(&b'\r') {
+                i - 1
+            } else {
+                i
+            };
+            (trimmed_end, i + 1)
+        }
+        None => (data.len(), data.len()),
+    };
+    let mut line = data.get(..line_end).unwrap_or_default();
+    while let Some((&last, init)) = line.split_last() {
+        if last == b' ' || last == b'\t' {
+            line = init;
+        } else {
+            break;
+        }
+    }
+    let rest = data.get(consumed..).unwrap_or_default();
+    (line, rest, consumed)
+}
+
+/// Decodes the first valid PEM block in `data` (ignoring preamble and trailing
+/// data, including non-UTF-8 bytes outside the block), mirroring Go's
+/// `encoding/pem.Decode`.
+pub(crate) fn decode_first_pem_block(data: &[u8]) -> AuthResult<Option<(Vec<u8>, Vec<u8>)>> {
+    if data.len() > MAX_PEM_BYTES {
+        return Err(AuthError::invalid_certificate("PEM input exceeds limit"));
+    }
+    const BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
+    const END_PREFIX: &[u8] = b"\n-----END ";
+    const DASHES: &[u8] = b"-----";
+
+    let mut rest = data;
+    loop {
+        let Some(end_rel) = find_subslice(rest, END_PREFIX) else {
+            return Ok(None);
+        };
+        let after_end_prefix = end_rel + END_PREFIX.len();
+        let before_end = rest.get(..end_rel).unwrap_or_default();
+        let Some(begin_pos) = rfind_begin_line(before_end, BEGIN_PREFIX) else {
+            rest = rest.get(after_end_prefix..).unwrap_or_default();
+            continue;
+        };
+        let after_begin_prefix = begin_pos + BEGIN_PREFIX.len();
+        let from_type = rest.get(after_begin_prefix..).unwrap_or_default();
+        let (type_line, _after_type, consumed) = split_pem_line(from_type);
+        let Some(block_type) = type_line.strip_suffix(DASHES) else {
+            rest = rest.get(after_end_prefix..).unwrap_or_default();
+            continue;
+        };
+        let body_start = after_begin_prefix + consumed;
+        if body_start > end_rel + 1 {
+            rest = rest.get(after_end_prefix..).unwrap_or_default();
+            continue;
+        }
+        // Skip optional RFC 1421 `Key: Value` header lines.
+        let mut cursor = body_start;
+        let mut has_headers = false;
+        while cursor < end_rel {
+            let rem = rest.get(cursor..end_rel).unwrap_or_default();
+            let (line, _, line_len) = split_pem_line(rem);
+            if line.contains(&b':') {
+                has_headers = true;
+                cursor += line_len;
+            } else {
+                break;
+            }
+        }
+        if has_headers && cursor > end_rel {
+            rest = rest.get(after_end_prefix..).unwrap_or_default();
+            continue;
+        }
+        let end_tail = rest.get(after_end_prefix..).unwrap_or_default();
+        let (end_line, _, _) = split_pem_line(end_tail);
+        let Some(end_type) = end_line.strip_suffix(DASHES) else {
+            rest = rest.get(after_end_prefix..).unwrap_or_default();
+            continue;
+        };
+        if end_type != block_type {
+            rest = rest.get(after_end_prefix..).unwrap_or_default();
+            continue;
+        }
+
+        let b64_raw = if cursor < end_rel {
+            rest.get(cursor..end_rel).unwrap_or_default()
+        } else {
+            &[]
+        };
+        let mut b64_clean = Vec::with_capacity(b64_raw.len());
+        for &b in b64_raw {
+            if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                b64_clean.push(b);
+            }
+        }
+        if let Ok(decoded) = B64_STANDARD.decode(&b64_clean) {
+            return Ok(Some((block_type.to_vec(), decoded)));
+        }
+        rest = rest.get(after_end_prefix..).unwrap_or_default();
+    }
+}
+
 /// Decodes exactly one sensitive PEM block (e.g. `"PRIVATE KEY"`) into [`Zeroizing<Vec<u8>>`].
 pub fn decode_pem_single_secret(pem: &str, expected_label: &str) -> AuthResult<Zeroizing<Vec<u8>>> {
     if pem.len() > MAX_PEM_BYTES {
@@ -1216,12 +1375,26 @@ mod tests {
 
     #[test]
     fn directory_string_encodings_validated_and_bmp_decoded() {
-        // PrintableString valid & invalid ('@' is forbidden by X.680 PrintableString).
+        // PrintableString valid (including Go-permitted '&' and '*') & invalid ('@').
         assert_eq!(
             decode_directory_string(TAG_PRINTABLE_STRING, b"Alice-01 (admin)").unwrap(),
             "Alice-01 (admin)"
         );
+        assert_eq!(
+            decode_directory_string(TAG_PRINTABLE_STRING, b"R&D").unwrap(),
+            "R&D"
+        );
+        assert_eq!(
+            decode_directory_string(TAG_PRINTABLE_STRING, b"*.example.com").unwrap(),
+            "*.example.com"
+        );
         assert!(decode_directory_string(TAG_PRINTABLE_STRING, b"alice@example.com").is_err());
+
+        // TeletexString / T61String uses ISO-8859-1 (Latin-1) byte-to-char mapping.
+        assert_eq!(
+            decode_directory_string(TAG_TELETEX_STRING, b"Caf\xe9 & Co.").unwrap(),
+            "Caf\u{00E9} & Co."
+        );
 
         // IA5String valid ASCII & invalid non-ASCII.
         assert_eq!(
@@ -1230,13 +1403,51 @@ mod tests {
         );
         assert!(decode_directory_string(TAG_IA5_STRING, &[0x80]).is_err());
 
-        // BMPString valid UTF-16BE ("Hi\u{00E9}"), odd length rejected, surrogates rejected.
+        // BMPString valid UTF-16BE ("Hi\u{00E9}"), single trailing U+0000 stripped,
+        // double trailing U+0000 strips only one, odd length / surrogates / noncharacters rejected.
         let bmp_ok = [0x00, b'H', 0x00, b'i', 0x00, 0xE9];
         assert_eq!(
             decode_directory_string(TAG_BMP_STRING, &bmp_ok).unwrap(),
             "Hi\u{00E9}"
         );
+        let bmp_nul = [
+            0x00, b's', 0x00, b'y', 0x00, b's', 0x00, b't', 0x00, b'e', 0x00, b'm', 0x00, b':',
+            0x00, b'm', 0x00, b'a', 0x00, b's', 0x00, b't', 0x00, b'e', 0x00, b'r', 0x00, b's',
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            decode_directory_string(TAG_BMP_STRING, &bmp_nul).unwrap(),
+            "system:masters"
+        );
+        let mut bmp_double_nul = bmp_nul.to_vec();
+        bmp_double_nul.extend_from_slice(&[0x00, 0x00]);
+        assert_eq!(
+            decode_directory_string(TAG_BMP_STRING, &bmp_double_nul).unwrap(),
+            "system:masters\0"
+        );
+        assert_eq!(
+            decode_directory_string(TAG_BMP_STRING, &[0x00, 0x00]).unwrap(),
+            ""
+        );
         assert!(decode_directory_string(TAG_BMP_STRING, &[0x00, b'A', 0x00]).is_err());
         assert!(decode_directory_string(TAG_BMP_STRING, &[0xD8, 0x00]).is_err());
+        assert!(decode_directory_string(TAG_BMP_STRING, &[0xFF, 0xFE]).is_err());
+        assert!(decode_directory_string(TAG_BMP_STRING, &[0xFF, 0xFF]).is_err());
+        assert!(decode_directory_string(TAG_BMP_STRING, &[0xFD, 0xD0]).is_err());
+    }
+
+    #[test]
+    fn first_pem_block_ignores_trailing_blocks_and_non_utf8() {
+        let der1 = vec![0x30, 0x03, 0x02, 0x01, 0x01];
+        let der2 = vec![0x30, 0x03, 0x02, 0x01, 0x02];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        buf.extend_from_slice(encode_pem("CERTIFICATE REQUEST", &der1).as_bytes());
+        buf.extend_from_slice(encode_pem("CERTIFICATE REQUEST", &der2).as_bytes());
+        buf.extend_from_slice(&[0x80, 0x81]);
+        let (label, decoded) = decode_first_pem_block(&buf).unwrap().unwrap();
+        assert_eq!(label, b"CERTIFICATE REQUEST");
+        assert_eq!(decoded, der1);
+        assert!(decode_first_pem_block(b"no pem here").unwrap().is_none());
     }
 }
