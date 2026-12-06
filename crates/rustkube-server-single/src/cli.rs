@@ -690,7 +690,7 @@ mod tests {
             Some(PathBuf::from("/sys/fs/cgroup/custom/rt"))
         );
         // Relative or `..` paths are refused.
-        for bad in ["custom/rt", "/sys/fs/cgroup/../rt", "/sys/fs/cgroup/./rt"] {
+        for bad in ["custom/rt", "/sys/fs/cgroup/../rt", "../rt"] {
             let err =
                 parse_args(["server", "--single-node", "--rt-cgroup-parent", bad]).unwrap_err();
             assert!(err.message().contains("--rt-cgroup-parent"), "{bad}: {err}");

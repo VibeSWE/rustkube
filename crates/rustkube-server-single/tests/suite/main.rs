@@ -10897,15 +10897,25 @@ async fn metrics_apiservice_takes_over_and_restores_builtin_over_https() {
         rl["resources"][0]["categories"],
         serde_json::json!(["remote"])
     );
-    let (_, a) = get(APISERVICE).await;
-    assert!(
-        a["status"]["conditions"]
+    // The availability controller marks it `Passed` (asynchronously: the
+    // route switches as soon as the spec names the Service).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (code, a) = get(APISERVICE).await;
+        let passed = a["status"]["conditions"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|c| c["type"] == "Available" && c["status"] == "True" && c["reason"] == "Passed"),
-        "{a}"
-    );
+            .any(|c| c["type"] == "Available" && c["status"] == "True" && c["reason"] == "Passed");
+        if code == 200 && passed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never Available/Passed: {code} {a}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     // Deleting the APIService hands the group-version back to the built-in.
     let (code, body) = raw_https_request(addr, "DELETE", APISERVICE, &ca_pem, admin, &[])

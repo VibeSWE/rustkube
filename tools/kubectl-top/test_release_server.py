@@ -1317,7 +1317,10 @@ class Gate:
             self.ok("patch", "apiservice", APISERVICE, "--type=merge", "-p", json.dumps(patch))
             self.wait_for("the extension server to take metrics.k8s.io over",
                           lambda: self._metrics_nodes() == [REMOTE_NODE] or None, 90)
-            expect(self._available(self._apiservice()) == ("True", "Passed"), f"taken over: {self._apiservice().get('status')}")
+            # The availability controller reports it asynchronously (the route
+            # switches as soon as the spec names the Service).
+            self.wait_for(f"{APISERVICE} Available/Passed",
+                          lambda: self._available(self._apiservice()) == ("True", "Passed") or None, 60)
             proxied = [u for u, p in ext.seen if p == f"{GV}/nodes"]
             expect(proxied and all(u for u in proxied), f"proxied requests without the caller's identity: {ext.seen}")
             gn = self.ok("get", "nodemetrics", "-o", "name")

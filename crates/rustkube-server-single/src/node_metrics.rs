@@ -785,7 +785,8 @@ mod tests {
             ]),
             "{text}"
         );
-        // The default parent does not hold this runtime's pods.
+        // The default parent does not hold this runtime's pods: no counters
+        // are read there (the inventoried leaves do not exist).
         let text = render_exposition(
             &root,
             &UsageMode::Cgroup {
@@ -794,7 +795,13 @@ mod tests {
             &pods,
         );
         let s = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
-        assert!(s.containers.is_empty(), "{text}");
+        assert!(s.scrape_error, "{text}");
+        assert!(
+            s.containers
+                .values()
+                .all(|c| c.usage.cpu_ns.is_none() && c.usage.memory_bytes.is_none()),
+            "{text}"
+        );
     }
 
     /// End to end over a fixture cgroup tree: node, pod and container
