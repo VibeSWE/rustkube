@@ -10409,3 +10409,147 @@ async fn audit_batch1_r2_p1_2_finalizer_on_owned_ipv6_endpointslice_does_not_blo
     );
     h3.shutdown().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Built-in metrics.k8s.io/v1beta1 (`node_metrics`, build-graph `rk-metrics-api`)
+// ---------------------------------------------------------------------------
+
+/// The shipped server serves `metrics.k8s.io/v1beta1` end to end over HTTPS:
+/// discovery, live `NodeMetrics` of the local node (host cgroup v2 root),
+/// exact `--fake-runtime` `PodMetrics` (requests as usage), RBAC `403` for a
+/// user without metrics access, and `--no-metrics-api` removes the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_api_serves_node_and_pod_metrics_over_https() {
+    const GV: &str = "/apis/metrics.k8s.io/v1beta1";
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "metrics-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let admin = handle
+        .pki()
+        .issue_client_cert("metrics-admin", vec!["system:masters".to_owned()])
+        .unwrap();
+    let admin = (admin.cert_pem.clone(), admin.key_pem.to_string());
+    let admin = Some((admin.0.as_str(), admin.1.as_str()));
+    let get_json = |path: String| {
+        let ca_pem = ca_pem.clone();
+        async move {
+            let (code, body) = raw_https_get(addr, &path, &ca_pem, admin).await;
+            (
+                code,
+                serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+
+    let (code, apis) = get_json("/apis".to_owned()).await;
+    assert_eq!(code, 200);
+    assert!(
+        apis["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "metrics.k8s.io"
+                && g["preferredVersion"]["version"] == "v1beta1"),
+        "metrics.k8s.io missing from /apis: {apis}"
+    );
+    let (code, rl) = get_json(GV.to_owned()).await;
+    assert_eq!(code, 200, "{rl}");
+    let names: Vec<_> = rl["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["nodes", "pods"]);
+
+    // A pod with requests: the fake runtime reports them as its usage.
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let mut pod = sample_pod("default", "metered");
+    let mut requests = BTreeMap::new();
+    requests.insert("cpu".to_owned(), Quantity::parse("300m").unwrap());
+    requests.insert("memory".to_owned(), Quantity::parse("48Mi").unwrap());
+    if let Some(c) = pod.0.spec.containers.as_mut().and_then(|c| c.first_mut()) {
+        c.resources.requests = Some(requests);
+    }
+    remote
+        .create_typed(&ctx, &pod, &CreateOptions::default())
+        .await
+        .unwrap();
+    wait_for_pod_running(&remote, &ctx, "default", "metered", Duration::from_secs(20)).await;
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let pm = loop {
+        let (code, pm) = get_json(format!("{GV}/namespaces/default/pods/metered")).await;
+        if code == 200 {
+            break pm;
+        }
+        assert!(Instant::now() < deadline, "no PodMetrics: {code} {pm}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert_eq!(pm["kind"], "PodMetrics");
+    let usage = &pm["containers"][0]["usage"];
+    assert_eq!(pm["containers"][0]["name"], "app");
+    let q = |v: &serde_json::Value| Quantity::parse(v.as_str().unwrap()).unwrap();
+    assert_eq!(q(&usage["cpu"]).as_milli_i64(), Some(300), "{pm}");
+    assert_eq!(q(&usage["memory"]).as_bytes_i64(), Some(48 << 20), "{pm}");
+
+    let (code, nm) = get_json(format!("{GV}/nodes/metrics-node")).await;
+    assert_eq!(code, 200, "{nm}");
+    assert_eq!(nm["kind"], "NodeMetrics");
+    assert!(
+        q(&nm["usage"]["memory"]).as_bytes_i64().unwrap() > 0,
+        "{nm}"
+    );
+    let (code, list) = get_json(format!("{GV}/pods?labelSelector=absent%3Dx")).await;
+    assert_eq!(
+        (code, list["items"].as_array().map(Vec::len)),
+        (200, Some(0))
+    );
+
+    // No metrics RBAC: 403 Forbidden.
+    let bob = handle
+        .pki()
+        .issue_client_cert("metrics-bob", vec!["system:authenticated".to_owned()])
+        .unwrap();
+    let bob_key = bob.key_pem.to_string();
+    for path in [
+        format!("{GV}/nodes"),
+        format!("{GV}/namespaces/default/pods"),
+    ] {
+        let (code, body) =
+            raw_https_get(addr, &path, &ca_pem, Some((&bob.cert_pem, &bob_key))).await;
+        assert_eq!(code, 403, "{path}: {body}");
+        assert!(body.contains("metrics.k8s.io"), "{body}");
+    }
+    handle.shutdown().await.unwrap();
+
+    // `--no-metrics-api`: the group is not served.
+    let dir2 = TempDir::new().unwrap();
+    let mut cfg2 = ServerConfig::for_tests(dir2.path());
+    cfg2.storage = StorageMode::Ephemeral;
+    cfg2.enable_metrics_api = false;
+    let h2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let ca2 = h2.pki().ca_cert_pem().to_owned();
+    let a2 = h2
+        .pki()
+        .issue_client_cert("metrics-admin", vec!["system:masters".to_owned()])
+        .unwrap();
+    let a2_key = a2.key_pem.to_string();
+    let (code, body) = raw_https_get(
+        h2.local_addr(),
+        "/apis",
+        &ca2,
+        Some((&a2.cert_pem, &a2_key)),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(!body.contains("metrics.k8s.io"), "{body}");
+    let (code, _) = raw_https_get(h2.local_addr(), GV, &ca2, Some((&a2.cert_pem, &a2_key))).await;
+    assert_eq!(code, 404);
+    h2.shutdown().await.unwrap();
+}

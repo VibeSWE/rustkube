@@ -357,11 +357,23 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
-        let pipeline = Arc::new(
-            new_pipeline(&store, audited_authz)
-                .with_auth_apis()
-                .with_token_issuer(Arc::clone(&sa_issuer)),
-        );
+        // Built-in `metrics.k8s.io/v1beta1` (discovery, routing, RBAC on
+        // `metrics.k8s.io` `nodes` / `pods`): the engine is installed now and
+        // gets its local-node source once the pipeline it lists pods from
+        // exists (a `Weak` back-reference, so no `Arc` cycle).
+        let metrics_api = config
+            .enable_metrics_api
+            .then(crate::node_metrics::metrics_api);
+        let mut external = new_pipeline(&store, audited_authz)
+            .with_auth_apis()
+            .with_token_issuer(Arc::clone(&sa_issuer));
+        if let Some(api) = &metrics_api {
+            external = external.with_metrics_api(Arc::clone(api));
+        }
+        let pipeline = Arc::new(external);
+        if let Some(api) = &metrics_api {
+            api.set_sources(vec![local_node_metrics_source(&config, &pipeline)]);
+        }
         // Keep `/readyz` returning 503 throughout startup until bootstrap, RBAC,
         // kubelet health, and Node Ready=True all succeed.
         pipeline.mark_not_ready();
@@ -1462,6 +1474,32 @@ fn new_pipeline(
             admission: Some(AdmissionChain::default()),
         })
         .with_authorizer(authz)
+}
+
+/// The local node's `metrics.k8s.io` source: cgroup v2 usage under
+/// `rustkube-rt`'s cgroup parent (the managed runtime's owned subtree with
+/// `--spawn-runtime`, else `rustkube-rt`'s default parent), or synthetic
+/// request-sized usage with `--fake-runtime`.
+fn local_node_metrics_source(
+    config: &ServerConfig,
+    pipeline: &Arc<ApiPipeline<RaftStore>>,
+) -> Arc<dyn rk_metrics_api::MetricsSource> {
+    use crate::node_metrics::{CGROUP_V2_ROOT, LocalNodeSource, UsageMode, pipeline_pod_lister};
+    let mode = match &config.runtime {
+        RuntimeMode::Fake => UsageMode::Fake,
+        RuntimeMode::Rt { .. } => UsageMode::Cgroup {
+            pod_parent: config
+                .rt_pod_cgroup_parent
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(crate::config::DEFAULT_RT_CGROUP_PARENT)),
+        },
+    };
+    Arc::new(LocalNodeSource::new(
+        config.node_name.clone(),
+        PathBuf::from(CGROUP_V2_ROOT),
+        mode,
+        pipeline_pod_lister(Arc::downgrade(pipeline), config.node_name.clone()),
+    ))
 }
 
 /// Private internal `Loopback` handed solely to

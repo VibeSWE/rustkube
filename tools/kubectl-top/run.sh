@@ -12,13 +12,25 @@
 # `--no-headers`, protobuf vs JSON negotiation, NotFound / Forbidden paths and
 # zero storage writes across the whole read sweep.
 #
+# Then the shipped-server stage (`test_release_server.py`, the definition of
+# done): the RELEASE `rustkube-server-single server --single-node
+# --fake-runtime` binary with its built-in `metrics.k8s.io/v1beta1` scraping
+# the live node: discovery (legacy + aggregated), `kubectl top node` /
+# `top pod` (`-A`, `-n`, `--containers`, `-l`, `--sort-by`, `--sum`), the raw
+# REST routes and `403 Forbidden` for a ServiceAccount without metrics RBAC.
+# The pure helpers' unit tests (`test_release_unit.py`) run first under
+# `python3`, `-O` and `-OO`.
+#
 # Environment knobs:
+#   RK_TOP_STAGES=unit,fixture,release Stages to run (default: all three)
 #   RK_HARNESS_PROFILE=debug|release   Cargo profile for `client_go_harness` (default: debug)
 #   RK_APISERVER_HARNESS_BIN=<path>    Use a pre-built harness binary instead of running cargo
+#   RK_RELEASE_BIN_DIR=<dir>           Use pre-built release binaries (dir holding
+#                                      `rustkube-server-single`) instead of `cargo build --release`
 #   KUBECTL_SLOTS=1.36,1.37,1.38       Subset of pinned kubectl minors (default: all pinned)
 #   SKEW_HARNESS_CACHE=<dir>           Pinned binary cache directory
 #
-# The suite only uses always-on checks, so it is also run with
+# The suites only use always-on checks, so they are also run with
 # `PYTHONOPTIMIZE=1 tools/kubectl-top/run.sh`.
 #
 # Usage:
@@ -28,8 +40,25 @@ set -euo pipefail
 script_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(git -C "$script_dir/../.." rev-parse --show-toplevel 2>/dev/null || (cd "$script_dir/../.." && pwd))
 
+stages=",${RK_TOP_STAGES:-unit,fixture,release},"
+want_stage() { [[ "$stages" == *",$1,"* ]]; }
+
+if want_stage unit; then
+    for opt in "" -O -OO; do
+        echo "==> [test-kubectl-top] unit tests (python3 ${opt:-default})"
+        (cd "$script_dir" && python3 $opt -m unittest -q test_release_unit)
+    done
+fi
+
+extra_args=()
+if [[ -n "${KUBECTL_SLOTS:-}" ]]; then
+    extra_args+=(--kubectl "$KUBECTL_SLOTS")
+fi
+
 profile="${RK_HARNESS_PROFILE:-debug}"
-if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
+if ! want_stage fixture; then
+    :
+elif [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
     echo "==> [test-kubectl-top] building rk-apiserver example client_go_harness (profile=${profile})"
     cargo_args=(build --locked -p rk-apiserver --example client_go_harness --message-format=json-render-diagnostics)
     if [[ "$profile" == "release" ]]; then
@@ -146,14 +175,20 @@ else
     harness_bin="${RK_APISERVER_HARNESS_BIN}"
 fi
 
-if [[ ! -x "$harness_bin" ]]; then
-    echo "ERROR: harness binary not found or not executable: ${harness_bin}" >&2
-    exit 1
+if want_stage fixture; then
+    if [[ ! -x "$harness_bin" ]]; then
+        echo "ERROR: harness binary not found or not executable: ${harness_bin}" >&2
+        exit 1
+    fi
+    python3 "${script_dir}/test_top.py" --harness-bin "$harness_bin" "${extra_args[@]}" "$@"
 fi
 
-extra_args=()
-if [[ -n "${KUBECTL_SLOTS:-}" ]]; then
-    extra_args+=(--kubectl "$KUBECTL_SLOTS")
+if want_stage release; then
+    bin_dir="${RK_RELEASE_BIN_DIR:-}"
+    if [[ -z "$bin_dir" ]]; then
+        echo "==> [test-kubectl-top] building release rustkube-server-single"
+        (cd "$repo_root" && cargo build --release --locked -p rustkube-server-single --bins)
+        bin_dir="${CARGO_TARGET_DIR:-$repo_root/target}/release"
+    fi
+    python3 "${script_dir}/test_release_server.py" --bin-dir "$bin_dir" "${extra_args[@]}"
 fi
-
-exec python3 "${script_dir}/test_top.py" --harness-bin "$harness_bin" "${extra_args[@]}" "$@"

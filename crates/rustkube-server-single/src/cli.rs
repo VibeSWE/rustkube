@@ -41,6 +41,7 @@ Options:
   --resolv-conf <PATH>         Host resolv.conf for dnsPolicy=Default (default: /etc/resolv.conf)
   --no-controllers             Disable in-process rk-controller-manager core controllers
   --no-proxy                   Disable in-process rk-proxy nftables service proxy
+  --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1 (kubectl top)
   --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
   --ephemeral                  Use volatile in-memory storage instead of durable RaftStore
   --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock); with
@@ -249,6 +250,7 @@ where
             "--no-metrics" => no_metrics = switch()?,
             "--no-controllers" => state.cfg.enable_controllers = !switch()?,
             "--no-proxy" => state.cfg.enable_proxy = !switch()?,
+            "--no-metrics-api" => state.cfg.enable_metrics_api = !switch()?,
             "--fake-runtime" => state.fake_runtime = switch()?,
             "--spawn-runtime" => spawn_runtime = switch()?,
             "--wal-fdatasync" => {

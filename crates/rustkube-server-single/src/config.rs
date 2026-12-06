@@ -268,6 +268,10 @@ pub struct ServerConfig {
     /// Run `rk-proxy` (`inet rustkube_proxy` nftables Service proxy) in-process
     /// when using [`RuntimeMode::Rt`].
     pub enable_proxy: bool,
+    /// Serve the built-in `metrics.k8s.io/v1beta1` (`NodeMetrics` /
+    /// `PodMetrics` of the local node, [`crate::node_metrics`]); default on,
+    /// `--no-metrics-api` turns it off.
+    pub enable_metrics_api: bool,
     /// Kubelet container runtime.
     pub runtime: RuntimeMode,
     /// Optional JSON-lines audit log file (in addition to the in-memory ring).
@@ -413,6 +417,7 @@ impl ServerConfig {
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             enable_controllers: true,
             enable_proxy: true,
+            enable_metrics_api: true,
             runtime: RuntimeMode::Rt {
                 socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
             },
