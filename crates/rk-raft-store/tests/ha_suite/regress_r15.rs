@@ -345,3 +345,128 @@ fn p1_1_pre_lineage_artifacts_fail_closed_without_touching_the_wal() {
         );
     }
 }
+
+// ---------------------------------------------------------------------- P1-2 (upgrade-rollback R2)
+
+fn future_ha_checkpoint_variants(snap: &[u8], idx: u64) -> [(&'static str, Vec<u8>); 3] {
+    let (_, _, payload) = decode_snapshot_meta(snap).unwrap();
+    let hdr_len = snap.len() - payload.len() - 4;
+
+    let mut rkhs_v2 = snap.to_vec();
+    rkhs_v2[4..6].copy_from_slice(&2u16.to_le_bytes());
+    let hcrc = rk_wal::crc32c(&rkhs_v2[..hdr_len]);
+    rkhs_v2[hdr_len..hdr_len + 4].copy_from_slice(&hcrc.to_le_bytes());
+
+    let mut rkhs_flag = snap.to_vec();
+    let fl = u16::from_le_bytes([rkhs_flag[6], rkhs_flag[7]]) | 0x0010;
+    rkhs_flag[6..8].copy_from_slice(&fl.to_le_bytes());
+    let hcrc = rk_wal::crc32c(&rkhs_flag[..hdr_len]);
+    rkhs_flag[hdr_len..hdr_len + 4].copy_from_slice(&hcrc.to_le_bytes());
+
+    let mut raw_rkck_v3 = Vec::new();
+    let meta = rk_raft_store::CheckpointMeta {
+        term: 1,
+        applied_index: idx,
+        current_rev: rk_store_api::Revision(rk_store_api::INITIAL_REVISION),
+        compacted_rev: rk_raft_store::NEVER_COMPACTED,
+    };
+    rk_raft_store::encode_checkpoint(&meta, &mut std::iter::empty(), &mut raw_rkck_v3).unwrap();
+    raw_rkck_v3[4..6].copy_from_slice(&3u16.to_le_bytes());
+    let body = raw_rkck_v3.len() - 4;
+    let crc = rk_wal::crc32c(&raw_rkck_v3[..body]);
+    raw_rkck_v3[body..].copy_from_slice(&crc.to_le_bytes());
+
+    [
+        ("rkhs-v2", rkhs_v2),
+        ("rkhs-unknown-flags", rkhs_flag),
+        ("raw-rkck-v3", raw_rkck_v3),
+    ]
+}
+
+/// P1-2 regression: HA recovery (`Replica::open`) must distinguish valid-CRC
+/// future-format checkpoints (`RKHS` future version / unknown flags, raw `RKCK`
+/// future version, and future checkpoints older than a newer valid snapshot) from
+/// genuinely torn/bit-rotted files — refusing startup with `ErrorKind::UnsupportedFormat`
+/// BEFORE deleting any checkpoint or writing the WAL, leaving every file byte-identical.
+#[test]
+fn ha_recovery_refuses_future_format_checkpoint_without_deleting_or_writing() {
+    let spec = ClusterSpec::new(&[1], 0x7152);
+    let mut c = Cluster::new(&spec);
+    let mut ids = 0;
+    assert_eq!(c.wait_leader(5_000), 1);
+    ok_write(&mut c, 1, "/a", &mut ids);
+    let at1 = c.replica(1).unwrap().applied();
+    let idx1 = checkpoint(&mut c, 1, at1);
+    ok_write(&mut c, 1, "/b", &mut ids);
+    let at2 = c.replica(1).unwrap().applied();
+    let idx2 = checkpoint(&mut c, 1, at2);
+    assert!(idx2 > idx1);
+    c.crash(1);
+
+    let disk = c.nodes[&1].disk.clone();
+    let genuine = copy(&c.nodes[&1].ckpts);
+    let mut probe = copy(&genuine);
+    let snap2 = probe.read(idx2, u64::MAX).unwrap();
+    let snapshot_all = |ck: &mut SimCkpts| -> Vec<(u64, Vec<u8>)> {
+        let mut l = ck.list().unwrap();
+        l.sort_unstable();
+        l.into_iter()
+            .map(|i| (i, ck.read(i, u64::MAX).unwrap()))
+            .collect()
+    };
+
+    for (label, future_bytes) in future_ha_checkpoint_variants(&snap2, idx2) {
+        // Case A: future-format newest checkpoint alongside an even newer corrupt file.
+        let mut ck = copy(&genuine);
+        ck.publish(idx2, &future_bytes).unwrap();
+        ck.publish(idx2 + 5, b"RKHS-corrupt-garbage").unwrap();
+        let before_ck = snapshot_all(&mut ck);
+        let before_images = disk.store().images().to_vec();
+        let before_writes = disk.store().writes();
+        let e = Replica::open(c.nodes[&1].cfg.clone(), disk.clone(), &mut ck).unwrap_err();
+        assert_eq!(
+            e.kind(),
+            ErrorKind::UnsupportedFormat,
+            "{label} newest: {e}"
+        );
+        assert_eq!(
+            snapshot_all(&mut ck),
+            before_ck,
+            "{label} newest: ckpt modified"
+        );
+        assert_eq!(
+            disk.store().writes(),
+            before_writes,
+            "{label} newest: WAL written"
+        );
+        assert_eq!(disk.store().images(), before_images.as_slice());
+
+        // Case B: future-format checkpoint older than the newest valid snapshot.
+        let mut ck = copy(&genuine);
+        ck.publish(idx1, &future_bytes).unwrap();
+        let before_ck = snapshot_all(&mut ck);
+        let before_writes = disk.store().writes();
+        let e = Replica::open(c.nodes[&1].cfg.clone(), disk.clone(), &mut ck).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{label} older: {e}");
+        assert_eq!(
+            snapshot_all(&mut ck),
+            before_ck,
+            "{label} older: ckpt modified"
+        );
+        assert_eq!(
+            disk.store().writes(),
+            before_writes,
+            "{label} older: WAL written"
+        );
+    }
+
+    // Positive control: bit rot in the version byte (CRC mismatch) is NOT UnsupportedFormat;
+    // HA recovery skips and removes the rotted newest snapshot and opens cleanly from disk.
+    let mut ck = copy(&genuine);
+    let mut rotted = snap2;
+    rotted[4] ^= 0x04;
+    ck.publish(idx2 + 1, &rotted).unwrap();
+    let (r, _w) = Replica::open(c.nodes[&1].cfg.clone(), disk.fork(), &mut ck).unwrap();
+    assert_eq!(r.latest_snapshot().map(|b| b.index), Some(idx2));
+    assert!(!ck.list().unwrap().contains(&(idx2 + 1)));
+}

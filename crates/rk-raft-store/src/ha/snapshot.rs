@@ -64,8 +64,8 @@ use rk_mvcc_cacher::Snapshot;
 use rk_store_api::Revision;
 
 use crate::checkpoint::{
-    CHECKPOINT_MAGIC, Checkpoint, CheckpointMeta, CheckpointStore, decode_checkpoint,
-    encode_checkpoint,
+    CHECKPOINT_MAGIC, Checkpoint, CheckpointMeta, CheckpointStore, check_checkpoint_format,
+    decode_checkpoint, encode_checkpoint,
 };
 use crate::codec::CodecError;
 use crate::error::{ErrorKind, Result, codec_err, err, io_err};
@@ -355,6 +355,104 @@ pub fn rewrite_local_meta(
     Ok(Bytes::from(envelope(&meta, raw_len, payload)))
 }
 
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+fn read_u32_le(slice: &[u8]) -> Option<u32> {
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+/// Checks whether `buf` matches the v1 `"RKHS"` header + payload CRCs (even when its
+/// version or flag bits are unrecognized).
+fn verify_v1_layout_crc(buf: &[u8], flags: u16) -> bool {
+    let mut r = Rd::new(buf);
+    if r.take(8).is_err() {
+        return false;
+    }
+    for _ in 0..4 {
+        if r.u64().is_err() {
+            return false;
+        }
+    }
+    if flags & FLAG_MIN_REPLAY != 0 && r.u64().is_err() {
+        return false;
+    }
+    if flags & FLAG_LINEAGE != 0 && r.u64().is_err() {
+        return false;
+    }
+    if r.u64().is_err() {
+        return false;
+    }
+    let Ok(z_len) = r.u64() else {
+        return false;
+    };
+    if Membership::decode(&mut r).is_err() {
+        return false;
+    }
+    let Ok(payload_crc) = r.u32() else {
+        return false;
+    };
+    let header_len = buf.len().saturating_sub(r.remaining());
+    let Ok(header_crc) = r.u32() else {
+        return false;
+    };
+    if rk_wal::crc32c(buf.get(..header_len).unwrap_or_default()) != header_crc {
+        return false;
+    }
+    let Ok(z_len) = usize::try_from(z_len) else {
+        return false;
+    };
+    let Ok(payload) = r.take(z_len) else {
+        return false;
+    };
+    r.finish().is_ok() && rk_wal::crc32c(payload) == payload_crc
+}
+
+/// Verifies whether a `"RKHS"` buffer with an unrecognized version or flag bit still
+/// carries valid CRC32C protection (written by another RustKube release, never bit rot).
+#[cold]
+#[inline(never)]
+fn verify_foreign_rkhs_crc(buf: &[u8], flags: u16) -> bool {
+    if verify_v1_layout_crc(buf, flags) {
+        return true;
+    }
+    if let Some(split) = buf.len().checked_sub(4).filter(|&s| s >= 8) {
+        let trailing_ok = match (buf.get(..split), buf.get(split..).and_then(read_u32_le)) {
+            (Some(body), Some(crc)) => rk_wal::crc32c(body) == crc,
+            _ => false,
+        };
+        if trailing_ok {
+            return true;
+        }
+    }
+    let scan_end = buf.len().min(4096);
+    let Some(prefix) = buf.get(..scan_end) else {
+        return false;
+    };
+    for (i, w) in prefix.windows(4).enumerate() {
+        if i < 16 || w != ZSTD_MAGIC {
+            continue;
+        }
+        let hdr_end = i - 4;
+        let pcrc_at = i - 8;
+        let matched = match (
+            buf.get(..hdr_end),
+            buf.get(hdr_end..i).and_then(read_u32_le),
+            buf.get(pcrc_at..hdr_end).and_then(read_u32_le),
+            buf.get(i..),
+        ) {
+            (Some(hdr), Some(hcrc), Some(pcrc), Some(payload)) => {
+                rk_wal::crc32c(hdr) == hcrc && rk_wal::crc32c(payload) == pcrc
+            }
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 /// Decodes the header only (CRC-verified), returning the payload slice.
 pub fn decode_snapshot_meta(
     buf: &[u8],
@@ -364,12 +462,15 @@ pub fn decode_snapshot_meta(
         return Err(CodecError::BadMagic);
     }
     let v = r.u16()?;
-    if v != SNAPSHOT_VERSION {
-        return Err(CodecError::BadVersion(v));
-    }
     let flags = r.u16()?;
-    if flags & !KNOWN_FLAGS != 0 {
-        return Err(CodecError::Invalid("snapshot flags"));
+    if v != SNAPSHOT_VERSION || flags & !KNOWN_FLAGS != 0 {
+        if !verify_foreign_rkhs_crc(buf, flags) {
+            return Err(CodecError::BadCrc);
+        }
+        if v != SNAPSHOT_VERSION {
+            return Err(CodecError::BadVersion(v));
+        }
+        return Err(CodecError::BadFlags(flags));
     }
     let cluster_id = r.u64()?;
     let index = r.u64()?;
@@ -654,25 +755,73 @@ fn lineage_free_authoritative() -> crate::error::Error {
     )
 }
 
-/// Loads the newest snapshot that verifies completely. Only a genuine decode failure
-/// (magic / version / CRC / structure) skips — and removes — a file; an I/O error
-/// (`EIO`, `EMFILE`, …), a file over `max_file` / `max_raw`, a foreign cluster ID, a
-/// misnamed file or an authoritative HA snapshot without a cluster lineage
-/// ([`ErrorKind::CheckpointCorrupt`]) stop the load with an error and leave every file in
-/// place.
-pub fn load_snapshots(
+#[cold]
+#[inline(never)]
+fn unsupported_snapshot_format(e: CodecError) -> crate::error::Error {
+    codec_err(
+        ErrorKind::UnsupportedFormat,
+        "snapshot/checkpoint was written in another on-disk format (a newer RustKube); \
+         refusing to start (nothing modified): run the newer binary again, or restore a \
+         snapshot taken with this version",
+        e,
+    )
+}
+
+/// Format-only check for snapshots older than the selected `latest` (no entry table
+/// allocation): detects valid-CRC future-version or unknown-flag `"RKCK"` / `"RKHS"`
+/// envelopes (including an inner `"RKCK"` payload inside `"RKHS"`).
+fn check_snapshot_format(bytes: &[u8], max_raw: u64) -> core::result::Result<(), CodecError> {
+    if bytes.starts_with(&CHECKPOINT_MAGIC) {
+        return check_checkpoint_format(bytes);
+    }
+    let (_, raw_len, payload) = decode_snapshot_meta(bytes)?;
+    if raw_len > max_raw {
+        return Ok(());
+    }
+    let Ok(cap) = usize::try_from(raw_len) else {
+        return Ok(());
+    };
+    let Ok(raw) = zstd::bulk::decompress(payload, cap) else {
+        return Ok(());
+    };
+    if raw.len() != cap {
+        return Ok(());
+    }
+    check_checkpoint_format(&raw)
+}
+
+/// Scans every checkpoint / snapshot on disk without modifying or deleting any file.
+///
+/// Picks the newest snapshot that verifies completely and inspects **every** remaining
+/// checkpoint file on disk for unsupported on-disk formats before returning. Any
+/// valid-CRC future-version or unknown-flag file (`"RKCK"`, outer `"RKHS"`, or inner
+/// `"RKCK"` payload) fails closed with [`ErrorKind::UnsupportedFormat`] without touching
+/// disk; genuinely torn / bit-rotted files are recorded in [`LoadedSnapshots::skipped`]
+/// for the caller to prune only once recovery has accepted the WAL.
+pub(crate) fn scan_snapshots(
     store: &mut dyn CheckpointStore,
     cluster_id: u64,
     max_file: u64,
     max_raw: u64,
 ) -> Result<LoadedSnapshots> {
-    store.sync().map_err(|e| io_err("sync snapshot store", e))?;
     let mut all = store.list().map_err(|e| io_err("list snapshots", e))?;
     all.retain(|&i| i != HARD_STATE_INDEX);
     all.sort_unstable_by(|a, b| b.cmp(a));
     all.dedup();
     let mut out = LoadedSnapshots::default();
     for index in all {
+        if out.latest.is_some() {
+            match store
+                .read(index, max_file)
+                .map(|bytes| check_snapshot_format(&bytes, max_raw))
+            {
+                Ok(Err(e)) if e.is_unsupported_format() => {
+                    return Err(unsupported_snapshot_format(e));
+                }
+                _ => {}
+            }
+            continue;
+        }
         let bytes = match store.read(index, max_file) {
             Ok(b) => b,
             // Listed, then gone (a concurrent prune): nothing to verify or remove.
@@ -683,9 +832,15 @@ pub fn load_snapshots(
             if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_raw {
                 return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
             }
-            let Ok(ck) = decode_checkpoint(&bytes) else {
-                out.skipped.push(index);
-                continue;
+            let ck = match decode_checkpoint(&bytes) {
+                Ok(ck) => ck,
+                Err(e) if e.is_unsupported_format() => {
+                    return Err(unsupported_snapshot_format(e));
+                }
+                Err(_corrupt) => {
+                    out.skipped.push(index);
+                    continue;
+                }
             };
             let meta = HaSnapMeta {
                 cluster_id,
@@ -704,6 +859,9 @@ pub fn load_snapshots(
                 Ok(v) => v,
                 Err(CodecError::TooLarge) => {
                     return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
+                }
+                Err(e) if e.is_unsupported_format() => {
+                    return Err(unsupported_snapshot_format(e));
                 }
                 Err(_corrupt) => {
                     out.skipped.push(index);
@@ -728,8 +886,25 @@ pub fn load_snapshots(
             bytes: Bytes::from(bytes),
         };
         out.latest = Some((meta, ck, Arc::new(blob)));
-        break;
     }
+    store.sync().map_err(|e| io_err("sync snapshot store", e))?;
+    Ok(out)
+}
+
+/// Loads the newest snapshot that verifies completely. Only a genuine decode failure
+/// (magic / CRC / structure) skips — and removes — a file; a valid-CRC future format
+/// version or unknown flag ([`ErrorKind::UnsupportedFormat`]), an I/O error (`EIO`,
+/// `EMFILE`, …), a file over `max_file` / `max_raw`, a foreign cluster ID, a misnamed
+/// file or an authoritative HA snapshot without a cluster lineage
+/// ([`ErrorKind::CheckpointCorrupt`]) stop the load with an error and leave every file in
+/// place.
+pub fn load_snapshots(
+    store: &mut dyn CheckpointStore,
+    cluster_id: u64,
+    max_file: u64,
+    max_raw: u64,
+) -> Result<LoadedSnapshots> {
+    let out = scan_snapshots(store, cluster_id, max_file, max_raw)?;
     for &bad in &out.skipped {
         drop(store.remove(bad));
     }
@@ -1087,20 +1262,122 @@ mod tests {
         );
         assert!(wire_blob(&empty_blob).is_err());
 
-        // Unknown flag bits (e.g. bit 4 = 16) are rejected cleanly.
+        // Unknown flag bits (e.g. bit 4 = 16) with valid CRC are rejected as `BadFlags`,
+        // while bit rot in the version or flag bytes (invalid CRC) stays `BadCrc`.
         for bad_flags in [16u16, 24u16, 32u16] {
             let (mut meta, raw_len, payload) = decode_snapshot_meta(&uncert.bytes).unwrap();
             meta.min_replay_lsn = 0;
             let mut buf = envelope(&meta, raw_len, payload);
             buf[6..8].copy_from_slice(&bad_flags.to_le_bytes());
+            assert_eq!(
+                decode_snapshot_meta(&buf).unwrap_err(),
+                CodecError::BadCrc,
+                "unsealed flag flip {bad_flags:#x} must be BadCrc"
+            );
             let header_len = buf.len() - payload.len() - 4;
             let crc = rk_wal::crc32c(&buf[..header_len]);
             buf[header_len..header_len + 4].copy_from_slice(&crc.to_le_bytes());
             assert_eq!(
                 decode_snapshot_meta(&buf).unwrap_err(),
-                CodecError::Invalid("snapshot flags"),
+                CodecError::BadFlags(bad_flags),
                 "flags {bad_flags:#x}"
             );
         }
+    }
+
+    fn future_snapshot_variants(
+        good: &SnapshotBlob,
+        snap: &Snapshot,
+    ) -> [(&'static str, Vec<u8>); 4] {
+        let (_, _, payload) = decode_snapshot_meta(&good.bytes).unwrap();
+        let hdr_len = good.bytes.len() - payload.len() - 4;
+
+        let mut rkhs_v2 = good.bytes.to_vec();
+        rkhs_v2[4..6].copy_from_slice(&2u16.to_le_bytes());
+        let hcrc = rk_wal::crc32c(&rkhs_v2[..hdr_len]);
+        rkhs_v2[hdr_len..hdr_len + 4].copy_from_slice(&hcrc.to_le_bytes());
+
+        let mut rkhs_flag = good.bytes.to_vec();
+        let fl = u16::from_le_bytes([rkhs_flag[6], rkhs_flag[7]]) | 0x0010;
+        rkhs_flag[6..8].copy_from_slice(&fl.to_le_bytes());
+        let hcrc = rk_wal::crc32c(&rkhs_flag[..hdr_len]);
+        rkhs_flag[hdr_len..hdr_len + 4].copy_from_slice(&hcrc.to_le_bytes());
+
+        let ck = CheckpointMeta {
+            term: 2,
+            applied_index: 10,
+            current_rev: snap.revision(),
+            compacted_rev: Revision(0),
+        };
+        let mut raw_v3 = Vec::new();
+        let mut entries = snap.iter_prefix(b"").map(|e| &**e);
+        encode_checkpoint(&ck, &mut entries, &mut raw_v3).unwrap();
+        raw_v3[4..6].copy_from_slice(&3u16.to_le_bytes());
+        let body = raw_v3.len() - 4;
+        let ccrc = rk_wal::crc32c(&raw_v3[..body]);
+        raw_v3[body..].copy_from_slice(&ccrc.to_le_bytes());
+        let z = zstd::bulk::compress(&raw_v3, 1).unwrap();
+        let rkhs_inner_v3 = envelope(&lmeta(10), u64::try_from(raw_v3.len()).unwrap(), &z);
+
+        [
+            ("rkhs-v2", rkhs_v2),
+            ("rkhs-flag", rkhs_flag),
+            ("rkhs-inner-v3", rkhs_inner_v3),
+            ("raw-rkck-v3", raw_v3),
+        ]
+    }
+
+    #[test]
+    fn load_snapshots_refuses_unsupported_format_without_removing_any_file() {
+        let m = sample(3);
+        let snap = m.snapshot();
+        let good = encode_snapshot(&lmeta(10), snap.revision(), Revision(0), &snap, 1).unwrap();
+        let corrupt = b"RKHS-truncated-garbage".to_vec();
+
+        for (label, future_bytes) in future_snapshot_variants(&good, &snap) {
+            // Newest is corrupt, middle is future-format: neither may be removed!
+            let mut store = MemCheckpointStore::default();
+            store.publish(12, &corrupt).unwrap();
+            store.publish(10, &future_bytes).unwrap();
+            let e = load_snapshots(&mut store, 7, 1 << 30, 1 << 30).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{label}: {e}");
+            let mut idx = store.list().unwrap();
+            idx.sort_unstable();
+            assert_eq!(idx, vec![10, 12], "{label}: must not delete any file");
+            assert_eq!(store.read(10, 1 << 30).unwrap(), future_bytes);
+            assert_eq!(store.read(12, 1 << 30).unwrap(), corrupt);
+
+            // Older future-format below a newer valid snapshot: still refuses and keeps all!
+            let mut store = MemCheckpointStore::default();
+            let newer =
+                encode_snapshot(&lmeta(20), snap.revision(), Revision(0), &snap, 1).unwrap();
+            store.publish(22, &corrupt).unwrap();
+            store.publish(20, &newer.bytes).unwrap();
+            store.publish(10, &future_bytes).unwrap();
+            let e = load_snapshots(&mut store, 7, 1 << 30, 1 << 30).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{label} older: {e}");
+            let mut idx = store.list().unwrap();
+            idx.sort_unstable();
+            assert_eq!(
+                idx,
+                vec![10, 20, 22],
+                "{label} older: must not delete any file"
+            );
+            assert_eq!(store.read(10, 1 << 30).unwrap(), future_bytes);
+            assert_eq!(store.read(22, 1 << 30).unwrap(), corrupt);
+        }
+
+        // Positive control: bit rot in version byte (invalid CRC) is skipped and removed,
+        // falling back to the older valid snapshot.
+        let mut store = MemCheckpointStore::default();
+        let older = encode_snapshot(&lmeta(5), snap.revision(), Revision(0), &snap, 1).unwrap();
+        let mut rotted = good.bytes.to_vec();
+        rotted[4] ^= 0x04;
+        store.publish(5, &older.bytes).unwrap();
+        store.publish(10, &rotted).unwrap();
+        let loaded = load_snapshots(&mut store, 7, 1 << 30, 1 << 30).unwrap();
+        assert_eq!(loaded.latest.unwrap().0.index, 5);
+        assert_eq!(loaded.skipped, vec![10]);
+        assert_eq!(store.list().unwrap(), vec![5]);
     }
 }

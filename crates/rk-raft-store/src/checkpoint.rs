@@ -659,6 +659,37 @@ impl CheckpointStore for DirCheckpointStore {
     }
 }
 
+/// Verifies the trailing CRC32C and header format (magic, version, flags) of a
+/// checkpoint buffer without allocating or decoding its entry table.
+pub(crate) fn check_checkpoint_format(buf: &[u8]) -> core::result::Result<(), CodecError> {
+    let mut r = Reader::checked(buf)?;
+    if r.take(4)? != CHECKPOINT_MAGIC {
+        return Err(CodecError::BadMagic);
+    }
+    let version = r.u16()?;
+    if version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION_V2 {
+        return Err(CodecError::BadVersion(version));
+    }
+    let flags = r.u16()?;
+    if flags != 0 {
+        return Err(CodecError::BadFlags(flags));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn unsupported_checkpoint_format(e: CodecError) -> crate::error::Error {
+    codec_err(
+        ErrorKind::UnsupportedFormat,
+        "checkpoint was written in another on-disk format (a newer RustKube); \
+         refusing to start (nothing modified): run the newer binary again, or \
+         restore a snapshot taken with this version (this build reads checkpoint \
+         format v1-v2)",
+        e,
+    )
+}
+
 /// What [`load_latest`] found.
 #[derive(Debug, Default)]
 pub struct LoadedCheckpoints {
@@ -669,14 +700,17 @@ pub struct LoadedCheckpoints {
     /// Published checkpoints skipped because they failed verification or could not be
     /// read (newest first).
     pub skipped: Vec<u64>,
-    /// Checkpoints older than every retained one, never read (descending): prunable.
+    /// Checkpoints older than every retained one (descending): prunable after open
+    /// verifies that none of them carries an unsupported on-disk format.
     pub stale: Vec<u64>,
 }
 
 /// Picks the highest-index checkpoint that reads and verifies, skipping corrupt,
 /// unreadable or oversized (`> max_bytes`, never read into memory) ones, and collects the
-/// newest `retain` (at least one) valid checkpoints; everything older is reported
-/// [`LoadedCheckpoints::stale`] without being read.
+/// newest `retain` (at least one) valid checkpoints. Every checkpoint on disk — including
+/// ones outside the retention window — has its CRC and format header checked so a
+/// valid-CRC future-version or unknown-flag checkpoint always refuses startup with
+/// [`ErrorKind::UnsupportedFormat`] before anything is synced, pruned or written.
 pub fn load_latest(
     store: &mut dyn CheckpointStore,
     retain: usize,
@@ -689,6 +723,15 @@ pub fn load_latest(
     let mut out = LoadedCheckpoints::default();
     for index in all {
         if out.retained_valid.len() >= keep {
+            match store
+                .read(index, max_bytes)
+                .map(|raw| check_checkpoint_format(&raw))
+            {
+                Ok(Err(e)) if e.is_unsupported_format() => {
+                    return Err(unsupported_checkpoint_format(e));
+                }
+                _ => {}
+            }
             out.stale.push(index);
             continue;
         }
@@ -697,14 +740,7 @@ pub fn load_latest(
             .map(|raw| decode_checkpoint(&raw))
         {
             Ok(Err(e)) if e.is_unsupported_format() => {
-                return Err(codec_err(
-                    ErrorKind::UnsupportedFormat,
-                    "checkpoint was written in another on-disk format (a newer RustKube); \
-                     refusing to start (nothing modified): run the newer binary again, or \
-                     restore a snapshot taken with this version (this build reads checkpoint \
-                     format v1-v2)",
-                    e,
-                ));
+                return Err(unsupported_checkpoint_format(e));
             }
             Ok(Ok(c)) if c.meta.applied_index == index => Some(c),
             _ => None,
@@ -732,8 +768,13 @@ pub fn read_checkpoint(
     let raw = store
         .read(index, max_bytes)
         .map_err(|e| io_err("read checkpoint", e))?;
-    let c = decode_checkpoint(&raw)
-        .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "decode checkpoint", e))?;
+    let c = decode_checkpoint(&raw).map_err(|e| {
+        if e.is_unsupported_format() {
+            unsupported_checkpoint_format(e)
+        } else {
+            codec_err(ErrorKind::CheckpointCorrupt, "decode checkpoint", e)
+        }
+    })?;
     Ok(c)
 }
 
@@ -1087,5 +1128,51 @@ mod tests {
             decode_checkpoint(&v3_raw),
             Err(CodecError::BadVersion(3))
         ));
+    }
+
+    #[test]
+    fn load_latest_refuses_unsupported_format_outside_retention_window() {
+        let reseal = |raw: &mut [u8]| {
+            let body = raw.len() - 4;
+            let crc = crc32c(&raw[..body]);
+            raw[body..].copy_from_slice(&crc.to_le_bytes());
+        };
+        // Valid-CRC future version sitting below `retain = 1` (and `retain = 2`) valid checkpoints.
+        let mut s = MemCheckpointStore::default();
+        s.publish(20, &encode(&meta(20), &[])).unwrap();
+        s.publish(15, &encode(&meta(15), &[])).unwrap();
+        let mut future_ver = encode(&meta(5), &[]);
+        future_ver[4..6].copy_from_slice(&3u16.to_le_bytes());
+        reseal(&mut future_ver);
+        s.publish(5, &future_ver).unwrap();
+
+        for retain in [1usize, 2] {
+            let e = load_latest(&mut s, retain, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap_err();
+            assert_eq!(
+                e.kind(),
+                ErrorKind::UnsupportedFormat,
+                "retain={retain}: {e}"
+            );
+            assert_eq!(e.codec(), Some(CodecError::BadVersion(3)));
+            assert_eq!(s.read(5, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap(), future_ver);
+        }
+
+        // Valid-CRC unknown flags outside the retention window also refuse cleanly.
+        let mut future_flags = encode(&meta(5), &[]);
+        future_flags[6..8].copy_from_slice(&0x0100u16.to_le_bytes());
+        reseal(&mut future_flags);
+        s.publish(5, &future_flags).unwrap();
+        let e = load_latest(&mut s, 1, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{e}");
+        assert_eq!(e.codec(), Some(CodecError::BadFlags(0x0100)));
+
+        // Positive control: bit rot (invalid CRC) outside the retention window stays stale.
+        let mut rotted = encode(&meta(5), &[]);
+        rotted[4] ^= 0x40;
+        s.publish(5, &rotted).unwrap();
+        let l = load_latest(&mut s, 1, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap();
+        assert_eq!(l.latest.unwrap().meta.applied_index, 20);
+        assert_eq!(l.retained_valid, vec![20]);
+        assert_eq!(l.stale, vec![15, 5]);
     }
 }

@@ -421,6 +421,29 @@ fn decode_mark(buf: &[u8]) -> core::result::Result<(u64, u64), CodecError> {
     Ok(v)
 }
 
+/// Maps an HA WAL entry decode error: CRC-valid future format versions / unknown tags
+/// refuse with [`ErrorKind::UnsupportedFormat`], while genuinely corrupt bytes and legacy
+/// pre-release `"RC"` versions (`< 2`) stay [`ErrorKind::EntryCorrupt`].
+#[cold]
+#[inline(never)]
+fn decode_ha_entry_err(raw: &[u8], e: CodecError) -> Error {
+    let unsupported = if raw.starts_with(b"RC") {
+        matches!(e, CodecError::BadVersion(v) if v > 2) || matches!(e, CodecError::BadTag(_))
+    } else {
+        e.is_unsupported_format()
+    };
+    if unsupported {
+        codec_err(
+            ErrorKind::UnsupportedFormat,
+            "HA log entry was written in another on-disk format (a newer RustKube); \
+             refusing to start (nothing modified): run the newer binary again",
+            e,
+        )
+    } else {
+        codec_err(ErrorKind::EntryCorrupt, "decode HA WAL record", e)
+    }
+}
+
 struct ReplayState {
     log: RaftLog,
     hs: HardState,
@@ -503,7 +526,8 @@ impl ReplayState {
                 self.overwrite_span(rec.index, self.base.0);
             }
             WalRecordKind::Entry => {
-                let e = HaEntry::from_raw(Bytes::copy_from_slice(rec.data)).map_err(corrupt)?;
+                let e = HaEntry::from_raw(Bytes::copy_from_slice(rec.data))
+                    .map_err(|err| decode_ha_entry_err(rec.data, err))?;
                 if e.raw.get(..2) == Some(b"RC".as_slice()) {
                     self.saw_ha_only = true;
                 }
@@ -658,7 +682,9 @@ impl<S: BlockStore> WalWriter<S> {
                         }
                     },
                     WalRecordKind::Entry => {
-                        match HaEntry::from_raw(Bytes::copy_from_slice(rec.data)).map_err(corrupt) {
+                        match HaEntry::from_raw(Bytes::copy_from_slice(rec.data))
+                            .map_err(|err| decode_ha_entry_err(rec.data, err))
+                        {
                             Ok(e) => {
                                 let idx = e.index;
                                 if out.snapshot.is_some_and(|(s, _)| idx <= s) {

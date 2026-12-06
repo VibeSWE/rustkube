@@ -8,10 +8,15 @@ every future-version / bit-rot mutation of it. Runs under `PYTHONOPTIMIZE=1` too
 
 from __future__ import annotations
 
+import ast
 import base64
+import io
+import json
 import os
 import pathlib
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -119,6 +124,33 @@ class GoldenFixtureTest(unittest.TestCase):
         for ck in (self.store / "ckpt").glob("*.chk"):
             ck.unlink()
         with self.assertRaisesRegex(fi.FormatError, "no checkpoint but WAL starts"):
+            fi.inspect_store(self.store)
+
+    def test_bit_rot_in_version_byte_reports_crc_mismatch(self) -> None:
+        seg = fi.newest_segment_path(self.store)
+        raw = bytearray(seg.read_bytes())
+        raw[4] ^= 0x04  # corrupts version byte without resealing CRC
+        seg.write_bytes(bytes(raw))
+        with self.assertRaisesRegex(fi.FormatError, "CRC mismatch"):
+            fi.inspect_store(self.store)
+
+    def test_symlinks_in_store_are_rejected(self) -> None:
+        seg = fi.newest_segment_path(self.store)
+        target = self.tmp / "outside.wal"
+        shutil.copyfile(seg, target)
+        seg.unlink()
+        seg.symlink_to(target)
+        with self.assertRaisesRegex(fi.FormatError, "unexpected WAL directory entry"):
+            fi.inspect_store(self.store)
+
+        shutil.rmtree(self.store)
+        shutil.copytree(FIXTURE, self.store)
+        ck = next((self.store / "ckpt").glob("*.chk"))
+        ck_target = self.tmp / "outside.chk"
+        shutil.copyfile(ck, ck_target)
+        ck.unlink()
+        ck.symlink_to(ck_target)
+        with self.assertRaisesRegex(fi.FormatError, "unexpected checkpoint directory entry"):
             fi.inspect_store(self.store)
 
 
@@ -295,6 +327,164 @@ class MiscTest(unittest.TestCase):
             with mock.patch("sys.stdout") as out:
                 self.assertEqual(tur.main(["--bin-dir-n", "/nope"]), 1)
         self.assertIn("FAIL test-upgrade-rollback-format: x", "".join(c.args[0] for c in out.write.call_args_list))
+
+
+class GateHardeningTest(unittest.TestCase):
+    def test_no_assert_statements_in_gate_or_inspector(self) -> None:
+        for rel in ("test_upgrade_rollback.py", "format_inspect.py"):
+            tree = ast.parse((HERE / rel).read_text(encoding="utf-8"), filename=rel)
+            asserts = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+            self.assertEqual(asserts, [], f"{rel} contains assert statements at lines {asserts}")
+
+    def test_help_survives_pythonoptimize_2(self) -> None:
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), self.assertRaises(SystemExit) as cm:
+            tur.parse_args(["--help"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("test-upgrade-rollback-format", buf.getvalue())
+
+    def test_counts_for_gate_false_for_single_node_and_allow_no_crd_api(self) -> None:
+        base = tur.parse_args(["--bin-dir-n", "/r"])
+        counts, reasons = tur.gate_eligibility(base, crd_served=True)
+        self.assertFalse(counts)
+        self.assertTrue(any("three-node-ha" in r for r in reasons))
+
+        no_crd = tur.parse_args(["--bin-dir-n", "/r", "--allow-no-crd-api"])
+        counts, reasons = tur.gate_eligibility(no_crd, crd_served=False)
+        self.assertFalse(counts)
+        self.assertTrue(any("three-node-ha" in r for r in reasons))
+        self.assertTrue(any("crd-api-not-served" in r for r in reasons))
+
+        skip_neg = tur.parse_args(["--bin-dir-n", "/r", "--skip-negative", "--allow-volatile-wal"])
+        counts, reasons = tur.gate_eligibility(skip_neg, crd_served=True)
+        self.assertFalse(counts)
+        self.assertTrue(any("skip-negative" in r for r in reasons))
+        self.assertTrue(any("allow-volatile-wal" in r for r in reasons))
+
+    def test_atomic_write_json_mode_0600_and_refuses_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            out = root / "report.json"
+            tur.atomic_write_json(out, {"gate": tur.GATE, "counts_for_gate": False})
+            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["counts_for_gate"], False)
+            # Atomic overwrite keeps 0600 and leaves no leftover temp files.
+            tur.atomic_write_json(out, {"gate": tur.GATE, "counts_for_gate": False, "v": 2})
+            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+            self.assertEqual([p.name for p in root.iterdir()], ["report.json"])
+
+            # Symlink target is refused without modifying target.
+            victim = root / "victim.txt"
+            victim.write_text("untouched", encoding="utf-8")
+            link = root / "report-link.json"
+            link.symlink_to(victim)
+            with self.assertRaisesRegex(tur.GateError, "symlink"):
+                tur.atomic_write_json(link, {"x": 1})
+            self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
+
+            # Symlink parent directory is refused.
+            real_dir = root / "real"
+            real_dir.mkdir()
+            link_dir = root / "dir-link"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaisesRegex(tur.GateError, "symlink"):
+                tur.atomic_write_json(link_dir / "report.json", {"x": 1})
+            self.assertEqual(list(real_dir.iterdir()), [])
+
+    def test_find_leaked_mounts_detects_child_mounts_and_unescapes(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d).resolve()
+            work = root / "run-1"
+            work.mkdir()
+            mi = root / "mountinfo"
+            mi.write_text(
+                f"10 1 0:20 / / rw - ext4 /dev/sda1 rw\n"
+                f"11 10 0:21 / {work}/overlay\\040dir rw - overlay overlay rw\n"
+                f"12 10 0:22 / {root}/run-10/other rw - tmpfs tmpfs rw\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(tur.find_leaked_mounts(work, mountinfo=mi), [f"{work}/overlay dir"])
+
+    def test_signal_handler_unwinds_and_kills_server_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            args = tur.parse_args(["--bin-dir-n", d])
+            boot = tur.Boot("sig", pathlib.Path(sys.executable), root / "data", 0, root / "sig.log", args)
+            boot.proc = subprocess.Popen(
+                [sys.executable, "-c",
+                 "import subprocess, sys, time; "
+                 "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                 "time.sleep(60)"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            pgid = boot.proc.pid
+            self.assertTrue(tur.pgrp_alive(pgid))
+            caught: list[int] = []
+            try:
+                with tur.install_signal_handlers():
+                    os.kill(os.getpid(), signal.SIGTERM)
+            except tur.SignalInterrupt as e:
+                caught.append(e.signum)
+            finally:
+                errs = boot.kill()
+            self.assertEqual(caught, [int(signal.SIGTERM)])
+            self.assertEqual(errs, [])
+            self.assertFalse(tur.pgrp_alive(pgid))
+
+    def test_main_returns_128_plus_signal_on_interrupt(self) -> None:
+        with mock.patch.object(tur, "run", side_effect=tur.SignalInterrupt(int(signal.SIGTERM))):
+            with mock.patch("sys.stdout") as out:
+                rc = tur.main(["--bin-dir-n", "/nope"])
+        self.assertEqual(rc, 128 + int(signal.SIGTERM))
+        self.assertIn("FAIL test-upgrade-rollback-format", "".join(c.args[0] for c in out.write.call_args_list))
+
+    def test_main_exits_nonzero_on_incomplete_and_zero_on_pass_scoped(self) -> None:
+        fake_report = {
+            "result": "INCOMPLETE",
+            "counts_for_gate": False,
+            "crd": "not-served",
+            "binaries": {"n": {"sha256": "a" * 64}, "n1": {"sha256": "b" * 64}},
+        }
+        with mock.patch.object(tur, "run", return_value=fake_report), mock.patch("sys.stdout"):
+            self.assertEqual(tur.main(["--bin-dir-n", "/nope"]), 1)
+
+        scoped = dict(fake_report, result="PASS_SCOPED", crd="served")
+        buf = io.StringIO()
+        with mock.patch.object(tur, "run", return_value=scoped), mock.patch("sys.stdout", buf):
+            self.assertEqual(tur.main(["--bin-dir-n", "/nope"]), 0)
+        self.assertIn("PASS_SCOPED test-upgrade-rollback-format", buf.getvalue())
+        self.assertIn("counts_for_gate=false", buf.getvalue())
+
+    def test_boot_kill_fails_closed_when_pgrp_survives(self) -> None:
+        args = tur.parse_args(["--bin-dir-n", "/r"])
+        boot = tur.Boot("stuck", pathlib.Path("/bin/true"), pathlib.Path("/d"), 0, pathlib.Path("/l"), args)
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 999999
+        fake_proc.poll.return_value = 0
+        boot.proc = fake_proc
+        with (
+            mock.patch.object(tur, "pgrp_alive", return_value=True),
+            mock.patch("os.killpg"),
+            mock.patch("time.sleep"),
+            mock.patch("time.monotonic", side_effect=[0.0, 10.0]),
+        ):
+            errs = boot.kill()
+        self.assertTrue(any("still alive" in e for e in errs), f"expected surviving pgrp error, got {errs}")
+
+    def test_run_refuses_symlink_report_out_before_booting(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            victim = root / "victim"
+            victim.write_text("keep", encoding="utf-8")
+            link = root / "report.json"
+            link.symlink_to(victim)
+            args = tur.parse_args(["--bin-dir-n", d, "--report-out", str(link)])
+            with self.assertRaisesRegex(tur.GateError, "symlink"):
+                tur.run(args)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
 
 
 if __name__ == "__main__":

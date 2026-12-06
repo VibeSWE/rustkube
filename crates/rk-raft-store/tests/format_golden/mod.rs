@@ -382,3 +382,65 @@ fn compatible_minor_wal_revision_opens_with_every_object() {
     drop(store);
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// P1-1 regression: a valid-CRC future-version or unknown-flag checkpoint sitting OUTSIDE
+/// the single-voter retention window must still refuse startup with
+/// `ErrorKind::UnsupportedFormat` before any pruning or WAL write, leaving every file
+/// byte-identical.
+#[test]
+fn future_checkpoint_outside_retention_window_refuses_and_keeps_every_file() {
+    for (name, edit) in [
+        (
+            "format-golden-stale-ckpt-v3",
+            (|b: &mut [u8]| {
+                b[4..6].copy_from_slice(&3u16.to_le_bytes());
+                reseal_checkpoint(b);
+            }) as fn(&mut [u8]),
+        ),
+        (
+            "format-golden-stale-ckpt-flag",
+            (|b: &mut [u8]| {
+                b[6..8].copy_from_slice(&0x0100u16.to_le_bytes());
+                reseal_checkpoint(b);
+            }) as fn(&mut [u8]),
+        ),
+    ] {
+        let root = fixture_copy(name);
+        // Take a newer checkpoint (with retain=2 so the older golden checkpoint stays).
+        let store = open(&root).unwrap();
+        put(&store, "/registry/configmaps/default/extra", "v");
+        block_on(store.checkpoint()).unwrap();
+        store.shutdown();
+        drop(store);
+
+        let mut ckpts: Vec<_> = snapshot_files(&root)
+            .into_keys()
+            .filter(|k| k.starts_with("ckpt/"))
+            .collect();
+        ckpts.sort();
+        assert!(
+            ckpts.len() >= 2,
+            "{name}: need at least 2 checkpoints, got {ckpts:?}"
+        );
+        // Mutate the OLDEST checkpoint so it sits strictly outside `retain_checkpoints = 1`.
+        let oldest = root.join(&ckpts[0]);
+        let mut bytes = fs::read(&oldest).unwrap();
+        edit(&mut bytes);
+        fs::write(&oldest, &bytes).unwrap();
+
+        let before = snapshot_files(&root);
+        let cfg = RaftConfig {
+            retain_checkpoints: 1,
+            ..RaftConfig::default()
+        };
+        let e = RaftStore::open_linux(wal_cfg(&root, SEGMENT_LEN, SLOTS), root.join("ckpt"), cfg)
+            .expect_err("future checkpoint outside retention window must refuse");
+        assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{name}: {e}");
+        assert_eq!(
+            snapshot_files(&root),
+            before,
+            "{name}: refused open must not delete or modify any file"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

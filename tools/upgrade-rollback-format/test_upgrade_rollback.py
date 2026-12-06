@@ -31,22 +31,26 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import errno
 import hashlib
 import http.client
 import json
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -65,6 +69,167 @@ SERVER_BIN = "rustkube-server-single"
 
 class GateError(RuntimeError):
     """A gate check failed."""
+
+
+class SignalInterrupt(GateError):
+    """SIGTERM or SIGINT received; unwinds through finally for process-group cleanup."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"interrupted by signal {signum}")
+        self.signum = signum
+
+
+@contextlib.contextmanager
+def install_signal_handlers() -> Iterator[None]:
+    """Ensure SIGTERM and SIGINT raise SignalInterrupt so finally cleans up server pgrps."""
+    def _handle(signum: int, _frame: Any) -> None:
+        raise SignalInterrupt(signum)
+
+    prev_term = signal.signal(signal.SIGTERM, _handle)
+    prev_int = signal.signal(signal.SIGINT, _handle)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
+def validate_report_out(dest: pathlib.Path) -> None:
+    """Refuse symlink or directory targets for --report-out before starting servers."""
+    if dest.is_symlink():
+        raise GateError(f"--report-out must not be a symlink: {dest}")
+    if dest.exists() and dest.is_dir():
+        raise GateError(f"--report-out must not be a directory: {dest}")
+    if dest.parent.is_symlink():
+        raise GateError(f"--report-out parent must not be a symlink: {dest.parent}")
+
+
+def atomic_write_json(dest: pathlib.Path, report: dict[str, Any]) -> None:
+    """Write JSON to `dest` via an exclusive 0600 temp file + fsync + atomic os.replace,
+    refusing symlinks on the target and its parent directory."""
+    validate_report_out(dest)
+    parent = dest.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink():
+        raise GateError(f"--report-out parent must not be a symlink: {parent}")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(parent, dir_flags)
+    except OSError as e:
+        raise GateError(f"cannot open report parent directory {parent}: {e}") from None
+    tmp_name: str | None = None
+    try:
+        _refuse_non_regular_target(dest.name, dir_fd, dest)
+        payload = (json.dumps(report, indent=2) + "\n").encode("utf-8")
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = -1
+        for _ in range(16):
+            candidate = f".{dest.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+            try:
+                fd = os.open(candidate, open_flags, 0o600, dir_fd=dir_fd)
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd < 0 or tmp_name is None:
+            raise GateError(f"failed to create exclusive temp file for {dest}")
+        try:
+            _write_all(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _refuse_non_regular_target(dest.name, dir_fd, dest)
+        os.replace(tmp_name, dest.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+        os.fsync(dir_fd)
+    except OSError as e:
+        raise GateError(f"failed to write report {dest}: {e}") from None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def _refuse_non_regular_target(name: str, dir_fd: int, display: pathlib.Path) -> None:
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise GateError(f"refusing to overwrite symlink report target: {display}")
+    if not stat.S_ISREG(st.st_mode):
+        raise GateError(f"refusing to overwrite non-regular report target: {display}")
+
+
+def gate_eligibility(args: argparse.Namespace, *, crd_served: bool) -> tuple[bool, list[str]]:
+    """Determine whether this run qualifies for full Phase-3 gate credit.
+
+    `test-upgrade-rollback-format` requires a 3-voter HA mixed-version quorum rolling
+    upgrade/downgrade; this single-node harness always reports `counts_for_gate: false`,
+    and any scoped/partial opt-out (`--allow-no-crd-api`, `--skip-negative`,
+    `--allow-volatile-wal`) is also recorded explicitly.
+    """
+    reasons: list[str] = ["single-node-only: three-node-ha mixed-version quorum not exercised"]
+    if not crd_served:
+        reasons.append("crd-api-not-served: apiextensions.k8s.io/v1 skipped via --allow-no-crd-api")
+    elif args.allow_no_crd_api:
+        reasons.append("allow-no-crd-api: flag enabled")
+    if args.skip_negative:
+        reasons.append("skip-negative: fail-closed negative boots skipped")
+    if args.allow_volatile_wal:
+        reasons.append("allow-volatile-wal: durable filesystem check disabled")
+    return len(reasons) == 0, reasons
+
+
+def _unescape_mountinfo(raw: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def find_leaked_mounts(root: pathlib.Path, mountinfo: pathlib.Path = pathlib.Path("/proc/self/mountinfo")) -> list[str]:
+    """Return any mount points mounted at or underneath `root`."""
+    if not mountinfo.is_file():
+        return []
+    resolved = os.path.realpath(str(root))
+    prefix = resolved.rstrip("/") + "/"
+    leaked: list[str] = []
+    try:
+        lines = mountinfo.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        parts = line.split(" ")
+        if len(parts) < 5:
+            continue
+        mp = _unescape_mountinfo(parts[4])
+        if mp == resolved or mp.startswith(prefix):
+            leaked.append(mp)
+    return sorted(leaked)
+
+
+def pgrp_alive(pgid: int) -> bool:
+    """Return True if any process in process group `pgid` still exists."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as e:
+        return e.errno != errno.ESRCH
 
 
 def log(msg: str) -> None:
@@ -91,7 +256,8 @@ def default_work_root() -> pathlib.Path:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    desc = __doc__ or f"Phase-3 gate {GATE}: single-node N -> N+1 upgrade/rollback format check."
+    p = argparse.ArgumentParser(description=desc, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--bin-dir-n", type=pathlib.Path, default=None,
                    help="dir holding release N rustkube-server-single (default: $RK_URF_BIN_DIR_N or target/release)")
     p.add_argument("--bin-dir-n1", type=pathlib.Path, default=None,
@@ -108,11 +274,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--negative-timeout", type=float, default=60.0)
     p.add_argument("--allow-no-crd-api", action="store_true",
                    help="if N does not serve apiextensions.k8s.io/v1, skip CRDs/CRs instead of failing "
-                        "(reported as crd=not-served; never use it for a binary that serves CRDs)")
+                        "(reported as crd=not-served with counts_for_gate=false)")
     p.add_argument("--negative-against", choices=("n", "n1"), default="n",
                    help="binary that must fail closed on the faulted copies (default n; use n1 when N "
                         "predates the format guards)")
     p.add_argument("--skip-negative", action="store_true", help="skip the fail-closed boots (debugging only)")
+    p.add_argument("--report-out", type=pathlib.Path, default=None,
+                   help="optional path to write JSON report atomically (0600, refuses symlinks)")
     p.add_argument("--keep", action="store_true", help="keep the work dir after success")
     args = p.parse_args(argv)
     return finalize_args(args)
@@ -146,6 +314,7 @@ def server_binary(bin_dir: pathlib.Path) -> pathlib.Path:
 
 def binary_identity(path: pathlib.Path) -> dict[str, str]:
     out = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=30)
+    check(out.returncode == 0, f"{path} --version failed (rc={out.returncode}): {(out.stderr or out.stdout).strip()}")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return {"path": str(path), "version": (out.stdout or out.stderr).strip(), "sha256": digest}
 
@@ -175,9 +344,11 @@ def kubeconfig_tls(kubeconfig: pathlib.Path, out_dir: pathlib.Path) -> tuple[str
         if not km:
             raise GateError(f"{key} missing from {kubeconfig}")
         dest = out_dir / name
-        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        if dest.is_symlink():
+            raise GateError(f"refusing to write TLS material through symlink: {dest}")
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
-            os.write(fd, base64.b64decode(km.group(1)))
+            _write_all(fd, base64.b64decode(km.group(1)))
         finally:
             os.close(fd)
         paths.append(dest)
@@ -331,15 +502,44 @@ class Boot:
             self.kill()
             raise GateError(f"[{self.label}] no clean stop within {self.args.stop_timeout}s of SIGTERM") from None
         check(rc == 0, f"[{self.label}] SIGTERM exit status {rc} (want 0):\n{self.log_text()[-3000:]}")
+        deadline = time.monotonic() + 2.0
+        while pgrp_alive(proc.pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if pgrp_alive(proc.pid):
+            self.kill()
+            raise GateError(f"[{self.label}] process group {proc.pid} left surviving processes after clean SIGTERM")
         log(f"[{self.label}] stopped cleanly (exit 0)")
 
-    def kill(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
+    def kill(self) -> list[str]:
+        """Terminate the entire server process group and fail closed if any process survives."""
+        errs: list[str] = []
+        if self.proc is None:
+            return errs
+        pgid = self.proc.pid
+        if self.proc.poll() is None or pgrp_alive(pgid):
             try:
-                os.killpg(self.proc.pid, signal.SIGKILL)
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as e:
+                errs.append(f"[{self.label}] killpg({pgid}, SIGKILL) failed: {e}")
+        if self.proc.poll() is None:
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                errs.append(f"[{self.label}] server pid {pgid} did not exit within 15s of SIGKILL")
+        deadline = time.monotonic() + 5.0
+        while pgrp_alive(pgid) and time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                break
             except OSError:
                 pass
-            self.proc.wait(timeout=30)
+            time.sleep(0.05)
+        if pgrp_alive(pgid):
+            errs.append(f"[{self.label}] process group {pgid} still alive after SIGKILL")
+        return errs
 
     def run_expect_refusal(self) -> tuple[int, str]:
         """Starts the server and waits for it to exit on its own (a refused open)."""
@@ -347,12 +547,16 @@ class Boot:
         if self.proc is None:
             raise GateError(f"[{self.label}] did not start")
         try:
-            rc = self.proc.wait(timeout=self.args.negative_timeout)
-        except subprocess.TimeoutExpired:
-            self.kill()
-            raise GateError(f"[{self.label}] server kept running on an unsupported data-dir "
-                            f"(must fail closed):\n{self.log_text()[-3000:]}") from None
-        return rc, self.log_text()
+            try:
+                rc = self.proc.wait(timeout=self.args.negative_timeout)
+            except subprocess.TimeoutExpired:
+                raise GateError(f"[{self.label}] server kept running on an unsupported data-dir "
+                                f"(must fail closed):\n{self.log_text()[-3000:]}") from None
+            return rc, self.log_text()
+        finally:
+            kill_errs = self.kill()
+            if kill_errs and sys.exc_info()[1] is None:
+                raise GateError("; ".join(kill_errs))
 
 
 # ---------------------------------------------------------------------------
@@ -634,6 +838,7 @@ def inspect(label: str, data_dir: pathlib.Path) -> fi.StoreReport:
         rep = fi.inspect_store(data_dir / "store")
     except fi.FormatError as e:
         raise GateError(f"[{label}] on-disk integrity check failed: {e}") from None
+    check(bool(rep.segments), f"[{label}] no activated WAL segments found")
     check(all(s.version == fi.WAL_FORMAT_VERSION for s in rep.segments),
           f"[{label}] a segment does not record WAL format v{fi.WAL_FORMAT_VERSION}")
     check(all(c.version == fi.CHECKPOINT_WRITE_VERSION for c in rep.checkpoints),
@@ -702,7 +907,7 @@ def copy_data_dir(src: pathlib.Path, dst: pathlib.Path) -> None:
 
 
 def run_negative(args: argparse.Namespace, binary: pathlib.Path, final_dir: pathlib.Path,
-                 work: pathlib.Path, port: int) -> list[dict[str, Any]]:
+                 work: pathlib.Path, port: int, boots: list[Boot] | None = None) -> list[dict[str, Any]]:
     results = []
     for f in faults():
         d = work / f"neg-{f.name}"
@@ -710,6 +915,8 @@ def run_negative(args: argparse.Namespace, binary: pathlib.Path, final_dir: path
         f.mutate(d)
         before = tree_digest(d)
         boot = Boot(f"neg:{f.name}", binary, d, port, work / f"server-neg-{f.name}.log", args)
+        if boots is not None:
+            boots.append(boot)
         rc, text = boot.run_expect_refusal()
         check(rc != 0, f"[{f.name}] server exited 0 on an unsupported data-dir")
         missing = [s for s in f.expect if s not in text]
@@ -724,7 +931,8 @@ def run_negative(args: argparse.Namespace, binary: pathlib.Path, final_dir: path
 
 
 def run_compatible_minor(args: argparse.Namespace, binary: pathlib.Path, final_dir: pathlib.Path,
-                         work: pathlib.Path, port: int, want: State) -> dict[str, Any]:
+                         work: pathlib.Path, port: int, want: State,
+                         boots: list[Boot] | None = None) -> dict[str, Any]:
     d = work / "compat-minor"
     copy_data_dir(final_dir, d)
     for seg in sorted((d / "store" / "wal").glob("seg-*.wal")):
@@ -733,13 +941,17 @@ def run_compatible_minor(args: argparse.Namespace, binary: pathlib.Path, final_d
         if magic == fi.SEGMENT_MAGIC:
             fi.rewrite_segment_header(seg, minor=1)
     boot = Boot("compat:minor", binary, d, port, work / "server-compat-minor.log", args)
+    if boots is not None:
+        boots.append(boot)
     boot.start()
     try:
         client = boot.wait_ready(work / "tls-compat")
         verify_state(client, "compat:minor", want)
         boot.stop_clean()
     finally:
-        boot.kill()
+        kill_errs = boot.kill()
+        if kill_errs and sys.exc_info()[1] is None:
+            raise GateError("; ".join(kill_errs))
     shutil.rmtree(d)
     return {"minor": 1, "objects": len(want.objects)}
 
@@ -750,6 +962,8 @@ def run_compatible_minor(args: argparse.Namespace, binary: pathlib.Path, final_d
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    if args.report_out is not None:
+        validate_report_out(args.report_out)
     bin_n, bin_n1 = server_binary(args.bin_dir_n), server_binary(args.bin_dir_n1)
     ids = {"n": binary_identity(bin_n), "n1": binary_identity(bin_n1)}
     log(f"N   = {ids['n']['version']} ({ids['n']['sha256'][:12]})")
@@ -758,111 +972,143 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     work = pathlib.Path(tempfile.mkdtemp(prefix="run-", dir=args.work_root))
     data_dir = work / "data"
     port = free_port()
-    report: dict[str, Any] = {"gate": GATE, "binaries": ids, "work_dir": str(work), "phases": []}
+    report: dict[str, Any] = {
+        "gate": GATE,
+        "scope": "single-node-format",
+        "counts_for_gate": False,
+        "binaries": ids,
+        "work_dir": str(work),
+        "phases": [],
+    }
     tracked: dict[str, Tracked] = {}
     deleted: set[str] = set()
     boots: list[Boot] = []
-    ok = False
-    try:
-        # ---- boot 1: N on a fresh data-dir ----
-        b1 = Boot("boot1:N", bin_n, data_dir, port, work / "server-1-n.log", args)
-        boots.append(b1)
-        b1.start()
-        c1 = b1.wait_ready(work / "tls-1")
-        crd = crd_api_served(c1, args)
-        report["crd"] = "served" if crd else "not-served"
-        populate(c1, args, tracked, crd)
-        rv_list_1 = list_rv(c1)
-        pre_stop_1 = bump_configmap(c1, "cm-0000", "pre-stop-1")
-        state_1 = capture(c1, tracked, deleted, crd)
-        b1.stop_clean()
-        rep1 = inspect("boot1:N", data_dir)
-        check(bool(rep1.checkpoints), "boot1: no checkpoint was taken; raise --configmaps/--configmap-bytes")
-        check(rep1.max_epoch > args.wal_slots,
-              f"boot1: WAL ring never recycled (max epoch {rep1.max_epoch} <= {args.wal_slots} slots): "
-              f"no compaction exercised; raise --configmaps/--configmap-bytes")
-        report["phases"].append({"boot": "N", "objects": len(state_1.objects), "store": rep1.summary()})
+    single_node_complete = False
+    with install_signal_handlers():
+        try:
+            # ---- boot 1: N on a fresh data-dir ----
+            b1 = Boot("boot1:N", bin_n, data_dir, port, work / "server-1-n.log", args)
+            boots.append(b1)
+            b1.start()
+            c1 = b1.wait_ready(work / "tls-1")
+            crd = crd_api_served(c1, args)
+            report["crd"] = "served" if crd else "not-served"
+            populate(c1, args, tracked, crd)
+            rv_list_1 = list_rv(c1)
+            pre_stop_1 = bump_configmap(c1, "cm-0000", "pre-stop-1")
+            state_1 = capture(c1, tracked, deleted, crd)
+            b1.stop_clean()
+            rep1 = inspect("boot1:N", data_dir)
+            check(bool(rep1.checkpoints), "boot1: no checkpoint was taken; raise --configmaps/--configmap-bytes")
+            check(rep1.max_epoch > args.wal_slots,
+                  f"boot1: WAL ring never recycled (max epoch {rep1.max_epoch} <= {args.wal_slots} slots): "
+                  f"no compaction exercised; raise --configmaps/--configmap-bytes")
+            report["phases"].append({"boot": "N", "objects": len(state_1.objects), "store": rep1.summary()})
 
-        # ---- boot 2: N+1 on the same data-dir (upgrade) ----
-        b2 = Boot("boot2:N+1", bin_n1, data_dir, port, work / "server-2-n1.log", args)
-        boots.append(b2)
-        b2.start()
-        c2 = b2.wait_ready(work / "tls-2")
-        verify_state(c2, "boot2:N+1", state_1)
-        post_2 = bump_configmap(c2, "cm-0001", "post-upgrade")
-        check(post_2 > state_1.max_rv(), f"boot2: new write rv {post_2} not above {state_1.max_rv()}")
-        check_watch_continuity(c2, "boot2:N+1", rv_list_1, [("cm-0000", pre_stop_1), ("cm-0001", post_2)])
-        # New writes by N+1: create, update, delete, new CR.
-        doc = c2.ok("POST", cm_path(), {"apiVersion": "v1", "kind": "ConfigMap",
-                                       "metadata": {"name": "cm-n1-new", "namespace": NS},
-                                       "data": cm_data(0, 4096, "n1")})
-        tracked[cm_path("cm-n1-new")] = Tracked("configmap", cm_path("cm-n1-new"))
-        check(int(doc["metadata"]["resourceVersion"]) > post_2, "boot2: create rv not increasing")
-        c2.ok("DELETE", secret_path("urf-secret-4"), want=(200, 202))
-        deleted.add(secret_path("urf-secret-4"))
-        if crd:
-            c2.ok("POST", widget_path(), widget("widget-n1", 41, "green"))
-            tracked[widget_path("widget-n1")] = Tracked("widget", widget_path("widget-n1"))
-            w0 = c2.ok("GET", widget_path("widget-0"), want=(200,))
-            w0["spec"]["color"] = "red"
-            c2.ok("PUT", widget_path("widget-0"), w0, want=(200,))
-        rv_list_2 = list_rv(c2)
-        pre_stop_2 = bump_configmap(c2, "cm-0002", "pre-stop-2")
-        state_2 = capture(c2, tracked, deleted, crd)
-        b2.stop_clean()
-        rep2 = inspect("boot2:N+1", data_dir)
-        check(rep2.durable_index > rep1.durable_index, "boot2: WAL did not advance")
-        report["phases"].append({"boot": "N+1", "objects": len(state_2.objects), "store": rep2.summary()})
+            # ---- boot 2: N+1 on the same data-dir (upgrade) ----
+            b2 = Boot("boot2:N+1", bin_n1, data_dir, port, work / "server-2-n1.log", args)
+            boots.append(b2)
+            b2.start()
+            c2 = b2.wait_ready(work / "tls-2")
+            verify_state(c2, "boot2:N+1", state_1)
+            post_2 = bump_configmap(c2, "cm-0001", "post-upgrade")
+            check(post_2 > state_1.max_rv(), f"boot2: new write rv {post_2} not above {state_1.max_rv()}")
+            check_watch_continuity(c2, "boot2:N+1", rv_list_1, [("cm-0000", pre_stop_1), ("cm-0001", post_2)])
+            # New writes by N+1: create, update, delete, new CR.
+            doc = c2.ok("POST", cm_path(), {"apiVersion": "v1", "kind": "ConfigMap",
+                                           "metadata": {"name": "cm-n1-new", "namespace": NS},
+                                           "data": cm_data(0, 4096, "n1")})
+            tracked[cm_path("cm-n1-new")] = Tracked("configmap", cm_path("cm-n1-new"))
+            check(int(doc["metadata"]["resourceVersion"]) > post_2, "boot2: create rv not increasing")
+            c2.ok("DELETE", secret_path("urf-secret-4"), want=(200, 202))
+            deleted.add(secret_path("urf-secret-4"))
+            if crd:
+                c2.ok("POST", widget_path(), widget("widget-n1", 41, "green"))
+                tracked[widget_path("widget-n1")] = Tracked("widget", widget_path("widget-n1"))
+                w0 = c2.ok("GET", widget_path("widget-0"), want=(200,))
+                w0["spec"]["color"] = "red"
+                c2.ok("PUT", widget_path("widget-0"), w0, want=(200,))
+            rv_list_2 = list_rv(c2)
+            pre_stop_2 = bump_configmap(c2, "cm-0002", "pre-stop-2")
+            state_2 = capture(c2, tracked, deleted, crd)
+            b2.stop_clean()
+            rep2 = inspect("boot2:N+1", data_dir)
+            check(rep2.durable_index > rep1.durable_index, "boot2: WAL did not advance")
+            report["phases"].append({"boot": "N+1", "objects": len(state_2.objects), "store": rep2.summary()})
 
-        # ---- boot 3: N again on the same data-dir (rollback) ----
-        b3 = Boot("boot3:N-rollback", bin_n, data_dir, port, work / "server-3-n.log", args)
-        boots.append(b3)
-        b3.start()
-        c3 = b3.wait_ready(work / "tls-3")
-        verify_state(c3, "boot3:N-rollback", state_2)
-        post_3 = bump_configmap(c3, "cm-0003", "post-rollback")
-        check(post_3 > state_2.max_rv(), f"boot3: new write rv {post_3} not above {state_2.max_rv()}")
-        check_watch_continuity(c3, "boot3:N-rollback", rv_list_2, [("cm-0002", pre_stop_2), ("cm-0003", post_3)])
-        c3.ok("POST", cm_path(), {"apiVersion": "v1", "kind": "ConfigMap",
-                                 "metadata": {"name": "cm-rollback-new", "namespace": NS},
-                                 "data": cm_data(0, 4096, "rollback")})
-        tracked[cm_path("cm-rollback-new")] = Tracked("configmap", cm_path("cm-rollback-new"))
-        if crd:
-            c3.ok("DELETE", widget_path("widget-n1"), want=(200, 202))
-            deleted.add(widget_path("widget-n1"))
-        state_3 = capture(c3, tracked, deleted, crd)
-        b3.stop_clean()
-        rep3 = inspect("boot3:N-rollback", data_dir)
-        check(rep3.durable_index > rep2.durable_index, "boot3: WAL did not advance")
-        report["phases"].append({"boot": "N-rollback", "objects": len(state_3.objects), "store": rep3.summary()})
+            # ---- boot 3: N again on the same data-dir (rollback) ----
+            b3 = Boot("boot3:N-rollback", bin_n, data_dir, port, work / "server-3-n.log", args)
+            boots.append(b3)
+            b3.start()
+            c3 = b3.wait_ready(work / "tls-3")
+            verify_state(c3, "boot3:N-rollback", state_2)
+            post_3 = bump_configmap(c3, "cm-0003", "post-rollback")
+            check(post_3 > state_2.max_rv(), f"boot3: new write rv {post_3} not above {state_2.max_rv()}")
+            check_watch_continuity(c3, "boot3:N-rollback", rv_list_2, [("cm-0002", pre_stop_2), ("cm-0003", post_3)])
+            c3.ok("POST", cm_path(), {"apiVersion": "v1", "kind": "ConfigMap",
+                                     "metadata": {"name": "cm-rollback-new", "namespace": NS},
+                                     "data": cm_data(0, 4096, "rollback")})
+            tracked[cm_path("cm-rollback-new")] = Tracked("configmap", cm_path("cm-rollback-new"))
+            if crd:
+                c3.ok("DELETE", widget_path("widget-n1"), want=(200, 202))
+                deleted.add(widget_path("widget-n1"))
+            state_3 = capture(c3, tracked, deleted, crd)
+            b3.stop_clean()
+            rep3 = inspect("boot3:N-rollback", data_dir)
+            check(rep3.durable_index > rep2.durable_index, "boot3: WAL did not advance")
+            report["phases"].append({"boot": "N-rollback", "objects": len(state_3.objects), "store": rep3.summary()})
 
-        # ---- fail-closed and compatible-minor boots on copies ----
-        if not args.skip_negative:
-            neg_bin = bin_n if args.negative_against == "n" else bin_n1
-            report["negative_against"] = args.negative_against
-            report["negative"] = run_negative(args, neg_bin, data_dir, work, port)
-            report["compatible_minor"] = run_compatible_minor(args, neg_bin, data_dir, work, port, state_3)
-        else:
-            log("WARNING: --skip-negative: fail-closed boots not exercised (not a gate pass)")
-        # The real data-dir still boots on N after all of it.
-        b4 = Boot("boot4:N-final", bin_n, data_dir, port, work / "server-4-n.log", args)
-        boots.append(b4)
-        b4.start()
-        c4 = b4.wait_ready(work / "tls-4")
-        verify_state(c4, "boot4:N-final", state_3)
-        b4.stop_clean()
-        inspect("boot4:N-final", data_dir)
-        ok = not args.skip_negative
-        report["result"] = "PASS" if ok else "INCOMPLETE"
-        (work / "report.json").write_text(json.dumps(report, indent=2))
-        return report
-    finally:
-        for b in boots:
-            b.kill()
-        if ok and not args.keep:
-            shutil.rmtree(work, ignore_errors=True)
-        else:
-            log(f"work dir kept: {work}")
+            # ---- fail-closed and compatible-minor boots on copies ----
+            if not args.skip_negative:
+                neg_bin = bin_n if args.negative_against == "n" else bin_n1
+                report["negative_against"] = args.negative_against
+                report["negative"] = run_negative(args, neg_bin, data_dir, work, port, boots=boots)
+                report["compatible_minor"] = run_compatible_minor(
+                    args, neg_bin, data_dir, work, port, state_3, boots=boots
+                )
+            else:
+                log("WARNING: --skip-negative: fail-closed boots not exercised (not a gate pass)")
+            # The real data-dir still boots on N after all of it.
+            b4 = Boot("boot4:N-final", bin_n, data_dir, port, work / "server-4-n.log", args)
+            boots.append(b4)
+            b4.start()
+            c4 = b4.wait_ready(work / "tls-4")
+            verify_state(c4, "boot4:N-final", state_3)
+            b4.stop_clean()
+            inspect("boot4:N-final", data_dir)
+            counts_for_gate, disqualifications = gate_eligibility(args, crd_served=crd)
+            report["counts_for_gate"] = counts_for_gate
+            report["gate_disqualifications"] = disqualifications
+            single_node_complete = (not args.skip_negative) and crd
+            if not single_node_complete:
+                report["result"] = "INCOMPLETE"
+            elif counts_for_gate:
+                report["result"] = "PASS"
+            else:
+                report["result"] = "PASS_SCOPED"
+            atomic_write_json(work / "report.json", report)
+            if args.report_out is not None:
+                atomic_write_json(args.report_out, report)
+            return report
+        finally:
+            cleanup_errors: list[str] = []
+            for b in boots:
+                cleanup_errors.extend(b.kill())
+            leaked_mounts = find_leaked_mounts(work)
+            if leaked_mounts:
+                cleanup_errors.append(f"leaked mounts under {work}: {leaked_mounts}")
+            elif single_node_complete and not args.keep and not cleanup_errors:
+                try:
+                    shutil.rmtree(work)
+                except OSError as e:
+                    cleanup_errors.append(f"failed to remove work dir {work}: {e}")
+            else:
+                log(f"work dir kept: {work}")
+            if cleanup_errors:
+                for ce in cleanup_errors:
+                    log(f"CLEANUP ERROR: {ce}")
+                if sys.exc_info()[1] is None:
+                    raise GateError("cleanup failed:\n  " + "\n  ".join(cleanup_errors))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -870,17 +1116,22 @@ def main(argv: list[str] | None = None) -> int:
         args = parse_args(argv)
         t0 = time.monotonic()
         report = run(args)
+    except SignalInterrupt as e:
+        log(f"FAIL: {e}")
+        print(f"FAIL {GATE}: {e}")
+        return 128 + e.signum
     except GateError as e:
         log(f"FAIL: {e}")
         print(f"FAIL {GATE}: {str(e).splitlines()[0]}")
         return 1
     neg = ",".join(r["fault"] for r in report.get("negative", []))
+    counts = "true" if report.get("counts_for_gate") else "false"
     print(f"{report['result']} {GATE}: N={report['binaries']['n']['sha256'][:12]} "
           f"N+1={report['binaries']['n1']['sha256'][:12]} boots=N,N+1,N,N "
           f"refused-by-{report.get('negative_against', '-')}=[{neg}] compat-minor={'yes' if 'compatible_minor' in report else 'no'} "
-          f"crd={report.get('crd', '?')} "
+          f"crd={report.get('crd', '?')} counts_for_gate={counts} "
           f"in {time.monotonic() - t0:.0f}s")
-    return 0 if report["result"] == "PASS" else 1
+    return 0 if report["result"] in ("PASS", "PASS_SCOPED") else 1
 
 
 if __name__ == "__main__":

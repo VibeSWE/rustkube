@@ -139,13 +139,14 @@ def parse_segment_header(name: str, block: bytes) -> Segment | None:
     if block[:4] != SEGMENT_MAGIC:
         raise FormatError(f"{name}: bad segment magic {block[:4]!r}")
     version, minor, hdr_len = block[4], block[5], struct.unpack_from("<H", block, 6)[0]
+    if SEGMENT_HEADER_LEN <= hdr_len <= len(block):
+        (crc,) = struct.unpack_from("<I", block, hdr_len - 4)
+        if crc != crc32c(block[: hdr_len - 4]):
+            raise FormatError(f"{name}: segment header CRC mismatch")
     if version != WAL_FORMAT_VERSION:
         raise FormatError(f"{name}: segment format version {version} (expected {WAL_FORMAT_VERSION})")
     if hdr_len != SEGMENT_HEADER_LEN:
         raise FormatError(f"{name}: segment header length {hdr_len}")
-    (crc,) = struct.unpack_from("<I", block, 48)
-    if crc != crc32c(block[:48]):
-        raise FormatError(f"{name}: segment header CRC mismatch")
     epoch, slot, _rsvd, base_seq, base_index, seg_len = struct.unpack_from("<QIIQQQ", block, 8)
     if min(epoch, base_seq, base_index) < 1:
         raise FormatError(f"{name}: zero epoch/base_seq/base_index")
@@ -166,6 +167,9 @@ def _scan_frames(seg: Segment, image: bytes) -> None:
             break
         if hdr[4] != WAL_FORMAT_VERSION or hdr[5] != 0:
             raise FormatError(f"{seg.name}@{off}: frame version {hdr[4]} flags {hdr[5]}")
+        (fhdr_len,) = struct.unpack_from("<H", hdr, 6)
+        if fhdr_len != FRAME_HEADER_LEN:
+            raise FormatError(f"{seg.name}@{off}: frame header length {fhdr_len}")
         epoch, fseq, first, plen, nrec, flen, crc = struct.unpack_from("<QQQIIII", hdr, 8)
         if flen % BLOCK or flen < BLOCK or off + flen > len(image) or FRAME_HEADER_LEN + plen > flen:
             seg.stop = "bad-length"
@@ -225,11 +229,13 @@ def read_checkpoint(path: pathlib.Path) -> Checkpoint:
 def inspect_store(store_dir: pathlib.Path) -> StoreReport:
     """Validates `<store>/wal` + `<store>/checkpoints`; raises FormatError on any violation."""
     wal_dir, ck_dir = store_dir / "wal", store_dir / "checkpoints"
-    if not wal_dir.is_dir():
+    if wal_dir.is_symlink() or not wal_dir.is_dir():
         # The committed rk-raft-store fixture uses `ckpt/`.
-        raise FormatError(f"{wal_dir} missing")
-    if not ck_dir.is_dir() and (store_dir / "ckpt").is_dir():
+        raise FormatError(f"{wal_dir} missing or symlink")
+    if not ck_dir.exists() and (store_dir / "ckpt").is_dir():
         ck_dir = store_dir / "ckpt"
+    if ck_dir.is_symlink():
+        raise FormatError(f"{ck_dir} must not be a symlink")
     segments: list[Segment] = []
     unused: list[str] = []
     seg_len = None
@@ -237,7 +243,7 @@ def inspect_store(store_dir: pathlib.Path) -> StoreReport:
         if path.name.startswith("."):
             continue
         m = SEGMENT_NAME.match(path.name)
-        if not m or not path.is_file():
+        if not m or path.is_symlink() or not path.is_file():
             raise FormatError(f"unexpected WAL directory entry {path.name}")
         image = path.read_bytes()
         if seg_len is None:
@@ -274,6 +280,8 @@ def inspect_store(store_dir: pathlib.Path) -> StoreReport:
         for path in sorted(ck_dir.iterdir()):
             if path.name.startswith(".") or path.name.endswith(".tmp"):
                 continue
+            if path.is_symlink() or not path.is_file():
+                raise FormatError(f"unexpected checkpoint directory entry {path.name}")
             checkpoints.append(read_checkpoint(path))
     report = StoreReport(segments, unused, checkpoints)
     if checkpoints:
