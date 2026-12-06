@@ -267,6 +267,18 @@ pub fn parse_csr_pem(pem: &[u8]) -> AuthResult<ParsedCsr> {
     parse_csr_der(block)
 }
 
+/// Decodes the first PEM block (`CERTIFICATE REQUEST`, ignoring any preamble,
+/// trailing PEM blocks, or non-UTF-8 bytes outside the block, matching
+/// upstream `pkg/apis/certificates/helpers.go:ParseCSR`), strictly parses its
+/// PKCS#10 DER, and verifies its `ecdsa-with-SHA256` P-256 self-signature.
+///
+/// # Errors
+/// [`AuthError`] when the PEM, DER, algorithm, key, or signature is invalid.
+pub fn parse_csr_pem_first(pem: &[u8]) -> AuthResult<ParsedCsr> {
+    let der_bytes = decode_csr_pem_first(pem)?;
+    parse_csr_der(&der_bytes)
+}
+
 /// Strictly parses a DER request and verifies its `ecdsa-with-SHA256`
 /// signature with the embedded P-256 key.
 ///
@@ -374,11 +386,7 @@ fn parse_pkcs10_envelope(der_bytes: &[u8]) -> AuthResult<Pkcs10Envelope<'_>> {
 
     let mut sig_alg_params = DerReader::new(sig_alg);
     let sig_oid = sig_alg_params.expect_tag(TAG_OID)?;
-    if sig_oid.is_empty() {
-        return Err(AuthError::invalid_certificate(
-            "empty CSR signature algorithm OID",
-        ));
-    }
+    der::validate_der_oid(sig_oid, "CSR signature algorithm OID")?;
     validate_der_elements(sig_alg_params.remaining(), MAX_NESTED_DER_DEPTH)?;
 
     let (&sig_unused, signature) = sig_bits
@@ -417,11 +425,7 @@ fn parse_pkcs10_envelope(der_bytes: &[u8]) -> AuthResult<Pkcs10Envelope<'_>> {
     }
     let mut key_alg_params = DerReader::new(key_alg);
     let key_oid = key_alg_params.expect_tag(TAG_OID)?;
-    if key_oid.is_empty() {
-        return Err(AuthError::invalid_certificate(
-            "empty CSR public key algorithm OID",
-        ));
-    }
+    der::validate_der_oid(key_oid, "CSR public key algorithm OID")?;
     validate_der_elements(key_alg_params.remaining(), MAX_NESTED_DER_DEPTH)?;
 
     Ok(Pkcs10Envelope {
@@ -601,9 +605,7 @@ fn validate_attributes(body: &[u8]) -> AuthResult<()> {
         let oid = ar.expect_tag(TAG_OID)?;
         let values = ar.expect_tag(TAG_SET)?;
         ar.ensure_empty()?;
-        if oid.is_empty() {
-            return Err(AuthError::invalid_certificate("empty CSR attribute OID"));
-        }
+        der::validate_der_oid(oid, "CSR attribute OID")?;
         validate_der_elements(values, MAX_NESTED_DER_DEPTH)?;
         if oid != OID_EXTENSION_REQUEST {
             continue;
@@ -615,7 +617,8 @@ fn validate_attributes(body: &[u8]) -> AuthResult<()> {
             while !er.is_empty() {
                 let ext = er.expect_tag(TAG_SEQUENCE)?;
                 let mut xr = DerReader::new(ext);
-                let _ext_oid = xr.expect_tag(TAG_OID)?;
+                let ext_oid = xr.expect_tag(TAG_OID)?;
+                der::validate_der_oid(ext_oid, "CSR extension OID")?;
                 if xr.peek_tag() == Some(TAG_BOOLEAN) {
                     let _critical = xr.expect_tag(TAG_BOOLEAN)?;
                 }
@@ -1276,5 +1279,157 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_pkcs10_envelope_rejects_invalid_base128_oids() {
+        let valid_subject = der::encode_name("alice", &["devs".to_owned()]);
+        let valid_spki = der::encode_sequence(
+            &[
+                der::encode_sequence(&der::encode_oid(OID_ED25519)),
+                der::encode_bit_string(&[0x42; 32], 0),
+            ]
+            .concat(),
+        );
+        let valid_sig_alg = der::encode_sequence(&der::encode_oid(OID_ED25519));
+        let valid_sig_bits = der::encode_bit_string(&[0x11; 64], 0);
+        let mk_csr = |spki: &[u8], sig_alg: &[u8]| {
+            let cri = der::encode_sequence(
+                &[
+                    der::encode_integer_unsigned(&[0]),
+                    valid_subject.clone(),
+                    spki.to_vec(),
+                    der::encode_tlv(TAG_CTX_CONSTRUCTED_0, &[]),
+                ]
+                .concat(),
+            );
+            der::encode_sequence(&[cri, sig_alg.to_vec(), valid_sig_bits.clone()].concat())
+        };
+        let mk_spki = |oid: &[u8]| {
+            der::encode_sequence(
+                &[
+                    der::encode_sequence(&der::encode_oid(oid)),
+                    der::encode_bit_string(&[0x42; 32], 0),
+                ]
+                .concat(),
+            )
+        };
+
+        // Unterminated base-128 component (`last_byte & 0x80 != 0`) and
+        // non-minimal leading `0x80` subidentifier bytes are rejected in BOTH
+        // signatureAlgorithm and public-key AlgorithmIdentifier OIDs.
+        for bad_oid in [
+            &[0x80][..],
+            &[0x2B, 0x85][..],
+            &[0x80, 0x2B][..],
+            &[0x2B, 0x80, 0x01][..],
+        ] {
+            let bad_sig_alg = der::encode_sequence(&der::encode_oid(bad_oid));
+            assert!(
+                parse_csr_subject_der(&mk_csr(&valid_spki, &bad_sig_alg)).is_err(),
+                "expected invalid signature OID {bad_oid:02x?} to fail"
+            );
+            let bad_spki = mk_spki(bad_oid);
+            assert!(
+                parse_csr_subject_der(&mk_csr(&bad_spki, &valid_sig_alg)).is_err(),
+                "expected invalid public-key OID {bad_oid:02x?} to fail"
+            );
+        }
+
+        // Valid multi-byte base-128 OID with an interior 0x80 continuation byte
+        // (`1.2.98305` = `0x2A, 0x86, 0x80, 0x01`) is accepted.
+        let valid_multibyte_oid = &[0x2A, 0x86, 0x80, 0x01][..];
+        let subj = parse_csr_subject_der(&mk_csr(
+            &mk_spki(valid_multibyte_oid),
+            &der::encode_sequence(&der::encode_oid(valid_multibyte_oid)),
+        ))
+        .unwrap();
+        assert_eq!(subj.organizations, vec!["devs"]);
+    }
+
+    fn set_nonzero_unused_padding_bit(pem: &str) -> Option<String> {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let end_marker = "-----END ";
+        let end_pos = pem.find(end_marker)?;
+        let mut bytes = pem.as_bytes().to_vec();
+        let mut idx = end_pos;
+        while idx > 0 && matches!(bytes[idx - 1], b'\n' | b'\r' | b' ' | b'\t') {
+            idx -= 1;
+        }
+        let mut pad_count = 0usize;
+        while idx > 0 && bytes[idx - 1] == b'=' {
+            idx -= 1;
+            pad_count += 1;
+        }
+        if pad_count == 0 || idx == 0 {
+            return None;
+        }
+        let ch = bytes[idx - 1];
+        let pos = ALPHABET.iter().position(|&c| c == ch)?;
+        // Flip the least-significant bit of the final symbol, which lies in
+        // the unused trailing padding bits (2 unused bits for `=`, 4 for `==`).
+        bytes[idx - 1] = ALPHABET[pos ^ 1];
+        Some(String::from_utf8(bytes).unwrap())
+    }
+
+    #[test]
+    fn csr_pem_with_nonzero_unused_padding_bits_matches_go_first_block() {
+        let mut tested_single_pad = false;
+        let mut tested_double_pad = false;
+        let benign = generate_csr("bob", &["developers".to_owned()]).unwrap();
+
+        for suffix in 0..8 {
+            let cn = format!("alice-{}", "x".repeat(suffix));
+            let masters = generate_csr(&cn, &["system:masters".to_owned()]).unwrap();
+            let canonical_der = decode_csr_pem_first(masters.csr_pem.as_bytes()).unwrap();
+            let rem = canonical_der.len() % 3;
+            if rem == 0 {
+                continue;
+            }
+            let mutated_pem = set_nonzero_unused_padding_bit(&masters.csr_pem).unwrap();
+            assert_ne!(mutated_pem, masters.csr_pem);
+
+            // Selected DER bytes must equal canonical block 1 DER bytes.
+            let selected_der = decode_csr_pem_first(mutated_pem.as_bytes()).unwrap();
+            assert_eq!(selected_der, canonical_der);
+
+            // Two-block PEM: block 1 is O=system:masters with nonzero unused
+            // padding bit, block 2 is benign O=developers. Must select block 1!
+            let two_block = format!("{mutated_pem}{}", benign.csr_pem);
+            assert_eq!(
+                decode_csr_pem_first(two_block.as_bytes()).unwrap(),
+                canonical_der
+            );
+            verify_pkcs10_pem(two_block.as_bytes()).unwrap();
+            let subj = parse_csr_subject_pem(two_block.as_bytes()).unwrap();
+            assert_eq!(subj.organizations, vec!["system:masters"]);
+
+            if rem == 2 {
+                tested_single_pad = true;
+            } else if rem == 1 {
+                tested_double_pad = true;
+            }
+            if tested_single_pad && tested_double_pad {
+                break;
+            }
+        }
+        assert!(
+            tested_single_pad && tested_double_pad,
+            "expected to exercise both `=` and `==` trailing-bit cases"
+        );
+
+        // `parse_csr_pem_first` also accepts a valid first kubelet CSR followed
+        // by trailing blocks / non-UTF-8 bytes while preserving strict
+        // signature checks (and strict `parse_csr_pem` still rejects extras).
+        let node_a = generate_node_client_csr("node-a").unwrap();
+        let node_b = generate_node_client_csr("node-b").unwrap();
+        let mut combined = node_a.csr_pem.as_bytes().to_vec();
+        combined.extend_from_slice(node_b.csr_pem.as_bytes());
+        combined.extend_from_slice(&[0xFF, 0xFE]);
+        assert!(parse_csr_pem(&combined).is_err());
+        let parsed = parse_csr_pem_first(&combined).unwrap();
+        assert_eq!(parsed.subject_cn.as_deref(), Some("system:node:node-a"));
+        assert_eq!(parsed.public_key, node_a.public_key);
     }
 }

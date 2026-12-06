@@ -8,9 +8,21 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STANDARD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use zeroize::Zeroizing;
 
 use crate::error::{AuthError, AuthResult};
+
+/// Standard Base64 decoder matching Go's non-strict `base64.StdEncoding`
+/// (used by `encoding/pem.Decode`): requires canonical `=` / `==` padding and
+/// the standard alphabet while ignoring nonzero unused trailing bits in the
+/// final padded quantum.
+const B64_STANDARD_LENIENT_TRAILING: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
+);
 
 pub(crate) const TAG_BOOLEAN: u8 = 0x01;
 pub(crate) const TAG_INTEGER: u8 = 0x02;
@@ -1195,9 +1207,34 @@ fn split_pem_line(data: &[u8]) -> (&[u8], &[u8], usize) {
     (line, rest, consumed)
 }
 
+/// Validates ASN.1 DER OBJECT IDENTIFIER content octets (X.690 §8.19):
+/// non-empty body, final octet has high bit `0` (no unterminated base-128
+/// component), and no non-minimal leading `0x80` subidentifier octet.
+pub(crate) fn validate_der_oid(oid: &[u8], what: &str) -> AuthResult<()> {
+    let Some(&last) = oid.last() else {
+        return Err(AuthError::invalid_certificate(format!("empty {what}")));
+    };
+    if last & 0x80 != 0 {
+        return Err(AuthError::invalid_certificate(format!(
+            "unterminated base-128 OID component in {what}"
+        )));
+    }
+    let mut at_start = true;
+    for &b in oid {
+        if at_start && b == 0x80 {
+            return Err(AuthError::invalid_certificate(format!(
+                "non-minimal base-128 OID component in {what}"
+            )));
+        }
+        at_start = (b & 0x80) == 0;
+    }
+    Ok(())
+}
+
 /// Decodes the first valid PEM block in `data` (ignoring preamble and trailing
 /// data, including non-UTF-8 bytes outside the block), mirroring Go's
-/// `encoding/pem.Decode`.
+/// `encoding/pem.Decode` (including non-strict `base64.StdEncoding` decoding
+/// of nonzero unused trailing padding bits).
 pub(crate) fn decode_first_pem_block(data: &[u8]) -> AuthResult<Option<(Vec<u8>, Vec<u8>)>> {
     if data.len() > MAX_PEM_BYTES {
         return Err(AuthError::invalid_certificate("PEM input exceeds limit"));
@@ -1242,7 +1279,10 @@ pub(crate) fn decode_first_pem_block(data: &[u8]) -> AuthResult<Option<(Vec<u8>,
                 break;
             }
         }
-        if has_headers && cursor > end_rel {
+        if has_headers
+            && (cursor > end_rel
+                || (cursor == end_rel && rest.get(cursor.saturating_sub(1)) != Some(&b'\n')))
+        {
             rest = rest.get(after_end_prefix..).unwrap_or_default();
             continue;
         }
@@ -1268,7 +1308,7 @@ pub(crate) fn decode_first_pem_block(data: &[u8]) -> AuthResult<Option<(Vec<u8>,
                 b64_clean.push(b);
             }
         }
-        if let Ok(decoded) = B64_STANDARD.decode(&b64_clean) {
+        if let Ok(decoded) = B64_STANDARD_LENIENT_TRAILING.decode(&b64_clean) {
             return Ok(Some((block_type.to_vec(), decoded)));
         }
         rest = rest.get(after_end_prefix..).unwrap_or_default();
@@ -1449,5 +1489,49 @@ mod tests {
         assert_eq!(label, b"CERTIFICATE REQUEST");
         assert_eq!(decoded, der1);
         assert!(decode_first_pem_block(b"no pem here").unwrap().is_none());
+    }
+
+    #[test]
+    fn first_pem_block_accepts_nonzero_unused_base64_padding_bits() {
+        // 4 bytes (4 % 3 == 1) -> canonical base64 is "MAMCAQ=="; flipping bit 0
+        // of 'Q' -> 'R' sets an unused trailing bit inside the final `==` quantum.
+        let der_double_pad = vec![0x30, 0x03, 0x02, 0x01];
+        let pem_double_pad =
+            "-----BEGIN CERTIFICATE REQUEST-----\nMAMCAR==\n-----END CERTIFICATE REQUEST-----\n";
+        let (label, decoded) = decode_first_pem_block(pem_double_pad.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(label, b"CERTIFICATE REQUEST");
+        assert_eq!(decoded, der_double_pad);
+
+        // 5 bytes (5 % 3 == 2) -> canonical base64 is "MAMCAQU="; flipping bit 0
+        // of 'U' -> 'V' sets an unused trailing bit inside the final `=` quantum.
+        let der_single_pad = vec![0x30, 0x03, 0x02, 0x01, 0x05];
+        let pem_single_pad =
+            "-----BEGIN CERTIFICATE REQUEST-----\nMAMCAQV=\n-----END CERTIFICATE REQUEST-----\n";
+        let (label, decoded) = decode_first_pem_block(pem_single_pad.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(label, b"CERTIFICATE REQUEST");
+        assert_eq!(decoded, der_single_pad);
+
+        // Two-block PEM where block 1 has nonzero unused padding bits and block 2
+        // is canonical: must select block 1 (matching Go encoding/pem.Decode).
+        let mut two_blocks = pem_single_pad.as_bytes().to_vec();
+        two_blocks.extend_from_slice(
+            encode_pem("CERTIFICATE REQUEST", &[0x30, 0x03, 0x02, 0x01, 0x09]).as_bytes(),
+        );
+        let (_, selected) = decode_first_pem_block(&two_blocks).unwrap().unwrap();
+        assert_eq!(selected, der_single_pad);
+
+        // Invalid base64 (missing padding, invalid char) is still skipped just like Go.
+        let bad_then_good = format!(
+            "-----BEGIN CERTIFICATE REQUEST-----\nMAMCAQU\n-----END CERTIFICATE REQUEST-----\n{}",
+            encode_pem("CERTIFICATE REQUEST", &der_double_pad)
+        );
+        let (_, selected) = decode_first_pem_block(bad_then_good.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, der_double_pad);
     }
 }

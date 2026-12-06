@@ -337,6 +337,65 @@ fn certificate_subject_restriction_matches_upstream_cases() {
             )
             .unwrap();
     }
+
+    // 12. Two-block PEM where block 1 carries O=system:masters with a nonzero
+    //     unused trailing base64 padding bit and block 2 is benign: must select
+    //     block 1 (matching Go encoding/pem.Decode) and return 403 Forbidden.
+    let flip_unused_pad_bit = |pem: &str| -> Option<String> {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let end_pos = pem.find("-----END ")?;
+        let mut bytes = pem.as_bytes().to_vec();
+        let mut idx = end_pos;
+        while idx > 0 && matches!(bytes[idx - 1], b'\n' | b'\r' | b' ' | b'\t') {
+            idx -= 1;
+        }
+        let mut pads = 0usize;
+        while idx > 0 && bytes[idx - 1] == b'=' {
+            idx -= 1;
+            pads += 1;
+        }
+        if pads == 0 || idx == 0 {
+            return None;
+        }
+        let pos = ALPHABET.iter().position(|&c| c == bytes[idx - 1])?;
+        bytes[idx - 1] = ALPHABET[pos ^ 1];
+        Some(String::from_utf8(bytes).unwrap())
+    };
+    let benign_pem = rk_authn::generate_csr("bob", &["developers".to_owned()])
+        .unwrap()
+        .csr_pem;
+    let mut padded_masters_pem = None;
+    for suffix in 0..4 {
+        let cn = format!("eve-{}", "x".repeat(suffix));
+        let candidate = rk_authn::generate_csr(&cn, &[SYSTEM_MASTERS_GROUP.to_owned()])
+            .unwrap()
+            .csr_pem;
+        if let Some(mutated) = flip_unused_pad_bit(&candidate) {
+            padded_masters_pem = Some(mutated);
+            break;
+        }
+    }
+    let two_block_pem = format!("{}{benign_pem}", padded_masters_pem.unwrap());
+    let mut two_block_csr = csr_object(
+        "padded-masters-first",
+        KUBE_APISERVER_CLIENT_SIGNER_NAME,
+        two_block_pem.into_bytes(),
+    );
+    let err = chain
+        .admit(
+            &csr_attrs("padded-masters-first", AdmissionOperation::Create),
+            &mut two_block_csr,
+            None,
+            &state,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), AdmissionErrorKind::Forbidden);
+    assert_eq!(err.status_code(), 403);
+    assert_eq!(
+        err.message(),
+        r#"certificatesigningrequests.certificates.k8s.io "padded-masters-first" is forbidden: use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed"#
+    );
 }
 
 #[test]
