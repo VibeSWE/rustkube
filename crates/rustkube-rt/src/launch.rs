@@ -365,6 +365,7 @@ impl LaunchSpec {
             "--pids-max" => self.limits.pids_max = num(it.next(), "--pids-max")?,
             "--cpu-quota-us" => self.limits.cpu_quota_us = num(it.next(), "--cpu-quota-us")?,
             "--cpu-period-us" => self.limits.cpu_period_us = num(it.next(), "--cpu-period-us")?,
+            "--cpu-shares" => self.limits.cpu_shares = num(it.next(), "--cpu-shares")?,
             "--uid" => self.uid = Some(num(it.next(), "--uid")?),
             "--gid" => self.gid = Some(num(it.next(), "--gid")?),
             "--group" => self.groups.push(num(it.next(), "--group")?),
@@ -431,6 +432,7 @@ impl LaunchSpec {
                 l.cpu_period_us.to_string(),
                 l.cpu_period_us > 0,
             ),
+            ("--cpu-shares", l.cpu_shares.to_string(), l.cpu_shares > 0),
         ] {
             if on {
                 kv(k, v.as_ref());
@@ -4138,7 +4140,7 @@ mod tests {
                 id: ContainerId::new("c1"),
                 isolation: Some(Isolation::Full),
                 cgroup: Some(PathBuf::from("/sys/fs/cgroup/a/b")),
-                limits: LeafLimits { memory_max: mem, pids_max: pids, cpu_quota_us: 0, cpu_period_us: 0 },
+                limits: LeafLimits { memory_max: mem, pids_max: pids, cpu_quota_us: 0, cpu_period_us: 0, cpu_shares: 0 },
                 uid,
                 caps,
                 env: env.into_iter().map(OsString::from).collect(),

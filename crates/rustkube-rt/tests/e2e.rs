@@ -1275,7 +1275,7 @@ fn resize_in_place() {
     let has_cpu = leaf(&s, "p9", "a").join("cpu.max").exists();
 
     let quota = if has_cpu { 20_000 } else { 0 };
-    c.update_container_resources(a, 128 << 20, quota, 100_000)
+    c.update_container_resources(a, 128 << 20, quota, 100_000, 0)
         .unwrap();
     assert_eq!(read("a", "memory.max"), (128u64 << 20).to_string());
     if has_cpu {
@@ -1283,7 +1283,7 @@ fn resize_in_place() {
     } else {
         println!("RK e2e resize_in_place cpu=skipped (cpu controller not delegated)");
         let e = c
-            .update_container_resources(a, 128 << 20, 20_000, 100_000)
+            .update_container_resources(a, 128 << 20, 20_000, 100_000, 0)
             .unwrap_err();
         assert!(e.to_string().contains("cpu controller"), "{e}");
     }
@@ -1294,13 +1294,13 @@ fn resize_in_place() {
     assert_eq!(read("b", "memory.max"), (32u64 << 20).to_string());
 
     // Below current usage: refused, nothing written, container untouched.
-    let e = c.update_container_resources(a, 4096, 0, 0).unwrap_err();
+    let e = c.update_container_resources(a, 4096, 0, 0, 0).unwrap_err();
     assert!(e.to_string().contains("below current usage"), "{e}");
     assert_eq!(read("a", "memory.max"), (128u64 << 20).to_string());
     assert_eq!(c.container_status(a).unwrap().pid, pid);
 
     // Unlimited again.
-    c.update_container_resources(a, 0, 0, 0).unwrap();
+    c.update_container_resources(a, 0, 0, 0, 0).unwrap();
     assert_eq!(read("a", "memory.max"), "max");
     if has_cpu {
         assert_eq!(read("a", "cpu.max"), "max 100000");
@@ -1310,7 +1310,9 @@ fn resize_in_place() {
         wait_exit(&mut ev, id, Duration::from_secs(10));
     }
     // An exited container is never resized.
-    let e = c.update_container_resources(a, 1 << 30, 0, 0).unwrap_err();
+    let e = c
+        .update_container_resources(a, 1 << 30, 0, 0, 0)
+        .unwrap_err();
     assert!(e.to_string().contains("container is not running"), "{e}");
     println!("RK e2e resize_in_place ok");
 }

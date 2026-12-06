@@ -409,7 +409,7 @@ fn update_resources_preconditions() {
     let pod = Stack::sandbox(&mut c, "p7", "p7");
     let ghost = ContainerId::new("ghost").unwrap();
     let e = c
-        .update_container_resources(ghost, 1 << 20, 0, 0)
+        .update_container_resources(ghost, 1 << 20, 0, 0, 0)
         .unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
 
@@ -421,7 +421,9 @@ fn update_resources_preconditions() {
         |_| {},
     );
     let pid = c.container_status(a).unwrap().pid;
-    let e = c.update_container_resources(a, 1 << 20, 0, 0).unwrap_err();
+    let e = c
+        .update_container_resources(a, 1 << 20, 0, 0, 0)
+        .unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
     assert!(e.to_string().contains("no cgroup leaf"), "{e}");
     let st = c.container_status(a).unwrap();
@@ -429,7 +431,9 @@ fn update_resources_preconditions() {
 
     c.stop_container(a, 2000).unwrap();
     wait_exit(&mut ev, a, Duration::from_secs(5));
-    let e = c.update_container_resources(a, 1 << 20, 0, 0).unwrap_err();
+    let e = c
+        .update_container_resources(a, 1 << 20, 0, 0, 0)
+        .unwrap_err();
     assert!(e.to_string().contains("container is not running"), "{e}");
     println!("RK lifecycle update_resources_preconditions ok");
 }

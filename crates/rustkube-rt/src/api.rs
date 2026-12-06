@@ -194,6 +194,8 @@ pub struct ContainerSpec {
     pub log_path: String,
     /// Host-to-container bind mounts (applied only in `--isolation full` with a rootfs).
     pub mounts: Vec<MountSpec>,
+    /// Cgroup v1-scale CPU shares (`2..=262144`, `0` = unset), converted to cgroup v2 `cpu.weight`.
+    pub cpu_shares: u64,
 }
 
 /// Container lifecycle state.
@@ -429,9 +431,9 @@ pub enum Request {
     /// read end]` carrying the raw stdout+stderr bytes from now on (a reader that falls
     /// behind by more than the pipe buffer is detached, never blocking rt).
     Attach(ContainerId),
-    /// In-place resize: rewrite `memory.max` / `cpu.max` of a **running** container's
-    /// own cgroup leaf without restarting it (`0` = unlimited). Nothing outside that
-    /// leaf is touched and `pids.max` is left alone; see
+    /// In-place resize: rewrite `memory.max` / `cpu.max` / `cpu.weight` of a **running**
+    /// container's own cgroup leaf without restarting it (`0` = unlimited / unset).
+    /// Nothing outside that leaf is touched and `pids.max` is left alone; see
     /// [`crate::cgroup::update_limits`].
     UpdateContainerResources {
         /// Id.
@@ -442,6 +444,21 @@ pub enum Request {
         cpu_quota_us: u32,
         /// `cpu.max` period µs (0 = 100000).
         cpu_period_us: u32,
+        /// CPU shares (`2..=262144`, 0 = unset) converted to `cpu.weight`.
+        cpu_shares: u64,
+    },
+    /// In-place resize (or initial setup) of a pod sandbox's parent cgroup (`pod-<uid>`).
+    UpdatePodResources {
+        /// Owning pod.
+        pod_uid: PodUid,
+        /// `memory.max` bytes (0 = unlimited).
+        memory_max: u64,
+        /// `cpu.max` quota µs (0 = unlimited).
+        cpu_quota_us: u32,
+        /// `cpu.max` period µs (0 = 100000).
+        cpu_period_us: u32,
+        /// CPU shares (`2..=262144`, 0 = unset) converted to `cpu.weight`.
+        cpu_shares: u64,
     },
 }
 
@@ -469,6 +486,8 @@ pub enum Response {
         pid: i32,
         /// Effective exit-info support token.
         exit_info: String,
+        /// Whether this runtime enforces cgroups and supports in-place resource updates.
+        resource_update: bool,
     },
     /// Sandbox list chunk.
     Sandboxes {
@@ -600,12 +619,21 @@ fn enc_sandbox_spec(w: &mut Writer<'_>, s: &SandboxSpec) {
     w.bool(s.share_pid);
 }
 
+/// Optional trailing extension tag for `ContainerSpec::cpu_shares`.
+pub const CPU_SHARES_WIRE_TAG: u8 = 0xC1;
+
 /// Encodes a container spec (also used by the journal): the base fields,
 /// then the trailing mount table in its most compact released layout
-/// ([`enc_mounts_tail`]).
+/// ([`enc_mounts_tail`]), plus optional `cpu_shares` when non-zero.
 pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
     enc_container_spec_fields(w, s);
-    enc_mounts_tail(w, &s.mounts);
+    if s.cpu_shares > 0 {
+        enc_mounts(w, &s.mounts);
+        w.u8(CPU_SHARES_WIRE_TAG);
+        w.u64(s.cpu_shares);
+    } else {
+        enc_mounts_tail(w, &s.mounts);
+    }
 }
 
 /// P1-5: `true` for a **non-empty** mount table made only of path-only
@@ -838,12 +866,28 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
             memory_max,
             cpu_quota_us,
             cpu_period_us,
+            cpu_shares,
         } => {
             w.u8(17);
             enc_id(w, id);
             w.u64(*memory_max);
             w.u32(*cpu_quota_us);
             w.u32(*cpu_period_us);
+            w.u64(*cpu_shares);
+        }
+        Request::UpdatePodResources {
+            pod_uid,
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us,
+            cpu_shares,
+        } => {
+            w.u8(18);
+            enc_pod(w, pod_uid);
+            w.u64(*memory_max);
+            w.u32(*cpu_quota_us);
+            w.u32(*cpu_period_us);
+            w.u64(*cpu_shares);
         }
     }
 }
@@ -862,6 +906,7 @@ fn enc_response(w: &mut Writer<'_>, r: &Response) {
             generation,
             pid,
             exit_info,
+            resource_update,
         } => {
             w.u8(3);
             w.u8(*api);
@@ -869,6 +914,7 @@ fn enc_response(w: &mut Writer<'_>, r: &Response) {
             w.u32(*generation);
             w.i32(*pid);
             w.str(exit_info);
+            w.bool(*resource_update);
         }
         Response::Sandboxes { list, more } => {
             w.u8(4);
@@ -1010,7 +1056,9 @@ fn dec_sandbox_spec(r: &mut Reader<'_>) -> Result<SandboxSpec, DecodeError> {
 /// Malformed input or an unknown mount-table version.
 pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeError> {
     let mut spec = dec_container_spec_base(r)?;
-    spec.mounts = dec_mounts_tail(r.take_rest())?;
+    let (mounts, cpu_shares) = dec_container_tail(r.take_rest())?;
+    spec.mounts = mounts;
+    spec.cpu_shares = cpu_shares;
     Ok(spec)
 }
 
@@ -1044,14 +1092,41 @@ fn dec_exact<T>(
 ///
 /// # Errors
 /// No layout matches exactly (the tagged error is reported).
-pub fn dec_mounts_tail(tail: &[u8]) -> Result<Vec<MountSpec>, DecodeError> {
+/// Decodes the trailing mount table and optional `cpu_shares` extension.
+///
+/// # Errors
+/// No layout matches exactly.
+pub fn dec_container_tail(tail: &[u8]) -> Result<(Vec<MountSpec>, u64), DecodeError> {
     if tail.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
-    match dec_exact(tail, dec_mounts) {
-        Ok(m) => Ok(m),
-        Err(tagged) => dec_exact(tail, dec_mounts_legacy).map_err(|_| tagged),
+    let tagged = dec_exact(tail, |r| {
+        let mounts = dec_mounts(r)?;
+        let shares = if r.remaining() > 0 {
+            if r.u8()? != CPU_SHARES_WIRE_TAG {
+                return Err(DecodeError("container ext tag"));
+            }
+            r.u64()?
+        } else {
+            0
+        };
+        Ok((mounts, shares))
+    });
+    match tagged {
+        Ok(v) => Ok(v),
+        Err(e) => dec_exact(tail, dec_mounts_legacy)
+            .map(|m| (m, 0))
+            .map_err(|_| e),
     }
+}
+
+/// Decodes the trailing mount table only (ignoring any optional trailing
+/// `cpu_shares` extension); see [`dec_container_tail`].
+///
+/// # Errors
+/// No layout matches exactly.
+pub fn dec_mounts_tail(tail: &[u8]) -> Result<Vec<MountSpec>, DecodeError> {
+    dec_container_tail(tail).map(|(m, _)| m)
 }
 
 /// Decodes the exact `127db85` mount table: an untagged `u32` count, then per
@@ -1122,6 +1197,7 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         cpu_period_us: r.u32()?,
         log_path: r.string()?,
         mounts: Vec::new(),
+        cpu_shares: 0,
     })
 }
 
@@ -1282,6 +1358,14 @@ fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
             memory_max: r.u64()?,
             cpu_quota_us: r.u32()?,
             cpu_period_us: r.u32()?,
+            cpu_shares: if r.remaining() > 0 { r.u64()? } else { 0 },
+        },
+        18 => Request::UpdatePodResources {
+            pod_uid: dec_pod(r)?,
+            memory_max: r.u64()?,
+            cpu_quota_us: r.u32()?,
+            cpu_period_us: r.u32()?,
+            cpu_shares: r.u64()?,
         },
         _ => return Err(DecodeError("request op")),
     })
@@ -1312,6 +1396,7 @@ fn dec_response(r: &mut Reader<'_>) -> Result<Response, DecodeError> {
             generation: r.u32()?,
             pid: r.i32()?,
             exit_info: r.string()?,
+            resource_update: if r.remaining() > 0 { r.bool()? } else { false },
         },
         4 => Response::Sandboxes {
             list: dec_list(r, dec_sandbox_status)?,
@@ -1418,6 +1503,7 @@ pub(crate) mod strategies {
                 cpu_period_us: t.8,
                 log_path: "/var/log/pods/x/0.log".into(),
                 mounts: Vec::new(),
+                cpu_shares: 0,
             })
     }
 
@@ -1488,14 +1574,29 @@ pub(crate) mod strategies {
             proptest::option::of(pod()).prop_map(Request::ListContainers),
             id().prop_map(Request::ContainerStatus),
             id().prop_map(Request::Attach),
-            (id(), any::<u64>(), any::<u32>(), any::<u32>()).prop_map(|(id, m, q, p)| {
-                Request::UpdateContainerResources {
+            (id(), any::<u64>(), any::<u32>(), any::<u32>(), any::<u64>()).prop_map(
+                |(id, m, q, p, s)| Request::UpdateContainerResources {
                     id,
                     memory_max: m,
                     cpu_quota_us: q,
                     cpu_period_us: p,
-                }
-            }),
+                    cpu_shares: s,
+                },
+            ),
+            (
+                pod(),
+                any::<u64>(),
+                any::<u32>(),
+                any::<u32>(),
+                any::<u64>()
+            )
+                .prop_map(|(pod_uid, m, q, p, s)| Request::UpdatePodResources {
+                    pod_uid,
+                    memory_max: m,
+                    cpu_quota_us: q,
+                    cpu_period_us: p,
+                    cpu_shares: s,
+                },),
             (
                 id(),
                 proptest::collection::vec(".{0,6}", 0..3),
@@ -1692,6 +1793,7 @@ pub(crate) mod pre_mount_fixtures {
             cpu_period_us: 0,
             log_path: "/var/log/pods/pod-1/ctr-1.log".into(),
             mounts: Vec::new(),
+            cpu_shares: 0,
         }
     }
 }

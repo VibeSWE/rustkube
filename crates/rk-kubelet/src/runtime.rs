@@ -254,6 +254,8 @@ pub struct ResourceLimits {
     pub cpu_period_us: u32,
     /// `pids.max` (0 = unlimited).
     pub pids_max: u32,
+    /// Cgroup v1-scale CPU shares (`2..=262144`, `0` = unset), mapped to cgroup v2 `cpu.weight`.
+    pub cpu_shares: u64,
 }
 
 /// Resolved image (result of [`ImageService::pull_image`] / [`ImageService::image_status`]).
@@ -491,6 +493,16 @@ pub trait PodRuntime: Send + Sync + 'static {
             ErrorKind::Runtime,
             "runtime does not support in-place resource updates",
         )))
+    }
+    /// Rewrites the parent cgroup limits (`pod-<uid>`) of a pod sandbox for
+    /// pod-level `spec.resources` (KEP-2837 / KEP-1287).
+    fn update_pod_resources(
+        &self,
+        pod_uid: &str,
+        limits: &ResourceLimits,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (pod_uid, limits);
+        core::future::ready(Ok(()))
     }
     /// `true` if a pod can run in its own user namespace
     /// ([`SandboxConfig::user_ns`]). When `false` the kubelet fails a

@@ -229,6 +229,7 @@ pub fn launch_spec(
             pids_max: spec.pids_max,
             cpu_quota_us: spec.cpu_quota_us,
             cpu_period_us: spec.cpu_period_us,
+            cpu_shares: spec.cpu_shares,
         },
         rootfs: opt_path(&spec.rootfs).filter(|_| full),
         readonly_rootfs: spec.readonly_rootfs && full,
@@ -1123,7 +1124,9 @@ impl Rt {
             let pod_dir = l.parent().map(PathBuf::from).unwrap_or_default();
             let ctl = cgroup::prepare_delegating(&pod_dir)
                 .map_err(|e| api_err(ErrorCode::Internal, format!("pod cgroup: {e}")))?;
-            if spec.cpu_quota_us > 0 && !cgroup::has_controller(&ctl, "cpu") {
+            if (spec.cpu_quota_us > 0 || spec.cpu_shares > 0)
+                && !cgroup::has_controller(&ctl, "cpu")
+            {
                 return Err(api_err(
                     ErrorCode::Unsupported,
                     cgroup::no_cpu_controller().to_string(),

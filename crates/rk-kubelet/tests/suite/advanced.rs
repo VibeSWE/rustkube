@@ -391,7 +391,7 @@ async fn in_place_resize_updates_the_running_container_without_restart() {
             .first()
             .map(|o| o.op.clone())
             .as_deref(),
-        Some("update c1#0 memory=209715200 cpu=20000/100000")
+        Some("update c1#0 memory=209715200 cpu=20000/100000 shares=204")
     );
     let st = status_of(&p, "c1").unwrap();
     assert_eq!(st.container_id, id);
@@ -1097,5 +1097,442 @@ async fn host_users_false_pods_get_a_persistent_id_range() {
     let c = h.create_pod(&userns_pod("c")).metadata.uid;
     ready(&h, "c").await;
     assert_eq!(h.rt.sandbox_config(&c).unwrap().user_ns, Some(map_a));
+    h.kubelet.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// R2 regression tests (Findings 3, 4, 5, 6, 7, 29, 30 & Burstable decrease)
+// ---------------------------------------------------------------------------
+
+/// Burstable QoS pod with `requests < limits`: decreasing memory limit under
+/// `RestartContainer` policy restarts the container and preserves Burstable QoS.
+#[tokio::test(start_paused = true)]
+async fn burstable_memory_decrease_with_restart_container_policy() {
+    let h = Harness::start().await;
+    let mut c = container("c1");
+    c.resources.requests = list("100m", "100Mi");
+    c.resources.limits = list("300m", "256Mi");
+    c.resize_policy = vec![v1::ContainerResizePolicy {
+        resource_name: "memory".to_owned(),
+        restart_policy: "RestartContainer".to_owned(),
+    }];
+    h.create_pod(&pod("web", vec![c]));
+    ready(&h, "web").await;
+    assert_eq!(h.pod("web").unwrap().status.qos_class, "Burstable");
+
+    update_spec(&h, "web", |spec| {
+        let c1 = &mut spec.containers.as_mut().unwrap()[0];
+        c1.resources.limits = list("300m", "128Mi");
+    });
+    wait_until("restarted decrease", Duration::from_secs(60), || {
+        h.pod("web").is_some_and(|p| {
+            status_of(&p, "c1").is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
+                && limits_of(&p, "c1") == Some(("300m".into(), "128Mi".into()))
+        })
+    })
+    .await;
+    assert_eq!(h.pod("web").unwrap().status.qos_class, "Burstable");
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 3: adoption must NEVER seed unknown `actuated` from the desired
+/// spec — when the actuated checkpoint is absent, the kubelet reconciles
+/// against the runtime before reporting `status.containerStatuses[].resources`.
+#[tokio::test(start_paused = true)]
+async fn adoption_reconciles_unknown_actuated_resources_instead_of_seeding_desired() {
+    let cp = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&cp));
+    let mut h = Harness::start_with(cfg).await;
+    h.create_pod(&pod("web", vec![sized("c1", "100m", "100Mi")]));
+    ready(&h, "web").await;
+    assert_eq!(
+        limits_of(&h.pod("web").unwrap(), "c1"),
+        Some(("100m".into(), "100Mi".into()))
+    );
+
+    // Wipe the actuated checkpoint while keeping the allocated checkpoint.
+    cp.store("actuated_pods_state", b"v1\n")
+        .expect("wipe actuated");
+    let (entered, release) = h.rt.block_updates("c1");
+    let before_updates = h.ops_matching("update c1#0").len();
+
+    h.restart_kubelet().await;
+    // The restarted kubelet must reconcile c1 against the runtime rather than
+    // assuming desired == actuated.
+    tokio::time::timeout(Duration::from_secs(30), entered.notified())
+        .await
+        .expect("expected runtime reconciliation after missing actuated checkpoint");
+    // While actuation is in flight, status.containerStatuses[0].resources must
+    // NOT report unactuated desired resources.
+    assert!(
+        h.pod("web")
+            .and_then(|p| status_of(&p, "c1").and_then(|s| s.resources.clone()))
+            .is_none(),
+        "must not report unactuated desired resources before runtime confirmation"
+    );
+
+    release.notify_one();
+    wait_until("reconciled", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("100m".into(), "100Mi".into()))
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+    assert!(h.ops_matching("update c1#0").len() > before_updates);
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 4: orphan cleanup releases both resource allocation and userns
+/// reservations after confirmed teardown, and keeps failed checkpoint releases
+/// pending until a subsequent sweep succeeds.
+#[tokio::test(start_paused = true)]
+async fn orphan_cleanup_releases_allocation_and_userns_and_retries_on_persist_failure() {
+    let cp = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&cp));
+    let mut h = Harness::start_with(cfg).await;
+    h.rt.set_user_namespaces(true);
+
+    let mut p = pod("orphan-pod", vec![sized("c1", "500m", "100Mi")]);
+    p.spec.host_users = Some(false);
+    h.create_pod(&p);
+    ready(&h, "orphan-pod").await;
+    assert_eq!(h.kubelet.allocation().admitted_total(), (500, 100 * MI));
+    assert_eq!(h.kubelet.userns().allocated(), 1);
+
+    // Delete the pod while kubelet is shut down so it becomes an orphan.
+    h.kubelet.shutdown().await;
+    h.api
+        .delete::<v1::Pod>(NS, "orphan-pod", Some(0))
+        .expect("delete");
+    cp.set_fail_writes(true);
+
+    h.kubelet = rk_kubelet::Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
+    h.kubelet.start().await.expect("restart");
+
+    wait_until("orphan torn down", Duration::from_secs(30), || {
+        h.rt.containers().is_empty() && h.rt.sandbox_uids().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    // Persist failed: allocation was rolled back and orphan release stays pending.
+    assert_eq!(h.kubelet.allocation().admitted_total(), (500, 100 * MI));
+    assert!(
+        h.kubelet.orphans_pending(),
+        "failed release must stay pending"
+    );
+
+    // Heal checkpoint writes: next sweep releases both alloc and userns.
+    cp.set_fail_writes(false);
+    wait_until("orphan released", Duration::from_secs(60), || {
+        h.kubelet.allocation().admitted_total() == (0, 0)
+            && h.kubelet.userns().allocated() == 0
+            && !h.kubelet.orphans_pending()
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 5: an `OnFailure` pod whose container exits 0 on a `RestartContainer`
+/// resize stop must still recreate the container after a kubelet restart rather
+/// than completing as `Succeeded`, and must clear the obligation once started.
+#[tokio::test(start_paused = true)]
+async fn restart_container_resize_survives_kubelet_restart_on_onfailure_pod() {
+    let cp = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&cp));
+    let mut h = Harness::start_with(cfg).await;
+
+    let mut c = sized("c1", "100m", "100Mi");
+    c.resize_policy = vec![v1::ContainerResizePolicy {
+        resource_name: "memory".to_owned(),
+        restart_policy: "RestartContainer".to_owned(),
+    }];
+    let mut p = pod("job", vec![c]);
+    p.spec.restart_policy = "OnFailure".to_owned();
+    h.create_pod(&p);
+    ready(&h, "job").await;
+
+    // On SIGTERM the container exits 0 cleanly, and replacement creation fails
+    // until after the kubelet restarts.
+    h.rt.script(
+        "c1",
+        ContainerScript {
+            sigterm_exit_code: 0,
+            fail_create: true,
+            ..ContainerScript::default()
+        },
+    );
+    resize(&h, "job", "c1", "100m", "256Mi");
+    wait_until("stopped cleanly", Duration::from_secs(30), || {
+        h.op_index("stop c1#0").is_some()
+            && !h.rt.containers().is_empty()
+            && h.rt
+                .containers()
+                .iter()
+                .all(rk_kubelet::runtime::ContainerInfo::succeeded)
+    })
+    .await;
+
+    // Crash/restart kubelet while c1#0 is Exited(0) and before c1#1 exists.
+    h.restart_kubelet().await;
+    h.rt.script("c1", ContainerScript::default());
+
+    wait_until("replacement running", Duration::from_secs(60), || {
+        h.pod("job").is_some_and(|p| {
+            p.status.phase == "Running"
+                && status_of(&p, "c1")
+                    .is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
+                && limits_of(&p, "c1") == Some(("100m".into(), "256Mi".into()))
+        })
+    })
+    .await;
+
+    // Once the replacement is running, the persisted obligation is cleared so a
+    // subsequent clean exit 0 completes the OnFailure pod normally.
+    let raw_id = status_of(&h.pod("job").unwrap(), "c1")
+        .unwrap()
+        .container_id
+        .clone();
+    let new_id = raw_id.strip_prefix("rustkube://").unwrap_or(&raw_id);
+    h.rt.crash(new_id, 0);
+    wait_until("succeeded", Duration::from_secs(30), || {
+        h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 6: resize acceptance (`allocatedResources` + `PodResizeInProgress`)
+/// is published BEFORE runtime RPCs run, and `PodResizeInProgress` clears even
+/// when its prior reason was `"Error"` once the pod converges.
+#[tokio::test(start_paused = true)]
+async fn resize_publishes_in_progress_before_runtime_rpc_and_clears_after_error() {
+    let h = Harness::start().await;
+    h.create_pod(&pod("web", vec![sized("c1", "100m", "100Mi")]));
+    ready(&h, "web").await;
+
+    let (entered, release) = h.rt.block_updates("c1");
+    resize(&h, "web", "c1", "200m", "200Mi");
+    tokio::time::timeout(Duration::from_secs(30), entered.notified())
+        .await
+        .expect("update RPC entered");
+
+    // While the runtime RPC is still blocked, API status MUST already advertise
+    // the new allocatedResources and PodResizeInProgress=True.
+    let in_flight = h.pod("web").unwrap();
+    assert_eq!(allocated_cpu(&in_flight, "c1").as_deref(), Some("200m"));
+    let c = cond(&in_flight, "PodResizeInProgress").expect("PodResizeInProgress while blocked");
+    assert_eq!((c.status.as_str(), c.reason.as_str()), ("True", ""));
+
+    release.notify_one();
+    wait_until("converged", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("200m".into(), "200Mi".into()))
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+
+    // Trigger an actuation Error, then revert desired back to the already-actuated
+    // 200m/200Mi: PodResizeInProgress(reason="Error") must clear cleanly.
+    h.rt.fail_updates("c1", u32::MAX);
+    resize(&h, "web", "c1", "100m", "150Mi");
+    wait_until("error cond", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| cond(&p, "PodResizeInProgress").is_some_and(|c| c.reason == "Error"))
+    })
+    .await;
+    h.rt.fail_updates("c1", 0);
+    resize(&h, "web", "c1", "200m", "200Mi");
+    wait_until("error cleared", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| cond(&p, "PodResizeInProgress").is_none())
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 7: pod-level `spec.resources` updates the parent pod cgroup before
+/// children when growing and after children when shrinking.
+#[tokio::test(start_paused = true)]
+async fn pod_level_resize_orders_parent_cgroup_grow_before_and_shrink_after_children() {
+    let h = Harness::start().await;
+    let mut p = pod("web", vec![sized("c1", "100m", "100Mi")]);
+    p.spec.resources = Some(Box::new(v1::ResourceRequirements {
+        requests: list("300m", "300Mi"),
+        limits: list("300m", "300Mi"),
+        ..v1::ResourceRequirements::default()
+    }));
+    let uid = h.create_pod(&p).metadata.uid;
+    ready(&h, "web").await;
+    let init_pod = h.rt.pod_resources(&uid).expect("initial pod cgroup limits");
+    assert_eq!(init_pod.memory_max, u64::try_from(300 * MI).unwrap());
+    assert_eq!(init_pod.cpu_quota_us, 30_000);
+
+    // Grow both pod-level and container resources: parent MUST update first.
+    update_spec(&h, "web", |spec| {
+        spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: list("500m", "500Mi"),
+            limits: list("500m", "500Mi"),
+            ..v1::ResourceRequirements::default()
+        }));
+        let c1 = &mut spec.containers.as_mut().unwrap()[0];
+        c1.resources.requests = list("200m", "200Mi");
+        c1.resources.limits = list("200m", "200Mi");
+    });
+    wait_until("grown", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("200m".into(), "200Mi".into()))
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+    let ops = h.rt.op_names();
+    let grow_pod = ops
+        .iter()
+        .position(|o| o.contains("update-pod") && o.contains("memory=524288000 cpu=50000/100000"))
+        .expect("grow pod op");
+    let grow_c1 = ops
+        .iter()
+        .position(|o| o.contains("update c1#0") && o.contains("memory=209715200 cpu=20000/100000"))
+        .expect("grow c1 op");
+    assert!(grow_pod < grow_c1, "parent must grow before child: {ops:?}");
+
+    // Shrink both pod-level and container resources: child MUST shrink first.
+    update_spec(&h, "web", |spec| {
+        spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: list("250m", "250Mi"),
+            limits: list("250m", "250Mi"),
+            ..v1::ResourceRequirements::default()
+        }));
+        let c1 = &mut spec.containers.as_mut().unwrap()[0];
+        c1.resources.requests = list("100m", "100Mi");
+        c1.resources.limits = list("100m", "100Mi");
+    });
+    wait_until("shrunk", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("100m".into(), "100Mi".into()))
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+    let ops = h.rt.op_names();
+    let shrink_c1 = ops
+        .iter()
+        .rposition(|o| o.contains("update c1#0") && o.contains("memory=104857600 cpu=10000/100000"))
+        .expect("shrink c1 op");
+    let shrink_pod = ops
+        .iter()
+        .rposition(|o| o.contains("update-pod") && o.contains("memory=262144000 cpu=25000/100000"))
+        .expect("shrink pod op");
+    assert!(
+        shrink_c1 < shrink_pod,
+        "child must shrink before parent: {ops:?}"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 29: a CPU-request-only resize updates `cpu_shares` (`cpu.weight`)
+/// in place without altering CPU quota or memory limit.
+#[tokio::test(start_paused = true)]
+async fn cpu_request_only_resize_updates_cpu_shares_without_quota_change() {
+    let h = Harness::start().await;
+    let mut c = container("c1");
+    c.resources.requests = list("100m", "100Mi");
+    c.resources.limits = list("500m", "200Mi");
+    h.create_pod(&pod("web", vec![c]));
+    ready(&h, "web").await;
+    let raw_id = status_of(&h.pod("web").unwrap(), "c1")
+        .unwrap()
+        .container_id
+        .clone();
+    let id = raw_id
+        .strip_prefix("rustkube://")
+        .unwrap_or(&raw_id)
+        .to_owned();
+    let before = h.rt.container_resources(&id).expect("initial resources");
+    assert_eq!(before.cpu_shares, 102);
+    assert_eq!(before.cpu_quota_us, 50_000);
+
+    update_spec(&h, "web", |spec| {
+        let c1 = &mut spec.containers.as_mut().unwrap()[0];
+        c1.resources.requests = list("300m", "100Mi");
+    });
+    wait_until("shares updated", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| {
+            allocated_cpu(&p, "c1").as_deref() == Some("300m")
+                && cond(&p, "PodResizeInProgress").is_none()
+                && h.rt
+                    .container_resources(&id)
+                    .is_some_and(|r| r.cpu_shares == 307)
+        })
+    })
+    .await;
+    let after = h.rt.container_resources(&id).expect("updated resources");
+    assert_eq!(after.cpu_shares, 307);
+    assert_eq!(after.cpu_quota_us, 50_000);
+    assert_eq!(after.memory_max, u64::try_from(200 * MI).unwrap());
+    assert_eq!(
+        status_of(&h.pod("web").unwrap(), "c1")
+            .unwrap()
+            .restart_count,
+        0
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Finding 30: a partial cgroup failure invalidates persisted actuation so even
+/// reverting desired resources back to the prior spec across a kubelet restart
+/// reconciles the kernel cgroup.
+#[tokio::test(start_paused = true)]
+async fn partial_cgroup_failure_invalidates_actuation_and_reconciles_on_revert_and_restart() {
+    let cp = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&cp));
+    let mut h = Harness::start_with(cfg).await;
+    h.create_pod(&pod("web", vec![sized("c1", "100m", "200Mi")]));
+    ready(&h, "web").await;
+    let raw_id = status_of(&h.pod("web").unwrap(), "c1")
+        .unwrap()
+        .container_id
+        .clone();
+    let id = raw_id
+        .strip_prefix("rustkube://")
+        .unwrap_or(&raw_id)
+        .to_owned();
+
+    h.rt.fail_updates_partial("c1", u32::MAX);
+    resize(&h, "web", "c1", "300m", "100Mi");
+    wait_until("partial error", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| cond(&p, "PodResizeInProgress").is_some_and(|c| c.reason == "Error"))
+    })
+    .await;
+    // The partial failure mutated memory_max in the runtime to 100Mi.
+    assert_eq!(
+        h.rt.container_resources(&id).unwrap().memory_max,
+        u64::try_from(100 * MI).unwrap()
+    );
+
+    // Clear the fault, revert desired resources back to the original 100m/200Mi
+    // AND restart kubelet: the persisted dirty mark must force reconciliation
+    // back to 200Mi.
+    h.rt.fail_updates_partial("c1", 0);
+    resize(&h, "web", "c1", "100m", "200Mi");
+    h.restart_kubelet().await;
+    wait_until("reconciled after revert", Duration::from_secs(60), || {
+        h.pod("web").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("100m".into(), "200Mi".into()))
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+    assert_eq!(
+        h.rt.container_resources(&id).unwrap().memory_max,
+        u64::try_from(200 * MI).unwrap()
+    );
     h.kubelet.shutdown().await;
 }

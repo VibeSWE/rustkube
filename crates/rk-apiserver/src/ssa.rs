@@ -145,14 +145,41 @@ pub(crate) fn check_patch_options(
 
 /// `ResetFieldsStrategy` of kind `K` for subresource `sub`.
 fn scope<K: ApiKind>(sub: &str) -> FieldScope {
+    use rk_ssa::smd::PathMatcherStep::{Any, Field};
     const STATUS: &[&str] = &["status"];
-    // `podEphemeralContainersStrategy` / `podResizeStrategy`
-    // `GetResetFieldsFilter`: only (parts of) `spec` are owned through them.
-    const SPEC: &[&str] = &["spec"];
+    // `podEphemeralContainersStrategy.GetResetFieldsFilter`:
+    // only `spec.ephemeralContainers`.
+    const EPHEMERAL_PATHS: &[&[rk_ssa::smd::PathMatcherStep]] =
+        &[&[Field("spec"), Field("ephemeralContainers")]];
+    // `podResizeStrategy.GetResetFieldsFilter` (+ pod-level `spec.resources`
+    // for `InPlacePodLevelResourcesVerticalScaling`).
+    const RESIZE_PATHS: &[&[rk_ssa::smd::PathMatcherStep]] = &[
+        &[Field("spec"), Field("containers"), Any, Field("resources")],
+        &[
+            Field("spec"),
+            Field("containers"),
+            Any,
+            Field("resizePolicy"),
+        ],
+        &[
+            Field("spec"),
+            Field("initContainers"),
+            Any,
+            Field("resources"),
+        ],
+        &[
+            Field("spec"),
+            Field("initContainers"),
+            Any,
+            Field("resizePolicy"),
+        ],
+        &[Field("spec"), Field("resources")],
+    ];
     match sub {
         "status" => K::STATUS_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
         "approval" => FieldScope::Only(STATUS),
-        "ephemeralcontainers" | "resize" => FieldScope::Only(SPEC),
+        "ephemeralcontainers" => FieldScope::Include(EPHEMERAL_PATHS),
+        "resize" => FieldScope::Include(RESIZE_PATHS),
         "" | "finalize" if K::DEF.sub & SUB_STATUS != 0 => FieldScope::Exclude(STATUS),
         _ => FieldScope::All,
     }

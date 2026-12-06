@@ -461,6 +461,11 @@ struct Inner {
     pool: Mutex<Vec<Client>>,
     stop: AtomicBool,
     events_taken: AtomicBool,
+    /// Effective in-place resource-update capability (initialized from
+    /// `cfg.resource_update` and updated by `Request::Version` negotiation).
+    resource_update: AtomicBool,
+    /// Whether `Request::Version` capability negotiation has completed at least once.
+    capabilities_probed: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -658,6 +663,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         cpu_period_us: cfg.resources.cpu_period_us,
         log_path: cfg.log_path.clone(),
         mounts,
+        cpu_shares: cfg.resources.cpu_shares,
     })
 }
 
@@ -1435,6 +1441,9 @@ impl Inner {
         reconnect: bool,
     ) -> io::Result<()> {
         let mut c = connect(&self.cfg.socket)?;
+        if let Ok(v) = c.version() {
+            self.record_version_capabilities(&v);
+        }
         let (_, containers, head) = c.snapshot()?;
         owners.clear();
         owners.extend(containers.into_iter().map(|s| (s.id, s.pod_uid)));
@@ -1477,18 +1486,45 @@ impl Inner {
     }
 }
 
+impl Inner {
+    fn record_version_capabilities(&self, v: &rustkube_rt::client::VersionInfo) {
+        self.resource_update
+            .store(v.resource_update, Ordering::Release);
+        self.capabilities_probed.store(true, Ordering::Release);
+    }
+
+    fn probe_capabilities_now(&self) -> bool {
+        if let Ok(mut c) = Client::connect_timeout(&self.cfg.socket, Duration::from_secs(2)) {
+            if let Ok(v) = c.version() {
+                self.record_version_capabilities(&v);
+            }
+        }
+        self.resource_update.load(Ordering::Acquire)
+    }
+}
+
 impl RtPodRuntime {
     /// Creates the adapter (connections are opened lazily).
     #[must_use]
     pub fn new(cfg: RtRuntimeConfig) -> Self {
+        let initial = cfg.resource_update;
         Self {
             inner: Arc::new(Inner {
                 cfg,
                 pool: Mutex::new(Vec::new()),
                 stop: AtomicBool::new(false),
                 events_taken: AtomicBool::new(false),
+                resource_update: AtomicBool::new(initial),
+                capabilities_probed: AtomicBool::new(initial),
             }),
         }
+    }
+
+    /// Probes the runtime's `Version` endpoint once to negotiate in-place
+    /// resource-update capability (non-fatal if the runtime is not up yet;
+    /// the event loop and client calls also negotiate once connected).
+    pub fn probe_capabilities(&self) -> bool {
+        self.inner.probe_capabilities_now()
     }
 
     /// Configuration.
@@ -1604,6 +1640,14 @@ impl PodRuntime for RtPodRuntime {
 
     async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
         self.blocking(|i| {
+            if !i.capabilities_probed.load(Ordering::Acquire) {
+                i.call(REQUEST_TIMEOUT, |c| {
+                    let v = c.version()?;
+                    i.record_version_capabilities(&v);
+                    Ok(())
+                })
+                .ok();
+            }
             i.call(REQUEST_TIMEOUT, Client::list_sandboxes)
                 .map(|v| v.iter().map(sandbox_info).collect())
                 .map_err(|e| rt_err("list sandboxes", &e))
@@ -1638,20 +1682,46 @@ impl PodRuntime for RtPodRuntime {
     }
 
     fn supports_resource_update(&self) -> bool {
-        self.inner.cfg.resource_update
+        self.inner.resource_update.load(Ordering::Acquire)
     }
 
-    /// In-place resize: `memory.max` / `cpu.max` of the container's own
-    /// cgroup leaf, rewritten by `rustkube-rt` (the adapter never touches a
-    /// cgroup path itself). `pids.max` is not part of a resize.
+    /// In-place resize: `memory.max` / `cpu.max` / `cpu.weight` of the
+    /// container's own cgroup leaf, rewritten by `rustkube-rt` (the adapter
+    /// never touches a cgroup path itself). `pids.max` is not part of a resize.
     async fn update_container_resources(&self, id: &str, limits: &ResourceLimits) -> Result<()> {
         let id = cid(id)?;
         let l = *limits;
         self.blocking(move |i| {
             i.call(REQUEST_TIMEOUT, |c| {
-                c.update_container_resources(id, l.memory_max, l.cpu_quota_us, l.cpu_period_us)
+                c.update_container_resources(
+                    id,
+                    l.memory_max,
+                    l.cpu_quota_us,
+                    l.cpu_period_us,
+                    l.cpu_shares,
+                )
             })
             .map_err(|e| rt_err("update container resources", &e))
+        })
+        .await
+    }
+
+    /// In-place resize (or initial setup) of a pod sandbox's parent cgroup
+    /// (`pod-<uid>`) for pod-level `spec.resources`.
+    async fn update_pod_resources(&self, pod: &str, limits: &ResourceLimits) -> Result<()> {
+        let uid = pod_uid(pod)?;
+        let l = *limits;
+        self.blocking(move |i| {
+            i.call(REQUEST_TIMEOUT, |c| {
+                c.update_pod_resources(
+                    &uid,
+                    l.memory_max,
+                    l.cpu_quota_us,
+                    l.cpu_period_us,
+                    l.cpu_shares,
+                )
+            })
+            .map_err(|e| rt_err("update pod resources", &e))
         })
         .await
     }
@@ -2502,5 +2572,70 @@ mod tests {
         let [out, _] = got.streams;
         assert_eq!(out, b"partial");
         assert!(child.wait().is_ok());
+    }
+
+    #[test]
+    fn probe_capabilities_negotiates_resource_update_from_version() {
+        use rustix::net::{
+            AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
+        };
+        for expected in [false, true] {
+            let dir =
+                std::env::temp_dir().join(format!("rk-rt-probe-{expected}-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let sock = dir.join("rt.sock");
+            let listener = rustix::net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .expect("socket");
+            rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).expect("addr")).expect("bind");
+            rustix::net::listen(&listener, 4).expect("listen");
+            let server = std::thread::spawn(move || {
+                let conn = rustix::net::accept(&listener).expect("accept");
+                let mut buf = [0u8; 4096];
+                let (n, _) = rustix::net::recv(&conn, &mut buf, RecvFlags::empty()).expect("recv");
+                let rustkube_rt::api::Frame::Request {
+                    req_id,
+                    req: rustkube_rt::api::Request::Version,
+                } = rustkube_rt::api::decode_frame(&buf[..n]).expect("decode")
+                else {
+                    panic!("expected Version request");
+                };
+                let resp = rustkube_rt::api::Frame::Response {
+                    req_id,
+                    resp: rustkube_rt::api::Response::Version {
+                        api: 1,
+                        anchor_proto: 1,
+                        generation: 1,
+                        pid: 42,
+                        exit_info: "v1".to_owned(),
+                        resource_update: expected,
+                    },
+                };
+                let mut out = Vec::new();
+                assert!(rustkube_rt::api::encode_frame(&mut out, &resp));
+                rustix::net::send(&conn, &out, SendFlags::empty()).expect("send");
+            });
+
+            let rt = RtPodRuntime::new(RtRuntimeConfig {
+                socket: sock,
+                run_dir: dir.join("run"),
+                state_dir: dir.join("state"),
+                event_buffer: 64,
+                pod_cgroup_parent: None,
+                pod_cgroup_root: None,
+                resource_update: false,
+            });
+            assert!(!rt.supports_resource_update());
+            let negotiated = rt.probe_capabilities();
+            assert_eq!(negotiated, expected);
+            assert_eq!(rt.supports_resource_update(), expected);
+            server.join().expect("server");
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }

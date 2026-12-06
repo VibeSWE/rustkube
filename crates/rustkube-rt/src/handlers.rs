@@ -139,8 +139,14 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
         // shadowed (its final-destination mount-id check could never pass).
         return bad("duplicate mount container_path");
     }
-    if s.cpu_quota_us > 0 && s.cpu_period_us > 0 && s.cpu_period_us < 1000 {
-        return bad("cpu_period_us must be >= 1000");
+    if s.cpu_period_us > 0
+        && !(crate::cgroup::MIN_CPU_US..=crate::cgroup::MAX_CPU_PERIOD_US)
+            .contains(&s.cpu_period_us)
+    {
+        return bad("cpu_period_us must be in 1000..=1000000");
+    }
+    if s.cpu_quota_us > 0 && s.cpu_quota_us < crate::cgroup::MIN_CPU_US {
+        return bad("cpu_quota_us must be 0 or >= 1000");
     }
     if !crate::journal::container_fits(s) {
         return bad(
@@ -327,6 +333,7 @@ impl Rt {
                     generation: self.cfg.generation,
                     pid: rustix::process::getpid().as_raw_nonzero().get(),
                     exit_info: self.support.as_str().to_owned(),
+                    resource_update: self.cfg.isolation == Isolation::Full,
                 };
                 self.reply(i, req_id, resp, Vec::new());
             }
@@ -404,15 +411,36 @@ impl Rt {
                 memory_max,
                 cpu_quota_us,
                 cpu_period_us,
+                cpu_shares,
             } => {
                 let limits = crate::cgroup::LeafLimits {
                     memory_max,
                     pids_max: 0,
                     cpu_quota_us,
                     cpu_period_us,
+                    cpu_shares,
                 };
                 let r = self
                     .update_container_resources(&id, &limits)
+                    .map(|()| Response::Ok);
+                self.reply_result(i, req_id, r);
+            }
+            Request::UpdatePodResources {
+                pod_uid,
+                memory_max,
+                cpu_quota_us,
+                cpu_period_us,
+                cpu_shares,
+            } => {
+                let limits = crate::cgroup::LeafLimits {
+                    memory_max,
+                    pids_max: 0,
+                    cpu_quota_us,
+                    cpu_period_us,
+                    cpu_shares,
+                };
+                let r = self
+                    .update_pod_resources(&pod_uid, &limits)
                     .map(|()| Response::Ok);
                 self.reply_result(i, req_id, r);
             }
@@ -654,10 +682,53 @@ impl Rt {
             api_err(code, format!("update container resources: {e}"))
         })?;
         emit!(
-            "RK rt resources_updated id={id} memory_max={} cpu_quota_us={} cpu_period_us={}",
+            "RK rt resources_updated id={id} memory_max={} cpu_quota_us={} cpu_period_us={} cpu_shares={}",
             limits.memory_max,
             limits.cpu_quota_us,
-            limits.cpu_period_us
+            limits.cpu_period_us,
+            limits.cpu_shares
+        );
+        Ok(())
+    }
+
+    /// `UpdatePodResources`: rewrites the limits of a ready pod sandbox's
+    /// parent cgroup (`pod-<uid>`).
+    fn update_pod_resources(
+        &mut self,
+        pod_uid: &PodUid,
+        limits: &crate::cgroup::LeafLimits,
+    ) -> Result<(), ApiErr> {
+        let Some(sb) = self.journal.state().sandboxes.get(pod_uid) else {
+            return Err(api_err(ErrorCode::NotFound, "no such sandbox"));
+        };
+        if sb.stopped {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "sandbox is not ready",
+            ));
+        }
+        if self.cfg.isolation != Isolation::Full {
+            return Err(api_err(
+                ErrorCode::Unsupported,
+                "sandbox has no pod cgroup (isolation none)",
+            ));
+        }
+        let pod_cg = ids::pod_cgroup(&self.cfg.cgroup_parent, pod_uid)
+            .map_err(|e| api_err(ErrorCode::InvalidArgument, e))?;
+        crate::cgroup::update_limits(&pod_cg, limits).map_err(|e| {
+            let code = match e.kind() {
+                std::io::ErrorKind::InvalidInput => ErrorCode::FailedPrecondition,
+                std::io::ErrorKind::Unsupported => ErrorCode::Unsupported,
+                _ => ErrorCode::Internal,
+            };
+            api_err(code, format!("update pod resources: {e}"))
+        })?;
+        emit!(
+            "RK rt pod_resources_updated pod={pod_uid} memory_max={} cpu_quota_us={} cpu_period_us={} cpu_shares={}",
+            limits.memory_max,
+            limits.cpu_quota_us,
+            limits.cpu_period_us,
+            limits.cpu_shares
         );
         Ok(())
     }

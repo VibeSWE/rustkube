@@ -1343,12 +1343,47 @@ enum AgentKubelet {
     Rt(Kubelet<AgentRtEnv>),
 }
 
+/// Opens the agent's durable kubelet checkpoint directory and constructs the
+/// `rustkube-rt` runtime adapter with `Request::Version` capability negotiation.
+fn init_agent_rt(
+    cfg: &AgentConfig,
+    kubelet_root: &Path,
+    socket: &Path,
+) -> Result<
+    (
+        Arc<rk_kubelet::checkpoint::CheckpointDir>,
+        Arc<RtPodRuntime>,
+    ),
+    AgentError,
+> {
+    let checkpoints =
+        rk_kubelet::checkpoint::CheckpointDir::open(&kubelet_root.join("checkpoints"))
+            .map_err(|e| agent_err(format!("open kubelet checkpoint directory: {e}")))?;
+    let run_dir = socket
+        .parent()
+        .map_or_else(|| PathBuf::from("/run/rustkube"), Path::to_path_buf);
+    let runtime = Arc::new(RtPodRuntime::new(RtRuntimeConfig {
+        socket: socket.to_path_buf(),
+        run_dir,
+        state_dir: cfg.data_dir.join("kubelet-rt"),
+        event_buffer: 1024,
+        pod_cgroup_parent: None,
+        pod_cgroup_root: None,
+        // Negotiated via `Request::Version` (starts false until
+        // `rustkube-rt` reports `--isolation full`).
+        resource_update: false,
+    }));
+    let _ = runtime.probe_capabilities();
+    Ok((Arc::new(checkpoints), runtime))
+}
+
 impl AgentKubelet {
     fn build(cfg: &AgentConfig, client: RemoteClient) -> Result<Self, AgentError> {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
         kcfg.internal_ips = vec![cfg.node_ip.clone()];
         kcfg.root_dir = cfg.data_dir.join("kubelet");
         kcfg.log_root = cfg.data_dir.join("logs");
+        kcfg.resources = rk_kubelet::allocation::detect_host_resources(&cfg.data_dir, None);
         kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
         if let Some(every) = cfg.lease_renew_interval {
             kcfg.lease_renew_interval = every;
@@ -1377,21 +1412,8 @@ impl AgentKubelet {
                 cni_conf_dir,
                 cni_bin_dir,
             } => {
-                let run_dir = socket
-                    .parent()
-                    .map_or_else(|| PathBuf::from("/run/rustkube"), Path::to_path_buf);
-                let runtime = Arc::new(RtPodRuntime::new(RtRuntimeConfig {
-                    socket: socket.clone(),
-                    run_dir,
-                    state_dir: cfg.data_dir.join("kubelet-rt"),
-                    event_buffer: 1024,
-                    pod_cgroup_parent: None,
-                    pod_cgroup_root: None,
-                    // The agent does not manage the rt it talks to and does
-                    // not know its isolation mode: in-place resize is
-                    // reported `Infeasible` rather than assumed.
-                    resource_update: false,
-                }));
+                let (checkpoints, runtime) = init_agent_rt(cfg, &kcfg.root_dir, socket)?;
+                kcfg.checkpoints = Some(checkpoints);
                 let images = Arc::new(
                     OciImageService::new(cfg.data_dir.join("images"), RegistryConfig::default())
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
@@ -2642,6 +2664,35 @@ mod tests {
         std::fs::write(&cert, "garbage").unwrap();
         std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(load_existing_cert(&root, "n1").unwrap(), None);
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_rt_opens_durable_checkpoints_and_starts_fail_closed() {
+        use rk_kubelet::runtime::PodRuntime as _;
+        let root = std::env::temp_dir().join(format!("rk-agent-rt-cap-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root).unwrap();
+        let sock = root.join("missing-rt.sock");
+
+        let mut cfg = AgentConfig::new(
+            BootstrapSource::Kubeconfig(root.join("boot.yaml")),
+            "worker-1",
+        );
+        cfg.data_dir = root.clone();
+        let kubelet_root = root.join("kubelet");
+        let (cp, rt) = init_agent_rt(&cfg, &kubelet_root, &sock).unwrap();
+        assert!(kubelet_root.join("checkpoints").is_dir());
+        cp.store("allocated_pods_state", b"v1\n").unwrap();
+        assert!(
+            kubelet_root
+                .join("checkpoints/allocated_pods_state")
+                .is_file()
+        );
+        // Before `rustkube-rt` reports `--isolation full` via `Version`,
+        // resource_update stays fail-closed (`false`).
+        assert!(!rt.supports_resource_update());
         drop(std::fs::remove_dir_all(&root));
     }
 }

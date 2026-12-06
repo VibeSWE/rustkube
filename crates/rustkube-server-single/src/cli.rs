@@ -85,6 +85,11 @@ Options:
                                regular file without group/other access (repeatable)
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
+  --node-cpu <QUANTITY>        Override advertised/enforced node CPU capacity (default: host/cgroup)
+  --node-memory <QUANTITY>     Override advertised/enforced node memory capacity (default: host/cgroup)
+  --max-pods <N>               Override max pods on this node (default: 110)
+  --system-reserved-cpu <QTY>  CPU reserved from node allocatable (default: 0)
+  --system-reserved-memory <Q> Memory reserved from node allocatable (default: 0)
   -h, --help                   Show this help message
   -V, --version                Show version
 ";
@@ -206,7 +211,63 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<u32>()
                 .map_err(|e| err_config(format!("invalid --wal-slots {value:?}: {e}")))?;
         }
+        "--node-cpu"
+        | "--node-memory"
+        | "--max-pods"
+        | "--system-reserved-cpu"
+        | "--system-reserved-memory" => apply_node_resource_flag(state, flag, &value)?,
         other => return Err(err_config(format!("unrecognized flag {other:?}"))),
+    }
+    Ok(())
+}
+
+fn apply_node_resource_flag(
+    state: &mut ParseState,
+    flag: &str,
+    value: &str,
+) -> Result<(), ServerError> {
+    match flag {
+        "--node-cpu" => {
+            let m = rk_api_meta::Quantity::parse(value)
+                .ok()
+                .and_then(|q| q.as_milli_i64())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| err_config(format!("invalid --node-cpu {value:?}")))?;
+            state.cfg.node_resources.cpu_millis = Some(m);
+        }
+        "--node-memory" => {
+            let b = rk_api_meta::Quantity::parse(value)
+                .ok()
+                .and_then(|q| q.as_bytes_i64())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| err_config(format!("invalid --node-memory {value:?}")))?;
+            state.cfg.node_resources.memory_bytes = Some(b);
+        }
+        "--max-pods" => {
+            let n = value
+                .parse::<u32>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| err_config(format!("invalid --max-pods {value:?}")))?;
+            state.cfg.node_resources.pods = Some(n);
+        }
+        "--system-reserved-cpu" => {
+            let m = rk_api_meta::Quantity::parse(value)
+                .ok()
+                .and_then(|q| q.as_milli_i64())
+                .filter(|&v| v >= 0)
+                .ok_or_else(|| err_config(format!("invalid --system-reserved-cpu {value:?}")))?;
+            state.cfg.node_resources.reserved_cpu_millis = Some(m);
+        }
+        "--system-reserved-memory" => {
+            let b = rk_api_meta::Quantity::parse(value)
+                .ok()
+                .and_then(|q| q.as_bytes_i64())
+                .filter(|&v| v >= 0)
+                .ok_or_else(|| err_config(format!("invalid --system-reserved-memory {value:?}")))?;
+            state.cfg.node_resources.reserved_memory_bytes = Some(b);
+        }
+        _ => return Err(err_config(format!("unrecognized flag {flag:?}"))),
     }
     Ok(())
 }
@@ -749,5 +810,43 @@ mod tests {
     fn rejects_missing_single_node_flag() {
         let err = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap_err();
         assert!(err.message().contains("--single-node"));
+    }
+
+    #[test]
+    fn node_resource_override_flags_parse_and_validate() {
+        let parse = |extra: &[&str]| {
+            parse_args(
+                ["server", "--single-node", "--fake-runtime", "--ephemeral"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let Command::RunSingleNode(cfg) = parse(&[
+            "--node-cpu",
+            "4",
+            "--node-memory",
+            "8Gi",
+            "--max-pods",
+            "64",
+            "--system-reserved-cpu",
+            "250m",
+            "--system-reserved-memory",
+            "512Mi",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.node_resources.cpu_millis, Some(4_000));
+        assert_eq!(cfg.node_resources.memory_bytes, Some(8 * (1 << 30)));
+        assert_eq!(cfg.node_resources.pods, Some(64));
+        assert_eq!(cfg.node_resources.reserved_cpu_millis, Some(250));
+        assert_eq!(
+            cfg.node_resources.reserved_memory_bytes,
+            Some(512 * (1 << 20))
+        );
+        assert!(parse(&["--node-cpu", "0"]).is_err());
+        assert!(parse(&["--node-memory", "-1Gi"]).is_err());
+        assert!(parse(&["--max-pods", "0"]).is_err());
+        assert!(parse(&["--system-reserved-cpu", "not-a-qty"]).is_err());
     }
 }

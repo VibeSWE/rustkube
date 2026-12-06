@@ -734,38 +734,129 @@ pub fn security_config(
     })
 }
 
-/// cgroup limits from `resources.limits`.
+/// Minimum cgroup v1-scale CPU shares (upstream `cm.MinShares`).
+pub const MIN_CPU_SHARES: u64 = 2;
+/// Maximum cgroup v1-scale CPU shares (upstream `cm.MaxShares`).
+pub const MAX_CPU_SHARES: u64 = 262_144;
+/// Shares per full CPU core (upstream `cm.SharesPerCPU`).
+pub const SHARES_PER_CPU: u64 = 1024;
+/// Default CFS quota period in microseconds (upstream `cm.QuotaPeriod`).
+pub const CPU_QUOTA_PERIOD_US: u32 = 100_000;
+
+/// Converts millicores to cgroup v1-scale CPU shares (upstream
+/// `pkg/kubelet/cm/helpers_linux.go:MilliCPUToShares`).
 #[must_use]
-pub fn resource_limits(c: &v1::Container) -> ResourceLimits {
-    let lim = c.resources.limits.as_ref();
-    let mem = lim
-        .and_then(|m| m.get("memory"))
-        .and_then(rk_api_meta::Quantity::as_bytes_i64)
+pub fn milli_cpu_to_shares(milli_cpu: u64) -> u64 {
+    if milli_cpu == 0 {
+        return MIN_CPU_SHARES;
+    }
+    (milli_cpu.saturating_mul(SHARES_PER_CPU) / 1000).clamp(MIN_CPU_SHARES, MAX_CPU_SHARES)
+}
+
+fn parse_bytes_limit(label: &str, q: &rk_api_meta::Quantity) -> Result<u64> {
+    q.as_bytes_i64()
         .and_then(|b| u64::try_from(b).ok())
-        .unwrap_or(0);
-    let cpu_milli = lim
-        .and_then(|m| m.get("cpu"))
-        .and_then(rk_api_meta::Quantity::as_milli_i64)
+        .ok_or_else(|| {
+            err(
+                ErrorKind::Invalid,
+                format!("unrepresentable {label} quantity {:?}", q.as_str()),
+            )
+        })
+}
+
+fn parse_milli_cpu(label: &str, q: &rk_api_meta::Quantity) -> Result<u64> {
+    q.as_milli_i64()
         .and_then(|m| u64::try_from(m).ok())
-        .unwrap_or(0);
-    let period: u32 = 100_000;
-    let quota = if cpu_milli == 0 {
-        0
-    } else {
-        u32::try_from(
-            cpu_milli
-                .saturating_mul(u64::from(period))
-                .div_ceil(1000)
-                .max(1000),
-        )
-        .unwrap_or(u32::MAX)
+        .ok_or_else(|| {
+            err(
+                ErrorKind::Invalid,
+                format!("unrepresentable {label} quantity {:?}", q.as_str()),
+            )
+        })
+}
+
+/// Computes cgroup limits (`memory.max`, `cpu.max` quota/period, `cpu_shares`)
+/// from a [`v1::ResourceRequirements`] block (container or pod-level).
+///
+/// Absent values map to `0` (unlimited / unset). Unrepresentable, negative, or
+/// overflowing quantities are rejected with [`ErrorKind::Invalid`] instead of
+/// falling back to `0` (unlimited).
+///
+/// # Errors
+/// Any present `cpu` / `memory` quantity cannot be represented in cgroup units.
+pub fn requirements_limits(r: &v1::ResourceRequirements) -> Result<ResourceLimits> {
+    let lim = r.limits.as_ref();
+    let req = r.requests.as_ref();
+    let mem = match lim.and_then(|m| m.get("memory")) {
+        None => 0,
+        Some(q) => parse_bytes_limit("limits.memory", q)?,
     };
-    ResourceLimits {
+    let cpu_lim = match lim.and_then(|m| m.get("cpu")) {
+        None => None,
+        Some(q) => Some(parse_milli_cpu("limits.cpu", q)?),
+    };
+    let cpu_req = match req.and_then(|m| m.get("cpu")) {
+        None => None,
+        Some(q) => Some(parse_milli_cpu("requests.cpu", q)?),
+    };
+    // Also validate `requests.memory` if present so an unrepresentable request
+    // never slips through actuation unnoticed.
+    if let Some(q) = req.and_then(|m| m.get("memory")) {
+        let _ = parse_bytes_limit("requests.memory", q)?;
+    }
+    let period = CPU_QUOTA_PERIOD_US;
+    let quota = match cpu_lim {
+        None | Some(0) => 0,
+        Some(cpu_milli) => {
+            let scaled = cpu_milli
+                .checked_mul(u64::from(period))
+                .ok_or_else(|| {
+                    err(
+                        ErrorKind::Invalid,
+                        format!("limits.cpu ({cpu_milli}m) overflows cgroup quota"),
+                    )
+                })?
+                .div_ceil(1000)
+                .max(1000);
+            u32::try_from(scaled).map_err(|e| {
+                err(
+                    ErrorKind::Invalid,
+                    format!("limits.cpu ({cpu_milli}m) exceeds u32 cgroup quota: {e}"),
+                )
+            })?
+        }
+    };
+    // Upstream `calculateLinuxResources`: if `requests.cpu` is unset and
+    // `limits.cpu` is set, default shares to the limit; if neither is set,
+    // leave `cpu_shares = 0` (unset) so BestEffort pods do not require `+cpu`.
+    let cpu_shares = match (cpu_req, cpu_lim) {
+        (Some(r_milli), _) => milli_cpu_to_shares(r_milli),
+        (None, Some(l_milli)) => milli_cpu_to_shares(l_milli),
+        (None, None) => 0,
+    };
+    Ok(ResourceLimits {
         memory_max: mem,
         cpu_quota_us: quota,
         cpu_period_us: if quota == 0 { 0 } else { period },
         pids_max: 0,
-    }
+        cpu_shares,
+    })
+}
+
+/// cgroup limits from `c.resources` (requests + limits).
+///
+/// # Errors
+/// Any present `cpu` / `memory` quantity is unrepresentable or overflows cgroup units.
+pub fn resource_limits(c: &v1::Container) -> Result<ResourceLimits> {
+    requirements_limits(&c.resources)
+}
+
+/// Pod-level parent-cgroup limits from `spec.resources`.
+///
+/// # Errors
+/// Any present `cpu` / `memory` quantity is unrepresentable or overflows cgroup units.
+pub fn pod_resource_limits(r: &v1::ResourceRequirements) -> Result<ResourceLimits> {
+    requirements_limits(r)
 }
 
 /// `<log_root>/<ns>_<name>_<uid>/<container>/<attempt>.log`.
@@ -1140,5 +1231,47 @@ mod tests {
                 .uid,
             0
         );
+    }
+
+    #[test]
+    fn resource_limits_rejects_unrepresentable_quantities_and_computes_cpu_shares() {
+        use std::collections::BTreeMap;
+        let mut c = v1::Container {
+            name: "app".to_owned(),
+            ..v1::Container::default()
+        };
+        // Absent quantities -> zeroed defaults.
+        let empty = resource_limits(&c).unwrap();
+        assert_eq!(empty.memory_max, 0);
+        assert_eq!(empty.cpu_quota_us, 0);
+        assert_eq!(empty.cpu_shares, 0);
+
+        // Request-only CPU computes shares with no quota.
+        c.resources.requests = Some(BTreeMap::from([(
+            "cpu".to_owned(),
+            rk_api_meta::Quantity::parse("500m").unwrap(),
+        )]));
+        let req_only = resource_limits(&c).unwrap();
+        assert_eq!(req_only.cpu_quota_us, 0);
+        assert_eq!(req_only.cpu_shares, 512);
+
+        // Negative or i64-overflowing quantities are rejected instead of collapsing to 0.
+        c.resources.limits = Some(BTreeMap::from([(
+            "memory".to_owned(),
+            rk_api_meta::Quantity::parse("-100Mi").unwrap(),
+        )]));
+        assert!(resource_limits(&c).is_err());
+
+        c.resources.limits = Some(BTreeMap::from([(
+            "memory".to_owned(),
+            rk_api_meta::Quantity::parse("99999999999999999999999").unwrap(),
+        )]));
+        assert!(resource_limits(&c).is_err());
+
+        c.resources.limits = Some(BTreeMap::from([(
+            "cpu".to_owned(),
+            rk_api_meta::Quantity::parse("99999999999999999999").unwrap(),
+        )]));
+        assert!(resource_limits(&c).is_err());
     }
 }

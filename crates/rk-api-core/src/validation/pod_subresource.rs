@@ -628,6 +628,53 @@ fn pod_level_resources_set(pod: &Pod) -> bool {
     })
 }
 
+/// `dropCPUMemoryResourceRequirementsUpdates` + `validatePodLevelResourcesResize`
+/// (upstream `pkg/apis/core/validation/validation.go:6711`, v1.37 default
+/// `InPlacePodLevelResourcesVerticalScaling` enabled).
+fn validate_pod_level_resources_resize(new: &Pod, old: &Pod, sp: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let old_res = old.spec.resources.as_deref();
+    let new_res = new.spec.resources.as_deref();
+    if old_res.is_some() && new_res.is_none() {
+        errs.push(FieldError::forbidden(
+            &sp.child("resources"),
+            "pod-level resources cannot be removed",
+        ));
+        return errs;
+    }
+    if let (Some(n), Some(o)) = (new_res, old_res) {
+        if resources_removed(n.requests.as_ref(), o.requests.as_ref()) {
+            errs.push(FieldError::forbidden(
+                &sp.child("resources").child("requests"),
+                "pod-level resource requests cannot be removed",
+            ));
+        }
+        if resources_removed(n.limits.as_ref(), o.limits.as_ref()) {
+            errs.push(FieldError::forbidden(
+                &sp.child("resources").child("limits"),
+                "pod-level resource limits cannot be removed",
+            ));
+        }
+    }
+    if let Some(n) = new_res {
+        let old_req = old_res.and_then(|o| o.requests.as_ref());
+        let old_lim = old_res.and_then(|o| o.limits.as_ref());
+        let old_claims = old_res.map_or(&[][..], |o| o.claims.as_slice());
+        let masked_req = drop_cpu_memory_updates(n.requests.as_ref(), old_req);
+        let masked_lim = drop_cpu_memory_updates(n.limits.as_ref(), old_lim);
+        if !resource_lists_equal(masked_req.as_ref(), old_req)
+            || !resource_lists_equal(masked_lim.as_ref(), old_lim)
+            || n.claims.as_slice() != old_claims
+        {
+            errs.push(FieldError::forbidden(
+                sp,
+                "only cpu and memory resources are mutable at pod-level",
+            ));
+        }
+    }
+    errs
+}
+
 /// `validatePodResizeContainerOrdering`.
 fn validate_resize_ordering(new: &Pod, old: &Pod, sp: &FieldPath) -> ErrorList {
     let mut errs = ErrorList::new();
@@ -723,26 +770,25 @@ fn validate_resized_containers(new: &Pod, old: &Pod, sp: &FieldPath) -> ErrorLis
     errs
 }
 
-/// `ValidatePodResize` (v1.37 gates: `InPlacePodVerticalScaling` and
-/// `InPlacePodVerticalScalingInitContainers` GA,
+/// `ValidatePodResize` (v1.37 gates: `InPlacePodVerticalScaling`,
+/// `InPlacePodVerticalScalingInitContainers`, and
+/// `InPlacePodLevelResourcesVerticalScaling` enabled by default;
 /// `InPlacePodVerticalScalingMemoryBackedVolumes` off).
 ///
 /// The request is the output of [`drop_non_resize_updates`], so `new` and
-/// `old` differ at most in container `resources` / `resizePolicy`:
+/// `old` differ at most in container `resources` / `resizePolicy` and
+/// pod-level `spec.resources`:
 ///
 /// * static (mirror) and Windows pods are never resized;
 /// * the QoS class must not change;
 /// * a pod with a running container whose status lacks `resources` runs on
 ///   a node without resize support;
+/// * pod-level `spec.resources` may be resized in cpu / memory (and never
+///   removed, nor mutated on non-cpu/memory resources);
 /// * containers are not added, removed, renamed or reordered;
 /// * requests / limits are never removed, and only `cpu` / `memory` change;
 /// * a non-sidecar init container with a `RestartContainer` resize policy
 ///   is not resizable; volumes are immutable.
-///
-/// Deviation: upstream (`InPlacePodLevelResourcesVerticalScaling`, beta)
-/// also resizes pod-level `spec.resources`. This kubelet does not enforce a
-/// pod-level cgroup limit, so resizing a pod that sets (or would set)
-/// pod-level resources is refused with upstream's gate-disabled error.
 #[must_use]
 pub fn validate_pod_resize(new: &Pod, old: &Pod) -> ErrorList {
     let mp = FieldPath::new("metadata");
@@ -782,11 +828,7 @@ pub fn validate_pod_resize(new: &Pod, old: &Pod) -> ErrorList {
         ));
     }
     if pod_level_resources_set(old) || pod_level_resources_set(new) {
-        errs.push(FieldError::forbidden(
-            &FieldPath::new(""),
-            "resize of pods with pod-level resources is forbidden when InPlacePodLevelResourcesVerticalScalingEnabled feature gate is disabled",
-        ));
-        return errs;
+        errs.append(validate_pod_level_resources_resize(new, old, &sp));
     }
     let order = validate_resize_ordering(new, old, &sp);
     if !order.is_empty() {
@@ -804,8 +846,9 @@ pub fn validate_pod_resize(new: &Pod, old: &Pod) -> ErrorList {
     if !errs.is_empty() {
         return errs;
     }
-    // Everything but container cpu / memory must equal the stored spec.
+    // Everything but container / pod-level cpu / memory must equal the stored spec.
     let mut munged = new.spec.clone();
+    munged.resources.clone_from(&old.spec.resources);
     for (m, o) in munged.containers.iter_mut().flatten().zip(oc) {
         m.resources.clone_from(&o.resources);
     }

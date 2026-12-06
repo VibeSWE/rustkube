@@ -33,6 +33,8 @@ pub struct VersionInfo {
     pub pid: i32,
     /// Exit-info support token.
     pub exit_info: String,
+    /// Whether this runtime supports in-place resource updates (`--isolation full`).
+    pub resource_update: bool,
 }
 
 /// A running exec session.
@@ -225,12 +227,14 @@ impl Client {
                 generation,
                 pid,
                 exit_info,
+                resource_update,
             } => Ok(VersionInfo {
                 api,
                 anchor_proto,
                 generation,
                 pid,
                 exit_info,
+                resource_update,
             }),
             other => Err(unexpected(&other)),
         }
@@ -296,7 +300,7 @@ impl Client {
     }
 
     /// `UpdateContainerResources` (in-place resize of a running container;
-    /// `0` = unlimited).
+    /// `0` = unlimited / unset).
     ///
     /// # Errors
     /// See [`Self::call`].
@@ -306,12 +310,36 @@ impl Client {
         memory_max: u64,
         cpu_quota_us: u32,
         cpu_period_us: u32,
+        cpu_shares: u64,
     ) -> io::Result<()> {
         self.call_ok(Request::UpdateContainerResources {
             id,
             memory_max,
             cpu_quota_us,
             cpu_period_us,
+            cpu_shares,
+        })
+    }
+
+    /// `UpdatePodResources` (in-place resize of a pod sandbox's parent cgroup;
+    /// `0` = unlimited / unset).
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn update_pod_resources(
+        &mut self,
+        pod_uid: &PodUid,
+        memory_max: u64,
+        cpu_quota_us: u32,
+        cpu_period_us: u32,
+        cpu_shares: u64,
+    ) -> io::Result<()> {
+        self.call_ok(Request::UpdatePodResources {
+            pod_uid: pod_uid.clone(),
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us,
+            cpu_shares,
         })
     }
 
