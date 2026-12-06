@@ -146,6 +146,7 @@ members = [
     "crates/rk-cni",
     "crates/rk-proxy-model",
     "crates/rk-proxy-nft",
+    "crates/rk-proxy-ebpf",
     "crates/rk-proxy",
     "crates/rk-dns-wire",
     "crates/rk-apigen-spike",
@@ -240,6 +241,7 @@ default-members = [
     "crates/rk-cni",
     "crates/rk-proxy-model",
     "crates/rk-proxy-nft",
+    "crates/rk-proxy-ebpf",
     "crates/rk-proxy",
     "crates/rk-dns-wire",
     "crates/rk-proxy-spike",
@@ -328,6 +330,7 @@ rk-scheduler = { path = "crates/rk-scheduler" }
 rk-crypto-kms = { path = "crates/rk-crypto-kms" }
 rk-proxy-model = { path = "crates/rk-proxy-model" }
 rk-proxy-nft = { path = "crates/rk-proxy-nft" }
+rk-proxy-ebpf = { path = "crates/rk-proxy-ebpf" }
 rk-proxy = { path = "crates/rk-proxy" }
 rk-dns-wire = { path = "crates/rk-dns-wire" }
 rk-controller-manager = { path = "crates/rk-controller-manager" }

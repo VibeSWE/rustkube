@@ -14,6 +14,7 @@ rk-api-meta.workspace = true
 rk-client-api.workspace = true
 rk-informer.workspace = true
 rk-metrics.workspace = true
+rk-proxy-ebpf.workspace = true
 rk-proxy-model.workspace = true
 rk-proxy-nft.workspace = true
 rk-wire.workspace = true

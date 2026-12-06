@@ -72,6 +72,28 @@
 //!    st_ino)`-verified fd (see [`OwnedCgroup`]), never by pathname. The
 //!    recovery record is deleted ONLY when both the process exits were
 //!    confirmed and the subtree was removed.
+//! 5. R3 P1-3: `hybrid` socket LB pins its reverse translation under
+//!    `<`[`ServerConfig::socket_lb_pin_dir`]`>/cg-<owned subtree inode>`.
+//!    Every run gets a fresh subtree, so once a subtree is confirmed retired
+//!    — removed by [`ManagedRuntime::shutdown`], or reaped (or found gone)
+//!    by crash recovery of the next instance — its pins are released
+//!    ([`release_socket_lb_pins`]); the live subtree's pins are never
+//!    touched. Repeated restarts therefore never accumulate pinned kernel
+//!    objects.
+//! 6. R4 P1-1: the recovery record carries the writer's OWN node pin
+//!    directory ([`RecordedPinDir`]), so a restart under another
+//!    `--node-name` (or pin root) still releases the crashed predecessor's
+//!    `cg-<id>` pins where they really are (and checks the newly configured
+//!    directory too). A recorded directory that cannot be looked up or
+//!    cleaned (`EACCES`, `EPERM`, any I/O error other than "nothing there")
+//!    is a failed release: the record is KEPT and the error surfaced, so a
+//!    later start with the right privileges finishes the cleanup.
+//! 7. R5 P1: the same strictness applies to the CONFIGURED pin directory
+//!    recovery also checks (legacy v2 records, a changed node name), and
+//!    the record always names the directory the `rk-proxy` loader is
+//!    handed ([`ServerConfig::socket_lb_loader_pin_dir`]) — a spawn-time
+//!    `EACCES` never turns it into "unreachable", so pins created after
+//!    access is restored are still released by shutdown or recovery.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -109,8 +131,18 @@ pub const OWNED_CGROUP_PREFIX: &str = "rk-managed-";
 /// Process name (`comm`) of the runtime the anchor supervises.
 #[cfg(test)]
 const RT_COMM: &str = "rustkube-rt";
-/// First line of a [`RecoveryRecord`].
-const RECORD_MAGIC: &str = "rk-managed-cgroup v2";
+/// First line of a [`RecoveryRecord`] (R4 P1-1: v3 adds the writer's
+/// socket-LB pin directory).
+const RECORD_MAGIC: &str = "rk-managed-cgroup v3";
+/// First line of a legacy record written before the pin directory was
+/// recorded ([`RecordedPinDir::Legacy`]).
+const RECORD_MAGIC_V2: &str = "rk-managed-cgroup v2";
+/// R6 P1: the v3 `socket_lb_pin_dir=` value of a
+/// [`RecordedPinDir::Unreachable`] record. Never a real pin directory (those
+/// are absolute paths, which [`RecoveryRecord::encode`] enforces), and
+/// distinct from the EMPTY value R5 wrote for a spawn-time lookup error,
+/// which therefore decodes as [`RecordedPinDir::Legacy`].
+const RECORD_NO_PIN_DIR: &str = "none";
 /// Upper bound on a recovery record's size.
 const RECORD_MAX: u64 = 8 * 1024;
 
@@ -143,6 +175,154 @@ pub struct ManagedRuntime {
     /// substitute one that hides a member to exercise the final
     /// `kill(-pgid, 0)` probe).
     proc_root: PathBuf,
+    /// R3 P1-3 / R4 P1-1: the node's socket-LB pin directory as recorded
+    /// ([`RecordedPinDir::Dir`] of [`ServerConfig::socket_lb_pin_dir`]); the
+    /// owned subtree's `cg-<ino>` pins are released once shutdown removed
+    /// the subtree. `None` when this instance can never pin anything.
+    socket_lb_pin_dir: Option<PathBuf>,
+    /// What crash recovery of a predecessor did at spawn (`None`: no
+    /// record was found).
+    recovery: Option<String>,
+}
+
+/// R3 P1-3 / R4 P1-1: releases the socket-LB bpffs pins (`rk_sk_revnat`
+/// and the reverse `getpeername{4,6}` links) of the owned cgroup subtree
+/// with inode `cgroup_ino`, which the caller **confirmed retired**
+/// (removed), from the RECORDED node pin directory `pin_dir`. Returns
+/// whether anything was pinned for it.
+///
+/// Only a genuine "nothing there" — `pin_dir` (or a component of it) does
+/// not exist (`ENOENT`), is not a directory (`ENOTDIR`), or has no
+/// `cg-<ino>` entry — counts as nothing to release.
+///
+/// # Errors
+/// [`ServerError`] (the caller then KEEPS the recovery record) when
+/// `pin_dir` cannot be looked up (`EACCES`, `EPERM`, any other I/O error),
+/// or a pin or the `cg-<ino>` directory cannot be read or removed.
+pub fn release_socket_lb_pins(pin_dir: &Path, cgroup_ino: u64) -> Result<bool, ServerError> {
+    match std::fs::symlink_metadata(pin_dir) {
+        Ok(meta) if meta.is_file() => return Ok(false),
+        Ok(_) => {}
+        Err(e) if nothing_there(&e) => return Ok(false),
+        Err(e) => {
+            return Err(err_server(format!(
+                "release socket-LB pins {} of retired cgroup: look up {}: {e}",
+                rk_proxy::rk_proxy_ebpf::cgroup_pin_dir(pin_dir, cgroup_ino).display(),
+                pin_dir.display()
+            )));
+        }
+    }
+    rk_proxy::rk_proxy_ebpf::cleanup_retired_cgroup_pins(pin_dir, cgroup_ino).map_err(|e| {
+        err_server(format!(
+            "release socket-LB pins {} of retired cgroup: {e}",
+            rk_proxy::rk_proxy_ebpf::cgroup_pin_dir(pin_dir, cgroup_ino).display()
+        ))
+    })
+}
+
+/// `true` for a lookup error that proves nothing exists at the path
+/// (`ENOENT` / `ENOTDIR`); permission and every other I/O error is NOT.
+fn nothing_there(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// Where a recovery record's writer could have pinned its socket-LB state
+/// (R4 P1-1).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RecordedPinDir {
+    /// A legacy `rk-managed-cgroup v2` record, or an R5 v3 record with an
+    /// EMPTY `socket_lb_pin_dir=` (R5 wrote that for a spawn-time lookup
+    /// error, so its loader may still have pinned in the configured
+    /// directory — R6 P1): the writer's pin directory is unknown (recovery
+    /// falls back to the configured one).
+    Legacy,
+    /// The writer's `rk-proxy` loader was never handed a pin directory
+    /// ([`ServerConfig::socket_lb_loader_pin_dir`] is `None`: proxy
+    /// disabled, nftables-only mode, or a node name without bpffs-safe
+    /// encoding), so nothing it ran can have pinned anywhere. Never
+    /// recorded because of a lookup error (R5 P1). Encoded as
+    /// `socket_lb_pin_dir=`[`RECORD_NO_PIN_DIR`] (R6 P1).
+    Unreachable,
+    /// The writer's node pin directory
+    /// ([`ServerConfig::socket_lb_pin_dir`]: `<pin root>/<encoded node>`).
+    Dir(PathBuf),
+}
+
+impl RecordedPinDir {
+    /// What an instance whose loader is handed `loader_pin_dir`
+    /// ([`ServerConfig::socket_lb_loader_pin_dir`]) records: that exact
+    /// [`Self::Dir`] whenever there is one — R5 P1: NEVER downgraded to
+    /// [`Self::Unreachable`] by a spawn-time lookup (`EACCES`, `ENOTDIR`,
+    /// ...), because access may be restored before the loader runs, and
+    /// shutdown / the next start's recovery must then find its pins.
+    #[must_use]
+    pub fn for_loader(loader_pin_dir: Option<PathBuf>) -> Self {
+        loader_pin_dir.map_or(Self::Unreachable, Self::Dir)
+    }
+
+    /// The recorded directory, if any.
+    #[must_use]
+    pub fn dir(&self) -> Option<&Path> {
+        match self {
+            Self::Dir(d) => Some(d),
+            Self::Legacy | Self::Unreachable => None,
+        }
+    }
+}
+
+/// R4 P1-1: releases the pins of the retired recorded cgroup `cgroup_ino`
+/// wherever its writer could have put them: the RECORDED node pin directory
+/// and — when it differs (a changed `--node-name` or pin root, or a legacy
+/// v2 record that names none) — the CONFIGURED one. Both are released
+/// strictly ([`release_socket_lb_pins`]): R5 P1, a configured directory
+/// whose lookup fails with anything but "nothing there" (`EACCES`, `EPERM`,
+/// `ELOOP`, ...) is a failed release too, never skipped. A v3
+/// [`RecordedPinDir::Unreachable`] record proves its writer's loader was
+/// never handed any pin directory, so there is nothing to look up for it.
+/// Returns every released `cg-<ino>` directory.
+///
+/// # Errors
+/// Every failed release (the caller keeps the recovery record).
+fn release_retired_pins(
+    recorded: &RecordedPinDir,
+    configured: Option<&Path>,
+    cgroup_ino: u64,
+) -> Result<Vec<PathBuf>, ServerError> {
+    let mut released = Vec::new();
+    let mut errors = Vec::new();
+    let recorded_dir = recorded.dir();
+    if let Some(dir) = recorded_dir {
+        match release_socket_lb_pins(dir, cgroup_ino) {
+            Ok(true) => released.push(rk_proxy::rk_proxy_ebpf::cgroup_pin_dir(dir, cgroup_ino)),
+            Ok(false) => {}
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    let configured = match recorded {
+        RecordedPinDir::Unreachable => None,
+        RecordedPinDir::Legacy | RecordedPinDir::Dir(_) => {
+            configured.filter(|c| Some(*c) != recorded_dir)
+        }
+    };
+    if let Some(dir) = configured {
+        match release_socket_lb_pins(dir, cgroup_ino) {
+            Ok(true) => released.push(rk_proxy::rk_proxy_ebpf::cgroup_pin_dir(dir, cgroup_ino)),
+            Ok(false) => {}
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    if errors.is_empty() {
+        Ok(released)
+    } else {
+        Err(err_server(format!(
+            "{}; recovery record kept so a later start (with the required privileges) \
+             finishes the cleanup",
+            errors.join("; ")
+        )))
+    }
 }
 
 fn resolve_bin_dir(cfg: &ManagedRuntimeConfig) -> Result<PathBuf, ServerError> {
@@ -1468,6 +1648,10 @@ pub struct RecoveryRecord {
     pub cgroup_dev: u64,
     /// `st_ino` of the owned cgroup subtree at creation.
     pub cgroup_ino: u64,
+    /// R4 P1-1: the writer's own socket-LB node pin directory, so crash
+    /// recovery releases the crashed run's `cg-<cgroup_ino>` pins where
+    /// they are even after `--node-name` changed.
+    pub socket_lb_pin_dir: RecordedPinDir,
 }
 
 impl RecoveryRecord {
@@ -1478,33 +1662,60 @@ impl RecoveryRecord {
             cgroup_path: cgroup.path.clone(),
             cgroup_dev: cgroup.dev,
             cgroup_ino: cgroup.ino,
+            socket_lb_pin_dir: RecordedPinDir::Unreachable,
         }
     }
 
-    /// `key=value` lines (the path last; it must be UTF-8 without `\n`).
+    /// The record with the writer's pin directory.
+    fn with_pin_dir(mut self, pin_dir: RecordedPinDir) -> Self {
+        self.socket_lb_pin_dir = pin_dir;
+        self
+    }
+
+    /// `key=value` lines (paths must be UTF-8 without `\n`); a legacy
+    /// record is written in the v2 format (tests only).
     fn encode(&self) -> Result<String, ServerError> {
-        let path = self
-            .cgroup_path
-            .to_str()
-            .filter(|p| !p.contains('\n'))
-            .ok_or_else(|| {
-                err_config(format!(
-                    "owned cgroup path {:?} is not representable in the recovery record",
-                    self.cgroup_path
-                ))
-            })?;
-        Ok(format!(
-            "{RECORD_MAGIC}\nrun_dir_dev={}\nrun_dir_ino={}\ncgroup_dev={}\ncgroup_ino={}\ncgroup_path={path}\n",
+        let repr = |p: &Path, what: &str| {
+            p.to_str()
+                .filter(|s| !s.contains('\n'))
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    err_config(format!(
+                        "{what} {p:?} is not representable in the recovery record"
+                    ))
+                })
+        };
+        let path = repr(&self.cgroup_path, "owned cgroup path")?;
+        let head = format!(
+            "run_dir_dev={}\nrun_dir_ino={}\ncgroup_dev={}\ncgroup_ino={}\n",
             self.run_dir_dev, self.run_dir_ino, self.cgroup_dev, self.cgroup_ino
+        );
+        let pins = match &self.socket_lb_pin_dir {
+            RecordedPinDir::Legacy => {
+                return Ok(format!("{RECORD_MAGIC_V2}\n{head}cgroup_path={path}\n"));
+            }
+            RecordedPinDir::Unreachable => RECORD_NO_PIN_DIR.to_owned(),
+            RecordedPinDir::Dir(d) if d.is_absolute() => repr(d, "socket-LB pin directory")?,
+            RecordedPinDir::Dir(d) => {
+                return Err(err_config(format!(
+                    "socket-LB pin directory {d:?} is not absolute; it cannot be recorded"
+                )));
+            }
+        };
+        Ok(format!(
+            "{RECORD_MAGIC}\n{head}socket_lb_pin_dir={pins}\ncgroup_path={path}\n"
         ))
     }
 
     fn decode(s: &str) -> Option<Self> {
         let mut lines = s.lines();
-        if lines.next()? != RECORD_MAGIC {
-            return None;
-        }
+        let v3 = match lines.next()? {
+            RECORD_MAGIC => true,
+            RECORD_MAGIC_V2 => false,
+            _ => return None,
+        };
         let (mut rd, mut ri, mut cd, mut ci, mut cp) = (None, None, None, None, None);
+        let mut pins = None;
         for l in lines {
             let (k, v) = l.split_once('=')?;
             match k {
@@ -1513,15 +1724,28 @@ impl RecoveryRecord {
                 "cgroup_dev" => cd = Some(v.parse().ok()?),
                 "cgroup_ino" => ci = Some(v.parse().ok()?),
                 "cgroup_path" => cp = Some(PathBuf::from(v)),
+                // R6 P1: R5 wrote an EMPTY value when the spawn-time lookup
+                // failed (`EACCES`, ...), although its loader was handed the
+                // configured directory: that is NOT proof of "no pin dir", so
+                // recovery must still check (strictly) the configured one.
+                "socket_lb_pin_dir" if v3 && v.is_empty() => pins = Some(RecordedPinDir::Legacy),
+                "socket_lb_pin_dir" if v3 && v == RECORD_NO_PIN_DIR => {
+                    pins = Some(RecordedPinDir::Unreachable);
+                }
+                "socket_lb_pin_dir" if v3 && Path::new(v).is_absolute() => {
+                    pins = Some(RecordedPinDir::Dir(PathBuf::from(v)));
+                }
                 _ => return None,
             }
         }
+        let socket_lb_pin_dir = if v3 { pins? } else { RecordedPinDir::Legacy };
         Some(Self {
             run_dir_dev: rd?,
             run_dir_ino: ri?,
             cgroup_path: cp?,
             cgroup_dev: cd?,
             cgroup_ino: ci?,
+            socket_lb_pin_dir,
         })
     }
 }
@@ -1590,6 +1814,44 @@ pub fn recover_recorded_cgroup(
     run: &RunDir,
     cgroup_parent: &Path,
 ) -> Result<Recovery, ServerError> {
+    recover_recorded_cgroup_and_pins(run, cgroup_parent, None)
+}
+
+/// [`recover_recorded_cgroup`] that also releases (R3 P1-3) the socket-LB
+/// pins `cg-<recorded inode>` of the crashed instance's subtree once it is
+/// confirmed retired: reaped here, or gone from its (non-renamable cgroup
+/// v2) name. R4 P1-1: they are released from the pin directory the RECORD
+/// names (the crashed writer's own node pin directory, whatever
+/// `--node-name` is configured now) and also from `socket_lb_pin_dir` (the
+/// configured one) when it differs or the record is legacy. The pins are
+/// released BEFORE the record is deleted, so a failed release — including
+/// a recorded pin directory this process may not look up or clean
+/// (`EACCES` / `EPERM`) — keeps the record and is retried by the next
+/// start. The pins of a dropped foreign record, or of a name now held by
+/// another cgroup, are never touched.
+///
+/// # Errors
+/// See [`recover_recorded_cgroup`]; additionally a failed pin release (the
+/// record is then kept).
+pub fn recover_recorded_cgroup_and_pins(
+    run: &RunDir,
+    cgroup_parent: &Path,
+    socket_lb_pin_dir: Option<&Path>,
+) -> Result<Recovery, ServerError> {
+    recover_recorded_cgroup_releasing_pins(run, cgroup_parent, socket_lb_pin_dir)
+        .map(|(recovery, _released)| recovery)
+}
+
+/// [`recover_recorded_cgroup_and_pins`], also returning every released
+/// `cg-<ino>` pin directory.
+///
+/// # Errors
+/// See [`recover_recorded_cgroup_and_pins`].
+pub fn recover_recorded_cgroup_releasing_pins(
+    run: &RunDir,
+    cgroup_parent: &Path,
+    socket_lb_pin_dir: Option<&Path>,
+) -> Result<(Recovery, Vec<PathBuf>), ServerError> {
     let state_path = run.path.join(OWNED_CGROUP_STATE_FILE);
     let mut raw = String::new();
     match run.open_file(OWNED_CGROUP_STATE_FILE, OFlags::RDONLY, 0) {
@@ -1598,7 +1860,7 @@ pub fn recover_recorded_cgroup(
                 .read_to_string(&mut raw)
                 .map_err(|e| err_server(format!("read {}: {e}", state_path.display())))?;
         }
-        Err(Errno::NOENT) => return Ok(Recovery::Nothing),
+        Err(Errno::NOENT) => return Ok((Recovery::Nothing, Vec::new())),
         Err(e) => return Err(err_server(format!("open {}: {e}", state_path.display()))),
     }
     let Some(rec) = RecoveryRecord::decode(&raw) else {
@@ -1612,7 +1874,7 @@ pub fn recover_recorded_cgroup(
         // Copied (or recreated) run dir: the record belongs to another
         // instance. Its cgroup is NEVER touched.
         run.unlink(OWNED_CGROUP_STATE_FILE)?;
-        return Ok(Recovery::DroppedForeign);
+        return Ok((Recovery::DroppedForeign, Vec::new()));
     }
     let path = &rec.cgroup_path;
     let owned = path.is_absolute()
@@ -1633,17 +1895,47 @@ pub fn recover_recorded_cgroup(
     // Pin the recorded cgroup (parent dirfd + `openat(O_NOFOLLOW)` child
     // fd, `fstat` == recorded identity) and reap it THROUGH those fds: no
     // pathname is ever re-resolved for `cgroup.kill` or the removals.
+    // R4 P1-1: the recorded (writer's own) pin directory, plus the
+    // configured one when it differs or the record is legacy.
+    let release_pins =
+        || release_retired_pins(&rec.socket_lb_pin_dir, socket_lb_pin_dir, rec.cgroup_ino);
     let pinned = match OwnedCgroup::open_verified(path, rec.cgroup_dev, rec.cgroup_ino)? {
         PinOutcome::Pinned(c) => c,
-        PinOutcome::Gone | PinOutcome::Replaced => {
-            // Gone, or the name now belongs to a different cgroup: not ours.
+        PinOutcome::Gone => {
+            // Our recorded cgroup was removed: retired, so its pins go too.
+            let released = release_pins()?;
             run.unlink(OWNED_CGROUP_STATE_FILE)?;
-            return Ok(Recovery::DroppedStale);
+            return Ok((Recovery::DroppedStale, released));
+        }
+        PinOutcome::Replaced => {
+            // The name now belongs to a different cgroup: not ours.
+            run.unlink(OWNED_CGROUP_STATE_FILE)?;
+            return Ok((Recovery::DroppedStale, Vec::new()));
         }
     };
     pinned.reap(Duration::from_secs(5))?;
+    // R3 P1-3: confirmed retired — release its socket-LB pins.
+    let released = release_pins()?;
     run.unlink(OWNED_CGROUP_STATE_FILE)?;
-    Ok(Recovery::Reaped(path.clone()))
+    Ok((Recovery::Reaped(path.clone()), released))
+}
+
+/// One-line description of what crash recovery did (`None`: no record).
+fn describe_recovery(recovery: &Recovery, released: &[PathBuf]) -> Option<String> {
+    let out = match recovery {
+        Recovery::Nothing => return None,
+        Recovery::Reaped(p) => format!("reaped crashed instance's cgroup {}", p.display()),
+        Recovery::DroppedForeign => "dropped a foreign recovery record".to_owned(),
+        Recovery::DroppedStale => "dropped a stale recovery record".to_owned(),
+    };
+    if released.is_empty() {
+        return Some(out);
+    }
+    let dirs: Vec<String> = released.iter().map(|d| d.display().to_string()).collect();
+    Some(format!(
+        "{out}; released socket-LB pins {}",
+        dirs.join(", ")
+    ))
 }
 
 /// Stops an anchor that could not be pinned by a pidfd (a failed spawn)
@@ -1753,7 +2045,21 @@ impl ManagedRuntime {
         let run = prepare_run_dir(&run_dir)?;
         let run_lock = lock_run_dir(&run)?;
         check_socket_path_free(socket)?;
-        recover_recorded_cgroup(&run, &managed.cgroup_parent)?;
+        let configured_pin_dir = config.socket_lb_pin_dir();
+        // R3 P1-3 / R4 P1-1: a crashed predecessor's subtree is retired
+        // here, and so are its socket-LB pins — from the pin directory its
+        // record names (and the configured one).
+        let (recovered, released) = recover_recorded_cgroup_releasing_pins(
+            &run,
+            &managed.cgroup_parent,
+            configured_pin_dir.as_deref(),
+        )?;
+        let recovery = describe_recovery(&recovered, &released);
+        // R4 P1-1: recorded with the subtree, so the next start finds this
+        // instance's pins whatever `--node-name` it is given. R5 P1: the
+        // exact directory the loader is handed, never probed away.
+        let recorded_pin_dir = RecordedPinDir::for_loader(config.socket_lb_loader_pin_dir());
+        let socket_lb_pin_dir = recorded_pin_dir.dir().map(Path::to_path_buf);
         crate::pki::ensure_private_dir(&config.data_dir)?;
         let log_path = config.data_dir.join(RT_LOG_FILE);
         let log = std::fs::OpenOptions::new()
@@ -1769,7 +2075,11 @@ impl ManagedRuntime {
         // Rollback of a failed spawn BEFORE anything was started: no process
         // can be in flight, so only the subtree's removal gates the record.
         let rollback = |e: ServerError| rollback_spawn(&cgroup, &run, Ok(()), e);
-        write_record(&run, &RecoveryRecord::new(&run, &cgroup)).map_err(rollback)?;
+        write_record(
+            &run,
+            &RecoveryRecord::new(&run, &cgroup).with_pin_dir(recorded_pin_dir),
+        )
+        .map_err(rollback)?;
         let anchor_name = format!("rustkube-anchor-{}", std::process::id());
         let argv = anchor_argv(config, cgroup.path(), &bin_dir, &anchor_name).map_err(rollback)?;
         let mut anchor = Command::new(bin_dir.join("rustkube-anchor"))
@@ -1807,7 +2117,17 @@ impl ManagedRuntime {
             rt: None,
             _run_lock: run_lock,
             proc_root: PathBuf::from("/proc"),
+            socket_lb_pin_dir,
+            recovery,
         })
+    }
+
+    /// What crash recovery of a predecessor's record did at spawn (the
+    /// reaped subtree and every released socket-LB `cg-<id>` pin
+    /// directory), or `None` when there was no record.
+    #[must_use]
+    pub fn recovery(&self) -> Option<&str> {
+        self.recovery.as_deref()
     }
 
     /// The anchor's pid (also the process-group id of every rt generation).
@@ -2062,26 +2382,47 @@ impl ManagedRuntime {
         let processes_confirmed = errors.is_empty();
         let cgroup = self.cgroup;
         let run_dir = self.run_dir;
+        let pin_dir = self.socket_lb_pin_dir;
         let reaped = tokio::task::spawn_blocking(move || {
             cgroup.reap(Duration::from_secs(5))?;
+            // R3 P1-3: the subtree is confirmed removed (retired): release
+            // its socket-LB pins before the record goes, so a failure (R4
+            // P1-1: including `EACCES` / `EPERM`) is retried by the next
+            // instance's crash recovery.
+            let ino = cgroup.identity().1;
+            let mut released = None;
+            if let Some(dir) = pin_dir.as_deref() {
+                if release_socket_lb_pins(dir, ino)? {
+                    released = Some(rk_proxy::rk_proxy_ebpf::cgroup_pin_dir(dir, ino));
+                }
+            }
             if processes_confirmed {
                 run_dir.unlink(OWNED_CGROUP_STATE_FILE)?;
             }
-            Ok::<(), ServerError>(())
+            Ok::<Option<PathBuf>, ServerError>(released)
         })
         .await
         .map_err(|e| err_server(format!("cgroup reap task: {e}")))
         .and_then(|r| r);
-        if let Err(e) = reaped {
-            errors.push(format!("{e} (recovery record kept)"));
-        } else if !processes_confirmed {
-            errors.push("recovery record kept (process exits unconfirmed)".to_owned());
+        let mut released = None;
+        match reaped {
+            Err(e) => errors.push(format!("{e} (recovery record kept)")),
+            Ok(r) => {
+                released = r;
+                if !processes_confirmed {
+                    errors.push("recovery record kept (process exits unconfirmed)".to_owned());
+                }
+            }
         }
         if errors.is_empty() {
-            Ok(if stopped.is_empty() {
+            let status = if stopped.is_empty() {
                 status
             } else {
                 format!("{status}; process-group members {stopped:?} stopped")
+            };
+            Ok(match released {
+                Some(dir) => format!("{status}; socket-LB pins {} released", dir.display()),
+                None => status,
             })
         } else {
             Err(err_server(format!(
@@ -2475,6 +2816,7 @@ mod tests {
                 cgroup_path: bogus,
                 cgroup_dev: pdev,
                 cgroup_ino: pino,
+                socket_lb_pin_dir: RecordedPinDir::Legacy,
             };
             write_record(&run, &rec).unwrap();
             assert!(recover_recorded_cgroup(&run, &parent).is_err());
@@ -2898,6 +3240,653 @@ mod tests {
             run.join(OWNED_CGROUP_STATE_FILE).exists(),
             "recovery record kept"
         );
+    }
+
+    /// Lays out the socket-LB pins the loader creates for `cgroup`
+    /// (`<pins>/cg-<inode>/{rk_sk_revnat,rk_peername4,rk_peername6}`).
+    fn pin_socket_lb(pins: &Path, cgroup: &OwnedCgroup) -> PathBuf {
+        let d = rk_proxy::rk_proxy_ebpf::cgroup_pin_dir(pins, cgroup.identity().1);
+        std::fs::create_dir_all(&d).unwrap();
+        for name in rk_proxy::rk_proxy_ebpf::PINNED_OBJECTS {
+            std::fs::write(d.join(name), b"pinned").unwrap();
+        }
+        d
+    }
+
+    fn fully_pinned(d: &Path) -> bool {
+        rk_proxy::rk_proxy_ebpf::PINNED_OBJECTS
+            .iter()
+            .all(|n| d.join(n).is_file())
+    }
+
+    /// R3 P1-3: crash recovery releases the socket-LB pins of the crashed
+    /// instance's subtree once it is retired (reaped, or gone), never those
+    /// of a live subtree or of a name now held by another directory; a
+    /// failed release keeps the record and is retried.
+    #[test]
+    fn r3_p1_3_crash_recovery_releases_only_retired_cgroup_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("cg");
+        let pins = dir.path().join("bpf").join("worker_dexample_dorg");
+        let run = prepare_run_dir(&dir.path().join("run")).unwrap();
+        let state = run.path().join(OWNED_CGROUP_STATE_FILE);
+        let live = OwnedCgroup::create(&parent).unwrap();
+        let live_pins = pin_socket_lb(&pins, &live);
+        // Written by a `hybrid` writer whose loader pinned under `pins`.
+        let with_pins = |cg: &OwnedCgroup| {
+            RecoveryRecord::new(&run, cg).with_pin_dir(RecordedPinDir::Dir(pins.clone()))
+        };
+
+        // Reaped by recovery: its pins go, the live subtree's stay.
+        let stale = OwnedCgroup::create(&parent).unwrap();
+        let stale_pins = pin_socket_lb(&pins, &stale);
+        write_record(&run, &with_pins(&stale)).unwrap();
+        assert_eq!(
+            recover_recorded_cgroup_and_pins(&run, &parent, Some(&pins)).unwrap(),
+            Recovery::Reaped(stale.path().to_path_buf())
+        );
+        assert!(!stale.path().exists() && !state.exists());
+        assert!(!stale_pins.exists(), "retired cgroup pins released");
+        assert!(fully_pinned(&live_pins), "live cgroup pins untouched");
+
+        // Already gone (removed before the restart): retired, pins go.
+        let gone = OwnedCgroup::create(&parent).unwrap();
+        let gone_pins = pin_socket_lb(&pins, &gone);
+        write_record(&run, &with_pins(&gone)).unwrap();
+        gone.reap(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            recover_recorded_cgroup_and_pins(&run, &parent, Some(&pins)).unwrap(),
+            Recovery::DroppedStale
+        );
+        assert!(!gone_pins.exists());
+
+        // The recorded name now belongs to another directory: untouched.
+        let moved = OwnedCgroup::create(&parent).unwrap();
+        let moved_pins = pin_socket_lb(&pins, &moved);
+        write_record(&run, &with_pins(&moved)).unwrap();
+        std::fs::rename(moved.path(), parent.join("moved-away")).unwrap();
+        std::fs::create_dir(moved.path()).unwrap();
+        assert_eq!(
+            recover_recorded_cgroup_and_pins(&run, &parent, Some(&pins)).unwrap(),
+            Recovery::DroppedStale
+        );
+        assert!(fully_pinned(&moved_pins), "not proven retired: kept");
+
+        // A failed release keeps the record; the next start retries it.
+        let busy = OwnedCgroup::create(&parent).unwrap();
+        let busy_pins = pin_socket_lb(&pins, &busy);
+        std::fs::create_dir(busy_pins.join("unexpected-subdir")).unwrap();
+        write_record(&run, &with_pins(&busy)).unwrap();
+        let err = recover_recorded_cgroup_and_pins(&run, &parent, Some(&pins)).unwrap_err();
+        assert!(err.message().contains("socket-LB pins"), "{err}");
+        assert!(state.exists(), "record kept for the retry");
+        std::fs::remove_dir(busy_pins.join("unexpected-subdir")).unwrap();
+        assert_eq!(
+            recover_recorded_cgroup_and_pins(&run, &parent, Some(&pins)).unwrap(),
+            Recovery::DroppedStale
+        );
+        assert!(!busy_pins.exists() && !state.exists());
+        assert!(live.path().is_dir() && fully_pinned(&live_pins));
+
+        // An absent pin dir (or a regular file there): nothing to release.
+        assert!(!release_socket_lb_pins(&dir.path().join("absent"), 7).unwrap());
+        std::fs::write(dir.path().join("a-file"), b"x").unwrap();
+        assert!(!release_socket_lb_pins(&dir.path().join("a-file"), 7).unwrap());
+        assert!(!release_socket_lb_pins(&dir.path().join("a-file").join("sub"), 7).unwrap());
+    }
+
+    /// R3 P1-3: a clean shutdown removes the owned subtree and then
+    /// releases ITS socket-LB pins (under the configured pin root and the
+    /// bpffs-encoded node name), leaving every other cgroup's pins alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r3_p1_3_shutdown_releases_the_retired_subtrees_socket_lb_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(bin) = fake_runtime_bins(dir.path()) else {
+            return;
+        };
+        let run = dir.path().join("run");
+        let mut cfg = rt_cfg(&run.join("rt.sock"));
+        cfg.data_dir = dir.path().join("data");
+        cfg.node_name = "worker.example.org".to_owned();
+        cfg.proxy_bpf_pin_root = dir.path().join("bpf");
+        cfg.proxy_mode = rk_proxy::ProxyMode::Hybrid;
+        let pins = cfg.socket_lb_pin_dir().unwrap();
+        assert_eq!(pins, dir.path().join("bpf").join("worker_dexample_dorg"));
+        let parent = dir.path().join("cg");
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: parent.clone(),
+        };
+        let other = OwnedCgroup::create(&parent).unwrap();
+        let other_pins = pin_socket_lb(&pins, &other);
+        let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        rt.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let own_pins = pin_socket_lb(&pins, &rt.cgroup);
+        let owned = rt.owned_cgroup().to_path_buf();
+        rt.shutdown_with_grace(Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(!owned.exists(), "subtree retired");
+        assert!(!own_pins.exists(), "its pins released");
+        assert!(fully_pinned(&other_pins), "other cgroup's pins kept");
+        assert!(!run.join(OWNED_CGROUP_STATE_FILE).exists());
+    }
+
+    /// Simulates a crash of the managed runtime's server: the anchor's
+    /// process group is killed and the handle dropped WITHOUT shutdown (the
+    /// owned subtree, its pins and the recovery record stay behind).
+    async fn crash(rt: ManagedRuntime) {
+        let pgid = i32::try_from(rt.anchor_pid()).unwrap();
+        let rt_pid = rt.rt_pid().unwrap();
+        rustix::process::kill_process_group(Pid::from_raw(pgid).unwrap(), Signal::KILL).unwrap();
+        drop(rt);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive(rt_pid) {
+            assert!(Instant::now() < deadline, "crashed rt never exited");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// R4 P1-1: the recovery record carries the writer's own pin directory
+    /// (v3), still reads legacy v2 records, and (R5 P1) records exactly the
+    /// loader's directory — "unreachable" only when the loader is never
+    /// handed one, never because of a spawn-time lookup error.
+    #[test]
+    fn r4_p1_1_record_carries_the_writers_pin_dir_and_reads_legacy_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = prepare_run_dir(&dir.path().join("run")).unwrap();
+        let cg = OwnedCgroup::create(&dir.path().join("cg")).unwrap();
+        let pins = dir.path().join("bpf").join("worker_dexample_dorg");
+        for recorded in [
+            RecordedPinDir::Legacy,
+            RecordedPinDir::Unreachable,
+            RecordedPinDir::Dir(pins.clone()),
+        ] {
+            let rec = RecoveryRecord::new(&run, &cg).with_pin_dir(recorded.clone());
+            let enc = rec.encode().unwrap();
+            let magic = if recorded == RecordedPinDir::Legacy {
+                RECORD_MAGIC_V2
+            } else {
+                RECORD_MAGIC
+            };
+            assert!(enc.starts_with(magic), "{enc}");
+            assert_eq!(RecoveryRecord::decode(&enc), Some(rec), "{enc}");
+        }
+        let v3 = RecoveryRecord::new(&run, &cg)
+            .with_pin_dir(RecordedPinDir::Dir(pins.clone()))
+            .encode()
+            .unwrap();
+        assert!(v3.contains(&format!("socket_lb_pin_dir={}\n", pins.display())));
+        // v3 requires the field; v2 never carries it.
+        let without: String = v3
+            .lines()
+            .filter(|l| !l.starts_with("socket_lb_pin_dir="))
+            .flat_map(|l| [l, "\n"])
+            .collect();
+        assert_eq!(RecoveryRecord::decode(&without), None);
+        let v2_with = v3.replacen(RECORD_MAGIC, RECORD_MAGIC_V2, 1);
+        assert_eq!(RecoveryRecord::decode(&v2_with), None);
+        // R6 P1: "unreachable" is the explicit `none` sentinel; the EMPTY
+        // value R5 wrote on a spawn-time lookup error decodes as `Legacy`
+        // (recovery still checks the configured directory).
+        let none = RecoveryRecord::new(&run, &cg)
+            .with_pin_dir(RecordedPinDir::Unreachable)
+            .encode()
+            .unwrap();
+        assert!(none.contains("\nsocket_lb_pin_dir=none\n"), "{none}");
+        let r5_empty = none.replacen("\nsocket_lb_pin_dir=none\n", "\nsocket_lb_pin_dir=\n", 1);
+        assert_eq!(
+            RecoveryRecord::decode(&r5_empty).map(|r| r.socket_lb_pin_dir),
+            Some(RecordedPinDir::Legacy)
+        );
+        // A real pin directory is always absolute.
+        let relative = none.replacen("=none\n", "=bpf/worker\n", 1);
+        assert_eq!(RecoveryRecord::decode(&relative), None);
+        assert!(
+            RecoveryRecord::new(&run, &cg)
+                .with_pin_dir(RecordedPinDir::Dir(PathBuf::from("bpf/worker")))
+                .encode()
+                .is_err()
+        );
+
+        // What spawn records.
+        assert_eq!(
+            RecordedPinDir::for_loader(None),
+            RecordedPinDir::Unreachable
+        );
+        assert_eq!(
+            RecordedPinDir::for_loader(Some(pins.clone())),
+            RecordedPinDir::Dir(pins.clone()),
+            "not created YET: the loader may still create and pin it"
+        );
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            RecordedPinDir::for_loader(Some(file.join("node"))),
+            RecordedPinDir::Dir(file.join("node")),
+            "R5 P1: no lookup ever downgrades the loader's directory"
+        );
+        let mut cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
+        cfg.node_name = "worker.example.org".to_owned();
+        cfg.proxy_bpf_pin_root = dir.path().join("bpf");
+        assert_eq!(cfg.socket_lb_loader_pin_dir(), None, "nftables never pins");
+        cfg.proxy_mode = rk_proxy::ProxyMode::Hybrid;
+        assert_eq!(cfg.socket_lb_loader_pin_dir(), Some(pins.clone()));
+        cfg.enable_proxy = false;
+        assert_eq!(cfg.socket_lb_loader_pin_dir(), None, "no proxy, no pins");
+    }
+
+    /// R4 P1-1 (a): crash recovery releases the predecessor's pins from the
+    /// pin directory its RECORD names — the OLD node's — although the
+    /// restarting server runs under a NEW `--node-name`; the newly
+    /// configured directory is checked too, and a legacy record falls
+    /// back to the configured directory.
+    #[test]
+    fn r4_p1_1_recovery_releases_pins_under_the_recorded_old_node_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("cg");
+        let root = dir.path().join("bpf");
+        let old_pins =
+            rk_proxy::rk_proxy_ebpf::node_pin_dir_in(&root, "worker.example.org").unwrap();
+        let new_pins = rk_proxy::rk_proxy_ebpf::node_pin_dir_in(&root, "worker-2").unwrap();
+        let run = prepare_run_dir(&dir.path().join("run")).unwrap();
+        let state = run.path().join(OWNED_CGROUP_STATE_FILE);
+        let live = OwnedCgroup::create(&parent).unwrap();
+        let live_old = pin_socket_lb(&old_pins, &live);
+        let live_new = pin_socket_lb(&new_pins, &live);
+
+        // Reaped: the crashed run's pins under the OLD node dir go.
+        let crashed = OwnedCgroup::create(&parent).unwrap();
+        let crashed_pins = pin_socket_lb(&old_pins, &crashed);
+        write_record(
+            &run,
+            &RecoveryRecord::new(&run, &crashed)
+                .with_pin_dir(RecordedPinDir::Dir(old_pins.clone())),
+        )
+        .unwrap();
+        let (rec, released) =
+            recover_recorded_cgroup_releasing_pins(&run, &parent, Some(&new_pins)).unwrap();
+        assert_eq!(rec, Recovery::Reaped(crashed.path().to_path_buf()));
+        assert_eq!(released.as_slice(), core::slice::from_ref(&crashed_pins));
+        assert!(!crashed_pins.exists(), "old node dir's pins released");
+        assert!(!state.exists(), "record deleted only after the release");
+
+        // Already gone, pins in BOTH dirs (belt and braces): both released.
+        let gone = OwnedCgroup::create(&parent).unwrap();
+        let gone_old = pin_socket_lb(&old_pins, &gone);
+        let gone_new = pin_socket_lb(&new_pins, &gone);
+        write_record(
+            &run,
+            &RecoveryRecord::new(&run, &gone).with_pin_dir(RecordedPinDir::Dir(old_pins.clone())),
+        )
+        .unwrap();
+        gone.reap(Duration::from_secs(1)).unwrap();
+        let (rec, released) =
+            recover_recorded_cgroup_releasing_pins(&run, &parent, Some(&new_pins)).unwrap();
+        assert_eq!(rec, Recovery::DroppedStale);
+        assert_eq!(released, [gone_old.clone(), gone_new.clone()]);
+        assert!(!gone_old.exists() && !gone_new.exists() && !state.exists());
+
+        // Legacy record (no recorded dir): the configured dir is used.
+        let legacy = OwnedCgroup::create(&parent).unwrap();
+        let legacy_pins = pin_socket_lb(&old_pins, &legacy);
+        write_record(
+            &run,
+            &RecoveryRecord::new(&run, &legacy).with_pin_dir(RecordedPinDir::Legacy),
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(&state)
+                .unwrap()
+                .starts_with(RECORD_MAGIC_V2)
+        );
+        let (_, released) =
+            recover_recorded_cgroup_releasing_pins(&run, &parent, Some(&old_pins)).unwrap();
+        assert_eq!(released.as_slice(), core::slice::from_ref(&legacy_pins));
+        assert!(!legacy_pins.exists() && !state.exists());
+
+        assert!(live.path().is_dir() && fully_pinned(&live_old) && fully_pinned(&live_new));
+    }
+
+    /// R4 P1-1 (b): a recorded pin directory that cannot be looked up or
+    /// cleaned (`0o000` pin dir: `EACCES` on cleanup; `0o000` pin root:
+    /// `EACCES` on lookup; a symlink loop: `ELOOP`, also as root) is a
+    /// FAILED release — the error is surfaced and the recovery record
+    /// retained — and the next recovery, once the directory is usable
+    /// again, finishes the cleanup and only then deletes the record.
+    #[test]
+    fn r4_p1_1_unusable_recorded_pin_dir_keeps_the_record_until_cleanup_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("cg");
+        let root = dir.path().join("bpf");
+        let pins = rk_proxy::rk_proxy_ebpf::node_pin_dir_in(&root, "worker.example.org").unwrap();
+        let run = prepare_run_dir(&dir.path().join("run")).unwrap();
+        let state = run.path().join(OWNED_CGROUP_STATE_FILE);
+        let set_mode = |p: &Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // DAC does not apply to root: the EACCES legs need a non-root euid.
+        let can_deny = !rustix::process::geteuid().is_root();
+        for locked in [pins.clone(), root.clone()] {
+            let cg = OwnedCgroup::create(&parent).unwrap();
+            let cg_pins = pin_socket_lb(&pins, &cg);
+            write_record(
+                &run,
+                &RecoveryRecord::new(&run, &cg).with_pin_dir(RecordedPinDir::Dir(pins.clone())),
+            )
+            .unwrap();
+            if can_deny {
+                set_mode(&locked, 0o000);
+                let res = recover_recorded_cgroup_and_pins(&run, &parent, Some(&pins));
+                set_mode(&locked, 0o755);
+                let err = res.unwrap_err();
+                let msg = err.message();
+                assert!(
+                    msg.contains("socket-LB pins") && msg.contains("recovery record kept"),
+                    "{msg}"
+                );
+                assert!(state.exists(), "record retained after EACCES");
+                assert!(fully_pinned(&cg_pins), "nothing was released");
+                assert!(!cg.path().exists(), "the subtree itself was reaped");
+            }
+            // Permissions restored: the next start finishes the cleanup.
+            let expect = if can_deny {
+                Recovery::DroppedStale
+            } else {
+                Recovery::Reaped(cg.path().to_path_buf())
+            };
+            assert_eq!(
+                recover_recorded_cgroup_and_pins(&run, &parent, Some(&pins)).unwrap(),
+                expect
+            );
+            assert!(!cg_pins.exists() && !state.exists());
+        }
+
+        // ELOOP (any euid): the recorded pin dir is a symlink loop.
+        let looped = dir.path().join("bpf-loop");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let cg = OwnedCgroup::create(&parent).unwrap();
+        write_record(
+            &run,
+            &RecoveryRecord::new(&run, &cg).with_pin_dir(RecordedPinDir::Dir(looped.clone())),
+        )
+        .unwrap();
+        let err = recover_recorded_cgroup_and_pins(&run, &parent, None).unwrap_err();
+        assert!(err.message().contains("recovery record kept"), "{err}");
+        assert!(state.exists(), "record retained after ELOOP");
+        assert!(release_socket_lb_pins(&looped, 7).is_err());
+        std::fs::remove_file(&looped).unwrap();
+        assert_eq!(
+            recover_recorded_cgroup_and_pins(&run, &parent, None).unwrap(),
+            Recovery::DroppedStale
+        );
+        assert!(!state.exists());
+    }
+
+    /// R4 P1-1 (a), managed-runtime level: a server restarted under a NEW
+    /// `--node-name` after a crash releases the crashed run's `cg-<id>`
+    /// pins under the OLD node's pin directory (named by the record it
+    /// wrote at spawn) before deleting the record, and reports it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_p1_1_restart_under_a_new_node_name_releases_the_crashed_runs_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(bin) = fake_runtime_bins(dir.path()) else {
+            return;
+        };
+        let run = dir.path().join("run");
+        let state = run.join(OWNED_CGROUP_STATE_FILE);
+        let mut cfg = rt_cfg(&run.join("rt.sock"));
+        cfg.data_dir = dir.path().join("data");
+        cfg.node_name = "worker.example.org".to_owned();
+        cfg.proxy_bpf_pin_root = dir.path().join("bpf");
+        cfg.proxy_mode = rk_proxy::ProxyMode::Hybrid;
+        let old_pins = cfg.socket_lb_pin_dir().unwrap();
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: dir.path().join("cg"),
+        };
+        let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        assert_eq!(rt.recovery(), None, "nothing to recover");
+        let rec = RecoveryRecord::decode(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        assert_eq!(
+            rec.socket_lb_pin_dir,
+            RecordedPinDir::Dir(old_pins.clone()),
+            "spawn records its own node pin directory"
+        );
+        rt.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let crashed_pins = pin_socket_lb(&old_pins, &rt.cgroup);
+        let crashed_cg = rt.owned_cgroup().to_path_buf();
+        crash(rt).await;
+        assert!(state.exists() && fully_pinned(&crashed_pins));
+
+        cfg.node_name = "worker-2".to_owned();
+        let new_pins = cfg.socket_lb_pin_dir().unwrap();
+        assert_ne!(new_pins, old_pins);
+        let mut rt2 = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        assert!(!crashed_cg.exists(), "crashed subtree reaped");
+        assert!(
+            !crashed_pins.exists(),
+            "the predecessor's pins under the OLD node dir are released"
+        );
+        let summary = rt2.recovery().unwrap();
+        assert!(
+            summary.contains("reaped") && summary.contains(&crashed_pins.display().to_string()),
+            "{summary}"
+        );
+        let rec = RecoveryRecord::decode(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        assert_eq!(rec.socket_lb_pin_dir, RecordedPinDir::Dir(new_pins.clone()));
+        rt2.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let own = pin_socket_lb(&new_pins, &rt2.cgroup);
+        let status = rt2
+            .shutdown_with_grace(Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(
+            status.contains(&format!("socket-LB pins {} released", own.display())),
+            "{status}"
+        );
+        assert!(!own.exists() && !state.exists());
+    }
+
+    /// R5 P1 (configured dir): a legacy v2 record (no recorded directory)
+    /// and a v3 record naming ANOTHER node's directory both make recovery
+    /// release the CONFIGURED pin directory too — and a configured
+    /// directory that cannot be looked up or cleaned (`0o000` pin root:
+    /// `EACCES` on lookup; `0o000` pin dir: `EACCES` on cleanup) is a FAILED
+    /// release that retains the record, never a silent skip. Once access is
+    /// restored the next recovery finishes the cleanup and only then
+    /// deletes the record. A v3 "unreachable" record (its writer's loader
+    /// never had a pin directory) consults nothing.
+    #[test]
+    fn r5_denied_configured_pin_dir_keeps_the_record_until_cleanup_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("cg");
+        let root = dir.path().join("bpf");
+        let pins = rk_proxy::rk_proxy_ebpf::node_pin_dir_in(&root, "worker.example.org").unwrap();
+        let elsewhere = dir.path().join("bpf-old").join("worker-1");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let run = prepare_run_dir(&dir.path().join("run")).unwrap();
+        let state = run.path().join(OWNED_CGROUP_STATE_FILE);
+        let set_mode = |p: &Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // DAC does not apply to root: the EACCES legs need a non-root euid.
+        let can_deny = !rustix::process::geteuid().is_root();
+        // `r5_empty`: an R5-format v3 record with an EMPTY
+        // `socket_lb_pin_dir=` (R5 wrote it on a spawn-time `EACCES`): R6 P1,
+        // it is `Legacy`, so the configured directory is still checked.
+        for (recorded, r5_empty) in [
+            (RecordedPinDir::Legacy, false),
+            (RecordedPinDir::Dir(elsewhere.clone()), false),
+            (RecordedPinDir::Legacy, true),
+        ] {
+            for locked in [root.clone(), pins.clone()] {
+                let cg = OwnedCgroup::create(&parent).unwrap();
+                let cg_pins = pin_socket_lb(&pins, &cg);
+                if r5_empty {
+                    let body = RecoveryRecord::new(&run, &cg)
+                        .with_pin_dir(RecordedPinDir::Unreachable)
+                        .encode()
+                        .unwrap()
+                        .replacen("\nsocket_lb_pin_dir=none\n", "\nsocket_lb_pin_dir=\n", 1);
+                    assert!(body.starts_with(RECORD_MAGIC), "{body}");
+                    assert!(body.contains("\nsocket_lb_pin_dir=\n"), "{body}");
+                    std::fs::write(&state, body).unwrap();
+                } else {
+                    write_record(
+                        &run,
+                        &RecoveryRecord::new(&run, &cg).with_pin_dir(recorded.clone()),
+                    )
+                    .unwrap();
+                }
+                if can_deny {
+                    set_mode(&locked, 0o000);
+                    let res = recover_recorded_cgroup_and_pins(&run, &parent, Some(&pins));
+                    set_mode(&locked, 0o755);
+                    let err = res.unwrap_err();
+                    let msg = err.message();
+                    assert!(
+                        msg.contains("socket-LB pins") && msg.contains("recovery record kept"),
+                        "{recorded:?} (r5_empty={r5_empty}) {}: {msg}",
+                        locked.display()
+                    );
+                    assert!(state.exists(), "record retained after EACCES");
+                    assert!(fully_pinned(&cg_pins), "nothing was released");
+                    assert!(!cg.path().exists(), "the subtree itself was reaped");
+                }
+                // Access restored: the next start finishes the cleanup.
+                let (rec, released) =
+                    recover_recorded_cgroup_releasing_pins(&run, &parent, Some(&pins)).unwrap();
+                let expect = if can_deny {
+                    Recovery::DroppedStale
+                } else {
+                    Recovery::Reaped(cg.path().to_path_buf())
+                };
+                assert_eq!(rec, expect);
+                assert_eq!(released.as_slice(), core::slice::from_ref(&cg_pins));
+                assert!(!cg_pins.exists() && !state.exists());
+            }
+        }
+
+        // v3 "unreachable" (`socket_lb_pin_dir=none`): nothing could ever
+        // have been pinned for it, so the denied configured dir is skipped.
+        let cg = OwnedCgroup::create(&parent).unwrap();
+        write_record(
+            &run,
+            &RecoveryRecord::new(&run, &cg).with_pin_dir(RecordedPinDir::Unreachable),
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(&state)
+                .unwrap()
+                .contains("\nsocket_lb_pin_dir=none\n")
+        );
+        if can_deny {
+            set_mode(&root, 0o000);
+        }
+        let res = recover_recorded_cgroup_releasing_pins(&run, &parent, Some(&pins));
+        set_mode(&root, 0o755);
+        let (rec, released) = res.unwrap();
+        assert_eq!(rec, Recovery::Reaped(cg.path().to_path_buf()));
+        assert!(released.is_empty() && !state.exists());
+    }
+
+    /// R5 P1 (spawn): a `hybrid` instance whose node pin directory is NOT
+    /// looked up-able at spawn (`EACCES` on the `0o000` pin root) still
+    /// records — and keeps for shutdown — the exact directory its loader is
+    /// handed. When access is restored before the loader pins:
+    ///
+    /// 1. a clean shutdown releases those pins and deletes the record;
+    /// 2. a shutdown that is itself denied FAILS and keeps the record, and
+    ///    the next start (access restored again) releases the pins from the
+    ///    recorded directory — even under another `--node-name`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r5_spawn_time_eacces_still_records_the_loaders_pin_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(bin) = fake_runtime_bins(dir.path()) else {
+            return;
+        };
+        let run = dir.path().join("run");
+        let state = run.join(OWNED_CGROUP_STATE_FILE);
+        let root = dir.path().join("bpf");
+        std::fs::create_dir(&root).unwrap();
+        let mut cfg = rt_cfg(&run.join("rt.sock"));
+        cfg.data_dir = dir.path().join("data");
+        cfg.node_name = "worker.example.org".to_owned();
+        cfg.proxy_bpf_pin_root = root.clone();
+        cfg.proxy_mode = rk_proxy::ProxyMode::Hybrid;
+        let pins = cfg.socket_lb_loader_pin_dir().unwrap();
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: dir.path().join("cg"),
+        };
+        let set_mode = |p: &Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let can_deny = !rustix::process::geteuid().is_root();
+        let spawn_denied = |cfg: &ServerConfig| {
+            set_mode(&root, 0o000);
+            if can_deny {
+                assert_eq!(
+                    std::fs::symlink_metadata(&pins).unwrap_err().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+            }
+            let rt = ManagedRuntime::spawn(cfg, &managed);
+            set_mode(&root, 0o755);
+            let rt = rt.unwrap();
+            let rec = RecoveryRecord::decode(&std::fs::read_to_string(&state).unwrap()).unwrap();
+            assert_eq!(
+                rec.socket_lb_pin_dir,
+                RecordedPinDir::Dir(pins.clone()),
+                "a denied spawn-time lookup never records \"unreachable\""
+            );
+            assert_eq!(rt.socket_lb_pin_dir.as_deref(), Some(pins.as_path()));
+            rt
+        };
+
+        // 1. Access restored before the loader pins: shutdown releases.
+        let mut rt = spawn_denied(&cfg);
+        rt.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let own = pin_socket_lb(&pins, &rt.cgroup);
+        let status = rt
+            .shutdown_with_grace(Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(
+            status.contains(&format!("socket-LB pins {} released", own.display())),
+            "{status}"
+        );
+        assert!(!own.exists() && !state.exists());
+
+        // 2. Denied again at shutdown: failed, record kept; the next start
+        // (another node name, access restored) releases them.
+        let mut rt = spawn_denied(&cfg);
+        rt.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let own = pin_socket_lb(&pins, &rt.cgroup);
+        if can_deny {
+            set_mode(&root, 0o000);
+            let res = rt.shutdown_with_grace(Duration::from_millis(300)).await;
+            set_mode(&root, 0o755);
+            let err = res.unwrap_err();
+            assert!(err.message().contains("recovery record kept"), "{err}");
+            assert!(state.exists() && fully_pinned(&own));
+            cfg.node_name = "worker-2".to_owned();
+            let mut rt2 = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+            let summary = rt2.recovery().unwrap().to_owned();
+            assert!(summary.contains(&own.display().to_string()), "{summary}");
+            assert!(!own.exists(), "released from the recorded directory");
+            rt2.wait_ready(Duration::from_secs(10)).await.unwrap();
+            rt2.shutdown_with_grace(Duration::from_millis(300))
+                .await
+                .unwrap();
+        } else {
+            rt.shutdown_with_grace(Duration::from_millis(300))
+                .await
+                .unwrap();
+            assert!(!own.exists());
+        }
+        assert!(!state.exists());
     }
 
     /// R3 P1-3: a failed spawn whose processes' exits were NOT confirmed

@@ -66,6 +66,13 @@ async fn start_managed_runtime(
         write_stderr(&format!("error: start managed runtime: {e}\n"));
         ExitCode::FAILURE
     })?;
+    // R4 P1-1: what crash recovery of a predecessor did (its subtree and
+    // every socket-LB pin directory released).
+    if let Some(recovery) = rt.recovery() {
+        write_stdout(&format!(
+            "rustkube-server-single runtime recovery: {recovery}\n"
+        ));
+    }
     let mut sig = shutdown_ctl.signal();
     let ready = tokio::select! {
         () = sig.cancelled() => Err(None),
@@ -91,11 +98,18 @@ async fn start_managed_runtime(
     Ok(Some(rt))
 }
 
-/// Stops the managed runtime; returns a status line (errors included).
+/// Stops the managed runtime (a failed startup); prints and returns a
+/// status line (errors included) — R4 P1-2: the retired subtree's released
+/// socket-LB pins are reported on this path too.
 #[cfg(unix)]
 async fn stop_managed_runtime(rt: ManagedRuntime) -> String {
     match rt.shutdown().await {
-        Ok(s) => s,
+        Ok(s) => {
+            write_stdout(&format!(
+                "rustkube-server-single runtime stopped: rustkube-anchor {s}\n"
+            ));
+            s
+        }
         Err(e) => {
             write_stderr(&format!("error: {e}\n"));
             format!("FAILED: {e}")
@@ -183,6 +197,16 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
                 return ExitCode::FAILURE;
             }
         }
+    }
+    // R4 P1-2: the `hybrid` socket-LB wiring the add-ons start `rk-proxy`
+    // with (owned pod cgroup + its verified fd's id + node pin directory),
+    // observable from outside the process.
+    #[cfg(target_os = "linux")]
+    if !cfg.disable_agent && cfg.enable_proxy && cfg.proxy_mode == rk_proxy::ProxyMode::Hybrid {
+        write_stdout(&format!(
+            "rustkube-server-single proxy: {}\n",
+            rustkube_server_single::describe_socket_lb_wiring(&cfg)
+        ));
     }
     let runtime_failed = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]

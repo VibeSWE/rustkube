@@ -491,6 +491,16 @@ pub struct ServerConfig {
     /// `PodMetrics` of the local node, [`crate::node_metrics`]); default on,
     /// `--no-metrics-api` turns it off.
     pub enable_metrics_api: bool,
+    /// `rk-proxy` dataplane mode (`--proxy-mode`): nftables-only (default) or
+    /// `hybrid` (cgroup socket-LB fast path on top of nftables, degrading to
+    /// nftables-only when BPF is unavailable).
+    pub proxy_mode: rk_proxy::ProxyMode,
+    /// bpffs root under which `hybrid` mode pins socket-LB reverse
+    /// translation (default [`rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT`],
+    /// `/sys/fs/bpf/rustkube-proxy`; `--proxy-bpf-pin-root`). The node's pin
+    /// directory is [`Self::socket_lb_pin_dir`]; the managed runtime
+    /// releases the `cg-<id>` pins of every cgroup it retires (R3 P1-3).
+    pub proxy_bpf_pin_root: PathBuf,
     /// Kubelet container runtime.
     pub runtime: RuntimeMode,
     /// Optional JSON-lines audit log file (in addition to the in-memory ring).
@@ -694,6 +704,41 @@ impl ServerConfig {
         })
     }
 
+    /// This node's socket-LB bpffs pin directory
+    /// `<proxy_bpf_pin_root>/<bpffs-encoded node name>` (R3 P1-2: the node
+    /// name is encoded injectively without `.`, which bpffs refuses), or
+    /// `None` when the node name has no encoding (`hybrid` then runs
+    /// nftables-only rather than rewriting without durable reverse
+    /// translation).
+    #[must_use]
+    pub fn socket_lb_pin_dir(&self) -> Option<PathBuf> {
+        rk_proxy::rk_proxy_ebpf::EbpfConfig::node_pin_dir_in(
+            &self.proxy_bpf_pin_root,
+            &self.node_name,
+        )
+    }
+
+    /// R5 P1: the node pin directory the `rk-proxy` socket-LB loader can be
+    /// handed by this configuration ([`Self::socket_lb_pin_dir`] when
+    /// `rk-proxy` runs in-process on [`RuntimeMode::Rt`] in `hybrid` mode),
+    /// whatever this euid may currently look up there: the managed runtime
+    /// records it and releases its retired `cg-<id>` pins from it. `None`
+    /// only when the loader is never given a pin directory (proxy disabled,
+    /// nftables-only mode, or a node name without bpffs-safe encoding), so
+    /// nothing this instance runs can ever pin.
+    #[must_use]
+    pub fn socket_lb_loader_pin_dir(&self) -> Option<PathBuf> {
+        let hybrid = !self.disable_agent
+            && self.enable_proxy
+            && matches!(self.runtime, RuntimeMode::Rt { .. })
+            && self.proxy_mode == rk_proxy::ProxyMode::Hybrid;
+        if hybrid {
+            self.socket_lb_pin_dir()
+        } else {
+            None
+        }
+    }
+
     /// Defaults rooted at `data_dir`: durable store, `rustkube-rt` runtime.
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
@@ -723,6 +768,8 @@ impl ServerConfig {
             enable_controllers: true,
             enable_proxy: true,
             enable_metrics_api: true,
+            proxy_mode: rk_proxy::ProxyMode::Nftables,
+            proxy_bpf_pin_root: PathBuf::from(rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT),
             runtime: RuntimeMode::Rt {
                 socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
             },

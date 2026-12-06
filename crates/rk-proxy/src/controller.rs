@@ -12,6 +12,7 @@ use rk_informer::{
     ShutdownController, ShutdownSignal, SubscriptionConfig,
 };
 use rk_metrics::ProxyMetrics;
+use rk_proxy_ebpf::{EbpfConfig, FastPathStatus, SocketLbSync};
 use rk_proxy_model::{ProxyConfig, ProxyDiff, ProxyState, diff};
 use rk_proxy_nft::{
     ApplyReport, ConntrackCleaner, NetlinkNftBackend, NftBackend, NftError, ProxyNftApplier,
@@ -21,6 +22,7 @@ use tokio::sync::watch;
 
 use crate::error::{ProxyError, ProxyErrorKind};
 use crate::healthcheck::HealthCheckServerManager;
+use crate::mode::ProxyMode;
 use crate::resources::{EndpointSliceResource, ServiceResource};
 use crate::stats::{ProxyStatsInner, ProxyStatsSnapshot};
 
@@ -62,6 +64,12 @@ pub struct ProxyControllerConfig {
     pub subscription_capacity: usize,
     /// Informer configuration applied when registering Service & EndpointSlice informers.
     pub informer_config: InformerConfig,
+    /// Dataplane mode: nftables-only (default) or `hybrid` (cgroup socket-LB
+    /// fast path layered on nftables, falling back to nftables-only when BPF
+    /// is unavailable).
+    pub mode: ProxyMode,
+    /// Socket-LB settings used in [`ProxyMode::Hybrid`].
+    pub ebpf: EbpfConfig,
 }
 
 impl Default for ProxyControllerConfig {
@@ -81,6 +89,8 @@ impl Default for ProxyControllerConfig {
             health_check_bind_addr: Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
             subscription_capacity: DEFAULT_SUBSCRIPTION_CAPACITY,
             informer_config,
+            mode: ProxyMode::Nftables,
+            ebpf: EbpfConfig::default(),
         }
     }
 }
@@ -119,6 +129,13 @@ impl ProxyControllerConfig {
     #[must_use]
     pub const fn with_health_check_bind_addr(mut self, addr: IpAddr) -> Self {
         self.health_check_bind_addr = Some(addr);
+        self
+    }
+
+    /// Selects the dataplane mode ([`ProxyMode::Hybrid`] adds the socket-LB fast path).
+    #[must_use]
+    pub fn with_mode(mut self, mode: ProxyMode) -> Self {
+        self.mode = mode;
         self
     }
 
@@ -202,6 +219,7 @@ impl ProxyHandle {
 pub struct ProxyController<B> {
     config: ProxyControllerConfig,
     applier: ProxyNftApplier<B>,
+    fast_path: Option<Box<dyn SocketLbSync>>,
     stats: Arc<ProxyStatsInner>,
     synced_tx: watch::Sender<bool>,
     synced_rx: watch::Receiver<bool>,
@@ -216,7 +234,14 @@ impl ProxyController<NetlinkNftBackend> {
         metrics: Option<Arc<ProxyMetrics>>,
     ) -> Result<Self, ProxyError> {
         let backend = NetlinkNftBackend::open()?;
-        Self::with_metrics(config, backend, metrics)
+        let hybrid = (config.mode == ProxyMode::Hybrid).then(|| config.ebpf.clone());
+        let controller = Self::with_metrics(config, backend, metrics)?;
+        Ok(match hybrid {
+            // Any load failure (no CAP_BPF, no cgroup v2, old kernel, verifier
+            // rejection) yields an nftables-only fast path, never an error.
+            Some(ebpf) => controller.with_fast_path(rk_proxy_ebpf::open_hybrid(ebpf)),
+            None => controller,
+        })
     }
 }
 
@@ -239,6 +264,7 @@ impl<B: NftBackend> ProxyController<B> {
         Ok(Self {
             config,
             applier,
+            fast_path: None,
             stats: Arc::new(ProxyStatsInner::new(metrics)),
             synced_tx,
             synced_rx,
@@ -259,6 +285,7 @@ impl<B: NftBackend> ProxyController<B> {
         let Self {
             config,
             applier,
+            fast_path,
             stats,
             synced_tx,
             synced_rx,
@@ -267,6 +294,7 @@ impl<B: NftBackend> ProxyController<B> {
         Ok(Self {
             config,
             applier: applier.with_owner_marker(marker)?,
+            fast_path,
             stats,
             synced_tx,
             synced_rx,
@@ -276,6 +304,22 @@ impl<B: NftBackend> ProxyController<B> {
 }
 
 impl<B> ProxyController<B> {
+    /// Layers a socket-LB fast path ([`ProxyMode::Hybrid`]) on the nftables
+    /// dataplane: it is synced after every successful nftables apply, and any
+    /// fast-path failure degrades to nftables-only without failing the proxy.
+    #[must_use]
+    pub fn with_fast_path(mut self, fast_path: impl SocketLbSync + 'static) -> Self {
+        self.stats.record_fast_path_status(fast_path.status());
+        self.fast_path = Some(Box::new(fast_path));
+        self
+    }
+
+    /// Fast-path status (`None` in nftables-only mode).
+    #[must_use]
+    pub fn fast_path_status(&self) -> Option<&FastPathStatus> {
+        self.fast_path.as_deref().map(SocketLbSync::status)
+    }
+
     /// Attaches a [`ConntrackCleaner`] for stale UDP conntrack eviction.
     #[must_use]
     pub fn with_conntrack_cleaner(mut self, cleaner: impl ConntrackCleaner + 'static) -> Self {
@@ -330,9 +374,91 @@ trait DynApplier: Send {
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
 }
 
-impl<B: NftBackend + 'static> DynApplier for ProxyNftApplier<B> {
+/// The nftables applier plus the optional `hybrid` socket-LB fast path.
+///
+/// nftables is always programmed first and alone decides success: the fast
+/// path is synced to the same target state only after nftables cleanly
+/// committed, and its outcome (including a fallback to nftables-only) never
+/// fails the apply.
+///
+/// R2 P1-1: whenever the committed nftables state is uncertain — any apply
+/// error without a committed report (a later batch failed after an earlier
+/// one retired a backend or restricted a VIP), an ambiguous acknowledgement,
+/// or a pending full resync — the fast path is **suspended** immediately:
+/// forward `connect` rewrites stop (BPF never keeps serving routes nftables
+/// may have retired) while reverse `getpeername` translation of established
+/// sockets stays intact. The next clean commit re-syncs and resumes it.
+///
+/// R3 P1-1: an apply may commit several nftables batches one by one (and a
+/// lost acknowledgement can hold the gap open for the receive timeout), so
+/// the fast path is **prepared before the first batch is sent**: every
+/// forward rewrite the target state retires or changes is withdrawn for the
+/// whole apply ([`SocketLbSync::prepare`]) and re-published only by the sync
+/// after a clean commit. A Pod therefore never opens a new connection
+/// through BPF to an endpoint an already committed batch retired.
+struct ModeApplier<B> {
+    nft: ProxyNftApplier<B>,
+    fast_path: Option<Box<dyn SocketLbSync>>,
+    stats: Arc<ProxyStatsInner>,
+}
+
+impl<B> ModeApplier<B> {
+    fn sync_fast_path(&mut self, state: &ProxyState) {
+        // A fallen-back fast path is retained (never dropped) so its reverse
+        // `getpeername` links outlive the fallback (R2 P1-4); it then
+        // reports `Inactive`.
+        if let Some(fast_path) = self.fast_path.as_deref_mut() {
+            let outcome = fast_path.sync(state);
+            self.stats.record_fast_path(&outcome);
+        }
+    }
+
+    fn prepare_fast_path(&mut self, target: &ProxyState) {
+        if let Some(fast_path) = self.fast_path.as_deref_mut() {
+            let outcome = fast_path.prepare(target);
+            self.stats.record_fast_path(&outcome);
+        }
+    }
+
+    fn suspend_fast_path(&mut self) {
+        if let Some(fast_path) = self.fast_path.as_deref_mut() {
+            let outcome = fast_path.suspend();
+            self.stats.record_fast_path(&outcome);
+        }
+    }
+}
+
+/// R2 P1-1: `true` only when nftables provably holds exactly `target`:
+/// the apply committed (fully, or with only post-commit cleanup failing)
+/// and no ambiguous / partial batch left the applier awaiting a full resync.
+fn nft_cleanly_committed(res: &Result<ApplyReport, NftError>, needs_full_resync: bool) -> bool {
+    let committed = match res {
+        Ok(_) => true,
+        Err(err) => err.committed_report().is_some(),
+    };
+    committed && !needs_full_resync
+}
+
+impl<B: NftBackend + 'static> ModeApplier<B> {
+    fn after_nft(&mut self, res: &Result<ApplyReport, NftError>, target: &ProxyState) {
+        if nft_cleanly_committed(res, ProxyNftApplier::needs_full_resync(&self.nft)) {
+            self.sync_fast_path(target);
+        } else {
+            self.suspend_fast_path();
+        }
+    }
+}
+
+impl<B: NftBackend + 'static> DynApplier for ModeApplier<B> {
     fn sync_full(&mut self, state: &ProxyState) -> Result<ApplyReport, NftError> {
-        ProxyNftApplier::sync_full(self, state)
+        // R3 P1-1: withdraw retiring forward rewrites BEFORE the first batch.
+        self.prepare_fast_path(state);
+        let res = ProxyNftApplier::sync_full(&mut self.nft, state);
+        // P1-1: a post-commit cleanup error (`committed_report().is_some()`)
+        // still syncs BPF to the committed state BEFORE propagating the
+        // error. R2 P1-1: anything uncertain suspends forward rewrites.
+        self.after_nft(&res, state);
+        res
     }
 
     fn apply_diff(
@@ -340,19 +466,23 @@ impl<B: NftBackend + 'static> DynApplier for ProxyNftApplier<B> {
         delta: &ProxyDiff,
         target: &ProxyState,
     ) -> Result<ApplyReport, NftError> {
-        ProxyNftApplier::apply_diff(self, delta, target)
+        // R3 P1-1: withdraw retiring forward rewrites BEFORE the first batch.
+        self.prepare_fast_path(target);
+        let res = ProxyNftApplier::apply_diff(&mut self.nft, delta, target);
+        self.after_nft(&res, target);
+        res
     }
 
     fn needs_full_resync(&self) -> bool {
-        ProxyNftApplier::needs_full_resync(self)
+        ProxyNftApplier::needs_full_resync(&self.nft)
     }
 
     fn has_pending_cleanup(&self) -> bool {
-        ProxyNftApplier::has_pending_cleanup(self)
+        ProxyNftApplier::has_pending_cleanup(&self.nft)
     }
 
     fn has_pending_udp_evictions(&self) -> bool {
-        ProxyNftApplier::has_pending_udp_evictions(self)
+        ProxyNftApplier::has_pending_udp_evictions(&self.nft)
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
@@ -471,7 +601,11 @@ impl<B: NftBackend + 'static> ProxyController<B> {
         };
         let launch = ControllerLaunch {
             config: self.config,
-            applier: Box::new(self.applier),
+            applier: Box::new(ModeApplier {
+                nft: self.applier,
+                fast_path: self.fast_path,
+                stats: Arc::clone(&self.stats),
+            }),
             stats: self.stats,
             synced_tx: self.synced_tx,
             shutdown: self.shutdown,
@@ -491,8 +625,9 @@ impl<B: NftBackend + 'static> ProxyController<B> {
 fn downcast_applier<B: NftBackend + 'static>(
     applier: Box<dyn DynApplier>,
 ) -> Result<ProxyNftApplier<B>, ProxyError> {
-    match applier.into_any().downcast::<ProxyNftApplier<B>>() {
-        Ok(b) => Ok(*b),
+    // Dropping the fast path here detaches its programs (link fds close).
+    match applier.into_any().downcast::<ModeApplier<B>>() {
+        Ok(b) => Ok(b.nft),
         Err(_unmatched) => Err(ProxyError::new(
             ProxyErrorKind::Dataplane,
             "internal applier type downcast failed",
@@ -1061,4 +1196,685 @@ fn drain_pending(
         drained = true;
     }
     drained
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+mod hybrid_cutover_tests {
+    //! R2 P1-1: the BPF fast path never keeps serving routes nftables may
+    //! have retired while the committed nftables state is uncertain.
+
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use rk_api_core::{Service, ServicePort, ServiceSpec};
+    use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
+    use rk_api_meta::{IntOrString, ObjectMeta};
+    use rk_proxy_ebpf::{
+        BackendKey, BackendVal, BpfMapBackend, BpfPod, EbpfConfig, EbpfError, FallbackReason,
+        FallbackStage, FastPathOutcome, FastPathStatus, HybridDataplane, InMemoryBpfMaps, MapKind,
+        NetnsScope, SocketLbSync, SvcKeyV4, SvcVal, SyncReport,
+    };
+    use rk_proxy_model::{LABEL_SERVICE_NAME, ProxyConfig, ProxyState};
+    use rk_proxy_nft::{
+        ApplyKind, ApplyReport, CommitStats, ConntrackCleaner, FakeNftBackend, NftBackend,
+        NftError, NftErrorKind, NftTransaction, ProxyNftApplier, TableInventory, TableOwnerProbe,
+    };
+
+    use super::{DynApplier, ModeApplier, nft_cleanly_committed};
+    use crate::stats::ProxyStatsInner;
+
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    enum Call {
+        Prepare,
+        Sync,
+        Suspend,
+    }
+
+    /// Records every fast-path call made by [`ModeApplier`].
+    struct Recording {
+        calls: Arc<Mutex<Vec<Call>>>,
+        status: FastPathStatus,
+        fall_back_on_sync: bool,
+    }
+
+    impl SocketLbSync for Recording {
+        fn sync(&mut self, _state: &ProxyState) -> FastPathOutcome {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Call::Sync);
+            if self.fall_back_on_sync {
+                let reason = FallbackReason {
+                    stage: FallbackStage::Sync,
+                    kind: rk_proxy_ebpf::EbpfErrorKind::MapOp,
+                    errno: 12,
+                    capability: false,
+                    detail: "injected".to_owned(),
+                };
+                self.status = FastPathStatus::NftablesOnly(reason.clone());
+                return FastPathOutcome::FellBack(reason);
+            }
+            self.status = FastPathStatus::Active;
+            FastPathOutcome::Synced(SyncReport::default())
+        }
+
+        fn prepare(&mut self, _target: &ProxyState) -> FastPathOutcome {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Call::Prepare);
+            if self.status == FastPathStatus::Suspended {
+                FastPathOutcome::Suspended
+            } else {
+                FastPathOutcome::Quiesced(0)
+            }
+        }
+
+        fn suspend(&mut self) -> FastPathOutcome {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Call::Suspend);
+            self.status = FastPathStatus::Suspended;
+            FastPathOutcome::Suspended
+        }
+
+        fn status(&self) -> &FastPathStatus {
+            &self.status
+        }
+    }
+
+    /// `n` TCP ClusterIP Services with 5 endpoints each (enough wire bytes to
+    /// split one sync into several nftables batches under a small datagram cap).
+    fn scale_state(n: usize, ep_base: u8) -> ProxyState {
+        let mut services = Vec::new();
+        let mut slices = Vec::new();
+        for i in 0..n {
+            let name = format!("svc-{i:03}");
+            let hi = u8::try_from(i / 200).unwrap();
+            let lo = u8::try_from(i % 200 + 1).unwrap();
+            services.push(Service {
+                metadata: ObjectMeta {
+                    namespace: "scale".to_owned(),
+                    name: name.clone(),
+                    ..ObjectMeta::default()
+                },
+                spec: ServiceSpec {
+                    type_: "ClusterIP".to_owned(),
+                    cluster_ip: format!("10.96.{hi}.{lo}"),
+                    ports: vec![ServicePort {
+                        name: "http".to_owned(),
+                        protocol: "TCP".to_owned(),
+                        port: 80,
+                        target_port: IntOrString::from_int(8080),
+                        ..ServicePort::default()
+                    }],
+                    ..ServiceSpec::default()
+                },
+                ..Service::default()
+            });
+            let mut labels = BTreeMap::new();
+            labels.insert(LABEL_SERVICE_NAME.to_owned(), name.clone());
+            let endpoints = (0u8..5)
+                .map(|e| Endpoint {
+                    addresses: Some(vec![format!("10.244.{}.{lo}", ep_base + e + hi * 10)]),
+                    conditions: EndpointConditions {
+                        ready: Some(true),
+                        serving: Some(true),
+                        terminating: Some(false),
+                    },
+                    node_name: Some("node-a".to_owned()),
+                    ..Endpoint::default()
+                })
+                .collect();
+            slices.push(EndpointSlice {
+                metadata: ObjectMeta {
+                    namespace: "scale".to_owned(),
+                    name: format!("{name}-eps"),
+                    labels: Some(labels),
+                    ..ObjectMeta::default()
+                },
+                address_type: "IPv4".to_owned(),
+                ports: Some(vec![EndpointPort {
+                    name: Some("http".to_owned()),
+                    protocol: Some("TCP".to_owned()),
+                    port: Some(8080),
+                    app_protocol: None,
+                }]),
+                endpoints: Some(endpoints),
+                ..EndpointSlice::default()
+            });
+        }
+        ProxyState::from_snapshots(&ProxyConfig::for_node("node-a"), &services, &slices)
+    }
+
+    fn mode_applier(
+        fast_path: impl SocketLbSync + 'static,
+        max_datagram: usize,
+    ) -> ModeApplier<Arc<FakeNftBackend>> {
+        let backend = Arc::new(FakeNftBackend::new().with_max_datagram_bytes(max_datagram));
+        ModeApplier {
+            nft: ProxyNftApplier::new(backend).unwrap(),
+            fast_path: Some(Box::new(fast_path)),
+            stats: Arc::new(ProxyStatsInner::new(None)),
+        }
+    }
+
+    fn recording(fall_back_on_sync: bool) -> (Recording, Arc<Mutex<Vec<Call>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        (
+            Recording {
+                calls: Arc::clone(&calls),
+                status: FastPathStatus::Active,
+                fall_back_on_sync,
+            },
+            calls,
+        )
+    }
+
+    fn calls(c: &Arc<Mutex<Vec<Call>>>) -> Vec<Call> {
+        c.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn clean_report() -> ApplyReport {
+        ApplyReport {
+            kind: ApplyKind::FullSync,
+            commit: CommitStats::default(),
+        }
+    }
+
+    #[test]
+    fn r2_p1_1_clean_commit_decision_table() {
+        let ok: Result<ApplyReport, NftError> = Ok(clean_report());
+        assert!(nft_cleanly_committed(&ok, false));
+        assert!(
+            !nft_cleanly_committed(&ok, true),
+            "pending full resync is never clean"
+        );
+        let uncommitted: Result<ApplyReport, NftError> = Err(NftError::new(
+            NftErrorKind::Io,
+            "cutover-2",
+            "later batch failed",
+        ));
+        assert!(!nft_cleanly_committed(&uncommitted, false));
+        let ambiguous: Result<ApplyReport, NftError> = Err(NftError::new(
+            NftErrorKind::AmbiguousCommit,
+            "cutover",
+            "lost ack",
+        ));
+        assert!(!nft_cleanly_committed(&ambiguous, false));
+        assert!(!nft_cleanly_committed(&ambiguous, true));
+        let cleanup_only: Result<ApplyReport, NftError> =
+            Err(
+                NftError::new(NftErrorKind::Io, "conntrack", "eviction failed")
+                    .with_committed_report(clean_report()),
+            );
+        assert!(
+            nft_cleanly_committed(&cleanup_only, false),
+            "post-commit cleanup failure: nftables holds the target"
+        );
+        assert!(!nft_cleanly_committed(&cleanup_only, true));
+    }
+
+    #[test]
+    fn r2_p1_1_partial_nftables_batch_failure_suspends_bpf_until_clean_commit() {
+        let (fp, log) = recording(false);
+        let mut m = mode_applier(fp, 32 * 1024);
+        m.sync_full(&scale_state(220, 1)).expect("initial sync");
+        assert_eq!(calls(&log), [Call::Prepare, Call::Sync]);
+
+        // A later sync whose second batch fails after the first committed.
+        let before = m.nft.backend().batch_count();
+        m.nft.backend().inject_error_after(
+            1,
+            NftError::new(NftErrorKind::Io, "batch-2", "later batch fails"),
+        );
+        let err = m
+            .sync_full(&scale_state(220, 50))
+            .expect_err("partial failure propagates");
+        assert!(err.committed_report().is_none());
+        assert!(
+            m.nft.backend().batch_count() > before,
+            "an earlier batch of this sync committed (partial multi-batch apply)"
+        );
+        assert_eq!(
+            calls(&log),
+            [Call::Prepare, Call::Sync, Call::Prepare, Call::Suspend],
+            "forward BPF rewrites are disabled immediately, never re-synced"
+        );
+        assert_eq!(
+            m.fast_path.as_deref().map(SocketLbSync::status),
+            Some(&FastPathStatus::Suspended)
+        );
+
+        // Recovery: only a clean committed nftables state re-enables BPF.
+        m.sync_full(&scale_state(220, 50)).expect("recovery sync");
+        assert_eq!(
+            calls(&log),
+            [
+                Call::Prepare,
+                Call::Sync,
+                Call::Prepare,
+                Call::Suspend,
+                Call::Prepare,
+                Call::Sync
+            ]
+        );
+        assert_eq!(
+            m.fast_path.as_deref().map(SocketLbSync::status),
+            Some(&FastPathStatus::Active)
+        );
+    }
+
+    #[test]
+    fn r2_p1_1_ambiguous_ack_suspends_bpf_until_clean_commit() {
+        let (fp, log) = recording(false);
+        let mut m = mode_applier(fp, 1 << 20);
+        m.sync_full(&scale_state(4, 1)).expect("initial sync");
+        assert_eq!(calls(&log), [Call::Prepare, Call::Sync]);
+
+        m.nft.backend().ambiguous_after_next_commits(1);
+        let res = m.sync_full(&scale_state(4, 50));
+        assert!(
+            res.as_ref().is_err_and(NftError::is_ambiguous_commit),
+            "ambiguous ack surfaces as an error: {res:?}"
+        );
+        assert_eq!(
+            calls(&log),
+            [Call::Prepare, Call::Sync, Call::Prepare, Call::Suspend],
+            "an ambiguous acknowledgement never re-syncs BPF"
+        );
+
+        m.sync_full(&scale_state(4, 50)).expect("recovery sync");
+        assert!(!m.nft.needs_full_resync());
+        assert_eq!(
+            calls(&log),
+            [
+                Call::Prepare,
+                Call::Sync,
+                Call::Prepare,
+                Call::Suspend,
+                Call::Prepare,
+                Call::Sync
+            ]
+        );
+    }
+
+    #[test]
+    fn r2_p1_1_real_hybrid_dataplane_suspends_and_resumes_forward_rewrites() {
+        let cfg = EbpfConfig {
+            netns_scope: NetnsScope::AllInCgroup,
+            ..EbpfConfig::default()
+        };
+        let hybrid = HybridDataplane::from_load(Ok(InMemoryBpfMaps::new().with_audit()), cfg);
+        let mut m = mode_applier(hybrid, 1 << 20);
+        m.sync_full(&scale_state(4, 1)).expect("initial sync");
+        assert_eq!(
+            m.fast_path.as_deref().map(SocketLbSync::status),
+            Some(&FastPathStatus::Active)
+        );
+        m.nft.backend().ambiguous_after_next_commits(1);
+        assert!(m.sync_full(&scale_state(4, 50)).is_err());
+        assert_eq!(
+            m.fast_path.as_deref().map(SocketLbSync::status),
+            Some(&FastPathStatus::Suspended)
+        );
+        m.sync_full(&scale_state(4, 50)).expect("recovery sync");
+        assert_eq!(
+            m.fast_path.as_deref().map(SocketLbSync::status),
+            Some(&FastPathStatus::Active)
+        );
+    }
+
+    #[test]
+    fn r2_p1_4_fallen_back_fast_path_is_retained_not_dropped() {
+        let (fp, log) = recording(true);
+        let mut m = mode_applier(fp, 1 << 20);
+        m.sync_full(&scale_state(2, 1)).expect("sync");
+        assert!(
+            m.fast_path.is_some(),
+            "the fallen-back fast path (and its reverse getpeername links) is retained"
+        );
+        assert_eq!(calls(&log), [Call::Prepare, Call::Sync]);
+    }
+
+    /// Socket-LB maps shared between the fast path and a test probe.
+    #[derive(Clone)]
+    struct SharedMaps(Arc<Mutex<InMemoryBpfMaps>>);
+
+    impl SharedMaps {
+        fn with<R>(&self, f: impl FnOnce(&mut InMemoryBpfMaps) -> R) -> R {
+            f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+
+    impl BpfMapBackend for SharedMaps {
+        fn update(&mut self, map: MapKind, key: &[u8], value: &[u8]) -> Result<(), EbpfError> {
+            self.with(|m| m.update(map, key, value))
+        }
+
+        fn delete(&mut self, map: MapKind, key: &[u8]) -> Result<bool, EbpfError> {
+            self.with(|m| m.delete(map, key))
+        }
+
+        fn lookup(&self, map: MapKind, key: &[u8], value: &mut [u8]) -> Result<bool, EbpfError> {
+            self.with(|m| m.lookup(map, key, value))
+        }
+
+        fn keys(&self, map: MapKind) -> Result<Vec<Vec<u8>>, EbpfError> {
+            self.with(|m| m.keys(map))
+        }
+
+        fn detach(&mut self) {
+            self.with(BpfMapBackend::detach);
+        }
+    }
+
+    /// Every backend IP a `connect4` could be rewritten to right now: the
+    /// slots `1..=count` of every published master, resolved via
+    /// `rk_backend` (empty while `rk_netns` allows nothing).
+    fn rewritable_backends(maps: &InMemoryBpfMaps) -> BTreeSet<IpAddr> {
+        let mut out = BTreeSet::new();
+        if maps.len(MapKind::Netns) == 0 {
+            return out;
+        }
+        for (k, v) in maps.entries(MapKind::SvcV4) {
+            let (Some(key), Some(master)) = (SvcKeyV4::decode(&k), SvcVal::decode(&v)) else {
+                continue;
+            };
+            if key.backend_slot != 0 {
+                continue;
+            }
+            for slot in 1..=master.count {
+                let slot_key = SvcKeyV4 {
+                    backend_slot: slot,
+                    ..key
+                };
+                let Some(sv) = maps.get::<SvcKeyV4, SvcVal>(MapKind::SvcV4, &slot_key) else {
+                    continue;
+                };
+                let bk = BackendKey {
+                    service_id: master.service_id,
+                    backend_id: sv.backend_id,
+                };
+                if let Some(b) = maps.get::<BackendKey, BackendVal>(MapKind::Backend, &bk) {
+                    out.insert(b.ip());
+                }
+            }
+        }
+        out
+    }
+
+    fn endpoint_ips(state: &ProxyState) -> BTreeSet<IpAddr> {
+        state
+            .services
+            .values()
+            .flat_map(|r| r.internal_endpoints.iter().map(|ep| ep.ip))
+            .collect()
+    }
+
+    /// nftables backend that, while armed, inspects the live socket-LB maps
+    /// before AND after every batch (i.e. in the window where earlier
+    /// batches of the same apply are committed and the next batch's
+    /// acknowledgement is still pending).
+    struct ProbeNft {
+        inner: Arc<FakeNftBackend>,
+        maps: SharedMaps,
+        armed: AtomicBool,
+        retired: Mutex<BTreeSet<IpAddr>>,
+        batches: AtomicUsize,
+        probes: AtomicUsize,
+        /// 1-based armed batch whose commit is applied and then reported
+        /// as a lost acknowledgement (`0`: none).
+        lost_ack_batch: AtomicUsize,
+        violations: Mutex<Vec<String>>,
+    }
+
+    impl ProbeNft {
+        fn probe(&self, when: &str) {
+            if !self.armed.load(Ordering::SeqCst) {
+                return;
+            }
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            let retired = self
+                .retired
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let live = self.maps.with(|m| rewritable_backends(m));
+            let stale: Vec<&IpAddr> = live.intersection(&retired).collect();
+            if !stale.is_empty() {
+                let n = self.batches.load(Ordering::SeqCst);
+                self.violations
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(format!(
+                        "{when} batch #{n}: BPF still rewrites to retired {stale:?}"
+                    ));
+            }
+        }
+
+        fn around(
+            &self,
+            apply: impl FnOnce() -> Result<CommitStats, NftError>,
+        ) -> Result<CommitStats, NftError> {
+            self.probe("before");
+            let mut res = apply();
+            if self.armed.load(Ordering::SeqCst) {
+                let n = self.batches.fetch_add(1, Ordering::SeqCst) + 1;
+                if res.is_ok() && n == self.lost_ack_batch.load(Ordering::SeqCst) {
+                    res = Err(NftError::new(
+                        NftErrorKind::AmbiguousCommit,
+                        "cutover",
+                        "acknowledgement lost after the kernel committed",
+                    ));
+                }
+            }
+            self.probe("after");
+            res
+        }
+    }
+
+    impl NftBackend for ProbeNft {
+        fn apply_transaction(&self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
+            self.around(|| self.inner.apply_transaction(txn))
+        }
+
+        fn apply_transaction_at_genid(
+            &self,
+            txn: &NftTransaction,
+            genid: u32,
+        ) -> Result<CommitStats, NftError> {
+            self.around(|| self.inner.apply_transaction_at_genid(txn, genid))
+        }
+
+        fn get_genid(&self) -> Result<u32, NftError> {
+            self.inner.get_genid()
+        }
+
+        fn list_table_objects(&self, table: &str) -> Result<TableInventory, NftError> {
+            self.inner.list_table_objects(table)
+        }
+
+        fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
+            self.inner.probe_table_owner(table)
+        }
+
+        fn max_datagram_bytes(&self) -> usize {
+            self.inner.max_datagram_bytes()
+        }
+
+        fn default_conntrack_cleaner(&self) -> Result<Option<Box<dyn ConntrackCleaner>>, NftError> {
+            self.inner.default_conntrack_cleaner()
+        }
+    }
+
+    fn probed_hybrid(max_datagram: usize) -> (ModeApplier<Arc<ProbeNft>>, Arc<ProbeNft>) {
+        let maps = SharedMaps(Arc::new(Mutex::new(InMemoryBpfMaps::new().with_audit())));
+        let cfg = EbpfConfig {
+            netns_scope: NetnsScope::AllInCgroup,
+            ..EbpfConfig::default()
+        };
+        let hybrid = HybridDataplane::from_load(Ok(maps.clone()), cfg);
+        let probe = Arc::new(ProbeNft {
+            inner: Arc::new(FakeNftBackend::new().with_max_datagram_bytes(max_datagram)),
+            maps,
+            armed: AtomicBool::new(false),
+            retired: Mutex::new(BTreeSet::new()),
+            batches: AtomicUsize::new(0),
+            probes: AtomicUsize::new(0),
+            lost_ack_batch: AtomicUsize::new(0),
+            violations: Mutex::new(Vec::new()),
+        });
+        let m = ModeApplier {
+            nft: ProxyNftApplier::new(Arc::clone(&probe)).unwrap(),
+            fast_path: Some(Box::new(hybrid)),
+            stats: Arc::new(ProxyStatsInner::new(None)),
+        };
+        (m, probe)
+    }
+
+    fn arm(probe: &ProbeNft, retired: BTreeSet<IpAddr>) {
+        *probe.retired.lock().unwrap_or_else(PoisonError::into_inner) = retired;
+        probe.batches.store(0, Ordering::SeqCst);
+        probe.probes.store(0, Ordering::SeqCst);
+        probe.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn violations(probe: &ProbeNft) -> Vec<String> {
+        probe
+            .violations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// R3 P1-1: a multi-batch nftables apply that retires every endpoint.
+    /// While batch 1 is committed and batch 2 (and its acknowledgement) is
+    /// still pending, BPF already rewrites no new connection to a retired
+    /// endpoint; after the clean final commit it resumes with the new
+    /// endpoints only.
+    #[test]
+    fn r3_p1_1_forward_rewrites_are_withdrawn_before_the_first_nft_batch() {
+        let (mut m, probe) = probed_hybrid(32 * 1024);
+        let old = scale_state(220, 1);
+        let new = scale_state(220, 50);
+        m.sync_full(&old).expect("initial sync");
+        let old_eps = endpoint_ips(&old);
+        let new_eps = endpoint_ips(&new);
+        assert!(old_eps.is_disjoint(&new_eps), "every endpoint retires");
+        assert_eq!(
+            probe.maps.with(|mm| rewritable_backends(mm)),
+            old_eps,
+            "fast path serves the initial endpoints"
+        );
+        assert_eq!(
+            m.fast_path.as_deref().map(SocketLbSync::status),
+            Some(&FastPathStatus::Active)
+        );
+
+        arm(&probe, old_eps.clone());
+        m.sync_full(&new).expect("multi-batch sync");
+        probe.armed.store(false, Ordering::SeqCst);
+        assert!(
+            probe.batches.load(Ordering::SeqCst) >= 2,
+            "the apply spans several nftables batches (batch 1 committed while batch 2 pending)"
+        );
+        assert!(probe.probes.load(Ordering::SeqCst) >= 4);
+        assert_eq!(
+            violations(&probe),
+            Vec::<String>::new(),
+            "BPF rewrote to an endpoint a committed nftables batch had retired"
+        );
+        assert_eq!(
+            probe.maps.with(|mm| rewritable_backends(mm)),
+            new_eps,
+            "resumed after the clean final commit with the new endpoints only"
+        );
+        assert_eq!(
+            m.fast_path.as_deref().map(SocketLbSync::status),
+            Some(&FastPathStatus::Active)
+        );
+        assert!(probe.maps.with(|mm| mm.violations().is_empty()));
+    }
+
+    /// R3 P1-1: the same multi-batch cutover with a lost acknowledgement on
+    /// the final batch: the retiring rewrites stay withdrawn for the whole
+    /// ambiguous window, the fast path is then suspended, and only the next
+    /// clean commit resumes it.
+    #[test]
+    fn r3_p1_1_lost_ack_mid_cutover_never_exposes_retired_endpoints() {
+        let (mut m, probe) = probed_hybrid(32 * 1024);
+        let old = scale_state(220, 1);
+        let new = scale_state(220, 50);
+        m.sync_full(&old).expect("initial sync");
+        arm(&probe, endpoint_ips(&old));
+        // Batch 1 commits cleanly; batch 2 commits but its ack is lost.
+        probe.lost_ack_batch.store(2, Ordering::SeqCst);
+        let res = m.sync_full(&new);
+        assert!(
+            res.as_ref().is_err_and(NftError::is_ambiguous_commit),
+            "ambiguous ack surfaces: {res:?}"
+        );
+        assert!(probe.batches.load(Ordering::SeqCst) >= 2);
+        probe.lost_ack_batch.store(0, Ordering::SeqCst);
+        assert_eq!(violations(&probe), Vec::<String>::new());
+        assert_eq!(
+            m.fast_path.as_deref().map(SocketLbSync::status),
+            Some(&FastPathStatus::Suspended)
+        );
+        assert!(probe.maps.with(|mm| rewritable_backends(mm)).is_empty());
+
+        m.sync_full(&new).expect("recovery sync");
+        probe.armed.store(false, Ordering::SeqCst);
+        assert_eq!(violations(&probe), Vec::<String>::new());
+        assert_eq!(
+            probe.maps.with(|mm| rewritable_backends(mm)),
+            endpoint_ips(&new)
+        );
+        assert_eq!(
+            m.fast_path.as_deref().map(SocketLbSync::status),
+            Some(&FastPathStatus::Active)
+        );
+    }
+
+    /// R3 P1-1: only frontends whose visible backends retire are withdrawn;
+    /// an unrelated Service keeps its fast path through the apply.
+    #[test]
+    fn r3_p1_1_prepare_withdraws_only_affected_frontends() {
+        let cfg = EbpfConfig {
+            netns_scope: NetnsScope::AllInCgroup,
+            ..EbpfConfig::default()
+        };
+        let mut dp = HybridDataplane::from_load(Ok(InMemoryBpfMaps::new().with_audit()), cfg);
+        let a = scale_state(3, 1);
+        // Scale-up (superset): nothing retires, nothing is withdrawn.
+        assert!(matches!(dp.prepare(&a), FastPathOutcome::Suspended));
+        assert!(matches!(dp.sync(&a), FastPathOutcome::Synced(_)));
+        assert_eq!(dp.prepare(&a), FastPathOutcome::Quiesced(0));
+        let b = scale_state(4, 1);
+        assert_eq!(dp.prepare(&b), FastPathOutcome::Quiesced(0));
+        assert!(matches!(dp.sync(&b), FastPathOutcome::Synced(_)));
+        // Removing the last Service withdraws exactly its frontend.
+        assert_eq!(dp.prepare(&a), FastPathOutcome::Quiesced(1));
+        assert_eq!(dp.status(), &FastPathStatus::Active);
+        let sync = dp.map_sync().expect("active");
+        assert_eq!(sync.mirror().frontend_backends().len(), 3);
+        assert!(matches!(dp.sync(&a), FastPathOutcome::Synced(_)));
+        // Every endpoint changes: every frontend is withdrawn.
+        assert_eq!(
+            dp.prepare(&scale_state(3, 50)),
+            FastPathOutcome::Quiesced(3)
+        );
+        assert!(
+            dp.map_sync()
+                .expect("active")
+                .backend()
+                .violations()
+                .is_empty()
+        );
+    }
 }

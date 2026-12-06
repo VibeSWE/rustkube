@@ -66,6 +66,8 @@ pub mod server;
 pub mod storage_protection;
 pub mod store;
 
+#[cfg(target_os = "linux")]
+pub use addons::{describe_socket_lb_wiring, proxy_controller_config};
 pub use audit::{
     AuditAccessReview, AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer,
     AuditingLoopback,

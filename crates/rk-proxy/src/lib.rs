@@ -5,6 +5,10 @@
 //! bounded debounce window, computes minimal incremental [`rk_proxy_model::ProxyDiff`]s,
 //! and atomically programs `inet rustkube_proxy` through [`rk_proxy_nft::NftBackend`]
 //! (automatically recovering via full resync if the kernel reports `ENOENT`/`EEXIST`).
+//!
+//! [`ProxyMode::Hybrid`] additionally layers the [`rk_proxy_ebpf`] cgroup
+//! socket-LB fast path on the always-complete nftables dataplane, falling
+//! back to nftables-only whenever BPF cannot be loaded or kept in sync.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -21,9 +25,11 @@
 pub mod controller;
 pub mod error;
 pub mod healthcheck;
+pub mod mode;
 pub mod resources;
 pub mod stats;
 
+pub use rk_proxy_ebpf;
 pub use rk_proxy_model;
 pub use rk_proxy_nft;
 
@@ -37,5 +43,6 @@ pub use healthcheck::{
     HealthCheckServerManager, ServiceHealthTarget, collect_health_targets,
     format_health_http_response,
 };
+pub use mode::ProxyMode;
 pub use resources::{EndpointSliceResource, ServiceResource};
 pub use stats::ProxyStatsSnapshot;

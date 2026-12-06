@@ -1858,7 +1858,10 @@ async fn r3_p2_6_graceful_shutdown_propagates_final_flush_error() {
     let stop_sig = shutdown.signal();
     // R3 P1-6: `run_retaining` hands the applier back even though the
     // final flush fails.
-    let task = tokio::spawn(async move { controller.run_retaining(&factory_bg, stop_sig).await });
+    let task =
+        tokio::spawn(
+            async move { Box::pin(controller.run_retaining(&factory_bg, stop_sig)).await },
+        );
 
     assert!(
         tokio::time::timeout(Duration::from_secs(5), handle.wait_synced())
@@ -2134,7 +2137,9 @@ async fn r4_p1_3_permanent_startup_error_eperm_aborts_immediately_while_transien
         let factory_bg = Arc::clone(&factory);
         let stop_sig = shutdown.signal();
         let task =
-            tokio::spawn(async move { controller.run_retaining(&factory_bg, stop_sig).await });
+            tokio::spawn(
+                async move { Box::pin(controller.run_retaining(&factory_bg, stop_sig)).await },
+            );
 
         let synced = tokio::time::timeout(Duration::from_secs(2), handle.wait_synced())
             .await
@@ -2683,5 +2688,401 @@ async fn r7_p1_2_adopted_marker_cancelled_before_cache_sync_still_tears_down_sur
         rk_proxy_nft::NftBackend::probe_table_owner(&*backend, &table).expect("probe"),
         TableOwnerProbe::Absent,
         "crash survivor deleted"
+    );
+}
+
+/// Shares an [`rk_proxy_ebpf::InMemoryBpfMaps`] between the controller's fast
+/// path and the test.
+#[derive(Clone)]
+struct SharedBpfMaps(Arc<Mutex<rk_proxy_ebpf::InMemoryBpfMaps>>);
+
+impl rk_proxy_ebpf::BpfMapBackend for SharedBpfMaps {
+    fn update(
+        &mut self,
+        map: rk_proxy_ebpf::MapKind,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), rk_proxy_ebpf::EbpfError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .update(map, key, value)
+    }
+    fn delete(
+        &mut self,
+        map: rk_proxy_ebpf::MapKind,
+        key: &[u8],
+    ) -> Result<bool, rk_proxy_ebpf::EbpfError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .delete(map, key)
+    }
+    fn lookup(
+        &self,
+        map: rk_proxy_ebpf::MapKind,
+        key: &[u8],
+        value: &mut [u8],
+    ) -> Result<bool, rk_proxy_ebpf::EbpfError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .lookup(map, key, value)
+    }
+    fn keys(&self, map: rk_proxy_ebpf::MapKind) -> Result<Vec<Vec<u8>>, rk_proxy_ebpf::EbpfError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys(map)
+    }
+}
+
+/// `hybrid` mode end to end: nftables is programmed as in nftables-only
+/// mode, and the socket-LB maps follow every apply; a loader `EPERM` /
+/// `ENOSYS` degrades to nftables-only with the proxy fully synced.
+#[tokio::test]
+async fn hybrid_mode_programs_socket_lb_after_nftables_and_falls_back_on_eperm() {
+    use rk_proxy::ProxyMode;
+    use rk_proxy_ebpf::{EbpfConfig, EbpfError, EbpfErrorKind, HybridDataplane, InMemoryBpfMaps};
+
+    for load_errno in [None, Some(1), Some(38)] {
+        let mock = MockClient::with_format(ContentFormat::Protobuf);
+        let svc = ServiceResource(build_service(
+            "default",
+            "hybrid",
+            "1",
+            ServiceSpec {
+                type_: "ClusterIP".to_owned(),
+                cluster_ip: "10.96.92.1".to_owned(),
+                ports: vec![ServicePort {
+                    name: "http".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 80,
+                    target_port: IntOrString::from_int(8080),
+                    ..ServicePort::default()
+                }],
+                ..ServiceSpec::default()
+            },
+        ));
+        let eps = EndpointSliceResource(build_slice(
+            "default",
+            "hybrid-eps",
+            "hybrid",
+            "2",
+            "IPv4",
+            vec![EndpointPort {
+                name: Some("http".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(8080),
+                app_protocol: None,
+            }],
+            vec![
+                ep_on_node("10.244.1.92", "node-1", true, true, false),
+                ep_on_node("10.244.2.92", "node-2", true, true, false),
+            ],
+        ));
+        mock.seed_object(
+            &svc.object_ref().expect("svc ref"),
+            encode_raw(&svc, ContentFormat::Protobuf),
+        )
+        .expect("seed svc");
+        mock.seed_object(
+            &eps.object_ref().expect("eps ref"),
+            encode_raw(&eps, ContentFormat::Protobuf),
+        )
+        .expect("seed eps");
+        let (svc_watch_tx, svc_watch_rx) = MockWatchStream::pair();
+        let (eps_watch_tx, eps_watch_rx) = MockWatchStream::pair();
+        let client = RoutingMockClient::new(mock);
+        client.enqueue_watch_for("services", svc_watch_rx);
+        client.enqueue_watch_for("endpointslices", eps_watch_rx);
+        let factory = Arc::new(SharedInformerFactory::new(client));
+        let backend = Arc::new(FakeNftBackend::new());
+
+        let maps = SharedBpfMaps(Arc::new(Mutex::new(InMemoryBpfMaps::new().with_audit())));
+        let loaded = match load_errno {
+            None => Ok(maps.clone()),
+            Some(errno) => Err(EbpfError::new(
+                EbpfErrorKind::Unsupported,
+                errno,
+                "BPF_MAP_CREATE rk_svc_v4",
+            )),
+        };
+        let ebpf_cfg = EbpfConfig {
+            netns_scope: rk_proxy_ebpf::NetnsScope::AllInCgroup,
+            ..EbpfConfig::default()
+        };
+        let cfg = ProxyControllerConfig::for_node("node-1")
+            .with_mode(ProxyMode::Hybrid)
+            .with_debounce(Duration::from_millis(15), Duration::from_millis(50));
+        let controller = ProxyController::new(cfg, Arc::clone(&backend))
+            .expect("controller")
+            .with_fast_path(HybridDataplane::from_load(loaded, ebpf_cfg));
+        assert_eq!(
+            controller
+                .fast_path_status()
+                .map(rk_proxy_ebpf::FastPathStatus::is_active),
+            Some(load_errno.is_none())
+        );
+        let handle = controller.handle();
+        let shutdown = ShutdownController::new();
+        let factory_bg = Arc::clone(&factory);
+        let stop_sig = shutdown.signal();
+        let task = tokio::spawn(async move { controller.run(&factory_bg, stop_sig).await });
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), handle.wait_synced())
+                .await
+                .expect("sync timeout"),
+            "hybrid mode must sync (errno {load_errno:?})"
+        );
+        let st = handle.stats();
+        assert_eq!(
+            st.full_syncs, 1,
+            "nftables programmed exactly as nft-only mode"
+        );
+        assert_eq!(st.tracked_services, 1);
+        assert!(backend.batch_count() >= 1, "nftables batch committed");
+        match load_errno {
+            None => {
+                assert!(st.fast_path_active);
+                assert!(st.fast_path_syncs >= 1);
+                assert_eq!(st.fast_path_frontends, 1);
+                assert_eq!(st.fast_path_fallbacks, 0);
+                let maps = maps.0.lock().unwrap_or_else(PoisonError::into_inner);
+                // 1 master + 2 slots, 2 backends, 1 wildcard netns entry.
+                assert_eq!(maps.len(rk_proxy_ebpf::MapKind::SvcV4), 3);
+                assert_eq!(maps.len(rk_proxy_ebpf::MapKind::Backend), 2);
+                assert_eq!(maps.len(rk_proxy_ebpf::MapKind::Netns), 1);
+                assert!(maps.violations().is_empty());
+            }
+            Some(_) => {
+                assert!(!st.fast_path_active);
+                assert_eq!(st.fast_path_syncs, 0);
+                assert_eq!(st.fast_path_fallbacks, 1);
+            }
+        }
+
+        handle.shutdown();
+        drop(svc_watch_tx);
+        drop(eps_watch_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("shutdown timeout")
+            .expect("join")
+            .expect("clean exit");
+    }
+}
+
+/// P1-1 regression test: when nftables commits endpoint replacement A -> B
+/// and only post-commit cleanup (UDP conntrack eviction) fails carrying
+/// `committed_report()`, `ModeApplier` MUST sync BPF against the committed
+/// state BEFORE propagating the cleanup error so BPF never keeps serving
+/// retired endpoint A while cleanup retries.
+#[tokio::test]
+async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
+    use rk_proxy::ProxyMode;
+    use rk_proxy_ebpf::{
+        BackendVal, BpfPod, EbpfConfig, HybridDataplane, InMemoryBpfMaps, MapKind, NetnsScope,
+    };
+    use rk_proxy_nft::{
+        ConntrackCleaner, NftError, NftErrorKind, UdpConntrackEviction, UdpSourceClassifier,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct AlwaysFailCleaner(Arc<AtomicUsize>);
+    impl ConntrackCleaner for AlwaysFailCleaner {
+        fn evict_udp_endpoints(
+            &mut self,
+            _removed: &[UdpConntrackEviction],
+            _classifier: &UdpSourceClassifier,
+        ) -> Result<usize, NftError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(NftError::new(
+                NftErrorKind::Io,
+                "conntrack",
+                "injected persistent post-commit cleanup failure",
+            ))
+        }
+    }
+
+    let mock = MockClient::with_format(ContentFormat::Protobuf);
+    let svc = ServiceResource(build_service(
+        "default",
+        "cleanup-race",
+        "1",
+        ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.93.1".to_owned(),
+            ports: vec![
+                ServicePort {
+                    name: "http".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 80,
+                    target_port: IntOrString::from_int(8080),
+                    ..ServicePort::default()
+                },
+                ServicePort {
+                    name: "dns".to_owned(),
+                    protocol: "UDP".to_owned(),
+                    port: 53,
+                    target_port: IntOrString::from_int(5353),
+                    ..ServicePort::default()
+                },
+            ],
+            ..ServiceSpec::default()
+        },
+    ));
+    let ports = || {
+        vec![
+            EndpointPort {
+                name: Some("http".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(8080),
+                app_protocol: None,
+            },
+            EndpointPort {
+                name: Some("dns".to_owned()),
+                protocol: Some("UDP".to_owned()),
+                port: Some(5353),
+                app_protocol: None,
+            },
+        ]
+    };
+    let eps_a = EndpointSliceResource(build_slice(
+        "default",
+        "cleanup-race-eps",
+        "cleanup-race",
+        "2",
+        "IPv4",
+        ports(),
+        vec![ep_on_node("10.244.1.10", "node-1", true, true, false)],
+    ));
+    mock.seed_object(
+        &svc.object_ref().expect("svc ref"),
+        encode_raw(&svc, ContentFormat::Protobuf),
+    )
+    .expect("seed svc");
+    mock.seed_object(
+        &eps_a.object_ref().expect("eps ref"),
+        encode_raw(&eps_a, ContentFormat::Protobuf),
+    )
+    .expect("seed eps A");
+
+    let (svc_watch_tx, svc_watch_rx) = MockWatchStream::pair();
+    let (eps_watch_tx, eps_watch_rx) = MockWatchStream::pair();
+    let client = RoutingMockClient::new(mock);
+    client.enqueue_watch_for("services", svc_watch_rx);
+    client.enqueue_watch_for("endpointslices", eps_watch_rx);
+    let factory = Arc::new(SharedInformerFactory::new(client));
+    let backend = Arc::new(FakeNftBackend::new());
+
+    let maps = SharedBpfMaps(Arc::new(Mutex::new(InMemoryBpfMaps::new().with_audit())));
+    let cleaner_calls = Arc::new(AtomicUsize::new(0));
+    let ebpf_cfg = EbpfConfig {
+        netns_scope: NetnsScope::AllInCgroup,
+        ..EbpfConfig::default()
+    };
+    let cfg = ProxyControllerConfig::for_node("node-1")
+        .with_mode(ProxyMode::Hybrid)
+        .with_debounce(Duration::from_millis(15), Duration::from_millis(40))
+        .with_retry_backoff(Duration::from_millis(25), Duration::from_millis(100));
+    let controller = ProxyController::new(cfg, Arc::clone(&backend))
+        .expect("controller")
+        .with_conntrack_cleaner(AlwaysFailCleaner(Arc::clone(&cleaner_calls)))
+        .with_fast_path(HybridDataplane::from_load(Ok(maps.clone()), ebpf_cfg));
+    let handle = controller.handle();
+
+    let shutdown = ShutdownController::new();
+    let factory_bg = Arc::clone(&factory);
+    let stop_sig = shutdown.signal();
+    let task = tokio::spawn(async move { controller.run(&factory_bg, stop_sig).await });
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), handle.wait_synced())
+            .await
+            .expect("initial sync timeout")
+    );
+    let backend_ips = || -> Vec<IpAddr> {
+        let g = maps.0.lock().unwrap_or_else(PoisonError::into_inner);
+        g.entries(MapKind::Backend)
+            .into_iter()
+            .filter_map(|(_, v)| BackendVal::decode(&v).map(|b| b.ip()))
+            .collect()
+    };
+    assert_eq!(
+        backend_ips(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 244, 1, 10))]
+    );
+
+    // Replace endpoint A (10.244.1.10) with endpoint B (10.244.1.20).
+    // nftables commits B, then `AlwaysFailCleaner` fails post-commit UDP cleanup
+    // with an error carrying `committed_report()`.
+    let eps_b = EndpointSliceResource(build_slice(
+        "default",
+        "cleanup-race-eps",
+        "cleanup-race",
+        "3",
+        "IPv4",
+        ports(),
+        vec![ep_on_node("10.244.1.20", "node-1", true, true, false)],
+    ));
+    assert!(
+        eps_watch_tx.push_event(ClientWatchEvent::Modified(encode_raw(
+            &eps_b,
+            ContentFormat::Protobuf
+        )))
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if cleaner_calls.load(Ordering::SeqCst) >= 1 && handle.stats().sync_errors >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for post-commit cleanup error"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Even while post-commit cleanup is STILL failing for retry, BPF MUST already
+    // serve ONLY endpoint B and never retired endpoint A!
+    assert_eq!(
+        backend_ips(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 244, 1, 20))],
+        "BPF must sync to committed endpoint B before propagating post-commit cleanup error"
+    );
+    assert!(
+        maps.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .violations()
+            .is_empty()
+    );
+
+    handle.shutdown();
+    drop(svc_watch_tx);
+    drop(eps_watch_tx);
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("shutdown timeout")
+            .expect("join"),
+    );
+}
+
+#[test]
+fn proxy_mode_parses_flag_values() {
+    use rk_proxy::ProxyMode;
+    assert_eq!(ProxyMode::parse("nftables"), Some(ProxyMode::Nftables));
+    assert_eq!(ProxyMode::parse("hybrid"), Some(ProxyMode::Hybrid));
+    assert_eq!(ProxyMode::parse("iptables"), None);
+    assert_eq!(ProxyMode::default(), ProxyMode::Nftables);
+    assert_eq!(ProxyMode::Hybrid.to_string(), "hybrid");
+    assert_eq!(
+        ProxyControllerConfig::for_node("n").mode,
+        ProxyMode::Nftables,
+        "nftables-only stays the default"
     );
 }

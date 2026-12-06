@@ -83,6 +83,11 @@ Options:
   --resolv-conf <PATH>         Host resolv.conf for dnsPolicy=Default (default: /etc/resolv.conf)
   --no-controllers             Disable in-process rk-controller-manager core controllers
   --no-proxy                   Disable in-process rk-proxy nftables service proxy
+  --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
+                               socket-LB fast path over nftables; falls back to nftables
+                               when BPF is unavailable)
+  --proxy-bpf-pin-root <PATH>  Absolute bpffs root for hybrid socket-LB pins (default:
+                               /sys/fs/bpf/rustkube-proxy; node dir = <PATH>/<encoded node>)
   --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1 (kubectl top)
   --no-aggregation             Do not serve apiregistration.k8s.io APIServices (no aggregated
                                extension API servers; built-in groups stay served)
@@ -320,6 +325,25 @@ fn apply_extra_flag(
         "--compaction-retention" => Some(parse_duration(flag, value).map(|d| {
             cfg.compaction.retention = d;
         })),
+        "--proxy-mode" => Some(
+            rk_proxy::ProxyMode::parse(value)
+                .map(|m| cfg.proxy_mode = m)
+                .ok_or_else(|| {
+                    err_config(format!(
+                        "invalid --proxy-mode {value:?}: expected nftables or hybrid"
+                    ))
+                }),
+        ),
+        "--proxy-bpf-pin-root" => {
+            let root = PathBuf::from(value);
+            if !root.is_absolute() {
+                return Some(Err(err_config(format!(
+                    "invalid --proxy-bpf-pin-root {value:?}: must be an absolute path"
+                ))));
+            }
+            cfg.proxy_bpf_pin_root = root;
+            Some(Ok(()))
+        }
         _ => None,
     }
 }
@@ -1079,6 +1103,54 @@ fn read_bootstrap_token_file(path: &std::path::Path) -> Result<Vec<String>, Serv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_mode_flag() {
+        let base = ["server", "--single-node", "--fake-runtime", "--ephemeral"];
+        let mode = |extra: &[&str]| match parse_args(base.iter().chain(extra).copied()) {
+            Ok(Command::RunSingleNode(cfg)) => Ok(cfg.proxy_mode),
+            Ok(_) => panic!("expected RunSingleNode"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(mode(&[]).unwrap(), rk_proxy::ProxyMode::Nftables);
+        assert_eq!(
+            mode(&["--proxy-mode", "hybrid"]).unwrap(),
+            rk_proxy::ProxyMode::Hybrid
+        );
+        assert_eq!(
+            mode(&["--proxy-mode=nftables"]).unwrap(),
+            rk_proxy::ProxyMode::Nftables
+        );
+        assert!(mode(&["--proxy-mode", "ipvs"]).is_err());
+        assert!(USAGE.contains("--proxy-mode"));
+    }
+
+    /// R4 P1-2: the hybrid socket-LB pin root is a CLI flag (absolute only),
+    /// defaulting to the shipped bpffs root.
+    #[test]
+    fn proxy_bpf_pin_root_flag() {
+        let base = ["server", "--single-node", "--fake-runtime", "--ephemeral"];
+        let root = |extra: &[&str]| match parse_args(base.iter().chain(extra).copied()) {
+            Ok(Command::RunSingleNode(cfg)) => Ok(cfg.proxy_bpf_pin_root),
+            Ok(_) => panic!("expected RunSingleNode"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(
+            root(&[]).unwrap(),
+            PathBuf::from(rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT)
+        );
+        assert_eq!(
+            root(&["--proxy-bpf-pin-root", "/sys/fs/bpf/rk-test"]).unwrap(),
+            PathBuf::from("/sys/fs/bpf/rk-test")
+        );
+        assert_eq!(
+            root(&["--proxy-bpf-pin-root=/tmp/pins"]).unwrap(),
+            PathBuf::from("/tmp/pins")
+        );
+        assert!(root(&["--proxy-bpf-pin-root", "relative/pins"]).is_err());
+        assert!(root(&["--proxy-bpf-pin-root"]).is_err());
+        assert!(USAGE.contains("--proxy-bpf-pin-root"));
+    }
 
     #[test]
     fn enable_agent_join_and_token_file() {
