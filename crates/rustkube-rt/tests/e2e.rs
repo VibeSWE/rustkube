@@ -1315,6 +1315,212 @@ fn resize_in_place() {
     println!("RK e2e resize_in_place ok");
 }
 
+/// Finding 20: ephemeral-container `pid_target` joins the target container's
+/// live PID namespace, and fails clearly when the target is exited or stops
+/// between create and start.
+fn ephemeral_target_pid_namespace() {
+    let mut s = stack("pidtarget", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "pt1", "pidtarget-host");
+
+    let target = s.run_sh(
+        &mut c,
+        &pod,
+        "target",
+        "trap 'exit 0' TERM; sleep 91827 & wait",
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+
+    let probe = "echo SELF_PID=$$; \
+        for p in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < \"$p\" 2>/dev/null; echo; done | \
+        grep -q 91827 && echo TARGET_SEEN || echo TARGET_MISSING; exit 0";
+    let dbg_id = s.run_sh(&mut c, &pod, "debugger", probe, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.pid_target = Some(target);
+    });
+    let ex = wait_exit(&mut ev, dbg_id, Duration::from_secs(15));
+    assert_eq!(exit_of(&ex).code, 0, "debugger exited {ex:?}");
+    let log = std::fs::read_to_string(s.dir.join("debugger.log")).unwrap();
+    assert!(
+        log.contains("TARGET_SEEN"),
+        "debugger did not join target PID namespace: {log}"
+    );
+    assert!(
+        !log.contains("SELF_PID=1\n") && !log.contains("SELF_PID=1 "),
+        "debugger ran as PID 1 in its own PID namespace instead of target's: {log}"
+    );
+
+    // Target exits between create_container and start_container -> start must fail clearly.
+    let race = ContainerId::new("race").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(race),
+        pod_uid: Some(pod.clone()),
+        name: "race".into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+        rootfs: root.to_string_lossy().into_owned(),
+        env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+        pid_target: Some(target),
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    c.stop_container(target, 2000).unwrap();
+    wait_exit(&mut ev, target, Duration::from_secs(10));
+    let start_err = c.start_container(race).unwrap_err().to_string();
+    assert!(
+        start_err.contains("not running") || start_err.contains("pid_target"),
+        "unexpected start_container error for exited pid_target: {start_err}"
+    );
+
+    // Creating a container targeting an already-exited container fails clearly.
+    let dead = ContainerId::new("dead").unwrap();
+    let create_err = c
+        .create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(dead),
+            pod_uid: Some(pod),
+            name: "dead".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            pid_target: Some(target),
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        create_err.contains("not running") || create_err.contains("pid_target"),
+        "unexpected create_container error for exited pid_target: {create_err}"
+    );
+    println!("RK e2e ephemeral_target_pid_namespace ok");
+}
+
+/// Findings 24 & 25: `hostUsers: false` sandbox runs containers and `exec`
+/// sessions inside the pod's 65536-ID user namespace with idmapped rootfs and
+/// volumes, reports real nsfs pin status, and cleans up userns pins on removal.
+fn userns_idmapped_rootfs_and_volume() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = common::private_tempdir("userns");
+    let vroot = scratch.join("pods");
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("userns", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+
+    let vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/work");
+    std::fs::create_dir_all(&vol).unwrap();
+    std::fs::write(vol.join("seed.txt"), b"from-host\n").unwrap();
+
+    let pod = PodUid::new("pu1").unwrap();
+    let mapping = rustkube_rt::api::UserNsMapping {
+        host_start: 65_536,
+        length: 65_536,
+    };
+    c.create_sandbox(rustkube_rt::api::SandboxSpec {
+        pod_uid: pod.clone(),
+        name: "userns-pod".into(),
+        namespace: "default".into(),
+        hostname: "userns-host".into(),
+        share_pid: false,
+        user_ns: Some(mapping),
+    })
+    .unwrap();
+
+    let listed = c.list_sandboxes().unwrap();
+    let sb = listed.iter().find(|x| x.spec.pod_uid == pod).unwrap();
+    assert_eq!(sb.spec.user_ns, Some(mapping));
+    let sb_dir = s.dir.join("run/sandboxes/pu1");
+    assert!(sb_dir.join("user").exists(), "user nsfs pin missing");
+    assert!(sb_dir.join("userns.map").exists(), "userns.map missing");
+
+    let script = "echo UIDMAP=$(tr -s ' ' < /proc/self/uid_map); \
+        echo GIDMAP=$(tr -s ' ' < /proc/self/gid_map); \
+        echo SEED=$(stat -c '%u:%g' /work/seed.txt); \
+        echo ok > /work/written.txt && chown 1000:1000 /work/written.txt && \
+        echo WRITTEN=$(stat -c '%u:%g' /work/written.txt); \
+        echo READY; trap 'exit 0' TERM; sleep 60 & wait";
+    let app = s.run_sh(&mut c, &pod, "app", script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.mounts = vec![vol_mount(&vol, "", "/work", false)];
+    });
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            std::fs::read_to_string(s.dir.join("app.log")).is_ok_and(|t| t.contains("READY"))
+        }),
+        "timed out waiting for userns probe ready"
+    );
+    let log = std::fs::read_to_string(s.dir.join("app.log")).unwrap();
+    assert!(log.contains("0 65536 65536"), "uid/gid map mismatch: {log}");
+    assert!(
+        log.contains("SEED=0:0"),
+        "seed file not idmapped to 0:0: {log}"
+    );
+    assert!(
+        log.contains("WRITTEN=1000:1000"),
+        "written file not 1000:1000 inside container: {log}"
+    );
+
+    // Host-side check: container PID runs at host UID 65536, and the file
+    // chowned to 1000:1000 inside the idmapped mount stores 1000:1000 on disk
+    // (`mapped_fsuid` translates kuid 66536 back to fs_id 1000).
+    let st = c.container_status(app).unwrap();
+    assert_eq!(st.state, ContainerState::Running);
+    let proc_status = std::fs::read_to_string(format!("/proc/{}/status", st.pid)).unwrap();
+    let uid_line = proc_status.lines().find(|l| l.starts_with("Uid:")).unwrap();
+    assert!(
+        uid_line.contains("65536"),
+        "host process not running under mapped host_start 65536: {uid_line}"
+    );
+    let written_meta = std::fs::metadata(vol.join("written.txt")).unwrap();
+    assert_eq!(
+        (written_meta.uid(), written_meta.gid()),
+        (1000, 1000),
+        "host-side on-disk ownership mismatch for idmapped volume write"
+    );
+
+    // `exec` into the userns container also joins the user namespace.
+    let mut sess = c
+        .exec(
+            app,
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "cat /proc/self/uid_map".into(),
+            ],
+            false,
+        )
+        .unwrap();
+    let mut out = String::new();
+    std::fs::File::from(sess.stdio.remove(1))
+        .read_to_string(&mut out)
+        .unwrap();
+    assert_eq!(sess.wait(Duration::from_secs(5)), Some(0));
+    assert!(
+        out.split_whitespace().collect::<Vec<_>>() == ["0", "65536", "65536"],
+        "exec session uid_map mismatch: {out:?}"
+    );
+
+    c.stop_container(app, 2000).unwrap();
+    wait_exit(&mut ev, app, Duration::from_secs(10));
+    c.remove_container(app).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    assert!(
+        !sb_dir.exists(),
+        "sandbox directory with userns pin was not removed: {}",
+        sb_dir.display()
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+    println!("RK e2e userns_idmapped_rootfs_and_volume ok");
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -1351,5 +1557,13 @@ fn main() -> ExitCode {
             orphan_pod_cgroup_and_legacy_leaf,
         ),
         ("resize_in_place", resize_in_place),
+        (
+            "ephemeral_target_pid_namespace",
+            ephemeral_target_pid_namespace,
+        ),
+        (
+            "userns_idmapped_rootfs_and_volume",
+            userns_idmapped_rootfs_and_volume,
+        ),
     ])
 }

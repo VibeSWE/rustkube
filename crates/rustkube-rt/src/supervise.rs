@@ -263,6 +263,8 @@ pub fn launch_spec(
         tty: false,
         hostname: None,
         argv: spec.argv.iter().map(OsString::from).collect(),
+        userns: None,
+        pid_target: spec.pid_target.is_some() && full,
     }
 }
 
@@ -1081,18 +1083,52 @@ impl Rt {
             .pod_uid
             .clone()
             .ok_or_else(|| api_err(ErrorCode::InvalidArgument, "no pod"))?;
-        if self
+        let sb_user_ns = match self
             .journal
             .state()
             .sandboxes
             .get(&pod)
-            .is_none_or(|s| s.stopped)
+            .filter(|s| !s.stopped)
         {
-            return Err(api_err(
-                ErrorCode::FailedPrecondition,
-                "sandbox missing or stopped",
-            ));
+            Some(s) => s.spec.user_ns,
+            None => {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    "sandbox missing or stopped",
+                ));
+            }
+        };
+        if let Some(m) = sb_user_ns {
+            if self.cfg.isolation != Isolation::Full {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    "refusing to launch container in user-namespaced sandbox without --isolation full",
+                ));
+            }
+            crate::userns::validate_container_ids(m, spec.uid, spec.gid, &spec.groups)
+                .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
         }
+        let target_pid_handoff = match spec.pid_target {
+            Some(target_id) => {
+                let target = self
+                    .live(&target_id)
+                    .filter(|l| l.phase == Phase::Running && l.pod.as_ref() == Some(&pod))
+                    .ok_or_else(|| {
+                        api_err(
+                            ErrorCode::FailedPrecondition,
+                            format!("target container {target_id} is not running"),
+                        )
+                    })?;
+                let pidfd = target.pidfd.try_clone().map_err(|e| {
+                    api_err(
+                        ErrorCode::Internal,
+                        format!("dup target container {target_id} pidfd: {e}"),
+                    )
+                })?;
+                Some((target.pid, pidfd))
+            }
+            None => None,
+        };
         // R5 P1-4: the ledger records the (stronger) mode this container is
         // about to RUN under before any launcher exists.
         self.persist_active_isolation(&id)?;
@@ -1131,7 +1167,19 @@ impl Rt {
             }
         }
         let sandbox = self.sandbox_path(&pod);
+        if let Some(m) = sb_user_ns {
+            if !sandbox
+                .as_deref()
+                .is_some_and(|d| crate::userns::verify_sandbox_userns_pin(d, m))
+            {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    "sandbox user namespace pin is missing or does not match the allocated mapping",
+                ));
+            }
+        }
         let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf.clone(), sandbox);
+        ls.userns = sb_user_ns.filter(|_| self.cfg.isolation == Isolation::Full);
         // The launcher re-opens every mount source beneath this root (pinned fd,
         // `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) at every launch, including
         // launches still pending after an rt restart.
@@ -1154,6 +1202,15 @@ impl Rt {
             }
         }
         drop(vroot);
+        if let Some((tpid, tpidfd)) = &target_pid_handoff {
+            let handoff = Msg::for_id(launch::PID_TARGET_HANDOFF, id, *tpid);
+            if let Err(e) = wire::send(&ours, &handoff, &[tpidfd.as_fd()]) {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "pid_target_handoff");
+                return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
+            }
+        }
+        drop(target_pid_handoff);
         let (msg, mut fds) = match Self::await_launched(&ours, &mut child, id) {
             Ok(x) => x,
             Err(e) => {
@@ -1522,6 +1579,7 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                user_ns: None,
             })),
             EventKind::ContainerCreated(Box::new(spec)),
             EventKind::ContainerStarted { id, pid },
@@ -1746,6 +1804,7 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                user_ns: None,
             })),
             EventKind::ContainerCreated(Box::new(full.clone())),
         ] {
@@ -1817,6 +1876,7 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                user_ns: None,
             },
         )))
         .unwrap();

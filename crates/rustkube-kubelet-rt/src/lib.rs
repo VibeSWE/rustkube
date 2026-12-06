@@ -68,11 +68,14 @@ use rk_kubelet::runtime::{
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
     ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, MountSpec, SandboxSpec,
-    SandboxState, SandboxStatus,
+    SandboxState, SandboxStatus, UserNsMapping as RtUserNsMapping,
 };
 use rustkube_rt::client::Client;
 use rustkube_rt::ids::{ContainerId, PodUid};
 use tokio::sync::mpsc;
+
+pub mod composefs;
+pub use composefs::RootfsBackend;
 
 /// File inside `<state_dir>/containers/<id>/` recording the owning pod UID.
 pub const ROOTFS_POD_MARKER: &str = "pod-uid";
@@ -458,6 +461,7 @@ pub struct RtPodRuntime {
 #[derive(Debug)]
 struct Inner {
     cfg: RtRuntimeConfig,
+    rootfs_backend: RootfsBackend,
     pool: Mutex<Vec<Client>>,
     stop: AtomicBool,
     events_taken: AtomicBool,
@@ -524,11 +528,13 @@ pub fn grace_ms(grace: Duration) -> u32 {
     u32::try_from(grace.as_millis()).unwrap_or(u32::MAX)
 }
 
-/// Maps a kubelet sandbox request onto the Phase-1 `SandboxSpec`.
+/// Maps a kubelet sandbox request onto `rustkube-rt`'s `SandboxSpec`,
+/// forwarding KEP-127 `user_ns` mappings after range validation.
 ///
 /// # Errors
 /// [`ErrorKind::Unsupported`] for `hostNetwork`, [`ErrorKind::Invalid`] for
-/// a UID `rustkube-rt` cannot use as a path component.
+/// a UID `rustkube-rt` cannot use as a path component or an invalid user
+/// namespace range.
 pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
     if cfg.host_network {
         return Err(err(
@@ -537,22 +543,25 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
             "rustkube-rt sandboxes always own a network namespace",
         ));
     }
-    if cfg.user_ns.is_some() {
-        // Fail closed: this runtime cannot map the pod onto its own ID
-        // range, and starting it on host IDs would silently drop the
-        // isolation `hostUsers: false` asked for.
-        return Err(err(
-            ErrorKind::Unsupported,
-            "hostUsers: false",
-            "rustkube-rt does not support user namespaces",
-        ));
-    }
+    let user_ns = match cfg.user_ns {
+        Some(u) => {
+            let mapped = RtUserNsMapping {
+                host_start: u.host_start,
+                length: u.length,
+            };
+            rustkube_rt::userns::validate_mapping(mapped)
+                .map_err(|why| err(ErrorKind::Invalid, "hostUsers: false", why))?;
+            Some(mapped)
+        }
+        None => None,
+    };
     Ok(SandboxSpec {
         pod_uid: pod_uid(&cfg.pod_uid)?,
         name: cfg.name.clone(),
         namespace: cfg.namespace.clone(),
         hostname: cfg.hostname.clone(),
         share_pid: cfg.share_pid,
+        user_ns,
     })
 }
 
@@ -618,16 +627,21 @@ pub fn mount_spec(m: &rk_kubelet::runtime::Mount) -> Result<MountSpec> {
 /// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping mounts,
 /// [`ErrorKind::Invalid`] for unusable ids or non-UTF-8 mount paths.
 pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
-    if cfg.pid_target.is_some() {
-        // Never start a debug container in the wrong process namespace
-        // while claiming it targets one (`supports_pid_target` is false, so
-        // the kubelet does not ask for this).
-        return Err(err(
-            ErrorKind::Unsupported,
-            "targetContainerName",
-            "rustkube-rt cannot join another container's process namespace",
-        ));
-    }
+    let id = cid(&cfg.id)?;
+    let pid_target = match cfg.pid_target.as_deref() {
+        Some(target) => {
+            let tid = cid(target)?;
+            if tid == id {
+                return Err(err(
+                    ErrorKind::Invalid,
+                    "targetContainerName",
+                    "pid_target cannot reference the container itself",
+                ));
+            }
+            Some(tid)
+        }
+        None => None,
+    };
     let mut mounts = Vec::with_capacity(cfg.mounts.len());
     for m in &cfg.mounts {
         mounts.push(mount_spec(m)?);
@@ -639,7 +653,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         s.capabilities
     };
     Ok(ContainerSpec {
-        id: Some(cid(&cfg.id)?),
+        id: Some(id),
         pod_uid: Some(pod_uid(&cfg.pod_uid)?),
         name: cfg.name.clone(),
         argv: cfg.argv.clone(),
@@ -658,6 +672,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         cpu_period_us: cfg.resources.cpu_period_us,
         log_path: cfg.log_path.clone(),
         mounts,
+        pid_target,
     })
 }
 
@@ -700,6 +715,10 @@ pub fn sandbox_info(s: &SandboxStatus) -> SandboxInfo {
         namespace: s.spec.namespace.clone(),
         ready: s.state == SandboxState::Ready,
         created_ns: s.created_ns,
+        user_ns: s.spec.user_ns.map(|u| rk_kubelet::runtime::UserNsMapping {
+            host_start: u.host_start,
+            length: u.length,
+        }),
     }
 }
 
@@ -1082,7 +1101,21 @@ impl Inner {
         first.map_or(Ok(()), Err)
     }
 
-    /// Mounts (idempotently) the overlay rootfs.
+    /// Returns `<run_dir>/sandboxes/<pod>/user` when the pod's sandbox has a
+    /// pinned user namespace (`hostUsers: false`).
+    fn sandbox_userns_pin(&self, pod: Option<&PodUid>) -> Option<PathBuf> {
+        let pod = pod?;
+        let pin = self
+            .cfg
+            .run_dir
+            .join("sandboxes")
+            .join(pod.as_str())
+            .join(rustkube_rt::userns::USERNS_PIN_NAME);
+        pin.exists().then_some(pin)
+    }
+
+    /// Mounts (idempotently) the container rootfs via ComposeFS/EROFS or
+    /// standard overlayfs according to [`Self::rootfs_backend`].
     fn prepare_rootfs(
         &self,
         id: &ContainerId,
@@ -1094,26 +1127,50 @@ impl Inner {
             self.track_rootfs(id, pod)?;
         }
         let dir = self.container_dir(id);
-        let (upper, work, merged) = (dir.join("upper"), dir.join("work"), dir.join("merged"));
-        for d in [&upper, &work, &merged] {
-            std::fs::create_dir_all(d).map_err(|e| rt_err("create rootfs dir", &e))?;
-        }
+        let merged = dir.join("merged");
+        std::fs::create_dir_all(&merged).map_err(|e| rt_err("create rootfs dir", &e))?;
+        let userns_pin = self.sandbox_userns_pin(pod);
         if is_mount_point(&merged) {
             // P0-2: a reused overlay (e.g. mounted by an older kubelet with
             // empty flags) is tightened in place before every create.
             ensure_rootfs_nodev(&merged)?;
         } else {
-            let mounted = rustkube_oci::mount_overlayfs_with_options(
-                layers,
-                &upper,
-                &work,
-                &merged,
-                rustkube_oci::OverlayMountOptions::with_flags(ROOTFS_OVERLAY_FLAGS),
-            )
-            .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
-            // Ownership passes to the container lifetime (released on remove).
-            let _merged = mounted.disarm();
-            ensure_rootfs_nodev(&merged)?;
+            let mut use_overlay = self.rootfs_backend == RootfsBackend::Overlay;
+            if !use_overlay {
+                match composefs::mount_rootfs(
+                    &self.cfg.state_dir,
+                    &dir,
+                    layers,
+                    userns_pin.as_deref(),
+                ) {
+                    Ok(composefs::ComposeFsOutcome::Mounted { .. }) => {
+                        ensure_rootfs_nodev(&merged)?;
+                    }
+                    Ok(composefs::ComposeFsOutcome::Unavailable(reason)) => {
+                        if self.rootfs_backend == RootfsBackend::ComposeFs {
+                            return Err(err(
+                                ErrorKind::Unsupported,
+                                "mount composefs rootfs",
+                                &reason,
+                            ));
+                        }
+                        use_overlay = true;
+                    }
+                    Err(e) => {
+                        return Err(rt_err("mount composefs rootfs", &e));
+                    }
+                }
+            }
+            if use_overlay {
+                composefs::mount_overlay_rootfs(
+                    &dir,
+                    layers,
+                    userns_pin.as_deref(),
+                    ROOTFS_OVERLAY_FLAGS,
+                )
+                .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
+                ensure_rootfs_nodev(&merged)?;
+            }
         }
         merged.into_os_string().into_string().map_err(|p| {
             err(
@@ -1124,24 +1181,14 @@ impl Inner {
         })
     }
 
-    /// Unmounts and deletes a container's overlay directories (idempotent).
-    /// The pod marker is removed last, so a partially failed release is
-    /// still discovered by [`Self::pod_rootfs_dirs`] and retried.
+    /// Unmounts and deletes a container's rootfs directories (idempotent):
+    /// unmounts `merged` before any ComposeFS `erofs` mount, then removes
+    /// subdirectories and the `pod-uid` marker last so a partially failed
+    /// release is still discovered by [`Self::pod_rootfs_dirs`] and retried.
     fn release_rootfs(&self, id: &ContainerId) -> Result<()> {
         let dir = self.container_dir(id);
-        let merged = dir.join("merged");
-        if is_mount_point(&merged) {
-            rustkube_oci::unmount_overlayfs(&merged)
-                .map_err(|e| err(ErrorKind::Runtime, "unmount overlay rootfs", &e.to_string()))?;
-        }
-        let gone = |r: io::Result<()>| match r {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(rt_err("remove rootfs dir", &e)),
-            _ => Ok(()),
-        };
-        for sub in ["merged", "work", "upper"] {
-            gone(std::fs::remove_dir_all(dir.join(sub)))?;
-        }
-        gone(std::fs::remove_dir_all(&dir))
+        composefs::release_rootfs_with(&dir, &mut composefs::RealMountTable)
+            .map_err(|e| rt_err("release rootfs", &e))
     }
 
     fn create_container(&self, mut spec: ContainerSpec, layers: &[PathBuf]) -> Result<()> {
@@ -1478,17 +1525,58 @@ impl Inner {
 }
 
 impl RtPodRuntime {
-    /// Creates the adapter (connections are opened lazily).
+    /// Creates the adapter (connections are opened lazily), reading
+    /// [`composefs::ROOTFS_BACKEND_ENV`] for the container rootfs backend.
     #[must_use]
     pub fn new(cfg: RtRuntimeConfig) -> Self {
+        Self::new_with_rootfs_backend(cfg, RootfsBackend::from_env())
+    }
+
+    /// Creates the adapter with an explicit [`RootfsBackend`] policy.
+    #[must_use]
+    pub fn new_with_rootfs_backend(cfg: RtRuntimeConfig, rootfs_backend: RootfsBackend) -> Self {
         Self {
             inner: Arc::new(Inner {
                 cfg,
+                rootfs_backend,
                 pool: Mutex::new(Vec::new()),
                 stop: AtomicBool::new(false),
                 events_taken: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Active rootfs backend selection policy.
+    #[must_use]
+    pub fn rootfs_backend(&self) -> RootfsBackend {
+        self.inner.rootfs_backend
+    }
+
+    /// Prepares a container rootfs on disk using the adapter's configured
+    /// [`RootfsBackend`] (for real-host integration tests).
+    ///
+    /// # Errors
+    /// Returns an error if `layers` is empty, `id` is invalid, or mounting
+    /// fails.
+    pub fn prepare_container_rootfs(
+        &self,
+        id: &str,
+        pod_uid_str: Option<&str>,
+        layers: &[PathBuf],
+    ) -> Result<String> {
+        let id = cid(id)?;
+        let pod = pod_uid_str.map(pod_uid).transpose()?;
+        self.inner.prepare_rootfs(&id, pod.as_ref(), layers)
+    }
+
+    /// Releases a container rootfs prepared by [`Self::prepare_container_rootfs`]
+    /// (idempotent; for real-host integration tests).
+    ///
+    /// # Errors
+    /// Returns an error if `id` is invalid or unmounting/removing fails.
+    pub fn release_container_rootfs(&self, id: &str) -> Result<()> {
+        let id = cid(id)?;
+        self.inner.release_rootfs(&id)
     }
 
     /// Configuration.
@@ -1641,6 +1729,14 @@ impl PodRuntime for RtPodRuntime {
         self.inner.cfg.resource_update
     }
 
+    fn supports_user_namespaces(&self) -> bool {
+        true
+    }
+
+    fn supports_pid_target(&self) -> bool {
+        true
+    }
+
     /// In-place resize: `memory.max` / `cpu.max` of the container's own
     /// cgroup leaf, rewritten by `rustkube-rt` (the adapter never touches a
     /// cgroup path itself). `pids.max` is not part of a resize.
@@ -1785,37 +1881,65 @@ mod tests {
         }
     }
 
-    /// Features `rustkube-rt` does not implement are refused, never
-    /// silently downgraded (the kubelet does not request them:
-    /// `supports_user_namespaces` / `supports_pid_target` are `false`).
+    /// User namespaces (`hostUsers: false`) and ephemeral container PID
+    /// targets (`targetContainerName`) are validated and forwarded onto
+    /// `rustkube-rt`, while invalid ranges / self-targets fail closed.
     #[test]
-    fn user_namespaces_and_pid_targets_fail_closed() {
+    fn user_namespaces_and_pid_targets_forward_and_validate() {
         let mut sb = SandboxConfig {
             pod_uid: "0a1b2c3d-0000-4000-8000-000000000001".to_owned(),
             name: "p".to_owned(),
             namespace: "default".to_owned(),
             ..SandboxConfig::default()
         };
-        sandbox_spec(&sb).expect("plain sandbox");
-        sb.user_ns = Some(rk_kubelet::runtime::UserNsMapping {
+        assert_eq!(sandbox_spec(&sb).expect("plain sandbox").user_ns, None);
+
+        let mapping = rk_kubelet::runtime::UserNsMapping {
             host_start: 65_536,
             length: 65_536,
+        };
+        sb.user_ns = Some(mapping);
+        let mapped = sandbox_spec(&sb).expect("valid userns");
+        assert_eq!(
+            mapped.user_ns,
+            Some(RtUserNsMapping {
+                host_start: 65_536,
+                length: 65_536,
+            })
+        );
+
+        let info = sandbox_info(&SandboxStatus {
+            spec: mapped,
+            state: SandboxState::Ready,
+            created_ns: 99,
         });
-        let e = sandbox_spec(&sb).expect_err("userns");
-        assert_eq!(e.kind(), ErrorKind::Unsupported);
-        assert!(
-            e.detail().contains("does not support user namespaces"),
-            "{}",
-            e.detail()
+        assert_eq!(info.user_ns, Some(mapping));
+
+        sb.user_ns = Some(rk_kubelet::runtime::UserNsMapping {
+            host_start: 0,
+            length: 65_536,
+        });
+        assert_eq!(
+            sandbox_spec(&sb).expect_err("host_start=0").kind(),
+            ErrorKind::Invalid
         );
 
         let mut cfg = container_cfg();
-        cfg.pid_target = Some("other".to_owned());
-        let e = container_spec(&cfg).expect_err("pid target");
-        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        cfg.pid_target = Some("k1-0".to_owned());
+        let spec = container_spec(&cfg).expect("valid pid target");
+        assert_eq!(
+            spec.pid_target.map(|i| i.as_str().to_owned()),
+            Some("k1-0".to_owned())
+        );
+
+        cfg.pid_target = Some(cfg.id.clone());
+        assert_eq!(
+            container_spec(&cfg).expect_err("self pid target").kind(),
+            ErrorKind::Invalid
+        );
 
         let rt = RtPodRuntime::new(RtRuntimeConfig::default());
-        assert!(!rt.supports_user_namespaces() && !rt.supports_pid_target());
+        assert!(rt.supports_user_namespaces() && rt.supports_pid_target());
         assert!(
             !rt.supports_resource_update(),
             "off unless the host said so"

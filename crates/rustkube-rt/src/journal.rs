@@ -604,7 +604,10 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
     // P1-5: the most compact layout a released rt wrote for this record
     // (see `dec_container_snapshot_tail`), so compacting a recovered record
     // never grows it past what it was on disk.
-    if api::is_legacy_mount_table(&c.spec.mounts) {
+    if c.spec.pid_target.is_some() {
+        w.bool(c.log_incomplete);
+        api::enc_container_ext_v2(w, &c.spec.mounts, c.spec.pid_target);
+    } else if api::is_legacy_mount_table(&c.spec.mounts) {
         // `127db85`: the untagged legacy table *before* `log_incomplete`.
         api::enc_mounts_legacy(w, &c.spec.mounts);
         w.bool(c.log_incomplete);
@@ -752,29 +755,33 @@ fn check_snapshot_complete(snap: Option<(u64, u64)>) -> io::Result<()> {
 /// No layout matches exactly.
 pub fn dec_container_snapshot_tail(
     tail: &[u8],
-) -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
-    let current = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
-        let Some((&flag, table)) = tail.split_first() else {
-            return Ok((false, Vec::new()));
+) -> Result<(bool, Vec<api::MountSpec>, Option<ContainerId>), DecodeError> {
+    let current =
+        |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>, Option<ContainerId>), DecodeError> {
+            let Some((&flag, table)) = tail.split_first() else {
+                return Ok((false, Vec::new(), None));
+            };
+            let flag = Reader::new(&[flag]).bool()?;
+            let mut r = Reader::new(table);
+            let (mounts, pid_target) = if table.is_empty() {
+                (Vec::new(), None)
+            } else if table.first() == Some(&api::CONTAINER_EXT_WIRE_V2) {
+                api::dec_container_ext_v2(&mut r)?
+            } else {
+                (api::dec_mounts(&mut r)?, None)
+            };
+            r.finish()?;
+            Ok((flag, mounts, pid_target))
         };
-        let flag = Reader::new(&[flag]).bool()?;
-        let mut r = Reader::new(table);
-        let mounts = if table.is_empty() {
-            Vec::new()
-        } else {
-            api::dec_mounts(&mut r)?
+    let legacy =
+        |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>, Option<ContainerId>), DecodeError> {
+            let (&flag, table) = tail.split_last().ok_or(DecodeError("truncated"))?;
+            let flag = Reader::new(&[flag]).bool()?;
+            let mut r = Reader::new(table);
+            let mounts = api::dec_mounts_legacy(&mut r)?;
+            r.finish()?;
+            Ok((flag, mounts, None))
         };
-        r.finish()?;
-        Ok((flag, mounts))
-    };
-    let legacy = |tail: &[u8]| -> Result<(bool, Vec<api::MountSpec>), DecodeError> {
-        let (&flag, table) = tail.split_last().ok_or(DecodeError("truncated"))?;
-        let flag = Reader::new(&[flag]).bool()?;
-        let mut r = Reader::new(table);
-        let mounts = api::dec_mounts_legacy(&mut r)?;
-        r.finish()?;
-        Ok((flag, mounts))
-    };
     match current(tail) {
         Ok(v) => Ok(v),
         Err(e) => legacy(tail).map_err(|_| e),
@@ -820,8 +827,9 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             if spec.id.is_none() || spec.pod_uid.is_none() {
                 return Err(DecodeError("container record ids"));
             }
-            let (log_incomplete, mounts) = dec_container_snapshot_tail(r.take_rest())?;
+            let (log_incomplete, mounts, pid_target) = dec_container_snapshot_tail(r.take_rest())?;
             spec.mounts = mounts;
+            spec.pid_target = pid_target;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -1406,6 +1414,7 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                user_ns: None,
             },
             stopped: false,
             created_ns: 5,
@@ -1738,6 +1747,7 @@ mod tests {
             namespace: "ns".into(),
             hostname: "h".into(),
             share_pid: false,
+            user_ns: None,
         };
         j.append(EventKind::SandboxCreated(Box::new(sb)), 0)
             .unwrap();

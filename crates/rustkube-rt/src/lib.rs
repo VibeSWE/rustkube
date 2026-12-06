@@ -114,6 +114,7 @@ pub mod server;
 pub mod supervise;
 pub mod sys;
 pub mod transport;
+pub mod userns;
 pub mod util;
 
 pub use rustkube_anchor::emit;

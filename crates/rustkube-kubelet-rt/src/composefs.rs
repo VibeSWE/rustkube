@@ -1,0 +1,2038 @@
+//! ComposeFS/EROFS read-only image mounts with a content-addressed object store
+//! and a writable overlayfs upper/work layer on top.
+//!
+//! Layout under `<state_dir>`:
+//! * `<state_dir>/objects/<aa>/<sha256>`: immutable `0444` content-addressed
+//!   regular-file blobs deduplicated across images and containers.
+//! * `<state_dir>/images/<erofs_sha256>.erofs`: immutable `0444` EROFS v1
+//!   metadata image encoding the flattened directory hierarchy, permissions,
+//!   ownership, symlinks, device nodes, preserved xattrs, and
+//!   `trusted.overlay.metacopy` + `trusted.overlay.redirect` pointing into
+//!   `<state_dir>/objects`.
+//! * `<state_dir>/containers/<id>/erofs`: file-backed read-only EROFS mount
+//!   (`fsopen("erofs")` + `fsconfig("source", img)` + `ro`, Linux 6.12+
+//!   `CONFIG_EROFS_FS_BACKED_BY_FILE`, zero `/dev/loopN` devices and zero
+//!   external binaries).
+//! * `<state_dir>/containers/<id>/{upper,work,merged}`: writable `nodev`
+//!   overlayfs mounted via the new mount API (`fsopen("overlay")` with
+//!   `lowerdir+=erofs`, `datadir+=objects`, `upperdir`, `workdir`,
+//!   `metacopy=on`, `redirect_dir=on`).
+//! * `<state_dir>/containers/<id>/rootfs-backend`: records the active backend
+//!   (`composefs-erofs` or `overlay`) for diagnostics and clean teardown.
+//!
+//! Selection policy ([`RootfsBackend`], overridable via `RK_ROOTFS_BACKEND`):
+//! * [`RootfsBackend::Auto`] (default): attempts ComposeFS/EROFS first; if the
+//!   kernel or backing filesystem reports feature unavailability (`ENODEV`,
+//!   `ENOSYS`, `EOPNOTSUPP`, `ENOTBLK`, `EINVAL`), rolls back any partial
+//!   mount and falls back to standard multi-layer overlayfs.
+//! * [`RootfsBackend::ComposeFs`]: requires ComposeFS/EROFS and fails closed
+//!   if the kernel or backing filesystem cannot mount it.
+//! * [`RootfsBackend::Overlay`]: uses standard multi-layer overlayfs directly.
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
+use rustix::mount::{
+    FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, OpenTreeFlags, UnmountFlags,
+};
+
+/// Environment variable selecting the container rootfs backend.
+pub const ROOTFS_BACKEND_ENV: &str = "RK_ROOTFS_BACKEND";
+/// File inside `<state_dir>/containers/<id>/` recording which backend mounted
+/// the container rootfs (`composefs-erofs` or `overlay`).
+pub const ROOTFS_BACKEND_MARKER: &str = "rootfs-backend";
+/// Backend label written when ComposeFS/EROFS is active.
+pub const BACKEND_LABEL_COMPOSEFS: &str = "composefs-erofs";
+/// Backend label written when standard overlayfs is active.
+pub const BACKEND_LABEL_OVERLAY: &str = "overlay";
+
+/// Linux `EROFS_SUPER_MAGIC_V1` (`<linux/magic.h>`).
+pub const EROFS_SUPER_MAGIC_V1: u32 = 0xE0F5_E1E2;
+/// Linux `OVERLAYFS_SUPER_MAGIC` (`<linux/magic.h>`).
+pub const OVERLAYFS_SUPER_MAGIC: u32 = 0x794C_7630;
+
+const EROFS_BLKSZBITS: u8 = 12;
+const EROFS_BLOCK_SIZE: usize = 1 << EROFS_BLKSZBITS; // 4096
+const EROFS_SUPER_OFFSET: usize = 1024;
+const EROFS_SUPER_SIZE: usize = 128;
+const EROFS_INODE_EXT_SIZE: usize = 64;
+const EROFS_INODE_SLOT_SIZE: usize = 32;
+const EROFS_XATTR_IBODY_HEADER_SIZE: usize = 12;
+const EROFS_DIRENT_SIZE: usize = 12;
+
+const EROFS_FEATURE_INCOMPAT_ZERO_PADDING: u32 = 0x0000_0001;
+const EROFS_FEATURE_INCOMPAT_CHUNKED_FILE: u32 = 0x0000_0004;
+
+const EROFS_INODE_LAYOUT_EXTENDED: u16 = 1;
+const EROFS_INODE_FLAT_PLAIN: u16 = 0;
+const EROFS_INODE_CHUNK_BASED: u16 = 4;
+const EROFS_NULL_ADDR: u32 = 0xFFFF_FFFF;
+
+const EROFS_FT_REG_FILE: u8 = 1;
+const EROFS_FT_DIR: u8 = 2;
+const EROFS_FT_CHRDEV: u8 = 3;
+const EROFS_FT_BLKDEV: u8 = 4;
+const EROFS_FT_FIFO: u8 = 5;
+const EROFS_FT_SOCK: u8 = 6;
+const EROFS_FT_SYMLINK: u8 = 7;
+
+const EROFS_XATTR_INDEX_USER: u8 = 1;
+const EROFS_XATTR_INDEX_POSIX_ACL_ACCESS: u8 = 2;
+const EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT: u8 = 3;
+const EROFS_XATTR_INDEX_TRUSTED: u8 = 4;
+const EROFS_XATTR_INDEX_LUSTRE: u8 = 5;
+const EROFS_XATTR_INDEX_SECURITY: u8 = 6;
+
+const S_IFMT: u32 = 0o170_000;
+const S_IFIFO: u32 = 0o010_000;
+const S_IFCHR: u32 = 0o020_000;
+const S_IFDIR: u32 = 0o040_000;
+const S_IFBLK: u32 = 0o060_000;
+const S_IFREG: u32 = 0o100_000;
+const S_IFLNK: u32 = 0o120_000;
+const S_IFSOCK: u32 = 0o140_000;
+
+const _: () = assert!(EROFS_BLOCK_SIZE == 4096);
+const _: () = assert!(EROFS_INODE_EXT_SIZE == 64);
+const _: () = assert!(EROFS_SUPER_SIZE == 128);
+const _: () = assert!(EROFS_DIRENT_SIZE == 12);
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Container rootfs mount backend selection.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RootfsBackend {
+    /// Prefer ComposeFS/EROFS; fall back to standard overlayfs only when the
+    /// kernel or backing filesystem reports feature unavailability.
+    #[default]
+    Auto,
+    /// Require ComposeFS/EROFS (fail closed if unavailable).
+    ComposeFs,
+    /// Use standard multi-layer overlayfs directly.
+    Overlay,
+}
+
+impl RootfsBackend {
+    /// Parses a backend selector string (`auto`, `composefs`, `overlay`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "composefs" | "composefs-erofs" | "erofs" => Some(Self::ComposeFs),
+            "overlay" | "overlayfs" => Some(Self::Overlay),
+            _ => None,
+        }
+    }
+
+    /// Reads [`ROOTFS_BACKEND_ENV`], defaulting to [`Self::Auto`] when unset
+    /// or empty.
+    #[must_use]
+    pub fn from_env() -> Self {
+        std::env::var(ROOTFS_BACKEND_ENV)
+            .ok()
+            .and_then(|v| Self::parse(&v))
+            .unwrap_or(Self::Auto)
+    }
+}
+
+/// Outcome of attempting to mount ComposeFS/EROFS for a container.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ComposeFsOutcome {
+    /// Mounted `<container_dir>/erofs` (read-only EROFS) and
+    /// `<container_dir>/merged` (writable overlayfs with `datadir+` objects).
+    Mounted {
+        /// Path to the mounted EROFS metadata image in `<state_dir>/images`.
+        image_path: PathBuf,
+    },
+    /// Kernel or backing filesystem does not support ComposeFS/EROFS; safe to
+    /// fall back to overlayfs in [`RootfsBackend::Auto`] mode.
+    Unavailable(String),
+}
+
+// ============================================================================
+// Pure-Rust FIPS 180-4 SHA-256 (zero external crypto dependencies)
+// ============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+const SHA256_IV: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const fn new() -> Self {
+        Self {
+            state: SHA256_IV,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (dst, chunk) in w.iter_mut().take(16).zip(block.chunks_exact(4)) {
+            if let Ok(arr) = <[u8; 4]>::try_from(chunk) {
+                *dst = u32::from_be_bytes(arr);
+            }
+        }
+        for i in 16..64 {
+            let Some(&w15) = w.get(i - 15) else { break };
+            let Some(&w2) = w.get(i - 2) else { break };
+            let Some(&w16) = w.get(i - 16) else { break };
+            let Some(&w7) = w.get(i - 7) else { break };
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            if let Some(dst) = w.get_mut(i) {
+                *dst = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
+            }
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (&k, &wi) in SHA256_K.iter().zip(&w) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            if let (Some(dst), Some(src)) = (
+                self.buf.get_mut(self.buf_len..self.buf_len + take),
+                data.get(..take),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            self.buf_len += take;
+            data = data.get(take..).unwrap_or_default();
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                Self::compress(&mut self.state, &blk);
+                self.buf_len = 0;
+            }
+        }
+        let chunks = data.chunks_exact(64);
+        let rem = chunks.remainder();
+        for chunk in chunks {
+            if let Ok(arr) = <&[u8; 64]>::try_from(chunk) {
+                Self::compress(&mut self.state, arr);
+            }
+        }
+        if !rem.is_empty() {
+            if let Some(dst) = self.buf.get_mut(..rem.len()) {
+                dst.copy_from_slice(rem);
+            }
+            self.buf_len = rem.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bits = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        if self.buf_len > 56 {
+            if let Some(z) = self.buf.get_mut(self.buf_len..) {
+                z.fill(0);
+            }
+            let blk = self.buf;
+            Self::compress(&mut self.state, &blk);
+            self.buf_len = 0;
+        }
+        if let Some(z) = self.buf.get_mut(self.buf_len..56) {
+            z.fill(0);
+        }
+        if let Some(dst) = self.buf.get_mut(56..64) {
+            dst.copy_from_slice(&bits.to_be_bytes());
+        }
+        let blk = self.buf;
+        Self::compress(&mut self.state, &blk);
+        let mut out = [0u8; 32];
+        for (dst, &word) in out.chunks_exact_mut(4).zip(&self.state) {
+            dst.copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+fn hex_encode(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in digest {
+        let hi = usize::from(b >> 4);
+        let lo = usize::from(b & 0x0f);
+        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(c1));
+            out.push(char::from(c2));
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Content-addressed object store (<state_dir>/objects/<aa>/<sha256>)
+// ============================================================================
+
+/// Streams `src` into `<objects_dir>/<aa>/<sha256>` (mode `0444`), returning
+/// `(sha256_hex, size)`. Concurrent writers race safely via unique temp files
+/// and atomic rename/dedup.
+fn store_object(objects_dir: &Path, src: &Path) -> io::Result<(String, u64)> {
+    let mut f = std::fs::File::open(src)?;
+    let tmp_dir = objects_dir.join(".tmp");
+    std::fs::create_dir_all(&tmp_dir)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = tmp_dir.join(format!("obj-{}-{seq}", std::process::id()));
+
+    let write_res = (|| -> io::Result<(String, u64)> {
+        let mut out = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 16 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let slice = buf.get(..n).unwrap_or_default();
+            hasher.update(slice);
+            out.write_all(slice)?;
+            total = total.saturating_add(n as u64);
+        }
+        out.set_permissions(std::fs::Permissions::from_mode(0o444))?;
+        drop(out);
+        let hex = hex_encode(&hasher.finalize());
+        let prefix = hex.get(..2).unwrap_or("00");
+        let bucket = objects_dir.join(prefix);
+        std::fs::create_dir_all(&bucket)?;
+        let final_path = bucket.join(&hex);
+        if final_path.exists() {
+            std::fs::remove_file(&tmp_path).ok();
+        } else if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+            if !final_path.exists() {
+                return Err(e);
+            }
+            std::fs::remove_file(&tmp_path).ok();
+        }
+        Ok((hex, total))
+    })();
+
+    if write_res.is_err() {
+        std::fs::remove_file(&tmp_path).ok();
+    }
+    write_res
+}
+
+/// Atomically writes an EROFS image to `<images_dir>/<sha256>.erofs` (mode
+/// `0444`), deduplicated by content hash.
+fn store_erofs_image(images_dir: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(images_dir)?;
+    let hex = hex_encode(&sha256_bytes(bytes));
+    let final_path = images_dir.join(format!("{hex}.erofs"));
+    if final_path.exists() {
+        return Ok(final_path);
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = images_dir.join(format!(".tmp-{}-{seq}.erofs", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut out = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        out.write_all(bytes)?;
+        out.set_permissions(std::fs::Permissions::from_mode(0o444))?;
+        drop(out);
+        if final_path.exists() {
+            std::fs::remove_file(&tmp_path).ok();
+        } else if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+            if !final_path.exists() {
+                return Err(e);
+            }
+            std::fs::remove_file(&tmp_path).ok();
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        std::fs::remove_file(&tmp_path).ok();
+        return Err(e);
+    }
+    Ok(final_path)
+}
+
+// ============================================================================
+// Flattened VFS tree + xattr extraction + EROFS v1 metadata writer
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct XattrEntry {
+    prefix_idx: u8,
+    suffix: Vec<u8>,
+    value: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+enum NodePayload {
+    Dir(BTreeMap<Vec<u8>, usize>),
+    EmptyReg,
+    ExternalReg { size: u64 },
+    Symlink(Vec<u8>),
+    Device(u32),
+    Special,
+}
+
+#[derive(Clone, Debug)]
+struct FsNode {
+    mode: u16,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
+    mtime_nsec: u32,
+    nlink: u32,
+    xattrs: Vec<XattrEntry>,
+    payload: NodePayload,
+}
+
+impl FsNode {
+    fn erofs_file_type(&self) -> u8 {
+        match u32::from(self.mode) & S_IFMT {
+            S_IFDIR => EROFS_FT_DIR,
+            S_IFCHR => EROFS_FT_CHRDEV,
+            S_IFBLK => EROFS_FT_BLKDEV,
+            S_IFIFO => EROFS_FT_FIFO,
+            S_IFSOCK => EROFS_FT_SOCK,
+            S_IFLNK => EROFS_FT_SYMLINK,
+            _ => EROFS_FT_REG_FILE,
+        }
+    }
+}
+
+fn split_xattr_name(name: &[u8]) -> Option<(u8, &[u8])> {
+    if let Some(s) = name.strip_prefix(b"user.") {
+        Some((EROFS_XATTR_INDEX_USER, s))
+    } else if let Some(s) = name.strip_prefix(b"system.posix_acl_access") {
+        if s.is_empty() {
+            Some((EROFS_XATTR_INDEX_POSIX_ACL_ACCESS, s))
+        } else {
+            None
+        }
+    } else if let Some(s) = name.strip_prefix(b"system.posix_acl_default") {
+        if s.is_empty() {
+            Some((EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT, s))
+        } else {
+            None
+        }
+    } else if let Some(s) = name.strip_prefix(b"trusted.") {
+        Some((EROFS_XATTR_INDEX_TRUSTED, s))
+    } else if let Some(s) = name.strip_prefix(b"lustre.") {
+        Some((EROFS_XATTR_INDEX_LUSTRE, s))
+    } else if let Some(s) = name.strip_prefix(b"security.") {
+        Some((EROFS_XATTR_INDEX_SECURITY, s))
+    } else {
+        None
+    }
+}
+
+/// Reads extended attributes on `path` without following symlinks, filtering
+/// out `trusted.overlay.*` (returned separately as `is_opaque` for dirs).
+fn read_xattrs(path: &Path) -> io::Result<(Vec<XattrEntry>, bool)> {
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return Ok((Vec::new(), false));
+    };
+    let mut list_buf = vec![0u8; 1024];
+    let list_len = loop {
+        match rustix::fs::llistxattr(&cpath, &mut list_buf) {
+            Ok(n) => break n,
+            Err(rustix::io::Errno::RANGE) if list_buf.len() < 64 * 1024 => {
+                list_buf.resize(list_buf.len() * 2, 0);
+            }
+            Err(
+                rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::ACCESS
+                | rustix::io::Errno::PERM
+                | rustix::io::Errno::NOENT,
+            ) => return Ok((Vec::new(), false)),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let mut entries = Vec::new();
+    let mut opaque = false;
+    let names = list_buf.get(..list_len).unwrap_or_default();
+    for raw_name in names.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let Ok(cname) = CString::new(raw_name) else {
+            continue;
+        };
+        let mut val_buf = vec![0u8; 256];
+        let val_len = loop {
+            match rustix::fs::lgetxattr(&cpath, &cname, &mut val_buf) {
+                Ok(n) => break n,
+                Err(rustix::io::Errno::RANGE) if val_buf.len() < 64 * 1024 => {
+                    val_buf.resize(val_buf.len() * 2, 0);
+                }
+                Err(_) => break usize::MAX,
+            }
+        };
+        if val_len == usize::MAX {
+            continue;
+        }
+        val_buf.truncate(val_len);
+        if raw_name == b"trusted.overlay.opaque" && val_buf == b"y" {
+            opaque = true;
+            continue;
+        }
+        if raw_name.starts_with(b"trusted.overlay.") {
+            continue;
+        }
+        if let Some((prefix_idx, suffix)) = split_xattr_name(raw_name) {
+            if u8::try_from(suffix.len()).is_ok() && u16::try_from(val_buf.len()).is_ok() {
+                entries.push(XattrEntry {
+                    prefix_idx,
+                    suffix: suffix.to_vec(),
+                    value: val_buf,
+                });
+            }
+        }
+    }
+    Ok((entries, opaque))
+}
+
+/// Linux `new_encode_dev(dev_t)` used in `erofs_inode_extended.i_u.rdev`.
+fn encode_erofs_rdev(rdev: u64) -> u32 {
+    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
+    let minor = (rdev & 0xff) | ((rdev >> 12) & !0xff);
+    let encoded = (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12);
+    u32::try_from(encoded & 0xFFFF_FFFF).unwrap_or(0)
+}
+
+/// Flattens `layers` (ordered **topmost first**, matching [`rk_kubelet::runtime::ImageRef::layers`])
+/// into an in-memory node table while deduplicating regular files into `objects_dir`.
+fn flatten_layers(layers: &[PathBuf], objects_dir: &Path) -> io::Result<Vec<FsNode>> {
+    let mut nodes = vec![FsNode {
+        mode: u16::try_from(S_IFDIR | 0o755).unwrap_or(0),
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+        mtime_nsec: 0,
+        nlink: 2,
+        xattrs: Vec::new(),
+        payload: NodePayload::Dir(BTreeMap::new()),
+    }];
+
+    // Iterate base -> top so upper layers override lower layers and whiteouts
+    // remove lower-layer entries.
+    for layer_root in layers.iter().rev() {
+        let meta = std::fs::symlink_metadata(layer_root)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("layer {} is not a directory", layer_root.display()),
+            ));
+        }
+        if let Some(root) = nodes.get_mut(0) {
+            root.mode = u16::try_from(meta.mode() & 0xFFFF).unwrap_or(root.mode);
+            root.uid = meta.uid();
+            root.gid = meta.gid();
+            root.mtime = u64::try_from(meta.mtime()).unwrap_or(0);
+            root.mtime_nsec = u32::try_from(meta.mtime_nsec()).unwrap_or(0);
+        }
+        let mut hardlinks: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+        apply_dir_layer(&mut nodes, 0, layer_root, objects_dir, &mut hardlinks, 0)?;
+    }
+
+    recompute_nlinks(&mut nodes);
+    Ok(nodes)
+}
+
+const MAX_LAYER_DEPTH: usize = 64;
+
+fn remove_dir_child(nodes: &mut [FsNode], dir_idx: usize, name: &[u8]) {
+    if let Some(NodePayload::Dir(children)) = nodes.get_mut(dir_idx).map(|n| &mut n.payload) {
+        children.remove(name);
+    }
+}
+
+fn insert_dir_child(nodes: &mut [FsNode], dir_idx: usize, name: Vec<u8>, child_idx: usize) {
+    if let Some(NodePayload::Dir(children)) = nodes.get_mut(dir_idx).map(|n| &mut n.payload) {
+        children.insert(name, child_idx);
+    }
+}
+
+fn apply_non_dir_entry(
+    nodes: &mut Vec<FsNode>,
+    dir_idx: usize,
+    name: Vec<u8>,
+    path: &Path,
+    meta: &std::fs::Metadata,
+    objects_dir: &Path,
+    hardlinks: &mut BTreeMap<(u64, u64), usize>,
+) -> io::Result<()> {
+    let ftype = meta.mode() & S_IFMT;
+    if ftype == S_IFREG && meta.nlink() > 1 {
+        if let Some(&shared_idx) = hardlinks.get(&(meta.dev(), meta.ino())) {
+            insert_dir_child(nodes, dir_idx, name, shared_idx);
+            return Ok(());
+        }
+    }
+    let (mut xattrs, _) = read_xattrs(path)?;
+    let payload = match ftype {
+        S_IFREG if meta.len() == 0 => NodePayload::EmptyReg,
+        S_IFREG => {
+            let (hex, size) = store_object(objects_dir, path)?;
+            let prefix = hex.get(..2).unwrap_or("00");
+            let redirect = format!("/{prefix}/{hex}");
+            xattrs.push(XattrEntry {
+                prefix_idx: EROFS_XATTR_INDEX_TRUSTED,
+                suffix: b"overlay.metacopy".to_vec(),
+                value: Vec::new(),
+            });
+            xattrs.push(XattrEntry {
+                prefix_idx: EROFS_XATTR_INDEX_TRUSTED,
+                suffix: b"overlay.redirect".to_vec(),
+                value: redirect.into_bytes(),
+            });
+            NodePayload::ExternalReg { size }
+        }
+        S_IFLNK => {
+            let target = std::fs::read_link(path)?;
+            NodePayload::Symlink(target.as_os_str().as_bytes().to_vec())
+        }
+        S_IFCHR | S_IFBLK => NodePayload::Device(encode_erofs_rdev(meta.rdev())),
+        S_IFIFO | S_IFSOCK => NodePayload::Special,
+        _ => return Ok(()),
+    };
+    let idx = nodes.len();
+    nodes.push(FsNode {
+        mode: u16::try_from(meta.mode() & 0xFFFF).unwrap_or(0),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        mtime: u64::try_from(meta.mtime()).unwrap_or(0),
+        mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+        nlink: 1,
+        xattrs,
+        payload,
+    });
+    if ftype == S_IFREG && meta.nlink() > 1 {
+        hardlinks.insert((meta.dev(), meta.ino()), idx);
+    }
+    insert_dir_child(nodes, dir_idx, name, idx);
+    Ok(())
+}
+
+fn ensure_subdir_node(
+    nodes: &mut Vec<FsNode>,
+    dir_idx: usize,
+    name: Vec<u8>,
+    meta: &std::fs::Metadata,
+) -> usize {
+    let existing = nodes.get(dir_idx).and_then(|n| match &n.payload {
+        NodePayload::Dir(children) => children.get(&name).copied(),
+        _ => None,
+    });
+    if let Some(idx) = existing {
+        if matches!(
+            nodes.get(idx).map(|n| &n.payload),
+            Some(NodePayload::Dir(_))
+        ) {
+            if let Some(child) = nodes.get_mut(idx) {
+                child.mode = u16::try_from(meta.mode() & 0xFFFF).unwrap_or(child.mode);
+                child.uid = meta.uid();
+                child.gid = meta.gid();
+                child.mtime = u64::try_from(meta.mtime()).unwrap_or(0);
+                child.mtime_nsec = u32::try_from(meta.mtime_nsec()).unwrap_or(0);
+            }
+            return idx;
+        }
+    }
+    let idx = nodes.len();
+    nodes.push(FsNode {
+        mode: u16::try_from(meta.mode() & 0xFFFF).unwrap_or(0),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        mtime: u64::try_from(meta.mtime()).unwrap_or(0),
+        mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+        nlink: 2,
+        xattrs: Vec::new(),
+        payload: NodePayload::Dir(BTreeMap::new()),
+    });
+    insert_dir_child(nodes, dir_idx, name, idx);
+    idx
+}
+
+fn apply_dir_layer(
+    nodes: &mut Vec<FsNode>,
+    dir_idx: usize,
+    host_dir: &Path,
+    objects_dir: &Path,
+    hardlinks: &mut BTreeMap<(u64, u64), usize>,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > MAX_LAYER_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "layer directory nesting exceeds limit",
+        ));
+    }
+    let (dir_xattrs, mut opaque) = read_xattrs(host_dir)?;
+    let mut raw_entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+    for ent in std::fs::read_dir(host_dir)? {
+        let ent = ent?;
+        let name = ent.file_name().as_bytes().to_vec();
+        if name == b".wh..wh..opq" {
+            opaque = true;
+            continue;
+        }
+        raw_entries.push((name, ent.path()));
+    }
+    raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if let Some(node) = nodes.get_mut(dir_idx) {
+        if opaque {
+            if let NodePayload::Dir(children) = &mut node.payload {
+                children.clear();
+            }
+        }
+        if !dir_xattrs.is_empty() {
+            node.xattrs = dir_xattrs;
+        }
+    }
+
+    for (name, path) in raw_entries {
+        if let Some(target) = name.strip_prefix(b".wh.") {
+            if !target.is_empty() {
+                remove_dir_child(nodes, dir_idx, target);
+            }
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        let ftype = meta.mode() & S_IFMT;
+        if ftype == S_IFCHR && meta.rdev() == 0 {
+            remove_dir_child(nodes, dir_idx, &name);
+            continue;
+        }
+        if ftype == S_IFDIR {
+            let child_idx = ensure_subdir_node(nodes, dir_idx, name, &meta);
+            apply_dir_layer(nodes, child_idx, &path, objects_dir, hardlinks, depth + 1)?;
+        } else {
+            apply_non_dir_entry(nodes, dir_idx, name, &path, &meta, objects_dir, hardlinks)?;
+        }
+    }
+    Ok(())
+}
+
+/// Recomputes accurate `nlink` counts over reachable nodes from root (`0`).
+fn recompute_nlinks(nodes: &mut [FsNode]) {
+    let mut counts = vec![0u32; nodes.len()];
+    let mut stack = vec![0usize];
+    let mut visited_dirs = vec![false; nodes.len()];
+    if let Some(c0) = counts.get_mut(0) {
+        *c0 = 2; // root "." and ".."
+    }
+    while let Some(dir_idx) = stack.pop() {
+        if visited_dirs.get(dir_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        if let Some(v) = visited_dirs.get_mut(dir_idx) {
+            *v = true;
+        }
+        let children: Vec<usize> = match nodes.get(dir_idx).map(|n| &n.payload) {
+            Some(NodePayload::Dir(map)) => map.values().copied().collect(),
+            _ => Vec::new(),
+        };
+        for child_idx in children {
+            let is_dir = matches!(
+                nodes.get(child_idx).map(|n| &n.payload),
+                Some(NodePayload::Dir(_))
+            );
+            if is_dir {
+                if let Some(pc) = counts.get_mut(dir_idx) {
+                    *pc = pc.saturating_add(1);
+                }
+                if let Some(cc) = counts.get_mut(child_idx) {
+                    *cc = (*cc).max(2);
+                }
+                stack.push(child_idx);
+            } else if let Some(cc) = counts.get_mut(child_idx) {
+                *cc = cc.saturating_add(1);
+            }
+        }
+    }
+    for (node, count) in nodes.iter_mut().zip(counts) {
+        node.nlink = count.max(1);
+    }
+}
+
+fn align_up(v: usize, align: usize) -> usize {
+    let rem = v % align;
+    if rem == 0 { v } else { v + (align - rem) }
+}
+
+/// Encodes inline xattrs (`erofs_xattr_ibody_header` + entries) and returns
+/// `(i_xattr_icount, bytes)`. Returns `(0, empty)` when `xattrs` is empty.
+fn encode_inline_xattrs(xattrs: &[XattrEntry]) -> io::Result<(u16, Vec<u8>)> {
+    if xattrs.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let mut out = vec![0u8; EROFS_XATTR_IBODY_HEADER_SIZE];
+    for x in xattrs {
+        let name_len = u8::try_from(x.suffix.len()).map_err(|_err| {
+            io::Error::new(io::ErrorKind::InvalidData, "xattr name exceeds 255 bytes")
+        })?;
+        let val_len = u16::try_from(x.value.len()).map_err(|_err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "xattr value exceeds 65535 bytes",
+            )
+        })?;
+        out.push(name_len);
+        out.push(x.prefix_idx);
+        out.extend_from_slice(&val_len.to_le_bytes());
+        out.extend_from_slice(&x.suffix);
+        out.extend_from_slice(&x.value);
+        let padded = align_up(out.len(), 4);
+        out.resize(padded, 0);
+    }
+    let body_bytes = out.len().saturating_sub(EROFS_XATTR_IBODY_HEADER_SIZE);
+    let icount = u16::try_from(1 + body_bytes / 4).map_err(|_err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "inline xattrs exceed EROFS u16 icount",
+        )
+    })?;
+    Ok((icount, out))
+}
+
+/// Chooses `chunkbits` (`12..=43`) so a regular file of `size > 0` bytes fits
+/// in a single sparse (`EROFS_NULL_ADDR`) chunk entry.
+fn chunkbits_for_size(size: u64) -> u16 {
+    let bits = if size <= 1 {
+        u32::from(EROFS_BLKSZBITS)
+    } else {
+        (64 - (size - 1).leading_zeros()).clamp(u32::from(EROFS_BLKSZBITS), 43)
+    };
+    u16::try_from(bits).unwrap_or(u16::from(EROFS_BLKSZBITS))
+}
+
+/// Encodes a directory's sorted entries (including `.` and `..`) into 4 KiB
+/// EROFS dirent blocks, returning `(erofs_i_size, blocks_bytes)`.
+fn encode_dir_blocks(entries: &[(Vec<u8>, u64, u8)]) -> io::Result<(u64, Vec<u8>)> {
+    let mut blocks = Vec::new();
+    let mut pos = 0usize;
+    let mut last_used = 0usize;
+    while pos < entries.len() {
+        let mut count = 0usize;
+        let mut names_len = 0usize;
+        while let Some((name, _, _)) = entries.get(pos + count) {
+            if name.len() > EROFS_BLOCK_SIZE - EROFS_DIRENT_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "directory entry name exceeds EROFS block size",
+                ));
+            }
+            let next_count = count + 1;
+            let next_names = names_len + name.len();
+            if next_count * EROFS_DIRENT_SIZE + next_names > EROFS_BLOCK_SIZE {
+                break;
+            }
+            count = next_count;
+            names_len = next_names;
+        }
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cannot fit directory entry in EROFS block",
+            ));
+        }
+        let slice = entries.get(pos..pos + count).unwrap_or_default();
+        let mut blk = vec![0u8; EROFS_BLOCK_SIZE];
+        let mut nameoff = count * EROFS_DIRENT_SIZE;
+        for (i, (name, nid, ftype)) in slice.iter().enumerate() {
+            let hdr_off = i * EROFS_DIRENT_SIZE;
+            if let Some(dst) = blk.get_mut(hdr_off..hdr_off + 8) {
+                dst.copy_from_slice(&nid.to_le_bytes());
+            }
+            let off16 = u16::try_from(nameoff).unwrap_or(0);
+            if let Some(dst) = blk.get_mut(hdr_off + 8..hdr_off + 10) {
+                dst.copy_from_slice(&off16.to_le_bytes());
+            }
+            if let Some(dst) = blk.get_mut(hdr_off + 10) {
+                *dst = *ftype;
+            }
+            if let Some(dst) = blk.get_mut(nameoff..nameoff + name.len()) {
+                dst.copy_from_slice(name);
+            }
+            nameoff += name.len();
+        }
+        last_used = nameoff;
+        blocks.extend_from_slice(&blk);
+        pos += count;
+    }
+    let total_blocks = blocks.len() / EROFS_BLOCK_SIZE;
+    let dir_size = if total_blocks == 0 {
+        0
+    } else {
+        ((total_blocks - 1) * EROFS_BLOCK_SIZE + last_used) as u64
+    };
+    Ok((dir_size, blocks))
+}
+
+fn put_bytes(buf: &mut [u8], off: usize, src: &[u8]) {
+    if let Some(dst) = buf.get_mut(off..off + src.len()) {
+        dst.copy_from_slice(src);
+    }
+}
+
+struct PlacedInode {
+    node_idx: usize,
+    meta_off: usize,
+    nid: u64,
+    xattr_icount: u16,
+    xattr_bytes: Vec<u8>,
+    chunk_bytes: Vec<u8>,
+}
+
+fn collect_reachable_order(nodes: &[FsNode]) -> (Vec<usize>, Vec<usize>) {
+    let mut order: Vec<usize> = Vec::with_capacity(nodes.len());
+    let mut parents: Vec<usize> = vec![0; nodes.len()];
+    let mut seen: Vec<bool> = vec![false; nodes.len()];
+    let mut queue = std::collections::VecDeque::new();
+    if let Some(s0) = seen.get_mut(0) {
+        *s0 = true;
+    }
+    order.push(0);
+    queue.push_back(0usize);
+    while let Some(idx) = queue.pop_front() {
+        if let Some(NodePayload::Dir(children)) = nodes.get(idx).map(|n| &n.payload) {
+            for &child in children.values() {
+                if !seen.get(child).copied().unwrap_or(true) {
+                    if let Some(s) = seen.get_mut(child) {
+                        *s = true;
+                    }
+                    if let Some(p) = parents.get_mut(child) {
+                        *p = idx;
+                    }
+                    order.push(child);
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    (order, parents)
+}
+
+fn layout_erofs_inodes(nodes: &[FsNode], order: &[usize]) -> io::Result<(Vec<PlacedInode>, usize)> {
+    let mut placed = Vec::with_capacity(order.len());
+    let mut meta_cursor = 0usize;
+    for &node_idx in order {
+        let Some(node) = nodes.get(node_idx) else {
+            continue;
+        };
+        let (xattr_icount, xattr_bytes) = encode_inline_xattrs(&node.xattrs)?;
+        let chunk_bytes = match node.payload {
+            NodePayload::ExternalReg { .. } => EROFS_NULL_ADDR.to_le_bytes().to_vec(),
+            _ => Vec::new(),
+        };
+        let total = EROFS_INODE_EXT_SIZE + xattr_bytes.len() + chunk_bytes.len();
+        let in_blk = meta_cursor % EROFS_BLOCK_SIZE;
+        if total <= EROFS_BLOCK_SIZE && in_blk + total > EROFS_BLOCK_SIZE {
+            meta_cursor = align_up(meta_cursor, EROFS_BLOCK_SIZE);
+        }
+        let nid = (meta_cursor / EROFS_INODE_SLOT_SIZE) as u64;
+        placed.push(PlacedInode {
+            node_idx,
+            meta_off: meta_cursor,
+            nid,
+            xattr_icount,
+            xattr_bytes,
+            chunk_bytes,
+        });
+        meta_cursor = align_up(meta_cursor + total, EROFS_INODE_SLOT_SIZE);
+    }
+    let meta_size = align_up(meta_cursor.max(EROFS_BLOCK_SIZE), EROFS_BLOCK_SIZE);
+    Ok((placed, meta_size))
+}
+
+fn encode_node_payload(
+    nodes: &[FsNode],
+    parents: &[usize],
+    nid_by_node: &[Option<u64>],
+    p: &PlacedInode,
+    data_start_blk: usize,
+    data_buf: &mut Vec<u8>,
+) -> io::Result<(u16, u64, [u8; 4])> {
+    let Some(node) = nodes.get(p.node_idx) else {
+        return Ok((EROFS_INODE_LAYOUT_EXTENDED, 0, [0; 4]));
+    };
+    match &node.payload {
+        NodePayload::Dir(children) => {
+            let parent_idx = parents.get(p.node_idx).copied().unwrap_or(0);
+            let mut dirents: Vec<(Vec<u8>, u64, u8)> = Vec::with_capacity(children.len() + 2);
+            dirents.push((b".".to_vec(), p.nid, EROFS_FT_DIR));
+            let parent_nid = nid_by_node.get(parent_idx).copied().flatten().unwrap_or(0);
+            dirents.push((b"..".to_vec(), parent_nid, EROFS_FT_DIR));
+            for (name, &cidx) in children {
+                let Some(cnid) = nid_by_node.get(cidx).copied().flatten() else {
+                    continue;
+                };
+                let ftype = nodes
+                    .get(cidx)
+                    .map_or(EROFS_FT_REG_FILE, FsNode::erofs_file_type);
+                dirents.push((name.clone(), cnid, ftype));
+            }
+            dirents.sort_by(|a, b| a.0.cmp(&b.0));
+            let blk_addr = u32::try_from(data_start_blk + data_buf.len() / EROFS_BLOCK_SIZE)
+                .map_err(|_err| {
+                    io::Error::new(io::ErrorKind::InvalidData, "EROFS block overflow")
+                })?;
+            let (dir_size, dir_blocks) = encode_dir_blocks(&dirents)?;
+            data_buf.extend_from_slice(&dir_blocks);
+            Ok((
+                EROFS_INODE_LAYOUT_EXTENDED | (EROFS_INODE_FLAT_PLAIN << 1),
+                dir_size,
+                blk_addr.to_le_bytes(),
+            ))
+        }
+        NodePayload::EmptyReg | NodePayload::Special => Ok((
+            EROFS_INODE_LAYOUT_EXTENDED | (EROFS_INODE_FLAT_PLAIN << 1),
+            0,
+            0u32.to_le_bytes(),
+        )),
+        NodePayload::ExternalReg { size } => {
+            let chunkbits = chunkbits_for_size(*size);
+            let cfmt = chunkbits.saturating_sub(u16::from(EROFS_BLKSZBITS));
+            let mut iu = [0u8; 4];
+            put_bytes(&mut iu, 0, &cfmt.to_le_bytes());
+            Ok((
+                EROFS_INODE_LAYOUT_EXTENDED | (EROFS_INODE_CHUNK_BASED << 1),
+                *size,
+                iu,
+            ))
+        }
+        NodePayload::Symlink(target) if target.is_empty() => Ok((
+            EROFS_INODE_LAYOUT_EXTENDED | (EROFS_INODE_FLAT_PLAIN << 1),
+            0,
+            0u32.to_le_bytes(),
+        )),
+        NodePayload::Symlink(target) => {
+            let blk_addr = u32::try_from(data_start_blk + data_buf.len() / EROFS_BLOCK_SIZE)
+                .map_err(|_err| {
+                    io::Error::new(io::ErrorKind::InvalidData, "EROFS block overflow")
+                })?;
+            let padded = align_up(target.len(), EROFS_BLOCK_SIZE);
+            let start = data_buf.len();
+            data_buf.resize(start + padded, 0);
+            put_bytes(data_buf, start, target);
+            Ok((
+                EROFS_INODE_LAYOUT_EXTENDED | (EROFS_INODE_FLAT_PLAIN << 1),
+                target.len() as u64,
+                blk_addr.to_le_bytes(),
+            ))
+        }
+        NodePayload::Device(rdev) => Ok((
+            EROFS_INODE_LAYOUT_EXTENDED | (EROFS_INODE_FLAT_PLAIN << 1),
+            0,
+            rdev.to_le_bytes(),
+        )),
+    }
+}
+
+/// Serializes `nodes` (with root at index `0`) into a complete EROFS v1
+/// ComposeFS metadata image.
+fn build_erofs_image(nodes: &[FsNode]) -> io::Result<Vec<u8>> {
+    let (order, parents) = collect_reachable_order(nodes);
+    let (placed, meta_size) = layout_erofs_inodes(nodes, &order)?;
+    let meta_blocks = meta_size / EROFS_BLOCK_SIZE;
+    let data_start_blk = 1 + meta_blocks;
+
+    let mut nid_by_node: Vec<Option<u64>> = vec![None; nodes.len()];
+    for p in &placed {
+        if let Some(slot) = nid_by_node.get_mut(p.node_idx) {
+            *slot = Some(p.nid);
+        }
+    }
+
+    let mut meta_buf = vec![0u8; meta_size];
+    let mut data_buf: Vec<u8> = Vec::new();
+    for (ino_seq, p) in placed.iter().enumerate() {
+        let Some(node) = nodes.get(p.node_idx) else {
+            continue;
+        };
+        let (i_format, i_size, i_u) = encode_node_payload(
+            nodes,
+            &parents,
+            &nid_by_node,
+            p,
+            data_start_blk,
+            &mut data_buf,
+        )?;
+        let ino = u32::try_from(ino_seq + 1).unwrap_or(u32::MAX);
+        let mut hdr = [0u8; EROFS_INODE_EXT_SIZE];
+        put_bytes(&mut hdr, 0, &i_format.to_le_bytes());
+        put_bytes(&mut hdr, 2, &p.xattr_icount.to_le_bytes());
+        put_bytes(&mut hdr, 4, &node.mode.to_le_bytes());
+        put_bytes(&mut hdr, 8, &i_size.to_le_bytes());
+        put_bytes(&mut hdr, 16, &i_u);
+        put_bytes(&mut hdr, 20, &ino.to_le_bytes());
+        put_bytes(&mut hdr, 24, &node.uid.to_le_bytes());
+        put_bytes(&mut hdr, 28, &node.gid.to_le_bytes());
+        put_bytes(&mut hdr, 32, &node.mtime.to_le_bytes());
+        put_bytes(&mut hdr, 40, &node.mtime_nsec.to_le_bytes());
+        put_bytes(&mut hdr, 44, &node.nlink.to_le_bytes());
+
+        let mut cur = p.meta_off;
+        put_bytes(&mut meta_buf, cur, &hdr);
+        cur += EROFS_INODE_EXT_SIZE;
+        if !p.xattr_bytes.is_empty() {
+            put_bytes(&mut meta_buf, cur, &p.xattr_bytes);
+            cur += p.xattr_bytes.len();
+        }
+        if !p.chunk_bytes.is_empty() {
+            put_bytes(&mut meta_buf, cur, &p.chunk_bytes);
+        }
+    }
+
+    let total_blocks =
+        u32::try_from(1 + meta_blocks + data_buf.len() / EROFS_BLOCK_SIZE).map_err(|_err| {
+            io::Error::new(io::ErrorKind::InvalidData, "EROFS total blocks overflow")
+        })?;
+    let mut img = vec![0u8; EROFS_BLOCK_SIZE];
+    let sb = img
+        .get_mut(EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + EROFS_SUPER_SIZE)
+        .ok_or_else(|| io::Error::other("superblock slice"))?;
+    put_bytes(sb, 0, &EROFS_SUPER_MAGIC_V1.to_le_bytes());
+    if let Some(b) = sb.get_mut(12) {
+        *b = EROFS_BLKSZBITS;
+    }
+    put_bytes(sb, 16, &(placed.len() as u64).to_le_bytes());
+    put_bytes(sb, 36, &total_blocks.to_le_bytes());
+    put_bytes(sb, 40, &1u32.to_le_bytes());
+    put_bytes(sb, 64, b"rustkube-cfs");
+    let incompat = EROFS_FEATURE_INCOMPAT_ZERO_PADDING | EROFS_FEATURE_INCOMPAT_CHUNKED_FILE;
+    put_bytes(sb, 80, &incompat.to_le_bytes());
+
+    img.extend_from_slice(&meta_buf);
+    img.extend_from_slice(&data_buf);
+    Ok(img)
+}
+
+/// Builds (or reuses) the ComposeFS/EROFS metadata image and populates the
+/// content-addressed object store `<state_dir>/objects` from `layers`
+/// (topmost first).
+///
+/// # Errors
+/// Returns an I/O error if a layer directory is unreadable or an object /
+/// image file cannot be written.
+pub fn build_image_from_layers(state_dir: &Path, layers: &[PathBuf]) -> io::Result<PathBuf> {
+    let objects_dir = state_dir.join("objects");
+    let images_dir = state_dir.join("images");
+    std::fs::create_dir_all(&objects_dir)?;
+    let nodes = flatten_layers(layers, &objects_dir)?;
+    let bytes = build_erofs_image(&nodes)?;
+    store_erofs_image(&images_dir, &bytes)
+}
+
+// ============================================================================
+// Mount / verify / teardown (new Linux mount API, zero unsafe)
+// ============================================================================
+
+/// Returns `true` for errnos indicating the kernel or backing filesystem does
+/// not support file-backed EROFS or overlayfs `datadir+` / `metacopy=on`.
+#[must_use]
+pub fn is_feature_unavailable(err: rustix::io::Errno) -> bool {
+    matches!(
+        err,
+        rustix::io::Errno::NODEV
+            | rustix::io::Errno::NOSYS
+            | rustix::io::Errno::OPNOTSUPP
+            | rustix::io::Errno::NOTBLK
+            | rustix::io::Errno::INVAL
+            | rustix::io::Errno::NOENT
+    )
+}
+
+fn is_mount_point(p: &Path) -> bool {
+    match (std::fs::metadata(p), p.parent().map(std::fs::metadata)) {
+        (Ok(m), Some(Ok(parent))) => m.dev() != parent.dev(),
+        _ => false,
+    }
+}
+
+/// Verifies `erofs_dir` is mounted as read-only EROFS (`EROFS_SUPER_MAGIC_V1`
+/// + `ST_RDONLY`).
+pub fn verify_erofs_mount(erofs_dir: &Path) -> io::Result<()> {
+    let fd = rustix::fs::open(
+        erofs_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let sfs = rustix::fs::fstatfs(&fd).map_err(io::Error::from)?;
+    let f_type = u32::try_from(sfs.f_type).unwrap_or(0);
+    if f_type != EROFS_SUPER_MAGIC_V1 {
+        return Err(io::Error::other(format!(
+            "erofs mount {} has f_type {:#x}, expected EROFS_SUPER_MAGIC_V1 ({:#x})",
+            erofs_dir.display(),
+            f_type,
+            EROFS_SUPER_MAGIC_V1
+        )));
+    }
+    let svfs = rustix::fs::fstatvfs(&fd).map_err(io::Error::from)?;
+    if !svfs.f_flag.contains(StatVfsMountFlags::RDONLY) {
+        return Err(io::Error::other(format!(
+            "erofs mount {} is not read-only (ST_RDONLY missing)",
+            erofs_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Opens a pinned sandbox user-namespace fd (`<run_dir>/sandboxes/<uid>/user`).
+fn open_userns_pin(pin: &Path) -> io::Result<OwnedFd> {
+    rustix::fs::open(
+        pin,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("open userns pin {}: {e}", pin.display()),
+        )
+    })
+}
+
+/// Clones `src` into a detached mount tree, applies `MOUNT_ATTR_IDMAP | extra`
+/// for `userns_fd`, and attaches it at `dst`.
+fn bind_idmapped_dir(
+    src: &Path,
+    dst: &Path,
+    userns_fd: BorrowedFd<'_>,
+    extra_attrs: u64,
+) -> io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    if is_mount_point(dst) {
+        return Ok(());
+    }
+    let src_fd = rustix::fs::open(
+        src,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("open {} for idmap: {e}", src.display()),
+        )
+    })?;
+    let tree = rustix::mount::open_tree(
+        &src_fd,
+        "",
+        OpenTreeFlags::AT_EMPTY_PATH
+            | OpenTreeFlags::OPEN_TREE_CLONE
+            | OpenTreeFlags::OPEN_TREE_CLOEXEC,
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("open_tree({}): {e}", src.display()),
+        )
+    })?;
+    rustkube_rt::sys::mount_setattr_idmap(&tree, userns_fd, extra_attrs).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("mount_setattr(MOUNT_ATTR_IDMAP) on {}: {e}", src.display()),
+        )
+    })?;
+    rustix::mount::move_mount(
+        &tree,
+        "",
+        rustix::fs::CWD,
+        dst,
+        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("move_mount(idmapped -> {}): {e}", dst.display()),
+        )
+    })?;
+    Ok(())
+}
+
+/// Mounts a file-backed read-only EROFS image at `target` via the Linux 6.12+
+/// `fsopen("erofs")` API, optionally idmapping the detached EROFS mount before
+/// attaching (`erofs_fs_type` supports `FS_ALLOW_IDMAP`).
+fn mount_erofs_file(
+    img_path: &Path,
+    target: &Path,
+    userns_fd: Option<BorrowedFd<'_>>,
+) -> Result<(), (String, rustix::io::Errno)> {
+    let img_str = img_path.to_str().ok_or_else(|| {
+        (
+            "non-UTF-8 EROFS image path".to_owned(),
+            rustix::io::Errno::INVAL,
+        )
+    })?;
+    let fs = rustix::mount::fsopen("erofs", FsOpenFlags::FSOPEN_CLOEXEC)
+        .map_err(|e| (format!("fsopen(erofs): {e}"), e))?;
+    rustix::mount::fsconfig_set_string(&fs, "source", img_str)
+        .map_err(|e| (format!("fsconfig(erofs, source={img_str}): {e}"), e))?;
+    rustix::mount::fsconfig_set_flag(&fs, "ro")
+        .map_err(|e| (format!("fsconfig(erofs, ro): {e}"), e))?;
+    rustix::mount::fsconfig_create(&fs)
+        .map_err(|e| (format!("fsconfig(erofs, create): {e}"), e))?;
+    let mnt = rustix::mount::fsmount(
+        &fs,
+        FsMountFlags::FSMOUNT_CLOEXEC,
+        MountAttrFlags::MOUNT_ATTR_RDONLY | MountAttrFlags::MOUNT_ATTR_NODEV,
+    )
+    .map_err(|e| (format!("fsmount(erofs): {e}"), e))?;
+    if let Some(ufd) = userns_fd {
+        rustkube_rt::sys::mount_setattr_idmap(&mnt, ufd, 0).map_err(|e| {
+            let errno = e.raw_os_error().map_or(
+                rustix::io::Errno::INVAL,
+                rustix::io::Errno::from_raw_os_error,
+            );
+            (format!("mount_setattr(erofs, idmap): {e}"), errno)
+        })?;
+    }
+    rustix::mount::move_mount(
+        &mnt,
+        "",
+        rustix::fs::CWD,
+        target,
+        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+    )
+    .map_err(|e| (format!("move_mount(erofs -> {}): {e}", target.display()), e))?;
+    Ok(())
+}
+
+fn path_str<'a>(label: &str, p: &'a Path) -> Result<&'a str, (String, rustix::io::Errno)> {
+    p.to_str().ok_or_else(|| {
+        (
+            format!("non-UTF-8 {label} path: {}", p.display()),
+            rustix::io::Errno::INVAL,
+        )
+    })
+}
+
+/// Mounts a writable ComposeFS overlayfs (`lowerdir+=erofs`,
+/// `datadir+=objects`, `upperdir`, `workdir`, `metacopy=on`,
+/// `redirect_dir=on`, `MOUNT_ATTR_NODEV`) at `merged`.
+fn mount_composefs_overlay(
+    erofs_dir: &Path,
+    objects_dir: &Path,
+    upper: &Path,
+    work: &Path,
+    merged: &Path,
+) -> Result<(), (String, rustix::io::Errno)> {
+    let erofs_s = path_str("erofs", erofs_dir)?;
+    let objects_s = path_str("objects", objects_dir)?;
+    let upper_s = path_str("upper", upper)?;
+    let work_s = path_str("work", work)?;
+
+    let fs = rustix::mount::fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)
+        .map_err(|e| (format!("fsopen(overlay): {e}"), e))?;
+    rustix::mount::fsconfig_set_string(&fs, "lowerdir+", erofs_s)
+        .map_err(|e| (format!("fsconfig(overlay, lowerdir+={erofs_s}): {e}"), e))?;
+    rustix::mount::fsconfig_set_string(&fs, "datadir+", objects_s)
+        .map_err(|e| (format!("fsconfig(overlay, datadir+={objects_s}): {e}"), e))?;
+    rustix::mount::fsconfig_set_string(&fs, "upperdir", upper_s)
+        .map_err(|e| (format!("fsconfig(overlay, upperdir={upper_s}): {e}"), e))?;
+    rustix::mount::fsconfig_set_string(&fs, "workdir", work_s)
+        .map_err(|e| (format!("fsconfig(overlay, workdir={work_s}): {e}"), e))?;
+    rustix::mount::fsconfig_set_string(&fs, "metacopy", "on")
+        .map_err(|e| (format!("fsconfig(overlay, metacopy=on): {e}"), e))?;
+    rustix::mount::fsconfig_set_string(&fs, "redirect_dir", "on")
+        .map_err(|e| (format!("fsconfig(overlay, redirect_dir=on): {e}"), e))?;
+    rustix::mount::fsconfig_create(&fs)
+        .map_err(|e| (format!("fsconfig(overlay, create): {e}"), e))?;
+    let mnt = rustix::mount::fsmount(
+        &fs,
+        FsMountFlags::FSMOUNT_CLOEXEC,
+        MountAttrFlags::MOUNT_ATTR_NODEV,
+    )
+    .map_err(|e| (format!("fsmount(overlay): {e}"), e))?;
+    rustix::mount::move_mount(
+        &mnt,
+        "",
+        rustix::fs::CWD,
+        merged,
+        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+    )
+    .map_err(|e| {
+        (
+            format!("move_mount(overlay -> {}): {e}", merged.display()),
+            e,
+        )
+    })?;
+    Ok(())
+}
+
+fn rollback_mounts(paths: &[PathBuf]) {
+    for p in paths.iter().rev() {
+        rustix::mount::unmount(p, UnmountFlags::DETACH).ok();
+    }
+}
+
+/// Prepares idmapped `<container_dir>/rw/{upper,work}` for a user-namespaced
+/// overlayfs mount (creating `upper`/`work` on the host filesystem BEFORE
+/// attaching the idmapped bind onto `<container_dir>/rw`).
+fn prepare_idmapped_rw(
+    container_dir: &Path,
+    userns_fd: BorrowedFd<'_>,
+    rollback: &mut Vec<PathBuf>,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let rw = container_dir.join("rw");
+    let upper = rw.join("upper");
+    let work = rw.join("work");
+    std::fs::create_dir_all(&upper)?;
+    std::fs::create_dir_all(&work)?;
+    if !is_mount_point(&rw) {
+        bind_idmapped_dir(&rw, &rw, userns_fd, 0)?;
+        rollback.push(rw);
+    }
+    Ok((upper, work))
+}
+
+/// Prepares a ComposeFS/EROFS container rootfs under `container_dir`.
+///
+/// When `userns_pin` is `Some` (a `hostUsers: false` pod), the EROFS mount,
+/// `objects-idmap` data layer, and `rw/{upper,work}` mount are idmapped to the
+/// pod's user namespace before mounting overlayfs (`ovl_fs_type` supports
+/// idmapped layers rather than `MOUNT_ATTR_IDMAP` on overlayfs itself).
+///
+/// Rolls back every newly mounted path on any partial failure.
+///
+/// # Errors
+/// Returns an I/O error on hard failures. Feature-unavailability errnos return
+/// `Ok(ComposeFsOutcome::Unavailable(reason))` so the caller can fall back
+/// (`Auto`) or fail closed (`ComposeFs`).
+pub fn mount_rootfs(
+    state_dir: &Path,
+    container_dir: &Path,
+    layers: &[PathBuf],
+    userns_pin: Option<&Path>,
+) -> io::Result<ComposeFsOutcome> {
+    let userns_fd = userns_pin.map(open_userns_pin).transpose()?;
+    let image_path = build_image_from_layers(state_dir, layers)?;
+    let objects_dir = state_dir.join("objects");
+    let erofs_dir = container_dir.join("erofs");
+    let merged = container_dir.join("merged");
+    std::fs::create_dir_all(&erofs_dir)?;
+    std::fs::create_dir_all(&merged)?;
+
+    let mut rollback: Vec<PathBuf> = Vec::new();
+    let (data_dir, upper, work) = if let Some(ufd) = userns_fd.as_ref() {
+        let obj_idmap = container_dir.join("objects-idmap");
+        if !is_mount_point(&obj_idmap) {
+            bind_idmapped_dir(
+                &objects_dir,
+                &obj_idmap,
+                ufd.as_fd(),
+                rustkube_rt::sys::MOUNT_ATTR_RDONLY | rustkube_rt::sys::MOUNT_ATTR_NODEV,
+            )?;
+            rollback.push(obj_idmap.clone());
+        }
+        let (u, w) = match prepare_idmapped_rw(container_dir, ufd.as_fd(), &mut rollback) {
+            Ok(pair) => pair,
+            Err(e) => {
+                rollback_mounts(&rollback);
+                return Err(e);
+            }
+        };
+        (obj_idmap, u, w)
+    } else {
+        let upper = container_dir.join("upper");
+        let work = container_dir.join("work");
+        std::fs::create_dir_all(&upper)?;
+        std::fs::create_dir_all(&work)?;
+        (objects_dir, upper, work)
+    };
+
+    if !is_mount_point(&erofs_dir) {
+        match mount_erofs_file(
+            &image_path,
+            &erofs_dir,
+            userns_fd.as_ref().map(OwnedFd::as_fd),
+        ) {
+            Ok(()) => rollback.push(erofs_dir.clone()),
+            Err((msg, errno)) if is_feature_unavailable(errno) => {
+                rollback_mounts(&rollback);
+                return Ok(ComposeFsOutcome::Unavailable(msg));
+            }
+            Err((msg, errno)) => {
+                rollback_mounts(&rollback);
+                return Err(io::Error::new(io::Error::from(errno).kind(), msg));
+            }
+        }
+    }
+
+    if let Err(e) = verify_erofs_mount(&erofs_dir) {
+        rollback_mounts(&rollback);
+        return Err(e);
+    }
+
+    if let Err((msg, errno)) =
+        mount_composefs_overlay(&erofs_dir, &data_dir, &upper, &work, &merged)
+    {
+        rollback_mounts(&rollback);
+        if is_feature_unavailable(errno) {
+            return Ok(ComposeFsOutcome::Unavailable(msg));
+        }
+        return Err(io::Error::new(io::Error::from(errno).kind(), msg));
+    }
+
+    std::fs::write(
+        container_dir.join(ROOTFS_BACKEND_MARKER),
+        BACKEND_LABEL_COMPOSEFS,
+    )?;
+    Ok(ComposeFsOutcome::Mounted { image_path })
+}
+
+/// Mounts standard multi-layer overlayfs at `<container_dir>/merged`, idmapping
+/// every lower layer and `rw/{upper,work}` when `userns_pin` is `Some`.
+///
+/// # Errors
+/// Returns an I/O error if any idmap or overlayfs mount fails (rolling back
+/// newly attached mounts on failure).
+pub fn mount_overlay_rootfs(
+    container_dir: &Path,
+    layers: &[PathBuf],
+    userns_pin: Option<&Path>,
+    flags: rustkube_oci::MountFlags,
+) -> io::Result<()> {
+    let userns_fd = userns_pin.map(open_userns_pin).transpose()?;
+    let merged = container_dir.join("merged");
+    std::fs::create_dir_all(&merged)?;
+    let mut rollback: Vec<PathBuf> = Vec::new();
+
+    let (eff_layers, upper, work) = if let Some(ufd) = userns_fd.as_ref() {
+        let lowers_root = container_dir.join("lowers");
+        std::fs::create_dir_all(&lowers_root)?;
+        let mut mapped = Vec::with_capacity(layers.len());
+        for (i, layer) in layers.iter().enumerate() {
+            let dst = lowers_root.join(i.to_string());
+            if !is_mount_point(&dst) {
+                if let Err(e) = bind_idmapped_dir(
+                    layer,
+                    &dst,
+                    ufd.as_fd(),
+                    rustkube_rt::sys::MOUNT_ATTR_RDONLY | rustkube_rt::sys::MOUNT_ATTR_NODEV,
+                ) {
+                    rollback_mounts(&rollback);
+                    return Err(e);
+                }
+                rollback.push(dst.clone());
+            }
+            mapped.push(dst);
+        }
+        let (u, w) = match prepare_idmapped_rw(container_dir, ufd.as_fd(), &mut rollback) {
+            Ok(pair) => pair,
+            Err(e) => {
+                rollback_mounts(&rollback);
+                return Err(e);
+            }
+        };
+        (mapped, u, w)
+    } else {
+        let upper = container_dir.join("upper");
+        let work = container_dir.join("work");
+        std::fs::create_dir_all(&upper)?;
+        std::fs::create_dir_all(&work)?;
+        (layers.to_vec(), upper, work)
+    };
+
+    let mounted = rustkube_oci::mount_overlayfs_with_options(
+        &eff_layers,
+        &upper,
+        &work,
+        &merged,
+        rustkube_oci::OverlayMountOptions::with_flags(flags),
+    )
+    .map_err(|e| {
+        rollback_mounts(&rollback);
+        io::Error::other(e.to_string())
+    })?;
+    let _merged = mounted.disarm();
+    std::fs::write(
+        container_dir.join(ROOTFS_BACKEND_MARKER),
+        BACKEND_LABEL_OVERLAY,
+    )?;
+    Ok(())
+}
+
+/// Unmount ordering abstraction for crash-safe teardown testing.
+pub trait MountTable {
+    /// Returns `true` if `path` is currently a mount point.
+    fn is_mounted(&self, path: &Path) -> bool;
+    /// Unmounts `path`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the unmount fails.
+    fn unmount(&mut self, path: &Path) -> io::Result<()>;
+}
+
+/// Real Linux mount table backed by `stat()` device-ID check + `umount2`.
+pub struct RealMountTable;
+
+impl MountTable for RealMountTable {
+    fn is_mounted(&self, path: &Path) -> bool {
+        is_mount_point(path)
+    }
+
+    fn unmount(&mut self, path: &Path) -> io::Result<()> {
+        match rustix::mount::unmount(path, UnmountFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOENT) => Ok(()),
+            Err(rustix::io::Errno::BUSY) => {
+                rustix::mount::unmount(path, UnmountFlags::DETACH).map_err(io::Error::from)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Unmounts `merged` BEFORE `erofs`, `objects-idmap`, `rw`, and `lowers/*`,
+/// removes all subdirectories, and removes `container_dir` (and its `pod-uid`
+/// marker) LAST so a partial failure stays discoverable and retryable.
+///
+/// # Errors
+/// Returns the first unmount or removal error.
+pub fn release_rootfs_with(container_dir: &Path, mounts: &mut impl MountTable) -> io::Result<()> {
+    for rel in ["merged", "erofs", "objects-idmap", "rw"] {
+        let p = container_dir.join(rel);
+        if mounts.is_mounted(&p) {
+            mounts.unmount(&p)?;
+        }
+    }
+    let lowers = container_dir.join("lowers");
+    if let Ok(rd) = std::fs::read_dir(&lowers) {
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if mounts.is_mounted(&p) {
+                mounts.unmount(&p)?;
+            }
+        }
+    }
+    let gone = |r: io::Result<()>| match r {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    for sub in [
+        "merged",
+        "work",
+        "upper",
+        "erofs",
+        "objects-idmap",
+        "rw",
+        "lowers",
+    ] {
+        gone(std::fs::remove_dir_all(container_dir.join(sub)))?;
+    }
+    gone(std::fs::remove_dir_all(container_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "rk-composefs-{tag}-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::remove_dir_all(&p).ok();
+        std::fs::create_dir_all(&p).expect("mkdir");
+        p
+    }
+
+    #[test]
+    fn sha256_matches_fips_180_4_vectors() {
+        assert_eq!(
+            hex_encode(&sha256_bytes(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_encode(&sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_encode(&sha256_bytes(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn backend_selector_parses_known_values() {
+        assert_eq!(RootfsBackend::parse(""), Some(RootfsBackend::Auto));
+        assert_eq!(RootfsBackend::parse("auto"), Some(RootfsBackend::Auto));
+        assert_eq!(
+            RootfsBackend::parse("composefs"),
+            Some(RootfsBackend::ComposeFs)
+        );
+        assert_eq!(
+            RootfsBackend::parse("composefs-erofs"),
+            Some(RootfsBackend::ComposeFs)
+        );
+        assert_eq!(
+            RootfsBackend::parse("overlay"),
+            Some(RootfsBackend::Overlay)
+        );
+        assert_eq!(RootfsBackend::parse("unknown"), None);
+    }
+
+    /// Minimal pure-Rust EROFS v1 parser verifying the binary layout our writer
+    /// emits (superblock, extended inodes, sorted dirents, inline xattrs,
+    /// chunk-based external files).
+    fn read_le_u16(b: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes(b.get(off..off + 2).expect("u16").try_into().expect("u16"))
+    }
+    fn read_le_u32(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(b.get(off..off + 4).expect("u32").try_into().expect("u32"))
+    }
+    fn read_le_u64(b: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(b.get(off..off + 8).expect("u64").try_into().expect("u64"))
+    }
+
+    fn parse_dir(img: &[u8], nid: u64) -> Vec<(String, u64, u8)> {
+        let meta_blkaddr = read_le_u32(img, EROFS_SUPER_OFFSET + 40) as usize;
+        let off = meta_blkaddr * EROFS_BLOCK_SIZE + (nid as usize) * EROFS_INODE_SLOT_SIZE;
+        let i_format = read_le_u16(img, off);
+        assert_eq!(i_format, EROFS_INODE_LAYOUT_EXTENDED);
+        let i_size = read_le_u64(img, off + 8) as usize;
+        let blk = read_le_u32(img, off + 16) as usize;
+        let data = img
+            .get(blk * EROFS_BLOCK_SIZE..blk * EROFS_BLOCK_SIZE + i_size)
+            .expect("dir data");
+        let mut out = Vec::new();
+        let mut blk_off = 0usize;
+        while blk_off < data.len() {
+            let blk_end = (blk_off + EROFS_BLOCK_SIZE).min(data.len());
+            let slice = data.get(blk_off..blk_end).expect("blk");
+            let first_nameoff = read_le_u16(slice, 8) as usize;
+            let count = first_nameoff / EROFS_DIRENT_SIZE;
+            for i in 0..count {
+                let d_nid = read_le_u64(slice, i * EROFS_DIRENT_SIZE);
+                let nameoff = read_le_u16(slice, i * EROFS_DIRENT_SIZE + 8) as usize;
+                let ftype = *slice.get(i * EROFS_DIRENT_SIZE + 10).expect("ftype");
+                let next_off = if i + 1 < count {
+                    read_le_u16(slice, (i + 1) * EROFS_DIRENT_SIZE + 8) as usize
+                } else {
+                    slice.len()
+                };
+                let raw = slice.get(nameoff..next_off).expect("name");
+                let trimmed = raw
+                    .iter()
+                    .position(|&c| c == 0)
+                    .map_or(raw, |z| raw.get(..z).expect("trim"));
+                out.push((String::from_utf8_lossy(trimmed).into_owned(), d_nid, ftype));
+            }
+            blk_off += EROFS_BLOCK_SIZE;
+        }
+        out
+    }
+
+    fn parse_xattrs(img: &[u8], nid: u64) -> Vec<(u8, String, Vec<u8>)> {
+        let meta_blkaddr = read_le_u32(img, EROFS_SUPER_OFFSET + 40) as usize;
+        let off = meta_blkaddr * EROFS_BLOCK_SIZE + (nid as usize) * EROFS_INODE_SLOT_SIZE;
+        let icount = read_le_u16(img, off + 2) as usize;
+        if icount == 0 {
+            return Vec::new();
+        }
+        let body_len = EROFS_XATTR_IBODY_HEADER_SIZE + (icount - 1) * 4;
+        let xbuf = img
+            .get(off + EROFS_INODE_EXT_SIZE..off + EROFS_INODE_EXT_SIZE + body_len)
+            .expect("xbuf");
+        let mut cur = EROFS_XATTR_IBODY_HEADER_SIZE;
+        let mut out = Vec::new();
+        while cur < xbuf.len() {
+            let nlen = usize::from(*xbuf.get(cur).expect("nlen"));
+            let idx = *xbuf.get(cur + 1).expect("idx");
+            let vlen = usize::from(read_le_u16(xbuf, cur + 2));
+            let name = String::from_utf8_lossy(xbuf.get(cur + 4..cur + 4 + nlen).expect("name"))
+                .into_owned();
+            let val = xbuf
+                .get(cur + 4 + nlen..cur + 4 + nlen + vlen)
+                .expect("val")
+                .to_vec();
+            out.push((idx, name, val));
+            cur = align_up(cur + 4 + nlen + vlen, 4);
+        }
+        out
+    }
+
+    #[test]
+    fn erofs_builder_flattens_layers_whiteouts_opaque_hardlinks_and_objects() {
+        let root = scratch("build");
+        let state = root.join("state");
+        let base = root.join("layer-base");
+        let top = root.join("layer-top");
+
+        std::fs::create_dir_all(base.join("etc")).unwrap();
+        std::fs::create_dir_all(base.join("olddir")).unwrap();
+        std::fs::write(base.join("etc/keep.txt"), b"hello composefs").unwrap();
+        std::fs::write(base.join("etc/remove-me"), b"gone").unwrap();
+        std::fs::write(base.join("etc/empty"), b"").unwrap();
+        std::fs::write(base.join("olddir/stale"), b"opaque-wiped").unwrap();
+        std::os::unix::fs::symlink("keep.txt", base.join("etc/link")).unwrap();
+
+        std::fs::create_dir_all(top.join("etc")).unwrap();
+        std::fs::create_dir_all(top.join("olddir")).unwrap();
+        // OCI whiteout removes `etc/remove-me`.
+        std::fs::write(top.join("etc/.wh.remove-me"), b"").unwrap();
+        // Opaque dir wipes `olddir/stale` and adds `olddir/fresh`.
+        std::fs::write(top.join("olddir/.wh..wh..opq"), b"").unwrap();
+        std::fs::write(top.join("olddir/fresh"), b"new-content").unwrap();
+        // Hardlink inside `top` layer shares one EROFS NID.
+        std::fs::write(top.join("etc/hl1"), b"shared-payload").unwrap();
+        std::fs::hard_link(top.join("etc/hl1"), top.join("etc/hl2")).unwrap();
+
+        // Layers are topmost-first (OCI / ImageRef convention).
+        let img_path = build_image_from_layers(&state, &[top, base]).expect("build erofs");
+        assert!(img_path.exists());
+        let img = std::fs::read(&img_path).unwrap();
+        assert_eq!(img.len() % EROFS_BLOCK_SIZE, 0);
+        assert_eq!(read_le_u32(&img, EROFS_SUPER_OFFSET), EROFS_SUPER_MAGIC_V1);
+        assert_eq!(
+            img.get(EROFS_SUPER_OFFSET + 12).copied(),
+            Some(EROFS_BLKSZBITS)
+        );
+        assert_eq!(read_le_u16(&img, EROFS_SUPER_OFFSET + 14), 0); // root_nid
+
+        let root_ents = parse_dir(&img, 0);
+        let root_names: Vec<&str> = root_ents.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(root_names, vec![".", "..", "etc", "olddir"]);
+
+        let etc_nid = root_ents.iter().find(|e| e.0 == "etc").unwrap().1;
+        let etc_ents = parse_dir(&img, etc_nid);
+        let etc_names: Vec<&str> = etc_ents.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(
+            etc_names,
+            vec![".", "..", "empty", "hl1", "hl2", "keep.txt", "link"]
+        );
+        // Hardlinks share the same NID and have nlink == 2.
+        let hl1_nid = etc_ents.iter().find(|e| e.0 == "hl1").unwrap().1;
+        let hl2_nid = etc_ents.iter().find(|e| e.0 == "hl2").unwrap().1;
+        assert_eq!(hl1_nid, hl2_nid);
+        let hl_off = EROFS_BLOCK_SIZE + (hl1_nid as usize) * EROFS_INODE_SLOT_SIZE;
+        assert_eq!(read_le_u32(&img, hl_off + 44), 2, "hardlink nlink");
+
+        // Regular non-empty file has CHUNK_BASED + metacopy + redirect to object store.
+        let keep_nid = etc_ents.iter().find(|e| e.0 == "keep.txt").unwrap().1;
+        let keep_off = EROFS_BLOCK_SIZE + (keep_nid as usize) * EROFS_INODE_SLOT_SIZE;
+        assert_eq!(
+            read_le_u16(&img, keep_off),
+            EROFS_INODE_LAYOUT_EXTENDED | (EROFS_INODE_CHUNK_BASED << 1)
+        );
+        assert_eq!(read_le_u64(&img, keep_off + 8), 15);
+        let xattrs = parse_xattrs(&img, keep_nid);
+        assert!(
+            xattrs
+                .iter()
+                .any(|(i, n, v)| *i == EROFS_XATTR_INDEX_TRUSTED
+                    && n == "overlay.metacopy"
+                    && v.is_empty())
+        );
+        let redir = xattrs
+            .iter()
+            .find(|(i, n, _)| *i == EROFS_XATTR_INDEX_TRUSTED && n == "overlay.redirect")
+            .expect("redirect xattr");
+        let expected_hex = hex_encode(&sha256_bytes(b"hello composefs"));
+        let prefix = expected_hex.get(..2).expect("prefix");
+        let expected_redir = format!("/{prefix}/{expected_hex}");
+        assert_eq!(String::from_utf8_lossy(&redir.2), expected_redir);
+        // Object exists in content-addressed store and is read-only (0444).
+        let obj = state.join("objects").join(prefix).join(&expected_hex);
+        assert_eq!(std::fs::read(&obj).unwrap(), b"hello composefs");
+        assert_eq!(std::fs::metadata(&obj).unwrap().mode() & 0o777, 0o444);
+
+        // Empty regular file is FLAT_PLAIN with no xattrs.
+        let empty_nid = etc_ents.iter().find(|e| e.0 == "empty").unwrap().1;
+        let empty_off = EROFS_BLOCK_SIZE + (empty_nid as usize) * EROFS_INODE_SLOT_SIZE;
+        assert_eq!(read_le_u16(&img, empty_off), EROFS_INODE_LAYOUT_EXTENDED);
+        assert_eq!(read_le_u16(&img, empty_off + 2), 0);
+
+        // Opaque dir wiped `stale` and kept `fresh`.
+        let olddir_nid = root_ents.iter().find(|e| e.0 == "olddir").unwrap().1;
+        let olddir_ents = parse_dir(&img, olddir_nid);
+        let olddir_names: Vec<&str> = olddir_ents.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(olddir_names, vec![".", "..", "fresh"]);
+
+        // Rebuilding the exact same layers deduplicates to the exact same image path.
+        let img_path2 =
+            build_image_from_layers(&state, &[root.join("layer-top"), root.join("layer-base")])
+                .unwrap();
+        assert_eq!(img_path, img_path2);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn release_rootfs_unmounts_merged_before_erofs_and_preserves_marker_on_failure() {
+        struct FakeMounts {
+            mounted: std::collections::HashSet<PathBuf>,
+            unmounted: Vec<PathBuf>,
+            fail_on: Option<PathBuf>,
+        }
+        impl MountTable for FakeMounts {
+            fn is_mounted(&self, path: &Path) -> bool {
+                self.mounted.contains(path)
+            }
+            fn unmount(&mut self, path: &Path) -> io::Result<()> {
+                if self.fail_on.as_deref() == Some(path) {
+                    return Err(io::Error::other("injected EBUSY"));
+                }
+                self.mounted.remove(path);
+                self.unmounted.push(path.to_path_buf());
+                Ok(())
+            }
+        }
+
+        let root = scratch("release");
+        let cdir = root.join("ctr-1");
+        for sub in ["merged", "work", "upper", "erofs"] {
+            std::fs::create_dir_all(cdir.join(sub)).unwrap();
+        }
+        std::fs::write(cdir.join("pod-uid"), "pod-1").unwrap();
+        std::fs::write(cdir.join(ROOTFS_BACKEND_MARKER), BACKEND_LABEL_COMPOSEFS).unwrap();
+
+        // Failure while unmounting `merged` leaves `erofs` mounted and `pod-uid` intact.
+        let mut fm = FakeMounts {
+            mounted: [cdir.join("merged"), cdir.join("erofs")]
+                .into_iter()
+                .collect(),
+            unmounted: Vec::new(),
+            fail_on: Some(cdir.join("merged")),
+        };
+        assert!(release_rootfs_with(&cdir, &mut fm).is_err());
+        assert!(
+            cdir.join("pod-uid").exists(),
+            "pod-uid marker kept for retry"
+        );
+        assert!(fm.mounted.contains(&cdir.join("erofs")));
+
+        // Retry succeeds: `merged` is unmounted strictly BEFORE `erofs`, then dir is gone.
+        fm.fail_on = None;
+        release_rootfs_with(&cdir, &mut fm).expect("retry release");
+        assert_eq!(fm.unmounted, vec![cdir.join("merged"), cdir.join("erofs")]);
+        assert!(!cdir.exists());
+
+        // Idempotent when already removed.
+        release_rootfs_with(&cdir, &mut fm).expect("idempotent release");
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

@@ -178,6 +178,94 @@ pub fn unshare_namespaces(flags: UnshareFlags) -> io::Result<()> {
     Ok(())
 }
 
+/// `MOUNT_ATTR_RDONLY` (`include/uapi/linux/mount.h`).
+pub const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+/// `MOUNT_ATTR_NOSUID` (`include/uapi/linux/mount.h`).
+pub const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+/// `MOUNT_ATTR_NODEV` (`include/uapi/linux/mount.h`).
+pub const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+/// `MOUNT_ATTR_IDMAP` (`include/uapi/linux/mount.h`): attach an ID mapping from
+/// `MountAttrRaw::userns_fd` to a detached mount.
+pub const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+/// `AT_EMPTY_PATH` (`include/uapi/linux/fcntl.h`).
+const AT_EMPTY_PATH: i32 = 0x1000;
+
+/// Linux `SYS_mount_setattr` (442 on both `x86_64` and `aarch64` per
+/// `include/uapi/asm-generic/unistd.h` and `arch/x86/entry/syscalls/syscall_64.tbl`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const SYS_MOUNT_SETATTR: core::ffi::c_long = 442;
+
+/// `struct mount_attr` (`MOUNT_ATTR_SIZE_VER0 = 32` B, `include/uapi/linux/mount.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MountAttrRaw {
+    /// Mount attributes to set (`MOUNT_ATTR_*`).
+    pub attr_set: u64,
+    /// Mount attributes to clear.
+    pub attr_clr: u64,
+    /// Mount propagation change (`0` = unchanged).
+    pub propagation: u64,
+    /// User namespace fd when `attr_set` includes [`MOUNT_ATTR_IDMAP`].
+    pub userns_fd: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<MountAttrRaw>() == 32);
+
+unsafe extern "C" {
+    fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
+}
+
+/// Applies `mount_setattr(mount_fd, "", AT_EMPTY_PATH, &attr, 32)` with
+/// `MOUNT_ATTR_IDMAP | extra_set` and `userns_fd` on a **detached** mount tree
+/// (`open_tree(OPEN_TREE_CLONE)` or `fsmount`).
+///
+/// # Errors
+/// Kernel errno (`EINVAL` if attached or already idmapped or filesystem lacks
+/// `FS_ALLOW_IDMAP`, `EPERM` without `CAP_SYS_ADMIN`, `EBADF` for invalid fds,
+/// `ENOSYS` on kernels < 5.12).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn mount_setattr_idmap<M: AsFd, U: AsFd>(
+    mount_fd: M,
+    userns_fd: U,
+    extra_set: u64,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let mfd = mount_fd.as_fd().as_raw_fd();
+    let ufd = u64::try_from(userns_fd.as_fd().as_raw_fd())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let attr = MountAttrRaw {
+        attr_set: MOUNT_ATTR_IDMAP | extra_set,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: ufd,
+    };
+    let empty = c"";
+    loop {
+        // SAFETY: `SYS_MOUNT_SETATTR` (442 on x86_64/aarch64) takes
+        // `(int dfd, const char *path, unsigned int flags, struct mount_attr *uattr, size_t usize)`.
+        // `empty` is a valid NUL-terminated static string, `attr` is a `#[repr(C)]`
+        // 32-byte `MOUNT_ATTR_SIZE_VER0` struct that outlives the syscall, and
+        // `mfd`/`ufd` are live borrowed fds for the duration of the call.
+        let ret = unsafe {
+            syscall(
+                SYS_MOUNT_SETATTR,
+                mfd,
+                empty.as_ptr(),
+                AT_EMPTY_PATH,
+                std::ptr::from_ref(&attr),
+                std::mem::size_of::<MountAttrRaw>(),
+            )
+        };
+        if ret == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,5 +283,12 @@ mod tests {
         let e = spawn_forked(&mut cmd, || Ok(())).unwrap_err();
         assert!(e.to_string().contains("single-threaded"), "{e}");
         keep.join().unwrap();
+    }
+
+    #[test]
+    fn mount_setattr_idmap_rejects_non_mount_fd_with_kernel_errno() {
+        let f = std::fs::File::open("/dev/null").unwrap();
+        let e = mount_setattr_idmap(&f, &f, 0).unwrap_err();
+        assert!(e.raw_os_error().is_some(), "expected OS errno, got {e}");
     }
 }
