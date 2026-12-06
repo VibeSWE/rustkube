@@ -64,8 +64,9 @@ pub use self::pod::{
 pub use self::pv::{validate_persistent_volume, validate_persistent_volume_update};
 pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,
-    validate_load_balancer_status, validate_service, validate_service_status_update,
-    validate_service_update, validate_service_update_with_options, validate_service_with_options,
+    validate_load_balancer_status, validate_service, validate_service_cluster_ips_related_fields,
+    validate_service_status_update, validate_service_update, validate_service_update_with_options,
+    validate_service_with_options,
 };
 pub use self::template_security::{
     validate_app_armor_annotations_and_fields_match_on_create,

@@ -300,6 +300,9 @@ pub struct ApiPipeline<S: KvStore> {
     /// commit (fairness only: cross-pipeline safety comes from the atomic
     /// conditional `batch_txn`, see [`crate::alloc`]).
     pub(crate) svc_alloc: tokio::sync::Mutex<()>,
+    /// Cluster-configured Service ClusterIP CIDRs and NodePort range
+    /// (`--service-cluster-ip-range` / `--service-node-port-range`).
+    pub(crate) service_alloc: crate::alloc::ServiceAllocConfig,
     /// Served-API catalog behind discovery and OpenAPI.
     pub(crate) catalog: crate::catalog::ApiCatalog,
     /// Out-of-tree admission plugins (after the built-in chain).
@@ -455,6 +458,7 @@ impl<S: KvStore> ApiPipeline<S> {
             rng: SystemRandom::new(),
             readiness: Readiness::new_ready(),
             svc_alloc: tokio::sync::Mutex::new(()),
+            service_alloc: crate::alloc::ServiceAllocConfig::default(),
             catalog: crate::catalog::ApiCatalog::builtin(),
             admission_plugins: Vec::new(),
             token_issuer: None,
@@ -489,6 +493,40 @@ impl<S: KvStore> ApiPipeline<S> {
     pub fn with_config(mut self, cfg: PipelineConfig) -> Self {
         self.cfg = cfg;
         self
+    }
+
+    /// Configures the cluster's supported Service IP families using default
+    /// CIDRs (single-stack IPv4 by default, matching upstream single-CIDR
+    /// `--service-cluster-ip-range`).
+    #[must_use]
+    pub fn with_service_ip_families(mut self, families: crate::alloc::ClusterIpFamilies) -> Self {
+        self.service_alloc = crate::alloc::ServiceAllocConfig::from_families(families);
+        self
+    }
+
+    /// Configures the cluster's Service ClusterIP CIDR(s) and NodePort range
+    /// (`--service-cluster-ip-range` and `--service-node-port-range`).
+    #[must_use]
+    pub fn with_service_alloc(mut self, alloc: crate::alloc::ServiceAllocConfig) -> Self {
+        self.service_alloc = alloc;
+        self
+    }
+
+    /// Decodes a stored entry and applies kind-specific read decoration
+    /// (upstream `pkg/registry/core/service/storage/storage.go:124,227-326`
+    /// `defaultOnRead` / `storage.go:378` `beginUpdate`).
+    pub(crate) fn decode_stored_for_read<K: ApiKind>(&self, entry: &KvEntry) -> ApiResult<K> {
+        let mut obj = decode_stored::<K>(entry)?;
+        if let Some(svc) = obj.service_mut() {
+            crate::alloc::default_on_read_service(svc, self.service_alloc.ip_families());
+        }
+        Ok(obj)
+    }
+
+    fn service_validation_options(&self) -> rk_api_core::validation::ServiceValidationOptions {
+        rk_api_core::validation::ServiceValidationOptions {
+            node_port_range: self.service_alloc.node_port_range.as_range_inclusive(),
+        }
     }
 
     /// Replaces the clock.
@@ -824,7 +862,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .await
             .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
             .ok_or_else(|| ApiError::not_found(qr::<K>(), name))?;
-        let obj = decode_stored::<K>(&entry)?;
+        let obj = self.decode_stored_for_read::<K>(&entry)?;
         Ok((entry, obj))
     }
 
@@ -835,7 +873,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .await
             .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
         {
-            Some((_, e)) => decode_stored::<K>(&e).map(Some),
+            Some((_, e)) => self.decode_stored_for_read::<K>(&e).map(Some),
             None => Ok(None),
         }
     }
@@ -876,14 +914,32 @@ impl<S: KvStore> ApiPipeline<S> {
         let prefix = K::DEF.collection_prefix(ns);
         let (entries, rev) = self.list_entries(&prefix, at).await?;
         let Some(legacy_prefix) = K::DEF.legacy_collection_prefix(ns) else {
-            return Ok((entries.iter().map(decode_stored::<K>).collect(), rev));
+            return Ok((
+                entries
+                    .iter()
+                    .map(|e| self.decode_stored_for_read::<K>(e))
+                    .collect(),
+                rev,
+            ));
         };
         let (legacy_entries, _) = self.list_entries(&legacy_prefix, Some(rev)).await?;
         if legacy_entries.is_empty() {
-            return Ok((entries.iter().map(decode_stored::<K>).collect(), rev));
+            return Ok((
+                entries
+                    .iter()
+                    .map(|e| self.decode_stored_for_read::<K>(e))
+                    .collect(),
+                rev,
+            ));
         }
         let merged = merge_primary_and_legacy(&prefix, entries, &legacy_prefix, legacy_entries);
-        Ok((merged.values().map(decode_stored::<K>).collect(), rev))
+        Ok((
+            merged
+                .values()
+                .map(|e| self.decode_stored_for_read::<K>(e))
+                .collect(),
+            rev,
+        ))
     }
 
     /// Every stored object of `K` under `ns` (`""` = all namespaces) at
@@ -1150,13 +1206,13 @@ impl<S: KvStore> ApiPipeline<S> {
             }
             None => SvcPlan::default(),
         };
-        validate_create(obj)?;
+        validate_create_with(obj, &self.service_validation_options())?;
         self.admit_validate::<K>(a, obj, None, w).await?;
         Ok(plan)
     }
 
     /// `rest.BeforeCreate` up to validation: `PrepareForCreate`, system
-    /// fields and the `generateName` name (see [`validate_create`]). The
+    /// fields and the `generateName` name (see [`validate_create_with`]). The
     /// managed fields the field manager computed survive (`tracked`); an
     /// untracked internal create stores none.
     pub(crate) fn prepare_create<K: ApiKind>(&self, obj: &mut K, tracked: bool) {
@@ -1337,7 +1393,7 @@ impl<S: KvStore> ApiPipeline<S> {
             if want.is_some_and(|r| r != entry.mod_rev) {
                 return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
             }
-            let old = decode_stored::<K>(&entry)?;
+            let old = self.decode_stored_for_read::<K>(&entry)?;
             let mut attempt = obj.clone();
             if want.is_none() {
                 // Unconditional update (`AllowUnconditionalUpdate`): adopt
@@ -1463,7 +1519,13 @@ impl<S: KvStore> ApiPipeline<S> {
             .tracking
             .is_on()
             .then(|| core::mem::take(&mut new.meta_mut().managed_fields));
-        let mut new = before_update(old, new, mode, self.now())?;
+        let mut new = before_update_with(
+            old,
+            new,
+            mode,
+            self.now(),
+            &self.service_validation_options(),
+        )?;
         if let Some(m) = managed {
             new.meta_mut().managed_fields = m;
             keep_managed_timestamps(&mut new, old);
@@ -1678,7 +1740,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 .await
                 .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
                 .ok_or_else(|| ApiError::not_found(qr::<K>(), name))?;
-            let obj = match decode_stored::<K>(&entry) {
+            let obj = match self.decode_stored_for_read::<K>(&entry) {
                 Ok(obj) => obj,
                 Err(_) if unsafe_ignore_read_errors => {
                     match self
@@ -2008,7 +2070,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 let mut last_key: Option<Bytes> = None;
                 let n = page.entries.len();
                 for (i, e) in page.entries.iter().enumerate() {
-                    let mut obj = decode_stored::<K>(e)?;
+                    let mut obj = self.decode_stored_for_read::<K>(e)?;
                     last_key = Some(e.key.clone());
                     if sel.matches(&obj) {
                         clear_type_meta(&mut obj);
@@ -2100,7 +2162,9 @@ impl<S: KvStore> ApiPipeline<S> {
             let Some((rel, entry)) = next_entry else {
                 break;
             };
-            let mut obj = decode_stored::<K>(&entry).map_err(MergedListError::Api)?;
+            let mut obj = self
+                .decode_stored_for_read::<K>(&entry)
+                .map_err(MergedListError::Api)?;
             if sel.matches(&obj) {
                 clear_type_meta(&mut obj);
                 items.push(obj);
@@ -2528,8 +2592,14 @@ pub(crate) fn clear_type_meta<K: ApiKind>(obj: &mut K) {
 }
 
 /// `rest.BeforeCreate` validation (after [`ApiPipeline::prepare_create`]).
-pub(crate) fn validate_create<K: ApiKind>(obj: &K) -> ApiResult<()> {
-    let errs = obj.validate();
+pub(crate) fn validate_create_with<K: ApiKind>(
+    obj: &K,
+    svc_opts: &rk_api_core::validation::ServiceValidationOptions,
+) -> ApiResult<()> {
+    let errs = match obj.service() {
+        Some(svc) => rk_api_core::validation::validate_service_with_options(svc, svc_opts),
+        None => obj.validate(),
+    };
     if errs.is_empty() {
         Ok(())
     } else {
@@ -2537,12 +2607,28 @@ pub(crate) fn validate_create<K: ApiKind>(obj: &K) -> ApiResult<()> {
     }
 }
 
-/// `rest.BeforeUpdate` + the mode's `PrepareForUpdate`.
+#[cfg(test)]
 pub(crate) fn before_update<K: ApiKind>(
     old: &K,
     new: K,
     mode: UpdateMode,
+) -> ApiResult<K> {
+    before_update_with(
+        old,
+        new,
+        mode,
+        rk_api_meta::Time::default(),
+        &rk_api_core::validation::ServiceValidationOptions::default(),
+    )
+}
+
+/// `rest.BeforeUpdate` + the mode's `PrepareForUpdate`.
+pub(crate) fn before_update_with<K: ApiKind>(
+    old: &K,
+    new: K,
+    mode: UpdateMode,
     now: rk_api_meta::Time,
+    svc_opts: &rk_api_core::validation::ServiceValidationOptions,
 ) -> ApiResult<K> {
     let mut new = match mode {
         UpdateMode::Main | UpdateMode::Scale => {
@@ -2567,7 +2653,12 @@ pub(crate) fn before_update<K: ApiKind>(
     };
     fill_identity(new.meta_mut(), old.meta());
     let errs = match mode {
-        UpdateMode::Main | UpdateMode::Scale => new.validate_update(old),
+        UpdateMode::Main | UpdateMode::Scale => match (new.service(), old.service()) {
+            (Some(ns), Some(os)) => {
+                rk_api_core::validation::validate_service_update_with_options(ns, os, svc_opts)
+            }
+            _ => new.validate_update(old),
+        },
         UpdateMode::Status => new.validate_status_update(old),
         UpdateMode::Finalize => new.validate_finalize_update(old),
         UpdateMode::Approval => new.validate_approval_update(old),

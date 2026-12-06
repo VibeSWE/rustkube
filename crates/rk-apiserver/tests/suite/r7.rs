@@ -82,21 +82,33 @@ fn diagnosis_never_reports_422_for_a_recreated_service() {
         let a = ApiPipeline::new(store.clone());
         let (c, first) = req(&a, Method::Post, SVCS, node_port("s", 30000));
         assert_eq!(c, 201, "{first}");
+        // Fill the upper dynamic NodePort band except 30086 so ports[2]'s
+        // auto-allocation deterministically picks 30086 and collides with `x`.
+        let pad_keys: Vec<String> = (30087..=32767).filter(|&p| p != 30100).map(port).collect();
+        rewrite(&a, &pad_keys, "ns/pad");
         // Right after the PUT's reservation scan, `x` takes the NodePort
-        // the PUT auto-allocates for ports[2] (30001): the batch conflicts.
+        // the PUT auto-allocates for ports[2] (30086): the batch conflicts.
         let side = ApiPipeline::new(store.inner.clone());
         store.hook(NODE_PORTS.to_owned(), move || {
-            let (c, o) = req(&side, Method::Post, SVCS, node_port("x", 30001));
+            let (c, o) = req(&side, Method::Post, SVCS, node_port("x", 30086));
             assert_eq!(c, 201, "{o}");
         });
         // Right after diagnosis re-reads the (unchanged) Service, `s` is
         // deleted and re-created on the explicitly requested 30100.
         let side = ApiPipeline::new(store.inner.clone());
+        let inner_cleanup = store.inner.clone();
         store.hook(registry::SERVICES.key("ns", "s"), move || {
             let (c, o) = req(&side, Method::Delete, &format!("{SVCS}/s"), Value::Null);
             assert_eq!(c, 200, "{o}");
             let (c, o) = req(&side, Method::Post, SVCS, node_port("s", 30100));
             assert_eq!(c, 201, "{o}");
+            for k in &pad_keys {
+                let _ = block_on(rk_store_api::KvStore::txn(
+                    &inner_cleanup,
+                    rk_store_api::TxnRequest::delete(k.as_bytes().to_vec(), None),
+                ))
+                .unwrap();
+            }
         });
         let mut put = first.clone();
         if !versioned {
@@ -124,7 +136,7 @@ fn diagnosis_never_reports_422_for_a_recreated_service() {
             assert_eq!(c, 200, "{o}");
             assert_eq!(uid(&o), uid(&cur), "{o}");
             assert_eq!(o["spec"]["ports"][1]["nodePort"], 30100, "{o}");
-            assert_ne!(o["spec"]["ports"][2]["nodePort"], 30001, "{o}");
+            assert_ne!(o["spec"]["ports"][2]["nodePort"], 30086, "{o}");
         }
         assert_eq!(
             owner_of(&a, &port(30100)),

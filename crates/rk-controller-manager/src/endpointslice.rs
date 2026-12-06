@@ -55,12 +55,25 @@ pub fn service_wants_slices(svc: &Service) -> bool {
     svc.spec.type_ != "ExternalName" && svc.spec.selector.as_ref().is_some_and(|s| !s.is_empty())
 }
 
-/// Upstream `getAddressTypesForService`.
+/// Upstream `staging/src/k8s.io/endpointslice/utils.go:279-335`
+/// (`getAddressTypesForService`).
+///
+/// Honors explicit `spec.ipFamilies` (`"IPv4"` / `"IPv6"`), then infers the
+/// family from any allocated `spec.clusterIPs` / `spec.clusterIP`. For a
+/// legacy headless Service whose `ipFamilies` were not stored on an older
+/// revision, respects `spec.ipFamilyPolicy == "SingleStack"` (defaulting to
+/// `["IPv4"]` instead of emitting a stray empty IPv6 slice) and falls back to
+/// `["IPv4", "IPv6"]` only when neither `ipFamilies` nor `SingleStack` policy
+/// is present.
 #[must_use]
 pub fn address_types(svc: &Service) -> Vec<&'static str> {
     let mut out = Vec::new();
     for fam in &svc.spec.ip_families {
-        let t = if fam == "IPv6" { "IPv6" } else { "IPv4" };
+        let t = match fam.as_str() {
+            "IPv4" => "IPv4",
+            "IPv6" => "IPv6",
+            _ => continue,
+        };
         if !out.contains(&t) {
             out.push(t);
         }
@@ -68,9 +81,18 @@ pub fn address_types(svc: &Service) -> Vec<&'static str> {
     if !out.is_empty() {
         return out;
     }
-    let ip = svc.spec.cluster_ip.as_str();
-    if !ip.is_empty() && ip != "None" {
+    if let Some(ip) = svc
+        .spec
+        .cluster_ips
+        .iter()
+        .chain([&svc.spec.cluster_ip])
+        .map(String::as_str)
+        .find(|ip| !ip.is_empty() && *ip != "None")
+    {
         return vec![if ip.contains(':') { "IPv6" } else { "IPv4" }];
+    }
+    if svc.spec.ip_family_policy.as_deref() == Some("SingleStack") {
+        return vec!["IPv4"];
     }
     vec!["IPv4", "IPv6"]
 }
@@ -918,5 +940,32 @@ mod tests {
         let out = desired_slices(&s, &[], &none, 100);
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|d| d.endpoints.is_empty()));
+    }
+
+    #[test]
+    fn sn5_headless_with_defaulted_ipv4_family_creates_only_ipv4_slice() {
+        let mut s = svc(&[("app", "web")]);
+        s.spec.cluster_ip = "None".to_owned();
+        s.spec.cluster_ips = vec!["None".to_owned()];
+        s.spec.ip_families = vec!["IPv4".to_owned()];
+        s.spec.ip_family_policy = Some("SingleStack".to_owned());
+        assert_eq!(address_types(&s), ["IPv4"]);
+        let none = |_: &str| None;
+        let out = desired_slices(&s, &[], &none, 100);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].address_type, "IPv4");
+    }
+
+    #[test]
+    fn p1_2_legacy_headless_single_stack_without_ip_families_creates_only_ipv4_slice() {
+        let mut s = svc(&[("app", "web")]);
+        s.spec.cluster_ip = "None".to_owned();
+        s.spec.ip_family_policy = Some("SingleStack".to_owned());
+        assert!(s.spec.ip_families.is_empty());
+        assert_eq!(address_types(&s), ["IPv4"]);
+        let none = |_: &str| None;
+        let out = desired_slices(&s, &[], &none, 100);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].address_type, "IPv4");
     }
 }

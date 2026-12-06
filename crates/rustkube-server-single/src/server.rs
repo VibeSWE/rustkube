@@ -371,13 +371,14 @@ impl SingleNodeServer {
         // (bootstrap never touches them).
         // It also serves the two storage-less legacy core resources of a
         // stock apiserver: `bindings` and the deprecated `componentstatuses`.
+        let service_alloc = config.service_alloc_config();
         let controllers_enabled = config.enable_controllers;
         let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
         component_health.mark_etcd_running();
         let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<RaftStore>>| {
             let this = this.clone();
             let health = Arc::clone(&component_health);
-            new_pipeline(&store, audited_authz)
+            new_pipeline(&store, service_alloc.clone(), audited_authz)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
                 .with_crds()
@@ -410,6 +411,7 @@ impl SingleNodeServer {
         // `Loopback` (never handed to an HTTPS listener or exposed on the handle).
         let bootstrap_pipeline = Arc::new(new_pipeline(
             &store,
+            service_alloc,
             AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
         ));
         bootstrap_pipeline.mark_not_ready();
@@ -1557,6 +1559,7 @@ fn parse_bootstrap_tokens(
 
 fn new_pipeline(
     store: &RaftStore,
+    service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
     authz: impl rk_apiserver::Authorizer + 'static,
 ) -> ApiPipeline<RaftStore> {
     ApiPipeline::new(store.clone())
@@ -1564,6 +1567,7 @@ fn new_pipeline(
             elide_noop_updates: true,
             admission: Some(AdmissionChain::default()),
         })
+        .with_service_alloc(service_alloc)
         .with_authorizer(authz)
 }
 
@@ -1578,6 +1582,7 @@ fn kubernetes_slice_reconciler_loopback(
 ) -> SingleNodeLoopback {
     let slice_pipeline = Arc::new(new_pipeline(
         store,
+        rk_apiserver::alloc::ServiceAllocConfig::default(),
         AuditingAuthorizer::new(KubernetesSliceReconcilerAuthorizer, Arc::clone(audit)),
     ));
     slice_pipeline.mark_not_ready();
