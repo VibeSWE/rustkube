@@ -59,8 +59,7 @@ use crate::workloads::common::{
     claim_children, owner_key, pod_matches_node_selector_and_affinity, tolerates_all, until,
 };
 use crate::workloads::history::{
-    CONTROLLER_REVISION_HASH_LABEL, CrObj, RevisionNaming, hash_of, sync_update_revision,
-    truncate_history,
+    CONTROLLER_REVISION_HASH_LABEL, CrObj, construct_daemon_history, hash_of, truncate_history,
 };
 use crate::workloads::timer::DeadlineTimer;
 
@@ -860,7 +859,6 @@ where
         nodes: &[Arc<NodeObj>],
         by_node: &BTreeMap<String, Vec<Arc<PodObj>>>,
         hash: &str,
-        collision_count: i32,
     ) -> (DaemonSetStatus, Option<Duration>) {
         let now = self.ctx.now();
         let min_ready = ds.spec.min_ready_seconds;
@@ -919,8 +917,6 @@ where
         st.number_unavailable = (desired - avail).max(0);
         st.updated_number_scheduled = updated;
         st.observed_generation = ds.metadata.generation;
-        st.collision_count =
-            (collision_count > 0 || st.collision_count.is_some()).then_some(collision_count);
         (st, wake)
     }
 
@@ -945,19 +941,11 @@ where
         let needs_sync = self.expectations.satisfied_expectations(key);
         let selector = ds.spec.selector.as_deref();
         let pods = self.pod_lister.list_namespace(key.namespace());
-        let pods = claim_children(&self.ctx, &ds.0, selector, pods, |_| true).await?;
+        let mut pods = claim_children(&self.ctx, &ds.0, selector, pods, |_| true).await?;
         let crs = self.cr_lister.list_namespace(key.namespace());
         let crs = claim_children(&self.ctx, &ds.0, selector, crs, |_| true).await?;
-        let history = sync_update_revision(
-            &self.ctx,
-            &ds.0,
-            &ds.spec.template,
-            crs,
-            ds.status.collision_count,
-            RevisionNaming::DaemonSet,
-        )
-        .await?;
-        let hash = hash_of(&history.update).to_owned();
+        let history = construct_daemon_history(&self.ctx, &ds.0, crs, &mut pods).await?;
+        let hash = hash_of(&history.current).to_owned();
         let nodes = self.nodes();
         let by_node = Self::by_node(&pods);
         let mut result = Ok(());
@@ -981,15 +969,14 @@ where
                 };
                 result = truncate_history(
                     &self.ctx,
-                    &history.revisions,
+                    &history.old,
                     live,
                     ds.spec.revision_history_limit,
                 )
                 .await;
             }
         }
-        let (status, wake) =
-            self.calculate_status(&ds, &nodes, &by_node, &hash, history.collision_count);
+        let (status, wake) = self.calculate_status(&ds, &nodes, &by_node, &hash);
         if status != ds.status {
             let mut updated = (*ds).clone();
             updated.status = status;
