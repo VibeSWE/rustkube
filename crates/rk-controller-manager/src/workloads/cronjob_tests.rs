@@ -65,6 +65,12 @@ struct Fake {
     created: Mutex<Vec<Job>>,
     deleted: Mutex<Vec<String>>,
     deleted_uids: Mutex<Vec<(String, String, Option<String>)>>,
+    /// `(name, resourceVersion precondition)` of every delete attempt.
+    delete_rvs: Mutex<Vec<(String, Option<String>)>>,
+    /// Jobs whose live object changed after it was observed (orphaned or
+    /// reparented under the same UID): a delete pinned to the observed
+    /// `resourceVersion` fails with `409 Conflict` and deletes nothing.
+    changed: Vec<String>,
 }
 
 impl Fake {
@@ -77,6 +83,8 @@ impl Fake {
             created: Mutex::new(Vec::new()),
             deleted: Mutex::new(Vec::new()),
             deleted_uids: Mutex::new(Vec::new()),
+            delete_rvs: Mutex::new(Vec::new()),
+            changed: Vec::new(),
         }
     }
 }
@@ -133,9 +141,21 @@ impl JobControl for Fake {
         namespace: &str,
         name: &str,
         uid: Option<&str>,
+        resource_version: Option<&str>,
     ) -> Result<(), ControllerError> {
         if self.err {
             return Err(status_err(400, "BadRequest", "request is invalid"));
+        }
+        self.delete_rvs
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), resource_version.map(str::to_owned)));
+        if resource_version.is_some() && self.changed.iter().any(|c| c == name) {
+            return Err(status_err(
+                409,
+                "Conflict",
+                "Precondition failed: resourceVersion",
+            ));
         }
         self.deleted.lock().unwrap().push(name.to_owned());
         self.deleted_uids.lock().unwrap().push((
@@ -1000,4 +1020,107 @@ fn r2_p1_2_cronjob_replace_does_not_delete_unrelated_job_with_reused_name() {
         )],
         "history cleanup must pass observed UID precondition and never delete foreign jobs"
     );
+}
+
+/// Astra R5 P1-4: history cleanup and `Replace` pin each Job delete to the
+/// observed `uid` AND `resourceVersion`; a Job orphaned or reparented after
+/// the ownership check (same UID, newer `resourceVersion`) is NOT deleted,
+/// and the CronJob is requeued / retried to re-check its controller.
+#[test]
+fn r6_p1_4_cronjob_never_deletes_job_orphaned_or_reparented_after_check() {
+    // History cleanup.
+    let mut cj = cron_job();
+    cj.spec.successful_jobs_history_limit = Some(1);
+    let with_rv = |j: Arc<JobObj>, rv: &str| {
+        let mut j = (*j).clone();
+        rv.clone_into(&mut j.metadata.resource_version);
+        Arc::new(j)
+    };
+    let oldest = with_rv(
+        finished_job(&cj, "orphaned-old", JUST_BEFORE_THE_PRIOR_HOUR),
+        "11",
+    );
+    let newest = with_rv(finished_job(&cj, "kept-new", JUST_BEFORE_THE_HOUR), "12");
+    let mut control = Fake::new(cj.clone());
+    control.changed = vec!["orphaned-old".to_owned()];
+    let mut events = Vec::new();
+    let mut copy = cj.clone();
+    let cleanup = block_on(cleanup_finished_jobs(
+        &control,
+        &mut copy,
+        &[oldest, newest],
+        &mut events,
+    ));
+    assert_eq!(
+        *control.delete_rvs.lock().unwrap(),
+        [("orphaned-old".to_owned(), Some("11".to_owned()))],
+        "the history delete must carry the observed resourceVersion"
+    );
+    assert!(
+        control.deleted.lock().unwrap().is_empty(),
+        "a Job changed since observed must NOT be deleted"
+    );
+    assert!(cleanup.recheck, "the CronJob must be requeued to re-check");
+    assert!(!cleanup.update_status);
+
+    // `Replace`: the active Job is orphaned between the GET and the delete.
+    let mut cj = cron_job();
+    cj.spec.schedule = "0 * * * ?".to_owned();
+    cj.spec.concurrency_policy = "Replace".to_owned();
+    cj.metadata.creation_timestamp = Time::from_unix_seconds(JUST_BEFORE_THE_PRIOR_HOUR);
+    cj.status.last_schedule_time = Some(Time::from_unix_seconds(TOP_OF_THE_HOUR - 3600));
+    let mut running = job_from_template(&cj, TOP_OF_THE_HOUR - 3600).unwrap();
+    running.metadata.uid = "running".to_owned();
+    running.metadata.resource_version = "41".to_owned();
+    cj.status.active = vec![object_ref(&running)];
+    let mut control = Fake::new(cj.clone());
+    control.changed = vec![running.metadata.name.clone()];
+    control.job = Some(running.clone());
+    let jobs = [Arc::new(Kube::new(running.clone()))];
+    let (got, outcome) = sync_once(&control, &cj, &jobs, JUST_AFTER_THE_HOUR);
+    assert_eq!(
+        *control.delete_rvs.lock().unwrap(),
+        [(running.metadata.name.clone(), Some("41".to_owned()))],
+        "Replace must pin the delete to the observed resourceVersion"
+    );
+    assert!(control.deleted.lock().unwrap().is_empty());
+    assert!(
+        outcome.error.is_some(),
+        "a changed Job fails the sync so it is retried and re-checked"
+    );
+    assert!(
+        control.created.lock().unwrap().is_empty(),
+        "no replacement run starts while the old Job's ownership is unresolved"
+    );
+    assert!(in_active_list(&got, "running"));
+}
+
+/// Astra R5 P1-5: a Job in ANOTHER namespace carrying the CronJob's UID as
+/// its controller (the cluster-wide controller-UID index returns it) never
+/// counts toward the history limits, so local Jobs within
+/// `successfulJobsHistoryLimit` are NOT deleted.
+#[test]
+fn r6_p1_5_foreign_namespace_job_with_same_owner_uid_not_counted() {
+    let mut cj = cron_job();
+    cj.spec.successful_jobs_history_limit = Some(2);
+    let local_old = finished_job(&cj, "local-old", JUST_BEFORE_THE_PRIOR_HOUR);
+    let local_new = finished_job(&cj, "local-new", JUST_BEFORE_THE_HOUR);
+    let mut foreign = (*finished_job(&cj, "foreign", JUST_BEFORE_THE_PRIOR_HOUR - 600)).clone();
+    foreign.metadata.namespace = "elsewhere".to_owned();
+    let foreign = Arc::new(foreign);
+    let control = Fake::new(cj.clone());
+    let mut events = Vec::new();
+    let mut copy = cj.clone();
+    let cleanup = block_on(cleanup_finished_jobs(
+        &control,
+        &mut copy,
+        &[foreign, local_old, local_new],
+        &mut events,
+    ));
+    assert!(
+        control.delete_rvs.lock().unwrap().is_empty(),
+        "two local Jobs within successfulJobsHistoryLimit=2 must NOT be deleted; attempted={:?}",
+        *control.delete_rvs.lock().unwrap()
+    );
+    assert_eq!(cleanup, HistoryCleanup::default());
 }

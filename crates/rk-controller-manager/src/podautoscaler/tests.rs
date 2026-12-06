@@ -231,6 +231,10 @@ struct FakeControl {
     selector: String,
     get_err: Option<String>,
     update_errs: Mutex<VecDeque<ControllerError>>,
+    /// The concurrent writer behind an injected update error: when set,
+    /// the target's `spec.replicas` becomes this value as the error is
+    /// returned (e.g. an operator's scale to zero causing the `409`).
+    concurrent_spec_replicas: Mutex<Option<i32>>,
     scale_updates: Mutex<Vec<i32>>,
     status_updates: Mutex<Vec<HorizontalPodAutoscaler>>,
 }
@@ -276,6 +280,9 @@ impl ScaleControl for FakeControl {
         scale: &Scale,
     ) -> Result<Scale, ControllerError> {
         if let Some(e) = self.update_errs.lock().unwrap().pop_front() {
+            if let Some(replicas) = self.concurrent_spec_replicas.lock().unwrap().take() {
+                *self.spec_replicas.lock().unwrap() = replicas;
+            }
             return Err(e);
         }
         self.scale_updates.lock().unwrap().push(scale.spec.replicas);
@@ -498,6 +505,7 @@ impl Scenario {
             selector: self.selector.clone(),
             get_err: None,
             update_errs: Mutex::new(VecDeque::new()),
+            concurrent_spec_replicas: Mutex::new(None),
             scale_updates: Mutex::new(Vec::new()),
             status_updates: Mutex::new(Vec::new()),
         }
@@ -2217,6 +2225,59 @@ fn test_hpa_rescale_with_successful_conflict_retry() {
     assert_eq!(out.result, Ok(()));
     assert_eq!(out.scale_updates, vec![5]);
     assert!(out.has_condition("AbleToScale", "True", "SucceededRescale"));
+}
+
+/// Astra R5 P1-6: an operator scaling the target to zero concurrently (the
+/// cause of the `409` on the HPA's `/scale` write) is preserved: the retry
+/// sees the refreshed `spec.replicas == 0`, aborts the blind write of the
+/// pre-conflict decision and recomputes from the fresh `Scale`
+/// (`ScalingDisabled`, `desiredReplicas == 0`). Any other concurrent
+/// replica change is likewise recomputed rather than overwritten.
+#[test]
+fn r6_p1_6_conflict_retry_preserves_concurrent_operator_scale_to_zero() {
+    let s = cpu(1, 5, 3, 100, &[150, 150, 150], &[100, 100, 100]);
+    let control = s.control();
+    control.update_errs.lock().unwrap().push_back(status_err(
+        409,
+        "Conflict",
+        "the object has been modified",
+    ));
+    *control.concurrent_spec_replicas.lock().unwrap() = Some(0);
+    let out = s.run_with(&s.core(), &control, &s.hpa(), NOW);
+    assert_eq!(out.result, Ok(()));
+    assert!(
+        out.scale_updates.is_empty(),
+        "the pre-conflict decision must NOT be re-applied: {:?}",
+        out.scale_updates
+    );
+    assert_eq!(
+        *control.spec_replicas.lock().unwrap(),
+        0,
+        "the operator's scale to zero must be preserved"
+    );
+    assert!(out.has_condition("ScalingActive", "False", "ScalingDisabled"));
+    let status = out.status.as_ref().unwrap();
+    assert_eq!(status.status.desired_replicas, 0);
+    assert_eq!(status.status.current_replicas, 0);
+    assert!(
+        out.events.iter().all(|e| e.reason != "SuccessfulRescale"),
+        "the aborted pass's events are discarded: {:?}",
+        out.events
+    );
+
+    // A concurrent change to another non-zero count is recomputed from the
+    // fresh `Scale` too (here: 4 replicas at 150% -> clamped to max 5).
+    let control = s.control();
+    control.update_errs.lock().unwrap().push_back(status_err(
+        409,
+        "Conflict",
+        "the object has been modified",
+    ));
+    *control.concurrent_spec_replicas.lock().unwrap() = Some(4);
+    let out = s.run_with(&s.core(), &control, &s.hpa(), NOW);
+    assert_eq!(out.result, Ok(()));
+    assert_eq!(out.scale_updates, vec![5]);
+    assert_eq!(out.status.as_ref().unwrap().status.current_replicas, 4);
 }
 
 #[test]

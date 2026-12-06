@@ -46,8 +46,8 @@ use rk_informer::{IndexDef, InformerEvent, Lister, ObjectKey, SharedIndexInforme
 
 use crate::resource::Kube;
 use crate::util::{
-    ControllerContext, client_err, controller_ref, is_already_exists, is_namespace_terminating,
-    is_not_found, new_controller_ref, object_ref,
+    ControllerContext, client_err, controller_ref, is_already_exists, is_conflict,
+    is_namespace_terminating, is_not_found, new_controller_ref, object_ref,
 };
 use crate::workloads::timer::DeadlineTimer;
 
@@ -124,12 +124,14 @@ pub(crate) trait JobControl: Send + Sync {
     ) -> impl Future<Output = Result<Job, ControllerError>> + Send;
     /// `CreateJob`.
     fn create_job(&self, job: Job) -> impl Future<Output = Result<Job, ControllerError>> + Send;
-    /// `DeleteJob` (background propagation, optional UID precondition).
+    /// `DeleteJob` (background propagation, optional `uid` and
+    /// `resourceVersion` preconditions pinning the observed Job).
     fn delete_job(
         &self,
         namespace: &str,
         name: &str,
         uid: Option<&str>,
+        resource_version: Option<&str>,
     ) -> impl Future<Output = Result<(), ControllerError>> + Send;
     /// `GetCronJob`.
     fn get_cron_job(
@@ -381,14 +383,29 @@ fn job_owned_by(job: &Job, cj: &CronJob) -> bool {
         && controller_ref(&job.metadata).is_some_and(|r| r.uid == cj.metadata.uid)
 }
 
-/// Upstream `deleteJob`: verifies ownership/namespace, reaps a Job with its
-/// observed UID as a delete precondition, and removes it from the active list.
+/// What [`delete_job`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobDeletion {
+    /// Deleted and removed from the active list.
+    Deleted,
+    /// Refused (not owned by the CronJob) or failed.
+    NotDeleted,
+    /// The Job changed since it was observed (`409`: e.g. orphaned or
+    /// reparented under the same UID): its controller must be re-checked
+    /// against fresh state before any delete.
+    Changed,
+}
+
+/// Upstream `deleteJob`: verifies ownership/namespace, reaps a Job pinned to
+/// exactly the observed object (`uid` AND `resourceVersion` delete
+/// preconditions, so a Job orphaned or reparented after the ownership check
+/// is never deleted), and removes it from the active list.
 async fn delete_job<J: JobControl>(
     control: &J,
     cj: &mut CronJob,
     job: &Job,
     events: &mut Vec<CronEvent>,
-) -> bool {
+) -> JobDeletion {
     if !job_owned_by(job, cj) {
         warning(
             events,
@@ -398,15 +415,34 @@ async fn delete_job<J: JobControl>(
                 job.metadata.namespace, job.metadata.name, cj.metadata.namespace, cj.metadata.name
             ),
         );
-        return false;
+        return JobDeletion::NotDeleted;
     }
-    let uid = (!job.metadata.uid.is_empty()).then_some(job.metadata.uid.as_str());
-    if let Err(e) = control
-        .delete_job(&cj.metadata.namespace, &job.metadata.name, uid)
+    let (uid, rv) = (&job.metadata.uid, &job.metadata.resource_version);
+    match control
+        .delete_job(
+            &cj.metadata.namespace,
+            &job.metadata.name,
+            (!uid.is_empty()).then_some(uid.as_str()),
+            (!rv.is_empty()).then_some(rv.as_str()),
+        )
         .await
     {
-        warning(events, "FailedDelete", format!("Deleted job: {e}"));
-        return false;
+        Ok(()) => {}
+        Err(e) if is_conflict(&e) => {
+            warning(
+                events,
+                "FailedDelete",
+                format!(
+                    "Job {}/{} changed since it was observed; re-checking its controller before deleting: {e}",
+                    job.metadata.namespace, job.metadata.name
+                ),
+            );
+            return JobDeletion::Changed;
+        }
+        Err(e) => {
+            warning(events, "FailedDelete", format!("Deleted job: {e}"));
+            return JobDeletion::NotDeleted;
+        }
     }
     delete_from_active_list(cj, &job.metadata.uid);
     normal(
@@ -414,7 +450,7 @@ async fn delete_job<J: JobControl>(
         "SuccessfulDelete",
         format!("Deleted job {}", job.metadata.name),
     );
-    true
+    JobDeletion::Deleted
 }
 
 /// `byJobStartTime`: started Jobs first, oldest first, then by name.
@@ -430,6 +466,16 @@ fn by_job_start_time(a: &Job, b: &Job) -> core::cmp::Ordering {
     }
 }
 
+/// What one history cleanup pass did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HistoryCleanup {
+    /// `status` changed and must be written.
+    pub(crate) update_status: bool,
+    /// A Job changed between observation and delete (`409`): the CronJob is
+    /// requeued so ownership is re-evaluated from fresh state.
+    pub(crate) recheck: bool,
+}
+
 /// `removeOldestJobs`.
 async fn remove_oldest_jobs<J: JobControl>(
     control: &J,
@@ -437,51 +483,62 @@ async fn remove_oldest_jobs<J: JobControl>(
     mut jobs: Vec<&Job>,
     max_jobs: i32,
     events: &mut Vec<CronEvent>,
-) -> bool {
+) -> HistoryCleanup {
+    let mut out = HistoryCleanup::default();
     let keep = usize::try_from(max_jobs).unwrap_or(0);
     let Some(excess) = jobs.len().checked_sub(keep).filter(|n| *n > 0) else {
-        return false;
+        return out;
     };
     jobs.sort_by(|a, b| by_job_start_time(a, b));
-    let mut update_status = false;
     for job in jobs.into_iter().take(excess) {
-        if delete_job(control, cj, job, events).await {
-            update_status = true;
+        match delete_job(control, cj, job, events).await {
+            JobDeletion::Deleted => out.update_status = true,
+            JobDeletion::Changed => out.recheck = true,
+            JobDeletion::NotDeleted => {}
         }
     }
-    update_status
+    out
 }
 
-/// `cleanupFinishedJobs`: enforces the history limits; `true` when the
-/// status changed.
+/// `cleanupFinishedJobs`: enforces the history limits over ONLY the Jobs in
+/// `cj`'s namespace that `cj` controls (a foreign-namespace Job carrying the
+/// same controller UID never inflates a count).
 pub(crate) async fn cleanup_finished_jobs<J: JobControl>(
     control: &J,
     cj: &mut CronJob,
     jobs: &[Arc<JobObj>],
     events: &mut Vec<CronEvent>,
-) -> bool {
+) -> HistoryCleanup {
     let (failed_limit, successful_limit) = (
         cj.spec.failed_jobs_history_limit,
         cj.spec.successful_jobs_history_limit,
     );
     // If neither limit is active there is nothing to do.
     if failed_limit.is_none() && successful_limit.is_none() {
-        return false;
+        return HistoryCleanup::default();
     }
+    let owned: Vec<&Job> = jobs
+        .iter()
+        .map(|j| &j.0)
+        .filter(|j| job_owned_by(j, cj))
+        .collect();
     let of = |type_: &str| -> Vec<&Job> {
-        jobs.iter()
-            .map(|j| &j.0)
+        owned
+            .iter()
+            .copied()
             .filter(|j| finished_condition(j) == Some(type_))
             .collect()
     };
-    let mut update_status = false;
-    if let Some(limit) = successful_limit {
-        update_status |= remove_oldest_jobs(control, cj, of(JOB_COMPLETE), limit, events).await;
+    let (succeeded, failed) = (of(JOB_COMPLETE), of(JOB_FAILED));
+    let mut out = HistoryCleanup::default();
+    for (limit, finished) in [(successful_limit, succeeded), (failed_limit, failed)] {
+        if let Some(limit) = limit {
+            let pass = remove_oldest_jobs(control, cj, finished, limit, events).await;
+            out.update_status |= pass.update_status;
+            out.recheck |= pass.recheck;
+        }
     }
-    if let Some(limit) = failed_limit {
-        update_status |= remove_oldest_jobs(control, cj, of(JOB_FAILED), limit, events).await;
-    }
-    update_status
+    out
 }
 
 /// What one [`sync_cron_job`] decided.
@@ -772,16 +829,30 @@ pub(crate) async fn sync_cron_job<J: JobControl>(
                 update_status = true;
                 continue;
             }
-            if !delete_job(control, cj, &job, events).await {
-                return SyncOutcome::failed(
-                    update_status,
-                    ControllerError::reconcile(format!(
-                        "could not replace job {}/{}",
-                        job.metadata.namespace, job.metadata.name
-                    )),
-                );
+            match delete_job(control, cj, &job, events).await {
+                JobDeletion::Deleted => update_status = true,
+                // Orphaned / reparented / modified since the GET: fail the
+                // sync so it is retried, re-reading and re-checking the
+                // Job's controller before any delete.
+                JobDeletion::Changed => {
+                    return SyncOutcome::failed(
+                        update_status,
+                        ControllerError::reconcile(format!(
+                            "job {}/{} changed while replacing it; re-checking its controller",
+                            job.metadata.namespace, job.metadata.name
+                        )),
+                    );
+                }
+                JobDeletion::NotDeleted => {
+                    return SyncOutcome::failed(
+                        update_status,
+                        ControllerError::reconcile(format!(
+                            "could not replace job {}/{}",
+                            job.metadata.namespace, job.metadata.name
+                        )),
+                    );
+                }
             }
-            update_status = true;
         }
     }
 
@@ -997,18 +1068,22 @@ where
         Ok(ctrl)
     }
 
-    /// `getCronJobJobsByIndexer`.
+    /// `getCronJobJobsByIndexer`: the Jobs in `cj`'s namespace whose
+    /// controller is `cj`. The cluster-wide controller-UID index can return
+    /// Jobs from every namespace (a foreign Job may carry the same owner
+    /// UID), so every candidate is filtered by namespace AND controller.
     fn jobs_of(&self, cj: &CronJobObj) -> Vec<Arc<JobObj>> {
-        let uid = cj.metadata.uid.as_str();
-        if self.indexed {
-            if let Ok(jobs) = self.jobs.by_index(JOB_CONTROLLER_UID_INDEX, uid) {
-                return jobs;
-            }
-        }
-        self.jobs
-            .list_namespace(&cj.metadata.namespace)
+        let indexed = if self.indexed {
+            self.jobs
+                .by_index(JOB_CONTROLLER_UID_INDEX, &cj.metadata.uid)
+                .ok()
+        } else {
+            None
+        };
+        indexed
+            .unwrap_or_else(|| self.jobs.list_namespace(&cj.metadata.namespace))
             .into_iter()
-            .filter(|j| controller_ref(&j.metadata).is_some_and(|r| r.uid == uid))
+            .filter(|j| job_owned_by(j, cj))
             .collect()
     }
 
@@ -1023,7 +1098,7 @@ where
         // One copy collects every status change; it is written once.
         let mut cj = cached.0.clone();
         let mut events = Vec::new();
-        let cleaned = cleanup_finished_jobs(self, &mut cj, &jobs, &mut events).await;
+        let cleanup = cleanup_finished_jobs(self, &mut cj, &jobs, &mut events).await;
         let now = Wall::of(&self.ctx.clock);
         let outcome = sync_cron_job(self, &mut cj, &jobs, now, &self.local, &mut events).await;
         let involved = object_ref(&cached.0);
@@ -1032,19 +1107,26 @@ where
             self.ctx
                 .emit_event(COMPONENT, involved.clone(), type_, e.reason, e.message);
         }
-        if cleaned || outcome.update_status {
+        if cleanup.update_status || outcome.update_status {
             self.ctx
                 .sink
                 .update_status(&self.ctx.request, &Kube::new(cj), &UpdateOptions::default())
                 .await?;
         }
+        // A history Job changed between observation and delete: re-evaluate
+        // its ownership from fresh state.
+        let settled = if cleanup.recheck {
+            ReconcileAction::Requeue
+        } else {
+            ReconcileAction::Done
+        };
         match (outcome.requeue_after, outcome.error) {
             (Some(after), _) => {
                 self.timer.schedule_after(key.clone(), after);
-                Ok(ReconcileAction::Done)
+                Ok(settled)
             }
             // Suspended, or an invalid schedule: done until the spec changes.
-            (None, None) => Ok(ReconcileAction::Done),
+            (None, None) => Ok(settled),
             (None, Some(e)) => Err(e),
         }
     }
@@ -1086,15 +1168,19 @@ where
         namespace: &str,
         name: &str,
         uid: Option<&str>,
+        resource_version: Option<&str>,
     ) -> Result<(), ControllerError> {
+        let known = |v: Option<&str>| v.filter(|v| !v.is_empty()).map(str::to_owned);
+        let (uid, resource_version) = (known(uid), known(resource_version));
+        let preconditions = (uid.is_some() || resource_version.is_some()).then(|| {
+            Box::new(rk_api_meta::Preconditions {
+                uid,
+                resource_version,
+            })
+        });
         let opts = DeleteOptions {
             propagation_policy: Some("Background".to_owned()),
-            preconditions: uid.filter(|u| !u.is_empty()).map(|u| {
-                Box::new(rk_api_meta::Preconditions {
-                    uid: Some(u.to_owned()),
-                    resource_version: None,
-                })
-            }),
+            preconditions,
             ..DeleteOptions::default()
         };
         self.ctx

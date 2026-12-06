@@ -25,7 +25,6 @@ use std::sync::Arc;
 
 use rk_api_core::{EndpointAddress, EndpointPort as CoreEndpointPort, Endpoints, Service};
 use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
-use rk_api_meta::{DeleteOptions, Preconditions};
 use rk_client_api::{CreateOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -38,7 +37,7 @@ use crate::endpointslice::{MANAGED_BY_LABEL, SERVICE_NAME_LABEL};
 use crate::resource::Kube;
 use crate::util::{
     ControllerContext, is_conflict, is_namespace_terminating, is_not_found, new_controller_ref,
-    object_ref,
+    object_ref, observed_delete_options,
 };
 
 /// Value of `endpointslice.kubernetes.io/managed-by` owned by this controller.
@@ -497,14 +496,13 @@ where
             .collect()
     }
 
-    async fn delete_slice(&self, slice: &EndpointSlice) -> Result<(), ControllerError> {
-        let opts = DeleteOptions {
-            preconditions: Some(Box::new(Preconditions {
-                uid: Some(slice.metadata.uid.clone()),
-                resource_version: None,
-            })),
-            ..DeleteOptions::default()
-        };
+    /// Deletes a stale mirrored slice pinned to exactly the observed object
+    /// (`uid` AND `resourceVersion`). `Ok(false)` when the slice changed since
+    /// it was observed (`409`: e.g. its `managed-by` / `service-name` labels
+    /// were rewritten under the same UID) — the caller requeues and
+    /// re-evaluates ownership from fresh state instead of deleting it.
+    async fn delete_slice(&self, slice: &EndpointSlice) -> Result<bool, ControllerError> {
+        let opts = observed_delete_options(&slice.metadata);
         match self
             .ctx
             .sink
@@ -516,17 +514,35 @@ where
             )
             .await
         {
-            Ok(_) => Ok(()),
-            Err(e) if is_not_found(&e) || is_conflict(&e) => Ok(()),
+            Ok(_) => Ok(true),
+            Err(e) if is_not_found(&e) => Ok(true),
+            Err(e) if is_conflict(&e) => Ok(false),
             Err(e) => Err(e),
         }
     }
 
-    async fn delete_all_mirrored(&self, ns: &str, name: &str) -> Result<(), ControllerError> {
-        for slice in self.existing_mirrored_slices(ns, name) {
-            self.delete_slice(&slice).await?;
+    /// Deletes `stale` slices; [`ReconcileAction::Requeue`] when any of them
+    /// changed since observed (re-evaluated on the next sync).
+    async fn delete_stale(
+        &self,
+        stale: impl IntoIterator<Item = Arc<SliceObj>>,
+    ) -> Result<ReconcileAction, ControllerError> {
+        let mut action = ReconcileAction::Done;
+        for slice in stale {
+            if !self.delete_slice(&slice).await? {
+                action = ReconcileAction::Requeue;
+            }
         }
-        Ok(())
+        Ok(action)
+    }
+
+    async fn delete_all_mirrored(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<ReconcileAction, ControllerError> {
+        self.delete_stale(self.existing_mirrored_slices(ns, name))
+            .await
     }
 
     fn build_slice(
@@ -549,24 +565,16 @@ where
 
     async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
         let Some(ep) = self.ep_lister.get(key.namespace(), key.name()) else {
-            self.delete_all_mirrored(key.namespace(), key.name())
-                .await?;
-            return Ok(ReconcileAction::Done);
+            return self.delete_all_mirrored(key.namespace(), key.name()).await;
         };
         if !should_mirror(&ep) {
-            self.delete_all_mirrored(key.namespace(), key.name())
-                .await?;
-            return Ok(ReconcileAction::Done);
+            return self.delete_all_mirrored(key.namespace(), key.name()).await;
         }
         let Some(svc) = self.svc_lister.get(key.namespace(), key.name()) else {
-            self.delete_all_mirrored(key.namespace(), key.name())
-                .await?;
-            return Ok(ReconcileAction::Done);
+            return self.delete_all_mirrored(key.namespace(), key.name()).await;
         };
         if service_has_selector(&svc) {
-            self.delete_all_mirrored(key.namespace(), key.name())
-                .await?;
-            return Ok(ReconcileAction::Done);
+            return self.delete_all_mirrored(key.namespace(), key.name()).await;
         }
 
         let plan = compute_mirrored_slices(&ep, self.max_per_subset);
@@ -654,12 +662,9 @@ where
             }
         }
 
-        // 4. Delete remaining stale mirrored slices.
-        for stale in unmatched_existing {
-            self.delete_slice(&stale).await?;
-        }
-
-        Ok(ReconcileAction::Done)
+        // 4. Delete remaining stale mirrored slices (pinned to the observed
+        //    `uid` + `resourceVersion`; a changed slice is re-evaluated).
+        self.delete_stale(unmatched_existing).await
     }
 }
 

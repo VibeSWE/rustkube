@@ -110,6 +110,30 @@ fn warn(events: &mut Vec<HpaEvent>, reason: &'static str, message: impl Into<Str
     });
 }
 
+/// How many times one sync recomputes from a fresh `Scale` after the
+/// target's `spec.replicas` changed under a conflicting `/scale` write.
+pub const MAX_SCALE_RECOMPUTES: u8 = 3;
+
+/// Recompute request of one [`Horizontal::reconcile_autoscaler`] pass.
+#[derive(Clone, Copy, Debug)]
+struct Recompute {
+    /// A recompute may still be requested.
+    allowed: bool,
+    /// The pass aborted (nothing written): recompute from the fresh `Scale`.
+    requested: bool,
+}
+
+/// How the `/scale` write of a rescale ended.
+#[derive(Debug)]
+enum Rescale {
+    /// Written.
+    Written,
+    /// Failed (non-conflict, or conflicts exhausted the retries).
+    Failed(ControllerError),
+    /// A conflict revealed that the target's `spec.replicas` changed.
+    InputsChanged,
+}
+
 /// What a sync needs from the API: the REST mapping of the scale target,
 /// its `/scale` and the HPA status write.
 pub trait ScaleControl: Send + Sync {
@@ -1383,15 +1407,55 @@ impl<M: MetricsClient> Horizontal<M> {
     /// object), at wall time `now`. Events to record on the HPA are pushed
     /// to `events`.
     ///
+    /// When a `409 Conflict` on the `/scale` write reveals that the target's
+    /// `spec.replicas` changed concurrently (e.g. an operator scaled it to
+    /// zero, which disables autoscaling), the pre-conflict decision is NOT
+    /// re-applied: the whole pass is recomputed from the fresh `Scale`
+    /// (bounded by [`MAX_SCALE_RECOMPUTES`]), its partial events discarded.
+    ///
     /// # Errors
     /// The upstream error text (already reflected in conditions / events).
-    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     pub async fn reconcile_autoscaler<K: ScaleControl>(
         &self,
         control: &K,
         shared: &HorizontalPodAutoscaler,
         now: Nanos,
         events: &mut Vec<HpaEvent>,
+    ) -> Result<(), String> {
+        let mark = events.len();
+        for pass in 0..=MAX_SCALE_RECOMPUTES {
+            let mut recompute = Recompute {
+                allowed: pass < MAX_SCALE_RECOMPUTES,
+                requested: false,
+            };
+            let res = Box::pin(self.reconcile_autoscaler_pass(
+                control,
+                shared,
+                now,
+                events,
+                &mut recompute,
+            ))
+            .await;
+            if !recompute.requested {
+                return res;
+            }
+            events.truncate(mark);
+        }
+        Err("the target's scale kept changing concurrently".to_owned())
+    }
+
+    /// One pass of [`Self::reconcile_autoscaler`]; sets
+    /// `recompute.requested` (only when `recompute.allowed`) and returns
+    /// without writing anything when the target's `spec.replicas` changed
+    /// under a conflicting `/scale` write.
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    async fn reconcile_autoscaler_pass<K: ScaleControl>(
+        &self,
+        control: &K,
+        shared: &HorizontalPodAutoscaler,
+        now: Nanos,
+        events: &mut Vec<HpaEvent>,
+        recompute: &mut Recompute,
     ) -> Result<(), String> {
         let mut hpa = shared.clone();
         let original = hpa.status.clone();
@@ -1594,22 +1658,41 @@ impl<M: MetricsClient> Horizontal<M> {
 
         if rescale {
             // `retry.RetryOnConflict(retry.DefaultRetry, ...)`: 5 attempts.
+            // A retry re-applies `desired_replicas` ONLY while the target's
+            // `spec.replicas` is still the `current_replicas` the decision
+            // was computed from; otherwise (e.g. an operator's concurrent
+            // scale to zero, `ScalingDisabled`) the blind write is aborted
+            // and the pass recomputed from the fresh `Scale`.
             let mut attempt = 0;
-            let result = loop {
+            let outcome = loop {
                 scale.spec.replicas = desired_replicas;
                 match control.update_scale(&ns, &resource, &scale).await {
-                    Ok(_) => break Ok(()),
+                    Ok(_) => break Rescale::Written,
                     Err(e) => {
                         attempt += 1;
                         if !is_conflict(&e) || attempt >= 5 {
-                            break Err(e);
+                            break Rescale::Failed(e);
                         }
                         if let Ok(latest) = control.get_scale(&ns, &resource, &target.name).await {
+                            if latest.spec.replicas != current_replicas {
+                                break Rescale::InputsChanged;
+                            }
                             scale = latest;
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }
+            };
+            let result = match outcome {
+                Rescale::Written => Ok(()),
+                Rescale::Failed(e) => Err(e),
+                Rescale::InputsChanged if recompute.allowed => {
+                    recompute.requested = true;
+                    return Ok(());
+                }
+                Rescale::InputsChanged => Err(ControllerError::reconcile(
+                    "the target's scale kept changing concurrently",
+                )),
             };
             if let Err(e) = result {
                 warn(

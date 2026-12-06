@@ -28,7 +28,7 @@
 //! Objects are stored as `k8s\0` protobuf envelopes without
 //! `metadata.resourceVersion` (the store's `mod_revision` is authoritative).
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::collections::VecDeque;
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::SystemTime;
@@ -128,6 +128,85 @@ impl<'a> WriteOpts<'a> {
             tracking: Tracking::Off,
         }
     }
+}
+
+/// Extra compare-only store preconditions committed atomically with ONE
+/// create of the object stored under [`Self::key`].
+///
+/// Installed for the duration of a single in-process request future with
+/// [`with_create_preconditions`]: the full [`ApiPipeline::create`] path
+/// (RBAC `escalate` / `bind` checks, admission, validation and the caller's
+/// audit record) runs unchanged, and only the final store transaction
+/// additionally asserts every `(key, expect)` check — e.g. that the
+/// `ClusterRole` a new `ClusterRoleBinding` references is still at the exact
+/// `mod_rev` the caller verified. A failed check surfaces as
+/// `409 Conflict` (the object itself stays absent). The fence is scoped to
+/// the exact storage key, so no other write issued by the same task
+/// (nested admission reads, other kinds) is ever affected.
+///
+/// The fence travels as a task-local, so it reaches ONLY the in-process
+/// `Loopback` transport; [`Self::applied`] lets the caller fail closed when
+/// the create committed without it (e.g. over a remote transport).
+#[derive(Debug)]
+pub struct CreatePreconditions {
+    key: Bytes,
+    checks: Vec<(Bytes, ExpectRev)>,
+    applied: AtomicBool,
+}
+
+impl CreatePreconditions {
+    /// Fence the create of the object stored under `key` on `checks`.
+    #[must_use]
+    pub fn new(key: impl Into<Bytes>, checks: Vec<(Bytes, ExpectRev)>) -> Self {
+        Self {
+            key: key.into(),
+            checks,
+            applied: AtomicBool::new(false),
+        }
+    }
+
+    /// `true` once a non-dry-run store transaction for [`Self::key`]
+    /// carried every check.
+    #[must_use]
+    pub fn applied(&self) -> bool {
+        self.applied.load(Ordering::Acquire)
+    }
+
+    /// Storage key of the fenced create.
+    #[must_use]
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+}
+
+tokio::task_local! {
+    static CREATE_PRECONDITIONS: Arc<CreatePreconditions>;
+}
+
+/// Runs `fut` with `pre` fencing the create of `pre.key()` (see
+/// [`CreatePreconditions`]).
+pub async fn with_create_preconditions<F: core::future::Future>(
+    pre: Arc<CreatePreconditions>,
+    fut: F,
+) -> F::Output {
+    CREATE_PRECONDITIONS.scope(pre, fut).await
+}
+
+/// The scoped compare-only checks for a create of `key` (marking the fence
+/// applied), or `None` when no fence targets `key`.
+fn scoped_create_checks(key: &str) -> Option<Vec<BatchOp>> {
+    CREATE_PRECONDITIONS
+        .try_with(|pre| {
+            (pre.key.as_ref() == key.as_bytes()).then(|| {
+                pre.applied.store(true, Ordering::Release);
+                pre.checks
+                    .iter()
+                    .map(|(k, expect)| BatchOp::check(k.clone(), *expect))
+                    .collect()
+            })
+        })
+        .ok()
+        .flatten()
 }
 
 /// Which strategy a PUT runs.
@@ -1188,6 +1267,12 @@ impl<S: KvStore> ApiPipeline<S> {
         let value = encode_stored(obj)?;
         let expect = ExpectRev::Absent;
         let mut side = plan.ops.clone();
+        // Caller-scoped compare-only fence (see `CreatePreconditions`).
+        let fence = scoped_create_checks(&key);
+        let fenced = fence.as_ref().is_some_and(|c| !c.is_empty());
+        if let Some(checks) = fence {
+            side.extend(checks);
+        }
         if let Some(legacy_key) = legacy {
             // Atomically fence the legacy key as absent (deleting an absent key
             // is a store no-op, while an existing legacy key triggers Conflict).
@@ -1208,7 +1293,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 Ok(Some(out))
             }
             None => {
-                let at = if plan.ops.is_empty() {
+                let at = if plan.ops.is_empty() && !fenced {
                     None
                 } else {
                     self.unchanged_at::<K>(&name, &key, expect).await?
@@ -1216,6 +1301,16 @@ impl<S: KvStore> ApiPipeline<S> {
                 let Some(at) = at else {
                     return Err(ApiError::already_exists(qr::<K>(), &name).storage_race());
                 };
+                if fenced {
+                    // The object is still absent: a caller-scoped fence
+                    // check failed (never re-allocated or retried here).
+                    return Err(ApiError::conflict(
+                        qr::<K>(),
+                        &name,
+                        "a create precondition failed: a fenced object was modified; \
+                         re-read and verify it before retrying",
+                    ));
+                }
                 if let Some(svc) = obj.service() {
                     self.check_lost_explicit(svc, plan, at).await?;
                 }
@@ -2918,6 +3013,82 @@ mod tests {
         ensure_namespace("a", &mut cm).unwrap();
         assert_eq!(cm.metadata.namespace, "a");
         assert!(ensure_namespace("b", &mut cm).is_err());
+    }
+
+    /// Astra R5 P1-1: a scoped [`CreatePreconditions`] fence commits
+    /// atomically with the full `create` of EXACTLY its key: a failed check
+    /// is `409 Conflict` with the object still absent, a create of any other
+    /// key is never fenced, and a passing check creates normally.
+    #[tokio::test]
+    async fn r6_p1_1_create_preconditions_fence_only_the_target_key() {
+        use rk_api_core::Namespace;
+
+        let p = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new());
+        let admin = Identity::new("admin").with_group("system:masters");
+        let w = WriteOpts::new(&admin, false);
+        let mut ns = Namespace::default();
+        "fence".clone_into(&mut ns.metadata.name);
+        Box::pin(p.create::<Namespace>("", ns, &w)).await.unwrap();
+        let cm = |name: &str| {
+            let mut c = ConfigMap::default();
+            name.clone_into(&mut c.metadata.name);
+            c
+        };
+        let guard = Box::pin(p.create::<ConfigMap>("fence", cm("guard"), &w))
+            .await
+            .unwrap();
+        let guard_rev = parse_rv(&guard.metadata.resource_version).unwrap().unwrap();
+        let guard_key = Bytes::from(<ConfigMap as ApiKind>::DEF.key("fence", "guard"));
+        let target_key = <ConfigMap as ApiKind>::DEF.key("fence", "target");
+
+        // Failing check (`guard` is not absent): 409, target stays absent.
+        let failing = Arc::new(CreatePreconditions::new(
+            target_key.clone(),
+            vec![(guard_key.clone(), ExpectRev::Absent)],
+        ));
+        let err = with_create_preconditions(
+            Arc::clone(&failing),
+            Box::pin(p.create::<ConfigMap>("fence", cm("target"), &w)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.code(), err.reason()), (409, "Conflict"));
+        assert!(failing.applied());
+        assert!(
+            p.store
+                .get(target_key.as_bytes(), None)
+                .await
+                .unwrap()
+                .0
+                .is_none()
+        );
+
+        // The same failing fence never touches a create of another key.
+        let other = Arc::new(CreatePreconditions::new(
+            target_key.clone(),
+            vec![(guard_key.clone(), ExpectRev::Absent)],
+        ));
+        with_create_preconditions(
+            Arc::clone(&other),
+            Box::pin(p.create::<ConfigMap>("fence", cm("unrelated"), &w)),
+        )
+        .await
+        .unwrap();
+        assert!(!other.applied());
+
+        // Passing check (`guard` still at its observed revision): created.
+        let passing = Arc::new(CreatePreconditions::new(
+            target_key.clone(),
+            vec![(guard_key, ExpectRev::Exact(guard_rev))],
+        ));
+        let created = with_create_preconditions(
+            Arc::clone(&passing),
+            Box::pin(p.create::<ConfigMap>("fence", cm("target"), &w)),
+        )
+        .await
+        .unwrap();
+        assert!(passing.applied());
+        assert_eq!(created.metadata.name, "target");
     }
 
     #[test]

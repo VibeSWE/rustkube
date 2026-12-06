@@ -24,6 +24,7 @@ mod regress_r6;
 mod regress_r7;
 mod regress_r8;
 mod regress_r9;
+mod regress_rest_r6;
 mod storage;
 mod workloads;
 
