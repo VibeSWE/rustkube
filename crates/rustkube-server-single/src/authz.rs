@@ -204,13 +204,22 @@ pub const KEY_RBAC_MIGRATION_MARKER: &[u8] =
 /// `system:rk-controller-manager` were granted once. Present ⇒ never granted
 /// again, so an admin who later deletes or narrows them keeps that decision.
 pub const MIGRATION_V3_CONTROLLER_MANAGER: &[u8] = b"v3-controller-manager";
-/// Migration marker (current): on top of [`MIGRATION_V3_CONTROLLER_MANAGER`],
+/// Migration marker: on top of [`MIGRATION_V3_CONTROLLER_MANAGER`],
 /// an **exact** `127db85` R1 controller-manager `ClusterRole` was upgraded in
 /// place (`resourceVersion`-guarded). A fresh marker because `12500f7` already
 /// wrote `v3-controller-manager` *without* that upgrade, so an R1 -> `12500f7`
 /// -> current store must still be checked once; administrator deletions and
 /// customisations are preserved either way.
 pub const MIGRATION_V4_CONTROLLER_MANAGER: &[u8] = b"v4-controller-manager";
+/// Migration marker (current): on top of [`MIGRATION_V4_CONTROLLER_MANAGER`],
+/// an **exact** v4 controller-manager `ClusterRole`
+/// ([`controller_manager_cluster_role_v4`], frozen) was upgraded in place
+/// (`resourceVersion`-guarded) to the role that also covers the DaemonSet,
+/// StatefulSet, Disruption and NodeLifecycle controllers the server now runs
+/// ([`CORE_CONTROLLERS`]). Administrator deletions and customisations are
+/// preserved, as before.
+pub const MIGRATION_V5_WORKLOAD_CONTROLLERS: &[u8] = b"v5-workload-controllers";
+
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -610,35 +619,67 @@ pub fn bootstrap_cluster_role_binding() -> ClusterRoleBinding {
 /// default-ServiceAccount controller is the single owner of `default`
 /// ServiceAccounts (it applies `--no-automount-default-sa-token`
 /// consistently; two racing creators would not).
-pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 6] = [
+///
+/// DaemonSet, StatefulSet, Disruption and NodeLifecycle are upstream
+/// `kube-controller-manager` defaults (`cmd/kube-controller-manager/app/
+/// apps.go:35,67`, `policy.go:30`, `core.go:164` at v1.37.3). NodeLifecycle
+/// is the single owner of the condition / `unschedulable` NoSchedule taints
+/// and of the `not-ready` / `unreachable` NoExecute taints while it runs
+/// (see [`crate::controllers::run_node_controller_with_join`]).
+pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 10] = [
     rk_controller_manager::ControllerName::ReplicaSet,
     rk_controller_manager::ControllerName::Deployment,
     rk_controller_manager::ControllerName::EndpointSlice,
     rk_controller_manager::ControllerName::Namespace,
     rk_controller_manager::ControllerName::RootCaPublisher,
     rk_controller_manager::ControllerName::GarbageCollector,
+    rk_controller_manager::ControllerName::DaemonSet,
+    rk_controller_manager::ControllerName::StatefulSet,
+    rk_controller_manager::ControllerName::Disruption,
+    rk_controller_manager::ControllerName::NodeLifecycle,
 ];
 
 /// `(group, resource)` objects some [`CORE_CONTROLLERS`] member **creates**
-/// (the only `create` grants): ReplicaSet → pods, Deployment → replicasets,
-/// EndpointSlice → endpointslices, RootCaPublisher → `kube-root-ca.crt`
-/// configmaps, every controller → events.
+/// (the only `create` grants): ReplicaSet / DaemonSet / StatefulSet → pods,
+/// Deployment → replicasets, DaemonSet / StatefulSet → controllerrevisions
+/// (upstream `daemon-set-controller` / `statefulset-controller` roles),
+/// StatefulSet → `volumeClaimTemplates` claims, EndpointSlice →
+/// endpointslices, RootCaPublisher → `kube-root-ca.crt` configmaps, every
+/// controller → events.
 pub const CONTROLLER_MANAGER_CREATES: &[(&str, &str)] = &[
     ("", "configmaps"),
     ("", "events"),
+    ("", "persistentvolumeclaims"),
     ("", "pods"),
+    ("apps", "controllerrevisions"),
     ("apps", "replicasets"),
     ("discovery.k8s.io", "endpointslices"),
     ("events.k8s.io", "events"),
 ];
 
-/// Status / finalize subresources [`CORE_CONTROLLERS`] write.
+/// Status / finalize subresources [`CORE_CONTROLLERS`] write: NodeLifecycle
+/// writes `nodes/status` (`Unknown` conditions) and `pods/status`
+/// (`MarkPodsNotReady`, `DisruptionTarget`), as upstream's `node-controller`
+/// role allows; DaemonSet, StatefulSet and Disruption write their own
+/// `/status`.
 pub const CONTROLLER_MANAGER_SUBRESOURCES: &[(&str, &str)] = &[
     ("", "namespaces/finalize"),
     ("", "namespaces/status"),
+    ("", "nodes/status"),
+    ("", "pods/status"),
+    ("apps", "daemonsets/status"),
     ("apps", "deployments/status"),
     ("apps", "replicasets/status"),
+    ("apps", "statefulsets/status"),
+    ("policy", "poddisruptionbudgets/status"),
 ];
+
+/// `get` on `*/scale` of every group: the Disruption controller resolves a
+/// PDB-selected pod's controller that is not a Deployment, ReplicaSet,
+/// StatefulSet or ReplicationController through its `/scale` subresource
+/// (upstream `disruption-controller` role, `controller_policy.go`:
+/// `NewRule("get").Groups("*").Resources("*/scale")`).
+pub const CONTROLLER_MANAGER_SCALE_READ: (&str, &str) = ("*", "*/scale");
 
 fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
@@ -735,10 +776,131 @@ pub fn controller_manager_cluster_role() -> ClusterRole {
     for (g, rs) in subs {
         rules.push(rule(&["patch", "update"], g, rs));
     }
+    let (scale_group, scale_resource) = CONTROLLER_MANAGER_SCALE_READ;
+    rules.push(rule(&["get"], scale_group, vec![scale_resource]));
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_CONTROLLER_MANAGER),
         rules: Some(rules),
+        aggregation_rule: None,
+    }
+}
+
+/// `(verbs, apiGroup, resources)` of one frozen rule.
+type FrozenRule = (
+    &'static [&'static str],
+    &'static str,
+    &'static [&'static str],
+);
+
+const GC_NS_VERBS_V4: &[&str] = &[
+    "delete",
+    "deletecollection",
+    "get",
+    "list",
+    "patch",
+    "update",
+    "watch",
+];
+
+/// The rules of `ClusterRole/system:rk-controller-manager` as `381ebd1`
+/// created them (marker [`MIGRATION_V4_CONTROLLER_MANAGER`], current until
+/// [`MIGRATION_V5_WORKLOAD_CONTROLLERS`]). FROZEN: historical data compared
+/// verbatim with what those servers stored, never re-derived from today's
+/// registry.
+const CONTROLLER_MANAGER_V4: &[FrozenRule] = &[
+    (
+        GC_NS_VERBS_V4,
+        "",
+        &[
+            "configmaps",
+            "endpoints",
+            "events",
+            "limitranges",
+            "persistentvolumeclaims",
+            "pods",
+            "podtemplates",
+            "replicationcontrollers",
+            "resourcequotas",
+            "secrets",
+            "serviceaccounts",
+            "services",
+        ],
+    ),
+    (
+        &["delete", "get", "list", "patch", "update", "watch"],
+        "",
+        &["namespaces", "nodes", "persistentvolumes"],
+    ),
+    (
+        GC_NS_VERBS_V4,
+        "apps",
+        &[
+            "controllerrevisions",
+            "daemonsets",
+            "deployments",
+            "replicasets",
+            "statefulsets",
+        ],
+    ),
+    (GC_NS_VERBS_V4, "autoscaling", &["horizontalpodautoscalers"]),
+    (GC_NS_VERBS_V4, "batch", &["cronjobs", "jobs"]),
+    (GC_NS_VERBS_V4, "coordination.k8s.io", &["leases"]),
+    (GC_NS_VERBS_V4, "discovery.k8s.io", &["endpointslices"]),
+    (GC_NS_VERBS_V4, "events.k8s.io", &["events"]),
+    (
+        GC_NS_VERBS_V4,
+        "networking.k8s.io",
+        &["ingresses", "networkpolicies"],
+    ),
+    (GC_NS_VERBS_V4, "policy", &["poddisruptionbudgets"]),
+    (
+        &["delete", "deletecollection", "get", "list", "watch"],
+        "rbac.authorization.k8s.io",
+        &["rolebindings", "roles"],
+    ),
+    (
+        &["get", "list", "watch"],
+        "rbac.authorization.k8s.io",
+        &["clusterrolebindings", "clusterroles"],
+    ),
+    (&["create"], "", &["configmaps", "events", "pods"]),
+    (&["create"], "apps", &["replicasets"]),
+    (&["create"], "discovery.k8s.io", &["endpointslices"]),
+    (&["create"], "events.k8s.io", &["events"]),
+    (
+        &["patch", "update"],
+        "",
+        &["namespaces/finalize", "namespaces/status"],
+    ),
+    (
+        &["patch", "update"],
+        "apps",
+        &["deployments/status", "replicasets/status"],
+    ),
+];
+
+/// The frozen v4 (`381ebd1`) `ClusterRole/system:rk-controller-manager`
+/// ([`CONTROLLER_MANAGER_V4`]): the only rule set (besides
+/// [`controller_manager_cluster_role_r1`] on a pre-v4 store) the
+/// [`MIGRATION_V5_WORKLOAD_CONTROLLERS`] migration replaces in place.
+#[must_use]
+pub fn controller_manager_cluster_role_v4() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CONTROLLER_MANAGER),
+        rules: Some(
+            CONTROLLER_MANAGER_V4
+                .iter()
+                .map(|&(verbs, group, resources)| PolicyRule {
+                    verbs: Some(strs(verbs)),
+                    api_groups: vec![group.to_owned()],
+                    resources: strs(resources),
+                    resource_names: Vec::new(),
+                    non_resource_urls: Vec::new(),
+                })
+                .collect(),
+        ),
         aggregation_rule: None,
     }
 }
@@ -2163,6 +2325,87 @@ mod tests {
             !CORE_CONTROLLERS.contains(&rk_controller_manager::ControllerName::ServiceAccount),
             "the server's own default-SA controller is the single owner"
         );
+    }
+
+    /// Audit round 2 CD2: the DaemonSet / StatefulSet / Disruption /
+    /// NodeLifecycle controllers run, with exactly the upstream
+    /// `controller_policy.go` grants the derived role lacked, and the
+    /// current role is the frozen v4 role plus only those grants (so the
+    /// v5 migration's `from` is what `381ebd1` stored).
+    #[test]
+    fn a2_cd2_workload_controllers_run_with_exact_grants_on_top_of_frozen_v4() {
+        use rk_controller_manager::ControllerName as C;
+        for c in [
+            C::DaemonSet,
+            C::StatefulSet,
+            C::Disruption,
+            C::NodeLifecycle,
+        ] {
+            assert!(CORE_CONTROLLERS.contains(&c), "{c} must run");
+        }
+        let role = controller_manager_cluster_role();
+        for (g, r, verb) in [
+            ("apps", "controllerrevisions", "create"),
+            ("", "persistentvolumeclaims", "create"),
+            ("", "nodes/status", "update"),
+            ("", "pods/status", "update"),
+            ("apps", "daemonsets/status", "update"),
+            ("apps", "statefulsets/status", "update"),
+            ("policy", "poddisruptionbudgets/status", "update"),
+            ("*", "*/scale", "get"),
+        ] {
+            assert!(role_allows(&role, g, r, verb), "{verb} {g}/{r}");
+        }
+        assert!(!role_allows(&role, "*", "*/scale", "update"));
+        let v4 = controller_manager_cluster_role_v4().rules.unwrap();
+        let rules = role.rules.unwrap();
+        let rule = |verbs: &[&str], g: &str, rs: &[&str]| PolicyRule {
+            verbs: Some(strs(verbs)),
+            api_groups: vec![g.to_owned()],
+            resources: strs(rs),
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        };
+        // GC / Namespace / RBAC rules: unchanged since v4.
+        assert_eq!(rules.get(..12), v4.get(..12));
+        let tail = vec![
+            rule(
+                &["create"],
+                "",
+                &["configmaps", "events", "persistentvolumeclaims", "pods"],
+            ),
+            rule(&["create"], "apps", &["controllerrevisions", "replicasets"]),
+            rule(&["create"], "discovery.k8s.io", &["endpointslices"]),
+            rule(&["create"], "events.k8s.io", &["events"]),
+            rule(
+                &["patch", "update"],
+                "",
+                &[
+                    "namespaces/finalize",
+                    "namespaces/status",
+                    "nodes/status",
+                    "pods/status",
+                ],
+            ),
+            rule(
+                &["patch", "update"],
+                "apps",
+                &[
+                    "daemonsets/status",
+                    "deployments/status",
+                    "replicasets/status",
+                    "statefulsets/status",
+                ],
+            ),
+            rule(
+                &["patch", "update"],
+                "policy",
+                &["poddisruptionbudgets/status"],
+            ),
+            rule(&["get"], "*", &["*/scale"]),
+        ];
+        assert_eq!(rules.get(12..), Some(tail.as_slice()));
+        assert_eq!(v4.len(), 18);
     }
 
     #[test]
