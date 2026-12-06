@@ -118,6 +118,11 @@ NODE_NAME = "rk-helm-node"
 INSTALL_TIMEOUT_S = 180
 # Kinds watched around every `--wait` command (one watch stream each).
 WATCH_KINDS = ("deployments", "replicasets", "pods", "secrets")
+# Workload streams that must each prove MVCC RV progress through `deployed_rv`
+# (via a watch BOOKMARK or later event) before watches close or EC2 passes.
+WORKLOAD_WATCH_KINDS = ("deployments", "replicasets", "pods")
+WATCH_FENCE_ANNOTATION = "rustkube.io/watch-fence"
+FIELD_MANAGER_WATCH_FENCE = "rk-watch-fence"
 # A watch that ends on its own is resumed from the last resourceVersion seen.
 WATCH_MAX_RECONNECTS = 5
 # After helm exits the watches stay open until the roll-out and helm's
@@ -620,23 +625,30 @@ def replay_rollout(rollout: dict[str, Any], expect: dict[str, Any]) -> dict[str,
     Helm's release Secret said `deployed` (`record.deployed`)."""
     problems: list[str] = []
     streams = need(rollout, "streams")
+    stream_progress: dict[str, int] = {}
     for kind in WATCH_KINDS:
         st = streams.get(kind) or {}
         if not isinstance(st.get("list_rv"), str) or not st["list_rv"].isdigit():
             problems.append(f"watch {kind}: no initial list ({st.get('error') or 'resourceVersion ' + repr(st.get('list_rv'))})")
-        elif st.get("error"):
-            problems.append(f"watch {kind}: {st['error']}")
+        else:
+            stream_progress[kind] = int(st["list_rv"])
+            if st.get("error"):
+                problems.append(f"watch {kind}: {st['error']}")
     ordered: list[tuple[int, int, dict[str, Any]]] = []
     last: dict[str, int] = {}
     for idx, event in enumerate(need(rollout, "events")):
-        kind, rv = event.get("kind"), event.get("rv")
-        if kind not in WATCH_KINDS or event.get("type") not in ("ADDED", "MODIFIED", "DELETED") or not (isinstance(rv, str) and rv.isdigit()):
-            problems.append(f"watch event #{idx} is malformed (kind={kind!r} type={event.get('type')!r} resourceVersion={rv!r})")
+        kind, rv, etype = event.get("kind"), event.get("rv"), event.get("type")
+        if kind not in WATCH_KINDS or etype not in ("ADDED", "MODIFIED", "DELETED", "BOOKMARK") or not (isinstance(rv, str) and rv.isdigit()):
+            problems.append(f"watch event #{idx} is malformed (kind={kind!r} type={etype!r} resourceVersion={rv!r})")
             continue
-        if int(rv) < last.get(kind, 0):
+        rv_i = int(rv)
+        if rv_i < last.get(kind, 0):
             problems.append(f"watch {kind}: resourceVersion went backwards ({rv} after {last[kind]})")
-        last[kind] = int(rv)
-        ordered.append((int(rv), idx, event))
+        last[kind] = rv_i
+        if rv_i > stream_progress.get(kind, -1):
+            stream_progress[kind] = rv_i
+        if etype != "BOOKMARK":
+            ordered.append((rv_i, idx, event))
     ordered.sort(key=lambda item: (item[0], item[1]))
     state: dict[str, dict[str, dict[str, Any]]] = {kind: {} for kind in WATCH_KINDS}
 
@@ -713,11 +725,32 @@ def replay_rollout(rollout: dict[str, Any], expect: dict[str, Any]) -> dict[str,
         else:
             state[event["kind"]][key(obj)] = obj
         observe({"rv": str(rv), "t_mono": event.get("t_mono"), "t_wall": event.get("t_wall")})
-    return {"problems": problems, "track": track, "record": record, "common_ready": common_ready, "events": len(ordered)}
+    return {
+        "problems": problems,
+        "track": track,
+        "record": record,
+        "common_ready": common_ready,
+        "events": len(ordered),
+        "stream_progress": stream_progress,
+    }
+
+
+def workload_streams_progressed(replay: dict[str, Any]) -> bool:
+    """Whether every workload watch stream (`deployments`, `replicasets`,
+    `pods`) has observed a watch event or BOOKMARK at or past the release
+    Secret's `deployed` resourceVersion."""
+    deployed = replay["record"]["deployed"]
+    if deployed is None or deployed.get("baseline"):
+        return False
+    deployed_rv = int(deployed["rv"])
+    progress = replay.get("stream_progress") or {}
+    return all(progress.get(kind, -1) >= deployed_rv for kind in WORKLOAD_WATCH_KINDS)
 
 
 def rollout_observed(rollout: dict[str, Any], expect: dict[str, Any]) -> bool:
-    """Whether the watch has already seen a common complete roll-out and Helm's record."""
+    """Whether the watch has already seen a common complete roll-out, Helm's
+    `deployed` record, and MVCC progress through `deployed_rv` on every
+    workload watch stream (`deployments`, `replicasets`, `pods`)."""
     try:
         replay = replay_rollout(rollout, expect)
     except (VerificationError, KeyError, TypeError, AttributeError, ValueError):
@@ -726,6 +759,7 @@ def rollout_observed(rollout: dict[str, Any], expect: dict[str, Any]) -> bool:
         replay["record"]["deployed"] is not None
         and replay["common_ready"] is not None
         and all(tr["ready"] is not None for tr in replay["track"].values())
+        and workload_streams_progressed(replay)
     )
 
 
@@ -795,6 +829,7 @@ def analyze_rollout(rollout: dict[str, Any], cmd: dict[str, Any], expect: dict[s
         "requested_checksum": expect["checksum"],
         "record": {"name": record["name"], "statuses": record["statuses"], "deployed_rv": (deployed or {}).get("rv")},
         "common_ready_rv": (common_ready or {}).get("rv"),
+        "stream_progress": {k: str(v) for k, v in replay["stream_progress"].items()},
         "watch_events": replay["events"],
         "deployments": {},
     }
@@ -803,6 +838,15 @@ def analyze_rollout(rollout: dict[str, Any], cmd: dict[str, Any], expect: dict[s
     elif deployed.get("baseline"):
         failures.append(f"release Secret {record['name']} was already 'deployed' before the command started")
         deployed = None
+    if deployed is not None:
+        deployed_rv = int(deployed["rv"])
+        for kind in WORKLOAD_WATCH_KINDS:
+            prog = replay["stream_progress"].get(kind)
+            if prog is None or prog < deployed_rv:
+                failures.append(
+                    f"watch {kind}: stream progress resourceVersion {prog} did not reach release Secret 'deployed' "
+                    f"resourceVersion {deployed_rv} (an earlier readiness loss could still be undelivered)"
+                )
     for name, tr in replay["track"].items():
         ready, requested = tr["ready"], tr["requested"]
         info: dict[str, Any] = {k: v for k, v in tr["facts"].items() if k != "requested"}
@@ -1767,10 +1811,14 @@ def compact_rollout(rollout: dict[str, Any]) -> dict[str, Any]:
         },
         "baseline": {kind: [summarize_watch_object(kind, o) for o in objs] for kind, objs in (rollout.get("baseline") or {}).items()},
         "timeline": [
-            {
-                "rv": e.get("rv"), "t_s": round((e.get("t_mono") or 0.0) - t0, 4), "kind": e.get("kind"), "type": e.get("type"),
-                **summarize_watch_object(str(e.get("kind")), e.get("object") or {}),
-            }
+            (
+                {"rv": e.get("rv"), "t_s": round((e.get("t_mono") or 0.0) - t0, 4), "kind": e.get("kind"), "type": "BOOKMARK"}
+                if e.get("type") == "BOOKMARK"
+                else {
+                    "rv": e.get("rv"), "t_s": round((e.get("t_mono") or 0.0) - t0, 4), "kind": e.get("kind"), "type": e.get("type"),
+                    **summarize_watch_object(str(e.get("kind")), e.get("object") or {}),
+                }
+            )
             for e in sorted(rollout.get("events") or [], key=order)
         ],  # fmt: skip
     }
@@ -1931,11 +1979,38 @@ def open_watch(kube: Any, path: str, timeout: float = 10.0) -> tuple[Any, Any]:
     return conn, resp
 
 
+def patch_merge(kube: Any, path: str, body: dict[str, Any], timeout: float = 5.0) -> tuple[int, Any]:
+    """Send an RFC 7386 `application/merge-patch+json` PATCH over `kube`."""
+    if hasattr(kube, "patch"):
+        return kube.patch(path, body, timeout=timeout)
+    conn = http.client.HTTPSConnection(kube.host, kube.port, context=kube.ctx, timeout=timeout)
+    try:
+        payload = json.dumps(body).encode("utf-8")
+        conn.request(
+            "PATCH",
+            path,
+            body=payload,
+            headers={"Accept": "application/json", "Content-Type": "application/merge-patch+json"},
+        )
+        resp = conn.getresponse()
+        raw = resp.read()
+        status = resp.status
+    finally:
+        conn.close()
+    if not raw:
+        return status, None
+    try:
+        return status, json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return status, raw.decode("utf-8", errors="replace")
+
+
 class RolloutWatch:
     """The observer of `analyze_rollout`: lists, then watches from the list's
-    resourceVersion, every kind of `WATCH_KINDS` in one namespace (a stream
-    and a reader thread per kind). `start()` returns once every stream is
-    open; `stop()` closes them. A reader only ever appends events, stamped
+    resourceVersion with `allowWatchBookmarks=true`, every kind of
+    `WATCH_KINDS` in one namespace (a stream and a reader thread per kind).
+    `start()` returns once every stream is open; `stop()` closes them. A
+    reader only ever appends events (including `BOOKMARK` progress), stamped
     on receipt with this process's monotonic clock."""
 
     def __init__(self, kube: Any, ns: str) -> None:
@@ -1951,7 +2026,7 @@ class RolloutWatch:
 
     def _open(self, kind: str, rv: str) -> None:
         path = RESOURCES[kind].format(ns=self.ns)
-        self._conns[kind] = open_watch(self.kube, f"{path}?watch=1&resourceVersion={rv}")
+        self._conns[kind] = open_watch(self.kube, f"{path}?watch=1&allowWatchBookmarks=true&resourceVersion={rv}")
 
     def _close(self, kind: str) -> None:
         pair = self._conns.get(kind)
@@ -1974,6 +2049,8 @@ class RolloutWatch:
                 if status != 200 or not isinstance(data, dict) or not isinstance(data.get("items"), list):
                     raise VerificationError(f"list HTTP {status}")
                 st["list_rv"] = str((data.get("metadata") or {}).get("resourceVersion"))
+                if st["list_rv"].isdigit():
+                    st["progress_rv"] = st["list_rv"]
                 self.baseline[kind] = [slim_watch_object(kind, o) for o in data["items"]]
                 self._open(kind, st["list_rv"])
                 st["opened_mono"] = time.monotonic()
@@ -1995,39 +2072,68 @@ class RolloutWatch:
                 line = b""
             received = time.monotonic(), time.time()
             if self._stop.is_set():
-                st["end"] = "stopped"
+                with self._lock:
+                    st["end"] = "stopped"
                 break
             if not line:
                 # Ended without being asked to: resume from the last
                 # resourceVersion seen, as a client-go reflector would.
-                st["reconnects"] = st.get("reconnects", 0) + 1
-                if st["reconnects"] > WATCH_MAX_RECONNECTS:
-                    st["error"] = f"stream ended {st['reconnects']} times"
+                with self._lock:
+                    st["reconnects"] = st.get("reconnects", 0) + 1
+                    reconnects = st["reconnects"]
+                if reconnects > WATCH_MAX_RECONNECTS:
+                    with self._lock:
+                        st["error"] = f"stream ended {reconnects} times"
                     break
                 try:
                     self._conns[kind][0].close()
                     self._open(kind, last_rv)
                 except (OSError, http.client.HTTPException, VerificationError) as exc:
-                    st["error"] = f"could not resume after resourceVersion {last_rv}: {type(exc).__name__}: {exc}"
+                    with self._lock:
+                        st["error"] = f"could not resume after resourceVersion {last_rv}: {type(exc).__name__}: {exc}"
                     break
                 continue
             try:
                 event = json.loads(line)
                 etype, obj = event["type"], event["object"]
             except (ValueError, KeyError, TypeError):
-                st["error"] = f"undecodable watch line {line[:120]!r}"
+                with self._lock:
+                    st["error"] = f"undecodable watch line {line[:120]!r}"
                 break
             if etype == "BOOKMARK":
+                bm_rv = str((obj.get("metadata") or {}).get("resourceVersion")) if isinstance(obj, dict) else ""
+                if not bm_rv.isdigit():
+                    with self._lock:
+                        st["error"] = f"bookmark without numeric resourceVersion: {json.dumps(obj)[:200]}"
+                    break
+                last_rv = bm_rv
+                with self._lock:
+                    st["bookmark_rv"] = bm_rv
+                    st["progress_rv"] = bm_rv
+                    self._events.append(
+                        {
+                            "kind": kind,
+                            "type": "BOOKMARK",
+                            "rv": bm_rv,
+                            "t_mono": received[0],
+                            "t_wall": received[1],
+                            "object": {"metadata": {"resourceVersion": bm_rv}},
+                        }
+                    )
                 continue
             if etype not in ("ADDED", "MODIFIED", "DELETED") or not isinstance(obj, dict):
-                st["error"] = f"watch sent {etype}: {json.dumps(obj)[:300]}"
+                with self._lock:
+                    st["error"] = f"watch sent {etype}: {json.dumps(obj)[:300]}"
                 break
             last_rv = str((obj.get("metadata") or {}).get("resourceVersion"))
             with self._lock:
+                if last_rv.isdigit():
+                    st["progress_rv"] = last_rv
                 self._events.append(
                     {"kind": kind, "type": etype, "rv": last_rv, "t_mono": received[0], "t_wall": received[1], "object": slim_watch_object(kind, obj)}
                 )
-        st["ended_mono"] = time.monotonic()
+        with self._lock:
+            st["ended_mono"] = time.monotonic()
 
     def wait_for(self, done: Callable[[dict[str, Any]], bool], timeout_s: float, interval_s: float = 0.05) -> bool:
         deadline = time.monotonic() + timeout_s
@@ -2052,14 +2158,16 @@ class RolloutWatch:
                 pair[0].close()
             except (OSError, ValueError):
                 pass
-        for kind, st in self.streams.items():
-            if "opened_mono" in st and "end" not in st and "error" not in st:
-                st["error"] = "the reader did not stop"
+        with self._lock:
+            for kind, st in self.streams.items():
+                if "opened_mono" in st and "end" not in st and "error" not in st:
+                    st["error"] = "the reader did not stop"
 
     def evidence(self) -> dict[str, Any]:
         with self._lock:
             events = list(self._events)
-        return {"namespace": self.ns, "t0_mono": self.t0_mono, "baseline": self.baseline, "streams": self.streams, "events": events}
+            streams = {k: dict(v) for k, v in self.streams.items()}
+        return {"namespace": self.ns, "t0_mono": self.t0_mono, "baseline": self.baseline, "streams": streams, "events": events}
 
 
 def http_get_text(host: str, port: int, path: str, timeout: float = 3.0) -> dict[str, Any]:
@@ -2132,18 +2240,115 @@ class Lifecycle:
             return False
         return True
 
+    def _fence_target_names(self, snap: dict[str, Any], kind: str) -> list[str]:
+        """Non-terminating object names of `kind` in `snap`, preferring active
+        release objects so a harmless metadata annotation fence advances the
+        open watch stream past `deployed_rv` without waiting for a 60s tick."""
+        names: list[str] = []
+        seen: set[str] = set()
+
+        def add(item: dict[str, Any]) -> None:
+            meta = item.get("metadata") or {}
+            name = meta.get("name")
+            if isinstance(name, str) and name and not meta.get("deletionTimestamp") and name not in seen:
+                seen.add(name)
+                names.append(name)
+
+        for dep_name in release_deployments(RELEASE):
+            try:
+                dep, rsets, pods = current_pods(snap, dep_name)
+            except (VerificationError, KeyError, TypeError):
+                continue
+            if kind == "deployments":
+                add(dep)
+            elif kind == "replicasets":
+                for rs in rsets:
+                    if (rs.get("spec") or {}).get("replicas", 0) > 0:
+                        add(rs)
+            elif kind == "pods":
+                for p in pods:
+                    add(p)
+        for item in (snap.get("objects") or {}).get(kind) or []:
+            if isinstance(item, dict):
+                add(item)
+        return names
+
+    def _fence_workload_streams(
+        self, snap: dict[str, Any], op: str, deployed_rv: int, kinds: list[str], attempt: int
+    ) -> None:
+        """Advance lagging workload watch streams past `deployed_rv` with one
+        harmless metadata annotation merge-patch per kind under a dedicated
+        fieldManager so any pending earlier events (`<= deployed_rv`) MUST be
+        delivered on each open stream before watches close."""
+        body = {"metadata": {"annotations": {WATCH_FENCE_ANNOTATION: f"{op}-{deployed_rv}-{attempt}"}}}
+        for kind in kinds:
+            candidates = self._fence_target_names(snap, kind)
+            if not candidates:
+                try:
+                    status, data = self.kube.get(RESOURCES[kind].format(ns=self.ns))
+                    if status == 200 and isinstance(data, dict):
+                        candidates = [
+                            str((o.get("metadata") or {}).get("name"))
+                            for o in data.get("items") or []
+                            if isinstance(o, dict)
+                            and (o.get("metadata") or {}).get("name")
+                            and not (o.get("metadata") or {}).get("deletionTimestamp")
+                        ]
+                except (OSError, http.client.HTTPException, VerificationError, AttributeError):
+                    continue
+            base = RESOURCES[kind].format(ns=self.ns)
+            for name in candidates:
+                try:
+                    status, _ = patch_merge(self.kube, f"{base}/{name}?fieldManager={FIELD_MANAGER_WATCH_FENCE}", body)
+                except (OSError, http.client.HTTPException, VerificationError, AttributeError):
+                    break
+                if status in (200, 201):
+                    break
+
     def waited(self, op: str, message: str, *args: str) -> dict[str, Any]:
         """Run one `--wait` command with the roll-out watch around it: the
         watch is open before the command starts and closed after it exited
-        (and, when it succeeded, after the roll-out and helm's `deployed`
-        record were both received, or `WATCH_LINGER_S` passed)."""
+        (and, when it succeeded, after the roll-out, helm's `deployed` record,
+        and MVCC progress through `deployed_rv` on every workload watch stream
+        were all received, or `WATCH_LINGER_S` passed)."""
         expect = rollout_expectation(RELEASE, self.chart, op, message)
         watch = self.watch_factory(self.kube, self.ns)
         watch.start()
         try:
             cmd = self.helm(op, *args, "--wait", "--timeout", f"{INSTALL_TIMEOUT_S}s", timeout=INSTALL_TIMEOUT_S + 60)
             at_return = snapshot(self.kube, self.ns)
-            lingered = cmd_ok(cmd) and watch.wait_for(lambda rollout: rollout_observed(rollout, expect), WATCH_LINGER_S)
+            lingered = False
+            if cmd_ok(cmd):
+                last_fence = 0.0
+                attempt = 0
+
+                def check_and_fence(rollout: dict[str, Any]) -> bool:
+                    nonlocal last_fence, attempt
+                    try:
+                        replay = replay_rollout(rollout, expect)
+                    except (VerificationError, KeyError, TypeError, AttributeError, ValueError):
+                        return False
+                    deployed = replay["record"]["deployed"]
+                    if deployed is None or deployed.get("baseline"):
+                        return False
+                    if (
+                        replay["common_ready"] is not None
+                        and all(tr["ready"] is not None for tr in replay["track"].values())
+                        and workload_streams_progressed(replay)
+                    ):
+                        return True
+                    now = time.monotonic()
+                    if attempt < 3 and (attempt == 0 or now - last_fence >= 2.0):
+                        deployed_rv = int(deployed["rv"])
+                        progress = replay.get("stream_progress") or {}
+                        lagging = [k for k in WORKLOAD_WATCH_KINDS if progress.get(k, -1) < deployed_rv]
+                        if lagging:
+                            attempt += 1
+                            last_fence = now
+                            self._fence_workload_streams(at_return, op, deployed_rv, lagging, attempt)
+                    return False
+
+                lingered = watch.wait_for(check_and_fence, WATCH_LINGER_S)
         finally:
             watch.stop()
         return {
@@ -2444,21 +2649,22 @@ def _stage_verified_client(
 
     verified = copy_and_check(cache_src)
     if not verified:
-        if cache_src.exists() and not cache_trusted:
+        src_untrusted = (not cache_trusted) or bool(
+            cache_src.parent.exists() and untrusted_reasons(str(cache_src.parent), trusted_uids, anchor, sticky_ok=False)
+        )
+        if cache_src.exists() and src_untrusted:
             target.unlink(missing_ok=True)
             raise VerificationError(f"{tool_key} {pin.version} in untrusted cache {cache} failed SHA-256 verification")
-        if cache_trusted:
-            pins.install_pin(cache, pin, log=lambda m: log(m))
-            verified = copy_and_check(cache_src)
-        else:
-            dl_cache = stage_dir / f".dl-{tool_key}"
-            os.mkdir(dl_cache, 0o700)
-            try:
-                dl_dest = pins.install_pin(dl_cache, pin, log=lambda m: log(m))
-                dl_src = pins.archive_path(dl_dest) if pin.member else dl_dest
-                verified = copy_and_check(dl_src)
-            finally:
-                shutil.rmtree(dl_cache, ignore_errors=True)
+        # Never write into an external cache directory on a miss: download
+        # straight into a private 0700 staging directory inside `stage_dir`.
+        dl_cache = stage_dir / f".dl-{tool_key}"
+        os.mkdir(dl_cache, 0o700)
+        try:
+            dl_dest = pins.install_pin(dl_cache, pin, log=lambda m: log(m))
+            dl_src = pins.archive_path(dl_dest) if pin.member else dl_dest
+            verified = copy_and_check(dl_src)
+        finally:
+            shutil.rmtree(dl_cache, ignore_errors=True)
     if not verified:
         target.unlink(missing_ok=True)
         raise VerificationError(f"{tool_key} {pin.version}: staged copy SHA-256 does not match pinned {pin.sha256}")
@@ -3746,12 +3952,20 @@ def remote_stage_script(parent: str) -> str:
     user or root, not group/world-writable — except a root-owned sticky
     ancestor such as `/tmp`, never `parent` itself."""
     clean = parent.rstrip("/")
-    if not clean.startswith("/") or os.path.normpath(clean) != clean:
+    if not clean.startswith("/") or os.path.normpath(clean) != clean or any(ch in clean for ch in "\r\n\0"):
         raise VerificationError(f"refusing unsafe --work-dir {parent!r}")
     q = shlex.quote(clean)
     return (
         "set -eu; umask 077; "
-        f"p={q}; me=$(id -u); created=0; "
+        f"p={q}; me=$(id -u); created=0; ok=0; d=''; sid=''; pid=''; "
+        'cleanup() { rc=$?; if [ "$ok" -eq 0 ]; then '
+        'if [ -n "$d" ] && [ ! -L "$d" ] && [ -d "$d" ]; then '
+        'if [ -z "$sid" ] || [ "$(stat -c "%d:%i" -- "$d" 2>/dev/null || true)" = "$sid" ]; then '
+        'rm -rf --one-file-system -- "$d" 2>/dev/null || true; fi; fi; '
+        'if [ "$created" -eq 1 ] && [ ! -L "$p" ] && [ -d "$p" ]; then '
+        'if [ -z "$pid" ] || [ "$(stat -c "%d:%i" -- "$p" 2>/dev/null || true)" = "$pid" ]; then '
+        'rmdir -- "$p" 2>/dev/null || true; fi; fi; fi; exit "$rc"; }; '
+        "trap cleanup EXIT; "
         'c=$(dirname -- "$p"); while :; do '
         'if [ -L "$c" ] || [ ! -d "$c" ]; then echo "stage path component $c is not a real directory" >&2; exit 3; fi; '
         'o=$(stat -c %u -- "$c"); m=$(stat -c %a -- "$c"); '
@@ -3760,25 +3974,35 @@ def remote_stage_script(parent: str) -> str:
         'if [ "$o" != 0 ] || [ $(( 0$m & 01000 )) -eq 0 ]; then '
         'echo "stage path component $c is group/world-writable ($m)" >&2; exit 3; fi; fi; '
         'if [ "$c" = / ]; then break; fi; c=$(dirname -- "$c"); done; '
-        'if [ ! -e "$p" ] && [ ! -L "$p" ]; then mkdir -m 0700 -- "$p"; created=1; fi; '
+        'if [ ! -e "$p" ] && [ ! -L "$p" ]; then mkdir -m 0700 -- "$p"; created=1; pid=$(stat -c "%d:%i" -- "$p"); fi; '
         'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "stage path component $p is not a real directory" >&2; exit 3; fi; '
         'o=$(stat -c %u -- "$p"); m=$(stat -c %a -- "$p"); '
         'if [ "$o" != "$me" ] && [ "$o" != 0 ]; then echo "stage path component $p is owned by uid $o" >&2; exit 3; fi; '
         'if [ $(( 0$m & 022 )) -ne 0 ]; then echo "stage path component $p is group/world-writable ($m)" >&2; exit 3; fi; '
-        f'd=$(mktemp -d -- "$p/{RUN_DIR_PREFIX}stage-XXXXXXXXXX"); chmod 0700 -- "$d"; '
+        'pid=$(stat -c "%d:%i" -- "$p"); '
+        f'd=$(mktemp -d -- "$p/{RUN_DIR_PREFIX}stage-XXXXXXXXXX"); sid=$(stat -c "%d:%i" -- "$d"); '
+        'chmod 0700 -- "$d"; '
         'mkdir -m 0700 -- "$d/bin"; '
-        'sid=$(stat -c "%d:%i" -- "$d"); pid=$(stat -c "%d:%i" -- "$p"); '
-        'printf "%s %s %s %s\\n" "$created" "$d" "$sid" "$pid"'
+        'printf "%s %s %s %s\\n" "$created" "$d" "$sid" "$pid" && ok=1'
     )
 
 
 def parse_stage_output(out: str, work_dir: str) -> dict[str, Any]:
     """`<created> <dir> <stage_dev:ino> <parent_dev:ino>` of
-    `remote_stage_script` -> verified staging metadata."""
-    parts = out.strip().split(" ")
-    if len(parts) != 4:
+    `remote_stage_script` -> verified staging metadata. Parses `<created>`
+    from the left and the two `dev:ino` identities from the right so paths
+    containing spaces (e.g. `/tmp/helm test`) parse cleanly."""
+    line = out.rstrip("\r\n")
+    if not line or "\n" in line or "\r" in line:
         raise VerificationError(f"unexpected output of the remote staging script: {out!r}")
-    created, stage_dir, stage_id, parent_id = parts
+    head = line.split(" ", 1)
+    if len(head) != 2:
+        raise VerificationError(f"unexpected output of the remote staging script: {out!r}")
+    created, rest = head
+    tail = rest.rsplit(" ", 2)
+    if len(tail) != 3:
+        raise VerificationError(f"unexpected output of the remote staging script: {out!r}")
+    stage_dir, stage_id, parent_id = tail
     if created not in ("0", "1") or not stage_dir:
         raise VerificationError(f"unexpected output of the remote staging script: {out!r}")
     if re.fullmatch(r"\d+:\d+", stage_id) is None or re.fullmatch(r"\d+:\d+", parent_id) is None:
@@ -3799,9 +4023,11 @@ def remote_cleanup_script(
     remove_parent: bool,
     use_sudo: bool = True,
 ) -> str:
-    """Shell snippet that verifies the acquired `(dev, ino)` identities BEFORE
-    removing `stage_dir` (and, when `remove_parent` is True, `parent_dir`),
-    verifies removal afterwards, and exits non-zero on any mismatch or error."""
+    """Shell snippet that ALWAYS verifies the recorded parent `(dev, ino)`
+    identity (even when `remove_parent` is False) AND the stage `(dev, ino)`
+    identity BEFORE removing `stage_dir` (and, when `remove_parent` is True,
+    `parent_dir`), verifies removal afterwards, and exits non-zero on any
+    missing/moved parent, identity mismatch, or removal error."""
     validate_run_dir_under_base(stage_dir, parent_dir)
     check(re.fullmatch(r"\d+:\d+", stage_id) is not None, f"invalid stage identity {stage_id!r}")
     check(re.fullmatch(r"\d+:\d+", parent_id) is not None, f"invalid parent identity {parent_id!r}")
@@ -3810,13 +4036,19 @@ def remote_cleanup_script(
     rm_prefix = "sudo " if use_sudo else ""
     rm_cmd = (
         f'{rm_prefix}sh -c '
-        '\'set -eu; [ ! -L "$1" ] && [ -d "$1" ] && [ "$(stat -c %d:%i -- "$1")" = "$2" ] && rm -rf --one-file-system -- "$1"\' '
-        '_ "$s" "$sid"'
+        '\'set -eu; [ ! -L "$3" ] && [ -d "$3" ] && [ "$(stat -c %d:%i -- "$3")" = "$4" ] '
+        '&& [ ! -L "$1" ] && [ -d "$1" ] && [ "$(stat -c %d:%i -- "$1")" = "$2" ] '
+        '&& rm -rf --one-file-system -- "$1"\' '
+        '_ "$s" "$sid" "$p" "$pid"'
     )
     script = (
         "set -u; rc=0; "
         f"s={qs}; sid={qsid}; p={qp}; pid={qpid}; "
-        'if [ -e "$s" ] || [ -L "$s" ]; then '
+        'if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "work dir $p is missing (expected identity $pid; stage dir may still exist elsewhere)" >&2; rc=1; '
+        'elif [ -L "$p" ] || [ ! -d "$p" ]; then echo "work dir $p is no longer a directory (not touched)" >&2; rc=1; '
+        'else gotp=$(stat -c "%d:%i" -- "$p" 2>&1 || true); '
+        'if [ "$gotp" != "$pid" ]; then echo "work dir $p identity changed ($gotp != $pid; not touched)" >&2; rc=1; fi; fi; '
+        'if [ "$rc" -eq 0 ] && { [ -e "$s" ] || [ -L "$s" ]; }; then '
         'if [ -L "$s" ] || [ ! -d "$s" ]; then echo "stage dir $s is no longer a directory (not touched)" >&2; rc=1; '
         'else got=$(stat -c "%d:%i" -- "$s" 2>&1 || true); '
         'if [ "$got" != "$sid" ]; then echo "stage dir $s identity changed ($got != $sid; not touched)" >&2; rc=1; '
@@ -3834,6 +4066,12 @@ def remote_cleanup_script(
         )
     script += 'exit "$rc"'
     return script
+
+
+def remote_cleanup_undo_command(ssh_cmd: list[str], cleanup_script: str) -> str:
+    """Shell-safe recovery command using the exact same SSH options/config and
+    `(st_dev, st_ino)` identity-checked cleanup script as automatic cleanup."""
+    return " ".join(shlex.quote(part) for part in [*ssh_cmd, cleanup_script])
 
 
 def write_remote_recovery_note(record: dict[str, Any]) -> str:
@@ -3943,16 +4181,15 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
             cproc = ssh_run(cleanup_cmd, must=False)
             if cproc.returncode != 0:
                 detail = (cproc.stderr or cproc.stdout).decode("utf-8", "replace").strip() or f"cleanup exited rc={cproc.returncode}"
-                undo = [f"ssh {shlex.quote(ssh_host)} 'sudo rm -rf --one-file-system -- {shlex.quote(stage_dir)}'"]
-                if remove_parent:
-                    undo.append(f"ssh {shlex.quote(ssh_host)} 'rmdir -- {shlex.quote(args.work_dir.rstrip('/'))}'")
+                undo = [remote_cleanup_undo_command(ssh_cmd, cleanup_cmd)]
                 cleanup_record = {
                     "ok": False,
                     "host": ssh_host,
                     "stage_dir": stage_dir,
                     "stage_id": stage_info["stage_id"],
-                    "parent_dir": args.work_dir.rstrip("/") if remove_parent else None,
-                    "parent_id": stage_info["parent_id"] if remove_parent else None,
+                    "parent_dir": args.work_dir.rstrip("/"),
+                    "parent_id": stage_info["parent_id"],
+                    "remove_parent": remove_parent,
                     "error": detail,
                     "undo": undo,
                 }
@@ -4013,7 +4250,11 @@ def validate_cli_args(args: argparse.Namespace) -> None:
     modes = [bool(args.ssh_host), args.node_local, args.fake_runtime]
     check(sum(modes) == 1, "exactly one of --ssh-host <host>, --node-local or --fake-runtime is required")
     check(
-        bool(args.work_dir) and args.work_dir.startswith("/") and args.work_dir != "/" and os.path.normpath(args.work_dir) == args.work_dir,
+        bool(args.work_dir)
+        and args.work_dir.startswith("/")
+        and args.work_dir != "/"
+        and os.path.normpath(args.work_dir) == args.work_dir
+        and not any(ch in args.work_dir for ch in "\r\n\0"),
         f"--work-dir must be a normalized absolute path other than / (got {args.work_dir!r})",
     )
     slots = args.helm.split(",")

@@ -367,9 +367,28 @@ def good_rollout(
 
     # 3. Only AFTER every Deployment is rolled out, Helm marks the release Secret `deployed`.
     push("secrets", "MODIFIED", release_secret(revision, "deployed"), duration - 0.1)
+    # 4. Every workload watch stream demonstrates MVCC progress >= deployed_rv (via BOOKMARK).
+    for kind in mod.WORKLOAD_WATCH_KINDS:
+        events.append(
+            {
+                "kind": kind,
+                "type": "BOOKMARK",
+                "rv": str(rv),
+                "t_mono": m_start + duration + 0.02,
+                "t_wall": t_start + duration + 0.02,
+                "object": {"metadata": {"resourceVersion": str(rv)}},
+            }
+        )
+        rv += 1
 
     streams = {
-        kind: {"list_rv": str(base_rv), "opened_mono": m_start - 0.05, "end": "stopped", "ended_mono": m_start + duration + 0.1}
+        kind: {
+            "list_rv": str(base_rv),
+            "progress_rv": str(max(int(e["rv"]) for e in events if e["kind"] == kind)),
+            "opened_mono": m_start - 0.05,
+            "end": "stopped",
+            "ended_mono": m_start + duration + 0.1,
+        }
         for kind in mod.WATCH_KINDS
     }
     return {"namespace": NS, "t0_mono": m_start - 0.1, "baseline": baseline, "streams": streams, "events": events}
@@ -631,7 +650,7 @@ class TestWaitOrderingFinding1(EvidenceCase):
         for slot in mod.HELM_SLOTS:
             ev = good_evidence(slot)
             events = ev["install"]["rollout"]["events"]
-            dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-frontend"][-1]
+            dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"].get("name") == f"{REL}-frontend"][-1]
             dep_ev["object"]["status"]["conditions"][0]["lastTransitionTime"] = ts(ev["install"]["cmd"]["t_end"] + 2.0)
             self.assert_only_fails(ev, "install-wait-observes-readiness", "after helm exited")
 
@@ -641,7 +660,7 @@ class TestWaitOrderingFinding1(EvidenceCase):
             ev = good_evidence(slot)
             events = ev["install"]["rollout"]["events"]
             sec_ev = [e for e in events if e["kind"] == "secrets"][-1]
-            dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-frontend"][-1]
+            dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"].get("name") == f"{REL}-frontend"][-1]
             # Swap their resourceVersions so deployed secret commits before frontend Deployment is ready.
             dep_ev["rv"], sec_ev["rv"] = str(int(sec_ev["rv"]) + 1), dep_ev["rv"]
             self.assert_only_fails(ev, "install-wait-observes-readiness", "--wait returned early")
@@ -649,7 +668,7 @@ class TestWaitOrderingFinding1(EvidenceCase):
     def test_install_rollout_observed_after_client_clock_tolerance_fails(self) -> None:
         ev = good_evidence("4")
         events = ev["install"]["rollout"]["events"]
-        dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-frontend"][-1]
+        dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"].get("name") == f"{REL}-frontend"][-1]
         dep_ev["t_mono"] = ev["install"]["cmd"]["m_end"] + mod.WATCH_DELIVERY_TOLERANCE_S + 0.5
         self.assert_only_fails(ev, "install-wait-observes-readiness", "after helm exited (tolerance")
 
@@ -660,7 +679,7 @@ class TestWaitOrderingFinding1(EvidenceCase):
             events = ev["upgrade"]["rollout"]["events"]
             # Remove the Deployment MODIFIED events that complete revision 2 (settled snapshot still looks healthy).
             ev["upgrade"]["rollout"]["events"] = [
-                e for e in events if not (e["kind"] == "deployments" and e["object"]["metadata"]["annotations"].get(mod.REVISION_ANNOTATION) == "2")
+                e for e in events if not (e["kind"] == "deployments" and (e["object"]["metadata"].get("annotations") or {}).get(mod.REVISION_ANNOTATION) == "2")
             ]
             self.assert_only_fails(ev, "upgrade-wait-observes-readiness", "was not rolled out when the watch stopped")
 
@@ -668,7 +687,7 @@ class TestWaitOrderingFinding1(EvidenceCase):
         ev = good_evidence("4")
         events = ev["upgrade"]["rollout"]["events"]
         sec_ev = [e for e in events if e["kind"] == "secrets"][-1]
-        dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-backend"][-1]
+        dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"].get("name") == f"{REL}-backend"][-1]
         dep_ev["rv"], sec_ev["rv"] = str(int(sec_ev["rv"]) + 1), dep_ev["rv"]
         self.assert_only_fails(ev, "upgrade-wait-observes-readiness", "--wait returned early")
 
@@ -686,7 +705,7 @@ class TestWaitOrderingFinding1(EvidenceCase):
         ev = good_evidence("3")
         events = ev["rollback"]["rollout"]["events"]
         sec_ev = [e for e in events if e["kind"] == "secrets"][-1]
-        dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-frontend"][-1]
+        dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"].get("name") == f"{REL}-frontend"][-1]
         dep_ev["rv"], sec_ev["rv"] = str(int(sec_ev["rv"]) + 1), dep_ev["rv"]
         self.assert_only_fails(ev, "rollback-wait-observes-readiness", "--wait returned early")
 
@@ -705,9 +724,9 @@ class TestWaitOrderingFinding1(EvidenceCase):
         ):
             ev = good_evidence("4")
             events = ev["upgrade"]["rollout"]["events"]
-            dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-backend"][-1]["object"]
-            rs_ev = [e for e in events if e["kind"] == "replicasets" and e["object"]["metadata"]["name"].startswith(f"{REL}-backend-")][-1]["object"]
-            pod_ev = [e for e in events if e["kind"] == "pods" and e["object"]["metadata"]["name"].startswith(f"{REL}-backend-")][-1]["object"]
+            dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"].get("name") == f"{REL}-backend"][-1]["object"]
+            rs_ev = [e for e in events if e["kind"] == "replicasets" and str(e["object"]["metadata"].get("name") or "").startswith(f"{REL}-backend-")][-1]["object"]
+            pod_ev = [e for e in events if e["kind"] == "pods" and str(e["object"]["metadata"].get("name") or "").startswith(f"{REL}-backend-")][-1]["object"]
             mutate(dep_ev, rs_ev, pod_ev)
             self.assert_only_fails(ev, "upgrade-wait-observes-readiness", needle)
 
@@ -727,7 +746,7 @@ class TestWaitOrderingFinding1(EvidenceCase):
         ev = good_evidence("4")
         events = ev["install"]["rollout"]["events"]
         sec_ev = [e for e in events if e["kind"] == "secrets"][-1]
-        dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-frontend"][-1]
+        dep_ev = [e for e in events if e["kind"] == "deployments" and e["object"]["metadata"].get("name") == f"{REL}-frontend"][-1]
         sec_ev["rv"] = dep_ev["rv"]
         self.assert_only_fails(ev, "install-wait-observes-readiness", "--wait returned early")
 
@@ -2060,8 +2079,8 @@ class TestR3ReviewFindings(EvidenceCase):
                 ev = good_evidence(slot)
                 events = ev[op]["rollout"]["events"]
                 # Find backend's ready Deployment event and frontend's ready Deployment event.
-                b_idx = max(i for i, e in enumerate(events) if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-backend")
-                f_idx = max(i for i, e in enumerate(events) if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-frontend")
+                b_idx = max(i for i, e in enumerate(events) if e["kind"] == "deployments" and e["object"]["metadata"].get("name") == f"{REL}-backend")
+                f_idx = max(i for i, e in enumerate(events) if e["kind"] == "deployments" and e["object"]["metadata"].get("name") == f"{REL}-frontend")
                 self.assertLess(b_idx, f_idx)
                 # Insert a backend availability loss strictly AFTER backend ready and BEFORE frontend ready.
                 b_lost = copy.deepcopy(events[b_idx])
@@ -2079,7 +2098,7 @@ class TestR3ReviewFindings(EvidenceCase):
         """Both Deployments become ready together, then backend loses availability before `deployed` Secret RV."""
         ev = good_evidence("4")
         events = ev["install"]["rollout"]["events"]
-        b_idx = max(i for i, e in enumerate(events) if e["kind"] == "deployments" and e["object"]["metadata"]["name"] == f"{REL}-backend")
+        b_idx = max(i for i, e in enumerate(events) if e["kind"] == "deployments" and e["object"]["metadata"].get("name") == f"{REL}-backend")
         sec_idx = max(i for i, e in enumerate(events) if e["kind"] == "secrets")
         b_lost = copy.deepcopy(events[b_idx])
         b_lost["object"]["status"]["availableReplicas"] = 0
@@ -2667,6 +2686,467 @@ class TestR3ReviewFindings(EvidenceCase):
             if os.geteuid() != 0:
                 with self.assertRaisesRegex(mod.VerificationError, "owned by untrusted uid"):
                     mod.acquire_node_lock(run_parent, uids, anchor=str(root), lock_uids=frozenset({0}))
+
+
+class TestR4PolishFixes(EvidenceCase):
+    """Regression tests for all 5 R4 Astra review findings (P0-1, P1-2..P1-5)."""
+
+    # --- P0-1: Every workload watch stream must demonstrate MVCC progress >= deployed_rv ---
+
+    def test_r4_p0_1_unprogressed_workload_stream_fails_and_blocks_watch_close(self) -> None:
+        """If any workload stream (deployments/replicasets/pods) has not proved RV >= deployed_rv,
+        rollout_observed() must be False and analyze_rollout() must FAIL."""
+        for slot in mod.HELM_SLOTS:
+            for op, check_id in (
+                ("install", "install-wait-observes-readiness"),
+                ("upgrade", "upgrade-wait-observes-readiness"),
+                ("rollback", "rollback-wait-observes-readiness"),
+            ):
+                for lagging_kind in ("deployments", "replicasets", "pods"):
+                    ev = good_evidence(slot)
+                    rollout = ev[op]["rollout"]
+                    deployed_rv = max(int(e["rv"]) for e in rollout["events"] if e["kind"] == "secrets")
+                    # Strip any event/bookmark >= deployed_rv from lagging_kind so it stops before deployed_rv.
+                    rollout["events"] = [
+                        e
+                        for e in rollout["events"]
+                        if not (e["kind"] == lagging_kind and int(e["rv"]) >= deployed_rv)
+                    ]
+                    expect = mod.expectation_from_evidence(ev, op)
+                    self.assertFalse(
+                        mod.rollout_observed(rollout, expect),
+                        f"watch must not close while {lagging_kind} has not reached deployed_rv={deployed_rv}",
+                    )
+                    self.assert_only_fails(ev, check_id, f"watch {lagging_kind}:")
+
+    def test_r4_p0_1_delayed_pod_readiness_loss_at_deployed_rv_minus_1_fails_all_six(self) -> None:
+        """Astra exact replay: delaying a backend Pod Ready=False event at deployed_rv - 1
+        fails all 6 evaluations once delivered before the stream's progress reaches deployed_rv."""
+        for slot in mod.HELM_SLOTS:
+            for op, check_id in (
+                ("install", "install-wait-observes-readiness"),
+                ("upgrade", "upgrade-wait-observes-readiness"),
+                ("rollback", "rollback-wait-observes-readiness"),
+            ):
+                ev = good_evidence(slot)
+                events = ev[op]["rollout"]["events"]
+                sec_idx = max(i for i, e in enumerate(events) if e["kind"] == "secrets")
+                pod_idx = max(
+                    i
+                    for i, e in enumerate(events)
+                    if e["kind"] == "pods"
+                    and e["type"] != "BOOKMARK"
+                    and e["object"]["metadata"]["name"].startswith(f"{REL}-backend-")
+                )
+                lost = copy.deepcopy(events[pod_idx])
+                lost["object"]["status"]["conditions"][0]["status"] = "False"
+                events.insert(sec_idx, lost)
+                base_rv = int(events[0]["rv"])
+                for offset, e in enumerate(events):
+                    e["rv"] = str(base_rv + offset)
+                self.assert_only_fails(ev, check_id)
+
+    # --- P1-2: Client cache miss must NEVER write outside private 0700 run_dir/clients ---
+
+    def test_r4_p1_2_cache_miss_never_writes_to_external_cache_or_symlinked_subdir(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            # Trusted cache root (owned by us, 0755), but containing a symlinked tool subdir
+            # and a world-writable version subdir!
+            cache = root / "trusted-cache"
+            cache.mkdir(mode=0o755)
+            os.chmod(cache, 0o755)
+            victim_dir = root / "victim"
+            victim_dir.mkdir(mode=0o755)
+            (cache / "kubectl").symlink_to(victim_dir)
+            ww_ver = cache / "helm" / "v3.22.1"
+            ww_ver.mkdir(parents=True)
+            os.chmod(ww_ver, 0o777)
+
+            stage_parent = root / "private-run"
+            stage_parent.mkdir(mode=0o700)
+            os.chmod(stage_parent, 0o700)
+            stage_dir = stage_parent / "clients"
+
+            plat = mod.pins.host_platform()
+            kubectl_bytes = b"#!/bin/sh\necho kubectl-dl\n"
+            kubectl_sha = hashlib.sha256(kubectl_bytes).hexdigest()
+
+            def make_tar(member_name: str, payload: bytes) -> tuple[bytes, str]:
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                    ti = tarfile.TarInfo(member_name)
+                    ti.size = len(payload)
+                    ti.mode = 0o755
+                    tf.addfile(ti, io.BytesIO(payload))
+                raw = buf.getvalue()
+                return raw, hashlib.sha256(raw).hexdigest()
+
+            h3_payload = b"#!/bin/sh\necho helm3-dl\n"
+            h4_payload = b"#!/bin/sh\necho helm4-dl\n"
+            h3_tar, h3_sha = make_tar("linux/helm", h3_payload)
+            h4_tar, h4_sha = make_tar("linux/helm", h4_payload)
+
+            fake_versions = {
+                "kubectl": {mod.KUBECTL_SLOT: {"version": "v1.37.0", "artifacts": {plat: {"url": "https://x/k", "sha256": kubectl_sha}}}},
+                "helm": {
+                    "3": {"version": "v3.22.1", "artifacts": {plat: {"url": "https://x/h3.tgz", "sha256": h3_sha, "member": "linux/helm"}}},
+                    "4": {"version": "v4.3.2", "artifacts": {plat: {"url": "https://x/h4.tgz", "sha256": h4_sha, "member": "linux/helm"}}},
+                },
+            }
+
+            install_targets: list[pathlib.Path] = []
+
+            def fake_install_pin(target_cache: pathlib.Path, pin: Any, log: Any = None) -> pathlib.Path:
+                install_targets.append(target_cache)
+                dest = mod.pins.pin_path(target_cache, pin)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if pin.tool == "kubectl":
+                    dest.write_bytes(kubectl_bytes)
+                elif pin.slot == "3":
+                    mod.pins.archive_path(dest).write_bytes(h3_tar)
+                    dest.write_bytes(h3_payload)
+                else:
+                    mod.pins.archive_path(dest).write_bytes(h4_tar)
+                    dest.write_bytes(h4_payload)
+                return dest
+
+            uids = frozenset({0, os.geteuid()})
+            with (
+                mock.patch.object(mod.pins, "load_versions", return_value=fake_versions),
+                mock.patch.object(mod.pins, "install_pin", side_effect=fake_install_pin),
+            ):
+                bins, meta = mod.resolve_clients(cache, stage_dir, trusted_uids=uids, anchor=str(root))
+
+            self.assertEqual(len(install_targets), 3)
+            for t in install_targets:
+                self.assertTrue(
+                    str(t).startswith(str(stage_dir) + "/"),
+                    f"install_pin must ONLY target private staging {stage_dir}, got {t}",
+                )
+            # Zero writes occurred outside run_dir/clients!
+            self.assertEqual(list(victim_dir.iterdir()), [])
+            self.assertEqual(list(ww_ver.iterdir()), [])
+            self.assertFalse((cache / "helm" / "v4.3.2").exists())
+            for name, bpath in bins.items():
+                self.assertTrue(str(bpath).startswith(str(stage_dir) + "/"), (name, bpath))
+                self.assertEqual(stat.S_IMODE(os.lstat(bpath).st_mode), 0o700)
+            self.assertEqual(meta["3"]["binary_sha256"], hashlib.sha256(h3_payload).hexdigest())
+
+    # --- P1-3: SSH staging path with spaces + rollback on partial failure ---
+
+    def test_r4_p1_3_remote_stage_handles_spaces_and_rolls_back_partial_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            spaced_parent = root / "helm test"
+
+            # 1. Staging under a path with spaces parses cleanly and cleans up cleanly.
+            st_proc = subprocess.run(["sh", "-c", mod.remote_stage_script(str(spaced_parent))], capture_output=True, text=True, check=False)
+            self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
+            info = mod.parse_stage_output(st_proc.stdout, str(spaced_parent))
+            self.assertTrue(info["parent_created"])
+            self.assertTrue(info["stage_dir"].startswith(str(spaced_parent) + "/"))
+            self.assertTrue(pathlib.Path(info["stage_dir"]).is_dir())
+
+            # Also verify literal `/tmp/helm test` parses cleanly.
+            lit = mod.parse_stage_output(f"0 /tmp/helm test/{mod.RUN_DIR_PREFIX}stage-1234567890 10:20 10:15\n", "/tmp/helm test")
+            self.assertEqual(lit["stage_dir"], f"/tmp/helm test/{mod.RUN_DIR_PREFIX}stage-1234567890")
+            self.assertEqual(lit["stage_id"], "10:20")
+            self.assertEqual(lit["parent_id"], "10:15")
+
+            cl = mod.remote_cleanup_script(
+                info["stage_dir"], info["stage_id"], str(spaced_parent), info["parent_id"], remove_parent=True, use_sudo=False
+            )
+            cl_proc = subprocess.run(["sh", "-c", cl], capture_output=True, text=True, check=False)
+            self.assertEqual(cl_proc.returncode, 0, cl_proc.stderr)
+            self.assertFalse(spaced_parent.exists())
+
+            # 2. Partial acquisition failure after mkdir + mktemp must roll back both stage dir and created parent!
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir(mode=0o755)
+            fail_chmod = fake_bin / "chmod"
+            fail_chmod.write_text("#!/bin/sh\necho simulated-chmod-fail >&2\nexit 17\n", encoding="utf-8")
+            os.chmod(fail_chmod, 0o755)
+            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+            p_new = root / "partial new"
+            fail_proc = subprocess.run(["sh", "-c", mod.remote_stage_script(str(p_new))], capture_output=True, text=True, env=env, check=False)
+            self.assertNotEqual(fail_proc.returncode, 0)
+            self.assertFalse(p_new.exists(), "newly created parent + stage dir must be rolled back on partial failure")
+
+            # 3. When parent already existed, partial failure rolls back stage dir and leaves parent empty & intact.
+            p_existing = root / "partial existing"
+            p_existing.mkdir(mode=0o700)
+            fail_proc2 = subprocess.run(["sh", "-c", mod.remote_stage_script(str(p_existing))], capture_output=True, text=True, env=env, check=False)
+            self.assertNotEqual(fail_proc2.returncode, 0)
+            self.assertTrue(p_existing.is_dir())
+            self.assertEqual(list(p_existing.iterdir()), [], "stage dir must be rolled back on partial failure")
+
+    # --- P1-4: remote_cleanup_script must ALWAYS verify parent (dev, ino) even when remove_parent=False ---
+
+    def test_r4_p1_4_remote_cleanup_fails_when_explicit_work_dir_renamed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+
+            # Case A: explicit work-dir is renamed (with stage inside) so old path is absent.
+            p_exp = root / "explicit-work"
+            p_exp.mkdir(mode=0o700)
+            st_proc = subprocess.run(["sh", "-c", mod.remote_stage_script(str(p_exp))], capture_output=True, text=True, check=False)
+            self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
+            info = mod.parse_stage_output(st_proc.stdout, str(p_exp))
+            moved = root / "explicit-work-renamed"
+            p_exp.rename(moved)
+
+            cl = mod.remote_cleanup_script(
+                info["stage_dir"], info["stage_id"], str(p_exp), info["parent_id"], remove_parent=False, use_sudo=False
+            )
+            r = subprocess.run(["sh", "-c", cl], capture_output=True, text=True, check=False)
+            self.assertNotEqual(r.returncode, 0, "cleanup MUST fail when explicit work-dir was renamed away")
+            self.assertTrue((moved / pathlib.Path(info["stage_dir"]).name).is_dir())
+
+            # Case B: replacement directory is placed at the original explicit work-dir path.
+            p_exp.mkdir(mode=0o700)
+            (p_exp / "victim.txt").write_text("keep", encoding="utf-8")
+            r2 = subprocess.run(["sh", "-c", cl], capture_output=True, text=True, check=False)
+            self.assertNotEqual(r2.returncode, 0, "cleanup MUST fail when explicit work-dir identity changed")
+            self.assertIn("identity changed", r2.stderr)
+            self.assertTrue((p_exp / "victim.txt").exists())
+
+    # --- P1-5: Recovery note undo command must check (dev, ino) and preserve SSH options/config ---
+
+    def test_r4_p1_5_recovery_note_undo_checks_dev_ino_and_uses_ssh_config(self) -> None:
+        import shlex as _shlex
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            os.chmod(root, 0o755)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for b in mod.cds.REQUIRED_BINS:
+                (bin_dir / b).write_text("", encoding="utf-8")
+            work_dir = root / "work"
+            work_dir.mkdir(mode=0o700)
+            st_proc = subprocess.run(["sh", "-c", mod.remote_stage_script(str(work_dir))], capture_output=True, text=True, check=False)
+            self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
+            info = mod.parse_stage_output(st_proc.stdout, str(work_dir))
+
+            ssh_cfg = str(root / "custom_ssh_config")
+            args = mod.parse_args(
+                ["--ssh-host", "example-node", "--ssh-config", ssh_cfg, "--bin-dir", str(bin_dir), "--work-dir", str(work_dir)]
+            )
+            pass_json = json.dumps({"gate": mod.GATE, "mode": mod.MODE_REAL, "status": "PASS", "failures": [], "teardown": {}})
+
+            def fake_run(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                if argv[0] == "scp":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                remote_cmd = argv[-1]
+                if "mktemp -d" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, st_proc.stdout.encode(), b"")
+                if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, b"", b"")
+                if "--node-local" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, pass_json, "")
+                return subprocess.CompletedProcess(argv, 1, b"", b"stage dir identity changed (not touched)\n")
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                report = mod.run_remote(args)
+
+            rec = report["teardown"]["remote_staging_cleanup"]
+            note_path = pathlib.Path(rec["recovery_note"])
+            try:
+                note_text = note_path.read_text(encoding="utf-8")
+            finally:
+                note_path.unlink(missing_ok=True)
+
+            undo_lines = [line[len("undo: ") :] for line in note_text.splitlines() if line.startswith("undo: ")]
+            self.assertEqual(len(undo_lines), 1, note_text)
+            undo_argv = _shlex.split(undo_lines[0])
+            expected_ssh = mod.cds.build_ssh_base_cmd("example-node", ssh_cfg)
+            self.assertEqual(undo_argv[:-1], expected_ssh, "undo command must preserve exact SSH options and -F ssh_config")
+            remote_script = undo_argv[-1]
+            # Must verify BOTH stage and parent dev:ino identities before any rm!
+            self.assertIn("stat -c", remote_script)
+            self.assertIn(info["stage_id"], remote_script)
+            self.assertIn(info["parent_id"], remote_script)
+
+            # Execute the undo remote script (without sudo) against a replacement directory:
+            # it MUST refuse to delete the replacement directory!
+            sd = pathlib.Path(info["stage_dir"])
+            moved = root / "moved-stage"
+            repl = root / "repl-stage"
+            repl.mkdir()
+            (repl / "victim.txt").write_text("must-survive", encoding="utf-8")
+            sd.rename(moved)
+            repl.rename(sd)
+            unpriv_script = remote_script.replace("sudo sh -c ", "sh -c ")
+            exec_res = subprocess.run(["sh", "-c", unpriv_script], capture_output=True, text=True, check=False)
+            self.assertNotEqual(exec_res.returncode, 0, "undo command must refuse replacement directory")
+            self.assertTrue((sd / "victim.txt").exists(), "undo command MUST NOT delete replacement directory!")
+
+    def test_r4_p0_1_rollout_watch_bookmarks_and_waited_fence(self) -> None:
+        """RolloutWatch enables allowWatchBookmarks=true, ingests BOOKMARK progress,
+        and Lifecycle.waited() fences lagging workload streams past deployed_rv."""
+        opened_paths: list[str] = []
+
+        class FakeConn:
+            sock = None
+
+            def close(self) -> None:
+                pass
+
+        class FakeResp:
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = list(lines)
+                self._gate = False
+
+            def readline(self) -> bytes:
+                if self._lines:
+                    return self._lines.pop(0)
+                time.sleep(0.05)
+                return b""
+
+        class FakeKube:
+            def get(self, path: str, timeout: float = 15.0) -> tuple[int, Any]:
+                return 200, {"metadata": {"resourceVersion": "100"}, "items": []}
+
+        bm_line = json.dumps({"type": "BOOKMARK", "object": {"metadata": {"resourceVersion": "125"}}}).encode() + b"\n"
+
+        def fake_open_watch(kube: Any, path: str, timeout: float = 10.0) -> tuple[Any, Any]:
+            opened_paths.append(path)
+            return FakeConn(), FakeResp([bm_line])
+
+        with mock.patch.object(mod, "open_watch", side_effect=fake_open_watch):
+            w = mod.RolloutWatch(FakeKube(), NS).start()
+            try:
+                ok = w.wait_for(
+                    lambda ev: all(ev["streams"][k].get("progress_rv") == "125" for k in mod.WATCH_KINDS),
+                    timeout_s=2.0,
+                    interval_s=0.02,
+                )
+                self.assertTrue(ok, w.evidence())
+            finally:
+                w.stop()
+        for p in opened_paths:
+            self.assertIn("allowWatchBookmarks=true", p)
+
+        # Verify Lifecycle.waited() fences lagging workload streams once deployed_rv is observed.
+        base_rollout = good_rollout("4", "install", t_start=T0, m_start=M0, duration=6.5, base_rv=100)
+        deployed_rv = max(int(e["rv"]) for e in base_rollout["events"] if e["kind"] == "secrets")
+        lagging_events = [e for e in base_rollout["events"] if e["type"] != "BOOKMARK"]
+        base_rollout["events"] = list(lagging_events)
+        patched_paths: list[str] = []
+
+        class FenceWatch:
+            def __init__(self, kube: Any, ns: str) -> None:
+                self.kube = kube
+                self.ns = ns
+                self.ev = copy.deepcopy(base_rollout)
+                self.stopped = False
+
+            def start(self) -> "FenceWatch":
+                return self
+
+            def wait_for(self, done: Any, timeout_s: float, interval_s: float = 0.05) -> bool:
+                for _ in range(5):
+                    if done(self.ev):
+                        return True
+                return False
+
+            def stop(self) -> None:
+                self.stopped = True
+
+            def evidence(self) -> dict[str, Any]:
+                return self.ev
+
+        fw_holder: list[FenceWatch] = []
+
+        def make_fw(kube: Any, ns: str) -> FenceWatch:
+            fw = FenceWatch(kube, ns)
+            fw_holder.append(fw)
+            return fw
+
+        snap_world = world("4", secrets=[release_secret(1, "deployed")])
+        next_rv = [deployed_rv + 1]
+
+        class FenceKube:
+            def patch(self, path: str, body: dict[str, Any], timeout: float = 5.0) -> tuple[int, Any]:
+                patched_paths.append(path)
+                kind = next(k for k in mod.WORKLOAD_WATCH_KINDS if f"/{k}/" in path)
+                rv_s = str(next_rv[0])
+                next_rv[0] += 1
+                fw_holder[0].ev["events"].append(
+                    {
+                        "kind": kind,
+                        "type": "BOOKMARK",
+                        "rv": rv_s,
+                        "t_mono": M0 + 6.55,
+                        "t_wall": T0 + 6.55,
+                        "object": {"metadata": {"resourceVersion": rv_s}},
+                    }
+                )
+                return 200, {}
+
+        class FakeRec:
+            def run(self, step: str, tool: str, args: list[str], timeout: float = 60.0, parse_json: bool = False) -> dict[str, Any]:
+                return cmd(tool, *args, stdout="STATUS: deployed\n", start=T0, m_start=M0, duration=6.5)
+
+        chart = {
+            "name": "rk-two-tier",
+            "version": "0.1.0",
+            "message": "v1",
+            "image": "x",
+            "token": TOKEN,
+            "cluster_domain": CLUSTER_DOMAIN,
+            "replicas": {"backend": 1, "frontend": 1},
+            "startup_delay_s": 5,
+            "probe_initial_delay_s": 2,
+        }
+        lc = mod.Lifecycle("4", {"version": "v4.3.2"}, FakeRec(), FenceKube(), mod.MODE_REAL, chart, mod.CHART_DIR, watch_factory=make_fw)  # type: ignore[arg-type]
+        with mock.patch.object(mod, "snapshot", return_value=snap_world):
+            res = lc.waited("install", "v1", "install", REL, str(mod.CHART_DIR))
+        self.assertTrue(res["rollout_seen_before_watch_closed"])
+        self.assertEqual(len(patched_paths), 3)
+        for kind in mod.WORKLOAD_WATCH_KINDS:
+            self.assertTrue(any(f"/{kind}/" in p and f"fieldManager={mod.FIELD_MANAGER_WATCH_FENCE}" in p for p in patched_paths), patched_paths)
+
+    def test_r4_p1_3_run_remote_with_spaced_work_dir_cleans_up_staged_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for b in mod.cds.REQUIRED_BINS:
+                (bin_dir / b).write_text("", encoding="utf-8")
+            work_dir = "/tmp/helm test"
+            stage_dir = f"{work_dir}/{mod.RUN_DIR_PREFIX}stage-abcdef1234"
+            args = mod.parse_args(["--ssh-host", "example-node", "--bin-dir", str(bin_dir), "--work-dir", work_dir])
+            pass_json = json.dumps({"gate": mod.GATE, "mode": mod.MODE_REAL, "status": "PASS", "failures": [], "teardown": {}})
+            cleanup_cmds: list[str] = []
+
+            def fake_run(argv: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess[Any]:
+                if argv[0] == "scp":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                remote_cmd = argv[-1]
+                if "mktemp -d" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, f"0 {stage_dir} 10:20 10:15\n".encode(), b"")
+                if "tar -xzf" in remote_cmd or "chmod 0700" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, b"", b"")
+                if "--node-local" in remote_cmd:
+                    return subprocess.CompletedProcess(argv, 0, pass_json, "")
+                cleanup_cmds.append(remote_cmd)
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                report = mod.run_remote(args)
+            self.assertEqual(report["status"], "PASS", report)
+            self.assertEqual(len(cleanup_cmds), 1)
+            self.assertIn("'/tmp/helm test'", cleanup_cmds[0])
+            self.assertIn(f"'{stage_dir}'", cleanup_cmds[0])
+            self.assertIs(report["teardown"]["remote_staging_cleanup"]["ok"], True)
 
 
 if __name__ == "__main__":
