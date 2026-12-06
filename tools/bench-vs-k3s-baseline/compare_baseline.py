@@ -58,6 +58,13 @@ fsync) decides verdict and exit status; capture cleanup stays descriptor-pinned 
 a `--report-out` followed by another flag is never a report path; provenance fields are strictly typed and
 redaction covers dict keys.
 
+Astra R6: a capture's per-pod summary must BE its recorded paired per-interval median
+(`timeseries_stats.<field>.p50`; continuous captures without one are rejected); a merged report's
+`rate_per_sec` must equal the 4-decimal rounded sum of its per-node coverage rates and that recomputed sum
+drives workload parity; every merged p50/p95/p99 must equal the worst node's; report redaction is
+schema-aware (fixed keys and stable ids are never rewritten, values are; keys only inside dynamic maps);
+the side-by-side provenance is strictly typed.
+
 `--measure-arg` is restricted to `MEASURE_ARG_VALUE_FLAGS` / `MEASURE_ARG_BOOL_FLAGS`
 (metrics/probe tuning only); mode, target, identity, pod-count/node-scope, process-discovery
 and output flags of measure.py are harness-owned and rejected as usage errors.
@@ -439,17 +446,21 @@ def latency_observation_problems(report: Any, min_samples: int) -> List[str]:
     return problems
 
 
-# Astra R5 P1-3: merged `rate_per_sec` is a 4-decimal rounded sum of the per-node rates; allow only that
-# rounding (plus a relative float epsilon), never a different workload.
-MERGED_RATE_ABS_TOL = 1e-4
-MERGED_RATE_REL_TOL = 1e-6
+# Astra R6 P1-3: measure.merge_node_reports writes a merged `rate_per_sec` as `round(sum of node rates, 4)`;
+# the merged summary must equal exactly that 4-decimal rounded sum (no additive tolerance: 0.0003/s of
+# observed node throughput is never accepted as a 0.0004/s workload).
+MERGED_RATE_DECIMALS = 4
+# Astra R6 P1-4: merged p50/p95/p99 are `round(max over nodes, 3)` (worst node).
+MERGED_PERCENTILE_DECIMALS = 3
 
 
 def merged_coverage_consistency_problems(api: Dict[str, Any], cov: Sequence[Any]) -> List[str]:
-    """A merged summary must be the aggregate of its own per-node coverage (Astra R5 P1-3): per family the
-    merged `count` equals the sum of the node counts and the merged `rate_per_sec` equals the sum of the
-    node rates. A pre-merged report claiming 2.1 writes/s over nodes that each observed 7 writes/s (or
-    vice versa) contradicts itself and is rejected instead of being compared."""
+    """A merged summary must be the aggregate of its own per-node coverage (Astra R5 P1-3, R6 P1-3/P1-4): per
+    family the merged `count` equals the sum of the node counts, the merged `rate_per_sec` equals the
+    4-decimal rounded sum of the node rates, and EVERY merged percentile (p50/p95/p99) equals the worst
+    node's (max) percentile. A pre-merged report claiming 2.1 writes/s over nodes that each observed 7
+    writes/s, or a 35 ms write p95 over nodes that observed at most 24.6 ms, contradicts itself and is
+    rejected instead of being compared."""
     problems: List[str] = []
     for fam in REQUIRED_LATENCY_FAMILIES:
         m_rate, mrp = number_at(api, (fam, "rate_per_sec"))
@@ -459,16 +470,44 @@ def merged_coverage_consistency_problems(api: Dict[str, Any], cov: Sequence[Any]
         if mrp is not None or any(p is not None for _v, p in node_rates):
             problems.append(f"latency.api.{fam}.rate_per_sec unusable on the merged summary or a node coverage entry")
         else:
-            total = sum(v or 0.0 for v, _p in node_rates)
-            if abs((m_rate or 0.0) - total) > MERGED_RATE_ABS_TOL + MERGED_RATE_REL_TOL * total:
-                problems.append(f"latency.api.{fam}.rate_per_sec ({m_rate or 0.0:.4f}/s) contradicts the sum of its "
-                                f"per-node coverage rates ({total:.4f}/s)")
+            total = round(sum(v or 0.0 for v, _p in node_rates), MERGED_RATE_DECIMALS)
+            if round(m_rate or 0.0, MERGED_RATE_DECIMALS) != total:
+                problems.append(f"latency.api.{fam}.rate_per_sec ({m_rate or 0.0:.4f}/s) contradicts the 4-decimal "
+                                f"rounded sum of its per-node coverage rates ({total:.4f}/s)")
         if mcp is not None or any(p is not None for _v, p in node_cnts):
             problems.append(f"latency.api.{fam}.count unusable on the merged summary or a node coverage entry")
         elif (m_cnt or 0) != sum(v or 0 for v, _p in node_cnts):
             problems.append(f"latency.api.{fam}.count ({m_cnt}) contradicts the sum of its per-node coverage counts "
                             f"({sum(v or 0 for v, _p in node_cnts)})")
+        for pf in LATENCY_PERCENTILE_FIELDS:
+            m_pct, mpp = number_at(api, (fam, pf))
+            node_pcts = [number_at(e, (fam, pf)) for e in cov]
+            if mpp is not None or any(p is not None for _v, p in node_pcts):
+                problems.append(f"latency.api.{fam}.{pf} unusable on the merged summary or a node coverage entry")
+                continue
+            worst = round(max(v or 0.0 for v, _p in node_pcts), MERGED_PERCENTILE_DECIMALS)
+            if round(m_pct or 0.0, MERGED_PERCENTILE_DECIMALS) != worst:
+                problems.append(f"latency.api.{fam}.{pf} ({m_pct or 0.0:.3f} ms) contradicts the worst-node {pf} of "
+                                f"its per-node coverage ({worst:.3f} ms)")
     return problems
+
+
+def api_family_rate(report: Any, fam: str) -> Tuple[Optional[float], Optional[str]]:
+    """Measured interval throughput of one API latency family (Astra R6 P1-3).
+
+    A merged report's rate is RECOMPUTED as the 4-decimal rounded sum of its own per-node coverage rates
+    (never the merged summary scalar), so workload parity and the write-throughput equivalence are always
+    judged on what the nodes observed; a single-node capture uses its own summary rate."""
+    if isinstance(report, dict) and report.get("mode") == "merged_cluster":
+        cov = _get_path(report, ("summary", "latency", "api", "node_coverage"))[1]
+        if not isinstance(cov, list) or not cov:
+            return None, "missing"
+        rates = [number_at(e, (fam, "rate_per_sec")) for e in cov]
+        for _v, p in rates:
+            if p is not None:
+                return None, p
+        return round(sum(v or 0.0 for v, _p in rates), MERGED_RATE_DECIMALS), None
+    return number_at(report, ("summary", "latency", "api", fam, "rate_per_sec"))
 
 
 def core_rss_problems(mem: Any) -> List[str]:
@@ -531,6 +570,48 @@ def provenance_problems(report: Dict[str, Any]) -> List[str]:
         _v, problem = number_at(report, path)
         if problem is not None:
             problems.append(f"{'.'.join(path)} {problem}")
+    return problems
+
+
+# Astra R6 P1-1: per-pod shares whose per-interval (memory / that interval's pod count) median measure.py
+# records in `timeseries_stats.<field>.p50`; the summary keeps it rounded to 2 decimals, the stats to 3.
+PAIRED_PER_POD_FIELDS = ("per_pod_shim_pss_bytes", "per_pod_runtime_amortized_pss_bytes")
+PAIRED_MEDIAN_TOL_BYTES = 0.011
+
+
+def paired_per_pod_problems(report: Any) -> List[str]:
+    """A per-node capture's per-pod summary must BE its recorded paired per-interval median (Astra R6 P1-1).
+
+    measure.py sets a continuous capture's `shim_accounting.per_pod_*` to the median of its per-interval
+    ratios and records that median as `timeseries_stats.<field>.p50`. A summary that contradicts the
+    recorded median (2 MiB/pod median vs an ~89 KiB/pod final-snapshot share) is rejected, and so is a
+    continuous capture that never recorded the paired median (older captures kept only the final-snapshot
+    share, which pairs averaged memory with one interval's pod count). Single-shot captures are paired by
+    construction (one snapshot); a median they do record must agree too. Merged reports are judged from
+    `shim_accounting.node_per_pod` instead."""
+    if not isinstance(report, dict) or report.get("mode") == "merged_cluster":
+        return []
+    shim = _get_path(report, ("summary", "shim_accounting"))[1]
+    pods, pproblem = count_at(shim, ("pod_count",))
+    if not isinstance(shim, dict) or pproblem is not None or not pods:
+        return []  # no per-pod share to pair (pod-count problems are reported by the pod-accounting checks)
+    continuous = report.get("mode") == "continuous"
+    ts = report.get("timeseries_stats")
+    problems: List[str] = []
+    for field in PAIRED_PER_POD_FIELDS:
+        val, vproblem = number_at(shim, (field,))
+        if vproblem is not None:
+            continue  # reported by the pod-accounting checks
+        med, mproblem = number_at(ts, (field, "p50"))
+        if mproblem is not None:
+            if continuous or mproblem != "missing":
+                problems.append(f"shim_accounting.{field} has no usable recorded paired per-interval median "
+                                f"(timeseries_stats.{field}.p50 {mproblem}): a continuous capture's per-pod share "
+                                "must be the median of its per-interval ratios (re-capture with the in-repo harness)")
+            continue
+        if abs((val or 0.0) - (med or 0.0)) > PAIRED_MEDIAN_TOL_BYTES:
+            problems.append(f"shim_accounting.{field} ({val or 0.0:.2f} B/pod) contradicts its recorded paired "
+                            f"per-interval median timeseries_stats.{field}.p50 ({med or 0.0:.2f} B/pod)")
     return problems
 
 
@@ -597,6 +678,7 @@ def validate_report(report: Any, role: str, expected_target: str,
     if invalid_nodes:
         errors.append(f"{role}: merged report contains {len(invalid_nodes)} invalid node report(s)")
     errors.extend(_pod_source_errors(report, role))
+    errors.extend(f"{role}: {p}" for p in paired_per_pod_problems(report))
     for key in ("shim_accounting", "latency"):
         if not isinstance(report["summary"].get(key), dict):
             errors.append(f"{role}: summary.{key} missing")
@@ -1248,7 +1330,7 @@ def write_throughput_problem(baseline: Any, candidate: Dict[str, Any], min_sampl
     obs = latency_observation_problems(candidate, min_samples)
     if obs:
         return "rustkube latency not observed in the capture window: " + obs[0]
-    c_rate, cp = number_at(candidate, ("summary", "latency", "api", "writes", "rate_per_sec"))
+    c_rate, cp = api_family_rate(candidate, "writes")
     if cp is not None or not c_rate:
         return f"rustkube measured write throughput is {cp or 0} req/s (no writes observed in the window)"
     if not isinstance(baseline, dict):
@@ -1256,7 +1338,7 @@ def write_throughput_problem(baseline: Any, candidate: Dict[str, Any], min_sampl
     b_obs = latency_observation_problems(baseline, min_samples)
     if b_obs:
         return "k3s baseline latency not observed in its capture window: " + b_obs[0]
-    b_rate, bp = number_at(baseline, ("summary", "latency", "api", "writes", "rate_per_sec"))
+    b_rate, bp = api_family_rate(baseline, "writes")
     if bp is not None or not b_rate:
         return f"k3s baseline measured write throughput is {bp or 0} req/s (no writes observed in the window)"
     d = _rel_diff_pct(b_rate or 0.0, c_rate or 0.0)
@@ -1555,8 +1637,8 @@ def parity_checks(baseline: Dict[str, Any], candidate: Dict[str, Any], tolerance
         add("workload", "shim_accounting.pod_count", b, c, d <= tolerance_pct,
             f"k3s={b:.0f} rustkube={c:.0f} pods ({d:.1f}% apart)")
 
-    b, bp = number_at(baseline, ("summary", "latency", "api", "all", "rate_per_sec"))
-    c, cp = number_at(candidate, ("summary", "latency", "api", "all", "rate_per_sec"))
+    b, bp = api_family_rate(baseline, "all")
+    c, cp = api_family_rate(candidate, "all")
     if bp is not None or cp is not None:
         add("workload", "latency.api.all.rate_per_sec", b, c, None, f"k3s {bp or 'ok'}, rustkube {cp or 'ok'}")
     else:
@@ -1592,8 +1674,8 @@ def parity_checks(baseline: Dict[str, Any], candidate: Dict[str, Any], tolerance
 def throughput_summary(baseline: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for fam in ("all", "writes", "reads"):
-        b, bp = number_at(baseline, ("summary", "latency", "api", fam, "rate_per_sec"))
-        c, cp = number_at(candidate, ("summary", "latency", "api", fam, "rate_per_sec"))
+        b, bp = api_family_rate(baseline, fam)
+        c, cp = api_family_rate(candidate, fam)
         out[f"api_{fam}_rate_per_sec"] = {
             "baseline_k3s": b,
             "rustkube": c,
@@ -2307,6 +2389,47 @@ def redact(obj: Any, names: Sequence[str], secrets: Sequence[str] = ()) -> Any:
     return obj
 
 
+# Astra R6 P1-14: the comparison report has a FIXED schema. Hostname/secret redaction must never rewrite its
+# keys (`mode`, `verdict`, ...) or its stable identifiers (metric/gate ids, statuses), even when a node is
+# named `mode` or `api`. Only values are redacted; keys are redacted only inside input-derived dynamic maps.
+REPORT_STABLE_VALUE_KEYS = frozenset({
+    "id", "verdict", "status", "type", "graph_node", "unit", "tier", "better", "ratio_kind", "severity", "op",
+    "kind", "field", "direction", "adr", "criterion", "label", "aggregation", "profile",
+})
+# Top-level keys whose values the comparison itself sets (never input-derived).
+REPORT_TOP_LEVEL_STABLE_KEYS = frozenset({"mode", "generated_at_utc"})
+# Keys whose dict values are input-derived dynamic maps (keyed by hostnames, labels or raw input): both their
+# keys and values are redacted.
+REPORT_DYNAMIC_MAP_KEYS = frozenset({"per_node", "by_node", "labels", "input_echo"})
+REPORT_STABLE_TOKENS = frozenset(
+    {gid for gid, _text in EXIT_CRITERIA}
+    | {m[0] for m in COMPARE_METRICS} | {m[0] for m in PEAK_METRICS} | {PER_POD_METRIC_ID}
+    | {m[1] for m in getattr(measure, "DIFF_METRICS", ())}
+    | {"PASS", "FAIL", "SKIP", "MATCH", "MISMATCH", "MISMATCH_FATAL", "UNKNOWN", COMPARISON_TYPE, GRAPH_NODE_ID}
+)
+
+
+def _redact_schema(obj: Any, names: Sequence[str], secrets: Sequence[str], key: Any, parent_top: bool) -> Any:
+    if isinstance(obj, dict):
+        return {k: (redact(v, names, secrets) if k in REPORT_DYNAMIC_MAP_KEYS and isinstance(v, dict)
+                    else _redact_schema(v, names, secrets, k, key is None))
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_schema(v, names, secrets, key, parent_top) for v in obj]
+    if isinstance(obj, str):
+        stable = (obj in REPORT_STABLE_TOKENS or key in REPORT_STABLE_VALUE_KEYS
+                  or (parent_top and key in REPORT_TOP_LEVEL_STABLE_KEYS))
+        return obj if stable else _redact_str(obj, names, secrets)
+    return redact(obj, names, secrets)
+
+
+def redact_report(report: Any, names: Sequence[str], secrets: Sequence[str] = ()) -> Any:
+    """Schema-aware redaction of a comparison report (Astra R6 P1-14): every free-text / input-derived string
+    value is redacted, fixed schema keys and stable identifiers are preserved, and dict keys are redacted
+    only inside `REPORT_DYNAMIC_MAP_KEYS` maps."""
+    return _redact_schema(report, names, secrets, None, False)
+
+
 def _fsync_dir(directory: pathlib.Path) -> None:
     dfd = os.open(str(directory), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
     try:
@@ -2359,20 +2482,29 @@ def write_report(path: pathlib.Path, report: Dict[str, Any]) -> None:
         raise
 
 
+def _side_provenance(rep: Any) -> Dict[str, Any]:
+    """measure.diff_reports' `base`/`candidate` block rebuilt from the strictly typed provenance (Astra R6
+    P1-13): the harness copies the raw `target` object verbatim, so an object-valued `target.version` (or any
+    other untyped field) would bypass the provenance type checks."""
+    p = _provenance(rep)
+    return {
+        "target": {k: p[k] for k in ("detected", "version", "node_count", "node_role")},
+        "captured_at_utc": p["captured_at_utc"],
+        "mode": p["mode"],
+    }
+
+
 def harness_side_by_side(baseline: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
-    """Embed measure.diff_reports (the Phase-0 harness diff) minus host identity."""
+    """Embed measure.diff_reports (the Phase-0 harness diff) minus host identity, with typed provenance."""
     try:
         diff = measure.diff_reports(baseline, candidate, allow_skips=False)
     except Exception as exc:  # harness raised on malformed input: record, verdict already FAIL-able
         return {"error": f"measure.diff_reports failed: {type(exc).__name__}"}
-    for side in ("base", "candidate"):
-        if isinstance(diff.get(side), dict):
-            diff[side].pop("host", None)
     return {
         "metrics": diff.get("metrics"),
         "budget_gates": diff.get("budget_gates"),
-        "base": diff.get("base"),
-        "candidate": diff.get("candidate"),
+        "base": _side_provenance(baseline),
+        "candidate": _side_provenance(candidate),
     }
 
 
@@ -2460,7 +2592,7 @@ def compare(baseline: Any, candidate: Any, identity: Dict[str, Any], *,
         "errors": errors,
         "warnings": warnings,
     }
-    return redact(report, _hostnames(baseline, candidate))
+    return redact_report(report, _hostnames(baseline, candidate))
 
 
 def _provenance(rep: Any) -> Dict[str, Any]:
@@ -2828,7 +2960,7 @@ def _run_comparison(args: argparse.Namespace, live_mode: bool, report_mode: bool
     if local_node_name and local_node_name not in redact_names:
         redact_names.append(local_node_name)
     redact_names.sort(key=len, reverse=True)
-    return redact(report, redact_names, secrets=_secret_tokens(args))
+    return redact_report(report, redact_names, secrets=_secret_tokens(args))
 
 
 def _signal_name(signum: int) -> str:
@@ -2842,7 +2974,7 @@ def cancellation_report(mode: str, signum: int, prior: Optional[Dict[str, Any]] 
                         secrets: Sequence[str] = ()) -> Dict[str, Any]:
     """FAIL report for a cancellation; keeps the (already redacted) errors of the superseded report."""
     prior_errors = [e for e in _as_list((prior or {}).get("errors")) if isinstance(e, str)]
-    return redact(failure_report(mode, [
+    return redact_report(failure_report(mode, [
         f"comparison cancelled by {_signal_name(signum)} before its verdict was committed: no verdict can PASS",
         *prior_errors]), [], secrets=secrets)
 
@@ -2895,7 +3027,7 @@ def _main_guarded(argv: Optional[Sequence[str]], guard: "CancelGuard") -> int:
     except Exception as exc:
         # Every validation/input failure ends in an atomic FAIL publication, never a crash that leaves a
         # stale PASS report behind (Astra R4 P1-9). Only the exception type is reported (no input echo).
-        report = redact(failure_report(mode, [
+        report = redact_report(failure_report(mode, [
             f"input rejected: unexpected {type(exc).__name__} while validating inputs (malformed report?)"]),
             [], secrets=_secret_tokens(args))
     report, rc = commit_verdict(report, guard, args.report_out, mode, _secret_tokens(args))

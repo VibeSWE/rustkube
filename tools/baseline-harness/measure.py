@@ -49,6 +49,11 @@ HARNESS_VERSION = "1.0.0"
 MIB = 1024 * 1024
 KIB = 1024
 
+# Per-pod shares whose per-interval median a continuous capture records in `timeseries_stats.<field>.p50`
+# (the summary keeps it rounded to 2 decimals, the stats to 3; Astra R6 P1-1).
+PAIRED_MEDIAN_FIELDS = ("per_pod_shim_pss_bytes", "per_pod_runtime_amortized_pss_bytes")
+PAIRED_MEDIAN_TOL_BYTES = 0.011
+
 WRITE_VERBS = frozenset({"POST", "PUT", "PATCH", "DELETE", "DELETECOLLECTION"})
 READ_VERBS = frozenset({"GET", "LIST", "HEAD", "OPTIONS"})
 
@@ -5223,6 +5228,18 @@ def merge_node_reports(
         mem = safe_float(sh.get(ratio_memory[field]))
         if f == 0.0 and (mem or 0.0) > 0.0 and (safe_float(sh.get("pod_count")) or 0.0) > 0.0:
             return None
+        if field in PAIRED_MEDIAN_FIELDS and (safe_float(sh.get("pod_count")) or 0.0) > 0.0:
+            # Astra R6 P1-1: only a share that IS the node's recorded paired per-interval median counts as a
+            # paired ratio. A continuous capture without that median (older harness: final-snapshot share
+            # only) or whose summary contradicts it is unknown, never relabelled "worst_node_paired_ratio".
+            ts = r.get("timeseries_stats") if isinstance(r.get("timeseries_stats"), dict) else {}
+            entry = ts.get(field) if isinstance(ts.get(field), dict) else {}
+            med = None if isinstance(entry.get("p50"), bool) else safe_float(entry.get("p50"))
+            if med is None or not math.isfinite(med):
+                if r.get("mode") == "continuous" or entry.get("p50") is not None:
+                    return None
+            elif abs(f - med) > PAIRED_MEDIAN_TOL_BYTES:
+                return None
         return f
 
     node_per_pod = [

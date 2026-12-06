@@ -73,7 +73,7 @@ def node_report(target: str, hostname: str, *, cp_pss: int, rt_pss: int, shim_co
     core = cp_pss + rt_pss + shim_total
     # core RSS == sum of the included by_role RSS (control plane + runtime + shims; Astra R4 P1-4)
     core_rss = (cp_pss + cp_pss // 20) + rt_pss + shim_total
-    return {
+    return sync_paired({
         "schema_version": 1,
         "harness_version": measure.HARNESS_VERSION,
         "captured_at_utc": "2026-12-05T23:58:00Z",
@@ -159,7 +159,25 @@ def node_report(target: str, hostname: str, *, cp_pss: int, rt_pss: int, shim_co
         "processes": [],
         "cgroups": [],
         "warnings": [],
-    }
+    })
+
+
+def _ts_stat(v: Optional[float]) -> Dict[str, Any]:
+    return {"count": 0 if v is None else 1440, "min": v, "p50": v, "p95": v, "p99": v, "max": v, "mean": v,
+            "exact": True}
+
+
+def sync_paired(node: Dict[str, Any]) -> Dict[str, Any]:
+    """Record the summary's per-pod shares as the capture's paired per-interval medians, exactly as measure.py
+    does for a continuous capture (`timeseries_stats.<field>.p50`, Astra R6 P1-1). Every fixture helper that
+    sets a per-pod share means "this node's paired median is X", so it calls this after the change."""
+    sh = node["summary"]["shim_accounting"]
+    ts = node.setdefault("timeseries_stats", {})
+    for field in cb.PAIRED_PER_POD_FIELDS:
+        v = sh.get(field)
+        ok = isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float("inf")
+        ts[field] = _ts_stat(float(v) if ok else None)
+    return node
 
 
 def k3s_node(hostname: str, **kw: Any) -> Dict[str, Any]:
@@ -208,6 +226,7 @@ def rk_cluster_per_pod(rt_pp: float) -> Dict[str, Any]:
     nodes = rk_nodes()
     for node in nodes:
         node["summary"]["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"] = rt_pp
+        sync_paired(node)
     return merged(nodes)
 
 
@@ -333,6 +352,15 @@ def _cand_with(path: Tuple[str, ...], value: Any) -> Dict[str, Any]:
     return set_path(rk_cluster(), ("summary",) + path, value)
 
 
+def _cand_nodes_with(path: Tuple[str, ...], value: Any) -> Dict[str, Any]:
+    """Merged candidate whose EVERY node observed `value` at summary `path` (a merged latency percentile must
+    be the worst node's own percentile, Astra R6 P1-4, so it is never forged on the merged summary)."""
+    nodes = rk_nodes()
+    for node in nodes:
+        set_path(node, ("summary",) + path, value)
+    return merged(nodes)
+
+
 def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optional[Tuple[str, str]]]]:
     """(name, fn(module) -> report, expected verdict, optional (item id, expected status))."""
     ident = RK_VERSION
@@ -357,7 +385,7 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
         ("pss_zero", lambda m: c(m, k3s_cluster(), _cand_with(
             ("memory_process", "total_plumbing_excl_dns_pss_bytes"), 0)), "FAIL",
          ("bench_3node_pss_hard_gate", "FAIL")),
-        ("write_p95_exactly_50", lambda m: c(m, k3s_cluster(), _cand_with(
+        ("write_p95_exactly_50", lambda m: c(m, k3s_cluster(), _cand_nodes_with(
             ("latency", "api", "writes", "p95_ms"), 50.0), metric_threshold_free=True), "PASS",
          ("bench_api_write_p95_normal", "PASS")),
         ("write_p95_over_50", lambda m: c(m, k3s_cluster(), _cand_with(
@@ -376,8 +404,8 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
             ("shim_accounting", "per_pod_runtime_amortized_pss_bytes"), float(MIB) - 1.0)), "FAIL",
          ("bench_per_pod_overhead", "FAIL")),
         # the shim share counts on single-node captures and on the merged worst node alike
-        ("per_pod_single_node_shim_counts", lambda m: c(m, k3s_cluster(), set_path(rk_node(NODE_NAMES[0]), (
-            "summary", "shim_accounting", "per_pod_shim_pss_bytes"), float(MIB))), "FAIL",
+        ("per_pod_single_node_shim_counts", lambda m: c(m, k3s_cluster(), sync_paired(set_path(rk_node(
+            NODE_NAMES[0]), ("summary", "shim_accounting", "per_pod_shim_pss_bytes"), float(MIB)))), "FAIL",
          ("bench_per_pod_overhead", "FAIL")),
         ("per_pod_merged_worst_node_shim_counts", lambda m: c(m, k3s_cluster(), rk_shim_cluster(22 * MIB)),
          "FAIL", ("bench_per_pod_overhead", "FAIL")),
@@ -404,7 +432,7 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
             "capture", "sample_count"), 0)), "FAIL", None),
         ("regression_read_p99", lambda m: c(m, k3s_cluster(), _cand_with(
             ("latency", "api", "reads", "p99_ms"), 66.01)), "FAIL", ("api_read_p99_ms", "FAIL")),
-        ("regression_within_threshold", lambda m: c(m, k3s_cluster(), _cand_with(
+        ("regression_within_threshold", lambda m: c(m, k3s_cluster(), _cand_nodes_with(
             ("latency", "api", "reads", "p99_ms"), 66.0)), "PASS", ("api_read_p99_ms", "PASS")),
         ("advisory_missing_ok", lambda m: c(m, k3s_cluster(), set_path(rk_cluster(), (
             "summary", "latency", "etcd", "p99_ms"), None)), "PASS", ("etcd_p99_ms", "SKIP")),
@@ -437,7 +465,7 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
             [rk_node(n, cpu_count=8) for n in NODE_NAMES]), fail_on_parity_warnings=True), "FAIL", None),
         ("pods_per_node_and_rate_ok", lambda m: c(m, k3s_cluster(), rk_cluster(), tolerance_pct=0.0), "PASS",
          None),
-        ("threshold_override", lambda m: c(m, k3s_cluster(), _cand_with(
+        ("threshold_override", lambda m: c(m, k3s_cluster(), _cand_nodes_with(
             ("latency", "api", "reads", "p99_ms"), 100.0), overrides={"api_read_p99_ms": 70.0}), "PASS",
          ("api_read_p99_ms", "PASS")),
         ("pods_per_runtime_total", lambda m: c(m, k3s_cluster(), merged(
@@ -493,7 +521,8 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
         ("p1_4_measure_arg_allowed_reaches_live", lambda m: cli_report(
             m, live=True, extra=("--measure-arg=--metrics-url=http://127.0.0.1:1/metrics",
                                  "--measure-arg=--no-kubectl")), "FAIL", None),
-    ] + astra_r2_scenarios() + astra_r3_scenarios() + astra_r4_scenarios() + astra_r5_scenarios()
+    ] + astra_r2_scenarios() + astra_r3_scenarios() + astra_r4_scenarios() + astra_r5_scenarios() \
+        + astra_r6_scenarios()
 
 
 # ---------------------------------------------------------------------------
@@ -512,6 +541,7 @@ def r2_cli_override_pods(source: str = "cli_override") -> List[Dict[str, Any]]:
     sh = nodes[0]["summary"]["shim_accounting"]
     sh.update(pod_count=67, pod_count_source=source,
               per_pod_runtime_amortized_pss_bytes=round(2 * MIB / 67, 2), per_pod_shim_pss_bytes=0.0)
+    sync_paired(nodes[0])
     return nodes
 
 
@@ -536,6 +566,8 @@ def r2_shim(idx: int, field: str, value: Any, nodes: Optional[List[Dict[str, Any
         del_path(nodes[idx], path)
     else:
         set_path(nodes[idx], path, value)
+    if field.startswith("per_pod_"):
+        sync_paired(nodes[idx])
     return nodes
 
 
@@ -733,6 +765,7 @@ def r3_positive_shim_pss_zero_count() -> List[Dict[str, Any]]:
     sh = nodes[0]["summary"]["shim_accounting"]
     sh.update(shim_process_count=0, shim_total_pss_bytes=pss, shim_total_rss_bytes=pss,
               per_pod_shim_pss_bytes=round(pss / 23, 2))
+    sync_paired(nodes[0])
     return nodes
 
 
@@ -1164,6 +1197,7 @@ def r5_nodes_per_pod(rt_pp: float, idx: Optional[int] = None) -> List[Dict[str, 
     for i, node in enumerate(nodes):
         if idx is None or i == idx:
             node["summary"]["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"] = rt_pp
+            sync_paired(node)
     return nodes
 
 
@@ -1171,6 +1205,7 @@ def r5_zero_ratio_positive_memory(field: str, shim: bool) -> List[Dict[str, Any]
     """A node whose paired per-pod ratio is 0 next to positive measured memory (it would hide that memory)."""
     nodes = [rk_node(n, shim_count=1, shim_pss_each=22 * MIB) for n in NODE_NAMES] if shim else rk_nodes()
     nodes[1]["summary"]["shim_accounting"][field] = 0.0
+    sync_paired(nodes[1])
     return nodes
 
 
@@ -1639,6 +1674,208 @@ def astra_r5_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str
         ("r5_p1_9_object_version_typed", r5_object_version, "FAIL", None),
         ("r5_p1_9_provenance_published_typed", r5_provenance_published_typed, "FAIL", None),
         ("r5_p1_9_redact_dict_keys", r5_redact_keys, "FAIL", None),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Astra R6 P1 repros (in scope: P1-1, P1-3, P1-4, P1-14; shared by AstraR6BlockerTests and the mutation table)
+# ---------------------------------------------------------------------------
+
+RT_PP = "per_pod_runtime_amortized_pss_bytes"
+SHIM_PP = "per_pod_shim_pss_bytes"
+
+
+def r6_median_contradicts(field: str = RT_PP, median: float = 2.0 * MIB, shim: bool = False,
+                          mode: str = "continuous") -> List[Dict[str, Any]]:
+    """Astra R6 P1-1 repro: each capture's summary keeps the final-snapshot share (runtime: 2 MiB / 23 pods
+    ~ 89 KiB/pod) while its recorded paired per-interval median is `median` (2 MiB/pod)."""
+    nodes = [rk_node(n, shim_count=23, shim_pss_each=8 * KIB) for n in NODE_NAMES] if shim else rk_nodes()
+    for node in nodes:
+        node["mode"] = mode
+        node["timeseries_stats"][field]["p50"] = median
+    return nodes
+
+
+def r6_unpaired(field: str = RT_PP, mode: str = "continuous", null: bool = False) -> List[Dict[str, Any]]:
+    """Older captures that recorded only the final-snapshot share (no paired per-interval median)."""
+    nodes = rk_nodes()
+    for node in nodes:
+        node["mode"] = mode
+        if null:
+            node["timeseries_stats"][field] = _ts_stat(None)
+        else:
+            del node["timeseries_stats"][field]
+    return nodes
+
+
+def r6_rate_cluster(target: str, node_rates: List[float], merged_rate: Optional[float] = None) -> Dict[str, Any]:
+    """Merged cluster whose nodes observed `node_rates` writes/s; `merged_rate` forges the merged summary."""
+    nodes = [(k3s_node if target == "k3s" else rk_node)(n) for n in NODE_NAMES]
+    for node, rate in zip(nodes, node_rates):
+        node["summary"]["latency"]["api"]["writes"]["rate_per_sec"] = rate
+    rep = merged(nodes)
+    if merged_rate is not None:
+        rep["summary"]["latency"]["api"]["writes"]["rate_per_sec"] = merged_rate
+    return rep
+
+
+def r6_forged_pct(fam: str, pf: str, value: float, rep: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Astra R6 P1-4 repro: a merged K3s summary percentile that no node observed."""
+    rep = k3s_cluster() if rep is None else rep
+    rep["summary"]["latency"]["api"][fam][pf] = value
+    return rep
+
+
+def r6_varied_pct_cluster() -> Dict[str, Any]:
+    """Nodes with DIFFERENT write p95s (24.6 / 30 / 24.6 ms): the merged figure is the worst node's 30 ms."""
+    nodes = [k3s_node(n) for n in NODE_NAMES]
+    nodes[1]["summary"]["latency"]["api"]["writes"]["p95_ms"] = 30.0
+    return merged(nodes)
+
+
+def r6_rk_writes_p95_32() -> Dict[str, Any]:
+    return rk_cluster(api_writes=_lat(5.0, 32.0, 40.0, 60_000, 0.7))
+
+
+def _obs(mod: Any, rep: Dict[str, Any]) -> Dict[str, Any]:
+    probs = mod.latency_observation_problems(rep, 1)
+    return {"verdict": "FAIL" if probs else "PASS", "errors": probs}
+
+
+def _rate_is(mod: Any, rep: Dict[str, Any], fam: str, want: float) -> Dict[str, Any]:
+    got = mod.api_family_rate(rep, fam)
+    return {"verdict": "PASS" if got == (want, None) else f"RATE-{got}", "errors": []}
+
+
+R6_SCHEMA_NAMES = ("mode", "api", "report")
+
+
+def r6_schema_named_nodes(**kw: Any) -> List[Dict[str, Any]]:
+    """Astra R6 P1-14 repro: nodes named like fixed schema keys / metric-id prefixes / the report mode."""
+    return [rk_node(h, **kw) for h in R6_SCHEMA_NAMES]
+
+
+def r6_cli_text(mod: Any, nodes: List[Dict[str, Any]], quiet: bool) -> Tuple[str, Dict[str, Any]]:
+    """`mod.main` end-to-end (default text formatter unless `quiet`); returns (stdout, published report)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        base, ver, out = root / "k3s.json", root / "v.json", root / "out.json"
+        base.write_text(json.dumps(k3s_cluster()), encoding="utf-8")
+        ver.write_text(json.dumps(RK_VERSION), encoding="utf-8")
+        argv = ["--baseline-report", str(base), "--server-version-json", str(ver), "--report-out", str(out)]
+        for i, node in enumerate(nodes):
+            p = root / f"node{i}.json"
+            p.write_text(json.dumps(node), encoding="utf-8")
+            argv += ["--rustkube-node-report", str(p)]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            mod.main(argv + (["--quiet"] if quiet else []))
+        return buf.getvalue(), json.loads(out.read_text(encoding="utf-8"))
+
+
+def _schema_intact(rep: Dict[str, Any], text: str, quiet: bool, want_failed: Tuple[str, ...]) -> List[str]:
+    bad: List[str] = []
+    for key in ("schema_version", "type", "graph_node", "verdict", "mode", "baseline_k3s", "rustkube", "settings",
+                "exit_criteria", "metrics", "throughput", "parity", "harness_side_by_side", "summary", "errors"):
+        if key not in rep:
+            bad.append(f"schema key {key!r} missing")
+    if rep.get("mode") != "report":
+        bad.append(f"mode={rep.get('mode')!r}")
+    ids = [m.get("id") for m in rep.get("metrics") or []]
+    for mid in ("api_all_p50_ms", "api_write_p95_ms", "api_read_p99_ms"):
+        if mid not in ids:
+            bad.append(f"metric id {mid} rewritten")
+    fields = [p.get("field") for p in rep.get("parity") or []]
+    if "latency.api.all.rate_per_sec" not in fields:
+        bad.append("parity field rewritten")
+    if tuple((rep.get("summary") or {}).get("failed_metrics") or ()) != want_failed:
+        bad.append(f"failed_metrics={(rep.get('summary') or {}).get('failed_metrics')}")
+    if not quiet and ("(mode=report)" not in text or "api_all_p50_ms" not in text):
+        bad.append("text summary rewritten")
+    return bad
+
+
+def r6_schema_names(mod: Any, quiet: bool, regress: bool) -> Dict[str, Any]:
+    nodes = r6_schema_named_nodes(api_writes=_lat(5.0, 32.0, 40.0, 60_000, 0.7)) if regress \
+        else r6_schema_named_nodes()
+    text, rep = r6_cli_text(mod, nodes, quiet)
+    bad = _schema_intact(rep, text, quiet, ("api_write_p95_ms",) if regress else ())
+    return {"verdict": rep.get("verdict") if not bad else "SCHEMA-REWRITTEN", "errors": bad}
+
+
+def r6_dynamic_map_keys(mod: Any) -> Dict[str, Any]:
+    out = mod.redact_report({"mode": "report", "per_node": {R5_HOST_KEY: {R5_HOST_KEY: R5_HOST_KEY}},
+                             "id": "api_all_p50_ms", "detail": f"seen on {R5_HOST_KEY}"}, [R5_HOST_KEY, "api"])
+    ok = (R5_HOST_KEY not in json.dumps(out) and out.get("mode") == "report" and out.get("id") == "api_all_p50_ms"
+          and "per_node" in out)
+    return {"verdict": "PASS" if ok else "LEAK-OR-REWRITE", "errors": [json.dumps(out)]}
+
+
+def r6_side_by_side_typed(mod: Any) -> Dict[str, Any]:
+    """An object-valued baseline target.version never reaches harness_side_by_side (typed provenance only)."""
+    base = set_path(k3s_cluster(), ("target", "version"), {R5_HOST_KEY: "v1.37.2+k3s1"})
+    rep = mod.compare(base, rk_cluster(), mod.verify_rustkube_identity(RK_VERSION))
+    sbs = rep.get("harness_side_by_side") or {}
+    vals = [rep.get("baseline_k3s", {}).get("version"),
+            ((sbs.get("base") or {}).get("target") or {}).get("version")]
+    leaked = any(not isinstance(v, (str, type(None))) for v in vals) or R5_HOST_KEY in json.dumps(rep)
+    return {"verdict": "LEAKED" if leaked else rep.get("verdict"), "errors": rep.get("errors")}
+
+
+def astra_r6_scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optional[Tuple[str, str]]]]:
+    def c(mod: Any, base: Any, cand: Any, **kw: Any) -> Dict[str, Any]:
+        return mod.compare(base, cand, mod.verify_rustkube_identity(RK_VERSION), **kw)
+
+    pp = "bench_per_pod_overhead"
+    w95 = "api_write_p95_ms"
+    return [
+        # --- R6 P1-1: a capture's per-pod summary must BE its recorded paired per-interval median ---
+        ("r6_p1_1_premerge_runtime_median_contradicts", lambda m: _vn(m, r6_median_contradicts()), "FAIL", None),
+        ("r6_p1_1_premerge_shim_median_contradicts", lambda m: _vn(m, r6_median_contradicts(
+            SHIM_PP, 64.0 * KIB, shim=True)), "FAIL", None),
+        ("r6_p1_1_premerge_median_off_by_one_byte", lambda m: _vn(m, r6_median_contradicts(
+            median=round(2 * MIB / 23, 2) + 1.0)), "FAIL", None),
+        ("r6_p1_1_premerge_median_within_rounding_ok", lambda m: _vn(m, r6_median_contradicts(
+            median=round(2 * MIB / 23, 2) + 0.005)), "PASS", None),
+        ("r6_p1_1_premerge_continuous_without_median", lambda m: _vn(m, r6_unpaired()), "FAIL", None),
+        ("r6_p1_1_premerge_continuous_null_median", lambda m: _vn(m, r6_unpaired(null=True)), "FAIL", None),
+        ("r6_p1_1_premerge_single_shot_null_median", lambda m: _vn(m, r6_unpaired(mode="single_shot", null=True)),
+         "FAIL", None),
+        ("r6_p1_1_premerge_single_shot_contradicts", lambda m: _vn(m, r6_median_contradicts(mode="single_shot")),
+         "FAIL", None),
+        ("r6_p1_1_premerge_single_shot_without_median_ok", lambda m: _vn(m, r6_unpaired(mode="single_shot")),
+         "PASS", None),
+        ("r6_p1_1_cli_median_2mib_vs_summary_89kib", lambda m: cli_report(m, nodes=r6_median_contradicts()),
+         "FAIL", (pp, "FAIL")),
+        ("r6_p1_1_merge_contradicting_node_unknown", lambda m: c(m, k3s_cluster(), merged(r6_median_contradicts())),
+         "FAIL", (pp, "FAIL")),
+        # --- R6 P1-3: merged rate == round(sum of node rates, 4) exactly; parity uses the recomputed sum ---
+        ("r6_p1_3_node_sum_0_0003_vs_merged_0_0004", lambda m: _obs(m, r6_rate_cluster(
+            "k3s", [0.0001] * 3, 0.0004)), "FAIL", None),
+        ("r6_p1_3_rounded_node_sum_ok", lambda m: _obs(m, r6_rate_cluster("k3s", [0.0001] * 3)), "PASS", None),
+        ("r6_p1_3_parity_rate_recomputed", lambda m: _rate_is(m, r6_rate_cluster(
+            "k3s", [0.0001] * 3, 0.0004), "writes", 0.0003), "PASS", None),
+        ("r6_p1_3_end_to_end_forged_parity", lambda m: c(m, r6_rate_cluster("k3s", [0.0001] * 3, 0.0004),
+                                                         r6_rate_cluster("rustkube", [0.0001, 0.0001, 0.0002])),
+         "FAIL", None),
+        # --- R6 P1-4: every merged percentile == the worst node's percentile ---
+        ("r6_p1_4_forged_35ms_baseline_write_p95", lambda m: c(m, r6_forged_pct("writes", "p95_ms", 35.0),
+                                                               r6_rk_writes_p95_32()), "FAIL", None),
+        ("r6_p1_4_real_baseline_catches_32ms_regression", lambda m: c(m, k3s_cluster(), r6_rk_writes_p95_32()),
+         "FAIL", (w95, "FAIL")),
+        ("r6_p1_4_forged_all_p50", lambda m: _obs(m, r6_forged_pct("all", "p50_ms", 99.0)), "FAIL", None),
+        ("r6_p1_4_forged_reads_p99", lambda m: _obs(m, r6_forged_pct("reads", "p99_ms", 999.0)), "FAIL", None),
+        ("r6_p1_4_deflated_writes_p95", lambda m: _obs(m, r6_forged_pct("writes", "p95_ms", 20.0)), "FAIL", None),
+        ("r6_p1_4_worst_node_percentile_ok", lambda m: _obs(m, r6_varied_pct_cluster()), "PASS", None),
+        # --- R6 P1-14: redaction never rewrites fixed schema keys or stable metric ids ---
+        ("r6_p1_14_schema_named_nodes_quiet", lambda m: r6_schema_names(m, quiet=True, regress=False), "PASS",
+         None),
+        ("r6_p1_14_schema_named_nodes_text", lambda m: r6_schema_names(m, quiet=False, regress=False), "PASS",
+         None),
+        ("r6_p1_14_schema_named_nodes_failed_ids", lambda m: r6_schema_names(m, quiet=False, regress=True),
+         "FAIL", None),
+        ("r6_p1_14_dynamic_map_keys_redacted", r6_dynamic_map_keys, "PASS", None),
+        ("r6_p1_13_side_by_side_typed", r6_side_by_side_typed, "FAIL", None),
     ]
 
 
@@ -3072,7 +3309,7 @@ class AstraR4BlockerTests(unittest.TestCase):
         g = gate(run_compare(k3s_cluster(), cand), "bench_api_write_p95_normal")
         self.assertEqual(g["status"], "FAIL")
         # (since R5 P1-3 a zero merged rate over positive node rates is a self-contradiction)
-        self.assertIn("contradicts the sum of its per-node coverage rates", g["detail"])
+        self.assertIn("contradicts the 4-decimal rounded sum of its per-node coverage rates", g["detail"])
         # Inequivalent workload (2x the baseline write rate) cannot pass; within tolerance it can.
         g = gate(run_compare(k3s_cluster(), r4_rk_writes_rate(1.4)), "bench_api_write_p95_normal")
         self.assertEqual(g["status"], "FAIL")
@@ -3438,7 +3675,8 @@ class AstraR5BlockerTests(unittest.TestCase):
     def test_p1_3_premerged_summary_must_match_its_node_coverage(self) -> None:
         rep = run_compare(r5_baseline_coverage_rates(7.0), rk_cluster())
         self.assertEqual(rep["verdict"], "FAIL")
-        self.assertIn("k3s baseline: latency.api.writes.rate_per_sec (2.1000/s) contradicts the sum of its per-node "
+        self.assertIn("k3s baseline: latency.api.writes.rate_per_sec (2.1000/s) contradicts the 4-decimal rounded "
+                      "sum of its per-node "
                       "coverage rates (21.0000/s)", rep["errors"])
         self.assertEqual(run_compare(r5_baseline_coverage_rates(0.7), rk_cluster())["verdict"], "PASS")
         rep = run_compare(r5_baseline_count_inflated(), rk_cluster())
@@ -3660,6 +3898,88 @@ class AstraR5BlockerTests(unittest.TestCase):
         self.assertEqual(r5_redact_keys(cb)["verdict"], "FAIL")
         self.assertEqual(cb.redact({R5_HOST_KEY: R5_HOST_KEY, 1: [R5_HOST_KEY]}, [R5_HOST_KEY]),
                          {"<redacted-host>": "<redacted-host>", 1: ["<redacted-host>"]})
+
+
+class AstraR6BlockerTests(unittest.TestCase):
+    """Astra R6 in-scope P1 regression tests (P1-1, P1-3, P1-4, P1-14; P1-13 kept). Each also feeds the
+    mutation table through `astra_r6_scenarios`."""
+
+    # --- P1-1 ---------------------------------------------------------------------------
+    def test_p1_1_summary_contradicting_recorded_median_rejected(self) -> None:
+        nodes = r6_median_contradicts()
+        sh = nodes[0]["summary"]["shim_accounting"]
+        self.assertAlmostEqual(sh[RT_PP] / KIB, 89.04, places=2)  # final-snapshot share in the summary
+        self.assertEqual(nodes[0]["timeseries_stats"][RT_PP]["p50"], 2.0 * MIB)  # recorded paired median
+        errs = cb.validate_node_reports(nodes, 1)
+        self.assertTrue(any(f"shim_accounting.{RT_PP} (91180.52 B/pod) contradicts its recorded paired "
+                            f"per-interval median timeseries_stats.{RT_PP}.p50 (2097152.00 B/pod)" in e
+                            for e in errs), errs)
+        # the harness merge never relabels it a paired ratio: the node's ratio is unknown -> gate FAILs closed
+        msh = merged(copy.deepcopy(nodes))["summary"]["shim_accounting"]
+        self.assertIsNone(msh[RT_PP])
+        self.assertEqual([e[RT_PP] for e in msh["node_per_pod"]], [None, None, None])
+        out = cli_report(cb, nodes=nodes)
+        self.assertEqual((out["verdict"], gate(out, "bench_per_pod_overhead")["status"]), ("FAIL", "FAIL"))
+        self.assertEqual(cb.validate_node_reports(rk_nodes(), 1), [])
+
+    def test_p1_1_older_continuous_capture_without_median_rejected(self) -> None:
+        errs = cb.validate_node_reports(r6_unpaired(), 1)
+        self.assertTrue(any(f"timeseries_stats.{RT_PP}.p50 missing" in e for e in errs), errs)
+        self.assertIsNone(merged(r6_unpaired())["summary"]["shim_accounting"][RT_PP])
+        # a single-shot capture is paired by construction (one snapshot)
+        self.assertEqual(cb.validate_node_reports(r6_unpaired(mode="single_shot"), 1), [])
+        self.assertIsNotNone(merged(r6_unpaired(mode="single_shot"))["summary"]["shim_accounting"][RT_PP])
+
+    # --- P1-3 ---------------------------------------------------------------------------
+    def test_p1_3_merged_rate_must_equal_rounded_node_sum(self) -> None:
+        forged = r6_rate_cluster("k3s", [0.0001] * 3, 0.0004)
+        probs = cb.latency_observation_problems(forged, 1)
+        self.assertIn("latency.api.writes.rate_per_sec (0.0004/s) contradicts the 4-decimal rounded sum of its "
+                      "per-node coverage rates (0.0003/s)", probs)
+        self.assertEqual(cb.latency_observation_problems(r6_rate_cluster("k3s", [0.0001] * 3), 1), [])
+        self.assertEqual(cb.api_family_rate(forged, "writes"), (0.0003, None))
+        rep = run_compare(forged, r6_rate_cluster("rustkube", [0.0001, 0.0001, 0.0002]))
+        self.assertEqual(rep["verdict"], "FAIL")
+        row = next(p for p in rep["parity"] if p["field"] == "latency.api.all.rate_per_sec")
+        self.assertEqual(row["baseline_k3s"], 13.8)  # recomputed from node coverage (3 x 4.6)
+        self.assertEqual(rep["throughput"]["api_writes_rate_per_sec"]["baseline_k3s"], 0.0003)
+
+    # --- P1-4 ---------------------------------------------------------------------------
+    def test_p1_4_every_merged_percentile_corroborated(self) -> None:
+        rep = run_compare(r6_forged_pct("writes", "p95_ms", 35.0), r6_rk_writes_p95_32())
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("latency.api.writes.p95_ms (35.000 ms) contradicts the worst-node p95_ms of its "
+                            "per-node coverage (24.600 ms)" in e for e in rep["errors"]), rep["errors"])
+        honest = run_compare(k3s_cluster(), r6_rk_writes_p95_32())
+        self.assertEqual((honest["verdict"], metric(honest, "api_write_p95_ms")["status"]), ("FAIL", "FAIL"))
+        for fam in cb.REQUIRED_LATENCY_FAMILIES:
+            for pf in cb.LATENCY_PERCENTILE_FIELDS:
+                probs = cb.latency_observation_problems(r6_forged_pct(fam, pf, 12345.0), 1)
+                self.assertTrue(any(f"latency.api.{fam}.{pf} (12345.000 ms) contradicts" in p for p in probs),
+                                (fam, pf))
+        self.assertEqual(cb.latency_observation_problems(r6_varied_pct_cluster(), 1), [])
+
+    # --- P1-14 --------------------------------------------------------------------------
+    def test_p1_14_schema_keys_and_metric_ids_survive_schema_named_nodes(self) -> None:
+        for quiet in (True, False):
+            text, rep = r6_cli_text(cb, r6_schema_named_nodes(), quiet)
+            self.assertEqual(_schema_intact(rep, text, quiet, ()), [])
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertEqual(text.startswith("test-bench-vs-k3s-baseline: PASS (mode=report)"), not quiet)
+        text, rep = r6_cli_text(cb, r6_schema_named_nodes(api_writes=_lat(5.0, 32.0, 40.0, 60_000, 0.7)), False)
+        self.assertEqual(rep["summary"]["failed_metrics"], ["api_write_p95_ms"])
+        self.assertIn("[FAIL] api_write_p95_ms", text)
+        # hostnames are still redacted in values (and in dynamic-map keys)
+        out = cb.redact_report({"errors": ["node bench-node-a failed"], "per_node": {"bench-node-a": 1}},
+                               ["bench-node-a"])
+        self.assertEqual(out, {"errors": ["node <redacted-host> failed"], "per_node": {"<redacted-host>": 1}})
+        self.assertEqual(r6_dynamic_map_keys(cb)["verdict"], "PASS")
+
+    def test_p1_13_side_by_side_uses_typed_provenance(self) -> None:
+        self.assertEqual(r6_side_by_side_typed(cb)["verdict"], "FAIL")
+        rep = run_compare(k3s_cluster(), rk_cluster())
+        self.assertEqual(rep["harness_side_by_side"]["base"]["target"]["version"], "v1.37.2+k3s1")
+        self.assertEqual(rep["harness_side_by_side"]["candidate"]["mode"], "merged_cluster")
 
 
 # (description, exact unique substring of compare_baseline.py, replacement)
@@ -3925,9 +4245,9 @@ MUTATIONS: List[Tuple[str, str, str]] = [
     ("R5 P1-3 merged coverage consistency not applied",
      "        problems.extend(merged_coverage_consistency_problems(api, cov))", "        pass"),
     ("R5 P1-3 merged rate vs node-rate sum unchecked",
-     "            if abs((m_rate or 0.0) - total) > MERGED_RATE_ABS_TOL + MERGED_RATE_REL_TOL * total:",
-     "            if False:"),
-    ("R5 P1-3 merged rate tolerance loosened to 1000%", "MERGED_RATE_REL_TOL = 1e-6", "MERGED_RATE_REL_TOL = 10.0"),
+     "            if round(m_rate or 0.0, MERGED_RATE_DECIMALS) != total:", "            if False:"),
+    # (R5 "merged rate tolerance loosened to 1000%" retired with its MERGED_RATE_REL_TOL anchor: since Astra R6
+    # P1-3 there is no tolerance left to loosen; the R6 additive-tolerance mutant below covers the regression.)
     ("R5 P1-3 merged count vs node-count sum unchecked",
      "        elif (m_cnt or 0) != sum(v or 0 for v, _p in node_cnts):", "        elif False:"),
     # Astra R5 P1-4: a missing pod_count_node_name is never reconstructed from the measured hostname.
@@ -3990,6 +4310,63 @@ MUTATIONS: List[Tuple[str, str, str]] = [
     ("R5 P1-9 dict keys not redacted",
      "        return {(_redact_str(k, names, secrets) if isinstance(k, str) else k): redact(v, names, secrets)",
      "        return {k: redact(v, names, secrets)"),
+    # Astra R6 P1-1: a capture's per-pod summary must be its recorded paired per-interval median.
+    ("R6 P1-1 paired-median check not applied",
+     "    errors.extend(f\"{role}: {p}\" for p in paired_per_pod_problems(report))\n", ""),
+    ("R6 P1-1 contradicting median accepted",
+     "        if abs((val or 0.0) - (med or 0.0)) > PAIRED_MEDIAN_TOL_BYTES:", "        if False:"),
+    ("R6 P1-1 median tolerance loosened", "PAIRED_MEDIAN_TOL_BYTES = 0.011", "PAIRED_MEDIAN_TOL_BYTES = 2.0"),
+    ("R6 P1-1 continuous capture without median accepted",
+     "            if continuous or mproblem != \"missing\":", "            if mproblem != \"missing\":"),
+    ("R6 P1-1 recorded null median accepted on single-shot",
+     "            if continuous or mproblem != \"missing\":", "            if continuous:"),
+    ("R6 P1-1 shim share not paired",
+     "PAIRED_PER_POD_FIELDS = (\"per_pod_shim_pss_bytes\", \"per_pod_runtime_amortized_pss_bytes\")",
+     "PAIRED_PER_POD_FIELDS = (\"per_pod_runtime_amortized_pss_bytes\",)"),
+    # Astra R6 P1-3: merged rate == round(sum of node rates, 4) exactly; parity on the recomputed sum.
+    ("R6 P1-3 additive rate tolerance",
+     "            total = round(sum(v or 0.0 for v, _p in node_rates), MERGED_RATE_DECIMALS)\n"
+     "            if round(m_rate or 0.0, MERGED_RATE_DECIMALS) != total:",
+     "            total = sum(v or 0.0 for v, _p in node_rates)\n"
+     "            if abs((m_rate or 0.0) - total) > 1e-4 + 1e-6 * total:"),
+    ("R6 P1-3 node-rate sum not rounded",
+     "            total = round(sum(v or 0.0 for v, _p in node_rates), MERGED_RATE_DECIMALS)",
+     "            total = sum(v or 0.0 for v, _p in node_rates)"),
+    ("R6 P1-3 parity uses the merged summary rate",
+     "    if isinstance(report, dict) and report.get(\"mode\") == \"merged_cluster\":\n        cov = _get_path(",
+     "    if False:\n        cov = _get_path("),
+    # Astra R6 P1-4: every merged percentile == the worst node's percentile.
+    ("R6 P1-4 merged percentile check dropped",
+     "            if round(m_pct or 0.0, MERGED_PERCENTILE_DECIMALS) != worst:", "            if False:"),
+    ("R6 P1-4 only p95 corroborated",
+     "        for pf in LATENCY_PERCENTILE_FIELDS:\n            m_pct, mpp",
+     "        for pf in (\"p95_ms\",):\n            m_pct, mpp"),
+    ("R6 P1-4 best node instead of worst",
+     "            worst = round(max(v or 0.0 for v, _p in node_pcts)",
+     "            worst = round(min(v or 0.0 for v, _p in node_pcts)"),
+    # Astra R6 P1-14: schema-aware redaction (fixed keys + stable ids preserved; dynamic map keys redacted).
+    ("R6 P1-14 compare redaction rewrites keys", "    return redact_report(report, _hostnames(baseline, candidate))",
+     "    return redact(report, _hostnames(baseline, candidate))"),
+    ("R6 P1-14 CLI re-redaction rewrites keys",
+     "    return redact_report(report, redact_names, secrets=_secret_tokens(args))",
+     "    return redact(report, redact_names, secrets=_secret_tokens(args))"),
+    ("R6 P1-14 report keys redacted",
+     "        return {k: (redact(v, names, secrets) if k in REPORT_DYNAMIC_MAP_KEYS",
+     "        return {(_redact_str(k, names, secrets) if isinstance(k, str) else k): (redact(v, names, secrets) "
+     "if k in REPORT_DYNAMIC_MAP_KEYS"),
+    ("R6 P1-14 stable ids redacted", "        stable = (obj in REPORT_STABLE_TOKENS or key in REPORT_STABLE_VALUE_KEYS",
+     "        stable = (key in REPORT_STABLE_VALUE_KEYS"),
+    ("R6 P1-14 stable-key values redacted",
+     "        stable = (obj in REPORT_STABLE_TOKENS or key in REPORT_STABLE_VALUE_KEYS",
+     "        stable = (obj in REPORT_STABLE_TOKENS"),
+    ("R6 P1-14 top-level mode redacted", "                  or (parent_top and key in REPORT_TOP_LEVEL_STABLE_KEYS))",
+     "                  or False)"),
+    ("R6 P1-14 dynamic map keys kept",
+     "redact(v, names, secrets) if k in REPORT_DYNAMIC_MAP_KEYS and isinstance(v, dict)",
+     "redact(v, names, secrets) if False"),
+    # Astra R6 P1-13 (kept; P2 scope): side-by-side provenance strictly typed.
+    ("R6 P1-13 raw diff provenance in side-by-side", "        \"base\": _side_provenance(baseline),",
+     "        \"base\": diff.get(\"base\"),"),
 ]
 
 

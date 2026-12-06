@@ -2405,5 +2405,46 @@ class TestAstraR5Fixes(unittest.TestCase):
         self.assertEqual(sh["node_pod_count_node_names"], [None, None, "pp-node-c"])
 
 
+class TestAstraR6Fixes(unittest.TestCase):
+    """Astra R6 P1-1: the merge labels a node's per-pod share a paired ratio only when it IS the node's recorded
+    paired per-interval median (`timeseries_stats.<field>.p50`)."""
+
+    RT = "per_pod_runtime_amortized_pss_bytes"
+
+    def _continuous(self, median: object = "summary", drop: bool = False) -> list:
+        reports = TestAstraR5Fixes._nodes(self, 100.0 * measure.KIB)
+        for r in reports:
+            r["mode"] = "continuous"
+            sh = r["summary"]["shim_accounting"]
+            r["timeseries_stats"] = {f: {"count": 1440, "p50": sh[f]} for f in measure.PAIRED_MEDIAN_FIELDS}
+            if drop:
+                del r["timeseries_stats"][self.RT]
+            elif median != "summary":
+                r["timeseries_stats"][self.RT]["p50"] = median
+        return reports
+
+    def test_r6_p1_1_merge_requires_matching_paired_median(self) -> None:
+        sh = measure.merge_node_reports(self._continuous())["summary"]["shim_accounting"]
+        self.assertEqual(sh[self.RT], 100.0 * measure.KIB)
+        self.assertEqual(sh["per_pod_aggregation"], "worst_node_paired_ratio")
+        # rounding only (summary: 2 decimals, stats: 3) is the same median
+        sh = measure.merge_node_reports(self._continuous(100.0 * measure.KIB + 0.004))["summary"]["shim_accounting"]
+        self.assertEqual(sh[self.RT], 100.0 * measure.KIB)
+        # a 2 MiB/pod recorded median behind a 100 KiB/pod summary, a missing median (older continuous capture)
+        # and a null/bool median are all unknown ratios, never relabelled paired
+        for reports in (self._continuous(2.0 * measure.MIB), self._continuous(drop=True),
+                        self._continuous(None), self._continuous(True)):
+            sh = measure.merge_node_reports(reports)["summary"]["shim_accounting"]
+            self.assertIsNone(sh[self.RT])
+            self.assertEqual([e[self.RT] for e in sh["node_per_pod"]], [None, None, None])
+        # single-shot captures are paired by construction: no recorded median needed
+        sh = measure.merge_node_reports(TestAstraR5Fixes._nodes(self, 100.0 * measure.KIB))["summary"]
+        self.assertEqual(sh["shim_accounting"][self.RT], 100.0 * measure.KIB)
+
+    def test_r6_p1_1_real_continuous_capture_records_paired_median(self) -> None:
+        self.assertIn(self.RT, measure._create_ts_trackers())
+        self.assertIn("per_pod_shim_pss_bytes", measure._create_ts_trackers())
+
+
 if __name__ == "__main__":
     unittest.main()
