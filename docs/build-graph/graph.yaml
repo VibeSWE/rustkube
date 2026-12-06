@@ -2227,7 +2227,7 @@
   - rk-admission-policy-webhooks
   deliverable: '`rustkube server --disable-agent` on alternate ports on all three mini PCs, fed the live K3s write stream by the mirror.'
   exit_criteria:
-  - 30 days of real write load on real NVMe with p95 commit <= 250 ms
+  - '≥72 h of the live K3s write stream with p95 commit <= 250 ms'
   - object-set diff vs K3s empty
   - 3-node PSS within ADR-024 gate
   effort: M
@@ -2235,7 +2235,7 @@
   proposed_by:
   - fable
   notes: Exercises storage, cacher, CRDs and HA on production hardware and data with zero data-loss risk because K3s stays the source of truth.
-    This is how storage gets dogfooded long before cutover.
+    User decision 2026-12-06 replaced the 30-day soak clock with >=72 h live shadow plus verified-restorable full backups before cutover; live shadow requires read-only K3s RBAC (watch/list/get), capped resources, a kill switch, and a K3s etcd snapshot <= 6 h old at start.
 - id: test-ha-chaos
   kind: test-gate
   title: HA chaos (node kill, 2s disk stall, partition)
@@ -2274,14 +2274,14 @@
   - chaos gate green
   - leader failover under 5s
   - rolling binary upgrade of all three voters without API downtime
-  - '3-voter shadow control plane has run ≥ 7 consecutive days against the live K3s write stream with object-set diff empty and no data-loss or quorum incident.'
+  - '3-voter shadow control plane has run ≥ 72 h against the live K3s write stream with object-set diff empty and no data-loss or quorum incident.'
   effort: M
   dogfood: homelab-cluster
   proposed_by:
   - fable
   - neon
   - astra
-  notes: 'HA correctness is proven by its own gates plus 7 days of shadow; the 30-day soak protects homelab data before cutover.'
+  notes: 'HA correctness is proven by its own gates plus 72 h of shadow; verified full backups (tested via ops-k3s-restore-drill) protect homelab data before cutover.'
 - id: rk-controllers-workloads
   kind: crate
   title: StatefulSet, DaemonSet, Job, Disruption (PDB), NodeLifecycle controllers
@@ -3236,12 +3236,14 @@
   - rollback to K3s completes within the drill time
   - rollback to K3s rehearsed after new writes have landed on RustKube
   - 'external volume data (SeaweedFS, local-path) and operator credentials backed up separately: an etcd snapshot does not cover them'
+  - 'A fresh full backup within 24 h before the rehearsal: a K3s etcd snapshot, server TLS/token/config, and every local-path PV. It is encrypted, copied off-site and checked with `rclone check`, and an `ops-k3s-restore-drill` re-run passes on that snapshot.'
   effort: L
   dogfood: none
   proposed_by:
   - fable
   - neon
   - astra
+  notes: 'User decision 2026-12-06: cutover safety gate is fresh verified-restorable full backups rather than a 30-day shadow clock. Explicit user go required before starting Phase-4 rehearsal; ETA gated by conformance-100 (~Jan 6) -> rehearsal -> node-by-node move -> 72 h watch (~Jan 13-15).'
 - id: ops-cutover-node-by-node
   kind: ops
   title: Drain and convert the mini PCs one at a time
@@ -3258,10 +3260,12 @@
   - fresh etcd snapshot taken immediately before each node
   - stateful workloads re-attached to existing btrfs data
   - K3s snapshot kept intact
+  - 'A fresh full backup within 24 h before the move: a K3s etcd snapshot, server TLS/token/config, and every local-path PV. It is encrypted, copied off-site and checked with `rclone check`, and an `ops-k3s-restore-drill` re-run passes on that snapshot.'
   effort: L
   dogfood: homelab-cluster
   proposed_by:
   - fable
+  notes: 'Explicit user go required before draining/converting live nodes; fresh full backup taken with user sudo right before the move.'
 - id: k3s-cutover
   kind: milestone
   title: Homelab runs on RustKube
@@ -3282,3 +3286,4 @@
   - fable
   - neon
   - astra
+  notes: 'Updated ETA (2026-12-06): ~Jan 13-15, gated by conformance-100 (~Jan 6) followed by rehearsal, node-by-node conversion, and 72 h telemetry watch; 72 h watch and 30-day rollback-artefact retention unchanged.'
