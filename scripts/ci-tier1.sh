@@ -229,6 +229,10 @@ run_step "helm-chart-installs run.sh syntax check" bash -n tools/helm-chart-inst
 run_step "helm-chart-installs syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/helm-chart-installs/test_helm_chart_installs.py tools/helm-chart-installs/test_unit.py
 run_step "helm-chart-installs unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/helm-chart-installs/test_unit.py
 run_step "helm-chart-installs unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/helm-chart-installs/test_unit.py
+run_step "kube-state-metrics run.sh syntax check" bash -n tools/kube-state-metrics/run.sh
+run_step "kube-state-metrics syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kube-state-metrics/test_kube_state_metrics.py tools/kube-state-metrics/test_unit.py
+run_step "kube-state-metrics unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/kube-state-metrics -p 'test_unit.py' -v
+run_step "kube-state-metrics unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/kube-state-metrics -p 'test_unit.py' -v
 run_step "k3s-corpus-roundtrip run.sh syntax check" bash -n tools/k3s-corpus-roundtrip/run.sh
 run_step "k3s-crd-corpus-offline run.sh syntax check" bash -n tools/k3s-crd-corpus-offline/run.sh
 run_step "etcd-robustness-k8s run.sh syntax check" bash -n tools/etcd-robustness-k8s/run.sh
