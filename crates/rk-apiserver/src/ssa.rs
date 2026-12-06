@@ -61,8 +61,11 @@ impl Tracking<'_> {
     }
 }
 
-/// `managerOrUserAgent`: the explicit `fieldManager`, else the `User-Agent`
-/// up to the first `/`, printable characters only, capped at 128 bytes.
+/// `managerOrUserAgent` (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go:259-284`):
+/// the explicit `fieldManager`, else the `User-Agent` up to the first `/`,
+/// printable characters only, capped at 128 bytes. An empty result becomes
+/// `"unknown"` inside `rk_ssa::smd` (matching upstream
+/// `staging/src/k8s.io/apimachinery/pkg/util/managedfields/internal/buildmanagerinfo.go:70-72`).
 #[must_use]
 pub fn manager_or_user_agent(manager: &str, user_agent: &str) -> String {
     if !manager.is_empty() {

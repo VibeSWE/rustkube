@@ -102,11 +102,12 @@ fn request(
 }
 
 /// Allocations of a warm built-in `GET` of one small ConfigMap (request
-/// parsing, the decoded object, the encoded body, plus 2 for `Vary: Accept-Encoding`):
+/// parsing, the decoded object including `managedFields[0].manager = "unknown"`,
+/// the encoded body, plus 2 for `Vary: Accept-Encoding`):
 /// an inline dispatch adds none, a boxed dispatch future would add one > 4 KiB each.
-const MAX_GET_ALLOCS: usize = 20;
+const MAX_GET_ALLOCS: usize = 21;
 /// Allocations of a warm built-in `LIST` of one small ConfigMap.
-const MAX_LIST_ALLOCS: usize = 27;
+const MAX_LIST_ALLOCS: usize = 28;
 /// Maximum single allocation size on a small ConfigMap read (any boxed
 /// `resource_kind` / `try_auth_review` dispatch future exceeds 4 KiB).
 const MAX_SINGLE_ALLOC_BYTES: usize = 4096;

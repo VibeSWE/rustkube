@@ -525,6 +525,74 @@ async fn deployment_recreate_rollback_and_history_limit() {
     stop(h).await;
 }
 
+/// Regression test for PA-1 / WV7 / DL5 / CD5: the Deployment controller
+/// persists `deployment.kubernetes.io/revision` through `/status` (matching
+/// upstream `pkg/controller/deployment/sync.go:171-188,289-298`), so a fresh
+/// Deployment stays at `generation = 1` / `observedGeneration = 1` and each
+/// rollout advances generation by 1 (`1 -> 2 -> 3`, never `2 -> 4 -> 6`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deployment_revision_via_status_preserves_generation_parity() {
+    assert!(
+        ControllerManagerConfig::default()
+            .request
+            .user_agent
+            .starts_with("kube-controller-manager/"),
+        "default ControllerManagerConfig must set kube-controller-manager User-Agent"
+    );
+    let server = FakeServer::new();
+    make_ns(&server, "gen").await;
+    let h = start(
+        &server,
+        base_config(&[ControllerName::Deployment, ControllerName::ReplicaSet]),
+    )
+    .await;
+
+    let mut d = Deployment {
+        metadata: meta("gen", "web"),
+        ..Deployment::default()
+    };
+    d.spec.replicas = Some(2);
+    d.spec.selector = selector("web");
+    d.spec.template = template("web", "v1");
+    server.create_obj(d).await;
+    eventually(&server, "gen", "initial rollout", || {
+        deployment_done(&server, "gen", "web", 2, "v1")
+    })
+    .await;
+    let d1 = server.get::<Deployment>("gen", "web").unwrap();
+    assert_eq!(d1.metadata.generation, 1);
+    assert_eq!(d1.status.observed_generation, 1);
+    assert_eq!(d1.metadata.annotation(REVISION_ANNOTATION), Some("1"));
+
+    // Template change -> generation 2 (not 4).
+    let mut upd = d1.clone();
+    upd.spec.template = template("web", "v2");
+    server.update_obj(upd).await.unwrap();
+    eventually(&server, "gen", "v2 rollout", || {
+        deployment_done(&server, "gen", "web", 2, "v2")
+    })
+    .await;
+    let d2 = server.get::<Deployment>("gen", "web").unwrap();
+    assert_eq!(d2.metadata.generation, 2);
+    assert_eq!(d2.status.observed_generation, 2);
+    assert_eq!(d2.metadata.annotation(REVISION_ANNOTATION), Some("2"));
+
+    // Template back to v1 (exercises existing-new-RS branch) -> generation 3 (not 6).
+    let mut upd2 = d2.clone();
+    upd2.spec.template = template("web", "v1");
+    server.update_obj(upd2).await.unwrap();
+    eventually(&server, "gen", "back to v1", || {
+        deployment_done(&server, "gen", "web", 2, "v1")
+    })
+    .await;
+    let d3 = server.get::<Deployment>("gen", "web").unwrap();
+    assert_eq!(d3.metadata.generation, 3);
+    assert_eq!(d3.status.observed_generation, 3);
+    assert_eq!(d3.metadata.annotation(REVISION_ANNOTATION), Some("3"));
+
+    stop(h).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replicaset_expectations_adoption_and_scaling() {
     let server = FakeServer::new();

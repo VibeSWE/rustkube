@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rk_client_api::{Identity, RequestContext, RkClient};
+use rk_client_api::{Identity, RequestContext, RkClient, USER_AGENT_KUBE_PROXY};
 use rk_informer::{
     EventSubscription, InformerConfig, Lister, OverflowPolicy, SharedInformerFactory,
     ShutdownController, ShutdownSignal, SubscriptionConfig,
@@ -67,7 +67,8 @@ pub struct ProxyControllerConfig {
 impl Default for ProxyControllerConfig {
     fn default() -> Self {
         let informer_config = InformerConfig {
-            request_context: RequestContext::new(Identity::kube_proxy()),
+            request_context: RequestContext::new(Identity::kube_proxy())
+                .with_user_agent(USER_AGENT_KUBE_PROXY),
             ..InformerConfig::default()
         };
         Self {

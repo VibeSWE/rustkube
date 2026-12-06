@@ -17,7 +17,8 @@ use rk_authz::{RbacObjectCache, SnapshotStore, bootstrap as rbac_bootstrap};
 use rk_client_api::{
     ClientError, ContentFormat, CreateOptions, DeleteOptions, EncodedBody, GetOptions,
     GroupVersionKind, GroupVersionResource, ListOptions, NODE_USER_PREFIX, NamespaceScope,
-    Preconditions, RequestContext, ResourceObject, RkClient, UpdateOptions,
+    Preconditions, RequestContext, ResourceObject, RkClient, USER_AGENT_KUBE_APISERVER,
+    UpdateOptions,
 };
 use rk_raft_store::RaftStore;
 use tokio::task::JoinSet;
@@ -886,7 +887,7 @@ pub async fn bootstrap_cluster<C>(
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let ctx = RequestContext::new(bootstrap_identity());
+    let ctx = RequestContext::new(bootstrap_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
     let needs_full_bootstrap = plan == BootstrapPlan::Full;
 
     // Wave 0: durably record a fresh first boot BEFORE any object is written so
@@ -1043,7 +1044,8 @@ pub async fn refresh_rbac_snapshot<C: RkClient>(
     client: &C,
     snapshot_store: &SnapshotStore,
 ) -> Result<RbacObjectCache, ServerError> {
-    let ctx = RequestContext::new(rbac_syncer_identity());
+    let ctx =
+        RequestContext::new(rbac_syncer_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
     refresh_rbac_snapshot_with_ctx(client, &ctx, snapshot_store).await
 }
 
