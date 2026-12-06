@@ -1135,7 +1135,8 @@ mod tests {
                 "scheduling.k8s.io",
                 "coordination.k8s.io",
                 "node.k8s.io",
-                "discovery.k8s.io"
+                "discovery.k8s.io",
+                "flowcontrol.apiserver.k8s.io",
             ]
         );
         assert!(

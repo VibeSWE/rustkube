@@ -2890,6 +2890,45 @@ fn r3_p2_classifier_ordering_non_resource_case_namespace_subresources_and_status
     let pl_cond = &st_ctrl.priority_level_statuses()["ref-pl"].conditions[0];
     assert_eq!(pl_cond.status, CONDITION_STATUS_TRUE);
     assert_eq!(pl_cond.last_transition_time, fixed_t0);
+
+    // Restart idempotence: a fresh bootstrap controller (`with_bootstrap`)
+    // already holds an in-memory `catch-all` status stamped at startup `now`,
+    // yet reloading persisted bootstrap objects with an earlier matching
+    // `last_transition_time` MUST preserve the persisted timestamp rather than
+    // overwriting it with the restart time.
+    let restart_ctrl = ApfController::with_bootstrap(ApfConfig::default());
+    let mut persisted_fs = bootstrap_flow_schemas();
+    let mut persisted_pl = bootstrap_priority_level_configurations();
+    let persisted_t0 = Time::from_unix_seconds(1_700_000_123);
+    for fs in &mut persisted_fs {
+        fs.status = FlowSchemaStatus {
+            conditions: vec![FlowSchemaCondition {
+                type_: CONDITION_DANGLING.to_owned(),
+                status: CONDITION_STATUS_FALSE.to_owned(),
+                last_transition_time: persisted_t0,
+                reason: REASON_FOUND.to_owned(),
+                message: String::new(),
+            }],
+        };
+    }
+    for pl in &mut persisted_pl {
+        pl.status = PriorityLevelConfigurationStatus {
+            conditions: vec![PriorityLevelConfigurationCondition {
+                type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
+                status: CONDITION_STATUS_TRUE.to_owned(),
+                last_transition_time: persisted_t0,
+                reason: REASON_REFERENCED.to_owned(),
+                message: String::new(),
+            }],
+        };
+    }
+    restart_ctrl.reload(&persisted_fs, &persisted_pl);
+    let ca_fs = &restart_ctrl.flow_schema_statuses()[FS_CATCH_ALL].conditions[0];
+    assert_eq!(ca_fs.status, CONDITION_STATUS_FALSE);
+    assert_eq!(ca_fs.last_transition_time, persisted_t0);
+    let ca_pl = &restart_ctrl.priority_level_statuses()[PL_CATCH_ALL].conditions[0];
+    assert_eq!(ca_pl.status, CONDITION_STATUS_TRUE);
+    assert_eq!(ca_pl.last_transition_time, persisted_t0);
 }
 
 /// R3 P2: Exempt lendable seats contribute to borrowable pool, `MAX_PACKED_SEATS`

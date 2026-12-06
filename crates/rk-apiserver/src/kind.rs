@@ -53,6 +53,7 @@ pub mod types {
     pub use rk_api_discovery::EndpointSlice;
     /// `events.k8s.io/v1` `Event` (distinct Rust type from core `v1` `Event`).
     pub use rk_api_events::Event as EventV1;
+    pub use rk_api_flowcontrol::{FlowSchema, PriorityLevelConfiguration};
     pub use rk_api_networking::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR};
     pub use rk_api_node::RuntimeClass;
     pub use rk_api_policy::PodDisruptionBudget;
@@ -3570,9 +3571,133 @@ api_kind!(RuntimeClass, rk_api_node::RuntimeClassList, RUNTIMECLASSES {
 });
 
 // ---------------------------------------------------------------------------
-// apiextensions.k8s.io/v1 + apiregistration.k8s.io/v1 (opt-in)
+// flowcontrol.apiserver.k8s.io/v1
 // ---------------------------------------------------------------------------
 
+/// Upstream `ValidateFlowSchema`'s mandatory guard: the specs of the
+/// mandatory `exempt` / `catch-all` `FlowSchema`s must equal the fixed
+/// (defaulted) bootstrap values.
+fn validate_mandatory_flow_schema(fs: &FlowSchema, errs: &mut ErrorList) {
+    let Some(mut mand) = rk_apf::mandatory_flow_schemas()
+        .into_iter()
+        .find(|m| m.metadata.name == fs.metadata.name)
+    else {
+        return;
+    };
+    rk_api_flowcontrol::defaults::apply_defaults_flow_schema(&mut mand);
+    if mand.spec != fs.spec {
+        errs.push(rk_api_meta::validation::FieldError::new(
+            rk_api_meta::validation::FieldErrorType::Invalid,
+            &FieldPath::new("spec"),
+            rk_api_meta::validation::BadValue::Omitted,
+            format!("spec of '{}' must equal the fixed value", fs.metadata.name),
+        ));
+    }
+}
+
+/// Upstream `ValidatePriorityLevelConfiguration`'s mandatory guard:
+/// `catch-all` must equal the fixed value; `exempt` may only change its
+/// `spec.exempt` (`nominalConcurrencyShares` / `lendablePercent`).
+fn validate_mandatory_priority_level(pl: &PriorityLevelConfiguration, errs: &mut ErrorList) {
+    let Some(mut mand) = rk_apf::mandatory_priority_level_configurations()
+        .into_iter()
+        .find(|m| m.metadata.name == pl.metadata.name)
+    else {
+        return;
+    };
+    rk_api_flowcontrol::defaults::apply_defaults_priority_level_configuration(&mut mand);
+    let name = &pl.metadata.name;
+    let (ok, msg) = if name == rk_apf::PL_EXEMPT {
+        (
+            pl.spec.type_ == mand.spec.type_ && pl.spec.limited.is_none(),
+            format!("spec of '{name}' except the 'spec.exempt' field must equal the fixed value"),
+        )
+    } else {
+        (
+            pl.spec == mand.spec,
+            format!("spec of '{name}' must equal the fixed value"),
+        )
+    };
+    if !ok {
+        errs.push(rk_api_meta::validation::FieldError::new(
+            rk_api_meta::validation::FieldErrorType::Invalid,
+            &FieldPath::new("spec"),
+            rk_api_meta::validation::BadValue::Omitted,
+            msg,
+        ));
+    }
+}
+
+api_kind!(FlowSchema, rk_api_flowcontrol::FlowSchemaList, FLOWSCHEMAS {
+    defaults!(rk_api_flowcontrol::defaults::apply_defaults_flow_schema);
+    status_kind!(reset);
+    spec_eq!();
+
+    fn validate(&self) -> ErrorList {
+        let mut errs = rk_api_flowcontrol::validation::validate_flow_schema(self);
+        validate_mandatory_flow_schema(self, &mut errs);
+        errs
+    }
+
+    fn validate_update(&self, old: &Self) -> ErrorList {
+        let mut errs = rk_api_flowcontrol::validation::validate_flow_schema_update(self, old);
+        validate_mandatory_flow_schema(self, &mut errs);
+        errs
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_flowcontrol::validation::validate_flow_schema_status_update(self, old)
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::flow_schema(items, list, opts)
+    }
+});
+
+api_kind!(
+    PriorityLevelConfiguration,
+    rk_api_flowcontrol::PriorityLevelConfigurationList,
+    PRIORITYLEVELCONFIGURATIONS {
+    defaults!(rk_api_flowcontrol::defaults::apply_defaults_priority_level_configuration);
+    status_kind!(reset);
+    spec_eq!();
+
+    fn validate(&self) -> ErrorList {
+        let mut errs =
+            rk_api_flowcontrol::validation::validate_priority_level_configuration(self);
+        validate_mandatory_priority_level(self, &mut errs);
+        errs
+    }
+
+    fn validate_update(&self, old: &Self) -> ErrorList {
+        let mut errs =
+            rk_api_flowcontrol::validation::validate_priority_level_configuration_update(self, old);
+        validate_mandatory_priority_level(self, &mut errs);
+        errs
+    }
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_flowcontrol::validation::validate_priority_level_configuration_status_update(
+            self, old,
+        )
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::priority_level_configuration(items, list, opts)
+    }
+});
+
+// ---------------------------------------------------------------------------
+// apiextensions.k8s.io/v1 + apiregistration.k8s.io/v1 (opt-in)
+// ---------------------------------------------------------------------------
 api_kind!(
     CustomResourceDefinition,
     rk_api_apiextensions::CustomResourceDefinitionList,

@@ -50,7 +50,7 @@ impl PatchKind {
 /// Descriptor tables of every group served by `rk-apiserver` (strategic
 /// merge patch resolves nested messages across groups, e.g. `Scale` →
 /// `ObjectMeta`).
-pub static SERVED_GROUPS: [GroupTables; 18] = [
+pub static SERVED_GROUPS: [GroupTables; 19] = [
     group_tables!(rk_api_meta::generated::meta_v1),
     group_tables!(rk_api_core::generated::core_v1),
     group_tables!(rk_api_apps::generated::apps_v1),
@@ -60,6 +60,7 @@ pub static SERVED_GROUPS: [GroupTables; 18] = [
     group_tables!(rk_api_coordination::generated::coordination_v1),
     group_tables!(rk_api_discovery::generated::discovery_v1),
     group_tables!(rk_api_events::generated::events_v1),
+    group_tables!(rk_api_flowcontrol::generated::flowcontrol_v1),
     group_tables!(rk_api_networking::generated::networking_v1),
     group_tables!(rk_api_policy::generated::policy_v1),
     group_tables!(rk_api_rbac::generated::rbac_v1),

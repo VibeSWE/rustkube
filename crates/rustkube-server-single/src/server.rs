@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rk_admission::{AdmissionChain, AdmissionConfig, PodSecurityExemptions};
+use rk_apf::{ApfConfig, ApfController};
 use rk_apiserver::{
     ApiPipeline, ChainAuthenticator, CompactionConfig, CompactionEvent, CompactionMetrics,
     CompactionStats, LoopbackClient, PeriodicCompactor, PipelineConfig,
@@ -643,6 +644,10 @@ where
     let controllers_enabled = config.enable_controllers;
     let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
     component_health.mark_etcd_running();
+    // Live API Priority and Fairness: compiled from the stored
+    // `flowcontrol.apiserver.k8s.io/v1` objects (bootstrap-maintained
+    // below) and enforced by the API HTTPS listener.
+    let apf = Arc::new(ApfController::with_bootstrap(ApfConfig::default()));
     let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<St>>| {
         let this = this.clone();
         let health = Arc::clone(&component_health);
@@ -650,6 +655,7 @@ where
             new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_flowcontrol(Arc::clone(&apf))
                 .with_webhook_options(rk_apiserver::WebhookOptions {
                     client_identity: Some(webhook_identity),
                     ..rk_apiserver::WebhookOptions::default()
@@ -966,6 +972,12 @@ where
     };
     pipeline.catalog().set_connect_subresources(true);
 
+    // Maintain the bootstrap FlowSchemas / PriorityLevelConfigurations
+    // and load them into APF before the first request is accepted, so
+    // the `X-Kubernetes-PF-*` headers carry the stored UIDs from the
+    // start. A failure is recorded and retried by the controller.
+    let _retried_by_controller = pipeline.flowcontrol_pass(true).await;
+
     let api_https = match serve_https(
         api_listener,
         actual_addr,
@@ -980,6 +992,7 @@ where
         Arc::clone(&admission_syncer_healthy),
         false,
         Some(node_proxy),
+        Some(Arc::clone(&apf)),
     ) {
         Ok(h) => {
             log::info("apiserver", "started", format!("addr={actual_addr}"));
@@ -1010,6 +1023,7 @@ where
             store.ha_store().cloned(),
             Arc::clone(&admission_syncer_healthy),
             true,
+            None,
             None,
         ) {
             Ok(h) => Some(h),
@@ -1134,6 +1148,10 @@ where
             bg_shutdown.signal(),
         ));
     }
+    bg_tasks.push(tokio::spawn(run_flowcontrol(
+        Arc::clone(&pipeline),
+        bg_shutdown.signal(),
+    )));
     // The reserved control-plane node name is part of the controller's
     // config from its very first reconcile, so a bootstrap CSR for it is
     // Denied even if it was created before the local Node registers.
@@ -1925,6 +1943,7 @@ async fn start_ha_control_plane(
     let controllers_enabled = config.enable_controllers;
     let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
     component_health.mark_etcd_running();
+    let apf = Arc::new(ApfController::with_bootstrap(ApfConfig::default()));
     let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<ServerStore>>| {
         let this = this.clone();
         let health = Arc::clone(&component_health);
@@ -1932,6 +1951,7 @@ async fn start_ha_control_plane(
             new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_flowcontrol(Arc::clone(&apf))
                 .with_webhook_options(rk_apiserver::WebhookOptions {
                     client_identity: Some(webhook_identity),
                     ..rk_apiserver::WebhookOptions::default()
@@ -2090,6 +2110,7 @@ async fn start_ha_control_plane(
         Arc::clone(&admission_syncer_healthy),
         false,
         Some(node_proxy),
+        Some(Arc::clone(&apf)),
     ) {
         Ok(h) => h,
         Err(e) => {
@@ -2111,6 +2132,7 @@ async fn start_ha_control_plane(
             Some(Arc::clone(&ha_store)),
             Arc::clone(&admission_syncer_healthy),
             true,
+            None,
             None,
         ) {
             Ok(h) => Some(h),
@@ -3040,6 +3062,21 @@ where
     ));
     pipeline.mark_not_ready();
     AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))
+}
+
+/// Runs the `flowcontrol.apiserver.k8s.io/v1` controller (bootstrap
+/// maintenance + live APF reload + `FlowSchema` / `PriorityLevelConfiguration`
+/// status) until `shutdown`.
+pub(crate) async fn run_flowcontrol<S>(pipeline: Arc<ApiPipeline<S>>, mut shutdown: ShutdownSignal)
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
+    let ctl = tokio::spawn(pipeline.run_flowcontrol_controller(stop_rx));
+    shutdown.cancelled().await;
+    stop_tx.send_replace(Some(tokio::time::Instant::now()));
+    let _joined = ctl.await;
 }
 
 pub(crate) async fn shutdown_store<S>(store: S)

@@ -965,7 +965,6 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
             initial_events_end: false,
         }))
     }
-
     fn progress_bookmark_at(&mut self, progress: Revision) -> Option<WatchOut> {
         if !self.inner.can_observe_progress() {
             return self.progress_bookmark();
@@ -1860,6 +1859,16 @@ where
                 return res;
             }
             api_service_guard.disarm();
+        }
+        if matches!(
+            def.id,
+            ResourceId::FlowSchemas | ResourceId::PriorityLevelConfigurations
+        ) && !matches!(verb, Verb::Get | Verb::List | Verb::Watch)
+            && out.is_ok()
+            && !request_dry_run(info, req)
+        {
+            // The live APF configuration follows (`with_flowcontrol`).
+            self.kick_flowcontrol();
         }
         out
     }

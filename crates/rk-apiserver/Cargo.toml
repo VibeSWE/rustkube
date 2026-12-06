@@ -23,6 +23,7 @@ rk-api-certificates.workspace = true
 rk-api-coordination.workspace = true
 rk-api-discovery.workspace = true
 rk-api-events.workspace = true
+rk-api-flowcontrol.workspace = true
 rk-api-networking.workspace = true
 rk-api-policy.workspace = true
 rk-api-rbac.workspace = true
@@ -82,7 +83,6 @@ rk-dst.workspace = true
 # (`tests/suite/crd_r3.rs`).
 rk-api-authentication.workspace = true
 rk-api-authorization.workspace = true
-rk-api-flowcontrol.workspace = true
 rk-api-internal.workspace = true
 rk-api-lifecycle.workspace = true
 rk-api-storagemigration.workspace = true

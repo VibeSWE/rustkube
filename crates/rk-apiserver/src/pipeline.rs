@@ -361,6 +361,9 @@ pub struct ApiPipeline<S: KvStore> {
     /// Legacy core `v1` `bindings` + `componentstatuses`
     /// ([`Self::with_legacy_core_apis`]).
     pub(crate) component_statuses: Option<crate::legacy_core::ComponentStatusSource>,
+    /// Live `flowcontrol.apiserver.k8s.io/v1` configuration of an APF
+    /// controller ([`Self::with_flowcontrol`]).
+    pub(crate) flowcontrol: Option<Arc<crate::flowcontrol::FlowControlState>>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -491,6 +494,7 @@ impl<S: KvStore> ApiPipeline<S> {
             hooks: Arc::new(crate::webhook::AdmissionHooks::default()),
             metrics_api: None,
             component_statuses: None,
+            flowcontrol: None,
         }
     }
 
