@@ -596,6 +596,288 @@ fn json_patch_root_replace_validates_type_meta_and_decode_as_422() {
 }
 
 #[test]
+fn patch_api_version_missing_empty_or_null_returns_400() {
+    let a = api();
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "av-check"}, "data": {"k": "orig"}}),
+    );
+    assert_eq!(c, 201, "{created}");
+    let path = format!("{CMS}/av-check");
+    let patch_with = |ct: &str, body: &[u8]| {
+        json_of(call_raw(
+            &a,
+            Method::Patch,
+            &path,
+            body,
+            ct,
+            "application/json",
+        ))
+    };
+
+    // JSON-patch root replacement with missing, empty, or null apiVersion -> 400 BadRequest.
+    let jp_cases: &[(&str, &[u8])] = &[
+        (
+            "missing",
+            br#"[{"op":"replace","path":"","value":{"kind":"ConfigMap","metadata":{"name":"av-check"},"data":{"k":"overwritten"}}}]"#,
+        ),
+        (
+            "empty",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"","kind":"ConfigMap","metadata":{"name":"av-check"},"data":{"k":"overwritten"}}}]"#,
+        ),
+        (
+            "null",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":null,"kind":"ConfigMap","metadata":{"name":"av-check"},"data":{"k":"overwritten"}}}]"#,
+        ),
+    ];
+    for (label, body) in jp_cases {
+        let (c, err) = patch_with("application/json-patch+json", body);
+        assert_eq!(c, 400, "json-patch apiVersion={label}: {err}");
+        assert_eq!(
+            err["reason"], "BadRequest",
+            "json-patch apiVersion={label}: {err}"
+        );
+        let (gc, cur) = req(&a, Method::Get, &path, Value::Null);
+        assert_eq!(gc, 200);
+        assert_eq!(
+            cur["data"]["k"], "orig",
+            "apiVersion={label} must not mutate: {cur}"
+        );
+    }
+
+    // Merge-patch clearing or emptying apiVersion -> 400 BadRequest, stored data untouched.
+    let mp_cases: &[(&str, &[u8])] = &[
+        ("empty", br#"{"apiVersion":"","data":{"k":"overwritten"}}"#),
+        ("null", br#"{"apiVersion":null,"data":{"k":"overwritten"}}"#),
+    ];
+    for (label, body) in mp_cases {
+        let (c, err) = patch_with("application/merge-patch+json", body);
+        assert_eq!(c, 400, "merge-patch apiVersion={label}: {err}");
+        assert_eq!(
+            err["reason"], "BadRequest",
+            "merge-patch apiVersion={label}: {err}"
+        );
+        let (gc, cur) = req(&a, Method::Get, &path, Value::Null);
+        assert_eq!(gc, 200);
+        assert_eq!(
+            cur["data"]["k"], "orig",
+            "merge apiVersion={label} must not mutate: {cur}"
+        );
+    }
+}
+
+#[test]
+fn patch_kind_missing_empty_null_succeeds_and_mismatched_returns_422() {
+    let a = api();
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "kind-check"}, "data": {"k": "v0"}}),
+    );
+    assert_eq!(c, 201, "{created}");
+    let path = format!("{CMS}/kind-check");
+    let patch_with = |ct: &str, body: &[u8]| {
+        json_of(call_raw(
+            &a,
+            Method::Patch,
+            &path,
+            body,
+            ct,
+            "application/json",
+        ))
+    };
+
+    // Missing, empty, or null kind with valid apiVersion -> 200 OK with canonical kind.
+    let ok_cases: &[(&str, &str, &[u8], &str)] = &[
+        (
+            "jp-missing",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","metadata":{"name":"kind-check"},"data":{"k":"v1"}}}]"#,
+            "v1",
+        ),
+        (
+            "jp-empty",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"","metadata":{"name":"kind-check"},"data":{"k":"v2"}}}]"#,
+            "v2",
+        ),
+        (
+            "jp-null",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":null,"metadata":{"name":"kind-check"},"data":{"k":"v3"}}}]"#,
+            "v3",
+        ),
+        (
+            "mp-null",
+            "application/merge-patch+json",
+            br#"{"kind":null,"data":{"k":"v4"}}"#,
+            "v4",
+        ),
+    ];
+    for (label, ct, body, want) in ok_cases {
+        let (c, out) = patch_with(ct, body);
+        assert_eq!(c, 200, "{label}: {out}");
+        assert_eq!(out["apiVersion"], "v1", "{label}: {out}");
+        assert_eq!(out["kind"], "ConfigMap", "{label}: {out}");
+        assert_eq!(out["data"]["k"], *want, "{label}: {out}");
+    }
+
+    // Mismatched non-empty kind -> 422 Invalid (even if apiVersion is omitted), stored data untouched.
+    let bad_cases: &[(&str, &str, &[u8])] = &[
+        (
+            "jp-mismatch",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"","value":{"apiVersion":"v1","kind":"Secret","metadata":{"name":"kind-check"},"data":{"k":"bad"}}}]"#,
+        ),
+        (
+            "jp-mismatch-no-av",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"","value":{"kind":"NoSuchKind","metadata":{"name":"kind-check"},"data":{"k":"bad"}}}]"#,
+        ),
+        (
+            "mp-mismatch",
+            "application/merge-patch+json",
+            br#"{"kind":"NoSuchKind","data":{"k":"bad"}}"#,
+        ),
+    ];
+    for (label, ct, body) in bad_cases {
+        let (c, err) = patch_with(ct, body);
+        assert_eq!(c, 422, "{label}: {err}");
+        assert_eq!(err["reason"], "Invalid", "{label}: {err}");
+        let (gc, cur) = req(&a, Method::Get, &path, Value::Null);
+        assert_eq!(gc, 200);
+        assert_eq!(cur["data"]["k"], "v4", "{label} must not mutate: {cur}");
+    }
+}
+
+#[test]
+fn patch_decode_errors_do_not_disclose_stored_secret_or_configmap_data() {
+    let a = api();
+    let secrets = "/api/v1/namespaces/ns/secrets";
+    let secret_b64 = "c3VwZXItc2VjcmV0LXRva2VuLXZhbHVl";
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        secrets,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "creds"},
+            "data": {"db_password_key": secret_b64}
+        }),
+    );
+    assert_eq!(c, 201, "{created}");
+    let secret_path = format!("{secrets}/creds");
+
+    let cases: &[(&str, &str, &[u8])] = &[
+        (
+            "smp-bad-labels",
+            "application/strategic-merge-patch+json",
+            br#"{"metadata":{"labels":123}}"#,
+        ),
+        (
+            "merge-bad-labels",
+            "application/merge-patch+json",
+            br#"{"metadata":{"labels":123}}"#,
+        ),
+        (
+            "json-bad-labels",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"/metadata/labels","value":123}]"#,
+        ),
+        (
+            "json-bad-kind",
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"/kind","value":"NoSuchKind"}]"#,
+        ),
+    ];
+    for (label, ct, body) in cases {
+        let (c, err) = json_of(call_raw(
+            &a,
+            Method::Patch,
+            &secret_path,
+            body,
+            ct,
+            "application/json",
+        ));
+        assert_eq!(c, 422, "{label}: {err}");
+        assert_eq!(err["reason"], "Invalid", "{label}: {err}");
+        let raw_err = err.to_string();
+        assert!(
+            !raw_err.contains("db_password_key") && !raw_err.contains(secret_b64),
+            "{label} leaked stored Secret data in 422 response: {raw_err}"
+        );
+    }
+
+    // Same guarantee for ConfigMap unrelated stored data.
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "cm-private"},
+            "data": {"private_cm_key": "private-cm-sentinel"}
+        }),
+    );
+    assert_eq!(c, 201, "{created}");
+    let cm_path = format!("{CMS}/cm-private");
+    for (label, ct, body) in cases {
+        let (c, err) = json_of(call_raw(
+            &a,
+            Method::Patch,
+            &cm_path,
+            body,
+            ct,
+            "application/json",
+        ));
+        assert_eq!(c, 422, "{label}: {err}");
+        let raw_err = err.to_string();
+        assert!(
+            !raw_err.contains("private_cm_key") && !raw_err.contains("private-cm-sentinel"),
+            "{label} leaked stored ConfigMap data in 422 response: {raw_err}"
+        );
+    }
+}
+
+#[test]
+fn strategic_merge_patch_accepts_mismatched_type_meta_and_returns_canonical() {
+    let a = api();
+    let (c, created) = req(
+        &a,
+        Method::Post,
+        CMS,
+        json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "smp-tm"}, "data": {"k": "v1"}}),
+    );
+    assert_eq!(c, 201, "{created}");
+    let path = format!("{CMS}/smp-tm");
+
+    let (c, out) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &path,
+        br#"{"apiVersion":"apps/v1","kind":"Deployment","data":{"k":"v2"}}"#,
+        "application/strategic-merge-patch+json",
+        "application/json",
+    ));
+    assert_eq!(c, 200, "SMP with mismatched GVK should succeed: {out}");
+    assert_eq!(out["apiVersion"], "v1", "{out}");
+    assert_eq!(out["kind"], "ConfigMap", "{out}");
+    assert_eq!(out["data"]["k"], "v2", "{out}");
+
+    // Stored object has canonical TypeMeta and updated data.
+    let (c, cur) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(c, 200);
+    assert_eq!(cur["apiVersion"], "v1", "{cur}");
+    assert_eq!(cur["kind"], "ConfigMap", "{cur}");
+    assert_eq!(cur["data"]["k"], "v2", "{cur}");
+}
+
+#[test]
 fn negotiation_tables_partials_and_protobuf() {
     let a = api();
     assert_eq!(req(&a, Method::Post, CMS, cm("a", "fe")).0, 201);

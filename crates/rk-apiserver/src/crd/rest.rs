@@ -1810,10 +1810,12 @@ where
             let (entry, cur) = self.cr_fetch(r, ns, c.name()).await?;
             let cur_json = json(&cur, false)?;
             let (patched, mut warnings) = patch::apply_untyped(kind, &cur_json, c.req.body, fv)?;
-            let (obj, w2) = decode_body(&r.ver, &patched, fv)?;
+            let (obj, w2) = decode_body(&r.ver, &patched, fv)
+                .map_err(|e| map_cr_patch_decode_err(c.req.body, e))?;
             warnings.extend(w2);
-            check_gvk(&obj, &r.crd, &r.ver)?;
-            let mut meta = meta_of(&obj, fv, &mut warnings)?;
+            check_gvk(&obj, &r.crd, &r.ver).map_err(|e| map_cr_patch_decode_err(c.req.body, e))?;
+            let mut meta = meta_of(&obj, fv, &mut warnings)
+                .map_err(|e| map_cr_patch_decode_err(c.req.body, e))?;
             let read_rv = rv_string(entry.mod_rev);
             if pinned && meta.resource_version != read_rv {
                 return Err(ApiError::conflict_modified(r.gr(), c.name()));
@@ -1946,20 +1948,21 @@ where
             return self.cr_apply_scale(c, r, n).await;
         };
         let fv = c.q().field_validation;
+        let opts = rk_wire::DecodeOptions::with_validation(fv);
         let pinned = patch_pinned_rv(kind, c.req.body);
         for _ in 0..MAX_RETRIES {
             let (entry, obj) = self.cr_fetch(r, c.ns, c.name()).await?;
             let cur = scale_of(r, &obj, false)?;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
-            let (patched, warnings) = patch::apply::<Scale>(kind, &cur_json, c.req.body, fv)?;
-            let mut ignored = Vec::new();
+            let (patched, mut warnings) = patch::apply::<Scale>(kind, &cur_json, c.req.body, fv)?;
             let mut scale: Scale = crate::rest::decode_patched_typed(
+                kind,
                 &patched,
-                &rk_wire::DecodeOptions::default(),
-                &mut ignored,
-                |s: &mut Scale| &s.type_meta,
-                "autoscaling/v1",
-                "Scale",
+                c.req.body,
+                &opts,
+                &mut warnings,
+                |s: &mut Scale| &mut s.type_meta,
+                ("autoscaling/v1", "Scale"),
             )?;
             if !pinned {
                 scale.metadata.resource_version.clear();
@@ -2349,6 +2352,20 @@ fn foreign_prefix(prefix: &str, crd: &str) -> ApiError {
     ApiError::internal(format!(
         "refusing to delete custom resources under {prefix}: not owned by custom resource definition {crd}"
     ))
+}
+
+/// Maps post-patch custom-resource decode / GVK errors (`400 BadRequest`
+/// from `decode_body`, `check_gvk`, `meta_of`) to `422 Invalid` citing only
+/// the submitted patch bytes (never the merged stored CR), matching upstream
+/// `jsonPatcher.applyPatchToCurrentObject` and `ValidateTypeMeta`.
+#[cold]
+#[inline(never)]
+fn map_cr_patch_decode_err(submitted_patch: &[u8], err: ApiError) -> ApiError {
+    if err.code() == 400 {
+        crate::rest::patch_decode_invalid(submitted_patch, err.message())
+    } else {
+        err
+    }
 }
 
 fn scale_reply(c: &Call<'_, '_>, n: Negotiated, code: u16, s: &Scale) -> ApiResult<RestReply> {

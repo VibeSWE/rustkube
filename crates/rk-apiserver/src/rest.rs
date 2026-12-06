@@ -367,57 +367,79 @@ fn check_type_meta(tm: &TypeMeta, def: &ResourceDef) -> ApiResult<()> {
     Ok(())
 }
 
-/// `errors.NewInvalid(schema.GroupKind{}, "", field.ErrorList{field.Invalid("patch", raw, detail)})`
-/// (upstream `jsonPatcher.applyPatchToCurrentObject` in `patch.go:349`).
+/// `errors.NewInvalid(schema.GroupKind{}, "", field.ErrorList{field.Invalid("patch", submitted, detail)})`
+/// (upstream `patch.go`: cite only the submitted patch bytes, never the merged
+/// stored object, so unrelated stored fields such as Secret `data` cannot leak
+/// in `422` diagnostics).
 #[cold]
 #[inline(never)]
-fn patch_decode_invalid(raw: &[u8], detail: impl Into<String>) -> ApiError {
+pub(crate) fn patch_decode_invalid(submitted_patch: &[u8], detail: impl Into<String>) -> ApiError {
     let mut errs = ErrorList::new();
     errs.push(FieldError::invalid(
         &FieldPath::new("patch"),
-        String::from_utf8_lossy(raw).into_owned(),
+        String::from_utf8_lossy(submitted_patch).into_owned(),
         detail,
     ));
     ApiError::invalid("", "", "", &errs)
 }
 
 /// Decodes the JSON document produced by applying a JSON / merge / strategic
-/// merge patch, validates any non-empty `apiVersion` / `kind` against the
-/// target GVK, and maps patched-object decode failures to `422 Invalid`
-/// (upstream `patch.go:349`).
+/// merge patch, validates `apiVersion` / `kind` for JSON and merge patches
+/// (upstream `jsonPatcher.applyPatchToCurrentObject` in `patch.go:349`:
+/// missing/empty/null `apiVersion` -> `400 BadRequest`, missing/empty/null
+/// `kind` -> `200 OK`, non-empty mismatch -> `422 Invalid`), ignores
+/// top-level `TypeMeta` mismatches on strategic merge patches (upstream
+/// `smpPatcher.applyPatchToCurrentObject` in `patch.go:457`), stamps the
+/// canonical target GVK, and maps patched-object decode failures to
+/// `422 Invalid` citing only `submitted_patch`.
 pub(crate) fn decode_patched_typed<M: Message>(
-    raw: &[u8],
+    patch_kind: PatchKind,
+    patched: &[u8],
+    submitted_patch: &[u8],
     opts: &DecodeOptions,
     warnings: &mut Vec<String>,
-    type_meta: impl FnOnce(&mut M) -> &TypeMeta,
-    expected_api_version: &str,
-    expected_kind: &str,
+    type_meta_mut: impl FnOnce(&mut M) -> &mut TypeMeta,
+    expected_gvk: (&str, &str),
 ) -> ApiResult<M> {
-    let mut obj: M = rk_wire::decode_json(raw, opts, warnings).map_err(|e| {
+    let (expected_api_version, expected_kind) = expected_gvk;
+    let mut obj: M = rk_wire::decode_json(patched, opts, warnings).map_err(|e| {
         if e.kind() == rk_wire::WireErrorKind::TooLarge {
             ApiError::wire(&e)
         } else {
-            patch_decode_invalid(raw, e.detail())
+            patch_decode_invalid(submitted_patch, e.detail())
         }
     })?;
-    let tm = type_meta(&mut obj);
-    if !tm.api_version.is_empty() && tm.api_version != expected_api_version {
-        return Err(patch_decode_invalid(
-            raw,
-            format!(
-                "the API version in the data ({}) does not match the expected API version ({expected_api_version})",
-                tm.api_version
-            ),
-        ));
+    let tm = type_meta_mut(&mut obj);
+    if patch_kind != PatchKind::Strategic {
+        if !tm.api_version.is_empty() && tm.api_version != expected_api_version {
+            return Err(patch_decode_invalid(
+                submitted_patch,
+                format!(
+                    "the API version in the data ({}) does not match the expected API version ({expected_api_version})",
+                    tm.api_version
+                ),
+            ));
+        }
+        if !tm.kind.is_empty() && tm.kind != expected_kind {
+            return Err(patch_decode_invalid(
+                submitted_patch,
+                format!(
+                    "the kind in the data ({}) does not match the expected kind ({expected_kind})",
+                    tm.kind
+                ),
+            ));
+        }
+        if tm.api_version.is_empty() {
+            return Err(ApiError::bad_request(
+                "Object 'apiVersion' is missing in patch",
+            ));
+        }
     }
-    if !tm.kind.is_empty() && tm.kind != expected_kind {
-        return Err(patch_decode_invalid(
-            raw,
-            format!(
-                "the kind in the data ({}) does not match the expected kind ({expected_kind})",
-                tm.kind
-            ),
-        ));
+    if tm.api_version != expected_api_version {
+        expected_api_version.clone_into(&mut tm.api_version);
+    }
+    if tm.kind != expected_kind {
+        expected_kind.clone_into(&mut tm.kind);
     }
     Ok(obj)
 }
@@ -1490,12 +1512,13 @@ where
             let (raw, mut warnings) =
                 patch::apply::<rk_api_autoscaling::Scale>(kind, &cur_json, c.req.body, fv)?;
             let mut scale: rk_api_autoscaling::Scale = decode_patched_typed(
+                kind,
                 &raw,
+                c.req.body,
                 &opts,
                 &mut warnings,
-                |s: &mut rk_api_autoscaling::Scale| &s.type_meta,
-                "autoscaling/v1",
-                "Scale",
+                |s: &mut rk_api_autoscaling::Scale| &mut s.type_meta,
+                ("autoscaling/v1", "Scale"),
             )?;
             let patched_rv = scale.metadata.resource_version.as_str();
             if !patched_rv.is_empty() {
@@ -1770,12 +1793,13 @@ where
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (raw, mut warnings) = patch::apply::<K>(kind, &cur_json, c.req.body, fv)?;
             let mut new: K = decode_patched_typed(
+                kind,
                 &raw,
+                c.req.body,
                 &opts,
                 &mut warnings,
-                |o: &mut K| &*o.type_meta_mut(),
-                K::DEF.api_version(),
-                K::DEF.kind,
+                K::type_meta_mut,
+                (K::DEF.api_version(), K::DEF.kind),
             )?;
             new.apply_defaults();
             mark_managed_fields_reset(&mut new, &raw);

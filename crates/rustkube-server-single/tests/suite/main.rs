@@ -7551,6 +7551,53 @@ async fn verify_p1_json_patch_root(addr: SocketAddr, ca_pem: &str, auth: Option<
     let patch_err: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(patch_err["reason"], "Invalid", "{body}");
 
+    verify_p1_json_patch_followups(addr, ca_pem, auth, &orig_uid).await;
+}
+
+async fn verify_p1_json_patch_followups(
+    addr: SocketAddr,
+    ca_pem: &str,
+    auth: Option<(&str, &str)>,
+    orig_uid: &str,
+) {
+    // Root replace missing apiVersion -> 400 BadRequest; stored ConfigMap untouched.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/json-patch+json",
+        r#"[{"op":"replace","path":"","value":{"kind":"ConfigMap","metadata":{"name":"jp-root"},"data":{"b":"9"}}}]"#,
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "P1 missing apiVersion expected 400, got {status}: {body}"
+    );
+    let patch_err: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patch_err["reason"], "BadRequest", "{body}");
+
+    // Strategic-merge decode error on metadata must not disclose unrelated stored data.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/strategic-merge-patch+json",
+        r#"{"metadata":{"labels":123}}"#,
+    )
+    .await;
+    assert_eq!(
+        status, 422,
+        "P1 SMP bad metadata expected 422, got {status}: {body}"
+    );
+    assert!(
+        !body.contains(r#""a":"1""#) && !body.contains(r#"\"a\":\"1\""#),
+        "P1 SMP decode error must not disclose stored data: {body}"
+    );
+
     let (status, body) = raw_https_get(
         addr,
         "/api/v1/namespaces/default/configmaps/jp-root",
@@ -7562,6 +7609,26 @@ async fn verify_p1_json_patch_root(addr: SocketAddr, ca_pem: &str, auth: Option<
     let cm: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(cm["data"]["a"], "1", "P1 object must remain intact: {body}");
     assert!(cm["data"].get("b").is_none(), "{body}");
+
+    // Strategic-merge with mismatched kind/apiVersion -> 200 OK returning canonical ConfigMap.
+    let (status, body) = raw_https_method_body(
+        addr,
+        "PATCH",
+        "/api/v1/namespaces/default/configmaps/jp-root",
+        ca_pem,
+        auth,
+        "application/strategic-merge-patch+json",
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","data":{"smp":"ok"}}"#,
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "P1 SMP mismatched TypeMeta expected 200, got {status}: {body}"
+    );
+    let smp_out: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(smp_out["apiVersion"], "v1", "{body}");
+    assert_eq!(smp_out["kind"], "ConfigMap", "{body}");
+    assert_eq!(smp_out["data"]["smp"], "ok", "{body}");
 
     // Valid root replace with matching GVK -> 200 OK retaining original metadata.uid.
     let (status, body) = raw_https_method_body(

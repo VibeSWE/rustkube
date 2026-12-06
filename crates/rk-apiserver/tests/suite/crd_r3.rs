@@ -878,3 +878,161 @@ fn json_patches_writing_the_resource_version_through_metadata_are_pinned() {
     assert_eq!(code, 200, "{b}");
     assert_eq!(b["metadata"]["labels"]["patched"], "yes");
 }
+
+#[test]
+fn crd_scale_patch_honors_field_validation_strict_and_warn() {
+    let api = api();
+    create_crd(&api);
+    let mut w_obj = widget("w-scale", 2);
+    w_obj["spec"]["replicas"] = json!(3);
+    assert_eq!(post(&api, WIDGETS, &w_obj).0, 201);
+    let scale = format!("{WIDGETS}/w-scale/scale");
+    let jp = "application/json-patch+json";
+    let mp = "application/merge-patch+json";
+
+    // Strict mode rejects unknown field `spec.repilcas` on root replacement with 422 Invalid; replicas untouched.
+    let typo_root = br#"[{"op":"replace","path":"","value":{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"name":"w-scale"},"spec":{"repilcas":5}}}]"#;
+    let (code, err) = json_of(call_raw(
+        &api,
+        Method::Patch,
+        &format!("{scale}?fieldValidation=Strict"),
+        typo_root,
+        jp,
+        JSON,
+    ));
+    assert_eq!(code, 422, "Strict root replace typo should be 422: {err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+    let (_, cur_scale) = get_json(&api, &scale, JSON);
+    assert_eq!(
+        cur_scale["spec"]["replicas"], 3,
+        "replicas must be untouched: {cur_scale}"
+    );
+
+    // Strict mode also rejects unknown field on merge-patch `/scale`.
+    let (code, err) = json_of(call_raw(
+        &api,
+        Method::Patch,
+        &format!("{scale}?fieldValidation=Strict"),
+        br#"{"spec":{"repilcas":5}}"#,
+        mp,
+        JSON,
+    ));
+    assert_eq!(code, 422, "Strict merge-patch typo should be 422: {err}");
+    assert_eq!(err["reason"], "Invalid", "{err}");
+    let (_, cur_scale) = get_json(&api, &scale, JSON);
+    assert_eq!(
+        cur_scale["spec"]["replicas"], 3,
+        "replicas must remain 3: {cur_scale}"
+    );
+
+    // Warn mode returns 200 OK with a Warning header for unknown field `spec.repilcas`.
+    let reply = call_raw(
+        &api,
+        Method::Patch,
+        &format!("{scale}?fieldValidation=Warn"),
+        br#"{"spec":{"replicas":4,"repilcas":5}}"#,
+        mp,
+        JSON,
+    );
+    let RestReply::Response(resp) = reply else {
+        panic!("expected Response reply");
+    };
+    assert_eq!(resp.code, 200, "{}", String::from_utf8_lossy(&resp.body));
+    assert!(
+        resp.warnings.iter().any(|w| w.contains("repilcas")),
+        "expected unknown-field warning for repilcas, got: {:?}",
+        resp.warnings
+    );
+    let out: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(out["spec"]["replicas"], 4, "{out}");
+
+    // Ignore mode returns 200 OK with no warnings.
+    let reply = call_raw(
+        &api,
+        Method::Patch,
+        &format!("{scale}?fieldValidation=Ignore"),
+        br#"{"spec":{"replicas":6,"repilcas":5}}"#,
+        mp,
+        JSON,
+    );
+    let RestReply::Response(resp) = reply else {
+        panic!("expected Response reply");
+    };
+    assert_eq!(resp.code, 200, "{}", String::from_utf8_lossy(&resp.body));
+    assert!(
+        resp.warnings.is_empty(),
+        "Ignore must emit no warnings: {:?}",
+        resp.warnings
+    );
+}
+
+#[test]
+fn crd_main_and_status_patch_array_root_and_bad_kind_return_422_without_leak() {
+    let api = api();
+    create_crd(&api);
+    let mut w_obj = widget("w-patch", 2);
+    w_obj["spec"]["color"] = json!("sentinel-cr-secret-color");
+    assert_eq!(post(&api, WIDGETS, &w_obj).0, 201);
+    let w = format!("{WIDGETS}/w-patch");
+    let w_status = format!("{w}/status");
+    let jp = "application/json-patch+json";
+    let mp = "application/merge-patch+json";
+
+    for (endpoint_label, target) in [("main", w.as_str()), ("status", w_status.as_str())] {
+        let bad_cases: &[(&str, &str, &[u8])] = &[
+            (
+                "array-root",
+                jp,
+                br#"[{"op":"replace","path":"","value":[]}]"#,
+            ),
+            (
+                "jp-bad-kind-root",
+                jp,
+                br#"[{"op":"replace","path":"","value":{"apiVersion":"example.com/v1","kind":"NoSuchKind","metadata":{"name":"w-patch"}}}]"#,
+            ),
+            (
+                "jp-bad-kind-field",
+                jp,
+                br#"[{"op":"replace","path":"/kind","value":"NoSuchKind"}]"#,
+            ),
+            (
+                "mp-bad-kind",
+                mp,
+                br#"{"kind":"NoSuchKind"}"#,
+            ),
+        ];
+        for (label, ct, body) in bad_cases {
+            let (code, err) = json_of(call_raw(&api, Method::Patch, target, body, ct, JSON));
+            assert_eq!(
+                code, 422,
+                "CR {endpoint_label} {label} expected 422 Invalid, got {code}: {err}"
+            );
+            assert_eq!(
+                err["reason"], "Invalid",
+                "CR {endpoint_label} {label}: {err}"
+            );
+            let raw_err = err.to_string();
+            assert!(
+                !raw_err.contains("sentinel-cr-secret-color"),
+                "CR {endpoint_label} {label} leaked unrelated stored CR field: {raw_err}"
+            );
+        }
+    }
+
+    // Stored CR was untouched by all rejected patches.
+    let (code, cur) = get_json(&api, &w, JSON);
+    assert_eq!(code, 200);
+    assert_eq!(cur["spec"]["color"], "sentinel-cr-secret-color", "{cur}");
+
+    // Valid `/status` JSON patch still succeeds.
+    let (code, out) = json_of(call_raw(
+        &api,
+        Method::Patch,
+        &w_status,
+        br#"[{"op":"add","path":"/status","value":{"phase":"Ready"}}]"#,
+        jp,
+        JSON,
+    ));
+    assert_eq!(code, 200, "{out}");
+    assert_eq!(out["status"]["phase"], "Ready", "{out}");
+}
