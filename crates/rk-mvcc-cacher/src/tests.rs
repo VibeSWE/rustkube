@@ -2474,3 +2474,69 @@ fn subscribe_from_or_future_skips_oversized_batch_below_floor() {
     }
     assert_eq!(w.try_next().unwrap(), None);
 }
+
+/// R3 batch short-circuit: `fanout_batch` skips watchers with `rev <= skip_through`
+/// before allocating matching scratch buffers, while still delivering all deltas
+/// atomically to any co-registered watcher whose floor is already satisfied.
+#[test]
+fn fanout_batch_short_circuits_skipped_watchers_alongside_live_watchers() {
+    use rk_store_api::BatchOp;
+    let s = MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 8,
+        ..MvccConfig::default()
+    });
+    let head = s.current_revision();
+    let future_floor = Revision(head.get() + 2);
+    let mut future_w = s
+        .subscribe_prefixes_from_or_future_with(
+            &[b"/p/"],
+            future_floor,
+            WatchOptions {
+                queue_capacity: 1,
+                bookmarks: false,
+            },
+        )
+        .unwrap();
+
+    // 1. Only future watcher registered: batch below floor short-circuits before
+    // matching/queueing and never overflows cap=1.
+    let r1 = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/p/a", "1"),
+            BatchOp::put("/p/b", "2"),
+            BatchOp::put("/p/c", "3"),
+        ]))
+        .unwrap()
+        .rev;
+    assert_eq!(r1.get(), head.get() + 1);
+    assert!(!future_w.is_failed());
+    assert_eq!(future_w.try_next().unwrap(), None);
+
+    // 2. Add a live watcher at `r1`: batch at `future_floor` is skipped by
+    // `future_w` (cap=1, still no overflow) while delivered completely to `live_w`.
+    let mut live_w = s.subscribe(b"/p/", r1).unwrap();
+    let r2 = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/p/d", "4"),
+            BatchOp::put("/p/e", "5"),
+            BatchOp::put("/p/f", "6"),
+        ]))
+        .unwrap()
+        .rev;
+    assert_eq!(r2, future_floor);
+    assert!(!future_w.is_failed());
+    assert_eq!(future_w.try_next().unwrap(), None);
+
+    let mut live_keys = Vec::new();
+    while let Some(WatchEvent::Added { entry }) = live_w.try_next().unwrap() {
+        live_keys.push(entry.key);
+    }
+    assert_eq!(
+        live_keys,
+        vec![
+            Bytes::from_static(b"/p/d"),
+            Bytes::from_static(b"/p/e"),
+            Bytes::from_static(b"/p/f"),
+        ]
+    );
+}

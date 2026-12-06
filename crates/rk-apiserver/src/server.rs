@@ -1176,13 +1176,22 @@ async fn pump(
             () = tx.closed() => Step::Stop,
             _ = stopped(&mut stop) => Step::Stop,
         };
-        if !timer_armed && !w.stream.is_waiting_fresh() {
-            timer_armed = true;
-            deadline.as_mut().reset(Instant::now() + timeout);
-        }
+        let rearm = !timer_armed && !w.stream.is_waiting_fresh();
         let ev = match step {
-            Step::Event(Some(ev)) => ev,
-            Step::FreshReady => continue,
+            Step::Event(Some(ev)) => {
+                if rearm && ev.event != EventType::Error {
+                    timer_armed = true;
+                    deadline.set(tokio::time::sleep(timeout));
+                }
+                ev
+            }
+            Step::FreshReady => {
+                if rearm {
+                    timer_armed = true;
+                    deadline.set(tokio::time::sleep(timeout));
+                }
+                continue;
+            }
             Step::Tick => match w.stream.progress_bookmark() {
                 Some(ev) => ev,
                 None => continue,

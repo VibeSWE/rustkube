@@ -1774,6 +1774,15 @@ mod tests {
         fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, rk_store_api::StoreError> {
             self.inner.watch_list(prefix)
         }
+
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: rk_store_api::Revision,
+        ) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+        }
     }
 
     fn flaky_pipeline(store: &FlakyApiServiceLists) -> ApiPipeline<FlakyApiServiceLists> {

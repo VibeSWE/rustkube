@@ -1600,17 +1600,7 @@ where
             allow_bookmarks: q.allow_watch_bookmarks(),
         };
         let table = self.table_opts(c, n)?;
-        let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
-            Some(
-                self.store
-                    .read_index()
-                    .await
-                    .map_err(|e| ApiError::store(qr::<K>(), "", &e))?,
-            )
-        } else {
-            None
-        };
-        let inner = self.watch_with_min_rev::<K>(ns, &p, linear_rev)?;
+        let inner = self.watch::<K>(ns, &p).await?;
         let timeout = q
             .timeout_seconds()
             .and_then(|s| u64::try_from(s).ok())

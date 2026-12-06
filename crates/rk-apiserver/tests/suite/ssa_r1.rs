@@ -130,6 +130,15 @@ impl KvStore for GetHookStore {
     fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
         self.inner.watch_list(prefix)
     }
+
+    fn subscribe_prefixes_from_or_future(
+        &self,
+        prefixes: &[&[u8]],
+        from_rev: Revision,
+    ) -> Result<Self::Watch, StoreError> {
+        self.inner
+            .subscribe_prefixes_from_or_future(prefixes, from_rev)
+    }
 }
 
 pub(crate) struct Reply {

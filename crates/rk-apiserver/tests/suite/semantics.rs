@@ -1578,16 +1578,15 @@ fn events_watch_covers_primary_and_legacy_with_precedence() {
         .to_owned();
 
     // 1. WatchList (`sendInitialEvents=true`) must emit all 4 logical Events as ADDED + bookmark.
-    let mut wl = a
-        .watch::<CoreEvent>(
-            "ns",
-            &WatchParams {
-                send_initial_events: Some(true),
-                allow_bookmarks: true,
-                ..WatchParams::default()
-            },
-        )
-        .unwrap();
+    let mut wl = block_on(a.watch::<CoreEvent>(
+        "ns",
+        &WatchParams {
+            send_initial_events: Some(true),
+            allow_bookmarks: true,
+            ..WatchParams::default()
+        },
+    ))
+    .unwrap();
     let mut added = Vec::new();
     let mut saw_end_bookmark = false;
     while let Some(item) = wl.try_next() {
@@ -1615,15 +1614,14 @@ fn events_watch_covers_primary_and_legacy_with_precedence() {
     );
 
     // Also open a live subscribe watch starting at `list_rv` (no initial snapshot).
-    let mut live = a
-        .watch::<CoreEvent>(
-            "ns",
-            &WatchParams {
-                resource_version: list_rv,
-                ..WatchParams::default()
-            },
-        )
-        .unwrap();
+    let mut live = block_on(a.watch::<CoreEvent>(
+        "ns",
+        &WatchParams {
+            resource_version: list_rv,
+            ..WatchParams::default()
+        },
+    ))
+    .unwrap();
 
     // 2. Deleting a legacy-only Event emits DELETED on both watches.
     let (c, _) = req(
@@ -1937,6 +1935,14 @@ fn events_get_snapshot_consistent_across_concurrent_migration() {
         fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
             self.inner.watch_list(prefix)
         }
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+        }
     }
 
     let inner = MvccCacher::new();
@@ -2117,6 +2123,14 @@ fn events_paginated_list_across_primary_and_legacy_is_linear() {
 
         fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
             self.inner.watch_list(prefix)
+        }
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
         }
     }
 
@@ -2548,13 +2562,13 @@ mod events_dual_prefix {
         p: &ApiPipeline<S>,
         rev: Revision,
     ) -> rk_apiserver::KindWatch<CoreEvent, S::Watch> {
-        p.watch::<CoreEvent>(
+        block_on(p.watch::<CoreEvent>(
             "ns",
             &WatchParams {
                 resource_version: rev.get().to_string(),
                 ..WatchParams::default()
             },
-        )
+        ))
         .unwrap()
     }
 
@@ -2767,6 +2781,16 @@ mod events_dual_prefix {
             self.watch_lists.fetch_add(1, Ordering::SeqCst);
             self.inner.watch_list(prefix).map(|w| self.wrap(w, false))
         }
+
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+                .map(|w| self.wrap(w, true))
+        }
     }
 
     /// Polls `w` while the deferred half is held back, then again after
@@ -2914,16 +2938,15 @@ mod events_dual_prefix {
         let p = ApiPipeline::new(MvccCacher::new());
         let s = p.store();
         put(s, lkey("ev-x"), legacy_raw("ev-x", "legacy only"));
-        let mut w = p
-            .watch::<CoreEvent>(
-                "ns",
-                &WatchParams {
-                    resource_version: s.current_revision().get().to_string(),
-                    allow_bookmarks: true,
-                    ..WatchParams::default()
-                },
-            )
-            .unwrap();
+        let mut w = block_on(p.watch::<CoreEvent>(
+            "ns",
+            &WatchParams {
+                resource_version: s.current_revision().get().to_string(),
+                allow_bookmarks: true,
+                ..WatchParams::default()
+            },
+        ))
+        .unwrap();
         batch(
             s,
             vec![
@@ -3081,21 +3104,19 @@ mod events_dual_prefix {
             },
             WatchParams::default(),
         ] {
-            let err = p
-                .watch::<CoreEvent>("ns", &params)
+            let err = block_on(p.watch::<CoreEvent>("ns", &params))
                 .expect_err("WatchList must not fall back without a snapshot slot");
             assert_eq!(err.code(), 503, "{err:?}");
         }
 
-        let mut live = p
-            .watch::<CoreEvent>(
-                "ns",
-                &WatchParams {
-                    send_initial_events: Some(false),
-                    ..WatchParams::default()
-                },
-            )
-            .unwrap();
+        let mut live = block_on(p.watch::<CoreEvent>(
+            "ns",
+            &WatchParams {
+                send_initial_events: Some(false),
+                ..WatchParams::default()
+            },
+        ))
+        .unwrap();
         put(s, lkey("ev-sh"), legacy_raw("ev-sh", "stale legacy v2"));
         assert_eq!(
             live.try_next(),
@@ -3115,16 +3136,15 @@ mod events_dual_prefix {
         // Once the slot frees up, WatchList merges both prefixes in key
         // order with primary precedence.
         drop(hog);
-        let mut wl = p
-            .watch::<CoreEvent>(
-                "ns",
-                &WatchParams {
-                    send_initial_events: Some(true),
-                    allow_bookmarks: true,
-                    ..WatchParams::default()
-                },
-            )
-            .unwrap();
+        let mut wl = block_on(p.watch::<CoreEvent>(
+            "ns",
+            &WatchParams {
+                send_initial_events: Some(true),
+                allow_bookmarks: true,
+                ..WatchParams::default()
+            },
+        ))
+        .unwrap();
         let mut initial = Vec::new();
         loop {
             match wl.try_next() {
@@ -3188,16 +3208,15 @@ mod events_dual_prefix {
 
         // WatchList takes exactly ONE snapshot slot and lists nothing.
         s.reset();
-        let mut wl = p
-            .watch::<CoreEvent>(
-                "ns",
-                &WatchParams {
-                    send_initial_events: Some(true),
-                    allow_bookmarks: true,
-                    ..WatchParams::default()
-                },
-            )
-            .unwrap();
+        let mut wl = block_on(p.watch::<CoreEvent>(
+            "ns",
+            &WatchParams {
+                send_initial_events: Some(true),
+                allow_bookmarks: true,
+                ..WatchParams::default()
+            },
+        ))
+        .unwrap();
         let mut added = 0;
         loop {
             match wl.try_next() {
@@ -3244,15 +3263,14 @@ mod events_dual_prefix {
             "LIST must be served at the legacy probe snapshot revision"
         );
 
-        let mut w = p
-            .watch::<CoreEvent>(
-                "ns",
-                &WatchParams {
-                    resource_version: meta.resource_version.clone(),
-                    ..WatchParams::default()
-                },
-            )
-            .unwrap();
+        let mut w = block_on(p.watch::<CoreEvent>(
+            "ns",
+            &WatchParams {
+                resource_version: meta.resource_version.clone(),
+                ..WatchParams::default()
+            },
+        ))
+        .unwrap();
         assert_eq!(
             kind_name_msg(&poll_items(&mut w, 3)),
             vec![ev("ADDED", "ev-late", "late")]
@@ -3436,6 +3454,14 @@ mod r2_audit_batch4 {
         fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<MvccWatch, StoreError> {
             self.inner.watch_list_prefixes(prefixes)
         }
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<MvccWatch, StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+        }
     }
 
     #[test]
@@ -3573,6 +3599,14 @@ mod r2_audit_batch4 {
         }
         fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<MvccWatch, StoreError> {
             self.inner.watch_list_prefixes(prefixes)
+        }
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<MvccWatch, StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
         }
     }
 
@@ -3909,5 +3943,126 @@ mod r2_audit_batch4 {
         t2.join().unwrap();
         assert_eq!(ev2.event, EventType::Bookmark);
         assert!(ev2.initial_events_end);
+    }
+
+    /// R3 P1-2: direct public `ApiPipeline::watch` must obtain the linearizable
+    /// `read_index()` barrier for empty-RV `sendInitialEvents` watches on a
+    /// lagging replica, while preserving explicit `"0"` as local-snapshot-only.
+    #[test]
+    fn r3_p1_2_public_api_pipeline_watch_uses_read_index_on_lagging_replica() {
+        use rk_api_core::ConfigMap;
+        use rk_apiserver::{WatchItem, WatchParams};
+
+        let store = LaggingReplicaStore {
+            inner: MvccCacher::new(),
+            leader_ahead: AtomicU64::new(0),
+            read_index_calls: AtomicUsize::new(0),
+        };
+        let a = ApiPipeline::new(store);
+        assert_eq!(
+            json_of(call(
+                &a,
+                Method::Post,
+                CMS,
+                &json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "seed-cm"}}),
+            ))
+            .0,
+            201
+        );
+
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // 1. Empty-RV sendInitialEvents=true via direct `ApiPipeline::watch` must
+        // call read_index() and wait for the lagging replica before snapshotting.
+        a.store().leader_ahead.store(1, Ordering::SeqCst);
+        let before = a.store().read_index_calls.load(Ordering::SeqCst);
+        let mut w = block_on(a.watch::<ConfigMap>(
+            "ns",
+            &WatchParams {
+                send_initial_events: Some(true),
+                allow_bookmarks: true,
+                ..WatchParams::default()
+            },
+        ))
+        .expect("direct ApiPipeline::watch");
+        assert!(
+            a.store().read_index_calls.load(Ordering::SeqCst) > before,
+            "direct ApiPipeline::watch with empty RV must call read_index()"
+        );
+        assert!(
+            w.is_waiting_fresh(),
+            "direct ApiPipeline::watch must wait for lagging replica to catch up"
+        );
+        assert!(matches!(w.poll_item(&mut cx), Poll::Pending));
+
+        // Replica catches up -> snapshot opens and includes the newly applied object.
+        a.store().leader_ahead.store(0, Ordering::SeqCst);
+        assert_eq!(
+            json_of(call(
+                &a,
+                Method::Post,
+                CMS,
+                &json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "fresh-cm"}}),
+            ))
+            .0,
+            201
+        );
+        let mut names = Vec::new();
+        let mut saw_end = false;
+        while let Poll::Ready(Some(item)) = w.poll_item(&mut cx) {
+            match item {
+                WatchItem::Added(cm) => names.push(cm.metadata.name),
+                WatchItem::Bookmark {
+                    initial_events_end: true,
+                    ..
+                } => {
+                    saw_end = true;
+                    break;
+                }
+                other => panic!("unexpected item: {other:?}"),
+            }
+        }
+        assert!(saw_end, "expected initial-events-end bookmark");
+        assert!(
+            names.iter().any(|n| n == "fresh-cm"),
+            "snapshot must include object committed at read_index(): {names:?}"
+        );
+
+        // 2. Explicit resourceVersion="0" must stay local-snapshot-only (no read_index).
+        a.store().leader_ahead.store(5, Ordering::SeqCst);
+        let before_zero = a.store().read_index_calls.load(Ordering::SeqCst);
+        let mut w0 = block_on(a.watch::<ConfigMap>(
+            "ns",
+            &WatchParams {
+                resource_version: "0".to_owned(),
+                send_initial_events: Some(true),
+                allow_bookmarks: true,
+                ..WatchParams::default()
+            },
+        ))
+        .expect("direct ApiPipeline::watch RV=0");
+        assert_eq!(
+            a.store().read_index_calls.load(Ordering::SeqCst),
+            before_zero,
+            "explicit RV=0 must not call read_index()"
+        );
+        assert!(!w0.is_waiting_fresh());
+        let mut saw_zero_end = false;
+        while let Poll::Ready(Some(item)) = w0.poll_item(&mut cx) {
+            if matches!(
+                item,
+                WatchItem::Bookmark {
+                    initial_events_end: true,
+                    ..
+                }
+            ) {
+                saw_zero_end = true;
+                break;
+            }
+        }
+        assert!(
+            saw_zero_end,
+            "RV=0 WatchList must serve local snapshot immediately"
+        );
     }
 }

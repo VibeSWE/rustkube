@@ -14,12 +14,14 @@
 //! (carrying the previous state at the event revision), and changes outside
 //! the set are dropped.
 
+use core::cmp::Reverse;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -128,78 +130,183 @@ pub(crate) trait FreshOpener<W>: Send + Sync {
     fn open_watch_list(&self) -> Result<WatchListOpened<W>, StoreError>;
 }
 
-/// State shared with a [`ThreadAlarm`] helper.
+/// Per-alarm registration inside [`TimerHub`].
 #[derive(Default)]
-struct AlarmState {
-    /// When to wake [`Self::waker`] (`None`: disarmed).
+struct AlarmSlot {
+    /// Monotonic generation bumped on every deadline change so superseded heap
+    /// entries are ignored.
+    generation: u64,
+    /// Currently armed deadline (`None` when disarmed or already fired).
     at: Option<Instant>,
     waker: Option<Waker>,
-    cancelled: bool,
 }
 
-/// Executor-agnostic, re-armable timed wake-up (never a tokio timer: a
-/// runtime built without `enable_time` panics on one, and non-Tokio executors
-/// have no timer driver): one parked helper thread wakes the most recently
-/// registered [`Waker`] once the armed instant passes, and exits when the
-/// alarm is dropped.
+/// Shared state protected by [`TimerHub::state`].
+#[derive(Default)]
+struct TimerState {
+    slots: BTreeMap<u64, AlarmSlot>,
+    /// Min-heap of `(deadline, alarm_id, generation)`.
+    heap: BinaryHeap<Reverse<(Instant, u64, u64)>>,
+}
+
+impl TimerState {
+    fn maybe_compact(&mut self) {
+        if self.heap.len() > self.slots.len().saturating_mul(4).max(64) {
+            self.heap.retain(|Reverse((_, id, generation))| {
+                self.slots
+                    .get(id)
+                    .is_some_and(|s| s.at.is_some() && s.generation == *generation)
+            });
+        }
+    }
+}
+
+/// Single lazily-started background timer thread shared by all [`ThreadAlarm`]
+/// handles (`WaitFresh`, CRD binding recovery, and `LoopbackWatch`).
+struct TimerHub {
+    state: Mutex<TimerState>,
+    cv: Condvar,
+}
+
+impl TimerHub {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TimerState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn run(&self) {
+        let mut due_wakers: Vec<Waker> = Vec::new();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            while let Some(&Reverse((at, id, generation))) = st.heap.peek() {
+                let live = st
+                    .slots
+                    .get(&id)
+                    .is_some_and(|s| s.at == Some(at) && s.generation == generation);
+                if !live {
+                    st.heap.pop();
+                    continue;
+                }
+                break;
+            }
+            let Some(&Reverse((next_at, _, _))) = st.heap.peek() else {
+                st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            let now = Instant::now();
+            let left = next_at.saturating_duration_since(now);
+            if !left.is_zero() {
+                st = match self.cv.wait_timeout(st, left) {
+                    Ok((g, _)) => g,
+                    Err(p) => p.into_inner().0,
+                };
+                continue;
+            }
+            while let Some(&Reverse((at, id, generation))) = st.heap.peek() {
+                if at > now {
+                    break;
+                }
+                st.heap.pop();
+                if let Some(slot) = st.slots.get_mut(&id) {
+                    if slot.at == Some(at) && slot.generation == generation {
+                        slot.at = None;
+                        if let Some(w) = slot.waker.take() {
+                            due_wakers.push(w);
+                        }
+                    }
+                }
+            }
+            if !due_wakers.is_empty() {
+                drop(st);
+                for w in due_wakers.drain(..) {
+                    w.wake();
+                }
+                if due_wakers.capacity() > 256 {
+                    due_wakers = Vec::new();
+                }
+                st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+}
+
+static SHARED_TIMER: OnceLock<Arc<TimerHub>> = OnceLock::new();
+static TIMER_INIT: Mutex<()> = Mutex::new(());
+static NEXT_ALARM_ID: AtomicU64 = AtomicU64::new(1);
+
+fn shared_timer() -> std::io::Result<&'static Arc<TimerHub>> {
+    if let Some(hub) = SHARED_TIMER.get() {
+        return Ok(hub);
+    }
+    let _init = TIMER_INIT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(hub) = SHARED_TIMER.get() {
+        return Ok(hub);
+    }
+    let hub = Arc::new(TimerHub::new());
+    let worker = Arc::clone(&hub);
+    std::thread::Builder::new()
+        .name("rk-watch-alarm".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || worker.run())?;
+    Ok(SHARED_TIMER.get_or_init(|| hub))
+}
+
+/// Executor-agnostic, re-armable timed wake-up backed by a single lazily-started
+/// global timer thread (never a tokio timer: a runtime built without
+/// `enable_time` panics on one, and non-Tokio executors have no timer driver).
+/// Concurrent watches share ONE OS thread total, and dropping the handle
+/// cancels its registration immediately.
 pub(crate) struct ThreadAlarm {
-    shared: Arc<(Mutex<AlarmState>, Condvar)>,
+    hub: &'static Arc<TimerHub>,
+    id: u64,
 }
 
 impl ThreadAlarm {
-    /// Starts the (disarmed) helper; `Err` when no thread could be spawned.
+    /// Returns a handle to the shared global timer thread (starting it lazily on
+    /// first use); `Err` only if the shared OS thread could not be spawned.
     pub(crate) fn spawn() -> std::io::Result<Self> {
-        let shared = Arc::new((Mutex::new(AlarmState::default()), Condvar::new()));
-        let theirs = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("rk-watch-alarm".to_owned())
-            .spawn(move || {
-                let (lock, cv) = &*theirs;
-                let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                while !st.cancelled {
-                    let Some(at) = st.at else {
-                        st = cv.wait(st).unwrap_or_else(PoisonError::into_inner);
-                        continue;
-                    };
-                    let left = at.saturating_duration_since(Instant::now());
-                    if !left.is_zero() {
-                        st = match cv.wait_timeout(st, left) {
-                            Ok((g, _)) => g,
-                            Err(p) => p.into_inner().0,
-                        };
-                        continue;
-                    }
-                    st.at = None;
-                    if let Some(w) = st.waker.take() {
-                        drop(st);
-                        w.wake();
-                        st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    }
-                }
-            })?;
-        Ok(Self { shared })
+        let hub = shared_timer()?;
+        let id = NEXT_ALARM_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(Self { hub, id })
     }
 
     /// Wakes `waker` once `at` passes (replacing any earlier arming).
     pub(crate) fn arm(&self, at: Instant, waker: &Waker) {
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        st.at = Some(at);
-        if !st.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
-            st.waker = Some(waker.clone());
+        let mut st = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let prev_head = st.heap.peek().map(|Reverse((t, _, _))| *t);
+        let slot = st.slots.entry(self.id).or_default();
+        let time_changed = slot.at != Some(at);
+        if !slot.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            slot.waker = Some(waker.clone());
         }
-        drop(st);
-        cv.notify_all();
+        if time_changed {
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.at = Some(at);
+            let generation = slot.generation;
+            st.heap.push(Reverse((at, self.id, generation)));
+            st.maybe_compact();
+            if prev_head.is_none_or(|head| at < head) {
+                self.hub.cv.notify_one();
+            }
+        }
     }
 }
 
 impl Drop for ThreadAlarm {
     fn drop(&mut self) {
-        let (lock, cv) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cancelled = true;
-        cv.notify_all();
+        let mut st = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.slots.remove(&self.id);
+        st.maybe_compact();
     }
 }
 
@@ -1195,12 +1302,28 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
 
 impl<S: KvStore> ApiPipeline<S> {
     /// WATCH (or KEP-3157 WatchList with `sendInitialEvents=true`).
-    pub fn watch<K: ApiKind>(
+    ///
+    /// When `sendInitialEvents` is specified and `resourceVersion` is omitted
+    /// (empty string; explicit `"0"` still uses the local snapshot), obtains a
+    /// linearizable [`KvStore::read_index`] revision first (upstream
+    /// `cacher.go:1313`) so a lagging replica waits via [`WaitFresh`] rather
+    /// than opening a stale local snapshot.
+    pub async fn watch<K: ApiKind>(
         &self,
         ns: &str,
         p: &WatchParams,
     ) -> ApiResult<KindWatch<K, S::Watch>> {
-        self.watch_with_min_rev::<K>(ns, p, None)
+        let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
+            Some(
+                self.store
+                    .read_index()
+                    .await
+                    .map_err(|e| ApiError::store(qr::<K>(), "", &e))?,
+            )
+        } else {
+            None
+        };
+        self.watch_with_min_rev::<K>(ns, p, linear_rev)
     }
 
     /// WATCH with an optional linearizable `read_index()` revision obtained
@@ -1309,5 +1432,67 @@ impl<S: KvStore> ApiPipeline<S> {
             }
             Err(e) => Err(ApiError::store(qr::<K>(), "", &e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod alarm_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct OrderWaker {
+        id: usize,
+        log: Arc<(Mutex<Vec<usize>>, Condvar)>,
+        count: Arc<AtomicUsize>,
+    }
+
+    impl std::task::Wake for OrderWaker {
+        fn wake(self: Arc<Self>) {
+            let (lock, cv) = &*self.log;
+            let mut v = lock.lock().unwrap();
+            v.push(self.id);
+            self.count.fetch_add(1, Ordering::SeqCst);
+            cv.notify_all();
+        }
+    }
+
+    /// Concurrent `ThreadAlarm` handles share a single global timer hub/thread,
+    /// wake in deadline order, and cancel cleanly when dropped.
+    #[test]
+    fn shared_thread_alarm_multiplexes_concurrent_waiters_and_cancels_on_drop() {
+        let a_late = ThreadAlarm::spawn().unwrap();
+        let a_early = ThreadAlarm::spawn().unwrap();
+        let a_cancelled = ThreadAlarm::spawn().unwrap();
+        assert!(Arc::ptr_eq(a_late.hub, a_early.hub));
+        assert!(Arc::ptr_eq(a_early.hub, a_cancelled.hub));
+
+        let log = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let mk = |id| {
+            Waker::from(Arc::new(OrderWaker {
+                id,
+                log: Arc::clone(&log),
+                count: Arc::clone(&count),
+            }))
+        };
+        let now = Instant::now();
+        // Arm later timer first, then earlier timer (must preempt sleep), plus a
+        // cancelled timer that must never fire.
+        a_late.arm(now + Duration::from_millis(80), &mk(2));
+        a_cancelled.arm(now + Duration::from_millis(20), &mk(99));
+        drop(a_cancelled);
+        a_early.arm(now + Duration::from_millis(30), &mk(1));
+
+        let (lock, cv) = &*log;
+        let g = lock.lock().unwrap();
+        let (g, timeout) = cv
+            .wait_timeout_while(g, Duration::from_secs(3), |v| v.len() < 2)
+            .unwrap();
+        assert!(!timeout.timed_out(), "alarms did not fire in time: {g:?}");
+        assert_eq!(
+            *g,
+            vec![1, 2],
+            "alarms must fire in deadline order without cancelled id"
+        );
     }
 }

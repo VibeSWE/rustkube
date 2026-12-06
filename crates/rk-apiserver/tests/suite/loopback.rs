@@ -412,3 +412,114 @@ fn loopback_watch_deadline_wakes_non_tokio_executor() {
     assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 }
+
+/// R3 P1-3: `LoopbackClient` defers `timeoutSeconds` until `WaitFresh` resolves
+/// (so `timeoutSeconds=1` + unreachable future RV delivers `504 ResourceVersionTooLarge`
+/// instead of closing at 1s), handles `timeoutSeconds=i64::MAX` without overflow,
+/// and works on a Tokio runtime built without `.enable_time()`.
+#[test]
+fn r3_p1_3_loopback_watch_defers_timeout_for_wait_fresh_and_works_without_time_driver() {
+    use rk_client_api::ResourceVersionMatch;
+    use std::time::{Duration, Instant};
+
+    let client = LoopbackClient::new(Arc::new(ApiPipeline::new(MvccCacher::new())));
+    let ctx = RequestContext::new(Identity::new("system:admin"));
+
+    // Part A: Tokio runtime WITHOUT `.enable_time()` must not panic on timeoutSeconds=1!
+    let rt_no_time = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt_no_time.block_on(async {
+        let opts = WatchOptions {
+            timeout_seconds: Some(1),
+            ..WatchOptions::default()
+        };
+        let mut w = client
+            .watch(&ctx, &CollectionRef::new(Cm::gvr(), ns()), &opts)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let ev = core::future::poll_fn(|cx| core::pin::Pin::new(&mut w).poll_next_event(cx)).await;
+        assert!(ev.is_none(), "expected idle watch to close cleanly: {ev:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "closed too early: {:?}",
+            started.elapsed()
+        );
+    });
+
+    // Part B: WatchList with unreachable future RV and timeoutSeconds=1 must
+    // defer the watch timeout until WaitFresh expires and deliver the 504 ERROR!
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let opts = WatchOptions {
+            resource_version: "999999999999999999".to_owned(),
+            resource_version_match: Some(ResourceVersionMatch::NotOlderThan),
+            send_initial_events: Some(true),
+            allow_watch_bookmarks: true,
+            timeout_seconds: Some(1),
+            ..WatchOptions::default()
+        };
+        let started = Instant::now();
+        let mut w = client
+            .watch(&ctx, &CollectionRef::new(Cm::gvr(), ns()), &opts)
+            .await
+            .unwrap();
+        let ev = tokio::time::timeout(
+            Duration::from_secs(6),
+            core::future::poll_fn(|cx| core::pin::Pin::new(&mut w).poll_next_event(cx)),
+        )
+        .await
+        .expect("LoopbackWatch future-RV must complete within 6s");
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "LoopbackWatch closed before WaitFresh resolved ({:?})",
+            started.elapsed()
+        );
+        match ev {
+            Some(Ok(ClientWatchEvent::Error(status))) => {
+                assert_eq!(status.code, 504, "{status:?}");
+                assert_eq!(status.reason, "Timeout", "{status:?}");
+                let has_too_large = status.details.as_ref().is_some_and(|d| {
+                    d.causes
+                        .iter()
+                        .any(|c| c.reason == "ResourceVersionTooLarge")
+                });
+                assert!(
+                    has_too_large,
+                    "expected ResourceVersionTooLarge: {status:?}"
+                );
+            }
+            other => panic!("expected 504 ResourceVersionTooLarge error event, got {other:?}"),
+        }
+
+        // Part C: timeoutSeconds=i64::MAX must not overflow Instant::now() + timeout.
+        let max_opts = WatchOptions {
+            resource_version: "999999999999999999".to_owned(),
+            resource_version_match: Some(ResourceVersionMatch::NotOlderThan),
+            send_initial_events: Some(true),
+            allow_watch_bookmarks: true,
+            timeout_seconds: Some(i64::MAX),
+            ..WatchOptions::default()
+        };
+        let mut w_max = client
+            .watch(&ctx, &CollectionRef::new(Cm::gvr(), ns()), &max_opts)
+            .await
+            .unwrap();
+        let ev_max = tokio::time::timeout(
+            Duration::from_secs(6),
+            core::future::poll_fn(|cx| core::pin::Pin::new(&mut w_max).poll_next_event(cx)),
+        )
+        .await
+        .expect("LoopbackWatch timeoutSeconds=i64::MAX must complete within 6s");
+        match ev_max {
+            Some(Ok(ClientWatchEvent::Error(status))) => {
+                assert_eq!(status.code, 504, "{status:?}");
+            }
+            other => panic!("expected 504 error for i64::MAX timeout, got {other:?}"),
+        }
+    });
+}

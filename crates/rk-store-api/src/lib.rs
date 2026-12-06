@@ -936,16 +936,14 @@ pub trait KvStore: Send + Sync + 'static {
     /// skip floor before queue accounting so writes `<= from_rev` never charge
     /// or overflow the bounded watch queue.
     ///
-    /// The default falls back to [`Self::subscribe_prefixes`] at
-    /// `from_rev.min(self.current_revision())`.
+    /// Required (no clamping default) so wrapper stores (e.g. revision
+    /// translators, encryption layers, Raft proxies) explicitly forward or
+    /// translate the future floor instead of silently clamping to head.
     fn subscribe_prefixes_from_or_future(
         &self,
         prefixes: &[&[u8]],
         from_rev: Revision,
-    ) -> Result<Self::Watch, StoreError> {
-        let head = self.current_revision();
-        self.subscribe_prefixes(prefixes, from_rev.min(head))
-    }
+    ) -> Result<Self::Watch, StoreError>;
 }
 
 /// Longest byte prefix shared by every element of `prefixes` (empty for none).

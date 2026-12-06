@@ -2021,6 +2021,20 @@ mod tests {
                 held: None,
             })
         }
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<GatedCursor, StoreError> {
+            Ok(GatedCursor {
+                inner: self
+                    .inner
+                    .subscribe_prefixes_from_or_future(prefixes, from_rev)?,
+                gate: (prefixes.contains(&self.gated_prefix.as_slice()))
+                    .then(|| Arc::clone(&self.gate)),
+                held: None,
+            })
+        }
     }
 
     /// P1-2: watcher 1 already emitted `R` while the store's fan-out of `R` to
@@ -2216,6 +2230,14 @@ mod tests {
         }
         fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
             self.cur().watch_list(prefix)
+        }
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.cur()
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
         }
     }
 
