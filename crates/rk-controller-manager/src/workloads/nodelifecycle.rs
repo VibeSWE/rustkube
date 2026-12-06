@@ -638,8 +638,6 @@ struct TokenGuard {
 enum LeaseGate {
     /// Waiting until the Lease informer observes `min_rv` (or newer).
     MinRv { min_rv: String },
-    /// Waiting until `node`'s deleted Lease disappears from the informer cache.
-    WaitDeleted { node: String },
 }
 
 /// Outcome of `health_pass` for one node in Phase 1.
@@ -898,9 +896,6 @@ where
                         .iter()
                         .any(|l| rv_at_least(&l.metadata.resource_version, min_rv))
             }
-            LeaseGate::WaitDeleted { node } => {
-                self.leases.get(NODE_LEASE_NAMESPACE, node).is_none()
-            }
         };
         if satisfied {
             *gate = None;
@@ -1033,16 +1028,11 @@ where
         {
             Ok(l) => l,
             Err(e) if is_not_found(&e) => {
-                // A Lease still present in the informer cache beats NotFound
-                // until the deletion arrives in the cache.
-                return if self.leases.get(NODE_LEASE_NAMESPACE, node).is_some() {
-                    self.trip_lease_gate(LeaseGate::WaitDeleted {
-                        node: node.to_owned(),
-                    });
-                    Ok(LeaseCheck::Lagging)
-                } else {
-                    Ok(LeaseCheck::Confirmed)
-                };
+                // Upstream `node_lifecycle_controller.go:987`: a 404 live
+                // Lease GET confirms no newer server renewal exists and is
+                // accepted immediately without tripping the consistency gate
+                // (so delete + same-name recreate never wedges the gate).
+                return Ok(LeaseCheck::Confirmed);
             }
             Err(e) => return Err(e),
         };
@@ -1085,11 +1075,17 @@ where
             Ok(LeaseCheck::StaleGet) | Err(_) => return Ok(HealthOutcome::ShortCircuit(node)),
             Ok(LeaseCheck::Confirmed) => {}
         }
-        let fresh = self
+        // Upstream `node_lifecycle_controller.go:740-743`: if updating a
+        // node's health status fails, skip ONLY that node (do not evict its
+        // pods or abort the remaining nodes in the sorted cluster pass).
+        let Ok(fresh) = self
             .ctx
             .sink
             .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
-            .await?;
+            .await
+        else {
+            return Ok(HealthOutcome::ShortCircuit(node));
+        };
         self.record_own_write(&fresh);
         Ok(HealthOutcome::MarkedUnknown(Arc::new(fresh)))
     }
@@ -1228,9 +1224,15 @@ where
             return false;
         }
 
+        // Upstream `node_lifecycle_controller.go:1128-1136`: swap/drain a
+        // zone's rate limiter ONLY when the zone's state changes so a stable
+        // partially-disrupted zone keeps its existing rate (e.g. 0 QPS).
         for z in &zones {
             let (r, nr) = counts.get(z).copied().unwrap_or((0, 0));
             let state = compute_zone_state(r, nr, self.cfg.unhealthy_zone_threshold);
+            if zone_states.get(z).copied() == Some(state) {
+                continue;
+            }
             let rate = zone_eviction_rate(&self.cfg, state, r + nr);
             if let Some(lim) = limiters.get_mut(z) {
                 lim.swap(rate, now);
@@ -1480,12 +1482,18 @@ where
                     .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
                     .await
                 {
-                    Ok(_) => {}
-                    Err(e) if is_not_found(&e) => {}
+                    Ok(fresh) => node = Arc::new(fresh),
+                    Err(e) if is_not_found(&e) => return Ok((None, None, false)),
                     Err(e) => return Err(e),
                 }
             }
-            return Ok((None, None, false));
+            // Upstream `tainteviction/taint_eviction.go:463`: taint-based
+            // pod eviction is independent of `monitorNodeHealth` and the Lease
+            // consistency gate, so pods on nodes carrying `NoExecute` taints
+            // must still be evicted even while a node's health pass is gated.
+            let pods = self.pods_on(&node.metadata.name);
+            let evict_wake = self.evict(&node, &pods).await?;
+            return Ok((evict_wake, None, false));
         }
         let pods = self.pods_on(&node.metadata.name);
         self.mark_pods_not_ready(&node, &pods).await?;

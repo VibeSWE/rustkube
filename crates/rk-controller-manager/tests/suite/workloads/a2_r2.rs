@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rk_api_apps::{StatefulSet, StatefulSetUpdateStrategy};
 use rk_api_coordination::{Lease, LeaseSpec};
-use rk_api_core::{Event, Node, NodeCondition, Pod, PodCondition, Toleration};
+use rk_api_core::{Event, Node, NodeCondition, Pod, PodCondition, Taint, Toleration};
 use rk_api_meta::{IntOrString, MicroTime, ObjectMeta, OwnerReference, Time};
 use rk_api_policy::PodDisruptionBudget;
 use rk_controller_manager::workloads::common::{
@@ -29,9 +29,9 @@ use rk_controller_manager::workloads::statefulset::{POD_INDEX_LABEL, POD_NAME_LA
 use rk_controller_manager::{ControllerName, ResourceInfo, ResourceRegistry};
 
 use super::{
-    config_with, daemonset, ds_status_is, eventually, has_taint, labels, make_ns, manual_clock,
-    mark_ready_at, node, owned_crs, pdb, pods_of, ready_condition, start, statefulset, stop,
-    update_retry, wall,
+    ZONE, config_with, daemonset, ds_status_is, eventually, has_taint, labels, make_ns,
+    manual_clock, mark_ready_at, node, owned_crs, pdb, pods_of, ready_condition, start,
+    statefulset, stop, update_retry, wall,
 };
 use crate::fake::FakeServer;
 
@@ -1306,31 +1306,43 @@ async fn p1_event_spam_filter_caps_pdb_warnings_at_25_then_refills_after_300s() 
     })
     .await;
 
-    // Trigger 26 more separately processed syncs within the same 5-minute window.
-    for i in 1..=26 {
+    // Advance within the same 5-minute window until burst 25 is exhausted.
+    let mut tick = 0u32;
+    while count_of() < 25 {
+        tick += 1;
         let prev = count_of();
         update_retry::<PodDisruptionBudget, _>(&server, "spam", "s-pdb", |p| {
             p.metadata
                 .annotations
                 .get_or_insert_with(BTreeMap::new)
-                .insert("tick".to_owned(), i.to_string());
+                .insert("tick".to_owned(), tick.to_string());
         });
-        if prev < 25 {
-            eventually(&server, "spam", "event count advances", || {
-                count_of() > prev
-            })
-            .await;
-        } else {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-        }
+        eventually(&server, "spam", "event count advances", || {
+            count_of() > prev
+        })
+        .await;
     }
+    assert_eq!(count_of(), 25, "burst must stop at 25");
+
+    // Emit one more warning (observation #26) within the same 5-minute window:
+    // suppressed by the spam filter (server count stays 25) while still
+    // counted by EventCorrelator (`events_cache.go:514-518`).
+    update_retry::<PodDisruptionBudget, _>(&server, "spam", "s-pdb", |p| {
+        p.metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .insert("tick".to_owned(), "suppressed-26".to_owned());
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
         count_of(),
         25,
-        "26th+ event within 5m must be suppressed at burst 25"
+        "26th event within 5m must be suppressed at burst 25"
     );
 
-    // Advance 300s: 1 token refills and one more sync advances count to 26.
+    // Advance 300s: 1 token refills and warning #27 advances server count to
+    // 27 (counting the suppressed 26th observation, matching client-go
+    // `events_cache.go:514-518`).
     clock.advance(Duration::from_secs(300));
     update_retry::<PodDisruptionBudget, _>(&server, "spam", "s-pdb", |p| {
         p.metadata
@@ -1341,9 +1353,314 @@ async fn p1_event_spam_filter_caps_pdb_warnings_at_25_then_refills_after_300s() 
     eventually(
         &server,
         "spam",
-        "count advances to 26 after 300s refill",
-        || count_of() == 26,
+        "count advances to 27 after 300s refill",
+        || count_of() == 27,
     )
     .await;
+    stop(h).await;
+}
+
+/// W2-6 R5 P1 (rules 3,6): A live Lease GET returning 404 while the old Lease
+/// is still cached must be accepted (`node_lifecycle_controller.go:987`) and
+/// must NOT trip a `WaitDeleted` consistency gate (otherwise delete +
+/// same-name recreate wedges the gate forever and leaves peer node `b`
+/// `Ready=True` indefinitely).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_p1_live_lease_404_while_cached_accepted_without_wedging_gate() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    make_ns(&server, "r5lease404").await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+    seed_node_with_ready(&server, "a", &[], "True", t0);
+    seed_node_with_ready(&server, "b", &[], "True", t0);
+    seed_node_with_ready(&server, "c", &[], "True", t0);
+    server.create_now(Lease {
+        metadata: ObjectMeta {
+            namespace: NODE_LEASE_NAMESPACE.to_owned(),
+            name: "a".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: LeaseSpec {
+            holder_identity: Some("a".to_owned()),
+            renew_time: Some(MicroTime::from_unix(t0.unix_seconds(), 0)),
+            ..LeaseSpec::default()
+        },
+        ..Lease::default()
+    });
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle = NodeLifecycleConfig {
+        grace_period: Duration::from_secs(50),
+        default_toleration_seconds: None,
+        ..NodeLifecycleConfig::default()
+    };
+    let h = start(&server, cfg).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Hold Lease informer watch events so the cache still holds `a`'s old Lease,
+    // while deleting `a`'s Lease on the server so live GET returns 404.
+    server.hold_watch_events("coordination.k8s.io", "leases");
+    server.delete_now::<Lease>(NODE_LEASE_NAMESPACE, "a");
+
+    // Keep `c` healthy so the cluster is not in full disruption.
+    clock.advance(Duration::from_secs(30));
+    let t30 = wall(&clock);
+    let mut c_node = server.get::<Node>("", "c").unwrap();
+    c_node.status.conditions[0].last_heartbeat_time = t30;
+    server.update_status_now(c_node);
+
+    // Advance past grace period: live Lease GET on `a` sees 404 while cached,
+    // which upstream accepts (`node_lifecycle_controller.go:987`) without
+    // tripping the gate. Both `a` and `b` MUST transition to Ready=Unknown.
+    clock.advance(Duration::from_secs(30));
+    eventually(
+        &server,
+        "r5lease404",
+        "both a and b become Unknown when live Lease GET returns 404",
+        || {
+            ["a", "b"].iter().all(|name| {
+                server.get::<Node>("", name).is_some_and(|n| {
+                    n.status
+                        .conditions
+                        .iter()
+                        .any(|c| c.type_ == "Ready" && c.status == "Unknown")
+                })
+            })
+        },
+    )
+    .await;
+    server.release_watch_events("coordination.k8s.io", "leases");
+    stop(h).await;
+}
+
+/// W2-6 R5 P1 (rule 3): When the Lease consistency gate is tripped (suspending
+/// `monitorNodeHealth`), taint-based eviction of pods on nodes carrying user
+/// `NoExecute` taints MUST STILL proceed independently
+/// (`pkg/controller/tainteviction/taint_eviction.go:463`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_p1_lease_consistency_gate_does_not_block_user_no_execute_eviction() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    make_ns(&server, "r5evict").await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+    seed_node_with_ready(&server, "a", &[], "True", t0);
+    seed_node_with_ready(&server, "b", &[], "True", t0);
+    server.create_now(Lease {
+        metadata: ObjectMeta {
+            namespace: NODE_LEASE_NAMESPACE.to_owned(),
+            name: "a".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: LeaseSpec {
+            holder_identity: Some("a".to_owned()),
+            renew_time: Some(MicroTime::from_unix(t0.unix_seconds(), 0)),
+            ..LeaseSpec::default()
+        },
+        ..Lease::default()
+    });
+    server.create_now(pod_on_node("r5evict", "victim", "b", None));
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle = NodeLifecycleConfig {
+        grace_period: Duration::from_secs(50),
+        default_toleration_seconds: None,
+        ..NodeLifecycleConfig::default()
+    };
+    let h = start(&server, cfg).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Hold Lease watch events and mutate `a`'s Lease on the server so the
+    // controller-wide Lease consistency gate trips and stays tripped.
+    server.hold_watch_events("coordination.k8s.io", "leases");
+    server.mutate_lease(NODE_LEASE_NAMESPACE, "a", |l| {
+        l.spec.renew_time = Some(MicroTime::from_unix(t0.unix_seconds() + 30, 0));
+    });
+    clock.advance(Duration::from_secs(55));
+    eventually(&server, "r5evict", "lease gate tripped on a", || {
+        server.gets_of("coordination.k8s.io", "leases", "a") >= 1
+    })
+    .await;
+
+    // Apply a user `NoExecute` taint to node `b` while the gate is STILL tripped.
+    update_retry::<Node, _>(&server, "", "b", |n| {
+        n.spec.taints.push(Taint {
+            key: "maintenance".to_owned(),
+            value: "true".to_owned(),
+            effect: NO_EXECUTE.to_owned(),
+            time_added: None,
+        });
+    });
+
+    // `victim` on `b` does not tolerate `maintenance=true:NoExecute` and MUST
+    // be evicted even though the Lease consistency gate is active.
+    eventually(
+        &server,
+        "r5evict",
+        "victim evicted despite active lease consistency gate",
+        || server.get::<Pod>("r5evict", "victim").is_none(),
+    )
+    .await;
+    // Meanwhile `b` was NOT marked Unknown because the gate stayed tripped.
+    let b = server.get::<Node>("", "b").unwrap();
+    assert!(
+        b.status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Ready" && c.status == "True"),
+        "b health must remain gated while lease informer is held: {:?}",
+        b.status.conditions
+    );
+    server.release_watch_events("coordination.k8s.io", "leases");
+    stop(h).await;
+}
+
+/// W2-6 R5 P1 (rule 3): A persistent status update failure on node `a` MUST
+/// skip only node `a` and continue evaluating subsequent nodes (`b`) in the
+/// sorted cluster health pass (`node_lifecycle_controller.go:740-743`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_p1_node_status_update_error_skips_only_failing_node() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    make_ns(&server, "r5err").await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+    seed_node_with_ready(&server, "a", &[], "True", t0);
+    seed_node_with_ready(&server, "b", &[], "True", t0);
+    seed_node_with_ready(&server, "c", &[], "True", t0);
+
+    // Persistently reject status updates on node `a` (sorted first).
+    server.fail_update_of("", "nodes", "a", true);
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle = NodeLifecycleConfig {
+        grace_period: Duration::from_secs(50),
+        default_toleration_seconds: None,
+        ..NodeLifecycleConfig::default()
+    };
+    let h = start(&server, cfg).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Keep `c` healthy, let `a` and `b` expire.
+    clock.advance(Duration::from_secs(30));
+    let t30 = wall(&clock);
+    let mut c_node = server.get::<Node>("", "c").unwrap();
+    c_node.status.conditions[0].last_heartbeat_time = t30;
+    server.update_status_now(c_node);
+
+    clock.advance(Duration::from_secs(30));
+    eventually(
+        &server,
+        "r5err",
+        "node b transitions to Unknown even while nodes/a/status is denied",
+        || {
+            server.get::<Node>("", "b").is_some_and(|n| {
+                n.status
+                    .conditions
+                    .iter()
+                    .any(|c| c.type_ == "Ready" && c.status == "Unknown")
+            })
+        },
+    )
+    .await;
+    let a = server.get::<Node>("", "a").unwrap();
+    assert!(
+        a.status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Ready" && c.status == "True"),
+        "failing node a stays Ready=True"
+    );
+    stop(h).await;
+}
+
+/// W2-6 R5 P1 (rule 3): A zone that remains in `PartialDisruption` when a
+/// healthy node joins (crossing `large_cluster_threshold` 50 -> 51) MUST NOT
+/// swap its rate limiter (`node_lifecycle_controller.go:1129-1135`) and MUST
+/// keep 0 QPS (no `NoExecute` taints even after >100s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_p1_stable_partial_disruption_zone_keeps_zero_qps_on_size_growth() {
+    let clock = manual_clock();
+    let t0 = wall(&clock);
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    make_ns(&server, "r5zone").await;
+    for n in server.list::<Node>(None) {
+        server.delete_now::<Node>("", &n.metadata.name);
+    }
+    // 50 nodes in zone `z1`: 20 Ready + 30 NotReady => 60% > 55% =>
+    // PartialDisruption with size 50 <= large_cluster_threshold (50) => 0 QPS.
+    for i in 0..20 {
+        seed_node_with_ready(
+            &server,
+            &format!("z1-r-{i:02}"),
+            &[(ZONE, "z1")],
+            "True",
+            t0,
+        );
+    }
+    for i in 0..30 {
+        seed_node_with_ready(
+            &server,
+            &format!("z1-u-{i:02}"),
+            &[(ZONE, "z1")],
+            "False",
+            t0,
+        );
+    }
+
+    let mut cfg = config_with(&[ControllerName::NodeLifecycle], &clock);
+    cfg.node_lifecycle = NodeLifecycleConfig {
+        grace_period: Duration::from_secs(600),
+        eviction_rate: 0.1,
+        secondary_eviction_rate: 0.01,
+        large_cluster_threshold: 50,
+        unhealthy_zone_threshold: 0.55,
+        default_toleration_seconds: None,
+        ..NodeLifecycleConfig::default()
+    };
+    let h = start(&server, cfg).await;
+
+    // Wait for the initial cluster monitor pass to observe `z1` in
+    // PartialDisruption (0 QPS) by checking NoSchedule taints on unhealthy nodes.
+    eventually(&server, "r5zone", "initial pass observed z1", || {
+        server
+            .get::<Node>("", "z1-u-00")
+            .is_some_and(|n| has_taint(&n, TAINT_NOT_READY, NO_SCHEDULE))
+    })
+    .await;
+
+    // Add 1 healthy node so z1 now has 51 nodes (21 Ready, 30 NotReady = 58.8%
+    // > 55%): STILL PartialDisruption, so zone state did NOT change.
+    seed_node_with_ready(&server, "z1-r-20", &[(ZONE, "z1")], "True", t0);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Advance 120s (> 1 / secondary_eviction_rate = 100s) in monitor steps.
+    for _ in 0..12 {
+        clock.advance(Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let no_exec_count = (0..30)
+        .filter(|i| {
+            server
+                .get::<Node>("", &format!("z1-u-{i:02}"))
+                .is_some_and(|n| has_taint(&n, TAINT_NOT_READY, NO_EXECUTE))
+        })
+        .count();
+    assert_eq!(
+        no_exec_count, 0,
+        "stable PartialDisruption zone must keep 0 QPS when size grows 50 -> 51"
+    );
     stop(h).await;
 }

@@ -479,6 +479,8 @@ pub(crate) struct FakeServer {
     create_faults: Arc<Mutex<Vec<String>>>,
     /// Kind keys whose updates (incl. patches) fail with `500`.
     update_faults: Arc<Mutex<Vec<String>>>,
+    /// `(kind key, object name)` pairs whose updates/status updates fail with `403`.
+    named_update_faults: Arc<Mutex<Vec<(String, String)>>>,
     /// One-shot `(kind key, name)` hooks run when a DELETE or PATCH of that
     /// object arrives, before it is applied (models a concurrent writer
     /// racing the controller between its read and its write).
@@ -695,6 +697,7 @@ impl FakeServer {
             list_faults: Arc::default(),
             create_faults: Arc::default(),
             update_faults: Arc::default(),
+            named_update_faults: Arc::default(),
             write_hooks: Arc::default(),
             list_delays: Arc::default(),
             hang_gets: Arc::default(),
@@ -1480,6 +1483,17 @@ impl FakeServer {
         }
     }
 
+    /// Makes updates/status updates of one specific `group/resource` object
+    /// `name` fail with `403 Forbidden`, or clears it.
+    pub(crate) fn fail_update_of(&self, group: &str, resource: &str, name: &str, on: bool) {
+        let pair = (gvr_key(group, resource), name.to_owned());
+        let mut f = self.named_update_faults.lock().unwrap();
+        f.retain(|p| *p != pair);
+        if on {
+            f.push(pair);
+        }
+    }
+
     /// Installs a one-shot hook fired when a DELETE or PATCH of
     /// `group/resource` `name` arrives (see [`Self::write_hooks`]).
     pub(crate) fn on_write(
@@ -2089,6 +2103,20 @@ impl FakeServer {
                 500,
                 "InternalError",
                 format!("injected update failure for {key}"),
+            )
+            .into());
+        }
+        if self
+            .named_update_faults
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, n)| *k == key && n == &target.name)
+        {
+            return Err(status_err(
+                403,
+                "Forbidden",
+                format!("injected forbidden update for {key}/{}", target.name),
             )
             .into());
         }
