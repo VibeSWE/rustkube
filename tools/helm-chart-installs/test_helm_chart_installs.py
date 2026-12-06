@@ -116,6 +116,7 @@ NODE_DIR_PREFIX = "rkhc-"
 NODE_LOCK_NAME = "rk-helm-chart-installs.lock"
 RECOVERY_NOTE_PREFIX = "rk-helm-chart-installs-recovery-"
 STAGE_MARKER_NAME = ".rk-helm-stage-token"
+PARENT_MARKER_PREFIX = ".rk-helm-parent-"
 CLEANUP_STAGE_REMOVED_TOKEN = "RK_CLEANUP_STAGE_REMOVED"
 NODE_NAME = "rk-helm-node"
 INSTALL_TIMEOUT_S = 180
@@ -3967,6 +3968,75 @@ def _validate_stage_token(token: str) -> str:
     return token
 
 
+def parent_marker_name(stage_token: str) -> str:
+    """Per-run `0600` parent state marker file name stored inside a
+    run-created parent directory."""
+    tok = _validate_stage_token(stage_token)
+    return f"{PARENT_MARKER_PREFIX}{tok}"
+
+
+def _write_parent_marker_shell(pid_var: str, state: str) -> str:
+    """POSIX sh subshell that atomically writes `"$tok $<pid_var> <state>"`
+    with mode `0600` to `"$p/$pmf"` without ever following a symlink."""
+    return (
+        '( pmtmp="$p/$pmf.tmp"; '
+        'if [ ! -L "$pmtmp" ] && [ -f "$pmtmp" ] && [ "$(stat -c %u -- "$pmtmp" 2>/dev/null || true)" = "$me" ]; then '
+        'rm -f -- "$pmtmp" || exit 1; fi; '
+        'if [ -e "$pmtmp" ] || [ -L "$pmtmp" ]; then exit 1; fi; '
+        f'(set -C; printf "%s %s {state}\\n" "$tok" "${pid_var}" > "$pmtmp") || exit 1; '
+        'if [ -L "$pmtmp" ] || [ ! -f "$pmtmp" ]; then rm -f -- "$pmtmp" 2>/dev/null || true; exit 1; fi; '
+        'chmod 0600 -- "$pmtmp" || { rm -f -- "$pmtmp" 2>/dev/null || true; exit 1; }; '
+        'mv -f -- "$pmtmp" "$p/$pmf" || { rm -f -- "$pmtmp" 2>/dev/null || true; exit 1; } )'
+    )
+
+
+def _remove_parent_with_marker_shell(pid_var: str) -> str:
+    """POSIX sh snippet for Step 3 parent removal. Requires `$p` to match
+    `$<pid_var>`, requires `"$p/$pmf"` to be a regular non-symlink file owned
+    by `$me` containing exact `"$tok $<pid_var> STAGE_REMOVED"`, refuses and
+    preserves `"$p/$pmf"` whenever any sibling exists in `$p`, and recreates
+    `"$p/$pmf"` (`STAGE_REMOVED`) if a racing sibling causes `rmdir` to fail."""
+    qprog = shlex.quote(CLEANUP_STAGE_REMOVED_TOKEN)
+    recreate_marker = _write_parent_marker_shell(pid_var, "STAGE_REMOVED")
+    return (
+        'if [ ! -e "$p" ] && [ ! -L "$p" ]; then '
+        f'echo "work dir $p is missing (expected identity ${pid_var})" >&2; rc=1; '
+        'elif [ -L "$p" ] || [ ! -d "$p" ]; then '
+        'echo "work dir $p is no longer a directory (not touched)" >&2; rc=1; '
+        'else op=$(stat -c %u -- "$p" 2>/dev/null || true); mp=$(stat -c %a -- "$p" 2>/dev/null || true); '
+        'gotp=$(stat -c "%d:%i" -- "$p" 2>&1 || true); '
+        'if [ "$op" != "$me" ]; then echo "work dir $p is owned by uid $op (not touched)" >&2; rc=1; '
+        'elif [ -z "$mp" ] || [ $(( 0$mp & 022 )) -ne 0 ]; then echo "work dir $p is group/world-writable ($mp; not touched)" >&2; rc=1; '
+        f'elif [ "$gotp" != "${pid_var}" ]; then echo "work dir $p identity changed ($gotp != ${pid_var}; not touched)" >&2; rc=1; '
+        'elif [ -L "$p/$pmf" ] || [ ! -f "$p/$pmf" ]; then '
+        'echo "work dir $p is missing verified STAGE_REMOVED parent marker (not touched)" >&2; rc=1; '
+        'else om=$(stat -c %u -- "$p/$pmf" 2>/dev/null || true); mm=$(stat -c %a -- "$p/$pmf" 2>/dev/null || true); '
+        'got_pm=$(cat -- "$p/$pmf" 2>/dev/null || true); '
+        f'if [ "$om" != "$me" ] || [ -z "$mm" ] || [ $(( 0$mm & 022 )) -ne 0 ] || [ "$got_pm" != "$tok ${pid_var} STAGE_REMOVED" ]; then '
+        'echo "work dir $p parent marker failed STAGE_REMOVED verification (not touched)" >&2; rc=1; '
+        'else has_sibling=0; '
+        'for entry in "$p"/* "$p"/.[!.]* "$p"/..?*; do '
+        'if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then continue; fi; '
+        'if [ "$entry" = "$p/$pmf" ]; then continue; fi; '
+        'has_sibling=1; break; done; '
+        'if [ "$has_sibling" -ne 0 ]; then '
+        'echo "failed to remove work dir $p: work dir $p is not empty" >&2; rc=1; '
+        'else '
+        f'if [ ! -L "$p" ] && [ -d "$p" ] && [ "$(stat -c "%d:%i" -- "$p" 2>/dev/null || true)" = "${pid_var}" ] '
+        '&& [ ! -L "$p/$pmf" ] && [ -f "$p/$pmf" ]; then '
+        'rm -f -- "$p/$pmf" || rc=1; '
+        'else echo "work dir $p or parent marker changed before rmdir (not touched)" >&2; rc=1; fi; '
+        'if [ "$rc" -eq 0 ]; then '
+        'if ! rmdir -- "$p"; then '
+        f'if [ ! -L "$p" ] && [ -d "$p" ] && [ "$(stat -c "%d:%i" -- "$p" 2>/dev/null || true)" = "${pid_var}" ]; then '
+        f'{recreate_marker} || true; fi; '
+        'echo "failed to remove work dir $p" >&2; rc=1; '
+        'elif [ -e "$p" ] || [ -L "$p" ]; then echo "work dir $p still exists after rmdir" >&2; rc=1; fi; fi; '
+        'fi; fi; fi; fi; '
+        f'if [ "$rc" -ne 0 ]; then printf "%s %s\\n" {qprog} "${pid_var}"; fi; '
+    )
+
+
 def _ancestor_trust_check_shell() -> str:
     """POSIX sh loop verifying every ancestor of `$p` up to `/` is a real
     directory owned by `$me` or root and not group/world-writable (except a
@@ -3994,12 +4064,15 @@ def remote_stage_script(
     `parent` itself had to be created (only its last component ever is), and
     the `(st_dev, st_ino)` identities of both directories for verified cleanup.
 
-    A per-run `stage_token`, `<created>` flag, and acquisition-time
-    `<parent_dev:ino>` identity are recorded in `STAGE_MARKER_NAME` inside the
-    stage directory so caller-side recovery cleanup can safely verify both the
-    stage and its original parent directory before removing an orphaned
-    directory if stdout is malformed or the SSH connection drops after remote
-    creation succeeds.
+    Acquisition-time `orig_pid` is captured immediately upon acquiring `parent`
+    and is never overwritten: if `parent`'s `(st_dev, st_ino)` changes during
+    checks or setup, staging fails closed without touching the replacement.
+
+    When `created=1`, a per-run `0600` parent marker file
+    `"$p/.rk-helm-parent-$tok"` containing `"$tok $orig_pid STAGED"` is stored
+    inside `parent` (and rolled back on pre-`ok=1` failure), alongside
+    `STAGE_MARKER_NAME` (`"$tok $created $orig_pid"`) inside the stage
+    directory, enabling inode-reuse-proof and SSH-drop-proof cleanup resume.
 
     What `sudo python3` later runs from there must not be swappable by anyone
     else, so the rule of `untrusted_reasons` is applied to `parent` AND every
@@ -4016,30 +4089,49 @@ def remote_stage_script(
     qt = shlex.quote(target)
     qtok = shlex.quote(tok)
     qmf = shlex.quote(STAGE_MARKER_NAME)
+    qpmf = shlex.quote(parent_marker_name(tok))
     return (
         "set -eu; umask 077; "
-        f"p={q}; target={qt}; tok={qtok}; mf={qmf}; me=$(id -u); created=0; ok=0; d=''; sid=''; pid=''; "
+        f"p={q}; target={qt}; tok={qtok}; mf={qmf}; pmf={qpmf}; me=$(id -u); created=0; ok=0; d=''; sid=''; orig_pid=''; "
         'cleanup() { rc=$?; if [ "$ok" -eq 0 ]; then '
         'if [ -n "$d" ] && [ ! -L "$d" ] && [ -d "$d" ]; then '
         'if [ -z "$sid" ] || [ "$(stat -c "%d:%i" -- "$d" 2>/dev/null || true)" = "$sid" ]; then '
         'rm -rf --one-file-system -- "$d" 2>/dev/null || true; fi; fi; '
         'if [ "$created" -eq 1 ] && [ ! -L "$p" ] && [ -d "$p" ]; then '
-        'if [ -z "$pid" ] || [ "$(stat -c "%d:%i" -- "$p" 2>/dev/null || true)" = "$pid" ]; then '
+        'if [ -n "$orig_pid" ] && [ "$(stat -c "%d:%i" -- "$p" 2>/dev/null || true)" = "$orig_pid" ]; then '
+        'if [ ! -L "$p/$pmf" ] && [ -f "$p/$pmf" ]; then rm -f -- "$p/$pmf" 2>/dev/null || true; fi; '
+        'rmdir -- "$p" 2>/dev/null || true; '
+        'elif [ -z "$orig_pid" ]; then '
         'rmdir -- "$p" 2>/dev/null || true; fi; fi; fi; exit "$rc"; }; '
         "trap cleanup EXIT; "
         + _ancestor_trust_check_shell()
-        + 'if [ ! -e "$p" ] && [ ! -L "$p" ]; then mkdir -m 0700 -- "$p"; created=1; pid=$(stat -c "%d:%i" -- "$p"); fi; '
+        + 'if [ ! -e "$p" ] && [ ! -L "$p" ]; then '
+        'mkdir -m 0700 -- "$p"; created=1; orig_pid=$(stat -c "%d:%i" -- "$p"); '
+        'else '
+        'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "stage path component $p is not a real directory" >&2; exit 3; fi; '
+        'orig_pid=$(stat -c "%d:%i" -- "$p"); fi; '
         'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "stage path component $p is not a real directory" >&2; exit 3; fi; '
         'o=$(stat -c %u -- "$p"); m=$(stat -c %a -- "$p"); '
         'if [ "$o" != "$me" ] && [ "$o" != 0 ]; then echo "stage path component $p is owned by uid $o" >&2; exit 3; fi; '
         'if [ $(( 0$m & 022 )) -ne 0 ]; then echo "stage path component $p is group/world-writable ($m)" >&2; exit 3; fi; '
-        'pid=$(stat -c "%d:%i" -- "$p"); '
+        'check_pid=$(stat -c "%d:%i" -- "$p"); '
+        'if [ "$check_pid" != "$orig_pid" ]; then '
+        'echo "stage path component $p identity changed during staging ($check_pid != $orig_pid)" >&2; exit 1; fi; '
+        'if [ "$created" -eq 1 ]; then '
+        'if [ -e "$p/$pmf" ] || [ -L "$p/$pmf" ]; then echo "parent marker $p/$pmf already exists" >&2; exit 1; fi; '
+        '(set -C; printf "%s %s STAGED\\n" "$tok" "$orig_pid" > "$p/$pmf"); '
+        'if [ -L "$p/$pmf" ] || [ ! -f "$p/$pmf" ]; then echo "parent marker $p/$pmf is not a regular file" >&2; exit 1; fi; '
+        'chmod 0600 -- "$p/$pmf"; fi; '
         'mkdir -m 0700 -- "$target"; d=$target; sid=$(stat -c "%d:%i" -- "$d"); '
-        'printf "%s %s %s\\n" "$tok" "$created" "$pid" > "$d/$mf"; '
+        'printf "%s %s %s\\n" "$tok" "$created" "$orig_pid" > "$d/$mf"; '
         'chmod 0600 -- "$d/$mf"; '
         'chmod 0700 -- "$d"; '
         'mkdir -m 0700 -- "$d/bin"; '
-        'printf "%s %s %s %s\\n" "$created" "$d" "$sid" "$pid" && ok=1'
+        'if [ -L "$p" ] || [ ! -d "$p" ] || [ "$(stat -c "%d:%i" -- "$p")" != "$orig_pid" ]; then '
+        'echo "stage path component $p identity changed during staging" >&2; exit 1; fi; '
+        'if [ -L "$d" ] || [ ! -d "$d" ] || [ "$(stat -c "%d:%i" -- "$d")" != "$sid" ]; then '
+        'echo "stage dir $d identity changed during staging" >&2; exit 1; fi; '
+        'printf "%s %s %s %s\\n" "$created" "$d" "$sid" "$orig_pid" && ok=1'
     )
 
 
@@ -4083,18 +4175,30 @@ def remote_cleanup_script(
     parent_id: str,
     remove_parent: bool,
     use_sudo: bool = True,
+    stage_token: str | None = None,
 ) -> str:
-    """Shell snippet that ALWAYS verifies the recorded parent `(dev, ino)`
-    identity (even when `remove_parent` is False) AND requires `stage_dir` to
-    exist at its expected path with its recorded `(dev, ino)` identity BEFORE
-    removing `stage_dir` (and, when `remove_parent` is True, `parent_dir`),
-    verifies removal afterwards, and exits non-zero on any missing/moved parent
-    or stage dir, identity mismatch, or removal error."""
-    validate_run_dir_under_base(stage_dir, parent_dir)
+    """Shell snippet that ALWAYS verifies ancestor trust and the recorded
+    parent `(dev, ino)` identity (even when `remove_parent` is False).
+
+    When `stage_dir` exists, verifies its `(dev, ino)` identity, removes it,
+    and (when `remove_parent` is True) transitions the on-host per-run parent
+    marker `"$p/.rk-helm-parent-$tok"` from `"$tok $pid STAGED"` to
+    `"$tok $pid STAGE_REMOVED"`. When `stage_dir` is already absent and
+    `remove_parent` is True, resumes parent removal ONLY if the on-host parent
+    marker proves exact `"$tok $pid STAGE_REMOVED"` for this run AND `$p`
+    matches `$pid` — failing closed if `$s` was renamed away (`STAGED`) or if
+    `$p` was replaced by an unrelated directory (even one that reused `dev:ino`)."""
+    clean_parent = _validate_stage_parent(parent_dir)
+    validate_run_dir_under_base(stage_dir, clean_parent)
     check(re.fullmatch(r"\d+:\d+", stage_id) is not None, f"invalid stage identity {stage_id!r}")
     check(re.fullmatch(r"\d+:\d+", parent_id) is not None, f"invalid parent identity {parent_id!r}")
+    tok: str | None = None
+    if remove_parent:
+        check(stage_token is not None, "stage_token is required when remove_parent=True")
+    if stage_token is not None:
+        tok = _validate_stage_token(stage_token)
     qs, qsid = shlex.quote(stage_dir), shlex.quote(stage_id)
-    qp, qpid = shlex.quote(parent_dir.rstrip("/")), shlex.quote(parent_id)
+    qp, qpid = shlex.quote(clean_parent), shlex.quote(parent_id)
     rm_prefix = "sudo " if use_sudo else ""
     rm_cmd = (
         f'{rm_prefix}sh -c '
@@ -4103,66 +4207,92 @@ def remote_cleanup_script(
         '&& rm -rf --one-file-system -- "$1"\' '
         '_ "$s" "$sid" "$p" "$pid"'
     )
+    tok_setup = ""
+    if tok is not None:
+        tok_setup = f"tok={shlex.quote(tok)}; pmf={shlex.quote(parent_marker_name(tok))}; "
+    parent_owner_cond = '[ "$op" != "$me" ]' if remove_parent else '[ "$op" != "$me" ] && [ "$op" != 0 ]'
     script = (
-        "set -u; rc=0; "
-        f"s={qs}; sid={qsid}; p={qp}; pid={qpid}; "
-        'if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "work dir $p is missing (expected identity $pid; stage dir may still exist elsewhere)" >&2; rc=1; '
+        "set -u; umask 077; rc=0; stage_done=0; "
+        f"s={qs}; sid={qsid}; p={qp}; pid={qpid}; {tok_setup}me=$(id -u) || exit 1; "
+        + _ancestor_trust_check_shell()
+        + 'if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "work dir $p is missing (expected identity $pid; stage dir may still exist elsewhere)" >&2; rc=1; '
         'elif [ -L "$p" ] || [ ! -d "$p" ]; then echo "work dir $p is no longer a directory (not touched)" >&2; rc=1; '
-        'else gotp=$(stat -c "%d:%i" -- "$p" 2>&1 || true); '
-        'if [ "$gotp" != "$pid" ]; then echo "work dir $p identity changed ($gotp != $pid; not touched)" >&2; rc=1; fi; fi; '
+        'else op=$(stat -c %u -- "$p" 2>/dev/null || true); mp=$(stat -c %a -- "$p" 2>/dev/null || true); '
+        'gotp=$(stat -c "%d:%i" -- "$p" 2>&1 || true); '
+        f'if {parent_owner_cond}; then echo "work dir $p is owned by uid $op (not touched)" >&2; rc=1; '
+        'elif [ -z "$mp" ] || [ $(( 0$mp & 022 )) -ne 0 ]; then echo "work dir $p is group/world-writable ($mp; not touched)" >&2; rc=1; '
+        'elif [ "$gotp" != "$pid" ]; then echo "work dir $p identity changed ($gotp != $pid; not touched)" >&2; rc=1; fi; fi; '
+    )
+    if remove_parent:
+        update_marker = _write_parent_marker_shell("pid", "STAGE_REMOVED")
+        missing_stage_branch = (
+            'if [ ! -L "$p/$pmf" ] && [ -f "$p/$pmf" ]; then '
+            'om=$(stat -c %u -- "$p/$pmf" 2>/dev/null || true); mm=$(stat -c %a -- "$p/$pmf" 2>/dev/null || true); '
+            'got_pm=$(cat -- "$p/$pmf" 2>/dev/null || true); '
+            'if [ "$om" = "$me" ] && [ -n "$mm" ] && [ $(( 0$mm & 022 )) -eq 0 ] '
+            '&& [ "$got_pm" = "$tok $pid STAGE_REMOVED" ] '
+            '&& [ ! -L "$p" ] && [ -d "$p" ] && [ "$(stat -c "%d:%i" -- "$p" 2>/dev/null || true)" = "$pid" ]; then '
+            'stage_done=1; '
+            'else echo "stage dir $s is missing (expected identity $sid; parent marker is not verified STAGE_REMOVED; stage dir may have been renamed)" >&2; rc=1; fi; '
+            'else echo "stage dir $s is missing (expected identity $sid; no verified STAGE_REMOVED parent marker in $p; stage dir may have been renamed)" >&2; rc=1; fi; '
+        )
+        post_stage_remove = (
+            'if [ ! -L "$p" ] && [ -d "$p" ] && [ "$(stat -c "%d:%i" -- "$p" 2>/dev/null || true)" = "$pid" ] '
+            '&& [ ! -L "$p/$pmf" ] && [ -f "$p/$pmf" ]; then '
+            'om=$(stat -c %u -- "$p/$pmf" 2>/dev/null || true); mm=$(stat -c %a -- "$p/$pmf" 2>/dev/null || true); '
+            'got_pm=$(cat -- "$p/$pmf" 2>/dev/null || true); '
+            'if [ "$om" = "$me" ] && [ -n "$mm" ] && [ $(( 0$mm & 022 )) -eq 0 ] '
+            '&& { [ "$got_pm" = "$tok $pid STAGED" ] || [ "$got_pm" = "$tok $pid STAGE_REMOVED" ]; }; then '
+            f'if {update_marker}; then stage_done=1; '
+            'else echo "failed to update parent marker $p/$pmf to STAGE_REMOVED" >&2; rc=1; fi; '
+            'else echo "parent marker $p/$pmf failed verification after stage removal (not touched)" >&2; rc=1; fi; '
+            'else echo "work dir $p or parent marker $p/$pmf missing after stage removal (not touched)" >&2; rc=1; fi; '
+        )
+    else:
+        missing_stage_branch = (
+            'echo "stage dir $s is missing (expected identity $sid; stage dir may have been renamed)" >&2; rc=1; '
+        )
+        if tok is not None:
+            # If staging created an explicit --work-dir (`created=1`), clean up our own
+            # verified STAGED parent marker after `$s` is removed so no stray dotfile remains.
+            post_stage_remove = (
+                'stage_done=1; '
+                'if [ ! -L "$p/$pmf" ] && [ -f "$p/$pmf" ]; then '
+                'om=$(stat -c %u -- "$p/$pmf" 2>/dev/null || true); mm=$(stat -c %a -- "$p/$pmf" 2>/dev/null || true); '
+                'got_pm=$(cat -- "$p/$pmf" 2>/dev/null || true); '
+                'if [ "$om" = "$me" ] && [ -n "$mm" ] && [ $(( 0$mm & 022 )) -eq 0 ] '
+                '&& [ "$got_pm" = "$tok $pid STAGED" ]; then '
+                'rm -f -- "$p/$pmf" || rc=1; fi; fi; '
+            )
+        else:
+            post_stage_remove = "stage_done=1; "
+
+    script += (
         'if [ "$rc" -eq 0 ]; then '
-        'if [ ! -e "$s" ] && [ ! -L "$s" ]; then echo "stage dir $s is missing (expected identity $sid; stage dir may have been renamed)" >&2; rc=1; '
-        'elif [ -L "$s" ] || [ ! -d "$s" ]; then echo "stage dir $s is no longer a directory (not touched)" >&2; rc=1; '
+        'if [ ! -e "$s" ] && [ ! -L "$s" ]; then '
+        + missing_stage_branch
+        + 'elif [ -L "$s" ] || [ ! -d "$s" ]; then echo "stage dir $s is no longer a directory (not touched)" >&2; rc=1; '
         'else got=$(stat -c "%d:%i" -- "$s" 2>&1 || true); '
         'if [ "$got" != "$sid" ]; then echo "stage dir $s identity changed ($got != $sid; not touched)" >&2; rc=1; '
         f'elif ! {rm_cmd}; then echo "failed to remove stage dir $s" >&2; rc=1; '
-        'elif [ -e "$s" ] || [ -L "$s" ]; then echo "stage dir $s still exists after removal" >&2; rc=1; fi; fi; fi; '
+        'elif [ -e "$s" ] || [ -L "$s" ]; then echo "stage dir $s still exists after removal" >&2; rc=1; '
+        f'else {post_stage_remove}fi; fi; fi; '
     )
     if remove_parent:
-        qprog = shlex.quote(CLEANUP_STAGE_REMOVED_TOKEN)
         script += (
-            'if [ "$rc" -eq 0 ]; then '
-            'if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "work dir $p is missing (expected identity $pid)" >&2; rc=1; '
-            'elif [ -L "$p" ] || [ ! -d "$p" ]; then echo "work dir $p is no longer a directory (not touched)" >&2; rc=1; '
-            'else gotp=$(stat -c "%d:%i" -- "$p" 2>&1 || true); '
-            'if [ "$gotp" != "$pid" ]; then echo "work dir $p identity changed ($gotp != $pid; not touched)" >&2; rc=1; '
-            'elif ! rmdir -- "$p"; then echo "failed to remove work dir $p" >&2; rc=1; '
-            'elif [ -e "$p" ] || [ -L "$p" ]; then echo "work dir $p still exists after rmdir" >&2; rc=1; fi; fi; '
-            f'if [ "$rc" -ne 0 ]; then printf "%s %s\\n" {qprog} "$pid"; fi; fi; '
+            'if [ "$rc" -eq 0 ] && [ "$stage_done" -eq 1 ]; then '
+            + _remove_parent_with_marker_shell("pid")
+            + "fi; "
         )
     script += 'exit "$rc"'
     return script
 
 
-def remote_parent_cleanup_script(parent_dir: str, parent_id: str) -> str:
-    """Shell snippet run as the SSH user to remove a run-created parent
-    directory after `stage_dir` has already been removed. Verifies ancestor
-    trust, parent ownership/mode/non-symlink, and exact `(st_dev, st_ino)`
-    identity before `rmdir`, exiting non-zero if missing or changed."""
-    clean_parent = _validate_stage_parent(parent_dir)
-    check(re.fullmatch(r"\d+:\d+", parent_id) is not None, f"invalid parent identity {parent_id!r}")
-    qp, qpid = shlex.quote(clean_parent), shlex.quote(parent_id)
-    return (
-        "set -u; "
-        f"p={qp}; pid={qpid}; me=$(id -u) || exit 1; "
-        + _ancestor_trust_check_shell()
-        + 'if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "work dir $p is missing (expected identity $pid)" >&2; exit 1; fi; '
-        'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "work dir $p is not a real directory (not touched)" >&2; exit 1; fi; '
-        'op=$(stat -c %u -- "$p") || exit 1; mp=$(stat -c %a -- "$p") || exit 1; '
-        'if [ "$op" != "$me" ] && [ "$op" != 0 ]; then echo "work dir $p is owned by uid $op (not touched)" >&2; exit 1; fi; '
-        'if [ $(( 0$mp & 022 )) -ne 0 ]; then echo "work dir $p is group/world-writable ($mp; not touched)" >&2; exit 1; fi; '
-        'gotp=$(stat -c "%d:%i" -- "$p" 2>&1 || true); '
-        'if [ "$gotp" != "$pid" ]; then echo "work dir $p identity changed ($gotp != $pid; not touched)" >&2; exit 1; fi; '
-        'if ! rmdir -- "$p"; then echo "failed to remove work dir $p" >&2; exit 1; fi; '
-        'if [ -e "$p" ] || [ -L "$p" ]; then echo "work dir $p still exists after rmdir" >&2; exit 1; fi; '
-        "exit 0"
-    )
-
-
 def parse_cleanup_stage_removed(stdout: str, expected_parent_id: str | None = None) -> str | None:
-    """Parse a structured `RK_CLEANUP_STAGE_REMOVED <dev:ino>` line emitted
-    by cleanup when `stage_dir` was verified and removed before `rmdir parent`
-    failed. Returns the verified `<dev:ino>` identity or None."""
+    """Parse a diagnostic `RK_CLEANUP_STAGE_REMOVED <dev:ino>` line emitted
+    by cleanup when `stage_dir` was verified and removed before parent removal
+    failed. Used purely for recovery note metadata (never for undo dispatch,
+    which relies on the on-host `.rk-helm-parent-$tok` state machine)."""
     pat = re.compile(rf"^{re.escape(CLEANUP_STAGE_REMOVED_TOKEN)} (\d+:\d+)$")
     found: set[str] = set()
     for raw_line in stdout.splitlines():
@@ -4188,21 +4318,74 @@ def remote_stage_recovery_cleanup_script(
     malformed or the SSH connection dropped.
 
     Returns 0 ONLY when it positively verifies ancestor trust, parent
-    ownership/non-symlink, stage directory ownership/non-symlink, the per-run
-    `stage_token` marker, AND that the live parent `(st_dev, st_ino)` matches
-    the acquisition-time parent identity recorded in the marker, and then
-    removes `stage_dir` (and `parent_dir` when `allow_remove_parent` is True
-    and the marker confirms this invocation created `parent_dir`). Missing
-    `$p` or `$s` fails non-zero because rollback cannot be confirmed."""
+    ownership/non-symlink, and either:
+    - `stage_dir` exists with its per-run `stage_token` marker matching the
+      live parent `(st_dev, st_ino)` (removes `stage_dir`, transitions
+      `"$p/.rk-helm-parent-$tok"` to `STAGE_REMOVED` when `allow_remove_parent`
+      and `created=1`, then removes `$p` only if no siblings remain), OR
+    - `stage_dir` was already removed by an earlier fallback attempt AND
+      `allow_remove_parent` is True AND `"$p/.rk-helm-parent-$tok"` is a
+      regular non-symlink file owned by `$me` containing exact
+      `"$tok <rec_pid> STAGE_REMOVED"` matching live `$p` `(st_dev, st_ino)`.
+    Missing `$p`, renamed `$s` (`STAGED`), or a replacement empty `$p` (even
+    with a reused `dev:ino`) all fail closed non-zero without touching `$p`."""
     clean_parent = _validate_stage_parent(parent_dir)
     clean_stage = validate_run_dir_under_base(stage_dir, clean_parent)
     tok = _validate_stage_token(stage_token)
     qp, qs, qtok = shlex.quote(clean_parent), shlex.quote(clean_stage), shlex.quote(tok)
     qmf = shlex.quote(STAGE_MARKER_NAME)
-    qprog = shlex.quote(CLEANUP_STAGE_REMOVED_TOKEN)
+    qpmf = shlex.quote(parent_marker_name(tok))
+    if allow_remove_parent:
+        missing_stage_branch = (
+            'if [ "$op" = "$me" ] && [ ! -L "$p/$pmf" ] && [ -f "$p/$pmf" ]; then '
+            'om=$(stat -c %u -- "$p/$pmf" 2>/dev/null || true); mm=$(stat -c %a -- "$p/$pmf" 2>/dev/null || true); '
+            'got_pm=$(cat -- "$p/$pmf" 2>/dev/null || true); '
+            'if [ "$om" = "$me" ] && [ -n "$mm" ] && [ $(( 0$mm & 022 )) -eq 0 ]; then '
+            'case "$got_pm" in '
+            '"$tok "*" STAGE_REMOVED") rec_pid=${got_pm#"$tok "}; rec_pid=${rec_pid%" STAGE_REMOVED"} ;; '
+            '*) rec_pid="" ;; esac; '
+            'case "$rec_pid" in *:*) rec_dev=${rec_pid%%:*}; rec_ino=${rec_pid#*:} ;; *) rec_dev=""; rec_ino="" ;; esac; '
+            'case "$rec_dev" in ""|*[!0123456789]*) rec_pid="" ;; esac; '
+            'case "$rec_ino" in ""|*[!0123456789]*) rec_pid="" ;; esac; '
+            'if [ -n "$rec_pid" ] && [ "$pid" = "$rec_pid" ] '
+            '&& [ ! -L "$p" ] && [ -d "$p" ] && [ "$(stat -c "%d:%i" -- "$p" 2>/dev/null || true)" = "$rec_pid" ]; then '
+            'pcreated=1; stage_done=1; '
+            'else echo "stage dir $s not found during fallback recovery (parent marker not verified STAGE_REMOVED; cannot confirm rollback)" >&2; exit 1; fi; '
+            'else echo "stage dir $s not found during fallback recovery (parent marker untrusted; cannot confirm rollback)" >&2; exit 1; fi; '
+            'else echo "stage dir $s not found during fallback recovery (cannot confirm rollback)" >&2; exit 1; fi; '
+        )
+        update_marker = _write_parent_marker_shell("rec_pid", "STAGE_REMOVED")
+        post_stage_remove = (
+            'if [ "$pcreated" -eq 1 ]; then '
+            'if [ ! -L "$p" ] && [ -d "$p" ] && [ "$(stat -c "%d:%i" -- "$p" 2>/dev/null || true)" = "$rec_pid" ] '
+            '&& [ ! -L "$p/$pmf" ] && [ -f "$p/$pmf" ]; then '
+            'om=$(stat -c %u -- "$p/$pmf" 2>/dev/null || true); mm=$(stat -c %a -- "$p/$pmf" 2>/dev/null || true); '
+            'got_pm=$(cat -- "$p/$pmf" 2>/dev/null || true); '
+            'if [ "$om" = "$me" ] && [ -n "$mm" ] && [ $(( 0$mm & 022 )) -eq 0 ] '
+            '&& { [ "$got_pm" = "$tok $rec_pid STAGED" ] || [ "$got_pm" = "$tok $rec_pid STAGE_REMOVED" ]; }; then '
+            f'if {update_marker}; then stage_done=1; '
+            'else echo "failed to update parent marker $p/$pmf to STAGE_REMOVED" >&2; rc=1; fi; '
+            'else echo "parent marker $p/$pmf failed verification after stage removal (not touched)" >&2; rc=1; fi; '
+            'else echo "work dir $p or parent marker $p/$pmf missing after stage removal (not touched)" >&2; rc=1; fi; '
+            'else stage_done=1; fi; '
+        )
+    else:
+        missing_stage_branch = (
+            'echo "stage dir $s not found during fallback recovery (cannot confirm rollback)" >&2; exit 1; '
+        )
+        post_stage_remove = (
+            'stage_done=1; '
+            'if [ "$pcreated" -eq 1 ] && [ ! -L "$p/$pmf" ] && [ -f "$p/$pmf" ]; then '
+            'om=$(stat -c %u -- "$p/$pmf" 2>/dev/null || true); mm=$(stat -c %a -- "$p/$pmf" 2>/dev/null || true); '
+            'got_pm=$(cat -- "$p/$pmf" 2>/dev/null || true); '
+            'if [ "$om" = "$me" ] && [ -n "$mm" ] && [ $(( 0$mm & 022 )) -eq 0 ] '
+            '&& [ "$got_pm" = "$tok $rec_pid STAGED" ]; then '
+            'rm -f -- "$p/$pmf" || rc=1; fi; fi; '
+        )
+
     script = (
-        "set -u; rc=0; pcreated=0; rec_pid=''; "
-        f"p={qp}; s={qs}; tok={qtok}; mf={qmf}; me=$(id -u) || exit 1; "
+        "set -u; umask 077; rc=0; pcreated=0; rec_pid=''; stage_done=0; "
+        f"p={qp}; s={qs}; tok={qtok}; mf={qmf}; pmf={qpmf}; me=$(id -u) || exit 1; "
         + _ancestor_trust_check_shell()
         + 'if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "work dir $p not found during fallback recovery (cannot confirm rollback of $s)" >&2; exit 1; fi; '
         'if [ -L "$p" ] || [ ! -d "$p" ]; then echo "work dir $p is not a real directory (not touched)" >&2; exit 1; fi; '
@@ -4210,7 +4393,9 @@ def remote_stage_recovery_cleanup_script(
         'if [ "$op" != "$me" ] && [ "$op" != 0 ]; then echo "work dir $p is owned by uid $op (not touched)" >&2; exit 1; fi; '
         'if [ $(( 0$mp & 022 )) -ne 0 ]; then echo "work dir $p is group/world-writable ($mp; not touched)" >&2; exit 1; fi; '
         'pid=$(stat -c "%d:%i" -- "$p") || exit 1; '
-        'if [ ! -e "$s" ] && [ ! -L "$s" ]; then echo "stage dir $s not found during fallback recovery (cannot confirm rollback)" >&2; exit 1; fi; '
+        'if [ ! -e "$s" ] && [ ! -L "$s" ]; then '
+        + missing_stage_branch
+        + 'else '
         'if [ -L "$s" ] || [ ! -d "$s" ]; then echo "stage dir $s is not a real directory (not touched)" >&2; exit 1; fi; '
         'os=$(stat -c %u -- "$s") || exit 1; ms=$(stat -c %a -- "$s") || exit 1; '
         'if [ "$os" != "$me" ]; then echo "stage dir $s is owned by uid $os (not touched)" >&2; exit 1; fi; '
@@ -4233,19 +4418,16 @@ def remote_stage_recovery_cleanup_script(
         'if [ ! -L "$p" ] && [ -d "$p" ] && [ "$(stat -c "%d:%i" -- "$p" 2>/dev/null || true)" = "$rec_pid" ] '
         '&& [ ! -L "$s" ] && [ -d "$s" ] && [ "$(stat -c "%d:%i" -- "$s" 2>/dev/null || true)" = "$sid" ]; then '
         'if ! rm -rf --one-file-system -- "$s"; then echo "failed to remove stage dir $s" >&2; rc=1; '
-        'elif [ -e "$s" ] || [ -L "$s" ]; then echo "stage dir $s still exists after removal" >&2; rc=1; fi; '
+        'elif [ -e "$s" ] || [ -L "$s" ]; then echo "stage dir $s still exists after removal" >&2; rc=1; '
+        f'else {post_stage_remove}fi; '
         'else echo "stage or work dir identity changed before removal (not touched)" >&2; rc=1; fi; '
+        'fi; '
     )
     if allow_remove_parent:
         script += (
-            'if [ "$rc" -eq 0 ] && [ "$pcreated" -eq 1 ]; then '
-            'if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "work dir $p is missing (expected identity $rec_pid)" >&2; rc=1; '
-            'elif [ -L "$p" ] || [ ! -d "$p" ]; then echo "work dir $p is no longer a directory (not touched)" >&2; rc=1; '
-            'else gotp=$(stat -c "%d:%i" -- "$p" 2>&1 || true); '
-            'if [ "$gotp" != "$rec_pid" ]; then echo "work dir $p identity changed ($gotp != $rec_pid; not touched)" >&2; rc=1; '
-            'elif ! rmdir -- "$p"; then echo "failed to remove work dir $p" >&2; rc=1; '
-            'elif [ -e "$p" ] || [ -L "$p" ]; then echo "work dir $p still exists after rmdir" >&2; rc=1; fi; fi; '
-            f'if [ "$rc" -ne 0 ]; then printf "%s %s\\n" {qprog} "$rec_pid"; fi; fi; '
+            'if [ "$rc" -eq 0 ] && [ "$pcreated" -eq 1 ] && [ "$stage_done" -eq 1 ]; then '
+            + _remove_parent_with_marker_shell("rec_pid")
+            + "fi; "
         )
     script += 'exit "$rc"'
     return script
@@ -4383,6 +4565,7 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
                     parent_dir,
                     stage_info["parent_id"],
                     remove_parent=remove_parent,
+                    stage_token=stage_token,
                 )
                 cproc = ssh_run(cleanup_cmd, must=False)
                 if cproc.returncode != 0:
@@ -4392,12 +4575,7 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
                         if remove_parent
                         else None
                     )
-                    undo_script = (
-                        remote_parent_cleanup_script(parent_dir, removed_parent_id)
-                        if removed_parent_id is not None
-                        else cleanup_cmd
-                    )
-                    undo = [remote_cleanup_undo_command(ssh_cmd, undo_script)]
+                    undo = [remote_cleanup_undo_command(ssh_cmd, cleanup_cmd)]
                     cleanup_record = {
                         "ok": False,
                         "host": ssh_host,
@@ -4438,12 +4616,7 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
                         if allow_remove_parent
                         else None
                     )
-                    undo_script = (
-                        remote_parent_cleanup_script(parent_dir, removed_parent_id)
-                        if removed_parent_id is not None
-                        else recovery_cmd
-                    )
-                    undo = [remote_cleanup_undo_command(ssh_cmd, undo_script)]
+                    undo = [remote_cleanup_undo_command(ssh_cmd, recovery_cmd)]
                     cleanup_record = {
                         "ok": False,
                         "host": ssh_host,
