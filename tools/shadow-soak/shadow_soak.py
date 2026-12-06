@@ -24,8 +24,8 @@ Operating sequence (each step exits non-zero and prints JSON on failure):
    explicitly) - cluster-wide (``kubectl auth can-i``) and in every namespace
    (``kubectl auth can-i --list``, one SelfSubjectRulesReview per namespace of
    a fully paginated namespace list; incomplete/unreadable evaluation fails
-   closed) - override only with ``--allow-writable-source-credentials``
-   (config: JSON ``true`` only), checks the mirror binary and that its
+   closed) - with NO override: a confirmed write grant AND an incomplete or
+   failed authorization review are both refusals, checks the mirror binary and that its
    ``--help`` advertises every flag this harness will pass, checks state-dir /
    target-WAL free space, and requires a loopback status bind. When every
    check passes it pins the (source, target) cluster identities - normalized
@@ -43,12 +43,17 @@ Operating sequence (each step exits non-zero and prints JSON on failure):
 3. ``check-health`` - one soak sample: scrapes the mirror ``/readyz`` and
    ``/metrics`` (``--status-addr``), the target ``/readyz``, ``/version`` and
    ``/metrics`` (through ``kubectl get --raw``), the mirror RSS / FD count
-   (``/proc``), the target WAL size (MUST be measurable) and statvfs free
+   (``/proc``), the target WAL size (MUST be measured and > 0: an
+   unconfigured dir or an unpopulated ``0`` gauge is refused) and statvfs free
    space, both cluster identities (checked against the pin), an active unit
    with a real ``MainPID``, optionally runs read-only
    ``rk-shadow-mirror verify --json`` for drift (persistent = same
    ``gvr/namespace/name`` in BOTH of two complete passes, whatever the
    difference kind; a failed second pass is a violation, never a verdict),
+   the control-plane gate (target write progress = mirror write counters AND
+   target ``etcd_request_duration_seconds`` write commits moving; per-window
+   p95 commit latency <= ``max_commit_p95_secs`` <= 250 ms; PSS of all 3
+   voters via ``--control-plane-pss NODE=URL``), stamps the SLO digest,
    evaluates the SLOs, appends one JSONL record to the soak ledger - also when
    a probe fails or crashes - and exits 1 on any violation (that exit status
    is the alert rule: wire it to ``OnFailure=`` or any pager).
@@ -57,15 +62,23 @@ Operating sequence (each step exits non-zero and prints JSON on failure):
    source or target identity changes), max drift / lag, error delta,
    restarts, RSS / WAL growth; samples dated beyond ``max_clock_skew_secs``
    in the future FAIL it, and only samples bound to complete identities
-   (endpoint AND anchor uids) count. Exit 0 PASS, 1 FAIL, 3 IN_PROGRESS.
-5. ``rollback`` - stops the mirror unit (never touches the source cluster:
+   (endpoint AND anchor uids) count, and only samples whose complete
+   evidence (readiness, RSS, measured WAL, write progress, p95 commit latency,
+   3-node PSS, SLO digest) re-passes the report's ACTIVE SLOs; drift coverage
+   (``checked_gvrs > 0``) at the configured cadence is mandatory. Exit 0
+   PASS, 1 FAIL (also when ``--report-out`` cannot be published), 3
+   IN_PROGRESS.
+5. ``rollback`` - authenticates the local unit file (name, render-unit
+   header, ``X-RkShadowSoakManaged`` marker, ``start-verified`` ExecStart)
+   before ANY ``systemctl`` call - ``k3s.service`` is never touched - then
+   stops the mirror unit FIRST with termination signals deferred (never touches the source cluster:
    it does not even accept a source kubeconfig), proves zero active writers
    (unit inactive, no non-``verify`` mirror process with full ``/proc``
    visibility, status port closed, every target collection LIST answered
    with HTTP 200 exactly, complete, and with unchanged items AND collection
-   ``resourceVersion`` over a quiet window), and preserves a
-   forensic bundle (ledger, last scrape, journal, target WAL copy, sha256
-   manifest) under ``<state-dir>/forensics/``.
+   ``resourceVersion`` over a quiet window), and only then preserves a
+   forensic bundle (ledger, journal, target WAL copy, sha256 manifest) under
+   ``<state-dir>/forensics/``.
 
 Safety invariants (enforced in code, covered by ``test_unit.py`` and by
 ``mutation_check.py``; none rely on ``assert`` so ``python -O`` keeps them):
@@ -80,7 +93,9 @@ Safety invariants (enforced in code, covered by ``test_unit.py`` and by
   integer SLOs only as JSON integers, and no NaN/Infinity/``1e999`` reaches an
   SLO, a duration flag, a ledger field or a scraped metric;
 * every ``kubectl get --raw`` must be observed (``-v=6``) as HTTP ``200``;
-* a WAL directory that cannot be fully traversed is not a size measurement.
+* a WAL directory that cannot be fully traversed is not a size measurement;
+* published files are written completely (short writes looped), fsynced and
+  atomically renamed, or the command fails.
 
 Exit codes: 0 ok / PASS, 1 check or SLO failure, 2 usage or config error,
 3 soak still IN_PROGRESS (``soak-report`` only).
@@ -89,6 +104,7 @@ Exit codes: 0 ok / PASS, 1 check or SLO failure, 2 usage or config error,
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as _dt
 import errno
@@ -99,7 +115,9 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -331,7 +349,49 @@ DEFAULT_SLO: dict[str, Any] = {
     "min_state_free_pct": 2.0,
     # ledger timestamps may lead `soak-report`'s clock by at most this much
     "max_clock_skew_secs": 60.0,
+    # control-plane gate (build-graph `dogfood-shadow-control-plane` exit
+    # criteria): real target writes, p95 commit latency, 3-node PSS
+    "max_target_write_stall_secs": 1800.0,
+    "max_commit_p95_secs": 0.25,
+    "max_node_pss_bytes": 2 * GIB,
 }
+
+#: SLO keys that only shape `soak-report` folding (not how a sample is
+#: judged). Every OTHER key is bound into each ledger sample via
+#: :func:`slo_digest`: a sample judged under different (e.g. looser) SLOs
+#: never counts toward the report's healthy streak.
+REPORT_ONLY_SLO_KEYS = frozenset(("soak_target_days", "max_snapshot_gap_secs",
+                                  "drift_verify_max_interval_secs", "max_clock_skew_secs"))
+#: Upper bounds no override may exceed (graph.yaml: "p95 commit <= 250 ms").
+SLO_CEILINGS: dict[str, float] = {"max_commit_p95_secs": 0.25}
+
+#: The control-plane gate is a 3-voter cluster: exactly this many
+#: `--control-plane-pss NAME=URL` sources, each serving one node's RustKube
+#: server ``/proc/<pid>/smaps_rollup`` (kernel format, ``Pss: <n> kB``).
+CONTROL_PLANE_NODES = 3
+#: RustKube target commit-latency histogram (rk-metrics k8s.rs `EtcdMetrics`)
+#: and the write operations whose latency is the "commit" latency.
+TARGET_COMMIT_LATENCY_METRIC = "etcd_request_duration_seconds"
+TARGET_COMMIT_OPERATIONS = frozenset(("create", "update", "delete", "txn"))
+#: Mirror counters that only move when the TARGET acknowledged a write.
+MIRROR_WRITE_COUNTERS = (
+    "rk_shadow_mirror_creates_total",
+    "rk_shadow_mirror_updates_total",
+    "rk_shadow_mirror_deletes_total",
+    "rk_shadow_mirror_status_updates_total",
+)
+#: Where a sample's WAL size may come from (anything else is unmeasured).
+WAL_SOURCES = ("target_wal_dir", "apiserver_storage_db_total_size_in_bytes")
+
+#: `rollback` only ever stops/disables a unit whose NAME matches this AND
+#: whose local unit file carries the render-unit provenance below.
+SHADOW_UNIT_NAME = re.compile(r"^rk-shadow-mirror(?:-[A-Za-z0-9_]+)*\.service$")
+UNIT_HEADER = "# Generated by tools/shadow-soak/shadow_soak.py render-unit - do not hand-edit."
+#: `X-` settings are ignored by systemd; this one marks a managed shadow unit.
+SHADOW_UNIT_MARKER_KEY = "X-RkShadowSoakManaged"
+SHADOW_UNIT_MARKER_VALUE = "rk-shadow-soak.unit/v1"
+SYSTEM_UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system",
+                    "/usr/lib/systemd/system", "/lib/systemd/system")
 
 # ---------------------------------------------------------------------------
 # Errors and environment seam (everything external is injectable for tests).
@@ -398,6 +458,9 @@ class Env:
     disk_usage: Callable[[str], Any] = shutil.disk_usage
     execv: Callable[[str, list[str]], Any] = os.execv
     kill: Optional[Callable[[int, int], Any]] = None
+    #: systemd unit search path per scope ("system"/"user"); None = the
+    #: standard systemd directories (see :func:`default_unit_dirs`).
+    unit_dirs: Optional[Callable[[str], list[str]]] = None
     stdout: Any = None
     stderr: Any = None
 
@@ -937,7 +1000,21 @@ def merge_slo(base: dict[str, Any], overrides: Optional[dict[str, Any]], kv: Ite
         if not ok:
             raise SoakError(f"SLO {key!r} must be a non-negative finite {expected.__name__}, got "
                             f"{type(value).__name__} {value!r}")
+        if expected is float:
+            # `1800` and `1800.0` are the same SLO (and the same digest).
+            slo[key] = float(value)
+        ceiling = SLO_CEILINGS.get(key)
+        if ceiling is not None and slo[key] > ceiling:
+            raise SoakError(f"SLO {key!r}={slo[key]!r} exceeds the control-plane gate ceiling {ceiling!r}")
     return slo
+
+
+def slo_digest(slo: dict[str, Any]) -> str:
+    """sha256 of every sample-judging SLO (all but :data:`REPORT_ONLY_SLO_KEYS`).
+    `check-health` stamps it on each sample; `soak-report` only counts samples
+    stamped with the digest of ITS active SLOs."""
+    bound = {k: slo[k] for k in sorted(slo) if k not in REPORT_ONLY_SLO_KEYS}
+    return hashlib.sha256(json.dumps(bound, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -1010,6 +1087,18 @@ def read_ledger(path: str) -> Ledger:
     return Ledger(records, malformed, bool(tail.strip()))
 
 
+def write_all(fd: int, data: bytes) -> None:
+    """`os.write` until EVERY byte is written (a short write is legal on
+    regular files, e.g. near ENOSPC or after a signal); a write that makes
+    no progress raises instead of silently truncating."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if not isinstance(n, int) or n <= 0:
+            raise OSError(errno.EIO, f"os.write made no progress ({n!r}) with {len(view)} bytes left")
+        view = view[n:]
+
+
 def append_ledger(path: str, record: dict[str, Any]) -> None:
     line = (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
@@ -1022,7 +1111,7 @@ def append_ledger(path: str, record: dict[str, Any]) -> None:
                 rf.seek(size - 1)
                 if rf.read(1) != b"\n":
                     line = b"\n" + line
-        os.write(fd, line)
+        write_all(fd, line)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -1087,12 +1176,6 @@ def _add_mirror_shape(p: argparse.ArgumentParser) -> None:
                    help="operator attestation forwarded as --exclusive-passive-target")
 
 
-def _add_allow_writable(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--allow-writable-source-credentials", action="store_true", default=False,
-                   help="downgrade writable/unverifiable source credentials from refusal to warning "
-                        "(config: JSON boolean true only)")
-
-
 def _add_state(p: argparse.ArgumentParser) -> None:
     p.add_argument("--state-dir", default=None, help="harness state dir (ledger, forensics)")
     p.add_argument("--target-wal-dir", default=None, help="local path of the target WAL (<data-dir>/store/wal)")
@@ -1107,7 +1190,6 @@ def build_parser() -> argparse.ArgumentParser:
     _add_target(pf)
     _add_mirror_shape(pf)
     _add_state(pf)
-    _add_allow_writable(pf)
     pf.add_argument("--run-as-user", default="rk-shadow")
     pf.add_argument("--target-metrics-path", default="/metrics")
 
@@ -1117,14 +1199,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_target(sv)
     _add_mirror_shape(sv)
     _add_state(sv)
-    _add_allow_writable(sv)
 
     ru = sub.add_parser("render-unit", help="render the hardened systemd unit(s)")
     _add_common(ru)
     _add_target(ru)
     _add_mirror_shape(ru)
     _add_state(ru)
-    _add_allow_writable(ru)
     ru.add_argument("--run-as-user", default="rk-shadow")
     ru.add_argument("--run-as-group", default=None)
     ru.add_argument("--mirror-unit", default="rk-shadow-mirror.service")
@@ -1159,6 +1239,9 @@ def build_parser() -> argparse.ArgumentParser:
     ch.add_argument("--verify-every-secs", type=non_negative_finite_float, default=3600.0,
                     help="skip drift verify when the ledger holds one newer than this")
     ch.add_argument("--http-timeout", type=non_negative_finite_float, default=10.0)
+    ch.add_argument("--control-plane-pss", action="append", default=[], metavar="NODE=URL",
+                    help=f"one per control-plane node (exactly {CONTROL_PLANE_NODES}): http(s) URL serving that "
+                         "node's RustKube server /proc/<pid>/smaps_rollup")
 
     sr = sub.add_parser("soak-report", help="fold the ledger into a sign-off report")
     _add_common(sr)
@@ -1208,7 +1291,7 @@ def _subparsers(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentP
 def validate_config_types(parser: argparse.ArgumentParser, cfg: dict[str, Any]) -> None:
     """Strict JSON typing of `--config` values (argparse never type-checks
     `set_defaults`). Above all, every switch (`exclusive_passive_target`,
-    `allow_writable_source_credentials`, `verify_drift`, ...) must be a real
+    `verify_drift`, ...) must be a real
     JSON boolean: the string ``"false"`` or the integer ``1`` is truthy in
     Python and would silently flip a safety switch."""
     actions: dict[str, argparse.Action] = {}
@@ -1542,9 +1625,12 @@ def dangerous_subresource_grants(src: ReadOnlyKubectl) -> tuple[list[str], list[
     return granted, unknown
 
 
-def check_source_readonly(src: ReadOnlyKubectl, allow_writable: bool) -> list[Check]:
-    if not isinstance(allow_writable, bool):
-        raise SoakError(f"allow_writable_source_credentials must be a boolean, got {allow_writable!r}")
+def check_source_readonly(src: ReadOnlyKubectl) -> list[Check]:
+    """Read-only source RBAC gate. There is deliberately NO override: a
+    confirmed non-read/dangerous grant fails (``fatal``: exit 2 at
+    `start-verified`) and an incomplete, failed or unparseable authorization
+    review fails too (exit 1: retried, never started) - neither can ever be
+    converted into a passing check, here or in the rendered unit."""
     checks = []
     writable: list[str] = []
     unknown: list[str] = []
@@ -1568,9 +1654,7 @@ def check_source_readonly(src: ReadOnlyKubectl, allow_writable: bool) -> list[Ch
         if unknown:
             parts.append(f"cannot verify source RBAC {unknown[:10]}")
         msg = "; ".join(parts) + " (use a get/list/watch-only ServiceAccount)"
-        checks.append(Check("source_credentials_readonly", allow_writable,
-                            msg + ("; allowed by --allow-writable-source-credentials" if allow_writable else "; refusing"),
-                            warning=allow_writable, fatal=bool(writable)))
+        checks.append(Check("source_credentials_readonly", False, msg + "; refusing", fatal=bool(writable)))
     else:
         checks.append(Check("source_credentials_readonly", True,
                             f"only get/list/watch granted, no dangerous subresource "
@@ -1741,7 +1825,7 @@ def cluster_gate(ns: argparse.Namespace, env: Env) -> tuple[list[Check], Optiona
             checks += check_identities(src, tgt)
         return checks, None
     checks += check_identities(src, tgt)
-    checks += check_source_readonly(src, _strict_bool(ns, "allow_writable_source_credentials"))
+    checks += check_source_readonly(src)
     s_id, s_err = cluster_identity(src)
     t_id, t_err = cluster_identity(tgt)
     ident = {"source": s_id, "target": t_id} if s_id is not None and t_id is not None else None
@@ -1775,8 +1859,18 @@ def cmd_preflight(ns: argparse.Namespace, env: Env) -> int:
         checks.append(c)
         if c.ok:
             size, serr = dir_size(ns.target_wal_dir)
-            checks.append(Check("target_wal_size", size is not None and size <= slo["max_wal_bytes"],
-                                f"{size} bytes" if size is not None else serr))
+            if size is None:
+                checks.append(Check("target_wal_size", False, serr))
+            elif size <= 0:
+                # A running RustKube target always has WAL records (bootstrap
+                # namespaces): 0 bytes is a wrong/unpopulated dir, never "small".
+                checks.append(Check("target_wal_size", False,
+                                    f"{ns.target_wal_dir} holds 0 bytes: not a populated RustKube WAL "
+                                    "(unmeasured zero refused)"))
+            else:
+                checks.append(Check("target_wal_size", size <= slo["max_wal_bytes"],
+                                    f"{size} bytes" + (f" (> max_wal_bytes {slo['max_wal_bytes']})"
+                                                       if size > slo["max_wal_bytes"] else "")))
     elif slo["require_wal_probe"] and ident is not None:
         tgt = ReadOnlyKubectl(env, ns.kubectl, ns.target_kubeconfig, ns.target_context)
         metrics_path = getattr(ns, "target_metrics_path", "/metrics")
@@ -1786,7 +1880,8 @@ def cmd_preflight(ns: argparse.Namespace, env: Env) -> int:
                                 f"no --target-wal-dir and target {metrics_path} unreadable: {mbody.strip()[:200]}"))
         else:
             metric = parse_prometheus(mbody).value("apiserver_storage_db_total_size_in_bytes")
-            if is_finite_number(metric) and metric >= 0:
+            # 0 = the gauge was never populated: an unmeasured zero, refused.
+            if is_finite_number(metric) and metric > 0:
                 wal_bytes = int(metric)
                 checks.append(Check("target_wal_size", wal_bytes <= slo["max_wal_bytes"],
                                     f"{wal_bytes} bytes via apiserver_storage_db_total_size_in_bytes"
@@ -1794,8 +1889,8 @@ def cmd_preflight(ns: argparse.Namespace, env: Env) -> int:
                                        if wal_bytes > slo["max_wal_bytes"] else "")))
             else:
                 checks.append(Check("target_wal_size", False,
-                                    f"no --target-wal-dir and target {metrics_path} lacks a valid non-negative "
-                                    f"apiserver_storage_db_total_size_in_bytes (got {metric!r})"))
+                                    f"no --target-wal-dir and target {metrics_path} lacks a populated (> 0, finite) "
+                                    f"apiserver_storage_db_total_size_in_bytes (got {metric!r}); set --target-wal-dir"))
     ok = all(c.ok for c in checks)
     pin_path = None
     if ok and ident is not None:
@@ -1901,8 +1996,6 @@ def start_verified_argv(ns: argparse.Namespace) -> list[str]:
              "--reconcile-interval-secs", str(ns.reconcile_interval_secs), "--status-addr", ns.status_addr]
     if _strict_bool(ns, "exclusive_passive_target"):
         argv.append("--exclusive-passive-target")
-    if _strict_bool(ns, "allow_writable_source_credentials"):
-        argv.append("--allow-writable-source-credentials")
     return argv
 
 
@@ -1929,6 +2022,9 @@ def render_mirror_unit(ns: argparse.Namespace) -> str:
                                         or not re.match(r"^[a-z_][a-z0-9_-]*$", ns.run_as_group)):
         raise SoakError(f"invalid --run-as-group {ns.run_as_group!r}")
     _validate_unit_name(ns.mirror_unit, ".service")
+    if not SHADOW_UNIT_NAME.match(ns.mirror_unit):
+        raise SoakError(f"--mirror-unit {ns.mirror_unit!r} must match {SHADOW_UNIT_NAME.pattern} "
+                        "(rollback only ever stops rk-shadow-mirror units)")
     for key in ("memory_max", "memory_high"):
         if not re.match(r"^[0-9]+[KMGT]?$", getattr(ns, key)):
             raise SoakError(f"invalid --{key.replace('_', '-')}")
@@ -1945,7 +2041,7 @@ def render_mirror_unit(ns: argparse.Namespace) -> str:
     doc_line = f"Documentation=file://{here}\n" if _SYSTEMD_SAFE.match(here) else ""
     isolation = ("exclusive-passive (operator attested)" if _strict_bool(ns, "exclusive_passive_target")
                  else "unverified (cross-object CRD child writes and excluded cascades held fail-closed)")
-    return f"""# Generated by tools/shadow-soak/shadow_soak.py render-unit - do not hand-edit.
+    return f"""{UNIT_HEADER}
 # rk-shadow-mirror contract: {MIRROR_CONTRACT_COMMIT}; target isolation: {isolation}.
 # Mutating continuous mode: the target is overwritten/pruned to equal the source;
 # the source is only ever read (GET list/watch).
@@ -1953,8 +2049,12 @@ def render_mirror_unit(ns: argparse.Namespace) -> str:
 # cluster identity (against the preflight pin {IDENTITY_PIN_FILE}), the RustKube
 # target /version and read-only source RBAC on EVERY start and restart, then
 # execs: {' '.join(mirror_argv)}
+# Source RBAC is never overridable: no bypass flag exists or is forwarded.
+# {SHADOW_UNIT_MARKER_KEY} is the provenance `shadow_soak.py rollback` authenticates
+# (from this local file) before it will ever stop or disable this unit.
 [Unit]
 Description=rk-shadow-mirror K3s to RustKube shadow soak (read-only source)
+{SHADOW_UNIT_MARKER_KEY}={SHADOW_UNIT_MARKER_VALUE}
 {doc_line}After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=3600
@@ -2054,29 +2154,57 @@ WantedBy=timers.target
     return service, timer
 
 
-def _write_new_or_replace(path: str, content: str) -> None:
-    tmp = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+def _fsync_dir(path: str) -> None:
+    dfd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
     try:
-        os.write(fd, content.encode())
-        os.fsync(fd)
+        os.fsync(dfd)
     finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        os.close(dfd)
+
+
+def _write_new_or_replace(path: str, content: str) -> None:
+    """Atomic publish: every byte to a fresh temp file in the SAME directory
+    (:func:`write_all`), `fsync`, `os.replace`, `fsync` the directory. Any
+    failure (short write, ENOSPC, a signal) unlinks the temp file, leaves
+    `path` untouched and propagates - callers must turn it into a non-zero
+    exit, never report success."""
+    data = content.encode()
+    parent = os.path.dirname(os.path.abspath(path))
+    tmp = os.path.join(parent, f".{os.path.basename(path)}.tmp.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o644)
+    published = False
+    try:
+        try:
+            write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        published = True
+        _fsync_dir(parent)
+    finally:
+        if not published:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
 
 
 def cmd_render_unit(ns: argparse.Namespace, env: Env) -> int:
     unit = render_mirror_unit(ns)
-    if ns.out:
-        _write_new_or_replace(ns.out, unit)
-        env.log(f"wrote {ns.out}")
-    else:
-        env.out(unit)
-    if ns.health_timer_dir:
-        service, timer = render_health_units(ns)
-        _write_new_or_replace(os.path.join(ns.health_timer_dir, "rk-shadow-soak-health.service"), service)
-        _write_new_or_replace(os.path.join(ns.health_timer_dir, "rk-shadow-soak-health.timer"), timer)
-        env.log(f"wrote health service + timer into {ns.health_timer_dir}")
+    try:
+        if ns.out:
+            _write_new_or_replace(ns.out, unit)
+            env.log(f"wrote {ns.out}")
+        else:
+            env.out(unit)
+        if ns.health_timer_dir:
+            service, timer = render_health_units(ns)
+            _write_new_or_replace(os.path.join(ns.health_timer_dir, "rk-shadow-soak-health.service"), service)
+            _write_new_or_replace(os.path.join(ns.health_timer_dir, "rk-shadow-soak-health.timer"), timer)
+            env.log(f"wrote health service + timer into {ns.health_timer_dir}")
+    except OSError as exc:
+        raise SoakError(f"cannot write unit file: {exc}", EXIT_FAIL) from None
     if not _strict_bool(ns, "exclusive_passive_target"):
         env.log("note: rendered WITHOUT --exclusive-passive-target (TargetIsolation::Unverified)")
     return EXIT_OK
@@ -2219,7 +2347,30 @@ def run_verify(env: Env, ns: argparse.Namespace, timeout: float) -> tuple[Option
         return None, "verify JSON lacks a diffs list"
     if (rc == 0) != (not doc["diffs"]):
         return None, f"verify exit {rc} disagrees with {len(doc['diffs'])} diffs"
+    cerr = verify_coverage_problem(doc)
+    if cerr:
+        return None, cerr
     return doc, ""
+
+
+#: `verify --json` coverage counters (verify.rs `VerifyReport`).
+VERIFY_COUNTERS = ("checked_gvrs", "checked_source_objects", "checked_target_objects")
+
+
+def verify_coverage_problem(doc: Any) -> str:
+    """"" when a verify pass proves it compared something: every coverage
+    counter a non-negative JSON integer (never bool/float/missing) and
+    ``checked_gvrs > 0``. A pass that compared zero GVRs (exit 0, no diffs)
+    is NOT zero drift."""
+    if not isinstance(doc, dict):
+        return "verify JSON is not an object"
+    for key in VERIFY_COUNTERS:
+        v = doc.get(key)
+        if not isinstance(v, int) or isinstance(v, bool) or not is_finite_number(v) or v < 0:
+            return f"verify JSON {key}={v!r:.40} is not a non-negative integer: coverage unproven"
+    if doc["checked_gvrs"] <= 0:
+        return "verify compared 0 GVRs (checked_gvrs=0): no drift coverage"
+    return ""
 
 
 def _last_with_metrics(records: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -2233,9 +2384,7 @@ def _prior_progress_ts(prev: dict[str, Any]) -> float:
     """`derived.progress_ts` of a prior sample when it is a finite number no
     later than that sample, else that sample's own `ts` (a bool/NaN/future
     value from a damaged ledger must never hide a watch stall)."""
-    ts = float(prev["ts"])
-    cand = (prev.get("derived") or {}).get("progress_ts")
-    return float(cand) if is_finite_number(cand) and cand <= ts else ts
+    return _prior_ts_field(prev, "progress_ts")
 
 
 def _ledger_path(ns: argparse.Namespace) -> str:
@@ -2251,6 +2400,121 @@ def _status_urls(ns: argparse.Namespace) -> tuple[str, str]:
     return ns.metrics_url or f"{base}/metrics", ns.readyz_url or f"{base}/readyz"
 
 
+def commit_histogram(prom: PromText) -> tuple[Optional[dict[str, Any]], str]:
+    """Cumulative `etcd_request_duration_seconds_bucket` of the target's write
+    operations (:data:`TARGET_COMMIT_OPERATIONS`), summed over every
+    group/resource: ``({"buckets": [[le, count], ...]}, "")`` sorted by bound
+    (``le`` kept as the exposition string so ``+Inf`` stays JSON), or
+    ``(None, reason)`` when absent or malformed (never "zero latency")."""
+    name = f"{TARGET_COMMIT_LATENCY_METRIC}_bucket"
+    acc: dict[str, float] = {}
+    for labels, value in prom.samples.get(name, []):
+        if labels.get("operation") not in TARGET_COMMIT_OPERATIONS:
+            continue
+        le = labels.get("le")
+        if le is None or not math.isfinite(value) or value < 0:
+            return None, f"{name} has a malformed bucket {labels!r:.120} = {value!r}"
+        acc[le] = acc.get(le, 0.0) + value
+    if not acc:
+        return None, f"target /metrics has no {name} for operations {sorted(TARGET_COMMIT_OPERATIONS)}"
+    try:
+        bounds = sorted(acc, key=float)
+    except ValueError:
+        return None, f"{name} has a non-numeric le bound"
+    if bounds[-1] != "+Inf" or any(not math.isfinite(float(b)) for b in bounds[:-1]):
+        return None, f"{name} lacks a +Inf bucket"
+    counts = [acc[b] for b in bounds]
+    if any(b < a for a, b in zip(counts, counts[1:])):
+        return None, f"{name} buckets are not cumulative"
+    return {"buckets": [[b, int(c) if float(c).is_integer() else c] for b, c in zip(bounds, counts)]}, ""
+
+
+def _valid_hist(h: Any) -> bool:
+    if not isinstance(h, dict) or not isinstance(h.get("buckets"), list) or not h["buckets"]:
+        return False
+    for row in h["buckets"]:
+        if not (isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)
+                and is_finite_number(row[1]) and row[1] >= 0):
+            return False
+    return h["buckets"][-1][0] == "+Inf"
+
+
+def commit_window(cur: dict[str, Any], prev: Any) -> tuple[int, Optional[float], str]:
+    """``(commits, p95_secs, note)`` for the window since `prev` (cumulative
+    when `prev` is unusable or the target restarted). p95 is
+    `histogram_quantile`-style linear interpolation; ``None`` when there were
+    no commits or the p95 lies in the ``+Inf`` bucket (unbounded)."""
+    rows = [(b, float(c)) for b, c in cur["buckets"]]
+    note = "cumulative"
+    if _valid_hist(prev):
+        prev_rows = dict((b, float(c)) for b, c in prev["buckets"])
+        if [b for b, _ in rows] == [b for b, _ in prev["buckets"]] and \
+                all(c >= prev_rows[b] for b, c in rows):
+            rows = [(b, c - prev_rows[b]) for b, c in rows]
+            note = "window"
+        else:
+            note = "cumulative (target histogram reset)"
+    total = rows[-1][1]
+    if total <= 0:
+        return 0, None, note
+    rank = 0.95 * total
+    lo_bound, lo_count = 0.0, 0.0
+    for b, c in rows:
+        if c >= rank:
+            if b == "+Inf":
+                return int(total), None, note + f"; p95 above the largest finite bucket {lo_bound:g}s"
+            hi = float(b)
+            width = c - lo_count
+            frac = (rank - lo_count) / width if width > 0 else 1.0
+            return int(total), lo_bound + (hi - lo_bound) * frac, note
+        lo_bound, lo_count = float(b), c
+    return int(total), None, note  # unreachable: the +Inf bucket holds `total`
+
+
+_CP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+
+
+def control_plane_sources(specs: Iterable[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Parses ``NODE=URL`` PSS sources; returns ``(sources, problems)``.
+    Exactly :data:`CONTROL_PLANE_NODES` distinct nodes and URLs, http(s) only."""
+    specs = list(specs)
+    out: list[tuple[str, str]] = []
+    problems: list[str] = []
+    for spec in specs:
+        name, sep, url = str(spec).partition("=")
+        parsed = urllib.parse.urlsplit(url) if sep else None
+        if not sep or not _CP_NAME.match(name) or parsed is None or parsed.scheme not in ("http", "https") \
+                or not parsed.hostname or PLACEHOLDER_MARK in url:
+            problems.append(f"invalid --control-plane-pss {str(spec)[:120]!r} (want NODE=http(s)://host:port/path)")
+            continue
+        out.append((name, url))
+    names = [n for n, _ in out]
+    urls = [u for _, u in out]
+    if len(set(names)) != len(names) or len(set(urls)) != len(urls):
+        problems.append("--control-plane-pss nodes and URLs must be distinct")
+    if len(specs) != CONTROL_PLANE_NODES:
+        problems.append(f"need exactly {CONTROL_PLANE_NODES} --control-plane-pss sources (3-voter control plane), "
+                        f"got {len(out)} valid")
+    return out, problems
+
+
+def parse_smaps_pss(text: str) -> Optional[int]:
+    """``Pss:`` of a ``/proc/<pid>/smaps_rollup`` document, in bytes."""
+    for line in text.splitlines():
+        m = re.match(r"^Pss:\s+([0-9]{1,15})\s+kB\s*$", line)
+        if m:
+            return int(m.group(1)) * 1024
+    return None
+
+
+def _prior_ts_field(prev: dict[str, Any], key: str) -> float:
+    """`derived[key]` of a prior sample when it is a finite number no later
+    than that sample, else that sample's own `ts`."""
+    ts = float(prev["ts"])
+    cand = (prev.get("derived") or {}).get(key)
+    return float(cand) if is_finite_number(cand) and cand <= ts else ts
+
+
 def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]]) -> dict[str, Any]:
     """Takes one sample and returns the ledger record (with `violations`)."""
     slo = merge_slo(DEFAULT_SLO, ns.slo_config, ns.slo)
@@ -2262,7 +2526,8 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
         violations.append({"slo": name, "detail": detail})
 
     rec: dict[str, Any] = {"schema": LEDGER_SCHEMA, "ts": now, "time": iso(now), "mirror": {}, "target": {},
-                           "process": {}, "storage": {}, "drift": None, "derived": {}}
+                           "process": {}, "storage": {}, "control_plane": {}, "drift": None, "derived": {},
+                           "slo_digest": slo_digest(slo)}
     # -- mirror /readyz
     st, body = env.http_get(readyz_url, ns.http_timeout)
     rec["mirror"]["readyz_status"] = st
@@ -2320,8 +2585,13 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
             prom = parse_prometheus(mbody)
             rec["target"]["storage"] = {m: prom.value(m) for m in TARGET_STORAGE_METRICS
                                         if is_finite_number(prom.value(m))}
+            hist, herr = commit_histogram(prom)
+            rec["target"]["commit_hist"] = hist
+            if hist is None:
+                violate("commit_latency_unmonitored", herr)
         else:
             violate("target_metrics", mbody.strip()[:200])
+            violate("commit_latency_unmonitored", "target /metrics unreadable")
     else:
         violate("target_unmonitored", "--target-kubeconfig not set")
 
@@ -2396,6 +2666,23 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
     if fds is not None and fds > slo["max_open_fds"]:
         violate("open_fds", f"{fds} open fds > {slo['max_open_fds']}")
 
+    # -- control-plane memory: PSS of every voter's RustKube server (ADR-024
+    # gate), never just this host's mirror RSS.
+    sources, cp_problems = control_plane_sources(ns.control_plane_pss or [])
+    cp_pss: dict[str, Optional[int]] = {}
+    rec["control_plane"]["pss_bytes"] = cp_pss
+    for problem in cp_problems:
+        violate("control_plane_pss_unmonitored", problem)
+    for name, url in sources:
+        st, body = env.http_get(url, ns.http_timeout)
+        pss = parse_smaps_pss(body) if st == 200 else None
+        cp_pss[name] = pss
+        if pss is None or pss <= 0:
+            violate("control_plane_pss_unmonitored",
+                    f"{name}: {url} -> {st if st is not None else 'unreachable'}: no positive smaps_rollup Pss")
+        elif pss > slo["max_node_pss_bytes"]:
+            violate("control_plane_pss", f"{name}: PSS {pss} > {slo['max_node_pss_bytes']}")
+
     # -- storage: the WAL size must be MEASURED (never "unknown = fine") and
     # free space is statvfs-checked in bytes and percent.
     wal_bytes: Optional[int] = None
@@ -2407,6 +2694,11 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
                 # Invalid measurement: fall back to the target metric below,
                 # else `wal_unmonitored` - never a silent partial sum.
                 rec["storage"]["wal_dir_error"] = werr[:500]
+            elif wal_bytes <= 0:
+                # A live RustKube WAL is never empty: 0 is a wrong/unpopulated
+                # dir (unmeasured), not a small WAL.
+                rec["storage"]["wal_dir_error"] = f"{ns.target_wal_dir} holds 0 bytes (unpopulated)"
+                wal_bytes = None
             else:
                 wal_source = "target_wal_dir"
             free, problem = free_space_problem(env, ns.target_wal_dir, slo["min_wal_free_bytes"],
@@ -2418,14 +2710,15 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
             violate("wal_dir_missing", f"{ns.target_wal_dir} missing")
     if wal_bytes is None:
         metric = (rec["target"].get("storage") or {}).get("apiserver_storage_db_total_size_in_bytes")
+        # 0 = a never-populated gauge: an unmeasured zero is not a WAL size.
         if is_finite_number(metric) \
-                and metric >= 0:
+                and metric > 0:
             wal_bytes, wal_source = int(metric), "apiserver_storage_db_total_size_in_bytes"
     rec["storage"].update({"wal_bytes": wal_bytes, "wal_source": wal_source})
     if wal_bytes is None:
         if slo["require_wal_probe"]:
-            violate("wal_unmonitored", "no measurable WAL size: set --target-wal-dir or expose a valid "
-                                       "apiserver_storage_db_total_size_in_bytes on the target /metrics")
+            violate("wal_unmonitored", "no measured (> 0) WAL size: set --target-wal-dir to the populated target WAL "
+                                       "or expose a populated apiserver_storage_db_total_size_in_bytes")
     elif wal_bytes > slo["max_wal_bytes"]:
         violate("wal_size", f"{wal_bytes} > {slo['max_wal_bytes']}")
     state_path = ns.state_dir or (os.path.dirname(os.path.abspath(ns.ledger_out)) if ns.ledger_out else None)
@@ -2483,8 +2776,9 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
                             rec["drift"] = {
                                 "checked": True,
                                 "passes": 2 if second is not None else 1,
-                                "checked_gvrs": first.get("checked_gvrs"),
-                                "checked_source_objects": first.get("checked_source_objects"),
+                                "checked_gvrs": min(p["checked_gvrs"] for p in (first, second) if p is not None),
+                                "checked_source_objects": first["checked_source_objects"],
+                                "checked_target_objects": first["checked_target_objects"],
                                 "transient_objects": len(set(k1) - persistent),
                                 "persistent_objects": len(persistent),
                                 "persistent_sample": [
@@ -2531,6 +2825,46 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
     derived["watch_stall_secs"] = now - progress_ts
     if derived["watch_stall_secs"] > slo["max_watch_stall_secs"]:
         violate("watch_stall", f"no source GET/bookmark progress for {derived['watch_stall_secs']:.0f}s")
+    # control-plane write load: source GETs/bookmarks only prove the WATCH is
+    # alive. Sign-off needs TARGET writes: mirror write counters AND target
+    # commits both moving, with a measured p95 commit latency per window.
+    hist = rec["target"].get("commit_hist")
+    prev_rec = prior[-1] if prior else None
+    commits = 0
+    if hist is not None:
+        prev_hist = ((prev_rec.get("target") or {}).get("commit_hist")) if prev_rec is not None else None
+        commits, p95, note = commit_window(hist, prev_hist)
+        derived["commit_window_writes"] = commits
+        derived["commit_p95_secs"] = p95
+        derived["commit_window"] = note
+        if commits <= 0:
+            violate("commit_p95_unmeasured", f"no target commits in this window ({note}): idle target")
+        elif p95 is None:
+            violate("commit_p95", f"p95 commit latency unbounded ({note})")
+        elif p95 > slo["max_commit_p95_secs"]:
+            violate("commit_p95", f"p95 commit latency {p95:.4f}s > {slo['max_commit_p95_secs']:g}s ({note})")
+    writes = None
+    if values and all(n in values for n in MIRROR_WRITE_COUNTERS):
+        writes = sum(values[n] for n in MIRROR_WRITE_COUNTERS)
+    derived["mirror_writes_total"] = writes
+    write_ts = now
+    if prev is not None and not restarted:
+        pm_w = [prev["mirror"]["metrics"].get(n) for n in MIRROR_WRITE_COUNTERS]
+        prev_writes = sum(pm_w) if all(is_finite_number(v) for v in pm_w) else None
+        moved = writes is not None and prev_writes is not None and writes > prev_writes and commits > 0
+        derived["mirror_writes_delta"] = (writes - prev_writes) if writes is not None and prev_writes is not None \
+            else None
+        if not moved:
+            write_ts = _prior_ts_field(prev, "target_write_progress_ts")
+    elif writes is None or hist is None:
+        write_ts = _prior_ts_field(prev, "target_write_progress_ts") if prev is not None else now
+    derived["target_write_progress_ts"] = write_ts
+    derived["target_write_stall_secs"] = now - write_ts
+    if writes is None:
+        violate("target_writes_unmonitored", "mirror write counters unavailable: target write load unmeasured")
+    if derived["target_write_stall_secs"] > slo["max_target_write_stall_secs"]:
+        violate("target_write_stall", f"no acknowledged target writes (mirror write counters + target commits) for "
+                                      f"{derived['target_write_stall_secs']:.0f}s: idle control plane")
     # memory leak versus this incarnation's baseline
     if rss is not None and not restarted:
         incarnation: list[int] = []
@@ -2579,6 +2913,91 @@ def cmd_check_health(ns: argparse.Namespace, env: Env) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _pos_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and is_finite_number(v) and v > 0
+
+
+def _num_le(v: Any, limit: float) -> bool:
+    return is_finite_number(v) and 0 <= v <= limit
+
+
+def valid_drift_check(drift: Any, slo: dict[str, Any]) -> bool:
+    """A drift record that proves coverage: ``checked`` with a positive
+    integer ``checked_gvrs`` and an integer persistent count within SLO."""
+    return isinstance(drift, dict) and drift.get("checked") is True and _pos_int(drift.get("checked_gvrs")) \
+        and isinstance(drift.get("persistent_objects"), int) and not isinstance(drift["persistent_objects"], bool) \
+        and 0 <= drift["persistent_objects"] <= slo["max_persistent_drift_objects"]
+
+
+def sample_evidence_problems(rec: dict[str, Any], slo: dict[str, Any]) -> list[str]:
+    """Why a `healthy` ledger sample still cannot count toward sign-off.
+
+    A sample counts only when it carries COMPLETE, non-null evidence and that
+    evidence is re-evaluated here against the report's ACTIVE SLOs (the
+    ledger's own `healthy` flag may have been computed under looser SLOs or
+    by an older harness): mirror readiness/lag gauges, target identity and
+    readiness, mirror RSS, a measured (> 0) WAL size, state free space,
+    source-watch progress, target write progress, a measured p95 commit
+    latency, PSS of all :data:`CONTROL_PLANE_NODES` voters, and the
+    sample's :func:`slo_digest` equal to the active one."""
+    p: list[str] = []
+    if rec.get("slo_digest") != slo_digest(slo):
+        p.append("slo_digest")
+    mirror = rec.get("mirror") if isinstance(rec.get("mirror"), dict) else {}
+    m = mirror.get("metrics") if isinstance(mirror.get("metrics"), dict) else {}
+    if mirror.get("readyz_status") != 200:
+        p.append("mirror_readyz")
+    if not all(is_finite_number(m.get(n)) for n in MIRROR_COUNTERS + MIRROR_GAUGES):
+        p.append("mirror_metrics")
+    else:
+        if m["rk_shadow_mirror_bootstrap_complete"] != 1:
+            p.append("mirror_bootstrap")
+        for name, key in (("rk_shadow_mirror_unhealthy_watchers", "max_unhealthy_watchers"),
+                          ("rk_shadow_mirror_pending_gvrs", "max_pending_gvrs"),
+                          ("rk_shadow_mirror_held_objects", "max_held_objects")):
+            if m[name] > slo[key]:
+                p.append(name.replace("rk_shadow_mirror_", ""))
+        if m["rk_shadow_mirror_active_watchers"] < slo["min_active_watchers"]:
+            p.append("active_watchers")
+    target = rec.get("target") if isinstance(rec.get("target"), dict) else {}
+    tv = target.get("version")
+    if not (isinstance(tv, dict) and all(tv.get(k) == v for k, v in RUSTKUBE_IDENTITY.items())):
+        p.append("target_identity")
+    if target.get("readyz_ok") is not True:
+        p.append("target_readyz")
+    proc = rec.get("process") if isinstance(rec.get("process"), dict) else {}
+    if not (_pos_int(proc.get("rss_bytes")) and proc["rss_bytes"] <= slo["max_rss_bytes"]):
+        p.append("rss")
+    if proc.get("open_fds") is not None and not _num_le(proc.get("open_fds"), slo["max_open_fds"]):
+        p.append("open_fds")
+    storage = rec.get("storage") if isinstance(rec.get("storage"), dict) else {}
+    if not (_pos_int(storage.get("wal_bytes")) and storage["wal_bytes"] <= slo["max_wal_bytes"]
+            and storage.get("wal_source") in WAL_SOURCES):
+        p.append("wal")
+    if not (is_finite_number(storage.get("state_free_bytes"))
+            and storage["state_free_bytes"] >= slo["min_state_free_bytes"]):
+        p.append("state_free")
+    derived = rec.get("derived") if isinstance(rec.get("derived"), dict) else {}
+    if derived.get("restart_detected") is not False:
+        p.append("restart_unknown")
+    if not _num_le(derived.get("watch_stall_secs"), slo["max_watch_stall_secs"]):
+        p.append("watch_stall")
+    if not _num_le(derived.get("target_write_stall_secs"), slo["max_target_write_stall_secs"]):
+        p.append("target_write_stall")
+    if not _pos_int(derived.get("commit_window_writes")):
+        p.append("target_writes")
+    if not _num_le(derived.get("commit_p95_secs"), min(slo["max_commit_p95_secs"], SLO_CEILINGS["max_commit_p95_secs"])):
+        p.append("commit_p95")
+    cp = rec.get("control_plane") if isinstance(rec.get("control_plane"), dict) else {}
+    pss = cp.get("pss_bytes")
+    if not (isinstance(pss, dict) and len(pss) == CONTROL_PLANE_NODES
+            and all(_pos_int(v) and v <= slo["max_node_pss_bytes"] for v in pss.values())):
+        p.append("control_plane_pss")
+    if rec.get("drift") is not None and not valid_drift_check(rec["drift"], slo):
+        p.append("drift")
+    return p
+
+
 def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: bool = False) -> dict[str, Any]:
     recs = ledger.records
     target_secs = float(slo["soak_target_days"]) * 86400.0
@@ -2602,13 +3021,24 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
     streak_start: Optional[float] = None
     longest = 0.0
     violation_counts: dict[str, int] = {}
+    evidence_counts: dict[str, int] = {}
     healthy_count = 0
+    qualified: list[bool] = []
+    for rec in recs:
+        # A sample counts only when it is bound to a known (source, target)
+        # identity pair (see `cluster_identity`) AND carries complete evidence
+        # that passes the ACTIVE SLOs (see `sample_evidence_problems`).
+        ok = rec.get("healthy") is True and not rec.get("violations") and \
+            identity_key(rec.get("identity")) is not None
+        if ok:
+            problems = sample_evidence_problems(rec, slo)
+            for prob in problems:
+                evidence_counts[prob] = evidence_counts.get(prob, 0) + 1
+            ok = not problems
+        qualified.append(ok)
     for i, rec in enumerate(recs):
         ts = float(rec["ts"])
-        # A sample counts only when it is bound to a known (source, target)
-        # identity pair (see `cluster_identity`).
-        healthy = rec.get("healthy") is True and not rec.get("violations") and \
-            identity_key(rec.get("identity")) is not None
+        healthy = qualified[i]
         if healthy:
             healthy_count += 1
         for v in rec.get("violations") or []:
@@ -2618,8 +3048,7 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
             prev_ts = float(recs[i - 1]["ts"])
             gap = ts - prev_ts
             prev_key = identity_key(recs[i - 1].get("identity"))
-            prev_healthy = recs[i - 1].get("healthy") is True and not recs[i - 1].get("violations") and \
-                prev_key is not None
+            prev_healthy = qualified[i - 1]
             if identity_key(rec.get("identity")) != prev_key:
                 # Different source or target cluster (or a reused state dir):
                 # soak time never carries across the change.
@@ -2669,21 +3098,27 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
             err_delta += (e - prev_err) if prev_err is not None and e >= prev_err else (0.0 if prev_err is None else e)
             prev_err = float(e)
     # drift verify cadence inside the current streak
-    drift_ok = True
-    drift_detail = "disabled"
     interval = float(slo["drift_verify_max_interval_secs"])
-    if interval > 0:
-        in_streak = [float(r["ts"]) for r in recs
-                     if streak_start is not None and float(r["ts"]) >= streak_start
-                     and (r.get("drift") or {}).get("checked") is True]
-        if streak_start is None or not in_streak:
-            drift_ok = False
-            drift_detail = "no drift verification inside the current healthy streak"
-        else:
-            points = [streak_start] + in_streak + [last]
-            worst = max(b - a for a, b in zip(points, points[1:]))
-            drift_ok = worst <= interval
-            drift_detail = f"{len(in_streak)} verify runs, max spacing {worst:.0f}s (limit {interval:.0f}s)"
+    in_streak = [float(r["ts"]) for r in recs
+                 if streak_start is not None and float(r["ts"]) >= streak_start
+                 and valid_drift_check(r.get("drift"), slo)]
+    if interval <= 0:
+        # Sign-off REQUIRES drift coverage: a disabled cadence can never pass.
+        drift_ok = False
+        drift_detail = "drift_verify_max_interval_secs=0 disables drift coverage: sign-off requires it"
+    elif streak_start is None or not in_streak:
+        drift_ok = False
+        drift_detail = "no complete drift verification (checked_gvrs > 0) inside the current healthy streak"
+    else:
+        points = [streak_start] + in_streak + [last]
+        worst = max(b - a for a, b in zip(points, points[1:]))
+        drift_ok = worst <= interval
+        drift_detail = f"{len(in_streak)} verify runs, max spacing {worst:.0f}s (limit {interval:.0f}s)"
+    node_pss: list[int] = []
+    for r in recs:
+        pss = (r.get("control_plane") or {}).get("pss_bytes") if isinstance(r.get("control_plane"), dict) else None
+        if isinstance(pss, dict):
+            node_pss += [v for v in pss.values() if _pos_int(v)]
     stale_secs = now - last
     stale = stale_secs > max_gap
     report.update({
@@ -2708,7 +3143,8 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
         "drift": {
             "max_persistent_objects": mx(("drift", "persistent_objects")),
             "max_transient_objects": mx(("drift", "transient_objects")),
-            "verify_runs": len(series(("drift", "persistent_objects"))),
+            "verify_runs": len([r for r in recs if valid_drift_check(r.get("drift"), slo)]),
+            "verify_runs_in_streak": len(in_streak),
             "cadence_ok": drift_ok,
             "cadence_detail": drift_detail,
         },
@@ -2732,10 +3168,21 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
             "target_storage_db_max_bytes": mx(("target", "storage", "apiserver_storage_db_total_size_in_bytes")),
         },
         "violation_counts": violation_counts,
+        "evidence_rejections": evidence_counts,
+        "control_plane": {
+            "max_commit_p95_secs": mx(("derived", "commit_p95_secs")),
+            "max_target_write_stall_secs": mx(("derived", "target_write_stall_secs")),
+            "max_node_pss_bytes": max(node_pss, default=None),
+        },
     })
     last_healthy = recs[-1].get("healthy") is True and not recs[-1].get("violations")
     if not last_healthy:
         reasons.append("latest snapshot is unhealthy: " + ", ".join(v.get("slo", "?") for v in recs[-1].get("violations") or []))
+    elif identity_key(recs[-1].get("identity")) is not None and not qualified[-1]:
+        reasons.append("latest snapshot lacks sign-off evidence under the active SLOs: "
+                       + ", ".join(sample_evidence_problems(recs[-1], slo)))
+    if interval <= 0:
+        reasons.append(drift_detail)
     if ledger.malformed_lines:
         reasons.append(f"{ledger.malformed_lines} malformed ledger lines")
     if stale and not allow_stale:
@@ -2766,7 +3213,17 @@ def cmd_soak_report(ns: argparse.Namespace, env: Env) -> int:
     report = build_report(read_ledger(path), slo, env.now(), ns.allow_stale)
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if ns.report_out:
-        _write_new_or_replace(ns.report_out, text)
+        try:
+            _write_new_or_replace(ns.report_out, text)
+        except OSError as exc:
+            # The published file and the exit status must never disagree: an
+            # unpublished (or partially published) report is a FAIL.
+            report["verdict"] = "FAIL"
+            report["reasons"] = list(report.get("reasons") or []) + [f"cannot publish {ns.report_out}: {exc}"]
+            report["report_out_error"] = str(exc)
+            env.out(json.dumps(report, indent=2, sort_keys=True) + "\n")
+            env.log(f"error: report not published to {ns.report_out}: {exc}")
+            return EXIT_FAIL
     env.out(text)
     return {"PASS": EXIT_OK, "IN_PROGRESS": EXIT_IN_PROGRESS}.get(report["verdict"], EXIT_FAIL)
 
@@ -2862,92 +3319,143 @@ def _sha256_file(path: str) -> str:
 def _write_excl(path: str, data: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.write(fd, data)
+        write_all(fd, data)
         os.fsync(fd)
     finally:
         os.close(fd)
 
 
-def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
-    _require(ns, "target_kubeconfig", "state_dir", "mirror_unit")
-    _validate_unit_name(ns.mirror_unit, ".service")
-    if not os.path.isdir(ns.state_dir):
-        raise SoakError(f"--state-dir {ns.state_dir} does not exist")
-    metrics_url, readyz_url = _status_urls(ns)
-    stamp = _dt.datetime.fromtimestamp(env.now(), tz=_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    fdir = os.path.join(ns.state_dir, "forensics", f"rollback-{stamp}")
-    sysctl = _systemctl(ns.systemd_scope)
-    plan = [
-        "scrape mirror /metrics + /readyz (pre-stop evidence)",
-        " ".join(sysctl + ["stop", ns.mirror_unit]),
-        *([" ".join(sysctl + ["disable", ns.mirror_unit])] if ns.disable else []),
-        "verify unit inactive, no mutating rk-shadow-mirror process, status port closed",
-        "re-verify live target endpoint and anchor namespace UIDs against preflight identity pin",
-        f"verify target quiescent over {ns.quiesce_secs:g}s (read-only object fingerprint)",
-        f"preserve ledger, scrape, journal{'' if ns.skip_wal_copy or not ns.target_wal_dir else ', target WAL'} in {fdir}",
-        "the source cluster is never contacted",
-    ]
-    if ns.dry_run:
-        env.out(json.dumps({"schema": ROLLBACK_SCHEMA, "dry_run": True, "plan": plan}, indent=2) + "\n")
-        return EXIT_OK
-    os.makedirs(os.path.join(ns.state_dir, "forensics"), mode=0o700, exist_ok=True)
+def default_unit_dirs(scope: str) -> list[str]:
+    """systemd unit search path (highest precedence first) for `scope`."""
+    if scope != "user":
+        return list(SYSTEM_UNIT_DIRS)
+    home = os.path.expanduser("~")
+    cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    dirs = [os.path.join(cfg, "systemd", "user"), "/etc/systemd/user"]
+    if os.environ.get("XDG_RUNTIME_DIR"):
+        dirs.append(os.path.join(os.environ["XDG_RUNTIME_DIR"], "systemd", "user"))
+    return dirs + [os.path.join(data, "systemd", "user"), "/usr/local/lib/systemd/user", "/usr/lib/systemd/user"]
+
+
+def _parse_unit_file(text: str) -> dict[str, dict[str, list[str]]]:
+    """Minimal systemd unit parser: ``{section: {key: [values...]}}`` with
+    backslash line continuations joined and comment lines skipped."""
+    out: dict[str, dict[str, list[str]]] = {}
+    section = ""
+    buf = ""
+    for raw in text.splitlines():
+        if not buf and raw.lstrip().startswith(("#", ";")):
+            continue
+        line = buf + (raw.strip() if buf else raw.rstrip())
+        if line.endswith("\\"):
+            buf = line[:-1] + " "
+            continue
+        buf = ""
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            out.setdefault(section, {})
+            continue
+        key, sep, value = line.partition("=")
+        if sep:
+            out.setdefault(section, {}).setdefault(key.strip(), []).append(value.strip())
+    return out
+
+
+def authenticate_shadow_unit(env: Env, scope: str, unit: str) -> tuple[str, str]:
+    """Proves from the LOCAL unit file - no `systemctl`, no cluster - that
+    `unit` is a shadow-soak mirror unit before rollback may stop/disable it:
+    the name matches :data:`SHADOW_UNIT_NAME`; the first unit file found on
+    the systemd search path is a regular file that is not world-writable and
+    is not an alias symlink to another unit (e.g. ``k3s.service``); it starts
+    with :data:`UNIT_HEADER`, carries exactly one
+    ``X-RkShadowSoakManaged=rk-shadow-soak.unit/v1`` in ``[Unit]``, and its
+    single ``ExecStart=`` is ``<python> .../shadow_soak.py start-verified ...
+    --mirror-bin .../rk-shadow-mirror``. Returns ``(real path, detail)``;
+    raises :class:`SoakError` (exit 2) otherwise - `k3s.service` or any other
+    unit is NEVER stopped."""
+    if not SHADOW_UNIT_NAME.match(unit):
+        raise SoakError(f"refusing to touch unit {unit!r}: rollback only stops rk-shadow-mirror units "
+                        f"({SHADOW_UNIT_NAME.pattern}); never k3s.service or any other unit")
+    dirs = (env.unit_dirs or default_unit_dirs)(scope)
+    found = next((os.path.join(d, unit) for d in dirs if os.path.lexists(os.path.join(d, unit))), None)
+    if found is None:
+        raise SoakError(f"cannot authenticate {unit}: no unit file in {dirs}; refusing to stop an unverified unit")
+    real = os.path.realpath(found)
+    if os.path.basename(real) != unit:
+        raise SoakError(f"cannot authenticate {unit}: {found} is an alias of {real}; refusing")
     try:
-        os.mkdir(fdir, 0o700)  # never reuse/overwrite an existing bundle
-    except FileExistsError:
-        raise SoakError(f"forensic bundle {fdir} already exists; refusing to overwrite", EXIT_FAIL) from None
-    steps: list[Check] = []
-    # 1. pre-stop evidence
-    for name, url in (("pre-stop-metrics.prom", metrics_url), ("pre-stop-readyz.txt", readyz_url)):
-        st, body = env.http_get(url, 10.0)
-        _write_excl(os.path.join(fdir, name), f"# GET {url} -> {st}\n{body}".encode())
-    # 2. stop
-    rc, out, err = env.run(sysctl + ["stop", ns.mirror_unit], 120.0)
-    steps.append(Check("systemctl_stop", rc == 0, (err or out).strip()[:300]))
-    if ns.disable:
-        rc, out, err = env.run(sysctl + ["disable", ns.mirror_unit], 60.0)
-        steps.append(Check("systemctl_disable", rc == 0, (err or out).strip()[:300]))
-    # 3. no writers left
-    props, perr = systemd_show(env, ns.systemd_scope, ns.mirror_unit, ("ActiveState", "MainPID"))
-    props = props or {}
-    inactive = props.get("ActiveState") in ("inactive", "failed") and props.get("MainPID", "0") in ("0", "")
-    steps.append(Check("unit_inactive", inactive, perr or json.dumps(props, sort_keys=True)))
-    writers, proc_errors = find_mirror_writers(env)
-    steps.append(Check("no_mirror_writer_processes", not writers and not proc_errors,
-                       json.dumps({"writers": writers, "visibility_errors": proc_errors})[:800]))
-    host, port = url_hostport(readyz_url)
-    port_open = env.tcp_open(host, port, 2.0)
-    steps.append(Check("status_port_closed", not port_open, f"{host}:{port} {'open' if port_open else 'closed'}"))
-    # 4. target identity re-verification + quiescence (read-only GETs via the TARGET kubeconfig only)
-    tgt = ReadOnlyKubectl(env, ns.kubectl, ns.target_kubeconfig, ns.target_context)
-    pin, pin_err = read_identity_pin(ns.state_dir)
-    t_id, t_err = cluster_identity(tgt)
-    if pin is None:
-        id_ok, id_detail = False, pin_err
-    elif t_id is None:
-        id_ok, id_detail = False, f"live target identity unreadable: {t_err}"
+        st = os.stat(real)
+        if not os.path.isfile(real):
+            raise SoakError(f"cannot authenticate {unit}: {real} is not a regular file; refusing")
+        if st.st_mode & 0o002:
+            raise SoakError(f"cannot authenticate {unit}: {real} is world-writable; refusing")
+        with open(real, encoding="utf-8") as fh:
+            text = fh.read(MIB)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SoakError(f"cannot authenticate {unit}: cannot read {real}: {exc}") from None
+    problems = []
+    if text.split("\n", 1)[0] != UNIT_HEADER:
+        problems.append("missing render-unit header")
+    parsed = _parse_unit_file(text)
+    marker = (parsed.get("Unit") or {}).get(SHADOW_UNIT_MARKER_KEY, [])
+    if marker != [SHADOW_UNIT_MARKER_VALUE]:
+        problems.append(f"[Unit] {SHADOW_UNIT_MARKER_KEY}={marker!r}, need [{SHADOW_UNIT_MARKER_VALUE!r}]")
+    execs = (parsed.get("Service") or {}).get("ExecStart", [])
+    argv: list[str] = []
+    if len(execs) != 1 or not execs[0] or execs[0][0] in "-@+!:":
+        problems.append(f"need exactly one plain ExecStart=, got {len(execs)}")
     else:
-        pinned_tgt = pin["target"]
-        id_ok = (t_id == pinned_tgt)
-        id_detail = (
-            f"live target identity matches preflight pin ({t_id['endpoint']})"
-            if id_ok else
-            f"live target identity {json.dumps(t_id, sort_keys=True)} != pinned target "
-            f"{json.dumps(pinned_tgt, sort_keys=True)}; refusing to certify quiescence"
-        )
-    steps.append(Check("target_identity_match", id_ok, id_detail))
-    if not id_ok:
-        steps.append(Check("target_quiescent", False,
-                           "skipped: live target identity did not match preflight pin"))
-    else:
-        paths = ns.quiesce_path or list(DEFAULT_QUIESCE_PATHS)
-        fp1, d1 = target_fingerprint(tgt, paths)
-        env.sleep(ns.quiesce_secs)
-        fp2, d2 = target_fingerprint(tgt, paths)
-        quiet = fp1 is not None and fp1 == fp2
-        steps.append(Check("target_quiescent", quiet,
-                           f"fingerprint {'unchanged' if quiet else 'changed or unreadable'} ({d1}; {d2})"))
-    # 5. forensics
-    manifest: dict[str, Any] = {}
+        try:
+            argv = [a.replace("%%", "%").replace("$$", "$") for a in shlex.split(execs[0])]
+        except ValueError as exc:
+            problems.append(f"unparseable ExecStart: {exc}")
+    if argv:
+        mirror_bin = argv[argv.index("--mirror-bin") + 1] if "--mirror-bin" in argv[:-1] else ""
+        if len(argv) < 3 or os.path.basename(argv[1]) != "shadow_soak.py" or argv[2] != "start-verified":
+            problems.append("ExecStart is not `shadow_soak.py start-verified`")
+        elif os.path.basename(mirror_bin) != "rk-shadow-mirror":
+            problems.append("ExecStart --mirror-bin is not an rk-shadow-mirror binary")
+    if problems:
+        raise SoakError(f"cannot authenticate {unit} ({real}) as a shadow-soak mirror unit: "
+                        + "; ".join(problems) + "; refusing to stop or disable it")
+    return real, f"{real}: render-unit header, {SHADOW_UNIT_MARKER_KEY}, ExecStart start-verified ({argv[1]})"
+
+
+def confirm_loaded_unit(env: Env, scope: str, unit: str, path: str) -> None:
+    """After :func:`authenticate_shadow_unit` (and only then): systemd must
+    have loaded `unit` under its own name (no alias) from that very file."""
+    props, perr = systemd_show(env, scope, unit, ("Id", "FragmentPath"))
+    if props is None:
+        raise SoakError(f"cannot confirm the loaded {unit}: {perr}; not stopping an unconfirmed unit", EXIT_FAIL)
+    frag = props["FragmentPath"]
+    if props["Id"] != unit or not frag or os.path.realpath(frag) != path:
+        raise SoakError(f"systemd's {unit} is Id={props['Id']!r} FragmentPath={frag!r}, not the authenticated "
+                        f"{path}; refusing to stop it")
+
+
+@contextlib.contextmanager
+def signals_deferred() -> Any:
+    """Blocks SIGTERM/SIGINT/SIGHUP/SIGQUIT (also for children, e.g. the
+    `systemctl stop` they would otherwise kill) so the mirror stop always
+    completes; pending signals are delivered when the block ends."""
+    sigs = {getattr(signal, n) for n in ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT") if hasattr(signal, n)}
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def collect_forensics(ns: argparse.Namespace, env: Env, fdir: str, steps: list[Check]) -> dict[str, Any]:
+    """Ledger, journal, target WAL copy and sha256 manifest into `fdir`
+    (runs only AFTER the mirror was stopped; may raise OSError)."""
     ledger_path = ns.ledger_out or os.path.join(ns.state_dir, "soak-ledger.jsonl")
     if os.path.isfile(ledger_path):
         dst = os.path.join(fdir, "soak-ledger.jsonl")
@@ -2978,15 +3486,128 @@ def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
                     steps.append(Check("wal_snapshot", True,
                                        f"{need} bytes copied after the mirror stopped (crash-consistent; "
                                        "stop the target first for a byte-exact image)"))
+    manifest: dict[str, Any] = {}
     for root, _dirs, files in os.walk(fdir):
         for f in sorted(files):
             p = os.path.join(root, f)
             manifest[os.path.relpath(p, fdir)] = {"sha256": _sha256_file(p), "bytes": os.path.getsize(p)}
+    return manifest
+
+
+def cmd_rollback(ns: argparse.Namespace, env: Env) -> int:
+    """Stop FIRST, prove zero writers, then preserve forensics.
+
+    Order (each step is load-bearing): (1) authenticate the local unit file
+    (:func:`authenticate_shadow_unit`) - no `systemctl` runs for an
+    unauthenticated unit; (2) confirm systemd loaded that file under that
+    name; (3) `systemctl stop` (+`disable`) with SIGTERM/SIGINT/SIGHUP/SIGQUIT
+    deferred, BEFORE any forensic I/O, so an interrupt, a crash or a full disk
+    during evidence collection can never leave the mirror writing; (4) prove
+    zero writers + target identity + quiescence; (5) best-effort forensics
+    (a failure there is a failed step, never a skipped stop)."""
+    _require(ns, "target_kubeconfig", "state_dir", "mirror_unit")
+    _validate_unit_name(ns.mirror_unit, ".service")
+    unit_path, unit_detail = authenticate_shadow_unit(env, ns.systemd_scope, ns.mirror_unit)
+    if not os.path.isdir(ns.state_dir):
+        raise SoakError(f"--state-dir {ns.state_dir} does not exist")
+    _, readyz_url = _status_urls(ns)
+    stamp = _dt.datetime.fromtimestamp(env.now(), tz=_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    fdir = os.path.join(ns.state_dir, "forensics", f"rollback-{stamp}")
+    sysctl = _systemctl(ns.systemd_scope)
+    plan = [
+        f"authenticate local unit file {unit_path} (render-unit provenance) - no systemctl before this",
+        f"confirm systemd loaded {ns.mirror_unit} from {unit_path}",
+        " ".join(sysctl + ["stop", ns.mirror_unit]) + " (first; signals deferred until it returns)",
+        *([" ".join(sysctl + ["disable", ns.mirror_unit])] if ns.disable else []),
+        "verify unit inactive, no mutating rk-shadow-mirror process, status port closed",
+        "re-verify live target endpoint and anchor namespace UIDs against preflight identity pin",
+        f"verify target quiescent over {ns.quiesce_secs:g}s (read-only object fingerprint)",
+        f"preserve ledger, journal{'' if ns.skip_wal_copy or not ns.target_wal_dir else ', target WAL'} in {fdir}",
+        "the source cluster is never contacted",
+    ]
+    if ns.dry_run:
+        env.out(json.dumps({"schema": ROLLBACK_SCHEMA, "dry_run": True, "unit_authenticated": unit_detail,
+                            "plan": plan}, indent=2) + "\n")
+        return EXIT_OK
+    confirm_loaded_unit(env, ns.systemd_scope, ns.mirror_unit, unit_path)
+    steps: list[Check] = [Check("unit_authenticated", True, unit_detail)]
+    # 1. stop FIRST (nothing - no scrape, no mkdir, no write - precedes it)
+    with signals_deferred():
+        rc, out, err = env.run(sysctl + ["stop", ns.mirror_unit], 120.0)
+        steps.append(Check("systemctl_stop", rc == 0, (err or out).strip()[:300]))
+        if ns.disable:
+            rc, out, err = env.run(sysctl + ["disable", ns.mirror_unit], 60.0)
+            steps.append(Check("systemctl_disable", rc == 0, (err or out).strip()[:300]))
+    # 2. no writers left
+    props, perr = systemd_show(env, ns.systemd_scope, ns.mirror_unit, ("ActiveState", "MainPID"))
+    props = props or {}
+    inactive = props.get("ActiveState") in ("inactive", "failed") and props.get("MainPID", "0") in ("0", "")
+    steps.append(Check("unit_inactive", inactive, perr or json.dumps(props, sort_keys=True)))
+    writers, proc_errors = find_mirror_writers(env)
+    steps.append(Check("no_mirror_writer_processes", not writers and not proc_errors,
+                       json.dumps({"writers": writers, "visibility_errors": proc_errors})[:800]))
+    host, port = url_hostport(readyz_url)
+    port_open = env.tcp_open(host, port, 2.0)
+    steps.append(Check("status_port_closed", not port_open, f"{host}:{port} {'open' if port_open else 'closed'}"))
+    # 3. target identity re-verification + quiescence (read-only GETs via the TARGET kubeconfig only)
+    tgt = ReadOnlyKubectl(env, ns.kubectl, ns.target_kubeconfig, ns.target_context)
+    pin, pin_err = read_identity_pin(ns.state_dir)
+    t_id, t_err = cluster_identity(tgt)
+    if pin is None:
+        id_ok, id_detail = False, pin_err
+    elif t_id is None:
+        id_ok, id_detail = False, f"live target identity unreadable: {t_err}"
+    else:
+        pinned_tgt = pin["target"]
+        id_ok = (t_id == pinned_tgt)
+        id_detail = (
+            f"live target identity matches preflight pin ({t_id['endpoint']})"
+            if id_ok else
+            f"live target identity {json.dumps(t_id, sort_keys=True)} != pinned target "
+            f"{json.dumps(pinned_tgt, sort_keys=True)}; refusing to certify quiescence"
+        )
+    steps.append(Check("target_identity_match", id_ok, id_detail))
+    if not id_ok:
+        steps.append(Check("target_quiescent", False,
+                           "skipped: live target identity did not match preflight pin"))
+    else:
+        paths = ns.quiesce_path or list(DEFAULT_QUIESCE_PATHS)
+        fp1, d1 = target_fingerprint(tgt, paths)
+        env.sleep(ns.quiesce_secs)
+        fp2, d2 = target_fingerprint(tgt, paths)
+        quiet = fp1 is not None and fp1 == fp2
+        steps.append(Check("target_quiescent", quiet,
+                           f"fingerprint {'unchanged' if quiet else 'changed or unreadable'} ({d1}; {d2})"))
+    # 4. forensics: best effort, AFTER the stop; failures are failed steps
+    manifest: dict[str, Any] = {}
+    bundle = False
+    try:
+        os.makedirs(os.path.join(ns.state_dir, "forensics"), mode=0o700, exist_ok=True)
+        os.mkdir(fdir, 0o700)  # never reuse/overwrite an existing bundle
+        bundle = True
+    except FileExistsError:
+        steps.append(Check("forensics_bundle", False, f"forensic bundle {fdir} already exists; refusing to overwrite"))
+    except OSError as exc:
+        steps.append(Check("forensics_bundle", False, f"cannot create {fdir}: {exc}"))
+    if bundle:
+        try:
+            manifest = collect_forensics(ns, env, fdir, steps)
+        except (OSError, shutil.Error) as exc:
+            steps.append(Check("forensics_written", False, f"forensic collection failed after the stop: {exc}"[:500]))
     ok = all(c.ok for c in steps)
-    report = {"schema": ROLLBACK_SCHEMA, "ok": ok, "time": iso(env.now()), "forensics_dir": fdir,
+    report = {"schema": ROLLBACK_SCHEMA, "ok": ok, "time": iso(env.now()), "forensics_dir": fdir if bundle else None,
               "plan": plan, "steps": [c.as_dict() for c in steps], "manifest": manifest}
-    _write_excl(os.path.join(fdir, "rollback-report.json"), (json.dumps(report, indent=2, sort_keys=True) + "\n").encode())
+    if bundle:
+        try:
+            _write_excl(os.path.join(fdir, "rollback-report.json"),
+                        (json.dumps(report, indent=2, sort_keys=True) + "\n").encode())
+        except OSError as exc:
+            ok = False
+            report["ok"] = False
+            report["report_write_error"] = str(exc)
     env.out(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    if not ok:
+        env.log("rollback NOT certified: " + "; ".join(f"{c.name}: {c.detail}" for c in steps if not c.ok)[:2000])
     return EXIT_OK if ok else EXIT_FAIL
 
 
