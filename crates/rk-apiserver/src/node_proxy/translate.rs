@@ -40,7 +40,9 @@ use rk_stream::ws::channel::{
     ExecCodec, ExecWsConfig, ExecWsOptions, PortForwardCodec, PortForwardMsg,
     serve_exec_with_options,
 };
-use rk_stream::ws::frame::{CLOSE_NORMAL, CLOSE_PROTOCOL_ERROR, Message, WsCodec, opcode};
+use rk_stream::ws::frame::{
+    CLOSE_INTERNAL_ERROR, CLOSE_NORMAL, CLOSE_PROTOCOL_ERROR, Message, WsCodec, opcode,
+};
 use rk_stream::ws::handshake::PortForwardProtocol;
 use rk_stream::{Channel, ChannelMsg, ChannelSet, Role, StreamOptions, StreamProtocol};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -861,15 +863,29 @@ async fn bridge_pf_pair(kubelet: Session, pair: PortForwardStreams) {
 }
 
 /// WebSocket `pods/log`: every kubelet body chunk becomes one (or more)
-/// binary or base64 text messages; a normal Close ends the stream.
+/// binary or base64 text messages; a normal Close ends clean EOF and
+/// `CLOSE_INTERNAL_ERROR` (1011) signals an upstream stream error.
 pub(crate) async fn logs<C>(
     client: C,
-    mut body: ProxyBody,
+    body: ProxyBody,
+    framing: LogFraming,
+    stop: watch::Receiver<Option<Instant>>,
+    idle: Duration,
+) where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    logs_body(client, body, framing, stop, idle).await;
+}
+
+async fn logs_body<C, B>(
+    client: C,
+    mut body: B,
     framing: LogFraming,
     mut stop: watch::Receiver<Option<Instant>>,
     idle: Duration,
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: http_body::Body<Data = Bytes> + Unpin + Send + 'static,
 {
     let activity = Activity::new();
     let (mut rd, mut wr) = tokio::io::split(Tracked::new(client, activity.clone()));
@@ -892,6 +908,7 @@ pub(crate) async fn logs<C>(
         }
         buf.clear();
         let mut pongs_open = true;
+        let mut stream_err = false;
         loop {
             let frame = tokio::select! {
                 biased;
@@ -904,7 +921,11 @@ pub(crate) async fn logs<C>(
                 }
                 frame = body.frame() => match frame {
                     Some(Ok(frame)) => Some(frame),
-                    _ => break,
+                    Some(Err(_)) => {
+                        stream_err = true;
+                        break;
+                    }
+                    None => break,
                 },
             };
             if let Some(data) = frame.and_then(|f| f.into_data().ok()) {
@@ -922,10 +943,12 @@ pub(crate) async fn logs<C>(
             }
             buf.clear();
         }
-        ws.encode(
-            &Message::Close(Some((CLOSE_NORMAL, Bytes::new()))),
-            &mut buf,
-        );
+        let close_code = if stream_err {
+            CLOSE_INTERNAL_ERROR
+        } else {
+            CLOSE_NORMAL
+        };
+        ws.encode(&Message::Close(Some((close_code, Bytes::new()))), &mut buf);
         if wr.write_all(&buf).await.is_ok() && wr.flush().await.is_ok() {
             drop(tokio::time::timeout(GRACE, wr.shutdown()).await);
         }
@@ -1510,5 +1533,93 @@ mod tests {
         assert!(
             matches!(status::parse(&failed).unwrap(), status::Outcome::Failure(m) if m == "boom")
         );
+    }
+
+    /// R9 P2-1: WebSocket `pods/log` MUST send `CLOSE_INTERNAL_ERROR` (1011) — never
+    /// `CLOSE_NORMAL` (1000) — when the upstream kubelet log body yields a stream error,
+    /// while clean EOF still sends `CLOSE_NORMAL` (1000).
+    #[tokio::test]
+    async fn ws_logs_close_code_distinguishes_stream_error_from_clean_eof() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use http_body::{Body as HttpBody, Frame};
+
+        struct SeqBody {
+            items: std::collections::VecDeque<Result<Frame<Bytes>, std::io::Error>>,
+        }
+
+        impl HttpBody for SeqBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                Poll::Ready(self.items.pop_front())
+            }
+        }
+
+        for (with_err, want_code) in [(false, CLOSE_NORMAL), (true, CLOSE_INTERNAL_ERROR)] {
+            let mut items = std::collections::VecDeque::new();
+            items.push_back(Ok(Frame::data(Bytes::from_static(b"line-1\n"))));
+            if with_err {
+                items.push_back(Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "lease probe unavailable",
+                )));
+            }
+            let body = SeqBody { items };
+            let (server_io, mut client_io) = duplex(16 * 1024);
+            let (_stop_tx, stop_rx) = watch::channel(None);
+            let task = tokio::spawn(logs_body(
+                server_io,
+                body,
+                LogFraming::Binary,
+                stop_rx,
+                Duration::from_secs(5),
+            ));
+
+            let mut ws = WsCodec::new(Role::Client, MAX_WS_MESSAGE);
+            let mut rbuf = BytesMut::new();
+            let mut data = Vec::new();
+            let mut close_code = None;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while close_code.is_none() {
+                    while let Some(msg) = ws.decode(&mut rbuf).unwrap() {
+                        match msg {
+                            Message::Binary(b) => data.extend_from_slice(&b),
+                            Message::Close(Some((code, _))) => {
+                                close_code = Some(code);
+                                break;
+                            }
+                            Message::Close(None) => {
+                                close_code = Some(0);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if close_code.is_none() {
+                        let n = client_io.read_buf(&mut rbuf).await.unwrap();
+                        assert_ne!(n, 0, "EOF before WebSocket Close frame");
+                    }
+                }
+            })
+            .await
+            .expect("ws logs stream did not close");
+            assert_eq!(data, b"line-1\n");
+            assert_eq!(
+                close_code,
+                Some(want_code),
+                "with_err={with_err}: unexpected WebSocket close status"
+            );
+            drop(client_io);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 }

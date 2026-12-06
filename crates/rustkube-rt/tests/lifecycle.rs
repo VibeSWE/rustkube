@@ -37,7 +37,7 @@ fn lifecycle_exit_codes_logs_stop_exec() {
     let mut s = stack("life", &[]);
     let mut c = s.client();
     let v = c.version().unwrap();
-    assert_eq!((v.api, v.generation), (1, 1));
+    assert_eq!((v.api, v.generation), (rustkube_rt::api::API_VERSION, 1));
     let mut ev = s.client();
     ev.subscribe(0).unwrap();
     let pod = Stack::sandbox(&mut c, "p1", "p1");

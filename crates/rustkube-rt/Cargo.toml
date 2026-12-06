@@ -15,13 +15,15 @@ path = "src/bin/rustkube-rt.rs"
 name = "rustkube-launch"
 path = "src/bin/rustkube-launch.rs"
 
-# rustix + the anchor's wire protocol only: zero async runtime, zero serde, zero
+# rustix + the anchor's wire protocol + the zero-dep log naming contract only: zero async runtime, zero serde, zero
 # SQLite/flate2/reqwest/clap, zero allocator crates.
 [dependencies]
 rustkube-anchor.workspace = true
 # fd-only mount boundary (openat2 RESOLVE_BENEATH/IN_ROOT, open_tree + move_mount):
 # rustix-only and `#![forbid(unsafe_code)]`.
 rk-mount.workspace = true
+# The rotated-log naming contract shared with the kubelet log follower (zero deps).
+rk-crilog.workspace = true
 rustix = { workspace = true, features = ["event", "pipe", "system", "pty", "stdio"] }
 
 [dev-dependencies]

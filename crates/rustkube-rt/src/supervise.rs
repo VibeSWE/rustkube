@@ -132,6 +132,14 @@ impl Live {
     pub fn needs_log_persist(&self) -> bool {
         self.log_incomplete() && !self.log_incomplete_persisted
     }
+
+    /// `true` once the container exit has been journaled (`Phase::Done`) AND both
+    /// stdout/stderr pipes have reached EOF (so every trailing log byte has been
+    /// written to the CRI log file).
+    #[must_use]
+    pub fn logs_drained(&self) -> bool {
+        self.phase == Phase::Done && self.streams.iter().all(Option::is_none)
+    }
 }
 
 /// What a deferred response waits for.
@@ -1993,5 +2001,54 @@ mod tests {
         let rec =
             launch::LauncherRecord::Msg(Msg::for_id(Op::Launched, id, 1), wire::Fds::default());
         assert_eq!(launched_or_error(Ok(Some(rec)), id).unwrap().0.pid, 1);
+    }
+
+    /// R7 finding 4 (P1): `Live::logs_drained()` stays `false` after `Phase::Done`
+    /// (`ContainerExited` journaled) while either stdout/stderr pipe is still open, and
+    /// becomes `true` only once both pipes reach EOF.
+    #[test]
+    fn logs_drained_requires_phase_done_and_both_pipes_at_eof() {
+        let (r0, _w0) = rustix::pipe::pipe().unwrap();
+        let (r1, _w1) = rustix::pipe::pipe().unwrap();
+        let (pid_r, _pid_w) = rustix::pipe::pipe().unwrap();
+        let mut live = Live {
+            id: ContainerId::new("c1").unwrap(),
+            pod: Some(PodUid::new("p1").unwrap()),
+            pid: 1,
+            pidfd: pid_r,
+            streams: [Some(r0), Some(r1)],
+            splitters: [LineSplitter::default(), LineSplitter::default()],
+            log: None,
+            attach: Vec::new(),
+            leaf: None,
+            phase: Phase::Running,
+            anchor_status: None,
+            stop_deadline: None,
+            oom_kills: 0,
+            stop_oom_base: None,
+            log_errors: 0,
+            log_error_reported: false,
+            prior_log_error: false,
+            log_incomplete_persisted: false,
+            log_persist_retry_at: None,
+            exit_append_failed: false,
+            recovered: false,
+        };
+        assert!(!live.logs_drained(), "running container is not drained");
+        live.phase = Phase::Done;
+        assert!(
+            !live.logs_drained(),
+            "exited container with open stdout/stderr is NOT drained yet"
+        );
+        live.streams[0] = None;
+        assert!(
+            !live.logs_drained(),
+            "exited container with open stderr is NOT drained yet"
+        );
+        live.streams[1] = None;
+        assert!(
+            live.logs_drained(),
+            "exited container with both pipes at EOF IS drained"
+        );
     }
 }

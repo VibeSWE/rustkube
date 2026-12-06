@@ -44,6 +44,7 @@ rk-csi-local.workspace = true
 rk-csi-node.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
+rk-kubelet-streaming.workspace = true
 rk-metrics.workspace = true
 rk-proxy.workspace = true
 rk-raft-store.workspace = true
@@ -69,6 +70,9 @@ rustix = { workspace = true, features = ["event", "fs"] }
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 rk-client-remote.workspace = true
+# The runtime's real CRI log writer: the follower is tested against the files
+# and rotations it produces, not against hand-written names.
+rustkube-rt.workspace = true
 tempfile = "3.27"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 

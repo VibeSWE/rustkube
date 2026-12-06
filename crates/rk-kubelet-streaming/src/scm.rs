@@ -42,8 +42,9 @@ use rustix::net::{
 use tokio::io::unix::AsyncFd;
 
 use crate::backend::{
-    BoxFuture, ConfinedLogTarget, ContainerLogResolver, ContainerRef, PodRef, ProcessIo,
-    ProcessStdio, StreamRequest, StreamingBackend, locate_cri_log_confined,
+    BoxFuture, ConfinedLogTarget, ContainerLogResolver, ContainerLogStatus, ContainerRef, PodRef,
+    ProcessIo, ProcessStdio, StreamRequest, StreamingBackend, locate_cri_log_confined,
+    locate_followed_cri_log_confined,
 };
 use crate::error::{BackendError, ErrorKind};
 
@@ -649,6 +650,27 @@ impl StreamingBackend for ScmBackend {
         previous: bool,
     ) -> Result<ConfinedLogTarget, BackendError> {
         locate_cri_log_confined(&self.log_root, target, previous, Some(&*self.log_resolver))
+    }
+
+    fn resolve_followed_status(
+        self: Arc<Self>,
+        target: ContainerRef,
+        followed_dirs: Vec<String>,
+        followed_file_name: String,
+    ) -> BoxFuture<'static, Result<ContainerLogStatus, BackendError>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                locate_followed_cri_log_confined(
+                    &self.log_root,
+                    &target,
+                    &followed_dirs,
+                    &followed_file_name,
+                    &*self.log_resolver,
+                )
+            })
+            .await
+            .map_err(|e| BackendError::internal(format!("followed log status task failed: {e}")))?
+        })
     }
 }
 

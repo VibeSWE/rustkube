@@ -1,0 +1,4978 @@
+{
+  "comment": "Authoritative unfiltered kubectl-who-can golden outputs captured from real pinned upstream kube-apiserver v1.37.3 + etcd v3.7.3 via tools/kubectl-skew-harness/skewharness/controlplane.py. Compared RAW byte-for-byte (stdout, stderr, and complete -o json) with ZERO row filtering; upstream_controller_rbac holds the exact 41 built-in system:controller:* ClusterRoles and 41 ClusterRoleBindings bootstrapped by upstream kube-apiserver v1.37.3 so RustKube and upstream hold identical RBAC state.",
+  "upstream": {
+    "control_plane": "kube-apiserver + etcd (tools/kubectl-skew-harness/versions.json)",
+    "kube_apiserver_version": "v1.37.3",
+    "kube_apiserver_sha256": "2c834e8bdf2c75ecdf8688634da436eddd972a8222358189171f927ed3356fd9",
+    "etcd_version": "v3.7.3",
+    "server_version": {
+      "major": "1",
+      "minor": "37",
+      "emulationMajor": "1",
+      "emulationMinor": "37",
+      "minCompatibilityMajor": "1",
+      "minCompatibilityMinor": "36",
+      "gitVersion": "v1.37.3",
+      "gitCommit": "f81a9c5f95912fd97b7c8aa4966301aeae84a253",
+      "gitTreeState": "clean",
+      "buildDate": "2026-11-25T10:39:42Z",
+      "goVersion": "go1.26.11",
+      "compiler": "gc",
+      "platform": "linux/amd64"
+    },
+    "kubectl_version": "v1.37.3",
+    "who_can_version": "v0.4.0"
+  },
+  "upstream_controller_rbac": [
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:attachdetach-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims",
+            "persistentvolumes"
+          ],
+          "verbs": [
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes/status"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "storage.k8s.io"
+          ],
+          "resources": [
+            "volumeattachments"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "storage.k8s.io"
+          ],
+          "resources": [
+            "csidrivers"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "storage.k8s.io"
+          ],
+          "resources": [
+            "csinodes"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:certificate-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "certificates.k8s.io"
+          ],
+          "resources": [
+            "certificatesigningrequests"
+          ],
+          "verbs": [
+            "delete",
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "certificates.k8s.io"
+          ],
+          "resources": [
+            "certificatesigningrequests/approval",
+            "certificatesigningrequests/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "certificates.k8s.io"
+          ],
+          "resourceNames": [
+            "kubernetes.io/kube-apiserver-client-kubelet"
+          ],
+          "resources": [
+            "signers"
+          ],
+          "verbs": [
+            "approve"
+          ]
+        },
+        {
+          "apiGroups": [
+            "certificates.k8s.io"
+          ],
+          "resourceNames": [
+            "kubernetes.io/kube-apiserver-client",
+            "kubernetes.io/kube-apiserver-client-kubelet",
+            "kubernetes.io/kubelet-serving",
+            "kubernetes.io/legacy-unknown"
+          ],
+          "resources": [
+            "signers"
+          ],
+          "verbs": [
+            "sign"
+          ]
+        },
+        {
+          "apiGroups": [
+            "authorization.k8s.io"
+          ],
+          "resources": [
+            "subjectaccessreviews"
+          ],
+          "verbs": [
+            "create"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:clusterrole-aggregation-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "rbac.authorization.k8s.io"
+          ],
+          "resources": [
+            "clusterroles"
+          ],
+          "verbs": [
+            "escalate",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:cronjob-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "batch"
+          ],
+          "resources": [
+            "cronjobs"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "batch"
+          ],
+          "resources": [
+            "jobs"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "batch"
+          ],
+          "resources": [
+            "cronjobs/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "batch"
+          ],
+          "resources": [
+            "cronjobs/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "delete",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:daemon-set-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "daemonsets"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "daemonsets/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "daemonsets/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes"
+          ],
+          "verbs": [
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "list",
+            "patch",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/binding"
+          ],
+          "verbs": [
+            "create"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "controllerrevisions"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:deployment-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "deployments"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "deployments/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "deployments/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "replicasets"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:device-taint-eviction-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "delete",
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/status"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "resource.k8s.io"
+          ],
+          "resources": [
+            "resourceclaims"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "resource.k8s.io"
+          ],
+          "resources": [
+            "resourceslices"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "resource.k8s.io"
+          ],
+          "resources": [
+            "deviceclasses"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "resource.k8s.io"
+          ],
+          "resources": [
+            "devicetaintrules/status"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "resource.k8s.io"
+          ],
+          "resources": [
+            "devicetaintrules"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:disruption-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "deployments"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "replicasets"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "replicationcontrollers"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "policy"
+          ],
+          "resources": [
+            "poddisruptionbudgets"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "statefulsets"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "policy"
+          ],
+          "resources": [
+            "poddisruptionbudgets/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/status"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "*"
+          ],
+          "resources": [
+            "*/scale"
+          ],
+          "verbs": [
+            "get"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:endpoint-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods",
+            "services"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "endpoints"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "endpoints/restricted"
+          ],
+          "verbs": [
+            "create"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:endpointslice-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes",
+            "pods",
+            "services"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "services/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "discovery.k8s.io"
+          ],
+          "resources": [
+            "endpointslices"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:endpointslicemirroring-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "endpoints",
+            "services"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "services/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "endpoints/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "discovery.k8s.io"
+          ],
+          "resources": [
+            "endpointslices"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:ephemeral-volume-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims"
+          ],
+          "verbs": [
+            "create",
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:expand-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumes"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims/status"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:generic-garbage-collector"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "*"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "delete",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:horizontal-pod-autoscaler"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "autoscaling"
+          ],
+          "resources": [
+            "horizontalpodautoscalers"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "autoscaling"
+          ],
+          "resources": [
+            "horizontalpodautoscalers/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "*"
+          ],
+          "resources": [
+            "*/scale"
+          ],
+          "verbs": [
+            "get",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "metrics.k8s.io"
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "custom.metrics.k8s.io"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "external.metrics.k8s.io"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:job-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "batch"
+          ],
+          "resources": [
+            "jobs"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "batch"
+          ],
+          "resources": [
+            "jobs/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "batch"
+          ],
+          "resources": [
+            "jobs/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "list",
+            "patch",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:kube-apiserver-serving-clustertrustbundle-publisher"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "certificates.k8s.io"
+          ],
+          "resourceNames": [
+            "kubernetes.io/kube-apiserver-serving"
+          ],
+          "resources": [
+            "signers"
+          ],
+          "verbs": [
+            "attest"
+          ]
+        },
+        {
+          "apiGroups": [
+            "certificates.k8s.io"
+          ],
+          "resources": [
+            "clustertrustbundles"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:legacy-service-account-token-cleaner"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resourceNames": [
+            "kube-apiserver-legacy-service-account-token-tracking"
+          ],
+          "resources": [
+            "configmaps"
+          ],
+          "verbs": [
+            "get"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "verbs": [
+            "delete",
+            "patch"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:namespace-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "namespaces"
+          ],
+          "verbs": [
+            "delete",
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "namespaces/finalize",
+            "namespaces/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "*"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "watch"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:node-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes"
+          ],
+          "verbs": [
+            "delete",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes/status"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/status"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "delete",
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "coordination.k8s.io"
+          ],
+          "resources": [
+            "leases"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:persistent-volume-binder"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumes"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumes/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "storage.k8s.io"
+          ],
+          "resources": [
+            "storageclasses"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes"
+          ],
+          "verbs": [
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "watch"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:pod-garbage-collector"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "delete",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/status"
+          ],
+          "verbs": [
+            "patch"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:podcertificaterequestcleaner"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "certificates.k8s.io"
+          ],
+          "resources": [
+            "podcertificaterequests"
+          ],
+          "verbs": [
+            "delete",
+            "get",
+            "list",
+            "watch"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:pv-protection-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumes"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:pvc-protection-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:replicaset-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "replicasets"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "replicasets/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps",
+            "extensions"
+          ],
+          "resources": [
+            "replicasets/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "list",
+            "patch",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:replication-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "replicationcontrollers"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "replicationcontrollers/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "replicationcontrollers/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "list",
+            "patch",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:resource-claim-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "resource.k8s.io"
+          ],
+          "resources": [
+            "resourceclaims"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "resource.k8s.io"
+          ],
+          "resources": [
+            "resourceclaims",
+            "resourceclaims/status"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/status"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "resource.k8s.io"
+          ],
+          "resources": [
+            "resourceclaims/binding"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:resourcequota-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "*"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "resourcequotas/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:root-ca-cert-publisher"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "configmaps"
+          ],
+          "verbs": [
+            "create",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:route-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes"
+          ],
+          "verbs": [
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes/status"
+          ],
+          "verbs": [
+            "patch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:selinux-warning-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumes"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "storage.k8s.io"
+          ],
+          "resources": [
+            "csidrivers"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:service-account-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "serviceaccounts"
+          ],
+          "verbs": [
+            "create"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:service-cidrs-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "networking.k8s.io"
+          ],
+          "resources": [
+            "servicecidrs"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "networking.k8s.io"
+          ],
+          "resources": [
+            "servicecidrs/finalizers"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "networking.k8s.io"
+          ],
+          "resources": [
+            "servicecidrs/status"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "networking.k8s.io"
+          ],
+          "resources": [
+            "ipaddresses"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:service-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "services"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "services/status"
+          ],
+          "verbs": [
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes"
+          ],
+          "verbs": [
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:statefulset-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "statefulsets"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "statefulsets/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "statefulsets/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "controllerrevisions"
+          ],
+          "verbs": [
+            "create",
+            "delete",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims"
+          ],
+          "verbs": [
+            "create",
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims"
+          ],
+          "verbs": [
+            "delete",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/finalizers"
+          ],
+          "verbs": [
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:storage-version-migrator-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "*"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "list",
+            "patch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apiextensions.k8s.io"
+          ],
+          "resources": [
+            "customresourcedefinitions"
+          ],
+          "verbs": [
+            "get"
+          ]
+        },
+        {
+          "apiGroups": [
+            "apiextensions.k8s.io"
+          ],
+          "resources": [
+            "customresourcedefinitions/status"
+          ],
+          "verbs": [
+            "patch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "storagemigration.k8s.io"
+          ],
+          "resources": [
+            "storageversionmigrations/status"
+          ],
+          "verbs": [
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:ttl-after-finished-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "batch"
+          ],
+          "resources": [
+            "jobs"
+          ],
+          "verbs": [
+            "delete",
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:ttl-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes"
+          ],
+          "verbs": [
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:validatingadmissionpolicy-status-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            "admissionregistration.k8s.io"
+          ],
+          "resources": [
+            "validatingadmissionpolicies"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "admissionregistration.k8s.io"
+          ],
+          "resources": [
+            "validatingadmissionpolicies/status"
+          ],
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "metadata": {
+        "name": "system:controller:volumeattributesclass-protection-controller"
+      },
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumes"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "storage.k8s.io"
+          ],
+          "resources": [
+            "volumeattributesclasses"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "apiGroups": [
+            "",
+            "events.k8s.io"
+          ],
+          "resources": [
+            "events"
+          ],
+          "verbs": [
+            "create",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:attachdetach-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:attachdetach-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "attachdetach-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:certificate-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:certificate-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "certificate-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:clusterrole-aggregation-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:clusterrole-aggregation-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "clusterrole-aggregation-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:cronjob-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:cronjob-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "cronjob-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:daemon-set-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:daemon-set-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "daemon-set-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:deployment-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:deployment-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "deployment-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:device-taint-eviction-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:device-taint-eviction-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "device-taint-eviction-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:disruption-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:disruption-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "disruption-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:endpoint-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:endpoint-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "endpoint-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:endpointslice-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:endpointslice-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "endpointslice-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:endpointslicemirroring-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:endpointslicemirroring-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "endpointslicemirroring-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:ephemeral-volume-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:ephemeral-volume-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "ephemeral-volume-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:expand-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:expand-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "expand-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:generic-garbage-collector"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:generic-garbage-collector"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "generic-garbage-collector",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:horizontal-pod-autoscaler"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:horizontal-pod-autoscaler"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "horizontal-pod-autoscaler",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:job-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:job-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "job-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:kube-apiserver-serving-clustertrustbundle-publisher"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:kube-apiserver-serving-clustertrustbundle-publisher"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "kube-apiserver-serving-clustertrustbundle-publisher",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:legacy-service-account-token-cleaner"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:legacy-service-account-token-cleaner"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "legacy-service-account-token-cleaner",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:namespace-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:namespace-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "namespace-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:node-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:node-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "node-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:persistent-volume-binder"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:persistent-volume-binder"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "persistent-volume-binder",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:pod-garbage-collector"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:pod-garbage-collector"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "pod-garbage-collector",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:podcertificaterequestcleaner"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:podcertificaterequestcleaner"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "podcertificaterequestcleaner",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:pv-protection-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:pv-protection-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "pv-protection-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:pvc-protection-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:pvc-protection-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "pvc-protection-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:replicaset-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:replicaset-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "replicaset-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:replication-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:replication-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "replication-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:resource-claim-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:resource-claim-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "resource-claim-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:resourcequota-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:resourcequota-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "resourcequota-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:root-ca-cert-publisher"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:root-ca-cert-publisher"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "root-ca-cert-publisher",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:route-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:route-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "route-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:selinux-warning-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:selinux-warning-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "selinux-warning-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:service-account-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:service-account-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "service-account-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:service-cidrs-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:service-cidrs-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "service-cidrs-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:service-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:service-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "service-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:statefulset-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:statefulset-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "statefulset-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:storage-version-migrator-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:storage-version-migrator-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "storage-version-migrator-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:ttl-after-finished-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:ttl-after-finished-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "ttl-after-finished-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:ttl-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:ttl-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "ttl-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:validatingadmissionpolicy-status-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:validatingadmissionpolicy-status-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "validatingadmissionpolicy-status-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "metadata": {
+        "name": "system:controller:volumeattributesclass-protection-controller"
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:controller:volumeattributesclass-protection-controller"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "volumeattributesclass-protection-controller",
+          "namespace": "kube-system"
+        }
+      ]
+    }
+  ],
+  "cases": {
+    "get-pods": {
+      "args": [
+        "get",
+        "pods",
+        "-n",
+        "krew-rbac"
+      ],
+      "returncode": 0,
+      "raw_stdout": "ROLEBINDING  NAMESPACE  SUBJECT  TYPE   SA-NAMESPACE\nalice-reads  krew-rbac  alice    User   \nalice-reads  krew-rbac  devs     Group  \n\nCLUSTERROLEBINDING                                  SUBJECT                           TYPE            SA-NAMESPACE\ncluster-admin                                       system:masters                    Group           \nsystem:controller:deployment-controller             deployment-controller             ServiceAccount  kube-system\nsystem:controller:device-taint-eviction-controller  device-taint-eviction-controller  ServiceAccount  kube-system\nsystem:controller:endpoint-controller               endpoint-controller               ServiceAccount  kube-system\nsystem:controller:endpointslice-controller          endpointslice-controller          ServiceAccount  kube-system\nsystem:controller:ephemeral-volume-controller       ephemeral-volume-controller       ServiceAccount  kube-system\nsystem:controller:generic-garbage-collector         generic-garbage-collector         ServiceAccount  kube-system\nsystem:controller:namespace-controller              namespace-controller              ServiceAccount  kube-system\nsystem:controller:node-controller                   node-controller                   ServiceAccount  kube-system\nsystem:controller:persistent-volume-binder          persistent-volume-binder          ServiceAccount  kube-system\nsystem:controller:pvc-protection-controller         pvc-protection-controller         ServiceAccount  kube-system\nsystem:controller:resource-claim-controller         resource-claim-controller         ServiceAccount  kube-system\nsystem:controller:selinux-warning-controller        selinux-warning-controller        ServiceAccount  kube-system\nsystem:controller:statefulset-controller            statefulset-controller            ServiceAccount  kube-system\nsystem:kube-scheduler                               system:kube-scheduler             User            \n",
+      "raw_stderr": "",
+      "raw_json_stdout": "{\n    \"clusterRoleBindings\": [\n        {\n            \"name\": \"cluster-admin\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"cluster-admin\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"Group\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:masters\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:deployment-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:deployment-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"deployment-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:device-taint-eviction-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:device-taint-eviction-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"device-taint-eviction-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:endpoint-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:endpoint-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"endpoint-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:endpointslice-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:endpointslice-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"endpointslice-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:ephemeral-volume-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:ephemeral-volume-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"ephemeral-volume-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:generic-garbage-collector\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:generic-garbage-collector\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"generic-garbage-collector\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:namespace-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:namespace-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"namespace-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:node-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:node-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"node-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:persistent-volume-binder\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:persistent-volume-binder\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"persistent-volume-binder\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:pvc-protection-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:pvc-protection-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"pvc-protection-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:resource-claim-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:resource-claim-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"resource-claim-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:selinux-warning-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:selinux-warning-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"selinux-warning-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:statefulset-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:statefulset-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"statefulset-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:kube-scheduler\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:kube-scheduler\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"User\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:kube-scheduler\"\n                }\n            ]\n        }\n    ],\n    \"roleBindings\": [\n        {\n            \"name\": \"alice-reads\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"Role\",\n                \"name\": \"pod-reader\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"User\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"alice\"\n                },\n                {\n                    \"kind\": \"Group\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"devs\"\n                }\n            ]\n        }\n    ]\n}\n",
+      "raw_json_stderr": "",
+      "raw_json": {
+        "clusterRoleBindings": [
+          {
+            "name": "cluster-admin",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "cluster-admin"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:masters"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:deployment-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:deployment-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "deployment-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:device-taint-eviction-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:device-taint-eviction-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "device-taint-eviction-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:endpoint-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:endpoint-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "endpoint-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:endpointslice-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:endpointslice-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "endpointslice-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:ephemeral-volume-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:ephemeral-volume-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "ephemeral-volume-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:generic-garbage-collector",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:generic-garbage-collector"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "generic-garbage-collector",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:namespace-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:namespace-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "namespace-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:node-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:node-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "node-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:persistent-volume-binder",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:persistent-volume-binder"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "persistent-volume-binder",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:pvc-protection-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:pvc-protection-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "pvc-protection-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:resource-claim-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:resource-claim-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "resource-claim-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:selinux-warning-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:selinux-warning-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "selinux-warning-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:statefulset-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:statefulset-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "statefulset-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:kube-scheduler",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:kube-scheduler"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:kube-scheduler"
+              }
+            ]
+          }
+        ],
+        "roleBindings": [
+          {
+            "name": "alice-reads",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "Role",
+              "name": "pod-reader"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "alice"
+              },
+              {
+                "kind": "Group",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "devs"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "get-cm-named": {
+      "args": [
+        "get",
+        "configmaps/app-config",
+        "-n",
+        "krew-rbac"
+      ],
+      "returncode": 0,
+      "raw_stdout": "ROLEBINDING       NAMESPACE  SUBJECT  TYPE  SA-NAMESPACE\ncarol-app-config  krew-rbac  carol    User  \n\nCLUSTERROLEBINDING                           SUBJECT                         TYPE            SA-NAMESPACE\ncluster-admin                                system:masters                  Group           \nsystem:controller:generic-garbage-collector  generic-garbage-collector       ServiceAccount  kube-system\nsystem:controller:namespace-controller       namespace-controller            ServiceAccount  kube-system\nsystem:kube-controller-manager               system:kube-controller-manager  User            \n",
+      "raw_stderr": "",
+      "raw_json_stdout": "{\n    \"clusterRoleBindings\": [\n        {\n            \"name\": \"cluster-admin\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"cluster-admin\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"Group\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:masters\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:generic-garbage-collector\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:generic-garbage-collector\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"generic-garbage-collector\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:namespace-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:namespace-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"namespace-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:kube-controller-manager\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:kube-controller-manager\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"User\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:kube-controller-manager\"\n                }\n            ]\n        }\n    ],\n    \"roleBindings\": [\n        {\n            \"name\": \"carol-app-config\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"Role\",\n                \"name\": \"cm-app-config\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"User\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"carol\"\n                }\n            ]\n        }\n    ]\n}\n",
+      "raw_json_stderr": "",
+      "raw_json": {
+        "clusterRoleBindings": [
+          {
+            "name": "cluster-admin",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "cluster-admin"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:masters"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:generic-garbage-collector",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:generic-garbage-collector"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "generic-garbage-collector",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:namespace-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:namespace-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "namespace-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:kube-controller-manager",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:kube-controller-manager"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:kube-controller-manager"
+              }
+            ]
+          }
+        ],
+        "roleBindings": [
+          {
+            "name": "carol-app-config",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "Role",
+              "name": "cm-app-config"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "carol"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "get-cm-other": {
+      "args": [
+        "get",
+        "configmaps/other-config",
+        "-n",
+        "krew-rbac"
+      ],
+      "returncode": 0,
+      "raw_stdout": "No subjects found with permissions to get configmaps/other-config assigned through RoleBindings\n\nCLUSTERROLEBINDING                           SUBJECT                         TYPE            SA-NAMESPACE\ncluster-admin                                system:masters                  Group           \nsystem:controller:generic-garbage-collector  generic-garbage-collector       ServiceAccount  kube-system\nsystem:controller:namespace-controller       namespace-controller            ServiceAccount  kube-system\nsystem:kube-controller-manager               system:kube-controller-manager  User            \n",
+      "raw_stderr": "",
+      "raw_json_stdout": "{\n    \"clusterRoleBindings\": [\n        {\n            \"name\": \"cluster-admin\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"cluster-admin\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"Group\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:masters\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:generic-garbage-collector\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:generic-garbage-collector\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"generic-garbage-collector\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:namespace-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:namespace-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"namespace-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:kube-controller-manager\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:kube-controller-manager\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"User\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:kube-controller-manager\"\n                }\n            ]\n        }\n    ]\n}\n",
+      "raw_json_stderr": "",
+      "raw_json": {
+        "clusterRoleBindings": [
+          {
+            "name": "cluster-admin",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "cluster-admin"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:masters"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:generic-garbage-collector",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:generic-garbage-collector"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "generic-garbage-collector",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:namespace-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:namespace-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "namespace-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:kube-controller-manager",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:kube-controller-manager"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:kube-controller-manager"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "update-deploy-scale": {
+      "args": [
+        "update",
+        "deployments",
+        "--subresource=scale",
+        "-n",
+        "krew-rbac"
+      ],
+      "returncode": 0,
+      "raw_stdout": "ROLEBINDING  NAMESPACE  SUBJECT  TYPE  SA-NAMESPACE\ndana-scale   krew-rbac  dana     User  \n\nCLUSTERROLEBINDING                           SUBJECT                    TYPE            SA-NAMESPACE\ncluster-admin                                system:masters             Group           \nsystem:controller:generic-garbage-collector  generic-garbage-collector  ServiceAccount  kube-system\n",
+      "raw_stderr": "",
+      "raw_json_stdout": "{\n    \"clusterRoleBindings\": [\n        {\n            \"name\": \"cluster-admin\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"cluster-admin\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"Group\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:masters\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:generic-garbage-collector\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:generic-garbage-collector\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"generic-garbage-collector\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        }\n    ],\n    \"roleBindings\": [\n        {\n            \"name\": \"dana-scale\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"krew-deploy-scaler\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"User\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"dana\"\n                }\n            ]\n        }\n    ]\n}\n",
+      "raw_json_stderr": "",
+      "raw_json": {
+        "clusterRoleBindings": [
+          {
+            "name": "cluster-admin",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "cluster-admin"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:masters"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:generic-garbage-collector",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:generic-garbage-collector"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "generic-garbage-collector",
+                "namespace": "kube-system"
+              }
+            ]
+          }
+        ],
+        "roleBindings": [
+          {
+            "name": "dana-scale",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "krew-deploy-scaler"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "dana"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "delete-secrets": {
+      "args": [
+        "delete",
+        "secrets",
+        "-n",
+        "krew-rbac"
+      ],
+      "returncode": 0,
+      "raw_stdout": "No subjects found with permissions to delete secrets assigned through RoleBindings\n\nCLUSTERROLEBINDING                                      SUBJECT                               TYPE            SA-NAMESPACE\ncluster-admin                                           system:masters                        Group           \nkrew-bot-secrets                                        bot                                   ServiceAccount  krew-rbac\nsystem:controller:generic-garbage-collector             generic-garbage-collector             ServiceAccount  kube-system\nsystem:controller:legacy-service-account-token-cleaner  legacy-service-account-token-cleaner  ServiceAccount  kube-system\nsystem:controller:namespace-controller                  namespace-controller                  ServiceAccount  kube-system\nsystem:kube-controller-manager                          system:kube-controller-manager        User            \n",
+      "raw_stderr": "",
+      "raw_json_stdout": "{\n    \"clusterRoleBindings\": [\n        {\n            \"name\": \"cluster-admin\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"cluster-admin\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"Group\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:masters\"\n                }\n            ]\n        },\n        {\n            \"name\": \"krew-bot-secrets\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"krew-secret-admin\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"bot\",\n                    \"namespace\": \"krew-rbac\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:generic-garbage-collector\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:generic-garbage-collector\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"generic-garbage-collector\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:legacy-service-account-token-cleaner\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:legacy-service-account-token-cleaner\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"legacy-service-account-token-cleaner\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:namespace-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:namespace-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"namespace-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:kube-controller-manager\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:kube-controller-manager\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"User\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:kube-controller-manager\"\n                }\n            ]\n        }\n    ]\n}\n",
+      "raw_json_stderr": "",
+      "raw_json": {
+        "clusterRoleBindings": [
+          {
+            "name": "cluster-admin",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "cluster-admin"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:masters"
+              }
+            ]
+          },
+          {
+            "name": "krew-bot-secrets",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "krew-secret-admin"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "bot",
+                "namespace": "krew-rbac"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:generic-garbage-collector",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:generic-garbage-collector"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "generic-garbage-collector",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:legacy-service-account-token-cleaner",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:legacy-service-account-token-cleaner"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "legacy-service-account-token-cleaner",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:namespace-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:namespace-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "namespace-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:kube-controller-manager",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:kube-controller-manager"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:kube-controller-manager"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "get-nonresource": {
+      "args": [
+        "get",
+        "/krew-probe"
+      ],
+      "returncode": 0,
+      "raw_stdout": "CLUSTERROLEBINDING  SUBJECT       TYPE   SA-NAMESPACE\nkrew-probe-readers  krew-probers  Group  \n",
+      "raw_stderr": "",
+      "raw_json_stdout": "{\n    \"clusterRoleBindings\": [\n        {\n            \"name\": \"krew-probe-readers\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"krew-probe-reader\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"Group\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"krew-probers\"\n                }\n            ]\n        }\n    ]\n}\n",
+      "raw_json_stderr": "",
+      "raw_json": {
+        "clusterRoleBindings": [
+          {
+            "name": "krew-probe-readers",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "krew-probe-reader"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "krew-probers"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "list-pods-all-ns": {
+      "args": [
+        "list",
+        "pods",
+        "-A"
+      ],
+      "returncode": 0,
+      "raw_stdout": "No subjects found with permissions to list pods assigned through RoleBindings\n\nCLUSTERROLEBINDING                                     SUBJECT                              TYPE            SA-NAMESPACE\ncluster-admin                                          system:masters                       Group           \nsystem:controller:attachdetach-controller              attachdetach-controller              ServiceAccount  kube-system\nsystem:controller:cronjob-controller                   cronjob-controller                   ServiceAccount  kube-system\nsystem:controller:daemon-set-controller                daemon-set-controller                ServiceAccount  kube-system\nsystem:controller:deployment-controller                deployment-controller                ServiceAccount  kube-system\nsystem:controller:device-taint-eviction-controller     device-taint-eviction-controller     ServiceAccount  kube-system\nsystem:controller:endpoint-controller                  endpoint-controller                  ServiceAccount  kube-system\nsystem:controller:endpointslice-controller             endpointslice-controller             ServiceAccount  kube-system\nsystem:controller:ephemeral-volume-controller          ephemeral-volume-controller          ServiceAccount  kube-system\nsystem:controller:generic-garbage-collector            generic-garbage-collector            ServiceAccount  kube-system\nsystem:controller:horizontal-pod-autoscaler            horizontal-pod-autoscaler            ServiceAccount  kube-system\nsystem:controller:job-controller                       job-controller                       ServiceAccount  kube-system\nsystem:controller:namespace-controller                 namespace-controller                 ServiceAccount  kube-system\nsystem:controller:node-controller                      node-controller                      ServiceAccount  kube-system\nsystem:controller:persistent-volume-binder             persistent-volume-binder             ServiceAccount  kube-system\nsystem:controller:pod-garbage-collector                pod-garbage-collector                ServiceAccount  kube-system\nsystem:controller:pvc-protection-controller            pvc-protection-controller            ServiceAccount  kube-system\nsystem:controller:replicaset-controller                replicaset-controller                ServiceAccount  kube-system\nsystem:controller:replication-controller               replication-controller               ServiceAccount  kube-system\nsystem:controller:resource-claim-controller            resource-claim-controller            ServiceAccount  kube-system\nsystem:controller:resourcequota-controller             resourcequota-controller             ServiceAccount  kube-system\nsystem:controller:selinux-warning-controller           selinux-warning-controller           ServiceAccount  kube-system\nsystem:controller:statefulset-controller               statefulset-controller               ServiceAccount  kube-system\nsystem:controller:storage-version-migrator-controller  storage-version-migrator-controller  ServiceAccount  kube-system\nsystem:kube-controller-manager                         system:kube-controller-manager       User            \nsystem:kube-scheduler                                  system:kube-scheduler                User            \n",
+      "raw_stderr": "",
+      "raw_json_stdout": "{\n    \"clusterRoleBindings\": [\n        {\n            \"name\": \"cluster-admin\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"cluster-admin\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"Group\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:masters\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:attachdetach-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:attachdetach-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"attachdetach-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:cronjob-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:cronjob-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"cronjob-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:daemon-set-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:daemon-set-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"daemon-set-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:deployment-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:deployment-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"deployment-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:device-taint-eviction-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:device-taint-eviction-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"device-taint-eviction-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:endpoint-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:endpoint-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"endpoint-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:endpointslice-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:endpointslice-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"endpointslice-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:ephemeral-volume-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:ephemeral-volume-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"ephemeral-volume-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:generic-garbage-collector\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:generic-garbage-collector\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"generic-garbage-collector\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:horizontal-pod-autoscaler\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:horizontal-pod-autoscaler\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"horizontal-pod-autoscaler\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:job-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:job-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"job-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:namespace-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:namespace-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"namespace-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:node-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:node-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"node-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:persistent-volume-binder\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:persistent-volume-binder\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"persistent-volume-binder\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:pod-garbage-collector\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:pod-garbage-collector\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"pod-garbage-collector\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:pvc-protection-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:pvc-protection-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"pvc-protection-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:replicaset-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:replicaset-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"replicaset-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:replication-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:replication-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"replication-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:resource-claim-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:resource-claim-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"resource-claim-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:resourcequota-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:resourcequota-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"resourcequota-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:selinux-warning-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:selinux-warning-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"selinux-warning-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:statefulset-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:statefulset-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"statefulset-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:storage-version-migrator-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:storage-version-migrator-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"storage-version-migrator-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:kube-controller-manager\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:kube-controller-manager\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"User\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:kube-controller-manager\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:kube-scheduler\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:kube-scheduler\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"User\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:kube-scheduler\"\n                }\n            ]\n        }\n    ]\n}\n",
+      "raw_json_stderr": "",
+      "raw_json": {
+        "clusterRoleBindings": [
+          {
+            "name": "cluster-admin",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "cluster-admin"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:masters"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:attachdetach-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:attachdetach-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "attachdetach-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:cronjob-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:cronjob-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "cronjob-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:daemon-set-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:daemon-set-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "daemon-set-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:deployment-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:deployment-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "deployment-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:device-taint-eviction-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:device-taint-eviction-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "device-taint-eviction-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:endpoint-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:endpoint-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "endpoint-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:endpointslice-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:endpointslice-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "endpointslice-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:ephemeral-volume-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:ephemeral-volume-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "ephemeral-volume-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:generic-garbage-collector",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:generic-garbage-collector"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "generic-garbage-collector",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:horizontal-pod-autoscaler",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:horizontal-pod-autoscaler"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "horizontal-pod-autoscaler",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:job-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:job-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "job-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:namespace-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:namespace-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "namespace-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:node-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:node-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "node-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:persistent-volume-binder",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:persistent-volume-binder"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "persistent-volume-binder",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:pod-garbage-collector",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:pod-garbage-collector"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "pod-garbage-collector",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:pvc-protection-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:pvc-protection-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "pvc-protection-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:replicaset-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:replicaset-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "replicaset-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:replication-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:replication-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "replication-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:resource-claim-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:resource-claim-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "resource-claim-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:resourcequota-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:resourcequota-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "resourcequota-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:selinux-warning-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:selinux-warning-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "selinux-warning-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:statefulset-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:statefulset-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "statefulset-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:storage-version-migrator-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:storage-version-migrator-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "storage-version-migrator-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:kube-controller-manager",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:kube-controller-manager"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:kube-controller-manager"
+              }
+            ]
+          },
+          {
+            "name": "system:kube-scheduler",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:kube-scheduler"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:kube-scheduler"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "get-pods-as-auditor": {
+      "args": [
+        "get",
+        "pods",
+        "-n",
+        "krew-rbac",
+        "--as=auditor"
+      ],
+      "returncode": 0,
+      "raw_stdout": "Warning: The list might not be complete due to missing permission(s):\n\tThe user is not allowed to list rolebindings in the krew-rbac namespace\n\nROLEBINDING  NAMESPACE  SUBJECT  TYPE   SA-NAMESPACE\nalice-reads  krew-rbac  alice    User   \nalice-reads  krew-rbac  devs     Group  \n\nCLUSTERROLEBINDING                                  SUBJECT                           TYPE            SA-NAMESPACE\ncluster-admin                                       system:masters                    Group           \nsystem:controller:deployment-controller             deployment-controller             ServiceAccount  kube-system\nsystem:controller:device-taint-eviction-controller  device-taint-eviction-controller  ServiceAccount  kube-system\nsystem:controller:endpoint-controller               endpoint-controller               ServiceAccount  kube-system\nsystem:controller:endpointslice-controller          endpointslice-controller          ServiceAccount  kube-system\nsystem:controller:ephemeral-volume-controller       ephemeral-volume-controller       ServiceAccount  kube-system\nsystem:controller:generic-garbage-collector         generic-garbage-collector         ServiceAccount  kube-system\nsystem:controller:namespace-controller              namespace-controller              ServiceAccount  kube-system\nsystem:controller:node-controller                   node-controller                   ServiceAccount  kube-system\nsystem:controller:persistent-volume-binder          persistent-volume-binder          ServiceAccount  kube-system\nsystem:controller:pvc-protection-controller         pvc-protection-controller         ServiceAccount  kube-system\nsystem:controller:resource-claim-controller         resource-claim-controller         ServiceAccount  kube-system\nsystem:controller:selinux-warning-controller        selinux-warning-controller        ServiceAccount  kube-system\nsystem:controller:statefulset-controller            statefulset-controller            ServiceAccount  kube-system\nsystem:kube-scheduler                               system:kube-scheduler             User            \n",
+      "raw_stderr": "",
+      "raw_json_stdout": "Warning: The list might not be complete due to missing permission(s):\n\tThe user is not allowed to list rolebindings in the krew-rbac namespace\n\n{\n    \"clusterRoleBindings\": [\n        {\n            \"name\": \"cluster-admin\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"cluster-admin\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"Group\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:masters\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:deployment-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:deployment-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"deployment-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:device-taint-eviction-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:device-taint-eviction-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"device-taint-eviction-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:endpoint-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:endpoint-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"endpoint-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:endpointslice-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:endpointslice-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"endpointslice-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:ephemeral-volume-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:ephemeral-volume-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"ephemeral-volume-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:generic-garbage-collector\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:generic-garbage-collector\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"generic-garbage-collector\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:namespace-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:namespace-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"namespace-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:node-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:node-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"node-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:persistent-volume-binder\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:persistent-volume-binder\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"persistent-volume-binder\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:pvc-protection-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:pvc-protection-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"pvc-protection-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:resource-claim-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:resource-claim-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"resource-claim-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:selinux-warning-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:selinux-warning-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"selinux-warning-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:controller:statefulset-controller\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:controller:statefulset-controller\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"ServiceAccount\",\n                    \"name\": \"statefulset-controller\",\n                    \"namespace\": \"kube-system\"\n                }\n            ]\n        },\n        {\n            \"name\": \"system:kube-scheduler\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"ClusterRole\",\n                \"name\": \"system:kube-scheduler\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"User\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"system:kube-scheduler\"\n                }\n            ]\n        }\n    ],\n    \"roleBindings\": [\n        {\n            \"name\": \"alice-reads\",\n            \"roleRef\": {\n                \"apiGroup\": \"rbac.authorization.k8s.io\",\n                \"kind\": \"Role\",\n                \"name\": \"pod-reader\"\n            },\n            \"subjects\": [\n                {\n                    \"kind\": \"User\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"alice\"\n                },\n                {\n                    \"kind\": \"Group\",\n                    \"apiGroup\": \"rbac.authorization.k8s.io\",\n                    \"name\": \"devs\"\n                }\n            ]\n        }\n    ]\n}\n",
+      "raw_json_stderr": "",
+      "raw_json": {
+        "clusterRoleBindings": [
+          {
+            "name": "cluster-admin",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "cluster-admin"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:masters"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:deployment-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:deployment-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "deployment-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:device-taint-eviction-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:device-taint-eviction-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "device-taint-eviction-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:endpoint-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:endpoint-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "endpoint-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:endpointslice-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:endpointslice-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "endpointslice-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:ephemeral-volume-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:ephemeral-volume-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "ephemeral-volume-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:generic-garbage-collector",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:generic-garbage-collector"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "generic-garbage-collector",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:namespace-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:namespace-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "namespace-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:node-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:node-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "node-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:persistent-volume-binder",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:persistent-volume-binder"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "persistent-volume-binder",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:pvc-protection-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:pvc-protection-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "pvc-protection-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:resource-claim-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:resource-claim-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "resource-claim-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:selinux-warning-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:selinux-warning-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "selinux-warning-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:controller:statefulset-controller",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:controller:statefulset-controller"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "statefulset-controller",
+                "namespace": "kube-system"
+              }
+            ]
+          },
+          {
+            "name": "system:kube-scheduler",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:kube-scheduler"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "system:kube-scheduler"
+              }
+            ]
+          }
+        ],
+        "roleBindings": [
+          {
+            "name": "alice-reads",
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "Role",
+              "name": "pod-reader"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "alice"
+              },
+              {
+                "kind": "Group",
+                "apiGroup": "rbac.authorization.k8s.io",
+                "name": "devs"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "errors": {
+    "unknown-namespace": {
+      "args": [
+        "get",
+        "pods",
+        "-n",
+        "no-such-ns"
+      ],
+      "returncode": 1,
+      "raw_stdout": "",
+      "raw_stderr": "Error: validation: validating namespace: \"no-such-ns\" not found\n"
+    },
+    "unknown-resource": {
+      "args": [
+        "get",
+        "bogus",
+        "-n",
+        "krew-rbac"
+      ],
+      "returncode": 1,
+      "raw_stdout": "",
+      "raw_stderr": "Error: resolving resource: the server doesn't have a resource type \"bogus\"\n"
+    }
+  }
+}

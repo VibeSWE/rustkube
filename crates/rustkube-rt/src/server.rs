@@ -53,6 +53,8 @@ pub struct Conn {
     pub next_seq: Option<u64>,
     /// `EPOLLOUT` currently requested.
     pub want_out: bool,
+    /// Wire protocol version spoken by this peer (`API_VERSION_V1` or `API_VERSION_V2`).
+    pub proto: u8,
 }
 
 /// Outcome of a queue/flush operation.
@@ -77,6 +79,7 @@ impl Conn {
             out_bytes: 0,
             next_seq: None,
             want_out: false,
+            proto: api::API_VERSION_V1,
         }
     }
 
@@ -86,9 +89,9 @@ impl Conn {
         self.out_bytes
     }
 
-    /// Queues `frame` (+ fds) and tries to flush.
+    /// Queues `frame` (+ fds) encoded at this connection's wire protocol version and tries to flush.
     pub fn send(&mut self, frame: &Frame, fds: Vec<OwnedFd>, scratch: &mut Vec<u8>) -> Flow {
-        api::encode_frame(scratch, frame);
+        api::encode_frame_version(scratch, self.proto, frame);
         self.push_raw(scratch.as_slice().into(), fds)
     }
 
@@ -169,6 +172,12 @@ impl Conns {
         }
         self.slots.push(Some(c));
         Some(self.slots.len() - 1)
+    }
+
+    /// Connection `i` (shared).
+    #[must_use]
+    pub fn get(&self, i: usize) -> Option<&Conn> {
+        self.slots.get(i).and_then(Option::as_ref)
     }
 
     /// Connection `i`.

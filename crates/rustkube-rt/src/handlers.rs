@@ -223,8 +223,21 @@ pub fn validate_sandbox_spec(s: &SandboxSpec) -> Result<(), ApiErr> {
     Ok(())
 }
 
-/// Splits `items` into frames that each encode within `MAX_FRAME`; `mk(chunk, last)`.
+/// Splits `items` into frames that each encode within `MAX_FRAME` at [`api::API_VERSION`];
+/// `mk(chunk, last)`.
 pub fn chunk_frames<T: Clone>(
+    req_id: u32,
+    items: &[T],
+    mk: &dyn Fn(Vec<T>, bool) -> Response,
+    out: &mut Vec<Vec<u8>>,
+) {
+    chunk_frames_version(api::API_VERSION, req_id, items, mk, out);
+}
+
+/// Splits `items` into frames that each encode within `MAX_FRAME` at protocol `version`;
+/// `mk(chunk, last)`.
+pub fn chunk_frames_version<T: Clone>(
+    version: u8,
     req_id: u32,
     items: &[T],
     mk: &dyn Fn(Vec<T>, bool) -> Response,
@@ -233,8 +246,9 @@ pub fn chunk_frames<T: Clone>(
     let mut scratch = Vec::new();
     let mut rest = items;
     if rest.is_empty() {
-        api::encode_frame(
+        api::encode_frame_version(
             &mut scratch,
+            version,
             &Frame::Response {
                 req_id,
                 resp: mk(Vec::new(), true),
@@ -248,7 +262,7 @@ pub fn chunk_frames<T: Clone>(
         loop {
             let (head, tail) = rest.split_at(n);
             let resp = mk(head.to_vec(), tail.is_empty());
-            api::encode_frame(&mut scratch, &Frame::Response { req_id, resp });
+            api::encode_frame_version(&mut scratch, version, &Frame::Response { req_id, resp });
             if scratch.len() <= api::MAX_FRAME || n == 1 {
                 out.push(std::mem::take(&mut scratch));
                 rest = tail;
@@ -277,6 +291,7 @@ fn container_status(
     rec: &ContainerRec,
     id: ContainerId,
     incomplete: bool,
+    logs_drained: bool,
 ) -> Option<ContainerStatus> {
     Some(ContainerStatus {
         id,
@@ -289,10 +304,15 @@ fn container_status(
         exit: rec.exit,
         log_path: rec.spec.log_path.clone(),
         log_incomplete: incomplete,
+        logs_drained: Some(logs_drained),
     })
 }
 
 impl Rt {
+    fn conn_proto(&self, i: usize) -> u8 {
+        self.conns.get(i).map_or(api::API_VERSION_V1, |c| c.proto)
+    }
+
     /// Queues one response (+ fds) on connection `i`.
     pub(crate) fn reply(&mut self, i: usize, req_id: u32, resp: Response, fds: Vec<OwnedFd>) {
         let flow = match self.conns.get_mut(i) {
@@ -343,8 +363,10 @@ impl Rt {
             }
             Request::ListSandboxes => {
                 let list = self.sandbox_statuses();
+                let ver = self.conn_proto(i);
                 let mut frames = Vec::new();
-                chunk_frames(
+                chunk_frames_version(
+                    ver,
                     req_id,
                     &list,
                     &|list, last| Response::Sandboxes { list, more: !last },
@@ -373,8 +395,10 @@ impl Rt {
         match req {
             Request::ListContainers(pod) => {
                 let list = self.container_statuses(pod.as_ref());
+                let ver = self.conn_proto(i);
                 let mut frames = Vec::new();
-                chunk_frames(
+                chunk_frames_version(
+                    ver,
                     req_id,
                     &list,
                     &|list, last| Response::Containers { list, more: !last },
@@ -447,8 +471,10 @@ impl Rt {
     fn snapshot(&mut self, i: usize, req_id: u32) {
         let sb = self.sandbox_statuses();
         let cs = self.container_statuses(None);
+        let ver = self.conn_proto(i);
         let mut frames = Vec::new();
-        chunk_frames(
+        chunk_frames_version(
+            ver,
             req_id,
             &sb,
             &|sandboxes, _| Response::SnapshotChunk {
@@ -458,7 +484,8 @@ impl Rt {
             &mut frames,
         );
         if !cs.is_empty() {
-            chunk_frames(
+            chunk_frames_version(
+                ver,
                 req_id,
                 &cs,
                 &|containers, _| Response::SnapshotChunk {
@@ -469,8 +496,9 @@ impl Rt {
             );
         }
         let mut end = Vec::new();
-        api::encode_frame(
+        api::encode_frame_version(
             &mut end,
+            ver,
             &Frame::Response {
                 req_id,
                 resp: Response::SnapshotEnd {
@@ -506,12 +534,13 @@ impl Rt {
             .iter()
             .filter(|(_, c)| pod.is_none() || c.spec.pod_uid.as_ref() == pod)
             .filter_map(|(id, c)| {
+                let live = self.live(id);
                 let incomplete = c.log_incomplete
                     || self.log_incomplete.contains(id)
-                    || self
-                        .live(id)
-                        .is_some_and(crate::supervise::Live::log_incomplete);
-                container_status(c, *id, incomplete)
+                    || live.is_some_and(crate::supervise::Live::log_incomplete);
+                let logs_drained = c.state == ContainerState::Exited
+                    && live.is_none_or(crate::supervise::Live::logs_drained);
+                container_status(c, *id, incomplete, logs_drained)
             })
             .collect()
     }

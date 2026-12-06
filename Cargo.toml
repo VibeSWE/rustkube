@@ -35,6 +35,9 @@
 #   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
 #     crates/rk-mount       openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, tmpfs, fsGroup walker
 #     crates/rk-projected   atomic ..data writer (ConfigMap/Secret/downwardAPI/SA token/projected), emptyDir, hostPath
+#   Tier 1 (node, naming contract, zero dependencies):
+#     crates/rk-crilog      rotated CRI log names (`<attempt>.log.<stamp>`): one formatter/parser/order
+#                           for the rustkube-rt writer and the rk-kubelet-streaming follower
 #   Tier 1 (node, CSI plugin manager + volume reconciler, tokio + bare hyper HTTP/2 UDS):
 #     crates/rk-csi-node    inotify plugins_registry watcher, kubelet registration handshake,
 #                           CSI v1 Identity/Node gRPC over UDS (hand-rolled proto3, no tonic/prost)
@@ -124,6 +127,7 @@ members = [
     "crates/rk-crd",
     "crates/rk-metrics-api",
     "crates/rk-mount",
+    "crates/rk-crilog",
     "crates/rk-projected",
     "crates/rk-dst",
     "crates/rk-stream",
@@ -214,6 +218,7 @@ default-members = [
     "crates/rk-crd",
     "crates/rk-metrics-api",
     "crates/rk-mount",
+    "crates/rk-crilog",
     "crates/rk-projected",
     "crates/rk-dst",
     "crates/rk-stream",
@@ -307,6 +312,7 @@ rk-metrics-api = { path = "crates/rk-metrics-api" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }
+rk-crilog = { path = "crates/rk-crilog" }
 rk-projected = { path = "crates/rk-projected" }
 rk-stream = { path = "crates/rk-stream" }
 rk-informer = { path = "crates/rk-informer" }
