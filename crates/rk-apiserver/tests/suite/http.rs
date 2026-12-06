@@ -2604,8 +2604,9 @@ fn r3_p1_1_future_rv_watch_with_i64_max_timeout_returns_504_without_panic() {
             h2: false,
         };
 
-        // 1. Reachable future RV + timeoutSeconds=i64::MAX catches up and
-        // rearms the watch timeout without panicking.
+        // 1. Reachable future RV + largest non-wrapping positive timeoutSeconds
+        // (9223372036 s ~= 292 years, upstream `get.go:274`) catches up and
+        // activates the watch timeout without panicking.
         let (code, seed) = c.json("POST", CMS, &cm("max-timeout-seed")).await;
         assert_eq!(code, 201, "{seed}");
         let cur: u64 = seed["metadata"]["resourceVersion"]
@@ -2614,12 +2615,12 @@ fn r3_p1_1_future_rv_watch_with_i64_max_timeout_returns_504_without_panic() {
             .parse()
             .unwrap();
         let target = cur + 1;
+        let max_positive_secs: i64 = i64::MAX / 1_000_000_000;
         let mut resp = c
             .open(
                 "GET",
                 &format!(
-                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={target}&timeoutSeconds={}",
-                    i64::MAX
+                    "{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&resourceVersion={target}&timeoutSeconds={max_positive_secs}"
                 ),
                 &[],
                 Vec::new(),

@@ -34,6 +34,7 @@ use rk_apiserver::rest::{WatchResponse, error_response};
 use rk_apiserver::server::{
     BOOKMARK_INTERVAL, BodyError, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES,
     ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT, extract_authorization_header,
+    next_bookmark_time, watch_deadline,
 };
 use rk_apiserver::{
     ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, Credentials, Decision,
@@ -1248,11 +1249,20 @@ async fn pump(
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
 ) {
+    // Capture the watch deadline once at start (upstream `get.go:281`), keeping
+    // the original timeout budget across any WatchList `WaitFresh` wait, and
+    // schedule periodic + pre-deadline (`deadline - 2s`) bookmarks
+    // (`cache_watcher.go:233-269`, `reflector.go:588,1058`).
     let timeout = w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT);
+    let start = Instant::now();
+    let deadline_at = watch_deadline(start, timeout);
+    let has_deadline = deadline_at.is_some();
     let mut timer_armed = !w.stream.is_waiting_fresh();
-    let deadline = tokio::time::sleep(timeout);
+    let deadline = tokio::time::sleep_until(deadline_at.unwrap_or(start));
     tokio::pin!(deadline);
-    let mut tick = tokio::time::interval_at(Instant::now() + every, every);
+    let mut next_bm = next_bookmark_time(start, deadline_at, every);
+    let bm_sleep = tokio::time::sleep_until(next_bm.unwrap_or(start));
+    tokio::pin!(bm_sleep);
     loop {
         let step = tokio::select! {
             ev = core::future::poll_fn(|cx| match w.stream.poll_out(cx) {
@@ -1262,8 +1272,8 @@ async fn pump(
                 }
                 Poll::Pending => Poll::Pending,
             }) => ev,
-            _ = tick.tick(), if timer_armed => Step::Tick,
-            () = &mut deadline, if timer_armed => Step::Stop,
+            () = &mut bm_sleep, if timer_armed && next_bm.is_some() => Step::Tick,
+            () = &mut deadline, if timer_armed && has_deadline => Step::Stop,
             () = tx.closed() => Step::Stop,
             _ = stopped(&mut stop) => Step::Stop,
         };
@@ -1272,22 +1282,35 @@ async fn pump(
             Step::Event(Some(ev)) => {
                 if rearm && ev.event != EventType::Error {
                     timer_armed = true;
-                    deadline.set(tokio::time::sleep(timeout));
+                    next_bm = next_bookmark_time(Instant::now(), deadline_at, every);
+                    if let Some(at) = next_bm {
+                        bm_sleep.as_mut().reset(at);
+                    }
                 }
                 ev
             }
             Step::FreshReady => {
                 if rearm {
                     timer_armed = true;
-                    deadline.set(tokio::time::sleep(timeout));
+                    next_bm = next_bookmark_time(Instant::now(), deadline_at, every);
+                    if let Some(at) = next_bm {
+                        bm_sleep.as_mut().reset(at);
+                    }
                 }
                 continue;
             }
             // Sampled before the drain check inside `progress_bookmark_at`.
-            Step::Tick => match w.stream.progress_bookmark_at(progress()) {
-                Some(ev) => ev,
-                None => continue,
-            },
+            Step::Tick => {
+                let fired_at = next_bm.unwrap_or_else(Instant::now);
+                next_bm = next_bookmark_time(Instant::now().max(fired_at), deadline_at, every);
+                if let Some(at) = next_bm {
+                    bm_sleep.as_mut().reset(at);
+                }
+                match w.stream.progress_bookmark_at(progress()) {
+                    Some(ev) => ev,
+                    None => continue,
+                }
+            }
             Step::Event(None) | Step::Stop => break,
         };
         let terminal = ev.event == EventType::Error;
@@ -1297,7 +1320,7 @@ async fn pump(
         }
         let sent = tokio::select! {
             r = tx.send(Bytes::from(buf)) => r.is_ok(),
-            () = &mut deadline, if timer_armed => false,
+            () = &mut deadline, if timer_armed && has_deadline => false,
             _ = stopped(&mut stop) => false,
         };
         if !sent || terminal {

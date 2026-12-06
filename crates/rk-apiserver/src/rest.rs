@@ -13,6 +13,7 @@
 //! objects.
 
 use core::task::{Context, Poll};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_core::Binding;
@@ -36,8 +37,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, DeleteOutcome, ListParams, MAX_RETRIES, UpdateMode, WriteOpts, clear_type_meta,
-    qr, rv_string, scope_ns, unconditional_update_invalid,
+    ApiPipeline, Clock, DeleteOutcome, ListParams, MAX_RETRIES, UpdateMode, WriteOpts,
+    clear_type_meta, qr, rv_string, scope_ns, unconditional_update_invalid,
 };
 use crate::registry::{self, ResourceDef, ResourceId};
 use crate::ssa::{
@@ -742,11 +743,82 @@ fn deleted_status<K: ApiKind>(obj: &K) -> Status {
 
 /// Erases a typed watch into encoded frames in the negotiated target
 /// (object, `Table`, or `PartialObjectMetadata`).
+///
+/// `Table` events are converted when they are encoded, like upstream's
+/// `watchEmbeddedEncoder.doEncode` (`handlers/response.go:80-99`): ages are
+/// relative to "now" at each event (`table.now_unix` is refreshed from
+/// `clock`), and `columnDefinitions` are sent with the first event only
+/// (`NoHeaders` afterwards).
 struct ErasedWatch<K, W> {
     inner: KindWatch<K, W>,
     format: WireFormat,
     target: Target,
     table: TableOptions,
+    clock: Arc<dyn Clock>,
+}
+
+/// Lifetime of a watch stream from its `timeoutSeconds` (upstream
+/// `handlers/get.go:272-281`): upstream multiplies signed `int64` seconds by
+/// `1e9` (`time.Duration(*opts.TimeoutSeconds) * time.Second`), where signed
+/// 64-bit overflow wraps two's-complement (`9223372037` wraps negative and
+/// expires immediately; `-9223372037` wraps positive). When the resulting
+/// duration is `0` (unset, `0`, or a wrapping multiple of `2^64` ns), it uses
+/// `minRequestTimeout * (1 + rand)` in `[30m, 60m)` with
+/// [`crate::server::DEFAULT_WATCH_TIMEOUT`] as `minRequestTimeout` (`jitter /
+/// 2^64` is the random fraction); when negative, `context.WithTimeout` is
+/// already expired (`Duration::ZERO`).
+///
+/// Note: upstream's configurable `--min-request-timeout` flag is out of scope
+/// here; RustKube uses the upstream default 1800 s.
+pub(crate) fn watch_timeout(timeout_seconds: Option<i64>, jitter: u64) -> Duration {
+    const NANOS_PER_SEC: i64 = 1_000_000_000;
+    let nanos = timeout_seconds.map_or(0_i64, |s| s.wrapping_mul(NANOS_PER_SEC));
+    if nanos > 0 {
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(0))
+    } else if nanos < 0 {
+        Duration::ZERO
+    } else {
+        let min = crate::server::DEFAULT_WATCH_TIMEOUT;
+        let extra = (min.as_nanos() * u128::from(jitter)) >> 64;
+        min + Duration::from_nanos(u64::try_from(extra).unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod watch_timeout_tests {
+    use super::watch_timeout;
+    use std::time::Duration;
+
+    #[test]
+    fn zero_and_unset_are_the_randomised_default_negative_is_expired() {
+        let min = Duration::from_secs(1800);
+        for unset in [None, Some(0)] {
+            assert_eq!(watch_timeout(unset, 0), min);
+            assert_eq!(watch_timeout(unset, 1 << 63), min + min / 2);
+            let max = watch_timeout(unset, u64::MAX);
+            assert!(
+                max > min * 2 - Duration::from_micros(1) && max < min * 2,
+                "{max:?}"
+            );
+        }
+        assert_eq!(watch_timeout(Some(-1), 7), Duration::ZERO);
+        assert_eq!(watch_timeout(Some(1), 7), Duration::from_secs(1));
+        // Upstream `get.go:274`: `time.Duration(s) * time.Second` wraps int64.
+        assert_eq!(
+            watch_timeout(Some(9_223_372_036), 7),
+            Duration::from_secs(9_223_372_036)
+        );
+        assert_eq!(watch_timeout(Some(9_223_372_037), 7), Duration::ZERO);
+        assert_eq!(
+            watch_timeout(Some(-9_223_372_037), 7),
+            Duration::from_nanos(
+                u64::try_from((-9_223_372_037_i64).wrapping_mul(1_000_000_000)).unwrap_or(0)
+            )
+        );
+        assert_eq!(watch_timeout(Some(i64::MAX), 7), Duration::ZERO);
+        // `i64::MIN * 1e9 == 0` mod 2^64, hitting the `timeout == 0` default.
+        assert_eq!(watch_timeout(Some(i64::MIN), 0), min);
+    }
 }
 
 fn encode_event<M: Message>(
@@ -788,12 +860,13 @@ pub(crate) fn error_out(e: &ApiError) -> WatchOut {
 
 impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
     /// Encodes `o` in the negotiated target.
-    fn encode_obj(&self, event: EventType, o: &K, bookmark: bool, end: bool) -> WatchOut {
+    fn encode_obj(&mut self, event: EventType, o: &K, bookmark: bool, end: bool) -> WatchOut {
         let f = self.format;
         let rv = o.meta().resource_version.clone();
         match self.target {
             Target::Object => encode_event(event, o, rv, end, f),
             Target::Table => {
+                self.table.now_unix = self.clock.now().unix_seconds();
                 let t = if bookmark {
                     // Upstream `asTable` converts the bookmark object itself:
                     // one row whose object is the bookmark's
@@ -812,10 +885,12 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
                 } else {
                     K::table(core::slice::from_ref(o), None, &self.table)
                 };
-                match t {
+                let out = match t {
                     Ok(t) => encode_event(event, &t, rv, end, f),
-                    Err(e) => error_out(&ApiError::wire(&e)),
-                }
+                    Err(e) => return error_out(&ApiError::wire(&e)),
+                };
+                self.table.no_headers = true;
+                out
             }
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
                 let mut body = Vec::new();
@@ -840,7 +915,7 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
         }
     }
 
-    fn encode_item(&self, item: WatchItem<K>) -> WatchOut {
+    fn encode_item(&mut self, item: WatchItem<K>) -> WatchOut {
         match item {
             WatchItem::Added(o) => self.encode_obj(EventType::Added, &o, false, false),
             WatchItem::Modified(o) => self.encode_obj(EventType::Modified, &o, false, false),
@@ -1951,7 +2026,7 @@ where
     /// Validates negotiated `Table` query options (e.g. `includeObject`)
     /// **before** any storage read or write occurs, so invalid `Table` query
     /// parameters never mutate storage.
-    fn validate_table_opts(c: &Call<'_, '_>, n: Negotiated) -> ApiResult<()> {
+    pub(crate) fn validate_table_opts(c: &Call<'_, '_>, n: Negotiated) -> ApiResult<()> {
         if n.target == Target::Table {
             c.q()
                 .table_include_object()
@@ -2096,10 +2171,8 @@ where
         };
         let table = self.table_opts(c, n)?;
         let inner = self.watch::<K>(ns, &p).await?;
-        let timeout = q
-            .timeout_seconds()
-            .and_then(|s| u64::try_from(s).ok())
-            .map(Duration::from_secs);
+        let jitter = u64::from_le_bytes(self.random_bytes());
+        let timeout = Some(watch_timeout(q.timeout_seconds(), jitter));
         Ok(RestReply::Watch(WatchResponse {
             content_type: n.content_type(),
             format: n.format,
@@ -2108,6 +2181,7 @@ where
                 format: n.format,
                 target: n.target,
                 table,
+                clock: Arc::clone(&self.clock),
             }),
             timeout,
             warnings: Vec::new(),

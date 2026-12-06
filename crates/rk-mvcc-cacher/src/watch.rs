@@ -11,10 +11,13 @@
 //!   [`WatchCursor::rev_has_more`] until the last of them is delivered.
 //! * **Bounded queues, never stalled writers.** The writer pushes one 8-byte
 //!   `Arc<Delta>` per matching watcher. When a queue is full the watcher is marked
-//!   overflowed, its queue is freed and it is deregistered; its next poll returns a
-//!   deterministic `410 Gone` ([`StoreError::Compacted`]) naming the first revision it
-//!   could not receive. Events are never silently dropped and the writer never
-//!   waits on a slow consumer.
+//!   overflowed, its queue is freed and it is deregistered; its next poll closes
+//!   the watcher ([`StoreError::Transient`] with
+//!   [`rk_store_api::WATCH_OVERFLOWED`], upstream `cache_watcher.go:186`) when its
+//!   resume revision is still retained in history, or returns `410 Gone`
+//!   ([`StoreError::Compacted`]) if history has actually compacted past it.
+//!   Events are never silently dropped and the writer never waits on a slow
+//!   consumer.
 //! * **Catch-up from history.** `subscribe(from_rev)` registers for live events
 //!   `> head` atomically with commits, and replays `(from_rev, head]` by pulling
 //!   directly from the shared [`crate::DeltaRing`] (not counted against the queue).
@@ -102,9 +105,41 @@ struct SlotState {
     cap: usize,
     /// Revision of the first event that did not fit (`410 Gone`).
     overflow: Option<u64>,
+    /// Revision whose leading delta(s) were already popped by the live
+    /// consumer while additional deltas of the same atomic revision remain
+    /// at the front of `queue`. On overflow, only this exposed remainder is
+    /// retained so a client that already observed `open_rev` never skips the
+    /// rest of that revision when resuming at `open_rev` (upstream
+    /// `watch_cache_history.go:177,240`).
+    open_rev: Option<u64>,
     waker: Option<Waker>,
     bookmarks: bool,
     last_bookmark: u64,
+}
+
+impl SlotState {
+    /// Discards all unexposed queued items on overflow while preserving the
+    /// leading remainder of an already-exposed atomic revision (`open_rev`),
+    /// if any, so a slow consumer never observes a half-delivered revision
+    /// before closing.
+    fn discard_unexposed_on_overflow(&mut self) {
+        let Some(open_rev) = self.open_rev else {
+            self.queue = VecDeque::new();
+            return;
+        };
+        let keep = self
+            .queue
+            .iter()
+            .take_while(|item| matches!(item, Item::Delta(d) if d.rev == open_rev))
+            .count();
+        if keep == 0 {
+            self.queue = VecDeque::new();
+            self.open_rev = None;
+        } else {
+            self.queue.truncate(keep);
+            self.queue.shrink_to_fit();
+        }
+    }
 }
 
 /// Shared per-watcher state (queue + waker), touched by the writer and the cursor.
@@ -139,6 +174,7 @@ impl Slot {
                 // Never clamped: `0` means "no live events may be buffered".
                 cap: opts.queue_capacity,
                 overflow: None,
+                open_rev: None,
                 waker: None,
                 bookmarks: opts.bookmarks,
                 last_bookmark: skip_through,
@@ -305,9 +341,11 @@ impl Registry {
                 }
                 slot.last_matched.store(delta.rev, Ordering::Release);
                 if st.queue.len() >= st.cap {
-                    // Deterministic 410: free the queue now, report on next poll.
+                    // Deterministic overflow close: free unexposed queued items
+                    // now (preserving any remainder of an already-exposed atomic
+                    // revision), report on next poll after that revision ends.
                     st.overflow = Some(delta.rev);
-                    st.queue = VecDeque::new();
+                    st.discard_unexposed_on_overflow();
                     slot.overflowed.store(true, Ordering::Release);
                     overflowed += 1;
                     self.evict.push((*id, slot.clone()));
@@ -381,7 +419,7 @@ impl Registry {
             slot.last_matched.store(rev, Ordering::Release);
             if st.queue.len().saturating_add(group.len()) > st.cap {
                 st.overflow = Some(rev);
-                st.queue = VecDeque::new();
+                st.discard_unexposed_on_overflow();
                 slot.overflowed.store(true, Ordering::Release);
                 overflowed += 1;
                 self.evict.push((id, slot.clone()));
@@ -626,19 +664,26 @@ impl MvccWatch {
         true
     }
 
-    /// Enter the sticky `410 Gone` state if the writer overflowed this watcher.
-    /// Returns `true` when the cursor is (now) failed because of overflow.
+    /// Enter the sticky terminal state if the writer overflowed this watcher.
+    ///
+    /// Upstream (`cache_watcher.go:186-216`) closes a slow watcher rather than
+    /// emitting a stale-history `410` when its resume revision is still
+    /// retained in history: closing lets the client resume without relisting.
+    /// Only when the history ring has actually evicted `self.pos` does this
+    /// report [`StoreError::Compacted`].
     fn check_overflow(&mut self) -> bool {
         if matches!(self.phase, Phase::Failed(_)) || !self.slot.overflowed.load(Ordering::Acquire) {
             return false;
         }
-        let first_lost = lock(&self.slot.state)
-            .overflow
-            .unwrap_or(self.pos.saturating_add(1));
-        self.fail(StoreError::Compacted {
-            requested: Revision(self.pos),
-            compacted: Revision(first_lost),
-        });
+        let floor = read(&self.core.ring).floor();
+        if self.pos < floor {
+            self.fail(StoreError::Compacted {
+                requested: Revision(self.pos),
+                compacted: Revision(floor),
+            });
+        } else {
+            self.fail(StoreError::Transient(rk_store_api::WATCH_OVERFLOWED));
+        }
         true
     }
 
@@ -730,12 +775,27 @@ impl MvccWatch {
         // empty afterwards, every event `<= head` for this prefix was delivered.
         let head = self.core.rev.load(Ordering::Acquire);
         let mut st = lock(&self.slot.state);
-        // An overflow frees the queue, so an empty queue does *not* prove delivery:
-        // events that were queued (then dropped) are undelivered. Never advance
-        // `pos` past them — resuming from `position()` must replay them. A close
-        // (set under this lock by `Registry::close_all`) is terminal the same way: the
-        // caller fails with `503` at the last *delivered* revision.
-        if st.overflow.is_some() || self.slot.closed.load(Ordering::Acquire) {
+        if self.slot.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        // An overflow frees unexposed queued items, so an empty queue does *not*
+        // prove delivery: never advance `pos` from `head`. If an atomic revision
+        // was already partially delivered (`MORE_IN_REV`), drain its preserved
+        // remainder first so the consumer never skips part of that revision on
+        // reconnect (upstream `watch_cache_history.go:177,240`).
+        if st.overflow.is_some() {
+            if self.flags & MORE_IN_REV != 0 {
+                if let Some(item) = st.queue.pop_front() {
+                    let more_same_rev = matches!(
+                        (&item, st.queue.front()),
+                        (Item::Delta(a), Some(Item::Delta(b))) if a.rev == b.rev
+                    );
+                    if !more_same_rev {
+                        st.open_rev = None;
+                    }
+                    return Some((item, !more_same_rev));
+                }
+            }
             return None;
         }
         if let Some(item) = st.queue.pop_front() {
@@ -743,6 +803,10 @@ impl MvccWatch {
                 (&item, st.queue.front()),
                 (Item::Delta(a), Some(Item::Delta(b))) if a.rev == b.rev
             );
+            st.open_rev = match &item {
+                Item::Delta(a) if more_same_rev => Some(a.rev),
+                _ => None,
+            };
             return Some((item, !more_same_rev));
         }
         let replaced = match &st.waker {
@@ -805,10 +869,14 @@ impl WatchCursor for MvccWatch {
 
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
         loop {
-            // Close and overflow are terminal and checked before *any* delivery
-            // (buffered catch-up deltas and WatchList initial events included).
+            // Close is terminal; overflow is deferred only while the remainder
+            // of an already-exposed atomic revision (`MORE_IN_REV`) is still
+            // being delivered so a client never resumes past undelivered events
+            // of that revision (upstream `watch_cache_history.go:177,240`).
             self.check_closed();
-            self.check_overflow();
+            if self.flags & MORE_IN_REV == 0 {
+                self.check_overflow();
+            }
             if let Some(item) = self.buf.pop_front() {
                 let more_same_rev = matches!(
                     (&item, self.buf.front()),
