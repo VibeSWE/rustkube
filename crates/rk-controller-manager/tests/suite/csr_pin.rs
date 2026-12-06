@@ -10,8 +10,8 @@ use rk_api_meta::Time;
 use rk_authn::csr::usages;
 use rk_authn::{
     CaBootstrapConfig, ClusterCa, EXTRA_CLIENT_CERT_PUBKEY_SHA256, EXTRA_CLIENT_CERT_SHA256,
-    LeafCertSpec, SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SystemClock, generate_node_client_csr,
-    public_key_sha256_hex, sha256_hex,
+    KeyUsageBits, LeafCertSpec, SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SystemClock, decode_pem_all,
+    generate_node_client_csr, parse_certificate, public_key_sha256_hex, sha256_hex,
 };
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
@@ -21,8 +21,8 @@ use rk_client_api::{
 use rk_controller_manager::csr::{
     CLAIM_NAMESPACE, CertFingerprint, ClaimIssuer, CsrControllerConfig, CsrObj, ExtendOutcome,
     IssuedRecord, MAX_CLAIM_FINGERPRINTS, NodeClaim, PinError, PinRequest,
-    REASON_NODE_IDENTITY_CLAIMED, claim_name, extend_claim, is_approved, pin_installed_certificate,
-    reconcile_csr_at, request_sha256,
+    REASON_NODE_IDENTITY_CLAIMED, SignOutcome, claim_name, extend_claim, is_approved,
+    pin_installed_certificate, reconcile_csr_at, request_sha256, sign_request,
 };
 
 use super::*;
@@ -1497,4 +1497,93 @@ async fn r3b_p1_4_sar_auto_approved_retry_never_falls_back_to_operator() {
         "expected Failed({REASON_NODE_IDENTITY_CLAIMED}), got {:?}",
         done_self.0.status.conditions
     );
+}
+
+/// Astra R2 P2-2: signing an approved RSA kubelet client CSR that requests
+/// `["digital signature", "key encipherment", "client auth"]` preserves BOTH
+/// `DIGITAL_SIGNATURE` and `KEY_ENCIPHERMENT` in the issued X.509 `KeyUsage`
+/// extension (while a CSR without `"key encipherment"` emits `DIGITAL_SIGNATURE`
+/// only).
+#[test]
+fn r3_p2_2_sign_request_rsa_client_csr_preserves_key_encipherment_usage() {
+    const RSA_CLIENT_CSR: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----
+MIICfTCCAWUCAQAwODEVMBMGA1UECgwMc3lzdGVtOm5vZGVzMR8wHQYDVQQDDBZz
+eXN0ZW06bm9kZTpyc2EtY2xpZW50MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIB
+CgKCAQEApRxRD2U/TaF5a0NKFsZ/OE1Fhfz0xnQ4WiMqDb+xm+br12B+/N+2bmtQ
+Tslm4dfM2wDyjJDs08PmN9VkgDYfc/x7AHXLmjMsqOg/t7dfKDTfKlC64A6fl2/8
+qbT+aLr0gSKWVBI3f6E/DRo2nZ9jQ9PaLtAZpfv7lk+RXEDs0k+WLUotE09Ci/7S
+XfoYOjL13IW5mLbluPueusC29ORXM0GHiFkvR11g16iO+UpaIHgwBuI6esDDeima
+uWzJoF0nDxcBV2RzWRX/G01DRFylnSaWOW8C7BTbBYjOsSmIkxXVb27yGJvwNYHa
+Azb6pll2KwoJeB29nkUyx5OXHbuYMQIDAQABoAAwDQYJKoZIhvcNAQELBQADggEB
+AIYryohgBQS4IYM4bcE6Q+gfFgvzT5DUCEk3T9LjpCx77uGx6y7as1u7MQqAI7j+
++bD9ecCnLTvNtifiFRgJxx3U/leq96xiOA5KwQaqEQTRjQmROg31EFhu5pv70v7P
+jaUxokKsau9QED1WcNAKJhxSZfDaU5fbvaIFWre0vr+MRcVCoAgmdNpxfHxTuaKT
+iVZhC/bYjH176BBX+I2ePkUdCKx+Y3GwTaBrG7SQ7yFE87ttxLqYCgsarPa5ZRec
+P5ann1Z+iq2r96AARg7/DODIUVUGbd+elUNa8BV+ct8gObJOm9fr7R3zvIvHpKBV
+RPPQmKgK1hVAWDdJEwFW0OE=
+-----END CERTIFICATE REQUEST-----
+";
+
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let cfg = CsrControllerConfig::default();
+
+    let rsa_csr = CertificateSigningRequest {
+        spec: CertificateSigningRequestSpec {
+            request: Some(RSA_CLIENT_CSR.as_bytes().to_vec()),
+            signer_name: SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned(),
+            usages: vec![
+                usages::DIGITAL_SIGNATURE.to_owned(),
+                usages::KEY_ENCIPHERMENT.to_owned(),
+                usages::CLIENT_AUTH.to_owned(),
+            ],
+            ..CertificateSigningRequestSpec::default()
+        },
+        ..CertificateSigningRequest::default()
+    };
+
+    let cert_pem = match sign_request(&ca, &rsa_csr, &cfg) {
+        SignOutcome::Issued { pem, .. } => pem,
+        other => panic!("expected SignOutcome::Issued for RSA client CSR, got {other:?}"),
+    };
+    let cert_der = decode_pem_all(&cert_pem, "CERTIFICATE")
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("issued PEM must contain a certificate");
+    let parsed = parse_certificate(&cert_der).expect("parse issued RSA client cert");
+    assert_eq!(parsed.subject_cn.as_deref(), Some("system:node:rsa-client"));
+    assert!(parsed.has_key_usage_extension());
+    assert!(
+        parsed.key_usage().contains(KeyUsageBits::DIGITAL_SIGNATURE),
+        "expected DIGITAL_SIGNATURE in {:?}",
+        parsed.key_usage()
+    );
+    assert!(
+        parsed.key_usage().contains(KeyUsageBits::KEY_ENCIPHERMENT),
+        "expected KEY_ENCIPHERMENT in {:?}",
+        parsed.key_usage()
+    );
+    assert_eq!(
+        parsed.key_usage(),
+        KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_ENCIPHERMENT
+    );
+
+    // Without "key encipherment" requested, only DIGITAL_SIGNATURE is emitted.
+    let mut ds_only_csr = rsa_csr;
+    ds_only_csr.spec.usages = vec![
+        usages::DIGITAL_SIGNATURE.to_owned(),
+        usages::CLIENT_AUTH.to_owned(),
+    ];
+    let ds_only_pem = match sign_request(&ca, &ds_only_csr, &cfg) {
+        SignOutcome::Issued { pem, .. } => pem,
+        other => panic!("expected SignOutcome::Issued, got {other:?}"),
+    };
+    let ds_only_der = decode_pem_all(&ds_only_pem, "CERTIFICATE")
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("issued PEM must contain a certificate");
+    let ds_only_parsed = parse_certificate(&ds_only_der).expect("parse ds-only cert");
+    assert_eq!(ds_only_parsed.key_usage(), KeyUsageBits::DIGITAL_SIGNATURE);
 }

@@ -1954,7 +1954,8 @@ pub fn sign_request(
             Err(e) => return SignOutcome::Failed(e),
         }
     }
-    .with_validity_secs(validity.as_secs());
+    .with_validity_secs(validity.as_secs())
+    .with_csr_usages(&csr.spec.usages);
     match ca.sign_spki(&spec, &parsed.spki_der, &SystemClock) {
         Ok(issued) => SignOutcome::Issued {
             pem: issued.cert_pem,
