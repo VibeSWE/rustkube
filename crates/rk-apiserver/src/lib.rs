@@ -99,7 +99,9 @@ pub use pipeline::{
     UpdateMode, WriteOpts,
 };
 pub use registry::{ResourceDef, ResourceId};
-pub use rest::{RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut};
+pub use rest::{
+    PreBodyDecision, RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut,
+};
 pub use server::{
     ApiServer, ObservedImpersonation, ObservedRequest, ObservedUpgrade, RequestObserver,
     ServerHandle, TlsConfig,

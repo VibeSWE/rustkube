@@ -3009,4 +3009,107 @@ pub(crate) mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn authorize_request_preserves_namespace_for_crd_in_auth_groups() {
+        let pipe = build_pipeline().await.with_crds();
+        let admin = Identity::new("admin").with_group("system:masters");
+
+        let crd_body = br#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"widgets.authentication.k8s.io"},"spec":{"group":"authentication.k8s.io","scope":"Namespaced","names":{"plural":"widgets","singular":"widget","kind":"Widget","listKind":"WidgetList"},"versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","properties":{"spec":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}}}]}}"#;
+        let crd_resp = pipe
+            .handle(&post_json(
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+                crd_body,
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("create CRD resp");
+        assert_eq!(
+            crd_resp.code,
+            201,
+            "create CRD failed: {}",
+            String::from_utf8_lossy(&crd_resp.body)
+        );
+
+        let role_body = br#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"widget-editor","namespace":"demo"},"rules":[{"apiGroups":["authentication.k8s.io"],"resources":["widgets"],"verbs":["get","list","create"]}]}"#;
+        let role_resp = pipe
+            .handle(&post_json(
+                "/apis/rbac.authorization.k8s.io/v1/namespaces/demo/roles",
+                role_body,
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("create Role resp");
+        assert_eq!(role_resp.code, 201);
+
+        let rb_body = br#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"widget-editor-binding","namespace":"demo"},"subjects":[{"kind":"User","name":"widget-user"}],"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"widget-editor"}}"#;
+        let rb_resp = pipe
+            .handle(&post_json(
+                "/apis/rbac.authorization.k8s.io/v1/namespaces/demo/rolebindings",
+                rb_body,
+                &admin,
+            ))
+            .await
+            .into_response()
+            .expect("create RoleBinding resp");
+        assert_eq!(rb_resp.code, 201);
+
+        let widget_user = Identity::new("widget-user").with_group("system:authenticated");
+
+        // Pre-body authorization MUST preserve namespace "demo" for the namespaced
+        // CRD in `authentication.k8s.io` so the namespace RoleBinding authorizes it.
+        pipe.authorize_request(
+            Method::Post,
+            "/apis/authentication.k8s.io/v1/namespaces/demo/widgets",
+            &widget_user,
+        )
+        .await
+        .expect(
+            "pre-body authz must preserve namespace for namespaced CRD in authentication.k8s.io",
+        );
+
+        pipe.authorize_request(
+            Method::Get,
+            "/apis/authentication.k8s.io/v1/namespaces/demo/widgets",
+            &widget_user,
+        )
+        .await
+        .expect("pre-body authz GET must preserve namespace for namespaced CRD in authentication.k8s.io");
+
+        // Actual dispatch creates and lists the custom resource.
+        let cr_body = br#"{"apiVersion":"authentication.k8s.io/v1","kind":"Widget","metadata":{"name":"w1"}}"#;
+        let cr_resp = pipe
+            .handle(&post_json(
+                "/apis/authentication.k8s.io/v1/namespaces/demo/widgets",
+                cr_body,
+                &widget_user,
+            ))
+            .await
+            .into_response()
+            .expect("create CR resp");
+        assert_eq!(cr_resp.code, 201);
+
+        // Wrong namespace and cluster-scoped built-in `tokenreviews` remain 403.
+        let wrong_ns = pipe
+            .authorize_request(
+                Method::Get,
+                "/apis/authentication.k8s.io/v1/namespaces/other/widgets",
+                &widget_user,
+            )
+            .await
+            .expect_err("wrong namespace must be denied");
+        assert_eq!(wrong_ns.code(), 403);
+
+        let tr_err = pipe
+            .authorize_request(
+                Method::Post,
+                "/apis/authentication.k8s.io/v1/tokenreviews",
+                &widget_user,
+            )
+            .await
+            .expect_err("cluster-scoped tokenreviews must remain denied");
+        assert_eq!(tr_err.code(), 403);
+    }
 }

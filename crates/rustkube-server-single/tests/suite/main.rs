@@ -8141,8 +8141,19 @@ async fn n1_r2_pre_body_authz_probe_skip_and_malformed_impersonate() {
         "unauthenticated chunked POST must return 403 before reading body: {ch_resp}"
     );
 
-    // P1-3 (c): Public probes skip body collection completely (even with unsent Content-Length).
-    for ep in ["/healthz", "/livez", "/readyz", "/version"] {
+    // P1-3 (c) + R3 P1: Public probes (including percent-encoded paths) skip
+    // body collection completely (even with unsent Content-Length).
+    for ep in [
+        "/healthz",
+        "/livez",
+        "/readyz",
+        "/version",
+        "/%68ealthz",
+        "/%6civez",
+        "/%72eadyz",
+        "/%76ersion",
+        "/%76ersion/",
+    ] {
         let probe_req =
             format!("GET {ep} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n");
         let (code, resp) = raw_tls_exchange_bytes(
@@ -8158,6 +8169,101 @@ async fn n1_r2_pre_body_authz_probe_skip_and_malformed_impersonate() {
         assert_eq!(
             code, 200,
             "public probe {ep} must return 200 immediately: {resp}"
+        );
+    }
+
+    // R3 P2-1: Named watch with invalid watch options returns 400 BadRequest
+    // BEFORE read_body() even for a caller with ONLY `get` permission (no `watch`)
+    // and an unsent body, as well as for admin.
+    let get_only_role = r#"{
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": { "name": "cm-get-only", "namespace": "default" },
+        "rules": [{ "apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"] }]
+    }"#;
+    let (r_code, r_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
+        &ca_pem,
+        admin_creds,
+        get_only_role,
+    )
+    .await;
+    assert_eq!(r_code, 201, "create cm-get-only Role: {r_body}");
+    let get_only_rb = r#"{
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": { "name": "cm-get-only-binding", "namespace": "default" },
+        "subjects": [{ "kind": "ServiceAccount", "name": "default", "namespace": "default" }],
+        "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "cm-get-only" }
+    }"#;
+    let (rb_code, rb_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings",
+        &ca_pem,
+        admin_creds,
+        get_only_rb,
+    )
+    .await;
+    assert_eq!(rb_code, 201, "create cm-get-only RoleBinding: {rb_body}");
+    let (tr_code, tr_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        &ca_pem,
+        admin_creds,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(tr_code, 201, "TokenRequest failed: {tr_body}");
+    let sa_token = serde_json::from_str::<serde_json::Value>(&tr_body).unwrap()["status"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for watch_ep in [
+        "/api/v1/namespaces/default/configmaps/cm1?watch=true&timeoutSeconds=notanumber",
+        "/api/v1/namespaces/default/configmaps/cm1?%77atch=true&timeoutSeconds=bad",
+    ] {
+        // Test with get-only SA bearer token (no watch permission).
+        let sa_watch_req = format!(
+            "GET {watch_ep} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {sa_token}\r\nContent-Length: 1048576\r\n\r\n"
+        );
+        let (sa_code, sa_resp) = raw_tls_exchange_bytes(
+            handle.local_addr(),
+            &ca_pem,
+            None,
+            sa_watch_req.as_bytes(),
+            Duration::from_secs(3),
+            false,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("invalid named watch {watch_ep} as get-only SA must not hang in read_body: {e}")
+        });
+        assert_eq!(
+            sa_code, 400,
+            "invalid named watch {watch_ep} as get-only SA must return 400 before reading body: {sa_resp}"
+        );
+
+        // Test with admin mTLS credentials.
+        let bad_watch_req = format!(
+            "GET {watch_ep} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n"
+        );
+        let (w_code, w_resp) = raw_tls_exchange_bytes(
+            handle.local_addr(),
+            &ca_pem,
+            admin_creds,
+            bad_watch_req.as_bytes(),
+            Duration::from_secs(3),
+            false,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("invalid named watch {watch_ep} must not hang in read_body: {e}")
+        });
+        assert_eq!(
+            w_code, 400,
+            "invalid named watch {watch_ep} must return 400 before reading body: {w_resp}"
         );
     }
 
@@ -8228,4 +8334,254 @@ async fn n1_r2_pre_body_authz_probe_skip_and_malformed_impersonate() {
         "anonymous_auth=false + non-UTF-8 Impersonate-* must return 401, not 400: {resp_off}"
     );
     handle_off.shutdown().await.unwrap();
+}
+
+/// [N1 R3 P2-3] TLS client-certificate parsing edge cases end-to-end:
+/// - Well-formed leaf certificate carrying an unknown critical extension
+///   completes TLS with valid CertificateVerify PoP -> HTTP `401` without
+///   bearer token, and HTTP `200` with a valid ServiceAccount bearer token.
+/// - Valid leaf paired with a malformed intermediate DER is rejected during TLS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n1_r3_unknown_crit_ext_cert_and_malformed_intermediate() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // Issue a real bound SA token for default/default.
+    let (tr_code, tr_body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        &ca_pem,
+        admin_creds,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(tr_code, 201, "TokenRequest failed: {tr_body}");
+    let tr_json: serde_json::Value = serde_json::from_str(&tr_body).unwrap();
+    let sa_token = tr_json["status"]["token"]
+        .as_str()
+        .expect("TokenRequest status.token")
+        .to_owned();
+    let auth_header = format!("Bearer {sa_token}");
+
+    // P2-3 (a): Well-formed client leaf cert with an unknown critical extension
+    // MUST complete TLS with valid PoP -> 401 without bearer, 200 with valid bearer.
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(body.len() + 4);
+        out.push(tag);
+        if body.len() < 0x80 {
+            out.push(u8::try_from(body.len()).unwrap());
+        } else if body.len() <= 0xFF {
+            out.push(0x81);
+            out.push(u8::try_from(body.len()).unwrap());
+        } else {
+            out.push(0x82);
+            let [hi, lo] = u16::try_from(body.len()).unwrap().to_be_bytes();
+            out.push(hi);
+            out.push(lo);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+    fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        der_tlv(0x30, &body)
+    }
+
+    let (crit_cert_der, crit_key_pkcs8) = {
+        use ring::rand::SystemRandom;
+        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+
+        let version = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+        let serial = der_tlv(0x02, &[0x01]);
+        let sig_alg = der_seq(&[&der_tlv(
+            0x06,
+            &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02],
+        )]);
+        let atv = der_seq(&[
+            &der_tlv(0x06, &[0x55, 0x04, 0x03]),
+            &der_tlv(0x0C, b"crit-ext-client"),
+        ]);
+        let name = der_seq(&[&der_tlv(0x31, &atv)]);
+        let validity = der_seq(&[
+            &der_tlv(0x17, b"200101000000Z"),
+            &der_tlv(0x17, b"400101000000Z"),
+        ]);
+        let spki_alg = der_seq(&[
+            &der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
+            &der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
+        ]);
+        let mut pub_bits = vec![0x00_u8];
+        pub_bits.extend_from_slice(kp.public_key().as_ref());
+        let spki = der_seq(&[&spki_alg, &der_tlv(0x03, &pub_bits)]);
+
+        let unknown_oid = der_tlv(
+            0x06,
+            &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8D, 0x1F, 0x01],
+        );
+        let crit_ext = der_seq(&[
+            &unknown_oid,
+            &der_tlv(0x01, &[0xFF]),
+            &der_tlv(0x04, &[0x05, 0x00]),
+        ]);
+        let exts = der_tlv(0xA3, &der_seq(&[&crit_ext]));
+        let tbs = der_seq(&[
+            &version, &serial, &sig_alg, &name, &validity, &name, &spki, &exts,
+        ]);
+        let sig = kp.sign(&rng, &tbs).unwrap();
+        let mut sig_bits = vec![0x00_u8];
+        sig_bits.extend_from_slice(sig.as_ref());
+        let cert_der = der_seq(&[&tbs, &sig_alg, &der_tlv(0x03, &sig_bits)]);
+
+        (cert_der, pkcs8.as_ref().to_vec())
+    };
+
+    #[derive(Debug)]
+    struct RawClientCertResolver(Arc<rustls::sign::CertifiedKey>);
+    impl rustls::client::ResolvesClientCert for RawClientCertResolver {
+        fn resolve(
+            &self,
+            _root_hint_subjects: &[&[u8]],
+            _sigschemes: &[rustls::SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    async fn send_with_raw_client_chain(
+        addr: SocketAddr,
+        ca_pem: &str,
+        chain: Vec<CertificateDer<'static>>,
+        key_pkcs8: Vec<u8>,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(u16, String), String> {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        for der in rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())? {
+            roots
+                .add(CertificateDer::from(der))
+                .map_err(|e| e.to_string())?;
+        }
+        let signer = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8)))
+            .map_err(|e| e.to_string())?;
+        let ck = Arc::new(rustls::sign::CertifiedKey::new(chain, signer));
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_client_cert_resolver(Arc::new(RawClientCertResolver(ck)));
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let server_name = ServerName::try_from("localhost").map_err(|e| e.to_string())?;
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ignored = conn.await;
+        });
+        let mut req_b = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", addr.port()));
+        for (k, v) in extra_headers {
+            req_b = req_b.header(*k, *v);
+        }
+        let req = req_b
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| e.to_string())?;
+        let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+        let code = resp.status().as_u16();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?
+            .to_bytes();
+        Ok((code, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    let (crit_401, crit_401_body) = send_with_raw_client_chain(
+        handle.local_addr(),
+        &ca_pem,
+        vec![CertificateDer::from(crit_cert_der.clone())],
+        crit_key_pkcs8.clone(),
+        "/api",
+        &[],
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!("well-formed leaf with unknown critical ext must complete TLS -> 401: {e}")
+    });
+    assert_eq!(
+        crit_401, 401,
+        "unknown-critical-ext leaf without bearer must return 401: {crit_401_body}"
+    );
+
+    let (crit_200, crit_200_body) = send_with_raw_client_chain(
+        handle.local_addr(),
+        &ca_pem,
+        vec![CertificateDer::from(crit_cert_der)],
+        crit_key_pkcs8,
+        "/api",
+        &[("authorization", auth_header.as_str())],
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!("unknown-critical-ext leaf with valid bearer must complete TLS -> 200: {e}")
+    });
+    assert_eq!(
+        crit_200, 200,
+        "unknown-critical-ext leaf with valid bearer fallback must return 200: {crit_200_body}"
+    );
+
+    // P2-3 (b): Valid leaf + malformed intermediate DER MUST be rejected during TLS.
+    let mut bad_inter_chain: Vec<CertificateDer<'static>> =
+        rk_authn::decode_pem_all(&kc.client_cert_pem, "CERTIFICATE")
+            .unwrap()
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+    bad_inter_chain.push(CertificateDer::from(vec![0x30_u8, 0x00]));
+    let admin_key_pkcs8 =
+        rk_authn::decode_pem_single_secret(&kc.client_key_pem, "PRIVATE KEY").unwrap();
+    let bad_inter_res = send_with_raw_client_chain(
+        handle.local_addr(),
+        &ca_pem,
+        bad_inter_chain,
+        admin_key_pkcs8.to_vec(),
+        "/api",
+        &[],
+    )
+    .await;
+    assert!(
+        bad_inter_res.is_err(),
+        "malformed intermediate DER must be rejected at TLS, got: {bad_inter_res:?}"
+    );
+
+    handle.shutdown().await.unwrap();
 }

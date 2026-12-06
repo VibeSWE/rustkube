@@ -987,6 +987,29 @@ impl Call<'_, '_> {
     }
 }
 
+/// Outcome of pre-body request authorization ([`ApiPipeline::authorize_request`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreBodyDecision {
+    /// Request is authorized and may proceed to read the request body before
+    /// [`ApiPipeline::handle`].
+    Allow,
+    /// Request is an authorized public probe (`/healthz`, `/livez`, `/readyz`,
+    /// `/version`, and their subpaths) that never consumes a request body;
+    /// skip body collection completely and dispatch with an empty body.
+    SkipBody,
+}
+
+const fn is_public_probe_route(info: &RequestInfo<'_>) -> bool {
+    matches!(info.kind, RequestKind::NonResource)
+        && matches!(
+            info.non_resource,
+            NonResourcePath::Healthz
+                | NonResourcePath::Livez
+                | NonResourcePath::Readyz
+                | NonResourcePath::Version
+        )
+}
+
 impl<S: KvStore> ApiPipeline<S>
 where
     S::Watch: 'static,
@@ -994,12 +1017,17 @@ where
     /// Pre-authorizes `method` + `target` for `identity` before the HTTP
     /// listener buffers the request body, using the exact same URL router,
     /// named-watch classification, and scope resolution as [`Self::handle`].
+    ///
+    /// Returns [`PreBodyDecision::SkipBody`] for authorized public probe routes
+    /// (`/healthz`, `/livez`, `/readyz`, `/version`, and their subpaths) using
+    /// the percent-decoded router classification so percent-encoded probe paths
+    /// never block waiting for a request body.
     pub async fn authorize_request(
         &self,
         method: Method,
         target: &str,
         identity: &Identity,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<PreBodyDecision> {
         self.ensure_rbac_fresh().await?;
         let mut scratch = UrlScratch::new();
         let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
@@ -1017,7 +1045,7 @@ where
             }
         };
         if !info.is_resource_request() {
-            return check(
+            check(
                 &*self.authz,
                 &AuthzAttributes {
                     identity,
@@ -1030,17 +1058,22 @@ where
                     name: "",
                     path: info.path,
                 },
-            );
+            )?;
+            return Ok(if is_public_probe_route(&info) {
+                PreBodyDecision::SkipBody
+            } else {
+                PreBodyDecision::Allow
+            });
         }
 
         let mut qbuf = Vec::new();
         let watch_info;
-        let info = match named_watch_info(&info, target, &mut qbuf) {
-            Ok(Some(w)) => {
+        let info = match named_watch_info(&info, target, &mut qbuf)? {
+            Some(w) => {
                 watch_info = w;
                 &watch_info
             }
-            Ok(None) | Err(_) => &info,
+            None => &info,
         };
         let mut verb = info.verb;
         if path_only_fallback
@@ -1052,16 +1085,19 @@ where
         {
             verb = Verb::Watch;
         }
-        let namespaced = if matches!(
+        let namespaced = if let Some(ns) = matches!(
             info.api_group,
             "authentication.k8s.io" | "authorization.k8s.io"
-        ) && self
-            .catalog
-            .snapshot()
-            .resource(info.api_group, info.api_version, info.resource)
-            .is_some()
+        )
+        .then(|| {
+            self.catalog
+                .snapshot()
+                .resource(info.api_group, info.api_version, info.resource)
+                .map(|r| r.namespaced)
+        })
+        .flatten()
         {
-            info.resource == "localsubjectaccessreviews"
+            ns
         } else if let Some(def) = registry::lookup_opt(
             info.api_group,
             info.api_version,
@@ -1099,7 +1135,8 @@ where
                 name: &info.name,
                 path: info.path,
             },
-        )
+        )?;
+        Ok(PreBodyDecision::Allow)
     }
 
     /// Serves one request.
