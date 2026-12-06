@@ -1398,6 +1398,22 @@ impl<S: KvStore + 'static> ApiPipeline<S>
 where
     S::Watch: 'static,
 {
+    /// Spawns [`Self::run_aggregation_controller`] on the current Tokio
+    /// runtime for an embedding HTTP server (`None` without the aggregation
+    /// layer); it runs until `stop` carries a deadline or its sender is
+    /// dropped. Spawned here, over the generic store, so embedders with a
+    /// deeply nested concrete store never re-prove the controller's `Send`.
+    #[must_use]
+    pub fn spawn_aggregation_controller(
+        self: Arc<Self>,
+        stop: watch::Receiver<Option<Instant>>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.aggregation_enabled() {
+            return None;
+        }
+        Some(tokio::spawn(self.run_aggregation_controller(stop)))
+    }
+
     /// For an embedding HTTP server, exactly [`crate::ApiServer`]'s routing
     /// decision for raw request path `path`, made after authentication and
     /// before any body is read: routes are (re)loaded first when needed —

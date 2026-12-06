@@ -637,9 +637,11 @@ impl SingleNodeServer {
             Some(rbac_ready_tx),
             bg_shutdown.signal(),
         ))];
-        if pipeline.aggregation_enabled() {
-            bg_tasks.push(tokio::spawn(run_aggregation_controller(
-                Arc::clone(&pipeline),
+        let (agg_stop_tx, agg_stop_rx) = tokio::sync::watch::channel(None);
+        if let Some(task) = Arc::clone(&pipeline).spawn_aggregation_controller(agg_stop_rx) {
+            bg_tasks.push(task);
+            bg_tasks.push(tokio::spawn(stop_aggregation_controller(
+                agg_stop_tx,
                 bg_shutdown.signal(),
             )));
         }
@@ -1513,19 +1515,15 @@ fn aggregation_config(
     Ok(cfg)
 }
 
-/// The aggregation layer's registration + availability controller
-/// (`rk-apiserver`'s `run_aggregation_controller`) until `shutdown`.
-async fn run_aggregation_controller(
-    pipeline: Arc<ApiPipeline<RaftStore>>,
+/// Stops the aggregation layer's registration + availability controller
+/// (spawned by [`ApiPipeline::spawn_aggregation_controller`]) once the
+/// background tasks are shut down.
+async fn stop_aggregation_controller(
+    stop: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
     mut shutdown: ShutdownSignal,
 ) {
-    // The controller stops on its own watch; it is cancelled here instead,
-    // so its sender only has to outlive it.
-    let (_keep_open, never) = tokio::sync::watch::channel(None);
-    tokio::select! {
-        () = Box::pin(pipeline.run_aggregation_controller(never)) => {}
-        () = shutdown.cancelled() => {}
-    }
+    shutdown.cancelled().await;
+    stop.send_replace(Some(tokio::time::Instant::now()));
 }
 
 /// The local node's `metrics.k8s.io` source: cgroup v2 usage under
