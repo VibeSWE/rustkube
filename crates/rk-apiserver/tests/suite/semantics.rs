@@ -3262,3 +3262,496 @@ mod events_dual_prefix {
         assert_eq!(names, vec!["ev-a", "ev-late"]);
     }
 }
+
+mod pod_validation_r2 {
+    use bytes::Bytes;
+    use rk_api_apps::Deployment;
+    use rk_api_core::Pod;
+    use rk_apiserver::{ApiPipeline, Authorizer, AuthzAttributes, Decision, registry};
+    use rk_client_api::Identity;
+    use rk_dst::block_on;
+    use rk_mvcc_cacher::MvccCacher;
+    use rk_store_api::{KvStore, TxnRequest};
+    use rk_wire::{Method, encode_protobuf};
+    use serde_json::{Value, json};
+
+    use crate::common::{call_as, json_of};
+
+    fn rest_call(
+        api: &ApiPipeline<MvccCacher>,
+        id: &Identity,
+        method: Method,
+        target: &str,
+        content_type: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let bytes = body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default();
+        let ct = content_type.unwrap_or(if bytes.is_empty() {
+            ""
+        } else {
+            "application/json"
+        });
+        json_of(call_as(api, id, method, target, &bytes, ct))
+    }
+
+    fn seed_ns(api: &ApiPipeline<MvccCacher>, name: &str) {
+        let id = Identity::new("system:admin");
+        let (code, body) = rest_call(
+            api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces",
+            None,
+            Some(json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}})),
+        );
+        assert_eq!(code, 201, "{body}");
+    }
+
+    /// P1-1: pre-existing Pod and Deployment stored with `hostUsers: false` +
+    /// PVC `volumeDevice` accept image-only PUT updates while POST create fails.
+    #[test]
+    fn p1_1_legacy_host_users_volume_device_image_update_succeeds() {
+        let api = ApiPipeline::new(MvccCacher::new());
+        let id = Identity::new("system:admin");
+        seed_ns(&api, "default");
+
+        let pod_json = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "legacy-pod", "namespace": "default"},
+            "spec": {
+                "hostUsers": false,
+                "restartPolicy": "Always",
+                "dnsPolicy": "ClusterFirst",
+                "terminationGracePeriodSeconds": 30,
+                "volumes": [{"name": "blk", "persistentVolumeClaim": {"claimName": "pvc-blk"}}],
+                "containers": [{
+                    "name": "app",
+                    "image": "nginx:1.27",
+                    "imagePullPolicy": "IfNotPresent",
+                    "terminationMessagePath": "/dev/termination-log",
+                    "terminationMessagePolicy": "File",
+                    "volumeDevices": [{"name": "blk", "devicePath": "/dev/xvda"}]
+                }]
+            }
+        });
+        let (code, body) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(pod_json.clone()),
+        );
+        assert_eq!(code, 422, "create must reject: {body}");
+
+        // Seed the pre-upgrade Pod directly in storage.
+        let mut stored_pod: Pod = rk_wire::decode_json(
+            &serde_json::to_vec(&pod_json).unwrap(),
+            &Default::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        stored_pod.metadata.uid = "11111111-1111-1111-1111-111111111111".into();
+        stored_pod.metadata.generation = 1;
+        let mut raw = Vec::new();
+        encode_protobuf(&stored_pod, &mut raw).unwrap();
+        block_on(api.store().txn(TxnRequest::put(
+            Bytes::from(registry::PODS.key("default", "legacy-pod")),
+            Bytes::from(raw),
+        )))
+        .unwrap();
+
+        let (code, mut cur_pod) = rest_call(
+            &api,
+            &id,
+            Method::Get,
+            "/api/v1/namespaces/default/pods/legacy-pod",
+            None,
+            None,
+        );
+        assert_eq!(code, 200, "{cur_pod}");
+        cur_pod["spec"]["containers"][0]["image"] = json!("nginx:1.28");
+        let (code, updated) = rest_call(
+            &api,
+            &id,
+            Method::Put,
+            "/api/v1/namespaces/default/pods/legacy-pod",
+            None,
+            Some(cur_pod),
+        );
+        assert_eq!(code, 200, "image-only update must succeed: {updated}");
+        assert_eq!(updated["spec"]["containers"][0]["image"], "nginx:1.28");
+
+        // Same for Deployment template stored before upgrade.
+        let deploy_json = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "legacy-dep", "namespace": "default"},
+            "spec": {
+                "replicas": 1,
+                "selector": {"matchLabels": {"app": "a"}},
+                "template": {
+                    "metadata": {"labels": {"app": "a"}},
+                    "spec": {
+                        "hostUsers": false,
+                        "restartPolicy": "Always",
+                        "dnsPolicy": "ClusterFirst",
+                        "terminationGracePeriodSeconds": 30,
+                        "volumes": [{"name": "blk", "persistentVolumeClaim": {"claimName": "pvc-blk"}}],
+                        "containers": [{
+                            "name": "app",
+                            "image": "nginx:1.27",
+                            "imagePullPolicy": "IfNotPresent",
+                            "terminationMessagePath": "/dev/termination-log",
+                            "terminationMessagePolicy": "File",
+                            "volumeDevices": [{"name": "blk", "devicePath": "/dev/xvda"}]
+                        }]
+                    }
+                }
+            }
+        });
+        let (code, body) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/apis/apps/v1/namespaces/default/deployments",
+            None,
+            Some(deploy_json.clone()),
+        );
+        assert_eq!(code, 422, "deployment create must reject: {body}");
+
+        let mut stored_dep: Deployment = rk_wire::decode_json(
+            &serde_json::to_vec(&deploy_json).unwrap(),
+            &Default::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        rk_api_apps::defaults::apply_defaults_deployment(&mut stored_dep);
+        stored_dep.metadata.uid = "22222222-2222-2222-2222-222222222222".into();
+        stored_dep.metadata.generation = 1;
+        let mut raw_dep = Vec::new();
+        encode_protobuf(&stored_dep, &mut raw_dep).unwrap();
+        block_on(api.store().txn(TxnRequest::put(
+            Bytes::from(registry::DEPLOYMENTS.key("default", "legacy-dep")),
+            Bytes::from(raw_dep),
+        )))
+        .unwrap();
+
+        let (code, mut cur_dep) = rest_call(
+            &api,
+            &id,
+            Method::Get,
+            "/apis/apps/v1/namespaces/default/deployments/legacy-dep",
+            None,
+            None,
+        );
+        assert_eq!(code, 200, "{cur_dep}");
+        cur_dep["spec"]["template"]["spec"]["containers"][0]["image"] = json!("nginx:1.28");
+        let (code, updated_dep) = rest_call(
+            &api,
+            &id,
+            Method::Put,
+            "/apis/apps/v1/namespaces/default/deployments/legacy-dep",
+            None,
+            Some(cur_dep),
+        );
+        assert_eq!(
+            code, 200,
+            "deployment image-only update must succeed: {updated_dep}"
+        );
+        assert_eq!(
+            updated_dep["spec"]["template"]["spec"]["containers"][0]["image"],
+            "nginx:1.28"
+        );
+    }
+
+    /// P1-2: Pod create merges `matchLabelKeys` from `metadata.labels` into
+    /// `labelSelector.matchExpressions` before validation.
+    #[test]
+    fn p1_2_pod_create_merges_topology_match_label_keys() {
+        let api = ApiPipeline::new(MvccCacher::new());
+        let id = Identity::new("system:admin");
+        seed_ns(&api, "default");
+
+        // Empty selector + pod label `rev=one` -> 201 and stored object carries
+        // merged `rev In [one]` expression.
+        let (code, created) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "tsc-merge", "namespace": "default", "labels": {"rev": "one"}},
+                "spec": {
+                    "containers": [{"name": "app", "image": "busybox:1.36"}],
+                    "topologySpreadConstraints": [{
+                        "maxSkew": 1,
+                        "topologyKey": "topology.kubernetes.io/zone",
+                        "whenUnsatisfiable": "DoNotSchedule",
+                        "labelSelector": {},
+                        "matchLabelKeys": ["rev"]
+                    }]
+                }
+            })),
+        );
+        assert_eq!(code, 201, "{created}");
+        assert_eq!(
+            created["spec"]["topologySpreadConstraints"][0]["labelSelector"]["matchExpressions"],
+            json!([{"key": "rev", "operator": "In", "values": ["one"]}]),
+            "{created}"
+        );
+
+        // Selector already has `matchLabels.rev: one` -> merge creates duplicate
+        // key and returns 422 at `spec.topologySpreadConstraints[0][0]`.
+        let (code, err) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "tsc-dup", "namespace": "default", "labels": {"rev": "one"}},
+                "spec": {
+                    "containers": [{"name": "app", "image": "busybox:1.36"}],
+                    "topologySpreadConstraints": [{
+                        "maxSkew": 1,
+                        "topologyKey": "topology.kubernetes.io/zone",
+                        "whenUnsatisfiable": "DoNotSchedule",
+                        "labelSelector": {"matchLabels": {"rev": "one"}},
+                        "matchLabelKeys": ["rev"]
+                    }]
+                }
+            })),
+        );
+        assert_eq!(code, 422, "{err}");
+        assert_eq!(
+            err["details"]["causes"][0]["field"], "spec.topologySpreadConstraints[0][0]",
+            "{err}"
+        );
+    }
+
+    struct SubresourceAuthz;
+    impl Authorizer for SubresourceAuthz {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            match a.identity.username.as_str() {
+                "system:admin" => Decision::Allow,
+                // Only has `update`/`patch` on main `pods`, NOT `pods/ephemeralcontainers`.
+                "pod-only" if a.resource == "pods" && a.subresource.is_empty() => Decision::Allow,
+                // Has `get`/`update`/`patch` specifically on `pods/ephemeralcontainers`.
+                "debugger"
+                    if a.resource == "pods"
+                        && a.subresource == "ephemeralcontainers"
+                        && matches!(a.verb, "get" | "update" | "patch") =>
+                {
+                    Decision::Allow
+                }
+                _ => Decision::Deny("forbidden".into()),
+            }
+        }
+    }
+
+    /// P1-4: `pods/ephemeralcontainers` discovery, GET/PUT/PATCH, strategy
+    /// isolation, validation, immutability, and subresource RBAC.
+    #[test]
+    fn p1_4_ephemeral_containers_subresource_rest_and_authz() {
+        let api = ApiPipeline::new(MvccCacher::new()).with_authorizer(SubresourceAuthz);
+        let admin = Identity::new("system:admin");
+        let pod_only = Identity::new("pod-only");
+        let debugger = Identity::new("debugger");
+        seed_ns(&api, "default");
+
+        // Discovery lists `pods/ephemeralcontainers` with get/patch/update.
+        let (code, disc) = rest_call(&api, &admin, Method::Get, "/api/v1", None, None);
+        assert_eq!(code, 200, "{disc}");
+        let eph = disc["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "pods/ephemeralcontainers")
+            .expect("pods/ephemeralcontainers must appear in /api/v1 discovery");
+        assert_eq!(eph["kind"], "Pod");
+        assert_eq!(eph["namespaced"], true);
+        assert_eq!(eph["verbs"], json!(["get", "patch", "update"]));
+
+        // Create Pod `x`.
+        let (code, pod) = rest_call(
+            &api,
+            &admin,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "x", "namespace": "default", "labels": {"tier": "app"}},
+                "spec": {"containers": [{"name": "app", "image": "nginx:1.27"}]}
+            })),
+        );
+        assert_eq!(code, 201, "{pod}");
+        assert_eq!(pod["metadata"]["generation"], 1);
+
+        let eph_path = "/api/v1/namespaces/default/pods/x/ephemeralcontainers";
+
+        // GET succeeds for debugger, 403 for pod-only.
+        let (code, got) = rest_call(&api, &debugger, Method::Get, eph_path, None, None);
+        assert_eq!(code, 200, "{got}");
+        let (code, _) = rest_call(&api, &pod_only, Method::Get, eph_path, None, None);
+        assert_eq!(code, 403);
+
+        // PUT with valid debug container + attempted unrelated changes (dropped
+        // by strategy) -> 403 for pod-only, 200 for debugger with generation 2.
+        let mut put_body = got.clone();
+        put_body["metadata"]["labels"]["tier"] = json!("tampered");
+        put_body["spec"]["containers"][0]["image"] = json!("nginx:tampered");
+        put_body["spec"]["ephemeralContainers"] = json!([{
+            "name": "dbg1",
+            "image": "busybox:1.36",
+            "targetContainerName": "app"
+        }]);
+        let (code, _) = rest_call(
+            &api,
+            &pod_only,
+            Method::Put,
+            eph_path,
+            None,
+            Some(put_body.clone()),
+        );
+        assert_eq!(code, 403);
+
+        let (code, updated) =
+            rest_call(&api, &debugger, Method::Put, eph_path, None, Some(put_body));
+        assert_eq!(code, 200, "{updated}");
+        assert_eq!(updated["metadata"]["generation"], 2);
+        assert_eq!(updated["metadata"]["labels"]["tier"], "app");
+        assert_eq!(updated["spec"]["containers"][0]["image"], "nginx:1.27");
+        assert_eq!(updated["spec"]["ephemeralContainers"][0]["name"], "dbg1");
+
+        // Invalid Downward API fieldPath inside ephemeral container -> 422.
+        let mut bad_put = updated.clone();
+        bad_put["spec"]["ephemeralContainers"] = json!([
+            updated["spec"]["ephemeralContainers"][0].clone(),
+            {
+                "name": "dbg-bad",
+                "image": "busybox:1.36",
+                "env": [{"name": "X", "valueFrom": {"fieldRef": {"fieldPath": "spec.bogus"}}}]
+            }
+        ]);
+        let (code, err) = rest_call(&api, &debugger, Method::Put, eph_path, None, Some(bad_put));
+        assert_eq!(code, 422, "{err}");
+        assert_eq!(
+            err["details"]["causes"][0]["field"],
+            "spec.ephemeralContainers[1].env[0].valueFrom.fieldRef.fieldPath",
+            "{err}"
+        );
+
+        // Strategic merge PATCH adding a second debug container -> 200.
+        let (code, patched) = rest_call(
+            &api,
+            &debugger,
+            Method::Patch,
+            eph_path,
+            Some("application/strategic-merge-patch+json"),
+            Some(json!({
+                "spec": {
+                    "ephemeralContainers": [{
+                        "name": "dbg2",
+                        "image": "busybox:1.36",
+                        "targetContainerName": "app"
+                    }]
+                }
+            })),
+        );
+        assert_eq!(code, 200, "{patched}");
+        assert_eq!(patched["metadata"]["generation"], 3);
+        assert_eq!(
+            patched["spec"]["ephemeralContainers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Modifying existing ephemeral container -> 422 Forbidden.
+        let mut mutate_old = patched.clone();
+        mutate_old["spec"]["ephemeralContainers"][0]["image"] = json!("alpine:3");
+        let (code, err) = rest_call(
+            &api,
+            &debugger,
+            Method::Put,
+            eph_path,
+            None,
+            Some(mutate_old),
+        );
+        assert_eq!(code, 422, "{err}");
+        assert_eq!(
+            err["details"]["causes"][0]["field"], "spec.ephemeralContainers",
+            "{err}"
+        );
+
+        // POST/DELETE on `/ephemeralcontainers` -> 405 Method Not Allowed.
+        let (code, _) = rest_call(&api, &admin, Method::Post, eph_path, None, Some(json!({})));
+        assert_eq!(code, 405);
+        let (code, _) = rest_call(&api, &admin, Method::Delete, eph_path, None, None);
+        assert_eq!(code, 405);
+    }
+
+    /// P2-2: JSON `securityContext.supplementalGroups: []` on a Windows pod is
+    /// decoded as present-but-empty and rejected with 422, while `null`/omitted
+    /// is accepted.
+    #[test]
+    fn p2_2_windows_supplemental_groups_empty_json_rest() {
+        let api = ApiPipeline::new(MvccCacher::new());
+        let id = Identity::new("system:admin");
+        seed_ns(&api, "default");
+
+        let (code, err) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "win-empty-sg", "namespace": "default"},
+                "spec": {
+                    "os": {"name": "windows"},
+                    "securityContext": {"supplementalGroups": []},
+                    "containers": [{"name": "app", "image": "mcr.microsoft.com/windows/nanoserver:ltsc2022"}]
+                }
+            })),
+        );
+        assert_eq!(code, 422, "{err}");
+        assert_eq!(
+            err["details"]["causes"][0]["field"], "spec.securityContext.supplementalGroups",
+            "{err}"
+        );
+
+        let (code, ok) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "win-null-sg", "namespace": "default"},
+                "spec": {
+                    "os": {"name": "windows"},
+                    "securityContext": {"supplementalGroups": null},
+                    "containers": [{"name": "app", "image": "mcr.microsoft.com/windows/nanoserver:ltsc2022"}]
+                }
+            })),
+        );
+        assert_eq!(code, 201, "{ok}");
+    }
+}

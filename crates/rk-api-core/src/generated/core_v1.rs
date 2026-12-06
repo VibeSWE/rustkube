@@ -9922,7 +9922,7 @@ pub struct PodSecurityContext {
     /// JSON `runAsNonRoot,omitempty` · proto 3 · Go `*bool`
     pub run_as_non_root: Option<bool>,
     /// JSON `supplementalGroups,omitempty` · proto 4 · Go `[]int64`
-    pub supplemental_groups: Vec<i64>,
+    pub supplemental_groups: Option<Vec<i64>>,
     /// JSON `supplementalGroupsPolicy,omitempty` · proto 12 · Go `*v1.SupplementalGroupsPolicy`
     pub supplemental_groups_policy: Option<String>,
     /// JSON `fsGroup,omitempty` · proto 5 · Go `*int64`
@@ -16474,7 +16474,7 @@ pub static FIELDS: [FieldDesc; 1069] = [
     FieldDesc::new(2, 6123, 9, Kind::I64, Shape::Opt, NO_MSG, 33), // runAsUser
     FieldDesc::new(6, 6132, 10, Kind::I64, Shape::Opt, NO_MSG, 33), // runAsGroup
     FieldDesc::new(3, 6142, 12, Kind::Bool, Shape::Opt, NO_MSG, 33), // runAsNonRoot
-    FieldDesc::new(4, 3276, 18, Kind::I64, Shape::List, NO_MSG, 33), // supplementalGroups
+    FieldDesc::new(4, 3276, 18, Kind::I64, Shape::List, NO_MSG, 41), // supplementalGroups
     FieldDesc::new(12, 3942, 24, Kind::Str, Shape::Opt, NO_MSG, 33), // supplementalGroupsPolicy
     FieldDesc::new(5, 6154, 7, Kind::I64, Shape::Opt, NO_MSG, 33), // fsGroup
     FieldDesc::new(7, 6161, 7, Kind::Msg, Shape::List, 259, 33), // sysctls

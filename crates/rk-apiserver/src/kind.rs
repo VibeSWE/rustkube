@@ -207,6 +207,15 @@ pub trait ApiKind:
         validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
     }
 
+    /// `/ephemeralcontainers` `PrepareForUpdate`: `self` is a copy of the stored
+    /// object; adopt only `spec.ephemeralContainers` from `new`.
+    fn adopt_ephemeral_containers(&mut self, _new: &Self) {}
+
+    /// `/ephemeralcontainers` `ValidateUpdate`.
+    fn validate_ephemeral_containers_update(&self, old: &Self) -> ErrorList {
+        validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+    }
+
     /// Upstream `certificates/approval` + `certificates/signing` admission:
     /// `Some((verb, signerName))` when this `mode` write of `self` over
     /// `old` additionally requires `verb` (`approve` / `sign`) on
@@ -538,10 +547,44 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
                 ..rk_api_core::PodCondition::default()
             });
         }
+        // `mutateTopologySpreadConstraints` (`pkg/registry/core/pod/strategy.go:99,932-948`):
+        // merge pod label values for `matchLabelKeys` into `labelSelector.matchExpressions`
+        // before `ValidatePodCreate`. Both `MatchLabelKeysInPodTopologySpread` and
+        // `MatchLabelKeysInPodTopologySpreadSelectorMerge` are beta/on in v1.37.3.
+        if let Some(labels) = self.metadata.labels.as_ref() {
+            for constraint in &mut self.spec.topology_spread_constraints {
+                if constraint.match_label_keys.is_empty() {
+                    continue;
+                }
+                let Some(sel) = constraint.label_selector.as_deref_mut() else {
+                    continue;
+                };
+                for key in &constraint.match_label_keys {
+                    if let Some(value) = labels.get(key) {
+                        sel.match_expressions
+                            .push(rk_api_meta::LabelSelectorRequirement {
+                                key: key.clone(),
+                                operator: "In".to_owned(),
+                                values: vec![value.clone()],
+                            });
+                    }
+                }
+            }
+        }
     }
 
     fn prepare_for_update(&mut self, old: &Self) {
         self.status.clone_from(&old.status);
+    }
+
+    fn adopt_ephemeral_containers(&mut self, new: &Self) {
+        self.spec
+            .ephemeral_containers
+            .clone_from(&new.spec.ephemeral_containers);
+    }
+
+    fn validate_ephemeral_containers_update(&self, old: &Self) -> ErrorList {
+        rk_api_core::validation::validate_pod_ephemeral_containers_update(self, old)
     }
 
     fn adopt_status(&mut self, new: &Self) {
