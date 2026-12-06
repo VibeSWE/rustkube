@@ -2187,6 +2187,7 @@ pub struct FakeImages {
     pulls: Mutex<Vec<String>>,
     private: Mutex<HashMap<String, String>>,
     delays: Mutex<HashMap<String, Duration>>,
+    reclaimed: Mutex<Vec<String>>,
 }
 
 impl FakeImages {
@@ -2251,6 +2252,12 @@ impl FakeImages {
     #[must_use]
     pub fn pulls(&self) -> Vec<String> {
         lock(&self.pulls).clone()
+    }
+
+    /// Unused images reclaimed by eviction disk GC so far.
+    #[must_use]
+    pub fn reclaimed(&self) -> Vec<String> {
+        lock(&self.reclaimed).clone()
     }
 
     fn pull_now(&self, image: &str, ids: &[String]) -> Result<ImageRef> {
@@ -2325,6 +2332,31 @@ impl ImageService for FakeImages {
             }
             self.pull_now(&image, &ids)
         }
+    }
+
+    fn reclaim_unused(
+        &self,
+        in_use: &HashSet<String>,
+    ) -> impl Future<Output = Result<usize>> + Send {
+        let mut present = lock(&self.present);
+        let unused: Vec<String> = present
+            .iter()
+            .filter(|(k, v)| {
+                !in_use.contains(k.as_str())
+                    && !in_use.contains(v.image.as_str())
+                    && !in_use.contains(v.image_id.as_str())
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &unused {
+            present.remove(k);
+        }
+        drop(present);
+        let count = unused.len();
+        if count > 0 {
+            lock(&self.reclaimed).extend(unused);
+        }
+        ready(Ok(count))
     }
 }
 

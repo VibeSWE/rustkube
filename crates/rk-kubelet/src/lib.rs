@@ -58,6 +58,7 @@ pub mod downward;
 pub mod error;
 pub mod events;
 pub mod eviction;
+pub mod eviction_checkpoint;
 pub mod fake;
 pub mod lease;
 pub mod lifecycle;

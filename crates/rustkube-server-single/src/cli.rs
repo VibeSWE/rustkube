@@ -68,6 +68,9 @@ Options:
                                Max pod grace period for soft-threshold evictions (default: 0)
   --eviction-monitoring-period <DURATION>
                                Eviction housekeeping interval (default: 10s)
+  --eviction-psi-accelerate <EXPR>
+                               PSI some avg10 % accelerating soft eviction (default: memory=20,io=20)
+  --eviction-psi-min <EXPR>    Optional minimum PSI some avg10 % required to evict (default: off)
   --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
   --audit-log <PATH>           Append JSON-lines audit log to PATH
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
@@ -167,6 +170,8 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.eviction.max_pod_grace_period = Some(secs);
         }
         "--eviction-monitoring-period" => state.eviction.monitoring_interval = Some(value),
+        "--eviction-psi-accelerate" => state.eviction.psi_accelerate = Some(value),
+        "--eviction-psi-min" => state.eviction.psi_min = Some(value),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
         "--audit-capacity" => {
             state.cfg.audit_capacity = value
@@ -739,6 +744,8 @@ mod tests {
             "--eviction-pressure-transition-period=20s",
             "--eviction-max-pod-grace-period=5",
             "--eviction-monitoring-period=2s",
+            "--eviction-psi-accelerate=memory=25,io=off",
+            "--eviction-psi-min=memory=5",
         ])
         .unwrap() else {
             panic!("expected RunSingleNode");
@@ -753,9 +760,14 @@ mod tests {
             cfg.eviction.monitoring_interval,
             std::time::Duration::from_secs(2)
         );
+        assert_eq!(cfg.eviction.psi.accelerate_memory_some_avg10, Some(25.0));
+        assert_eq!(cfg.eviction.psi.accelerate_io_some_avg10, None);
+        assert_eq!(cfg.eviction.psi.min_memory_some_avg10, Some(5.0));
         assert!(parse(&["--eviction-hard=memory.bogus<1Gi"]).is_err());
         assert!(parse(&["--eviction-soft=memory.available<1Gi"]).is_err());
         assert!(parse(&["--eviction-max-pod-grace-period=-1"]).is_err());
+        assert!(parse(&["--eviction-psi-accelerate=cpu=10"]).is_err());
+        assert!(parse(&["--eviction-psi-min=memory=150"]).is_err());
     }
 
     #[test]

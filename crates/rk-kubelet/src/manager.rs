@@ -121,24 +121,137 @@ fn dispatch<E: KubeletEnv>(sh: &Arc<Shared<E>>, ev: &InformerEvent<PodObj>) {
     }
 }
 
-/// Upstream `ActivePodsFunc`: admitted pods that have not terminated.
-fn active_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<Arc<PodObj>> {
+/// Upstream `ActivePodsFunc`: admitted pods that have not terminated, paired
+/// with the trusted [`PodSource`] assigned at ingestion.
+fn active_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<crate::eviction::SourcedPod<Arc<PodObj>>> {
     lock(&sh.senders)
         .iter()
         .filter(|(uid, _)| sh.registry.stage(uid) == Some(WorkerStage::Syncing))
-        .map(|(_, tx)| Arc::clone(&tx.borrow().pod))
-        .filter(|p| !crate::status::is_terminal_phase(&p.status.phase))
+        .map(|(_, tx)| {
+            let u = tx.borrow();
+            crate::eviction::SourcedPod {
+                pod: Arc::clone(&u.pod),
+                source: u.source,
+            }
+        })
+        .filter(|p| !crate::status::is_terminal_phase(&p.pod.status.phase))
         .collect()
 }
 
+/// Collects image references / IDs used by active pods so node-level image GC
+/// never removes an image still needed by a running or starting pod.
+fn active_image_refs<E: KubeletEnv>(
+    sh: &Shared<E>,
+    active: &[crate::eviction::SourcedPod<Arc<PodObj>>],
+) -> HashSet<String> {
+    let mut in_use = HashSet::new();
+    let collect_pod = |p: &rk_api_core::core_v1::Pod, set: &mut HashSet<String>| {
+        for c in p
+            .spec
+            .containers
+            .iter()
+            .flatten()
+            .chain(&p.spec.init_containers)
+        {
+            if !c.image.is_empty() {
+                set.insert(c.image.clone());
+            }
+        }
+        for ec in &p.spec.ephemeral_containers {
+            if !ec.ephemeral_container_common.image.is_empty() {
+                set.insert(ec.ephemeral_container_common.image.clone());
+            }
+        }
+        for st in p
+            .status
+            .container_statuses
+            .iter()
+            .chain(&p.status.init_container_statuses)
+            .chain(&p.status.ephemeral_container_statuses)
+        {
+            if !st.image.is_empty() {
+                set.insert(st.image.clone());
+            }
+            if !st.image_id.is_empty() {
+                set.insert(st.image_id.clone());
+            }
+        }
+    };
+    for p in active {
+        collect_pod(&p.pod.0, &mut in_use);
+    }
+    // Also protect pods currently starting or terminating (Gated / Terminating).
+    for tx in lock(&sh.senders).values() {
+        let pod = Arc::clone(&tx.borrow().pod);
+        if !crate::status::is_terminal_phase(&pod.status.phase) {
+            collect_pod(&pod.0, &mut in_use);
+        }
+    }
+    in_use
+}
+
+/// Node-level reclamation before pod eviction (upstream
+/// `reclaimNodeLevelResources` + `buildSignalToNodeReclaimFuncs`): removes
+/// dead/exited containers not owned as the current attempt of a live pod, and
+/// unused cached images. Returns `true` if any reclaimer ran.
+async fn reclaim_node_disk<E: KubeletEnv>(
+    sh: &Shared<E>,
+    signal: crate::eviction::Signal,
+    dedicated_image_fs: bool,
+    active: &[crate::eviction::SourcedPod<Arc<PodObj>>],
+) -> bool {
+    use crate::eviction::Signal;
+    use crate::runtime::{ContainerRunState, ImageService as _};
+
+    let reclaim_containers_and_images = match signal {
+        Signal::ImageFsAvailable | Signal::ImageFsInodesFree => true,
+        Signal::NodeFsAvailable | Signal::NodeFsInodesFree => !dedicated_image_fs,
+        Signal::MemoryAvailable | Signal::PidAvailable => false,
+    };
+    if !reclaim_containers_and_images {
+        return false;
+    }
+
+    // 1. Reclaim dead/unused exited containers (upstream `DeleteAllUnusedContainers`).
+    let live_uids: HashSet<String> = lock(&sh.senders).keys().cloned().collect();
+    if let Ok(containers) = sh.deps.runtime.list_containers(None).await {
+        // Keep the latest attempt per (pod_uid, container_name) for live pods
+        // so status reporting keeps `lastState`; remove everything else exited.
+        let mut newest: HashMap<(&str, &str), u32> = HashMap::new();
+        for c in &containers {
+            if live_uids.contains(&c.pod_uid) {
+                let entry = newest
+                    .entry((c.pod_uid.as_str(), c.name.as_str()))
+                    .or_insert(c.attempt);
+                if c.attempt > *entry {
+                    *entry = c.attempt;
+                }
+            }
+        }
+        for c in &containers {
+            if c.state != ContainerRunState::Exited {
+                continue;
+            }
+            let keep = live_uids.contains(&c.pod_uid)
+                && newest.get(&(c.pod_uid.as_str(), c.name.as_str())) == Some(&c.attempt);
+            if !keep {
+                let _rm = sh.deps.runtime.remove_container(&c.id).await.is_err();
+            }
+        }
+    }
+
+    // 2. Reclaim unused cached images (upstream `DeleteUnusedImages`).
+    let in_use = active_image_refs(sh, active);
+    let _gc = sh.deps.images.reclaim_unused(&in_use).await.is_err();
+    true
+}
+
 /// Node-pressure eviction housekeeping (upstream `eviction.Manager.Start`):
-/// every monitoring interval one [`EvictionManager::synchronize`] pass over
-/// a fresh stats sample. The pressure conditions feed the node status; at
-/// most one pod is evicted per pass, and the loop waits (bounded) for that
-/// pod's teardown before sampling again, so one pod's memory is released
-/// before a second victim is considered.
-///
-/// [`EvictionManager::synchronize`]: crate::eviction::EvictionManager::synchronize
+/// every monitoring interval evaluates thresholds over a fresh stats sample,
+/// runs node-level reclamation (dead containers + unused images) and
+/// re-samples before choosing a victim under disk pressure, and waits
+/// (bounded by [`POD_CLEANUP_TIMEOUT`]) for the victim's cleanup to reach
+/// [`WorkerStage::Terminated`] before sampling again.
 async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth>) {
     use crate::eviction::{POD_CLEANUP_TIMEOUT, Pressure};
     let mut shutdown = sh.shutdown.clone();
@@ -156,22 +269,21 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
         };
         let active = active_pods(&sh);
         let sampled = active.clone();
-        let job = move || crate::eviction::sample(&*provider, &sampled);
-        let Ok(Ok(summary)) = tokio::task::spawn_blocking(job).await else {
+        let prov = Arc::clone(&provider);
+        let job = move || crate::eviction::sample(&*prov, &sampled);
+        let Ok(Ok(mut summary)) = tokio::task::spawn_blocking(job).await else {
             continue;
         };
-        let request = sh
-            .eviction
-            .synchronize(sh.deps.clock.now(), &summary, &active);
+        let due = sh.eviction.evaluate(sh.deps.clock.now(), &summary);
         let conds = sh.eviction.conditions();
         health.set_memory_pressure(conds.contains(&Pressure::Memory));
         health.set_disk_pressure(conds.contains(&Pressure::Disk));
         health.set_pid_pressure(conds.contains(&Pressure::Pid));
-        let Some(req) = request else {
+        let Some(threshold) = due else {
             continue;
         };
         let node = &sh.config.node_name;
-        let msg = format!("Attempting to reclaim {}", req.signal.resource());
+        let msg = format!("Attempting to reclaim {}", threshold.signal.resource());
         sh.recorder
             .record(
                 &EventTarget::node(node, node),
@@ -180,18 +292,35 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
                 &msg,
             )
             .await;
+
+        // Upstream `reclaimNodeLevelResources`: reclaim dead containers and
+        // unused images, then re-sample before selecting any pod to evict.
+        let dedicated = provider.dedicated_image_fs();
+        if reclaim_node_disk(&sh, threshold.signal, dedicated, &active).await {
+            let resampled = active.clone();
+            let prov2 = Arc::clone(&provider);
+            let job2 = move || crate::eviction::sample(&*prov2, &resampled);
+            if let Ok(Ok(fresh)) = tokio::task::spawn_blocking(job2).await {
+                if sh.eviction.thresholds_resolved_after_reclaim(&fresh) {
+                    continue;
+                }
+                summary = fresh;
+            }
+        }
+
+        let Some(req) = sh.eviction.select_victim(threshold, &summary, &active) else {
+            continue;
+        };
         if let Some(w) = sh.registry.waker(&req.uid) {
             w.notify_one();
         }
-        // Upstream `waitForPodsCleanup`.
-        let deadline = tokio::time::Instant::now() + POD_CLEANUP_TIMEOUT;
-        while tokio::time::Instant::now() < deadline
-            && sh.registry.stage(&req.uid) == Some(WorkerStage::Syncing)
-        {
-            tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(1)) => {}
-                _ = shutdown.changed() => return,
-            }
+        // Upstream `waitForPodsCleanup`: wait until the victim's worker has
+        // finished teardown (`Terminated` / removed) or the bounded timeout
+        // elapses, never stopping early when the worker enters `Terminating`.
+        tokio::select! {
+            () = sh.registry.wait_cleaned_up(&req.uid) => {}
+            () = tokio::time::sleep(POD_CLEANUP_TIMEOUT) => {}
+            _ = shutdown.changed() => return,
         }
     }
 }
@@ -206,6 +335,7 @@ fn upsert<E: KubeletEnv>(sh: &Arc<Shared<E>>, pod: &Arc<PodObj>, removed: bool) 
         tx.send_modify(|u| {
             u.pod = Arc::clone(pod);
             u.removed |= removed;
+            u.source = crate::eviction::PodSource::Api;
         });
         return;
     }
@@ -215,6 +345,7 @@ fn upsert<E: KubeletEnv>(sh: &Arc<Shared<E>>, pod: &Arc<PodObj>, removed: bool) 
     let (tx, rx) = watch::channel(PodUpdate {
         pod: Arc::clone(pod),
         removed: false,
+        source: crate::eviction::PodSource::Api,
     });
     senders.insert(uid.clone(), tx);
     let wake = sh.registry.register(&uid, &full_name(&pod.metadata));
@@ -273,11 +404,15 @@ impl<E: KubeletEnv> Kubelet<E> {
                 Arc::clone(&checkpoints),
             )?,
             eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
-            userns: crate::userns::UserNsManager::new(config.resources.pods, checkpoints)?,
+            userns: crate::userns::UserNsManager::new(
+                config.resources.pods,
+                Arc::clone(&checkpoints),
+            )?,
             shutdown: shutdown_rx,
             reaping: Mutex::new(HashSet::new()),
             reaped: tokio::sync::Notify::new(),
             sweep_lock: tokio::sync::Mutex::new(()),
+            eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             deps,
             config,
             ctx,

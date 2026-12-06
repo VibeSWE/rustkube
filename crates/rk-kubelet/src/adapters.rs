@@ -1325,6 +1325,141 @@ pub fn oci_credential_ids(
     outcome_credential_ids(&PullAuthOutcome::from_selected(selected))
 }
 
+/// Extracts a JSON string value for `"key": "value"` in a flat/pretty manifest record.
+fn extract_json_string(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let after_key = text.split_once(&needle)?.1;
+    let after_colon = after_key.trim_start().strip_prefix(':')?;
+    let rest = after_colon.trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// Collects every `sha256:<64 hex>` hex digest appearing in `text`.
+fn collect_sha256_hex(text: &str, out: &mut std::collections::HashSet<String>) {
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once("sha256:") {
+        if let Some(hex) = after.get(..64) {
+            if hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                out.insert(hex.to_ascii_lowercase());
+            }
+        }
+        rest = after;
+    }
+}
+
+fn image_ref_matches_in_use(
+    reference: &str,
+    manifest_digest: Option<&str>,
+    in_use_raw: &std::collections::HashSet<String>,
+    in_use_canonical: &std::collections::HashSet<String>,
+) -> bool {
+    if in_use_raw.contains(reference) || in_use_canonical.contains(reference) {
+        return true;
+    }
+    if let Ok(parsed) = ImageReference::parse(reference) {
+        if in_use_canonical.contains(&parsed.canonical()) {
+            return true;
+        }
+    }
+    if let Some(digest) = manifest_digest {
+        if in_use_raw.iter().any(|u| u.ends_with(digest)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn reclaim_oci_store_unused(
+    store_root: &std::path::Path,
+    in_use: &std::collections::HashSet<String>,
+) -> Result<(usize, Vec<String>)> {
+    use std::collections::HashSet;
+    let in_use_canonical: HashSet<String> = in_use
+        .iter()
+        .filter_map(|r| ImageReference::parse(r).ok().map(|p| p.canonical()))
+        .collect();
+    let manifests_dir = store_root.join("manifests");
+    let entries = match std::fs::read_dir(&manifests_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+        Err(e) => return Err(err(ErrorKind::Image, format!("read manifests dir: {e}"))),
+    };
+    let mut referenced_hex: HashSet<String> = HashSet::new();
+    let mut candidate_hex: HashSet<String> = HashSet::new();
+    let mut removed_refs: Vec<String> = Vec::new();
+    let mut any_unparseable = false;
+    for ent in entries {
+        let Ok(ent) = ent else {
+            any_unparseable = true;
+            continue;
+        };
+        let path = ent.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            any_unparseable = true;
+            continue;
+        };
+        let Some(reference) = extract_json_string(&text, "reference") else {
+            any_unparseable = true;
+            continue;
+        };
+        let manifest_digest = extract_json_string(&text, "manifest_digest");
+        if image_ref_matches_in_use(
+            &reference,
+            manifest_digest.as_deref(),
+            in_use,
+            &in_use_canonical,
+        ) {
+            collect_sha256_hex(&text, &mut referenced_hex);
+        } else if std::fs::remove_file(&path).is_ok() {
+            collect_sha256_hex(&text, &mut candidate_hex);
+            removed_refs.push(reference);
+        }
+    }
+    // Only sweep digests that belonged to a manifest we just removed (and are
+    // not referenced by any kept manifest), and only when every manifest was
+    // readable — so a concurrent in-flight pull whose manifest is not written
+    // yet can never lose its newly downloaded blobs or unpacked layers.
+    if !any_unparseable && !candidate_hex.is_empty() {
+        let to_delete: HashSet<String> =
+            candidate_hex.difference(&referenced_hex).cloned().collect();
+        let sweep_dir = |rel: &str, is_dir: bool| {
+            let dir = store_root.join(rel);
+            for hex in &to_delete {
+                let p = dir.join(hex);
+                let _rm = if is_dir {
+                    std::fs::remove_dir_all(&p).is_err()
+                } else {
+                    std::fs::remove_file(&p).is_err()
+                };
+            }
+        };
+        sweep_dir("layers/sha256", true);
+        sweep_dir("blobs/sha256", false);
+        sweep_dir("blob_diff_links/sha256", false);
+    }
+    Ok((removed_refs.len(), removed_refs))
+}
+
 impl ImageService for OciImageService {
     async fn image_status(&self, image: &str) -> Result<Option<ImageRef>> {
         let cached = self
@@ -1407,6 +1542,23 @@ impl ImageService for OciImageService {
 
     fn credential_ids(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Vec<String> {
         oci_credential_ids(&self.base_config.auth, image, pull_secrets)
+    }
+
+    async fn reclaim_unused(&self, in_use: &std::collections::HashSet<String>) -> Result<usize> {
+        let root = self.store_root.clone();
+        let in_use_owned = in_use.clone();
+        let (removed, removed_refs) =
+            tokio::task::spawn_blocking(move || reclaim_oci_store_unused(&root, &in_use_owned))
+                .await
+                .map_err(|e| err(ErrorKind::Image, format!("reclaim unused images task: {e}")))??;
+        let mut pulled = self.pulled.lock().unwrap_or_else(PoisonError::into_inner);
+        pulled.retain(|k, v| {
+            in_use.contains(k)
+                || in_use.contains(&v.image)
+                || in_use.contains(&v.image_id)
+                || !removed_refs.iter().any(|r| r == &v.image)
+        });
+        Ok(removed)
     }
 }
 
@@ -2414,5 +2566,59 @@ exit 0
         let access = merge_access(None, &[node_id]);
         assert!(access.allows(&oci_credential_ids(&node, image, &[])));
         assert!(!access.allows(&oci_credential_ids(&AuthStore::new(), image, &[broad])));
+    }
+
+    #[tokio::test]
+    async fn oci_reclaim_unused_removes_unreferenced_manifests_layers_and_blobs() {
+        use std::collections::HashSet;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("rk-oci-reclaim-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        let _store = ImageStore::open(&root).expect("open store");
+        let keep_hex = "a".repeat(64);
+        let drop_hex = "b".repeat(64);
+        let keep_cfg = "c".repeat(64);
+        let drop_cfg = "d".repeat(64);
+        let inflight_blob = "e".repeat(64);
+        std::fs::create_dir_all(root.join("layers/sha256").join(&keep_hex)).unwrap();
+        std::fs::create_dir_all(root.join("layers/sha256").join(&drop_hex)).unwrap();
+        std::fs::write(root.join("blobs/sha256").join(&keep_cfg), b"keep").unwrap();
+        std::fs::write(root.join("blobs/sha256").join(&drop_cfg), b"drop").unwrap();
+        std::fs::write(root.join("blobs/sha256").join(&inflight_blob), b"pulling").unwrap();
+        std::fs::write(
+            root.join("manifests/keep.json"),
+            format!(
+                r#"{{"reference":"registry.local/keep:1","manifest_digest":"sha256:{keep_cfg}","config_digest":"sha256:{keep_cfg}","diff_ids":["sha256:{keep_hex}"]}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("manifests/drop.json"),
+            format!(
+                r#"{{"reference":"registry.local/drop:1","manifest_digest":"sha256:{drop_cfg}","config_digest":"sha256:{drop_cfg}","diff_ids":["sha256:{drop_hex}"]}}"#
+            ),
+        )
+        .unwrap();
+
+        let svc = OciImageService::new(&root, RegistryConfig::default()).unwrap();
+        let in_use = HashSet::from(["registry.local/keep:1".to_owned()]);
+        let removed = svc.reclaim_unused(&in_use).await.unwrap();
+        assert_eq!(removed, 1);
+        assert!(root.join("manifests/keep.json").exists());
+        assert!(!root.join("manifests/drop.json").exists());
+        assert!(root.join("layers/sha256").join(&keep_hex).exists());
+        assert!(!root.join("layers/sha256").join(&drop_hex).exists());
+        assert!(root.join("blobs/sha256").join(&keep_cfg).exists());
+        assert!(!root.join("blobs/sha256").join(&drop_cfg).exists());
+        assert!(
+            root.join("blobs/sha256").join(&inflight_blob).exists(),
+            "in-flight pull blob with no manifest yet must not be deleted"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

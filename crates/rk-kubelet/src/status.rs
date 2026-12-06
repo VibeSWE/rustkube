@@ -451,39 +451,10 @@ fn condition(ty: &str, ok: bool, reason: &str, message: &str) -> v1::PodConditio
     }
 }
 
-/// Upstream QoS class.
+/// Upstream QoS class (delegates to the API's shared `compute_pod_qos`).
 #[must_use]
 pub fn qos_class(pod: &v1::Pod) -> &'static str {
-    let mut any = false;
-    let mut guaranteed = true;
-    let all = pod
-        .spec
-        .containers
-        .iter()
-        .flatten()
-        .chain(pod.spec.init_containers.iter());
-    for c in all {
-        let lim = c.resources.limits.as_ref();
-        let req = c.resources.requests.as_ref();
-        if lim.is_some_and(|m| !m.is_empty()) || req.is_some_and(|m| !m.is_empty()) {
-            any = true;
-        }
-        for res in ["cpu", "memory"] {
-            let l = lim.and_then(|m| m.get(res));
-            let r = req.and_then(|m| m.get(res)).or(l);
-            match (l, r) {
-                (Some(l), Some(r)) if l.as_milli_i64() == r.as_milli_i64() => {}
-                _ => guaranteed = false,
-            }
-        }
-    }
-    if !any {
-        "BestEffort"
-    } else if guaranteed {
-        "Guaranteed"
-    } else {
-        "Burstable"
-    }
+    rk_api_core::validation::compute_pod_qos(&pod.spec)
 }
 
 /// Kubelet-owned conditions (stable `lastTransitionTime`) plus foreign ones.
@@ -602,10 +573,16 @@ fn pod_conditions(
         conds.push(c);
     }
     // Upstream `PodObservedGenerationTracking`: every condition the kubelet
-    // computes reflects the generation it was computed from.
+    // itself computes reflects the generation it was computed from. Foreign
+    // `DisruptionTarget` conditions copied from `pod.status.conditions` keep
+    // their own `observedGeneration`.
+    let owns_disruption = input
+        .owned_conditions
+        .iter()
+        .any(|o| o.type_ == "DisruptionTarget");
     for c in &mut conds {
         let ty = c.type_.as_str();
-        if KUBELET_CONDITIONS.contains(&ty) || ty == "DisruptionTarget" {
+        if KUBELET_CONDITIONS.contains(&ty) || (owns_disruption && ty == "DisruptionTarget") {
             c.observed_generation = pod.metadata.generation;
         }
     }
@@ -776,9 +753,31 @@ impl<C: RkClient> StatusManager<C> {
 
     /// Writes `status` for `pod` unless unchanged (see module docs).
     ///
+    /// Does not claim ownership of `DisruptionTarget`: any live condition
+    /// written by another controller (e.g. scheduler preemption) is preserved
+    /// verbatim across retries. Call [`Self::sync_with_disruption_target`]
+    /// with `owns_disruption_target = true` when the kubelet itself is
+    /// evicting the pod.
+    ///
     /// # Errors
     /// API failures after [`MAX_STATUS_RETRIES`] attempts.
     pub async fn sync(&self, pod: &v1::Pod, status: &v1::PodStatus) -> Result<StatusWrite> {
+        self.sync_with_disruption_target(pod, status, false).await
+    }
+
+    /// Writes `status` for `pod`, taking ownership of `DisruptionTarget` only
+    /// when `owns_disruption_target` is `true` (a local kubelet eviction
+    /// decision). Otherwise the live object's `DisruptionTarget` (including
+    /// updates or removals by another writer) is preserved.
+    ///
+    /// # Errors
+    /// API failures after [`MAX_STATUS_RETRIES`] attempts.
+    pub async fn sync_with_disruption_target(
+        &self,
+        pod: &v1::Pod,
+        status: &v1::PodStatus,
+        owns_disruption_target: bool,
+    ) -> Result<StatusWrite> {
         let uid = pod.metadata.uid.as_str();
         if self
             .last(uid)
@@ -799,16 +798,13 @@ impl<C: RkClient> StatusManager<C> {
             let mut next = status.clone();
             // Upstream `mergePodStatus`: conditions the kubelet owns come
             // from the computed status (absent = cleared); `DisruptionTarget`
-            // is shared — the kubelet's wins when it set one; everything
-            // else (scheduler-owned / foreign) comes from the live object.
-            let shared = status
-                .conditions
-                .iter()
-                .any(|c| c.type_ == "DisruptionTarget");
+            // is only claimed when the kubelet made an explicit local
+            // eviction decision; everything else (scheduler-owned / foreign)
+            // comes from the live object.
             let owned = |ty: &str| {
                 KUBELET_CONDITIONS.contains(&ty)
                     || RESIZE_CONDITIONS.contains(&ty)
-                    || (shared && ty == "DisruptionTarget")
+                    || (owns_disruption_target && ty == "DisruptionTarget")
             };
             next.conditions.retain(|c| owned(c.type_.as_str()));
             for c in &fresh.status.conditions {
@@ -1068,5 +1064,191 @@ mod tests {
         assert!(!status_differs(&s0, &s1), "same inputs ⇒ identical status");
         assert_eq!(s0.container_statuses[0].container_id, "rustkube://k1-0");
         assert_eq!(qos_class(&pod), "BestEffort");
+    }
+
+    #[test]
+    fn finding_15_qos_class_matches_api_for_pod_level_and_storage_only() {
+        let mut pod_level_g = v1::Pod::default();
+        pod_level_g.spec.containers = Some(vec![ctr("c")]);
+        pod_level_g.spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: Some(std::collections::BTreeMap::from([
+                (
+                    "cpu".to_owned(),
+                    rk_api_meta::Quantity::parse("100m").unwrap(),
+                ),
+                (
+                    "memory".to_owned(),
+                    rk_api_meta::Quantity::parse("128Mi").unwrap(),
+                ),
+            ])),
+            limits: Some(std::collections::BTreeMap::from([
+                (
+                    "cpu".to_owned(),
+                    rk_api_meta::Quantity::parse("100m").unwrap(),
+                ),
+                (
+                    "memory".to_owned(),
+                    rk_api_meta::Quantity::parse("128Mi").unwrap(),
+                ),
+            ])),
+            ..v1::ResourceRequirements::default()
+        }));
+        assert_eq!(qos_class(&pod_level_g), "Guaranteed");
+
+        let mut storage_only = v1::Pod::default();
+        let mut c = ctr("c");
+        c.resources.requests = Some(std::collections::BTreeMap::from([(
+            "ephemeral-storage".to_owned(),
+            rk_api_meta::Quantity::parse("1Gi").unwrap(),
+        )]));
+        storage_only.spec.containers = Some(vec![c]);
+        assert_eq!(qos_class(&storage_only), "BestEffort");
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercises update, conflict retry, removal and kubelet ownership in one flow"
+    )]
+    async fn finding_19_foreign_disruption_target_preserved_on_status_sync() {
+        let api = Arc::new(crate::fake::FakeApiServer::new(Arc::new(
+            crate::clock::SystemClock,
+        )));
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").unwrap());
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "p".to_owned();
+        pod.metadata.namespace = "ns".to_owned();
+        pod.metadata.generation = 2;
+        pod.spec.node_name = "n1".to_owned();
+        pod.spec.containers = Some(vec![ctr("c")]);
+        let mut created = crate::fake::FakeApiServer::create(&api, &pod).unwrap();
+        created.status.conditions.push(v1::PodCondition {
+            type_: "DisruptionTarget".to_owned(),
+            status: "True".to_owned(),
+            reason: "PreemptionByScheduler".to_owned(),
+            message: "preempted-v1".to_owned(),
+            observed_generation: 1,
+            ..v1::PodCondition::default()
+        });
+        let mut stale_snapshot = api
+            .update_status(&ctx, &crate::api::Typed(created), &UpdateOptions::default())
+            .await
+            .unwrap()
+            .0;
+        stale_snapshot.metadata.generation = 2;
+
+        // Kubelet computes status from stale_snapshot WITHOUT owning DisruptionTarget.
+        let input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let computed = compute_pod_status(&stale_snapshot, &input, SystemTime::UNIX_EPOCH);
+        let dt_computed = computed
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "DisruptionTarget")
+            .unwrap();
+        assert_eq!(dt_computed.observed_generation, 1);
+
+        // Scheduler updates DisruptionTarget on live object; 409 Conflict retry preserves it.
+        let mut live = crate::fake::FakeApiServer::get::<v1::Pod>(&api, "ns", "p").unwrap();
+        live.status.conditions[0].message = "preempted-v2".to_owned();
+        live.status.conditions[0].observed_generation = 2;
+        api.update_status(&ctx, &crate::api::Typed(live), &UpdateOptions::default())
+            .await
+            .unwrap();
+        let sm = StatusManager::new(Arc::clone(&api), ctx.clone());
+        api.inject_fault(
+            crate::fake::FakeVerb::UpdateStatus,
+            "pods",
+            rk_client_api::ClientError::from_status(rk_api_meta::Status::conflict(
+                rk_api_meta::GroupResource {
+                    group: "",
+                    resource: "pods",
+                },
+                "p",
+                "conflict",
+            )),
+        );
+        Box::pin(sm.sync(&stale_snapshot, &computed)).await.unwrap();
+        let after = crate::fake::FakeApiServer::get::<v1::Pod>(&api, "ns", "p").unwrap();
+        let dt_live = after
+            .status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "DisruptionTarget")
+            .unwrap();
+        assert_eq!(
+            (dt_live.message.as_str(), dt_live.observed_generation),
+            ("preempted-v2", 2)
+        );
+
+        // Scheduler removes DisruptionTarget; stale snapshot must NOT resurrect it.
+        let mut cleared = after;
+        cleared
+            .status
+            .conditions
+            .retain(|c| c.type_ != "DisruptionTarget");
+        api.update_status(&ctx, &crate::api::Typed(cleared), &UpdateOptions::default())
+            .await
+            .unwrap();
+        let mut computed2 = computed;
+        computed2.host_ip = "10.0.0.2".to_owned();
+        Box::pin(sm.sync(&stale_snapshot, &computed2))
+            .await
+            .unwrap();
+        let after_clear = crate::fake::FakeApiServer::get::<v1::Pod>(&api, "ns", "p").unwrap();
+        assert!(
+            after_clear
+                .status
+                .conditions
+                .iter()
+                .all(|c| c.type_ != "DisruptionTarget")
+        );
+
+        // Explicit kubelet eviction ownership DOES write DisruptionTarget.
+        let ev_input = PodStatusInput {
+            terminating: true,
+            failed: Some(("Evicted".to_owned(), "low memory".to_owned())),
+            owned_conditions: vec![v1::PodCondition {
+                type_: "DisruptionTarget".to_owned(),
+                status: "True".to_owned(),
+                reason: "TerminationByKubelet".to_owned(),
+                message: "low memory".to_owned(),
+                ..v1::PodCondition::default()
+            }],
+            ..input
+        };
+        let ev_status = compute_pod_status(&stale_snapshot, &ev_input, SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            ev_status
+                .conditions
+                .iter()
+                .find(|c| c.type_ == "DisruptionTarget")
+                .unwrap()
+                .observed_generation,
+            2
+        );
+        Box::pin(sm.sync_with_disruption_target(&stale_snapshot, &ev_status, true))
+            .await
+            .unwrap();
+        let final_pod = crate::fake::FakeApiServer::get::<v1::Pod>(&api, "ns", "p").unwrap();
+        let dt_final = final_pod
+            .status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "DisruptionTarget")
+            .unwrap();
+        assert_eq!(
+            (dt_final.reason.as_str(), dt_final.message.as_str()),
+            ("TerminationByKubelet", "low memory")
+        );
     }
 }
