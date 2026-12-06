@@ -664,6 +664,36 @@ def kill_cgroup_tree(d: Path, timeout: float = 10.0) -> list[int]:
         time.sleep(0.02)
 
 
+def run_leftover_pids(leader: int, cgroups: tuple[Path, ...] = (), proc: Path = Path("/proc")) -> list[int]:
+    """Live run-owned PIDs other than the (reaped) `leader`: every process
+    of its process group or session (`/proc/<pid>/stat` pgrp / session ==
+    `leader`, as spawned with `start_new_session`) and of the run-owned
+    `cgroups` subtrees. Read BEFORE any cleanup signal, so a worker the
+    cleanup would kill is still seen (and reported) as a leftover."""
+    me = os.getpid()
+    found: set[int] = set()
+    for d in proc.iterdir():
+        if not d.name.isdigit():
+            continue
+        pid = int(d.name)
+        if pid in (me, leader):
+            continue
+        try:
+            rest = (d / "stat").read_text().rpartition(")")[2].split()
+        except OSError:
+            continue
+        try:
+            state, pgrp, sid = rest[0], int(rest[2]), int(rest[3])
+        except (IndexError, ValueError):
+            continue
+        if leader in (pgrp, sid) and state not in ("Z", "X", "x"):
+            found.add(pid)
+    for c in cgroups:
+        found.update(cgroup_tree_pids(c))
+    found.discard(leader)
+    return sorted(found)
+
+
 def kill_run_tree(p: subprocess.Popen, cgroups: tuple[Path, ...] = ()) -> None:
     """Forced shutdown: SIGKILL the leader's whole descendant tree (frozen
     first, so a `setsid` / `process_group(0)` child such as the managed
@@ -681,14 +711,17 @@ def kill_run_tree(p: subprocess.Popen, cgroups: tuple[Path, ...] = ()) -> None:
 
 
 def stop_and_reap(p: subprocess.Popen, term_timeout: float, kill_timeout: float = 30.0,
-                  cgroups: tuple[Path, ...] = ()) -> int | None:
+                  cgroups: tuple[Path, ...] = (), leftovers: list[int] | None = None) -> int | None:
     """SIGTERM the leader (a graceful server shutdown stops its own runtime),
     escalate after `term_timeout` to SIGKILL of everything the run owns
     (`kill_run_tree`: its descendants in any process group, its process
     group, its `cgroups`), and REAP it; then SIGKILL whatever is left of the
     group (workers of an exited leader). Returns the exit status, or None if
     the leader could not be reaped within `kill_timeout` (the caller then
-    keeps it registered)."""
+    keeps it registered). With `leftovers`, every run-owned process still
+    alive once the leader is reaped (`run_leftover_pids`) is appended to it
+    BEFORE the group is killed, so a clean exit 0 that leaves a worker
+    behind is reported instead of silently cleaned up."""
     if p.poll() is None:
         try:
             p.send_signal(signal.SIGTERM)
@@ -705,6 +738,8 @@ def stop_and_reap(p: subprocess.Popen, term_timeout: float, kill_timeout: float 
             rc = p.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
             kill_run_tree(p, cgroups)
+    if leftovers is not None:
+        leftovers.extend(pid for pid in run_leftover_pids(p.pid, cgroups) if pid not in leftovers)
     kill_process_group(p, signal.SIGKILL)
     pgid = getattr(p, "_skew_pgid", None)
     end = time.monotonic() + 5.0
@@ -727,7 +762,9 @@ class ReleaseServer:
         # child joins it before it execs, so nothing it ever forks escapes
         # the run's cgroups; `sweep` adds the run's other cgroups (the
         # runtime's subtree). Both are killed on a forced shutdown and swept
-        # after the leader is reaped (`self.swept`: what was still there).
+        # after the leader is reaped (`self.swept`: what was still there,
+        # recorded before any cleanup signal — its process group / session
+        # and these cgroups — so a leftover of a clean exit 0 still fails).
         self.cmd = cmd if cgroup is None else [
             "/bin/sh", "-c", 'echo $$ > "$0/cgroup.procs" && exec "$@"', str(cgroup), *cmd]
         self.log = log
@@ -764,9 +801,9 @@ class ReleaseServer:
         if p is None:
             return
         with defer_signals():
-            rc = stop_and_reap(p, self.stop_timeout, cgroups=self.cgroups)
+            rc = stop_and_reap(p, self.stop_timeout, cgroups=self.cgroups, leftovers=self.swept)
             for d in self.cgroups:
-                self.swept.extend(kill_cgroup_tree(d))
+                self.swept.extend(pid for pid in kill_cgroup_tree(d) if pid not in self.swept)
             if rc is not None:
                 self.returncode = rc
                 unregister_child(p)

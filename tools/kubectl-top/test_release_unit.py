@@ -604,5 +604,49 @@ class ForcedShutdown(unittest.TestCase):
                     p.wait()
 
 
+class CleanExitLeftover(unittest.TestCase):
+    """Astra R3 (Rule 5): a server that exits 0 cleanly but leaves a worker
+    in its OWN process group must not pass. The leftover is recorded in
+    `swept` before cleanup's `killpg` would silently kill it, and is still
+    killed so nothing leaks."""
+
+    def test_same_group_worker_after_clean_exit_is_recorded_and_killed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pidfile = Path(td) / "worker.pid"
+            fake = ["bash", "-c", 'trap "exit 0" TERM; sleep 300 & echo "$!" > "$0"; while :; do wait; done',
+                    str(pidfile)]
+            server = rs.ReleaseServer(fake, Path(td) / "server.log", stop_timeout=20)
+            server.__enter__()
+            try:
+                end = time.monotonic() + 20
+                while not (pidfile.is_file() and pidfile.read_text().strip()):
+                    self.assertLess(time.monotonic(), end, server.tail())
+                    time.sleep(0.02)
+                worker, leader = int(pidfile.read_text()), server.proc.pid
+                self.assertEqual(os.getpgid(worker), os.getpgid(leader))
+            finally:
+                server.__exit__(None, None, None)
+            self.assertIsNone(server.proc)
+            self.assertEqual(server.returncode, 0)  # the leader itself exited cleanly
+            self.assertEqual(server.swept, [worker])  # ...but its worker was recorded
+            end = time.monotonic() + 10
+            while rs.pid_alive(worker):  # ...and still killed
+                self.assertLess(time.monotonic(), end, f"worker {worker} leaked")
+                time.sleep(0.02)
+            # The gate's clean-exit verdict: a non-empty `swept` is a failure.
+            self.assertTrue(server.returncode != 0 or server.swept)
+
+    def test_run_leftover_pids_skips_leader_and_strangers(self) -> None:
+        p = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        q = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        try:
+            self.assertEqual(rs.run_leftover_pids(p.pid), [])
+            self.assertEqual(rs.run_leftover_pids(os.getpid() + 10**7), [])
+        finally:
+            for x in (p, q):
+                x.kill()
+                x.wait()
+
+
 if __name__ == "__main__":
     unittest.main()
