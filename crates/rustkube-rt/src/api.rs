@@ -308,10 +308,13 @@ pub struct ContainerStatus {
     pub log_path: String,
     /// A CRI log append failed (in this or a previous rt generation).
     pub log_incomplete: bool,
-    /// `true` once the container has exited **and** both stdout/stderr pipes have
-    /// reached EOF and been flushed to the CRI log file (so a log follower may safely
-    /// take its final snapshot without losing trailing output).
-    pub logs_drained: bool,
+    /// Log-drain state of the container:
+    /// - `Some(true)`: the container has exited **and** both stdout/stderr pipes have
+    ///   reached EOF and been flushed to the CRI log file.
+    /// - `Some(false)`: still running, or exited with output pipes still draining.
+    /// - `None`: decoded from a protocol v1 peer (which does not transmit drain state),
+    ///   so callers MUST NOT assume pipes have finished draining.
+    pub logs_drained: Option<bool>,
 }
 
 /// Sandbox state.
@@ -735,7 +738,7 @@ pub fn enc_status(w: &mut Writer<'_>, s: &ContainerStatus) {
 /// Encodes a container status in the protocol v2 layout (appends `logs_drained`).
 pub fn enc_status_v2(w: &mut Writer<'_>, s: &ContainerStatus) {
     enc_status(w, s);
-    w.bool(s.logs_drained);
+    w.bool(s.logs_drained.unwrap_or(false));
 }
 
 fn enc_status_version(w: &mut Writer<'_>, s: &ContainerStatus, version: u8) {
@@ -1195,8 +1198,8 @@ pub fn dec_exit(r: &mut Reader<'_>) -> Result<ExitInfo, DecodeError> {
     })
 }
 
-/// Decodes a container status in the exact protocol v1 layout (defaults `logs_drained`
-/// to `state == ContainerState::Exited`).
+/// Decodes a container status in the exact protocol v1 layout (`logs_drained` is
+/// `None` because v1 peers do not report whether output pipes finished draining).
 ///
 /// # Errors
 /// Malformed input.
@@ -1221,7 +1224,7 @@ pub fn dec_status(r: &mut Reader<'_>) -> Result<ContainerStatus, DecodeError> {
         exit: r.opt(dec_exit)?,
         log_path: r.string()?,
         log_incomplete: r.bool()?,
-        logs_drained: state == ContainerState::Exited,
+        logs_drained: None,
     })
 }
 
@@ -1231,7 +1234,7 @@ pub fn dec_status(r: &mut Reader<'_>) -> Result<ContainerStatus, DecodeError> {
 /// Malformed input.
 pub fn dec_status_v2(r: &mut Reader<'_>) -> Result<ContainerStatus, DecodeError> {
     let mut st = dec_status(r)?;
-    st.logs_drained = r.bool()?;
+    st.logs_drained = Some(r.bool()?);
     Ok(st)
 }
 
@@ -1498,7 +1501,7 @@ pub(crate) mod strategies {
                 exit,
                 log_path: "/l".into(),
                 log_incomplete: t.3,
-                logs_drained: t.4,
+                logs_drained: Some(t.4),
             })
     }
 
@@ -1877,7 +1880,7 @@ mod tests {
             }),
             log_path: "/var/log/pods/pod-1/0.log".into(),
             log_incomplete: false,
-            logs_drained: false,
+            logs_drained: Some(false),
         };
         let running = ContainerStatus {
             id: ContainerId::new("ctr-2").unwrap(),
@@ -1890,7 +1893,7 @@ mod tests {
             exit: None,
             log_path: "/var/log/pods/pod-1/1.log".into(),
             log_incomplete: true,
-            logs_drained: false,
+            logs_drained: Some(false),
         };
         let sandbox = SandboxStatus {
             spec: SandboxSpec {
@@ -1944,11 +1947,14 @@ mod tests {
             "v1 Status frame must match pre-R7 bytes exactly"
         );
 
-        // v1 decode defaults `logs_drained` to `state == Exited` (true for exited_draining).
+        // v1 decode preserves unknown drain state (`logs_drained = None`), NEVER
+        // synthesizing `Some(true)` for a v1 `Exited` container.
         let (ver, dec_v1) = decode_frame_version(&v1_buf).unwrap();
         assert_eq!(ver, API_VERSION_V1);
         let mut want_v1 = exited_draining.clone();
-        want_v1.logs_drained = true;
+        want_v1.logs_drained = None;
+        let mut running_v1 = running.clone();
+        running_v1.logs_drained = None;
         assert_eq!(
             dec_v1,
             Frame::Response {
@@ -2009,7 +2015,7 @@ mod tests {
                 Frame::Response {
                     req_id: 12,
                     resp: Response::Containers {
-                        list: vec![want_v1.clone(), running.clone()],
+                        list: vec![want_v1.clone(), running_v1.clone()],
                         more: true,
                     },
                 }
@@ -2049,7 +2055,7 @@ mod tests {
                     req_id: 13,
                     resp: Response::SnapshotChunk {
                         sandboxes: vec![sandbox],
-                        containers: vec![want_v1, running],
+                        containers: vec![want_v1, running_v1],
                     },
                 }
             )

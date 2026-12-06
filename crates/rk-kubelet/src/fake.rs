@@ -1212,9 +1212,11 @@ struct RtState {
     /// so the next inventory attributes it to the pod again (and reports
     /// zero unreadable markers).
     transient_unreadable_on_remove: HashSet<String>,
-    /// Container IDs whose `logs_drained` stays `false` after exit until
+    /// Container IDs whose `logs_drained` stays `Some(false)` after exit until
     /// [`FakeRuntime::finish_log_drain`] is called (simulates pipe drain lag).
     hold_log_drain: HashSet<String>,
+    /// Container IDs that simulate a protocol v1 runtime peer (`logs_drained = None`).
+    unknown_log_drain: HashSet<String>,
 }
 
 struct RtInner {
@@ -1270,6 +1272,7 @@ impl RtInner {
         let now = self.now_ns();
         let mut st = lock(&self.state);
         let held = st.hold_log_drain.contains(id);
+        let unknown = st.unknown_log_drain.contains(id);
         let Some(c) = st.containers.get_mut(id) else {
             return;
         };
@@ -1277,7 +1280,7 @@ impl RtInner {
             return;
         }
         c.info.state = ContainerRunState::Exited;
-        c.info.logs_drained = !held;
+        c.info.logs_drained = if unknown { None } else { Some(!held) };
         c.info.exit = Some(ContainerExit {
             code,
             signal,
@@ -1325,6 +1328,7 @@ impl FakeRuntime {
                     unreadable_on_remove: HashSet::new(),
                     transient_unreadable_on_remove: HashSet::new(),
                     hold_log_drain: HashSet::new(),
+                    unknown_log_drain: HashSet::new(),
                 }),
                 clock,
             }),
@@ -1558,23 +1562,36 @@ impl FakeRuntime {
         self.inner.exit(id, code, 0);
     }
 
-    /// Causes `id` to report `logs_drained = false` after exiting until
+    /// Causes `id` to report `logs_drained = Some(false)` after exiting until
     /// [`Self::finish_log_drain`] is called (simulates runtime pipe drain after exit).
     pub fn hold_log_drain(&self, id: &str) {
         let mut st = lock(&self.inner.state);
+        st.unknown_log_drain.remove(id);
         st.hold_log_drain.insert(id.to_owned());
         if let Some(c) = st.containers.get_mut(id) {
-            c.info.logs_drained = false;
+            c.info.logs_drained = Some(false);
         }
     }
 
-    /// Marks `id`'s output pipes fully drained (sets `logs_drained = true` if exited).
+    /// Causes `id` to report `logs_drained = None` (simulating a protocol v1 runtime peer
+    /// that does not transmit pipe-drain completion).
+    pub fn set_unknown_log_drain(&self, id: &str) {
+        let mut st = lock(&self.inner.state);
+        st.hold_log_drain.remove(id);
+        st.unknown_log_drain.insert(id.to_owned());
+        if let Some(c) = st.containers.get_mut(id) {
+            c.info.logs_drained = None;
+        }
+    }
+
+    /// Marks `id`'s output pipes fully drained (sets `logs_drained = Some(true)` if exited).
     pub fn finish_log_drain(&self, id: &str) {
         let mut st = lock(&self.inner.state);
         st.hold_log_drain.remove(id);
+        st.unknown_log_drain.remove(id);
         if let Some(c) = st.containers.get_mut(id) {
             if c.info.state == ContainerRunState::Exited {
-                c.info.logs_drained = true;
+                c.info.logs_drained = Some(true);
             }
         }
     }
@@ -1737,7 +1754,7 @@ impl PodRuntime for FakeRuntime {
                         created_ns: now,
                         started_ns: 0,
                         exit: None,
-                        logs_drained: false,
+                        logs_drained: Some(false),
                     },
                     cfg: cfg.clone(),
                     exit_task: None,

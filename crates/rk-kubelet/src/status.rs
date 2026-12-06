@@ -979,7 +979,7 @@ mod tests {
                 reason: if c == 0 { "Completed" } else { "Error" }.to_owned(),
                 finished_ns: 3_000_000_000,
             }),
-            logs_drained: state == ContainerRunState::Exited,
+            logs_drained: Some(state == ContainerRunState::Exited),
         }
     }
 

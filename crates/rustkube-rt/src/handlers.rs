@@ -304,7 +304,7 @@ fn container_status(
         exit: rec.exit,
         log_path: rec.spec.log_path.clone(),
         log_incomplete: incomplete,
-        logs_drained,
+        logs_drained: Some(logs_drained),
     })
 }
 

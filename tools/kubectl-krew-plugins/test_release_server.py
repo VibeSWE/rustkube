@@ -50,6 +50,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -241,9 +242,11 @@ def safe_remove_tree(
     return errors
 
 
-def _inspect_cgroup_tree(cg_parent: Path) -> tuple[list[tuple[str, str]], list[str]]:
+def _inspect_cgroup_tree(cg_parent: Path, *, stat_fn=None) -> tuple[list[tuple[str, str]], list[str]]:
     """Walk `cg_parent` and read every `cgroup.procs`, surfacing BOTH surviving PIDs and any
-    cgroup traversal/read errors explicitly (never silently ignoring `os.walk` / `read_text` errors)."""
+    cgroup traversal/read errors explicitly (never silently ignoring `os.walk`, `stat`, or
+    `read_text` errors)."""
+    stat = os.stat if stat_fn is None else stat_fn
     live_procs: list[tuple[str, str]] = []
     inspect_errors: list[str] = []
 
@@ -251,7 +254,7 @@ def _inspect_cgroup_tree(cg_parent: Path) -> tuple[list[tuple[str, str]], list[s
         inspect_errors.append(f"cgroup walk failed under {cg_parent}: {exc}")
 
     try:
-        cg_parent.stat()
+        stat(cg_parent)
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             return live_procs, inspect_errors
@@ -262,15 +265,28 @@ def _inspect_cgroup_tree(cg_parent: Path) -> tuple[list[tuple[str, str]], list[s
     for root, _, files in os.walk(cg_parent, onerror=_on_walk_err):
         walked_any = True
         procs_path = Path(root) / "cgroup.procs"
-        if "cgroup.procs" not in files and not procs_path.exists():
-            continue
+        if "cgroup.procs" not in files:
+            try:
+                stat(procs_path)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    continue
+                inspect_errors.append(f"failed to stat {procs_path}: {exc}")
+                continue
         try:
             pids = procs_path.read_text(encoding="utf-8").strip()
         except OSError as exc:
-            # A child cgroup removed concurrently while draining is harmless; any other
-            # error (or an error on the root cgroup itself) means teardown is unverified.
-            if exc.errno == errno.ENOENT and Path(root) != cg_parent and not Path(root).exists():
-                continue
+            # A child cgroup removed concurrently while draining is harmless ONLY when
+            # `stat` explicitly confirms `ENOENT`; any other error (e.g. `EACCES`) means
+            # teardown is unverified.
+            if exc.errno == errno.ENOENT and Path(root) != cg_parent:
+                try:
+                    stat(root)
+                except OSError as root_exc:
+                    if root_exc.errno == errno.ENOENT:
+                        continue
+                    inspect_errors.append(f"failed to stat {root}: {root_exc}")
+                    continue
             inspect_errors.append(f"failed to read {procs_path}: {exc}")
             continue
         if pids:
@@ -278,6 +294,87 @@ def _inspect_cgroup_tree(cg_parent: Path) -> tuple[list[tuple[str, str]], list[s
     if not walked_any and not inspect_errors:
         inspect_errors.append(f"cgroup walk yielded no directories for {cg_parent}")
     return live_procs, inspect_errors
+
+
+def _inspect_managed_runtime(
+    rt_run_dir: Path,
+    *,
+    proc_root: Path = Path("/proc"),
+    stat_fn=None,
+    check_socket: bool = True,
+) -> list[str]:
+    """Independently verify that managed `rustkube-anchor`/`rustkube-rt` processes tied to
+    `rt_run_dir` have actually exited before authorizing recursive deletion:
+    1. `<rt_run_dir>/.rustkube-managed.cgroup` must be gone (deleted by `ManagedRuntime::shutdown`
+       only after confirming anchor/rt exit and removing the owned cgroup subtree).
+    2. `<rt_run_dir>/rt.sock`, if present, must NOT accept connections (only `ENOENT` /
+       `ECONNREFUSED` proves no live listener).
+    3. No live process in `proc_root` (other than ourselves) may still reference `rt_run_dir`.
+    """
+    stat = os.lstat if stat_fn is None else stat_fn
+    errors: list[str] = []
+
+    rec_path = rt_run_dir / ".rustkube-managed.cgroup"
+    try:
+        stat(rec_path)
+    except OSError as exc:
+        if exc.errno != errno.ENOENT:
+            errors.append(f"failed to inspect managed runtime record {rec_path}: {exc}")
+    else:
+        errors.append(
+            f"managed runtime recovery record still present at {rec_path} (anchor/rt teardown incomplete)"
+        )
+
+    if check_socket:
+        sock_path = rt_run_dir / "rt.sock"
+        sock_present = False
+        try:
+            stat(sock_path)
+            sock_present = True
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                errors.append(f"failed to inspect runtime socket {sock_path}: {exc}")
+        if sock_present:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK)
+            try:
+                s.connect(str(sock_path))
+                errors.append(f"managed runtime socket {sock_path} still has an active listener")
+            except OSError as exc:
+                if exc.errno not in (errno.ECONNREFUSED, errno.ENOENT):
+                    errors.append(f"managed runtime socket {sock_path} still live or unverified: {exc}")
+            finally:
+                s.close()
+
+    try:
+        entries = os.listdir(proc_root)
+    except OSError as exc:
+        errors.append(f"failed to scan {proc_root} for managed runtime processes: {exc}")
+        return errors
+
+    my_pid = os.getpid()
+    rt_bytes = os.fsencode(str(rt_run_dir))
+    rt_prefix = rt_bytes + b"/"
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == my_pid:
+            continue
+        cmdline_path = proc_root / name / "cmdline"
+        try:
+            raw = cmdline_path.read_bytes()
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM):
+                continue
+            errors.append(f"failed to read {cmdline_path}: {exc}")
+            continue
+        if not raw:
+            continue
+        argv = [arg for arg in raw.split(b"\x00") if arg]
+        if any(arg == rt_bytes or arg.startswith(rt_prefix) for arg in argv):
+            preview = " ".join(os.fsdecode(a) for a in argv[:6])
+            errors.append(f"managed runtime process pid={pid} still active for {rt_run_dir}: {preview!r}")
+    return errors
 
 
 def cleanup_node_local(
@@ -290,16 +387,21 @@ def cleanup_node_local(
     read_mounts=None,
     unmount_fn=None,
     rmtree_fn=None,
+    stat_fn=None,
+    proc_root: Path = Path("/proc"),
+    check_runtime_socket: bool = True,
     timeout_s: float = 10.0,
     sleep_fn=time.sleep,
 ) -> list[str]:
-    """Verify server & cgroup teardown before touching any mount or directory.
+    """Verify server, managed-runtime, & cgroup teardown before touching any mount or directory.
 
-    If server stop failed, any cgroup process survived, or cgroup inspection itself errored,
-    skip recursive deletion and preserve both `rt_run_dir` and `workdir` (still reporting all
-    errors). With `keep_workdir=True` after confirmed teardown, unmount and verify `workdir`
-    has zero remaining mounts before preserving its files.
+    If server stop failed, any managed runtime/anchor process or cgroup process survived, or
+    cgroup/runtime inspection itself errored, skip recursive deletion and preserve both
+    `rt_run_dir` and `workdir` (still reporting all errors). With `keep_workdir=True` after
+    confirmed teardown, unmount and verify `workdir` has zero remaining mounts before
+    preserving its files.
     """
+    stat = os.stat if stat_fn is None else stat_fn
     errors: list[str] = []
     teardown_confirmed = True
 
@@ -307,18 +409,22 @@ def cleanup_node_local(
         teardown_confirmed = False
         errors.append("rustkube server did not stop cleanly on SIGTERM")
 
+    # Never use `Path.exists()` here: Python 3.12+/3.14 suppresses `OSError` (including
+    # `EACCES`) inside `Path.exists()`, which would falsely look like "cgroup absent".
     cg_exists = False
     try:
-        cg_exists = cg_parent.exists()
+        stat(cg_parent)
+        cg_exists = True
     except OSError as exc:
-        teardown_confirmed = False
-        errors.append(f"failed to inspect cgroup {cg_parent}: {exc}")
+        if exc.errno != errno.ENOENT:
+            teardown_confirmed = False
+            errors.append(f"failed to inspect cgroup {cg_parent}: {exc}")
 
     if cg_exists:
         cg_kill = cg_parent / "cgroup.kill"
         try:
-            if cg_kill.exists():
-                cg_kill.write_text("1", encoding="utf-8")
+            stat(cg_kill)
+            cg_kill.write_text("1", encoding="utf-8")
         except OSError as exc:
             if exc.errno != errno.ENOENT:
                 errors.append(f"failed to write {cg_kill}: {exc}")
@@ -327,7 +433,7 @@ def cleanup_node_local(
         live_procs: list[tuple[str, str]] = []
         inspect_errors: list[str] = []
         while True:
-            live_procs, inspect_errors = _inspect_cgroup_tree(cg_parent)
+            live_procs, inspect_errors = _inspect_cgroup_tree(cg_parent, stat_fn=stat)
             if not live_procs and not inspect_errors:
                 break
             if time.monotonic() >= deadline:
@@ -348,6 +454,15 @@ def cleanup_node_local(
                         (Path(root) / d).rmdir()
             with contextlib.suppress(OSError):
                 cg_parent.rmdir()
+
+    rt_errors = _inspect_managed_runtime(
+        rt_run_dir,
+        proc_root=proc_root,
+        check_socket=check_runtime_socket,
+    )
+    if rt_errors:
+        teardown_confirmed = False
+        errors.extend(rt_errors)
 
     if not teardown_confirmed:
         errors.append(
@@ -460,6 +575,10 @@ def decode_ws_binary_frames(ws: bytearray, payload: bytearray, in_binary: bool) 
         elif opcode == 0x8:
             expect(fin, "fragmented WebSocket close control frame")
             expect(not in_binary, "WebSocket closed mid-fragmented binary message")
+            expect(len(frame) != 1, "invalid 1-byte WebSocket close frame payload")
+            if len(frame) >= 2:
+                close_code = struct.unpack("!H", frame[:2])[0]
+                expect(close_code == 1000, f"WebSocket closed with non-normal status {close_code}")
             closed = True
             break
         elif opcode in (0x9, 0xA):
@@ -469,20 +588,90 @@ def decode_ws_binary_frames(ws: bytearray, payload: bytearray, in_binary: bool) 
     return in_binary, closed
 
 
-def container_terminated_in_status(cs: dict, cid: str) -> bool:
-    """True iff Pod containerStatus independently proves exact `cid` has terminated (with a
-    recorded `finishedAt` timestamp) and is NOT still reported as `running`."""
+def consume_ws_binary_until(recv_chunk, expected_line: str, initial: bytes = b"", timeout_s: float = 10.0) -> str:
+    """Read RFC 6455 `binary.k8s.io` frames via `recv_chunk` until a **complete** binary
+    message (`FIN=1`, `in_binary=False`) has delivered `expected_line`."""
+    ws = bytearray(initial)
+    payload = bytearray()
+    in_binary = False
+    deadline = time.monotonic() + timeout_s
+    expected_bytes = expected_line.encode("utf-8")
+    while time.monotonic() < deadline:
+        in_binary, closed = decode_ws_binary_frames(ws, payload, in_binary)
+        if not in_binary and expected_bytes in payload:
+            return payload.decode("utf-8", errors="replace")
+        if closed:
+            break
+        chunk = recv_chunk()
+        if not chunk:
+            break
+        ws.extend(chunk)
+    expect(not in_binary, "WebSocket stream ended mid-fragmented binary message (missing FIN=1)")
+    text = payload.decode("utf-8", errors="replace")
+    expect(
+        expected_line in text,
+        f"WebSocket pods/log did not deliver {expected_line!r}; got {text[-400:]!r}",
+    )
+    return text
+
+
+def _boottime_now() -> float:
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
+def _parse_rfc3339_utc(ts: str) -> float:
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+
+
+def terminated_finished_at(cs: dict, cid: str) -> str | None:
+    """Return `finishedAt` iff Pod containerStatus independently proves exact `cid` has
+    terminated (with a recorded `finishedAt` timestamp) and is NOT still reported as `running`."""
     if not cid:
-        return False
+        return None
     if "running" in cs.get("state", {}) and cs.get("containerID") == cid:
-        return False
+        return None
     for block in (
         cs.get("state", {}).get("terminated"),
         cs.get("lastState", {}).get("terminated"),
     ):
-        if isinstance(block, dict) and block.get("containerID") == cid and bool(block.get("finishedAt")):
-            return True
-    return False
+        if isinstance(block, dict) and block.get("containerID") == cid and block.get("finishedAt"):
+            return str(block["finishedAt"])
+    return None
+
+
+def container_terminated_in_status(cs: dict, cid: str) -> bool:
+    """True iff Pod containerStatus independently proves exact `cid` has terminated (with a
+    recorded `finishedAt` timestamp) and is NOT still reported as `running`."""
+    return terminated_finished_at(cs, cid) is not None
+
+
+def verify_exit_before_eof_order(
+    *,
+    exiting_at_eof: bool,
+    exiting_boottime: float | None,
+    eof_boottime: float,
+    finished_at: str | None,
+    eof_wall: float,
+) -> bool:
+    """Independently prove container exit occurred at or before `kubectl logs -f` EOF using:
+    1. synchronous existence of `/ctrl/exiting-<n>` captured immediately at `kubectl` EOF
+       (before any `kubectl get pod` RPC);
+    2. container's `CLOCK_BOOTTIME` (`/proc/uptime`) written right before `exit 3` <= `eof_boottime`;
+    3. Pod status `terminated.finishedAt` (UTC RFC3339 seconds) <= `eof_wall`.
+    """
+    if not exiting_at_eof:
+        return False
+    if exiting_boottime is None or exiting_boottime > eof_boottime:
+        return False
+    if not finished_at:
+        return False
+    try:
+        finished_epoch = _parse_rfc3339_utc(finished_at)
+    except ValueError:
+        return False
+    return finished_epoch <= eof_wall
 
 
 def verify_node_logs(
@@ -741,6 +930,138 @@ def _self_test_mount_cleanup() -> None:
             f"--keep-workdir did not fail on surviving workdir mount: {errs_kw_fail}",
         )
 
+        # Case 7 (R9 P1-1): a server killed by SIGKILL (negative returncode) MUST leave
+        # `ReleaseServer.clean_exit == False` and skip recursive deletion!
+        srv_kill = ReleaseServer(Path("/bin/true"), wk_dir, [], "127.0.0.1")
+        expect(srv_kill.clean_exit is False, "ReleaseServer.clean_exit must initialize to False")
+        srv_kill.cmd = [sys.executable, "-c", "import time; time.sleep(60)"]
+        with srv_kill:
+            expect(srv_kill.proc is not None, "mock server did not start")
+            srv_kill.proc.send_signal(signal.SIGKILL)
+            rc_kill = srv_kill.proc.wait(timeout=10)
+            expect(rc_kill == -signal.SIGKILL, f"expected SIGKILL returncode, got {rc_kill}")
+        expect(
+            srv_kill.clean_exit is False and srv_kill.returncode == -signal.SIGKILL,
+            f"SIGKILLed server falsely marked clean_exit={srv_kill.clean_exit} rc={srv_kill.returncode}",
+        )
+        cg_dir.mkdir(exist_ok=True)
+        (cg_dir / "cgroup.procs").write_text("", encoding="utf-8")
+        rm_called.clear()
+        errs_kill = cleanup_node_local(
+            server_clean_exit=srv_kill.clean_exit,
+            cg_parent=cg_dir,
+            rt_run_dir=rt_dir,
+            workdir=wk_dir,
+            read_mounts=lambda: b"",
+            unmount_fn=lambda mp: (True, ""),
+            rmtree_fn=lambda p: rm_called.append(p),
+            timeout_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        expect(errs_kill, "SIGKILLed server cleanup did not report errors")
+        expect(not rm_called, f"rmtree ran after SIGKILLed server: {rm_called}")
+
+        # Also verify clean SIGTERM exit 0 sets `clean_exit == True`, while non-zero SIGTERM exit sets False.
+        srv_ok = ReleaseServer(Path("/bin/true"), wk_dir, [], "127.0.0.1")
+        srv_ok.cmd = [
+            sys.executable,
+            "-c",
+            "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); time.sleep(60)",
+        ]
+        with srv_ok:
+            time.sleep(0.15)
+        expect(srv_ok.clean_exit is True and srv_ok.returncode == 0, f"clean SIGTERM->0 server failed: {srv_ok.clean_exit} {srv_ok.returncode}")
+
+        srv_nz = ReleaseServer(Path("/bin/true"), wk_dir, [], "127.0.0.1")
+        srv_nz.cmd = [
+            sys.executable,
+            "-c",
+            "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(1)); time.sleep(60)",
+        ]
+        with srv_nz:
+            time.sleep(0.15)
+        expect(srv_nz.clean_exit is False and srv_nz.returncode == 1, f"SIGTERM->1 server falsely clean: {srv_nz.clean_exit} {srv_nz.returncode}")
+
+        # Case 8 (R9 P1-1): independent managed-runtime check blocks deletion even if
+        # `server_clean_exit=True` when `.rustkube-managed.cgroup`, a live `rt.sock`, or a
+        # `/proc` process referencing `rt_run_dir` remains!
+        cg_dir.mkdir(exist_ok=True)
+        (cg_dir / "cgroup.procs").write_text("", encoding="utf-8")
+        rec_file = rt_dir / ".rustkube-managed.cgroup"
+        rec_file.write_text("rk-managed-cgroup v2\n", encoding="utf-8")
+        rm_called.clear()
+        errs_rec = cleanup_node_local(
+            server_clean_exit=True,
+            cg_parent=cg_dir,
+            rt_run_dir=rt_dir,
+            workdir=wk_dir,
+            read_mounts=lambda: b"",
+            unmount_fn=lambda mp: (True, ""),
+            rmtree_fn=lambda p: rm_called.append(p),
+            timeout_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        expect(errs_rec and any("recovery record" in e for e in errs_rec), f"stale recovery record not caught: {errs_rec}")
+        expect(not rm_called, f"rmtree ran with recovery record present: {rm_called}")
+        rec_file.unlink()
+
+        fake_proc = base / "fake-proc"
+        (fake_proc / "999999").mkdir(parents=True)
+        (fake_proc / "999999" / "cmdline").write_bytes(
+            b"rustkube-rt\x00--run-dir\x00" + os.fsencode(str(rt_dir)) + b"\x00"
+        )
+        cg_dir.mkdir(exist_ok=True)
+        (cg_dir / "cgroup.procs").write_text("", encoding="utf-8")
+        rm_called.clear()
+        errs_proc = cleanup_node_local(
+            server_clean_exit=True,
+            cg_parent=cg_dir,
+            rt_run_dir=rt_dir,
+            workdir=wk_dir,
+            read_mounts=lambda: b"",
+            unmount_fn=lambda mp: (True, ""),
+            rmtree_fn=lambda p: rm_called.append(p),
+            proc_root=fake_proc,
+            timeout_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        expect(errs_proc and any("still active" in e for e in errs_proc), f"live rt process not caught: {errs_proc}")
+        expect(not rm_called, f"rmtree ran with live rt process: {rm_called}")
+
+        # Case 9 (R9 P1-2): `EACCES` on cgroup `stat` (including via real `os.stat` on Python 3.14,
+        # where `Path.exists()` suppresses `OSError`) MUST record an error and refuse deletion!
+        cg_dir.mkdir(exist_ok=True)
+        (cg_dir / "cgroup.procs").write_text("", encoding="utf-8")
+        real_os_stat = os.stat
+
+        def eacces_on_cg(path, *a, **kw):
+            if str(path) == str(cg_dir):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_os_stat(path, *a, **kw)
+
+        rm_called.clear()
+        os.stat = eacces_on_cg  # type: ignore[assignment]
+        try:
+            errs_eacces = cleanup_node_local(
+                server_clean_exit=True,
+                cg_parent=cg_dir,
+                rt_run_dir=rt_dir,
+                workdir=wk_dir,
+                read_mounts=lambda: b"",
+                unmount_fn=lambda mp: (True, ""),
+                rmtree_fn=lambda p: rm_called.append(p),
+                timeout_s=0.0,
+                sleep_fn=lambda _: None,
+            )
+        finally:
+            os.stat = real_os_stat  # type: ignore[assignment]
+        expect(
+            errs_eacces and any("failed to inspect cgroup" in e and "Permission denied" in e for e in errs_eacces),
+            f"EACCES on cgroup stat did not fail cleanup: {errs_eacces}",
+        )
+        expect(not rm_called, f"rmtree ran despite EACCES on cgroup stat: {rm_called}")
+        expect(rt_dir.exists() and wk_dir.exists(), "trees not preserved after EACCES on cgroup stat")
+
 
 def _self_test_websocket_validation() -> None:
     """R8 P2: WebSocket handshake must validate RFC 6455 `Sec-WebSocket-Accept`, require
@@ -794,12 +1115,35 @@ def _self_test_websocket_validation() -> None:
         "continuation (0x0) after completed binary": _frame(True, 0x2, b"ok") + _frame(True, 0x0, b"bad"),
         "nested binary (0x2) during fragmented binary": _frame(False, 0x2, b"a") + _frame(True, 0x2, b"b"),
         "text frame (0x1) mid-fragmented binary": _frame(False, 0x2, b"a") + _frame(True, 0x1, b"b"),
+        "non-normal close status (1011)": _frame(True, 0x2, b"ok") + _frame(True, 0x8, struct.pack("!H", 1011)),
     }.items():
         try:
             decode_ws_binary_frames(bytearray(raw), bytearray(), False)
         except AssertionError:
             continue
         raise AssertionError(f"decode_ws_binary_frames accepted forbidden {label}")
+
+    # R9 P2-1: `consume_ws_binary_until` MUST NOT return early on an unfinished fragmented
+    # binary message (`FIN=0`), even if `expected_line` is already inside the first fragment!
+    unfinished_chunks = iter([_frame(False, 0x2, b"expected-line\n")])
+    try:
+        consume_ws_binary_until(lambda: next(unfinished_chunks, b""), "expected-line")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("consume_ws_binary_until accepted unfinished fragmented binary frame (FIN=0)")
+
+    # Completing the fragment with `FIN=1` succeeds ONLY after the final continuation frame is read.
+    read_calls = {"n": 0}
+    frag_seq = [_frame(False, 0x2, b"expected-line\n"), _frame(True, 0x0, b"tail\n")]
+
+    def _recv_frag() -> bytes:
+        idx = read_calls["n"]
+        read_calls["n"] += 1
+        return frag_seq[idx] if idx < len(frag_seq) else b""
+
+    got_text = consume_ws_binary_until(_recv_frag, "expected-line")
+    expect(read_calls["n"] == 2 and got_text == "expected-line\ntail\n", f"did not wait for FIN=1: calls={read_calls['n']} text={got_text!r}")
 
 
 def _self_test_node_logs_validation() -> None:
@@ -907,6 +1251,17 @@ def _self_test_node_logs_validation() -> None:
             container1_stays_alive_at_eof: bool = False,
             write_exiting0: bool = True,
             write_exiting1: bool = True,
+            kubectl_exits_before_container0: bool = False,
+            kubectl_exits_before_container1: bool = False,
+            exiting0_boottime: float = 100.00,
+            eof0_boottime: float = 100.05,
+            exiting1_boottime: float = 200.00,
+            eof1_boottime: float = 200.05,
+            finished0_at: str = "2026-01-01T00:00:01Z",
+            finished1_at: str = "2026-01-01T00:00:02Z",
+            eof0_wall: float = _parse_rfc3339_utc("2026-01-01T00:00:01Z") + 0.05,
+            eof1_wall: float = _parse_rfc3339_utc("2026-01-01T00:00:02Z") + 0.05,
+            status_lag_polls0: int = 0,
         ) -> None:
             global REAL_LINES
             old_real = REAL_LINES
@@ -934,6 +1289,18 @@ def _self_test_node_logs_validation() -> None:
                 st.assert_websocket_logs = lambda name, exp: None
                 phase = {"attempt": 0}
                 prev_calls = {"n": 0}
+                status_polls0 = {"n": 0}
+
+                def fake_wait_for(desc: str, fn, timeout: float = 60.0):
+                    for _ in range(8):
+                        got = fn()
+                        if got:
+                            return got
+                    raise AssertionError(f"mock wait_for timed out waiting for {desc}")
+
+                st.wait_for = fake_wait_for
+                st.boottime_clock = lambda: eof1_boottime if (ctrl / "exit-1").exists() else eof0_boottime
+                st.wall_clock = lambda: eof1_wall if (ctrl / "exit-1").exists() else eof0_wall
 
                 def fake_wait_running(name: str, restarts: int = 0) -> dict:
                     phase["attempt"] = restarts
@@ -947,8 +1314,9 @@ def _self_test_node_logs_validation() -> None:
                 def fake_app_status(name: str) -> dict:
                     a = phase["attempt"]
                     if (ctrl / "exit-1").exists():
-                        if write_exiting1:
-                            (ctrl / "exiting-1").write_text("exiting\n", encoding="utf-8")
+                        if kubectl_exits_before_container1 and write_exiting1 and not (ctrl / "exiting-1").exists():
+                            # Astra R8 mutation: container exits AFTER kubectl EOF, BEFORE Pod status read!
+                            (ctrl / "exiting-1").write_text(f"{exiting1_boottime:.2f}\n", encoding="utf-8")
                         if container1_stays_alive_at_eof:
                             return {
                                 "name": CONTAINER,
@@ -959,7 +1327,7 @@ def _self_test_node_logs_validation() -> None:
                                     "terminated": {
                                         "containerID": "rustkube://cid-0",
                                         "exitCode": 3,
-                                        "finishedAt": "2026-01-01T00:00:01Z",
+                                        "finishedAt": finished0_at,
                                     }
                                 },
                             }
@@ -972,7 +1340,7 @@ def _self_test_node_logs_validation() -> None:
                                 "terminated": {
                                     "containerID": "rustkube://cid-1",
                                     "exitCode": 3,
-                                    "finishedAt": "2026-01-01T00:00:02Z",
+                                    "finishedAt": finished1_at,
                                 }
                             },
                         }
@@ -986,14 +1354,16 @@ def _self_test_node_logs_validation() -> None:
                                 "terminated": {
                                     "containerID": "rustkube://cid-0",
                                     "exitCode": 3,
-                                    "finishedAt": "2026-01-01T00:00:01Z",
+                                    "finishedAt": finished0_at,
                                 }
                             },
                         }
                     if (ctrl / "exit-0").exists():
-                        if write_exiting0:
-                            (ctrl / "exiting-0").write_text("exiting\n", encoding="utf-8")
-                        if container0_stays_alive_at_eof:
+                        if kubectl_exits_before_container0 and write_exiting0 and not (ctrl / "exiting-0").exists():
+                            # Astra R8 mutation: container exits AFTER kubectl EOF, BEFORE Pod status read!
+                            (ctrl / "exiting-0").write_text(f"{exiting0_boottime:.2f}\n", encoding="utf-8")
+                        status_polls0["n"] += 1
+                        if container0_stays_alive_at_eof or status_polls0["n"] <= status_lag_polls0:
                             return {
                                 "name": CONTAINER,
                                 "restartCount": 0,
@@ -1008,7 +1378,7 @@ def _self_test_node_logs_validation() -> None:
                                 "terminated": {
                                     "containerID": "rustkube://cid-0",
                                     "exitCode": 3,
-                                    "finishedAt": "2026-01-01T00:00:01Z",
+                                    "finishedAt": finished0_at,
                                 }
                             },
                         }
@@ -1024,12 +1394,12 @@ def _self_test_node_logs_validation() -> None:
                         return _FakeBg("\n".join(f"chatty-0 {CONTAINER} {ln}" for ln in stern_lines) + "\n")
                     if label == "logs-f":
                         def _on_exit0():
-                            if (ctrl / "exit-0").exists() and write_exiting0:
-                                (ctrl / "exiting-0").write_text("exiting\n", encoding="utf-8")
+                            if (ctrl / "exit-0").exists() and write_exiting0 and not kubectl_exits_before_container0:
+                                (ctrl / "exiting-0").write_text(f"{exiting0_boottime:.2f}\n", encoding="utf-8")
                         return _FakeBg("\n".join(f0) + "\n", alive_before_exit=alive0, on_wait_exit=_on_exit0)
                     def _on_exit1():
-                        if (ctrl / "exit-1").exists() and write_exiting1:
-                            (ctrl / "exiting-1").write_text("exiting\n", encoding="utf-8")
+                        if (ctrl / "exit-1").exists() and write_exiting1 and not kubectl_exits_before_container1:
+                            (ctrl / "exiting-1").write_text(f"{exiting1_boottime:.2f}\n", encoding="utf-8")
                     return _FakeBg("\n".join(f1) + "\n", alive_before_exit=alive1, on_wait_exit=_on_exit1)
 
                 def fake_logs(*a, **k):
@@ -1044,8 +1414,9 @@ def _self_test_node_logs_validation() -> None:
             finally:
                 REAL_LINES = old_real
 
-        # Good run passes NodeStage.test_logs().
+        # Good run passes NodeStage.test_logs(), including when Pod status lags by 2 polls!
         _run_mock_node_stage(f0=r0, f1=r1, stern_lines=r0 + r1, prev0=r0[2:], prev1=r1[2:])
+        _run_mock_node_stage(f0=r0, f1=r1, stern_lines=r0 + r1, prev0=r0[2:], prev1=r1[2:], status_lag_polls0=2)
         # False-pass cases MUST fail NodeStage.test_logs()!
         for label, overrides in {
             "restarted readers only seq 3 + wrong previous": {
@@ -1067,6 +1438,22 @@ def _self_test_node_logs_validation() -> None:
             "client EOF right after /ctrl/exit-1 before exiting-1 marker": {
                 "write_exiting1": False,
             },
+            # R9 P1-5: Astra's exact ordering mutation: kubectl exits first -> container exits
+            # second -> Pod status read third!
+            "Astra R8 ordering mutation attempt 0 (kubectl exits -> container exits -> Pod status read)": {
+                "kubectl_exits_before_container0": True,
+            },
+            "Astra R8 ordering mutation attempt 1 (kubectl exits -> container exits -> Pod status read)": {
+                "kubectl_exits_before_container1": True,
+            },
+            "monotonic clock inversion attempt 0 (container exit_boottime > kubectl eof_boottime)": {
+                "exiting0_boottime": 100.50,
+                "eof0_boottime": 100.40,
+            },
+            "finishedAt after kubectl EOF attempt 0": {
+                "finished0_at": "2026-01-01T00:00:05Z",
+                "eof0_wall": _parse_rfc3339_utc("2026-01-01T00:00:01Z"),
+            },
             "wrong --previous run ID": {"prev1": [seq_line("other", 3)]},
         }.items():
             try:
@@ -1082,6 +1469,16 @@ def _self_test_node_logs_validation() -> None:
                     container1_stays_alive_at_eof=overrides.get("container1_stays_alive_at_eof", False),
                     write_exiting0=overrides.get("write_exiting0", True),
                     write_exiting1=overrides.get("write_exiting1", True),
+                    kubectl_exits_before_container0=overrides.get("kubectl_exits_before_container0", False),
+                    kubectl_exits_before_container1=overrides.get("kubectl_exits_before_container1", False),
+                    exiting0_boottime=overrides.get("exiting0_boottime", 100.00),
+                    eof0_boottime=overrides.get("eof0_boottime", 100.05),
+                    exiting1_boottime=overrides.get("exiting1_boottime", 200.00),
+                    eof1_boottime=overrides.get("eof1_boottime", 200.05),
+                    finished0_at=overrides.get("finished0_at", "2026-01-01T00:00:01Z"),
+                    finished1_at=overrides.get("finished1_at", "2026-01-01T00:00:02Z"),
+                    eof0_wall=overrides.get("eof0_wall", _parse_rfc3339_utc("2026-01-01T00:00:01Z") + 0.05),
+                    eof1_wall=overrides.get("eof1_wall", _parse_rfc3339_utc("2026-01-01T00:00:02Z") + 0.05),
                 )
             except AssertionError:
                 continue
@@ -1164,9 +1561,12 @@ class ReleaseServer:
             "--allow-volatile-wal",
         ]
         self.proc: subprocess.Popen[bytes] | None = None
-        self.clean_exit: bool = True
+        self.clean_exit: bool = False
+        self.returncode: int | None = None
 
     def __enter__(self) -> ReleaseServer:
+        self.clean_exit = False
+        self.returncode = None
         with open(self.server_log, "wb") as out, kp.defer_signals():
             self.proc = subprocess.Popen(
                 self.cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True
@@ -1183,10 +1583,11 @@ class ReleaseServer:
             return
         with kp.defer_signals():
             try:
-                if p.poll() is None:
+                pre_rc = p.poll()
+                if pre_rc is None:
                     p.send_signal(signal.SIGTERM)
                     try:
-                        p.wait(timeout=45)
+                        rc = p.wait(timeout=45)
                     except subprocess.TimeoutExpired:
                         self.clean_exit = False
                         kp.kill_process_group(p, signal.SIGKILL)
@@ -1194,7 +1595,15 @@ class ReleaseServer:
                             p.wait(timeout=10)
                         except subprocess.TimeoutExpired:
                             pass
-                if p.poll() is None:
+                        self.returncode = p.poll()
+                    else:
+                        self.returncode = rc
+                        # `rustkube server --single-node` catches SIGTERM, drains kubelet &
+                        # managed runtime, and exits 0 only on confirmed clean shutdown.
+                        self.clean_exit = rc == 0
+                else:
+                    # Server already exited before `__exit__` (e.g. crash or SIGKILL): never clean!
+                    self.returncode = pre_rc
                     self.clean_exit = False
             finally:
                 kp.unregister_child(p)
@@ -1334,28 +1743,14 @@ class Stage(kp.Gate):
                     hdr_end = buf.index(b"\r\n\r\n") + 4
                     head = bytes(buf[:hdr_end]).decode("latin-1")
                     validate_ws_handshake(head, ws_key, expected_protocol="binary.k8s.io")
-                    ws = bytearray(buf[hdr_end:])
-                    payload = bytearray()
-                    in_binary = False
-                    deadline = time.monotonic() + 10.0
-                    while time.monotonic() < deadline:
-                        in_binary, closed = decode_ws_binary_frames(ws, payload, in_binary)
-                        if expected_line.encode("utf-8") in payload:
-                            return
-                        if closed:
-                            break
+
+                    def _recv_tls() -> bytes:
                         try:
-                            chunk = tls.recv(4096)
+                            return tls.recv(4096)
                         except socket.timeout:
-                            break
-                        if not chunk:
-                            break
-                        ws.extend(chunk)
-                    text = payload.decode("utf-8", errors="replace")
-                    expect(
-                        expected_line in text,
-                        f"WebSocket pods/log did not deliver {expected_line!r}; got {text[-400:]!r}",
-                    )
+                            return b""
+
+                    consume_ws_binary_until(_recv_tls, expected_line, initial=bytes(buf[hdr_end:]), timeout_s=10.0)
 
 
 class SandboxStage(Stage):
@@ -1504,6 +1899,8 @@ class NodeStage(Stage):
     def __init__(self, *args, image: str, **kw) -> None:
         super().__init__(*args, **kw)
         self.image = image
+        self.boottime_clock = _boottime_now
+        self.wall_clock = time.time
 
     def rotated(self, pod: dict, attempt: int) -> list[str]:
         d = self.log_file(pod, CONTAINER, attempt).parent
@@ -1512,16 +1909,38 @@ class NodeStage(Stage):
     def ctrl_dir(self, pod: dict) -> Path:
         return self.server.data_dir / "kubelet" / "pods" / pod["metadata"]["uid"] / "volumes" / "ctrl"
 
-    def observe_container_exited_at_eof(
-        self, pod_name: str, container_id: str, attempt: int, ctrl: Path
+    def wait_exit_and_verify_order(
+        self, follow, pod_name: str, container_id: str, attempt: int, ctrl: Path
     ) -> bool:
-        """Independently observe at the exact moment `kubectl logs -f` hits EOF whether the
-        exact `container_id` has genuinely exited (passed its `/ctrl/exiting-<attempt>` gate
-        AND recorded as terminated with `finishedAt` in Pod status, NOT still running)."""
-        if not (ctrl / f"exiting-{attempt}").is_file():
+        """Wait for `kubectl logs -f` EOF, IMMEDIATELY snapshot kernel clocks and the local
+        `/ctrl/exiting-<attempt>` marker BEFORE any Pod-status RPC, then wait boundedly for
+        Pod status to record exact `container_id` terminated and prove exit <= EOF."""
+        rc = follow.wait_exit(120)
+        expect(rc == 0, f"attempt {attempt}: kubectl logs -f rc={rc} stderr={follow.stderr()[-800:]!r}")
+        eof_boottime = self.boottime_clock()
+        eof_wall = self.wall_clock()
+        exiting_path = ctrl / f"exiting-{attempt}"
+        exiting_at_eof = exiting_path.is_file()
+        exiting_boottime: float | None = None
+        if exiting_at_eof:
+            parts = exiting_path.read_text(encoding="utf-8").strip().split()
+            if parts:
+                with contextlib.suppress(ValueError):
+                    exiting_boottime = float(parts[0])
+        if not exiting_at_eof:
             return False
-        cs = self.app_status(pod_name)
-        return container_terminated_in_status(cs, container_id)
+        finished_at = self.wait_for(
+            f"attempt {attempt} ({container_id}) terminated in Pod status",
+            lambda: terminated_finished_at(self.app_status(pod_name), container_id),
+            timeout=30.0,
+        )
+        return verify_exit_before_eof_order(
+            exiting_at_eof=exiting_at_eof,
+            exiting_boottime=exiting_boottime,
+            eof_boottime=eof_boottime,
+            finished_at=finished_at,
+            eof_wall=eof_wall,
+        )
 
     def test_logs(self) -> str:
         self.ensure_ns(NS)
@@ -1529,9 +1948,9 @@ class NodeStage(Stage):
         # 1. Atomically claims attempt index `n` (`r0`, `r1`, ...) via `mkdir /ctrl/attempt-$n`.
         # 2. Prints `seq=0000000` so both `kubectl logs -f` and `stern` prove attachment on line 0.
         # 3. Waits for `/ctrl/go-$n` before emitting `seq=1..REAL_LINES-1` (~21 MiB, >=2 rotations).
-        # 4. Signals `/ctrl/wrote-$n` and waits for `/ctrl/exit-$n`, then signals `/ctrl/exiting-$n`
-        #    immediately before `exit 3`, so the gate independently proves the exact container ID
-        #    genuinely exited before/at `kubectl logs -f` EOF.
+        # 4. Signals `/ctrl/wrote-$n` and waits for `/ctrl/exit-$n`, then atomically writes the
+        #    kernel `CLOCK_BOOTTIME` (`/proc/uptime`) to `/ctrl/exiting-$n` immediately before
+        #    `exit 3`, so the gate independently proves exit-before-EOF ordering without clock skew.
         script = (
             "n=0; while ! /bin/busybox mkdir \"/ctrl/attempt-$n\" 2>/dev/null; do n=$((n + 1)); done; "
             "run=\"r$n\"; "
@@ -1543,7 +1962,8 @@ class NodeStage(Stage):
             "i=$((i + 1)); /bin/busybox sleep 0.1; done; "
             ": > \"/ctrl/wrote-$n\"; "
             "while [ ! -f \"/ctrl/exit-$n\" ]; do /bin/busybox sleep 0.05; done; "
-            ": > \"/ctrl/exiting-$n\"; "
+            "/bin/busybox awk '{ print $1 }' /proc/uptime > \"/ctrl/.exiting-$n.tmp\" "
+            "&& /bin/busybox mv \"/ctrl/.exiting-$n.tmp\" \"/ctrl/exiting-$n\"; "
             "exit 3"
         )
         dep = self.deployment(NS, "chatty", 1)
@@ -1592,12 +2012,10 @@ class NodeStage(Stage):
                 f"attempt 0 ({attempt0_cid}) exited before /ctrl/exit-0: {cs0_pre!r}",
             )
             (ctrl / "exit-0").write_text("exit\n", encoding="utf-8")
-            rc = follow.wait_exit(120)
-            expect(rc == 0, f"kubectl logs -f did not end cleanly on restart: rc={rc} stderr={follow.stderr()[-800:]!r}")
-            exited_before_eof_0 = self.observe_container_exited_at_eof(name, attempt0_cid, 0, ctrl)
+            exited_before_eof_0 = self.wait_exit_and_verify_order(follow, name, attempt0_cid, 0, ctrl)
             expect(
                 exited_before_eof_0,
-                f"attempt 0 ({attempt0_cid}): kubectl logs -f hit EOF while container was still alive",
+                f"attempt 0 ({attempt0_cid}): kubectl logs -f hit EOF before container exited",
             )
             follow0_lines = lines_of(follow.stdout())
             rotated0 = self.rotated(pod, 0)
@@ -1633,12 +2051,10 @@ class NodeStage(Stage):
                     f"attempt 1 ({attempt1_cid}) exited before /ctrl/exit-1: {cs1_pre!r}",
                 )
                 (ctrl / "exit-1").write_text("exit\n", encoding="utf-8")
-                rc2 = follow2.wait_exit(120)
-                expect(rc2 == 0, f"second kubectl logs -f rc={rc2} stderr={follow2.stderr()[-800:]!r}")
-                exited_before_eof_1 = self.observe_container_exited_at_eof(name, attempt1_cid, 1, ctrl)
+                exited_before_eof_1 = self.wait_exit_and_verify_order(follow2, name, attempt1_cid, 1, ctrl)
                 expect(
                     exited_before_eof_1,
-                    f"attempt 1 ({attempt1_cid}): kubectl logs -f hit EOF while container was still alive",
+                    f"attempt 1 ({attempt1_cid}): kubectl logs -f hit EOF before container exited",
                 )
                 follow1_lines = lines_of(follow2.stdout())
                 rotated1 = self.rotated(pod, 1)
@@ -1780,8 +2196,9 @@ def run_node_local(args: argparse.Namespace) -> int:
                 "--insecure-registry",
                 f"127.0.0.1:{reg_port}",
             ]
-            with ReleaseServer(bin_dir / "rustkube", workdir, extra, cd.detect_host_ipv4()) as server:
-                server_ref = server
+            server = ReleaseServer(bin_dir / "rustkube", workdir, extra, cd.detect_host_ipv4())
+            server_ref = server
+            with server:
                 stage = NodeStage(server, kubectl, version, krew, workdir, image=f"127.0.0.1:{reg_port}/library/busybox:test")
                 stage.wait_ready()
                 log(f"release rustkube server --single-node --spawn-runtime ready (kubectl {version})")

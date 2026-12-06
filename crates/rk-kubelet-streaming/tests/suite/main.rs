@@ -773,6 +773,7 @@ async fn https_authn_authz_routing_and_limits() {
             current_attempt: 0,
             previous_attempt: None,
             current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
 
@@ -1165,6 +1166,7 @@ async fn container_logs_filters_and_follow_across_rotation_and_truncation() {
             current_attempt: 1,
             previous_attempt: Some(0),
             current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
 
@@ -1248,6 +1250,7 @@ async fn container_logs_filters_and_follow_across_rotation_and_truncation() {
                 current_attempt: 0,
                 previous_attempt: None,
                 current_state: AttemptState::Running,
+                previous_state: AttemptState::Terminated,
             },
         );
         std::fs::write(
@@ -1307,6 +1310,7 @@ async fn container_logs_filters_and_follow_across_rotation_and_truncation() {
             current_attempt: 0,
             previous_attempt: None,
             current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
     let active_log = rot_dir.join("0.log");
@@ -1429,6 +1433,7 @@ async fn container_logs_follow_ends_when_followed_container_exits() {
         current_attempt,
         previous_attempt,
         current_state,
+        previous_state: AttemptState::Terminated,
     };
     rig.log_resolver.set(
         "default",
@@ -1568,6 +1573,7 @@ async fn container_logs_follow_ends_cleanly_when_completed_job_terminates() {
             current_attempt: 0,
             previous_attempt: None,
             current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
 
@@ -1621,6 +1627,7 @@ async fn container_logs_follow_ends_cleanly_when_completed_job_terminates() {
             current_attempt: 0,
             previous_attempt: None,
             current_state: AttemptState::Terminated,
+            previous_state: AttemptState::Terminated,
         },
     );
 
@@ -3967,6 +3974,7 @@ async fn https_confined_logs_resolver_and_linux_root_stats() {
             current_attempt: 2,
             previous_attempt: Some(0),
             current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
     resolver.set(
@@ -3978,6 +3986,7 @@ async fn https_confined_logs_resolver_and_linux_root_stats() {
             current_attempt: 0,
             previous_attempt: None,
             current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
 
@@ -4491,6 +4500,7 @@ async fn exec_full_stdin_does_not_block_disconnect_or_pty_resize() {
                 current_attempt: 0,
                 previous_attempt: None,
                 current_state: AttemptState::Running,
+                previous_state: AttemptState::Terminated,
             },
         );
 
@@ -4947,6 +4957,7 @@ async fn exec_ws_close_with_unread_stdin_releases_permits_promptly() {
             current_attempt: 0,
             previous_attempt: None,
             current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
         },
     );
 
@@ -5055,5 +5066,111 @@ async fn exec_ws_close_with_unread_stdin_releases_permits_promptly() {
     drop(sender);
     let _ = conn_task.await;
     rig.quiet_stuck_release.store(true, Ordering::SeqCst);
+    rig.handle.shutdown().await;
+}
+
+/// R9 P2-2: `ScmBackend` + `ContainerLogResolver` MUST inspect the previous attempt's
+/// actual drain/termination state (`previous_state`) rather than unconditionally forcing
+/// `AttemptState::Terminated` on `previous=true`, keeping `--previous -f` open for
+/// trailing writes while a successor attempt runs and ending cleanly once `previous_state`
+/// transitions to `Terminated`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scm_backend_previous_follow_honors_previous_drain_state() {
+    let rig = TestRig::start(ServerLimits {
+        log_poll_interval: Duration::from_millis(20),
+        ..ServerLimits::default()
+    })
+    .await;
+
+    let log_dir = rig.log_root.join("default_prevscm_4444-aaaa").join("app");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log0 = log_dir.join("0.log");
+    let log1 = log_dir.join("1.log");
+    std::fs::write(&log0, "2026-01-01T00:00:00Z stdout F prev-scm-initial\n").unwrap();
+    std::fs::write(&log1, "2026-01-01T00:00:00Z stdout F current-scm-attempt\n").unwrap();
+
+    // Attempt 1 is running while previous attempt 0 is still draining (`previous_state = Running`).
+    rig.log_resolver.set(
+        "default",
+        "prevscm",
+        "app",
+        ContainerLogState {
+            pod_uid: "4444-aaaa".into(),
+            current_attempt: 1,
+            previous_attempt: Some(0),
+            current_state: AttemptState::Running,
+            previous_state: AttemptState::Running,
+        },
+    );
+
+    let (mut sender, task) = rig.connect(Some(&rig.pki.admin_client)).await;
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/containerLogs/default/prevscm/app?previous=true&follow=true")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+
+    let first = tokio::time::timeout(Duration::from_secs(2), body.frame())
+        .await
+        .unwrap()
+        .expect("stream ended early")
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(first.as_ref(), b"prev-scm-initial\n");
+
+    // Wait past `CONTAINER_STATE_CHECK_PERIOD` while `previous_state` is still Running:
+    // the stream MUST stay open (never prematurely ended by `current_attempt = 1` or
+    // unconditional `AttemptState::Terminated`)!
+    let premature = tokio::time::timeout(
+        rk_kubelet_streaming::logs::CONTAINER_STATE_CHECK_PERIOD + Duration::from_millis(250),
+        body.frame(),
+    )
+    .await;
+    assert!(
+        premature.is_err(),
+        "SCM --previous -f ended prematurely while previous_state was Running: {premature:?}"
+    );
+
+    // Delayed trailing write lands on attempt 0, then previous attempt finishes draining.
+    {
+        let mut w = OpenOptions::new().append(true).open(&log0).unwrap();
+        writeln!(w, "2026-01-01T00:00:01Z stdout F prev-scm-trailing").unwrap();
+        w.flush().unwrap();
+    }
+    rig.log_resolver.set(
+        "default",
+        "prevscm",
+        "app",
+        ContainerLogState {
+            pod_uid: "4444-aaaa".into(),
+            current_attempt: 1,
+            previous_attempt: Some(0),
+            current_state: AttemptState::Running,
+            previous_state: AttemptState::Terminated,
+        },
+    );
+
+    let mut rest = String::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                rest.push_str(std::str::from_utf8(&data).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("SCM --previous -f did not end once previous_state became Terminated");
+    assert_eq!(rest, "prev-scm-trailing\n");
+
+    drop(sender);
+    let _ = task.await;
     rig.handle.shutdown().await;
 }

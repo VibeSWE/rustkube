@@ -481,14 +481,12 @@ impl<R: PodRuntime> NodeLogBackend<R> {
                 ))
             })?;
         // Use `previous` ONLY to select the previous attempt, then apply THAT attempt's
-        // actual drain/termination state so `--previous -f` stays open until that previous
-        // attempt's output pipes have finished draining.
-        let attempt_state =
-            if container.state == ContainerRunState::Exited && container.logs_drained {
-                AttemptState::Terminated
-            } else {
-                AttemptState::Running
-            };
+        // actual drain/termination state:
+        // - `(Exited, Some(true))`  => `Terminated` (runtime confirmed output pipes drained)
+        // - `(Exited, None)`        => `ExitedDrainUnknown` (protocol v1 peer: never assume
+        //                              pipes drained; follower must confirm zero active writers)
+        // - everything else         => `Running`
+        let attempt_state = attempt_state_from_container(&container);
         let pod_dir = format!("{}_{}_{pod_uid}", pod_ref.namespace, pod_ref.name);
         Ok(ConfinedLogTarget::cri(
             self.log_root.clone(),
@@ -521,13 +519,10 @@ impl<R: PodRuntime> NodeLogBackend<R> {
             .into_iter()
             .find(|c| c.name == target.container && u64::from(c.attempt) == followed_attempt);
         let attempt_state = match bound {
-            // Still in the runtime: stay Running until the container BOTH exited AND
-            // finished draining both stdout/stderr pipes, even if a successor attempt
-            // has already started.
-            Some(c) if c.state == ContainerRunState::Exited && c.logs_drained => {
-                AttemptState::Terminated
-            }
-            Some(_) => AttemptState::Running,
+            // Still in the runtime: honor exact drain state (including `ExitedDrainUnknown`
+            // for protocol v1 peers whose `logs_drained` is `None`), even if a successor
+            // attempt has already started.
+            Some(c) => attempt_state_from_container(&c),
             // Removed from the runtime (only allowed after output pipes finished
             // draining): trigger the final snapshot now.
             None => AttemptState::Terminated,
@@ -548,6 +543,18 @@ impl<R: PodRuntime> NodeLogBackend<R> {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(ContainerLogStatus::Gone),
             Err(e) => Err(e),
         }
+    }
+}
+
+/// Map a runtime container's `(state, logs_drained)` to [`AttemptState`], preserving
+/// unknown drain state (`logs_drained = None`, protocol v1 peer) as
+/// [`AttemptState::ExitedDrainUnknown`] so a v2 kubelet never truncates a delayed final
+/// write from an exited v1 runtime.
+const fn attempt_state_from_container(c: &rk_kubelet::runtime::ContainerInfo) -> AttemptState {
+    match (c.state, c.logs_drained) {
+        (ContainerRunState::Exited, Some(true)) => AttemptState::Terminated,
+        (ContainerRunState::Exited, None) => AttemptState::ExitedDrainUnknown,
+        _ => AttemptState::Running,
     }
 }
 
@@ -1145,6 +1152,163 @@ mod tests {
             String::from_utf8(rest).unwrap(),
             "prev-trailing-after-open\n",
             "--previous -f must deliver trailing writes before EOF"
+        );
+    }
+
+    /// R9 P1-3: a protocol v1 runtime peer reports `logs_drained = None` (unknown) when a
+    /// container exits. A v2 kubelet MUST NOT treat that exited v1 peer as immediately
+    /// drained: while the v1 runtime still holds the log file open (even after a successor
+    /// attempt starts!), `follow=true` must stay open, deliver a delayed final write, and
+    /// end cleanly once the v1 writer closes the log file.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn r9_p1_3_exited_v1_peer_delayed_final_write_never_truncated() {
+        use rk_kubelet::runtime::{ContainerConfig, PodRuntime, SandboxConfig, container_id};
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_root = dir.path().to_path_buf();
+        let uid = "33333333-3333-3333-3333-333333333333";
+        let cdir = log_root.join(format!("default_v1peer_{uid}")).join("app");
+        std::fs::create_dir_all(&cdir).unwrap();
+        let log0 = cdir.join("0.log");
+        let mut v1_writer = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log0)
+            .unwrap();
+        v1_writer
+            .write_all(b"2026-01-01T00:00:00Z stdout F v1-before-exit\n")
+            .unwrap();
+        v1_writer.flush().unwrap();
+
+        let fake = Arc::new(FakeRuntime::new(Arc::new(SystemClock)));
+        fake.create_sandbox(&SandboxConfig {
+            pod_uid: uid.to_owned(),
+            namespace: "default".to_owned(),
+            name: "v1peer".to_owned(),
+            hostname: "v1peer".to_owned(),
+            host_network: false,
+            share_pid: false,
+        })
+        .await
+        .unwrap();
+        let cid0 = container_id(uid, "app", 0);
+        fake.create_container(&ContainerConfig {
+            id: cid0.clone(),
+            pod_uid: uid.to_owned(),
+            pod_name: "v1peer".to_owned(),
+            pod_namespace: "default".to_owned(),
+            name: "app".to_owned(),
+            attempt: 0,
+            log_path: log0.display().to_string(),
+            ..ContainerConfig::default()
+        })
+        .await
+        .unwrap();
+        fake.start_container(&cid0).await.unwrap();
+        // Simulate protocol v1 peer: `logs_drained` is `None` (unknown) even after exit.
+        fake.set_unknown_log_drain(&cid0);
+
+        let status = v1::PodStatus {
+            phase: "Running".to_owned(),
+            container_statuses: vec![v1::ContainerStatus {
+                name: "app".to_owned(),
+                container_id: format!("{CONTAINER_ID_PREFIX}{cid0}"),
+                state: v1::ContainerState {
+                    running: Some(Box::default()),
+                    ..v1::ContainerState::default()
+                },
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        };
+        let pods = test_pod_lookup("default", "v1peer", uid, status);
+        let backend: Arc<dyn StreamingBackend> = Arc::new(NodeLogBackend {
+            runtime: Arc::clone(&fake),
+            pods,
+            log_root,
+        });
+        let target = ContainerRef {
+            pod: PodRef {
+                namespace: "default".to_owned(),
+                name: "v1peer".to_owned(),
+                uid: Some(uid.to_owned()),
+            },
+            container: "app".to_owned(),
+        };
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        let mut rx = rk_kubelet_streaming::logs::stream_logs(
+            backend,
+            target,
+            rk_kubelet_streaming::logs::LogOptions {
+                follow: true,
+                ..rk_kubelet_streaming::logs::LogOptions::default()
+            },
+            Duration::from_millis(20),
+            shutdown,
+            None,
+        )
+        .await
+        .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), b"v1-before-exit\n");
+
+        // v1 runtime reports attempt 0 Exited (`logs_drained = None`) while `v1_writer`
+        // STILL holds `0.log` open for a delayed final write, AND attempt 1 starts!
+        fake.crash(&cid0, 1);
+        let cid1 = container_id(uid, "app", 1);
+        let log1 = cdir.join("1.log");
+        fake.create_container(&ContainerConfig {
+            id: cid1.clone(),
+            pod_uid: uid.to_owned(),
+            pod_name: "v1peer".to_owned(),
+            pod_namespace: "default".to_owned(),
+            name: "app".to_owned(),
+            attempt: 1,
+            log_path: log1.display().to_string(),
+            ..ContainerConfig::default()
+        })
+        .await
+        .unwrap();
+        fake.start_container(&cid1).await.unwrap();
+
+        // Wait past `CONTAINER_STATE_CHECK_PERIOD`: follower MUST stay open because
+        // `v1_writer` still holds `0.log` open (`WriterProbe::Active`)!
+        tokio::time::sleep(
+            rk_kubelet_streaming::logs::CONTAINER_STATE_CHECK_PERIOD + Duration::from_millis(250),
+        )
+        .await;
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "exited v1 peer with active log writer must keep follow stream open"
+        );
+
+        // Delayed final write arrives from exited v1 peer, then v1 runtime closes `0.log`!
+        v1_writer
+            .write_all(b"2026-01-01T00:00:01Z stdout F v1-delayed-final-line\n")
+            .unwrap();
+        v1_writer.flush().unwrap();
+        drop(v1_writer);
+
+        let mut rest = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("v1 follow stream must finish cleanly once log writer closes")
+        {
+            rest.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(
+            String::from_utf8(rest).unwrap(),
+            "v1-delayed-final-line\n",
+            "exited v1 peer delayed final write must never be truncated"
         );
     }
 

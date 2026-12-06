@@ -572,7 +572,7 @@ mod tests {
             }),
             log_path: "/var/log/pods/p-1/0.log".into(),
             log_incomplete: false,
-            logs_drained: false,
+            logs_drained: Some(false),
         }
     }
 
@@ -696,20 +696,20 @@ mod tests {
         let mut client = client_from_fd(a);
         let got_st = client.container_status(st.id).unwrap();
         assert_eq!(client.proto_version(), API_VERSION_V1);
-        assert!(
-            got_st.logs_drained,
-            "v1 fallback treats exited container as drained"
+        assert_eq!(
+            got_st.logs_drained, None,
+            "v1 peer must decode unknown drain state (None), never Some(true)"
         );
         let got_list = client.list_containers(None).unwrap();
         assert_eq!(got_list.len(), 1);
-        assert!(got_list[0].logs_drained);
+        assert_eq!(got_list[0].logs_drained, None);
         let (sbs, ctrs, seq) = client.snapshot().unwrap();
         assert_eq!((sbs.len(), ctrs.len(), seq), (1, 1, 42));
-        assert!(ctrs[0].logs_drained);
+        assert_eq!(ctrs[0].logs_drained, None);
         drop(client);
         srv.join().unwrap();
 
-        // 2. v2 client <-> v2 server: upgrades to v2, preserves `logs_drained = false` on Exited!
+        // 2. v2 client <-> v2 server: upgrades to v2, preserves `logs_drained = Some(false)` on Exited!
         let (a, b) = socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -721,14 +721,15 @@ mod tests {
         let mut client = client_from_fd(a);
         let got_st = client.container_status(st.id).unwrap();
         assert_eq!(client.proto_version(), API_VERSION_V2);
-        assert!(
-            !got_st.logs_drained,
-            "v2 must preserve logs_drained=false on Exited container"
+        assert_eq!(
+            got_st.logs_drained,
+            Some(false),
+            "v2 must preserve logs_drained=Some(false) on Exited container"
         );
         let got_list = client.list_containers(None).unwrap();
-        assert!(!got_list[0].logs_drained);
+        assert_eq!(got_list[0].logs_drained, Some(false));
         let (_, ctrs, _) = client.snapshot().unwrap();
-        assert!(!ctrs[0].logs_drained);
+        assert_eq!(ctrs[0].logs_drained, Some(false));
         drop(client);
         srv.join().unwrap();
 
@@ -764,6 +765,6 @@ mod tests {
             panic!("expected Status");
         };
         assert_eq!(dec.id, st.id);
-        assert!(dec.logs_drained);
+        assert_eq!(dec.logs_drained, None);
     }
 }

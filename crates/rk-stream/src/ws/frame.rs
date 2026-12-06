@@ -27,6 +27,8 @@ pub const CLOSE_NORMAL: u16 = 1000;
 pub const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 /// Close status: message too big.
 pub const CLOSE_TOO_BIG: u16 = 1009;
+/// Close status: internal server error.
+pub const CLOSE_INTERNAL_ERROR: u16 = 1011;
 
 /// Largest control-frame payload (RFC 6455 §5.5).
 const MAX_CONTROL_PAYLOAD: usize = 125;

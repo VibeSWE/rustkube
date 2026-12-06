@@ -1756,10 +1756,10 @@ mod tests {
             }),
             log_path: String::new(),
             log_incomplete: false,
-            logs_drained: true,
+            logs_drained: Some(true),
         };
         let info = container_info(&st);
-        assert!(info.logs_drained);
+        assert_eq!(info.logs_drained, Some(true));
         assert_eq!(info.attempt, 3);
         assert_eq!(info.state, ContainerRunState::Exited);
         let exit = info.exit.expect("exit");

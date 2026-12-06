@@ -61,9 +61,17 @@ pub enum AttemptState {
     /// at EOF for new bytes or rotation.
     #[default]
     Running,
-    /// The container attempt has terminated while its log file remains readable (e.g. a
-    /// completed Job/Pod or `previous=true`); a `follow=true` stream drains every
-    /// remaining byte and ends cleanly with EOF.
+    /// The container attempt has exited, but the runtime peer does not report whether
+    /// its stdout/stderr pipes have finished draining (e.g. a protocol v1 runtime). A
+    /// `follow=true` stream MUST NOT truncate delayed trailing writes: it continues
+    /// following until caught up on the latest generation and the kernel lease probe
+    /// confirms zero open writers (`WriterProbe::Inactive`), or fails explicitly if the
+    /// lease probe is unavailable.
+    ExitedDrainUnknown,
+    /// The container attempt has terminated **and** its output pipes have finished
+    /// draining (while its log file remains readable, e.g. a completed Job/Pod or a
+    /// drained `previous=true` attempt); a `follow=true` stream drains every remaining
+    /// byte and ends cleanly with EOF.
     Terminated,
 }
 
@@ -88,10 +96,14 @@ pub struct ContainerLogState {
     pub pod_uid: String,
     /// Current container restart attempt index (e.g. `1` → `1.log`).
     pub current_attempt: u64,
-    /// Previous terminated container restart attempt index, if any.
+    /// Previous container restart attempt index, if any.
     pub previous_attempt: Option<u64>,
-    /// Lifecycle state of `current_attempt` (running vs terminated).
+    /// Lifecycle state of `current_attempt` (running, exited with unknown drain, or terminated).
     pub current_state: AttemptState,
+    /// Lifecycle state of `previous_attempt` (e.g. `AttemptState::Running` while its
+    /// output pipes are still draining, `AttemptState::ExitedDrainUnknown` for a v1 peer,
+    /// or `AttemptState::Terminated` once fully drained).
+    pub previous_state: AttemptState,
 }
 
 /// Deterministic resolver mapping `(namespace, pod, container)` to explicit runtime log
@@ -222,10 +234,17 @@ impl ConfinedLogTarget {
         self
     }
 
-    /// True when the resolved attempt is known to have terminated.
+    /// True when the resolved attempt is known to have terminated and drained its logs.
     #[must_use]
     pub const fn is_terminated(&self) -> bool {
         matches!(self.attempt_state, AttemptState::Terminated)
+    }
+
+    /// True when the resolved attempt has exited on a runtime that cannot report
+    /// log-drain completion (e.g. protocol v1 peer).
+    #[must_use]
+    pub const fn is_exited_drain_unknown(&self) -> bool {
+        matches!(self.attempt_state, AttemptState::ExitedDrainUnknown)
     }
 
     /// Full filesystem path (for display/testing; never used directly to open files).
@@ -345,7 +364,15 @@ fn open_confined_leaf(parent: BorrowedFd<'_>, file_name: &str) -> io::Result<Fil
 
 /// Stat the leaf `file_name` directly under the already-confined directory `parent`
 /// without following a symlink, returning `(dev, ino)` only for a regular file.
-fn stat_confined_leaf(parent: BorrowedFd<'_>, file_name: &str) -> io::Result<(u64, u64)> {
+/// Metadata from a single confined `statat(SYMLINK_NOFOLLOW)` on a regular log leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LeafStat {
+    pub(crate) id: (u64, u64),
+    pub(crate) len: u64,
+    pub(crate) ts: (i64, i64, i64, i64),
+}
+
+fn stat_confined_leaf_meta(parent: BorrowedFd<'_>, file_name: &str) -> io::Result<LeafStat> {
     if !is_single_component(file_name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -360,7 +387,20 @@ fn stat_confined_leaf(parent: BorrowedFd<'_>, file_name: &str) -> io::Result<(u6
             "log target is not a regular file",
         ));
     }
-    Ok((st.st_dev, st.st_ino))
+    Ok(LeafStat {
+        id: (st.st_dev, st.st_ino),
+        len: u64::try_from(st.st_size).unwrap_or(0),
+        ts: (
+            st.st_mtime,
+            i64::try_from(st.st_mtime_nsec).unwrap_or(0),
+            st.st_ctime,
+            i64::try_from(st.st_ctime_nsec).unwrap_or(0),
+        ),
+    })
+}
+
+fn stat_confined_leaf(parent: BorrowedFd<'_>, file_name: &str) -> io::Result<(u64, u64)> {
+    stat_confined_leaf_meta(parent, file_name).map(|s| s.id)
 }
 
 /// Open the leaf regular file under `root_fd` step-by-step with `O_NOFOLLOW` on every
@@ -434,6 +474,11 @@ impl ConfinedLogDir {
     /// `(dev, ino)` of the regular file `file_name` in this directory (no symlinks).
     pub(crate) fn stat_id(&self, file_name: &str) -> io::Result<(u64, u64)> {
         stat_confined_leaf(self.0.as_fd(), file_name)
+    }
+
+    /// `(dev, ino, len, mtime, ctime)` of the regular file `file_name` in this directory.
+    pub(crate) fn stat_meta(&self, file_name: &str) -> io::Result<LeafStat> {
+        stat_confined_leaf_meta(self.0.as_fd(), file_name)
     }
 
     /// The rotated generations of the log `file_name` in this directory: every entry
@@ -720,7 +765,9 @@ fn locate_with_resolver(
                 target.container, pod.name
             ))
         })?;
-        (prev, AttemptState::Terminated)
+        // Use `previous` ONLY to select the previous attempt, then honor THAT attempt's
+        // actual drain/termination state (so `--previous -f` waits while pipes drain).
+        (prev, state.previous_state)
     } else {
         (state.current_attempt, state.current_state)
     };
@@ -732,6 +779,75 @@ fn locate_with_resolver(
         format!("{attempt}.log"),
     )?
     .with_attempt_state(attempt_state))
+}
+
+/// Probe liveness/drain state for a specific followed attempt (`followed_dirs` +
+/// `followed_file_name`) via a [`ContainerLogResolver`], so `--previous -f` and live
+/// follows across a restart honor the exact followed attempt's drain state even while
+/// a successor attempt is already running.
+///
+/// # Errors
+/// [`BackendError`] on invalid runtime metadata or invalid target path components.
+pub fn locate_followed_cri_log_confined(
+    root: &Path,
+    target: &ContainerRef,
+    followed_dirs: &[String],
+    followed_file_name: &str,
+    resolver: &dyn ContainerLogResolver,
+) -> Result<ContainerLogStatus, BackendError> {
+    let pod = &target.pod;
+    let Some(state) = resolver.resolve(target) else {
+        return Ok(ContainerLogStatus::Gone);
+    };
+    if !crate::route::is_uid(&state.pod_uid) {
+        return Err(BackendError::bad_request(
+            "invalid pod uid in runtime state",
+        ));
+    }
+    if let Some(req_uid) = &pod.uid {
+        if req_uid != &state.pod_uid {
+            return Ok(ContainerLogStatus::Gone);
+        }
+    }
+    let pod_dir = format!("{}_{}_{}", pod.namespace, pod.name, state.pod_uid);
+    let expected_dirs = [pod_dir.as_str(), target.container.as_str()];
+    let same_dir = followed_dirs.len() == expected_dirs.len()
+        && followed_dirs.iter().zip(expected_dirs).all(|(a, b)| a == b);
+    if same_dir {
+        if let Some(followed_attempt) = restart_index(followed_file_name) {
+            if state.previous_attempt == Some(followed_attempt) {
+                return Ok(ContainerLogStatus::Active(
+                    ConfinedLogTarget::cri(
+                        root.to_path_buf(),
+                        pod_dir,
+                        target.container.clone(),
+                        format!("{followed_attempt}.log"),
+                    )?
+                    .with_attempt_state(state.previous_state),
+                ));
+            }
+            if state.current_attempt == followed_attempt {
+                return Ok(ContainerLogStatus::Active(
+                    ConfinedLogTarget::cri(
+                        root.to_path_buf(),
+                        pod_dir,
+                        target.container.clone(),
+                        format!("{followed_attempt}.log"),
+                    )?
+                    .with_attempt_state(state.current_state),
+                ));
+            }
+        }
+    }
+    Ok(ContainerLogStatus::Active(
+        ConfinedLogTarget::cri(
+            root.to_path_buf(),
+            pod_dir,
+            target.container.clone(),
+            format!("{}.log", state.current_attempt),
+        )?
+        .with_attempt_state(state.current_state),
+    ))
 }
 
 fn discover_pod_dir(root_fd: BorrowedFd<'_>, pod: &PodRef) -> Result<String, BackendError> {
@@ -1010,6 +1126,7 @@ mod tests {
                 current_attempt: 5,
                 previous_attempt: None,
                 current_state: AttemptState::Running,
+                previous_state: AttemptState::Terminated,
             },
         );
 
@@ -1020,7 +1137,8 @@ mod tests {
             locate_cri_log_confined(root, &target(None), true, Some(&resolver)).unwrap_err();
         assert_eq!(prev_err.kind(), crate::ErrorKind::BadRequest);
 
-        // Explicit previous_attempt = Some(0) skips stray 1.log and picks 0.log!
+        // Explicit previous_attempt = Some(0) skips stray 1.log and picks 0.log, honoring
+        // `previous_state` rather than unconditionally forcing `AttemptState::Terminated`!
         resolver.set(
             "ns",
             "web",
@@ -1030,9 +1148,11 @@ mod tests {
                 current_attempt: 5,
                 previous_attempt: Some(0),
                 current_state: AttemptState::Running,
+                previous_state: AttemptState::Running,
             },
         );
         let prev = locate_cri_log_confined(root, &target(None), true, Some(&resolver)).unwrap();
         assert_eq!(prev.full_path(), active_dir.join("0.log"));
+        assert_eq!(prev.attempt_state, AttemptState::Running);
     }
 }
