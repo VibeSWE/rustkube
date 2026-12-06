@@ -11,8 +11,10 @@
 //! `O=system:masters`) to `--kubeconfig <path>`, prints a single flushed
 //! `READY {...}` JSON line to stdout once serving, and exposes a separate
 //! localhost admin control listener (`POST /compact`, `GET /stats`,
-//! `POST /shutdown`) so `client-go` tests can deterministically trigger
-//! compaction (`410 Gone` relist recovery) and clean shutdown.
+//! `POST /end-watches`, `POST /compact-and-end-watches`, `POST /shutdown`)
+//! so `client-go` tests can deterministically trigger compaction, the
+//! re-watch path (bookmark resume vs. `410 Gone` relist recovery) and clean
+//! shutdown.
 //!
 //! `RK_HARNESS_CRDS=1` additionally serves CustomResourceDefinitions and
 //! their custom resources (`tools/kubectl-crd`).
@@ -101,6 +103,18 @@ const _: () = assert!(
         <= MAX_OBSERVED_BYTES / 2
 );
 const DEMO_GROUP: &str = "discovery-demo.rustkube.dev";
+
+/// The serving API server's [`rk_apiserver::WatchCloser`] (set once the
+/// listener is up) for the `/end-watches` admin routes.
+static WATCH_CLOSER: OnceLock<rk_apiserver::WatchCloser> = OnceLock::new();
+
+/// Ends the in-flight watch streams; `false` before the server is serving.
+fn end_watches() -> bool {
+    WATCH_CLOSER
+        .get()
+        .map(rk_apiserver::WatchCloser::end_watches)
+        .is_some()
+}
 
 struct RequestRing {
     entries: VecDeque<ObservedRequest>,
@@ -485,9 +499,10 @@ static SIM_SEQ: AtomicU64 = AtomicU64::new(1);
 fn controller_registry() -> ResourceRegistry {
     let reg = ResourceRegistry::empty();
     for def in rk_apiserver::registry::ALL {
-        // `events.k8s.io/v1` cohabits with core `v1/events`; register core only so
-        // GC/Namespace controllers don't duplicate monitors for the same store prefix.
-        if def.group == "events.k8s.io" {
+        // `events.k8s.io/v1` cohabits with core `v1/events` and `autoscaling/v1`
+        // HPAs with the `autoscaling/v2` storage version; register one view of
+        // each store prefix so GC/Namespace controllers don't duplicate monitors.
+        if def.group == "events.k8s.io" || (def.group == "autoscaling" && def.version == "v1") {
             continue;
         }
         reg.register(CtrlResourceInfo::new(
@@ -3283,6 +3298,31 @@ fn install_webhooks_admin_route(
     }
 }
 
+/// `POST /end-watches` gracefully ends every in-flight watch stream (as if
+/// its `timeoutSeconds` elapsed): clients re-watch from their last observed
+/// (event or BOOKMARK) resourceVersion. `POST /compact-and-end-watches`
+/// first compacts to the head revision, so a client whose last observed
+/// resourceVersion is below the new floor gets `410 Gone` on re-watch and
+/// must relist exactly once.
+fn watch_admin_route(
+    path: &str,
+    pipeline: &ApiPipeline<MvccCacher>,
+) -> (&'static str, String, bool) {
+    let json = if path == "/compact-and-end-watches" {
+        let head_rev = pipeline.store().current_revision();
+        let compacted = pipeline.store().compact_sync(head_rev);
+        let ended = end_watches();
+        serde_json::json!({
+            "compacted": compacted.get().to_string(),
+            "head": head_rev.get().to_string(),
+            "ended": ended,
+        })
+    } else {
+        serde_json::json!({ "ended": end_watches() })
+    };
+    ("200 OK", json.to_string(), false)
+}
+
 async fn dispatch_admin_route(
     method: &str,
     path: &str,
@@ -3303,6 +3343,7 @@ async fn dispatch_admin_route(
             .to_string();
             ("200 OK", json, false)
         }
+        ("POST", "/end-watches" | "/compact-and-end-watches") => watch_admin_route(path, pipeline),
         ("GET", "/stats") => {
             let st = pipeline.store().stats();
             let json = serde_json::json!({
@@ -4011,6 +4052,7 @@ async fn run_harness(
     let server = api_builder
         .serve(api_listener)
         .map_err(|e| format!("serve API server: {e}"))?;
+    drop(WATCH_CLOSER.set(server.watch_closer()));
 
     let mut ready_obj = serde_json::json!({
         "url": material.server_url,

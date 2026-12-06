@@ -251,9 +251,13 @@ fn legacy_discovery_documents_match_upstream() {
             "apps",
             "events.k8s.io",
             "autoscaling",
+            "batch",
+            "certificates.k8s.io",
             "networking.k8s.io",
             "policy",
             "rbac.authorization.k8s.io",
+            "storage.k8s.io",
+            "admissionregistration.k8s.io",
             "scheduling.k8s.io",
             "coordination.k8s.io",
             "discovery.k8s.io"
@@ -315,7 +319,10 @@ fn legacy_discovery_documents_match_upstream() {
     let g = body_json(&get(&api, "/apis/apps", "application/json", ""));
     assert_eq!(g["kind"], "APIGroup");
     assert_eq!(g["preferredVersion"]["groupVersion"], "apps/v1");
-    assert_eq!(get(&api, "/apis/batch", "application/json", "").code, 404);
+    assert_eq!(
+        get(&api, "/apis/node.k8s.io", "application/json", "").code,
+        404
+    );
     assert_eq!(get(&api, "/apis/apps/v2", "application/json", "").code, 404);
     // Protobuf legacy discovery.
     let p = get(&api, "/api/v1", "application/vnd.kubernetes.protobuf", "");
@@ -402,7 +409,11 @@ fn openapi_v2_json_protobuf_gzip_and_304() {
     let containers = &doc["definitions"]["io.k8s.api.core.v1.PodSpec"]["properties"]["containers"];
     assert_eq!(containers["x-kubernetes-patch-strategy"], "merge");
     assert_eq!(containers["x-kubernetes-patch-merge-key"], "name");
-    assert!(doc["definitions"].get("io.k8s.api.batch.v1.Job").is_none());
+    assert!(
+        doc["definitions"]
+            .get("io.k8s.api.node.v1.RuntimeClass")
+            .is_none()
+    );
     // Alias media type and 304 variants.
     let alias = get(
         &api,
@@ -555,7 +566,7 @@ fn openapi_v3_index_hash_immutable_and_404() {
     ] {
         assert!(paths.contains_key(k), "{k}");
     }
-    assert!(!paths.contains_key("apis/batch/v1"));
+    assert!(!paths.contains_key("apis/node.k8s.io/v1"));
     let url = paths["apis/apps/v1"]["serverRelativeURL"]
         .as_str()
         .unwrap()
@@ -596,7 +607,13 @@ fn openapi_v3_index_hash_immutable_and_404() {
     assert_eq!(header(&stale, "Location"), Some(url.as_str()));
     // Unknown group-version → 404; neither JSON nor protobuf → 406.
     assert_eq!(
-        get(&api, "/openapi/v3/apis/batch/v1", "application/json", "").code,
+        get(
+            &api,
+            "/openapi/v3/apis/node.k8s.io/v1",
+            "application/json",
+            ""
+        )
+        .code,
         404
     );
     assert_eq!(
@@ -625,21 +642,21 @@ fn gz(data: &[u8]) -> Vec<u8> {
 }
 
 /// A bundle shaped like a full upstream dump: the built-in v2 document plus
-/// unserved `batch/v1` paths / definitions and an upstream-only description.
+/// unserved `node.k8s.io/v1` paths / definitions and an upstream-only description.
 fn upstream_like_bundle() -> Vec<u8> {
     let api = api();
     let mut v2 = body_json(&get(&api, "/openapi/v2", "application/json", ""));
-    v2["paths"]["/apis/batch/v1/namespaces/{namespace}/jobs"] = json!({
-        "get": { "operationId": "listBatchV1NamespacedJob", "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.batch.v1.JobList" } } } }
+    v2["paths"]["/apis/node.k8s.io/v1/runtimeclasses"] = json!({
+        "get": { "operationId": "listNodeV1RuntimeClass", "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.node.v1.RuntimeClassList" } } } }
     });
-    v2["definitions"]["io.k8s.api.batch.v1.JobList"] = json!({
+    v2["definitions"]["io.k8s.api.node.v1.RuntimeClassList"] = json!({
         "type": "object",
-        "properties": { "items": { "type": "array", "items": { "$ref": "#/definitions/io.k8s.api.batch.v1.Job" } } },
-        "x-kubernetes-group-version-kind": [{ "group": "batch", "kind": "JobList", "version": "v1" }]
+        "properties": { "items": { "type": "array", "items": { "$ref": "#/definitions/io.k8s.api.node.v1.RuntimeClass" } } },
+        "x-kubernetes-group-version-kind": [{ "group": "node.k8s.io", "kind": "RuntimeClassList", "version": "v1" }]
     });
-    v2["definitions"]["io.k8s.api.batch.v1.Job"] = json!({
+    v2["definitions"]["io.k8s.api.node.v1.RuntimeClass"] = json!({
         "type": "object",
-        "x-kubernetes-group-version-kind": [{ "group": "batch", "kind": "Job", "version": "v1" }]
+        "x-kubernetes-group-version-kind": [{ "group": "node.k8s.io", "kind": "RuntimeClass", "version": "v1" }]
     });
     v2["definitions"]["io.k8s.api.core.v1.Pod"]["description"] =
         json!("Pod is a collection of containers that can run on a host.");
@@ -653,7 +670,7 @@ fn upstream_like_bundle() -> Vec<u8> {
         "openapi_v2": v2,
         "openapi_v3": {
             "apis/apps/v1": apps_v3,
-            "apis/batch/v1": { "openapi": "3.0.0", "info": { "title": "Kubernetes", "version": "v1.37.3" }, "paths": {} }
+            "apis/node.k8s.io/v1": { "openapi": "3.0.0", "info": { "title": "Kubernetes", "version": "v1.37.3" }, "paths": {} }
         }
     });
     gz(&serde_json::to_vec(&bundle).unwrap())
@@ -664,20 +681,24 @@ fn external_openapi_bundle_is_pruned_and_served() {
     let bundle = OpenApiBundle::from_gzip(&upstream_like_bundle()).unwrap();
     let api = api().with_openapi_bundle(bundle);
     let doc = body_json(&get(&api, "/openapi/v2", "application/json", ""));
-    // Upstream text kept, unserved batch/v1 pruned.
+    // Upstream text kept, unserved node.k8s.io/v1 pruned.
     assert_eq!(
         doc["definitions"]["io.k8s.api.core.v1.Pod"]["description"],
         "Pod is a collection of containers that can run on a host."
     );
     assert!(
         doc["paths"]
-            .get("/apis/batch/v1/namespaces/{namespace}/jobs")
+            .get("/apis/node.k8s.io/v1/runtimeclasses")
             .is_none()
     );
-    assert!(doc["definitions"].get("io.k8s.api.batch.v1.Job").is_none());
     assert!(
         doc["definitions"]
-            .get("io.k8s.api.batch.v1.JobList")
+            .get("io.k8s.api.node.v1.RuntimeClass")
+            .is_none()
+    );
+    assert!(
+        doc["definitions"]
+            .get("io.k8s.api.node.v1.RuntimeClassList")
             .is_none()
     );
     assert!(
@@ -698,12 +719,15 @@ fn external_openapi_bundle_is_pruned_and_served() {
         str_of(pod, 4),
         "Pod is a collection of containers that can run on a host."
     );
-    // v3: bundled apps/v1 served, unserved batch/v1 not indexed, core
+    // v3: bundled apps/v1 served, unserved node.k8s.io/v1 not indexed, core
     // generated (not in the bundle).
     let idx = body_json(&get(&api, "/openapi/v3", "application/json", ""));
-    assert!(idx["paths"].get("apis/batch/v1").is_none());
+    assert!(idx["paths"].get("apis/node.k8s.io/v1").is_none());
     assert!(idx["paths"].get("api/v1").is_some());
-    assert_eq!(get(&api, "/openapi/v3/apis/batch/v1", "", "").code, 404);
+    assert_eq!(
+        get(&api, "/openapi/v3/apis/node.k8s.io/v1", "", "").code,
+        404
+    );
 }
 
 #[test]

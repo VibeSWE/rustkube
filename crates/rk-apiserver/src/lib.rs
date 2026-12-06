@@ -55,6 +55,7 @@ pub mod catalog;
 pub(crate) mod crd;
 pub mod discovery;
 pub mod error;
+pub mod hpa;
 pub mod httpcache;
 pub mod kind;
 pub mod loopback;
@@ -102,7 +103,7 @@ pub use registry::{ResourceDef, ResourceId};
 pub use rest::{RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut};
 pub use server::{
     ApiServer, ObservedImpersonation, ObservedRequest, ObservedUpgrade, RequestObserver,
-    ServerHandle, TlsConfig,
+    ServerHandle, TlsConfig, WatchCloser,
 };
 pub use ssa::{Tracking, manager_or_user_agent};
 pub use watch::{KindWatch, WatchItem, WatchParams};

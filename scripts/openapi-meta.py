@@ -29,8 +29,12 @@ KUBERNETES = "v1.37.3"
 # upstream file -> sha256 (kubernetes v1.37.3 api/openapi-spec/v3).
 SOURCES = {
     "api__v1_openapi.json": "d09ab224a98fb9c0e7fd128b6f395f66b23d43b6635272109dcaaafc4a3dd9c9",
+    "apis__admissionregistration.k8s.io__v1_openapi.json": "4a54b50b7562d3b220cd2e7fd9547bac9585982968f692bc96e99fdcca42dbc3",
     "apis__apps__v1_openapi.json": "e1326db2904fd6356d2f16e6179f8ad8e4800c0112cb74ab3b21da7286df4dbe",
     "apis__autoscaling__v1_openapi.json": "424e756aa03460e09e39ead79c767dcb0450d0647dd1a4302598d3961c159898",
+    "apis__autoscaling__v2_openapi.json": "9c0e4bd6cb82e135feddc7c36459d6bebcdd166409e1df64782582420d2db062",
+    "apis__batch__v1_openapi.json": "39e41a47689d58ed0ba29c7e576fd88a47917b5c00dd2efaab71c9cf90a6b5f7",
+    "apis__certificates.k8s.io__v1_openapi.json": "ec9984a600f4e8116faa04e64980bfda39ae4ec30333324900c59e0a8b43b4f8",
     "apis__coordination.k8s.io__v1_openapi.json": "7799819c8dcc9d851cf8ba6150a8e5d4769299391bf7c04b61fe434533b0a2b3",
     "apis__discovery.k8s.io__v1_openapi.json": "ec495888f7179b410d365dca5491d3d928028330ace1337c507c29e800303155",
     "apis__events.k8s.io__v1_openapi.json": "d987e47b95996c84d6bd05a30e7064e377793641a442d28f884324d6e2e71693",
@@ -38,6 +42,7 @@ SOURCES = {
     "apis__policy__v1_openapi.json": "21d1bc36490cee723d1785f265de69d98228f1c51522b10f5c6e4c7d213ebb0b",
     "apis__rbac.authorization.k8s.io__v1_openapi.json": "58efa60097c0c4bfbde12e27bc14c00bbfd86e927feea109e5e368baee5c6fc0",
     "apis__scheduling.k8s.io__v1_openapi.json": "c95d06aaea2dbf186b67bd7d1854ee7d06b0be37a8441eb264c6d5db05c33259",
+    "apis__storage.k8s.io__v1_openapi.json": "96c4f09112d51adc3d64c73f782927e88956ba6db4fa74b12fff2cf23ea7e5fe",
 }
 
 # Definition-name prefixes of the packages rk-apiserver generates schemas for
@@ -47,6 +52,11 @@ PACKAGES = (
     "io.k8s.api.core.v1.",
     "io.k8s.api.apps.v1.",
     "io.k8s.api.autoscaling.v1.",
+    "io.k8s.api.autoscaling.v2.",
+    "io.k8s.api.batch.v1.",
+    "io.k8s.api.certificates.v1.",
+    "io.k8s.api.storage.v1.",
+    "io.k8s.api.admissionregistration.v1.",
     "io.k8s.api.coordination.v1.",
     "io.k8s.api.discovery.v1.",
     "io.k8s.api.events.v1.",

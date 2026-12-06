@@ -61,6 +61,20 @@ pub enum ResourceId {
     PodDisruptionBudgets,
     HorizontalPodAutoscalers,
     PriorityClasses,
+    Jobs,
+    CronJobs,
+    /// `autoscaling/v2` view of the `horizontalpodautoscalers` storage
+    /// (the storage version; `autoscaling/v1` cohabits).
+    HorizontalPodAutoscalersV2,
+    CertificateSigningRequests,
+    StorageClasses,
+    VolumeAttachments,
+    MutatingWebhookConfigurations,
+    ValidatingWebhookConfigurations,
+    ValidatingAdmissionPolicies,
+    ValidatingAdmissionPolicyBindings,
+    MutatingAdmissionPolicies,
+    MutatingAdmissionPolicyBindings,
     /// `apiextensions.k8s.io/v1` `customresourcedefinitions` (opt-in:
     /// served only by a pipeline built with CRDs enabled, never in
     /// [`ALL`]).
@@ -130,7 +144,12 @@ impl ResourceDef {
             ("rbac.authorization.k8s.io", _) => "rbac.authorization.k8s.io/v1",
             ("networking.k8s.io", _) => "networking.k8s.io/v1",
             ("policy", _) => "policy/v1",
+            ("autoscaling", "v2") => "autoscaling/v2",
             ("autoscaling", _) => "autoscaling/v1",
+            ("batch", _) => "batch/v1",
+            ("certificates.k8s.io", _) => "certificates.k8s.io/v1",
+            ("storage.k8s.io", _) => "storage.k8s.io/v1",
+            ("admissionregistration.k8s.io", _) => "admissionregistration.k8s.io/v1",
             ("scheduling.k8s.io", _) => "scheduling.k8s.io/v1",
             ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
             ("apiregistration.k8s.io", _) => "apiregistration.k8s.io/v1",
@@ -387,6 +406,75 @@ def!(PRIORITYCLASSES, PriorityClasses, "scheduling.k8s.io", "v1", "priorityclass
     prefix = "/registry/priorityclasses/", sub = 0, gen = false, ret = false, cou = false,
     uu = true, ttl = 0, short = ["pc"], fields = []);
 
+// ---- batch/v1 ----------------------------------------------------------------
+def!(JOBS, Jobs, "batch", "v1", "jobs", "job", "Job", "JobList", ns = true,
+    prefix = "/registry/jobs/", sub = SUB_STATUS, gen = true, ret = false, cou = false, uu = true,
+    ttl = 0, short = [], fields = ["status.successful"]);
+def!(CRONJOBS, CronJobs, "batch", "v1", "cronjobs", "cronjob", "CronJob", "CronJobList",
+    ns = true, prefix = "/registry/cronjobs/", sub = SUB_STATUS, gen = true, ret = false,
+    cou = false, uu = true, ttl = 0, short = ["cj"], fields = []);
+
+// ---- autoscaling/v2 (storage version; `autoscaling/v1` cohabits) ------------
+def!(HORIZONTALPODAUTOSCALERS_V2, HorizontalPodAutoscalersV2, "autoscaling", "v2",
+    "horizontalpodautoscalers", "horizontalpodautoscaler", "HorizontalPodAutoscaler",
+    "HorizontalPodAutoscalerList", ns = true, prefix = "/registry/horizontalpodautoscalers/",
+    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"],
+    fields = []);
+
+// ---- certificates.k8s.io/v1 --------------------------------------------------
+def!(CERTIFICATESIGNINGREQUESTS, CertificateSigningRequests, "certificates.k8s.io", "v1",
+    "certificatesigningrequests", "certificatesigningrequest", "CertificateSigningRequest",
+    "CertificateSigningRequestList", ns = false,
+    prefix = "/registry/certificatesigningrequests/", sub = SUB_STATUS, gen = false, ret = false,
+    cou = false, uu = true, ttl = 0, short = ["csr"], fields = ["spec.signerName"]);
+
+// ---- storage.k8s.io/v1 -------------------------------------------------------
+def!(STORAGECLASSES, StorageClasses, "storage.k8s.io", "v1", "storageclasses", "storageclass",
+    "StorageClass", "StorageClassList", ns = false, prefix = "/registry/storageclasses/", sub = 0,
+    gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["sc"], fields = []);
+def!(VOLUMEATTACHMENTS, VolumeAttachments, "storage.k8s.io", "v1", "volumeattachments",
+    "volumeattachment", "VolumeAttachment", "VolumeAttachmentList", ns = false,
+    prefix = "/registry/volumeattachments/", sub = SUB_STATUS, gen = false, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+
+// ---- admissionregistration.k8s.io/v1 -------------------------------------------
+// REST storage only: enforcement still comes from the configurations
+// installed programmatically (`ApiPipeline::set_*_configurations`, see
+// `crate::webhook`).
+def!(MUTATINGWEBHOOKCONFIGURATIONS, MutatingWebhookConfigurations,
+    "admissionregistration.k8s.io", "v1", "mutatingwebhookconfigurations",
+    "mutatingwebhookconfiguration", "MutatingWebhookConfiguration",
+    "MutatingWebhookConfigurationList", ns = false,
+    prefix = "/registry/mutatingwebhookconfigurations/", sub = 0, gen = true, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(VALIDATINGWEBHOOKCONFIGURATIONS, ValidatingWebhookConfigurations,
+    "admissionregistration.k8s.io", "v1", "validatingwebhookconfigurations",
+    "validatingwebhookconfiguration", "ValidatingWebhookConfiguration",
+    "ValidatingWebhookConfigurationList", ns = false,
+    prefix = "/registry/validatingwebhookconfigurations/", sub = 0, gen = true, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(VALIDATINGADMISSIONPOLICIES, ValidatingAdmissionPolicies, "admissionregistration.k8s.io",
+    "v1", "validatingadmissionpolicies", "validatingadmissionpolicy", "ValidatingAdmissionPolicy",
+    "ValidatingAdmissionPolicyList", ns = false, prefix = "/registry/validatingadmissionpolicies/",
+    sub = SUB_STATUS, gen = true, ret = false, cou = false, uu = true, ttl = 0, short = [],
+    fields = []);
+def!(VALIDATINGADMISSIONPOLICYBINDINGS, ValidatingAdmissionPolicyBindings,
+    "admissionregistration.k8s.io", "v1", "validatingadmissionpolicybindings",
+    "validatingadmissionpolicybinding", "ValidatingAdmissionPolicyBinding",
+    "ValidatingAdmissionPolicyBindingList", ns = false,
+    prefix = "/registry/validatingadmissionpolicybindings/", sub = 0, gen = true, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(MUTATINGADMISSIONPOLICIES, MutatingAdmissionPolicies, "admissionregistration.k8s.io", "v1",
+    "mutatingadmissionpolicies", "mutatingadmissionpolicy", "MutatingAdmissionPolicy",
+    "MutatingAdmissionPolicyList", ns = false, prefix = "/registry/mutatingadmissionpolicies/",
+    sub = 0, gen = true, ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(MUTATINGADMISSIONPOLICYBINDINGS, MutatingAdmissionPolicyBindings,
+    "admissionregistration.k8s.io", "v1", "mutatingadmissionpolicybindings",
+    "mutatingadmissionpolicybinding", "MutatingAdmissionPolicyBinding",
+    "MutatingAdmissionPolicyBindingList", ns = false,
+    prefix = "/registry/mutatingadmissionpolicybindings/", sub = 0, gen = true, ret = false,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+
 // ---- apiextensions.k8s.io/v1 (opt-in) ---------------------------------------
 def!(CUSTOMRESOURCEDEFINITIONS, CustomResourceDefinitions, "apiextensions.k8s.io", "v1",
     "customresourcedefinitions", "customresourcedefinition", "CustomResourceDefinition",
@@ -405,7 +493,7 @@ def!(APISERVICES, ApiServices, "apiregistration.k8s.io", "v1", "apiservices", "a
     ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
 
 /// Every registered resource in discovery order.
-pub static ALL: [&ResourceDef; 35] = [
+pub static ALL: [&ResourceDef; 47] = [
     &PODS,
     &SERVICES,
     &ENDPOINTS,
@@ -441,13 +529,30 @@ pub static ALL: [&ResourceDef; 35] = [
     &PODDISRUPTIONBUDGETS,
     &HORIZONTALPODAUTOSCALERS,
     &PRIORITYCLASSES,
+    &JOBS,
+    &CRONJOBS,
+    &HORIZONTALPODAUTOSCALERS_V2,
+    &CERTIFICATESIGNINGREQUESTS,
+    &STORAGECLASSES,
+    &VOLUMEATTACHMENTS,
+    &MUTATINGWEBHOOKCONFIGURATIONS,
+    &VALIDATINGWEBHOOKCONFIGURATIONS,
+    &VALIDATINGADMISSIONPOLICIES,
+    &VALIDATINGADMISSIONPOLICYBINDINGS,
+    &MUTATINGADMISSIONPOLICIES,
+    &MUTATINGADMISSIONPOLICYBINDINGS,
 ];
 
 /// Served API groups (preferred version first), in discovery order.
-pub static GROUPS: [(&str, &str); 10] = [
+pub static GROUPS: [(&str, &str); 15] = [
     ("apps", "v1"),
     ("events.k8s.io", "v1"),
+    ("autoscaling", "v2"),
     ("autoscaling", "v1"),
+    ("batch", "v1"),
+    ("certificates.k8s.io", "v1"),
+    ("storage.k8s.io", "v1"),
+    ("admissionregistration.k8s.io", "v1"),
     ("policy", "v1"),
     ("rbac.authorization.k8s.io", "v1"),
     ("networking.k8s.io", "v1"),
@@ -659,6 +764,54 @@ macro_rules! with_kind {
                 type $K = $crate::kind::types::PriorityClass;
                 $body
             }
+            __Rid::Jobs => {
+                type $K = $crate::kind::types::Job;
+                $body
+            }
+            __Rid::CronJobs => {
+                type $K = $crate::kind::types::CronJob;
+                $body
+            }
+            __Rid::HorizontalPodAutoscalersV2 => {
+                type $K = $crate::kind::types::HorizontalPodAutoscalerV2;
+                $body
+            }
+            __Rid::CertificateSigningRequests => {
+                type $K = $crate::kind::types::CertificateSigningRequest;
+                $body
+            }
+            __Rid::StorageClasses => {
+                type $K = $crate::kind::types::StorageClass;
+                $body
+            }
+            __Rid::VolumeAttachments => {
+                type $K = $crate::kind::types::VolumeAttachment;
+                $body
+            }
+            __Rid::MutatingWebhookConfigurations => {
+                type $K = $crate::kind::types::MutatingWebhookConfiguration;
+                $body
+            }
+            __Rid::ValidatingWebhookConfigurations => {
+                type $K = $crate::kind::types::ValidatingWebhookConfiguration;
+                $body
+            }
+            __Rid::ValidatingAdmissionPolicies => {
+                type $K = $crate::kind::types::ValidatingAdmissionPolicy;
+                $body
+            }
+            __Rid::ValidatingAdmissionPolicyBindings => {
+                type $K = $crate::kind::types::ValidatingAdmissionPolicyBinding;
+                $body
+            }
+            __Rid::MutatingAdmissionPolicies => {
+                type $K = $crate::kind::types::MutatingAdmissionPolicy;
+                $body
+            }
+            __Rid::MutatingAdmissionPolicyBindings => {
+                type $K = $crate::kind::types::MutatingAdmissionPolicyBinding;
+                $body
+            }
             __Rid::CustomResourceDefinitions => {
                 type $K = $crate::kind::types::CustomResourceDefinition;
                 $body
@@ -685,7 +838,12 @@ mod tests {
                 d.resource
             );
             assert!(d.prefix.starts_with("/registry/") && d.prefix.ends_with('/'));
-            assert!(!d.api_version().is_empty(), "{}", d.resource);
+            let gv = if d.group.is_empty() {
+                d.version.to_owned()
+            } else {
+                format!("{}/{}", d.group, d.version)
+            };
+            assert_eq!(d.api_version(), gv, "{}", d.resource);
             assert_eq!(
                 lookup(d.group, d.version, d.resource).map(|x| x.id),
                 Some(d.id)

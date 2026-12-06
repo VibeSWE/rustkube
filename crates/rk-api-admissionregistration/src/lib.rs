@@ -6,6 +6,7 @@
 //! * Every primary-version generated type is re-exported at the crate root; each
 //!   served kind carries `API_VERSION` / `KIND` / `PLURAL` / `NAMESPACED` and
 //!   `type_meta()`.
+//! * [`defaults`]: upstream `SetDefaults_*` ports for every served v1 kind.
 //!
 //! Zero async, zero I/O, zero `unsafe`.
 
@@ -21,6 +22,7 @@
     )
 )]
 
+pub mod defaults;
 #[rustfmt::skip]
 #[allow(
     clippy::cast_possible_truncation,
