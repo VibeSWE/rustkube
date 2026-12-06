@@ -36,9 +36,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import http.client
 import json
 import ipaddress
+import lzma
 import os
 import shutil
 import signal
@@ -141,6 +143,8 @@ def zstd_decompress(frame: bytes, *, exact: bool = False) -> bytes:
     payload is exactly `z_len` bytes of compressed checkpoint); otherwise they
     are ignored.
     """
+    if _ZSTD_FORCE_CLI:
+        return zstd_decompress_cli(frame, exact=exact)
     try:
         from compression import zstd as stdlib_zstd  # Python >= 3.14
     except ImportError:
@@ -167,9 +171,63 @@ def zstd_decompress(frame: bytes, *, exact: bool = False) -> bytes:
         check(dobj.eof, "zstd frame is truncated")
         check(not exact or not dobj.unused_data, "trailing bytes after the zstd frame")
         return out
+    return zstd_decompress_cli(frame, exact=exact)
+
+
+def zstd_frame_len(data: bytes) -> int:
+    """Byte length of the ONE zstd frame at the start of `data` (RFC 8878 §3.1.1).
+
+    Walks only the frame header and the block headers (no decompression) and
+    fails closed on anything that is not a zstd frame: a gzip / xz / lzma / lz4
+    stream, a skippable or legacy frame, a reserved header bit or block type,
+    or a truncated header, block or checksum.
+    """
+    check(data[:4] == ZSTD_FRAME_MAGIC, f"not a zstd frame (magic {data[:4].hex() or 'empty'}, want {ZSTD_FRAME_MAGIC.hex()})")
+    check(len(data) >= 5, "zstd frame header is truncated")
+    fhd = data[4]
+    check(fhd & 0x08 == 0, "zstd frame header has its reserved bit set")
+    single_segment = bool(fhd & 0x20)
+    window_len = 0 if single_segment else 1
+    dict_id_len = (0, 1, 2, 4)[fhd & 0x03]
+    fcs_len = (1 if single_segment else 0, 2, 4, 8)[fhd >> 6]
+    pos = 5 + window_len + dict_id_len + fcs_len
+    while True:
+        check(pos + 3 <= len(data), "zstd block header is truncated")
+        block_header = int.from_bytes(data[pos : pos + 3], "little")
+        pos += 3
+        block_type, block_size = (block_header >> 1) & 0x03, block_header >> 3
+        check(block_type != 3, "zstd block type is reserved")
+        pos += 1 if block_type == 1 else block_size  # RLE blocks carry one byte
+        check(pos <= len(data), "zstd block is truncated")
+        if block_header & 0x01:
+            break
+    if fhd & 0x04:
+        pos += 4  # Content_Checksum
+    check(pos <= len(data), "zstd frame checksum is truncated")
+    return pos
+
+
+# Self-test hook: route `zstd_decompress` through the `zstd` CLI fallback even
+# when a library decoder is importable (never set outside `run_self_test`).
+_ZSTD_FORCE_CLI = False
+
+
+def zstd_decompress_cli(frame: bytes, *, exact: bool = False) -> bytes:
+    """`zstd` CLI fallback of `zstd_decompress`, at parity with libzstd.
+
+    Astra R4 P1 (Rule 5): `zstd -d` auto-detects and happily decodes gzip / xz /
+    lzma / lz4 input (`--format=zstd` only selects the COMPRESSION format; on
+    zstd v1.5.7 `zstd -d --format=zstd` still exits 0 on a gzip stream) and it
+    decodes concatenated frames, whereas Raft's `zstd::bulk::decompress`
+    rejects non-zstd input with `Unknown frame descriptor`. So the input is
+    bounded to exactly ONE zstd frame (`zstd_frame_len`) before the CLI ever
+    sees it, matching the library paths' single-frame / `exact` semantics.
+    """
+    frame_len = zstd_frame_len(frame)
+    check(not exact or frame_len == len(frame), "trailing bytes after the zstd frame")
     zstd_bin = shutil.which("zstd")
     check(zstd_bin is not None, "no zstd decoder available (need Python >= 3.14, `zstandard`, or `zstd`)")
-    res = subprocess.run([str(zstd_bin), "-d", "-c", "-q"], input=frame, capture_output=True, check=False)
+    res = subprocess.run([str(zstd_bin), "-d", "-c", "-q"], input=frame[:frame_len], capture_output=True, check=False)
     check(res.returncode == 0, f"zstd decode failed: {res.stderr.decode(errors='replace').strip()}")
     return res.stdout
 
@@ -360,6 +418,12 @@ def decode_rkck_checkpoint(raw: bytes) -> tuple[int, int]:
 def decode_rkhs_snapshot(data: bytes) -> bytes:
     """Fully verifies an `RKHS` HA snapshot exactly as `ha::snapshot::decode_snapshot`
     does and returns the decompressed `RKCK` checkpoint bytes. Fails closed."""
+    return decode_rkhs_snapshot_indexed(data)[1]
+
+
+def decode_rkhs_snapshot_indexed(data: bytes) -> tuple[int, bytes]:
+    """`decode_rkhs_snapshot`, also returning the verified applied index (the
+    header `index`, already proven equal to the inner `RKCK` applied_index)."""
     r = _Rd(data, "RKHS snapshot")
     check(r.take(4) == SNAPSHOT_MAGIC, "RKHS snapshot has a bad magic")
     version = r.u16()
@@ -395,7 +459,7 @@ def decode_rkhs_snapshot(data: bytes) -> bytes:
         (ck_index, ck_term) == (index, term),
         "RKHS snapshot header differs from its checkpoint",
     )
-    return raw
+    return index, raw
 
 
 def encode_rkck_checkpoint(term: int, applied_index: int, entries: list[tuple[bytes, bytes]]) -> bytes:
@@ -442,7 +506,7 @@ def encode_rkhs_snapshot(
     return bytes(out) + z
 
 
-def decode_published_checkpoint(path: Path, data: bytes) -> bytes:
+def decode_published_checkpoint(path: Path, data: bytes, index: int) -> bytes:
     """Decodes a PUBLISHED `checkpoint-<index>.chk` snapshot or fails closed.
 
     Identification is by canonical file name, never by content: a truncated,
@@ -451,15 +515,26 @@ def decode_published_checkpoint(path: Path, data: bytes) -> bytes:
     zstd-compressed `RKCK` checkpoint, verified field-for-field as Raft does
     (`decode_rkhs_snapshot`): header + payload CRC32C, version, flags, exact
     lengths, membership, and the inner checkpoint's CRC and structure.
+
+    Astra R4 P1 (Rule 5): the decoded applied index MUST equal the `<index>` in
+    the file name, exactly as `ha::snapshot` load does (`meta.index != index`
+    -> fail closed "snapshot stored under another index"); a misfiled snapshot
+    is never loaded by Raft, so it is a gate FAILURE, never evidence.
     """
     check(
         data.startswith(SNAPSHOT_MAGIC),
         f"published checkpoint {path} is not an {SNAPSHOT_MAGIC.decode()} HA snapshot ({len(data)} bytes, starts {data[:8]!r})",
     )
     try:
-        return decode_rkhs_snapshot(data)
+        applied_index, raw = decode_rkhs_snapshot_indexed(data)
     except GateError as e:
         raise GateError(f"published checkpoint {path} cannot be decoded: {e}") from e
+    check(
+        applied_index == index,
+        f"published checkpoint {path} holds applied index {applied_index} but is stored under index {index} "
+        "(Raft fails closed: snapshot stored under another index)",
+    )
+    return raw
 
 
 def envelope_near_key(blob: bytes, key: bytes) -> bool:
@@ -487,9 +562,10 @@ def inspect_encrypted_store(
     (`RKHS` envelope -> zstd -> `RKCK`), otherwise the gate fails closed; the
     reserved hard-state sidecar index is verified as an `"HL"` sidecar instead;
     any other `*.chk` / `checkpoint-*` name fails closed. Other files that look
-    compressed (`RKHS` / zstd magic) are decoded too. Asserts ZERO plaintext
+    compressed (`RKHS` / zstd magic) are decoded and scanned too (never
+    evidence: Raft never loads them). Asserts ZERO plaintext
     `sentinels` in raw files and decoded checkpoints, and a KMS v2 envelope next
-    to `secret_key` in a WAL segment or decoded checkpoint.
+    to `secret_key` in a WAL segment or decoded published checkpoint.
     """
     check(store_dir.is_dir(), f"HA store dir missing: {store_dir}")
     wal_dir = store_dir / "wal"
@@ -525,7 +601,9 @@ def inspect_encrypted_store(
                     f"non-canonical checkpoint file name {path} (expected {CHECKPOINT_NAME_PREFIX}<20 digits>{CHECKPOINT_SUFFIX})",
                 )
                 if data.startswith(SNAPSHOT_MAGIC) or data.startswith(ZSTD_FRAME_MAGIC):
-                    blobs.append(("decoded-checkpoint", decode_checkpoint_payload(data)))
+                    # Scanned for plaintext only: Raft never loads a
+                    # non-canonically named blob, so it is never envelope evidence.
+                    blobs.append(("decoded-blob", decode_checkpoint_payload(data)))
                     summary["checkpoints_decoded"] += 1
             elif parsed[1]:
                 # In-flight `.tmp` write (never loaded; swept on open): raw scan only.
@@ -534,12 +612,13 @@ def inspect_encrypted_store(
                 verify_hard_state_sidecar(path, data)
                 summary["hard_state_sidecars"] += 1
             else:
-                blobs.append(("decoded-checkpoint", decode_published_checkpoint(path, data)))
+                blobs.append(("decoded-checkpoint", decode_published_checkpoint(path, data, parsed[0])))
                 summary["checkpoints_decoded"] += 1
             for kind, blob in blobs:
                 for needle in sentinels:
                     check(needle not in blob, f"plaintext Secret bytes found in {kind} {path}")
-                if (kind != "raw" or path.parent == wal_dir) and envelope_near_key(blob, secret_key):
+                evidence = kind == "decoded-checkpoint" or (kind == "raw" and path.parent == wal_dir)
+                if evidence and envelope_near_key(blob, secret_key):
                     summary["envelope_found_in"].append(f"{kind}:{path.relative_to(store_dir)}")
     check(summary["wal_segments"] > 0, f"no readable WAL segments under {wal_dir}")
     check(
@@ -1149,6 +1228,7 @@ def _wait_child_ready(proc: subprocess.Popen[bytes], marker: Path) -> None:
 def self_test_rkhs_decoder(tmp: Path, envelope_record: bytes, expect_fail: Any) -> None:
     """Astra R3 P1 (Rule 5): the gate's `RKHS` decoder accepts exactly what Raft's
     `ha::snapshot::decode_snapshot` accepts."""
+    global _ZSTD_FORCE_CLI
     key = SECRET_STORAGE_KEY
     value = KMS_ENVELOPE_PREFIX + b"local-kms:" + os.urandom(48)
     rkck = encode_rkck_checkpoint(5, 42, [(b"/registry/configmaps/default/a", b"x"), (key, value)])
@@ -1186,20 +1266,59 @@ def self_test_rkhs_decoder(tmp: Path, envelope_record: bytes, expect_fail: Any) 
         "inner-rkck-only-magic": encode_rkhs_snapshot(INNER_CHECKPOINT_MAGIC, 42, 5),
         "header-index-mismatch": encode_rkhs_snapshot(rkck, 43, 5),
         "header-term-mismatch": encode_rkhs_snapshot(rkck, 42, 6),
+        # Astra R4 P1 (Rule 5): CRC-valid `RKHS` envelopes whose payload is a
+        # NON-zstd stream of the genuine `RKCK` bytes (libzstd: "Unknown frame
+        # descriptor"); the `zstd` CLI would otherwise auto-detect and decode them.
+        "gzip-payload": encode_rkhs_snapshot(rkck, 42, 5, z=gzip.compress(rkck)),
+        "xz-payload": encode_rkhs_snapshot(rkck, 42, 5, z=lzma.compress(rkck, format=lzma.FORMAT_XZ)),
+        "lzma-alone-payload": encode_rkhs_snapshot(rkck, 42, 5, z=lzma.compress(rkck, format=lzma.FORMAT_ALONE)),
+        "zstd-plus-gzip-tail": encode_rkhs_snapshot(rkck, 42, 5, z=z + gzip.compress(b"")),
     }
-    for label, blob in forged.items():
+    check(gzip.decompress(forged["gzip-payload"][hdr_end:]) == rkck, "gzip fixture must wrap the genuine RKCK bytes")
+
+    def expect_undecodable() -> None:
+        for label, blob in forged.items():
+            try:
+                decode_rkhs_snapshot(blob)
+            except GateError:
+                pass
+            else:
+                raise GateError(f"forged RKHS snapshot unexpectedly decoded ({'cli' if _ZSTD_FORCE_CLI else 'lib'}): {label}")
+
+    expect_undecodable()
+    # Frame walker: exact length of genuine frames; non-zstd / truncated rejected.
+    check(zstd_frame_len(z) == len(z), "zstd_frame_len must span exactly one genuine frame")
+    check(zstd_frame_len(z + b"junk") == len(z), "zstd_frame_len must stop at the frame end")
+    for label, blob in (("gzip", gzip.compress(rkck)), ("empty", b""), ("magic-only", ZSTD_FRAME_MAGIC), ("truncated", z[:-1])):
         try:
-            decode_rkhs_snapshot(blob)
+            zstd_frame_len(blob)
         except GateError:
-            pass
-        else:
-            raise GateError(f"forged RKHS snapshot unexpectedly decoded: {label}")
-    for label in ("astra-rkhs-plus-zstd-rkck", "header-crc-damaged", "payload-crc-damaged", "truncated-inner-rkck"):
+            continue
+        raise GateError(f"zstd_frame_len accepted a non-zstd / truncated input: {label}")
+    # The `zstd` CLI fallback path itself (forced even though a library decoder
+    # is importable here): genuine frames decode; every forgery above fails.
+    if shutil.which("zstd") is not None:
+        _ZSTD_FORCE_CLI = True
+        try:
+            check(decode_rkhs_snapshot(genuine) == rkck, "CLI fallback must decode a genuine RKHS snapshot")
+            check(zstd_decompress(z + b"junk") == rkck, "CLI fallback must ignore trailing bytes when not exact")
+            expect_undecodable()
+            try:
+                zstd_decompress(gzip.compress(rkck))
+            except GateError as e:
+                check("not a zstd frame" in str(e), f"CLI fallback rejected gzip for the wrong reason: {e}")
+            else:
+                raise GateError("CLI fallback decoded a gzip stream")
+        finally:
+            _ZSTD_FORCE_CLI = False
+    for label in (
+        "astra-rkhs-plus-zstd-rkck", "header-crc-damaged", "payload-crc-damaged", "truncated-inner-rkck", "gzip-payload", "xz-payload",
+    ):
         bad = tmp / f"forged-{label}"
         (bad / "wal").mkdir(parents=True)
         (bad / "checkpoints").mkdir()
         (bad / "wal" / "seg-0").write_bytes(envelope_record)
-        (bad / "checkpoints" / f"{CHECKPOINT_NAME_PREFIX}{7:020}{CHECKPOINT_SUFFIX}").write_bytes(forged[label])
+        (bad / "checkpoints" / f"{CHECKPOINT_NAME_PREFIX}{42:020}{CHECKPOINT_SUFFIX}").write_bytes(forged[label])
         expect_fail(bad, f"forged published checkpoint ({label})")
 
 
@@ -1215,9 +1334,10 @@ def self_test_store_inspection(tmp: Path) -> None:
             return
         raise GateError(f"store inspection unexpectedly PASSED: {why}")
 
-    def checkpoint(value: bytes) -> bytes:
-        # Genuine `RKHS` envelope around zstd(`RKCK` holding `key` -> `value`).
-        return encode_rkhs_snapshot(encode_rkck_checkpoint(5, 42, [(key, value)]), 42, 5)
+    def checkpoint(value: bytes, index: int = 42) -> bytes:
+        # Genuine `RKHS` envelope around zstd(`RKCK` holding `key` -> `value`),
+        # applied at `index`: Raft only loads it as `published(index)`.
+        return encode_rkhs_snapshot(encode_rkck_checkpoint(5, index, [(key, value)]), index, 5)
 
     def sidecar() -> bytes:
         body = HARD_STATE_MAGIC + os.urandom(40)
@@ -1243,7 +1363,7 @@ def self_test_store_inspection(tmp: Path) -> None:
     (leaky / "wal" / "seg-0").write_bytes(envelope_record)
     leaky_ckpt = checkpoint(sentinel + b"-plaintext-secret")
     check(sentinel not in leaky_ckpt, "self-test fixture must hide the sentinel behind zstd")
-    (leaky / "checkpoints" / published(1)).write_bytes(leaky_ckpt)
+    (leaky / "checkpoints" / published(42)).write_bytes(leaky_ckpt)
     expect_fail(leaky, "compressed checkpoint with plaintext sentinel")
 
     # Undecodable compressed checkpoint -> FAIL closed.
@@ -1294,7 +1414,7 @@ def self_test_store_inspection(tmp: Path) -> None:
         (bad / "wal").mkdir(parents=True)
         (bad / "checkpoints").mkdir()
         (bad / "wal" / "seg-0").write_bytes(envelope_record)
-        (bad / "checkpoints" / published(7)).write_bytes(blob)
+        (bad / "checkpoints" / published(42)).write_bytes(blob)
         expect_fail(bad, f"unreadable published checkpoint ({label})")
 
     # Non-canonical checkpoint names never slip past the scan -> FAIL.
@@ -1326,12 +1446,41 @@ def self_test_store_inspection(tmp: Path) -> None:
 
     self_test_rkhs_decoder(tmp, envelope_record, expect_fail)
 
-    # (c) zstd-compressed checkpoint holding ONLY the KMS envelope -> PASS.
+    # Astra R4 P1 (Rule 5): a snapshot applied at 42 but filed as
+    # `checkpoint-<1>.chk` is refused by Raft (`snapshot stored under another
+    # index`), so it is never encryption evidence -> FAIL, with or without a
+    # WAL envelope next to it.
+    misfiled_ckpt = checkpoint(envelope_value, 42)
+    try:
+        decode_published_checkpoint(Path(published(1)), misfiled_ckpt, 1)
+    except GateError as e:
+        check("stored under index 1" in str(e), f"misfiled snapshot rejected for the wrong reason: {e}")
+    else:
+        raise GateError("misfiled snapshot (applied 42, named 1) unexpectedly decoded")
+    check(decode_published_checkpoint(Path(published(42)), misfiled_ckpt, 42) != b"", "correctly filed snapshot must decode")
+    for label, wal_bytes in (("no-wal-envelope", b"unrelated-wal-bytes" + os.urandom(64)), ("wal-envelope", envelope_record)):
+        misfiled = tmp / f"misfiled-{label}"
+        (misfiled / "wal").mkdir(parents=True)
+        (misfiled / "checkpoints").mkdir()
+        (misfiled / "wal" / "seg-0").write_bytes(wal_bytes)
+        (misfiled / "checkpoints" / published(1)).write_bytes(misfiled_ckpt)
+        expect_fail(misfiled, f"snapshot applied at 42 filed under index 1 ({label})")
+
+    # A non-canonically named compressed blob is scanned for plaintext but is
+    # never envelope evidence (Raft never loads it) -> FAIL without a WAL envelope.
+    stray = tmp / "stray-blob"
+    (stray / "wal").mkdir(parents=True)
+    (stray / "wal" / "seg-0").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
+    (stray / "stray.bin").write_bytes(checkpoint(envelope_value))
+    expect_fail(stray, "envelope only in a non-canonical blob")
+
+    # (c) zstd-compressed checkpoint holding ONLY the KMS envelope, filed under
+    #     its own applied index -> PASS.
     good = tmp / "good"
     (good / "wal").mkdir(parents=True)
     (good / "checkpoints").mkdir()
     (good / "wal" / "seg-0").write_bytes(b"unrelated-wal-bytes" + os.urandom(64))
-    (good / "checkpoints" / published(1)).write_bytes(checkpoint(envelope_value))
+    (good / "checkpoints" / published(42)).write_bytes(checkpoint(envelope_value, 42))
     (good / "checkpoints" / published(HARD_STATE_INDEX)).write_bytes(sidecar())
     (good / "checkpoints" / "checkpoint-00000000000000000002.tmp").write_bytes(b"RK")
     summary = inspect_encrypted_store(good, sentinels, key)
