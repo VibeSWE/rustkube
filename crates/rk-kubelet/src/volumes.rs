@@ -130,6 +130,20 @@ pub struct VolumePlan {
     pub kind: VolumeKind,
 }
 
+impl VolumePlan {
+    /// `true` when the kubelet materialises the volume itself beneath its
+    /// private pod directory (`emptyDir`, atomic payload volumes); `false`
+    /// for a workload-named `hostPath` (whatever path it names) and for CSI
+    /// publications.
+    #[must_use]
+    pub fn kubelet_managed(&self) -> bool {
+        matches!(
+            self.kind,
+            VolumeKind::EmptyDir { .. } | VolumeKind::Payload { .. }
+        )
+    }
+}
+
 /// Materialised pod volumes: volume name → host path + pinned handle.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PodVolumes {
@@ -138,6 +152,10 @@ pub struct PodVolumes {
     /// Pinned `O_PATH` handles on each volume root, taken (and type-checked
     /// for `hostPath`) at setup time; binds resolve `subPath` beneath these.
     pub handles: BTreeMap<String, VolumeHandle>,
+    /// Volumes the kubelet materialised itself beneath its private pod
+    /// directory ([`VolumePlan::kubelet_managed`]): never `hostPath` or CSI.
+    /// Their mounts carry [`Mount::kubelet_managed`].
+    pub managed: BTreeSet<String>,
 }
 
 /// Volume materialisation boundary (synchronous, fd-only filesystem work).
@@ -978,6 +996,7 @@ pub fn container_mounts(
                 container_path: vm.mount_path.clone(),
                 read_only: vm.read_only || read_only.contains(&vm.name),
                 atomic_writer: read_only.contains(&vm.name),
+                kubelet_managed: vols.managed.contains(&vm.name),
             })
         })
         .collect()
@@ -1594,7 +1613,14 @@ impl HostVolumeManager {
         let res = self.setup_locked(&parent, plans, prepared, &mut state, &mut fds);
         drop(state);
         res?;
-        let mut out = PodVolumes::default();
+        let mut out = PodVolumes {
+            managed: plans
+                .iter()
+                .filter(|p| p.kubelet_managed())
+                .map(|p| p.name.clone())
+                .collect(),
+            ..PodVolumes::default()
+        };
         for ((name, path), fd) in paths.into_iter().zip(fds) {
             out.handles.insert(name.clone(), VolumeHandle::new(fd));
             out.paths.insert(name, path);
@@ -2204,5 +2230,67 @@ mod lock_tests {
         assert_eq!(mgr.payload_writes(), before + 1);
         mgr.teardown(uid).expect("teardown");
         let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+}
+
+#[cfg(test)]
+mod managed_tests {
+    use super::*;
+
+    /// Astra R3 P1-6: only volumes the kubelet materialised itself are
+    /// marked kubelet-managed; a `hostPath` volume is never — even when it
+    /// names a directory beneath the kubelet's own root.
+    #[test]
+    fn host_path_mounts_are_never_kubelet_managed() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-managed-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let inside = root.join("hp-inside-root");
+        let mgr = HostVolumeManager::new(&root, false);
+        let plans = vec![
+            VolumePlan {
+                name: "scratch".to_owned(),
+                kind: VolumeKind::EmptyDir {
+                    memory: false,
+                    size_limit: None,
+                },
+            },
+            VolumePlan {
+                name: "host".to_owned(),
+                kind: VolumeKind::HostPath {
+                    path: inside.to_string_lossy().into_owned(),
+                    type_: "DirectoryOrCreate".to_owned(),
+                },
+            },
+        ];
+        assert!(plans.first().is_some_and(VolumePlan::kubelet_managed));
+        assert!(!plans.get(1).is_some_and(VolumePlan::kubelet_managed));
+        let vols = mgr.setup("pod-m", &plans).expect("setup");
+        assert_eq!(
+            vols.managed.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["scratch"]
+        );
+        let mut c = v1::Container::default();
+        for (name, path) in [("scratch", "/scratch"), ("host", "/host")] {
+            c.volume_mounts.push(v1::VolumeMount {
+                name: name.to_owned(),
+                mount_path: path.to_owned(),
+                ..v1::VolumeMount::default()
+            });
+        }
+        let mounts =
+            container_mounts(&c, &vols, &BTreeSet::new(), &|s| s.to_owned()).expect("mounts");
+        let managed: Vec<(&str, bool)> = mounts
+            .iter()
+            .map(|m| (m.container_path.as_str(), m.kubelet_managed))
+            .collect();
+        assert_eq!(managed, [("/scratch", true), ("/host", false)]);
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.host_path.starts_with(&root) && !m.kubelet_managed),
+            "a hostPath under the kubelet root stays unmanaged"
+        );
+        mgr.teardown("pod-m").expect("teardown");
+        let _cleanup = std::fs::remove_dir_all(&root).is_err();
     }
 }

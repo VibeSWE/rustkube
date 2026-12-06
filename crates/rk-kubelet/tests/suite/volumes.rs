@@ -416,6 +416,7 @@ fn whole_file_host_path_binds_with_an_empty_sub_path() {
         container_path: "/etc/app.conf".to_owned(),
         read_only: true,
         atomic_writer: false,
+        kubelet_managed: false,
     };
     let fd = mount("").open_source().expect("whole-file bind source");
     let got = std::fs::File::from(fd).metadata().expect("fstat");
@@ -464,6 +465,7 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
         container_path: "/data".to_owned(),
         read_only: false,
         atomic_writer: false,
+        kubelet_managed: false,
     };
     assert!(mount("").open_source().is_ok());
     assert!(mount("app/conf/file").open_source().is_ok());
@@ -483,6 +485,7 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     // symlinks but still reject every escape.
     let aw = |sub: &str| Mount {
         atomic_writer: true,
+        kubelet_managed: false,
         ..mount(sub)
     };
     assert!(aw("app/in-tree/file").open_source().is_ok());

@@ -171,7 +171,28 @@ pub enum RuntimeMode {
     /// network: the full API path (scheduling, binding, status) is real, no
     /// process is started and no privilege is needed (CI, sandboxes).
     Fake,
+    /// Opt-in (`--features cri`, `--cri-endpoint`): `rustkube-cri-client`'s
+    /// `CriPodRuntime` on an existing CRI v1 runtime (containerd, CRI-O) as
+    /// the node's default runtime, with the `rustkube-oci` image service
+    /// (the kubelet authorizes and pins the image digest; the runtime pulls
+    /// that digest into its own store), host volumes, and pod networking
+    /// owned by the runtime (sandbox IPs from `PodSandboxStatus`, node
+    /// `NetworkReady` from CRI `Status`). Every volume that is not a
+    /// kubelet-private path is staged beneath `staging_root` and handed over
+    /// only after the runtime's own view proves the pinned inode.
+    #[cfg(feature = "cri")]
+    Cri {
+        /// Canonical absolute path of the CRI runtime's Unix socket.
+        socket: PathBuf,
+        /// Kubelet-owned `0700` directory where non-private volumes are
+        /// staged for the runtime (must be visible in its mount namespace).
+        staging_root: PathBuf,
+    },
 }
+
+/// Default `--cri-staging-root` ([`RuntimeMode::Cri`]).
+#[cfg(feature = "cri")]
+pub const DEFAULT_CRI_STAGING_ROOT: &str = rustkube_cri_client::runtime::DEFAULT_STAGING_ROOT;
 
 /// Default `--cni-conf-dir` (upstream kubelet `--cni-conf-dir`).
 pub const DEFAULT_CNI_CONF_DIR: &str = rk_cni::DEFAULT_CONF_DIR;
@@ -276,7 +297,7 @@ pub struct ServerConfig {
     /// `RootCaPublisher`, `GarbageCollector`) in-process.
     pub enable_controllers: bool,
     /// Run `rk-proxy` (`inet rustkube_proxy` nftables Service proxy) in-process
-    /// when using [`RuntimeMode::Rt`].
+    /// with a real node runtime (any [`RuntimeMode`] but `Fake`).
     pub enable_proxy: bool,
     /// Kubelet container runtime.
     pub runtime: RuntimeMode,
@@ -715,6 +736,23 @@ impl ServerConfig {
             return Err(err_config(
                 "--spawn-runtime cannot be combined with --fake-runtime",
             ));
+        }
+        #[cfg(feature = "cri")]
+        if let RuntimeMode::Cri {
+            socket,
+            staging_root,
+        } = &self.runtime
+        {
+            if self.managed_runtime.is_some() {
+                return Err(err_config(
+                    "--spawn-runtime cannot be combined with --cri-endpoint",
+                ));
+            }
+            rustkube_cri_client::CriEndpoint::parse(&format!("cri:{}", socket.display()))
+                .map_err(|e| err_config(format!("invalid --cri-endpoint: {e}")))?;
+            if !staging_root.is_absolute() {
+                return Err(err_config("--cri-staging-root must be an absolute path"));
+            }
         }
         if self.cni.bin_dirs.is_empty() {
             return Err(err_config("at least one --cni-bin-dir is required"));

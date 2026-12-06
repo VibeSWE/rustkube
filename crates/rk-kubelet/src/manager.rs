@@ -1005,10 +1005,12 @@ async fn lease_loop<E: KubeletEnv>(
     }
 }
 
-/// Verified health inputs: the runtime answers `ListSandboxes`, the pod
+/// Verified health inputs: the node's runtime answers
+/// ([`crate::runtime::PodRuntime::runtime_ready`], by default `ListSandboxes`;
+/// an optional `RuntimeClass` backend being down never fails it), the pod
 /// network reports a configured default network.
 async fn check_health<E: KubeletEnv>(sh: &Shared<E>, health: &NodeHealth) {
-    let runtime_ok = sh.deps.runtime.list_sandboxes().await.is_ok();
+    let runtime_ok = sh.deps.runtime.runtime_ready().await;
     health.set_runtime_ready(runtime_ok);
     let network_ok = sh.deps.network.ready().await;
     health.set_network_ready(network_ok);

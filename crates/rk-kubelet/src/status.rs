@@ -123,9 +123,12 @@ pub fn is_sidecar(c: &v1::Container) -> bool {
 pub fn any_regular_container_started(input: &PodStatusInput) -> bool {
     input.app.iter().any(|v| {
         v.previous.is_some()
-            || v.current
-                .as_ref()
-                .is_some_and(|c| c.state != ContainerRunState::Created)
+            || v.current.as_ref().is_some_and(|c| {
+                matches!(
+                    c.state,
+                    ContainerRunState::Running | ContainerRunState::Exited
+                )
+            })
     })
 }
 
@@ -404,6 +407,14 @@ fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerSt
                         .waiting
                         .clone()
                         .unwrap_or_else(|| ("ContainerCreating".to_owned(), String::new()));
+                    st.state = waiting_state(&r, &m);
+                    st.started = Some(false);
+                }
+                // Upstream `convertContainerStatus` collapses an unknown
+                // runtime state to `waiting` (never `terminated`, so it is
+                // never a completed init container).
+                ContainerRunState::Unknown => {
+                    let (r, m) = v.waiting.clone().unwrap_or_default();
                     st.state = waiting_state(&r, &m);
                     st.started = Some(false);
                 }

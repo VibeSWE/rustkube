@@ -40,6 +40,8 @@ pub mod bootstrap;
 pub mod cli;
 pub mod config;
 pub mod controllers;
+#[cfg(feature = "cri")]
+pub mod cri;
 pub mod csi;
 pub mod error;
 mod https;
@@ -59,6 +61,8 @@ pub use audit::{
     AuditAccessReview, AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer,
     AuditingLoopback,
 };
+#[cfg(feature = "cri")]
+pub use config::DEFAULT_CRI_STAGING_ROOT;
 pub use config::{
     APISERVER_SERVICE_RANGE, AgentJoin, CniSettings, DEFAULT_BIND_ADDR, DEFAULT_CNI_BIN_DIR,
     DEFAULT_CNI_CONF_DIR, DEFAULT_DATA_DIR, DEFAULT_KUBELET_CERT_TTL, DEFAULT_METRICS_BIND_ADDR,
@@ -68,6 +72,8 @@ pub use config::{
 };
 pub use error::{ErrorKind, ServerError};
 pub use pki::ClusterPki;
+#[cfg(feature = "cri")]
+pub use server::CriKubeletEnv;
 pub use server::{
     FakeKubeletEnv, FakeKubeletHandles, RtKubeletEnv, ServerHandle, SingleNodeLoopback,
     SingleNodeServer, build_rt_volume_manager,

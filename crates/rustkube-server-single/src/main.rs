@@ -291,6 +291,8 @@ fn main() -> ExitCode {
     match cmd {
         Command::Help => {
             write_stdout(USAGE);
+            #[cfg(feature = "cri")]
+            write_stdout(rustkube_server_single::cli::CRI_USAGE);
             ExitCode::SUCCESS
         }
         Command::Version => {

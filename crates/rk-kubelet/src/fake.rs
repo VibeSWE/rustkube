@@ -49,8 +49,8 @@ use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, ImageAccess,
     ImageRef, ImageService, LeakedRootfsInventory, NetworkAttachment, PodIps, PodNetwork,
-    PodRuntime, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo, TeardownHold, fnv1a64,
-    parse_attempt,
+    PodRuntime, RegistryAuth, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo,
+    TeardownHold, fnv1a64, parse_attempt,
 };
 use crate::volumes::{PodVolumes, VolumeManager, VolumePlan};
 
@@ -526,6 +526,7 @@ macro_rules! dispatch {
             "configmaps" => $f::<v1::ConfigMap>($($arg),*),
             "secrets" => $f::<v1::Secret>($($arg),*),
             "leases" => $f::<Lease>($($arg),*),
+            "runtimeclasses" => $f::<RuntimeClass>($($arg),*),
             other => Err(unsupported(other, "access")),
         }
     };
@@ -1081,6 +1082,13 @@ pub struct ContainerScript {
     pub sigterm_exit_code: i32,
     /// `create_container` fails.
     pub fail_create: bool,
+    /// `create_container` fails with this error kind (e.g. a CRI backend's
+    /// [`ErrorKind::ImageNeverPull`] from its own image check).
+    pub create_error: Option<ErrorKind>,
+    /// `create_container` fails like a runtime whose registry rejected the
+    /// pull and echoed the request's credential (password and
+    /// `Authorization: Basic` header) in its error text.
+    pub create_error_echoes_auth: bool,
     /// `exec` handler (default: exit 0 immediately).
     pub exec: Option<ExecHandler>,
 }
@@ -1093,6 +1101,8 @@ impl Default for ContainerScript {
             sigterm_exit_after: Some(Duration::ZERO),
             sigterm_exit_code: 143,
             fail_create: false,
+            create_error: None,
+            create_error_echoes_auth: false,
             exec: None,
         }
     }
@@ -1105,6 +1115,7 @@ impl core::fmt::Debug for ContainerScript {
             .field("exit_codes", &self.exit_codes)
             .field("sigterm_exit_after", &self.sigterm_exit_after)
             .field("fail_create", &self.fail_create)
+            .field("create_error", &self.create_error)
             .finish_non_exhaustive()
     }
 }
@@ -1176,6 +1187,12 @@ struct RtState {
     /// `observed_runtime_handler == None` models a legacy sandbox whose
     /// handler provenance was never recorded.
     sandboxes: BTreeMap<String, (SandboxConfig, bool, u64, Option<String>)>,
+    /// The last `create_sandbox` request per pod (also refused ones).
+    sandbox_requests: BTreeMap<String, SandboxConfig>,
+    /// Pod IPs the runtime itself assigns (a CRI runtime running CNI):
+    /// `Some` makes [`PodRuntime::sandbox_ips`] report them for every
+    /// existing sandbox ([`FakeRuntime::manage_network`]).
+    managed_ips: Option<Vec<String>>,
     containers: BTreeMap<String, FakeContainer>,
     scripts: HashMap<String, ContainerScript>,
     ops: Vec<RuntimeOp>,
@@ -1222,8 +1239,10 @@ struct RtState {
     hold_log_drain: HashSet<String>,
     /// Container IDs that simulate a protocol v1 runtime peer (`logs_drained = None`).
     unknown_log_drain: HashSet<String>,
-    /// Non-default runtime handlers explicitly configured on this fake runtime.
-    supported_handlers: BTreeSet<String>,
+    /// Optional allow-list of non-default runtime handlers configured on this
+    /// fake runtime (`None` = accept any handler; `Some(set)` = accept only
+    /// `""` and handlers in `set`, entered via [`FakeRuntime::allow_runtime_handler`]).
+    supported_handlers: Option<BTreeSet<String>>,
     /// Pod UID -> provenance of a Ready sandbox that "appears" (created by
     /// another actor) right before that pod's next `create_sandbox` runs.
     create_races: BTreeMap<String, Option<String>>,
@@ -1328,6 +1347,8 @@ impl FakeRuntime {
             inner: Arc::new(RtInner {
                 state: Mutex::new(RtState {
                     sandboxes: BTreeMap::new(),
+                    sandbox_requests: BTreeMap::new(),
+                    managed_ips: None,
                     containers: BTreeMap::new(),
                     scripts: HashMap::new(),
                     ops: Vec::new(),
@@ -1347,7 +1368,7 @@ impl FakeRuntime {
                     transient_unreadable_on_remove: HashSet::new(),
                     hold_log_drain: HashSet::new(),
                     unknown_log_drain: HashSet::new(),
-                    supported_handlers: BTreeSet::new(),
+                    supported_handlers: None,
                     create_races: BTreeMap::new(),
                     fail_list_sandboxes: 0,
                 }),
@@ -1423,10 +1444,13 @@ impl FakeRuntime {
     }
 
     /// Configures a non-default CRI runtime handler as supported by this fake
-    /// runtime (empty/default handler `""` is always supported).
+    /// runtime (empty/default handler `""` is always supported). Calling this
+    /// switches the fake runtime into allow-list mode so unconfigured
+    /// non-default handlers are rejected with [`ErrorKind::Unsupported`].
     pub fn allow_runtime_handler(&self, handler: impl Into<String>) {
         lock(&self.inner.state)
             .supported_handlers
+            .get_or_insert_with(BTreeSet::new)
             .insert(handler.into());
     }
 
@@ -1642,6 +1666,23 @@ impl FakeRuntime {
         lock(&self.inner.state).sandboxes.get(pod_uid).map(|s| s.1)
     }
 
+    /// Makes the runtime own pod networking (like a CRI runtime running
+    /// CNI itself): every existing sandbox reports `ips` through
+    /// [`PodRuntime::sandbox_ips`]. `None` restores kubelet-managed CNI.
+    pub fn manage_network(&self, ips: Option<Vec<String>>) {
+        lock(&self.inner.state).managed_ips = ips;
+    }
+
+    /// The last `create_sandbox` request of `pod_uid`, including one the
+    /// runtime refused (e.g. `hostUsers: false` without a valid mapping).
+    #[must_use]
+    pub fn sandbox_request(&self, pod_uid: &str) -> Option<SandboxConfig> {
+        lock(&self.inner.state)
+            .sandbox_requests
+            .get(pod_uid)
+            .cloned()
+    }
+
     /// Op log.
     #[must_use]
     pub fn ops(&self) -> Vec<RuntimeOp> {
@@ -1722,6 +1763,46 @@ impl FakeRuntime {
         }
     }
 
+    /// Puts container `id` into the indeterminate
+    /// [`ContainerRunState::Unknown`] state (CRI `CONTAINER_UNKNOWN`, e.g. a
+    /// dead shim) with no exit record; `stop_container` leaves it there
+    /// until [`Self::resolve_unknown`].
+    pub fn set_unknown(&self, id: &str) {
+        let mut st = lock(&self.inner.state);
+        if let Some(c) = st.containers.get_mut(id) {
+            c.info.state = ContainerRunState::Unknown;
+            c.info.exit = None;
+            if let Some(t) = c.exit_task.take() {
+                t.abort();
+            }
+        }
+    }
+
+    /// Resolves an [`ContainerRunState::Unknown`] container `id` to a
+    /// definite exit with `code`.
+    pub fn resolve_unknown(&self, id: &str, code: i32) {
+        let now = self.inner.now_ns();
+        let mut st = lock(&self.inner.state);
+        let held = st.hold_log_drain.contains(id);
+        let unknown = st.unknown_log_drain.contains(id);
+        let Some(c) = st.containers.get_mut(id) else {
+            return;
+        };
+        if c.info.state != ContainerRunState::Unknown {
+            return;
+        }
+        c.info.state = ContainerRunState::Exited;
+        c.info.logs_drained = if unknown { None } else { Some(!held) };
+        c.info.exit = Some(ContainerExit {
+            code,
+            signal: 0,
+            reason: if code == 0 { "Completed" } else { "Error" }.to_owned(),
+            finished_ns: now,
+        });
+        let (uid, name, attempt) = (c.info.pod_uid.clone(), c.info.name.clone(), c.info.attempt);
+        RtInner::op(&mut st, format!("exited {name}#{attempt} code={code}"));
+        RtInner::emit(&st, &uid, id, RuntimeEventKind::ContainerExited);
+    }
     fn arm_exit(&self, id: &str, script: &ContainerScript, attempt: u32) -> Option<JoinHandle<()>> {
         let after = script.exit_after?;
         let code = script.code_for(attempt);
@@ -1753,17 +1834,36 @@ impl PodRuntime for FakeRuntime {
             }
         }
         RtInner::op(&mut st, format!("create_sandbox {}", cfg.pod_uid));
+        st.sandbox_requests.insert(cfg.pod_uid.clone(), cfg.clone());
+        let userns_ok = cfg
+            .user_namespace
+            .as_ref()
+            .is_none_or(crate::runtime::UserNamespaceMapping::is_valid)
+            && (!cfg.user_namespace_required || cfg.user_namespace.is_some());
         let out = if st.fail_sandbox > 0 {
             st.fail_sandbox -= 1;
             Err(rt_err("injected sandbox creation failure"))
         } else if !cfg.runtime_handler.is_empty()
-            && !st.supported_handlers.contains(&cfg.runtime_handler)
+            && st
+                .supported_handlers
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&cfg.runtime_handler))
         {
             Err(err(
                 ErrorKind::Unsupported,
                 format!(
                     "runtime handler {:?} is not supported by this runtime",
                     cfg.runtime_handler
+                ),
+            ))
+        } else if !userns_ok {
+            // The `SandboxConfig::user_namespace_required` contract: no
+            // valid mapping, no sandbox (never the host user namespace).
+            Err(err(
+                ErrorKind::Config,
+                format!(
+                    "pod {}: hostUsers: false requires a valid user-namespace mapping",
+                    cfg.pod_uid
                 ),
             ))
         } else {
@@ -1869,6 +1969,7 @@ impl PodRuntime for FakeRuntime {
                     ready: *ready_,
                     created_ns: *created,
                     runtime_handler: handler.clone(),
+                    user_namespace: cfg.user_namespace.clone(),
                 })
                 .collect()))
         };
@@ -1887,7 +1988,18 @@ impl PodRuntime for FakeRuntime {
         let mut st = lock(&self.inner.state);
         RtInner::op(&mut st, format!("create {}#{}", cfg.name, cfg.attempt));
         let script = st.scripts.get(&cfg.name).cloned().unwrap_or_default();
-        let out = if script.fail_create {
+        let out = if script.create_error_echoes_auth {
+            let a = cfg.pull_auth.clone().unwrap_or_default();
+            Err(rt_err(format!(
+                "pull access denied for {:?}: registry said password {:?} identity {:?} (Authorization: Basic dXNlcjp{})",
+                cfg.image.image, a.password, a.identity_token, a.password
+            )))
+        } else if let Some(kind) = script.create_error {
+            Err(err(
+                kind,
+                format!("injected {kind:?} create failure for {:?}", cfg.name),
+            ))
+        } else if script.fail_create {
             Err(rt_err(format!(
                 "injected create failure for {:?}",
                 cfg.name
@@ -1966,6 +2078,11 @@ impl PodRuntime for FakeRuntime {
                 let Some(c) = st.containers.get(&id) else {
                     return Ok(());
                 };
+                if c.info.state == ContainerRunState::Unknown {
+                    let op = format!("stop_unknown {}#{}", c.info.name, c.info.attempt);
+                    RtInner::op(&mut st, op);
+                    return Ok(());
+                }
                 if c.info.state != ContainerRunState::Running {
                     return Ok(());
                 }
@@ -2163,6 +2280,23 @@ impl PodRuntime for FakeRuntime {
         ready(Ok(()))
     }
 
+    fn sandbox_ips(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>>> + Send {
+        let st = lock(&self.inner.state);
+        let out = match &st.managed_ips {
+            None => Ok(None),
+            Some(_) if !st.sandboxes.contains_key(pod_uid) => Err(err(
+                ErrorKind::NotFound,
+                format!("sandbox {pod_uid} not found"),
+            )),
+            Some(ips) => Ok(Some(ips.clone())),
+        };
+        drop(st);
+        ready(out)
+    }
+
     /// Each call replaces the previous subscriber (a restarted kubelet re-subscribes).
     fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>> {
         let (tx, rx) = mpsc::channel(1024);
@@ -2311,6 +2445,16 @@ impl ImageService for FakeImages {
             .unwrap_or_default()
     }
 
+    /// The effective (last) Secret as the credential: username
+    /// [`Self::credential_id`] of it, password the Secret payload.
+    fn registry_auth(&self, _image: &str, pull_secrets: &[Vec<u8>]) -> Option<RegistryAuth> {
+        pull_secrets.last().map(|s| RegistryAuth {
+            username: Self::credential_id(s),
+            password: String::from_utf8_lossy(s).into_owned(),
+            ..RegistryAuth::default()
+        })
+    }
+
     fn pull_image(
         &self,
         image: &str,
@@ -2416,6 +2560,11 @@ impl VolumeManager for FakeVolumes {
         *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
         Ok(PodVolumes {
             handles: BTreeMap::new(),
+            managed: plans
+                .iter()
+                .filter(|p| p.kubelet_managed())
+                .map(|p| p.name.clone())
+                .collect(),
             paths: plans
                 .iter()
                 .map(|p| {

@@ -450,21 +450,45 @@ pub fn grace_ms(grace: Duration) -> u32 {
     u32::try_from(grace.as_millis()).unwrap_or(u32::MAX)
 }
 
+/// `RuntimeClass` handlers served by `rustkube-rt` itself: the empty
+/// default handler and `runc` (the handler upstream conformance
+/// `RuntimeClass` fixtures name). Any other handler is rejected by
+/// [`sandbox_spec`] — the shipped kubelet never runs a pod that asked for
+/// another runtime (e.g. `kata`) on the native one.
+pub const NATIVE_RUNTIME_HANDLERS: [&str; 2] = ["", "runc"];
+
+/// `true` if `handler` is one of [`NATIVE_RUNTIME_HANDLERS`].
+#[must_use]
+pub fn is_native_handler(handler: &str) -> bool {
+    NATIVE_RUNTIME_HANDLERS.contains(&handler)
+}
+
 /// Maps a kubelet sandbox request onto the Phase-1 `SandboxSpec`.
 ///
 /// # Errors
-/// [`ErrorKind::Unsupported`] for `hostNetwork` or any non-default
-/// `runtime_handler` (until per-handler runtime dispatch is implemented),
+/// [`ErrorKind::Config`] for a `RuntimeClass` handler `rustkube-rt` does not
+/// serve (upstream containerd wording, before the runtime is contacted)
+/// and for `hostUsers: false` / a user-namespace mapping (`rustkube-rt`
+/// creates no pod user namespaces, so such a pod must never start in the
+/// host user namespace), [`ErrorKind::Unsupported`] for `hostNetwork`,
 /// [`ErrorKind::Invalid`] for a UID `rustkube-rt` cannot use as a path
 /// component.
 pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
-    if !cfg.runtime_handler.is_empty() {
-        return Err(err(
-            ErrorKind::Unsupported,
-            "runtimeHandler",
-            &format!(
-                "runtime handler {:?} is not supported by rustkube-rt (only the default handler is implemented)",
+    if !is_native_handler(&cfg.runtime_handler) {
+        return Err(Error::new(
+            ErrorKind::Config,
+            format!(
+                "failed to get sandbox runtime: no runtime for {:?} is configured",
                 cfg.runtime_handler
+            ),
+        ));
+    }
+    if cfg.user_namespace_required || cfg.user_namespace.is_some() {
+        return Err(Error::new(
+            ErrorKind::Config,
+            format!(
+                "pod {}: hostUsers: false requires a pod user namespace, which the native runtime (rustkube-rt) does not provide; refusing to run it in the host user namespace",
+                cfg.pod_uid
             ),
         ));
     }
@@ -630,6 +654,8 @@ pub fn sandbox_info_with_handler(
         ready: s.state == SandboxState::Ready,
         created_ns: s.created_ns,
         runtime_handler,
+        // `rustkube-rt` never creates a pod user namespace.
+        user_namespace: None,
     }
 }
 
@@ -1672,6 +1698,11 @@ impl PodRuntime for RtPodRuntime {
             .map(|_| rx)
     }
 
+    /// Every native handler ([`NATIVE_RUNTIME_HANDLERS`]) is this runtime.
+    fn runtime_handler_matches(&self, recorded: &str, requested: &str) -> bool {
+        is_native_handler(recorded) && is_native_handler(requested)
+    }
+
     fn sandbox_netns(&self, pod: &str) -> PathBuf {
         self.inner
             .cfg
@@ -1781,6 +1812,7 @@ mod tests {
             container_path: "/data".to_owned(),
             read_only: true,
             atomic_writer: false,
+            kubelet_managed: false,
         });
         let e = container_spec(&cfg).expect_err("unpinned mount");
         assert_eq!(e.kind(), ErrorKind::Volume, "unpinned mounts fail closed");
@@ -1809,6 +1841,123 @@ mod tests {
             sandbox_spec(&sb).expect_err("uid").kind(),
             ErrorKind::Invalid
         );
+    }
+
+    /// Astra R3 P1-2: `hostUsers: false` (or any mapping) is refused by the
+    /// native runtime before its supervisor is contacted.
+    #[test]
+    fn sandbox_spec_refuses_pod_user_namespaces() {
+        let mapping = rk_kubelet::runtime::UserNamespaceMapping {
+            uids: vec![rk_kubelet::runtime::IdMapping {
+                host_id: 100_000,
+                container_id: 0,
+                length: 65_536,
+            }],
+            gids: vec![rk_kubelet::runtime::IdMapping {
+                host_id: 100_000,
+                container_id: 0,
+                length: 65_536,
+            }],
+        };
+        for (required, m) in [
+            (true, None),
+            (true, Some(mapping.clone())),
+            (false, Some(mapping)),
+        ] {
+            let sb = SandboxConfig {
+                pod_uid: "uid-1".to_owned(),
+                user_namespace_required: required,
+                user_namespace: m,
+                ..SandboxConfig::default()
+            };
+            let e = sandbox_spec(&sb).expect_err("no native user namespaces");
+            assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+            assert!(e.detail().contains("hostUsers: false"), "{e}");
+        }
+        assert!(
+            sandbox_spec(&SandboxConfig {
+                pod_uid: "uid-1".to_owned(),
+                ..SandboxConfig::default()
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn sandbox_spec_serves_only_native_runtime_handlers() {
+        for h in ["", "runc"] {
+            let sb = SandboxConfig {
+                pod_uid: "uid-1".to_owned(),
+                runtime_handler: h.to_owned(),
+                ..SandboxConfig::default()
+            };
+            assert!(sandbox_spec(&sb).is_ok(), "native handler {h:?}");
+        }
+        for h in ["kata", "cri:/run/containerd/containerd.sock", "RUNC", " "] {
+            let sb = SandboxConfig {
+                pod_uid: "uid-1".to_owned(),
+                runtime_handler: h.to_owned(),
+                ..SandboxConfig::default()
+            };
+            let e = sandbox_spec(&sb).expect_err("foreign handler");
+            assert_eq!(e.kind(), ErrorKind::Config, "{h:?}");
+            assert!(
+                e.detail()
+                    .contains(&format!("no runtime for {h:?} is configured")),
+                "{}",
+                e.detail()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rt_pod_runtime_rejects_unknown_handlers_before_contacting_the_runtime() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-h-{}", std::process::id()));
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        let kata = SandboxConfig {
+            pod_uid: "uid-k".to_owned(),
+            runtime_handler: "kata".to_owned(),
+            ..SandboxConfig::default()
+        };
+        // Config (fail closed), not the Runtime error of the absent socket.
+        let e = rt.create_sandbox(&kata).await.expect_err("kata");
+        assert_eq!(e.kind(), ErrorKind::Config, "{}", e.detail());
+        assert!(
+            e.detail().contains("no runtime for \"kata\""),
+            "{}",
+            e.detail()
+        );
+        // Native handlers pass validation and reach the (absent) runtime.
+        for h in ["", "runc"] {
+            let native = SandboxConfig {
+                runtime_handler: h.to_owned(),
+                ..kata.clone()
+            };
+            let e = rt.create_sandbox(&native).await.expect_err("no supervisor");
+            assert_ne!(e.kind(), ErrorKind::Config, "{h:?}: {}", e.detail());
+        }
+        // Astra R3 P1-2: `hostUsers: false` fails closed (Config) before
+        // the (absent) supervisor is contacted.
+        let userns = SandboxConfig {
+            runtime_handler: String::new(),
+            user_namespace_required: true,
+            ..kata.clone()
+        };
+        let e = rt
+            .create_sandbox(&userns)
+            .await
+            .expect_err("hostUsers: false");
+        assert_eq!(e.kind(), ErrorKind::Config, "{}", e.detail());
+        assert!(e.detail().contains("hostUsers: false"), "{}", e.detail());
+        assert!(rt.runtime_handler_matches("", "runc"));
+        assert!(rt.runtime_handler_matches("runc", ""));
+        assert!(!rt.runtime_handler_matches("", "kata"));
+        drop(rt);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2372,7 +2521,7 @@ mod tests {
         assert!(child.wait().is_ok());
     }
 
-    /// R4 P1-3: `rustkube-kubelet-rt` rejects EVERY non-default runtime
+    /// R4 P1-3: `rustkube-kubelet-rt` rejects every non-native runtime
     /// handler (both in `sandbox_spec` and `RtPodRuntime::create_sandbox`,
     /// even when listed in `supported_runtime_handlers`) rather than silently
     /// dropping the handler and starting on the default sandbox.
@@ -2385,8 +2534,8 @@ mod tests {
             runtime_handler: "runsc".to_owned(),
             ..SandboxConfig::default()
         };
-        let spec_err = sandbox_spec(&cfg).expect_err("sandbox_spec must reject non-empty handler");
-        assert_eq!(spec_err.kind(), ErrorKind::Unsupported);
+        let spec_err = sandbox_spec(&cfg).expect_err("sandbox_spec must reject non-native handler");
+        assert_eq!(spec_err.kind(), ErrorKind::Config);
         assert!(spec_err.detail().contains("runsc"), "{}", spec_err.detail());
 
         let dir = std::env::temp_dir().join(format!("rk-rt-handler-{}", std::process::id()));
@@ -2402,8 +2551,8 @@ mod tests {
         let rt_err = rt
             .create_sandbox(&cfg)
             .await
-            .expect_err("create_sandbox must reject non-empty handler even if configured");
-        assert_eq!(rt_err.kind(), ErrorKind::Unsupported);
+            .expect_err("create_sandbox must reject non-native handler even if configured");
+        assert_eq!(rt_err.kind(), ErrorKind::Config);
         assert!(rt_err.detail().contains("runsc"), "{}", rt_err.detail());
 
         // Empty (default) handler is accepted by `sandbox_spec`.

@@ -65,6 +65,9 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Server
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 
+/// `--features cri`: the shipped server's CRI staging gate (Astra R6 P1).
+#[cfg(feature = "cri")]
+mod cri_gate;
 mod rbac_migration;
 mod served_r2;
 mod served_surface;

@@ -125,7 +125,7 @@ pub type PvcObj = Typed<v1::PersistentVolumeClaim>;
 pub type PvObj = Typed<v1::PersistentVolume>;
 /// `Typed<TokenRequest>`.
 pub type TokenRequestObj = Typed<TokenRequest>;
-/// `Typed<RuntimeClass>`.
+/// `Typed<RuntimeClass>` (`node.k8s.io/v1`).
 pub type RuntimeClassObj = Typed<RuntimeClass>;
 
 impl<T> Deref for Typed<T> {
