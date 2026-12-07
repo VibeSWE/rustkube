@@ -229,7 +229,12 @@ async fn shutdown_teardown_dels(dead_runtime: bool) -> (String, String, Vec<Stri
     if dead_runtime {
         h.rt.set_healthy(false);
     }
-    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 2);
+    let released = h
+        .kubelet
+        .teardown_all_pods_for_shutdown()
+        .await
+        .expect("shutdown teardown");
+    assert_eq!(released, 2);
     assert!(h.rt.sandbox_uids().is_empty(), "both sandboxes released");
     if dead_runtime {
         let ops = h.rt.op_names();
