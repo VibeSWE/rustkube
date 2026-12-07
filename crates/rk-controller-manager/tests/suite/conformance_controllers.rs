@@ -1437,3 +1437,155 @@ async fn r3b_p2_1_pvc_vac_only_update_immediately_updates_scoped_resourcequota()
 
     stop(handle).await;
 }
+
+/// Post-merge P1: a delayed ConfigMap informer must never let a ResourceQuota
+/// reconcile overwrite an atomic admission charge (`used=1`) back to `used=0`,
+/// which would let a second create bypass `count/configmaps=1`.
+#[tokio::test]
+async fn resourcequota_delayed_configmap_informer_does_not_undo_atomic_charge() {
+    use rk_api_core::{ConfigMap, ResourceQuota, Secret};
+    use rk_api_meta::wellknown::Quantity;
+
+    let server = FakeServer::new();
+    make_ns(&server, "rq-lag-ns").await;
+    let handle = start(&server, base_config(&[ControllerName::ResourceQuota])).await;
+
+    let mut quota = ResourceQuota {
+        metadata: meta("rq-lag-ns", "cm-limit"),
+        ..ResourceQuota::default()
+    };
+    quota.spec.hard = Some(BTreeMap::from([
+        ("count/configmaps".to_owned(), Quantity::parse("1").unwrap()),
+        ("count/secrets".to_owned(), Quantity::parse("5").unwrap()),
+    ]));
+    server.create_obj(quota).await;
+
+    // Wait for initial sync so both informers are synced and `status.used == 0`.
+    eventually(&server, "rq-lag-ns", "initial quota used is 0", || {
+        server
+            .get::<ResourceQuota>("rq-lag-ns", "cm-limit")
+            .and_then(|q| q.status.used)
+            .is_some_and(|u| {
+                u.get("count/configmaps") == Some(&Quantity::parse("0").unwrap())
+                    && u.get("count/secrets") == Some(&Quantity::parse("0").unwrap())
+            })
+    })
+    .await;
+
+    // Models admission's atomic charge on ConfigMap create: checks
+    // `used < hard`, creates the ConfigMap, and bumps `status.used` at the
+    // quota's new RV.
+    let atomic_create_cm = |name: &str| {
+        let server = server.clone();
+        let name = name.to_owned();
+        async move {
+            let mut cur = server
+                .get::<ResourceQuota>("rq-lag-ns", "cm-limit")
+                .expect("quota exists");
+            let hard = cur
+                .status
+                .hard
+                .as_ref()
+                .and_then(|m| m.get("count/configmaps"))
+                .and_then(|q| q.as_str().parse::<i64>().ok())
+                .unwrap_or(0);
+            let used = cur
+                .status
+                .used
+                .as_ref()
+                .and_then(|m| m.get("count/configmaps"))
+                .and_then(|q| q.as_str().parse::<i64>().ok())
+                .unwrap_or(0);
+            if used >= hard {
+                return Err(format!(
+                    "exceeded quota: count/configmaps used={used} hard={hard}"
+                ));
+            }
+            let cm = ConfigMap {
+                metadata: meta("rq-lag-ns", &name),
+                ..ConfigMap::default()
+            };
+            server.create_obj(cm).await;
+            cur.status.used.get_or_insert_with(BTreeMap::new).insert(
+                "count/configmaps".to_owned(),
+                Quantity::parse(&(used + 1).to_string()).unwrap(),
+            );
+            server.update_status_now(cur);
+            Ok(())
+        }
+    };
+
+    // Delay ONLY the ConfigMap informer watch while the ResourceQuota informer
+    // continues receiving events immediately.
+    server.hold_watch_events("", "configmaps");
+
+    // 1. First create succeeds and atomically charges `used=1` on the quota
+    //    (visible to the quota informer, while ConfigMap informer still has 0).
+    atomic_create_cm("cm-1")
+        .await
+        .expect("first create admitted");
+
+    // 2. Trigger a full reconcile of `cm-limit` while the ConfigMap informer
+    //    is still delayed: creating a Secret replenishes `cm-limit`, and its
+    //    `count/secrets=1` status update proves reconcile ran after the charge.
+    let trigger = Secret {
+        metadata: meta("rq-lag-ns", "trigger-reconcile"),
+        ..Secret::default()
+    };
+    server.create_obj(trigger).await;
+    eventually(
+        &server,
+        "rq-lag-ns",
+        "reconcile ran after atomic charge (count/secrets == 1)",
+        || {
+            server
+                .get::<ResourceQuota>("rq-lag-ns", "cm-limit")
+                .and_then(|q| q.status.used)
+                .is_some_and(|u| u.get("count/secrets") == Some(&Quantity::parse("1").unwrap()))
+        },
+    )
+    .await;
+
+    // 3. The stale ConfigMap informer MUST NOT have overwritten
+    //    `count/configmaps` back to 0, and a second ConfigMap create MUST be
+    //    rejected by `count/configmaps=1`.
+    let after = server
+        .get::<ResourceQuota>("rq-lag-ns", "cm-limit")
+        .unwrap();
+    assert_eq!(
+        after
+            .status
+            .used
+            .as_ref()
+            .and_then(|u| u.get("count/configmaps")),
+        Some(&Quantity::parse("1").unwrap()),
+        "stale ConfigMap informer overwrote atomic charge: {after:?}"
+    );
+    let second = atomic_create_cm("cm-2").await;
+    assert!(
+        second.is_err(),
+        "second ConfigMap bypassed count/configmaps=1 after stale recount"
+    );
+
+    // 4. Once the ConfigMap watch catches up and `cm-1` is deleted, usage
+    //    releases back to 0 normally.
+    server.release_watch_events("", "configmaps");
+    server
+        .delete_obj::<ConfigMap>("rq-lag-ns", "cm-1", None)
+        .await
+        .unwrap();
+    eventually(
+        &server,
+        "rq-lag-ns",
+        "quota releases count/configmaps back to 0 after delete",
+        || {
+            server
+                .get::<ResourceQuota>("rq-lag-ns", "cm-limit")
+                .and_then(|q| q.status.used)
+                .is_some_and(|u| u.get("count/configmaps") == Some(&Quantity::parse("0").unwrap()))
+        },
+    )
+    .await;
+
+    stop(handle).await;
+}

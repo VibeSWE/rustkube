@@ -14,14 +14,14 @@
 //!
 //! # Deviations from upstream
 //!
-//! * **No admission-side accounting exists in RustKube** (the
-//!   `ResourceQuota` admission plugin both enforces `hard` and charges
-//!   `used` synchronously on create). So this controller also replenishes
-//!   on object **adds** and on any update that changes what the object
-//!   charges, where upstream only reacts to deletes and to the few updates
-//!   that release quota. `status.used` therefore converges within one
-//!   reconcile instead of waiting for the full resync, but nothing rejects
-//!   a request that exceeds `hard`.
+//! * Alongside admission-side atomic charging (`rk-apiserver/src/quota.rs`),
+//!   this controller also replenishes on object **adds** and quota-affecting
+//!   updates so `status.used` converges immediately even without the admission
+//!   plugin. To match upstream's cache-sync safety (`pkg/controller/resourcequota`
+//!   and `staging/src/k8s.io/apiserver/pkg/quota/v1/generic/evaluator.go:39-112`),
+//!   each cached informer is read only once it has synced at least past the
+//!   quota's `resourceVersion`; otherwise the sync falls back to a consistent
+//!   live `LIST` so a lagging informer can never undo an atomic charge.
 //! * Upstream's quota monitor keeps an informer per quotable resource.
 //!   Here pods, services, claims, config maps, secrets, replication
 //!   controllers and quotas are cached; any other namespaced resource named
@@ -43,7 +43,8 @@ use rk_api_core::{
     ResourceQuotaStatus, Secret, Service,
 };
 use rk_client_api::{
-    CollectionRef, ListOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
+    CollectionRef, GroupVersionResource, ListOptions, NamespaceScope, RequestContext,
+    ResourceObject, RkClient, UpdateOptions,
 };
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -73,22 +74,22 @@ pub type QuotaObj = Kube<ResourceQuota>;
 /// Where usage is read from (upstream `quota.ListerForResourceFunc`).
 pub trait UsageSource: Send + Sync {
     /// Pods of `namespace`.
-    ///
-    /// # Errors
-    /// The pods cannot be listed.
-    fn pods(&self, namespace: &str) -> Result<Vec<Arc<Kube<Pod>>>, String>;
+    fn pods(
+        &self,
+        namespace: &str,
+    ) -> impl Future<Output = Result<Vec<Arc<Kube<Pod>>>, String>> + Send;
 
     /// Services of `namespace`.
-    ///
-    /// # Errors
-    /// The services cannot be listed.
-    fn services(&self, namespace: &str) -> Result<Vec<Arc<Kube<Service>>>, String>;
+    fn services(
+        &self,
+        namespace: &str,
+    ) -> impl Future<Output = Result<Vec<Arc<Kube<Service>>>, String>> + Send;
 
     /// Claims of `namespace`.
-    ///
-    /// # Errors
-    /// The claims cannot be listed.
-    fn claims(&self, namespace: &str) -> Result<Vec<Arc<Kube<PersistentVolumeClaim>>>, String>;
+    fn claims(
+        &self,
+        namespace: &str,
+    ) -> impl Future<Output = Result<Vec<Arc<Kube<PersistentVolumeClaim>>>, String>> + Send;
 
     /// Number of `resource.group` objects in `namespace`; `Ok(None)` when
     /// the resource is not a known namespaced resource (upstream: no
@@ -133,7 +134,7 @@ pub async fn calculate_usage<U: UsageSource>(
 
     let names = pod_matching_resources(&hard_names);
     if !names.is_empty() {
-        match source.pods(namespace) {
+        match source.pods(namespace).await {
             Ok(items) => {
                 usage.extend(usage_stats(
                     &names,
@@ -149,7 +150,7 @@ pub async fn calculate_usage<U: UsageSource>(
     }
     let names = service_matching_resources(&hard_names);
     if !names.is_empty() {
-        match source.services(namespace) {
+        match source.services(namespace).await {
             Ok(items) => {
                 usage.extend(usage_stats(
                     &names,
@@ -165,7 +166,7 @@ pub async fn calculate_usage<U: UsageSource>(
     }
     let names = claim_matching_resources(&hard_names);
     if !names.is_empty() {
-        match source.claims(namespace) {
+        match source.claims(namespace).await {
             Ok(items) => {
                 usage.extend(usage_stats(
                     &names,
@@ -280,36 +281,140 @@ impl core::fmt::Debug for QuotaInformers {
     }
 }
 
-/// [`UsageSource`] over the shared caches, with a live `LIST` for every
-/// other registered namespaced resource.
+/// Pairs an informer with its lister so quota recalculation only trusts the
+/// local cache once the informer has synced at least past the quota's
+/// `resourceVersion` (upstream `staging/src/k8s.io/apiserver/pkg/quota/v1/generic/evaluator.go:39-112`).
+struct CachedInformer<T: ResourceObject> {
+    informer: SharedIndexInformer<T>,
+    lister: Lister<T>,
+}
+
+impl<T: ResourceObject> CachedInformer<T> {
+    fn new(informer: &SharedIndexInformer<T>) -> Self {
+        Self {
+            informer: informer.clone(),
+            lister: informer.lister(),
+        }
+    }
+
+    fn synced_at_least(&self, min_rv: Option<u64>) -> bool {
+        if !self.informer.has_synced() {
+            return false;
+        }
+        let Some(min_rv) = min_rv else {
+            return false;
+        };
+        let rv = self.lister.last_resource_version_arc();
+        parse_rv(&rv).is_some_and(|got| got >= min_rv)
+    }
+}
+
+fn parse_rv(rv: &str) -> Option<u64> {
+    (!rv.is_empty()).then(|| rv.parse::<u64>().ok()).flatten()
+}
+
+fn ensure_list_fresh(list_rv: &str, min_rv: Option<u64>) -> Result<(), String> {
+    if let (Some(min), Some(got)) = (min_rv, parse_rv(list_rv)) {
+        if got < min {
+            return Err(format!(
+                "list resourceVersion {got} is behind quota resourceVersion {min}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn live_list_typed<C, T>(
+    client: &C,
+    request: &RequestContext,
+    namespace: &str,
+    min_rv: Option<u64>,
+) -> Result<Vec<Arc<Kube<T>>>, String>
+where
+    C: RkClient,
+    T: crate::resource::ApiKind,
+{
+    let list = client
+        .list_typed::<Kube<T>>(
+            request,
+            NamespaceScope::namespaced(namespace),
+            &ListOptions::default(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    ensure_list_fresh(list.resource_version(), min_rv)?;
+    Ok(list.items.into_iter().map(Arc::new).collect())
+}
+
+/// Shared informer caches + consistent live `LIST` client used to build a
+/// per-reconcile [`SyncSource`] fenced to the quota's `resourceVersion`.
 struct CachedSource<C> {
     client: C,
     request: RequestContext,
     registry: ResourceRegistry,
-    quotas: Lister<QuotaObj>,
-    pods: Lister<Kube<Pod>>,
-    services: Lister<Kube<Service>>,
-    claims: Lister<Kube<PersistentVolumeClaim>>,
-    config_maps: Lister<Kube<ConfigMap>>,
-    secrets: Lister<Kube<Secret>>,
-    replication_controllers: Lister<Kube<ReplicationController>>,
+    quotas: CachedInformer<QuotaObj>,
+    pods: CachedInformer<Kube<Pod>>,
+    services: CachedInformer<Kube<Service>>,
+    claims: CachedInformer<Kube<PersistentVolumeClaim>>,
+    config_maps: CachedInformer<Kube<ConfigMap>>,
+    secrets: CachedInformer<Kube<Secret>>,
+    replication_controllers: CachedInformer<Kube<ReplicationController>>,
+}
+
+/// [`UsageSource`] scoped to a single `ResourceQuota` sync at `min_rv`.
+/// Any cached informer behind `min_rv` (or not yet synced) falls back to a
+/// consistent live `LIST` so a lagging cache never overwrites an atomic
+/// admission charge.
+struct SyncSource<'a, C> {
+    cached: &'a CachedSource<C>,
+    min_rv: Option<u64>,
 }
 
 fn len(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-impl<C: RkClient + Clone + 'static> UsageSource for CachedSource<C> {
-    fn pods(&self, namespace: &str) -> Result<Vec<Arc<Kube<Pod>>>, String> {
-        Ok(self.pods.list_namespace(namespace))
+impl<C: RkClient + Clone + 'static> UsageSource for SyncSource<'_, C> {
+    async fn pods(&self, namespace: &str) -> Result<Vec<Arc<Kube<Pod>>>, String> {
+        if self.cached.pods.synced_at_least(self.min_rv) {
+            return Ok(self.cached.pods.lister.list_namespace(namespace));
+        }
+        live_list_typed::<_, Pod>(
+            &self.cached.client,
+            &self.cached.request,
+            namespace,
+            self.min_rv,
+        )
+        .await
     }
 
-    fn services(&self, namespace: &str) -> Result<Vec<Arc<Kube<Service>>>, String> {
-        Ok(self.services.list_namespace(namespace))
+    async fn services(&self, namespace: &str) -> Result<Vec<Arc<Kube<Service>>>, String> {
+        if self.cached.services.synced_at_least(self.min_rv) {
+            return Ok(self.cached.services.lister.list_namespace(namespace));
+        }
+        live_list_typed::<_, Service>(
+            &self.cached.client,
+            &self.cached.request,
+            namespace,
+            self.min_rv,
+        )
+        .await
     }
 
-    fn claims(&self, namespace: &str) -> Result<Vec<Arc<Kube<PersistentVolumeClaim>>>, String> {
-        Ok(self.claims.list_namespace(namespace))
+    async fn claims(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<Arc<Kube<PersistentVolumeClaim>>>, String> {
+        if self.cached.claims.synced_at_least(self.min_rv) {
+            return Ok(self.cached.claims.lister.list_namespace(namespace));
+        }
+        live_list_typed::<_, PersistentVolumeClaim>(
+            &self.cached.client,
+            &self.cached.request,
+            namespace,
+            self.min_rv,
+        )
+        .await
     }
 
     async fn count(
@@ -319,31 +424,63 @@ impl<C: RkClient + Clone + 'static> UsageSource for CachedSource<C> {
         namespace: &str,
     ) -> Result<Option<i64>, String> {
         let cached = match (group, resource) {
-            ("", "configmaps") => Some(self.config_maps.list_namespace(namespace).len()),
-            ("", "secrets") => Some(self.secrets.list_namespace(namespace).len()),
-            ("", "resourcequotas") => Some(self.quotas.list_namespace(namespace).len()),
-            ("", "replicationcontrollers") => {
-                Some(self.replication_controllers.list_namespace(namespace).len())
+            ("", "configmaps") if self.cached.config_maps.synced_at_least(self.min_rv) => Some(
+                self.cached
+                    .config_maps
+                    .lister
+                    .list_namespace(namespace)
+                    .len(),
+            ),
+            ("", "secrets") if self.cached.secrets.synced_at_least(self.min_rv) => {
+                Some(self.cached.secrets.lister.list_namespace(namespace).len())
+            }
+            ("", "resourcequotas") if self.cached.quotas.synced_at_least(self.min_rv) => {
+                Some(self.cached.quotas.lister.list_namespace(namespace).len())
+            }
+            ("", "replicationcontrollers")
+                if self
+                    .cached
+                    .replication_controllers
+                    .synced_at_least(self.min_rv) =>
+            {
+                Some(
+                    self.cached
+                        .replication_controllers
+                        .lister
+                        .list_namespace(namespace)
+                        .len(),
+                )
             }
             _ => None,
         };
         if let Some(n) = cached {
             return Ok(Some(len(n)));
         }
-        let Some(info) = self
-            .registry
-            .namespaced()
-            .into_iter()
-            .find(|r| r.gvr.group == group && r.gvr.resource == resource)
-        else {
-            return Ok(None);
+        let gvr = match (group, resource) {
+            ("", "configmaps" | "secrets" | "resourcequotas" | "replicationcontrollers") => {
+                GroupVersionResource::new("", "v1", resource)
+            }
+            _ => {
+                let Some(info) = self
+                    .cached
+                    .registry
+                    .namespaced()
+                    .into_iter()
+                    .find(|r| r.gvr.group == group && r.gvr.resource == resource)
+                else {
+                    return Ok(None);
+                };
+                info.gvr
+            }
         };
-        let collection = CollectionRef::new(info.gvr, NamespaceScope::namespaced(namespace));
+        let collection = CollectionRef::new(gvr, NamespaceScope::namespaced(namespace));
         let list = self
+            .cached
             .client
-            .list(&self.request, &collection, &ListOptions::default())
+            .list(&self.cached.request, &collection, &ListOptions::default())
             .await
             .map_err(|e| e.to_string())?;
+        ensure_list_fresh(list.resource_version(), self.min_rv)?;
         Ok(Some(len(list.items.len())))
     }
 }
@@ -412,13 +549,13 @@ where
             client: ctx.client.clone(),
             request: ctx.request.clone(),
             registry,
-            quotas: inf.quotas.lister(),
-            pods: inf.pods.lister(),
-            services: inf.services.lister(),
-            claims: inf.claims.lister(),
-            config_maps: inf.config_maps.lister(),
-            secrets: inf.secrets.lister(),
-            replication_controllers: inf.replication_controllers.lister(),
+            quotas: CachedInformer::new(&inf.quotas),
+            pods: CachedInformer::new(&inf.pods),
+            services: CachedInformer::new(&inf.services),
+            claims: CachedInformer::new(&inf.claims),
+            config_maps: CachedInformer::new(&inf.config_maps),
+            secrets: CachedInformer::new(&inf.secrets),
+            replication_controllers: CachedInformer::new(&inf.replication_controllers),
         };
         Self {
             ctx,
@@ -552,8 +689,12 @@ where
         let Some(quota) = self.quotas.get(ns, name) else {
             return Ok(ReconcileAction::Done);
         };
+        let source = SyncSource {
+            cached: &self.source,
+            min_rv: parse_rv(&quota.metadata.resource_version),
+        };
         let now = self.ctx.clock.now_wall_micro().unix_seconds();
-        let outcome = sync_resource_quota(&self.source, &quota.0, now).await;
+        let outcome = sync_resource_quota(&source, &quota.0, now).await;
         let mut errors = outcome.errors;
         if let Some(usage) = outcome.update {
             match self

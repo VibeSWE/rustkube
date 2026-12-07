@@ -125,15 +125,15 @@ fn wrap<T: crate::resource::ApiKind>(items: Option<&Vec<T>>) -> Result<Vec<Arc<K
 }
 
 impl UsageSource for Fake {
-    fn pods(&self, _ns: &str) -> Result<Vec<Arc<Kube<Pod>>>, String> {
+    async fn pods(&self, _ns: &str) -> Result<Vec<Arc<Kube<Pod>>>, String> {
         wrap(self.pods.as_ref())
     }
 
-    fn services(&self, _ns: &str) -> Result<Vec<Arc<Kube<Service>>>, String> {
+    async fn services(&self, _ns: &str) -> Result<Vec<Arc<Kube<Service>>>, String> {
         wrap(self.services.as_ref())
     }
 
-    fn claims(&self, _ns: &str) -> Result<Vec<Arc<Kube<PersistentVolumeClaim>>>, String> {
+    async fn claims(&self, _ns: &str) -> Result<Vec<Arc<Kube<PersistentVolumeClaim>>>, String> {
         wrap(self.claims.as_ref())
     }
 
