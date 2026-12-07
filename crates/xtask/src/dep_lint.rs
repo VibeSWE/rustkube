@@ -89,6 +89,9 @@ pub enum RuleId {
     /// Workspace crate linking an opt-in backend ([`OPT_IN_BACKEND_CRATES`])
     /// through its default normal-dependency closure.
     OptInBackendLinkedByDefault,
+    /// Crate-local `[lints]` mirror that differs from `[workspace.lints]` (other than
+    /// `unsafe_code = "deny"`), so later workspace lint additions would silently skip it.
+    LintMirrorDrift,
 }
 
 impl fmt::Display for RuleId {
@@ -106,6 +109,7 @@ impl fmt::Display for RuleId {
             Self::HotCrateMissingOptLevel3 => "hot-crate-missing-opt-level-3",
             Self::HotCrateColdDep => "hot-crate-cold-dep",
             Self::OptInBackendLinkedByDefault => "opt-in-backend-linked-by-default",
+            Self::LintMirrorDrift => "lint-mirror-drift",
         };
         f.write_str(s)
     }
@@ -177,6 +181,9 @@ pub struct Package {
     /// Declared features on this package.
     #[serde(default)]
     pub features: BTreeMap<String, Vec<String>>,
+    /// Path to this package's `Cargo.toml` (used by the `[lints]` mirror check).
+    #[serde(default)]
+    pub manifest_path: Option<String>,
 }
 
 /// Declared dependency entry inside [`Package::dependencies`].
@@ -714,20 +721,114 @@ fn aws_lc_properly_fips_gated(pkg: &Package) -> bool {
 /// `cargo metadata`), this automatically reads `<workspace_root>/Cargo.toml`
 /// to parse `[profile.release.package.<name>] opt-level = 3` overrides and
 /// enforce [`RuleId::HotCrateMissingOptLevel3`] and [`RuleId::HotCrateColdDep`].
+///
+/// It also enforces [`RuleId::LintMirrorDrift`]: every workspace member whose
+/// `Cargo.toml` carries its own `[lints.*]` tables must mirror `[workspace.lints]`
+/// exactly, except that `unsafe_code` may be `"deny"` instead of `"forbid"`.
 pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
-    let hot_crates = if let Some(ref ws_root) = metadata.workspace_root {
-        let manifest_path = Path::new(ws_root).join("Cargo.toml");
-        let raw = fs::read_to_string(&manifest_path).map_err(|err| {
-            format!(
-                "failed to read workspace manifest `{}` for hot-crate profile checks: {err}",
-                manifest_path.display()
-            )
-        })?;
-        Some(parse_hot_crates_from_cargo_toml(&raw))
-    } else {
-        None
+    let Some(ref ws_root) = metadata.workspace_root else {
+        return check_metadata_with_hot_crates(metadata, None);
     };
-    check_metadata_with_hot_crates(metadata, hot_crates.as_ref())
+    let manifest_path = Path::new(ws_root).join("Cargo.toml");
+    let raw = fs::read_to_string(&manifest_path).map_err(|err| {
+        format!(
+            "failed to read workspace manifest `{}` for hot-crate profile checks: {err}",
+            manifest_path.display()
+        )
+    })?;
+    let hot_crates = parse_hot_crates_from_cargo_toml(&raw);
+    let mut report = check_metadata_with_hot_crates(metadata, Some(&hot_crates))?;
+    let ws_lints = parse_lint_tables(&raw, "workspace.lints");
+    let members: BTreeSet<&str> = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for pkg in &metadata.packages {
+        let Some(path) = pkg.manifest_path.as_deref() else {
+            continue;
+        };
+        if !members.contains(pkg.id.as_str()) {
+            continue;
+        }
+        let crate_raw = fs::read_to_string(path)
+            .map_err(|err| format!("failed to read crate manifest `{path}`: {err}"))?;
+        let drift = lint_mirror_drift(&ws_lints, &parse_lint_tables(&crate_raw, "lints"));
+        if !drift.is_empty() {
+            report.violations.push(Violation {
+                rule: RuleId::LintMirrorDrift,
+                crate_name: pkg.name.clone(),
+                message: format!(
+                    "crate-local `[lints]` must mirror `[workspace.lints]` exactly (only `unsafe_code = \"deny\"` may differ): {}",
+                    drift.join("; ")
+                ),
+                path: Vec::new(),
+            });
+        }
+    }
+    Ok(report)
+}
+
+/// Parses the `[<prefix>.<tool>]` lint tables of a `Cargo.toml` into
+/// `"<tool>.<lint>" -> value` with all whitespace removed from the value
+/// (so `{ level = "warn", priority = -1 }` compares by content).
+///
+/// Only the dotted-table form (`[lints.rust]`, `[workspace.lints.clippy]`) is
+/// recognised; `[lints] workspace = true` yields an empty map.
+#[must_use]
+pub fn parse_lint_tables(cargo_toml: &str, prefix: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut tool: Option<String> = None;
+    for raw_line in cargo_toml.lines() {
+        let line = crate::perf_lint::strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            tool = header
+                .trim()
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .filter(|t| !t.is_empty() && !t.contains('.'))
+                .map(str::to_owned);
+            continue;
+        }
+        if let (Some(t), Some((k, v))) = (tool.as_deref(), line.split_once('=')) {
+            let value: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            out.insert(format!("{t}.{}", k.trim()), value);
+        }
+    }
+    out
+}
+
+/// Differences between a crate-local lint mirror and `[workspace.lints]`.
+///
+/// Returns an empty list when `krate` is empty (the crate inherits with
+/// `[lints] workspace = true`, or declares no lints) or matches exactly, with the
+/// single allowed deviation `rust.unsafe_code = "deny"`.
+#[must_use]
+pub fn lint_mirror_drift(
+    workspace: &BTreeMap<String, String>,
+    krate: &BTreeMap<String, String>,
+) -> Vec<String> {
+    if krate.is_empty() {
+        return Vec::new();
+    }
+    let mut drift = Vec::new();
+    for (lint, want) in workspace {
+        match krate.get(lint) {
+            None => drift.push(format!("missing `{lint} = {want}`")),
+            Some(got) if got == want => {}
+            Some(got) if lint == "rust.unsafe_code" && got == "\"deny\"" => {}
+            Some(got) => drift.push(format!("`{lint}` is {got}, workspace has {want}")),
+        }
+    }
+    for lint in krate.keys() {
+        if !workspace.contains_key(lint) {
+            drift.push(format!("extra `{lint}` not in `[workspace.lints]`"));
+        }
+    }
+    drift
 }
 
 /// Validates a parsed [`CargoMetadata`] graph using an explicitly supplied set
@@ -1208,6 +1309,7 @@ mod tests {
                 name: name.to_owned(),
                 dependencies: Vec::new(),
                 features: BTreeMap::new(),
+                manifest_path: None,
             });
             if workspace {
                 self.workspace_members.push(id.clone());
@@ -1248,6 +1350,35 @@ mod tests {
                 workspace_root: None,
             }
         }
+    }
+
+    #[test]
+    fn lint_mirror_drift_allows_only_unsafe_code_deny() {
+        let ws = parse_lint_tables(
+            "[workspace.lints.rust]\nunsafe_code = \"forbid\"\nrust_2018_idioms = { level = \"warn\", priority = -1 }\n\n[workspace.lints.clippy]\ntodo = \"deny\" # trailing\n[profile.release]\nopt-level = 3\n",
+            "workspace.lints",
+        );
+        assert_eq!(ws.len(), 3);
+        let exact = parse_lint_tables(
+            "[package]\nname = \"x\"\n[lints.rust]\nunsafe_code = \"deny\"\nrust_2018_idioms = {level=\"warn\",priority=-1}\n[lints.clippy]\ntodo = \"deny\"\n",
+            "lints",
+        );
+        assert!(lint_mirror_drift(&ws, &exact).is_empty());
+        let inherits = parse_lint_tables("[lints]\nworkspace = true\n", "lints");
+        assert!(inherits.is_empty());
+        assert!(lint_mirror_drift(&ws, &inherits).is_empty());
+        let drifted = parse_lint_tables(
+            "[lints.rust]\nunsafe_code = \"allow\"\nrust_2018_idioms = { level = \"warn\", priority = -1 }\n[lints.clippy]\nextra = \"warn\"\n",
+            "lints",
+        );
+        assert_eq!(
+            lint_mirror_drift(&ws, &drifted),
+            vec![
+                "missing `clippy.todo = \"deny\"`".to_owned(),
+                "`rust.unsafe_code` is \"allow\", workspace has \"forbid\"".to_owned(),
+                "extra `clippy.extra` not in `[workspace.lints]`".to_owned(),
+            ]
+        );
     }
 
     #[test]
