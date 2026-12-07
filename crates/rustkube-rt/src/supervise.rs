@@ -2678,9 +2678,21 @@ mod tests {
         let (mut rt, dirs) = reopen_under_none("isoledger-raise", &spec, Some(Isolation::None));
         assert_eq!(rt.ledger_mode(&id), Some(Isolation::None));
         rt.refuse_isolation_downgrade(&id, "exec into").unwrap();
-        // Start under `full`. Make every launch step after the ledger write
-        // fail (the `--cgroup-parent` is a regular file), so nothing runs.
+        // Start under `full`. Retain the pod's sandbox directory so the
+        // full-isolation sandbox-handle gate passes and make every launch
+        // step after the ledger write fail (`--cgroup-parent` is a regular
+        // file), so nothing runs.
         rt.cfg.isolation = Isolation::Full;
+        let pod = spec.pod_uid.as_ref().unwrap();
+        let sb_dir = rt.sandbox_path(pod).unwrap();
+        std::fs::create_dir_all(&sb_dir).unwrap();
+        let sb_fd = rustix::fs::open(
+            &sb_dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        rt.sandbox_dirs.insert(pod.clone(), sb_fd);
         std::fs::write(&rt.cfg.cgroup_parent, b"not a directory").unwrap();
         let res = rt.start_container(id);
         assert!(res.is_err(), "launch must fail in this fixture: {res:?}");
