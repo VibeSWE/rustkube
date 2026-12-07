@@ -2889,7 +2889,7 @@
   title: CronJob, HPA, CSR signer/approver, TTL, ResourceQuota, remaining controllers
   phase: 3
   track: '06'
-  status: todo
+  status: done
   depends_on:
   - rk-controllers-workloads
   - rk-metrics-api
@@ -2906,6 +2906,9 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-07: release verification at e446343f (rustkube-server-single bb6af61b sha256 4fb4012a) PASS 7/7 in 235s with pinned kubectl v1.37.3 — tools/controllers-rest/run.sh: discovery, pvc-in-use-survives-delete (14.9s), csr-kubelet-serving (EC+RSA signed, refusal, SAR allow/deny, system:masters forbidden; 10.3s), hpa-api-and-conditions (1.6s), hpa-scales-on-resource-and-external-metrics (built-in metrics.k8s.io 1->4->1, aggregated metrics.k8s.io 1->4->1, external.metrics.k8s.io 1->4->1; 90.7s), resourcequota-usage (1.1s), cronjob-concurrency-policies (Allow/Forbid/Replace; 114.6s). Log: /var/tmp/rk-logs/gboat-cr-ksm-e446343f-20261207-002909.log."
+  - "2026-12-07: storagemigration.k8s.io/v1/storageversionmigrations{,/status} served with migrator controller + V13 FencedGrant at b843c6a9 (Astra R3 APPROVED @ 69096a3d; tools/served-surface/surface.json missing=[] and 15/15 PASS)."
 - id: rk-scheduler-preemption-dra
   kind: crate
   title: DefaultPreemption (PDB-aware) and DRA
@@ -2981,7 +2984,7 @@
   title: Pod Security Admission, ResourceQuota and LimitRanger admission
   phase: 3
   track: '04'
-  status: todo
+  status: done
   depends_on:
   - rk-admission-builtin
   - rk-controllers-rest
@@ -2998,6 +3001,8 @@
   proposed_by:
   - fable
   - neon
+  evidence:
+  - "2026-12-07: release verification at bb6af61b/e446343f (rustkube-server-single sha256 4fb4012a) PASS 8/8 in 8s with pinned kubectl v1.37.3 — PYTHONOPTIMIZE=1 tools/admission-psa-quota/run.sh (discovery, psa-restricted-enforce, psa-baseline-enforce-and-warn-header, psa-controllers-warn-only, psa-namespace-labels, quota-pods, limitranger-defaults-max-and-cpu-quota, quota-memory). Log: /var/tmp/rk-logs/gboat-gates-bb6af61b-20261207-000730.log."
 - id: rk-proxy-ebpf
   kind: crate
   title: Aya socket LB fast path (completes `hybrid` mode)
