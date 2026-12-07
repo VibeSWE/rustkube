@@ -34,7 +34,7 @@ use crate::confine::{
     ConfinedRoot, InodeId, identity_of_fd, open_dir_no_follow, overlaps, validate_id,
 };
 use crate::error;
-use crate::local_path::{DEFAULT_LOCAL_PATH_ROOT, LocalPathDir};
+use crate::local_path::LocalPathDir;
 use crate::publish::PublishMode;
 use crate::state::{
     ConflictRecord, Origin, Phase, PublicationRecord, RetainedRecord, SnapshotRecord, StateStore,
@@ -58,13 +58,18 @@ pub const DEFAULT_MAX_BLOCKING_OPS: usize = 16;
 
 /// What `DeleteVolume` does to an adopted `rancher.io/local-path`
 /// directory.
+///
+/// Defaults to [`Self::Retain`] so an adopted directory (potentially
+/// originating from another orchestrator such as K3s `local-path-provisioner`)
+/// is never destroyed unless [`Self::Delete`] is explicitly configured.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AdoptedDeletePolicy {
     /// Remove the directory, like `local-path-provisioner` does for
     /// `reclaimPolicy: Delete` (the CO only calls `DeleteVolume` then).
-    #[default]
+    /// Must be opted into explicitly.
     Delete,
     /// Forget the record, keep the data (and never auto-re-adopt it).
+    #[default]
     Retain,
 }
 
@@ -81,8 +86,9 @@ pub struct LocalDriverConfig {
     /// beneath without traversing any symlink (e.g. the server's `data_dir`).
     pub storage_base: Option<PathBuf>,
     /// `rancher.io/local-path` base directories whose PV directories may be
-    /// adopted in place ([`DEFAULT_LOCAL_PATH_ROOT`]). Missing roots are
-    /// ignored.
+    /// adopted in place. Empty by default: callers must opt into any root
+    /// explicitly (e.g. [`crate::local_path::DEFAULT_LOCAL_PATH_ROOT`]).
+    /// Missing roots are ignored.
     pub local_path_roots: Vec<PathBuf>,
     /// Directories stage / publish targets must live beneath
     /// ([`DEFAULT_KUBELET_ROOT`]); any other target (relative, `..`,
@@ -126,7 +132,7 @@ impl LocalDriverConfig {
             node_id: node_id.to_owned(),
             storage_root: storage_root.into(),
             storage_base: None,
-            local_path_roots: vec![PathBuf::from(DEFAULT_LOCAL_PATH_ROOT)],
+            local_path_roots: Vec::new(),
             allowed_target_roots: vec![PathBuf::from(DEFAULT_KUBELET_ROOT)],
             backend: BackendSelection::Auto,
             require_quota: false,
@@ -135,8 +141,8 @@ impl LocalDriverConfig {
             stage_unstage: true,
             pool_capacity_bytes: None,
             max_volumes_per_node: 0,
-            adopted_delete_policy: AdoptedDeletePolicy::Delete,
-            adopt_local_path_on_start: true,
+            adopted_delete_policy: AdoptedDeletePolicy::Retain,
+            adopt_local_path_on_start: false,
             btrfs_program: "btrfs".to_owned(),
             max_blocking_ops: DEFAULT_MAX_BLOCKING_OPS,
         }
@@ -868,6 +874,7 @@ impl Inner {
             pv_uid: None,
             uncommitted: false,
             publish_attempted: false,
+            ownership_handed_off: false,
         };
         self.store.put_volume(&rec)?;
         let was_retained = {
@@ -957,6 +964,47 @@ impl Inner {
         Ok(())
     }
 
+    /// Whether `ctx` carries the explicit operator ownership handoff marker
+    /// (`local.csi.rustkube.io/ownership-handoff == "true"`).
+    pub(crate) fn ctx_has_ownership_handoff(ctx: &BTreeMap<String, String>) -> bool {
+        ctx.get(crate::local_path::CTX_OWNERSHIP_HANDOFF)
+            .map(String::as_str)
+            == Some("true")
+    }
+
+    /// Refuses to stage or publish an adopted `rancher.io/local-path` directory
+    /// unless an explicit ownership handoff has been recorded — either durably
+    /// on the [`VolumeRecord`] via [`LocalDriver::handoff_adopted_volume`], or
+    /// via `local.csi.rustkube.io/ownership-handoff = "true"` in the CSI
+    /// request's `volume_context` (propagated by the kubelet from an
+    /// operator-annotated cluster-scoped `PersistentVolume`).
+    ///
+    /// Prevents accidental two-writer corruption against a live K3s /
+    /// `local-path-provisioner` workload when an imported PV's `volumeHandle`
+    /// matches an adopted directory.
+    pub(crate) fn require_adopted_ownership_handoff(
+        rec: &VolumeRecord,
+        ctx: &BTreeMap<String, String>,
+    ) -> Result<(), Status> {
+        if rec.origin.is_adopted()
+            && !rec.ownership_handed_off
+            && !Self::ctx_has_ownership_handoff(ctx)
+        {
+            return Err(error::status(
+                Code::FailedPrecondition,
+                format!(
+                    "adopted local-path volume {} ({}) has no explicit ownership handoff; \
+                     refusing to publish to prevent two-writer corruption (annotate the PV \
+                     with {}=true or call handoff_adopted_volume)",
+                    rec.id,
+                    rec.path.display(),
+                    crate::local_path::OWNERSHIP_HANDOFF_ANNOTATION,
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Volume `id` from the tables, or lazily adopted from a node call's
     /// `volume_context` (`local.csi.rustkube.io/path` beneath a local-path
     /// root) for statically migrated PVs.
@@ -965,7 +1013,9 @@ impl Inner {
     /// directory is ALWAYS opened under an allowed local-path root and its
     /// canonical path + persistent identity verified against any existing
     /// record for `id`, so a restored same-name PV pointing to directory B
-    /// can never silently mount retained directory A.
+    /// can never silently mount retained directory A. Lazy adoption on a
+    /// node call also requires `local.csi.rustkube.io/ownership-handoff=true`
+    /// before writing any record.
     pub(crate) fn resolve_volume(
         &self,
         id: &str,
@@ -1016,6 +1066,18 @@ impl Inner {
                         format!("volume {id} is being created or deleted"),
                     )),
                 };
+            }
+            if !Self::ctx_has_ownership_handoff(ctx) {
+                return Err(error::status(
+                    Code::FailedPrecondition,
+                    format!(
+                        "adopted local-path volume {id} ({}) has no explicit ownership handoff; \
+                         refusing to adopt and publish to prevent two-writer corruption \
+                         (annotate the PV with {}=true or call handoff_adopted_volume)",
+                        canon.display(),
+                        crate::local_path::OWNERSHIP_HANDOFF_ANNOTATION,
+                    ),
+                ));
             }
             let cap = ctx
                 .get(crate::local_path::CTX_CAPACITY)
@@ -1293,6 +1355,46 @@ impl LocalDriver {
             };
         }
         self.inner.adopt(volume_id, path, capacity_bytes, false)
+    }
+
+    /// Records an explicit operator ownership handoff for an already-adopted
+    /// `rancher.io/local-path` volume so `NodeStageVolume` and
+    /// `NodePublishVolume` may mount it read-write.
+    ///
+    /// Re-verifies the adopted directory's identity (refusing abnormal or
+    /// replaced directories) and persists `ownership_handed_off = true` in the
+    /// volume's state record. Idempotent.
+    ///
+    /// # Errors
+    /// `NOT_FOUND` if `volume_id` does not exist; `INVALID_ARGUMENT` if the
+    /// volume is not an adopted `rancher.io/local-path` directory; `ABORTED`
+    /// while another operation or `Creating`/`Deleting` phase is active;
+    /// `FAILED_PRECONDITION` if the directory's identity changed or is
+    /// abnormal.
+    pub fn handoff_adopted_volume(&self, volume_id: &str) -> Result<VolumeRecord, Status> {
+        validate_id("volume id", volume_id)?;
+        let _g = self.inner.begin(&[format!("vol:{volume_id}")])?;
+        let mut rec = self
+            .volume(volume_id)
+            .ok_or_else(|| error::not_found(format!("volume {volume_id} does not exist")))?;
+        if rec.phase != Phase::Ready {
+            return Err(error::status(
+                Code::Aborted,
+                format!("volume {volume_id} is being created or deleted"),
+            ));
+        }
+        if !rec.origin.is_adopted() {
+            return Err(error::invalid(format!(
+                "volume {volume_id} is not an adopted local-path volume"
+            )));
+        }
+        // Re-verify the directory's identity before recording handoff.
+        drop(self.inner.open_volume_for_use(&rec)?);
+        if !rec.ownership_handed_off {
+            rec.ownership_handed_off = true;
+            self.inner.persist_volume(&rec)?;
+        }
+        Ok(rec)
     }
 
     /// Scans the local-path roots and adopts every `<pv>_<ns>_<pvc>`

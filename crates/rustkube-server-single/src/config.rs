@@ -560,6 +560,33 @@ pub struct ServerConfig {
     /// state lives under `<data-dir>/csi-local`, CSI targets under
     /// `<data-dir>/kubelet/csi`.
     pub local_csi: bool,
+    /// Opt in to adopting the host K3s `local-path-provisioner` storage root
+    /// (`/var/lib/rancher/k3s/storage`) into the built-in
+    /// `local.csi.rustkube.io` driver (`--adopt-k3s-local-path`, default
+    /// `false`).
+    ///
+    /// Off by default so running `rustkube-server-single` on a node that also
+    /// runs K3s never scans or writes `VolumeRecord`s for live K3s storage
+    /// directories. Even when enabled, `adopted_delete_policy` remains
+    /// `Retain` and mounting any adopted directory still requires an explicit
+    /// per-volume ownership handoff.
+    ///
+    /// # Upgrading an already-adopted homelab volume
+    ///
+    /// Legacy `VolumeRecord` files written by an earlier binary lack the
+    /// `ownershipHandedOff` field and fail closed (decode as `false`, refused
+    /// at `NodeStageVolume` / `NodePublishVolume`). To bring an already-adopted
+    /// volume back up after upgrading:
+    /// 1. Pass `--adopt-k3s-local-path` when the volume lives under
+    ///    `/var/lib/rancher/k3s/storage` (volumes under
+    ///    `<data-dir>/local-path-provisioner` are discovered without this flag).
+    /// 2. Confirm K3s / any previous writer has stopped using the directory,
+    ///    then explicitly hand off the cluster-scoped `PersistentVolume` with
+    ///    annotation `local.csi.rustkube.io/ownership-handoff: "true"`
+    ///    (for example `kubectl annotate pv <pv-name>
+    ///    local.csi.rustkube.io/ownership-handoff=true`), or invoke
+    ///    `LocalDriver::handoff_adopted_volume`.
+    pub adopt_k3s_local_path: bool,
     /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
     pub agent_join: Option<AgentJoin>,
     /// Enables anonymous requests to the secure API server port
@@ -876,6 +903,7 @@ impl ServerConfig {
             external_rt_cgroup_parent: None,
             rt_pod_cgroup_root: None,
             local_csi: true,
+            adopt_k3s_local_path: false,
             agent_join: None,
             anonymous_auth: true,
             kubelet_port: 0,

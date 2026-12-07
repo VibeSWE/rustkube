@@ -27,7 +27,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rk_csi_local::{HybridBackend, LocalDriver, LocalDriverConfig, PublicationKind, PublishMode};
+use rk_csi_local::{
+    AdoptedDeletePolicy, HybridBackend, LocalDriver, LocalDriverConfig, PublicationKind,
+    PublishMode,
+};
 use rk_csi_node::csi::{AccessModeKind, NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest};
 use rk_csi_node::{CsiPluginRegistry, PluginWatcher, PluginWatcherConfig, PluginWatcherHandle};
 use rk_kubelet::error::{Error, ErrorKind};
@@ -53,30 +56,89 @@ pub fn plugins_registry_dir(kubelet_root: &Path) -> PathBuf {
     kubelet_root.join("plugins_registry")
 }
 
+/// Default K3s `local-path-provisioner` storage root on Linux hosts.
+///
+/// NEVER added to [`LocalDriverConfig::local_path_roots`] unless the operator
+/// explicitly opts in via `--adopt-k3s-local-path`
+/// ([`crate::ServerConfig::adopt_k3s_local_path`]).
+pub const K3S_LOCAL_PATH_ROOT: &str = "/var/lib/rancher/k3s/storage";
+
 /// Driver configuration of the node: storage under `<data-dir>/csi-local`
 /// (confined to `data_dir` without following symlinks), targets confined to
-/// `csi_root`, existing local-path roots adopted.
+/// `csi_root`, `adopted_delete_policy = Retain`, and K3s local-path adoption
+/// disabled by default.
+///
+/// The per-data-dir `<data-dir>/local-path-provisioner` root stays included
+/// (when present as a real, non-symlink, readable directory) because
+/// `<data-dir>` is private to this RustKube server instance rather than a
+/// shared host K3s path: directories only appear there when explicitly placed
+/// under this server's own state directory, and publishing any adopted
+/// directory still requires an explicit per-volume ownership handoff
+/// (`local.csi.rustkube.io/ownership-handoff=true` PV annotation or
+/// [`LocalDriver::handoff_adopted_volume`]).
+///
+/// `/var/lib/rancher/k3s/storage` is NEVER included here; use
+/// [`local_driver_config_for`] with `adopt_k3s_local_path = true`
+/// (`--adopt-k3s-local-path`) to opt in explicitly.
 #[must_use]
 pub fn local_driver_config(data_dir: &Path, node_name: &str, csi_root: &Path) -> LocalDriverConfig {
+    local_driver_config_with_options(
+        data_dir,
+        node_name,
+        csi_root,
+        false,
+        Path::new(K3S_LOCAL_PATH_ROOT),
+    )
+}
+
+/// [`local_driver_config`] driven by `config` (honors
+/// [`crate::ServerConfig::adopt_k3s_local_path`]).
+#[must_use]
+pub fn local_driver_config_for(config: &crate::ServerConfig, csi_root: &Path) -> LocalDriverConfig {
+    local_driver_config_with_options(
+        &config.data_dir,
+        &config.node_name,
+        csi_root,
+        config.adopt_k3s_local_path,
+        Path::new(K3S_LOCAL_PATH_ROOT),
+    )
+}
+
+/// Internal builder and test seam for [`local_driver_config_for`], allowing an
+/// injected stand-in K3s storage root without ever touching
+/// `/var/lib/rancher/k3s/storage`.
+#[must_use]
+fn local_driver_config_with_options(
+    data_dir: &Path,
+    node_name: &str,
+    csi_root: &Path,
+    adopt_k3s_local_path: bool,
+    k3s_root: &Path,
+) -> LocalDriverConfig {
     let mut c = LocalDriverConfig::new(node_name, data_dir.join("csi-local"));
     c.storage_base = Some(data_dir.to_path_buf());
     c.allowed_target_roots = vec![csi_root.to_path_buf()];
-    // Standard Rancher/K3s local-path roots plus a per-data-dir root for
-    // unprivileged installations/tests; only real (non-symlink), readable
-    // directories (a root-owned `/var/lib/rancher/k3s/storage` on the host
-    // must not break unprivileged startup).
-    for extra in [
-        PathBuf::from("/var/lib/rancher/k3s/storage"),
-        data_dir.join("local-path-provisioner"),
-    ] {
-        if !c.local_path_roots.contains(&extra) {
-            c.local_path_roots.push(extra);
+    // Explicit defense-in-depth: server-single NEVER defaults to Delete on
+    // adopted directories.
+    c.adopted_delete_policy = AdoptedDeletePolicy::Retain;
+    // Start empty: never inherit global host roots like `/opt/local-path-provisioner`.
+    // Only the per-data-dir `local-path-provisioner` directory (private to this
+    // RustKube server instance) is checked by default; the host K3s root is
+    // added strictly when `--adopt-k3s-local-path` is opted into.
+    c.local_path_roots.clear();
+    c.local_path_roots
+        .push(data_dir.join("local-path-provisioner"));
+    if adopt_k3s_local_path {
+        let k3s = k3s_root.to_path_buf();
+        if !c.local_path_roots.contains(&k3s) {
+            c.local_path_roots.push(k3s);
         }
     }
     c.local_path_roots.retain(|p| {
         std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
             && std::fs::read_dir(p).is_ok()
     });
+    c.adopt_local_path_on_start = !c.local_path_roots.is_empty();
     c
 }
 
@@ -108,16 +170,69 @@ impl core::fmt::Debug for LocalCsi {
 impl LocalCsi {
     /// Opens the driver of `config` (crash recovery included) under
     /// `<data-dir>/csi-local`, targets confined to `<kubelet-root>/csi`.
+    ///
+    /// Loudly logs which local-path roots (if any) are configured for adoption
+    /// and which volume ids were adopted at startup.
     #[must_use]
     pub fn open(config: &crate::ServerConfig) -> Self {
+        Self::open_with_k3s_root(config, Path::new(K3S_LOCAL_PATH_ROOT))
+    }
+
+    /// Test seam for [`Self::open`] with an injected stand-in K3s root path.
+    #[must_use]
+    fn open_with_k3s_root(config: &crate::ServerConfig, k3s_root: &Path) -> Self {
         if !config.local_csi || config.disable_agent {
             return Self::Disabled;
         }
         let kubelet_root = config.data_dir.join("kubelet");
         let root = csi_root(&kubelet_root);
-        let cfg = local_driver_config(&config.data_dir, &config.node_name, &root);
+        let cfg = local_driver_config_with_options(
+            &config.data_dir,
+            &config.node_name,
+            &root,
+            config.adopt_k3s_local_path,
+            k3s_root,
+        );
+        let configured_roots: Vec<String> = cfg
+            .local_path_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let delete_policy = cfg.adopted_delete_policy;
         match LocalDriver::open(cfg) {
-            Ok(d) => Self::Ready(d),
+            Ok(d) => {
+                let adopted = &d.recovery_report().adopted;
+                if !configured_roots.is_empty() {
+                    crate::log::warn(
+                        "csi-local",
+                        "local_path_roots_adopted",
+                        format!(
+                            "adopt_k3s_local_path={} roots={} adopted_count={} adopted={} delete_policy={delete_policy:?}",
+                            config.adopt_k3s_local_path,
+                            crate::log::quote_value(&configured_roots.join(",")),
+                            adopted.len(),
+                            crate::log::quote_value(&adopted.join(",")),
+                        ),
+                    );
+                } else if config.adopt_k3s_local_path {
+                    crate::log::warn(
+                        "csi-local",
+                        "local_path_roots_adopted",
+                        format!(
+                            "adopt_k3s_local_path=true roots=\"\" adopted_count=0 \
+                             delete_policy={delete_policy:?} \
+                             note=\"requested root missing or unreadable\""
+                        ),
+                    );
+                } else {
+                    crate::log::info(
+                        "csi-local",
+                        "local_path_roots_none",
+                        format!("adopt_k3s_local_path=false delete_policy={delete_policy:?}"),
+                    );
+                }
+                Self::Ready(d)
+            }
             Err(e) => Self::Failed(Arc::from(format!(
                 "open {}: {e}",
                 rk_csi_local::DRIVER_NAME
@@ -498,6 +613,27 @@ pub fn node_csi_host(
 ) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>) {
     let root = csi_root(kubelet_root);
     let config = local_driver_config(data_dir, node_name, &root);
+    node_csi_host_from_driver_config(config, kubelet_root, node_name)
+}
+
+/// [`node_csi_host`] honoring `server_cfg` (including
+/// [`crate::ServerConfig::adopt_k3s_local_path`]).
+#[must_use]
+pub fn node_csi_host_for(
+    server_cfg: &crate::ServerConfig,
+    kubelet_root: &Path,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>) {
+    let root = csi_root(kubelet_root);
+    let config = local_driver_config_for(server_cfg, &root);
+    node_csi_host_from_driver_config(config, kubelet_root, &server_cfg.node_name)
+}
+
+fn node_csi_host_from_driver_config(
+    config: LocalDriverConfig,
+    kubelet_root: &Path,
+    node_name: &str,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>) {
+    let root = csi_root(kubelet_root);
     match NodeCsi::start(
         config,
         &root,
@@ -933,5 +1069,83 @@ mod tests {
             "volume leaves volumes_in_use once unpublish + unstage complete"
         );
         csi.shutdown();
+    }
+
+    /// Finding D-7 repro (1): default server config with an injected stand-in
+    /// K3s storage root holding a `pvc-<uid>_<ns>_<pvc>` dir must NOT include
+    /// that root in `local_path_roots` and must NOT adopt its PV directory,
+    /// and must default `adopted_delete_policy` to `Retain`.
+    /// Opting in via `adopt_k3s_local_path = true` adopts the stand-in root
+    /// with `Retain` policy and logs loudly which roots were adopted.
+    #[test]
+    fn default_server_config_does_not_adopt_k3s_local_path_root() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let k3s_standin = tmp.path().join("fake-k3s-storage");
+        let pvc_dir = k3s_standin.join("pvc-11111111_default_db");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&pvc_dir).expect("pvc dir");
+        std::fs::write(pvc_dir.join("data.bin"), b"live-k3s-data").expect("write");
+
+        let default_server_cfg = crate::ServerConfig::new(&data);
+        assert!(
+            !default_server_cfg.adopt_k3s_local_path,
+            "ServerConfig::new must default adopt_k3s_local_path to false"
+        );
+        let root = csi_root(&kubelet);
+        let cfg = local_driver_config_with_options(
+            &data,
+            "node-a",
+            &root,
+            default_server_cfg.adopt_k3s_local_path,
+            &k3s_standin,
+        );
+        assert!(
+            !cfg.local_path_roots.contains(&k3s_standin),
+            "default config must NOT include K3s storage root in local_path_roots: {:?}",
+            cfg.local_path_roots
+        );
+        assert_eq!(
+            cfg.adopted_delete_policy,
+            AdoptedDeletePolicy::Retain,
+            "server-single must default adopted_delete_policy to Retain"
+        );
+        let opened = LocalCsi::open_with_k3s_root(&default_server_cfg, &k3s_standin);
+        let driver = opened.driver().expect("open driver");
+        assert!(
+            driver.recovery_report().adopted.is_empty(),
+            "default startup must NOT adopt K3s PV dirs: {:?}",
+            driver.recovery_report().adopted
+        );
+        assert!(
+            driver.volume("pvc-11111111").is_none(),
+            "K3s volume must NOT have a VolumeRecord by default"
+        );
+
+        // Opt-in (`--adopt-k3s-local-path`): adopts the stand-in root with
+        // Retain policy and emits a WARN log listing the adopted root.
+        let mut optin_cfg = crate::ServerConfig::new(&data);
+        optin_cfg.adopt_k3s_local_path = true;
+        let cursor = crate::log::cursor();
+        let opened_optin = LocalCsi::open_with_k3s_root(&optin_cfg, &k3s_standin);
+        let driver_optin = opened_optin.driver().expect("open opt-in driver");
+        assert_eq!(
+            driver_optin.config().adopted_delete_policy,
+            AdoptedDeletePolicy::Retain,
+            "opt-in K3s adoption must still use Retain delete policy"
+        );
+        assert_eq!(driver_optin.recovery_report().adopted, ["pvc-11111111"]);
+        let rec = driver_optin.volume("pvc-11111111").expect("adopted record");
+        assert!(!rec.ownership_handed_off);
+        let entries = crate::log::entries_since(cursor);
+        assert!(
+            entries.iter().any(|e| e.level == crate::log::LogLevel::Warn
+                && e.component == "csi-local"
+                && e.event == "local_path_roots_adopted"
+                && e.detail.contains(&k3s_standin.display().to_string())
+                && e.detail.contains("pvc-11111111")),
+            "opt-in startup must loudly WARN which roots/volumes were adopted: {entries:?}"
+        );
     }
 }

@@ -301,7 +301,7 @@ pub fn build_rt_volume_manager(config: &ServerConfig) -> HostVolumeManager {
     if !config.local_csi {
         return volumes;
     }
-    let (host, _) = crate::csi::node_csi_host(&config.data_dir, &kcfg.root_dir, &config.node_name);
+    let (host, _) = crate::csi::node_csi_host_for(config, &kcfg.root_dir);
     volumes.with_csi(host)
 }
 

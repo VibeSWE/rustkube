@@ -137,6 +137,9 @@ Options:
                                PSI some avg10 % accelerating soft eviction (default: memory=20,io=20)
   --eviction-psi-min <EXPR>    Optional minimum PSI some avg10 % required to evict (default: off)
   --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
+  --adopt-k3s-local-path       Opt in to adopting /var/lib/rancher/k3s/storage into the
+                               built-in CSI driver (default: off; Retain delete policy;
+                               volumes still require explicit ownership handoff to mount)
   --audit-log <PATH>           Append JSON-lines audit log to PATH
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
@@ -819,6 +822,7 @@ where
                 state.cfg.allow_insecure_apiservice_tls = switch()?;
             }
             "--no-local-csi" => state.cfg.local_csi = !switch()?,
+            "--adopt-k3s-local-path" => state.cfg.adopt_k3s_local_path = switch()?,
             "--enable-agent-join" => {
                 if switch()? {
                     let _join = state.cfg.agent_join.get_or_insert_with(AgentJoin::default);
@@ -2355,5 +2359,31 @@ mod tests {
             cfg.admission_webhook_client_key.as_deref(),
             Some(std::path::Path::new("/tmp/c.key"))
         );
+    }
+
+    #[test]
+    fn adopt_k3s_local_path_flag_is_opt_in() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunSingleNode(default_cfg) = parse(&[]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(
+            !default_cfg.adopt_k3s_local_path,
+            "--adopt-k3s-local-path must be off by default"
+        );
+        let Command::RunSingleNode(optin_cfg) = parse(&["--adopt-k3s-local-path"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(optin_cfg.adopt_k3s_local_path);
+        let Command::RunSingleNode(off_cfg) = parse(&["--adopt-k3s-local-path=false"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!off_cfg.adopt_k3s_local_path);
+        assert!(USAGE.contains("--adopt-k3s-local-path"));
     }
 }
