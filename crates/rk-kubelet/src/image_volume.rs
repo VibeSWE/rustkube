@@ -306,7 +306,10 @@ fn mount_identity(fd: BorrowedFd<'_>, name: &str) -> Result<(MountIdKind, u64, u
     })
 }
 
-/// One parsed `/proc/self/mountinfo` line (`proc(5)`).
+/// One parsed `/proc/self/mountinfo` line (`proc(5)`), as raw bytes: the
+/// kernel prints paths byte for byte (only ` \t\n\\` are octal-escaped), so
+/// an unrelated mount with a non-UTF-8 path never makes the table
+/// unreadable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MountInfo<'a> {
     /// Mount ID (field 1).
@@ -314,36 +317,41 @@ pub struct MountInfo<'a> {
     /// Parent mount ID (field 2).
     pub parent: u64,
     /// `major:minor` of the filesystem (field 3).
-    pub dev: &'a str,
+    pub dev: &'a [u8],
     /// Root of the mount within its filesystem (field 4), octal-escaped.
     /// Opaque here: usually a path, but e.g. `nsfs` rows print
     /// `net:[4026531833]`; path checks belong to the caller.
-    pub root: &'a str,
+    pub root: &'a [u8],
     /// Mount point (field 5), octal-escaped as the kernel prints it
     /// ([`escape_mountinfo_path`]).
-    pub mountpoint: &'a str,
+    pub mountpoint: &'a [u8],
     /// Per-mount options (field 6), e.g. `ro,nosuid,nodev,relatime`.
-    pub mount_opts: &'a str,
+    pub mount_opts: &'a [u8],
     /// Whether an optional field names a `shared:` peer group.
     pub shared: bool,
     /// Filesystem type (first field after `-`).
-    pub fs_type: &'a str,
+    pub fs_type: &'a [u8],
 }
 
 impl<'a> MountInfo<'a> {
     /// Parses one line; `None` when malformed.
     #[must_use]
-    pub fn parse(line: &'a str) -> Option<Self> {
-        let (head, tail) = line.split_once(" - ")?;
-        let mut fields = head.split(' ');
-        let id = fields.next()?.parse().ok()?;
-        let parent = fields.next()?.parse().ok()?;
-        let dev = fields.next().filter(|d| d.contains(':'))?;
+    pub fn parse(line: &'a [u8]) -> Option<Self> {
+        let sep = line.windows(3).position(|w| w == b" - ")?;
+        let (head, tail) = (line.get(..sep)?, line.get(sep.checked_add(3)?..)?);
+        let num = |f: &[u8]| -> Option<u64> { core::str::from_utf8(f).ok()?.parse().ok() };
+        let mut fields = head.split(|&b| b == b' ');
+        let id = num(fields.next()?)?;
+        let parent = num(fields.next()?)?;
+        let dev = fields.next().filter(|d| d.contains(&b':'))?;
         let root = fields.next().filter(|r| !r.is_empty())?;
-        let mountpoint = fields.next().filter(|m| m.starts_with('/'))?;
+        let mountpoint = fields.next().filter(|m| m.starts_with(b"/"))?;
         let mount_opts = fields.next()?;
-        let shared = fields.any(|f| f.starts_with("shared:"));
-        let fs_type = tail.split(' ').next().filter(|t| !t.is_empty())?;
+        let shared = fields.any(|f| f.starts_with(b"shared:"));
+        let fs_type = tail
+            .split(|&b| b == b' ')
+            .next()
+            .filter(|t| !t.is_empty())?;
         Some(Self {
             id,
             parent,
@@ -359,22 +367,27 @@ impl<'a> MountInfo<'a> {
     /// Whether the per-mount options include `ro`.
     #[must_use]
     pub fn read_only(&self) -> bool {
-        self.mount_opts.split(',').any(|o| o == "ro")
+        self.mount_opts.split(|&b| b == b',').any(|o| o == b"ro")
     }
 }
 
+/// The non-empty lines of a raw `/proc/self/mountinfo` table.
+fn mountinfo_lines(table: &[u8]) -> impl Iterator<Item = &[u8]> {
+    table.split(|&b| b == b'\n').filter(|l| !l.is_empty())
+}
+
 /// `path` octal-escaped like a `/proc/self/mountinfo` mount point (the
-/// kernel's `seq_path(..., " \t\n\\")`).
+/// kernel's `seq_path(..., " \t\n\\")`), byte for byte.
 #[must_use]
-pub fn escape_mountinfo_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for c in path.chars() {
-        match c {
-            ' ' => out.push_str("\\040"),
-            '\t' => out.push_str("\\011"),
-            '\n' => out.push_str("\\012"),
-            '\\' => out.push_str("\\134"),
-            c => out.push(c),
+pub fn escape_mountinfo_path(path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.len());
+    for &b in path {
+        match b {
+            b' ' => out.extend_from_slice(b"\\040"),
+            b'\t' => out.extend_from_slice(b"\\011"),
+            b'\n' => out.extend_from_slice(b"\\012"),
+            b'\\' => out.extend_from_slice(b"\\134"),
+            b => out.push(b),
         }
     }
     out
@@ -383,9 +396,9 @@ pub fn escape_mountinfo_path(path: &str) -> String {
 /// Whether ANY `/proc/self/mountinfo` entry satisfies `pred` (`None`: an
 /// unreadable or malformed table — callers fail closed).
 fn any_mountinfo(pred: impl Fn(&MountInfo<'_>) -> bool) -> Option<bool> {
-    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let table = std::fs::read("/proc/self/mountinfo").ok()?;
     let mut any = false;
-    for line in table.lines() {
+    for line in mountinfo_lines(&table) {
         any |= pred(&MountInfo::parse(line)?);
     }
     Some(any)
@@ -394,9 +407,9 @@ fn any_mountinfo(pred: impl Fn(&MountInfo<'_>) -> bool) -> Option<bool> {
 /// `f` over the `/proc/self/mountinfo` entry of mount `id` (`None`: no
 /// such mount, or an unreadable / malformed table — callers fail closed).
 fn with_mountinfo<T>(id: u64, f: impl FnOnce(&MountInfo<'_>) -> T) -> Option<T> {
-    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let table = std::fs::read("/proc/self/mountinfo").ok()?;
     let mut found = None;
-    for line in table.lines() {
+    for line in mountinfo_lines(&table) {
         let info = MountInfo::parse(line)?;
         if info.id == id {
             found = Some(info);
@@ -713,7 +726,7 @@ pub fn record_matches_mount(fd: BorrowedFd<'_>, rec: &ImageVolumeRecord) -> bool
         && is_overlay(fd)
         && rustix::fs::fstatvfs(fd).is_ok_and(|v| check_image_volume_flags(v.f_flag).is_ok())
         && with_mountinfo(rec.legacy_mount_id, |m| {
-            m.fs_type == "overlay" && m.read_only()
+            m.fs_type == b"overlay" && m.read_only()
         }) == Some(true)
 }
 
@@ -1218,16 +1231,31 @@ fn verify_root_bind(pods: &std::fs::File, dir: BorrowedFd<'_>) -> Result<(u64, b
     }
     let pods_path =
         std::fs::read_link(proc_fd(pods.as_fd())).map_err(|e| root_err("readlink pods", &e))?;
-    let pods_at = escape_mountinfo_path(
-        pods_path
-            .to_str()
-            .ok_or_else(|| root_err("pods path", &"not UTF-8"))?,
-    );
-    let table = std::fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|e| root_err("read mountinfo", &e))?;
+    let pods_at = escape_mountinfo_path(std::os::unix::ffi::OsStrExt::as_bytes(
+        pods_path.as_os_str(),
+    ));
+    let table =
+        std::fs::read("/proc/self/mountinfo").map_err(|e| root_err("read mountinfo", &e))?;
+    let shared = check_root_bind(&table, pods_id, id, &pods_at).map_err(foreign)?;
+    Ok((id, shared))
+}
+
+/// The `/proc/self/mountinfo` side of `verify_root_bind`, over the raw
+/// `table` (byte for byte: unrelated non-UTF-8 paths are fine): mount `id`
+/// must sit directly on mount `pods_id` at `<pods_at>/`
+/// [`IMAGE_VOLUME_ROOT_DIR`] (`pods_at`: the pods root's escaped path),
+/// with the same `major:minor` and filesystem type, and its root must be
+/// exactly that directory of that filesystem. Returns whether it is in a
+/// shared peer group.
+fn check_root_bind(
+    table: &[u8],
+    pods_id: u64,
+    id: u64,
+    pods_at: &[u8],
+) -> core::result::Result<bool, &'static str> {
     let (mut parent, mut me) = (None, None);
-    for line in table.lines() {
-        let m = MountInfo::parse(line).ok_or_else(|| root_err("mountinfo", &"malformed line"))?;
+    for line in mountinfo_lines(table) {
+        let m = MountInfo::parse(line).ok_or("a malformed mountinfo line")?;
         if m.id == pods_id {
             parent = Some(m);
         }
@@ -1236,36 +1264,42 @@ fn verify_root_bind(pods: &std::fs::File, dir: BorrowedFd<'_>) -> Result<(u64, b
         }
     }
     let (Some(parent), Some(me)) = (parent, me) else {
-        return Err(foreign("not in mountinfo"));
-    };
-    // `pods`' path below its mount point, as a path of that filesystem.
-    let below = if parent.mountpoint == "/" {
-        Some(pods_at.as_str())
-    } else {
-        pods_at
-            .strip_prefix(parent.mountpoint)
-            .filter(|r| r.is_empty() || r.starts_with('/'))
-    };
-    let Some(below) = below else {
-        return Err(foreign("the pods root is not below its own mount point"));
+        return Err("not in mountinfo");
     };
     // Only these two mounts' roots must be paths (`MountInfo::root` is
     // opaque in general).
-    if !parent.root.starts_with('/') || !me.root.starts_with('/') {
-        return Err(foreign("a non-path mount root"));
+    if !parent.root.starts_with(b"/") || !me.root.starts_with(b"/") {
+        return Err("a non-path mount root");
     }
-    let base = if parent.root == "/" { "" } else { parent.root };
-    let want_root = format!("{base}{below}/{IMAGE_VOLUME_ROOT_DIR}");
-    let want_point = format!("{pods_at}/{IMAGE_VOLUME_ROOT_DIR}");
+    // `pods`' path below its mount point, as a path of that filesystem.
+    let below = if parent.mountpoint == b"/" {
+        Some(pods_at)
+    } else {
+        pods_at
+            .strip_prefix(parent.mountpoint)
+            .filter(|r| r.is_empty() || r.starts_with(b"/"))
+    };
+    let Some(below) = below else {
+        return Err("the pods root is not below its own mount point");
+    };
+    let base: &[u8] = if parent.root == b"/" {
+        b""
+    } else {
+        parent.root
+    };
+    let name = IMAGE_VOLUME_ROOT_DIR.as_bytes();
+    let slash: &[u8] = b"/";
+    let want_root: Vec<u8> = [base, below, slash, name].concat();
+    let want_point: Vec<u8> = [pods_at, slash, name].concat();
     if me.parent != parent.id
-        || me.mountpoint != want_point
-        || me.root != want_root
+        || me.mountpoint != want_point.as_slice()
+        || me.root != want_root.as_slice()
         || me.dev != parent.dev
         || me.fs_type != parent.fs_type
     {
-        return Err(foreign("another mount"));
+        return Err("another mount");
     }
-    Ok((id, me.shared))
+    Ok(me.shared)
 }
 
 /// Teardown's check of the image-volume root `root` (as opened by
@@ -1332,13 +1366,11 @@ pub fn ensure_private_image_root(pods: &std::fs::File) -> Result<std::fs::File> 
         // Where the root really is (as `mountinfo` prints mount points).
         let real =
             std::fs::read_link(proc_fd(dir.as_fd())).map_err(|e| root_err("readlink", &e))?;
-        let real = real
-            .to_str()
-            .ok_or_else(|| root_err("path", &"not UTF-8"))?;
-        let at = escape_mountinfo_path(real);
-        let beneath = format!("{at}/");
-        let occupied =
-            any_mountinfo(|m| m.mountpoint == at || m.mountpoint.starts_with(beneath.as_str()));
+        let at = escape_mountinfo_path(std::os::unix::ffi::OsStrExt::as_bytes(real.as_os_str()));
+        let beneath: Vec<u8> = [at.as_slice(), b"/".as_slice()].concat();
+        let occupied = any_mountinfo(|m| {
+            m.mountpoint == at.as_slice() || m.mountpoint.starts_with(beneath.as_slice())
+        });
         if occupied != Some(false) {
             return Err(root_err(
                 "initial self-bind",
@@ -1866,36 +1898,50 @@ mod tests {
     /// group and filesystem type.
     #[test]
     fn mountinfo_lines_parse_strictly() {
-        let shared = MountInfo::parse(
+        let p = |l: &'static str| MountInfo::parse(l.as_bytes());
+        let b = str::as_bytes;
+        let shared = p(
             "36 35 98:0 /mnt1 /mnt/a rw,noatime master:1 shared:7 - ext3 /dev/root rw,errors=continue",
         )
         .expect("parse");
         assert_eq!(
             (shared.id, shared.parent, shared.mountpoint),
-            (36, 35, "/mnt/a")
+            (36, 35, b("/mnt/a"))
         );
         assert!(shared.shared && !shared.read_only());
-        assert_eq!(shared.fs_type, "ext3");
-        assert_eq!((shared.dev, shared.root), ("98:0", "/mnt1"));
-        let ovl = MountInfo::parse(
+        assert_eq!(shared.fs_type, b("ext3"));
+        assert_eq!((shared.dev, shared.root), (b("98:0"), b("/mnt1")));
+        let ovl = p(
             "512 40 0:77 / /var/lib/k/image-volumes-root/u/v ro,nosuid,nodev,relatime - overlay overlay ro,lowerdir+=x",
         )
         .expect("parse");
-        assert!(!ovl.shared && ovl.read_only() && ovl.fs_type == "overlay");
-        let slave = MountInfo::parse("7 1 0:5 / /x rw master:3 - tmpfs tmpfs rw").expect("parse");
+        assert!(!ovl.shared && ovl.read_only() && ovl.fs_type == b("overlay"));
+        let slave = p("7 1 0:5 / /x rw master:3 - tmpfs tmpfs rw").expect("parse");
         assert!(!slave.shared, "a pure slave never propagates out");
         // Real CNI hosts: `nsfs` rows carry a non-path root.
-        let nsfs = MountInfo::parse(
-            "600 28 0:4 net:[4026531833] /run/netns/cni-1 rw shared:300 - nsfs nsfs rw",
-        )
-        .expect("nsfs row");
+        let nsfs = p("600 28 0:4 net:[4026531833] /run/netns/cni-1 rw shared:300 - nsfs nsfs rw")
+            .expect("nsfs row");
         assert_eq!(
             (nsfs.root, nsfs.mountpoint, nsfs.fs_type),
-            ("net:[4026531833]", "/run/netns/cni-1", "nsfs")
+            (b("net:[4026531833]"), b("/run/netns/cni-1"), b("nsfs"))
         );
-        let spaced = MountInfo::parse("8 7 0:6 / /a\\040b\\134c rw - tmpfs t rw").expect("parse");
-        assert_eq!(spaced.mountpoint, escape_mountinfo_path("/a b\\c"));
-        assert_eq!(escape_mountinfo_path("/x\ty\nz"), "/x\\011y\\012z");
+        // Paths are raw bytes: a non-UTF-8 mount point parses too.
+        let raw = MountInfo::parse(b"77 22 0:50 / /tmp/caf\xe9\xff\\040x rw - tmpfs tmpfs rw")
+            .expect("non-UTF-8 row");
+        assert_eq!(raw.mountpoint, b"/tmp/caf\xe9\xff\\040x".as_slice());
+        assert_eq!(
+            escape_mountinfo_path(b"/tmp/caf\xe9\xff x"),
+            b"/tmp/caf\xe9\xff\\040x".to_vec()
+        );
+        let spaced = p("8 7 0:6 / /a\\040b\\134c rw - tmpfs t rw").expect("parse");
+        assert_eq!(
+            spaced.mountpoint,
+            escape_mountinfo_path(b"/a b\\c").as_slice()
+        );
+        assert_eq!(
+            escape_mountinfo_path(b"/x\ty\nz"),
+            b"/x\\011y\\012z".to_vec()
+        );
         for bad in [
             "",
             "x 1 0:5 / /x rw - tmpfs t rw",
@@ -1904,8 +1950,71 @@ mod tests {
             "7 1 0:5  /x rw - tmpfs t rw",
             "7 1 05 / /x rw - tmpfs t rw",
         ] {
-            assert_eq!(MountInfo::parse(bad), None, "{bad:?}");
+            assert_eq!(p(bad), None, "{bad:?}");
         }
+    }
+
+    /// The `mountinfo` side of `verify_root_bind` over a raw table: an
+    /// unrelated mount with a non-UTF-8 path (and an `nsfs` row) never
+    /// fails the check; the kubelet's self-bind passes; anything else
+    /// (another directory, another parent, another device or filesystem
+    /// type, another mount point) is foreign.
+    #[test]
+    fn root_bind_check_reads_raw_mountinfo() {
+        let pods_at: &[u8] = b"/var/lib/kubelet/pods";
+        let table = |me: &[u8]| -> Vec<u8> {
+            let rows: [&[u8]; 5] = [
+                b"1 0 8:1 / / rw shared:1 - ext4 /dev/sda1 rw\n".as_slice(),
+                b"77 1 0:50 / /tmp/caf\xe9\xff\\040x rw - tmpfs tmpfs rw\n",
+                b"600 1 0:4 net:[4026531833] /run/netns/cni-1 rw - nsfs nsfs rw\n",
+                me,
+                b"\n",
+            ];
+            rows.concat()
+        };
+        let own: &[u8] = b"90 1 8:1 /var/lib/kubelet/pods/.image-volumes-root /var/lib/kubelet/pods/.image-volumes-root rw - ext4 /dev/sda1 rw";
+        assert!(
+            core::str::from_utf8(&table(own)).is_err(),
+            "the table is not UTF-8"
+        );
+        assert_eq!(check_root_bind(&table(own), 1, 90, pods_at), Ok(false));
+        let shared: &[u8] = b"90 1 8:1 /var/lib/kubelet/pods/.image-volumes-root /var/lib/kubelet/pods/.image-volumes-root rw shared:9 - ext4 /dev/sda1 rw";
+        assert_eq!(check_root_bind(&table(shared), 1, 90, pods_at), Ok(true));
+        // `pods` on its own mount (root `/data` of the device, mounted at
+        // `/var/lib/kubelet/pods`).
+        let sub: [&[u8]; 2] = [
+            b"5 1 8:2 /data /var/lib/kubelet/pods rw - xfs /dev/sdb rw\n".as_slice(),
+            b"91 5 8:2 /data/.image-volumes-root /var/lib/kubelet/pods/.image-volumes-root rw - xfs /dev/sdb rw\n",
+        ];
+        let sub = sub.concat();
+        assert_eq!(
+            check_root_bind(&table(sub.as_slice()), 5, 91, pods_at),
+            Ok(false)
+        );
+        let foreigns: [&[u8]; 7] = [
+            // A bind of another directory of the same filesystem.
+            b"90 1 8:1 /var/lib/kubelet/pods/other /var/lib/kubelet/pods/.image-volumes-root rw - ext4 /dev/sda1 rw".as_slice(),
+            // Another filesystem (tmpfs) covering the root.
+            b"90 1 0:60 / /var/lib/kubelet/pods/.image-volumes-root rw - tmpfs tmpfs rw",
+            // Stacked on something else, not on the pods mount.
+            b"90 77 8:1 /var/lib/kubelet/pods/.image-volumes-root /var/lib/kubelet/pods/.image-volumes-root rw - ext4 /dev/sda1 rw",
+            // Another device / filesystem type.
+            b"90 1 8:9 /var/lib/kubelet/pods/.image-volumes-root /var/lib/kubelet/pods/.image-volumes-root rw - ext4 /dev/sdz rw",
+            b"90 1 8:1 /var/lib/kubelet/pods/.image-volumes-root /var/lib/kubelet/pods/.image-volumes-root rw - xfs /dev/sda1 rw",
+            // Another mount point, or a non-path root.
+            b"90 1 8:1 /var/lib/kubelet/pods/.image-volumes-root /elsewhere rw - ext4 /dev/sda1 rw",
+            b"90 1 8:1 net:[1] /var/lib/kubelet/pods/.image-volumes-root rw - ext4 /dev/sda1 rw",
+        ];
+        for foreign in foreigns {
+            assert!(
+                check_root_bind(&table(foreign), 1, 90, pods_at).is_err(),
+                "{}",
+                String::from_utf8_lossy(foreign)
+            );
+        }
+        // Missing mounts and malformed lines fail closed.
+        assert!(check_root_bind(&table(own), 1, 99, pods_at).is_err());
+        assert!(check_root_bind(&table(b"garbage".as_slice()), 1, 90, pods_at).is_err());
     }
 
     /// The manifest digest and every layer `diff_id` are GC roots.
@@ -2107,18 +2216,19 @@ mod privileged_tests {
         "image_volume::privileged_tests::image_volumes_mount_read_only_overlays_and_tear_down";
 
     fn mounts_at(path: &Path) -> usize {
-        let info = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
-        let want = path.to_str().expect("utf-8 scratch path");
-        info.lines()
-            .filter(|l| l.split(' ').nth(4) == Some(want))
+        let info = std::fs::read("/proc/self/mountinfo").expect("mountinfo");
+        let want = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+        mountinfo_lines(&info)
+            .filter_map(MountInfo::parse)
+            .filter(|m| m.mountpoint == want)
             .count()
     }
 
     /// Whether any mount at `path` is in a shared peer group.
     fn shared_at(path: &Path) -> bool {
-        let info = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
-        let want = path.to_str().expect("utf-8 scratch path");
-        info.lines()
+        let info = std::fs::read("/proc/self/mountinfo").expect("mountinfo");
+        let want = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+        mountinfo_lines(&info)
             .filter_map(MountInfo::parse)
             .any(|m| m.mountpoint == want && m.shared)
     }
@@ -2353,12 +2463,12 @@ mod privileged_tests {
             );
         }
         // Neither the root nor any overlay is ever in a shared peer group.
-        let info = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+        let info = std::fs::read("/proc/self/mountinfo").expect("mountinfo");
         for path in [&image_root, &vol, &one] {
-            let want = path.to_str().expect("utf-8");
-            for l in info.lines().filter(|l| l.split(' ').nth(4) == Some(want)) {
+            let want = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+            for l in mountinfo_lines(&info) {
                 let m = MountInfo::parse(l).expect("mountinfo line");
-                assert!(!m.shared, "never shared: {l}");
+                assert!(m.mountpoint != want || !m.shared, "never shared: {m:?}");
             }
         }
         assert_eq!(mgr.recorded_image_volumes(uid).expect("recorded").len(), 2);
