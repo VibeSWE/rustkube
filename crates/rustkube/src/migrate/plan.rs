@@ -91,12 +91,22 @@ pub const SERVER_MARKER_KEYS: [&[u8]; 7] = [
 /// The exact key of the API server's etcd health probe (`<prefix>/health`).
 pub const HEALTH_PROBE_KEY: &str = "/registry/health";
 
-/// Upstream keys of the server-owned `default/kubernetes` objects.
-const SERVER_OWNED: [&str; 3] = [
+/// Upstream keys of the always-apiserver-managed `default/kubernetes` objects
+/// (the `default/kubernetes` `EndpointSlice` is inspected individually so
+/// administrator-managed slices survive import).
+const SERVER_OWNED: [&str; 2] = [
     "/registry/services/specs/default/kubernetes",
     "/registry/services/endpoints/default/kubernetes",
-    "/registry/endpointslices/default/kubernetes",
 ];
+
+/// Storage key of `EndpointSlice/default/kubernetes`.
+const KUBERNETES_ENDPOINTSLICE_KEY: &str = "/registry/endpointslices/default/kubernetes";
+/// `endpointslice.kubernetes.io/managed-by` label key.
+const LABEL_ENDPOINT_SLICE_MANAGED_BY: &str = "endpointslice.kubernetes.io/managed-by";
+/// `rustkube_server_single::bootstrap::KUBERNETES_SLICE_MANAGER`.
+const KUBERNETES_SLICE_MANAGER: &str = "rustkube-apiserver";
+/// Upstream `kube-aggregator.kubernetes.io/automanaged` label key.
+const LABEL_API_SERVICE_AUTOMANAGED: &str = "kube-aggregator.kubernetes.io/automanaged";
 
 /// One skipped or rejected key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,10 +185,12 @@ fn storage_opts() -> DecodeOptions {
 
 /// Why `key` is not portable, if it is not.
 ///
-/// Only genuinely regenerable keys are listed here; CRD lookup runs before
-/// `static_skip`, so a CRD-owned key (e.g. `widgets.events.k8s.io`) is never
-/// skipped, and `APIService` objects are inspected individually (skipping only
-/// local `spec.service == null` registrations while preserving remote ones).
+/// Only genuinely regenerable keys are listed here; lease/TTL checks run first
+/// and CRD lookup runs before `static_skip`, so a CRD-owned key (e.g.
+/// `widgets.events.k8s.io`) is never skipped, `APIService` objects are skipped
+/// only when labelled `kube-aggregator.kubernetes.io/automanaged`, and
+/// `default/kubernetes` `EndpointSlice` is skipped only when managed by the
+/// apiserver (`endpointslice.kubernetes.io/managed-by: rustkube-apiserver`).
 fn static_skip(key: &str) -> Option<&'static str> {
     const RULES: [(&str, &str); 5] = [
         (
@@ -357,8 +369,19 @@ fn decode_dra<K: ApiKind>(key: &str, raw: &[u8]) -> Result<Decoded, String> {
     super::dra::reject_if_non_v1(key, K::DEF.resource, raw)?;
     let opts = super::dra::strict_opts();
     if raw.starts_with(b"k8s\0") {
-        let obj: K = rk_wire::decode_protobuf_strict(raw, &opts)
+        let mut obj: K = rk_wire::decode_protobuf_strict(raw, &opts)
             .map_err(|e| format!("protobuf decode: {e}"))?;
+        let mut reencoded = Vec::with_capacity(raw.len());
+        obj.encode_for_storage(&mut reencoded)
+            .map_err(|e| format!("protobuf re-encode: {e}"))?;
+        if reencoded != raw {
+            return Err(format!(
+                "DRA key `{key}` contains non-canonical or unknown protobuf fields \
+                 (re-encoded {} bytes != source {} bytes)",
+                reencoded.len(),
+                raw.len()
+            ));
+        }
         let meta = obj.meta().clone();
         return Ok(Decoded {
             value: raw.to_vec(),
@@ -608,10 +631,28 @@ impl Planner {
         if def.id == ResourceId::ApiServices {
             let (svc, d) = decode_typed::<APIService>(&kv.value)?;
             check_meta(&d.meta, ns, name)?;
-            if svc.spec.service.is_none() {
+            if svc.metadata.label(LABEL_API_SERVICE_AUTOMANAGED).is_some() {
                 self.skip(
                     key,
-                    "local APIService (spec.service == null); re-created by the server",
+                    "automanaged APIService (kube-aggregator.kubernetes.io/automanaged); re-created by the server",
+                );
+                return Ok(());
+            }
+            self.note_value(d.transcoded);
+            self.entries.push(entry(kv.key.clone(), d.value, c, m, v));
+            self.report.builtin_objects += 1;
+            self.count(format!("{}.{}", def.resource, def.group));
+            return Ok(());
+        }
+        if def.id == ResourceId::EndpointSlices && key == KUBERNETES_ENDPOINTSLICE_KEY {
+            let (slice, d) = decode_typed::<EndpointSlice>(&kv.value)?;
+            check_meta(&d.meta, ns, name)?;
+            if slice.metadata.label(LABEL_ENDPOINT_SLICE_MANAGED_BY)
+                == Some(KUBERNETES_SLICE_MANAGER)
+            {
+                self.skip(
+                    key,
+                    "server-owned `default/kubernetes` EndpointSlice (re-created by the server)",
                 );
                 return Ok(());
             }
@@ -727,9 +768,14 @@ impl Planner {
     }
 
     fn other(&mut self, kv: &SourceKv, key: &str) {
-        // Classification order (B3): CRD lookup runs BEFORE `static_skip` so
-        // custom resources in built-in groups (e.g. `widgets.events.k8s.io`)
-        // are never discarded by skip rules.
+        // Classification order (B3 + R4-7): lease/TTL check runs FIRST so
+        // leased custom resources never become permanent, followed by CRD
+        // lookup BEFORE `static_skip` so custom resources in built-in groups
+        // (e.g. `widgets.events.k8s.io`) are never discarded by skip rules.
+        if kv.lease != 0 {
+            self.skip(key, "bound to an etcd lease (TTL); not migrated");
+            return;
+        }
         if let Some(res) = self.custom(kv, key) {
             if let Err(e) = res {
                 self.reject_skippable(key, e);
@@ -738,10 +784,6 @@ impl Planner {
         }
         if let Some(reason) = static_skip(key) {
             self.skip(key, reason);
-            return;
-        }
-        if kv.lease != 0 {
-            self.skip(key, "bound to an etcd lease (TTL); not migrated");
             return;
         }
         if let Some(def) = builtin_def(key, &kv.value) {
@@ -779,7 +821,11 @@ pub fn plan(src: &Source) -> Plan {
         },
     };
     for r in &src.rejects {
-        p.reject_skippable(&r.key, r.reason.clone());
+        if r.mandatory {
+            p.reject_mandatory(&r.key, r.reason.clone());
+        } else {
+            p.reject_skippable(&r.key, r.reason.clone());
+        }
     }
     let mut kvs: Vec<&SourceKv> = src.kvs.iter().collect();
     kvs.sort_by(|a, b| a.key.cmp(&b.key));
@@ -791,6 +837,8 @@ pub fn plan(src: &Source) -> Plan {
         };
         if SERVER_MARKER_KEYS.contains(&kv.key.as_slice()) {
             p.markers.insert(kv.key.clone(), kv.clone());
+        } else if kv.lease != 0 {
+            p.skip(key, "bound to an etcd lease (TTL); not migrated");
         } else if key.starts_with(rk_crd::CRD_PREFIX) {
             if let Err(e) = p.crd(kv, key) {
                 p.reject_mandatory(key, e);

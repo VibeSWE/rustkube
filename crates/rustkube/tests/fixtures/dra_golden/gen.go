@@ -138,6 +138,38 @@ func spliceTag7IntoFirstRawExt(envelope []byte) ([]byte, error) {
 	return append([]byte("k8s\x00"), body...), nil
 }
 
+// spliceTag7IntoCreationTimestamp splices an extra varint field tag 7
+// (0x38 0x01) inside `metadata(1).creationTimestamp(8)` of a v1 DeviceClass
+// envelope. `Time`'s codec skips unknown tags during decode, so the migrate
+// re-encode byte-compare must reject it as non-canonical or unknown protobuf.
+func spliceTag7IntoCreationTimestamp(envelope []byte) ([]byte, error) {
+	if !bytes.HasPrefix(envelope, []byte("k8s\x00")) {
+		return nil, fmt.Errorf("missing k8s\\0 prefix")
+	}
+	var unk runtime.Unknown
+	if err := unk.Unmarshal(envelope[4:]); err != nil {
+		return nil, fmt.Errorf("unmarshal Unknown: %w", err)
+	}
+	extraTag7 := []byte{0x38, 0x01} // field 7, wire type 0 (varint), value 1
+	patchedRaw, err := patchLenDelimField(unk.Raw, 1, func(meta []byte) ([]byte, error) {
+		return patchLenDelimField(meta, 8, func(ts []byte) ([]byte, error) {
+			out := make([]byte, 0, len(ts)+len(extraTag7))
+			out = append(out, ts...)
+			out = append(out, extraTag7...)
+			return out, nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	unk.Raw = patchedRaw
+	body, err := unk.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte("k8s\x00"), body...), nil
+}
+
 // clearEnvelopeVersion clears `TypeMeta.APIVersion` on a `k8s\0` envelope.
 func clearEnvelopeVersion(envelope []byte) ([]byte, error) {
 	if !bytes.HasPrefix(envelope, []byte("k8s\x00")) {
@@ -476,6 +508,15 @@ func main() {
 		panic(err)
 	}
 	fmt.Printf("wrote deviceclass_v1_empty_version.pb (%d bytes)\n", len(emptyVer))
+
+	tsTag7, err := spliceTag7IntoCreationTimestamp(dcBytes)
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "deviceclass_v1_creation_ts_tag7.pb"), tsTag7, 0o644); err != nil {
+		panic(err)
+	}
+	fmt.Printf("wrote deviceclass_v1_creation_ts_tag7.pb (%d bytes)\n", len(tsTag7))
 
 	// 7-9. Beta / alpha envelopes (one per non-v1 version) — all must fail closed with exit 6.
 	write("resourceclaim_v1beta1.pb", &resourcev1beta1.ResourceClaim{

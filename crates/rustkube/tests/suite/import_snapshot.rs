@@ -1571,6 +1571,32 @@ fn etcd_snapshot_imports_v1_hpa_alongside_v2_storage_version() {
 /// `plan::plan` (and `bundle::read_bundle`) or explicitly listed here as
 /// intentionally skipped. Adding a new served built-in kind without wiring it
 /// into snapshot import fails here.
+fn assert_bundle_behavior_for_served_def(def: &rk_apiserver::registry::ResourceDef, body: &[u8]) {
+    let item: Value = serde_json::from_slice(body).unwrap();
+    let bundle = json!({"apiVersion": "v1", "kind": "List", "items": [item]});
+    let src =
+        rustkube::migrate::bundle::read_bundle(&serde_json::to_vec(&bundle).unwrap()).unwrap();
+    if def.group == "resource.k8s.io" {
+        assert_eq!(src.rejects.len(), 1, "{:?}", src.rejects);
+        assert!(src.rejects[0].mandatory);
+        assert!(
+            src.rejects[0]
+                .reason
+                .contains(rustkube::migrate::bundle::DRA_BUNDLE_REJECT),
+            "{:?}",
+            src.rejects
+        );
+    } else {
+        assert!(
+            src.rejects.is_empty(),
+            "bundle rejected {} {}: {:?}",
+            def.api_version(),
+            def.resource,
+            src.rejects
+        );
+    }
+}
+
 #[test]
 fn every_served_builtin_prefix_is_importable_or_explicitly_skipped() {
     use rk_apiserver::registry::{self, ResourceId};
@@ -1578,8 +1604,6 @@ fn every_served_builtin_prefix_is_importable_or_explicitly_skipped() {
     const INTENTIONALLY_SKIPPED_PREFIXES: &[&str] = &[
         // Events are TTL-bound and not migrated (`static_skip`).
         "/registry/events/",
-        // APIService registrations are re-created by the server (`static_skip`).
-        "/registry/apiregistration.k8s.io/apiservices/",
     ];
 
     let mut seen_prefixes = std::collections::BTreeSet::new();
@@ -1663,18 +1687,9 @@ fn every_served_builtin_prefix_is_importable_or_explicitly_skipped() {
                 def.resource
             );
 
-            // JSON bundle import must also accept every importable served kind.
-            let item: Value = serde_json::from_slice(&body).unwrap();
-            let bundle = json!({"apiVersion": "v1", "kind": "List", "items": [item]});
-            let src = rustkube::migrate::bundle::read_bundle(&serde_json::to_vec(&bundle).unwrap())
-                .unwrap();
-            assert!(
-                src.rejects.is_empty(),
-                "bundle rejected {} {}: {:?}",
-                def.api_version(),
-                def.resource,
-                src.rejects
-            );
+            // JSON bundle import accepts every non-DRA served kind and rejects
+            // DRA kinds as mandatory rejects (DRA requires an etcd snapshot).
+            assert_bundle_behavior_for_served_def(def, &body);
         }
     }
     for prefix in INTENTIONALLY_SKIPPED_PREFIXES {
@@ -1703,6 +1718,8 @@ const DRA_GOLDEN_DEVICECLASS_RAWEXT_TAG7: &[u8] =
     include_bytes!("../fixtures/dra_golden/deviceclass_v1_rawext_wrapper_tag7.pb");
 const DRA_GOLDEN_DEVICECLASS_EMPTY_VERSION: &[u8] =
     include_bytes!("../fixtures/dra_golden/deviceclass_v1_empty_version.pb");
+const DRA_GOLDEN_DEVICECLASS_CREATION_TS_TAG7: &[u8] =
+    include_bytes!("../fixtures/dra_golden/deviceclass_v1_creation_ts_tag7.pb");
 const DRA_GOLDEN_RESOURCECLAIM_V1BETA1: &[u8] =
     include_bytes!("../fixtures/dra_golden/resourceclaim_v1beta1.pb");
 const DRA_GOLDEN_DEVICETAINTRULE_V1BETA2: &[u8] =
@@ -1992,7 +2009,8 @@ fn dra_beta_and_alpha_envelopes_fail_closed_with_actionable_error() {
         assert_import_rejected_no_store(&root, label, &h, &[key, version, hint]);
     }
 
-    // JSON bundle carrying a beta DeviceTaintRule fails closed with the real v1.37 route.
+    // JSON bundle carrying any DRA object fails closed as a mandatory reject
+    // directing operators to import DRA objects from an etcd snapshot.
     let bundle = json!({
         "apiVersion": "v1",
         "kind": "List",
@@ -2011,16 +2029,9 @@ fn dra_beta_and_alpha_envelopes_fail_closed_with_actionable_error() {
     assert!(
         p.report.rejects[0]
             .reason
-            .contains("resource.k8s.io/v1beta2")
-    );
-    assert!(
-        p.report.rejects[0]
-            .reason
-            .contains("pins DeviceTaintRule storage to v1beta2")
-    );
-    assert!(
-        p.report.rejects[0].reason.contains("delete and recreate")
-            && p.report.rejects[0].reason.contains("export via")
+            .contains(rustkube::migrate::bundle::DRA_BUNDLE_REJECT),
+        "{:?}",
+        p.report.rejects
     );
 }
 
@@ -2361,63 +2372,170 @@ fn migrate_precheck_reports_rejects_skips_and_counts_without_writing() {
     );
 }
 
-/// Astra R3 blocker 1: JSON bundle import (`--format bundle`) must keep raw
-/// item bytes untouched without `serde_json::Value` round-tripping:
-/// * v1 `DeviceClass` with `serial = 18446744073709551617` and a 130-deep
-///   opaque `parameters` object imports cleanly and serves byte-exact via
-///   authenticated HTTPS `GET` through `SingleNodeServer`;
-/// * a 130-deep `v1beta2` `DeviceClass` gives exit 6 (not exit 3) naming its
-///   key and `apiVersion` with no checkpoint written.
+fn assert_bundle_mandatory_reject(root: &Path, label: &str, body: &[u8]) {
+    let f = write_fixture(root, &format!("{label}.json"), body);
+    let dd = root.join(format!("data-{label}"));
+    let (code, v, _) = import(&[s(&f), "--format", "bundle", "--data-dir", s(&dd)]);
+    assert_eq!(code, 6, "{label}: expected exit 6, got {v}");
+    assert_eq!(v["rejects"][0]["mandatory"], true, "{label}: {v}");
+    assert!(
+        v["rejects"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains(rustkube::migrate::bundle::DRA_BUNDLE_REJECT),
+        "{label}: {v}"
+    );
+    assert!(!dd.join("store").exists(), "{label}: no store may exist");
+}
+
+/// R5 item 1 (closes R4-1, R4-2, R4-3): DRA items (big-int, 130-deep v1,
+/// 130-deep v1beta2, duplicate structural fields) in JSON bundles are mandatory
+/// rejects (exit 6, no checkpoint); invalid UTF-8 fails with exit 3 (`Corrupt`);
+/// and a singular CRD/CR named `ShoppingList` with `"items": []` imports and
+/// serves `GET` via `SingleNodeServer`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dra_bundle_preserves_big_int_and_130_deep_parameters_and_rejects_deep_beta() {
-    let root = test_dir("import-dra-bundle-raw");
+async fn dra_bundle_cases_are_mandatory_rejects_and_bundle_reader_handles_shoppinglist_and_utf8() {
+    let root = test_dir("import-dra-bundle-r5");
     let deep130 = deep_nested_json(130);
 
-    // 1. v1 DeviceClass via `--format bundle` preserves 18446744073709551617 and 130-deep params.
-    let v1_bundle = format!(
-        r#"{{"apiVersion":"v1","kind":"List","items":[{{"apiVersion":"resource.k8s.io/v1","kind":"DeviceClass","metadata":{{"name":"gpu-bundle.example.com","uid":"30000000-0000-4000-8000-000000000001","resourceVersion":"11","creationTimestamp":"2026-01-02T03:04:05Z"}},"spec":{{"config":[{{"opaque":{{"driver":"gpu.example.com","parameters":{{"serial":{BIG_INT_LITERAL}}}}}}},{{"opaque":{{"driver":"gpu.example.com","parameters":{deep130}}}}}]}}}}]}}"#
+    // 1. Big-int v1, 130-deep v1, and 130-deep v1beta2 DRA bundles -> exit 6, mandatory, no store.
+    let big_int_bundle = format!(
+        r#"{{"apiVersion":"v1","kind":"List","items":[{{"apiVersion":"resource.k8s.io/v1","kind":"DeviceClass","metadata":{{"name":"gpu-big.example.com","uid":"30000000-0000-4000-8000-000000000001","resourceVersion":"11"}},"spec":{{"config":[{{"opaque":{{"driver":"gpu.example.com","parameters":{{"serial":{BIG_INT_LITERAL}}}}}}}]}}}}]}}"#
     );
-    let f_v1 = write_fixture(&root, "v1-bundle.json", v1_bundle.as_bytes());
-    let dd_v1 = root.join("data-v1");
-    let (code, v, err) = import(&[s(&f_v1), "--format", "bundle", "--data-dir", s(&dd_v1)]);
-    assert_eq!(code, 0, "{v} {err}");
-    assert_eq!(v["rejected"], 0, "{v}");
-    assert_eq!(v["builtin_objects"], 1, "{v}");
+    assert_bundle_mandatory_reject(&root, "big-int-v1", big_int_bundle.as_bytes());
 
-    let (server, admin) = start_durable_server(&dd_v1).await;
-    let raw = https_get_raw(
-        &admin,
-        "/apis/resource.k8s.io/v1/deviceclasses/gpu-bundle.example.com",
-    )
-    .await;
-    assert!(
-        raw.contains(&format!(r#""serial":{BIG_INT_LITERAL}"#)),
-        "bundle DeviceClass lost big integer precision: {raw}"
+    let deep_v1_bundle = format!(
+        r#"{{"apiVersion":"v1","kind":"List","items":[{{"apiVersion":"resource.k8s.io/v1","kind":"DeviceClass","metadata":{{"name":"gpu-deep.example.com","uid":"30000000-0000-4000-8000-000000000002"}},"spec":{{"config":[{{"opaque":{{"driver":"gpu.example.com","parameters":{deep130}}}}}]}}}}]}}"#
     );
-    assert!(
-        raw.contains(&deep130),
-        "bundle DeviceClass corrupted 130-deep opaque parameters: {raw}"
+    assert_bundle_mandatory_reject(&root, "deep-v1", deep_v1_bundle.as_bytes());
+
+    let deep_beta_bundle = format!(
+        r#"{{"apiVersion":"v1","kind":"List","items":[{{"apiVersion":"resource.k8s.io/v1beta2","kind":"DeviceClass","metadata":{{"name":"gpu-deep-beta.example.com","uid":"30000000-0000-4000-8000-000000000003"}},"spec":{{"config":[{{"opaque":{{"driver":"gpu.example.com","parameters":{deep130}}}}}]}}}}]}}"#
+    );
+    assert_bundle_mandatory_reject(&root, "deep-beta", deep_beta_bundle.as_bytes());
+
+    // 2. Duplicate structural fields on DRA bundle (`"items":[],"items":[D]` & dup resourceVersion).
+    let dup_dc = r#"{"apiVersion":"resource.k8s.io/v1","kind":"DeviceClass","metadata":{"name":"gpu","uid":"u","resourceVersion":"11","resourceVersion":"12"},"spec":{}}"#;
+    assert_bundle_mandatory_reject(&root, "dup-rv", dup_dc.as_bytes());
+    let dup_list = format!(r#"{{"apiVersion":"v1","kind":"List","items":[],"items":[{dup_dc}]}}"#);
+    assert_bundle_mandatory_reject(&root, "dup-items", dup_list.as_bytes());
+
+    // 3. Invalid UTF-8 byte 0xFF inside a ConfigMap string -> exit 3 (Corrupt), no store.
+    let mut bad_utf8 = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"namespace":"default","name":"c","uid":"30000000-0000-4000-8000-000000000009"},"data":{"x":""#.to_vec();
+    bad_utf8.push(0xff);
+    bad_utf8.extend_from_slice(br#""}}"#);
+    let f_utf8 = write_fixture(&root, "bad-utf8.json", &bad_utf8);
+    let dd_utf8 = root.join("data-utf8");
+    let (code, v, _) = import(&[s(&f_utf8), "--format", "bundle", "--data-dir", s(&dd_utf8)]);
+    assert_eq!(code, 3, "invalid UTF-8 must exit 3 (Corrupt): {v}");
+    assert!(!dd_utf8.join("store").exists());
+
+    // 4. Cluster-scoped `ShoppingList` CRD + singular CR carrying `"items": []` survives bundle import.
+    let shop_crd: Value = serde_json::from_slice(&crd(
+        "shop.example",
+        "shoppinglists",
+        "ShoppingList",
+        false,
+        &[("v1", true)],
+        "30000000-0000-4000-8000-000000000010",
+    ))
+    .unwrap();
+    let shop_cr = json!({
+        "apiVersion": "shop.example/v1",
+        "kind": "ShoppingList",
+        "metadata": {"name": "weekly", "uid": "30000000-0000-4000-8000-000000000011"},
+        "items": []
+    });
+    let shop_bundle = json!({"apiVersion": "v1", "kind": "List", "items": [shop_crd, shop_cr]});
+    let f_shop = write_fixture(
+        &root,
+        "shoppinglist.json",
+        &serde_json::to_vec(&shop_bundle).unwrap(),
+    );
+    let dd_shop = root.join("data-shop");
+    let (code, v, err) = import(&[s(&f_shop), "--format", "bundle", "--data-dir", s(&dd_shop)]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["custom_resources"], 1, "{v}");
+
+    let (server, admin) = start_durable_server(&dd_shop).await;
+    let got: Value = serde_json::from_str(
+        &https_get_raw(&admin, "/apis/shop.example/v1/shoppinglists/weekly").await,
+    )
+    .unwrap();
+    assert_eq!(
+        got["metadata"]["uid"],
+        "30000000-0000-4000-8000-000000000011"
     );
     server.shutdown().await.unwrap();
+}
 
-    // 2. 130-deep v1beta2 DeviceClass via `--format bundle` gives exit 6 (NOT exit 3),
-    //    naming key and apiVersion, with no store installed.
-    let beta_bundle = format!(
-        r#"{{"apiVersion":"v1","kind":"List","items":[{{"apiVersion":"resource.k8s.io/v1beta2","kind":"DeviceClass","metadata":{{"name":"gpu-deep-beta.example.com","uid":"30000000-0000-4000-8000-000000000002","creationTimestamp":"2026-01-02T03:04:05Z"}},"spec":{{"config":[{{"opaque":{{"driver":"gpu.example.com","parameters":{deep130}}}}}]}}}}]}}"#
-    );
-    let f_beta = write_fixture(&root, "deep-beta-bundle.json", beta_bundle.as_bytes());
-    let dd_beta = root.join("data-deep-beta");
-    let (code, v, _) = import(&[s(&f_beta), "--format", "bundle", "--data-dir", s(&dd_beta)]);
-    assert_eq!(code, 6, "deep beta bundle must exit 6, not 3: {v}");
-    assert_eq!(v["rejected"], 1, "{v}");
-    assert_eq!(v["rejects"][0]["mandatory"], true, "{v}");
-    assert!(!dd_beta.join("store").exists(), "no store may be installed");
-    let reason = v["rejects"][0]["reason"].as_str().unwrap_or("");
-    assert!(
-        reason.contains("/registry/deviceclasses/gpu-deep-beta.example.com")
-            && reason.contains("resource.k8s.io/v1beta2"),
-        "expected key and apiVersion in reject reason, got: {reason}"
-    );
+/// R5 item 2 (R4-4): bundle source-reader rejects (missing `apiVersion`,
+/// key-construction errors, duplicate objects) are mandatory and cannot be
+/// bypassed by `--skip-rejects` or `--precheck --skip-rejects`.
+#[test]
+fn bundle_missing_version_dra_cannot_be_overridden_by_skip_rejects() {
+    let root = test_dir("import-bundle-r4-4");
+    let claim_plus_no_ver = json!([
+        {
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceClaim",
+            "metadata": {"name": "claim-v1", "namespace": "demo", "uid": "31000000-0000-4000-8000-000000000001"},
+            "spec": {"devices": {"requests": []}}
+        },
+        {
+            "kind": "DeviceClass",
+            "metadata": {"name": "gpu", "uid": "u"}
+        }
+    ]);
+    let cm_plus_no_ver = json!([
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "ok-cm", "namespace": "default", "uid": "31000000-0000-4000-8000-000000000002"},
+            "data": {"k": "v"}
+        },
+        {
+            "kind": "DeviceClass",
+            "metadata": {"name": "gpu", "uid": "u"}
+        }
+    ]);
+    for (label, doc) in [
+        ("claim-plus-nover", claim_plus_no_ver),
+        ("cm-plus-nover", cm_plus_no_ver),
+    ] {
+        let f = write_fixture(
+            &root,
+            &format!("{label}.json"),
+            &serde_json::to_vec(&doc).unwrap(),
+        );
+        let dd_pre = root.join(format!("pre-{label}"));
+        let (code, v, _) = import(&[
+            s(&f),
+            "--format",
+            "bundle",
+            "--data-dir",
+            s(&dd_pre),
+            "--precheck",
+            "--skip-rejects",
+        ]);
+        assert_eq!(code, 6, "{label} precheck --skip-rejects: {v}");
+        assert!(
+            !dd_pre.exists(),
+            "{label}: precheck must leave target absent"
+        );
+
+        let dd_imp = root.join(format!("imp-{label}"));
+        let (code, v, _) = import(&[
+            s(&f),
+            "--format",
+            "bundle",
+            "--data-dir",
+            s(&dd_imp),
+            "--skip-rejects",
+        ]);
+        assert_eq!(code, 6, "{label} import --skip-rejects: {v}");
+        assert!(!dd_imp.exists(), "{label}: import must leave target absent");
+    }
 }
 
 /// Astra R3 blocker 2: DRA data-integrity rejects are MANDATORY; neither
@@ -2511,18 +2629,36 @@ fn events_group_crd_and_apiservice_events() -> (Vec<Ev>, Vec<u8>) {
         }
     }))
     .unwrap();
-    let local_apiservice = serde_json::to_vec(&json!({
+    let automanaged_apiservice = serde_json::to_vec(&json!({
         "apiVersion": "apiregistration.k8s.io/v1",
         "kind": "APIService",
         "metadata": {
             "name": "v1.apps",
-            "uid": "40000000-0000-4000-8000-000000000004"
+            "uid": "40000000-0000-4000-8000-000000000004",
+            "labels": {"kube-aggregator.kubernetes.io/automanaged": "onstart"}
         },
         "spec": {
             "group": "apps",
             "version": "v1",
             "groupPriorityMinimum": 17800,
             "versionPriority": 15
+        }
+    }))
+    .unwrap();
+    let user_local_apiservice = serde_json::to_vec(&json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": {
+            "name": "v1.local.example.com",
+            "uid": "40000000-0000-4000-8000-000000000005",
+            "annotations": {"example.com/owner": "platform-team"},
+            "creationTimestamp": "2026-01-02T03:04:05Z"
+        },
+        "spec": {
+            "group": "local.example.com",
+            "version": "v1",
+            "groupPriorityMinimum": 100,
+            "versionPriority": 100
         }
     }))
     .unwrap();
@@ -2545,21 +2681,31 @@ fn events_group_crd_and_apiservice_events() -> (Vec<Ev>, Vec<u8>) {
         put(
             8,
             "/registry/apiregistration.k8s.io/apiservices/v1.apps",
-            local_apiservice,
+            automanaged_apiservice,
         ),
-        put(9, "/registry/events.k8s.io/events/demo/ev1", b"{}".to_vec()),
+        put(
+            9,
+            "/registry/apiregistration.k8s.io/apiservices/v1.local.example.com",
+            user_local_apiservice,
+        ),
+        put(
+            10,
+            "/registry/events.k8s.io/events/demo/ev1",
+            b"{}".to_vec(),
+        ),
     ];
     (h, events_cr)
 }
 
-/// Astra R3 blocker 3: CRD lookup runs BEFORE `static_skip`, and `static_skip`
-/// only skips genuinely regenerable keys (built-in Events at their real prefix,
-/// local `spec.service == null` APIServices, allocator ranges, masterleases,
-/// `/registry/health`, `compact_rev_key`).
+/// Astra R3 blocker 3 + R4-5: CRD lookup runs BEFORE `static_skip`, and
+/// `APIService` is skipped ONLY when labelled
+/// `kube-aggregator.kubernetes.io/automanaged`.
 /// * A valid, approved `widgets.events.k8s.io` CRD + CR survive import and GET;
-/// * A remote `APIService` (`v1alpha1.widgets.example.com` with `spec.service`)
-///   survives import and GET, while a local `APIService` (`spec.service: null`)
-///   and built-in Event are skipped;
+/// * Both a remote `APIService` (`v1alpha1.widgets.example.com`) and a
+///   user-owned local `APIService` (`v1.local.example.com`, unlabelled,
+///   priorities 100, user annotation) survive import and GET untouched by
+///   bootstrap, while an `automanaged` `v1.apps` APIService and built-in Event
+///   are skipped;
 /// * Removing the `widgets.events.k8s.io` CRD makes the orphan CR fail closed
 ///   with exit 6.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2601,6 +2747,23 @@ async fn crd_in_events_group_and_remote_apiservice_survive_import_and_get() {
     assert_eq!(
         got_apisvc["spec"]["caBundle"],
         "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCg=="
+    );
+
+    let got_local: Value = serde_json::from_str(
+        &https_get_raw(
+            &admin,
+            "/apis/apiregistration.k8s.io/v1/apiservices/v1.local.example.com",
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        got_local["metadata"]["uid"],
+        "40000000-0000-4000-8000-000000000005"
+    );
+    assert_eq!(
+        got_local["metadata"]["annotations"]["example.com/owner"],
+        "platform-team"
     );
     server.shutdown().await.unwrap();
 
@@ -2664,4 +2827,177 @@ fn dra_missing_version_and_raw_extension_wrapper_extra_tag_fail_closed() {
         )],
         &["unknown field tag 7", "RawExtension"],
     );
+
+    // 4. R4-8: v1 golden DeviceClass protobuf with unknown varint tag 7 inside
+    //    `metadata.creationTimestamp` (`Time`) -> exit 6 naming key and
+    //    "non-canonical or unknown protobuf fields", no store written.
+    assert_import_rejected_no_store(
+        &root,
+        "pb-creation-ts-tag7",
+        &[put(
+            5,
+            "/registry/deviceclasses/gpu.example.com",
+            DRA_GOLDEN_DEVICECLASS_CREATION_TS_TAG7.to_vec(),
+        )],
+        &[
+            "/registry/deviceclasses/gpu.example.com",
+            "non-canonical or unknown protobuf fields",
+        ],
+    );
+}
+
+fn leased_cr_and_foreign_slice_events() -> Vec<Ev> {
+    let widget_crd = crd(
+        "example.com",
+        "widgets",
+        "Widget",
+        true,
+        &[("v1", true)],
+        "60000000-0000-4000-8000-000000000001",
+    );
+    let leased_crd = crd(
+        "example.com",
+        "ephemerals",
+        "Ephemeral",
+        true,
+        &[("v1", true)],
+        "60000000-0000-4000-8000-000000000002",
+    );
+    let widget_cr = cr(
+        "example.com/v1",
+        "Widget",
+        Some("demo"),
+        "w-ttl",
+        "60000000-0000-4000-8000-000000000003",
+        json!({"size": 1}),
+        None,
+    );
+    let foreign_slice = serde_json::to_vec(&json!({
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "uid": "60000000-0000-4000-8000-000000000004",
+            "labels": {
+                "kubernetes.io/service-name": "kubernetes",
+                "endpointslice.kubernetes.io/managed-by": "admin-controller"
+            },
+            "creationTimestamp": "2026-01-02T03:04:05Z"
+        },
+        "addressType": "IPv4",
+        "endpoints": [{"addresses": ["192.0.2.99"], "conditions": {"ready": true}}],
+        "ports": [{"name": "https", "protocol": "TCP", "port": 6443}]
+    }))
+    .unwrap();
+    vec![
+        put(
+            5,
+            "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com",
+            widget_crd,
+        ),
+        Ev {
+            rev: 6,
+            key: "/registry/apiextensions.k8s.io/customresourcedefinitions/ephemerals.example.com"
+                .to_owned(),
+            op: Op::Put(leased_crd),
+            lease: 7,
+        },
+        Ev {
+            rev: 7,
+            key: "/registry/example.com/widgets/demo/w-ttl".to_owned(),
+            op: Op::Put(widget_cr),
+            lease: 7,
+        },
+        put(
+            8,
+            "/registry/endpointslices/default/kubernetes",
+            foreign_slice,
+        ),
+    ]
+}
+
+/// R5 items 3 & 5 (R4-7 + R4-6):
+/// * Etcd lease/TTL check runs BEFORE CRD/CR lookup (both for CRs and CRDs in
+///   the first pass): an unleased Widget CRD plus a leased (`lease = 7`) Widget
+///   KV produces a TTL skip and zero imported Widget entries (and a leased CRD
+///   is also skipped).
+/// * `default/kubernetes` `EndpointSlice` is skipped ONLY when managed by
+///   `rustkube-apiserver`; an administrator-managed slice
+///   (`endpointslice.kubernetes.io/managed-by=admin-controller`) with a
+///   distinct address survives import and bootstrap, keeping its UID, manager
+///   label and address on authenticated `GET`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leased_cr_and_crd_skip_and_foreign_default_kubernetes_slice_survives() {
+    let root = test_dir("import-leased-cr-and-foreign-slice");
+    let h = leased_cr_and_foreign_slice_events();
+    let snap = write_fixture(&root, "leased-and-foreign-slice.db", &etcd_snapshot(&h));
+    let dd = root.join("data-ok");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["custom_resources"], 0, "leased CR must not import: {v}");
+    assert_eq!(v["crds"], 1, "leased CRD must not import: {v}");
+    assert_eq!(v["skipped"], 2, "{v}");
+    let skipped = v["skipped_keys"].as_array().unwrap();
+    assert!(
+        skipped.iter().any(|i| {
+            i["key"] == "/registry/example.com/widgets/demo/w-ttl"
+                && i["reason"].as_str().unwrap_or("").contains("lease (TTL)")
+        }),
+        "expected TTL skip for leased Widget CR: {v}"
+    );
+    assert!(
+        skipped.iter().any(|i| {
+            i["key"]
+                == "/registry/apiextensions.k8s.io/customresourcedefinitions/ephemerals.example.com"
+                && i["reason"].as_str().unwrap_or("").contains("lease (TTL)")
+        }),
+        "expected TTL skip for leased CRD: {v}"
+    );
+
+    let (server, admin) = start_durable_server(&dd).await;
+    let got_slice: Value = serde_json::from_str(
+        &https_get_raw(
+            &admin,
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        got_slice["metadata"]["uid"],
+        "60000000-0000-4000-8000-000000000004"
+    );
+    assert_eq!(
+        got_slice["metadata"]["labels"]["endpointslice.kubernetes.io/managed-by"],
+        "admin-controller"
+    );
+    assert_eq!(got_slice["endpoints"][0]["addresses"][0], "192.0.2.99");
+    server.shutdown().await.unwrap();
+
+    // Confirm an apiserver-owned `default/kubernetes` slice IS skipped.
+    let owned_slice = serde_json::to_vec(&json!({
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "uid": "60000000-0000-4000-8000-000000000005",
+            "labels": {
+                "kubernetes.io/service-name": "kubernetes",
+                "endpointslice.kubernetes.io/managed-by": "rustkube-apiserver"
+            }
+        },
+        "addressType": "IPv4",
+        "endpoints": [{"addresses": ["192.0.2.1"]}]
+    }))
+    .unwrap();
+    let p = plan::plan(&source(vec![skv(
+        b"/registry/endpointslices/default/kubernetes",
+        5,
+        owned_slice,
+    )]));
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert_eq!(p.report.skipped.len(), 1, "{:?}", p.report.skipped);
+    assert_eq!(p.report.builtin_objects, 0);
 }
