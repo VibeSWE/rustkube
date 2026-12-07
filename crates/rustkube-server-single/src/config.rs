@@ -567,25 +567,18 @@ pub struct ServerConfig {
     ///
     /// Off by default so running `rustkube-server-single` on a node that also
     /// runs K3s never scans or writes `VolumeRecord`s for live K3s storage
-    /// directories. Even when enabled, `adopted_delete_policy` remains
-    /// `Retain` and mounting any adopted directory still requires an explicit
-    /// per-volume ownership handoff.
-    ///
-    /// # Upgrading an already-adopted homelab volume
-    ///
-    /// Legacy `VolumeRecord` files written by an earlier binary lack the
-    /// `ownershipHandedOff` field and fail closed (decode as `false`, refused
-    /// at `NodeStageVolume` / `NodePublishVolume`). To bring an already-adopted
-    /// volume back up after upgrading:
-    /// 1. Pass `--adopt-k3s-local-path` when the volume lives under
-    ///    `/var/lib/rancher/k3s/storage` (volumes under
-    ///    `<data-dir>/local-path-provisioner` are discovered without this flag).
-    /// 2. Confirm K3s / any previous writer has stopped using the directory,
-    ///    then explicitly hand off the cluster-scoped `PersistentVolume` with
-    ///    annotation `local.csi.rustkube.io/ownership-handoff: "true"`
-    ///    (for example `kubectl annotate pv <pv-name>
-    ///    local.csi.rustkube.io/ownership-handoff=true`), or invoke
-    ///    `LocalDriver::handoff_adopted_volume`.
+    /// directories. Kept on `ServerConfig` for library and unit-test coverage,
+    /// but **refused fail-fast** by `ServerConfig::validate()` and the shipped
+    /// `rustkube-server-single` server until the D-7b operator preflight
+    /// follow-up lands the two missing safety steps:
+    /// 1. Drain old-driver writable publications before upgrade (with an
+    ///    upgrade preflight that detects live adopted publications and refuses
+    ///    restart until old consumers drain and unpublish).
+    /// 2. Set and verify `persistentVolumeReclaimPolicy: Retain` on the
+    ///    **source cluster PV** while still bound, and quiesce its consumers
+    ///    and any pending teardown before handoff so the source cluster's
+    ///    `local-path-provisioner` cannot later delete the directory RustKube
+    ///    serves.
     pub adopt_k3s_local_path: bool,
     /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
     pub agent_join: Option<AgentJoin>,
@@ -1214,6 +1207,12 @@ impl ServerConfig {
         if self.disable_agent && self.managed_runtime.is_some() {
             return Err(err_config(
                 "--disable-agent cannot be combined with --spawn-runtime",
+            ));
+        }
+        if self.adopt_k3s_local_path {
+            return Err(err_config(
+                "--adopt-k3s-local-path: adopting K3s local-path storage is not yet supported; \
+                 see the operator preflight follow-up",
             ));
         }
         if let Some(kms) = &self.kms {

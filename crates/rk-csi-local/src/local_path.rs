@@ -47,8 +47,9 @@ pub const CTX_CLAIM_UID: &str = "local.csi.rustkube.io/claim-uid";
 /// - the driver's persisted [`crate::VolumeRecord::ownership_handed_off`]
 ///   was recorded via [`crate::LocalDriver::handoff_adopted_volume`], or
 /// - the CSI request's `volume_context` carries
-///   `local.csi.rustkube.io/ownership-handoff = "true"` (propagated by the
-///   kubelet from the cluster-scoped `PersistentVolume`'s annotation or
+///   `local.csi.rustkube.io/ownership-handoff = "true"` derived by the kubelet
+///   from the cluster-scoped `PersistentVolume`'s **current**
+///   `metadata.annotations` on each read (never from a static key stored in
 ///   `spec.csi.volumeAttributes`).
 ///
 /// K3s / `rancher.io/local-path` never sets this annotation, so an imported
@@ -130,6 +131,11 @@ pub struct LocalPathMigration {
 /// `pv.kubernetes.io/provisioned-by: rancher.io/local-path` or use the
 /// `local-path` StorageClass.
 ///
+/// Deliberately never copies [`OWNERSHIP_HANDOFF_ANNOTATION`] into
+/// `spec.csi.volumeAttributes`: operator consent is live state on the PV's
+/// `metadata.annotations` read by the kubelet on each stage/publish, so
+/// removing the annotation immediately revokes consent for new consumers.
+///
 /// # Errors
 /// `INVALID_ARGUMENT` for PVs that are not local-path PVs or have no
 /// usable path.
@@ -202,16 +208,6 @@ pub fn migrate_pv(
     attrs.insert(CTX_ORIGIN.to_owned(), "local-path".to_owned());
     if capacity_bytes > 0 {
         attrs.insert(CTX_CAPACITY.to_owned(), capacity_bytes.to_string());
-    }
-    if pv
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(OWNERSHIP_HANDOFF_ANNOTATION))
-        .map(String::as_str)
-        == Some("true")
-    {
-        attrs.insert(CTX_OWNERSHIP_HANDOFF.to_owned(), "true".to_owned());
     }
     Ok(LocalPathMigration {
         volume_id: name.clone(),
