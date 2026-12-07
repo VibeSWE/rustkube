@@ -467,7 +467,7 @@ fn cmd_pods(p: &Parsed, as_json: bool, out: &mut dyn Write) -> Result<u8, Failur
     let mut list = c
         .list_sandboxes()
         .map_err(|e| rt_failure("list sandboxes", &e))?;
-    list.sort_by(|a, b| b.created_ns.cmp(&a.created_ns));
+    list.sort_by_key(|a| std::cmp::Reverse(a.created_ns));
     let printed = if as_json {
         let o = Obj::new()
             .bool("ok", true)
@@ -515,7 +515,7 @@ fn cmd_ps(p: &Parsed, as_json: bool, out: &mut dyn Write) -> Result<u8, Failure>
     if !p.has("--all") {
         list.retain(|s| s.state == ContainerState::Running);
     }
-    list.sort_by(|a, b| b.created_ns.cmp(&a.created_ns));
+    list.sort_by_key(|a| std::cmp::Reverse(a.created_ns));
     let printed = if as_json {
         let o = Obj::new()
             .bool("ok", true)
@@ -765,10 +765,8 @@ fn cmd_exec(p: &Parsed, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, 
         .map_err(|e| rt_failure(&format!("exec in `{}`", st.id.as_str()), &e))?;
     if let Err(e) = pump_exec(&mut session, p.has("--stdin"), tty, out, err) {
         // Never leave the command running behind a failed client.
-        drop(rustix::process::pidfd_send_signal(
-            &session.pidfd,
-            rustix::process::Signal::KILL,
-        ));
+        let _signal_res =
+            rustix::process::pidfd_send_signal(&session.pidfd, rustix::process::Signal::KILL);
         return Err(rt_failure("exec streams", &e));
     }
     match wait_exit(&session) {
