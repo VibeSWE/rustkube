@@ -159,6 +159,9 @@ where
     }
 }
 
+/// Capacity above which the reused due-key buffer is dropped after a fire.
+const MAX_RETAINED_DUE: usize = 1024;
+
 async fn run_timer<K, F>(
     weak: Weak<Shared<K>>,
     notify: Arc<Notify>,
@@ -176,6 +179,11 @@ async fn run_timer<K, F>(
         let next = DeadlineTimer { shared }.take_due(&mut due);
         for key in due.drain(..) {
             enqueue(key);
+        }
+        // Template 4: a burst of due keys must not pin its capacity for the
+        // controller's life.
+        if due.capacity() > MAX_RETAINED_DUE {
+            due = Vec::new();
         }
         match next {
             Some(at) => {
