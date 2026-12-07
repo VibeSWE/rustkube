@@ -16,8 +16,11 @@
 //!    `supported_versions` entry,
 //! 3. dials the CSI endpoint: `NodeGetInfo` (non-empty `node_id`),
 //!    `NodeGetCapabilities`, best-effort `GetPluginInfo`,
-//! 4. inserts the driver into the [`CsiPluginRegistry`] and calls
-//!    `NotifyRegistrationStatus(true)`; any failure is reported with
+//! 4. inserts the driver into the [`CsiPluginRegistry`], runs the optional
+//!    [`RegistrationHook`] (the kubelet's `nodeInfoManager.InstallCSIDriver`
+//!    step: publishing the driver into the node's `CSINode`), and calls
+//!    `NotifyRegistrationStatus(true)`; any failure (a hook failure rolls
+//!    the registry entry back) is reported with
 //!    `NotifyRegistrationStatus(false, error)` instead.
 //!
 //! Transient handshake failures (and a failed `NotifyRegistrationStatus(true)`,
@@ -29,25 +32,45 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::future::Future;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use rustix::fs::inotify;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::client::{CsiNodeClient, RegistrationClient};
 use crate::registration::{CSI_PLUGIN_TYPE, highest_supported_csi_version};
 use crate::registry::{CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver};
 use crate::status::{Code, Status};
+
+/// Future returned by [`RegistrationHook::on_registered`].
+pub type HookFuture = Pin<Box<dyn Future<Output = Result<(), Status>> + Send + 'static>>;
+
+/// Runs after a successful handshake, with the driver already in the
+/// registry, and before `NotifyRegistrationStatus(true)` (upstream
+/// `csi.RegistrationHandler.RegisterPlugin` → `InstallCSIDriver`).
+///
+/// An `Err` rolls the registry entry back and is reported to the plugin
+/// with `NotifyRegistrationStatus(false, message)`; a transient status
+/// ([`Status::is_transient`]) is retried with the handshake backoff while
+/// the socket exists. Implementations must bound their own runtime: the
+/// watcher awaits the hook inline (shutdown still cancels it).
+pub trait RegistrationHook: Send + Sync + 'static {
+    /// Publishes a freshly registered `driver`.
+    fn on_registered(&self, driver: Arc<RegisteredCsiDriver>) -> HookFuture;
+}
 
 /// Upstream kubelet plugin registration directory.
 pub const DEFAULT_PLUGINS_REGISTRY_DIR: &str = "/var/lib/kubelet/plugins_registry";
@@ -142,11 +165,14 @@ fn retry_delay(config: &PluginWatcherConfig, failures: u32) -> Duration {
 
 /// Watches `plugins_registry` and drives registration into a
 /// [`CsiPluginRegistry`].
-#[derive(Debug)]
 pub struct PluginWatcher {
     config: PluginWatcherConfig,
     registry: CsiPluginRegistry,
+    hook: Option<Arc<dyn RegistrationHook>>,
     events: broadcast::Sender<WatcherEvent>,
+    /// `true` once the initial enumeration (every socket present at start
+    /// handshaken, stale registrations reconciled) completed.
+    synced: watch::Sender<bool>,
     tracked: BTreeMap<PathBuf, Tracked>,
     /// Set while directory enumeration keeps failing: `(failures, next
     /// attempt)`. Existing registrations are preserved meanwhile.
@@ -156,12 +182,23 @@ pub struct PluginWatcher {
     stale_reconciled: bool,
 }
 
+impl core::fmt::Debug for PluginWatcher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PluginWatcher")
+            .field("config", &self.config)
+            .field("hook", &self.hook.is_some())
+            .field("tracked", &self.tracked.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Handle to a spawned [`PluginWatcher`]; dropping it stops the watcher.
 #[derive(Debug)]
 pub struct PluginWatcherHandle {
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
     events: broadcast::Sender<WatcherEvent>,
+    synced: watch::Receiver<bool>,
 }
 
 impl PluginWatcherHandle {
@@ -169,6 +206,13 @@ impl PluginWatcherHandle {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<WatcherEvent> {
         self.events.subscribe()
+    }
+
+    /// Becomes `true` once the initial scan completed (see
+    /// [`PluginWatcher::synced`]).
+    #[must_use]
+    pub fn synced(&self) -> watch::Receiver<bool> {
+        self.synced.clone()
     }
 
     /// Stops the watcher and waits for it to exit.
@@ -300,14 +344,34 @@ impl PluginWatcher {
     #[must_use]
     pub fn new(config: PluginWatcherConfig, registry: CsiPluginRegistry) -> Self {
         let (events, _) = broadcast::channel(64);
+        let (synced, _) = watch::channel(false);
         Self {
             config,
             registry,
+            hook: None,
             events,
+            synced,
             tracked: BTreeMap::new(),
             rescan_retry: None,
             stale_reconciled: false,
         }
+    }
+
+    /// Runs `hook` for every successful handshake before acknowledging the
+    /// registration (see [`RegistrationHook`]).
+    #[must_use]
+    pub fn with_registration_hook(mut self, hook: Arc<dyn RegistrationHook>) -> Self {
+        self.hook = Some(hook);
+        self
+    }
+
+    /// Becomes `true` once the initial scan completed: every socket present
+    /// at start-up was handshaken (registered or rejected) and registrations
+    /// of sockets that are gone were dropped. Until then the registry may
+    /// still miss drivers that are about to (re-)register.
+    #[must_use]
+    pub fn synced(&self) -> watch::Receiver<bool> {
+        self.synced.subscribe()
     }
 
     /// Subscribes to watcher events (subscribe before [`Self::spawn`] to see
@@ -322,11 +386,13 @@ impl PluginWatcher {
     pub fn spawn(self) -> PluginWatcherHandle {
         let (tx, rx) = oneshot::channel();
         let events = self.events.clone();
+        let synced = self.synced.subscribe();
         let task = tokio::spawn(self.run(rx));
         PluginWatcherHandle {
             shutdown: Some(tx),
             task: Some(task),
             events,
+            synced,
         }
     }
 
@@ -495,6 +561,7 @@ impl PluginWatcher {
         if !self.stale_reconciled {
             self.stale_reconciled = true;
             self.reconcile_stale_registrations();
+            self.synced.send_replace(true);
         }
     }
 
@@ -539,34 +606,9 @@ impl PluginWatcher {
 
     async fn add(&mut self, path: PathBuf, ino: u64) {
         let reg = RegistrationClient::new(path.clone(), self.config.rpc_timeout);
-        let mut retryable = false;
-        let driver = match self.handshake(&reg, &path).await {
-            Ok(driver) => {
-                let name = driver.name.clone();
-                self.registry.register(driver);
-                match reg.notify_registration_status(true, "").await {
-                    Ok(()) => {
-                        self.emit(WatcherEvent::Registered {
-                            driver: name.clone(),
-                            socket: path.clone(),
-                        });
-                        Some(name)
-                    }
-                    Err(e) => {
-                        // The plugin never learnt it is registered: roll back
-                        // and retry with backoff while the socket exists.
-                        self.registry.deregister(&name, Some(&path));
-                        retryable = true;
-                        self.emit(WatcherEvent::Rejected {
-                            socket: path.clone(),
-                            error: format!("NotifyRegistrationStatus: {e}"),
-                        });
-                        None
-                    }
-                }
-            }
+        let (driver, retryable) = match self.handshake(&reg, &path).await {
+            Ok(driver) => Box::pin(self.publish(&reg, &path, driver)).await,
             Err(status) => {
-                retryable = status.is_transient();
                 let error = status.message().to_owned();
                 // Best effort: the plugin may already be gone.
                 let _notified = reg.notify_registration_status(false, &error).await;
@@ -574,7 +616,7 @@ impl PluginWatcher {
                     socket: path.clone(),
                     error,
                 });
-                None
+                (None, status.is_transient())
             }
         };
         self.tracked.insert(
@@ -587,6 +629,66 @@ impl PluginWatcher {
                 next_retry: Instant::now() + retry_delay(&self.config, 1),
             },
         );
+    }
+
+    /// Registers a handshaken `driver`, runs the hook and acknowledges the
+    /// registration. Returns the registered name (`None` when rolled back)
+    /// and whether a failure is retryable.
+    async fn publish(
+        &mut self,
+        reg: &RegistrationClient,
+        path: &Path,
+        driver: RegisteredCsiDriver,
+    ) -> (Option<String>, bool) {
+        let name = driver.name.clone();
+        self.registry.register(driver);
+        let (error, retryable) = match self.run_hook(&name, path).await {
+            Err(status) => {
+                // Not published: tell the plugin; transient failures are
+                // retried while the socket exists.
+                let error = format!("register CSI driver {name}: {}", status.message());
+                let _notified = reg.notify_registration_status(false, &error).await;
+                (error, status.is_transient())
+            }
+            Ok(()) => match reg.notify_registration_status(true, "").await {
+                Ok(()) => {
+                    self.emit(WatcherEvent::Registered {
+                        driver: name.clone(),
+                        socket: path.to_owned(),
+                    });
+                    return (Some(name), false);
+                }
+                // The plugin never learnt it is registered: roll back and
+                // retry with backoff while the socket exists.
+                Err(e) => (format!("NotifyRegistrationStatus: {e}"), true),
+            },
+        };
+        self.registry.deregister(&name, Some(path));
+        self.emit(WatcherEvent::Rejected {
+            socket: path.to_owned(),
+            error,
+        });
+        (None, retryable)
+    }
+
+    /// Runs the registration hook (if any) for the just-registered `name`.
+    async fn run_hook(&self, name: &str, socket: &Path) -> Result<(), Status> {
+        let Some(hook) = self.hook.as_ref() else {
+            return Ok(());
+        };
+        // The entry we just inserted (a concurrent writer is impossible: the
+        // watcher is the registry's only writer for its directory).
+        let Some(driver) = self
+            .registry
+            .get(name)
+            .filter(|d| d.registration_socket == socket)
+        else {
+            return Err(Status::new(
+                Code::Aborted,
+                format!("driver {name} was replaced during registration"),
+            ));
+        };
+        hook.on_registered(driver).await
     }
 
     async fn get_info_with_retry(

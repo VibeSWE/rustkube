@@ -321,6 +321,28 @@ pub fn build_rt_volume_manager_with(config: &ServerConfig, local: &LocalCsi) -> 
     volumes.with_csi(host)
 }
 
+/// [`build_rt_volume_manager_with`] whose CSI host also publishes external
+/// CSI drivers (registered through `plugins_registry`) into the node's
+/// `CSINode` through `client` ([`crate::csi_node_sync`]): what the
+/// production `rt` / `cri` kubelets use.
+fn build_rt_volume_manager_synced<C>(
+    config: &ServerConfig,
+    local: &LocalCsi,
+    client: C,
+) -> HostVolumeManager
+where
+    C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
+{
+    let kcfg = build_kubelet_config(config, None);
+    let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
+    if matches!(local, LocalCsi::Disabled) {
+        return volumes;
+    }
+    let (host, _) =
+        crate::csi::node_csi_host_synced(local, &kcfg.root_dir, &config.node_name, client);
+    volumes.with_csi(host)
+}
+
 /// Spawns the in-process `local.csi.rustkube.io` / `rancher.io/local-path`
 /// provisioner ([`crate::csi_provisioner`]) when the built-in driver is open.
 fn spawn_local_csi_provisioner<S>(
@@ -3925,7 +3947,11 @@ where
             .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
     );
     // Enable memory-backed (`tmpfs`) Secret/token/Memory volumes in production Rt mode.
-    let volumes = Arc::new(build_rt_volume_manager_with(config, local_csi));
+    let volumes = Arc::new(build_rt_volume_manager_synced(
+        config,
+        local_csi,
+        loopback.clone(),
+    ));
     let cni_cfg = CniRuntimeConfig {
         conf_dir: config.cni.conf_dir.clone(),
         bin_dirs: config.cni.bin_dirs.clone(),
@@ -4023,7 +4049,11 @@ where
                 OciImageService::new(config.data_dir.join("images"), registry)
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
             );
-            let volumes = Arc::new(build_rt_volume_manager_with(config, local_csi));
+            let volumes = Arc::new(build_rt_volume_manager_synced(
+                config,
+                local_csi,
+                loopback.clone(),
+            ));
             let network = Arc::new(crate::cri::CriRuntimeNetwork::new(Arc::clone(&runtime)));
             let deps = Deps::<CriKubeletEnvFor<S>> {
                 client: Arc::new(loopback),

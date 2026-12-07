@@ -25,8 +25,8 @@ use rk_csi_node::mock::{
 };
 use rk_csi_node::registration::{DEVICE_PLUGIN_TYPE, PluginInfo};
 use rk_csi_node::{
-    Code, CsiNodeClient, CsiPluginRegistry, NodeCapabilities, PluginWatcher, PluginWatcherConfig,
-    RegisteredCsiDriver, Status, WatcherEvent,
+    Code, CsiNodeClient, CsiPluginRegistry, HookFuture, NodeCapabilities, PluginWatcher,
+    PluginWatcherConfig, RegisteredCsiDriver, RegistrationHook, Status, WatcherEvent,
 };
 use tokio::sync::broadcast;
 
@@ -770,6 +770,120 @@ async fn stale_registry_entries_are_deregistered_on_startup() {
     let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone()).spawn();
     assert!(registry.wait_for_driver_removed("gone.csi", T).await);
     assert!(registry.get("other.csi").is_some());
+    handle.shutdown().await;
+}
+
+/// Scripted [`RegistrationHook`]: fails the first `fail` calls with
+/// `code`, records every driver it saw (and whether it was already in the
+/// registry at that point).
+struct ScriptedHook {
+    registry: CsiPluginRegistry,
+    fail: AtomicUsize,
+    code: Code,
+    seen: Mutex<Vec<(String, String, bool)>>,
+}
+
+impl RegistrationHook for ScriptedHook {
+    fn on_registered(&self, driver: Arc<RegisteredCsiDriver>) -> HookFuture {
+        let in_registry = self.registry.get(&driver.name).is_some();
+        self.seen
+            .lock()
+            .unwrap()
+            .push((driver.name.clone(), driver.node_id.clone(), in_registry));
+        let failing = self
+            .fail
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        let code = self.code;
+        Box::pin(async move {
+            if failing {
+                Err(Status::new(
+                    code,
+                    "CSINode update failed: apiserver says no",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registration_hook_gates_the_acknowledgement_and_rolls_back() {
+    let e = env();
+    let csi_sock = e.plugin_dir.join("h.sock");
+    let _csi = mock_driver("h.csi").serve(&csi_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let hook = Arc::new(ScriptedHook {
+        registry: registry.clone(),
+        fail: AtomicUsize::new(2),
+        code: Code::Unavailable,
+        seen: Mutex::new(Vec::new()),
+    });
+    let watcher = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
+        .with_registration_hook(hook.clone());
+    let mut synced = watcher.synced();
+    let mut rx = watcher.subscribe();
+    let handle = watcher.spawn();
+    // Empty directory: the initial scan completes right away.
+    tokio::time::timeout(T, synced.wait_for(|s| *s))
+        .await
+        .expect("initial scan completes")
+        .expect("watcher alive");
+    assert!(*handle.synced().borrow());
+
+    let registrar = MockRegistrar::csi("h.csi", &csi_sock);
+    let _reg = registrar.serve(&e.reg_dir.join("h-reg.sock")).unwrap();
+    // A failing hook is reported to the plugin, rolled back, then retried
+    // (transient) until it succeeds.
+    let error = match wait_event(&mut rx, |e| matches!(e, WatcherEvent::Rejected { .. })).await {
+        WatcherEvent::Rejected { error, .. } => error,
+        other => panic!("not a rejection: {other:?}"),
+    };
+    assert!(error.contains("apiserver says no"), "{error}");
+    assert!(error.contains("h.csi"), "{error}");
+    wait_event(
+        &mut rx,
+        |e| matches!(e, WatcherEvent::Registered { driver, .. } if driver == "h.csi"),
+    )
+    .await;
+    assert!(registry.get("h.csi").is_some());
+    let st = registrar.last_status().expect("status");
+    assert!(st.plugin_registered, "{st:?}");
+    let seen = hook.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|(n, id, in_reg)| n == "h.csi" && id == "node-a" && *in_reg),
+        "the hook sees the registered driver: {seen:?}"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permanent_hook_failure_is_not_acknowledged_nor_retried() {
+    let e = env();
+    let csi_sock = e.plugin_dir.join("p.sock");
+    let _csi = mock_driver("perm.csi").serve(&csi_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let hook = Arc::new(ScriptedHook {
+        registry: registry.clone(),
+        fail: AtomicUsize::new(usize::MAX),
+        code: Code::FailedPrecondition,
+        seen: Mutex::new(Vec::new()),
+    });
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
+        .with_registration_hook(hook.clone())
+        .spawn();
+    let registrar = MockRegistrar::csi("perm.csi", &csi_sock);
+    let _reg = registrar.serve(&e.reg_dir.join("perm-reg.sock")).unwrap();
+    let st = registrar.wait_for_status(T).await.unwrap();
+    assert!(!st.plugin_registered);
+    assert!(st.error.contains("apiserver says no"), "{}", st.error);
+    // Rolled back and (non-transient) not retried on this socket inode.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(registry.is_empty());
+    assert_eq!(hook.seen.lock().unwrap().len(), 1);
     handle.shutdown().await;
 }
 
