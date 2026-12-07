@@ -116,8 +116,9 @@ pub use loopback::{LoopbackClient, LoopbackWatch};
 pub use node_proxy::{KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig};
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
-    ApiPipeline, Clock, CreatePreconditions, DeleteOutcome, ListParams, PipelineConfig, Readiness,
-    SystemClock, UpdateMode, WriteOpts, with_create_preconditions,
+    ApiPipeline, Clock, CommitObserver, CreatePreconditions, DeleteOutcome, ListParams,
+    PipelineConfig, Readiness, StorageCommit, SystemClock, UpdateMode, WriteOpts,
+    with_create_preconditions,
 };
 pub use registry::{ResourceDef, ResourceId};
 pub use rest::{

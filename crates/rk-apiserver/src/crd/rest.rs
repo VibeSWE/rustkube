@@ -913,18 +913,15 @@ where
                 (Some(e), None) => Self::put(with_conversions(|| e.bytes(&crd, &ver)).await?),
                 (None, _) => WriteOp::Delete,
             };
-            let charge = match quota {
-                Some(q) => {
-                    Box::pin(self.quota_charge_cr(
-                        &q.req,
-                        &r.crd.group,
-                        &r.crd.spec_plural,
-                        q.created,
-                    ))
+            let charge = if let Some(q) = quota {
+                Box::pin(self.quota_charge_cr(&q.req, &r.crd.group, &r.crd.spec_plural, q.created))
                     .await?
-                }
-                None => QuotaCharge::none(),
+            } else {
+                QuotaCharge::none()
             };
+            // the primary custom-resource write labels the commit (the CRD
+            // check / fence / quota keys are companions)
+            let kind = crate::pipeline::StorageCommit::of_txn(expect, &op);
             let mut ops = Vec::with_capacity(
                 3 + usize::from(lease_fence.is_some()) + side.len() + charge.ops.len(),
             );
@@ -953,10 +950,12 @@ where
                 ));
             }
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
+            let started = self.commit_clock();
             let committed = self.store.batch_txn(req).await;
             drop(charge);
             match committed {
                 Ok(resp) => {
+                    self.observe_commit(kind, r.gr(), started);
                     return Ok(PutOutcome::Committed(Put {
                         rev: resp.rev,
                         obj: redone.map(|d| d.obj),

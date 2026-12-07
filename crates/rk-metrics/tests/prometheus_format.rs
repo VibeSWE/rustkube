@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use rk_metrics::{
     APISERVER_DURATION_BUCKETS, ApiRequestLabels, ApiVerb, BucketSpec, ContainerState,
-    DEFAULT_SCHEDULER_PROFILE, ETCD_DURATION_BUCKETS, EtcdOp, FlowControlRejectReason, Format,
-    Histogram, HttpCode, KUBELET_PLEG_RELIST_BUCKETS, KUBELET_POD_START_BUCKETS, LabeledTable,
-    MetricType, MetricsEncoder, MetricsRegistry, OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE,
-    PROXY_DURATION_BUCKETS, PendingQueue, RequestKind, RequestScope, SCHEDULER_DURATION_BUCKETS,
-    ScheduleResult, Subsystem, is_valid_label_name, is_valid_metric_name, names,
+    DEFAULT_SCHEDULER_PROFILE, ETCD_COMMIT_SLO_BUCKET_NANOS, ETCD_DURATION_BUCKETS, EtcdOp,
+    FlowControlRejectReason, Format, Histogram, HttpCode, KUBELET_PLEG_RELIST_BUCKETS,
+    KUBELET_POD_START_BUCKETS, LabeledTable, MetricType, MetricsEncoder, MetricsRegistry,
+    OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE, PROXY_DURATION_BUCKETS, PendingQueue,
+    RequestKind, RequestScope, SCHEDULER_DURATION_BUCKETS, ScheduleResult, Subsystem,
+    is_valid_label_name, is_valid_metric_name, names,
 };
 
 type LabelSet = Vec<(String, String)>;
@@ -854,6 +855,46 @@ fn label_and_help_escaping_and_extreme_floats() {
             );
         }
     }
+}
+
+/// `etcd_request_duration_seconds` carries an exact `le="0.25"` bucket so the shadow-soak
+/// "p95 commit <= 250 ms" gate counts commits instead of interpolating across `0.2..0.4`.
+#[test]
+fn etcd_commit_histogram_emits_exact_250ms_bucket() {
+    const R: &str = "configmaps";
+    assert_eq!(ETCD_COMMIT_SLO_BUCKET_NANOS, 250_000_000);
+    assert!(ETCD_DURATION_BUCKETS.le_labels.contains(&"0.25"));
+    let reg = MetricsRegistry::new();
+    let etcd = reg.etcd();
+    let ms = Duration::from_millis;
+    for _ in 0..94 {
+        etcd.observe_request(EtcdOp::Create, "", R, ms(100));
+    }
+    for _ in 0..6 {
+        etcd.observe_request(EtcdOp::Create, "", R, ms(390));
+    }
+    // `le` is inclusive: exactly 250 ms lands in the 0.25 bucket, 250 ms + 1 ns does not.
+    etcd.observe_request(EtcdOp::Update, "", R, ms(250));
+    let just_over = Duration::from_nanos(250_000_001);
+    etcd.observe_request(EtcdOp::Update, "", R, just_over);
+    let mut enc = MetricsEncoder::new();
+    let mut out = String::new();
+    let _ = enc.encode_to_string(&reg, &mut out);
+    let _doc = parse_exposition(&out, Format::PrometheusText004);
+    let bucket = |op: &str, le: &str| -> Option<u64> {
+        let prefix = format!(
+            "etcd_request_duration_seconds_bucket{{operation=\"{op}\",group=\"\",resource=\"{R}\",le=\"{le}\"}} "
+        );
+        let line = out.lines().find(|l| l.starts_with(prefix.as_str()))?;
+        line.get(prefix.len()..)?.trim().parse().ok()
+    };
+    // 94 of 100 creates are within 250 ms: the true p95 (390 ms) is visibly above 250 ms.
+    assert_eq!(bucket("create", "0.2"), Some(94), "{out}");
+    assert_eq!(bucket("create", "0.25"), Some(94), "{out}");
+    assert_eq!(bucket("create", "0.4"), Some(100), "{out}");
+    assert_eq!(bucket("update", "0.2"), Some(0), "{out}");
+    assert_eq!(bucket("update", "0.25"), Some(1), "{out}");
+    assert_eq!(bucket("update", "0.4"), Some(2), "{out}");
 }
 
 #[test]
