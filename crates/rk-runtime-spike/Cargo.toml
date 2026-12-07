@@ -68,6 +68,7 @@ string_add = "deny"
 vec_init_then_push = "deny"
 
 # Correctness, concurrency & panic-safety (`panic = "abort"`).
+disallowed_methods = "deny"
 unwrap_used = "deny"
 panic = "deny"
 unimplemented = "deny"

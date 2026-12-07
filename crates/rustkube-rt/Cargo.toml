@@ -89,6 +89,11 @@ mem_forget = "deny"
 exit = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+map_err_ignore = "warn"
+cast_lossless = "deny"
+checked_conversions = "deny"
 
 # Readability & tight boundaries.
 too_many_lines = "warn"
