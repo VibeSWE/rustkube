@@ -5067,7 +5067,7 @@ async fn port_forward_binds_session_to_pod_uid_across_recreation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_proxy_selects_kubelet_mtls_by_port_string_not_number() {
     let rig = Rig::start_with(KubeletOpts {
-        tune: |c| c.backend_ca = c.kubelet.ca.clone(),
+        tune: |c, _| c.backend_ca = c.kubelet.ca.clone(),
         ..KubeletOpts::DEFAULT
     })
     .await;
@@ -5135,7 +5135,7 @@ async fn node_proxy_selects_kubelet_mtls_by_port_string_not_number() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxy_strips_x_remote_uid_and_configured_request_header_identity() {
     let rig = Rig::start_with(KubeletOpts {
-        tune: |c| {
+        tune: |c, _| {
             c.request_header_identity = Some(rk_apiserver::IdentityHeaders::new(
                 &["X-Front-User".to_owned()],
                 &["X-Front-Group".to_owned()],
