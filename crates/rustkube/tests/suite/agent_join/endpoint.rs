@@ -1,21 +1,23 @@
 //! `rustkube agent --kubelet-port` end to end against the shipped control
-//! plane: the node's own `kubelet-serving` CSR is auto-approved while one
-//! naming another node's address (or another node) is not; the endpoint
-//! presents the issued certificate on `<node-ip>:<bound port>` (the port the
-//! Node publishes in `daemonEndpoints`), authenticates ONLY client
-//! certificates of the cluster CA, authorizes every request through a
+//! plane: the node's own `kubelet-serving` CSR stays pending until an
+//! operator binds the node's serving addresses (an annotation the node
+//! itself may never write), is then auto-approved, while one naming another
+//! node's address (also IPv4-mapped), a wildcard or another node never is;
+//! the endpoint presents the issued certificate on `<node-ip>:<bound port>`
+//! (the port the Node publishes in `daemonEndpoints`), authenticates ONLY
+//! client certificates of its client CA, authorizes every request through a
 //! `SubjectAccessReview`, serves `pods/log` and `pods/exec` relayed by the
-//! API server, persists its pair `0600` and reuses it on restart.
+//! API server, persists its pair `0600`, reuses it on restart and replaces
+//! a persisted pair of another CA or with a mismatched key. A
+//! `--kubeconfig` agent trusts only `--client-ca-file` for clients.
 
 use std::net::IpAddr;
 
-use rk_authn::{SIGNER_KUBELET_SERVING, generate_node_serving_csr};
-use rk_controller_manager::csr::{
-    REASON_NODE_SERVING_AUTO_APPROVED, REASON_NODE_SERVING_SAN_MISMATCH,
+use rk_authn::{
+    NODE_SERVING_ADDRESSES_ANNOTATION, SIGNER_KUBELET_SERVING, generate_node_serving_csr,
 };
-use rustkube::agent::kubelet_endpoint::{
-    EndpointState, SERVING_CERT_FILE, request_serving_certificate,
-};
+use rk_controller_manager::csr::REASON_NODE_SERVING_AUTO_APPROVED;
+use rustkube::agent::kubelet_endpoint::{EndpointState, SERVING_CERT_FILE};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -120,7 +122,7 @@ async fn serving(agent: &AgentHandle) -> SocketAddr {
             let state = rx.borrow_and_update().clone();
             match state {
                 EndpointState::Serving(a) => return a,
-                EndpointState::Disabled => panic!("no kubelet endpoint"),
+                EndpointState::Disabled(why) => panic!("no kubelet endpoint: {why}"),
                 EndpointState::Pending | EndpointState::Failed(_) => {}
             }
             rx.changed().await.expect("kubelet endpoint task alive");
@@ -150,6 +152,109 @@ async fn issued_serving_csrs(admin: &RemoteClient, node: &str) -> Vec<Certificat
                 && c.status.certificate.as_ref().is_some_and(|b| !b.is_empty())
         })
         .collect()
+}
+
+/// Every `kubelet-serving` CSR requested by `system:node:<node>`.
+async fn serving_csrs_of(admin: &RemoteClient, node: &str) -> Vec<CertificateSigningRequest> {
+    let user = format!("system:node:{node}");
+    admin
+        .list_typed::<Kube<CertificateSigningRequest>>(
+            &ctx(),
+            NamespaceScope::Cluster,
+            &ListOptions::default(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|c| c.0)
+        .filter(|c| c.spec.signer_name == SIGNER_KUBELET_SERVING && c.spec.username == user)
+        .collect()
+}
+
+/// `true` when `c` is undecided: no condition, no certificate.
+fn undecided(c: &CertificateSigningRequest) -> bool {
+    c.status.conditions.is_empty() && c.status.certificate.as_ref().is_none_or(Vec::is_empty)
+}
+
+/// Sets `node`'s serving-address binding to `addrs` as `client` (one
+/// attempt: `Err` on a conflict or a refusal).
+async fn bind_serving_addresses(
+    client: &RemoteClient,
+    node: &str,
+    addrs: &str,
+) -> Result<Kube<Node>, ClientError> {
+    let mut n: Kube<Node> = get(client, None, node).await?;
+    n.0.metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(
+            NODE_SERVING_ADDRESSES_ANNOTATION.to_owned(),
+            addrs.to_owned(),
+        );
+    client
+        .update_typed(&ctx(), &n, &UpdateOptions::default())
+        .await
+}
+
+/// [`bind_serving_addresses`] as the operator, retried over heartbeat
+/// conflicts.
+async fn operator_binds(admin: &RemoteClient, node: &str, addrs: &str) -> Kube<Node> {
+    eventually("serving addresses bound", WAIT, || async {
+        bind_serving_addresses(admin, node, addrs).await.ok()
+    })
+    .await
+}
+
+/// Submits `name`: a serving request of `node` for `dns` / `ips` (as
+/// `client`, i.e. the node itself).
+async fn submit_serving_csr(
+    client: &RemoteClient,
+    name: &str,
+    node: &str,
+    dns: &[&str],
+    ips: &[IpAddr],
+) {
+    let dns: Vec<String> = dns.iter().map(|d| (*d).to_owned()).collect();
+    let g = generate_node_serving_csr(node, &dns, ips).unwrap();
+    let mut csr = CertificateSigningRequest::default();
+    csr.metadata.name = name.to_owned();
+    csr.spec = CertificateSigningRequestSpec {
+        request: Some(g.csr_pem.clone().into_bytes()),
+        signer_name: SIGNER_KUBELET_SERVING.to_owned(),
+        usages: vec![
+            usages::DIGITAL_SIGNATURE.to_owned(),
+            usages::SERVER_AUTH.to_owned(),
+        ],
+        ..CertificateSigningRequestSpec::default()
+    };
+    client
+        .create_typed(&ctx(), &Kube::new(csr), &CreateOptions::default())
+        .await
+        .unwrap();
+}
+
+/// The node's own mTLS client (its enrolled client certificate).
+fn node_client_of(url: &str, ca: &Path, cfg: &AgentConfig) -> RemoteClient {
+    RemoteClient::from_config(
+        RemoteClientConfig::new(url.to_owned())
+            .unwrap()
+            .with_ca_file(ca.to_path_buf())
+            .with_private_client_cert_files(
+                cfg.client_cert_path(),
+                cfg.client_cert_path(),
+                Duration::from_secs(3600),
+            ),
+    )
+    .unwrap()
+}
+
+/// The leaf (DER) `addr` presents, verified against `ca_pem` for `name`.
+async fn served_leaf(addr: SocketAddr, name: ServerName<'static>, ca_pem: &str) -> Vec<u8> {
+    let s = tls_connect(addr, name, tls_config(ca_pem, None))
+        .await
+        .unwrap();
+    s.get_ref().1.peer_certificates().unwrap()[0].to_vec()
 }
 
 fn endpoint_pod(name: &str) -> Kube<Pod> {
@@ -268,25 +373,102 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
 
     let mut cfg = agent_config(&url, &ca, NODE, &dir, "10.244.7.0/24", 0.5);
     cfg.node_ip = NODE_IP.to_owned();
-    cfg.kubelet_port = 0;
+    cfg.kubelet_port = Some(0);
     let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    let node_client = node_client_of(&url, &ca, &cfg);
+
+    // Unbound Node: the node's own serving request stays PENDING (never
+    // denied), and the endpoint does not serve yet.
+    eventually("node-s Ready", WAIT, || node_ready(&admin, NODE)).await;
+    let first = eventually("node-s serving CSR", WAIT, || async {
+        serving_csrs_of(&admin, NODE).await.into_iter().next()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let first = csr_named(&admin, &first.metadata.name).await;
+    assert!(undecided(&first), "unbound: {:?}", first.status);
+    assert!(
+        !matches!(agent.kubelet_endpoint(), EndpointState::Serving(_)),
+        "no serving certificate before the binding"
+    );
+
+    // The node itself may never write the binding (NodeRestriction), via
+    // the object or its status.
+    assert_forbidden(
+        "node sets its own serving binding",
+        bind_serving_addresses(&node_client, NODE, NODE_IP).await,
+    );
+    let mut own: Kube<Node> = get(&node_client, None, NODE).await.unwrap();
+    own.0
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(
+            NODE_SERVING_ADDRESSES_ANNOTATION.to_owned(),
+            NODE_IP.to_owned(),
+        );
+    let via_status = node_client
+        .update_status(&ctx(), &own, &UpdateOptions::default())
+        .await;
+    if let Err(e) = &via_status {
+        assert_eq!(e.status_code(), Some(403), "{e}");
+    }
+    let n: Kube<Node> = get(&admin, None, NODE).await.unwrap();
+    assert!(
+        n.0.metadata
+            .annotations
+            .as_ref()
+            .is_none_or(|a| !a.contains_key(NODE_SERVING_ADDRESSES_ANNOTATION)),
+        "a node must never set its own serving binding"
+    );
+
+    // The operator binds the node's address (and, to exercise conflicts,
+    // the control plane node's InternalIP too): the pending request is
+    // re-evaluated on the Node update, approved and served.
+    let cp: Kube<Node> = get(&admin, None, "cp").await.unwrap();
+    let cp_ip: IpAddr =
+        cp.0.status
+            .addresses
+            .iter()
+            .find(|a| a.type_ == "InternalIP")
+            .expect("cp InternalIP")
+            .address
+            .parse()
+            .unwrap();
+    let bound = operator_binds(&admin, NODE, &format!("{NODE_IP}, {cp_ip}")).await;
     let addr = serving(&agent).await;
     assert_eq!(addr.ip(), node_ip);
     assert_ne!(addr.port(), 0, "an ephemeral port was bound");
 
     // The Node publishes the port actually bound.
-    let n = eventually("node-s Ready", WAIT, || node_ready(&admin, NODE)).await;
-    assert_eq!(
-        n.status.daemon_endpoints.kubelet_endpoint.port,
-        i32::from(addr.port())
-    );
+    let port = i32::from(addr.port());
+    eventually("endpoint port published", WAIT, || async {
+        let n: Kube<Node> = get(&admin, None, NODE).await.ok()?;
+        (n.0.status.daemon_endpoints.kubelet_endpoint.port == port).then_some(())
+    })
+    .await;
 
-    // Exactly one serving CSR, approved as the node's own request.
+    // Exactly one serving CSR (the first one), approved as the node's own
+    // request and bound to its Node UID.
     let mine = issued_serving_csrs(&admin, NODE).await;
     assert_eq!(mine.len(), 1, "{mine:?}");
+    assert_eq!(mine[0].metadata.name, first.metadata.name);
     assert_eq!(
         condition(&mine[0], "Approved"),
         Some(REASON_NODE_SERVING_AUTO_APPROVED)
+    );
+    let approval = mine[0]
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "Approved")
+        .unwrap();
+    assert!(
+        approval
+            .message
+            .ends_with(&format!(" nodeUID={}", bound.0.metadata.uid)),
+        "{}",
+        approval.message
     );
 
     // Persisted as ONE 0600 file.
@@ -441,38 +623,28 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
         "{status}"
     );
 
-    // A serving certificate for ANOTHER node's address (the control plane
-    // node's InternalIP), requested as this node: denied.
-    let cp: Kube<Node> = get(&admin, None, "cp").await.unwrap();
-    let cp_ip: IpAddr =
-        cp.0.status
-            .addresses
-            .iter()
-            .find(|a| a.type_ == "InternalIP")
-            .expect("cp InternalIP")
-            .address
-            .parse()
-            .unwrap();
-    let node_client = RemoteClient::from_config(
-        RemoteClientConfig::new(url.clone())
-            .unwrap()
-            .with_ca_file(ca.clone())
-            .with_private_client_cert_files(
-                cfg.client_cert_path(),
-                cfg.client_cert_path(),
-                Duration::from_secs(3600),
-            ),
-    )
-    .unwrap();
-    let err = Box::pin(request_serving_certificate(&node_client, NODE, cp_ip, None))
-        .await
-        .err()
-        .expect("a serving certificate for another node's address must be denied")
-        .to_string();
-    assert!(
-        err.contains("Denied") && err.contains(REASON_NODE_SERVING_SAN_MISMATCH),
-        "{err}"
-    );
+    // Requests as this node for ANOTHER node's address (the control plane
+    // node's InternalIP, bound to this node too but reported by cp; also
+    // in IPv4-mapped IPv6 form) or a wildcard name: never approved, never
+    // denied — left pending.
+    let mapped = match cp_ip {
+        IpAddr::V4(v4) => IpAddr::V6(v4.to_ipv6_mapped()),
+        v6 @ IpAddr::V6(_) => v6,
+    };
+    let foreign: [(&str, &[&str], Vec<IpAddr>); 4] = [
+        ("ep-cp-ip", &[NODE], vec![cp_ip]),
+        ("ep-cp-mapped", &[NODE], vec![mapped]),
+        ("ep-wildcard", &["*.node-s"], vec![node_ip]),
+        ("ep-star", &["*"], vec![node_ip]),
+    ];
+    for (name, dns, ips) in &foreign {
+        submit_serving_csr(&node_client, name, NODE, dns, ips).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for (name, ..) in &foreign {
+        let c = csr_named(&admin, name).await;
+        assert!(undecided(&c), "{name}: {:?}", c.status);
+    }
     // … and for another node's identity: rejected or never approved.
     let other = generate_node_serving_csr("cp", &["cp".to_owned()], &[cp_ip]).unwrap();
     let mut impersonate = CertificateSigningRequest::default();
@@ -527,6 +699,154 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
         (n.0.status.daemon_endpoints.kubelet_endpoint.port == port2).then_some(())
     })
     .await;
+    assert!(agent.shutdown().await.is_none());
+
+    // A persisted pair that does not chain to the cluster CA (a node-shaped
+    // leaf of another CA), or whose key does not match its certificate, is
+    // a cache miss: a fresh certificate is requested before serving.
+    let genuine = std::fs::read_to_string(&pem_path).unwrap();
+    let genuine_cert = rk_authn::decode_pem_all(&genuine, "CERTIFICATE").unwrap();
+    let foreign_ca =
+        rk_authn::ClusterCa::generate(&rk_authn::CaBootstrapConfig::default(), &SystemClock)
+            .unwrap();
+    let forged_key = generate_node_serving_csr(NODE, &[NODE.to_owned()], &[node_ip]).unwrap();
+    let forged = {
+        let parsed = rk_authn::parse_csr_pem(forged_key.csr_pem.as_bytes()).unwrap();
+        let mut spec = LeafCertSpec::server(
+            format!("system:node:{NODE}"),
+            vec![NODE.to_owned()],
+            vec![node_ip],
+        )
+        .with_usages(rk_authn::LeafKeyUsage::ServerAuth);
+        spec.organizations = vec!["system:nodes".to_owned()];
+        foreign_ca
+            .sign_spki(&spec, &parsed.spki_der, &SystemClock)
+            .unwrap()
+            .cert_pem
+    };
+    let genuine_cert_pem = rk_authn::encode_pem("CERTIFICATE", &genuine_cert[0]);
+    for (what, cert_pem, key_pem, issued) in [
+        ("another CA", forged, forged_key.key_pem.to_string(), 2),
+        (
+            "a mismatched key",
+            genuine_cert_pem,
+            forged_key.key_pem.to_string(),
+            3,
+        ),
+    ] {
+        std::fs::write(&pem_path, format!("{cert_pem}{key_pem}")).unwrap();
+        let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
+        let addr = serving(&agent).await;
+        assert_eq!(
+            issued_serving_csrs(&admin, NODE).await.len(),
+            issued,
+            "{what}: a fresh serving certificate must be requested"
+        );
+        let leaf = served_leaf(addr, name.clone(), &ca_pem).await;
+        assert!(
+            !genuine_cert.contains(&leaf),
+            "{what}: the served leaf is the fresh one"
+        );
+        let stored = std::fs::read_to_string(&pem_path).unwrap();
+        assert!(!stored.contains(&cert_pem), "{what}: replaced on disk");
+        assert!(agent.shutdown().await.is_none());
+    }
+    server.shutdown().await.unwrap();
+}
+
+/// A `--kubeconfig` agent never trusts the API server's CA for inbound
+/// clients: without `--client-ca-file` an explicit `--kubelet-port` is a
+/// configuration error and no port means no endpoint; with one, ONLY
+/// client certificates of that CA authenticate (the cluster CA's are
+/// refused), while the serving certificate still chains to the cluster CA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kubeconfig_agent_endpoint_trusts_only_its_client_ca_file() {
+    const KNODE: &str = "node-k";
+    const KNODE_IP: &str = "127.0.0.3";
+    let dir = test_dir("kubelet-endpoint-client-ca");
+    let server = Box::pin(SingleNodeServer::start(join_config(&dir, Vec::new())))
+        .await
+        .unwrap();
+    let ca = dir.join("ca.crt");
+    let ca_pem = server.pki().ca_cert_pem().to_owned();
+    std::fs::write(&ca, &ca_pem).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let (cert_pem, key_pem) = Box::pin(operator_issued(&admin, "op-node-k", KNODE)).await;
+    let kubeconfig =
+        write_node_kubeconfig(&dir, server.server_url(), &ca, KNODE, &cert_pem, &key_pem);
+    let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig(kubeconfig), KNODE);
+    cfg.data_dir = dir.join(KNODE);
+    cfg.runtime = AgentRuntime::Fake;
+    cfg.lease_renew_interval = Some(Duration::from_millis(300));
+    cfg.node_ip = KNODE_IP.to_owned();
+    let node_ip: IpAddr = KNODE_IP.parse().unwrap();
+
+    // Without --client-ca-file: an explicit port is refused up front …
+    let mut explicit = cfg.clone();
+    explicit.kubelet_port = Some(0);
+    let e = Box::pin(start_agent(explicit))
+        .await
+        .err()
+        .expect("--kubelet-port without --client-ca-file")
+        .to_string();
+    assert!(e.contains("--client-ca-file"), "{e}");
+    // … and no port means a cleanly disabled endpoint (nothing reserved).
+    let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    match agent.kubelet_endpoint() {
+        EndpointState::Disabled(why) => assert!(why.contains("--client-ca-file"), "{why}"),
+        other => panic!("expected a disabled endpoint, got {other:?}"),
+    }
+    assert!(agent.shutdown().await.is_none());
+
+    // With --client-ca-file (a CA distinct from the cluster CA).
+    let clients_ca =
+        rk_authn::ClusterCa::generate(&rk_authn::CaBootstrapConfig::default(), &SystemClock)
+            .unwrap();
+    let clients_ca_file = dir.join("kubelet-clients-ca.crt");
+    std::fs::write(&clients_ca_file, clients_ca.cert_pem()).unwrap();
+    cfg.client_ca_file = Some(clients_ca_file);
+    cfg.kubelet_port = Some(0);
+    let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    eventually("node-k Ready", WAIT, || node_ready(&admin, KNODE)).await;
+    operator_binds(&admin, KNODE, KNODE_IP).await;
+    let addr = serving(&agent).await;
+    let name = ServerName::IpAddress(node_ip.into());
+    let leaf =
+        rk_authn::parse_certificate(&served_leaf(addr, name.clone(), &ca_pem).await).unwrap();
+    assert_eq!(leaf.subject_cn.as_deref(), Some("system:node:node-k"));
+
+    let healthz = get_head(addr, "/healthz");
+    let accepted = clients_ca
+        .sign_leaf(
+            &LeafCertSpec::client("kube-apiserver-kubelet-client", Vec::new()),
+            &SystemClock,
+        )
+        .unwrap();
+    let (code, body) = request(
+        addr,
+        name.clone(),
+        tls_config(&ca_pem, Some((&accepted.cert_pem, &accepted.key_pem))),
+        &healthz,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "client CA file certificate: {body}");
+    // Signed only by the outbound (cluster / API server) CA: refused.
+    let outbound = server
+        .pki()
+        .issue_client_cert("kube-apiserver-kubelet-client", Vec::new())
+        .unwrap();
+    match request(
+        addr,
+        name.clone(),
+        tls_config(&ca_pem, Some((&outbound.cert_pem, &outbound.key_pem))),
+        &healthz,
+    )
+    .await
+    {
+        Err(_) => {}
+        Ok((code, body)) => assert_eq!(code, 401, "outbound-CA client certificate: {body}"),
+    }
     assert!(agent.shutdown().await.is_none());
     server.shutdown().await.unwrap();
 }

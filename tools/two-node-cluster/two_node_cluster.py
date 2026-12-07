@@ -28,7 +28,9 @@ L2-adjacent peers only), removed on teardown.
 Coexistence with K3s on node B is documented as code in `COEXISTENCE`
 (no known gaps: `rustkube agent --kubelet-port` serves its own kubelet API
 on a private port, so logs / exec / port-forward of node-B pods never reach
-K3s's kubelet on 10250).
+K3s's kubelet on 10250). Once node B is Ready the harness, as the operator,
+binds node B's serving address (`SERVING_ADDRESSES_ANNOTATION`): only then
+does the control plane approve the agent's kubelet serving certificate.
 
 Teardown (always, also on SIGINT/SIGTERM/SIGHUP and via `teardown`) runs
 agent before server; per node: stop units, `cgroup.kill` the run's cgroup,
@@ -92,6 +94,13 @@ DEFAULT_KUBELET_PORT = 20250
 # `rustkube agent --kubelet-port` on node B (its own kubelet API, published
 # in the Node's status.daemonEndpoints; never K3s's 10250).
 DEFAULT_AGENT_KUBELET_PORT = 20251
+# Node annotation (operator-owned: NodeRestriction forbids the node itself to
+# write it) holding the addresses node B's kubelet serving certificate may
+# name; the control plane approves the agent's serving CSR only once set.
+SERVING_ADDRESSES_ANNOTATION = "node-restriction.kubernetes.io/kubelet-serving-addresses"
+# Bound on the first `kubectl logs` per node (node B: until its serving
+# certificate is approved after the binding and the endpoint serves).
+STREAMING_WAIT_SECS = 180
 DEFAULT_CLUSTER_CIDR = "10.247.0.0/16"
 DEFAULT_SERVER_POD_CIDR = "10.247.0.0/24"
 DEFAULT_AGENT_POD_CIDR = "10.247.1.0/24"
@@ -139,10 +148,12 @@ COEXISTENCE: tuple[tuple[str, str, str, str], ...] = (
         "kubelet-port",
         "K3s kubelet :10250 (+ healthz :10248)",
         "`rustkube agent --kubelet-port` (20251) on node B's IP, published in status.daemonEndpoints; its serving "
-        "cert comes from a kubelet-serving CSR (SANs: the agent node's own name + IP), persisted 0600 under "
-        "<agent-data>/pki; node A kubelet on --kubelet-port (20250)",
-        "isolated (the API server dials only the published port and verifies the RustKube CA + node IP; "
-        "the agent authenticates only RustKube-CA client certs, authorizes by SubjectAccessReview)",
+        "cert comes from a kubelet-serving CSR (SANs: the agent node's own name + IP), approved once the harness "
+        "binds node B's IP (operator-owned Node annotation), persisted 0600 under <agent-data>/pki; node A kubelet "
+        "on --kubelet-port (20250)",
+        "isolated (the API server dials only the published port and verifies the RustKube CA, node IP and "
+        "system:node:<B>; the agent authenticates only --client-ca-file (RustKube CA) client certs, authorizes "
+        "by SubjectAccessReview)",
     ),
     ("metrics-healthz", "kube-proxy :10249/:10256, controller-manager :10257, scheduler :10259", "agent: none; node A metrics 127.0.0.1:--metrics-port", "isolated"),
     (
@@ -628,12 +639,19 @@ def agent_argv(p: Plan) -> list[str]:
         str(p.agent_ip),
         "--kubelet-port",
         str(p.agent_kubelet_port),
+        # The API server's kubelet client certificate chains to the RustKube
+        # CA (a bootstrap-kubeconfig agent never reuses its outbound CA).
+        "--client-ca-file",
+        paths["ca"],
         "--data-dir",
         paths["data"],
         "--pod-cidr",
         p.agent_pod_cidr,
         "--runtime-socket",
         paths["rt_socket"],
+        # The run's rustkube-rt `--cgroup-parent` (pod usage + offline kill).
+        "--cgroup-parent",
+        p.cgroup("agent"),
         "--cni-conf-dir",
         paths["cni_conf_dir"],
         "--cni-bin-dir",
@@ -1574,6 +1592,12 @@ class Cluster:
 
         self.check("discovery", lambda: check_discovery(self.kubectl("api-versions")["stdout"]))
         self.check("nodes-ready", lambda: self.wait("both nodes Ready", lambda: check_nodes(self.kjson("get", "nodes"), p), timeout=240, interval=3))
+
+        def bind_serving_addresses() -> str:
+            self.kubectl(*serving_binding_args(p))
+            return f"{names['agent']} kubelet serving addresses bound to {p.agent_ip}"
+
+        self.check("agent-serving-binding", bind_serving_addresses)
         ns = p.namespace()
         self.kubectl("apply", "-f", "-", stdin=json.dumps(namespace_manifest(ns, p.run_id)))
         self.wait("default ServiceAccount", lambda: self.kubectl("-n", ns, "get", "serviceaccount", "default", check=False)["rc"] == 0, timeout=60)
@@ -1633,8 +1657,14 @@ class Cluster:
         self.check("pod-network-b-to-a", succeeded("net-b-to-a", names["agent"]))
 
         def streaming(pod: str) -> str:
-            logs = self.kubectl("-n", ns, "logs", pod, "--request-timeout=30s", check=False)
-            expect(logs["rc"] == 0 and SLEEPER_MARKER in logs["stdout"], f"kubectl logs {pod}: {logs['stderr'].strip()[-300:]}")
+            def logs_ok() -> str:
+                logs = self.kubectl("-n", ns, "logs", pod, "--request-timeout=30s", check=False)
+                expect(logs["rc"] == 0 and SLEEPER_MARKER in logs["stdout"], f"kubectl logs {pod}: {logs['stderr'].strip()[-300:]}")
+                return "ok"
+
+            # Bounded: node B serves only once its serving certificate was
+            # approved (after `agent-serving-binding`) and installed.
+            self.wait(f"kubectl logs {pod}", logs_ok, timeout=STREAMING_WAIT_SECS, interval=3)
             ex = self.kubectl("-n", ns, "exec", pod, "--request-timeout=30s", "--", "echo", "rk2n-exec-ok", check=False)
             expect(ex["rc"] == 0 and "rk2n-exec-ok" in ex["stdout"], f"kubectl exec {pod}: {ex['stderr'].strip()[-300:]}")
             return "logs + exec ok"
@@ -1642,6 +1672,14 @@ class Cluster:
         self.check("logs-exec-server-node", lambda: streaming("sleep-a"))
         # Through the API server to `rustkube agent --kubelet-port` on node B.
         self.check("logs-exec-agent-node", lambda: streaming("sleep-b"))
+
+        def resource_metrics() -> str:
+            raw = self.kubectl("get", "--raw", f"/api/v1/nodes/{names['agent']}/proxy/metrics/resource", "--request-timeout=30s", check=False)
+            expect(raw["rc"] == 0, f"nodes/{names['agent']}/proxy/metrics/resource: {raw['stderr'].strip()[-300:]}")
+            return check_resource_metrics(raw["stdout"], ns, "sleep-b")
+
+        # Usage of node B's containers, read under the agent's --cgroup-parent.
+        self.check("agent-node-resource-metrics", lambda: self.wait("sleep-b usage in /metrics/resource", resource_metrics, timeout=120, interval=5))
 
     def run_hooks(self, run_cmd: str | None, focus: str | None) -> None:
         p = self.plan
@@ -1773,6 +1811,34 @@ def _cond(obj: dict, ty: str) -> str:
         if c.get("type") == ty:
             return str(c.get("status"))
     return "Unknown"
+
+
+def serving_binding_args(p: Plan) -> list[str]:
+    """kubectl args binding node B's kubelet serving address (as the operator)."""
+    expect(p.agent_ip, "agent IP unknown")
+    return ["annotate", "--overwrite", "node", p.node_name("agent"), f"{SERVING_ADDRESSES_ANNOTATION}={p.agent_ip}"]
+
+
+def check_resource_metrics(text: str, ns: str, pod: str) -> str:
+    """`/metrics/resource` must carry CPU and memory samples of `ns/pod`'s
+    containers (memory > 0): usage is read under the agent's cgroup parent."""
+    want = ("container_cpu_usage_seconds_total", "container_memory_working_set_bytes")
+    got: dict[str, float] = {}
+    for line in text.splitlines():
+        name, brace, rest = line.partition("{")
+        if not brace or name not in want:
+            continue
+        labels, _, sample = rest.partition("}")
+        if f'namespace="{ns}"' not in labels or f'pod="{pod}"' not in labels:
+            continue
+        try:
+            got[name] = float(sample.split()[0])
+        except (IndexError, ValueError):
+            continue
+    missing = [m for m in want if m not in got]
+    expect(not missing, f"no {', '.join(missing)} sample for {ns}/{pod}")
+    expect(got["container_memory_working_set_bytes"] > 0, f"zero working set for {ns}/{pod}")
+    return f"{pod}: cpu {got['container_cpu_usage_seconds_total']}s, memory {int(got['container_memory_working_set_bytes'])} B"
 
 
 def check_discovery(api_versions: str) -> str:

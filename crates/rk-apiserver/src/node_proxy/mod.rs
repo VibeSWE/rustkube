@@ -804,7 +804,7 @@ impl NodeProxy {
         let kubelet =
             |k: KubeletEndpoint, path_and_query: String, pod_uid: Option<String>| Located {
                 up: Upstream {
-                    via: Via::Kubelet,
+                    via: Via::Kubelet { node: k.node },
                     host: k.host,
                     port: k.port,
                     proxyable_only: false,
@@ -900,7 +900,8 @@ impl NodeProxy {
             }
             (ProxyKind::NodeProxy, Decoded::Proxy { path }) => {
                 let k = self.kubelet_of(p, snp.name).await?;
-                let up = target::node_proxy_target((k.host, k.port), snp.scheme, snp.port)?;
+                let up =
+                    target::node_proxy_target(&k.node, (k.host, k.port), snp.scheme, snp.port)?;
                 let path = headers::clean_path(&format!("/{path}"))?;
                 let prefix = format!("/api/v1/nodes/{}/proxy", route.id);
                 backend(up, with_query(path, raw_query), prefix)

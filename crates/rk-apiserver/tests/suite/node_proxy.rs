@@ -118,6 +118,20 @@ fn server_cert(ca: &ClusterCa, dns: &[&str], ips: &[IpAddr]) -> SignedCertificat
     .unwrap()
 }
 
+/// The genuine serving certificate of `node`'s kubelet: `system:node:<node>`
+/// with the node's name and 127.0.0.1 as SANs.
+fn kubelet_cert(ca: &ClusterCa, node: &str) -> SignedCertificate {
+    ca.sign_leaf(
+        &LeafCertSpec::server(
+            format!("system:node:{node}"),
+            vec![node.to_owned(), "localhost".to_owned()],
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        ),
+        &SystemClock,
+    )
+    .unwrap()
+}
+
 fn client_cert(ca: &ClusterCa, user: &str, groups: &[&str]) -> SignedCertificate {
     ca.sign_leaf(
         &LeafCertSpec::client(user, groups.iter().map(|g| (*g).to_owned()).collect()),
@@ -733,7 +747,7 @@ impl Rig {
         std::fs::create_dir_all(&log_root).unwrap();
 
         // Real kubelet: mTLS (x509) authn + `system:masters` authz.
-        let kubelet_serving = server_cert(&ca, &["localhost"], &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let kubelet_serving = kubelet_cert(&ca, NODE);
         let bundle = rk_authn::CaBundle::from_single_der(ca.cert_der()).unwrap();
         let chain = rk_authn::AuthenticatorChain::new()
             .with_x509(Arc::new(rk_authn::X509Authenticator::new(bundle)));
@@ -2884,6 +2898,63 @@ async fn kubelet_serving_cert_is_verified_and_client_cert_presented() {
         );
     }
 
+    // (c) Trusted CA and the node address, but the genuine kubelet
+    // certificate of ANOTHER node (node A publishes node B's address and
+    // port): refused right after the handshake, before any request byte.
+    // (d) Neither a `system:node:` subject nor the node's exact DNS name
+    // (only a wildcard): refused likewise.
+    let node_b = kubelet_cert(&rig.ca, "impostor-b");
+    let wildcard = rig
+        .ca
+        .sign_leaf(
+            &LeafCertSpec::server(
+                "kubelet",
+                vec!["*.impostor".to_owned(), "*".to_owned()],
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ),
+            &SystemClock,
+        )
+        .unwrap();
+    for (node, cert) in [("impostor-a", &node_b), ("wild-a", &wildcard)] {
+        let (port, handshakes, bytes) = rogue_kubelet(cert).await;
+        rig.add_node(node, port).await;
+        rig.add_pod(&format!("{node}-pod"), Some(node), &[("app", &[])])
+            .await;
+        for (user, path) in [
+            ("proxier", format!("/api/v1/nodes/{node}/proxy/healthz")),
+            (
+                "streamer",
+                format!("/api/v1/namespaces/default/pods/{node}-pod/log"),
+            ),
+        ] {
+            let (code, _, body) = rig.call(Some(user), "GET", &path, &[], b"").await;
+            assert_eq!(
+                code,
+                StatusCode::BAD_GATEWAY,
+                "{path}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let st = Rig::status_of(&body);
+            assert!(
+                st["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("does not identify node"),
+                "{st}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            handshakes.load(Ordering::SeqCst) > 0,
+            "{node}: chain is trusted"
+        );
+        assert_eq!(
+            bytes.load(Ordering::SeqCst),
+            0,
+            "{node}: no request byte may reach another node's kubelet"
+        );
+    }
+
     // The real kubelet rejects an apiserver that presents no client cert.
     let anon = Rig::start_with(KubeletOpts {
         client_cert: false,
@@ -4129,8 +4200,9 @@ fn kubelet_client_tls(rig: &Rig) -> TlsConnector {
     TlsConnector::from(Arc::new(cfg))
 }
 
-fn kubelet_acceptor(rig: &Rig) -> TlsAcceptor {
-    let serving = server_cert(&rig.ca, &["localhost"], &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+/// TLS acceptor presenting `node`'s genuine kubelet serving certificate.
+fn kubelet_acceptor(rig: &Rig, node: &str) -> TlsAcceptor {
+    let serving = kubelet_cert(&rig.ca, node);
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -4161,7 +4233,7 @@ async fn read_head<T: tokio::io::AsyncRead + Unpin>(io: &mut T) -> Option<Vec<u8
 /// anything else is relayed over mTLS to the real kubelet. Returns its port,
 /// the WebSocket attempts and the relayed requests.
 async fn spdy_only_kubelet(rig: &Rig) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    let acceptor = kubelet_acceptor(rig);
+    let acceptor = kubelet_acceptor(rig, "spdy-node");
     let connector = kubelet_client_tls(rig);
     let kubelet = rig.kubelet_port;
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -4374,10 +4446,10 @@ type Script = fn(&str) -> String;
 /// (node, script, node declares WebSockets, method, headers, message).
 type UpgradeCase<'a> = (&'a str, Script, bool, &'a str, &'a [Header<'a>], &'a str);
 
-/// A TLS "kubelet" (trusted serving certificate) answering every request
-/// with `respond(request head)`, then closing.
-async fn scripted_kubelet(rig: &Rig, respond: Script) -> u16 {
-    let acceptor = kubelet_acceptor(rig);
+/// A TLS "kubelet" of `node` (its trusted serving certificate) answering
+/// every request with `respond(request head)`, then closing.
+async fn scripted_kubelet(rig: &Rig, node: &str, respond: Script) -> u16 {
+    let acceptor = kubelet_acceptor(rig, node);
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = l.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -4517,7 +4589,7 @@ async fn upstream_upgrades_are_validated_strictly() {
         ),
     ];
     for (node, script, websockets, method, hdrs, why) in cases {
-        let port = scripted_kubelet(&rig, script).await;
+        let port = scripted_kubelet(&rig, node, script).await;
         let features: &[&str] = if websockets {
             &[KUBELET_WEBSOCKETS_FEATURE]
         } else {
@@ -4593,7 +4665,7 @@ async fn restricted_websocket_port_forward_pins_the_upstream_subprotocol() {
         ("pf-pin", prefers_tunnel, StatusCode::SWITCHING_PROTOCOLS),
         ("pf-rogue", always_tunnel, StatusCode::BAD_GATEWAY),
     ] {
-        let port = scripted_kubelet(&rig, script).await;
+        let port = scripted_kubelet(&rig, node, script).await;
         rig.add_node_with(node, port, &[KUBELET_WEBSOCKETS_FEATURE])
             .await;
         let pod = format!("{node}-pod");

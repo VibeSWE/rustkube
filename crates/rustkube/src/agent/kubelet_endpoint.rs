@@ -4,9 +4,10 @@
 //!
 //! ```text
 //!  API server NodeProxy ──mTLS──▶ <node-ip>:<kubelet-port>  (this module)
-//!    client cert CN=kube-apiserver-kubelet-client (cluster CA)
+//!    client cert CN=kube-apiserver-kubelet-client (client CA)
 //!    verifies this endpoint's serving cert against the cluster CA + node IP SAN
-//!                                 │ authn: X.509 client cert chained to the cluster CA
+//!    and that its subject is system:node:<this node>
+//!                                 │ authn: X.509 client cert chained to the client CA
 //!                                 │ authz: SubjectAccessReview (nodes/<subresource>, this node)
 //!                                 ▼
 //!  rustkube_server_single::node_kubelet_server (the SAME handlers as the embedded node)
@@ -22,22 +23,32 @@
 //!   (`CN=system:node:<node>`, `O=system:nodes`, SANs: exactly DNS `<node>` and
 //!   IP `<node-ip>`, usages `digital signature` + `server auth`), created by
 //!   the node itself over its mTLS client. The control plane approves only a
-//!   node's own request whose SANs are that node's own name / addresses and
-//!   no other node's (`rk_controller_manager::csr` module docs). Before use the
-//!   issued leaf must carry exactly the request's public key, subject, SANs
-//!   and the `serverAuth` EKU, not be a CA, and be valid now.
+//!   node's own request whose SANs are bound to that node by the control
+//!   plane (its `node-restriction.kubernetes.io/kubelet-serving-addresses`
+//!   annotation, see the `rk_controller_manager::csr` module docs); until an
+//!   operator / the control plane sets that binding the request stays
+//!   pending (transient errors while waiting are retried on the SAME
+//!   request and key). Before use, the issued leaf must carry exactly the
+//!   request's public key, subject, SANs and the `serverAuth` EKU, not be a
+//!   CA, be valid now, AND chain to the serving trust anchor (the cluster CA
+//!   the agent's credential pins) for `serverAuth` at the node IP.
 //! * **Persistence.** Certificate + key are ONE `0600` PEM,
 //!   `<data-dir>/pki/`[`SERVING_CERT_FILE`] (`O_NOFOLLOW` directory, atomic
 //!   rename, like the client credential). On restart it is reused only if it
-//!   still matches this node's name AND current node IP and is not about to
-//!   expire; otherwise a new one is requested before serving.
+//!   still matches this node's name AND current node IP, its key matches the
+//!   leaf, its chain verifies against the serving trust anchor, and it is
+//!   not about to expire; otherwise a new one is requested before serving.
 //! * **Rotation** at `--cert-rotation-fraction` of the lifetime (also with a
 //!   static `--kubeconfig` client credential): new handshakes get the new
 //!   pair, established streams keep theirs. Failures retry with backoff; the
 //!   old certificate keeps serving until it expires.
 //! * **Never unauthenticated.** Only an X.509 client certificate chaining to
-//!   the cluster CA authenticates (bearer tokens are refused: there is no
-//!   TokenReview here); every request is then authorized by a
+//!   the CLIENT CA authenticates (bearer tokens are refused: there is no
+//!   TokenReview here): `--client-ca-file`, else (bootstrap-token mode only)
+//!   `--ca-cert`. A `--bootstrap-kubeconfig` / `--kubeconfig` agent never
+//!   trusts its outbound API-server CA for inbound clients (e.g. K3s signs
+//!   every client with a separate CA): without `--client-ca-file` it has no
+//!   endpoint. Every request is then authorized by a
 //!   `SubjectAccessReview` of the CALLER for `nodes/<subresource>` of THIS
 //!   node (upstream `pkg/kubelet/server/auth.go`), created by the node
 //!   itself. Any SAR error or timeout denies.
@@ -67,7 +78,7 @@ use rk_kubelet_streaming::backend::BoxFuture;
 use rk_kubelet_streaming::{KubeletServer, ReloadableServingCert, ServerHandle, TlsMaterial};
 use rustkube_server_single::node_metrics::UsageMode;
 use rustkube_server_single::{NodeKubeletSources, NodeRuntime, node_kubelet_server};
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -104,8 +115,9 @@ const SERVING_RETRY_MAX: Duration = Duration::from_secs(300);
 /// Where the endpoint stands (see [`super::AgentHandle::kubelet_endpoint`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EndpointState {
-    /// No endpoint (the node IP is not an address of this host).
-    Disabled,
+    /// No endpoint, and why (no client CA configured, or the node IP is not
+    /// an address of this host).
+    Disabled(String),
     /// Waiting for the first serving certificate.
     Pending,
     /// Serving on this address.
@@ -237,14 +249,66 @@ impl ServingPair {
     }
 }
 
-/// The on-disk serving certificate when it still matches `node` at `ip` and
-/// stays valid for at least [`SERVING_MIN_REMAINING_SECS`]; anything else
-/// (absent, another node / IP, expiring, malformed) is `None` and replaced.
-/// A non-private file is refused (see `read_private_file`).
+/// Checks that `pair` can serve as this node's endpoint at `ip`: its key
+/// matches the leaf, and the chain verifies against `serving_ca` (the
+/// cluster CA the API server trusts for kubelets) for `serverAuth` and the
+/// IP SAN `ip` at `now` (unix seconds).
+///
+/// # Errors
+/// A key / leaf mismatch, an unusable trust anchor, or a chain that does
+/// not verify.
+fn verify_serving_pair(
+    pair: &ServingPair,
+    serving_ca: &[Vec<u8>],
+    ip: IpAddr,
+    now: i64,
+) -> Result<(), AgentError> {
+    use rustls::client::danger::ServerCertVerifier as _;
+    ReloadableServingCert::new(pair.chain.clone(), pair.key())
+        .map_err(|e| agent_err(format!("serving key does not match its certificate: {e}")))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for der in serving_ca {
+        roots
+            .add(CertificateDer::from(der.clone()))
+            .map_err(|e| agent_err(format!("serving trust anchor: {e}")))?;
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| agent_err(format!("serving trust anchor: {e}")))?;
+    let (leaf, intermediates) = pair
+        .chain
+        .split_first()
+        .ok_or_else(|| agent_err("serving certificate chain is empty"))?;
+    let at = UnixTime::since_unix_epoch(Duration::from_secs(u64::try_from(now).unwrap_or(0)));
+    verifier
+        .verify_server_cert(
+            leaf,
+            intermediates,
+            &ServerName::IpAddress(ip.into()),
+            &[],
+            at,
+        )
+        .map_err(|e| {
+            agent_err(format!(
+                "serving certificate does not verify against the cluster CA for {ip}: {e}"
+            ))
+        })?;
+    Ok(())
+}
+
+/// The on-disk serving certificate when it still matches `node` at `ip`,
+/// verifies against `serving_ca` ([`verify_serving_pair`]) and stays valid
+/// for at least [`SERVING_MIN_REMAINING_SECS`]; anything else (absent,
+/// another node / IP / CA, a mismatched key, expiring, malformed) is `None`
+/// and replaced. A non-private file is refused (see `read_private_file`).
 fn load_serving_cert(
     data_dir: &Path,
     node: &str,
     ip: IpAddr,
+    serving_ca: &[Vec<u8>],
 ) -> Result<Option<ServingPair>, AgentError> {
     let (dir, pki_dir) = open_pki_dir(data_dir)?;
     let Some((pem, _mtime)) = read_private_file(&dir, &pki_dir, SERVING_CERT_FILE)? else {
@@ -257,7 +321,12 @@ fn load_serving_cert(
     if info.not_before > now || info.not_after.saturating_sub(now) < SERVING_MIN_REMAINING_SECS {
         return Ok(None);
     }
-    Ok(ServingPair::from_pem(&pem, info).ok())
+    let Ok(pair) = ServingPair::from_pem(&pem, info) else {
+        return Ok(None);
+    };
+    Ok(verify_serving_pair(&pair, serving_ca, ip, now)
+        .is_ok()
+        .then_some(pair))
 }
 
 /// Atomically installs certificate + key as ONE `0600` PEM
@@ -278,13 +347,11 @@ fn rejection(csr: &CertificateSigningRequest) -> Option<String> {
 }
 
 /// Requests a kubelet serving certificate for `node` at `ip` as the node
-/// itself (see the module docs), waits until the control plane issued it
-/// (polling fast for [`CSR_ISSUE_TIMEOUT`], then every
-/// [`SERVING_SLOW_POLL`]: a pending request is never re-submitted), and
-/// verifies it ([`verify_issued_serving_cert`]). Nothing is persisted.
+/// itself (see the module docs) and waits for it
+/// ([`await_serving_certificate`]). Nothing is persisted.
 ///
 /// # Errors
-/// API failures, a `Denied` / `Failed` / deleted request, or an issued
+/// A failed create, a `Denied` / `Failed` / deleted request, or an issued
 /// certificate failing verification.
 pub async fn request_serving_certificate<C: RkClient>(
     client: &C,
@@ -302,7 +369,6 @@ pub async fn request_serving_certificate<C: RkClient>(
     if name.len() > 253 {
         name = format!("node-serving-{nanos:x}");
     }
-    let ctx = enroll_ctx();
     let mut csr = CertificateSigningRequest::default();
     csr.metadata.name.clone_from(&name);
     csr.spec = CertificateSigningRequestSpec {
@@ -316,29 +382,58 @@ pub async fn request_serving_certificate<C: RkClient>(
         ..CertificateSigningRequestSpec::default()
     };
     client
-        .create_typed(&ctx, &Kube::new(csr), &CreateOptions::default())
+        .create_typed(&enroll_ctx(), &Kube::new(csr), &CreateOptions::default())
         .await
         .map_err(|e| agent_err(format!("create serving CSR {name}: {e}")))?;
+    let pem = Box::pin(await_serving_certificate(client, &name)).await?;
+    let info = verify_issued_serving_cert(&pem, node, ip, &generated.public_key, unix_now())
+        .map_err(|e| agent_err(format!("serving CSR {name}: {e}")))?;
+    Ok(super::IssuedCert {
+        cert_pem: pem,
+        key_pem: generated.key_pem,
+        info,
+    })
+}
+
+/// Waits until the serving request `name` is issued and returns its
+/// certificate PEM: polls fast for [`CSR_ISSUE_TIMEOUT`], then every
+/// [`SERVING_SLOW_POLL`] (a pending request is never re-submitted, so its
+/// key is kept). A failed GET is retried on the SAME request with backoff
+/// up to [`SERVING_SLOW_POLL`]; only a confirmed `404` or a `Denied` /
+/// `Failed` condition ends the wait.
+///
+/// # Errors
+/// The request was deleted, denied or failed, or its certificate is not
+/// UTF-8.
+pub async fn await_serving_certificate<C: RkClient>(
+    client: &C,
+    name: &str,
+) -> Result<String, AgentError> {
+    let ctx = enroll_ctx();
     let fast_until = tokio::time::Instant::now() + CSR_ISSUE_TIMEOUT;
+    let mut error_pause = CSR_POLL_INTERVAL;
     loop {
-        let got: CsrObj = client
-            .get_typed(&ctx, NamespaceScope::Cluster, &name, &GetOptions::default())
+        let got: CsrObj = match client
+            .get_typed(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
             .await
-            .map_err(|e| agent_err(format!("get serving CSR {name}: {e}")))?;
+        {
+            Ok(got) => got,
+            Err(e) if e.is_not_found() => {
+                return Err(agent_err(format!("serving CSR {name} was deleted: {e}")));
+            }
+            Err(_transient) => {
+                tokio::time::sleep(error_pause).await;
+                error_pause = error_pause.saturating_mul(2).min(SERVING_SLOW_POLL);
+                continue;
+            }
+        };
+        error_pause = CSR_POLL_INTERVAL;
         if let Some(why) = rejection(&got.0) {
             return Err(agent_err(format!("serving CSR {name} {why}")));
         }
         if let Some(cert) = got.0.status.certificate.filter(|c| !c.is_empty()) {
-            let pem = String::from_utf8(cert)
-                .map_err(|e| agent_err(format!("serving CSR {name}: not UTF-8: {e}")))?;
-            let info =
-                verify_issued_serving_cert(&pem, node, ip, &generated.public_key, unix_now())
-                    .map_err(|e| agent_err(format!("serving CSR {name}: {e}")))?;
-            return Ok(super::IssuedCert {
-                cert_pem: pem,
-                key_pem: generated.key_pem,
-                info,
-            });
+            return String::from_utf8(cert)
+                .map_err(|e| agent_err(format!("serving CSR {name}: not UTF-8: {e}")));
         }
         let pause = if tokio::time::Instant::now() < fast_until {
             CSR_POLL_INTERVAL
@@ -349,13 +444,36 @@ pub async fn request_serving_certificate<C: RkClient>(
     }
 }
 
-/// The cluster CA certificates (DER) of the agent's credential source: the
-/// trust anchors client certificates must chain to.
+/// The file of CA certificates inbound client certificates must chain to:
+/// `client_ca_file` (`--client-ca-file`) when given, else only in
+/// bootstrap-token mode its `--ca-cert`. `None` (no endpoint) for a
+/// `--bootstrap-kubeconfig` / `--kubeconfig` agent without one: the CA it
+/// trusts for the API server is never reused to authenticate clients.
+#[must_use]
+pub fn client_ca_source(src: &BootstrapSource, client_ca_file: Option<&Path>) -> Option<PathBuf> {
+    match (client_ca_file, src) {
+        (Some(file), _) => Some(file.to_path_buf()),
+        (None, BootstrapSource::Token { ca_cert, .. }) => Some(ca_cert.clone()),
+        (None, BootstrapSource::Kubeconfig(_) | BootstrapSource::NodeKubeconfig(_)) => None,
+    }
+}
+
+/// The CA certificates (DER, PEM or raw DER file) in `path`.
+///
+/// # Errors
+/// An unreadable or oversized file, or no / an invalid certificate.
+pub fn ca_file_ders(path: &Path) -> Result<Vec<Vec<u8>>, AgentError> {
+    ca_ders(read_ca_file(path)?)
+}
+
+/// The serving trust anchor: the cluster CA certificates (DER) the agent's
+/// credential source pins for the API server, which also signs kubelet
+/// serving certificates (the API server verifies them against it).
 ///
 /// # Errors
 /// An unreadable CA, no certificate, or a source that pins no CA (WebPKI
-/// roots / insecure): such an endpoint could not authenticate anyone.
-pub(super) fn cluster_ca_ders(src: &BootstrapSource) -> Result<Vec<Vec<u8>>, AgentError> {
+/// roots / insecure): no serving certificate could be verified.
+pub(super) fn serving_ca_ders(src: &BootstrapSource) -> Result<Vec<Vec<u8>>, AgentError> {
     let trust = match src {
         BootstrapSource::Token { ca_cert, .. } => CaTrust::File(ca_cert.clone()),
         BootstrapSource::Kubeconfig(p) | BootstrapSource::NodeKubeconfig(p) => {
@@ -370,10 +488,16 @@ pub(super) fn cluster_ca_ders(src: &BootstrapSource) -> Result<Vec<Vec<u8>>, Age
         CaTrust::File(path) => read_ca_file(&path)?,
         CaTrust::WebPkiRoots | CaTrust::InsecureSkipVerify => {
             return Err(agent_err(
-                "the credential pins no cluster CA: the kubelet endpoint cannot verify clients",
+                "the credential pins no cluster CA: the kubelet serving certificate cannot be \
+                 verified",
             ));
         }
     };
+    ca_ders(raw)
+}
+
+/// Certificates of a PEM bundle or a single raw DER certificate.
+fn ca_ders(raw: Vec<u8>) -> Result<Vec<Vec<u8>>, AgentError> {
     match core::str::from_utf8(&raw) {
         Ok(text) if text.contains("-----BEGIN") => non_empty(
             decode_pem_all(text, "CERTIFICATE")
@@ -532,7 +656,10 @@ pub(super) struct EndpointParams {
     pub(super) fraction: f64,
     pub(super) expiration: Option<Duration>,
     pub(super) client: RemoteClient,
+    /// Trust anchors inbound client certificates must chain to.
     pub(super) client_ca: Vec<Vec<u8>>,
+    /// Trust anchors this endpoint's own serving certificate must chain to.
+    pub(super) serving_ca: Vec<Vec<u8>>,
     pub(super) runtime: NodeRuntime,
     pub(super) usage: UsageMode,
     pub(super) pods: KubeletPodLookup,
@@ -540,11 +667,17 @@ pub(super) struct EndpointParams {
 }
 
 /// The current serving pair: the on-disk one when still usable, else a
-/// freshly requested + installed one.
+/// freshly requested one, verified ([`verify_serving_pair`]) BEFORE it is
+/// installed (and served).
 async fn obtain(p: &EndpointParams, reuse: bool) -> Result<ServingPair, AgentError> {
     if reuse {
-        let (dir, node, ip) = (p.data_dir.clone(), p.node.clone(), p.ip);
-        if let Some(pair) = blocking(move || load_serving_cert(&dir, &node, ip)).await? {
+        let (dir, node, ip, ca) = (
+            p.data_dir.clone(),
+            p.node.clone(),
+            p.ip,
+            p.serving_ca.clone(),
+        );
+        if let Some(pair) = blocking(move || load_serving_cert(&dir, &node, ip, &ca)).await? {
             return Ok(pair);
         }
     }
@@ -555,16 +688,14 @@ async fn obtain(p: &EndpointParams, reuse: bool) -> Result<ServingPair, AgentErr
         p.expiration,
     ))
     .await?;
-    let (dir, cert_pem, key_pem) = (
-        p.data_dir.clone(),
-        issued.cert_pem.clone(),
-        issued.key_pem.clone(),
-    );
-    blocking(move || install_serving_cert(&dir, &cert_pem, &key_pem)).await?;
-    ServingPair::from_pem(
+    let pair = ServingPair::from_pem(
         &combined_pem(&issued.cert_pem, &issued.key_pem),
         issued.info,
-    )
+    )?;
+    verify_serving_pair(&pair, &p.serving_ca, p.ip, unix_now())?;
+    let (dir, cert_pem, key_pem) = (p.data_dir.clone(), issued.cert_pem, issued.key_pem);
+    blocking(move || install_serving_cert(&dir, &cert_pem, &key_pem)).await?;
+    Ok(pair)
 }
 
 /// Sleeps `d` unless shutdown comes first (`false` then).
@@ -638,7 +769,7 @@ pub(super) fn spawn(
 }
 
 /// The endpoint server presenting `pair` (rotatable), trusting exactly the
-/// cluster CA for client certificates, authorizing through SAR.
+/// client CA for client certificates, authorizing through SAR.
 fn build_server(
     p: &EndpointParams,
     pair: &ServingPair,
@@ -786,29 +917,48 @@ mod tests {
         assert!(verify_issued_serving_cert(&good, "node-a", ip, &generated.public_key, 0).is_err());
     }
 
-    /// A persisted serving pair is reused only while it matches node + IP
-    /// and stays valid; the file is written `0600`.
-    #[test]
-    fn persisted_serving_certificate_reuse_is_node_and_ip_bound() {
-        let ca = ca();
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let data =
-            std::env::temp_dir().join(format!("rk-agent-serving-{}-{nanos:x}", std::process::id()));
-        let ip: IpAddr = "10.0.0.7".parse().expect("ip");
+    /// A serving certificate of `node-a` at `ip` for the key of `generated`,
+    /// signed by `ca`.
+    fn signed_serving(
+        ca: &rk_authn::ClusterCa,
+        generated: &rk_authn::GeneratedCsr,
+        ip: IpAddr,
+    ) -> String {
         let (dns, ips) = serving_sans("node-a", ip);
-        let generated = generate_node_serving_csr("node-a", &dns, &ips).expect("csr");
         let parsed = rk_authn::parse_csr_pem(generated.csr_pem.as_bytes()).expect("parse");
         let mut spec = rk_authn::LeafCertSpec::server("system:node:node-a".to_owned(), dns, ips)
             .with_usages(rk_authn::LeafKeyUsage::ServerAuth);
         spec.organizations = vec!["system:nodes".to_owned()];
-        let cert = ca
-            .sign_spki(&spec, &parsed.spki_der, &SystemClock)
+        ca.sign_spki(&spec, &parsed.spki_der, &SystemClock)
             .expect("sign")
-            .cert_pem;
+            .cert_pem
+    }
+
+    fn temp_data_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!(
+            "rk-agent-serving-{tag}-{}-{nanos:x}",
+            std::process::id()
+        ))
+    }
+
+    /// A persisted serving pair is reused only while it matches node + IP,
+    /// its key matches the leaf, it chains to the serving trust anchor and it
+    /// stays valid; the file is written `0600`. Anything else is a cache
+    /// miss (a fresh certificate is requested).
+    #[test]
+    fn persisted_serving_certificate_reuse_is_node_ip_ca_and_key_bound() {
+        let ca = ca();
+        let trust = vec![ca.cert_der().to_vec()];
+        let data = temp_data_dir("reuse");
+        let ip: IpAddr = "10.0.0.7".parse().expect("ip");
+        let (dns, ips) = serving_sans("node-a", ip);
+        let generated = generate_node_serving_csr("node-a", &dns, &ips).expect("csr");
+        let cert = signed_serving(&ca, &generated, ip);
         assert!(
-            load_serving_cert(&data, "node-a", ip)
+            load_serving_cert(&data, "node-a", ip, &trust)
                 .expect("load")
                 .is_none()
         );
@@ -819,22 +969,82 @@ mod tests {
             std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777
         };
         assert_eq!(mode, 0o600);
-        let pair = load_serving_cert(&data, "node-a", ip)
+        let pair = load_serving_cert(&data, "node-a", ip, &trust)
             .expect("load")
             .expect("reused");
         assert_eq!(pair.chain.len(), 1);
-        assert!(ReloadableServingCert::new(pair.chain.clone(), pair.key()).is_ok());
+        assert!(verify_serving_pair(&pair, &trust, ip, unix_now()).is_ok());
+        for (node, at) in [("node-a", "10.0.0.8"), ("node-b", "10.0.0.7")] {
+            assert!(
+                load_serving_cert(&data, node, at.parse().expect("ip"), &trust)
+                    .expect("load")
+                    .is_none(),
+                "{node} {at}"
+            );
+        }
+        // Signed by another CA (e.g. the cluster CA was replaced): miss.
+        let other = ca();
+        install_serving_cert(
+            &data,
+            &signed_serving(&other, &generated, ip),
+            &generated.key_pem,
+        )
+        .expect("install");
         assert!(
-            load_serving_cert(&data, "node-a", "10.0.0.8".parse().expect("ip"))
+            load_serving_cert(&data, "node-a", ip, &trust)
                 .expect("load")
-                .is_none()
+                .is_none(),
+            "foreign CA"
         );
+        // The right certificate with ANOTHER key: miss.
+        let stranger = generate_node_serving_csr("node-a", &dns, &ips).expect("csr");
+        install_serving_cert(&data, &cert, &stranger.key_pem).expect("install");
         assert!(
-            load_serving_cert(&data, "node-b", ip)
+            load_serving_cert(&data, "node-a", ip, &trust)
                 .expect("load")
-                .is_none()
+                .is_none(),
+            "mismatched key"
+        );
+        // Restored: reused again.
+        install_serving_cert(&data, &cert, &generated.key_pem).expect("install");
+        assert!(
+            load_serving_cert(&data, "node-a", ip, &trust)
+                .expect("load")
+                .is_some()
         );
         drop(std::fs::remove_dir_all(&data));
+    }
+
+    /// A transient `GET` error keeps waiting on the SAME request (and key);
+    /// only a confirmed `404` ends the wait.
+    #[tokio::test]
+    async fn serving_csr_wait_survives_transient_get_errors() {
+        use rk_client_api::mock::MockClient;
+        use rk_client_api::{ClientError, ObjectRef, RawObject, ResourceObject as _};
+        let client = MockClient::new();
+        let target = ObjectRef::new(
+            <CsrObj as rk_client_api::ResourceObject>::gvr(),
+            NamespaceScope::Cluster,
+            "serving-1",
+        );
+        let path = target.api_path().expect("path");
+        let mut csr = CertificateSigningRequest::default();
+        csr.metadata.name = "serving-1".to_owned();
+        csr.status.certificate = Some(b"-----BEGIN CERTIFICATE-----".to_vec());
+        let body = Kube::new(csr)
+            .encode(rk_client_api::ContentFormat::Protobuf)
+            .expect("encode");
+        client
+            .seed_object(&target, RawObject::from_body(body))
+            .expect("seed");
+        client.inject_error(path, ClientError::transport("connection reset"));
+        let pem = await_serving_certificate(&client, "serving-1")
+            .await
+            .expect("issued after a transient error");
+        assert_eq!(pem, "-----BEGIN CERTIFICATE-----");
+        // A confirmed 404 aborts (a new request is created by the caller).
+        let gone = await_serving_certificate(&client, "missing").await;
+        assert!(gone.is_err_and(|e| e.to_string().contains("deleted")));
     }
 
     /// The SAR names the caller and `nodes/<subresource>` of this node.

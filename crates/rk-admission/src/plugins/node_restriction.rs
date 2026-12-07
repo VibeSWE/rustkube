@@ -6,7 +6,10 @@
 //! * Enforces Node self-isolation: forbids modifying any other Node, requires typed
 //!   `old_object` on ALL Node updates (including `/status`), enforces taint immutability,
 //!   ownerReference immutability, `spec.configSource` immutability, and restricted-label
-//!   checks (parsing label namespaces strictly on `'/'`) on both `nodes` and `nodes/status`.
+//!   checks (parsing label namespaces strictly on `'/'`) on both `nodes` and `nodes/status`;
+//!   a node may never create, change or remove any `node-restriction.kubernetes.io/*`
+//!   ANNOTATION either ([`is_forbidden_node_annotation`]: e.g. the control-plane-owned
+//!   kubelet serving address binding `rk_authn::NODE_SERVING_ADDRESSES_ANNOTATION`).
 //! * Enforces Pod restrictions:
 //!   - `Create` on `pods`: ONLY mirror pods (`kubernetes.io/config.mirror`,
 //!     `spec.nodeName == <node_name>`, single controlling `Node/<node_name>` ownerReference
@@ -103,6 +106,16 @@ pub fn is_forbidden_node_label(label_key: &str) -> bool {
     }
 
     true
+}
+
+/// Returns `true` if a kubelet node identity is forbidden from adding,
+/// removing, or modifying annotation `key` on its own `Node`: every
+/// annotation in the `node-restriction.kubernetes.io` namespace (or a
+/// subdomain) is control-plane / operator owned.
+#[must_use]
+pub fn is_forbidden_node_annotation(key: &str) -> bool {
+    let namespace = label_namespace(key);
+    !namespace.is_empty() && is_domain_or_subdomain(namespace, "node-restriction.kubernetes.io")
 }
 
 fn is_domain_or_subdomain(prefix: &str, domain: &str) -> bool {
@@ -215,6 +228,7 @@ fn admit_node(
                 ));
             }
             check_node_labels(new_node, None, caller_node, target_name)?;
+            check_node_annotations(new_node, None, caller_node, target_name)?;
             Ok(())
         }
         AdmissionOperation::Update => {
@@ -272,6 +286,7 @@ fn admit_node(
             }
 
             check_node_labels(new_node, Some(old_node), caller_node, target_name)?;
+            check_node_annotations(new_node, Some(old_node), caller_node, target_name)?;
             Ok(())
         }
         AdmissionOperation::Delete | AdmissionOperation::Connect => Ok(()),
@@ -286,7 +301,7 @@ fn check_node_labels(
 ) -> Result<(), AdmissionError> {
     let old_labels = old_node.and_then(|n| n.metadata.labels.as_ref());
     let new_labels = new_node.metadata.labels.as_ref();
-    let forbidden = collect_forbidden_modified_labels(old_labels, new_labels);
+    let forbidden = collect_forbidden_modified(old_labels, new_labels, is_forbidden_node_label);
     if !forbidden.is_empty() {
         let msg = format!(
             "node \"{caller_node}\" is not allowed to modify labels: {}",
@@ -302,9 +317,38 @@ fn check_node_labels(
     Ok(())
 }
 
-fn collect_forbidden_modified_labels<'a>(
+/// Rejects any added, changed or removed [`is_forbidden_node_annotation`]
+/// key (on `Create`, every such key present).
+fn check_node_annotations(
+    new_node: &Node,
+    old_node: Option<&Node>,
+    caller_node: &str,
+    target_name: &str,
+) -> Result<(), AdmissionError> {
+    let old = old_node.and_then(|n| n.metadata.annotations.as_ref());
+    let new = new_node.metadata.annotations.as_ref();
+    let forbidden = collect_forbidden_modified(old, new, is_forbidden_node_annotation);
+    if !forbidden.is_empty() {
+        let msg = format!(
+            "node \"{caller_node}\" is not allowed to modify annotations: {}",
+            forbidden.join(", ")
+        );
+        return Err(AdmissionError::forbidden(
+            PLUGIN_NAME,
+            GroupResource::new("", "nodes"),
+            target_name,
+            &msg,
+        ));
+    }
+    Ok(())
+}
+
+/// Keys of `old_labels` / `new_labels` (labels or annotations) that are
+/// added, changed or removed and `forbidden`.
+fn collect_forbidden_modified<'a>(
     old_labels: Option<&'a BTreeMap<String, String>>,
     new_labels: Option<&'a BTreeMap<String, String>>,
+    forbidden_key: fn(&str) -> bool,
 ) -> Vec<&'a str> {
     let mut forbidden = Vec::new();
     if let Some(new_map) = new_labels {
@@ -312,7 +356,7 @@ fn collect_forbidden_modified_labels<'a>(
             let changed = old_labels
                 .and_then(|m| m.get(k))
                 .is_none_or(|old_val| old_val != new_val);
-            if changed && is_forbidden_node_label(k) {
+            if changed && forbidden_key(k) {
                 forbidden.push(k.as_str());
             }
         }
@@ -320,7 +364,7 @@ fn collect_forbidden_modified_labels<'a>(
     if let Some(old_map) = old_labels {
         for k in old_map.keys() {
             let removed = new_labels.is_none_or(|m| !m.contains_key(k));
-            if removed && is_forbidden_node_label(k) {
+            if removed && forbidden_key(k) {
                 forbidden.push(k.as_str());
             }
         }

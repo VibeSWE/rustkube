@@ -141,7 +141,12 @@ options:
   --kubelet-port <PORT>           kubelet HTTPS endpoint port on the node IP (logs, exec,
                                   attach, port-forward, stats; default: 0 = an ephemeral
                                   port); the bound port is published in the Node's
-                                  status.daemonEndpoints.kubeletEndpoint.Port
+                                  status.daemonEndpoints.kubeletEndpoint.Port. With
+                                  --bootstrap-kubeconfig / --kubeconfig it requires
+                                  --client-ca-file (without both: no endpoint)
+  --client-ca-file <PATH>         CA bundle (PEM) the API server's kubelet client
+                                  certificate must chain to (default: --ca-cert in
+                                  bootstrap-token mode; never the kubeconfig's server CA)
   --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent)
   --pod-cidr <CIDR>               spec.podCIDR registered for this Node
   --register-with-taints <LIST>   registration taints KEY[=VALUE]:EFFECT[,…]
@@ -155,6 +160,9 @@ options:
                                   CSI node plugins) plus any other hostPath prefix pods may use
   --cni-conf-dir <PATH>           CNI network config dir (default: /etc/cni/net.d)
   --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin)
+  --cgroup-parent <PATH>          that rustkube-rt's --cgroup-parent: where pod usage is
+                                  read (/metrics/resource, /stats/summary) and pods are
+                                  stopped if rt died (default: /sys/fs/cgroup/rustkube)
   --cert-rotation-fraction <F>    rotate the client cert at F of its lifetime (default: 0.7)
   --cert-expiration-secs <N>      requested client-cert lifetime (CSR expirationSeconds)
   --enable-proxy                  run the rk-proxy nftables Service proxy
@@ -230,6 +238,10 @@ pub enum AgentRuntime {
         cni_conf_dir: PathBuf,
         /// CNI plugin dir.
         cni_bin_dir: PathBuf,
+        /// That `rustkube-rt`'s `--cgroup-parent` (pod cgroups are
+        /// `<parent>/pod-<uid>`): pod / container usage of the kubelet
+        /// endpoint and offline pod teardown.
+        cgroup_parent: PathBuf,
     },
 }
 
@@ -320,8 +332,12 @@ pub struct AgentConfig {
     /// Node `InternalIP`.
     pub node_ip: String,
     /// Kubelet endpoint port on [`Self::node_ip`] (`0`: an ephemeral port;
-    /// the bound one is published, see [`kubelet_endpoint`]).
-    pub kubelet_port: u16,
+    /// the bound one is published, see [`kubelet_endpoint`]); `None`:
+    /// [`kubelet_endpoint::DEFAULT_KUBELET_PORT`] when there is a client CA.
+    pub kubelet_port: Option<u16>,
+    /// CA bundle inbound kubelet-endpoint client certificates must chain to
+    /// (`--client-ca-file`; see [`kubelet_endpoint::client_ca_source`]).
+    pub client_ca_file: Option<PathBuf>,
     /// State root (`pki/`, `kubelet/`, `logs/`).
     pub data_dir: PathBuf,
     /// `spec.podCIDR`.
@@ -350,7 +366,8 @@ impl AgentConfig {
             bootstrap,
             node_name: node_name.into(),
             node_ip: "127.0.0.1".to_owned(),
-            kubelet_port: kubelet_endpoint::DEFAULT_KUBELET_PORT,
+            kubelet_port: None,
+            client_ca_file: None,
             data_dir: PathBuf::from(DEFAULT_AGENT_DATA_DIR),
             pod_cidr: None,
             taints: Vec::new(),
@@ -386,11 +403,35 @@ impl AgentConfig {
                 self.node_name
             )));
         }
-        if self.node_ip.parse::<IpAddr>().is_err() {
-            return Err(agent_err(format!(
-                "--node-ip {:?} is not an IP address",
-                self.node_ip
-            )));
+        match self.node_ip.parse::<IpAddr>() {
+            Err(_) => {
+                return Err(agent_err(format!(
+                    "--node-ip {:?} is not an IP address",
+                    self.node_ip
+                )));
+            }
+            Ok(ip) if ip.is_unspecified() => {
+                return Err(agent_err(format!(
+                    "--node-ip {:?} is unspecified: the API server dials it and the serving \
+                     certificate names it",
+                    self.node_ip
+                )));
+            }
+            Ok(_) => {}
+        }
+        if self.kubelet_port.is_some()
+            && kubelet_endpoint::client_ca_source(&self.bootstrap, self.client_ca_file.as_deref())
+                .is_none()
+        {
+            return Err(agent_err(
+                "--kubelet-port with --bootstrap-kubeconfig / --kubeconfig requires \
+                 --client-ca-file: the API server's CA is never trusted for kubelet clients",
+            ));
+        }
+        if let AgentRuntime::Rt { cgroup_parent, .. } = &self.runtime {
+            if !cgroup_parent.is_absolute() {
+                return Err(agent_err("--cgroup-parent must be an absolute path"));
+            }
         }
         if !(self.rotation_fraction > 0.0 && self.rotation_fraction < 1.0) {
             return Err(agent_err("--cert-rotation-fraction must be in (0, 1)"));
@@ -441,6 +482,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut node_name = None;
     let mut node_ip = None;
     let mut kubelet_port = None;
+    let mut client_ca_file = None;
+    let mut cgroup_parent = None;
     let mut data_dir = None;
     let mut pod_cidr = None;
     let mut fake = false;
@@ -514,6 +557,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                         .map_err(|e| format!("invalid --kubelet-port {value:?}: {e}"))?,
                 );
             }
+            "--client-ca-file" => client_ca_file = Some(PathBuf::from(value)),
+            "--cgroup-parent" => cgroup_parent = Some(PathBuf::from(value)),
             "--data-dir" => data_dir = Some(PathBuf::from(value)),
             "--pod-cidr" => pod_cidr = Some(value),
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
@@ -557,6 +602,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             CommonFlags {
                 node_ip,
                 kubelet_port,
+                client_ca_file,
+                cgroup_parent,
                 data_dir,
                 pod_cidr,
                 taints,
@@ -601,6 +648,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         CommonFlags {
             node_ip,
             kubelet_port,
+            client_ca_file,
+            cgroup_parent,
             data_dir,
             pod_cidr,
             taints,
@@ -619,6 +668,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
 struct CommonFlags {
     node_ip: Option<String>,
     kubelet_port: Option<u16>,
+    client_ca_file: Option<PathBuf>,
+    cgroup_parent: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     pod_cidr: Option<String>,
     taints: Vec<TaintSpec>,
@@ -632,15 +683,14 @@ struct CommonFlags {
 
 /// Applies [`CommonFlags`] to `cfg` and validates the result.
 fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
-    if f.fake && f.socket.is_some() {
-        return Err("--fake-runtime excludes --runtime-socket".to_owned());
+    if f.fake && (f.socket.is_some() || f.cgroup_parent.is_some()) {
+        return Err("--fake-runtime excludes --runtime-socket and --cgroup-parent".to_owned());
     }
     if let Some(ip) = f.node_ip {
         cfg.node_ip = ip;
     }
-    if let Some(port) = f.kubelet_port {
-        cfg.kubelet_port = port;
-    }
+    cfg.kubelet_port = f.kubelet_port;
+    cfg.client_ca_file = f.client_ca_file;
     if let Some(d) = f.data_dir {
         cfg.data_dir = d;
     }
@@ -658,6 +708,9 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
                 .cni_conf
                 .unwrap_or_else(|| PathBuf::from("/etc/cni/net.d")),
             cni_bin_dir: f.cni_bin.unwrap_or_else(|| PathBuf::from("/opt/cni/bin")),
+            cgroup_parent: f
+                .cgroup_parent
+                .unwrap_or_else(|| PathBuf::from(rustkube_server_single::DEFAULT_RT_CGROUP_PARENT)),
         }
     };
     cfg.proxy = if f.proxy.unwrap_or(!f.fake) {
@@ -1856,7 +1909,11 @@ fn init_agent_rt(
         run_dir,
         state_dir: cfg.data_dir.join("kubelet-rt"),
         event_buffer: 1024,
-        pod_cgroup_parent: None,
+        // rt's `--cgroup-parent`: a pod of a dead rt is still stopped.
+        pod_cgroup_parent: match &cfg.runtime {
+            AgentRuntime::Rt { cgroup_parent, .. } => Some(cgroup_parent.clone()),
+            AgentRuntime::Fake => None,
+        },
         pod_cgroup_root: None,
         // Negotiated via `Request::Version` (starts false until
         // `rustkube-rt` reports `--isolation full`).
@@ -1963,6 +2020,7 @@ impl AgentKubelet {
                 socket,
                 cni_conf_dir,
                 cni_bin_dir,
+                ..
             } => {
                 let (checkpoints, runtime) = init_agent_rt(cfg, &kcfg.root_dir, socket)?;
                 kcfg.checkpoints = Some(checkpoints);
@@ -2023,13 +2081,13 @@ impl AgentKubelet {
     }
 
     /// Where the endpoint reads pod / container usage: the in-memory
-    /// runtime has none; `rustkube-rt` (run separately, default
-    /// `--cgroup-parent`) under its default parent.
-    fn usage_mode(&self) -> UsageMode {
-        match self {
-            Self::Fake(_) => UsageMode::Fake,
-            Self::Rt(_) => UsageMode::Cgroup {
-                pod_parent: PathBuf::from(rustkube_server_single::DEFAULT_RT_CGROUP_PARENT),
+    /// runtime has none; `rustkube-rt` (run separately) under its
+    /// `--cgroup-parent` (the agent's `--cgroup-parent`).
+    fn usage_mode(cfg: &AgentConfig) -> UsageMode {
+        match &cfg.runtime {
+            AgentRuntime::Fake => UsageMode::Fake,
+            AgentRuntime::Rt { cgroup_parent, .. } => UsageMode::Cgroup {
+                pod_parent: cgroup_parent.clone(),
             },
         }
     }
@@ -2604,21 +2662,32 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
         trigger.notify_one();
     }
     // The endpoint socket is reserved first so the Node publishes the port
-    // actually bound (`--kubelet-port 0`: ephemeral).
+    // actually bound (`--kubelet-port 0`: ephemeral). Without a client CA
+    // there is no endpoint at all.
     let node_ip: IpAddr = cfg
         .node_ip
         .parse()
         .map_err(|e| agent_err(format!("--node-ip {:?}: {e}", cfg.node_ip)))?;
-    let listener = kubelet_endpoint::reserve(node_ip, cfg.kubelet_port).await?;
+    let port = cfg
+        .kubelet_port
+        .unwrap_or(kubelet_endpoint::DEFAULT_KUBELET_PORT);
+    let client_ca =
+        kubelet_endpoint::client_ca_source(&cfg.bootstrap, cfg.client_ca_file.as_deref());
+    let listener = match &client_ca {
+        Some(_) => kubelet_endpoint::reserve(node_ip, port).await?,
+        None => None,
+    };
     let published_port = listener
         .as_ref()
         .and_then(|l| l.local_addr().ok())
-        .map_or(cfg.kubelet_port, |a| a.port());
+        .map_or(port, |a| a.port());
     let (kubelet, runtime) = AgentKubelet::build(&cfg, client.clone(), published_port)?;
     kubelet.start().await?;
     let bg = ShutdownController::new();
-    let (endpoint, endpoint_state) =
-        start_endpoint(&cfg, node_ip, listener, &client, &kubelet, runtime, &bg).await;
+    let (endpoint, endpoint_state) = start_endpoint(
+        &cfg, node_ip, client_ca, listener, &client, &kubelet, runtime, &bg,
+    )
+    .await;
     let rotator = renew_now.map(|_| {
         let rotator = KubeletCertRotator {
             node: cfg.node_name.clone(),
@@ -2660,24 +2729,46 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
 }
 
 /// Starts the kubelet endpoint task on the reserved `listener` (see
-/// [`kubelet_endpoint`]). Without a listener (the node IP is not an address
-/// of this host) or without a pinned cluster CA there is no endpoint; the
+/// [`kubelet_endpoint`]), trusting `client_ca` for client certificates and
+/// the credential's pinned cluster CA for its own serving certificate.
+/// Without a client CA or a listener (the node IP is not an address of this
+/// host) the endpoint is disabled; with an unreadable CA it failed. The
 /// state says why.
+#[allow(clippy::too_many_arguments)]
 async fn start_endpoint(
     cfg: &AgentConfig,
     node_ip: IpAddr,
+    client_ca: Option<PathBuf>,
     listener: Option<tokio::net::TcpListener>,
     client: &RemoteClient,
     kubelet: &AgentKubelet,
     runtime: NodeRuntime,
     bg: &ShutdownController,
 ) -> (Option<JoinHandle<()>>, watch::Receiver<EndpointState>) {
+    let disabled = |why: &str| {
+        (
+            None,
+            watch::channel(EndpointState::Disabled(why.to_owned())).1,
+        )
+    };
+    let Some(client_ca) = client_ca else {
+        return disabled(
+            "no --client-ca-file: a --bootstrap-kubeconfig / --kubeconfig agent never trusts \
+             the API server's CA for kubelet clients",
+        );
+    };
     let Some(listener) = listener else {
-        return (None, watch::channel(EndpointState::Disabled).1);
+        return disabled("--node-ip is not an address of this host");
     };
     let src = cfg.bootstrap.clone();
-    let client_ca = match blocking(move || kubelet_endpoint::cluster_ca_ders(&src)).await {
-        Ok(ca) => ca,
+    let cas = blocking(move || {
+        Ok((
+            kubelet_endpoint::ca_file_ders(&client_ca)?,
+            kubelet_endpoint::serving_ca_ders(&src)?,
+        ))
+    });
+    let (client_ca, serving_ca) = match cas.await {
+        Ok(cas) => cas,
         Err(e) => {
             let why = format!("kubelet endpoint disabled: {e}");
             return (None, watch::channel(EndpointState::Failed(why)).1);
@@ -2691,8 +2782,9 @@ async fn start_endpoint(
         expiration: cfg.cert_expiration,
         client: client.clone(),
         client_ca,
+        serving_ca,
         runtime,
-        usage: kubelet.usage_mode(),
+        usage: AgentKubelet::usage_mode(cfg),
         pods: kubelet.pod_lookup(),
         log_root: cfg.data_dir.join("logs"),
     };
@@ -2816,10 +2908,9 @@ fn report_endpoint(
 ) {
     match state {
         EndpointState::Pending => {}
-        EndpointState::Disabled => drop(writeln!(
-            out,
-            "rustkube agent: no kubelet endpoint (--node-ip is not an address of this host)"
-        )),
+        EndpointState::Disabled(why) => {
+            drop(writeln!(out, "rustkube agent: no kubelet endpoint ({why})"))
+        }
         EndpointState::Serving(addr) => {
             drop(writeln!(
                 out,
@@ -3084,14 +3175,19 @@ mod tests {
     }
 
     /// `--kubelet-port`: default `0` (ephemeral, the bound port is
-    /// published), any `u16`, nothing else; `--node-ip` must be an IP (the
-    /// endpoint binds it and the serving certificate names it).
+    /// published), any `u16`, nothing else; `--node-ip` must be a specified
+    /// IP (the endpoint binds it, the API server dials it and the serving
+    /// certificate names it).
     #[test]
     #[allow(clippy::unreachable)]
-    fn parses_kubelet_port_and_requires_an_ip_node_ip() {
+    fn parses_kubelet_port_and_requires_a_specified_ip_node_ip() {
         let base = [
-            "--bootstrap-kubeconfig",
-            "k",
+            "--server",
+            "https://cp:6443",
+            "--ca-cert",
+            "ca.crt",
+            "--bootstrap-token",
+            "abcdef.0123456789abcdef",
             "--node-name",
             "w",
             "--fake-runtime",
@@ -3104,20 +3200,118 @@ mod tests {
                 other => unreachable!("unexpected parse result: {other:?}"),
             })
         };
-        assert_eq!(port(&[]), Ok(kubelet_endpoint::DEFAULT_KUBELET_PORT));
+        assert_eq!(port(&[]), Ok(None));
         assert_eq!(kubelet_endpoint::DEFAULT_KUBELET_PORT, 0);
-        assert_eq!(port(&["--kubelet-port", "20251"]), Ok(20251));
-        assert_eq!(port(&["--kubelet-port=10250"]), Ok(10250));
-        assert_eq!(port(&["--kubelet-port", "0"]), Ok(0));
-        assert_eq!(port(&["--kubelet-port", "65535"]), Ok(65535));
+        assert_eq!(port(&["--kubelet-port", "20251"]), Ok(Some(20251)));
+        assert_eq!(port(&["--kubelet-port=10250"]), Ok(Some(10250)));
+        assert_eq!(port(&["--kubelet-port", "0"]), Ok(Some(0)));
+        assert_eq!(port(&["--kubelet-port", "65535"]), Ok(Some(65535)));
         for bad in ["-1", "65536", "x", "", "10250 "] {
             let e = port(&["--kubelet-port", bad]).expect_err(bad);
             assert!(e.contains("--kubelet-port"), "{bad:?}: {e}");
         }
         assert!(port(&["--kubelet-port"]).is_err(), "missing value");
-        assert_eq!(port(&["--node-ip", "10.0.0.5"]), Ok(0));
-        assert_eq!(port(&["--node-ip", "fd00::5"]), Ok(0));
+        assert_eq!(port(&["--node-ip", "10.0.0.5"]), Ok(None));
+        assert_eq!(port(&["--node-ip", "fd00::5"]), Ok(None));
         assert!(port(&["--node-ip", "worker-1.example"]).is_err());
+        for unspecified in ["0.0.0.0", "::"] {
+            let e = port(&["--node-ip", unspecified]).expect_err(unspecified);
+            assert!(e.contains("unspecified"), "{unspecified}: {e}");
+        }
+    }
+
+    /// Inbound client CAs: `--client-ca-file` when given, else the
+    /// bootstrap token's `--ca-cert`; a (bootstrap) kubeconfig agent never
+    /// reuses its outbound CA, so `--kubelet-port` there needs
+    /// `--client-ca-file`, and without one there is no endpoint.
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn client_ca_is_explicit_for_kubeconfig_agents() {
+        let run = |a: &[&str]| {
+            parse_args(&args(a)).map(|c| match c {
+                AgentCommand::Run(cfg) => *cfg,
+                other => unreachable!("unexpected parse result: {other:?}"),
+            })
+        };
+        let source = |cfg: &AgentConfig| {
+            kubelet_endpoint::client_ca_source(&cfg.bootstrap, cfg.client_ca_file.as_deref())
+        };
+        let token = [
+            "--server",
+            "https://cp:6443",
+            "--ca-cert",
+            "ca.crt",
+            "--bootstrap-token",
+            "abcdef.0123456789abcdef",
+            "--node-name",
+            "w",
+            "--fake-runtime",
+        ];
+        let cfg = run(&token).expect("token");
+        assert_eq!(source(&cfg), Some(PathBuf::from("ca.crt")));
+        let mut with_file = token.to_vec();
+        with_file.extend_from_slice(&["--client-ca-file", "clients.crt"]);
+        let cfg = run(&with_file).expect("token + client CA");
+        assert_eq!(source(&cfg), Some(PathBuf::from("clients.crt")));
+        for mode in [
+            &[
+                "--bootstrap-kubeconfig",
+                "k",
+                "--node-name",
+                "w",
+                "--fake-runtime",
+            ][..],
+            &["--kubeconfig", "k", "--node-name", "w", "--fake-runtime"][..],
+        ] {
+            // No --client-ca-file: no endpoint, never the outbound CA.
+            let cfg = run(mode).expect("no port");
+            assert_eq!(source(&cfg), None, "{mode:?}");
+            let mut port = mode.to_vec();
+            port.extend_from_slice(&["--kubelet-port", "20251"]);
+            let e = run(&port).expect_err("port without client CA");
+            assert!(e.contains("--client-ca-file"), "{mode:?}: {e}");
+            port.extend_from_slice(&["--client-ca-file", "clients.crt"]);
+            let cfg = run(&port).expect("port + client CA");
+            assert_eq!(cfg.kubelet_port, Some(20251));
+            assert_eq!(source(&cfg), Some(PathBuf::from("clients.crt")));
+        }
+    }
+
+    /// `--cgroup-parent` (rt's) feeds the endpoint's usage reader and the
+    /// offline teardown; default rt's default; absolute; not with the fake
+    /// runtime.
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn cgroup_parent_selects_the_usage_parent() {
+        let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
+        let run = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            parse_args(&args(&a)).map(|c| match c {
+                AgentCommand::Run(cfg) => *cfg,
+                other => unreachable!("unexpected parse result: {other:?}"),
+            })
+        };
+        let parent = |cfg: &AgentConfig| match AgentKubelet::usage_mode(cfg) {
+            UsageMode::Cgroup { pod_parent } => Some(pod_parent),
+            UsageMode::Fake => None,
+        };
+        let cfg = run(&[]).expect("default");
+        assert_eq!(
+            parent(&cfg),
+            Some(PathBuf::from(
+                rustkube_server_single::DEFAULT_RT_CGROUP_PARENT
+            ))
+        );
+        let cfg = run(&["--cgroup-parent", "/sys/fs/cgroup/rk-run-1/agent"]).expect("custom");
+        assert_eq!(
+            parent(&cfg),
+            Some(PathBuf::from("/sys/fs/cgroup/rk-run-1/agent"))
+        );
+        assert!(run(&["--cgroup-parent", "relative/agent"]).is_err());
+        assert!(run(&["--fake-runtime", "--cgroup-parent", "/sys/fs/cgroup/x"]).is_err());
+        let fake = run(&["--fake-runtime"]).expect("fake");
+        assert_eq!(parent(&fake), None);
     }
 
     #[test]

@@ -34,7 +34,9 @@ use rk_admission::plugins::{
     },
     limit_ranger::{LIMIT_RANGER_ANNOTATION, LIMIT_TYPE_CONTAINER, LIMIT_TYPE_POD, LIMIT_TYPE_PVC},
     namespace_lifecycle::IMMORTAL_NAMESPACES,
-    node_restriction::{NAMESPACE_NODE_LEASE, is_forbidden_node_label},
+    node_restriction::{
+        NAMESPACE_NODE_LEASE, is_forbidden_node_annotation, is_forbidden_node_label,
+    },
     priority::DEFAULT_PREEMPTION_POLICY,
     service_account::{
         DEFAULT_SERVICE_ACCOUNT_NAME, DEFAULT_TOKEN_EXPIRATION_SECONDS,
@@ -1408,6 +1410,102 @@ fn node_restriction_enforces_self_node_labels_taints_and_scheduled_pods() {
         .admit(&bind_attrs, &mut binding, None, &state)
         .expect_err("node-1 cannot bind pod to node-2");
     assert!(err_bind.is_forbidden());
+}
+
+/// `node-restriction.kubernetes.io/*` ANNOTATIONS (e.g. the kubelet serving
+/// address binding the CSR approver trusts) are control-plane owned: a node
+/// can never create, add, change or remove one on Create, Update or
+/// `/status` Update; other annotations and other callers are unaffected.
+#[test]
+fn node_restriction_protects_node_restriction_annotations() {
+    const BINDING: &str = "node-restriction.kubernetes.io/kubelet-serving-addresses";
+    let chain = AdmissionChain::new();
+    let state = FakeClusterState::with_defaults();
+    let node1_id = Identity::node("node-1").expect("valid node identity");
+    assert!(is_forbidden_node_annotation(BINDING));
+    assert!(is_forbidden_node_annotation(
+        "sub.node-restriction.kubernetes.io/x"
+    ));
+    assert!(!is_forbidden_node_annotation(
+        "node.alpha.kubernetes.io/ttl"
+    ));
+    assert!(!is_forbidden_node_annotation(
+        "example.com/node-restriction"
+    ));
+    assert!(!is_forbidden_node_annotation("plain"));
+
+    let with = |annotations: &[(&str, &str)]| {
+        let mut n = make_node("node-1", &[("kubernetes.io/hostname", "node-1")]);
+        n.metadata.annotations = Some(
+            annotations
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        );
+        AdmissionObject::node(n)
+    };
+    let create =
+        AdmissionAttributes::for_node("node-1", AdmissionOperation::Create, node1_id.clone());
+    let update =
+        AdmissionAttributes::for_node("node-1", AdmissionOperation::Update, node1_id.clone());
+    let status = update.clone().with_subresource(Subresource::Status);
+
+    // Create: a node registering itself WITH a binding is refused (403).
+    let err = chain
+        .admit(&create, &mut with(&[(BINDING, "10.0.0.7")]), None, &state)
+        .expect_err("node must not create its own serving binding");
+    assert!(err.is_forbidden());
+    assert_eq!(err.plugin(), BuiltinPlugin::NodeRestriction.as_str());
+    assert!(err.message().contains(BINDING), "{}", err.message());
+    chain
+        .admit(&create, &mut with(&[("example.com/x", "y")]), None, &state)
+        .expect("other annotations are fine on create");
+
+    let unbound = with(&[("example.com/x", "y")]);
+    let bound = with(&[(BINDING, "10.0.0.7"), ("example.com/x", "y")]);
+    for attrs in [&update, &status] {
+        // Add.
+        let err = chain
+            .admit(attrs, &mut bound.clone(), Some(&unbound), &state)
+            .expect_err("node must not add its serving binding");
+        assert!(err.is_forbidden());
+        // Modify.
+        let err = chain
+            .admit(
+                attrs,
+                &mut with(&[(BINDING, "10.0.0.8"), ("example.com/x", "y")]),
+                Some(&bound),
+                &state,
+            )
+            .expect_err("node must not change its serving binding");
+        assert!(err.is_forbidden());
+        // Remove.
+        let err = chain
+            .admit(attrs, &mut unbound.clone(), Some(&bound), &state)
+            .expect_err("node must not remove its serving binding");
+        assert!(err.is_forbidden());
+        // Unchanged binding + other changes: allowed (heartbeats keep working).
+        let mut touched = bound.clone();
+        touched.as_node_mut().expect("node").status.phase = "Running".to_owned();
+        touched
+            .metadata_mut()
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .insert("example.com/x".to_owned(), "z".to_owned());
+        chain
+            .admit(attrs, &mut touched, Some(&bound), &state)
+            .expect("an unchanged binding does not block other updates");
+    }
+
+    // Anyone but a node (e.g. an admin) may set it.
+    let admin = AdmissionAttributes::for_node(
+        "node-1",
+        AdmissionOperation::Update,
+        Identity::new("admin").with_group("system:masters"),
+    );
+    chain
+        .admit(&admin, &mut bound.clone(), Some(&unbound), &state)
+        .expect("an operator may bind serving addresses");
 }
 
 // ============================================================================

@@ -52,6 +52,9 @@ rustkube-rt.workspace = true
 # (`node_kubelet_server`: runtime streaming seam, `/metrics/resource`,
 # `/stats/summary`), not a copy.
 rustkube-server-single.workspace = true
+# The kubelet endpoint verifies its own serving chain (WebPKI, `serverAuth`,
+# node IP) against the cluster CA before installing / serving it.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
@@ -61,13 +64,14 @@ zeroize = "1"
 rk-api-coordination.workspace = true
 rk-api-core.workspace = true
 rk-api-discovery.workspace = true
+# `MockClient`: the serving-CSR wait's transient-error / 404 handling.
+rk-client-api = { workspace = true, features = ["testutil"] }
 rk-wal.workspace = true
 # `pty`: the fake rt runs `ctl exec -t` commands on a real pseudo-terminal.
 rustix = { workspace = true, features = ["pty"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
 # The kubelet endpoint e2e (`agent_join::endpoint`) speaks raw verified TLS
 # (handshake / peer-certificate checks, client certificates of other CAs).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]

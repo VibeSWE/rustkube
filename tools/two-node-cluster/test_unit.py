@@ -217,7 +217,14 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
             used = set(flags_of(t.agent_argv(plan(agent_proxy=proxy))))
             self.assertEqual(used - known, set())
             self.assertIn("--kubelet-port", used)
+            self.assertIn("--client-ca-file", used)
+            self.assertIn("--cgroup-parent", used)
         self.assertNotIn("--spawn-runtime", flags_of(t.agent_argv(plan())))
+
+    def test_serving_binding_annotation_matches_rk_authn(self):
+        src = (REPO / "crates/rk-authn/src/csr.rs").read_text(encoding="utf-8")
+        self.assertRegex(src, r'pub const NODE_SERVING_ADDRESSES_ANNOTATION: &str =\s*"' + re.escape(t.SERVING_ADDRESSES_ANNOTATION) + '"')
+        self.assertTrue(t.SERVING_ADDRESSES_ANNOTATION.startswith("node-restriction.kubernetes.io/"))
 
     def test_runtime_flags(self):
         argv = t.rt_argv(plan())
@@ -283,6 +290,9 @@ class Rendering(unittest.TestCase):
             self.assertTrue(kv[f].startswith(self.p.workdir("agent") + "/"), f)
         self.assertIn("--enable-proxy", argv)
         self.assertIn("--disable-proxy", t.agent_argv(plan(agent_proxy=False)))
+        # Inbound kubelet clients chain to the RustKube CA the agent node holds.
+        self.assertEqual(kv["--client-ca-file"], self.p.paths("agent")["ca"])
+        self.assertTrue(kv["--client-ca-file"].startswith(self.p.workdir("agent") + "/"))
         rt = t.rt_argv(self.p)
         rkv = dict(zip(rt, rt[1:]))
         self.assertEqual(rkv["--socket"], "rk2n-abcd1234-agent")
@@ -290,7 +300,31 @@ class Rendering(unittest.TestCase):
         self.assertEqual(rkv["--run-dir"] + "/rt.sock", kv["--runtime-socket"])
         self.assertEqual(rkv["--volume-root"], rkv["--allow-host-path"] + "/pods")
         self.assertEqual(rkv["--cgroup-parent"], "/sys/fs/cgroup/rk2n-abcd1234-agent")
+        # The agent reads pod usage under the SAME parent rustkube-rt uses.
+        self.assertEqual(kv["--cgroup-parent"], rkv["--cgroup-parent"])
         self.assertEqual(rkv["--allow-host-path"], kv["--data-dir"] + "/kubelet")
+
+    def test_serving_binding_args(self):
+        self.assertEqual(
+            t.serving_binding_args(self.p),
+            ["annotate", "--overwrite", "node", "rk2n-abcd1234-wk", f"{t.SERVING_ADDRESSES_ANNOTATION}=192.0.2.11"],
+        )
+        with self.assertRaises(t.HarnessError):
+            t.serving_binding_args(plan(agent_ip=None))
+
+    def test_resource_metrics_need_cpu_and_memory_of_the_pod(self):
+        good = resource_metrics_text("ns1", "sleep-b")
+        self.assertIn("sleep-b", t.check_resource_metrics(good, "ns1", "sleep-b"))
+        for text in (
+            "",
+            good.replace("container_memory_working_set_bytes", "container_memory_rss"),
+            good.replace("container_cpu_usage_seconds_total", "node_cpu_usage_seconds_total"),
+            good.replace('pod="sleep-b"', 'pod="sleep-a"'),
+            good.replace('namespace="ns1"', 'namespace="other"'),
+            good.replace(" 1234567 ", " 0 "),
+        ):
+            with self.assertRaises(t.HarnessError):
+                t.check_resource_metrics(text, "ns1", "sleep-b")
 
     def test_unknown_ip_refused(self):
         with self.assertRaises(t.HarnessError):
@@ -818,15 +852,31 @@ class Manifests(unittest.TestCase):
 TRAILER = re.compile(r"raise SystemExit\(_node_entry\((.*)\)\)\n?$", re.S)
 
 
+def resource_metrics_text(ns: str, pod: str) -> str:
+    """A `/metrics/resource` body with `ns/pod` container samples."""
+    labels = f'container="main",namespace="{ns}",pod="{pod}"'
+    return (
+        "# HELP container_cpu_usage_seconds_total [STABLE] Cumulative cpu time consumed by the container in core-seconds\n"
+        "# TYPE container_cpu_usage_seconds_total counter\n"
+        f"container_cpu_usage_seconds_total{{{labels}}} 0.031 1700000000000\n"
+        "# TYPE container_memory_working_set_bytes gauge\n"
+        f"container_memory_working_set_bytes{{{labels}}} 1234567 1700000000000\n"
+        "node_cpu_usage_seconds_total 12.5 1700000000000\n"
+    )
+
+
 class FakeNodes(t.Runner):
     """Answers node-side programs like nodes A and B would."""
 
-    def __init__(self, *, fail_op: tuple[str, str] | None = None, agent_streaming: bool = True, interrupt_on_sleep: bool = False):
+    def __init__(self, *, fail_op: tuple[str, str] | None = None, agent_streaming: bool = True, logs_failures: int = 0, interrupt_on_sleep: bool = False):
         self.calls: list[tuple[str, str]] = []
         self.kubectl_calls: list[list[str]] = []
         self.applied: dict[str, dict] = {}
         self.fail_op = fail_op
         self.agent_streaming = agent_streaming
+        # `kubectl logs sleep-b` fails this many times first (serving cert
+        # not approved / installed yet).
+        self.logs_failures = logs_failures
         self.passthrough: list[list[str]] = []
         self.argvs: list[list[str]] = []
         self.tokens: list[str] = []
@@ -879,6 +929,12 @@ class FakeNodes(t.Runner):
         ok = lambda out="": {"rc": 0, "stdout": out, "stderr": ""}  # noqa: E731
         if a == ["api-versions"]:
             return ok("v1\napps/v1\ncertificates.k8s.io/v1\ncoordination.k8s.io/v1\n")
+        if a[0] == "annotate":
+            assert a == t.serving_binding_args(p), a
+            return ok(f"node/{p.node_name('agent')} annotated\n")
+        if a[:2] == ["get", "--raw"]:
+            assert a[2] == f"/api/v1/nodes/{p.node_name('agent')}/proxy/metrics/resource", a
+            return ok(resource_metrics_text(p.namespace(), "sleep-b"))
         if a[:2] == ["get", "nodes"]:
             rc = ReadinessChecks()
             return ok(json.dumps({"items": [rc.node(p.node_name("server"), p.server_ip, p.server_pod_cidr), rc.node(p.node_name("agent"), p.agent_ip, p.agent_pod_cidr)]}))
@@ -899,7 +955,8 @@ class FakeNodes(t.Runner):
                 items.append({"metadata": {"name": name}, "spec": {"nodeName": node}, "status": {"phase": phase, "podIP": f"10.247.{0 if node.endswith('cp') else 1}.{i + 2}", "conditions": [{"type": "Ready", "status": "True"}]}})
             return ok(json.dumps({"items": items}))
         if a[2] == "logs":
-            if a[3] == "sleep-b" and not self.agent_streaming:
+            if a[3] == "sleep-b" and (not self.agent_streaming or self.logs_failures > 0):
+                self.logs_failures -= 1
                 return {"rc": 1, "stdout": "", "stderr": "error: x509: certificate signed by unknown authority"}
             return ok(t.SLEEPER_MARKER + "\n")
         if a[2] == "exec":
@@ -935,9 +992,19 @@ class DriverEndToEnd(unittest.TestCase):
         for need in ("plan-invariants", "preflight-server", "preflight-agent", "server-ready", "agent-started", "discovery", "nodes-ready",
                      "schedule-nodeselector", "schedule-nodename", "pod-to-api-direct-a", "pod-to-api-direct-b", "pod-to-api-service-a",
                      "pod-to-api-service-b", "pod-network-a-to-b", "pod-network-b-to-a", "logs-exec-server-node",
-                     "logs-exec-agent-node", "run-cmd", "conformance"):
+                     "logs-exec-agent-node", "agent-serving-binding", "agent-node-resource-metrics", "run-cmd", "conformance"):
             self.assertEqual(st.get(need), "pass", need)
         self.assertNotIn("known-gap", st.values())
+        # The binding follows nodes-ready and precedes any node-B streaming;
+        # exec follows logs; metrics follow both.
+        kc = fr.kubectl_calls
+        first = lambda pred: next(i for i, a in enumerate(kc) if pred(a))  # noqa: E731
+        bind = first(lambda a: a[0] == "annotate")
+        self.assertLess(first(lambda a: a[:2] == ["get", "nodes"]), bind)
+        logs_b = first(lambda a: a[2:4] == ["logs", "sleep-b"])
+        self.assertLess(bind, logs_b)
+        self.assertLess(logs_b, first(lambda a: a[2:4] == ["exec", "sleep-b"]))
+        self.assertLess(first(lambda a: a[2:4] == ["exec", "sleep-b"]), first(lambda a: a[:2] == ["get", "--raw"]))
         ops = fr.calls
         self.assertLess(ops.index(("server", "up-server")), ops.index(("agent", "up-agent")))
         td = [c for c in ops if c[1] == "teardown"]
@@ -956,9 +1023,19 @@ class DriverEndToEnd(unittest.TestCase):
         self.assertNotIn(A, json.dumps(rep))
         self.assertEqual(rep["teardown_ok"], True)
 
+    def test_first_agent_logs_wait_is_bounded_and_retried(self):
+        fr = FakeNodes(logs_failures=2)
+        with mock.patch.object(t.time, "sleep"):
+            rc, rep, _ = self.go(fr)
+        self.assertEqual(rc, 0, rep)
+        self.assertEqual({c["name"]: c["status"] for c in rep["checks"]}["logs-exec-agent-node"], "pass")
+        self.assertEqual(sum(1 for a in fr.kubectl_calls if a[2:4] == ["logs", "sleep-b"]), 3)
+        self.assertEqual(sum(1 for a in fr.kubectl_calls if a[2:4] == ["exec", "sleep-b"]), 1)
+
     def test_agent_streaming_is_required(self):
         fr = FakeNodes(agent_streaming=False)
-        rc, rep, _ = self.go(fr)
+        with mock.patch.object(t, "STREAMING_WAIT_SECS", 0):
+            rc, rep, _ = self.go(fr)
         self.assertEqual(rc, 1)
         self.assertEqual(rep["verdict"], "fail")
         self.assertEqual({c["name"]: c["status"] for c in rep["checks"]}["logs-exec-agent-node"], "fail")
