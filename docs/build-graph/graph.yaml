@@ -1350,8 +1350,7 @@
   title: Upgrade-aware proxy subresources (log, exec, attach, portforward, proxy)
   phase: 1
   track: '02'
-  status: todo
-  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): kubectl logs and kubectl exec return NotFound; pods/log, pods/exec, pods/attach, pods/portforward, pods/proxy and nodes/proxy are not served."
+  status: done
   depends_on:
   - rk-apiserver-core
   - rk-stream
@@ -1368,6 +1367,9 @@
   proposed_by:
   - fable
   - astra
+  evidence:
+  - "2026-12-06: landed HUB #1 fix-node-proxy-kubectl-teardown-r2 at 6e8ff750 (rebased b3f648d2, 5 crates + --features cri + MSRV 1.85.0 + 154/154 tools/kubectl-logs unit tests green)."
+  - "2026-12-06: live release gate tools/apiserver-node-proxy/run.sh at 6e8ff750 PASS (26/26 checks in 9.2s) with pinned kubectl v1.37.3 + real --spawn-runtime (WebSocket v5 + SPDY/3.1 exec/attach/portforward/TTY resize, cluster-CA kubelet TLS verification, RBAC 403/200 enforcement, clean rt-sigterm-exit-0)."
 - id: rustkube-server-single
   kind: crate
   title: '`rustkube server --single-node` multicall binary'
@@ -1577,8 +1579,7 @@
   title: kubectl logs (-f, --previous, --since, --tail, -c)
   phase: 1
   track: test
-  status: todo
-  reopened: "Reopened 2026-12-05: depends on reopened rk-apiserver-node-proxy (shipped-server definition of done). The gate ran against the client_go_harness pipeline, not the release binary."
+  status: done
   depends_on:
   - first-pod-single-node
   - rk-apiserver-node-proxy
@@ -1596,13 +1597,14 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-06: live release gate tools/kubectl-logs/run.sh --node-local at 6e8ff750 PASS (34/34 passed, 0 failed in 72.3s; verdict=PASS, counts-for-gate=yes) across pinned kubectl v1.36.7, v1.37.3, v1.38.0-beta.0 with real runtime."
 - id: test-kubectl-exec-attach-cp
   kind: test-gate
   title: kubectl exec -it, attach, cp
   phase: 1
   track: test
-  status: todo
-  reopened: "Reopened 2026-12-05: depends on reopened test-kubectl-logs (shipped-server definition of done). The gate ran against the client_go_harness pipeline, not the release binary."
+  status: done
   depends_on:
   - test-kubectl-logs
   soft_after: []
@@ -1617,13 +1619,14 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-06: live release gate tools/kubectl-exec-attach-cp/run.sh --node-local at 6e8ff750 PASS (64/64 passed, 0 failed in 44.6s; verdict=PASS, counts-for-gate=yes) across pinned kubectl v1.36.7, v1.37.3, v1.38.0-beta.0 with real runtime."
 - id: test-kubectl-port-forward-proxy
   kind: test-gate
   title: kubectl port-forward and proxy
   phase: 1
   track: test
-  status: todo
-  reopened: "Reopened 2026-12-05: depends on reopened test-kubectl-logs (shipped-server definition of done). The gate ran against the client_go_harness pipeline, not the release binary."
+  status: done
   depends_on:
   - test-kubectl-logs
   soft_after: []
@@ -1640,6 +1643,8 @@
   - astra
   owner: neon-4 (wave-5)
   notes: "Landed in 1dc3515 (48/48 checks across kubectl v1.36.7, v1.37.3, v1.38.0-beta.0 normal + PYTHONOPTIMIZE=1; fixed directional SPDY RST_STREAM(CANCEL) + bounded 8 KiB AsyncRead backpressure in rk-kubelet-streaming, upstream single-port named vs unnamed Service proxy 503/200 semantics in rk-apiserver, 16-way concurrent stream rendezvous, and v1.38 SPDY fallback via create-only RBAC; Astra 6.2 R4 APPROVED, 540/540 MSRV 1.85.0, ci-tier1.sh green)."
+  evidence:
+  - "2026-12-06: live release gate tools/kubectl-port-forward-proxy/run.sh --node-local at 6e8ff750 PASS (55/55 passed, 0 failed in 21.0s; verdict=PASS, counts-for-gate=yes) across pinned kubectl v1.36.7, v1.37.3, v1.38.0-beta.0 with real runtime."
 - id: test-kubectl-auth
   kind: test-gate
   title: kubectl auth can-i, auth whoami, create token, --as
@@ -1717,8 +1722,7 @@
   title: Core kubectl matrix green on v1.36/v1.37/v1.38
   phase: 1
   track: test
-  status: todo
-  reopened: "Reopened 2026-12-05: depends on reopened test-kubectl-logs, test-kubectl-exec-attach-cp and test-kubectl-port-forward-proxy (shipped-server definition of done). The gate ran against the client_go_harness pipeline, not the release binary."
+  status: done
   depends_on:
   - test-kubectl-discovery
   - test-kubectl-crud
@@ -1743,6 +1747,8 @@
   dogfood: cloud-sandbox
   proposed_by:
   - fable
+  evidence:
+  - "2026-12-06: tools/kubectl-core-green/run.sh --require-milestone PASS at 69a1fe3b (milestone_complete=true, 12/12 groups, 1,235/1,235 cases across pinned kubectl v1.36.7, v1.37.3, v1.38.0-beta.0 in 597.7s; K3s v1.37.3 golden diff 1,244 compared, 1,106 strict identical, 114 normalized identical, 24 projected discovery, 0 unexpected diffs)."
   - neon
   - astra
 - id: test-coredns-stock
@@ -2476,7 +2482,7 @@
   title: kubectl cordon, uncordon, drain
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - rustkube-agent-join
   - rk-controllers-workloads
@@ -2493,6 +2499,8 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-06: live release gate tools/kubectl-drain-cordon/run.sh at 6e8ff750 PASS (counts_for_gate=true) across all 3 pinned kubectl skew slots (v1.36.7, v1.37.3, v1.38.0-beta.0) on two-node rustkube-server-single + rustkube agent cluster (cordon/uncordon, pods/eviction 429 under blocking PDB, DaemonSet skip, positive-grace termination, rescheduling)."
 - id: test-controller-runtime-operator
   kind: test-gate
   title: kubebuilder/controller-runtime operator and dynamic client
