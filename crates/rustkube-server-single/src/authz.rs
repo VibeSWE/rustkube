@@ -2390,9 +2390,8 @@ pub use rk_controller_manager::endpointslice::ENDPOINTSLICE_CONTROLLER_USER;
 ///   unnamed `watch`: a bootstrap token never sees other nodes' requests);
 /// * `system:controller:certificate-controller` may read / list / watch /
 ///   delete (garbage collection) CSRs, update their `approval` and `status`
-///   subresources, `approve`/`sign` the kubelet signers, `get` / `list` /
-///   `watch` Nodes (to refuse bootstrap requests for an existing node's
-///   identity, and to bind node serving requests to their `Node`), and
+///   subresources, `approve`/`sign` the kubelet signers, `get` Nodes
+///   (to refuse bootstrap requests for an existing node's identity), and
 ///   `create` / `get` / `update` its durable node-identity claim
 ///   `ConfigMap`s (`kube-system/rk-node-claim-*`, never any other);
 /// * `system:controller:node-controller` may read the `kube-node-lease`
@@ -2441,9 +2440,7 @@ impl AgentJoinAuthorizer {
                 user.name == ENDPOINTSLICE_CONTROLLER_USER
                     && matches!(verb, "create" | "update" | "patch")
             }
-            ("", "nodes", "") => {
-                user.name == CSR_CONTROLLER_USER && matches!(verb, "get" | "list" | "watch")
-            }
+            ("", "nodes", "") => user.name == CSR_CONTROLLER_USER && verb == "get",
             ("", "configmaps", "") => {
                 user.name == CSR_CONTROLLER_USER
                     && attrs.request.namespace == rk_controller_manager::csr::CLAIM_NAMESPACE

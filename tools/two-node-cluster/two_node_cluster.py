@@ -28,9 +28,11 @@ L2-adjacent peers only), removed on teardown.
 Coexistence with K3s on node B is documented as code in `COEXISTENCE`
 (no known gaps: `rustkube agent --kubelet-port` serves its own kubelet API
 on a private port, so logs / exec / port-forward of node-B pods never reach
-K3s's kubelet on 10250). Once node B is Ready the harness, as the operator,
-binds node B's serving address (`SERVING_ADDRESSES_ANNOTATION`): only then
-does the control plane approve the agent's kubelet serving certificate.
+K3s's kubelet on 10250). As upstream, the control plane never auto-approves
+a kubelet serving CSR: once node B is Ready the harness, as cluster admin,
+waits for node B's pending `kubernetes.io/kubelet-serving` CSR, checks its
+decoded subject (`CN=system:node:<B>`) and SANs (exactly `<B>` and node B's
+IP), and runs `kubectl certificate approve` (`pending_serving_csr`).
 
 Teardown (always, also on SIGINT/SIGTERM/SIGHUP and via `teardown`) runs
 agent before server; per node: stop units, `cgroup.kill` the run's cgroup,
@@ -94,12 +96,13 @@ DEFAULT_KUBELET_PORT = 20250
 # `rustkube agent --kubelet-port` on node B (its own kubelet API, published
 # in the Node's status.daemonEndpoints; never K3s's 10250).
 DEFAULT_AGENT_KUBELET_PORT = 20251
-# Node annotation (operator-owned: NodeRestriction forbids the node itself to
-# write it) holding the addresses node B's kubelet serving certificate may
-# name; the control plane approves the agent's serving CSR only once set.
-SERVING_ADDRESSES_ANNOTATION = "node-restriction.kubernetes.io/kubelet-serving-addresses"
-# Bound on the first `kubectl logs` per node (node B: until its serving
-# certificate is approved after the binding and the endpoint serves).
+# Signer of node B's kubelet serving CSR (`rk_authn::SIGNER_KUBELET_SERVING`):
+# never auto-approved; the harness approves it as cluster admin.
+SIGNER_KUBELET_SERVING = "kubernetes.io/kubelet-serving"
+# Bound on node B's serving CSR appearing (after node B is Ready).
+SERVING_CSR_WAIT_SECS = 120
+# Bound on the first `kubectl logs` per node (node B: until its approved
+# serving certificate is signed and installed and the endpoint serves).
 STREAMING_WAIT_SECS = 180
 DEFAULT_CLUSTER_CIDR = "10.247.0.0/16"
 DEFAULT_SERVER_POD_CIDR = "10.247.0.0/24"
@@ -148,8 +151,8 @@ COEXISTENCE: tuple[tuple[str, str, str, str], ...] = (
         "kubelet-port",
         "K3s kubelet :10250 (+ healthz :10248)",
         "`rustkube agent --kubelet-port` (20251) on node B's IP, published in status.daemonEndpoints; its serving "
-        "cert comes from a kubelet-serving CSR (SANs: the agent node's own name + IP), approved once the harness "
-        "binds node B's IP (operator-owned Node annotation), persisted 0600 under <agent-data>/pki; node A kubelet "
+        "cert comes from a kubelet-serving CSR (SANs: the agent node's own name + IP), approved by the harness "
+        "as cluster admin (`kubectl certificate approve`) after checking its subject and SANs, persisted 0600 under <agent-data>/pki; node A kubelet "
         "on --kubelet-port (20250)",
         "isolated (the API server dials only the published port and verifies the RustKube CA, node IP and "
         "system:node:<B>; the agent authenticates only --client-ca-file (RustKube CA) client certs, authorizes "
@@ -1593,11 +1596,16 @@ class Cluster:
         self.check("discovery", lambda: check_discovery(self.kubectl("api-versions")["stdout"]))
         self.check("nodes-ready", lambda: self.wait("both nodes Ready", lambda: check_nodes(self.kjson("get", "nodes"), p), timeout=240, interval=3))
 
-        def bind_serving_addresses() -> str:
-            self.kubectl(*serving_binding_args(p))
-            return f"{names['agent']} kubelet serving addresses bound to {p.agent_ip}"
+        def approve_serving_csr() -> str:
+            def pending() -> str | None:
+                items = self.kjson("get", "certificatesigningrequests").get("items", [])
+                return pending_serving_csr(items, names["agent"], p.agent_ip)
 
-        self.check("agent-serving-binding", bind_serving_addresses)
+            name = self.wait(f"{names['agent']} kubelet-serving CSR", pending, timeout=SERVING_CSR_WAIT_SECS, interval=3)
+            self.kubectl(*serving_approve_args(name))
+            return f"approved {name} (CN=system:node:{names['agent']}, SANs {names['agent']}, {p.agent_ip})"
+
+        self.check("agent-serving-approval", approve_serving_csr)
         ns = p.namespace()
         self.kubectl("apply", "-f", "-", stdin=json.dumps(namespace_manifest(ns, p.run_id)))
         self.wait("default ServiceAccount", lambda: self.kubectl("-n", ns, "get", "serviceaccount", "default", check=False)["rc"] == 0, timeout=60)
@@ -1663,7 +1671,7 @@ class Cluster:
                 return "ok"
 
             # Bounded: node B serves only once its serving certificate was
-            # approved (after `agent-serving-binding`) and installed.
+            # approved (`agent-serving-approval`), signed and installed.
             self.wait(f"kubectl logs {pod}", logs_ok, timeout=STREAMING_WAIT_SECS, interval=3)
             ex = self.kubectl("-n", ns, "exec", pod, "--request-timeout=30s", "--", "echo", "rk2n-exec-ok", check=False)
             expect(ex["rc"] == 0 and "rk2n-exec-ok" in ex["stdout"], f"kubectl exec {pod}: {ex['stderr'].strip()[-300:]}")
@@ -1813,10 +1821,109 @@ def _cond(obj: dict, ty: str) -> str:
     return "Unknown"
 
 
-def serving_binding_args(p: Plan) -> list[str]:
-    """kubectl args binding node B's kubelet serving address (as the operator)."""
-    expect(p.agent_ip, "agent IP unknown")
-    return ["annotate", "--overwrite", "node", p.node_name("agent"), f"{SERVING_ADDRESSES_ANNOTATION}={p.agent_ip}"]
+def _der_tlvs(buf: bytes) -> list[tuple[int, bytes]]:
+    """The DER TLVs `(tag, contents)` concatenated in `buf` (single-byte tags,
+    definite lengths)."""
+    out, i = [], 0
+    while i < len(buf):
+        expect(i + 2 <= len(buf), "truncated DER")
+        tag, n = buf[i], buf[i + 1]
+        i += 2
+        if n & 0x80:
+            k = n & 0x7F
+            expect(1 <= k <= 4 and i + k <= len(buf), "invalid DER length")
+            n = int.from_bytes(buf[i : i + k], "big")
+            i += k
+        expect(i + n <= len(buf), "truncated DER")
+        out.append((tag, buf[i : i + n]))
+        i += n
+    return out
+
+
+_OID_CN = bytes.fromhex("550403")  # 2.5.4.3
+_OID_EXTENSION_REQUEST = bytes.fromhex("2a864886f70d01090e")  # 1.2.840.113549.1.9.14
+_OID_SAN = bytes.fromhex("551d11")  # 2.5.29.17
+
+
+def csr_identity(pem: bytes) -> tuple[list[str], list[str], list[str]]:
+    """`(subject CNs, DNS SANs, IP SANs)` of a PEM PKCS#10 request. The
+    signature is not checked here (the control plane verifies it before
+    signing); any SAN type other than DNS / IP is refused."""
+    m = re.search(rb"-----BEGIN CERTIFICATE REQUEST-----(.*?)-----END CERTIFICATE REQUEST-----", pem, re.S)
+    expect(m, "no CERTIFICATE REQUEST PEM block")
+    try:
+        der = base64.b64decode(b"".join(m.group(1).split()), validate=True)
+    except ValueError as e:
+        raise HarnessError(f"invalid PEM body: {e}") from e
+    outer = _der_tlvs(der)
+    expect(len(outer) == 1 and outer[0][0] == 0x30, "not a PKCS#10 request")
+    req = _der_tlvs(outer[0][1])
+    expect(len(req) == 3 and req[0][0] == 0x30, "not a PKCS#10 request")
+    info = _der_tlvs(req[0][1])
+    expect(len(info) >= 3 and info[1][0] == 0x30, "invalid certificationRequestInfo")
+    cns: list[str] = []
+    for _set, rdn in _der_tlvs(info[1][1]):
+        for _seq, atv in _der_tlvs(rdn):
+            parts = _der_tlvs(atv)
+            if len(parts) == 2 and parts[0] == (0x06, _OID_CN):
+                cns.append(parts[1][1].decode("utf-8"))
+    dns: list[str] = []
+    ips: list[str] = []
+    for tag, attrs in info[3:]:
+        if tag != 0xA0:
+            continue
+        for _seq, attr in _der_tlvs(attrs):
+            parts = _der_tlvs(attr)
+            if len(parts) != 2 or parts[0] != (0x06, _OID_EXTENSION_REQUEST):
+                continue
+            for _seq2, exts in _der_tlvs(parts[1][1]):
+                for _seq3, ext in _der_tlvs(exts):
+                    e = _der_tlvs(ext)
+                    if not e or e[0] != (0x06, _OID_SAN):
+                        continue
+                    names = _der_tlvs(e[-1][1])
+                    expect(len(names) == 1 and names[0][0] == 0x30, "invalid subjectAltName")
+                    for gtag, v in _der_tlvs(names[0][1]):
+                        if gtag == 0x82:
+                            dns.append(v.decode("ascii"))
+                        elif gtag == 0x87:
+                            expect(len(v) in (4, 16), "invalid iPAddress SAN")
+                            ips.append(str(ipaddress.ip_address(v)))
+                        else:
+                            raise HarnessError(f"unexpected subjectAltName type {gtag:#x}")
+    return cns, dns, ips
+
+
+def pending_serving_csr(items: list[dict], node: str, node_ip: str | None) -> str | None:
+    """Name of `node`'s pending (undecided) kubelet serving CSR among `items`
+    (`spec.signerName` kubelet-serving, `spec.username` `system:node:<node>`)
+    once it exists. Its decoded request must name exactly
+    `CN=system:node:<node>` and the SANs `<node>` (DNS) and `node_ip` (IP);
+    anything else is a `FatalCheck`: the harness never approves it."""
+    expect(node_ip, "agent IP unknown")
+    user = f"system:node:{node}"
+    want_ip = str(ipaddress.ip_address(node_ip))
+    for c in items:
+        spec = c.get("spec") or {}
+        if spec.get("signerName") != SIGNER_KUBELET_SERVING or spec.get("username") != user:
+            continue
+        status = c.get("status") or {}
+        if status.get("conditions") or status.get("certificate"):
+            continue
+        name = (c.get("metadata") or {}).get("name") or "?"
+        try:
+            cns, dns, ips = csr_identity(base64.b64decode(spec.get("request") or "", validate=True))
+        except (HarnessError, ValueError, IndexError) as e:
+            raise FatalCheck(f"refusing to approve {name}: undecodable request: {e}") from e
+        if cns != [user] or dns != [node] or ips != [want_ip]:
+            raise FatalCheck(f"refusing to approve {name}: CN {cns}, DNS {dns}, IP {ips}; want CN [{user}], DNS [{node}], IP [{want_ip}]")
+        return name
+    return None
+
+
+def serving_approve_args(name: str) -> list[str]:
+    """kubectl args approving CSR `name` as cluster admin."""
+    return ["certificate", "approve", name]
 
 
 def check_resource_metrics(text: str, ns: str, pod: str) -> str:

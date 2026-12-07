@@ -22,14 +22,12 @@
 //!   ECDSA P-256 key and a `kubernetes.io/kubelet-serving` CSR
 //!   (`CN=system:node:<node>`, `O=system:nodes`, SANs: exactly DNS `<node>` and
 //!   IP `<node-ip>`, usages `digital signature` + `server auth`), created by
-//!   the node itself over its mTLS client. The control plane approves only a
-//!   node's own request whose SANs are bound to that node by the control
-//!   plane (its `node-restriction.kubernetes.io/kubelet-serving-addresses`
-//!   annotation, see the `rk_controller_manager::csr` module docs); until an
-//!   operator / the control plane sets that binding the request stays
-//!   pending (transient errors while waiting are retried on the SAME
-//!   request and key). Before use, the issued leaf must carry exactly the
-//!   request's public key, subject, SANs and the `serverAuth` EKU, not be a
+//!   the node itself over its mTLS client. As upstream, it is never
+//!   auto-approved: it stays pending until a cluster admin approves it
+//!   (`kubectl certificate approve`), then the control plane signs it
+//!   (transient errors while waiting are retried on the SAME request and
+//!   key). Before use, the issued leaf must carry exactly the request's
+//!   public key, subject, SANs and the `serverAuth` EKU, not be a
 //!   CA, be valid now, AND chain to the serving trust anchor (the cluster CA
 //!   the agent's credential pins) for `serverAuth` at the node IP.
 //! * **Persistence.** Certificate + key are ONE `0600` PEM,
@@ -47,11 +45,12 @@
 //!   TokenReview here): `--client-ca-file`, else (bootstrap-token mode only)
 //!   `--ca-cert`. A `--bootstrap-kubeconfig` / `--kubeconfig` agent never
 //!   trusts its outbound API-server CA for inbound clients (e.g. K3s signs
-//!   every client with a separate CA): without `--client-ca-file` it has no
-//!   endpoint. Every request is then authorized by a
-//!   `SubjectAccessReview` of the CALLER for `nodes/<subresource>` of THIS
-//!   node (upstream `pkg/kubelet/server/auth.go`), created by the node
-//!   itself. Any SAR error or timeout denies.
+//!   every client with a separate CA): it serves only with BOTH an explicit
+//!   `--kubelet-port` and `--client-ca-file` ([`endpoint_plan`]). Every
+//!   request is then authorized by a `SubjectAccessReview` of the CALLER for
+//!   `nodes/<subresource>` of THIS node (upstream
+//!   `pkg/kubelet/server/auth.go`), created by the node itself. Any SAR
+//!   error or timeout denies.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -444,17 +443,43 @@ pub async fn await_serving_certificate<C: RkClient>(
     }
 }
 
-/// The file of CA certificates inbound client certificates must chain to:
-/// `client_ca_file` (`--client-ca-file`) when given, else only in
-/// bootstrap-token mode its `--ca-cert`. `None` (no endpoint) for a
-/// `--bootstrap-kubeconfig` / `--kubeconfig` agent without one: the CA it
-/// trusts for the API server is never reused to authenticate clients.
-#[must_use]
-pub fn client_ca_source(src: &BootstrapSource, client_ca_file: Option<&Path>) -> Option<PathBuf> {
-    match (client_ca_file, src) {
-        (Some(file), _) => Some(file.to_path_buf()),
-        (None, BootstrapSource::Token { ca_cert, .. }) => Some(ca_cert.clone()),
-        (None, BootstrapSource::Kubeconfig(_) | BootstrapSource::NodeKubeconfig(_)) => None,
+/// Why a `--bootstrap-kubeconfig` / `--kubeconfig` agent without
+/// `--client-ca-file` has no kubelet endpoint.
+pub const NO_CLIENT_CA: &str = "no --client-ca-file: a --bootstrap-kubeconfig / --kubeconfig \
+     agent never trusts the API server's CA for kubelet clients";
+/// Why a `--bootstrap-kubeconfig` / `--kubeconfig` agent without an
+/// explicit `--kubelet-port` has no kubelet endpoint.
+pub const NO_KUBELET_PORT: &str = "no --kubelet-port: a --bootstrap-kubeconfig / --kubeconfig \
+     agent serves the kubelet endpoint only on an explicit port";
+
+/// The kubelet endpoint's client CA file (inbound client certificates must
+/// chain to it) and port, or why there is no endpoint:
+/// * bootstrap-token mode: `--client-ca-file`, else its `--ca-cert`, on
+///   `--kubelet-port` (default [`DEFAULT_KUBELET_PORT`]);
+/// * `--bootstrap-kubeconfig` / `--kubeconfig`: only with BOTH an explicit
+///   `--kubelet-port` and `--client-ca-file` (the CA trusted for the API
+///   server is never reused to authenticate clients; [`NO_CLIENT_CA`],
+///   [`NO_KUBELET_PORT`]).
+///
+/// # Errors
+/// Why there is no endpoint.
+pub fn endpoint_plan(
+    src: &BootstrapSource,
+    client_ca_file: Option<&Path>,
+    kubelet_port: Option<u16>,
+) -> Result<(PathBuf, u16), &'static str> {
+    match src {
+        BootstrapSource::Token { ca_cert, .. } => Ok((
+            client_ca_file.unwrap_or(ca_cert.as_path()).to_path_buf(),
+            kubelet_port.unwrap_or(DEFAULT_KUBELET_PORT),
+        )),
+        BootstrapSource::Kubeconfig(_) | BootstrapSource::NodeKubeconfig(_) => {
+            match (client_ca_file, kubelet_port) {
+                (None, _) => Err(NO_CLIENT_CA),
+                (Some(_), None) => Err(NO_KUBELET_PORT),
+                (Some(file), Some(port)) => Ok((file.to_path_buf(), port)),
+            }
+        }
     }
 }
 

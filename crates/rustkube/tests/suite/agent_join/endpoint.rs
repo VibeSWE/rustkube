@@ -1,22 +1,19 @@
 //! `rustkube agent --kubelet-port` end to end against the shipped control
-//! plane: the node's own `kubelet-serving` CSR stays pending until an
-//! operator binds the node's serving addresses (an annotation the node
-//! itself may never write), is then auto-approved, while one naming another
-//! node's address (also IPv4-mapped), a wildcard or another node never is;
-//! the endpoint presents the issued certificate on `<node-ip>:<bound port>`
-//! (the port the Node publishes in `daemonEndpoints`), authenticates ONLY
-//! client certificates of its client CA, authorizes every request through a
-//! `SubjectAccessReview`, serves `pods/log` and `pods/exec` relayed by the
+//! plane: the node's own `kubelet-serving` CSR is never auto-approved (as
+//! upstream) — it stays pending until a cluster admin approves it
+//! (`kubectl certificate approve`), then the control plane signs it, while
+//! other serving requests (another node's address, a wildcard, another
+//! node's identity) stay pending too; the endpoint presents the issued
+//! certificate on `<node-ip>:<bound port>` (the port the Node publishes in
+//! `daemonEndpoints`), authenticates ONLY client certificates of its client
+//! CA, authorizes every request through a `SubjectAccessReview`, serves `pods/log` and `pods/exec` relayed by the
 //! API server, persists its pair `0600`, reuses it on restart and replaces
 //! a persisted pair of another CA or with a mismatched key. A
 //! `--kubeconfig` agent trusts only `--client-ca-file` for clients.
 
 use std::net::IpAddr;
 
-use rk_authn::{
-    NODE_SERVING_ADDRESSES_ANNOTATION, SIGNER_KUBELET_SERVING, generate_node_serving_csr,
-};
-use rk_controller_manager::csr::REASON_NODE_SERVING_AUTO_APPROVED;
+use rk_authn::{SIGNER_KUBELET_SERVING, generate_node_serving_csr};
 use rustkube::agent::kubelet_endpoint::{EndpointState, SERVING_CERT_FILE};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -26,8 +23,7 @@ use super::*;
 type Tls = tokio_rustls::client::TlsStream<TcpStream>;
 
 const NODE: &str = "node-s";
-/// A loopback alias distinct from the control plane node's `127.0.0.1`: a
-/// serving certificate is approved only for a node's OWN addresses.
+/// A loopback alias distinct from the control plane node's `127.0.0.1`.
 const NODE_IP: &str = "127.0.0.2";
 const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 
@@ -177,33 +173,33 @@ fn undecided(c: &CertificateSigningRequest) -> bool {
     c.status.conditions.is_empty() && c.status.certificate.as_ref().is_none_or(Vec::is_empty)
 }
 
-/// Sets `node`'s serving-address binding to `addrs` as `client` (one
-/// attempt: `Err` on a conflict or a refusal).
-async fn bind_serving_addresses(
-    client: &RemoteClient,
-    node: &str,
-    addrs: &str,
-) -> Result<Kube<Node>, ClientError> {
-    let mut n: Kube<Node> = get(client, None, node).await?;
-    n.0.metadata
-        .annotations
-        .get_or_insert_with(BTreeMap::new)
-        .insert(
-            NODE_SERVING_ADDRESSES_ANNOTATION.to_owned(),
-            addrs.to_owned(),
-        );
-    client
-        .update_typed(&ctx(), &n, &UpdateOptions::default())
-        .await
-}
-
-/// [`bind_serving_addresses`] as the operator, retried over heartbeat
-/// conflicts.
-async fn operator_binds(admin: &RemoteClient, node: &str, addrs: &str) -> Kube<Node> {
-    eventually("serving addresses bound", WAIT, || async {
-        bind_serving_addresses(admin, node, addrs).await.ok()
+/// The operator approves `node`'s undecided serving request for exactly
+/// `CN=system:node:<node>`, DNS `<node>` and IP `ip` (as an operator checks
+/// before `kubectl certificate approve`) once it exists, returning its name.
+async fn approve_pending_serving(admin: &RemoteClient, node: &str, ip: IpAddr) -> String {
+    let cn = format!("system:node:{node}");
+    let exact = |c: &CertificateSigningRequest| {
+        c.spec
+            .request
+            .as_deref()
+            .and_then(|r| rk_authn::parse_csr_pem(r).ok())
+            .is_some_and(|p| {
+                p.subject_cn.as_deref() == Some(cn.as_str())
+                    && p.dns_names == [node]
+                    && p.ip_addresses == [ip]
+                    && !p.has_other_sans
+            })
+    };
+    let name = eventually("pending serving CSR", WAIT, || async {
+        serving_csrs_of(admin, node)
+            .await
+            .into_iter()
+            .find(|c| undecided(c) && exact(c))
+            .map(|c| c.metadata.name)
     })
-    .await
+    .await;
+    approve(admin, &name).await;
+    name
 }
 
 /// Submits `name`: a serving request of `node` for `dns` / `ips` (as
@@ -377,8 +373,8 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
     let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
     let node_client = node_client_of(&url, &ca, &cfg);
 
-    // Unbound Node: the node's own serving request stays PENDING (never
-    // denied), and the endpoint does not serve yet.
+    // Never auto-approved (upstream): the node's own serving request stays
+    // PENDING (never denied) and the endpoint does not serve yet.
     eventually("node-s Ready", WAIT, || node_ready(&admin, NODE)).await;
     let first = eventually("node-s serving CSR", WAIT, || async {
         serving_csrs_of(&admin, NODE).await.into_iter().next()
@@ -386,56 +382,17 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
     .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let first = csr_named(&admin, &first.metadata.name).await;
-    assert!(undecided(&first), "unbound: {:?}", first.status);
+    assert!(undecided(&first), "never auto-approved: {:?}", first.status);
     assert!(
         !matches!(agent.kubelet_endpoint(), EndpointState::Serving(_)),
-        "no serving certificate before the binding"
+        "no serving certificate before an operator approves it"
     );
 
-    // The node itself may never write the binding (NodeRestriction), via
-    // the object or its status.
-    assert_forbidden(
-        "node sets its own serving binding",
-        bind_serving_addresses(&node_client, NODE, NODE_IP).await,
+    // The operator approves it: signed and served.
+    assert_eq!(
+        approve_pending_serving(&admin, NODE, node_ip).await,
+        first.metadata.name
     );
-    let mut own: Kube<Node> = get(&node_client, None, NODE).await.unwrap();
-    own.0
-        .metadata
-        .annotations
-        .get_or_insert_with(BTreeMap::new)
-        .insert(
-            NODE_SERVING_ADDRESSES_ANNOTATION.to_owned(),
-            NODE_IP.to_owned(),
-        );
-    let via_status = node_client
-        .update_status(&ctx(), &own, &UpdateOptions::default())
-        .await;
-    if let Err(e) = &via_status {
-        assert_eq!(e.status_code(), Some(403), "{e}");
-    }
-    let n: Kube<Node> = get(&admin, None, NODE).await.unwrap();
-    assert!(
-        n.0.metadata
-            .annotations
-            .as_ref()
-            .is_none_or(|a| !a.contains_key(NODE_SERVING_ADDRESSES_ANNOTATION)),
-        "a node must never set its own serving binding"
-    );
-
-    // The operator binds the node's address (and, to exercise conflicts,
-    // the control plane node's InternalIP too): the pending request is
-    // re-evaluated on the Node update, approved and served.
-    let cp: Kube<Node> = get(&admin, None, "cp").await.unwrap();
-    let cp_ip: IpAddr =
-        cp.0.status
-            .addresses
-            .iter()
-            .find(|a| a.type_ == "InternalIP")
-            .expect("cp InternalIP")
-            .address
-            .parse()
-            .unwrap();
-    let bound = operator_binds(&admin, NODE, &format!("{NODE_IP}, {cp_ip}")).await;
     let addr = serving(&agent).await;
     assert_eq!(addr.ip(), node_ip);
     assert_ne!(addr.port(), 0, "an ephemeral port was bound");
@@ -448,28 +405,11 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
     })
     .await;
 
-    // Exactly one serving CSR (the first one), approved as the node's own
-    // request and bound to its Node UID.
+    // Exactly one serving CSR (the first one), approved by the operator.
     let mine = issued_serving_csrs(&admin, NODE).await;
     assert_eq!(mine.len(), 1, "{mine:?}");
     assert_eq!(mine[0].metadata.name, first.metadata.name);
-    assert_eq!(
-        condition(&mine[0], "Approved"),
-        Some(REASON_NODE_SERVING_AUTO_APPROVED)
-    );
-    let approval = mine[0]
-        .status
-        .conditions
-        .iter()
-        .find(|c| c.type_ == "Approved")
-        .unwrap();
-    assert!(
-        approval
-            .message
-            .ends_with(&format!(" nodeUID={}", bound.0.metadata.uid)),
-        "{}",
-        approval.message
-    );
+    assert_eq!(condition(&mine[0], "Approved"), Some("OperatorApproved"));
 
     // Persisted as ONE 0600 file.
     let pem_path = cfg.data_dir.join("pki").join(SERVING_CERT_FILE);
@@ -624,9 +564,18 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
     );
 
     // Requests as this node for ANOTHER node's address (the control plane
-    // node's InternalIP, bound to this node too but reported by cp; also
-    // in IPv4-mapped IPv6 form) or a wildcard name: never approved, never
-    // denied — left pending.
+    // node's InternalIP, also in IPv4-mapped IPv6 form) or a wildcard name:
+    // never approved, never denied — left pending for an operator.
+    let cp: Kube<Node> = get(&admin, None, "cp").await.unwrap();
+    let cp_ip: IpAddr =
+        cp.0.status
+            .addresses
+            .iter()
+            .find(|a| a.type_ == "InternalIP")
+            .expect("cp InternalIP")
+            .address
+            .parse()
+            .unwrap();
     let mapped = match cp_ip {
         IpAddr::V4(v4) => IpAddr::V6(v4.to_ipv6_mapped()),
         v6 @ IpAddr::V6(_) => v6,
@@ -736,6 +685,7 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
     ] {
         std::fs::write(&pem_path, format!("{cert_pem}{key_pem}")).unwrap();
         let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
+        approve_pending_serving(&admin, NODE, node_ip).await;
         let addr = serving(&agent).await;
         assert_eq!(
             issued_serving_csrs(&admin, NODE).await.len(),
@@ -756,7 +706,8 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
 
 /// A `--kubeconfig` agent never trusts the API server's CA for inbound
 /// clients: without `--client-ca-file` an explicit `--kubelet-port` is a
-/// configuration error and no port means no endpoint; with one, ONLY
+/// configuration error and no port means no endpoint (with
+/// `--client-ca-file` too: only an explicit port serves); with both, ONLY
 /// client certificates of that CA authenticate (the cluster CA's are
 /// refused), while the serving certificate still chains to the cluster CA.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -805,10 +756,18 @@ async fn kubeconfig_agent_endpoint_trusts_only_its_client_ca_file() {
     let clients_ca_file = dir.join("kubelet-clients-ca.crt");
     std::fs::write(&clients_ca_file, clients_ca.cert_pem()).unwrap();
     cfg.client_ca_file = Some(clients_ca_file);
+    // … still without an explicit --kubelet-port: cleanly disabled.
+    let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    match agent.kubelet_endpoint() {
+        EndpointState::Disabled(why) => assert!(why.contains("--kubelet-port"), "{why}"),
+        other => panic!("expected a disabled endpoint, got {other:?}"),
+    }
+    assert!(agent.shutdown().await.is_none());
+    // Both: served once the operator approves the serving request.
     cfg.kubelet_port = Some(0);
     let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
     eventually("node-k Ready", WAIT, || node_ready(&admin, KNODE)).await;
-    operator_binds(&admin, KNODE, KNODE_IP).await;
+    approve_pending_serving(&admin, KNODE, node_ip).await;
     let addr = serving(&agent).await;
     let name = ServerName::IpAddress(node_ip.into());
     let leaf =

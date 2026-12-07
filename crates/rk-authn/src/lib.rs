@@ -58,15 +58,14 @@ pub use chain::{
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use csr::{
     CsrSubject, EXTRA_CLIENT_CERT_PUBKEY_SHA256, EXTRA_CLIENT_CERT_SHA256, GeneratedCsr,
-    NODE_SERVING_ADDRESSES_ANNOTATION, POD_CERTIFICATE_KEY_TYPES, ParsedCsr,
-    SIGNER_KUBE_APISERVER_CLIENT, SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SIGNER_KUBELET_SERVING,
-    StubPkcs10, basic_constraints_extension, canonical_ip, generate_csr,
-    generate_csr_with_extensions, generate_node_client_csr, generate_node_serving_csr,
-    generate_stub_pkcs10_request, is_exact_dns_name, parse_csr_der, parse_csr_pem,
-    parse_csr_pem_first, parse_csr_subject_der, parse_csr_subject_pem, parse_serving_addresses,
-    pkcs10_pod_certificate_key_type, public_key_sha256_hex, sha256_hex, subject_alt_name_extension,
-    validate_kubelet_client_csr, validate_kubelet_serving_csr, verify_pkcs10_der,
-    verify_pkcs10_pem,
+    POD_CERTIFICATE_KEY_TYPES, ParsedCsr, SIGNER_KUBE_APISERVER_CLIENT,
+    SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SIGNER_KUBELET_SERVING, StubPkcs10,
+    basic_constraints_extension, canonical_ip, generate_csr, generate_csr_with_extensions,
+    generate_node_client_csr, generate_node_serving_csr, generate_stub_pkcs10_request,
+    is_exact_dns_name, parse_csr_der, parse_csr_pem, parse_csr_pem_first, parse_csr_subject_der,
+    parse_csr_subject_pem, pkcs10_pod_certificate_key_type, public_key_sha256_hex, sha256_hex,
+    subject_alt_name_extension, validate_kubelet_client_csr, validate_kubelet_serving_csr,
+    verify_pkcs10_der, verify_pkcs10_pem,
 };
 pub use der::{
     ParsedCertificate, decode_pem_all, decode_pem_single_secret, encode_pem, encode_secret_pem,

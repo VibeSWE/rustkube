@@ -132,6 +132,89 @@ fn kubelet_cert(ca: &ClusterCa, node: &str) -> SignedCertificate {
     .unwrap()
 }
 
+/// DER length octets of `len`.
+fn der_len(len: usize) -> Vec<u8> {
+    match u8::try_from(len) {
+        Ok(short) if short < 0x80 => vec![short],
+        _ => {
+            let bytes: Vec<u8> = len
+                .to_be_bytes()
+                .into_iter()
+                .skip_while(|&b| b == 0)
+                .collect();
+            let mut out = vec![0x80 | u8::try_from(bytes.len()).unwrap()];
+            out.extend(bytes);
+            out
+        }
+    }
+}
+
+/// `(header length, total length)` of the DER TLV at the start of `der`.
+fn der_tlv(der: &[u8]) -> (usize, usize) {
+    let first = usize::from(der[1]);
+    if first < 0x80 {
+        return (2, 2 + first);
+    }
+    let n = first & 0x7f;
+    let len = der[2..2 + n]
+        .iter()
+        .fold(0_usize, |acc, &b| (acc << 8) | usize::from(b));
+    (2 + n, 2 + n + len)
+}
+
+/// A kubelet serving certificate of `ca` for `node` (DNS SAN `node`,
+/// `127.0.0.1`) whose Subject carries TWO Common Names, both
+/// `system:node:<node>` (an `O` attribute retyped to `CN`, the TBS re-signed
+/// by `ca`): chain, address and every CN / SAN would match, only the CN
+/// multiplicity is wrong.
+fn multi_cn_kubelet_cert(ca: &ClusterCa, node: &str) -> SignedCertificate {
+    const OID_O: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x0a];
+    const OID_CN: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x03];
+    let cn = format!("system:node:{node}");
+    let mut spec = LeafCertSpec::server(
+        cn.clone(),
+        vec![node.to_owned()],
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    spec.organizations = vec![cn];
+    let mut signed = ca.sign_leaf(&spec, &SystemClock).unwrap();
+    let der = signed.cert_der.clone();
+    let subject = rk_authn::parse_certificate(&der).unwrap().subject_der;
+    let at = der
+        .windows(subject.len())
+        .position(|w| w == subject)
+        .unwrap();
+    let o = subject.windows(5).position(|w| w == OID_O).unwrap();
+    let (outer_hdr, _) = der_tlv(&der);
+    let (_, tbs_len) = der_tlv(&der[outer_hdr..]);
+    let mut tbs = der[outer_hdr..outer_hdr + tbs_len].to_vec();
+    let rest = &der[outer_hdr + tbs_len..];
+    let (_, alg_len) = der_tlv(rest);
+    let alg = &rest[..alg_len];
+    tbs[at - outer_hdr + o..at - outer_hdr + o + 5].copy_from_slice(&OID_CN);
+    let rng = ring::rand::SystemRandom::new();
+    let key = ring::signature::EcdsaKeyPair::from_pkcs8(
+        &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+        ca.key_pkcs8_der(),
+        &rng,
+    )
+    .unwrap();
+    let sig = key.sign(&rng, &tbs).unwrap();
+    let mut bits = vec![0x03];
+    bits.extend(der_len(sig.as_ref().len() + 1));
+    bits.push(0);
+    bits.extend_from_slice(sig.as_ref());
+    let body: Vec<u8> = [tbs.as_slice(), alg, &bits].concat();
+    let mut cert = vec![0x30];
+    cert.extend(der_len(body.len()));
+    cert.extend(body);
+    let parsed = rk_authn::parse_certificate(&cert).unwrap();
+    assert_eq!(parsed.subject_cn_count, 2, "two Subject CNs");
+    signed.cert_pem = rk_authn::encode_pem("CERTIFICATE", &cert);
+    signed.cert_der = cert;
+    signed
+}
+
 fn client_cert(ca: &ClusterCa, user: &str, groups: &[&str]) -> SignedCertificate {
     ca.sign_leaf(
         &LeafCertSpec::client(user, groups.iter().map(|g| (*g).to_owned()).collect()),
@@ -2903,7 +2986,10 @@ async fn kubelet_serving_cert_is_verified_and_client_cert_presented() {
     // port): refused right after the handshake, before any request byte.
     // (d) Neither a `system:node:` subject nor the node's exact DNS name
     // (only a wildcard): refused likewise.
+    // (e) Two Subject CNs (both naming this node, plus its DNS SAN): an
+    // ambiguous identity, refused likewise.
     let node_b = kubelet_cert(&rig.ca, "impostor-b");
+    let multi_cn = multi_cn_kubelet_cert(&rig.ca, "multi-cn-a");
     let wildcard = rig
         .ca
         .sign_leaf(
@@ -2915,7 +3001,11 @@ async fn kubelet_serving_cert_is_verified_and_client_cert_presented() {
             &SystemClock,
         )
         .unwrap();
-    for (node, cert) in [("impostor-a", &node_b), ("wild-a", &wildcard)] {
+    for (node, cert) in [
+        ("impostor-a", &node_b),
+        ("wild-a", &wildcard),
+        ("multi-cn-a", &multi_cn),
+    ] {
         let (port, handshakes, bytes) = rogue_kubelet(cert).await;
         rig.add_node(node, port).await;
         rig.add_pod(&format!("{node}-pod"), Some(node), &[("app", &[])])

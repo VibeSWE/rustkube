@@ -68,9 +68,10 @@
 //! 6. **Kubelet endpoint** ([`kubelet_endpoint`]): `--node-ip`:`--kubelet-port`
 //!    serves `/containerLogs`, `/exec`, `/attach`, `/portForward`,
 //!    `/metrics/resource` and `/stats/summary` with a `kubelet-serving`
-//!    certificate the node requests as itself, to mTLS clients of the cluster
-//!    CA authorized by `SubjectAccessReview`; the bound port is published in
-//!    the Node's `status.daemonEndpoints.kubeletEndpoint`.
+//!    certificate the node requests as itself (approved by a cluster admin,
+//!    never automatically), to mTLS clients of its client CA authorized by
+//!    `SubjectAccessReview`; the bound port is published in the Node's
+//!    `status.daemonEndpoints.kubeletEndpoint`.
 //!
 //! The control plane must run in agent-join mode (`--enable-agent-join`
 //! and/or `--bootstrap-token`):
@@ -333,10 +334,11 @@ pub struct AgentConfig {
     pub node_ip: String,
     /// Kubelet endpoint port on [`Self::node_ip`] (`0`: an ephemeral port;
     /// the bound one is published, see [`kubelet_endpoint`]); `None`:
-    /// [`kubelet_endpoint::DEFAULT_KUBELET_PORT`] when there is a client CA.
+    /// [`kubelet_endpoint::DEFAULT_KUBELET_PORT`] in bootstrap-token mode,
+    /// no endpoint otherwise ([`kubelet_endpoint::endpoint_plan`]).
     pub kubelet_port: Option<u16>,
     /// CA bundle inbound kubelet-endpoint client certificates must chain to
-    /// (`--client-ca-file`; see [`kubelet_endpoint::client_ca_source`]).
+    /// (`--client-ca-file`; see [`kubelet_endpoint::endpoint_plan`]).
     pub client_ca_file: Option<PathBuf>,
     /// State root (`pki/`, `kubelet/`, `logs/`).
     pub data_dir: PathBuf,
@@ -403,7 +405,8 @@ impl AgentConfig {
                 self.node_name
             )));
         }
-        match self.node_ip.parse::<IpAddr>() {
+        // Canonical first: `::ffff:0.0.0.0` is the unspecified `0.0.0.0`.
+        match self.node_ip.parse::<IpAddr>().map(rk_authn::canonical_ip) {
             Err(_) => {
                 return Err(agent_err(format!(
                     "--node-ip {:?} is not an IP address",
@@ -420,8 +423,12 @@ impl AgentConfig {
             Ok(_) => {}
         }
         if self.kubelet_port.is_some()
-            && kubelet_endpoint::client_ca_source(&self.bootstrap, self.client_ca_file.as_deref())
-                .is_none()
+            && kubelet_endpoint::endpoint_plan(
+                &self.bootstrap,
+                self.client_ca_file.as_deref(),
+                self.kubelet_port,
+            )
+            .is_err()
         {
             return Err(agent_err(
                 "--kubelet-port with --bootstrap-kubeconfig / --kubeconfig requires \
@@ -2663,29 +2670,35 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     }
     // The endpoint socket is reserved first so the Node publishes the port
     // actually bound (`--kubelet-port 0`: ephemeral). Without a client CA
-    // there is no endpoint at all.
+    // (or, kubeconfig modes, an explicit port) there is no endpoint at all.
     let node_ip: IpAddr = cfg
         .node_ip
         .parse()
         .map_err(|e| agent_err(format!("--node-ip {:?}: {e}", cfg.node_ip)))?;
-    let port = cfg
-        .kubelet_port
-        .unwrap_or(kubelet_endpoint::DEFAULT_KUBELET_PORT);
-    let client_ca =
-        kubelet_endpoint::client_ca_source(&cfg.bootstrap, cfg.client_ca_file.as_deref());
-    let listener = match &client_ca {
-        Some(_) => kubelet_endpoint::reserve(node_ip, port).await?,
-        None => None,
+    let plan = kubelet_endpoint::endpoint_plan(
+        &cfg.bootstrap,
+        cfg.client_ca_file.as_deref(),
+        cfg.kubelet_port,
+    );
+    let listener = match &plan {
+        Ok((_, port)) => kubelet_endpoint::reserve(node_ip, *port).await?,
+        Err(_) => None,
     };
     let published_port = listener
         .as_ref()
         .and_then(|l| l.local_addr().ok())
-        .map_or(port, |a| a.port());
+        .map_or_else(
+            || {
+                plan.as_ref()
+                    .map_or(kubelet_endpoint::DEFAULT_KUBELET_PORT, |&(_, port)| port)
+            },
+            |a| a.port(),
+        );
     let (kubelet, runtime) = AgentKubelet::build(&cfg, client.clone(), published_port)?;
     kubelet.start().await?;
     let bg = ShutdownController::new();
     let (endpoint, endpoint_state) = start_endpoint(
-        &cfg, node_ip, client_ca, listener, &client, &kubelet, runtime, &bg,
+        &cfg, node_ip, plan, listener, &client, &kubelet, runtime, &bg,
     )
     .await;
     let rotator = renew_now.map(|_| {
@@ -2729,16 +2742,16 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
 }
 
 /// Starts the kubelet endpoint task on the reserved `listener` (see
-/// [`kubelet_endpoint`]), trusting `client_ca` for client certificates and
-/// the credential's pinned cluster CA for its own serving certificate.
-/// Without a client CA or a listener (the node IP is not an address of this
-/// host) the endpoint is disabled; with an unreadable CA it failed. The
-/// state says why.
+/// [`kubelet_endpoint`]), trusting the `plan`'s client CA for client
+/// certificates and the credential's pinned cluster CA for its own serving
+/// certificate. Without a plan ([`kubelet_endpoint::endpoint_plan`]) or a
+/// listener (the node IP is not an address of this host) the endpoint is
+/// disabled; with an unreadable CA it failed. The state says why.
 #[allow(clippy::too_many_arguments)]
 async fn start_endpoint(
     cfg: &AgentConfig,
     node_ip: IpAddr,
-    client_ca: Option<PathBuf>,
+    plan: Result<(PathBuf, u16), &'static str>,
     listener: Option<tokio::net::TcpListener>,
     client: &RemoteClient,
     kubelet: &AgentKubelet,
@@ -2751,11 +2764,9 @@ async fn start_endpoint(
             watch::channel(EndpointState::Disabled(why.to_owned())).1,
         )
     };
-    let Some(client_ca) = client_ca else {
-        return disabled(
-            "no --client-ca-file: a --bootstrap-kubeconfig / --kubeconfig agent never trusts \
-             the API server's CA for kubelet clients",
-        );
+    let client_ca = match plan {
+        Ok((client_ca, _)) => client_ca,
+        Err(why) => return disabled(why),
     };
     let Some(listener) = listener else {
         return disabled("--node-ip is not an address of this host");
@@ -3214,7 +3225,8 @@ mod tests {
         assert_eq!(port(&["--node-ip", "10.0.0.5"]), Ok(None));
         assert_eq!(port(&["--node-ip", "fd00::5"]), Ok(None));
         assert!(port(&["--node-ip", "worker-1.example"]).is_err());
-        for unspecified in ["0.0.0.0", "::"] {
+        // Also IPv4-mapped (canonicalized before the check).
+        for unspecified in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
             let e = port(&["--node-ip", unspecified]).expect_err(unspecified);
             assert!(e.contains("unspecified"), "{unspecified}: {e}");
         }
@@ -3223,7 +3235,8 @@ mod tests {
     /// Inbound client CAs: `--client-ca-file` when given, else the
     /// bootstrap token's `--ca-cert`; a (bootstrap) kubeconfig agent never
     /// reuses its outbound CA, so `--kubelet-port` there needs
-    /// `--client-ca-file`, and without one there is no endpoint.
+    /// `--client-ca-file`, and it serves only with BOTH (no port: no
+    /// endpoint, even with `--client-ca-file`).
     #[test]
     #[allow(clippy::unreachable)]
     fn client_ca_is_explicit_for_kubeconfig_agents() {
@@ -3233,9 +3246,14 @@ mod tests {
                 other => unreachable!("unexpected parse result: {other:?}"),
             })
         };
-        let source = |cfg: &AgentConfig| {
-            kubelet_endpoint::client_ca_source(&cfg.bootstrap, cfg.client_ca_file.as_deref())
+        let plan = |cfg: &AgentConfig| {
+            kubelet_endpoint::endpoint_plan(
+                &cfg.bootstrap,
+                cfg.client_ca_file.as_deref(),
+                cfg.kubelet_port,
+            )
         };
+        let clients = PathBuf::from("clients.crt");
         let token = [
             "--server",
             "https://cp:6443",
@@ -3248,11 +3266,17 @@ mod tests {
             "--fake-runtime",
         ];
         let cfg = run(&token).expect("token");
-        assert_eq!(source(&cfg), Some(PathBuf::from("ca.crt")));
+        assert_eq!(
+            plan(&cfg),
+            Ok((
+                PathBuf::from("ca.crt"),
+                kubelet_endpoint::DEFAULT_KUBELET_PORT
+            ))
+        );
         let mut with_file = token.to_vec();
-        with_file.extend_from_slice(&["--client-ca-file", "clients.crt"]);
+        with_file.extend_from_slice(&["--client-ca-file", "clients.crt", "--kubelet-port", "7"]);
         let cfg = run(&with_file).expect("token + client CA");
-        assert_eq!(source(&cfg), Some(PathBuf::from("clients.crt")));
+        assert_eq!(plan(&cfg), Ok((clients.clone(), 7)));
         for mode in [
             &[
                 "--bootstrap-kubeconfig",
@@ -3265,15 +3289,24 @@ mod tests {
         ] {
             // No --client-ca-file: no endpoint, never the outbound CA.
             let cfg = run(mode).expect("no port");
-            assert_eq!(source(&cfg), None, "{mode:?}");
+            assert_eq!(plan(&cfg), Err(kubelet_endpoint::NO_CLIENT_CA), "{mode:?}");
             let mut port = mode.to_vec();
             port.extend_from_slice(&["--kubelet-port", "20251"]);
             let e = run(&port).expect_err("port without client CA");
             assert!(e.contains("--client-ca-file"), "{mode:?}: {e}");
+            // --client-ca-file without an explicit port: still no endpoint.
+            let mut file = mode.to_vec();
+            file.extend_from_slice(&["--client-ca-file", "clients.crt"]);
+            let cfg = run(&file).expect("client CA, no port");
+            assert_eq!(cfg.kubelet_port, None);
+            assert_eq!(
+                plan(&cfg),
+                Err(kubelet_endpoint::NO_KUBELET_PORT),
+                "{mode:?}"
+            );
             port.extend_from_slice(&["--client-ca-file", "clients.crt"]);
             let cfg = run(&port).expect("port + client CA");
-            assert_eq!(cfg.kubelet_port, Some(20251));
-            assert_eq!(source(&cfg), Some(PathBuf::from("clients.crt")));
+            assert_eq!(plan(&cfg), Ok((clients.clone(), 20251)));
         }
     }
 

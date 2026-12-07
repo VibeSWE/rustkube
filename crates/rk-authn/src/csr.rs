@@ -1078,15 +1078,6 @@ fn check_usages(requested: &[String], allowed: &[&str], required: &[&str]) -> Re
     Ok(())
 }
 
-/// `Node` annotation holding the addresses a node's kubelet serving
-/// certificate may name: comma-separated IP addresses, set by the control
-/// plane / an operator. `NodeRestriction` forbids every node identity from
-/// creating, changing or removing any `node-restriction.kubernetes.io/*`
-/// annotation, so it is an ownership record the node cannot forge (unlike
-/// its own `status.addresses`).
-pub const NODE_SERVING_ADDRESSES_ANNOTATION: &str =
-    "node-restriction.kubernetes.io/kubelet-serving-addresses";
-
 /// `ip` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) unmapped to
 /// `a.b.c.d`, so one address has exactly one form in every comparison.
 #[must_use]
@@ -1095,33 +1086,6 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 @ IpAddr::V4(_) => v4,
     }
-}
-
-/// Parses `value` of [`NODE_SERVING_ADDRESSES_ANNOTATION`]: comma-separated
-/// IP addresses (entries trimmed), each canonicalized ([`canonical_ip`]).
-///
-/// # Errors
-/// An empty value or entry, an unparseable address, or an unspecified
-/// (`0.0.0.0`, `::`) or multicast one: the whole binding is then unusable.
-pub fn parse_serving_addresses(value: &str) -> Result<Vec<IpAddr>, String> {
-    let mut out = Vec::new();
-    for entry in value.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            return Err(format!("empty entry in {value:?}"));
-        }
-        let ip = entry
-            .parse::<IpAddr>()
-            .map(canonical_ip)
-            .map_err(|e| format!("{entry:?}: {e}"))?;
-        if ip.is_unspecified() || ip.is_multicast() {
-            return Err(format!("{entry:?} is an unspecified or multicast address"));
-        }
-        if !out.contains(&ip) {
-            out.push(ip);
-        }
-    }
-    Ok(out)
 }
 
 /// `true` when `name` is a valid DNS name of exact labels: 1–253 bytes,
@@ -1151,31 +1115,13 @@ mod tests {
     use crate::clock::SystemClock;
 
     #[test]
-    fn serving_binding_addresses_are_canonical_and_strict() {
+    fn canonical_ips_and_exact_dns_names() {
         let v4: IpAddr = "10.0.0.7".parse().unwrap();
         assert_eq!(canonical_ip("::ffff:10.0.0.7".parse().unwrap()), v4);
         assert_eq!(canonical_ip(v4), v4);
         let v6: IpAddr = "fd00::7".parse().unwrap();
         assert_eq!(canonical_ip(v6), v6);
-        assert_eq!(
-            parse_serving_addresses(" 10.0.0.7 , ::ffff:10.0.0.7,fd00::7").unwrap(),
-            vec![v4, v6]
-        );
-        for bad in [
-            "",
-            " ",
-            "10.0.0.7,",
-            "10.0.0.7,,fd00::7",
-            "node-a",
-            "10.0.0.256",
-            "0.0.0.0",
-            "::",
-            "::ffff:0.0.0.0",
-            "224.0.0.1",
-            "ff02::1",
-        ] {
-            assert!(parse_serving_addresses(bad).is_err(), "{bad:?}");
-        }
+        assert!(canonical_ip("::ffff:0.0.0.0".parse().unwrap()).is_unspecified());
         for good in ["node-a", "node-a.example.com", "a", "x1-2"] {
             assert!(is_exact_dns_name(good), "{good}");
         }

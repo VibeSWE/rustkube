@@ -71,15 +71,23 @@ pub(crate) fn bad_gateway(msg: impl core::fmt::Display) -> ApiError {
 }
 
 /// Whether the (chain-verified) kubelet serving leaf `der` identifies
-/// `node`: a `system:node:<name>` subject must name exactly `node`; any
-/// other leaf must carry `node` as an exact, non-wildcard DNS SAN (ignoring
-/// ASCII case). Fails closed on a missing or unparseable leaf.
+/// `node`: a Subject with more than one `CN` is ambiguous and refused; a
+/// `system:node:<name>` subject must name exactly `node`; any other leaf
+/// (also one without a `CN`) must carry `node` as an exact, non-wildcard DNS
+/// SAN (ignoring ASCII case). Fails closed on a missing or unparseable
+/// leaf.
 ///
 /// # Errors
 /// Why the leaf does not identify `node`.
 pub(crate) fn kubelet_leaf_identifies(der: Option<&[u8]>, node: &str) -> Result<(), String> {
     let der = der.ok_or("no peer certificate")?;
     let leaf = rk_authn::parse_certificate(der).map_err(|e| e.to_string())?;
+    if leaf.subject_cn_count > 1 {
+        return Err(format!(
+            "its subject carries {} common names",
+            leaf.subject_cn_count
+        ));
+    }
     if let Some(cn) = leaf.subject_cn.as_deref() {
         if let Some(named) = cn.strip_prefix(rk_authn::csr::NODE_CN_PREFIX) {
             return if named == node {
@@ -850,6 +858,38 @@ mod tests {
         }
         assert!(kubelet_leaf_identifies(None, "node-a").is_err());
         assert!(kubelet_leaf_identifies(Some(&b"junk"[..]), "node-a").is_err());
+
+        // Two Subject CNs (an `O` retyped to `CN`; the signature is not
+        // checked here), both naming node-a, with node-a's DNS SAN: refused.
+        let mut spec = rk_authn::LeafCertSpec::server(
+            "system:node:node-a",
+            vec!["node-a".to_owned()],
+            vec!["10.0.0.1".parse().unwrap()],
+        );
+        spec.organizations = vec!["system:node:node-a".to_owned()];
+        let mut der = ca
+            .sign_leaf(&spec, &rk_authn::SystemClock)
+            .unwrap()
+            .cert_der;
+        assert_eq!(
+            kubelet_leaf_identifies(Some(der.as_slice()), "node-a"),
+            Ok(())
+        );
+        let subject = rk_authn::parse_certificate(&der).unwrap().subject_der;
+        let at = der
+            .windows(subject.len())
+            .position(|w| w == subject.as_slice())
+            .unwrap();
+        let o = subject
+            .windows(5)
+            .position(|w| w == [0x06, 0x03, 0x55, 0x04, 0x0a])
+            .unwrap();
+        der[at + o + 4] = 0x03;
+        assert_eq!(
+            rk_authn::parse_certificate(&der).unwrap().subject_cn_count,
+            2
+        );
+        assert!(kubelet_leaf_identifies(Some(der.as_slice()), "node-a").is_err());
     }
 
     /// Orderly EOF of one side keeps the other direction flowing, in both

@@ -117,31 +117,7 @@
 //! deleted [`CsrControllerConfig::completed_ttl`] (1 h) after creation,
 //! still-pending ones after [`CsrControllerConfig::pending_ttl`] (24 h), so
 //! rotations never accumulate requests without bound.
-//! Third-party requests are left pending, and so are `kubelet-serving`
-//! requests unless [`CsrControllerConfig::approve_node_serving`] is set.
-//!
-//! # Node serving certificates ([`node_serving_requester`])
-//!
-//! With [`CsrControllerConfig::approve_node_serving`] (agent-join control
-//! planes), a `kubernetes.io/kubelet-serving` request is auto-approved
-//! ONLY when it passes upstream `IsKubeletServingCSR`, its requester (the
-//! server-stamped `spec.username` / `spec.groups`) is the node named by its
-//! `CN` itself (`system:node:<node>` in `system:nodes`), and every SAN is
-//! bound to that node by a record the node cannot write itself
-//! ([`node_serving_binding`]): each IP SAN is listed in the node's own
-//! [`rk_authn::NODE_SERVING_ADDRESSES_ANNOTATION`] (which `NodeRestriction`
-//! forbids every node to set) and is no address of any other `Node`; each
-//! DNS SAN is exactly the node's name (never a wildcard, never a
-//! self-reported `Hostname`) and names no other `Node`. Whenever ownership
-//! cannot be established the request simply stays pending: a `Node`
-//! create / update re-evaluates it, an operator may still approve it.
-//!
-//! The approval records the `Node` UID (`nodeUID=<uid>`); right before
-//! signing, an auto-approved request is re-validated against the live
-//! `Node` list and fails (`NodeServingBindingChanged`) unless the same
-//! `Node` (same UID) still holds every SAN, so a recreated node or a
-//! reassigned address never receives a certificate approved for the old
-//! binding. Operator approvals are signed as approved.
+//! Serving (`kubelet-serving`) and third-party requests are left pending.
 //!
 //! # Signing ([`sign_request`])
 //!
@@ -152,7 +128,6 @@
 //! invalid approved request gets a `Failed` condition instead.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -162,7 +137,7 @@ use rk_api_core::{ConfigMap, Node};
 use rk_api_meta::Time;
 use rk_authn::csr::{NODE_CN_PREFIX, NODES_GROUP};
 use rk_authn::{
-    ClusterCa, LeafCertSpec, LeafKeyUsage, ParsedCsr, SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+    ClusterCa, LeafCertSpec, LeafKeyUsage, SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
     SIGNER_KUBELET_SERVING, SystemClock,
 };
 use rk_client_api::{
@@ -171,8 +146,8 @@ use rk_client_api::{
     UpdateOptions,
 };
 use rk_informer::{
-    EventSubscription, InformerConfig, InformerEvent, OverflowPolicy, SharedInformerFactory,
-    ShutdownSignal, SubscriptionConfig,
+    InformerConfig, InformerEvent, OverflowPolicy, SharedInformerFactory, ShutdownSignal,
+    SubscriptionConfig,
 };
 
 use crate::resource::Kube;
@@ -272,17 +247,6 @@ const MSG_AUTO_APPROVE_NODE_CLIENT: &str =
 /// `Approved` reason of a bootstrap request that re-publishes the
 /// still-valid certificate already issued for its exact PKCS#10 request.
 pub const REASON_RECOVERED: &str = "AutoApprovedRecoveredCertificate";
-/// `Approved` reason of a node's own kubelet serving request
-/// ([`CsrControllerConfig::approve_node_serving`]).
-pub const REASON_NODE_SERVING_AUTO_APPROVED: &str = "NodeServingAutoApprove";
-/// `Failed` reason of an auto-approved node serving request whose binding
-/// (`Node` UID, trusted addresses) no longer holds when it is signed.
-pub const REASON_NODE_SERVING_BINDING_CHANGED: &str = "NodeServingBindingChanged";
-/// `Approved` message of [`REASON_NODE_SERVING_AUTO_APPROVED`], followed by
-/// [`NODE_UID_MARKER`] and the approved `Node`'s UID.
-const MSG_AUTO_APPROVE_NODE_SERVING: &str = "Auto approving the node's own kubelet serving certificate: every SAN is bound to this node only.";
-/// Separates [`MSG_AUTO_APPROVE_NODE_SERVING`] from the bound `Node` UID.
-const NODE_UID_MARKER: &str = " nodeUID=";
 /// Extra lifetime of a fresh claim beyond the requested certificate
 /// validity (covers signing latency until `expiresAt` is set to the exact
 /// `notAfter`).
@@ -305,11 +269,6 @@ pub struct CsrControllerConfig {
     /// Node names a bootstrap token may NEVER claim (e.g. the control
     /// plane's own node), whether or not their `Node` exists yet.
     pub reserved_node_names: Vec<String>,
-    /// Auto-approve a node's OWN `kubernetes.io/kubelet-serving` request
-    /// whose SANs are bound to that node only (see the module docs;
-    /// upstream leaves serving requests to an operator / external approver,
-    /// the default here too).
-    pub approve_node_serving: bool,
 }
 
 impl Default for CsrControllerConfig {
@@ -321,7 +280,6 @@ impl Default for CsrControllerConfig {
             pending_ttl: DEFAULT_PENDING_TTL,
             gc_interval: DEFAULT_GC_INTERVAL,
             reserved_node_names: Vec::new(),
-            approve_node_serving: false,
         }
     }
 }
@@ -1882,236 +1840,6 @@ pub fn approval_decision(
     approval_path(csr, cfg).map(|(path, _)| approval_message(path))
 }
 
-/// The node whose OWN kubelet serving request `csr` is, whatever its
-/// approval state: a `kubernetes.io/kubelet-serving` request that passes
-/// upstream `IsKubeletServingCSR` (exactly one signature-verified PEM block)
-/// and whose server-stamped requester is `system:node:<node>` in
-/// `system:nodes`, `<node>` being the request's own `CN`.
-fn node_serving_self_request(csr: &CertificateSigningRequest) -> Option<(String, ParsedCsr)> {
-    if csr.spec.signer_name != SIGNER_KUBELET_SERVING {
-        return None;
-    }
-    let parsed = rk_authn::parse_csr_pem(csr.spec.request.as_deref()?).ok()?;
-    let node = rk_authn::validate_kubelet_serving_csr(&parsed, &csr.spec.usages)
-        .ok()?
-        .to_owned();
-    let self_request = csr.spec.username.strip_prefix(NODE_CN_PREFIX) == Some(node.as_str())
-        && csr.spec.groups.iter().any(|g| g == NODES_GROUP);
-    self_request.then_some((node, parsed))
-}
-
-/// The node whose OWN pending (not approved, denied, failed or issued)
-/// kubelet serving request `csr` is ([`node_serving_self_request`]); `None`
-/// for anything else (left to an operator). Its SANs are checked separately
-/// ([`node_serving_binding`]).
-#[must_use]
-pub fn node_serving_requester(csr: &CertificateSigningRequest) -> Option<(String, ParsedCsr)> {
-    if is_finished(csr) || is_approved(csr) {
-        return None;
-    }
-    node_serving_self_request(csr)
-}
-
-/// The IP addresses `n` claims anywhere: its (leniently parsed)
-/// [`rk_authn::NODE_SERVING_ADDRESSES_ANNOTATION`] entries and every IP of
-/// its `status.addresses`, canonicalized ([`rk_authn::canonical_ip`]).
-fn claimed_ips(n: &Node) -> impl Iterator<Item = IpAddr> + '_ {
-    let annotated = n
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(rk_authn::NODE_SERVING_ADDRESSES_ANNOTATION))
-        .into_iter()
-        .flat_map(|v| v.split(','));
-    let reported = n.status.addresses.iter().map(|a| a.address.as_str());
-    annotated
-        .chain(reported)
-        .filter_map(|a| a.trim().parse::<IpAddr>().ok())
-        .map(rk_authn::canonical_ip)
-}
-
-/// Whether `n` (another `Node`) claims the DNS name `dns`: as its name or
-/// as any non-IP address it reports.
-fn claims_name(n: &Node, dns: &str) -> bool {
-    n.metadata.name.eq_ignore_ascii_case(dns)
-        || n.status
-            .addresses
-            .iter()
-            .any(|a| a.address.eq_ignore_ascii_case(dns))
-}
-
-/// Whether every SAN of `node`'s serving request `parsed` is bound to
-/// `node` and to no other `Node` of `nodes` (the live `Node` list):
-/// * `node`'s own `Node` must exist with a UID and a valid
-///   [`rk_authn::NODE_SERVING_ADDRESSES_ANNOTATION`] (writable only by the
-///   control plane / an operator, never by a node);
-/// * every IP SAN (canonicalized: `::ffff:a.b.c.d` is `a.b.c.d`) must be
-///   neither unspecified nor multicast, listed in that annotation, and no
-///   annotated or reported address of any other `Node`;
-/// * every DNS SAN must be an exact DNS name (no wildcard) equal, ignoring
-///   ASCII case, to `node` itself, and no other `Node` may claim it.
-///
-/// # Errors
-/// Why ownership cannot be established (the request then stays pending).
-pub fn node_serving_binding(
-    node: &str,
-    parsed: &ParsedCsr,
-    nodes: &[Node],
-) -> Result<String, String> {
-    let own = nodes
-        .iter()
-        .find(|n| n.metadata.name == node)
-        .ok_or_else(|| format!("Node {node:?} is not registered"))?;
-    if own.metadata.uid.is_empty() {
-        return Err(format!("Node {node:?} has no UID"));
-    }
-    let trusted = own
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(rk_authn::NODE_SERVING_ADDRESSES_ANNOTATION))
-        .ok_or_else(|| {
-            format!(
-                "Node {node:?} has no {} annotation",
-                rk_authn::NODE_SERVING_ADDRESSES_ANNOTATION
-            )
-        })
-        .and_then(|v| {
-            rk_authn::parse_serving_addresses(v).map_err(|e| {
-                format!(
-                    "Node {node:?} has an invalid {} annotation: {e}",
-                    rk_authn::NODE_SERVING_ADDRESSES_ANNOTATION
-                )
-            })
-        })?;
-    let others = || nodes.iter().filter(|n| n.metadata.name != node);
-    for &raw in &parsed.ip_addresses {
-        let ip = rk_authn::canonical_ip(raw);
-        if ip.is_unspecified() || ip.is_multicast() {
-            return Err(format!("IP SAN {raw} is unspecified or multicast"));
-        }
-        if !trusted.contains(&ip) {
-            return Err(format!(
-                "IP SAN {raw} is not a trusted serving address of Node {node:?}"
-            ));
-        }
-        if let Some(other) = others().find(|o| claimed_ips(o).any(|x| x == ip)) {
-            return Err(format!(
-                "IP SAN {raw} is an address of another Node {:?}",
-                other.metadata.name
-            ));
-        }
-    }
-    for dns in &parsed.dns_names {
-        if !rk_authn::is_exact_dns_name(dns) || !dns.eq_ignore_ascii_case(node) {
-            return Err(format!(
-                "DNS SAN {dns:?} is not exactly the name of Node {node:?}"
-            ));
-        }
-        if let Some(other) = others().find(|o| claims_name(o, dns)) {
-            return Err(format!(
-                "DNS SAN {dns:?} names another Node {:?}",
-                other.metadata.name
-            ));
-        }
-    }
-    Ok(own.metadata.uid.clone())
-}
-
-/// The `Node` UID recorded by a [`REASON_NODE_SERVING_AUTO_APPROVED`]
-/// approval of the serving request `csr`: `None` when `csr` is no such
-/// auto-approved request (e.g. operator-approved), `Some(None)` when the
-/// recorded UID is missing or malformed.
-fn auto_approved_node_uid(csr: &CertificateSigningRequest) -> Option<Option<&str>> {
-    if csr.spec.signer_name != SIGNER_KUBELET_SERVING {
-        return None;
-    }
-    let approval = csr.status.conditions.iter().find(|c| {
-        c.type_ == "Approved" && c.status == "True" && c.reason == REASON_NODE_SERVING_AUTO_APPROVED
-    })?;
-    Some(
-        approval
-            .message
-            .rsplit_once(NODE_UID_MARKER)
-            .map(|(_, uid)| uid)
-            .filter(|uid| !uid.is_empty() && !uid.contains(char::is_whitespace)),
-    )
-}
-
-/// Re-validates an auto-approved serving request right before it is signed
-/// ([`auto_approved_node_uid`]): `Some(Ok(()))` to sign (also for any
-/// request not auto-approved that way), `Some(Err(why))` when the request,
-/// its requester or its binding no longer holds for the SAME `Node` (UID),
-/// `None` on a transient `Node` list error.
-async fn node_serving_still_bound<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-    csr: &CertificateSigningRequest,
-) -> Option<Result<(), String>> {
-    let Some(bound) = auto_approved_node_uid(csr) else {
-        return Some(Ok(()));
-    };
-    let Some(uid) = bound else {
-        return Some(Err("the approval records no valid nodeUID".to_owned()));
-    };
-    let Some((node, parsed)) = node_serving_self_request(csr) else {
-        return Some(Err(
-            "no longer a valid serving request of the node itself".to_owned()
-        ));
-    };
-    let nodes = list_nodes(client, ctx).await?;
-    Some(match node_serving_binding(&node, &parsed, &nodes) {
-        Ok(live) if live == uid => Ok(()),
-        Ok(live) => Err(format!(
-            "Node {node:?} was approved as UID {uid} but is now UID {live}"
-        )),
-        Err(why) => Err(why),
-    })
-}
-
-/// The live `Node` list (`None` on error).
-async fn list_nodes<C: RkClient>(client: &C, ctx: &RequestContext) -> Option<Vec<Node>> {
-    client
-        .list_typed::<Kube<Node>>(ctx, NamespaceScope::Cluster, &ListOptions::default())
-        .await
-        .ok()
-        .map(|list| list.items.into_iter().map(|n| n.0).collect())
-}
-
-/// Names of the pending (undecided) kubelet serving requests of nodes
-/// among `csrs`: re-evaluated when a `Node`'s binding changes (its own
-/// binding, or another node's addresses it may conflict with).
-fn pending_serving_requests<'c>(
-    csrs: impl IntoIterator<Item = &'c CertificateSigningRequest>,
-) -> Vec<String> {
-    csrs.into_iter()
-        .filter(|c| {
-            c.spec.signer_name == SIGNER_KUBELET_SERVING
-                && !is_finished(c)
-                && !is_approved(c)
-                && c.spec.username.starts_with(NODE_CN_PREFIX)
-        })
-        .map(|c| c.metadata.name.clone())
-        .collect()
-}
-
-/// Whether a `Node` update changed anything [`node_serving_binding`] reads
-/// (UID, serving-address binding, reported addresses), so heartbeats never
-/// re-evaluate requests.
-fn serving_binding_changed(old: &Node, new: &Node) -> bool {
-    let binding = |n: &Node| {
-        n.metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(rk_authn::NODE_SERVING_ADDRESSES_ANNOTATION))
-            .cloned()
-    };
-    old.metadata.uid != new.metadata.uid
-        || old.metadata.name != new.metadata.name
-        || binding(old) != binding(new)
-        || old.status.addresses != new.status.addresses
-}
-
 /// `true` when `other` (a CSR other than `name`) carries an issued kubelet
 /// client certificate for `system:node:<node>`.
 fn issued_for_node(other: &CertificateSigningRequest, name: &str, node: &str) -> bool {
@@ -2771,50 +2499,6 @@ async fn approve_pending_step<C: RkClient>(
     Ok((path, node))
 }
 
-/// Approves a node's own kubelet serving request
-/// ([`node_serving_requester`]) whose SANs are bound to that node in the
-/// LIVE `Node` list ([`node_serving_binding`]), recording the `Node` UID.
-/// `Proceed` once approved (it is re-validated and signed next); a request
-/// whose ownership cannot be established stays pending (`Return(true)`,
-/// re-evaluated on the next change of its `Node`).
-async fn approve_node_serving_step<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-    target: &ObjectRef,
-    csr: &mut CsrObj,
-    node: &str,
-    parsed: &ParsedCsr,
-) -> Step {
-    let Some(nodes) = list_nodes(client, ctx).await else {
-        return Step::Return(false);
-    };
-    let Ok(uid) = node_serving_binding(node, parsed, &nodes) else {
-        return Step::Return(true);
-    };
-    csr.0.status.conditions.push(condition(
-        "Approved",
-        REASON_NODE_SERVING_AUTO_APPROVED,
-        &format!("{MSG_AUTO_APPROVE_NODE_SERVING}{NODE_UID_MARKER}{uid}"),
-    ));
-    match client
-        .update_subresource_typed(
-            ctx,
-            target,
-            &Subresource::Custom("approval".to_owned()),
-            &*csr,
-            &UpdateOptions::default(),
-        )
-        .await
-    {
-        Ok(updated) => {
-            *csr = updated;
-            Step::Proceed
-        }
-        Err(e) if e.is_conflict() => Step::Retry,
-        Err(_) => Step::Return(false),
-    }
-}
-
 /// [`reconcile_csr`] with an explicit unix `now` for claim expiry.
 pub async fn reconcile_csr_at<C: RkClient>(
     client: &C,
@@ -2851,17 +2535,6 @@ pub async fn reconcile_csr_at<C: RkClient>(
             Step::Retry => continue,
             Step::Proceed => {}
         }
-        if cfg.approve_node_serving {
-            if let Some((node, parsed)) = node_serving_requester(&csr.0) {
-                match approve_node_serving_step(client, ctx, &target, &mut csr, &node, &parsed)
-                    .await
-                {
-                    Step::Return(done) => return done,
-                    Step::Retry => continue,
-                    Step::Proceed => {}
-                }
-            }
-        }
         let mut effective_requester = requester;
         if !is_approved(&csr.0) {
             match approve_pending_step(client, ctx, cfg, &target, &mut csr, now).await {
@@ -2894,25 +2567,6 @@ pub async fn reconcile_csr_at<C: RkClient>(
                 }
                 None => return false,
             }
-        }
-        match node_serving_still_bound(client, ctx, &csr.0).await {
-            Some(Ok(())) => {}
-            Some(Err(why)) => {
-                csr.0.status.conditions.push(condition(
-                    "Failed",
-                    REASON_NODE_SERVING_BINDING_CHANGED,
-                    &why,
-                ));
-                match client
-                    .update_status(ctx, &csr, &UpdateOptions::default())
-                    .await
-                {
-                    Ok(_) => return true,
-                    Err(e) if e.is_conflict() => continue,
-                    Err(_) => return false,
-                }
-            }
-            None => return false,
         }
         match sign_request(ca, &csr.0, cfg) {
             SignOutcome::NotOurs => return true,
@@ -2962,19 +2616,8 @@ pub async fn reconcile_csr_at<C: RkClient>(
     false
 }
 
-/// The next event of `events`, or never when there is no subscription.
-async fn next_event<T>(events: Option<&mut EventSubscription<T>>) -> Option<InformerEvent<T>> {
-    match events {
-        Some(events) => events.recv().await,
-        None => core::future::pending().await,
-    }
-}
-
 /// Runs the approver + signer over a CSR informer until `shutdown`.
-/// `ready_tx` is signalled once the informer cache has synced. With
-/// [`CsrControllerConfig::approve_node_serving`] it also watches `Node`s and
-/// re-evaluates a node's pending serving requests whenever its `Node` is
-/// created or updated (e.g. its serving-address binding is set).
+/// `ready_tx` is signalled once the informer cache has synced.
 pub async fn run_csr_controller<C>(
     client: C,
     ca: Arc<ClusterCa>,
@@ -2995,14 +2638,9 @@ pub async fn run_csr_controller<C>(
         .with_initial_snapshot(true);
     let started = factory.informer::<CsrObj>().ok().and_then(|inf| {
         let s = inf.subscribe(sub).ok()?;
-        let nodes = if cfg.approve_node_serving {
-            Some(factory.informer::<Kube<Node>>().ok()?.subscribe(sub).ok()?)
-        } else {
-            None
-        };
-        factory.start().ok().map(|h| (inf, s, nodes, h))
+        factory.start().ok().map(|h| (inf, s, h))
     });
-    let Some((informer, mut events, mut node_events, handle)) = started else {
+    let Some((informer, mut events, handle)) = started else {
         if let Some(tx) = ready_tx {
             let _sent = tx.send(false);
         }
@@ -3023,7 +2661,7 @@ pub async fn run_csr_controller<C>(
     let mut gc = tokio::time::interval(cfg.gc_interval.max(Duration::from_millis(10)));
     let mut pending: Vec<String> = Vec::new();
     loop {
-        let names: Vec<String> = tokio::select! {
+        let name = tokio::select! {
             () = shutdown.cancelled() => break,
             _ = gc.tick() => {
                 let now = unix_now();
@@ -3032,24 +2670,12 @@ pub async fn run_csr_controller<C>(
                     // its claim is confirmed persisted (retried next sweep).
                     let _gone = collect_csr_at(&client, &ctx, &cfg, &c.0, now).await;
                 }
-                Vec::new()
+                None
             }
             ev = events.recv() => match ev {
-                Some(InformerEvent::Added(c) | InformerEvent::Resync(c)) => vec![c.0.metadata.name.clone()],
-                Some(InformerEvent::Modified { new, .. }) => vec![new.0.metadata.name.clone()],
-                Some(InformerEvent::Deleted(_)) => Vec::new(),
-                None => break,
-            },
-            ev = next_event(node_events.as_mut()) => match ev {
-                Some(InformerEvent::Added(_) | InformerEvent::Deleted(_)) => {
-                    let csrs = informer.lister().snapshot().list_all();
-                    pending_serving_requests(csrs.iter().map(|c| &c.0))
-                }
-                Some(InformerEvent::Modified { old, new }) if serving_binding_changed(&old.0, &new.0) => {
-                    let csrs = informer.lister().snapshot().list_all();
-                    pending_serving_requests(csrs.iter().map(|c| &c.0))
-                }
-                Some(InformerEvent::Modified { .. } | InformerEvent::Resync(_)) => Vec::new(),
+                Some(InformerEvent::Added(c) | InformerEvent::Resync(c)) => Some(c.0.metadata.name.clone()),
+                Some(InformerEvent::Modified { new, .. }) => Some(new.0.metadata.name.clone()),
+                Some(InformerEvent::Deleted(_)) => None,
                 None => break,
             },
             _ = retry.tick() => {
@@ -3059,10 +2685,10 @@ pub async fn run_csr_controller<C>(
                         pending.push(n);
                     }
                 }
-                Vec::new()
+                None
             }
         };
-        for name in names {
+        if let Some(name) = name {
             if !reconcile_csr(&client, &ctx, &ca, &cfg, &name).await && !pending.contains(&name) {
                 pending.push(name);
             }
@@ -3078,242 +2704,6 @@ mod tests {
     use rk_authn::{CaBootstrapConfig, csr::usages};
 
     use super::*;
-
-    /// A pending serving request of `cn_node` (SANs `dns` / `ips`) by `user`.
-    fn serving_csr(
-        cn_node: &str,
-        dns: &[&str],
-        ips: &[&str],
-        user: &str,
-        groups: &[&str],
-    ) -> CertificateSigningRequest {
-        let dns: Vec<String> = dns.iter().map(|d| (*d).to_owned()).collect();
-        let ips: Vec<std::net::IpAddr> = ips.iter().map(|i| i.parse().unwrap()).collect();
-        let g = rk_authn::generate_node_serving_csr(cn_node, &dns, &ips).unwrap();
-        CertificateSigningRequest {
-            spec: CertificateSigningRequestSpec {
-                request: Some(g.csr_pem.into_bytes()),
-                signer_name: SIGNER_KUBELET_SERVING.to_owned(),
-                usages: vec![
-                    usages::DIGITAL_SIGNATURE.to_owned(),
-                    usages::SERVER_AUTH.to_owned(),
-                ],
-                username: user.to_owned(),
-                groups: groups.iter().map(|g| (*g).to_owned()).collect(),
-                ..CertificateSigningRequestSpec::default()
-            },
-            ..CertificateSigningRequest::default()
-        }
-    }
-
-    fn node_with(name: &str, addrs: &[(&str, &str)]) -> Node {
-        let mut n = Node::default();
-        n.metadata.name = name.to_owned();
-        n.metadata.uid = format!("uid-{name}");
-        n.status.addresses = addrs
-            .iter()
-            .map(|(t, a)| rk_api_core::core_v1::NodeAddress {
-                type_: (*t).to_owned(),
-                address: (*a).to_owned(),
-            })
-            .collect();
-        n
-    }
-
-    /// `node_with` plus the trusted serving-address binding `binding`.
-    fn bound_node(name: &str, binding: &str, addrs: &[(&str, &str)]) -> Node {
-        let mut n = node_with(name, addrs);
-        n.metadata.annotations = Some(BTreeMap::from([(
-            rk_authn::NODE_SERVING_ADDRESSES_ANNOTATION.to_owned(),
-            binding.to_owned(),
-        )]));
-        n
-    }
-
-    /// Only a node's OWN pending, valid serving request is a candidate; its
-    /// SANs must be bound to that node (trusted annotation, exact name) and
-    /// claimed by no other node, else ownership is not established.
-    #[test]
-    fn node_serving_approval_is_self_only_with_bound_sans() {
-        let nodes = [
-            bound_node(
-                "a",
-                "10.0.0.1, fd00::1",
-                &[("InternalIP", "10.0.0.1"), ("Hostname", "a-host")],
-            ),
-            bound_node(
-                "b",
-                "10.0.0.2",
-                &[
-                    ("InternalIP", "10.0.0.2"),
-                    ("ExternalIP", "203.0.113.2"),
-                    ("Hostname", "b-host"),
-                ],
-            ),
-        ];
-        let node_a = "system:node:a";
-        let verdict = |c: &CertificateSigningRequest, nodes: &[Node]| {
-            let (node, parsed) = node_serving_requester(c).unwrap();
-            node_serving_binding(&node, &parsed, nodes)
-        };
-        // Own name (any case) + trusted IPs (also IPv4-mapped): bound to A's UID.
-        let ok = serving_csr("a", &["a"], &["10.0.0.1"], node_a, &[NODES_GROUP]);
-        assert_eq!(
-            node_serving_requester(&ok).map(|(n, _)| n).as_deref(),
-            Some("a")
-        );
-        assert_eq!(verdict(&ok, &nodes), Ok("uid-a".to_owned()));
-        for (dns, ips) in [
-            (&["A"][..], &["fd00::1"][..]),
-            (&[][..], &["::ffff:10.0.0.1"][..]),
-        ] {
-            let c = serving_csr("a", dns, ips, node_a, &[NODES_GROUP]);
-            assert_eq!(
-                verdict(&c, &nodes),
-                Ok("uid-a".to_owned()),
-                "{dns:?} {ips:?}"
-            );
-        }
-        // Another node's IP / ExternalIP / name / Hostname, an untrusted own
-        // address, the node's own self-reported Hostname, a wildcard or a
-        // foreign name: not established.
-        for (dns, ips) in [
-            (&["a"][..], &["10.0.0.2"][..]),
-            (&["a"][..], &["::ffff:10.0.0.2"][..]),
-            (&["a"][..], &["203.0.113.2"][..]),
-            (&["a"][..], &["10.0.0.9"][..]),
-            (&["b"][..], &["10.0.0.1"][..]),
-            (&["b-host"][..], &["10.0.0.1"][..]),
-            (&["a-host"][..], &["10.0.0.1"][..]),
-            (&["*"][..], &["10.0.0.1"][..]),
-            (&["*.a"][..], &["10.0.0.1"][..]),
-            (&["evil.example.com"][..], &[][..]),
-        ] {
-            let c = serving_csr("a", dns, ips, node_a, &[NODES_GROUP]);
-            assert!(
-                verdict(&c, &nodes).is_err(),
-                "{dns:?} {ips:?} must stay pending"
-            );
-        }
-        // Trusted for A but reported / annotated by another node (also via
-        // an IPv4-mapped form): not established.
-        for other in [
-            node_with("c", &[("InternalIP", "10.0.0.1")]),
-            node_with("c", &[("InternalIP", "::ffff:10.0.0.1")]),
-            bound_node("c", "::ffff:10.0.0.1", &[]),
-            node_with("A", &[]),
-        ] {
-            let shared = [nodes[0].clone(), other];
-            assert!(verdict(&ok, &shared).is_err(), "{:?}", shared[1]);
-        }
-        // No / empty / invalid binding, no UID, or no Node: not established.
-        for binding in [
-            None,
-            Some(""),
-            Some("10.0.0.1,"),
-            Some("0.0.0.0"),
-            Some("a"),
-        ] {
-            let mut n = nodes[0].clone();
-            n.metadata.annotations = binding.map(|v| {
-                BTreeMap::from([(
-                    rk_authn::NODE_SERVING_ADDRESSES_ANNOTATION.to_owned(),
-                    v.to_owned(),
-                )])
-            });
-            assert!(verdict(&ok, &[n]).is_err(), "{binding:?}");
-        }
-        let mut no_uid = nodes[0].clone();
-        no_uid.metadata.uid.clear();
-        assert!(verdict(&ok, &[no_uid]).is_err());
-        assert!(verdict(&ok, &nodes[1..]).is_err());
-        // Not the node itself (other node, not in system:nodes, a user, a
-        // bootstrapper): never a candidate (left to an operator).
-        for (user, groups) in [
-            ("system:node:b", &[NODES_GROUP][..]),
-            (node_a, &["system:authenticated"][..]),
-            ("alice", &[NODES_GROUP][..]),
-            ("system:bootstrap:abcdef", &[GROUP_BOOTSTRAPPERS][..]),
-        ] {
-            let c = serving_csr("a", &["a"], &["10.0.0.1"], user, groups);
-            assert!(node_serving_requester(&c).is_none(), "{user} {groups:?}");
-        }
-        // Not a serving request / wrong usages / already decided: not a candidate.
-        let client = csr("a", node_a, &[NODES_GROUP], SIGNER_KUBELET_SERVING);
-        assert!(node_serving_requester(&client).is_none());
-        let mut bad_usage = ok.clone();
-        bad_usage.spec.usages.push(usages::CLIENT_AUTH.to_owned());
-        assert!(node_serving_requester(&bad_usage).is_none());
-        let mut other_signer = ok.clone();
-        other_signer.spec.signer_name = SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned();
-        assert!(node_serving_requester(&other_signer).is_none());
-        let mut denied = ok.clone();
-        denied
-            .status
-            .conditions
-            .push(condition("Denied", "Operator", "no"));
-        assert!(node_serving_requester(&denied).is_none());
-        // Re-enqueued on a binding change: only undecided node requests, and
-        // never on a heartbeat.
-        let mut named = ok.clone();
-        named.metadata.name = "csr-a".to_owned();
-        let mut decided = denied.clone();
-        decided.metadata.name = "csr-a-denied".to_owned();
-        let mut by_user = serving_csr("a", &["a"], &[], "alice", &[NODES_GROUP]);
-        by_user.metadata.name = "csr-alice".to_owned();
-        assert_eq!(
-            pending_serving_requests([&named, &decided, &by_user]),
-            vec!["csr-a".to_owned()]
-        );
-        let mut beat = nodes[0].clone();
-        beat.status.conditions.push(Default::default());
-        assert!(!serving_binding_changed(&nodes[0], &beat));
-        for changed in [
-            bound_node("a", "10.0.0.7", &[("InternalIP", "10.0.0.1")]),
-            node_with("a", &[("InternalIP", "10.0.0.1"), ("Hostname", "a-host")]),
-            bound_node("a", "10.0.0.1, fd00::1", &[("InternalIP", "10.0.0.9")]),
-        ] {
-            assert!(serving_binding_changed(&nodes[0], &changed), "{changed:?}");
-        }
-        let mut recreated = nodes[0].clone();
-        recreated.metadata.uid = "uid-a2".to_owned();
-        assert!(serving_binding_changed(&nodes[0], &recreated));
-        // Off by default (upstream: serving requests wait for an operator).
-        assert!(!CsrControllerConfig::default().approve_node_serving);
-    }
-
-    /// The approval records the `Node` UID; only well-formed records of
-    /// [`REASON_NODE_SERVING_AUTO_APPROVED`] approvals are bindings.
-    #[test]
-    fn node_serving_approval_records_a_parseable_node_uid() {
-        let mut c = serving_csr("a", &["a"], &[], "system:node:a", &[NODES_GROUP]);
-        assert_eq!(auto_approved_node_uid(&c), None);
-        c.status
-            .conditions
-            .push(condition("Approved", "KubectlApprove", "ok nodeUID=x"));
-        assert_eq!(auto_approved_node_uid(&c), None, "operator approval");
-        let msg = format!("{MSG_AUTO_APPROVE_NODE_SERVING}{NODE_UID_MARKER}uid-1");
-        let mut auto = serving_csr("a", &["a"], &[], "system:node:a", &[NODES_GROUP]);
-        auto.status.conditions.push(condition(
-            "Approved",
-            REASON_NODE_SERVING_AUTO_APPROVED,
-            &msg,
-        ));
-        assert_eq!(auto_approved_node_uid(&auto), Some(Some("uid-1")));
-        for bad in [
-            MSG_AUTO_APPROVE_NODE_SERVING.to_owned(),
-            format!("{MSG_AUTO_APPROVE_NODE_SERVING}{NODE_UID_MARKER}"),
-            format!("{MSG_AUTO_APPROVE_NODE_SERVING}{NODE_UID_MARKER}a b"),
-        ] {
-            let mut c = serving_csr("a", &["a"], &[], "system:node:a", &[NODES_GROUP]);
-            c.status.conditions.push(condition(
-                "Approved",
-                REASON_NODE_SERVING_AUTO_APPROVED,
-                &bad,
-            ));
-            assert_eq!(auto_approved_node_uid(&c), Some(None), "{bad:?}");
-        }
-    }
 
     fn csr(cn_node: &str, user: &str, groups: &[&str], signer: &str) -> CertificateSigningRequest {
         let g = rk_authn::generate_node_client_csr(cn_node).unwrap();
