@@ -1967,8 +1967,7 @@
   title: VAP/MAP, admission webhooks and conversion webhooks
   phase: 2
   track: '04'
-  status: todo
-  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): admissionregistration.k8s.io/v1 is not in discovery and stored policies/webhooks are not enforced."
+  status: done
   depends_on:
   - rk-cel
   - rk-admission-builtin
@@ -1986,6 +1985,9 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-06: landed HUB #2 rk-admission-policy-webhooks R2 at ea993274 (rebased 1bd6b305, wired HA webhook PKI + admission_sync, 5 crates + --features cri + MSRV 1.85.0 + 9/9 self-tests green)."
+  - "2026-12-06: live release gate tools/admission-policy-webhooks/run.sh at ea993274 PASS (12/12 checks in 16s with pinned kubectl v1.37.3: discovery 6 resources, webhook defaults/validation, live VAP/MAP, invalid CEL refused, caBundle trust + untrusted Fail/Ignore handshake refusal, CERT_REQUIRED mTLS CN=rk-apiserver-webhook-client, timeout Fail/Ignore, reinvocation IfNeeded/Never, restart persistence, live removal)."
 - id: rk-apiserver-aggregation
   kind: crate
   title: APIService aggregation layer
@@ -2601,7 +2603,7 @@
   title: '`rustkube migrate import-snapshot` and 28-CRD replay gate'
   phase: 2
   track: '10'
-  status: todo
+  status: done
   depends_on:
   - rk-crd
   - rk-admission-policy-webhooks
@@ -2622,6 +2624,8 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-06: landed tool-import-snapshot R4 at d83ed0bf (Astra R4 APPROVED, 78/78 rustkube tests + self-test PASS) and verified live against shipped release rustkube-server-single at 5c1f3582 (28/28 CRDs + objects imported cleanly, dry-run zero rejects, idempotent re-import); now unblocked by rk-admission-policy-webhooks."
 - id: tool-conformance-ratchet
   kind: tooling
   title: Conformance ledger ratchet and sonobuoy/e2e.test runner
