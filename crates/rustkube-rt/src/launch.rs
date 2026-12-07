@@ -333,8 +333,8 @@ pub struct LaunchMount {
     /// user namespace ([`check_launch_devices`]) and confines the source
     /// (`--volume-root` / `--allow-host-path`), but trusts rt's privileged
     /// CRI client (`rustkube-kubelet-rt`) for the volume kind: it sets the
-    /// bit only on `hostPath` volumes, which reach the launcher staged
-    /// (`host_path: false`) and are otherwise indistinguishable.
+    /// bit only on `hostPath` volumes; when staged, they reach the launcher
+    /// with `host_path: false` and are otherwise indistinguishable.
     pub devices: bool,
 }
 
