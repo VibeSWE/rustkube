@@ -3005,6 +3005,7 @@ fn shared_pid_namespace_sandbox() {
 /// default `/proc` masks (`kcore`) and a read-only `/proc/sys`; a regular
 /// sandbox keeps isolated namespaces; the mode survives an rt restart; and
 /// `hostPID` / `hostIPC` with a pod user namespace are refused.
+#[allow(clippy::too_many_lines)]
 fn host_pid_and_ipc_sandbox() {
     let mut s = stack("hostpid", &[]);
     let mut c = s.client();

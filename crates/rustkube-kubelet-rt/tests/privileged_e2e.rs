@@ -358,12 +358,14 @@ fn sysctls_land_in_pinned_sandbox_namespaces_only() {
                 ("kernel.domainname".to_owned(), "rk-sysctl.test".to_owned()),
             ],
             false,
+            false,
         )
         .unwrap()
     };
     let shm_only = || {
         plan(
             &[("kernel.shm_rmid_forced".to_owned(), want_shm.to_owned())],
+            false,
             false,
         )
         .unwrap()
