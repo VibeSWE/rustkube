@@ -272,8 +272,11 @@ pub fn decode_admission_path(raw: &str) -> ApiResult<String> {
 }
 
 /// Percent-encodes a decoded proxy path into a valid RFC 3986 origin-form URI
-/// path (matching Go `url.URL.EscapedPath()`), used when mutating `CONNECT`
-/// admission rewrites `*ProxyOptions.path`.
+/// path byte-for-byte like Go `url.URL.EscapedPath()` for a URL with no
+/// `RawPath` (`shouldEscape(c, encodePath)`: only ASCII alphanumerics,
+/// `-._~` and `$&+,/:;=@` stay literal; `!'()*` are escaped). Every
+/// pod/service/node proxy backend target is built from the admitted
+/// `*ProxyOptions.path` with this, as upstream `upgradeaware.go` does.
 #[must_use]
 pub fn encode_wire_path(decoded: &str) -> String {
     let cleaned = clean_decoded_path(decoded);
@@ -282,19 +285,7 @@ pub fn encode_wire_path(decoded: &str) -> String {
         let is_pchar_or_slash = is_unreserved_byte(byte)
             || matches!(
                 byte,
-                b'/' | b':'
-                    | b'@'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
+                b'/' | b':' | b'@' | b'$' | b'&' | b'+' | b',' | b';' | b'='
             );
         if is_pchar_or_slash {
             out.push(char::from(byte));
@@ -1006,6 +997,35 @@ pub fn rewrite_html_encoded_with_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go 1.27 `net/url` `encodePath` literal set (`encoding_table.go`).
+    const GO_PATH_LITERAL: &str =
+        "$&+,-./0123456789:;=@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~";
+
+    #[test]
+    fn encode_wire_path_matches_go_escaped_path_for_every_ascii_byte() {
+        for b in 0x20u8..0x7f {
+            if b == b'/' {
+                continue;
+            }
+            let c = char::from(b);
+            let want_mid = if GO_PATH_LITERAL.contains(c) {
+                c.to_string()
+            } else {
+                format!("%{b:02X}")
+            };
+            assert_eq!(
+                encode_wire_path(&format!("/a{c}b")),
+                format!("/a{want_mid}b"),
+                "byte {b:#04x} ({c:?})"
+            );
+        }
+        assert_eq!(
+            encode_wire_path("/reports/v1!summary"),
+            "/reports/v1%21summary"
+        );
+        assert_eq!(encode_wire_path("/x/\u{e9}"), "/x/%C3%A9");
+    }
 
     #[test]
     fn strips_hop_by_hop_credentials_and_nominated_fields() {
