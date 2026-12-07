@@ -144,6 +144,7 @@ Options:
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
   --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
+  --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>
@@ -355,6 +356,9 @@ fn apply_extra_flag(
         })),
         "--compaction-retention" => Some(parse_duration(flag, value).map(|d| {
             cfg.compaction.retention = d;
+        })),
+        "--event-ttl" => Some(parse_duration(flag, value).map(|d| {
+            cfg.event_ttl = d;
         })),
         "--proxy-mode" => Some(
             rk_proxy::ProxyMode::parse(value)
@@ -2026,6 +2030,67 @@ mod tests {
             assert!(
                 parse(bad).is_err(),
                 "expected error for invalid compaction flag {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn event_ttl_flag_parses_go_durations_and_validates() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+
+        // Default: 1h (upstream kube-apiserver --event-ttl=1h).
+        let Command::RunSingleNode(def) = parse(&[]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(def.event_ttl, Duration::from_secs(3600));
+
+        for (raw, want) in [
+            ("30m", Duration::from_secs(1800)),
+            ("1h30m", Duration::from_secs(5400)),
+            ("2s", Duration::from_secs(2)),
+            ("120", Duration::from_secs(120)),
+            ("0", Duration::ZERO),
+            ("0s", Duration::ZERO),
+        ] {
+            let Command::RunSingleNode(cfg) = parse(&["--event-ttl", raw]).unwrap() else {
+                panic!("expected RunSingleNode");
+            };
+            assert_eq!(cfg.event_ttl, want, "raw={raw}");
+        }
+
+        // Also accepted in --ha-cluster mode.
+        let Command::RunSingleNode(ha) = parse_args([
+            "server",
+            "--ha-cluster",
+            "--disable-agent",
+            "--node-id",
+            "1",
+            "--initial-cluster",
+            "1=127.0.0.1:2380,2=127.0.0.1:2381,3=127.0.0.1:2382",
+            "--pki-dir",
+            "/tmp/pki",
+            "--event-ttl=15m",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode for --ha-cluster");
+        };
+        assert_eq!(ha.event_ttl, Duration::from_secs(900));
+
+        // Invalid values: negative, sub-second nonzero, garbage.
+        for bad in [
+            &["--event-ttl", ""][..],
+            &["--event-ttl", "-1h"],
+            &["--event-ttl", "500ms"],
+            &["--event-ttl", "1s500ms"],
+            &["--event-ttl", "abc"],
+        ] {
+            assert!(
+                parse(bad).is_err(),
+                "expected error for invalid --event-ttl {bad:?}"
             );
         }
     }

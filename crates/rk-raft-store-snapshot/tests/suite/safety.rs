@@ -673,7 +673,8 @@ fn ttl_is_unsupported_only_once_integrity_verified() {
     let mut buf = Vec::new();
     let mut w =
         SnapshotWriter::begin(&mut buf, &header_for(&es, head, Inventory::default())).unwrap();
-    w.push(&es[0], Some(30)).unwrap();
+    // Zero TTL (flag=1, ttl=0) is unsupported; must still report Corrupt first if damaged.
+    w.push(&es[0], Some(0)).unwrap();
     w.push(&es[1], None).unwrap();
     w.push(&es[2], None).unwrap();
     w.finish().unwrap();

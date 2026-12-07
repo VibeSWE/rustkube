@@ -126,6 +126,9 @@ pub struct HaVoterConfig {
     /// every `server --ha-cluster` control-plane voter, so any voter serves the
     /// full Kubernetes API through a rolling restart.
     pub forward_writes: bool,
+    /// Fallback TTL in seconds for legacy v2 snapshots and pre-upgrade Events
+    /// (`0` disables fallback seeding, matching `--event-ttl=0`).
+    pub legacy_event_ttl_secs: u32,
 }
 
 impl Default for HaVoterConfig {
@@ -147,6 +150,7 @@ impl Default for HaVoterConfig {
             write_timeout: Duration::from_secs(5),
             fault_wal_stall_file: None,
             forward_writes: false,
+            legacy_event_ttl_secs: 0,
         }
     }
 }
@@ -646,6 +650,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     let mut ha = HaConfig::new(cluster_id, cfg.node_id, &cfg.voters());
     ha.node.seed = election_seed(cluster_id, cfg.node_id);
     ha.forward_writes = cfg.forward_writes;
+    ha.legacy_event_ttl_secs = cfg.legacy_event_ttl_secs;
     let mut store_cfg = HaStoreConfig::new(ha);
     store_cfg.tick = cfg.tick;
     store_cfg.read_consistency = ReadConsistency::Linearizable;

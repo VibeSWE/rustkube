@@ -305,11 +305,28 @@ fn ttl_records_verify_but_restore_refuses_them() {
     let root = test_dir("ttl");
     let (head, es) = synthetic(2);
     let valid = archive_of(head, &es);
-    let forged = forge(&valid, &[(&es[0], Some(30)), (&es[1], None)]);
-    assert!(verify(&forged).is_ok(), "TTL is part of the format");
-    let snap = root.join("ttl.rksnap");
-    fs::write(&snap, forged).unwrap();
+
+    // Positive TTL records verify and restore into a CHECKPOINT_FLAG_TTLS checkpoint.
+    let positive = forge(&valid, &[(&es[0], Some(30)), (&es[1], None)]);
+    assert!(verify(&positive).is_ok(), "TTL is part of the format");
+    let pos_snap = root.join("ttl-pos.rksnap");
+    fs::write(&pos_snap, positive).unwrap();
     let voters = parse_initial_cluster("n1=http://h:1").unwrap();
+    let pos_dir = root.join("restored-pos");
+    restore(
+        &pos_snap,
+        &voters,
+        &target("n1", &pos_dir),
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    assert!(pos_dir.exists());
+
+    // Zero TTL (flag=1, ttl=0) is still refused as Unsupported without touching target.
+    let zero = forge(&valid, &[(&es[0], Some(0)), (&es[1], None)]);
+    assert!(verify(&zero).is_ok(), "TTL field is part of the format");
+    let snap = root.join("ttl-zero.rksnap");
+    fs::write(&snap, zero).unwrap();
     let fresh = root.join("fresh");
     let e = restore(
         &snap,

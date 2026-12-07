@@ -687,3 +687,271 @@ async fn shipped_binary_periodic_compaction_survives_fallback_to_older_checkpoin
     assert_eq!(cm["data"]["k"], "v4");
     server.stop().await;
 }
+
+/// LEAK-1 shipped-server proof: `--event-ttl` is wired through the shipped
+/// `rustkube-server-single` binary, reachable over HTTPS discovery + client
+/// Event requests, and expired Events vanish from GET, LIST, and the durable
+/// on-disk checkpoint entry table while non-TTL ConfigMaps remain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shipped_binary_event_ttl_expires_events_from_api_and_checkpoint() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let store_dir = data_dir.join("store");
+
+    let server = ShippedServer::start(
+        &data_dir,
+        &["--compaction-interval", "0", "--event-ttl", "2s"],
+    )
+    .await;
+    let tls = AdminTls::load(&data_dir);
+
+    // 1. Discovery check: `/api/v1` advertises `events`.
+    let (status, disc_body) = Box::pin(super::raw_https_get(
+        server.addr,
+        "/api/v1",
+        &tls.ca,
+        tls.auth(),
+    ))
+    .await;
+    assert_eq!(status, 200, "GET /api/v1 discovery failed: {disc_body}");
+    let disc: serde_json::Value = serde_json::from_str(&disc_body).unwrap();
+    assert!(
+        disc["resources"]
+            .as_array()
+            .is_some_and(|rs| rs.iter().any(|r| r["name"] == "events")),
+        "discovery /api/v1 must advertise events: {disc_body}"
+    );
+
+    // 2. Real client writes: one Event (TTL 2s) and one ConfigMap (no TTL).
+    let ev_name = "ev-shipped-ttl";
+    let ev_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": { "name": ev_name, "namespace": "default" },
+        "involvedObject": {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "name": "demo-pod",
+            "namespace": "default"
+        },
+        "reason": "Scheduled",
+        "message": "LEAK-1 shipped-server TTL test",
+        "type": "Normal"
+    })
+    .to_string();
+    let (status, resp) = Box::pin(super::raw_https_post_json(
+        server.addr,
+        "/api/v1/namespaces/default/events",
+        &tls.ca,
+        tls.auth(),
+        &ev_body,
+    ))
+    .await;
+    assert_eq!(status, 201, "POST event failed: {resp}");
+
+    let _cm_rv = gate_create(&server, &tls, "keep-me").await;
+
+    // Immediately visible via GET and LIST.
+    let (status, get_body) = Box::pin(super::raw_https_get(
+        server.addr,
+        &format!("/api/v1/namespaces/default/events/{ev_name}"),
+        &tls.ca,
+        tls.auth(),
+    ))
+    .await;
+    assert_eq!(status, 200, "fresh Event must be readable: {get_body}");
+
+    // 3. Wait past the 2s TTL: GET must turn 404 and LIST must omit the Event.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut expired_status = 200u16;
+    while Instant::now() < deadline {
+        let (st, _) = Box::pin(super::raw_https_get(
+            server.addr,
+            &format!("/api/v1/namespaces/default/events/{ev_name}"),
+            &tls.ca,
+            tls.auth(),
+        ))
+        .await;
+        expired_status = st;
+        if st == 404 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        expired_status, 404,
+        "expired Event must return 404 from shipped server"
+    );
+
+    let (status, list_body) = Box::pin(super::raw_https_get(
+        server.addr,
+        "/api/v1/namespaces/default/events",
+        &tls.ca,
+        tls.auth(),
+    ))
+    .await;
+    assert_eq!(status, 200, "LIST events failed: {list_body}");
+    let list_json: serde_json::Value = serde_json::from_str(&list_body).unwrap();
+    let has_ev = list_json["items"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|i| i["metadata"]["name"] == ev_name));
+    assert!(
+        !has_ev,
+        "expired Event must be absent from LIST: {list_body}"
+    );
+
+    let (status, cm_body) = Box::pin(super::raw_https_get(
+        server.addr,
+        &format!("{GATE_CMS}/{GATE_CM}"),
+        &tls.ca,
+        tls.auth(),
+    ))
+    .await;
+    assert_eq!(status, 200, "non-TTL ConfigMap must remain: {cm_body}");
+
+    server.stop().await;
+
+    // 4. Verify the persisted checkpoint entry table omits the expired Event
+    //    and retains the ConfigMap.
+    let (store, _) = open_raft(&store_dir);
+    let ckpt_idx = store.checkpoint().await.unwrap();
+    close_raft(store).await;
+
+    let ckpt_path = store_dir
+        .join("checkpoints")
+        .join(format!("checkpoint-{ckpt_idx:020}.chk"));
+    let raw = std::fs::read(&ckpt_path).unwrap();
+    let decoded = rk_raft_store::decode_checkpoint(&raw).unwrap();
+    let ev_key = format!("/registry/events/default/{ev_name}");
+    assert!(
+        !decoded
+            .entries
+            .iter()
+            .any(|e| e.key.as_ref() == ev_key.as_bytes()),
+        "expired Event key {ev_key} must be absent from persisted checkpoint"
+    );
+    assert!(
+        decoded.entries.iter().any(|e| e.key.as_ref() == GATE_KEY),
+        "non-TTL ConfigMap must remain in persisted checkpoint"
+    );
+}
+
+/// LEAK-1 R2 P0 regression: an Event created while `--event-ttl=0` is active
+/// must NEVER be retroactively leased or expired when the same data dir is
+/// checkpointed and reopened with a positive `--event-ttl=2s`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shipped_binary_zero_ttl_event_survives_reopen_with_positive_ttl() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let store_dir = data_dir.join("store");
+
+    // 1. Boot with --event-ttl=0, verify discovery, POST core Event, stop cleanly.
+    let server = ShippedServer::start(
+        &data_dir,
+        &["--compaction-interval", "0", "--event-ttl", "0"],
+    )
+    .await;
+    let tls = AdminTls::load(&data_dir);
+
+    let (status, disc_body) = Box::pin(super::raw_https_get(
+        server.addr,
+        "/api/v1",
+        &tls.ca,
+        tls.auth(),
+    ))
+    .await;
+    assert_eq!(status, 200, "GET /api/v1 discovery failed: {disc_body}");
+
+    let zero_ev = "ev-zero-ttl-keep";
+    let ev_json = |name: &str| {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": { "name": name, "namespace": "default" },
+            "involvedObject": {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "name": "demo-pod",
+                "namespace": "default"
+            },
+            "reason": "Scheduled",
+            "message": "LEAK-1 zero-TTL survival test",
+            "type": "Normal"
+        })
+        .to_string()
+    };
+    let (status, resp) = Box::pin(super::raw_https_post_json(
+        server.addr,
+        "/api/v1/namespaces/default/events",
+        &tls.ca,
+        tls.auth(),
+        &ev_json(zero_ev),
+    ))
+    .await;
+    assert_eq!(status, 201, "POST zero-TTL event failed: {resp}");
+    server.stop().await;
+
+    // 2. Persist a flags == 0 checkpoint containing the epoch marker and zero-TTL Event.
+    let (store, _) = open_raft(&store_dir);
+    let ckpt_idx = store.checkpoint().await.unwrap();
+    close_raft(store).await;
+    let ckpt_path = store_dir
+        .join("checkpoints")
+        .join(format!("checkpoint-{ckpt_idx:020}.chk"));
+    let raw = std::fs::read(&ckpt_path).unwrap();
+    assert_eq!(u16::from_le_bytes([raw[6], raw[7]]), 0);
+    let decoded = rk_raft_store::decode_checkpoint(&raw).unwrap();
+    assert!(
+        decoded
+            .entries
+            .iter()
+            .any(|e| e.key.as_ref() == rk_raft_store::EVENT_TTL_EPOCH_KEY),
+        "checkpoint must carry EVENT_TTL_EPOCH_KEY"
+    );
+
+    // 3. Reopen the SAME data-dir with --event-ttl=2s, post a fresh 2s-leased
+    //    Event as a positive control, wait > 3s, and verify the zero-TTL Event
+    //    still returns 200 while the 2s-leased Event returns 404.
+    let server = ShippedServer::start(
+        &data_dir,
+        &["--compaction-interval", "0", "--event-ttl", "2s"],
+    )
+    .await;
+    let leased_ev = "ev-two-sec-expire";
+    let (status, resp) = Box::pin(super::raw_https_post_json(
+        server.addr,
+        "/api/v1/namespaces/default/events",
+        &tls.ca,
+        tls.auth(),
+        &ev_json(leased_ev),
+    ))
+    .await;
+    assert_eq!(status, 201, "POST 2s-leased event failed: {resp}");
+
+    tokio::time::sleep(Duration::from_millis(3_300)).await;
+
+    let (status_zero, body_zero) = Box::pin(super::raw_https_get(
+        server.addr,
+        &format!("/api/v1/namespaces/default/events/{zero_ev}"),
+        &tls.ca,
+        tls.auth(),
+    ))
+    .await;
+    assert_eq!(
+        status_zero, 200,
+        "zero-TTL Event must still return 200 after reopen with --event-ttl=2s: {body_zero}"
+    );
+
+    let (status_leased, body_leased) = Box::pin(super::raw_https_get(
+        server.addr,
+        &format!("/api/v1/namespaces/default/events/{leased_ev}"),
+        &tls.ca,
+        tls.auth(),
+    ))
+    .await;
+    assert_eq!(
+        status_leased, 404,
+        "2s-leased Event posted after reopen must expire (404): {body_leased}"
+    );
+    server.stop().await;
+}

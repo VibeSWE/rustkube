@@ -20,11 +20,12 @@
 //! link or bind mount), even with `overwrite`. Values are copied as raw bytes:
 //! `k8s:enc:` envelopes stay encrypted and no KMS / AEAD key is ever consulted.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
+use bytes::Bytes;
 use rk_mvcc_cacher::Snapshot;
 use rk_raft_store::checkpoint::{decode_checkpoint, parse_checkpoint_file_name};
 use rk_raft_store::{RaftConfig, RaftStore};
@@ -125,9 +126,20 @@ impl Entries<'_> {
     }
 }
 
+/// Optional per-entry TTL metadata paired with [`Entries`].
+#[derive(Clone, Copy)]
+enum TtlSource<'a> {
+    None,
+    /// `key -> ttl_secs` captured atomically alongside an MVCC snapshot.
+    Map(&'a BTreeMap<Bytes, u32>),
+    /// Strictly ascending `(entry_index, ttl_secs)` decoded from a checkpoint.
+    Indexed(&'a [(u64, u32)]),
+}
+
 fn write_entries(
     out: &mut dyn Write,
     entries: &Entries<'_>,
+    ttls: TtlSource<'_>,
     meta: &CaptureMeta,
     identity: &SourceIdentity,
     created_unix_secs: u64,
@@ -154,8 +166,29 @@ fn write_entries(
         inventory: inv.finish(),
     };
     let mut w = SnapshotWriter::begin(out, &header)?;
-    for e in entries.iter() {
-        w.push(e, None)?;
+    let mut ttl_cursor = 0usize;
+    for (idx, e) in entries.iter().enumerate() {
+        let ttl = match ttls {
+            TtlSource::None => None,
+            TtlSource::Map(m) => m.get(&e.key).copied().filter(|&t| t > 0),
+            TtlSource::Indexed(slice) => {
+                let idx_u64 = u64::try_from(idx).unwrap_or(u64::MAX);
+                let mut found = None;
+                while let Some(&(t_idx, t_secs)) = slice.get(ttl_cursor) {
+                    if t_idx < idx_u64 {
+                        ttl_cursor += 1;
+                    } else {
+                        if t_idx == idx_u64 && t_secs > 0 {
+                            found = Some(t_secs);
+                            ttl_cursor += 1;
+                        }
+                        break;
+                    }
+                }
+                found
+            }
+        };
+        w.push(e, ttl)?;
     }
     let fin = w.finish()?;
     Ok((header, fin))
@@ -172,6 +205,7 @@ pub fn write_archive(
     write_entries(
         out,
         &Entries::Slice(entries),
+        TtlSource::None,
         meta,
         identity,
         created_unix_secs,
@@ -182,12 +216,14 @@ fn save_to(
     out: &OutputFile,
     path: &Path,
     entries: &Entries<'_>,
+    ttls: TtlSource<'_>,
     meta: &CaptureMeta,
     identity: &SourceIdentity,
     opts: &SaveOptions,
 ) -> Result<SaveReport> {
     let created = opts.created_unix_secs.unwrap_or_else(unix_now);
-    let (header, fin) = out.write(&mut |w| write_entries(w, entries, meta, identity, created))?;
+    let (header, fin) =
+        out.write(&mut |w| write_entries(w, entries, ttls, meta, identity, created))?;
     Ok(SaveReport {
         path: path.to_path_buf(),
         header,
@@ -205,13 +241,14 @@ pub fn save_mvcc_snapshot(
     opts: &SaveOptions,
 ) -> Result<SaveReport> {
     let out = OutputFile::open(path, opts.overwrite)?;
-    save_snapshot_to(&out, snapshot, compacted_rev, path, opts)
+    save_snapshot_to(&out, snapshot, compacted_rev, None, path, opts)
 }
 
 fn save_snapshot_to(
     out: &OutputFile,
     snapshot: &Snapshot,
     compacted_rev: Revision,
+    ttls: Option<&BTreeMap<Bytes, u32>>,
     path: &Path,
     opts: &SaveOptions,
 ) -> Result<SaveReport> {
@@ -223,11 +260,21 @@ fn save_snapshot_to(
         source: SourceKind::Live,
     };
     let identity = opts.identity.clone().unwrap_or_default();
-    save_to(out, path, &Entries::Snap(snapshot), &meta, &identity, opts)
+    let ttl_src = ttls.map_or(TtlSource::None, TtlSource::Map);
+    save_to(
+        out,
+        path,
+        &Entries::Snap(snapshot),
+        ttl_src,
+        &meta,
+        &identity,
+        opts,
+    )
 }
 
 /// Live save from a running in-process [`RaftStore`]: a point-in-time snapshot of the
-/// applied head (the writer keeps going; nothing is paused or written to the store).
+/// applied head together with its live TTL table (the writer keeps going; nothing is
+/// written to the store).
 pub fn save_live(store: &RaftStore, path: &Path, opts: &SaveOptions) -> Result<SaveReport> {
     let out = OutputFile::open(path, opts.overwrite)?;
     if store.is_fenced() {
@@ -236,32 +283,17 @@ pub fn save_live(store: &RaftStore, path: &Path, opts: &SaveOptions) -> Result<S
             "source store is shut down or poisoned (reopen it, or save its data dir cold)",
         ));
     }
-    let (snap, compacted) = consistent_capture(store)?;
-    save_snapshot_to(&out, &snap, compacted, path, opts)
-}
-
-/// Bound on [`consistent_capture`] retries (each one lost a race with a compaction).
-const CAPTURE_RETRIES: u32 = 64;
-
-/// Pins a snapshot together with **the** replicated compaction floor it was taken at.
-///
-/// The writer publishes a `Compact` entry's floor right after applying it and before
-/// applying any later entry, so reading the floor, pinning the snapshot and reading the
-/// floor again yields an exact pair whenever both reads agree; a compaction racing the
-/// pin makes them differ and the capture is retried (bounded).
-fn consistent_capture(store: &RaftStore) -> Result<(std::sync::Arc<Snapshot>, Revision)> {
-    for _ in 0..CAPTURE_RETRIES {
-        let before = store.compacted_rev();
-        let snap = store.mvcc().snapshot();
-        let after = store.compacted_rev();
-        if before == after {
-            return Ok((snap, after));
-        }
-    }
-    Err(err(
-        ErrorKind::Store,
-        "compactions kept racing the snapshot: could not pair a head revision with its compaction floor",
-    ))
+    let cap = store
+        .capture_blocking()
+        .map_err(|e| err(ErrorKind::Store, format!("capture live store: {e}")))?;
+    save_snapshot_to(
+        &out,
+        &cap.snapshot,
+        cap.compacted_rev,
+        cap.ttls.as_deref(),
+        path,
+        opts,
+    )
 }
 
 /// The data dir's recorded identity (`rk-cluster.manifest`, read relative to the pinned
@@ -443,23 +475,34 @@ pub fn save_data_dir(
                 .map_err(|e| store_err("open source store", &e))?
         }
     };
-    let captured = consistent_capture(&store);
+    let captured = store
+        .capture_blocking()
+        .map_err(|e| err(ErrorKind::Store, format!("capture cold store: {e}")));
     store.shutdown();
     drop(store);
     drop(lock);
-    let (snap, compacted) = captured?;
+    let cap = captured?;
     // Provenance of one log entry: the open appended exactly one term-start `Noop` at
     // `(report.term, last_replayed_index + 1)` and nothing else ran, so the captured
     // keyspace is the state *at that entry* (a `Noop` leaves it unchanged). Never pair
     // the new term with the pre-open index.
     let meta = CaptureMeta {
-        head_rev: snap.revision(),
-        compacted_rev: compacted,
+        head_rev: cap.snapshot.revision(),
+        compacted_rev: cap.compacted_rev,
         term: report.term,
         applied_index: report.last_replayed_index.saturating_add(1),
         source: SourceKind::DataDir,
     };
-    save_to(&out, path, &Entries::Snap(&snap), &meta, &identity, opts)
+    let ttl_src = cap.ttls.as_deref().map_or(TtlSource::None, TtlSource::Map);
+    save_to(
+        &out,
+        path,
+        &Entries::Snap(&cap.snapshot),
+        ttl_src,
+        &meta,
+        &identity,
+        opts,
+    )
 }
 
 /// The pinned data dir's `rk-cluster.manifest`, when it has one (a restored data dir).
@@ -541,6 +584,7 @@ pub fn save_checkpoint_only(
             &out,
             path,
             &Entries::Slice(&c.entries),
+            TtlSource::Indexed(c.ttls()),
             &meta,
             &identity,
             opts,
