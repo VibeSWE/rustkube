@@ -1312,7 +1312,9 @@ def build_seed_plan(run: RunNames, node_name: str, csr_pem: str) -> list[SeedObj
         ),
     ]
     # Stock KSM v2.20.0 only emits `kube_resourcequota` samples once status.hard / status.used
-    # are populated (otherwise only `kube_resourcequota_created` is emitted).
+    # are populated (otherwise only `kube_resourcequota_created` is emitted). The seeded
+    # status.used is only a bootstrap: a live ResourceQuota controller recomputes it from the
+    # run namespace's real pods, so its value is checked live (`_quota_used_probe`).
     seed_status: dict[str, dict[str, Any]] = {
         "resourcequotas": {
             "hard": {"pods": "50", "requests.cpu": "4"},
@@ -1365,12 +1367,12 @@ def build_seed_expectations(plan: list[SeedObject], node_name: str) -> list[Expe
                         50,
                     )
                 )
+                # Value checked against the live API status.used.pods by `_quota_used_probe`.
                 out.append(
                     Expectation(
                         obj.resource,
                         family,
                         tuple(sorted(labels + (("resource", "pods"), ("type", "used")))),
-                        1,
                     )
                 )
                 continue
@@ -3746,6 +3748,41 @@ def _expect_probe(expectations: list[Expectation], absent: bool = False) -> Call
     return _snapshot_probe(present=expectations)
 
 
+def _quota_used_probe(api: Any, obj: SeedObject) -> Callable[[Any], list[str]]:
+    """KSM's `kube_resourcequota{resource="pods",type="used"}` for the seeded quota must
+    equal the API server's live `status.used.pods`, which must be >= 1.
+
+    The ResourceQuota controller owns status.used: on a cluster running it, the
+    seeded bootstrap value is overwritten with the real count of the run
+    namespace's pods (seeded workloads keep creating them), so no static value
+    is truthful. Each poll re-reads the quota and requires KSM to agree with it.
+    """
+    labels = tuple(sorted(obj.labels + (("resource", "pods"), ("type", "used"))))
+    path = object_path(obj.resource, obj.name, obj.namespace)
+
+    def probe(ksm: Any) -> list[str]:
+        status, data = api.request("GET", path)
+        if not _ok(status) or not isinstance(data, dict):
+            return [f"GET {path}: HTTP {status}: {api_message(data)}"]
+        raw = ((data.get("status") or {}).get("used") or {}).get("pods")
+        try:
+            live = float(str(raw))
+        except ValueError:
+            return [f"{obj.resource}/{obj.name} live status.used.pods {raw!r} is not a number"]
+        if not (math.isfinite(live) and live >= 1):
+            return [f"{obj.resource}/{obj.name} live status.used.pods {raw!r} < 1"]
+        return unmet_expectations(_scrape(ksm, "metrics"), [Expectation(obj.resource, "kube_resourcequota", labels, live)])
+
+    return probe
+
+
+def _all_probes(*probes: Callable[[Any], list[str]]) -> Callable[[Any], list[str]]:
+    def probe(ksm: Any) -> list[str]:
+        return [problem for p in probes for problem in p(ksm)]
+
+    return probe
+
+
 def _sync_probe(expected_types: dict[str, str]) -> Callable[[Any], list[str]]:
     def probe(ksm: Any) -> list[str]:
         return analyze_telemetry(_scrape(ksm, "telemetry"), expected_types)["pending"]
@@ -4245,6 +4282,7 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
     csr_pem = deps.make_csr_pem(state.workdir, f"{run.prefix}-csr")
     plan = build_seed_plan(run, node_name, csr_pem)
     current: dict[Any, Expectation] = {e.key: e for e in build_seed_expectations(plan, node_name)}
+    quota_used = _quota_used_probe(api, next(o for o in plan if o.resource == "resourcequotas"))
     kubeconfig_for_ksm = ksm_kubeconfig
 
     def _register_ksm(ksm: Any) -> None:
@@ -4266,7 +4304,7 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
         for obj in plan:
             _create(api, state, obj, deps.monotonic)
         _poll(deps, cfg, [ksm_watch], "waiting for created objects in /metrics", cfg.converge_timeout,
-              _expect_probe(list(current.values())), expected_types)
+              _all_probes(_expect_probe(list(current.values())), quota_used), expected_types)
         ph["detail"] = f"{len(plan)} objects, {len(current)} family samples"
 
     with _Phase(report, deps, "mutations via watch") as ph:
@@ -4323,7 +4361,7 @@ def _run_phases(cfg: GateConfig, deps: Any, report: dict[str, Any], state: RunSt
         _poll(deps, cfg, [ksm_relist], "waiting for the relist instance to sync", cfg.sync_timeout,
               _sync_probe(expected_types), expected_types)
         _poll(deps, cfg, both, "comparing listed objects (mutated values)", cfg.converge_timeout,
-              _expect_probe(list(current.values())), expected_types)
+              _all_probes(_expect_probe(list(current.values())), quota_used), expected_types)
         ph["detail"] = f"{len(current)} family samples listed with mutated values"
 
     with _Phase(report, deps, "delete via watch") as ph:

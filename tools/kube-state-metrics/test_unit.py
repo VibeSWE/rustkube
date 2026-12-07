@@ -1950,6 +1950,24 @@ class GateRuns(TmpCase):
             failed = [p["name"] for p in report["phases"] if not p["ok"]]
             self.assertEqual(failed, [phase])
 
+    def test_live_quota_controller_recount_is_what_ksm_must_report(self) -> None:
+        # A live ResourceQuota controller overwrites the seeded used=1 with the real pod count:
+        # KSM agreeing with the API server's live status.used.pods passes.
+        api = quota_controller_api("8")
+        report, _ = self.run_gate(owned=True, api=api)
+        self.assertEqual(report["verdict"], "prep-pass", report["errors"])
+        self.assertIn(("GET", QUOTA_PATH), api.calls)
+
+    def test_ksm_stale_quota_used_fails_against_live_status(self) -> None:
+        report, _ = self.run_gate(owned=True, api=quota_controller_api("8"),
+                                  ksm_opts={"watch": {"ignore_updates": ("resourcequotas",)}})
+        self.assertFailed(report, "== 8 (got 1)", phase="seed (create) via watch")
+
+    def test_live_quota_used_below_one_fails(self) -> None:
+        # The run namespace always holds seeded pods: a live used count of 0 is wrong.
+        report, _ = self.run_gate(owned=True, api=quota_controller_api("0"))
+        self.assertFailed(report, "live status.used.pods '0' < 1", phase="seed (create) via watch")
+
     def test_owned_server_happy_path(self) -> None:
         report, deps = self.run_gate(owned=True)
         # P1-1: prep run emits distinct scoped verdict `prep-pass` with counts_for_gate=False!
@@ -3071,6 +3089,22 @@ def _k_coverage(m: types.ModuleType) -> bool:
     return False
 
 
+QUOTA_PATH = "/api/v1/namespaces/ksm-e2e-t0k3n/resourcequotas/compute"
+
+
+def quota_controller_api(used_pods: str) -> FakeApi:
+    """A FakeApi whose quota `status.used.pods` a live ResourceQuota controller
+    recounts to `used_pods` (the run namespace's real pods) whenever it is read,
+    i.e. after the seeded bootstrap `status.used` was PUT."""
+
+    def recount(method: str, path: str, body: Any, api: FakeApi) -> None:
+        obj = api.store.get(("resourcequotas", "ksm-e2e-t0k3n", "compute"))
+        if method == "GET" and path == QUOTA_PATH and obj is not None and "status" in obj:
+            obj["status"]["used"]["pods"] = used_pods
+
+    return FakeApi(on_before_request=recount)
+
+
 def _gate_report(m: types.ModuleType, owned: bool = True, **deps_kw: Any) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
         deps = FakeDeps(FakeApi(), d, harness=m, **deps_kw)
@@ -3138,6 +3172,15 @@ def _k_p1_1_prep_verdict(m: types.ModuleType) -> bool:
         and rep.get("counts_for_gate") is False
         and rep.get("missing_criteria") == ["k3s-metrics-comparison", "24h-relist-observation"]
     )
+
+
+def _k_live_quota_used(m: types.ModuleType) -> bool:
+    # The live controller recounts used pods to 8 while KSM keeps serving the seeded 1.
+    with tempfile.TemporaryDirectory(prefix="rk-ksm-unit-") as d:
+        deps = FakeDeps(quota_controller_api("8"), d, harness=m,
+                        ksm_opts={"watch": {"ignore_updates": ("resourcequotas",)}})
+        rep = m.run_gate(fast_cfg(owned=True), deps)
+    return rep["verdict"] == "fail" and _failed_phases(rep) == ["seed (create) via watch"]
 
 
 def _k_p1_2_relist_exact_rv(m: types.ModuleType) -> bool:
@@ -5605,6 +5648,10 @@ MUTANTS: tuple[tuple[str, tuple[tuple[str, str], ...], Callable[[types.ModuleTyp
        '        _poll(deps, cfg, both, "absent", cfg.converge_timeout, _expect_probe(gone, absent=True), expected_types)\n'
        '        _poll(deps, cfg, both, "present", cfg.converge_timeout, _expect_probe(list(current.values())), expected_types)'),),
      _k_p1_3_same_snapshot_delete),
+    ("live ResourceQuota status.used.pods not compared",
+     (('        return unmet_expectations(_scrape(ksm, "metrics"), [Expectation(obj.resource, "kube_resourcequota", labels, live)])',
+       '        return []'),),
+     _k_live_quota_used),
     ("P1-4: ResourceQuota /status subresource update skipped",
      (("    if obj.status_body is not None:", "    if False:"),),
      _k_p1_4_resourcequota_status),

@@ -734,16 +734,42 @@ def check_resourcequota(k: Kubectl) -> str:
             },
         }
     )
-    k.ok("create", "deployment", "counted", "-n", ns, "--image=busybox:1.36", "--replicas=1")
-    want = {"pods": "2", "requests.cpu": "500m", "configmaps": str(base + 1), "count/replicasets.apps": "1"}
+    # A `requests.cpu` quota makes quota admission reject any pod without a
+    # cpu request (upstream `must specify requests.cpu`), so the Deployment's
+    # ReplicaSet pod carries one too.
+    k.apply(
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "counted", "namespace": ns},
+            "spec": {
+                "replicas": 1,
+                "selector": {"matchLabels": {"app": "counted"}},
+                "template": {
+                    "metadata": {"labels": {"app": "counted"}},
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "c",
+                                "image": "busybox:1.36",
+                                "command": ["sleep", "3600"],
+                                "resources": {"requests": {"cpu": "100m"}},
+                            }
+                        ]
+                    },
+                },
+            },
+        }
+    )
+    want = {"pods": "2", "requests.cpu": "600m", "configmaps": str(base + 1), "count/replicasets.apps": "1"}
     until(f"status.used becomes {want}", 60, lambda: used() == want)
     described = k.ok("describe", "resourcequota", "team", "-n", ns)
-    expect("requests.cpu" in described and "500m" in described, f"kubectl describe quota: {described!r}")
+    expect("requests.cpu" in described and "600m" in described, f"kubectl describe quota: {described!r}")
     k.ok("delete", "configmap", "counted", "-n", ns)
     k.ok("delete", "pod", "counted", "-n", ns, "--grace-period=0", "--force")
-    want = {**want, "pods": "1", "requests.cpu": "0", "configmaps": str(base)}
+    want = {**want, "pods": "1", "requests.cpu": "100m", "configmaps": str(base)}
     until(f"deletes replenish the quota to {want}", 60, lambda: used() == want)
-    return json.dumps({"after_creates": {"pods": "2", "requests.cpu": "500m", "count/replicasets.apps": "1"}, "after_deletes": want})
+    return json.dumps({"after_creates": {"pods": "2", "requests.cpu": "600m", "count/replicasets.apps": "1"}, "after_deletes": want})
 
 
 # ------------------------------------------------------------------- HPA
@@ -1078,38 +1104,7 @@ def check_hpa_scaling(k: Kubectl, workdir: Path) -> str:
     builtin_raw = json.loads(k.ok("get", "--raw", f"/apis/metrics.k8s.io/v1beta1/namespaces/{NS}/pods"))
     expect(builtin_raw.get("kind") == "PodMetricsList", f"built-in metrics.k8s.io reply: {builtin_raw}")
 
-    def annotate_gate_web_cpu(milli: int) -> None:
-        k.ok(
-            "patch",
-            "deployment",
-            "gate-web",
-            "-n",
-            NS,
-            "--type=merge",
-            "-p",
-            json.dumps(
-                {
-                    "spec": {
-                        "template": {
-                            "metadata": {"annotations": {"rustkube.io/fake-cpu-millicores": str(milli)}}
-                        }
-                    }
-                }
-            ),
-        )
-        for p in ready_pods_for(k, "app=gate-web"):
-            k.run(
-                "annotate",
-                "pod",
-                p,
-                "-n",
-                NS,
-                f"rustkube.io/fake-cpu-millicores={milli}",
-                "--overwrite",
-            )
-
     until("gate-web has 1 Ready pod", 30, lambda: len(ready_pods_for(k, "app=gate-web")) == 1)
-    annotate_gate_web_cpu(200)
 
     hpa_base = {
         "apiVersion": "autoscaling/v2",
@@ -1131,15 +1126,37 @@ def check_hpa_scaling(k: Kubectl, workdir: Path) -> str:
             ],
         },
     }
-    k.apply(hpa_base)
+
+    def hpa_with_cpu_target(utilization: int) -> dict:
+        metric = {"type": "Resource", "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": utilization}}}
+        return {**hpa_base, "spec": {**hpa_base["spec"], "metrics": [metric]}}
+
+    def builtin_cpu_utilization() -> int | None:
+        hpa = k.json("get", "horizontalpodautoscalers.v2.autoscaling", "gate-web", "-n", NS)
+        cur = hpa.get("status", {}).get("currentMetrics") or [{}]
+        return cur[0].get("resource", {}).get("current", {}).get("averageUtilization")
+
+    # `--fake-runtime` has no containers: the built-in provider reports each
+    # running container's usage as exactly its `resources.requests.cpu`
+    # (`node_metrics::UsageMode::Fake`), so gate-web sits at 100% utilization.
+    # Drive real Resource-metric scaling by moving the HPA target around that
+    # fixed 100%: target 25% -> ceil(1 * 100/25) = 4; target 400% ->
+    # ceil(4 * 100/400) = 1.
+    k.apply(hpa_with_cpu_target(25))
     until(
         "built-in metrics.k8s.io scales Deployment up to 4 on CPU metric",
         60,
         lambda: k.json("get", "deployment", "gate-web", "-n", NS)["spec"].get("replicas") == 4,
         interval=1.0,
     )
+    until(
+        "HPA status records the built-in fake-runtime averageUtilization=100 (usage == requests)",
+        30,
+        lambda: builtin_cpu_utilization() == 100,
+        interval=1.0,
+    )
     until("4 Ready pods after built-in CPU scale-up", 45, lambda: len(ready_pods_for(k, "app=gate-web")) == 4, interval=1.0)
-    annotate_gate_web_cpu(10)
+    k.apply(hpa_with_cpu_target(400))
     until(
         "built-in metrics.k8s.io scales Deployment down to 1 on CPU metric",
         60,
@@ -1242,6 +1259,9 @@ def check_hpa_scaling(k: Kubectl, workdir: Path) -> str:
         time.sleep(6.0)
 
         # 1. External metrics.k8s.io override: CPU 50% target, 100m request: 200m -> 4, 10m -> 1.
+        #    (The built-in phase left the HPA at a 400% target; restore 50% only now
+        #    that the override, not the built-in 100%, serves metrics.k8s.io.)
+        k.apply(hpa_base)
         until("HPA scales Deployment up to 4 on external CPU metric override", 60, lambda: observe()[0] == 4, interval=1.0)
         hpa_cpu = until(
             "HPA status records desiredReplicas=4 and averageUtilization=200",
@@ -1374,6 +1394,7 @@ def start_server(binary: Path, workdir: Path) -> tuple[subprocess.Popen[bytes], 
         "server",
         "--single-node",
         "--fake-runtime",
+        "--enable-metrics-api",
         "--ephemeral",
         "--no-proxy",
         "--data-dir",
