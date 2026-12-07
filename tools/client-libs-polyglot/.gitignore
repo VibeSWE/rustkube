@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+drivers/js/node_modules/
+drivers/java/target/
+drivers/csharp/bin/
+drivers/csharp/obj/
+drivers/csharp/out/

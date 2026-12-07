@@ -1,0 +1,14 @@
+{
+  "name": "rk-client-libs-polyglot-js-driver",
+  "version": "0.0.0",
+  "private": true,
+  "description": "test-client-libs-polyglot driver for @kubernetes/client-node (pin mirrored in ../../versions.json)",
+  "type": "module",
+  "main": "driver.mjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@kubernetes/client-node": "2.0.2"
+  }
+}
