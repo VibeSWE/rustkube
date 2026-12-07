@@ -2665,7 +2665,10 @@ mod tests {
             );
             for host_network in [false, true] {
                 let s = spec(share_pid, host_network);
-                assert_eq!(dec_sandbox_spec_base(&mut Reader::new(&enc(&s))).unwrap(), s);
+                assert_eq!(
+                    dec_sandbox_spec_base(&mut Reader::new(&enc(&s))).unwrap(),
+                    s
+                );
             }
         }
         let mut bad = enc(&spec(true, true));

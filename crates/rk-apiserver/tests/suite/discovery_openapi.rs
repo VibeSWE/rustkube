@@ -754,13 +754,7 @@ fn external_openapi_bundle_is_pruned_and_served() {
     );
     assert!(idx["paths"].get("api/v1").is_some());
     assert_eq!(
-        get(
-            &api,
-            "/openapi/v3/apis/storagemigration.k8s.io/v1",
-            "",
-            ""
-        )
-        .code,
+        get(&api, "/openapi/v3/apis/storagemigration.k8s.io/v1", "", "").code,
         404
     );
 }

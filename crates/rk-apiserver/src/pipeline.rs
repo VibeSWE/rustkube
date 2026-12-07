@@ -4923,7 +4923,11 @@ mod tests {
             ),
         ]));
 
-        let merged = status_base(&old, incoming, rk_api_meta::Time::from_unix_seconds(1_700_000_000));
+        let merged = status_base(
+            &old,
+            incoming,
+            rk_api_meta::Time::from_unix_seconds(1_700_000_000),
+        );
         let ann = merged.metadata.annotations.as_ref().unwrap();
         assert_eq!(merged.metadata.generation, 3);
         assert_eq!(merged.status.desired_replicas, 4);
