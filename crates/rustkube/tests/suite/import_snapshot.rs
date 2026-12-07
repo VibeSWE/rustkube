@@ -164,7 +164,7 @@ fn history(with_rejects: bool) -> Vec<Ev> {
         Ev { rev: 12, key: "/registry/events/demo/ev1".to_owned(), op: Op::Put(b"{}".to_vec()), lease: 7 },
         put(13, "/bootstrap/0123abcd", b"k3s-bootstrap".to_vec()),
         put(14, "/registry/services/specs/default/kubernetes", b"{}".to_vec()),
-        put(15, "/registry/flowschemas/exempt", b"{}".to_vec()),
+        put(15, "/registry/ranges/serviceips", b"{}".to_vec()),
         put(16, "/registry/example.com/widgets/demo/w2",
             cr("example.com/v1beta1", "Widget", Some("demo"), "w2", "b0000000-0000-4000-8000-000000000016",
                 json!({"size": 7}), None)),
@@ -728,7 +728,7 @@ fn etcd_snapshot_imports_crds_first_with_exact_revisions_and_server_layout() {
         [
             "/bootstrap/0123abcd",
             "/registry/events/demo/ev1",
-            "/registry/flowschemas/exempt",
+            "/registry/ranges/serviceips",
             "/registry/services/specs/default/kubernetes"
         ]
     );
@@ -923,15 +923,20 @@ fn json_bundle_imports_with_resource_versions() {
     items.push(json!({"apiVersion": "v1", "kind": "ConfigMap",
         "metadata": {"name": "plain", "namespace": "demo", "uid": "d0000000-0000-4000-8000-000000000001"},
         "data": {"a": "b"}}));
-    items.push(json!({"apiVersion": "batch/v1", "kind": "CronJob",
-        "metadata": {"name": "nightly", "namespace": "demo", "uid": "d0000000-0000-4000-8000-000000000002"}}));
+    items.push(
+        json!({"apiVersion": "coordination.k8s.io/v1beta1", "kind": "LeaseCandidate",
+        "metadata": {"name": "nightly", "namespace": "demo", "uid": "d0000000-0000-4000-8000-000000000002"}}),
+    );
     let bundle = json!({"apiVersion": "v1", "kind": "List", "items": items});
     let file = write_fixture(&root, "bundle.json", &serde_json::to_vec(&bundle).unwrap());
     let dd = root.join("data");
     let (code, v, _) = import(&[s(&file), "--data-dir", s(&dd)]);
     assert_eq!(code, 6, "an unserved kind is a reject: {v}");
     assert!(
-        v["rejects"][0]["key"].as_str().unwrap().contains("CronJob"),
+        v["rejects"][0]["key"]
+            .as_str()
+            .unwrap()
+            .contains("LeaseCandidate"),
         "{v}"
     );
 
@@ -1346,4 +1351,313 @@ fn autoscaling_v2_hpas_import_as_v1_with_metrics_and_behavior_preserved() {
             .get("horizontalpodautoscalers.autoscaling"),
         Some(&1)
     );
+}
+
+fn patch_etcd_bytes(mut snap: Vec<u8>, needle: &[u8], repl: &[u8]) -> Vec<u8> {
+    assert_eq!(needle.len(), repl.len());
+    let body_len = snap.len() - 32;
+    let pos = snap[..body_len]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("needle not found in etcd snapshot");
+    snap[pos..pos + repl.len()].copy_from_slice(repl);
+    let sha = ring::digest::digest(&ring::digest::SHA256, &snap[..body_len]);
+    snap[body_len..].copy_from_slice(sha.as_ref());
+    snap
+}
+
+fn patch_sqlite_bytes(mut db: Vec<u8>, needle: &[u8], repl: &[u8]) -> Vec<u8> {
+    assert_eq!(needle.len(), repl.len());
+    let pos = db
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("needle not found in sqlite db");
+    db[pos..pos + repl.len()].copy_from_slice(repl);
+    db
+}
+
+fn assert_mandatory_dra_reject_all_modes(
+    root: &Path,
+    label: &str,
+    snap_path: &Path,
+    want_key_substr: &str,
+) {
+    let msg = rustkube::migrate::dra::DRA_REJECT_MSG;
+    for (mode, mode_flags) in [
+        ("precheck", &["--precheck"][..]),
+        ("precheck-skip", &["--precheck", "--skip-rejects"][..]),
+        ("import", &[][..]),
+        ("import-skip", &["--skip-rejects"][..]),
+    ] {
+        let dd = root.join(format!("dd-{label}-{mode}"));
+        let mut args = vec![s(snap_path), "--data-dir", s(&dd)];
+        args.extend_from_slice(mode_flags);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 6, "{label}/{mode}: expected exit 6, got {v}");
+        assert_eq!(v["rejects"][0]["mandatory"], true, "{label}/{mode}: {v}");
+        let reason = v["rejects"][0]["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains(msg) && reason.contains(want_key_substr),
+            "{label}/{mode}: expected DRA message + `{want_key_substr}`, got: {reason}"
+        );
+        assert!(
+            !dd.exists(),
+            "{label}/{mode}: target dir must remain absent"
+        );
+    }
+}
+
+/// Every upstream DRA storage prefix — plus leased (`lease = 7`) and
+/// invalid-UTF-8-suffix (`b"/registry/deviceclasses/\xff"`) DRA keys — must
+/// fail closed as a mandatory exit-6 reject in BOTH etcd snapshots and Kine
+/// SQLite databases under `--precheck`, import, and `--skip-rejects`.
+#[test]
+fn dra_all_storage_prefixes_leased_and_bad_utf8_reject_in_etcd_and_kine() {
+    let root = test_dir("import-dra-reject-prefixes");
+    let cm = configmap_pb("default", "plain", "10000000-0000-4000-8000-000000000001");
+
+    for (label, key, lease) in [
+        ("deviceclasses", "/registry/deviceclasses/gpu", 0),
+        ("resourceclaims", "/registry/resourceclaims/demo/c1", 0),
+        (
+            "resourceclaimtemplates",
+            "/registry/resourceclaimtemplates/demo/t1",
+            0,
+        ),
+        ("resourceslices", "/registry/resourceslices/node-a", 0),
+        ("devicetaintrules", "/registry/devicetaintrules/drain-1", 0),
+        (
+            "resourcepoolstatusrequests",
+            "/registry/resourcepoolstatusrequests/r1",
+            0,
+        ),
+        (
+            "leased-rpsr",
+            "/registry/resourcepoolstatusrequests/r-ttl",
+            7,
+        ),
+    ] {
+        let h = vec![
+            put(5, "/registry/configmaps/default/plain", cm.clone()),
+            Ev {
+                rev: 6,
+                key: key.to_owned(),
+                op: Op::Put(b"{}".to_vec()),
+                lease,
+            },
+        ];
+        let etcd = write_fixture(&root, &format!("{label}-etcd.db"), &etcd_snapshot(&h));
+        let kine = write_fixture(
+            &root,
+            &format!("{label}-kine.db"),
+            &sqlite_db(&kine_rows(&h)),
+        );
+        assert_mandatory_dra_reject_all_modes(&root, &format!("{label}-etcd"), &etcd, key);
+        assert_mandatory_dra_reject_all_modes(&root, &format!("{label}-kine"), &kine, key);
+    }
+
+    // Invalid UTF-8 suffix under a DRA prefix (`b"/registry/deviceclasses/\xff"`).
+    let placeholder = "/registry/deviceclasses/BAD_UTF8_PLACEHOLDER";
+    let mut bad_bytes = b"/registry/deviceclasses/BAD_UTF8_PLACEHOLDE".to_vec();
+    bad_bytes.push(0xff);
+    let h_bad = vec![
+        put(5, "/registry/configmaps/default/plain", cm),
+        put(6, placeholder, b"{}".to_vec()),
+    ];
+    let etcd_bad = write_fixture(
+        &root,
+        "bad-utf8-etcd.db",
+        &patch_etcd_bytes(etcd_snapshot(&h_bad), placeholder.as_bytes(), &bad_bytes),
+    );
+    let kine_bad = write_fixture(
+        &root,
+        "bad-utf8-kine.db",
+        &patch_sqlite_bytes(
+            sqlite_db(&kine_rows(&h_bad)),
+            placeholder.as_bytes(),
+            &bad_bytes,
+        ),
+    );
+    assert_mandatory_dra_reject_all_modes(
+        &root,
+        "bad-utf8-etcd",
+        &etcd_bad,
+        "/registry/deviceclasses/",
+    );
+    assert_mandatory_dra_reject_all_modes(
+        &root,
+        "bad-utf8-kine",
+        &kine_bad,
+        "/registry/deviceclasses/",
+    );
+}
+
+/// `--precheck` reads and validates a snapshot, lists per-kind counts plus
+/// every skipped/rejected key with its reason, exits 0 (clean) or 6 (rejects),
+/// and writes nothing (target dir untouched; `--data-dir` optional).
+#[test]
+fn migrate_precheck_reports_rejects_skips_and_counts_without_writing() {
+    let root = test_dir("import-precheck");
+    let cm = configmap_pb("default", "ok-cm", "50000000-0000-4000-8000-000000000001");
+
+    // 1. Dirty snapshot: valid ConfigMap + skipped event + DRA keys.
+    let dirty_snap = write_fixture(
+        &root,
+        "dirty.db",
+        &etcd_snapshot(&[
+            put(5, "/registry/configmaps/default/ok-cm", cm.clone()),
+            put(6, "/registry/events/demo/ev1", b"{}".to_vec()),
+            put(7, "/registry/devicetaintrules/drain-b2", b"{}".to_vec()),
+            put(8, "/registry/resourcepoolstatusrequests/r1", b"{}".to_vec()),
+        ]),
+    );
+    let dd_dirty = root.join("untouched-dirty");
+    let o = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&dirty_snap),
+        "--data-dir",
+        s(&dd_dirty),
+        "--precheck",
+    ]);
+    assert_eq!(
+        o.code, 6,
+        "dirty precheck must exit 6:\n{}\n{}",
+        o.stdout, o.stderr
+    );
+    assert!(!dd_dirty.exists(), "precheck must not create target dir");
+    for needle in [
+        "precheck (nothing written)",
+        "per-kind counts:",
+        "configmaps: 1",
+        "skipped /registry/events/demo/ev1:",
+        "REJECTED [mandatory] /registry/devicetaintrules/drain-b2:",
+        "REJECTED [mandatory] /registry/resourcepoolstatusrequests/r1:",
+        rustkube::migrate::dra::DRA_REJECT_MSG,
+    ] {
+        assert!(
+            o.stdout.contains(needle),
+            "precheck output missing `{needle}`:\n{}",
+            o.stdout
+        );
+    }
+
+    // `--precheck` also works without `--data-dir`.
+    let o_nodir = cli(&["migrate", "import-snapshot", s(&dirty_snap), "--precheck"]);
+    assert_eq!(o_nodir.code, 6, "{}", o_nodir.stdout);
+
+    // 2. Clean non-DRA snapshot exits 0 and leaves target dir untouched.
+    let clean_snap = write_fixture(
+        &root,
+        "clean.db",
+        &etcd_snapshot(&[put(5, "/registry/configmaps/default/ok-cm", cm)]),
+    );
+    let dd_clean = root.join("untouched-clean");
+    let o_ok = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&clean_snap),
+        "--data-dir",
+        s(&dd_clean),
+        "--precheck",
+    ]);
+    assert_eq!(
+        o_ok.code, 0,
+        "clean precheck must exit 0:\n{}\n{}",
+        o_ok.stdout, o_ok.stderr
+    );
+    assert!(
+        !dd_clean.exists(),
+        "clean precheck must not create target dir"
+    );
+    assert!(o_ok.stdout.contains("configmaps: 1"), "{}", o_ok.stdout);
+}
+
+/// A legal approved CRD in `resource.k8s.io` (`widgets.resource.k8s.io` at
+/// `v1alpha9`) plus a cluster-scoped Widget `w` stored at
+/// `/registry/resource.k8s.io/widgets/w` must pass `--precheck` and import
+/// cleanly across etcd, Kine SQLite, and JSON bundle sources, preserving `w`
+/// with its UID at `/registry/crds/resource.k8s.io/widgets/w`.
+#[test]
+fn crd_in_resource_k8s_io_group_imports_from_etcd_kine_and_bundle() {
+    let root = test_dir("import-crd-in-resource-k8s-io");
+    let crd_uid = "60000000-0000-4000-8000-000000000001";
+    let cr_uid = "60000000-0000-4000-8000-000000000002";
+    let mut widget_crd: Value = serde_json::from_slice(&crd(
+        "resource.k8s.io",
+        "widgets",
+        "Widget",
+        false,
+        &[("v1alpha9", true)],
+        crd_uid,
+    ))
+    .unwrap();
+    widget_crd["metadata"]["annotations"] = json!({
+        "api-approved.kubernetes.io": "unapproved, experimental"
+    });
+    let crd_bytes = serde_json::to_vec(&widget_crd).unwrap();
+    let cr_bytes = cr(
+        "resource.k8s.io/v1alpha9",
+        "Widget",
+        None,
+        "w",
+        cr_uid,
+        json!({"size": 1}),
+        None,
+    );
+    let widget_cr: Value = serde_json::from_slice(&cr_bytes).unwrap();
+    let h = vec![
+        put(
+            5,
+            "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.resource.k8s.io",
+            crd_bytes,
+        ),
+        put(6, "/registry/resource.k8s.io/widgets/w", cr_bytes),
+    ];
+    let etcd = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
+    let kine = write_fixture(&root, "state.db", &sqlite_db(&kine_rows(&h)));
+    let bundle = write_fixture(
+        &root,
+        "bundle.json",
+        &serde_json::to_vec(&json!({
+            "apiVersion": "v1",
+            "kind": "List",
+            "items": [widget_crd, widget_cr]
+        }))
+        .unwrap(),
+    );
+
+    for (label, path, fmt_flags) in [
+        ("etcd", &etcd, &[][..]),
+        ("kine", &kine, &[][..]),
+        ("bundle", &bundle, &["--format", "bundle"][..]),
+    ] {
+        let dd_pre = root.join(format!("pre-{label}"));
+        let mut pre_args = vec![s(path), "--data-dir", s(&dd_pre), "--precheck"];
+        pre_args.extend_from_slice(fmt_flags);
+        let (code, v, err) = import(&pre_args);
+        assert_eq!(code, 0, "{label} precheck: {v} {err}");
+        assert_eq!(v["custom_resources"], 1, "{label} precheck: {v}");
+        assert_eq!(
+            v["resources"]["widgets.resource.k8s.io"], 1,
+            "{label} precheck: {v}"
+        );
+        assert!(
+            !dd_pre.exists(),
+            "{label}: precheck must not create target dir"
+        );
+
+        let dd_imp = root.join(format!("imp-{label}"));
+        let mut imp_args = vec![s(path), "--data-dir", s(&dd_imp)];
+        imp_args.extend_from_slice(fmt_flags);
+        let (code, v, err) = import(&imp_args);
+        assert_eq!(code, 0, "{label} import: {v} {err}");
+        assert_eq!(v["custom_resources"], 1, "{label} import: {v}");
+        let (_, m) = entries(&open_imported(&dd_imp));
+        let stored = m
+            .get("/registry/crds/resource.k8s.io/widgets/w")
+            .unwrap_or_else(|| panic!("{label}: Widget missing from imported store"));
+        let got: Value = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(got["metadata"]["uid"], cr_uid, "{label}: {got}");
+    }
 }

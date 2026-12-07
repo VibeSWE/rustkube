@@ -106,6 +106,8 @@ pub struct Item {
     pub key: String,
     /// Why.
     pub reason: String,
+    /// When `true`, `--skip-rejects` cannot override this reject.
+    pub mandatory: bool,
 }
 
 /// What the planner did, per category.
@@ -429,10 +431,27 @@ struct Planner {
 }
 
 impl Planner {
+    fn skip(&mut self, key: &str, reason: impl Into<String>) {
+        self.report.skipped.push(Item {
+            key: key.to_owned(),
+            reason: reason.into(),
+            mandatory: false,
+        });
+    }
+
+    fn reject_mandatory(&mut self, key: &str, reason: impl Into<String>) {
+        self.report.rejects.push(Item {
+            key: key.to_owned(),
+            reason: reason.into(),
+            mandatory: true,
+        });
+    }
+
     fn reject(&mut self, key: &str, reason: impl Into<String>) {
         self.report.rejects.push(Item {
             key: key.to_owned(),
             reason: reason.into(),
+            mandatory: false,
         });
     }
 
@@ -602,12 +621,10 @@ impl Planner {
             Some(Ok(())) => {}
             Some(Err(e)) => self.reject(key, e),
             None => match unserved_upstream(key) {
-                Some(seg) => self.report.skipped.push(Item {
-                    key: key.to_owned(),
-                    reason: format!(
-                        "built-in resource `{seg}` is not served by this RustKube build"
-                    ),
-                }),
+                Some(seg) => self.skip(
+                    key,
+                    format!("built-in resource `{seg}` is not served by this RustKube build"),
+                ),
                 None => self.reject(
                     key,
                     "no served resource or imported CustomResourceDefinition owns this key",
@@ -654,6 +671,15 @@ pub fn plan(src: &Source) -> Plan {
     kvs.sort_by(|a, b| a.key.cmp(&b.key));
     let mut rest = Vec::with_capacity(kvs.len());
     for kv in kvs {
+        // DRA storage-prefix gate runs FIRST in pass 1 — before UTF-8, markers,
+        // static_skip, lease/TTL, CRDs, and built-ins — so leased,
+        // invalid-UTF-8-suffix, or unserved DRA keys always fail closed
+        // (mandatory exit 6).
+        if super::dra::has_dra_storage_prefix(&kv.key) {
+            let key = String::from_utf8_lossy(&kv.key);
+            p.reject_mandatory(&key, super::dra::reject_reason(&key));
+            continue;
+        }
         let Ok(key) = core::str::from_utf8(&kv.key) else {
             p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8");
             continue;
@@ -661,15 +687,9 @@ pub fn plan(src: &Source) -> Plan {
         if SERVER_MARKER_KEYS.contains(&kv.key.as_slice()) {
             p.markers.insert(kv.key.clone(), kv.clone());
         } else if let Some(reason) = static_skip(key) {
-            p.report.skipped.push(Item {
-                key: key.to_owned(),
-                reason: reason.to_owned(),
-            });
+            p.skip(key, reason);
         } else if kv.lease != 0 {
-            p.report.skipped.push(Item {
-                key: key.to_owned(),
-                reason: "bound to an etcd lease (TTL); not migrated".to_owned(),
-            });
+            p.skip(key, "bound to an etcd lease (TTL); not migrated");
         } else if key.starts_with(rk_crd::CRD_PREFIX) {
             if let Err(e) = p.crd(kv, key) {
                 p.reject(key, e);
