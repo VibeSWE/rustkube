@@ -2736,7 +2736,7 @@
   title: ClusterTrustBundle projection, RuntimeClass admission, /etc/hosts, hostNetwork/hostPath and init-container status
   phase: 2
   track: '07'
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-core
   - rustkube-rt
@@ -2757,6 +2757,8 @@
   proposed_by:
   - coordinator
   notes: Conformance root-cause C.4; hard prerequisite for conformance-70.
+  evidence:
+  - "2026-12-07: release verification at bb6af61b (rustkube-server-single sha256 4fb4012a) PASS with pinned kubectl v1.37.3 — certificates.k8s.io/v1 discovery (clustertrustbundles + podcertificaterequests), ClusterTrustBundle CRUD, RuntimeClass admission (nonexistent rejected Forbidden, valid hub4-rc injects overhead.cpu=50m + nodeSelector), kubelet PodCertificateRequest issuance (maxExpirationSeconds=90000, unverifiedUserAnnotations, signed /status cert chain matching stub PKCS#10 key) + clusterTrustBundle+podCertificate projected volume mount reaching Running, initContainerStatuses waiting->running transition, plus B3 hostPath (c40bb878) & B4 hostNetwork (cbc51413). Log: /var/tmp/rk-logs/gboat-verify-hub4-final-20261207-002459.log."
 - id: rk-kubelet-stats-summary
   kind: crate
   title: Kubelet /stats/summary endpoint (stats/v1alpha1) with nodes/stats SAR authz
