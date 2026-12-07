@@ -1641,8 +1641,8 @@ async fn container_logs_follow_ends_cleanly_when_completed_job_terminates() {
     .await
     .expect("follow stream hung on completed Job whose log file remained readable");
     assert_eq!(
-        collected, "job-started\njob-step-2\njob-final-partial\n",
-        "every byte including trailing partial must drain before clean EOF"
+        collected, "job-started\njob-step-2\njob-final-partial",
+        "every byte including trailing partial (as written: upstream adds no newline) must drain before clean EOF"
     );
 
     // Case B: Opening `follow=true` AFTER the Job has already terminated drains every
@@ -1658,7 +1658,7 @@ async fn container_logs_follow_ends_cleanly_when_completed_job_terminates() {
     })
     .await
     .expect("follow=true on already-terminated Job did not end immediately with EOF");
-    assert_eq!(after, "job-started\njob-step-2\njob-final-partial\n");
+    assert_eq!(after, "job-started\njob-step-2\njob-final-partial");
 
     let mut body = open_job_follow("follow=true&tailLines=1").await;
     let mut tail = String::new();
@@ -1671,7 +1671,7 @@ async fn container_logs_follow_ends_cleanly_when_completed_job_terminates() {
     })
     .await
     .expect("follow=true&tailLines=1 on terminated Job did not end with EOF");
-    assert_eq!(tail, "job-final-partial\n");
+    assert_eq!(tail, "job-final-partial");
 
     rig.handle.shutdown().await;
 }

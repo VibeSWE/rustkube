@@ -285,67 +285,147 @@ fn composefs_erofs_mount_read_only_upper_write_and_clean_teardown() {
     println!("RK privileged_e2e composefs_erofs ok");
 }
 
-/// Pod sysctls are written inside a sandbox's pinned `ipc` / `net`
-/// namespaces (nsfs bind mounts, as `rustkube-launch sandbox` pins them) and
-/// never into the node's own namespaces.
+/// Persists fresh namespaces `names` (plus, when `user`, a new user namespace
+/// owning them) as nsfs pins in `sandbox` with util-linux `unshare
+/// --<ns>=FILE`, as `rustkube-launch sandbox` pins them. Any setup failure
+/// fails the test: the gate already demanded root + `RK_REQUIRE_PRIVILEGED=1`.
+fn pin_sandbox(sandbox: &Path, names: &[&str], user: bool) {
+    std::fs::create_dir_all(sandbox).expect("create sandbox dir");
+    let mut cmd = Command::new("unshare");
+    let mut all = names.to_vec();
+    if user {
+        all.push("user");
+        cmd.arg("--map-root-user");
+    }
+    for ns in &all {
+        std::fs::write(sandbox.join(ns), b"").expect("create pin file");
+        cmd.arg(format!("--{ns}={}", sandbox.join(ns).display()));
+    }
+    let out = cmd.arg("true").output().expect("run util-linux unshare");
+    assert!(
+        out.status.success(),
+        "unshare {all:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn unpin_sandbox(sandbox: &Path) {
+    for ns in ["ipc", "net", "uts", "user"] {
+        rustix::mount::unmount(&sandbox.join(ns), rustix::mount::UnmountFlags::DETACH).ok();
+    }
+}
+
+/// `cat` of `files` inside the namespaces pinned in `sandbox`.
+fn read_in(sandbox: &Path, names: &[&str], files: &[&str]) -> String {
+    let mut cmd = Command::new("nsenter");
+    for ns in names {
+        cmd.arg(format!("--{ns}={}", sandbox.join(ns).display()));
+    }
+    let out = cmd.arg("cat").args(files).output().expect("run nsenter");
+    assert!(out.status.success(), "nsenter failed: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Pod sysctls are written inside a sandbox's pinned `ipc` / `uts` / `net`
+/// namespaces (nsfs bind mounts) and never into the node's own namespaces:
+/// a pin of a host namespace is refused, and the pins' owning user namespace
+/// must be the sandbox's own `user` pin (`hostUsers: false`) or the host's.
 #[test]
 fn sysctls_land_in_pinned_sandbox_namespaces_only() {
+    use rustkube_kubelet_rt::sysctl::{apply, plan};
     if !privileged_gate("sysctls") {
         return;
     }
-    let dir = scratch_dir("sysctl");
-    for ns in ["ipc", "net"] {
-        std::fs::write(dir.join(ns), b"").unwrap();
-    }
-    let pinned = Command::new("unshare")
-        .arg(format!("--ipc={}", dir.join("ipc").display()))
-        .arg(format!("--net={}", dir.join("net").display()))
-        .arg("true")
-        .status();
-    if !pinned.is_ok_and(|s| s.success()) {
-        println!(
-            "privileged_e2e::sysctls: skipped (util-linux `unshare --ipc=FILE --net=FILE` unavailable)"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-        return;
-    }
+    let run = scratch_dir("sysctl");
+    let sb = |uid: &str| run.join("sandboxes").join(uid);
     let read = |p: &str| std::fs::read_to_string(p).unwrap().trim().to_owned();
     let host_shm = read("/proc/sys/kernel/shm_rmid_forced");
     let host_port = read("/proc/sys/net/ipv4/ip_unprivileged_port_start");
+    let host_domain = read("/proc/sys/kernel/domainname");
     let want_shm = if host_shm == "1" { "0" } else { "1" };
     let want_port = if host_port == "123" { "124" } else { "123" };
     let own_ns = |ns: &str| std::fs::read_link(format!("/proc/thread-self/ns/{ns}")).unwrap();
-    let (own_ipc, own_net) = (own_ns("ipc"), own_ns("net"));
+    let own = || (own_ns("ipc"), own_ns("net"), own_ns("uts"), own_ns("user"));
+    let own_before = own();
+    let sysctls = || {
+        plan(
+            &[
+                ("kernel.shm_rmid_forced".to_owned(), want_shm.to_owned()),
+                (
+                    "net.ipv4.ip_unprivileged_port_start".to_owned(),
+                    want_port.to_owned(),
+                ),
+                ("kernel.domainname".to_owned(), "rk-sysctl.test".to_owned()),
+            ],
+            false,
+        )
+        .unwrap()
+    };
+    let shm_only = || {
+        plan(
+            &[("kernel.shm_rmid_forced".to_owned(), want_shm.to_owned())],
+            false,
+        )
+        .unwrap()
+    };
+    let files = [
+        "/proc/sys/kernel/shm_rmid_forced",
+        "/proc/sys/net/ipv4/ip_unprivileged_port_start",
+        "/proc/sys/kernel/domainname",
+    ];
+    let expected = format!("{want_shm}\n{want_port}\nrk-sysctl.test\n");
 
-    let plan = rustkube_kubelet_rt::sysctl::plan(
-        &[
-            ("kernel.shm_rmid_forced".to_owned(), want_shm.to_owned()),
-            (
-                "net.ipv4.ip_unprivileged_port_start".to_owned(),
-                want_port.to_owned(),
-            ),
-        ],
-        false,
-    )
-    .unwrap();
-    rustkube_kubelet_rt::sysctl::apply(&dir, plan).expect("apply sysctls");
-
-    let out = Command::new("nsenter")
-        .arg(format!("--ipc={}", dir.join("ipc").display()))
-        .arg(format!("--net={}", dir.join("net").display()))
-        .args([
-            "cat",
-            "/proc/sys/kernel/shm_rmid_forced",
-            "/proc/sys/net/ipv4/ip_unprivileged_port_start",
-        ])
-        .output()
-        .expect("nsenter");
-    assert!(out.status.success(), "nsenter failed: {out:?}");
+    // 1. Host user namespace sandbox: written in its pinned namespaces.
+    pin_sandbox(&sb("pod-host"), &["ipc", "net", "uts"], false);
+    apply(&run, "pod-host", false, sysctls()).expect("apply sysctls");
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        format!("{want_shm}\n{want_port}\n"),
-        "sandbox namespaces carry the pod sysctls"
+        read_in(&sb("pod-host"), &["ipc", "net", "uts"], &files),
+        expected
     );
+
+    // 2. A pin of the node's own namespace is refused before any write.
+    std::fs::create_dir_all(sb("pod-hostpin")).unwrap();
+    std::fs::write(sb("pod-hostpin").join("ipc"), b"").unwrap();
+    rustix::mount::mount_bind("/proc/self/ns/ipc", &sb("pod-hostpin").join("ipc"))
+        .expect("bind host ipc namespace");
+    let e = apply(&run, "pod-hostpin", false, shm_only()).expect_err("host pin");
+    assert!(e.detail().contains("host's own namespace"), "{e}");
+
+    // 3. `hostUsers: false`: pins owned by the sandbox's own user namespace.
+    pin_sandbox(&sb("pod-userns"), &["ipc", "net", "uts"], true);
+    apply(&run, "pod-userns", true, sysctls()).expect("apply in child userns");
+    assert_eq!(
+        read_in(&sb("pod-userns"), &["ipc", "net", "uts"], &files),
+        expected
+    );
+    // ... but never when the caller expects the host user namespace,
+    let e = apply(&run, "pod-userns", false, shm_only()).expect_err("child-owned pins");
+    assert!(
+        e.detail()
+            .contains("not owned by the sandbox's user namespace"),
+        "{e}"
+    );
+    // ... nor for host-owned pins paired with an unrelated `user` pin,
+    pin_sandbox(&sb("pod-mixed"), &["ipc"], false);
+    std::fs::write(sb("pod-mixed").join("user"), b"").expect("create user pin file");
+    let out = Command::new("unshare")
+        .arg("--map-root-user")
+        .arg(format!("--user={}", sb("pod-mixed").join("user").display()))
+        .arg("true")
+        .output()
+        .expect("run util-linux unshare --user");
+    assert!(out.status.success(), "unshare --user failed: {out:?}");
+    let e = apply(&run, "pod-mixed", true, shm_only()).expect_err("foreign owner");
+    assert!(
+        e.detail()
+            .contains("not owned by the sandbox's user namespace"),
+        "{e}"
+    );
+    // ... nor without a `user` pin at all.
+    let e = apply(&run, "pod-host", true, shm_only()).expect_err("no user pin");
+    assert!(e.detail().contains("\"user\""), "{e}");
+
+    // The node's own values and this thread's namespaces are untouched.
     assert_eq!(
         read("/proc/sys/kernel/shm_rmid_forced"),
         host_shm,
@@ -356,13 +436,16 @@ fn sysctls_land_in_pinned_sandbox_namespaces_only() {
         host_port,
         "node net sysctl touched"
     );
-    // The caller's own namespaces are unchanged (the write ran on a
-    // dedicated thread that exited).
-    assert_eq!((own_ns("ipc"), own_ns("net")), (own_ipc, own_net));
+    assert_eq!(
+        read("/proc/sys/kernel/domainname"),
+        host_domain,
+        "node uts sysctl touched"
+    );
+    assert_eq!(own(), own_before);
 
-    for ns in ["ipc", "net"] {
-        rustix::mount::unmount(&dir.join(ns), rustix::mount::UnmountFlags::DETACH).ok();
+    for uid in ["pod-host", "pod-hostpin", "pod-userns", "pod-mixed"] {
+        unpin_sandbox(&sb(uid));
     }
-    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&run).ok();
     println!("RK privileged_e2e sysctls ok");
 }

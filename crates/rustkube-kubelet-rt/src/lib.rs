@@ -99,6 +99,10 @@ pub const ROOTFS_POD_MARKER: &str = "pod-uid";
 /// `remove_sandbox` report success while that pod's rootfs survives.
 pub const ROOTFS_OWNER_INDEX: &str = "rootfs-owners";
 
+/// Per-sandbox metadata marker present while a sandbox's pod sysctls are
+/// not all written (such a sandbox is listed NotReady and never adopted).
+pub const SYSCTLS_PENDING_MARKER: &str = "sysctls-pending";
+
 /// One scan of `<state_dir>/containers/*/`[`ROOTFS_POD_MARKER`].
 #[derive(Debug, Default)]
 struct RootfsScan {
@@ -1627,6 +1631,50 @@ impl Inner {
         }
     }
 
+    fn sandbox_sysctls_pending_path(&self, uid: &PodUid) -> PathBuf {
+        self.sandbox_meta_dir(uid).join(SYSCTLS_PENDING_MARKER)
+    }
+
+    /// Durably records (file and directory `fsync`ed) that `uid`'s sandbox
+    /// still owes its pod sysctls, **before** the sandbox is requested: until
+    /// [`Self::clear_sandbox_sysctls_pending`] runs after every sysctl was
+    /// written, [`PodRuntime::list_sandboxes`] reports the sandbox NotReady,
+    /// so neither this kubelet nor a restarted one ever adopts it (it is torn
+    /// down and recreated instead) — including after a crash between the
+    /// sandbox's creation and its sysctl writes. Removed with the handler
+    /// provenance.
+    fn write_sandbox_sysctls_pending(&self, uid: &PodUid) -> Result<()> {
+        let dir = self.sandbox_meta_dir(uid);
+        std::fs::create_dir_all(&dir).map_err(|e| rt_err("create sandbox metadata dir", &e))?;
+        let path = self.sandbox_sysctls_pending_path(uid);
+        std::fs::write(&path, b"1\n")
+            .and_then(|()| std::fs::File::open(&path)?.sync_all())
+            .and_then(|()| std::fs::File::open(&dir)?.sync_all())
+            .map_err(|e| rt_err("write sandbox sysctls-pending marker", &e))
+    }
+
+    /// Clears the marker of [`Self::write_sandbox_sysctls_pending`] (durably)
+    /// once every pod sysctl is written.
+    fn clear_sandbox_sysctls_pending(&self, uid: &PodUid) -> Result<()> {
+        match std::fs::remove_file(self.sandbox_sysctls_pending_path(uid)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(rt_err("clear sandbox sysctls-pending marker", &e)),
+        }
+        std::fs::File::open(self.sandbox_meta_dir(uid))
+            .and_then(|d| d.sync_all())
+            .map_err(|e| rt_err("sync sandbox metadata dir", &e))
+    }
+
+    /// Whether `uid`'s sandbox still owes its pod sysctls. An unreadable
+    /// marker counts as pending (the sandbox is never adopted on a guess).
+    fn sandbox_sysctls_pending(&self, uid: &PodUid) -> bool {
+        match std::fs::symlink_metadata(self.sandbox_sysctls_pending_path(uid)) {
+            Ok(_) => true,
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        }
+    }
+
     /// Removes persisted handler metadata for `uid` (best-effort idempotent).
     fn remove_sandbox_handler(&self, uid: &PodUid) {
         drop(std::fs::remove_dir_all(self.sandbox_meta_dir(uid)));
@@ -2677,10 +2725,14 @@ impl PodRuntime for RtPodRuntime {
         let spec = sandbox_spec(cfg)?;
         let handler = cfg.runtime_handler.clone();
         let sysctls = sysctl::plan(&cfg.sysctls, cfg.host_network)?;
+        let user_namespace = spec.user_ns.is_some();
         self.blocking(move |i| {
             let uid = spec.pod_uid.clone();
             if spec.host_network {
                 i.write_sandbox_host_network(&uid)?;
+            }
+            if !sysctls.is_empty() {
+                i.write_sandbox_sysctls_pending(&uid)?;
             }
             match i.call(REQUEST_TIMEOUT, |c| c.create_sandbox(spec)) {
                 Ok(()) => i.write_sandbox_handler(&uid, &handler)?,
@@ -2689,10 +2741,18 @@ impl PodRuntime for RtPodRuntime {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(rt_err("create sandbox", &e)),
             }
-            // Pod sysctls, inside the sandbox's own pinned ipc / net
-            // namespaces, before any container can start (re-applied —
-            // idempotently — when a retry finds the sandbox already there).
-            sysctl::apply(&i.cfg.run_dir.join("sandboxes").join(uid.as_str()), sysctls)
+            if sysctls.is_empty() {
+                return Ok(());
+            }
+            // Pod sysctls, inside the sandbox's own pinned namespaces, before
+            // any container can start (re-applied — idempotently — when a
+            // retry finds the sandbox already there). On failure the marker
+            // stays: the sandbox is listed NotReady, so the kubelet's
+            // post-create observation tears it down (ordered
+            // `StopPodSandbox`) instead of adopting it, now or after a
+            // restart.
+            sysctl::apply(&i.cfg.run_dir, uid.as_str(), user_namespace, sysctls)?;
+            i.clear_sandbox_sysctls_pending(&uid)
         })
         .await
     }
@@ -2774,7 +2834,13 @@ impl PodRuntime for RtPodRuntime {
                     v.iter()
                         .map(|s| {
                             let h = i.read_sandbox_handler(&s.spec.pod_uid);
-                            sandbox_info_with_handler(s, h)
+                            let mut info = sandbox_info_with_handler(s, h);
+                            // A sandbox whose pod sysctls are not (yet) all
+                            // written is never Ready (never adopted).
+                            if info.ready && i.sandbox_sysctls_pending(&s.spec.pod_uid) {
+                                info.ready = false;
+                            }
+                            info
                         })
                         .collect()
                 })
@@ -4417,6 +4483,60 @@ mod tests {
             .await
             .expect("release");
         assert!(!rt.sandbox_host_network("pod-hn").await.expect("read"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A sysctl-carrying sandbox is durably marked "sysctls pending" BEFORE
+    /// `rustkube-rt` is contacted (here: an absent socket, the create fails),
+    /// so a sandbox whose sysctls were never (all) written is listed NotReady
+    /// and never adopted; only a completed apply clears the marker, and
+    /// removal drops it. Invalid sysctls never reach the runtime.
+    #[tokio::test]
+    async fn sysctl_sandbox_is_marked_pending_until_applied() {
+        let dir = std::env::temp_dir().join(format!("rk-rt-sysctl-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            run_dir: dir.join("run"),
+            state_dir: dir.join("state"),
+            ..RtRuntimeConfig::default()
+        });
+        let cfg = |uid: &str, sysctls: &[(&str, &str)]| SandboxConfig {
+            pod_uid: uid.to_owned(),
+            name: uid.to_owned(),
+            namespace: "default".to_owned(),
+            sysctls: sysctls
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..SandboxConfig::default()
+        };
+        let uid = PodUid::new("pod-sys").expect("uid");
+        assert!(
+            rt.create_sandbox(&cfg("pod-sys", &[("kernel.shm_rmid_forced", "1")]))
+                .await
+                .is_err()
+        );
+        assert!(rt.inner.sandbox_sysctls_pending(&uid));
+        rt.inner.clear_sandbox_sysctls_pending(&uid).expect("clear");
+        assert!(!rt.inner.sandbox_sysctls_pending(&uid));
+        rt.inner
+            .clear_sandbox_sysctls_pending(&uid)
+            .expect("idempotent");
+        rt.inner.write_sandbox_sysctls_pending(&uid).expect("write");
+        rt.inner.remove_sandbox_handler(&uid);
+        assert!(!rt.inner.sandbox_sysctls_pending(&uid));
+        // No sysctls: no marker. A forbidden one: refused before any marker.
+        let plain = PodUid::new("pod-plain").expect("uid");
+        assert!(rt.create_sandbox(&cfg("pod-plain", &[])).await.is_err());
+        assert!(!rt.inner.sandbox_sysctls_pending(&plain));
+        let bad = PodUid::new("pod-bad").expect("uid");
+        let e = rt
+            .create_sandbox(&cfg("pod-bad", &[("kernel.core_pattern", "|/x")]))
+            .await
+            .expect_err("node-global sysctl");
+        assert!(e.detail().contains("not namespaced"), "{e}");
+        assert!(!rt.inner.sandbox_sysctls_pending(&bad));
         std::fs::remove_dir_all(&dir).ok();
     }
 

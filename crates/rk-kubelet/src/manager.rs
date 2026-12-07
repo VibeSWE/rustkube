@@ -367,8 +367,16 @@ impl<E: KubeletEnv> Kubelet<E> {
     /// Builds a kubelet (nothing runs until [`Self::start`]).
     ///
     /// # Errors
-    /// Invalid node name / informer configuration.
+    /// Invalid node name / informer configuration, or an
+    /// `allowed_unsafe_sysctls` entry that is not a valid, namespaced sysctl
+    /// pattern (upstream refuses to start with one).
     pub fn new(deps: Deps<E>, config: KubeletConfig) -> Result<Self> {
+        crate::sysctl::validate_allowed_unsafe(&config.allowed_unsafe_sysctls).map_err(|e| {
+            err(
+                ErrorKind::Invalid,
+                format!("invalid allowedUnsafeSysctls: {e}"),
+            )
+        })?;
         let ctx = RequestContext::new(
             Identity::node(&config.node_name).map_err(|e| Error::api("node identity", e))?,
         )

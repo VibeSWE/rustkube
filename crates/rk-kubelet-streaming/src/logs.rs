@@ -860,7 +860,13 @@ impl CriAssembler {
         }
     }
 
-    /// Flush any incomplete `P` buffers (used at non-follow EOF).
+    /// Flush any incomplete `P` buffers (used at the final EOF of a stream).
+    ///
+    /// The payload is emitted exactly as written, **without** a trailing
+    /// newline: upstream `parseCRILog` trims the record's own `\n` from a
+    /// partial (`P`) record and never adds one, so `pods/log` of a container
+    /// that ended with `echo -n DONE` is `DONE`, as with containerd (and the
+    /// kubelet's `FallbackToLogsOnError` termination message agrees).
     pub fn flush_partials(&mut self, out: &mut Vec<LogicalLine>) {
         for slot in [&mut self.stdout, &mut self.stderr] {
             if let Some(p) = slot.take() {
@@ -868,7 +874,7 @@ impl CriAssembler {
                     timestamp: Some((p.timestamp, p.raw_timestamp)),
                     payload: p.data,
                     emit_timestamp: !p.emitted_prefix,
-                    trailing_newline: true,
+                    trailing_newline: false,
                 });
             }
         }
@@ -3302,7 +3308,7 @@ mod tests {
         follower.stop_following();
         let batch = follower.poll_batch().unwrap();
         assert!(batch.done && !batch.wait_for_more);
-        assert_eq!(batch.chunks.concat(), b"tail-\n");
+        assert_eq!(batch.chunks.concat(), b"tail-");
     }
 
     #[test]
@@ -3350,7 +3356,8 @@ mod tests {
         let batch = follower.poll_batch().unwrap();
         assert!(batch.done && !batch.wait_for_more);
         out.extend_from_slice(&batch.chunks.concat());
-        assert_eq!(out, b"last\n");
+        // The unterminated partial is the last line, payload as written.
+        assert_eq!(out, b"last");
     }
 
     #[test]
@@ -4530,7 +4537,7 @@ mod tests {
 
             let (drained, _) = drain_to_done(&mut follower);
             assert_eq!(
-                drained, "tail-on-old-inode\nfinal-after-rotate\nfinal-partial\n",
+                drained, "tail-on-old-inode\nfinal-after-rotate\nfinal-partial",
                 "superseded={superseded}: old-inode tail, then the replacement, exactly once"
             );
             let again = follower.poll_batch().unwrap();
@@ -4570,7 +4577,7 @@ mod tests {
             (
                 "B then partial",
                 format!("{b}2026-01-01T00:00:03Z stdout P tail-partial"),
-                "BBBB-2222\ntail-partial\n",
+                "BBBB-2222\ntail-partial",
             ),
         ];
         for (label, rewritten, want) in rewrites {
@@ -4759,7 +4766,7 @@ mod tests {
             }
             follower.stop_following();
             let (drained, polls) = drain_to_done(&mut follower);
-            assert_eq!(drained, "last-full\nlast-partial\n", "{case}");
+            assert_eq!(drained, "last-full\nlast-partial", "{case}");
             assert!(polls <= 2, "{case}: {polls} polls");
         }
     }
@@ -5187,14 +5194,15 @@ mod tests {
                 "final continuation",
                 true,
                 full.to_owned(),
-                "prefix-suffix\nerr-\n",
+                "prefix-suffix\nerr-",
             ),
-            ("final, emptied", true, String::new(), "prefix-\nerr-\n"),
+            // Pending partials are flushed as written (no invented newline).
+            ("final, emptied", true, String::new(), "prefix-err-"),
             (
                 "final, continuation without newline",
                 true,
                 full.trim_end().to_owned(),
-                "prefix-suffix\nerr-\n",
+                "prefix-suffix\nerr-",
             ),
         ];
         for (label, finishing, rewritten, want) in cases {

@@ -3096,6 +3096,9 @@ pub struct FakeVolumes {
     /// [`Self::with_termination_log_mounts`]: hand out a (synthetic) pinned
     /// handle so the container config carries the termination-message mount.
     termination_log_mounts: Mutex<bool>,
+    /// [`Self::with_pinned_host_paths`]: `hostPath` volumes get a real
+    /// pinned `O_PATH` handle on their (existing) host path.
+    pin_host_paths: Mutex<bool>,
 }
 
 impl FakeVolumes {
@@ -3143,6 +3146,12 @@ impl FakeVolumes {
     /// carry the termination-message bind mount.
     pub fn with_termination_log_mounts(&self) {
         *lock(&self.termination_log_mounts) = true;
+    }
+
+    /// Makes `setup` pin every existing `hostPath` volume root (`O_PATH`),
+    /// like the host manager, so mounts of it resolve real host files.
+    pub fn with_pinned_host_paths(&self) {
+        *lock(&self.pin_host_paths) = true;
     }
 
     /// Fails the next `n` setups.
@@ -3200,8 +3209,24 @@ impl VolumeManager for FakeVolumes {
         }
         lock(&self.active).insert(pod_uid.to_owned(), plans.to_vec());
         *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
+        let mut handles = BTreeMap::new();
+        if *lock(&self.pin_host_paths) {
+            use rk_mount::rustix::fs::{CWD, Mode, OFlags, openat};
+            for p in plans {
+                if let crate::volumes::VolumeKind::HostPath { path, .. } = &p.kind {
+                    if let Ok(fd) = openat(
+                        CWD,
+                        path.as_str(),
+                        OFlags::PATH | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        handles.insert(p.name.clone(), VolumeHandle::new(fd));
+                    }
+                }
+            }
+        }
         Ok(PodVolumes {
-            handles: BTreeMap::new(),
+            handles,
             managed: plans
                 .iter()
                 .filter(|p| p.kubelet_managed())

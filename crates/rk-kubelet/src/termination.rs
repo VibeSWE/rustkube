@@ -25,6 +25,7 @@
 
 use std::fs::File;
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 
@@ -54,26 +55,71 @@ const LOG_TAIL_WINDOW: usize = 64 * 1024;
 
 const _: () = assert!(LOG_TAIL_WINDOW > 4 * MAX_CONTAINER_TERMINATION_MESSAGE_LOG_LENGTH);
 
+/// Suffix of the kubelet-private identity record of a termination-message
+/// file (`<container>.<attempt>.ident`, see [`encode_ident`]).
+pub const IDENT_SUFFIX: &str = ".ident";
+
 /// File name of the termination-message file of incarnation `attempt` of
 /// `container` (`None` for a name that is not a single safe path component).
 #[must_use]
 pub fn file_name(container: &str, attempt: u32) -> Option<String> {
-    let ok = !container.is_empty()
-        && container
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    ok.then(|| format!("{container}.{attempt}"))
+    is_container_part(container).then(|| format!("{container}.{attempt}"))
+}
+
+fn is_container_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `true` for a name [`file_name`] can produce (`<container>.<attempt>`):
+/// a single component that can never collide with an [`IDENT_SUFFIX`]
+/// record.
+#[must_use]
+pub fn is_file_name(name: &str) -> bool {
+    name.split_once('.').is_some_and(|(c, a)| {
+        is_container_part(c) && !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// `(st_dev, st_ino)` of an open file.
+///
+/// # Errors
+/// `fstat` failure.
+pub fn ident_of(fd: impl AsFd) -> io::Result<(u64, u64)> {
+    let st = fstat(fd)?;
+    Ok((st.st_dev, st.st_ino))
+}
+
+/// Identity record of a termination-message file: `"<dev> <ino>\n"`.
+#[must_use]
+pub fn encode_ident((dev, ino): (u64, u64)) -> String {
+    format!("{dev} {ino}\n")
+}
+
+/// Parses an [`encode_ident`] record (`None` if malformed).
+#[must_use]
+pub fn parse_ident(raw: &[u8]) -> Option<(u64, u64)> {
+    let s = std::str::from_utf8(raw).ok()?.strip_suffix('\n')?;
+    let (dev, ino) = s.split_once(' ')?;
+    Some((dev.parse().ok()?, ino.parse().ok()?))
 }
 
 /// Reads at most the last `max` bytes of `dir/name` (upstream
 /// `tail.ReadAtMost`), descriptor-relative and without following a symlink
 /// (`O_NOFOLLOW`; a FIFO never blocks: `O_NONBLOCK`). `Ok(None)` when the
-/// file does not exist.
+/// file does not exist. With `expect`, the opened inode must be exactly the
+/// one recorded when the file was created (never a replacement).
 ///
 /// # Errors
-/// Any other open / `fstat` / read failure, or an entry that is not a
-/// regular file (`InvalidData`).
-pub fn read_tail_at(dir: &File, name: &str, max: usize) -> io::Result<Option<Vec<u8>>> {
+/// Any other open / `fstat` / read failure, an entry that is not a regular
+/// file, or one whose identity differs from `expect` (`InvalidData`).
+pub fn read_tail_at(
+    dir: impl AsFd,
+    name: &str,
+    max: usize,
+    expect: Option<(u64, u64)>,
+) -> io::Result<Option<Vec<u8>>> {
     let flags =
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
     let fd = match openat(dir, name, flags, Mode::empty()) {
@@ -81,17 +127,61 @@ pub fn read_tail_at(dir: &File, name: &str, max: usize) -> io::Result<Option<Vec
         Err(Errno::NOENT) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    read_tail_fd(&File::from(fd), max).map(Some)
+    let f = File::from(fd);
+    let replaced = match expect {
+        Some(want) => ident_of(&f)? != want,
+        None => false,
+    };
+    if replaced {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file was replaced since the kubelet created it",
+        ));
+    }
+    read_tail_fd(&f, max).map(Some)
+}
+
+/// Reads at most the last `max` bytes of the regular file pinned by `fd`
+/// (any descriptor, typically an `O_PATH` handle resolved beneath a volume
+/// root): its type is checked on the pinned inode **before** it is
+/// reopened read-only through `/proc/self/fd/<fd>` (which names exactly
+/// that inode; `O_NONBLOCK`, so nothing ever blocks), and the reopened
+/// inode must still be the pinned one.
+///
+/// # Errors
+/// A pinned inode that is not a regular file, or any reopen / read failure.
+pub fn read_tail_pinned(fd: BorrowedFd<'_>, max: usize) -> io::Result<Vec<u8>> {
+    use std::os::fd::AsRawFd as _;
+    let st = fstat(fd)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(not_regular());
+    }
+    let reopened = File::from(openat(
+        CWD,
+        format!("/proc/self/fd/{}", fd.as_raw_fd()),
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+        Mode::empty(),
+    )?);
+    if ident_of(&reopened)? != (st.st_dev, st.st_ino) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reopened file is not the pinned inode",
+        ));
+    }
+    read_tail_fd(&reopened, max)
+}
+
+#[cold]
+#[inline(never)]
+fn not_regular() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "not a regular file")
 }
 
 /// [`read_tail_at`] on an opened file: regular files only.
 fn read_tail_fd(f: &File, max: usize) -> io::Result<Vec<u8>> {
     let st = fstat(f)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "not a regular file",
-        ));
+        return Err(not_regular());
     }
     let size = u64::try_from(st.st_size).unwrap_or(0);
     let want = u64::try_from(max).unwrap_or(u64::MAX).min(size);
@@ -115,25 +205,38 @@ fn read_tail_fd(f: &File, max: usize) -> io::Result<Vec<u8>> {
 }
 
 /// Upstream `readLastStringFromContainerLogs`: the last
-/// [`MAX_CONTAINER_TERMINATION_MESSAGE_LOG_LINES`] CRI records of the log at
-/// `path`, reassembled (`F` = payload + `\n`, `P` = payload), keeping only
-/// the last [`MAX_CONTAINER_TERMINATION_MESSAGE_LOG_LENGTH`] bytes. A read
-/// failure is reported in the message itself, like upstream.
+/// [`MAX_CONTAINER_TERMINATION_MESSAGE_LOG_LINES`] CRI records of the log
+/// `log_root/rel`, reassembled (`F` = payload + `\n`, `P` = payload),
+/// keeping only the last [`MAX_CONTAINER_TERMINATION_MESSAGE_LOG_LENGTH`]
+/// bytes. `rel` is resolved beneath the (administrator-configured)
+/// `log_root` with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`: no
+/// symlink anywhere below the root is followed. A read failure is reported
+/// in the message itself, like upstream.
 #[must_use]
-pub fn read_log_tail(path: &Path) -> String {
-    match read_log_tail_bytes(path) {
+pub fn read_log_tail(log_root: &Path, rel: &str) -> String {
+    match read_log_tail_bytes(log_root, rel) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) => format!(
             "Error on reading termination message from logs: failed to open log file {:?}: {e}",
-            path.display().to_string()
+            log_root.join(rel).display().to_string()
         ),
     }
 }
 
-fn read_log_tail_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    let flags =
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
-    let f = File::from(openat(CWD, path, flags, Mode::empty())?);
+fn read_log_tail_bytes(log_root: &Path, rel: &str) -> io::Result<Vec<u8>> {
+    let root = openat(
+        CWD,
+        log_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let fd = rk_mount::open_beneath_no_symlinks(
+        &root,
+        rel,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    let f = File::from(fd);
     let size = f.metadata()?.len();
     let raw = read_tail_fd(&f, LOG_TAIL_WINDOW)?;
     // A window that does not start at offset 0 may begin mid-record.
@@ -409,15 +512,21 @@ mod tests {
             b"2026-01-01T00:00:00.000000000Z stdout P DONE\n".as_slice(),
         )
         .unwrap();
-        assert_eq!(read_log_tail(&p), "DONE");
-        let missing = read_log_tail(&d.join("absent.log"));
+        assert_eq!(read_log_tail(&d, "0.log"), "DONE");
+        let missing = read_log_tail(&d, "absent.log");
         assert!(
             missing.starts_with("Error on reading termination message from logs:"),
             "{missing}"
         );
-        // A symlinked log is never followed.
+        // A symlinked log is never followed ...
         std::os::unix::fs::symlink(&p, d.join("link.log")).unwrap();
-        assert!(read_log_tail(&d.join("link.log")).starts_with("Error on reading"));
+        assert!(read_log_tail(&d, "link.log").starts_with("Error on reading"));
+        // ... nor a symlinked directory on the way, nor an escape.
+        std::fs::create_dir_all(d.join("real")).unwrap();
+        std::fs::write(d.join("real").join("1.log"), b"x F secret\n").unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("pod")).unwrap();
+        assert!(read_log_tail(&d, "pod/1.log").starts_with("Error on reading"));
+        assert!(read_log_tail(&d.join("real"), "../0.log").starts_with("Error on reading"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -425,27 +534,65 @@ mod tests {
     fn read_tail_at_is_confined_and_bounded() {
         let d = scratch("file");
         let dir = File::open(&d).unwrap();
-        assert_eq!(read_tail_at(&dir, "absent", 16).unwrap(), None);
+        assert_eq!(read_tail_at(&dir, "absent", 16, None).unwrap(), None);
         std::fs::write(d.join("msg"), b"0123456789").unwrap();
+        let id = ident_of(&File::open(d.join("msg")).unwrap()).unwrap();
         assert_eq!(
-            read_tail_at(&dir, "msg", 4).unwrap().as_deref(),
+            read_tail_at(&dir, "msg", 4, Some(id)).unwrap().as_deref(),
             Some(&b"6789"[..])
         );
         assert_eq!(
-            read_tail_at(&dir, "msg", 64).unwrap().as_deref(),
+            read_tail_at(&dir, "msg", 64, Some(id)).unwrap().as_deref(),
             Some(&b"0123456789"[..])
         );
+        // Negative: a replacement inode (same name) is refused.
+        std::fs::remove_file(d.join("msg")).unwrap();
+        std::fs::write(d.join("msg"), b"planted").unwrap();
+        let e = read_tail_at(&dir, "msg", 64, Some(id)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         // Negative: a symlink (e.g. to a host secret) is refused, not followed.
         std::fs::write(d.join("secret"), b"host secret").unwrap();
         std::os::unix::fs::symlink(d.join("secret"), d.join("evil")).unwrap();
-        assert!(read_tail_at(&dir, "evil", 64).is_err());
-        // Negative: a FIFO neither blocks nor is read.
+        assert!(read_tail_at(&dir, "evil", 64, None).is_err());
+        // Negative: a FIFO neither blocks nor is read (pinned or by name).
         let fifo = d.join("fifo");
         rk_mount::rustix::fs::mknodat(CWD, &fifo, FileType::Fifo, Mode::from_raw_mode(0o600), 0)
             .unwrap();
-        let e = read_tail_at(&dir, "fifo", 64).unwrap_err();
+        let e = read_tail_at(&dir, "fifo", 64, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let pinned = openat(CWD, &fifo, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        let e = read_tail_pinned(pinned.as_fd(), 64).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        // A pinned regular file is read through its handle.
+        let pinned = openat(
+            CWD,
+            d.join("secret"),
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        assert_eq!(read_tail_pinned(pinned.as_fd(), 6).unwrap(), b"secret");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn file_names_and_identity_records_round_trip() {
+        assert!(is_file_name("app-1.3") && is_file_name("a_b.0"));
+        for bad in [
+            "app",
+            "app.",
+            "app.x",
+            ".3",
+            "a/b.3",
+            "app.3.ident",
+            "app.3.4",
+        ] {
+            assert!(!is_file_name(bad), "{bad:?}");
+        }
+        assert_eq!(parse_ident(encode_ident((7, 42)).as_bytes()), Some((7, 42)));
+        for bad in [&b""[..], b"7 42", b"7\n", b"x 1\n", b"7 42 1\n"] {
+            assert_eq!(parse_ident(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

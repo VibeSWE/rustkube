@@ -181,24 +181,22 @@ fn push_env(out: &mut Vec<(String, String)>, k: String, v: String) {
 }
 
 /// The standard `default/kubernetes` Service environment variables
-/// (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, ...).
+/// (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, ...) of a master
+/// Service at `host:port` (one `https`/TCP port), built by the same
+/// formatter as every Service link ([`service_link_env`]: an IPv6 `host` is
+/// bracketed in the URLs, the port variables carry the real port).
 #[must_use]
 pub fn kubernetes_service_env(host: &str, port: u16) -> Vec<(String, String)> {
-    let port_str = port.to_string();
-    let tcp_url = format!("tcp://{host}:{port}");
-    [
-        ("KUBERNETES_SERVICE_HOST", host.to_owned()),
-        ("KUBERNETES_SERVICE_PORT", port_str.clone()),
-        ("KUBERNETES_SERVICE_PORT_HTTPS", port_str.clone()),
-        ("KUBERNETES_PORT", tcp_url.clone()),
-        ("KUBERNETES_PORT_443_TCP", tcp_url),
-        ("KUBERNETES_PORT_443_TCP_PROTO", "tcp".to_owned()),
-        ("KUBERNETES_PORT_443_TCP_PORT", port_str),
-        ("KUBERNETES_PORT_443_TCP_ADDR", host.to_owned()),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v))
-    .collect()
+    let mut svc = v1::Service::default();
+    svc.metadata.name = "kubernetes".to_owned();
+    svc.spec.cluster_ip = host.to_owned();
+    svc.spec.ports = vec![v1::ServicePort {
+        name: "https".to_owned(),
+        port: i32::from(port),
+        protocol: "TCP".to_owned(),
+        ..v1::ServicePort::default()
+    }];
+    service_link_env(&svc)
 }
 
 /// Injects [`kubernetes_service_env`] unless already present in `env` (so
@@ -1050,13 +1048,21 @@ pub fn log_path(
     container: &str,
     attempt: u32,
 ) -> String {
-    let m = &pod.metadata;
     log_root
-        .join(format!("{}_{}_{}", m.namespace, m.name, m.uid))
-        .join(container)
-        .join(format!("{attempt}.log"))
+        .join(log_rel_path(pod, container, attempt))
         .to_string_lossy()
         .into_owned()
+}
+
+/// [`log_path`] relative to the log root:
+/// `<ns>_<name>_<uid>/<container>/<attempt>.log`.
+#[must_use]
+pub fn log_rel_path(pod: &v1::Pod, container: &str, attempt: u32) -> String {
+    let m = &pod.metadata;
+    format!(
+        "{}_{}_{}/{container}/{attempt}.log",
+        m.namespace, m.name, m.uid
+    )
 }
 
 #[cfg(test)]
@@ -1689,6 +1695,32 @@ mod tests {
         assert!(service_link_env(&svc("ns", "h", "None", &[("", 80, "TCP")])).is_empty());
         assert!(service_link_env(&svc("ns", "x", "", &[("", 80, "TCP")])).is_empty());
         assert!(service_link_env(&svc("ns", "p", "10.0.0.1", &[])).is_empty());
+    }
+
+    #[test]
+    fn master_service_env_uses_the_service_link_formatter() {
+        let env = kubernetes_service_env("fd00:10:96::1", 6443);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("KUBERNETES_SERVICE_HOST"), Some("fd00:10:96::1"));
+        assert_eq!(get("KUBERNETES_SERVICE_PORT"), Some("6443"));
+        assert_eq!(get("KUBERNETES_SERVICE_PORT_HTTPS"), Some("6443"));
+        assert_eq!(get("KUBERNETES_PORT"), Some("tcp://[fd00:10:96::1]:6443"));
+        assert_eq!(
+            get("KUBERNETES_PORT_6443_TCP"),
+            Some("tcp://[fd00:10:96::1]:6443")
+        );
+        assert_eq!(get("KUBERNETES_PORT_6443_TCP_ADDR"), Some("fd00:10:96::1"));
+        assert_eq!(get("KUBERNETES_PORT_443_TCP"), None);
+        // Identical to the link env of the equivalent `default/kubernetes`.
+        assert_eq!(
+            kubernetes_service_env("10.96.0.1", 443),
+            service_link_env(&svc(
+                "default",
+                "kubernetes",
+                "10.96.0.1",
+                &[("https", 443, "TCP")]
+            ))
+        );
     }
 
     #[test]
