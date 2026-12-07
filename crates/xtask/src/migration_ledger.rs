@@ -92,11 +92,13 @@ pub fn parse_ledger(text: &str) -> Result<Ledger, String> {
             .ok_or_else(|| format!("{}: entry outside a [table]", at()))?;
         let entries = out.entry(name.clone()).or_default();
         if let Some(&(last, _)) = entries.last() {
-            if id != last.saturating_add(1) {
+            let expected = last
+                .checked_add(1)
+                .ok_or_else(|| format!("{}: [{name}] id {id} overflows after {last}", at()))?;
+            if id != expected {
                 return Err(format!(
-                    "{}: [{name}] id {id} after {last}: ids must be consecutive (expected {}) and never skipped or reused",
+                    "{}: [{name}] id {id} after {last}: ids must be consecutive (expected {expected}) and never skipped or reused",
                     at(),
-                    last.saturating_add(1)
                 ));
             }
         }
@@ -226,10 +228,20 @@ pub fn check_append_only(
     let applied: BTreeSet<&str> = applied_rows.iter().map(|(_, m)| m.as_str()).collect();
     let mut errors = Vec::new();
     for (table, base_entries) in base {
-        let cur_map: BTreeMap<u32, &str> = current
-            .get(table)
-            .map(|v| v.iter().map(|(id, m)| (*id, m.as_str())).collect())
-            .unwrap_or_default();
+        let cur_entries = current.get(table).map_or(&[][..], Vec::as_slice);
+        if let (Some(&(base_first, _)), Some(&(cur_first, _))) =
+            (base_entries.first(), cur_entries.first())
+        {
+            if cur_first < base_first {
+                errors.push(format!(
+                    "[{table}] id {cur_first} prepended before historical first id {base_first}: ledger is append-only"
+                ));
+            }
+        }
+        let cur_map: BTreeMap<u32, &str> = cur_entries
+            .iter()
+            .map(|(id, m)| (*id, m.as_str()))
+            .collect();
         for (id, base_marker) in base_entries {
             match cur_map.get(id).copied() {
                 None => errors.push(format!(
@@ -259,12 +271,12 @@ pub fn check_append_only(
     }
 }
 
-/// Reads `migrations/ledger.toml` at a git revision if it exists there.
-fn git_ledger_at(root: &Path, rev: &str) -> Result<Option<Ledger>, String> {
+/// Reads a file at a git revision if it exists there.
+fn git_file_at(root: &Path, rev: &str, rel: &str) -> Result<Option<String>, String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["show", &format!("{rev}:{LEDGER_PATH}")])
+        .args(["show", &format!("{rev}:{rel}")])
         .output();
     let Ok(out) = out else {
         return Ok(None);
@@ -272,14 +284,33 @@ fn git_ledger_at(root: &Path, rev: &str) -> Result<Option<Ledger>, String> {
     if !out.status.success() {
         return Ok(None);
     }
-    let text = String::from_utf8(out.stdout)
-        .map_err(|e| format!("{rev}:{LEDGER_PATH} is not valid UTF-8: {e}"))?;
-    parse_ledger(&text).map(Some)
+    String::from_utf8(out.stdout)
+        .map(Some)
+        .map_err(|e| format!("{rev}:{rel} is not valid UTF-8: {e}"))
+}
+
+/// Historical `(ledger, applied_rows)` pair read from a git ancestor.
+type LedgerSnapshot = (Ledger, Vec<(String, String)>);
+
+/// Reads `migrations/ledger.toml` (and its historical `MIGRATIONS` rows) at a git revision.
+fn git_ledger_at(root: &Path, rev: &str) -> Result<Option<LedgerSnapshot>, String> {
+    let Some(text) = git_file_at(root, rev, LEDGER_PATH)? else {
+        return Ok(None);
+    };
+    let ledger = parse_ledger(&text)?;
+    let base_rows = match (
+        git_file_at(root, rev, TABLE_PATH)?,
+        git_file_at(root, rev, AUTHZ_PATH)?,
+    ) {
+        (Some(t), Some(a)) => table_markers(&t, &a).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    Ok(Some((ledger, base_rows)))
 }
 
 /// Resolves ancestor revisions (`HEAD~1` and the merge-base with `main` /
 /// `origin/main` / `t3/wave5-batch` if present) to enforce append-only history.
-fn ancestor_ledgers(root: &Path) -> Result<Vec<Ledger>, String> {
+fn ancestor_ledgers(root: &Path) -> Result<Vec<LedgerSnapshot>, String> {
     let mut revs = Vec::new();
     for candidate in ["origin/main", "main", "t3/wave5-batch"] {
         if let Ok(out) = std::process::Command::new("git")
@@ -311,8 +342,8 @@ fn ancestor_ledgers(root: &Path) -> Result<Vec<Ledger>, String> {
     }
     let mut out = Vec::new();
     for rev in revs {
-        if let Some(ledger) = git_ledger_at(root, &rev)? {
-            out.push(ledger);
+        if let Some(entry) = git_ledger_at(root, &rev)? {
+            out.push(entry);
         }
     }
     Ok(out)
@@ -327,8 +358,10 @@ pub fn check(root: &Path) -> Result<String, String> {
         |rel: &str| std::fs::read_to_string(root.join(rel)).map_err(|e| format!("read {rel}: {e}"));
     let ledger = parse_ledger(&read(LEDGER_PATH)?)?;
     let rows = table_markers(&read(TABLE_PATH)?, &read(AUTHZ_PATH)?)?;
-    for base in ancestor_ledgers(root)? {
-        check_append_only(&base, &ledger, &rows)?;
+    for (base, base_rows) in ancestor_ledgers(root)? {
+        let mut applied = rows.clone();
+        applied.extend(base_rows);
+        check_append_only(&base, &ledger, &applied)?;
     }
     let pending = check_against(&ledger, &rows)?;
     Ok(format!(
@@ -465,6 +498,19 @@ mod tests {
                 .unwrap_err()
                 .contains("already applied")
         );
+        // Prepending a row before the historical first id is rejected.
+        let bad_prepend = parse_ledger(
+            "[rbac]\n2 = \"withdrawn\"\n3 = \"v3-a\"\n4 = \"withdrawn\"\n5 = \"v5-pending\"\n",
+        )
+        .unwrap();
+        assert!(
+            check_append_only(&base, &bad_prepend, &applied)
+                .unwrap_err()
+                .contains("prepended")
+        );
+        // Duplicate u32::MAX id overflows and is rejected.
+        let bad_max = format!("[rbac]\n{0} = \"v{0}-a\"\n{0} = \"v{0}-b\"\n", u32::MAX);
+        assert!(parse_ledger(&bad_max).is_err());
     }
 
     #[test]
