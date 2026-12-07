@@ -1814,6 +1814,64 @@ pub struct NetworkAttachment {
     pub namespace: String,
     /// Path of the sandbox's pinned network namespace.
     pub netns: PathBuf,
+    /// `hostPort` forwards of the pod's app containers
+    /// ([`crate::allocation::pod_port_mappings`]), handed to CNI as the
+    /// `portMappings` capability (`runtimeConfig.portMappings`, e.g. the
+    /// `portmap` plugin). Empty for teardown-only attachments: `DEL`
+    /// replays the mappings `rk-cni` journaled at `ADD`, so the forwarding
+    /// rules of a pod are removed even when only its UID is known.
+    pub port_mappings: Vec<HostPortMapping>,
+}
+
+/// Transport protocol of a [`HostPortMapping`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum PortProtocol {
+    /// `TCP` (the Kubernetes default).
+    #[default]
+    Tcp,
+    /// `UDP`.
+    Udp,
+    /// `SCTP`.
+    Sctp,
+}
+
+impl PortProtocol {
+    /// Parses a `containerPorts[].protocol` (`""` = `TCP`); `None` for any
+    /// other spelling (never silently forwarded as TCP).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "" | "TCP" => Some(Self::Tcp),
+            "UDP" => Some(Self::Udp),
+            "SCTP" => Some(Self::Sctp),
+            _ => None,
+        }
+    }
+
+    /// The lower-case CNI `portMappings[].protocol` spelling.
+    #[must_use]
+    pub const fn as_cni_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Sctp => "sctp",
+        }
+    }
+}
+
+/// One `(hostIP, hostPort, protocol) → containerPort` forward of a pod
+/// (upstream CRI `PortMapping`, CNI `runtimeConfig.portMappings[]`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct HostPortMapping {
+    /// `hostPort` (`1..=65535`).
+    pub host_port: u16,
+    /// `containerPort` (`1..=65535`).
+    pub container_port: u16,
+    /// Transport protocol.
+    pub protocol: PortProtocol,
+    /// Canonical host IP the forward is bound to; empty = every host
+    /// address (`hostIP` omitted, `0.0.0.0` or `::`).
+    pub host_ip: String,
 }
 
 /// Pod network (CNI) boundary. Never called for `hostNetwork: true` pods.

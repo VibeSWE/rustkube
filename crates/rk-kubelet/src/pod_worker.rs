@@ -73,8 +73,8 @@ use crate::status::{
 };
 use crate::termination_order::TerminationOrdering;
 use crate::volumes::{
-    PodVolumes, VolumeManager, VolumeSources, container_mounts, fetch_volume_sources_with,
-    forced_read_only, plan_volumes,
+    ImageVolume, PodVolumes, VolumeManager, VolumeSources, container_mounts,
+    fetch_volume_sources_with, forced_read_only, plan_volumes,
 };
 
 /// Finished pod UIDs remembered to ignore late informer events.
@@ -536,6 +536,10 @@ struct PodState {
     /// with their materialisation).
     sources_stale: bool,
     waiting: HashMap<String, (String, String)>,
+    /// Containers whose [`Self::waiting`] reason was set by an `image`
+    /// volume that could not be pulled (cleared once every image volume
+    /// resolved).
+    image_volume_waiting: HashSet<String>,
     /// Final termination messages by runtime container id (an exited
     /// incarnation's file / log tail never changes once read).
     term_messages: HashMap<String, String>,
@@ -1094,6 +1098,7 @@ impl<E: KubeletEnv> Worker<E> {
             name: self.pod.metadata.name.clone(),
             namespace: self.pod.metadata.namespace.clone(),
             netns: self.sh.deps.runtime.sandbox_netns(&self.uid),
+            port_mappings: crate::allocation::pod_port_mappings(&self.pod),
         }
     }
 
@@ -1651,7 +1656,18 @@ impl<E: KubeletEnv> Worker<E> {
         if self.st.volumes.is_some() {
             return Ok(true);
         }
+        // KEP-4639 image volumes are pulled before anything is materialised.
+        let Some(images) = Box::pin(self.resolve_image_volumes()).await? else {
+            return Ok(false);
+        };
         let pending = self.fetch_sources(true).await?;
+        let pending = if images.is_empty() {
+            pending
+        } else {
+            let mut p = Arc::unwrap_or_clone(pending);
+            p.images = images;
+            Arc::new(p)
+        };
         let planned = plan_volumes(&self.pod, &pending, &self.facts());
         let plans = match planned {
             Ok(p) => p,
@@ -1719,6 +1735,100 @@ impl<E: KubeletEnv> Worker<E> {
                     .await;
                 self.retry_sandbox();
                 Ok(false)
+            }
+        }
+    }
+
+    /// KEP-4639 (`image` volumes, GA in 1.35): resolves the image of every
+    /// `image` volume through the kubelet's image service with exactly the
+    /// container-image policy ([`Self::ensure_image_ref`]: `pullPolicy`
+    /// `Always` / `IfNotPresent` / `Never` — defaulted from the reference
+    /// like a container image —, `imagePullSecrets`, credential provenance,
+    /// pull back-off and `Pulling` / `Pulled` / `Failed` events).
+    ///
+    /// `Ok(None)` while any of them is unavailable: a `FailedMount` event
+    /// names the volume and every container mounting it reports the pull
+    /// reason (`ErrImagePull`, `ImagePullBackOff`, `ErrImageNeverPull`) as
+    /// its waiting state, like upstream; the sync is retried (after the
+    /// pull back-off). An empty `reference` or an unknown `pullPolicy` is
+    /// never pulled.
+    async fn resolve_image_volumes(&mut self) -> Result<Option<BTreeMap<String, ImageVolume>>> {
+        let wanted: Vec<(String, v1::ImageVolumeSource)> = self
+            .pod
+            .spec
+            .volumes
+            .iter()
+            .filter_map(|v| {
+                v.volume_source
+                    .image
+                    .as_deref()
+                    .map(|i| (v.name.clone(), i.clone()))
+            })
+            .collect();
+        let mut out = BTreeMap::new();
+        for (name, src) in wanted {
+            let policy = crate::lifecycle::image_volume_pull_policy(&src);
+            let outcome = match policy {
+                _ if src.reference.trim().is_empty() => ImageOutcome::Waiting(
+                    "ErrImagePull".to_owned(),
+                    "image volume has an empty reference".to_owned(),
+                ),
+                None => ImageOutcome::Waiting(
+                    "ErrImagePull".to_owned(),
+                    format!("unsupported pullPolicy {:?}", src.pull_policy),
+                ),
+                Some(policy) => {
+                    let key = format!("volume/{name}");
+                    Box::pin(self.ensure_image_ref(&src.reference, policy, &key, "")).await?
+                }
+            };
+            match outcome {
+                ImageOutcome::Ready(ready) => {
+                    let (img, _auth) = *ready;
+                    out.insert(
+                        name,
+                        ImageVolume {
+                            reference: src.reference,
+                            image_id: img.image_id,
+                            layers: img.layers,
+                        },
+                    );
+                }
+                ImageOutcome::Waiting(why, msg) => {
+                    let detail =
+                        format!("MountVolume.SetUp failed for volume {name:?}: {why}: {msg}");
+                    self.record("", EventType::Warning, reason::FAILED_MOUNT, &detail)
+                        .await;
+                    // `ensure_image_ref` already scheduled the retry (pull
+                    // back-off / failure resync), exactly as for a container.
+                    self.set_waiting_for_volume(&name, &why, &msg);
+                    return Ok(None);
+                }
+                ImageOutcome::Aborted => return Ok(None),
+            }
+        }
+        // Every image volume resolved: drop the waiting reasons they set.
+        for c in core::mem::take(&mut self.st.image_volume_waiting) {
+            self.st.waiting.remove(&c);
+        }
+        Ok(Some(out))
+    }
+
+    /// Reports `(why, msg)` as the waiting state of every init / app
+    /// container mounting volume `name`.
+    fn set_waiting_for_volume(&mut self, name: &str, why: &str, msg: &str) {
+        let pod = Arc::clone(&self.pod);
+        let containers = pod
+            .spec
+            .init_containers
+            .iter()
+            .chain(pod.spec.containers.iter().flatten());
+        for c in containers {
+            if c.volume_mounts.iter().any(|m| m.name == name) {
+                self.st
+                    .waiting
+                    .insert(c.name.clone(), (why.to_owned(), msg.to_owned()));
+                self.st.image_volume_waiting.insert(c.name.clone());
             }
         }
     }
@@ -3340,10 +3450,23 @@ impl<E: KubeletEnv> Worker<E> {
     /// the Secret lookup and the `Pulling` event): a pod deleted meanwhile
     /// never pulls ([`ImageOutcome::Aborted`]).
     async fn ensure_image(&mut self, c: &v1::Container, fp: &str) -> Result<ImageOutcome> {
-        let image = c.image.as_str();
+        Box::pin(self.ensure_image_ref(&c.image, pull_policy(c), &c.name, fp)).await
+    }
+
+    /// [`Self::ensure_image`] of `image` under `policy`, shared by container
+    /// images and `image` volumes (upstream `EnsureImageExists` serves
+    /// both): `key` names the pull back-off (a container name, or
+    /// `volume/<name>` for an image volume — never a valid container name),
+    /// `fp` the event's `fieldPath`.
+    async fn ensure_image_ref(
+        &mut self,
+        image: &str,
+        policy: &str,
+        key: &str,
+        fp: &str,
+    ) -> Result<ImageOutcome> {
         let images = Arc::clone(&self.sh.deps.images);
         let present = images.image_status(image).await.ok().flatten();
-        let policy = pull_policy(c);
         let secrets = if present.is_some() || policy != "Never" {
             self.pull_secrets().await
         } else {
@@ -3380,9 +3503,9 @@ impl<E: KubeletEnv> Worker<E> {
                 .await;
             return Ok(ImageOutcome::Waiting("ErrImageNeverPull".to_owned(), msg));
         }
-        let key = pull_backoff_key(&self.uid, &c.name);
-        if let Some(at) = self.st.pull_failed_at.get(&c.name).copied() {
-            if let Some(rem) = self.sh.backoff.remaining(&key, at, Instant::now()) {
+        let backoff_key = pull_backoff_key(&self.uid, key);
+        if let Some(at) = self.st.pull_failed_at.get(key).copied() {
+            if let Some(rem) = self.sh.backoff.remaining(&backoff_key, at, Instant::now()) {
                 let msg = format!("Back-off pulling image \"{image}\"");
                 self.record(fp, EventType::Normal, reason::BACKOFF, &msg)
                     .await;
@@ -3399,8 +3522,8 @@ impl<E: KubeletEnv> Worker<E> {
         let t0 = Instant::now();
         match images.pull_image(image, &secrets).await {
             Ok(img) => {
-                self.sh.backoff.reset(&key);
-                self.st.pull_failed_at.remove(&c.name);
+                self.sh.backoff.reset(&backoff_key);
+                self.st.pull_failed_at.remove(key);
                 let msg = format!(
                     "Successfully pulled image \"{image}\" in {}ms",
                     t0.elapsed().as_millis()
@@ -3412,8 +3535,8 @@ impl<E: KubeletEnv> Worker<E> {
             }
             Err(e) => {
                 let now = Instant::now();
-                self.sh.backoff.next(&key, now);
-                self.st.pull_failed_at.insert(c.name.clone(), now);
+                self.sh.backoff.next(&backoff_key, now);
+                self.st.pull_failed_at.insert(key.to_owned(), now);
                 let msg = format!("Failed to pull image \"{image}\": {}", e.detail());
                 self.record(fp, EventType::Warning, reason::FAILED, &msg)
                     .await;

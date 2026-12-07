@@ -325,6 +325,7 @@ async fn cancelled_teardown_keeps_the_fence_until_del_finishes() {
         name: "web".to_owned(),
         namespace: NS.to_owned(),
         netns: dir.join("netns").join("pod-fence"),
+        ..NetworkAttachment::default()
     };
     let ips = net.setup(&att).await.expect("ADD");
     assert_eq!(ips.ips, vec!["10.66.0.9".to_owned()]);
@@ -484,6 +485,7 @@ async fn released_recorded_attachment_never_fails_on_a_corrupt_current_conflist(
         name: "direct".to_owned(),
         namespace: NS.to_owned(),
         netns: fx.dir.join("netns").join("pod-direct"),
+        ..NetworkAttachment::default()
     };
     net.setup(&att).await.expect("ADD on net-a");
     std::fs::write(fx.dir.join("net.d").join("10-a.conflist"), b"{ corrupt").expect("corrupt");

@@ -31,6 +31,7 @@ fn attachment(fx: &CniFixture, uid: &str) -> NetworkAttachment {
         name: "web".to_owned(),
         namespace: NS.to_owned(),
         netns: fx.dir.join("netns").join(uid),
+        ..NetworkAttachment::default()
     }
 }
 

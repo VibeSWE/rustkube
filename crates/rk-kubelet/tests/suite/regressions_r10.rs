@@ -51,6 +51,7 @@ fn attachment(fx: &CniFixture, uid: &str, name: &str) -> NetworkAttachment {
         name: name.to_owned(),
         namespace: NS.to_owned(),
         netns,
+        ..NetworkAttachment::default()
     }
 }
 

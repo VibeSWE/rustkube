@@ -536,6 +536,64 @@ pub fn host_ports(pod: &v1::Pod) -> Vec<HostPort> {
         .collect()
 }
 
+/// The `hostPort` forwards the pod network must install for `pod`
+/// (upstream `generatePodSandboxConfig` → `MakePortMappings` →
+/// CRI `PortMapping` → CNI `runtimeConfig.portMappings`), over the same
+/// containers as [`host_ports`] (app containers and restartable sidecar init
+/// containers, which run for the pod's whole life).
+///
+/// Every admitted `(hostIP, hostPort, protocol)` tuple becomes its own
+/// mapping, so pods sharing a `hostPort` on a different `hostIP` and/or
+/// protocol each get their own forward (the CNI plugin keys its rules by the
+/// sandbox, never by port). Fail closed: an entry whose `hostPort` /
+/// `containerPort` is outside `1..=65535`, whose protocol is not
+/// `TCP` / `UDP` / `SCTP`, or whose `hostIP` is not an IP literal is
+/// **not** forwarded (never widened to a wildcard or another protocol).
+/// `0.0.0.0` / `::` are canonicalised to the empty (every-address) host IP,
+/// and exact duplicates are dropped. `hostNetwork` pods get none (the
+/// container binds the host port itself; CNI is never called).
+#[must_use]
+pub fn pod_port_mappings(pod: &v1::Pod) -> Vec<crate::runtime::HostPortMapping> {
+    use crate::runtime::{HostPortMapping, PortProtocol};
+    if pod.spec.host_network {
+        return Vec::new();
+    }
+    let sidecars = pod.spec.init_containers.iter().filter(|c| is_sidecar(c));
+    let apps = pod.spec.containers.iter().flatten();
+    let mut out: Vec<HostPortMapping> = Vec::new();
+    for p in sidecars.chain(apps).flat_map(|c| c.ports.iter()) {
+        let (Ok(host_port), Ok(container_port)) =
+            (u16::try_from(p.host_port), u16::try_from(p.container_port))
+        else {
+            continue;
+        };
+        if host_port == 0 || container_port == 0 {
+            continue;
+        }
+        let Some(protocol) = PortProtocol::parse(&p.protocol) else {
+            continue;
+        };
+        let host_ip = match p.host_ip.trim() {
+            "" => String::new(),
+            raw => match raw.parse::<std::net::IpAddr>() {
+                Ok(ip) if ip.is_unspecified() => String::new(),
+                Ok(ip) => ip.to_string(),
+                Err(_) => continue,
+            },
+        };
+        let m = HostPortMapping {
+            host_port,
+            container_port,
+            protocol,
+            host_ip,
+        };
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// Upstream `nodeports.fitsPorts` over the admitted pods other than `uid`.
 fn host_ports_conflict(st: &State, uid: &str, want: &[HostPort]) -> bool {
     !want.is_empty()
@@ -1883,6 +1941,113 @@ mod tests {
         assert!(np(&m, "late", &[("", "", 21017)]));
         m.retain(&HashSet::new()).unwrap();
         assert!(!np(&m, "late", &[("", "", 21017)]));
+    }
+
+    fn mapping(
+        ip: &str,
+        proto: crate::runtime::PortProtocol,
+        host: u16,
+        cont: u16,
+    ) -> crate::runtime::HostPortMapping {
+        crate::runtime::HostPortMapping {
+            host_port: host,
+            container_port: cont,
+            protocol: proto,
+            host_ip: ip.to_owned(),
+        }
+    }
+
+    /// Conformance `[sig-network] HostPort validates that there is no
+    /// conflict between pods with same hostPort but different hostIP and
+    /// protocol`: `pod1` (`127.0.0.1`/TCP), `pod2` (node IP/TCP) and `pod3`
+    /// (node IP/UDP) share `hostPort` 54323. Each pod forwards exactly its
+    /// own `(hostIP, hostPort, protocol)` tuple to its `containerPort` —
+    /// nothing is widened to a wildcard IP or another protocol, so the three
+    /// sandboxes' CNI `portmap` rules never clobber one another.
+    #[test]
+    fn port_mappings_keep_host_ip_and_protocol_per_pod() {
+        use crate::runtime::PortProtocol::{Tcp, Udp};
+        let one = |ip: &str, proto: &str| -> v1::Pod {
+            let mut c = container("agnhost", "1m", "1Mi");
+            c.ports = vec![v1::ContainerPort {
+                host_ip: ip.to_owned(),
+                protocol: proto.to_owned(),
+                host_port: 54323,
+                container_port: 8080,
+                ..v1::ContainerPort::default()
+            }];
+            (*pod("p", vec![c])).0.clone()
+        };
+        assert_eq!(
+            pod_port_mappings(&one("127.0.0.1", "TCP")),
+            vec![mapping("127.0.0.1", Tcp, 54323, 8080)]
+        );
+        assert_eq!(
+            pod_port_mappings(&one("192.168.104.4", "TCP")),
+            vec![mapping("192.168.104.4", Tcp, 54323, 8080)]
+        );
+        assert_eq!(
+            pod_port_mappings(&one("192.168.104.4", "UDP")),
+            vec![mapping("192.168.104.4", Udp, 54323, 8080)]
+        );
+        // Omitted / wildcard host IPs mean every address; empty protocol = TCP.
+        for ip in ["", "0.0.0.0", "::", " 0.0.0.0 "] {
+            assert_eq!(
+                pod_port_mappings(&one(ip, "")),
+                vec![mapping("", Tcp, 54323, 8080)],
+                "{ip:?}"
+            );
+        }
+        // IPv6 literals are canonicalised.
+        assert_eq!(
+            pod_port_mappings(&one("fd00:0::1", "UDP")),
+            vec![mapping("fd00::1", Udp, 54323, 8080)]
+        );
+    }
+
+    /// Fail closed: only well-formed `hostPort > 0` entries are forwarded;
+    /// anything unparseable is dropped (never forwarded on a wildcard or as
+    /// TCP), duplicates collapse, plain init containers and `hostNetwork`
+    /// pods get none, restartable sidecars count like app containers.
+    #[test]
+    fn port_mappings_fail_closed_and_skip_unforwarded_containers() {
+        use crate::runtime::PortProtocol::{Sctp, Tcp};
+        let port = |ip: &str, proto: &str, host: i32, cont: i32| v1::ContainerPort {
+            host_ip: ip.to_owned(),
+            protocol: proto.to_owned(),
+            host_port: host,
+            container_port: cont,
+            ..v1::ContainerPort::default()
+        };
+        let mut c = container("c", "1m", "1Mi");
+        c.ports = vec![
+            port("", "TCP", 0, 80),             // no hostPort: not forwarded
+            port("", "TCP", 8080, 80),          // forwarded
+            port("", "TCP", 8080, 80),          // exact duplicate
+            port("", "tcp", 8081, 80),          // unknown spelling
+            port("not-an-ip", "TCP", 8082, 80), // bad hostIP
+            port("", "TCP", 70000, 80),         // out of range
+            port("", "TCP", 8083, 0),           // no containerPort
+            port("", "TCP", -1, 80),            // negative
+            port("10.0.0.1", "SCTP", 8084, 84), // forwarded
+        ];
+        let mut p = (*pod("p", vec![c])).0.clone();
+        let mut init = container("init", "1m", "1Mi");
+        init.ports = vec![port("", "TCP", 7000, 7000)];
+        let mut side = container("side", "1m", "1Mi");
+        side.restart_policy = Some("Always".to_owned());
+        side.ports = vec![port("", "TCP", 9000, 9001)];
+        p.spec.init_containers = vec![init, side];
+        assert_eq!(
+            pod_port_mappings(&p),
+            vec![
+                mapping("", Tcp, 9000, 9001),
+                mapping("", Tcp, 8080, 80),
+                mapping("10.0.0.1", Sctp, 8084, 84),
+            ]
+        );
+        p.spec.host_network = true;
+        assert!(pod_port_mappings(&p).is_empty());
     }
 
     /// Upstream `TestHandlePodResourcesResize` cases: CPU and memory decrease

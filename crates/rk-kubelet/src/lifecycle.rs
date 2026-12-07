@@ -135,7 +135,14 @@ pub fn pull_policy(c: &v1::Container) -> &str {
     if !c.image_pull_policy.is_empty() {
         return c.image_pull_policy.as_str();
     }
-    let img = c.image.as_str();
+    default_pull_policy(&c.image)
+}
+
+/// Upstream defaulting of an omitted pull policy (`SetDefaults_Container`,
+/// `SetDefaults_ImageVolumeSource`): a digest reference → `IfNotPresent`;
+/// no tag or the `:latest` tag → `Always`; any other tag → `IfNotPresent`.
+#[must_use]
+pub fn default_pull_policy(img: &str) -> &'static str {
     if img.contains('@') {
         return "IfNotPresent";
     }
@@ -143,6 +150,21 @@ pub fn pull_policy(c: &v1::Container) -> &str {
     match last.split_once(':') {
         None | Some((_, "latest")) => "Always",
         Some(_) => "IfNotPresent",
+    }
+}
+
+/// Effective `pullPolicy` of an `image` volume (KEP-4639, GA in 1.35):
+/// the explicit policy, else [`default_pull_policy`] of its `reference`.
+/// `None` for an explicit value other than `Always` / `IfNotPresent` /
+/// `Never` — never guessed (the volume is not set up).
+#[must_use]
+pub fn image_volume_pull_policy(src: &v1::ImageVolumeSource) -> Option<&'static str> {
+    match src.pull_policy.as_str() {
+        "" => Some(default_pull_policy(&src.reference)),
+        "Always" => Some("Always"),
+        "IfNotPresent" => Some("IfNotPresent"),
+        "Never" => Some("Never"),
+        _ => None,
     }
 }
 
@@ -1253,6 +1275,43 @@ mod tests {
         assert_eq!(pull_policy(&c), "IfNotPresent");
         c.image = "registry:5000/nginx".to_owned();
         assert_eq!(pull_policy(&c), "Always");
+    }
+
+    /// `ImageVolumeSource.pullPolicy`: explicit values win; omitted defaults
+    /// like a container image (`:latest` / untagged → `Always`, otherwise
+    /// `IfNotPresent`); an unknown value is refused, never guessed.
+    #[test]
+    fn image_volume_pull_policy_defaults_like_upstream() {
+        let src = |reference: &str, policy: &str| v1::ImageVolumeSource {
+            reference: reference.to_owned(),
+            pull_policy: policy.to_owned(),
+        };
+        let kitten = "registry.k8s.io/e2e-test-images/kitten:1.8";
+        assert_eq!(
+            image_volume_pull_policy(&src(kitten, "Always")),
+            Some("Always")
+        );
+        assert_eq!(
+            image_volume_pull_policy(&src(kitten, "Never")),
+            Some("Never")
+        );
+        assert_eq!(
+            image_volume_pull_policy(&src(kitten, "")),
+            Some("IfNotPresent")
+        );
+        for untagged in ["busybox", "busybox:latest", "registry:5000/img"] {
+            assert_eq!(
+                image_volume_pull_policy(&src(untagged, "")),
+                Some("Always"),
+                "{untagged}"
+            );
+        }
+        assert_eq!(
+            image_volume_pull_policy(&src("img@sha256:00", "")),
+            Some("IfNotPresent")
+        );
+        assert_eq!(image_volume_pull_policy(&src(kitten, "always")), None);
+        assert_eq!(image_volume_pull_policy(&src(kitten, "Sometimes")), None);
     }
 
     #[test]

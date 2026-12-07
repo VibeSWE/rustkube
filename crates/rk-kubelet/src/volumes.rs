@@ -11,6 +11,13 @@
 //!    materialises the plans under `<root>/pods/<uid>/volumes/<name>`.
 //! 4. [`container_mounts`] (pure): `volumeMounts` → runtime [`Mount`]s.
 //!
+//! `image` volumes (KEP-4639, [`VolumeKind::Image`]) are resolved (pulled
+//! through the kubelet's image service, honouring `pullPolicy` and
+//! `imagePullSecrets`) by the pod worker into [`VolumeSources::images`] and
+//! mounted read-only by [`crate::image_volume::mount_image_volume`]; every
+//! bind of one is read-only and resolves `subPath` without following any
+//! symlink ([`container_mounts`]).
+//!
 //! `persistentVolumeClaim` volumes bound to a CSI PV are resolved by
 //! [`fetch_volume_sources`] (PVC → bound PV `spec.csi`), planned as
 //! [`VolumeKind::Csi`] and published by the node's [`CsiVolumeHost`]
@@ -43,6 +50,7 @@ use crate::api::{
 };
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
 use crate::error::{Error, ErrorKind, Result, err};
+pub use crate::image_volume::ImageVolume;
 use crate::runtime::{Mount, PrivateDir, VolumeHandle};
 
 /// What to materialise for one pod volume.
@@ -74,6 +82,9 @@ pub enum VolumeKind {
     /// `persistentVolumeClaim` bound to a CSI PV (published by the
     /// [`CsiVolumeHost`]).
     Csi(Box<CsiVolume>),
+    /// `image` (KEP-4639): the resolved image's layers, mounted read-only
+    /// ([`crate::image_volume::mount_image_volume`]).
+    Image(Box<ImageVolume>),
 }
 
 /// A CSI persistent volume a pod's PVC is bound to.
@@ -184,6 +195,10 @@ pub struct PodVolumes {
     /// Names of volumes backed by `hostPath` (whose source root may live
     /// outside `--volume-root`).
     pub host_paths: BTreeSet<String>,
+    /// `image` volumes ([`VolumeKind::Image`]): always bound read-only and
+    /// resolving `subPath` without following any symlink
+    /// ([`container_mounts`]).
+    pub images: BTreeSet<String>,
 }
 
 /// Volume materialisation boundary (synchronous, fd-only filesystem work).
@@ -434,6 +449,10 @@ pub struct VolumeSources {
     pub cluster_trust_bundles_list: Option<Vec<ClusterTrustBundleEntry>>,
     /// In-flight and issued `podCertificate` sources keyed by `(volume_name, source_index)`.
     pub pod_certificates: BTreeMap<PodCertKey, PodCertState>,
+    /// Resolved `image` volumes by volume name (pulled by the pod worker
+    /// before the first volume setup; carried over by every later fetch, so
+    /// a periodic refresh re-plans the very image that is mounted).
+    pub images: BTreeMap<String, ImageVolume>,
 }
 
 impl VolumeSources {
@@ -908,6 +927,9 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
     let (cms, secrets, tokens) = referenced(pod);
     let ns = pod.metadata.namespace.as_str();
     let mut out = VolumeSources::default();
+    if let Some(p) = prev {
+        out.images.clone_from(&p.images);
+    }
     for name in cms {
         let got = client
             .get_typed::<ConfigMapObj>(
@@ -1385,8 +1407,9 @@ async fn fetch_pod_certificates<C: RkClient>(
 }
 
 /// Volumes whose contents the kubelet owns (`secret`, `configMap`,
-/// `downwardAPI`, `projected`): always bound read-only, whatever
-/// `volumeMounts[].readOnly` says (upstream forces these plugins read-only).
+/// `downwardAPI`, `projected`) and `image` volumes: always bound
+/// read-only, whatever `volumeMounts[].readOnly` says (upstream forces these
+/// plugins read-only; KEP-4639 image volumes are always read-only).
 #[must_use]
 pub fn forced_read_only(pod: &v1::Pod) -> BTreeSet<String> {
     pod.spec
@@ -1398,6 +1421,7 @@ pub fn forced_read_only(pod: &v1::Pod) -> BTreeSet<String> {
                 || s.config_map.is_some()
                 || s.downward_api.is_some()
                 || s.projected.is_some()
+                || s.image.is_some()
         })
         .map(|v| v.name.clone())
         .collect()
@@ -1793,6 +1817,22 @@ pub fn plan_volumes(
                     ));
                 }
             }
+        } else if let Some(iv) = &src.image {
+            match sources.images.get(name) {
+                Some(img) if img.reference == iv.reference => {
+                    crate::image_volume::validate_image_layers(name, &img.layers)?;
+                    VolumeKind::Image(Box::new(img.clone()))
+                }
+                _ => {
+                    return Err(err(
+                        ErrorKind::Volume,
+                        format!(
+                            "volume {name:?}: image {:?} is not pulled yet",
+                            iv.reference
+                        ),
+                    ));
+                }
+            }
         } else {
             return Err(err(
                 ErrorKind::Unsupported,
@@ -1908,7 +1948,11 @@ pub fn container_mounts(
                 expand_env(&vm.sub_path_expr)
             };
             validate_sub_path(&sub)?;
-            let effective_ro = vm.read_only || read_only.contains(&vm.name);
+            // An image volume is read-only whatever the caller's forced set
+            // says (fail closed), and never an atomic-writer volume: its
+            // `subPath` never follows a symlink (`RESOLVE_NO_SYMLINKS`).
+            let image = vols.images.contains(&vm.name);
+            let effective_ro = vm.read_only || image || read_only.contains(&vm.name);
             let propagation =
                 validate_mount_propagation(vm, privileged, effective_ro, user_namespaced)?;
             if !vm.mount_path.starts_with('/') {
@@ -1923,9 +1967,9 @@ pub fn container_mounts(
                 sub_path: sub,
                 container_path: vm.mount_path.clone(),
                 read_only: effective_ro,
-                atomic_writer: read_only.contains(&vm.name),
+                atomic_writer: read_only.contains(&vm.name) && !image,
                 kubelet_managed: vols.managed.contains(&vm.name),
-                create_missing_sub_path: vols.kubelet_managed.contains(&vm.name),
+                create_missing_sub_path: vols.kubelet_managed.contains(&vm.name) && !image,
                 is_host_path: vols.host_paths.contains(&vm.name),
                 propagation,
             })
@@ -2137,6 +2181,9 @@ struct KindMarkers<'a> {
     payload: Option<&'a std::fs::File>,
     /// [`EMPTY_DIR_MARKERS_DIR`].
     empty_dir: Option<&'a std::fs::File>,
+    /// [`crate::image_volume::IMAGE_VOLUME_BASE_DIR`] (setup only): the
+    /// verified-empty bottom layer of the pod's image-volume overlays.
+    image_base: Option<&'a std::fs::File>,
 }
 
 /// Records `name` in the kind-marker directory `markers` (idempotent; never
@@ -2470,6 +2517,18 @@ impl HostVolumeManager {
                     format!("volume {name:?}: CSI volumes are published by the CSI volume host"),
                 ));
             }
+            VolumeKind::Image(iv) => {
+                crate::image_volume::validate_image_layers(name, &iv.layers)?;
+                fp.write(b"image");
+                fp.write_len(iv.image_id.len());
+                fp.write(iv.image_id.as_bytes());
+                for layer in &iv.layers {
+                    let raw = layer.as_os_str().as_encoded_bytes();
+                    fp.write_len(raw.len());
+                    fp.write(raw);
+                }
+                None
+            }
         };
         Ok(Prepared::Owned {
             key: volume_key(pod_uid, name),
@@ -2507,6 +2566,15 @@ impl HostVolumeManager {
                 rk_projected::setup_empty_dir(parent, name, medium)
                     .map_err(|e| vol_err(name, &e))?;
                 pin_child(parent, name)
+            }
+            (VolumeKind::Image(iv), _) => {
+                let Some(base) = markers.image_base else {
+                    return Err(err(
+                        ErrorKind::Volume,
+                        format!("volume {name:?}: no image-volume base layer"),
+                    ));
+                };
+                crate::image_volume::mount_image_volume(parent, base, name, &iv.layers)
             }
             (VolumeKind::Payload { memory, .. }, Some(validated)) => {
                 // Kubelet-owned kind metadata first: a tmpfs is never mounted
@@ -2746,6 +2814,7 @@ impl HostVolumeManager {
         let markers = KindMarkers {
             payload: payload.as_ref(),
             empty_dir: empty_dir.as_ref(),
+            image_base: None,
         };
         let out = Self::teardown_locked(
             mounts,
@@ -2878,9 +2947,32 @@ impl HostVolumeManager {
                 .iter()
                 .any(|p| matches!(p.kind, VolumeKind::EmptyDir { memory: true, .. })),
         )?;
+        let image_base = if plans.iter().any(|p| matches!(p.kind, VolumeKind::Image(_))) {
+            // The pod dir itself is never a symlink (fail closed).
+            let pod_dir = self.pods_dir.join(pod_uid);
+            let pod = rk_mount::rustix::fs::open(
+                &pod_dir,
+                rk_mount::rustix::fs::OFlags::RDONLY
+                    | rk_mount::rustix::fs::OFlags::DIRECTORY
+                    | rk_mount::rustix::fs::OFlags::NOFOLLOW
+                    | rk_mount::rustix::fs::OFlags::CLOEXEC,
+                rk_mount::rustix::fs::Mode::empty(),
+            )
+            .map(std::fs::File::from)
+            .map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!("open {}: {e}", pod_dir.display()),
+                )
+            })?;
+            Some(crate::image_volume::open_image_volume_base(&pod)?)
+        } else {
+            None
+        };
         let markers = KindMarkers {
             payload: payload_markers.as_ref(),
             empty_dir: empty_dir_markers.as_ref(),
+            image_base: image_base.as_ref(),
         };
         let paths: Vec<(String, PathBuf)> = plans
             .iter()
@@ -2913,12 +3005,16 @@ impl HostVolumeManager {
             if matches!(plan.kind, VolumeKind::HostPath { .. }) {
                 out.host_paths.insert(name.clone());
             }
+            if matches!(plan.kind, VolumeKind::Image(_)) {
+                out.images.insert(name.clone());
+            }
             out.handles.insert(name.clone(), VolumeHandle::new(fd));
             out.paths.insert(name, path);
         }
+        // Never an image volume: nothing is ever created beneath one.
         out.kubelet_managed = plans
             .iter()
-            .filter(|p| !matches!(p.kind, VolumeKind::HostPath { .. }))
+            .filter(|p| !matches!(p.kind, VolumeKind::HostPath { .. } | VolumeKind::Image(_)))
             .map(|p| p.name.clone())
             .collect();
         Ok(out)

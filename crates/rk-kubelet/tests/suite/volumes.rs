@@ -1791,3 +1791,267 @@ async fn adopted_local_path_hostpath_and_local_pvs_never_require_volume_attachme
         src.claims.get("claim-loc")
     );
 }
+
+fn image_vol(name: &str, reference: &str, policy: &str) -> v1::Volume {
+    vol(
+        name,
+        v1::VolumeSource {
+            image: Some(Box::new(v1::ImageVolumeSource {
+                reference: reference.to_owned(),
+                pull_policy: policy.to_owned(),
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )
+}
+
+fn mount_at(name: &str, path: &str, sub: &str) -> v1::VolumeMount {
+    v1::VolumeMount {
+        name: name.to_owned(),
+        mount_path: path.to_owned(),
+        sub_path: sub.to_owned(),
+        // Omitted `readOnly` (like the conformance pod): forced anyway.
+        read_only: false,
+        ..v1::VolumeMount::default()
+    }
+}
+
+/// Conformance `[sig-node] ImageVolume should succeed with pod and pull
+/// policy of Always`: the `image` volume is pulled through the kubelet's
+/// image service (`Always` re-pulls even a present image; an omitted policy
+/// on a tagged reference defaults to `IfNotPresent` and reuses it), planned
+/// as [`VolumeKind::Image`] with the pulled layers, and every bind of it —
+/// whole volume or `subPath` — is read-only, never atomic-writer (no
+/// symlink-following `subPath`) and never propagating. Deleting the pod
+/// tears its volumes down.
+#[tokio::test(start_paused = true)]
+async fn image_volumes_are_pulled_per_policy_and_bound_read_only() {
+    use rk_kubelet::fake::FakeImages;
+    use rk_kubelet::volumes::VolumeKind;
+
+    const KITTEN: &str = "registry.local/e2e-test-images/kitten:1.8";
+    const CACHED: &str = "registry.local/cached-vol:1.0";
+    let h = Harness::start().await;
+    h.images.preload(KITTEN);
+    h.images.preload(CACHED);
+    let mut c = container("test-container");
+    c.volume_mounts = vec![
+        mount_at("volume", "/volume", ""),
+        mount_at("volume", "/sub", "dir"),
+        mount_at("cached", "/cached", ""),
+    ];
+    let mut p = pod("test-pod", vec![c]);
+    p.spec.volumes = vec![
+        image_vol("volume", KITTEN, "Always"),
+        image_vol("cached", CACHED, ""),
+    ];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("running", Duration::from_secs(30), || {
+        h.pod("test-pod")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let pulls = h.images.pulls();
+    assert_eq!(
+        pulls.iter().filter(|i| *i == KITTEN).count(),
+        1,
+        "{pulls:?}"
+    );
+    assert!(
+        !pulls.iter().any(|i| i == CACHED),
+        "IfNotPresent reused: {pulls:?}"
+    );
+    assert!(h.has_event("Pulling", &format!("Pulling image \"{KITTEN}\"")));
+    assert!(h.has_event(
+        "Pulled",
+        &format!("Container image \"{CACHED}\" already present on machine")
+    ));
+
+    let plans = h.vols.plans(&uid).expect("planned");
+    let want = FakeImages::image_ref(KITTEN);
+    let iv = plans
+        .iter()
+        .find_map(|p| match &p.kind {
+            VolumeKind::Image(iv) if p.name == "volume" => Some(iv.as_ref().clone()),
+            _ => None,
+        })
+        .expect("image plan");
+    assert_eq!(
+        (iv.reference.as_str(), &iv.image_id, &iv.layers),
+        (KITTEN, &want.image_id, &want.layers)
+    );
+
+    let info = h
+        .containers_named(&uid, "test-container")
+        .pop()
+        .expect("container");
+    let cfg = h.rt.container_config(&info.id).expect("cfg");
+    for path in ["/volume", "/sub", "/cached"] {
+        let m = cfg
+            .mounts
+            .iter()
+            .find(|m| m.container_path == path)
+            .expect("image mount");
+        assert!(m.read_only, "{path} forced read-only");
+        assert!(!m.atomic_writer && !m.create_missing_sub_path, "{path}");
+        assert_eq!(m.propagation, rk_kubelet::runtime::MountPropagation::None);
+    }
+
+    h.api
+        .delete::<v1::Pod>("default", "test-pod", Some(1))
+        .expect("delete");
+    wait_until("deleted", Duration::from_secs(30), || {
+        h.pod("test-pod").is_none()
+    })
+    .await;
+    assert!(h.vols.teardowns().contains(&uid));
+    h.kubelet.shutdown().await;
+}
+
+/// Image-volume pull failures surface like container-image ones: a
+/// `FailedMount` event naming the volume and `ErrImagePull` →
+/// `ImagePullBackOff` as the waiting state of every container mounting it;
+/// the pull is retried after the back-off and the pod then starts.
+/// `pullPolicy: Never` with an absent image is `ErrImageNeverPull` (never
+/// pulled), and a propagating `mountPropagation` on an image volume is
+/// refused (read-only mounts never propagate).
+#[tokio::test(start_paused = true)]
+async fn image_volume_pull_failures_report_and_recover() {
+    const FLAKY: &str = "registry.local/flaky-vol:1.0";
+    const ABSENT: &str = "registry.local/absent-vol:1.0";
+    let h = Harness::start().await;
+    h.images.fail_pulls(FLAKY, 2);
+    let mut c = container("app");
+    c.volume_mounts = vec![mount_at("volume", "/volume", "")];
+    let mut sidecar_free = container("other");
+    sidecar_free.volume_mounts = Vec::new();
+    let mut p = pod("flaky", vec![c, sidecar_free]);
+    p.spec.volumes = vec![image_vol("volume", FLAKY, "Always")];
+    h.create_pod(&p);
+
+    let mut c = container("app");
+    c.volume_mounts = vec![mount_at("volume", "/volume", "")];
+    let mut never = pod("never", vec![c]);
+    never.spec.volumes = vec![image_vol("volume", ABSENT, "Never")];
+    h.create_pod(&never);
+
+    wait_until("ErrImageNeverPull", Duration::from_secs(10), || {
+        h.pod("never")
+            .is_some_and(|p| waiting_reason(&p, "app").as_deref() == Some("ErrImageNeverPull"))
+    })
+    .await;
+    assert!(h.has_event("FailedMount", "volume \"volume\": ErrImageNeverPull"));
+    assert!(!h.images.pulls().iter().any(|i| i == ABSENT));
+
+    wait_until("flaky running", Duration::from_secs(120), || {
+        h.pod("flaky").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let mut seen: Vec<String> = Vec::new();
+    for r in h
+        .api
+        .history::<v1::Pod>("default", "flaky")
+        .iter()
+        .filter_map(|p| waiting_reason(p, "app"))
+    {
+        if seen.last() != Some(&r) {
+            seen.push(r);
+        }
+    }
+    let pos = |r: &str| seen.iter().position(|s| s == r);
+    assert!(
+        pos("ErrImagePull").is_some_and(|a| pos("ImagePullBackOff").is_some_and(|b| a < b)),
+        "ErrImagePull then ImagePullBackOff: {seen:?}"
+    );
+    assert!(
+        h.api
+            .history::<v1::Pod>("default", "flaky")
+            .iter()
+            .all(|p| waiting_reason(p, "other").as_deref() != Some("ErrImagePull")),
+        "a container not mounting the volume never reports its pull"
+    );
+    assert_eq!(h.images.pulls().iter().filter(|i| *i == FLAKY).count(), 3);
+    assert!(h.has_event("FailedMount", "volume \"volume\": ErrImagePull"));
+    assert!(h.has_event("Failed", &format!("Failed to pull image \"{FLAKY}\"")));
+
+    let mut c = container("app");
+    c.volume_mounts = vec![v1::VolumeMount {
+        mount_propagation: Some("HostToContainer".to_owned()),
+        ..mount_at("volume", "/volume", "")
+    }];
+    h.images.preload(ABSENT);
+    let mut prop = pod("prop", vec![c]);
+    prop.spec.volumes = vec![image_vol("volume", ABSENT, "IfNotPresent")];
+    h.create_pod(&prop);
+    wait_until("propagation refused", Duration::from_secs(10), || {
+        h.pod("prop").is_some_and(|p| {
+            waiting_reason(&p, "app").as_deref() == Some("CreateContainerConfigError")
+        })
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// `plan_volumes` only plans an `image` volume once its image is resolved
+/// (for the very reference in the spec), and `forced_read_only` always
+/// lists it.
+#[test]
+fn image_volumes_plan_only_resolved_images_and_are_forced_read_only() {
+    use rk_kubelet::volumes::{ImageVolume, VolumeKind, VolumeSources, forced_read_only};
+    let mut p = pod("p", vec![container("app")]);
+    p.spec.volumes = vec![image_vol("volume", "registry.local/img:1", "")];
+    let facts = PodRuntimeFacts::default();
+    let e = plan_volumes(&p, &VolumeSources::default(), &facts).expect_err("unresolved");
+    assert!(e.to_string().contains("not pulled yet"), "{e}");
+    let resolved = |reference: &str, layers: Vec<PathBuf>| VolumeSources {
+        images: BTreeMap::from([(
+            "volume".to_owned(),
+            ImageVolume {
+                reference: reference.to_owned(),
+                image_id: "registry.local/img@sha256:00".to_owned(),
+                layers,
+            },
+        )]),
+        ..VolumeSources::default()
+    };
+    let layers = vec![PathBuf::from("/var/lib/oci/layers/a")];
+    let plans = plan_volumes(
+        &p,
+        &resolved("registry.local/img:1", layers.clone()),
+        &facts,
+    )
+    .expect("plan");
+    assert!(matches!(
+        &plans[0].kind,
+        VolumeKind::Image(iv) if iv.layers == layers
+    ));
+    assert!(
+        plan_volumes(&p, &resolved("registry.local/other:1", layers), &facts).is_err(),
+        "an image resolved for another reference is never mounted"
+    );
+    assert!(
+        plan_volumes(&p, &resolved("registry.local/img:1", Vec::new()), &facts).is_err(),
+        "an image without layers is never mounted"
+    );
+    assert!(forced_read_only(&p).contains("volume"));
+
+    // Fail closed: a volume the manager reports as an image volume is bound
+    // read-only (and strict) even when the caller's forced set misses it.
+    let mut vols = rk_kubelet::volumes::PodVolumes::default();
+    vols.paths
+        .insert("volume".to_owned(), PathBuf::from("/fake/volume"));
+    vols.images.insert("volume".to_owned());
+    let mut c = container("app");
+    c.volume_mounts = vec![
+        mount_at("volume", "/v", ""),
+        mount_at("volume", "/s", "dir"),
+    ];
+    let none = std::collections::BTreeSet::new();
+    let mounts = rk_kubelet::volumes::container_mounts(&c, &vols, &none, false, &str::to_owned)
+        .expect("mounts");
+    assert!(
+        mounts
+            .iter()
+            .all(|m| m.read_only && !m.atomic_writer && !m.create_missing_sub_path)
+    );
+}

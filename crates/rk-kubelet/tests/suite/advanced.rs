@@ -2417,6 +2417,7 @@ async fn host_users_false_replaces_mismatched_host_id_sandbox_on_adoption() {
             name: "upgraded".to_owned(),
             namespace: NS.to_owned(),
             netns: h.rt.sandbox_netns(&uid),
+            ..NetworkAttachment::default()
         })
         .await
         .unwrap();
@@ -2469,6 +2470,7 @@ async fn host_users_false_tears_down_host_id_sandbox_when_runtime_lacks_userns()
             name: "legacy".to_owned(),
             namespace: NS.to_owned(),
             netns: h.rt.sandbox_netns(&uid),
+            ..NetworkAttachment::default()
         })
         .await
         .unwrap();
@@ -2724,6 +2726,7 @@ async fn runtime_class_enforced_on_userns_creation_and_adoption() {
             name: "rc-adopt-pod".to_owned(),
             namespace: NS.to_owned(),
             netns: h.rt.sandbox_netns(&u_adopt),
+            ..NetworkAttachment::default()
         })
         .await
         .unwrap();
@@ -2959,6 +2962,7 @@ async fn restart_tears_down_default_sandbox_for_unsupported_runtime_class() {
             name: "rc-unsupported-adopt".to_owned(),
             namespace: NS.to_owned(),
             netns: h.rt.sandbox_netns(&uid),
+            ..NetworkAttachment::default()
         })
         .await
         .unwrap();
@@ -3054,6 +3058,7 @@ async fn restart_tears_down_wrong_handler_sandbox_while_required_volume_is_missi
             name: "rc-wrong-handler-novol".to_owned(),
             namespace: NS.to_owned(),
             netns: h.rt.sandbox_netns(&uid),
+            ..NetworkAttachment::default()
         })
         .await
         .unwrap();

@@ -123,6 +123,72 @@ async fn cni_pods_get_a_pod_ip_and_are_detached_on_deletion() {
     h.kubelet.shutdown().await;
 }
 
+/// Conformance `[sig-network] HostPort validates that there is no conflict
+/// between pods with same hostPort but different hostIP and protocol`:
+/// all three pods are admitted and running, and each one's CNI `ADD`
+/// carries exactly its own `(hostIP, hostPort, protocol) → containerPort`
+/// forward (what the `portmap` plugin installs), so traffic to
+/// `127.0.0.1:54323/tcp`, `<node>:54323/tcp` and `<node>:54323/udp` each
+/// reaches its own pod. Deleting the pods detaches every attachment (`DEL`
+/// replays the journaled mappings: the forwarding rules go with the pod).
+#[tokio::test(start_paused = true)]
+async fn host_port_pods_on_distinct_host_ip_or_protocol_each_get_their_forward() {
+    use rk_kubelet::runtime::{HostPortMapping, PortProtocol};
+    let h = Harness::start().await;
+    let mk = |name: &str, ip: &str, proto: &str| {
+        let mut c = container("agnhost");
+        c.ports = vec![v1::ContainerPort {
+            host_ip: ip.to_owned(),
+            protocol: proto.to_owned(),
+            host_port: 54323,
+            container_port: 8080,
+            ..v1::ContainerPort::default()
+        }];
+        pod(name, vec![c])
+    };
+    let cases = [
+        ("pod1", "127.0.0.1", "TCP", PortProtocol::Tcp),
+        ("pod2", HOST_IP, "TCP", PortProtocol::Tcp),
+        ("pod3", HOST_IP, "UDP", PortProtocol::Udp),
+    ];
+    let mut uids = Vec::new();
+    for (name, ip, proto, _) in cases {
+        uids.push(h.create_pod(&mk(name, ip, proto)).metadata.uid);
+    }
+    for (name, ..) in cases {
+        wait_until(name, Duration::from_secs(10), || {
+            h.pod(name).is_some_and(|p| p.status.phase == "Running")
+        })
+        .await;
+    }
+    for ((_, ip, _, protocol), uid) in cases.iter().zip(&uids) {
+        assert_eq!(
+            h.net.port_mappings(uid),
+            Some(vec![HostPortMapping {
+                host_port: 54323,
+                container_port: 8080,
+                protocol: *protocol,
+                host_ip: (*ip).to_owned(),
+            }]),
+            "{ip}/{protocol:?}"
+        );
+    }
+    for (name, ..) in cases {
+        h.api
+            .delete::<v1::Pod>("default", name, Some(1))
+            .expect("delete");
+    }
+    wait_until("deleted", Duration::from_secs(10), || {
+        cases.iter().all(|(name, ..)| h.pod(name).is_none())
+    })
+    .await;
+    for uid in &uids {
+        assert!(!h.net.attached().contains(uid));
+        assert!(h.net.teardowns().contains(uid));
+    }
+    h.kubelet.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn cni_failure_cleans_up_the_sandbox_and_retries_with_back_off() {
     let h = Harness::start().await;

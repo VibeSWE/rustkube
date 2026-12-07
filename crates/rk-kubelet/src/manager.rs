@@ -166,6 +166,15 @@ fn active_image_refs<E: KubeletEnv>(
                 set.insert(ec.ephemeral_container_common.image.clone());
             }
         }
+        // KEP-4639: an `image` volume's layers are the lower layers of a
+        // live read-only overlay — never reclaimed under it.
+        for v in &p.spec.volumes {
+            if let Some(iv) = v.volume_source.image.as_deref() {
+                if !iv.reference.is_empty() {
+                    set.insert(iv.reference.clone());
+                }
+            }
+        }
         for st in p
             .status
             .container_statuses

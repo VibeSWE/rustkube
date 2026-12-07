@@ -3295,12 +3295,17 @@ impl VolumeManager for FakeVolumes {
                 .collect(),
             kubelet_managed: plans
                 .iter()
-                .filter(|p| !matches!(p.kind, VolumeKind::HostPath { .. }))
+                .filter(|p| !matches!(p.kind, VolumeKind::HostPath { .. } | VolumeKind::Image(_)))
                 .map(|p| p.name.clone())
                 .collect(),
             host_paths: plans
                 .iter()
                 .filter(|p| matches!(p.kind, VolumeKind::HostPath { .. }))
+                .map(|p| p.name.clone())
+                .collect(),
+            images: plans
+                .iter()
+                .filter(|p| matches!(p.kind, VolumeKind::Image(_)))
                 .map(|p| p.name.clone())
                 .collect(),
             paths: plans
@@ -3465,6 +3470,8 @@ pub struct FakeNetwork {
     fail_status: Mutex<u32>,
     /// Runtime whose op log also records `cni_add` / `cni_del` calls.
     op_log: Mutex<Option<Arc<FakeRuntime>>>,
+    /// `hostPort` forwards of the latest `ADD` of each pod UID.
+    port_mappings: Mutex<BTreeMap<String, Vec<crate::runtime::HostPortMapping>>>,
 }
 
 impl FakeNetwork {
@@ -3602,12 +3609,20 @@ impl FakeNetwork {
     pub fn teardowns(&self) -> Vec<String> {
         lock(&self.teardowns).clone()
     }
+
+    /// The `hostPort` forwards (CNI `portMappings`) the latest `ADD` of
+    /// `pod_uid` carried (`None`: never attached).
+    #[must_use]
+    pub fn port_mappings(&self, pod_uid: &str) -> Option<Vec<crate::runtime::HostPortMapping>> {
+        lock(&self.port_mappings).get(pod_uid).cloned()
+    }
 }
 
 impl PodNetwork for FakeNetwork {
     fn setup(&self, att: &NetworkAttachment) -> impl Future<Output = Result<PodIps>> + Send {
         self.log_op("cni_add", &att.pod_uid);
         lock(&self.setups).push(att.pod_uid.clone());
+        lock(&self.port_mappings).insert(att.pod_uid.clone(), att.port_mappings.clone());
         if lock(&self.deleting).contains(&att.pod_uid) {
             *lock(&self.stale_adds) += 1;
         }

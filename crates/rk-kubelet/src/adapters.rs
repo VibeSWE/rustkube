@@ -241,8 +241,31 @@ impl CniNetwork {
                 pod_uid: att.pod_uid.clone(),
                 ..PodArgs::default()
             },
-            runtime_config: RuntimeConfigInput::default(),
+            runtime_config: cni_runtime_config(att),
         }
+    }
+}
+
+/// `runtimeConfig` of a sandbox's CNI attachment: its `hostPort` forwards
+/// as `portMappings` (only handed to plugins declaring the
+/// `portMappings` capability, e.g. `portmap`). `rk-cni` journals it with
+/// the `ADD`, so a later `DEL` — even one issued with only the pod UID
+/// known (orphan sweep, kubelet restart) — replays exactly the mappings the
+/// `ADD` installed and the plugin removes every forwarding rule it created.
+#[must_use]
+pub fn cni_runtime_config(att: &NetworkAttachment) -> RuntimeConfigInput {
+    RuntimeConfigInput {
+        port_mappings: att
+            .port_mappings
+            .iter()
+            .map(|m| rk_cni::types::PortMapping {
+                host_port: m.host_port,
+                container_port: m.container_port,
+                protocol: m.protocol.as_cni_str().to_owned(),
+                host_ip: m.host_ip.clone(),
+            })
+            .collect(),
+        ..RuntimeConfigInput::default()
     }
 }
 
@@ -1941,6 +1964,136 @@ exit 0
         f.sync_all().expect("sync plugin");
         drop(f);
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// A chained plugin that appends `<CNI_COMMAND> <stdin>` to `log`.
+    fn write_stdin_logging_plugin(path: &std::path::Path, log: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}}'
+  exit 0
+fi
+{{ printf '%s ' "$CNI_COMMAND"; tr -d '\n'; echo; }} >> "{log}"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo '{{"cniVersion":"1.1.0","ips":[{{"address":"10.66.0.7/24"}}]}}'
+fi
+exit 0
+"#,
+            log = log.display()
+        );
+        std::fs::write(path, script).expect("plugin");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// Conformance `HostPort … same hostPort but different hostIP and
+    /// protocol`: the pod's `hostPort` forwards reach a `portMappings`
+    /// capable plugin (`portmap`) as `runtimeConfig.portMappings` with their
+    /// exact `hostIP` and lower-case protocol (and never reach a plugin
+    /// without the capability); a `DEL` issued with only the pod UID known
+    /// (orphan sweep / restart) replays the journaled mappings, so the
+    /// plugin removes the forwarding rules it installed.
+    #[tokio::test]
+    async fn host_port_mappings_reach_portmap_and_del_replays_them() {
+        use crate::runtime::{HostPortMapping, PortProtocol};
+        let dir = scratch("cni-portmap");
+        let cfg = cni_fixture(&dir);
+        let pm_log = dir.join("portmap.log");
+        let main_log = dir.join("main.log");
+        write_stdin_logging_plugin(&dir.join("bin").join("plug-pm"), &pm_log);
+        write_stdin_logging_plugin(&dir.join("bin").join("plug-main"), &main_log);
+        std::fs::write(
+            dir.join("net.d").join("10-a.conflist"),
+            r#"{"cniVersion":"1.1.0","name":"net-a","plugins":[{"type":"plug-main"},{"type":"plug-pm","capabilities":{"portMappings":true}}]}"#,
+        )
+        .expect("conflist");
+        let net = CniNetwork::new(CniRuntime::new(cfg));
+        let uid = "pod-hostport";
+        let att = NetworkAttachment {
+            port_mappings: vec![
+                HostPortMapping {
+                    host_port: 54323,
+                    container_port: 8080,
+                    protocol: PortProtocol::Udp,
+                    host_ip: "192.168.104.4".to_owned(),
+                },
+                HostPortMapping {
+                    host_port: 54323,
+                    container_port: 8080,
+                    protocol: PortProtocol::Tcp,
+                    host_ip: "127.0.0.1".to_owned(),
+                },
+            ],
+            ..natt(&dir, uid)
+        };
+        assert_eq!(
+            net.setup(&att).await.expect("ADD").ips,
+            vec!["10.66.0.7".to_owned()]
+        );
+        let pm = std::fs::read_to_string(&pm_log).expect("portmap log");
+        let add = pm.lines().find(|l| l.starts_with("ADD ")).expect("ADD");
+        for want in [
+            "\"portMappings\"",
+            "\"hostPort\":54323",
+            "\"containerPort\":8080",
+            "\"protocol\":\"udp\"",
+            "\"protocol\":\"tcp\"",
+            "\"hostIP\":\"192.168.104.4\"",
+            "\"hostIP\":\"127.0.0.1\"",
+        ] {
+            assert!(add.contains(want), "{want} missing in {add}");
+        }
+        let main = std::fs::read_to_string(&main_log).expect("main log");
+        assert!(
+            !main.contains("portMappings"),
+            "capability-less plugin got portMappings: {main}"
+        );
+        // Teardown knowing only the UID (no mappings): the journal replays them.
+        net.teardown(&natt(&dir, uid)).await.expect("DEL");
+        let pm = std::fs::read_to_string(&pm_log).expect("portmap log");
+        let del = pm.lines().find(|l| l.starts_with("DEL ")).expect("DEL");
+        assert!(
+            del.contains("\"hostIP\":\"127.0.0.1\"") && del.contains("\"protocol\":\"udp\""),
+            "DEL must replay the journaled portMappings: {del}"
+        );
+        assert!(!net.attached(uid).await.expect("attached"));
+        let _c = std::fs::remove_dir_all(&dir).is_err();
+    }
+
+    /// `cni_runtime_config` maps every forward 1:1 and carries nothing else.
+    #[test]
+    fn cni_runtime_config_maps_port_mappings_only() {
+        use crate::runtime::{HostPortMapping, PortProtocol};
+        assert_eq!(
+            cni_runtime_config(&NetworkAttachment::default()),
+            RuntimeConfigInput::default()
+        );
+        let rc = cni_runtime_config(&NetworkAttachment {
+            port_mappings: vec![HostPortMapping {
+                host_port: 80,
+                container_port: 8080,
+                protocol: PortProtocol::Sctp,
+                host_ip: String::new(),
+            }],
+            ..NetworkAttachment::default()
+        });
+        assert_eq!(
+            rc.port_mappings,
+            vec![rk_cni::types::PortMapping {
+                host_port: 80,
+                container_port: 8080,
+                protocol: "sctp".to_owned(),
+                host_ip: String::new(),
+            }]
+        );
+        assert_eq!(
+            RuntimeConfigInput {
+                port_mappings: Vec::new(),
+                ..rc
+            },
+            RuntimeConfigInput::default()
+        );
     }
 
     /// R3 P1.5/P1.6: an interrupted `DEL` on network A, then a kubelet

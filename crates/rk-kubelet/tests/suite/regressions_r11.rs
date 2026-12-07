@@ -23,6 +23,7 @@ pub fn attachment(fx: &CniFixture, uid: &str) -> NetworkAttachment {
         name: format!("web-{uid}"),
         namespace: NS.to_owned(),
         netns: fx.dir.join("netns").join(uid),
+        ..NetworkAttachment::default()
     }
 }
 

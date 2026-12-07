@@ -60,6 +60,7 @@ pub mod events;
 pub mod eviction;
 pub mod eviction_checkpoint;
 pub mod fake;
+pub mod image_volume;
 pub mod lease;
 pub mod lifecycle;
 pub mod manager;
