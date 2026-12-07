@@ -315,6 +315,14 @@ impl ApiError {
         boxed(Status::failure(415, "UnsupportedMediaType", msg.as_ref()))
     }
 
+    /// `406 NotAcceptable` (upstream `endpoints/handlers/response.go:418,438`).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn not_acceptable(msg: impl AsRef<str>) -> Self {
+        boxed(Status::failure(406, "NotAcceptable", msg.as_ref()))
+    }
+
     /// `errors.NewTimeoutError` (504) with an optional `ResourceVersionTooLarge` cause.
     #[cold]
     #[inline(never)]

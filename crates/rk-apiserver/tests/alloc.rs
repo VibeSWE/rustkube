@@ -175,3 +175,47 @@ fn aggregation_adds_no_allocation_to_built_in_discovery() {
         "aggregation-enabled discovery allocates more than built-in: {counts:?}"
     );
 }
+
+/// Empty (and Kubernetes-whitespace-only) selectors allocate 0 bytes on the
+/// hot unfiltered LIST / WATCH path, and a valid non-empty label selector is
+/// parsed once (no double parse through `label_parse_error`).
+#[test]
+fn empty_selector_parse_zero_allocs() {
+    for raw in ["", "   ", "\t\r\n"] {
+        let (n, largest) = profile(|| {
+            let sel = rk_apiserver::selector::Selectors::parse::<rk_api_core::Pod>(raw, "")
+                .expect("empty selector must parse");
+            assert!(sel.is_everything());
+        });
+        assert_eq!(
+            (n, largest),
+            (0, 0),
+            "Selectors::parse({raw:?}, \"\") allocated {n} times (largest {largest} B)"
+        );
+        let (n2, largest2) = profile(|| {
+            assert!(rk_meta_soa::label_parse_error(raw).is_none());
+        });
+        assert_eq!(
+            (n2, largest2),
+            (0, 0),
+            "label_parse_error({raw:?}) allocated {n2} times (largest {largest2} B)"
+        );
+    }
+    // Valid non-empty selector is parsed once: total allocations must match
+    // `LabelSelector::parse` alone (not `label_parse_error` + `LabelSelector::parse`).
+    let (single_n, _) = profile(|| {
+        let _ = rk_meta_soa::LabelSelector::parse("app=web,env in (prod,qa)").unwrap();
+    });
+    let (api_n, _) = profile(|| {
+        let sel = rk_apiserver::selector::Selectors::parse::<rk_api_core::Pod>(
+            "app=web,env in (prod,qa)",
+            "",
+        )
+        .unwrap();
+        assert!(!sel.is_everything());
+    });
+    assert!(
+        api_n <= single_n,
+        "Selectors::parse allocated {api_n} times vs single LabelSelector::parse {single_n} (double parse?)"
+    );
+}

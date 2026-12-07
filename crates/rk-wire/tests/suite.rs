@@ -1195,7 +1195,6 @@ fn unsafe_paths_are_rejected() {
     for p in [
         "/api/v1/../secrets",
         "/api/v1/pods/%2e%2e",
-        "/api//v1",
         "/api/v1/pods/a%2fb",
         "/api/v1/pods/a%00",
         "/api/v1/./pods",
@@ -1203,6 +1202,15 @@ fn unsafe_paths_are_rejected() {
         let mut scratch = UrlScratch::new();
         let e = parse_request(Method::Get, p, &mut scratch).unwrap_err();
         assert_eq!(e.http_status(), 400, "{p}");
+    }
+    for p in ["/api//v1", "/api/v1/namespaces//nodes"] {
+        let mut scratch = UrlScratch::new();
+        let r = parse_request(Method::Get, p, &mut scratch).unwrap();
+        assert_eq!(
+            (r.kind, r.non_resource),
+            (RequestKind::NonResource, rk_wire::NonResourcePath::Other),
+            "{p}"
+        );
     }
 }
 

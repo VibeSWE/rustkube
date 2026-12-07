@@ -16,6 +16,9 @@
 //! * [`pod_certificate`] — `PodCertificateRequest` proof of possession,
 //!   `sign`-gated issuance checks, `ClusterTrustBundle` `attest`, and the
 //!   Pod `podCertificate` `maxExpirationSeconds` / `userAnnotations` bounds.
+//! * [`list_delete_p2`] — round-2 audit P2 list / delete divergences
+//!   (field-label acceptance, selector error text, namespace routing,
+//!   `DELETE` replies).
 //! * [`conformance`] — regression tests for the upstream-conformance and
 //!   security fixes (authn/authz, admission, lifecycle, strategies).
 //! * [`r3`] — regression tests for the R3 review findings (pinned RBAC
@@ -139,6 +142,7 @@ mod dra_r5;
 mod dra_taint_rules;
 mod flowcontrol;
 mod http;
+mod list_delete_p2;
 mod loopback;
 mod node_proxy;
 mod pod_certificate;

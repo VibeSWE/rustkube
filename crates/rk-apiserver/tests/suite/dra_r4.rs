@@ -2181,9 +2181,9 @@ fn r4_p1_13_resource_slice_field_selectors_filter_list_and_watch() {
     // Other labels stay unsupported, as upstream's field-label conversion.
     let (c, o) = list("spec.allNodes=true");
     assert_eq!(c, 400, "{o}");
-    assert!(
-        o["message"].as_str().unwrap().contains("\"spec.driver\""),
-        "the supported labels are listed: {o}"
+    assert_eq!(
+        o["message"], "field label not supported: spec.allNodes",
+        "unsupported label uses upstream custom conversion error: {o}"
     );
 
     // A filtered WATCH delivers the matching slices only: as initial state ...

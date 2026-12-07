@@ -519,14 +519,7 @@ pub(crate) struct CrSelectors {
 
 impl CrSelectors {
     pub(crate) fn parse(ver: &CompiledVersion, label: &str, field: &str) -> ApiResult<Self> {
-        let labels = if label.is_empty() {
-            None
-        } else {
-            let sel = LabelSelector::parse(label).map_err(|e| {
-                ApiError::bad_request(format!("unable to parse requirement: {}", e.0))
-            })?;
-            (!sel.is_everything()).then_some(sel)
-        };
+        let labels = crate::selector::parse_label_selector(label)?;
         let fields = FieldSelector::parse(field)?;
         for t in &fields.terms {
             let ok = matches!(t.field.as_str(), "metadata.name" | "metadata.namespace")
@@ -663,6 +656,35 @@ fn check_preconditions(c: &CrRef, meta: &ObjectMeta, opts: &DeleteOptions) -> Ap
     Ok(())
 }
 
+/// Split a CRD `specReplicasPath` (e.g. `.spec.replicas`) into field segments.
+fn scale_path_segments(spec_replicas_path: &str) -> Vec<&str> {
+    spec_replicas_path
+        .trim_start_matches('.')
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Per-version `(apiVersion, Option<specReplicasPath segments>)` map across
+/// every declared CRD version (`Some(path)` when `subresources.scale` is
+/// enabled, `None` when disabled; retired/undeclared versions are absent so
+/// `scalehandler.go:112-125` drops retired entries and preserves declared
+/// non-scale entries), per `apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708-725`.
+fn cr_scale_version_paths(r: &CrRef) -> Vec<(String, Option<Vec<&str>>)> {
+    r.crd
+        .versions
+        .iter()
+        .map(|v| {
+            (
+                r.crd.api_version(&v.name),
+                v.scale
+                    .as_ref()
+                    .map(|scale| scale_path_segments(&scale.spec_replicas_path)),
+            )
+        })
+        .collect()
+}
+
 /// The `Scale` of a custom resource (`scaleFromCustomResource`); `strict`
 /// (GET) fails when the `specReplicasPath` field does not exist, a write
 /// reads it as `0`.
@@ -748,7 +770,7 @@ where
         } else {
             info.namespace.is_empty()
         };
-        if !sub_ok || !scope_ok {
+        if !sub_ok || !scope_ok || !info.rest.is_empty() {
             return Err(ApiError::route_not_found());
         }
         let mut qbuf = Vec::new();
@@ -1368,8 +1390,14 @@ where
                 let t = rk_crd::table::table(&r.ver, core::iter::once(obj), &meta, &opts);
                 json(&t, pretty)?
             }
-            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+            Target::PartialObjectMetadata => {
                 json(&partial(obj, n.meta_version.api_version()), pretty)?
+            }
+            // Upstream `endpoints/handlers/response.go:438`.
+            Target::PartialObjectMetadataList => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadataList, but the requested object is not a list (*unstructured.Unstructured)",
+                ));
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -1429,7 +1457,13 @@ where
                 let t = rk_crd::table::table(&r.ver, &items, meta, &opts);
                 json(&t, pretty)?
             }
-            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+            // Upstream `endpoints/handlers/response.go:418`.
+            Target::PartialObjectMetadata => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadata, but the requested object is a list (*unstructured.UnstructuredList)",
+                ));
+            }
+            Target::PartialObjectMetadataList => {
                 let mav = n.meta_version.api_version();
                 let mut l = Map::new();
                 l.insert("kind".into(), Value::from("PartialObjectMetadataList"));
@@ -2472,7 +2506,7 @@ where
         if !scale.metadata.resource_version.is_empty() && !pinned {
             return Err(cr_unconditional_update_invalid(r, c.name()));
         }
-        let w = CrWrite {
+        let mut w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
@@ -2497,12 +2531,43 @@ where
         if !scale.metadata.resource_version.is_empty() && !post_pinned {
             return Err(cr_unconditional_update_invalid(r, c.name()));
         }
+        // Upstream `apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708`
+        // + `etcd.go:316-367`: track `/scale` updates in `autoscaling/v1.Scale`
+        // space via `ScaleHandler` mapping the replicas path of every served
+        // CRD version so cross-version ownership transfers cleanly, unowned
+        // replicas stay untracked, and new entries sort without a timestamp.
+        let segs = scale_path_segments(&paths.spec_replicas_path);
+        let version_paths_owned = cr_scale_version_paths(r);
+        let version_paths: Vec<(&str, Option<&[&str]>)> = version_paths_owned
+            .iter()
+            .map(|(v, p)| (v.as_str(), p.as_deref()))
+            .collect();
+        let api_version = r.crd.api_version(&r.ver.name);
+        let mut new_scale = old.clone();
+        new_scale.spec.replicas = scale.spec.replicas;
+        let mut meta = stored_meta(&obj)?;
+        match crate::ssa::track_scale_at(
+            &api_version,
+            &meta.managed_fields,
+            &old,
+            &new_scale,
+            &c.manager,
+            self.now(),
+            &segs,
+            &version_paths,
+        ) {
+            Some(m) => {
+                meta.managed_fields = m;
+                w.tracking = Tracking::Applied;
+            }
+            None => w.tracking = Tracking::Off,
+        }
         set_path(
             &mut obj,
             &paths.spec_replicas_path,
             Value::from(scale.spec.replicas),
         );
-        let meta = stored_meta(&obj)?;
+        set_meta(&mut obj, &meta)?;
         let out = self
             .cr_update(r, c.ns, c.name(), obj, meta, "scale", w)
             .await?;
@@ -2522,11 +2587,11 @@ where
         let Some(paths) = r.ver.scale.as_ref() else {
             return Err(ApiError::route_not_found());
         };
-        let segs: Vec<&str> = paths
-            .spec_replicas_path
-            .trim_start_matches('.')
-            .split('.')
-            .filter(|s| !s.is_empty())
+        let segs = scale_path_segments(&paths.spec_replicas_path);
+        let version_paths_owned = cr_scale_version_paths(r);
+        let version_paths: Vec<(&str, Option<&[&str]>)> = version_paths_owned
+            .iter()
+            .map(|(v, p)| (v.as_str(), p.as_deref()))
             .collect();
         let api_version = r.crd.api_version(&r.ver.name);
         let name = c.name();
@@ -2548,8 +2613,14 @@ where
             let mut meta = stored_meta(&obj)?;
             let mut live = scale_of(r, &obj, false)?;
             live.metadata.managed_fields.clear();
-            let out =
-                crate::ssa::apply_scale_at(&api_version, &meta.managed_fields, &live, &req, &segs)?;
+            let out = crate::ssa::apply_cr_scale(
+                &api_version,
+                &meta.managed_fields,
+                &live,
+                &req,
+                &segs,
+                &version_paths,
+            )?;
             let scale = &out.obj.scale;
             validate_scale(r, scale)?;
             if !scale.metadata.name.is_empty() && scale.metadata.name != name {
@@ -2697,8 +2768,14 @@ where
                     )
                     .await?;
                 drop(charge);
-                if !matches!(res, PutOutcome::Committed(_)) {
-                    continue;
+                match res {
+                    // Upstream `etcd3/store.go:462`: stamp the deleted object
+                    // with the delete transaction's revision (for named DELETE;
+                    // `DeleteCollection` returns items as originally listed).
+                    PutOutcome::Committed(put) => set_rv(&mut obj, &rv_string(put.rev)),
+                    PutOutcome::ObjectConflict
+                    | PutOutcome::SideConflict
+                    | PutOutcome::NamespaceChanged => continue,
                 }
             }
             return Ok((obj, true));
@@ -2719,7 +2796,28 @@ where
                 Some(c.req.identity),
             )
             .await?;
-        let code = if !deleted && opts.orphan_dependents == Some(false) {
+        if deleted {
+            // DL6: custom resource stores keep `ReturnDeletedObject: false`
+            // (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:46-80`),
+            // so a completed delete returns `Status{Success}` naming the
+            // group and plural resource (`store.go:1458-1483`).
+            let m = stored_meta(&obj)?;
+            let gr = r.gr();
+            let status = rk_api_meta::Status {
+                type_meta: TypeMeta::new("v1", "Status"),
+                status: "Success".to_owned(),
+                details: Some(Box::new(rk_api_meta::StatusDetails {
+                    name: m.name,
+                    group: gr.group.to_owned(),
+                    kind: gr.resource.to_owned(),
+                    uid: m.uid,
+                    ..rk_api_meta::StatusDetails::default()
+                })),
+                ..rk_api_meta::Status::default()
+            };
+            return crate::rest::status_reply(n, c.pretty(n), 200, &status);
+        }
+        let code = if opts.orphan_dependents == Some(false) {
             202
         } else {
             200
@@ -2751,8 +2849,12 @@ where
                 )
                 .await
             {
-                Ok((o, _)) => out.push(o),
-                Err(e) if e.code() == 404 => {}
+                // Upstream `registry/generic/registry/store.go:1353,1431`
+                // (`DeleteCollection`): ignore per-item `NotFound` (concurrent
+                // delete) and return every originally listed item (snapshot RV
+                // <= list RV).
+                Ok(_) => out.push(it),
+                Err(e) if e.code() == 404 => out.push(it),
                 Err(e) => return Err(e),
             }
         }

@@ -993,28 +993,28 @@ fn strategic_merge_is_415_first_and_scale_supports_server_side_apply() {
     let (code, b) = apply(&api, &sc, &scale);
     assert_eq!(code, 409, "{b}");
     assert!(b.to_string().contains("kubectl"), "{b}");
+    // Upstream `structuredmerge.go:166-174` + `conversion/converter.go:195`:
+    // forced CR `/scale` SSA that changes replicas fails 500 before storage
+    // because `crConverter` rejects unstructured `autoscaling/v1.Scale`.
     let (code, b) = apply(&api, &format!("{sc}&force=true"), &scale);
-    assert_eq!(code, 200, "{b}");
-    assert_eq!(b["kind"], "Scale");
-    assert_eq!(b["spec"]["replicas"], 3);
-    let (_, w) = get_json(&api, &format!("{WIDGETS}/a"), JSON);
-    assert_eq!(w["spec"]["replicas"], 3);
-    let mf = w["metadata"]["managedFields"].as_array().unwrap();
-    let hpa = mf
-        .iter()
-        .find(|e| e["manager"] == "hpa")
-        .unwrap_or_else(|| panic!("{mf:#?}"));
-    assert_eq!(hpa["operation"], "Apply");
-    assert_eq!(hpa["subresource"], "scale");
-    assert_eq!(hpa["apiVersion"], "example.com/v1");
-    assert!(hpa["fieldsV1"]["f:spec"]["f:replicas"].is_object(), "{hpa}");
-    let kubectl = mf.iter().find(|e| e["manager"] == "kubectl").unwrap();
-    assert!(
-        kubectl["fieldsV1"]["f:spec"].get("f:replicas").is_none(),
-        "{kubectl}"
+    assert_eq!(code, 500, "{b}");
+    assert_eq!(b["status"], "Failure", "{b}");
+    assert!(b.get("reason").is_none() || b["reason"] == "", "{b}");
+    assert_eq!(
+        b["message"],
+        "failed to convert new object (default/a; autoscaling/v1, Kind=Scale) to proper version: request to convert CR to an invalid group/version: autoscaling/v1",
+        "{b}"
     );
-    // Re-applying the same scale is a no-op for ownership.
-    let (code, b) = apply(&api, &sc, &scale);
+    let (_, w) = get_json(&api, &format!("{WIDGETS}/a"), JSON);
+    assert_eq!(w["spec"]["replicas"], 1, "{w}");
+    // Re-applying the unchanged replicas value (`newObjTyped == nil` at
+    // `structuredmerge.go:162`) is a no-op 200.
+    let noop_scale = json!({
+        "apiVersion": "autoscaling/v1", "kind": "Scale",
+        "metadata": {"name": "a", "namespace": "default"},
+        "spec": {"replicas": 1}
+    });
+    let (code, b) = apply(&api, &format!("{sc}&force=true"), &noop_scale);
     assert_eq!(code, 200, "{b}");
 }
 

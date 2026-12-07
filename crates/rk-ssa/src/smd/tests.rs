@@ -478,6 +478,76 @@ fn fields_v1_round_trip() {
     assert!(!fv.is_zero());
 }
 
+/// PA-4: entries versioned in another API group cannot be converted by
+/// upstream's per-group field manager (`IsMissingVersionError`), so every
+/// write drops them instead of conflicting; same-group entries still
+/// conflict.
+#[test]
+fn other_group_managers_are_dropped_not_conflicting() {
+    let entry =
+        |manager: &str, operation: &str, api_version: &str, fields_v1: &str| ManagedFieldsEntry {
+            manager: manager.into(),
+            operation: operation.into(),
+            api_version: api_version.into(),
+            time: Some(Time::from_unix_seconds(1)),
+            fields_type: "FieldsV1".into(),
+            fields_v1: Some(FieldsV1::new(fields_v1.as_bytes().to_vec())),
+            subresource: String::new(),
+        };
+    let live = v(
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns","uid":"u1"},"data":{"x":"1","y":"1"}}"#,
+    );
+    let live_managed = [
+        entry(
+            "other",
+            "Update",
+            "events.k8s.io/v1",
+            r#"{"f:data":{"f:x":{}}}"#,
+        ),
+        entry("same", "Update", "v1", r#"{"f:data":{"f:y":{}}}"#),
+    ];
+    let names = |mf: &[ManagedFieldsEntry]| -> Vec<String> {
+        mf.iter()
+            .map(|e| format!("{}@{}", e.manager, e.api_version))
+            .collect()
+    };
+
+    // Apply changing `x` (owned only by the other group): no conflict.
+    let out = apply(
+        &cm_target("m"),
+        &live,
+        &live_managed,
+        &cm(r#"{"x":"2"}"#),
+        false,
+    )
+    .unwrap();
+    assert_eq!(names(&out.managed_fields), ["m@v1", "same@v1"]);
+
+    // Apply changing `y` (owned in the same group) still conflicts.
+    let err = apply(
+        &cm_target("m"),
+        &live,
+        &live_managed,
+        &cm(r#"{"y":"2"}"#),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.into_status().message,
+        "Apply failed with 1 conflict: conflict with \"same\" using v1: .data.y"
+    );
+
+    // A non-apply update drops the other group's entry as well.
+    let mf = update(
+        &cm_target("u"),
+        &live,
+        &live_managed,
+        "u1",
+        &cm(r#"{"x":"3","y":"1"}"#),
+    );
+    assert_eq!(names(&mf), ["same@v1", "u@v1"]);
+}
+
 // ---------------------------------------------------------------------------
 // Astra 6.2 R1 regressions
 // ---------------------------------------------------------------------------
@@ -1703,4 +1773,144 @@ fn empty_manager_defaults_to_unknown_like_upstream_build_manager_info() {
     assert_eq!(applied.managed_fields.len(), 1);
     assert_eq!(applied.managed_fields[0].manager, "unknown");
     assert_eq!(applied.managed_fields[0].operation, "Apply");
+}
+
+/// R4/R5 P1 (`customresource_handler.go:708`, `scalehandler.go:62-162`,
+/// `managedfields.go:146-150`):
+/// multi-version `/scale` maps the replicas path of every declared CRD version
+/// so:
+/// 1. an `Apply` owner recorded under `v1beta1` is projected into `Scale`,
+///    loses its version's replicas path when displaced by a `v1` `/scale`
+///    write, and is retained without duplication on a no-op write;
+/// 2. an `Update` manager (`hpa:Update:example.io/v1beta1:scale`) carries
+///    `apiVersion` in its identity, so a subsequent `v1` `/scale` update
+///    remaps it to `hpa:Update:example.io/v1:scale` with `v1`'s replicas path;
+/// 3. entries whose `apiVersion` is no longer declared (retired) are dropped,
+///    while entries for a declared version with `/scale` disabled (`None`) are
+///    kept untouched.
+#[test]
+fn scale_versions_transfers_ownership_across_parent_api_versions() {
+    let parent_paths: &[(&str, Option<&[&str]>)] = &[
+        ("example.io/v1alpha1", None),
+        ("example.io/v1beta1", Some(&["spec", "replicas"])),
+        ("example.io/v1", Some(&["spec", "replicas"])),
+    ];
+    let mut v1beta1_applier = dep_entry(
+        "applier",
+        "Apply",
+        r#"{"f:spec":{"f:color":{},"f:replicas":{}}}"#,
+    );
+    v1beta1_applier.api_version = "example.io/v1beta1".into();
+    let parent = vec![v1beta1_applier.clone()];
+
+    // 1. Projection includes the v1beta1 replicas owner.
+    let scale = scale_to_subresource_versions(&parent, parent_paths).unwrap();
+    assert_eq!(scale.len(), 1, "{scale:?}");
+    assert_eq!(scale[0].manager, "applier");
+    assert_eq!(scale[0].api_version, SCALE_API_VERSION);
+
+    // 2. Displaced by `hpa` Update on `/v1/.../scale`: `applier` loses
+    //    `spec.replicas` (keeps `spec.color` at v1beta1) and `hpa` is recorded
+    //    at `example.io/v1` with `time: None`.
+    let hpa_scale = vec![ManagedFieldsEntry {
+        manager: "hpa".into(),
+        operation: "Update".into(),
+        api_version: SCALE_API_VERSION.into(),
+        time: Some(NOW),
+        fields_type: "FieldsV1".into(),
+        fields_v1: Some(FieldsV1::new(br#"{"f:spec":{"f:replicas":{}}}"#.to_vec())),
+        subresource: "scale".into(),
+    }];
+    let back = scale_from_subresource_versions(
+        &parent,
+        &hpa_scale,
+        "example.io/v1",
+        REPLICAS,
+        parent_paths,
+    )
+    .unwrap();
+    let applier = back.iter().find(|e| e.manager == "applier").unwrap();
+    assert_eq!(applier.api_version, "example.io/v1beta1");
+    assert_eq!(
+        fields(&back, "applier", "Apply"),
+        r#"{"f:spec":{"f:color":{}}}"#
+    );
+    let hpa = back.iter().find(|e| e.manager == "hpa").unwrap();
+    assert_eq!(hpa.api_version, "example.io/v1");
+    assert_eq!(hpa.subresource, "scale");
+    assert_eq!(hpa.time, None);
+    assert_eq!(
+        fields(&back, "hpa", "Update"),
+        r#"{"f:spec":{"f:replicas":{}}}"#
+    );
+
+    // 3. No-op `/scale` write (Apply `applier` stays in `scale`): keeps the
+    //    single `v1beta1` entry without duplicating it under `v1`.
+    let noop =
+        scale_from_subresource_versions(&parent, &scale, "example.io/v1", REPLICAS, parent_paths)
+            .unwrap();
+    assert_eq!(noop.len(), 1, "{noop:?}");
+    assert_eq!(noop[0].api_version, "example.io/v1beta1");
+    assert_eq!(
+        fields(&noop, "applier", "Apply"),
+        r#"{"f:spec":{"f:color":{},"f:replicas":{}}}"#
+    );
+
+    // 4. Different `specReplicasPath` per version (`v1beta1` `.spec.count`,
+    //    `v1` `.spec.replicas`) + `Update` identity includes `apiVersion`:
+    //    `hpa` Update at `v1beta1` remaps to `hpa:Update:example.io/v1:scale`
+    //    owning `.spec.replicas` (old `v1beta1` entry dropped).
+    let diff_paths: &[(&str, Option<&[&str]>)] = &[
+        ("example.io/v1alpha1", None),
+        ("example.io/v1beta1", Some(&["spec", "count"])),
+        ("example.io/v1", Some(&["spec", "replicas"])),
+    ];
+    let mut hpa_v1beta1 = dep_entry("hpa", "Update", r#"{"f:spec":{"f:count":{}}}"#);
+    hpa_v1beta1.api_version = "example.io/v1beta1".into();
+    hpa_v1beta1.subresource = "scale".into();
+    hpa_v1beta1.time = None;
+    let projected = scale_to_subresource_versions(&[hpa_v1beta1.clone()], diff_paths).unwrap();
+    assert_eq!(projected.len(), 1, "{projected:?}");
+    let remapped = scale_from_subresource_versions(
+        &[hpa_v1beta1],
+        &hpa_scale,
+        "example.io/v1",
+        REPLICAS,
+        diff_paths,
+    )
+    .unwrap();
+    assert_eq!(remapped.len(), 1, "{remapped:?}");
+    assert_eq!(remapped[0].manager, "hpa");
+    assert_eq!(remapped[0].operation, "Update");
+    assert_eq!(remapped[0].api_version, "example.io/v1");
+    assert_eq!(remapped[0].subresource, "scale");
+    assert_eq!(
+        fields(&remapped, "hpa", "Update"),
+        r#"{"f:spec":{"f:replicas":{}}}"#
+    );
+
+    // 5. Retired (undeclared) version entry is dropped (`scalehandler.go:112`),
+    //    while declared non-scale version (`v1alpha1: None`) is kept untouched.
+    let mut declared_noscale = dep_entry("alpha", "Update", r#"{"f:spec":{"f:color":{}}}"#);
+    declared_noscale.api_version = "example.io/v1alpha1".into();
+    let mut retired = dep_entry("retired", "Update", r#"{"f:spec":{"f:color":{}}}"#);
+    retired.api_version = "example.io/v1alpha0".into();
+    let mixed = vec![declared_noscale, retired, v1beta1_applier];
+    let out = scale_from_subresource_versions(
+        &mixed,
+        &hpa_scale,
+        "example.io/v1",
+        REPLICAS,
+        parent_paths,
+    )
+    .unwrap();
+    assert!(
+        out.iter()
+            .any(|e| e.manager == "alpha" && e.api_version == "example.io/v1alpha1"),
+        "declared version without /scale must be kept: {out:?}"
+    );
+    assert!(
+        out.iter().all(|e| e.manager != "retired"),
+        "retired/undeclared version must be dropped on /scale write: {out:?}"
+    );
 }
