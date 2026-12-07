@@ -101,18 +101,7 @@ fn crd_kinds(items: &[Value]) -> CrdKinds {
 }
 
 fn builtin(api_version: &str, kind: &str) -> Option<&'static ResourceDef> {
-    // `kubectl get hpa -o json` prints upstream's `autoscaling/v2` (its storage and
-    // preferred version); the planner converts it to the served `autoscaling/v1`.
-    if api_version == rk_api_autoscaling::API_VERSION_V2
-        && kind == registry::HORIZONTALPODAUTOSCALERS.kind
-    {
-        return Some(&registry::HORIZONTALPODAUTOSCALERS);
-    }
-    registry::ALL
-        .iter()
-        .copied()
-        .chain([&registry::CUSTOMRESOURCEDEFINITIONS])
-        .find(|d| d.kind == kind && d.api_version() == api_version)
+    registry::served(true, true, true).find(|d| d.kind == kind && d.api_version() == api_version)
 }
 
 /// The upstream storage key of `item`.

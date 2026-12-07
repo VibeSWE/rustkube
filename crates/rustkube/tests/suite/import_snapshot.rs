@@ -9,7 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rk_apiserver::ApiKind;
-use rk_apiserver::kind::types::{ConfigMap, Service};
+use rk_apiserver::kind::types::{
+    ConfigMap, DeviceClass, DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice,
+    Service,
+};
 use rk_raft_store::{RaftConfig, RaftStore};
 use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
 use rk_wal::LinuxStoreConfig;
@@ -164,7 +167,7 @@ fn history(with_rejects: bool) -> Vec<Ev> {
         Ev { rev: 12, key: "/registry/events/demo/ev1".to_owned(), op: Op::Put(b"{}".to_vec()), lease: 7 },
         put(13, "/bootstrap/0123abcd", b"k3s-bootstrap".to_vec()),
         put(14, "/registry/services/specs/default/kubernetes", b"{}".to_vec()),
-        put(15, "/registry/flowschemas/exempt", b"{}".to_vec()),
+        put(15, "/registry/leasecandidates/demo/lc1", b"{}".to_vec()),
         put(16, "/registry/example.com/widgets/demo/w2",
             cr("example.com/v1beta1", "Widget", Some("demo"), "w2", "b0000000-0000-4000-8000-000000000016",
                 json!({"size": 7}), None)),
@@ -728,7 +731,7 @@ fn etcd_snapshot_imports_crds_first_with_exact_revisions_and_server_layout() {
         [
             "/bootstrap/0123abcd",
             "/registry/events/demo/ev1",
-            "/registry/flowschemas/exempt",
+            "/registry/leasecandidates/demo/lc1",
             "/registry/services/specs/default/kubernetes"
         ]
     );
@@ -923,15 +926,20 @@ fn json_bundle_imports_with_resource_versions() {
     items.push(json!({"apiVersion": "v1", "kind": "ConfigMap",
         "metadata": {"name": "plain", "namespace": "demo", "uid": "d0000000-0000-4000-8000-000000000001"},
         "data": {"a": "b"}}));
-    items.push(json!({"apiVersion": "batch/v1", "kind": "CronJob",
-        "metadata": {"name": "nightly", "namespace": "demo", "uid": "d0000000-0000-4000-8000-000000000002"}}));
+    items.push(
+        json!({"apiVersion": "coordination.k8s.io/v1beta1", "kind": "LeaseCandidate",
+        "metadata": {"name": "nightly", "namespace": "demo", "uid": "d0000000-0000-4000-8000-000000000002"}}),
+    );
     let bundle = json!({"apiVersion": "v1", "kind": "List", "items": items});
     let file = write_fixture(&root, "bundle.json", &serde_json::to_vec(&bundle).unwrap());
     let dd = root.join("data");
     let (code, v, _) = import(&[s(&file), "--data-dir", s(&dd)]);
     assert_eq!(code, 6, "an unserved kind is a reject: {v}");
     assert!(
-        v["rejects"][0]["key"].as_str().unwrap().contains("CronJob"),
+        v["rejects"][0]["key"]
+            .as_str()
+            .unwrap()
+            .contains("LeaseCandidate"),
         "{v}"
     );
 
@@ -1346,4 +1354,347 @@ fn autoscaling_v2_hpas_import_as_v1_with_metrics_and_behavior_preserved() {
             .get("horizontalpodautoscalers.autoscaling"),
         Some(&1)
     );
+}
+
+#[test]
+fn etcd_snapshot_imports_devicetaintrule_and_all_dra_kinds() {
+    const RULE_UID: &str = "d0000000-0000-4000-8000-000000000001";
+    const CLASS_UID: &str = "d0000000-0000-4000-8000-000000000002";
+    const CLAIM_UID: &str = "d0000000-0000-4000-8000-000000000003";
+    const TMPL_UID: &str = "d0000000-0000-4000-8000-000000000004";
+    const SLICE_UID: &str = "d0000000-0000-4000-8000-000000000005";
+
+    let rule_json = json!({
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "DeviceTaintRule",
+        "metadata": {
+            "name": "drain-gpu",
+            "uid": RULE_UID,
+            "creationTimestamp": "2026-01-02T03:04:05Z"
+        },
+        "spec": {
+            "deviceSelector": {
+                "driver": "gpu.example.com",
+                "pool": "node-a",
+                "device": "gpu-0"
+            },
+            "taint": {
+                "key": "example.com/unhealthy",
+                "value": "true",
+                "effect": "NoExecute",
+                "timeAdded": "2026-01-02T03:04:05Z"
+            }
+        }
+    });
+    let class_json = json!({
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "DeviceClass",
+        "metadata": {"name": "gpu.example.com", "uid": CLASS_UID},
+        "spec": {}
+    });
+    let claim_json = json!({
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "ResourceClaim",
+        "metadata": {"name": "claim-a", "namespace": "demo", "uid": CLAIM_UID},
+        "spec": {}
+    });
+    let tmpl_json = json!({
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "ResourceClaimTemplate",
+        "metadata": {"name": "tmpl-a", "namespace": "demo", "uid": TMPL_UID},
+        "spec": {"spec": {}}
+    });
+    let slice_json = json!({
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "ResourceSlice",
+        "metadata": {"name": "node-a-gpu", "uid": SLICE_UID},
+        "spec": {
+            "driver": "gpu.example.com",
+            "pool": {"name": "node-a", "generation": 1, "resourceSliceCount": 1}
+        }
+    });
+
+    let h = vec![
+        put(
+            5,
+            "/registry/devicetaintrules/drain-gpu",
+            serde_json::to_vec(&rule_json).unwrap(),
+        ),
+        put(
+            6,
+            "/registry/deviceclasses/gpu.example.com",
+            serde_json::to_vec(&class_json).unwrap(),
+        ),
+        put(
+            7,
+            "/registry/resourceclaims/demo/claim-a",
+            serde_json::to_vec(&claim_json).unwrap(),
+        ),
+        put(
+            8,
+            "/registry/resourceclaimtemplates/demo/tmpl-a",
+            serde_json::to_vec(&tmpl_json).unwrap(),
+        ),
+        put(
+            9,
+            "/registry/resourceslices/node-a-gpu",
+            serde_json::to_vec(&slice_json).unwrap(),
+        ),
+    ];
+
+    let root = test_dir("import-dra");
+    let snap = write_fixture(&root, "etcd-dra.db", &etcd_snapshot(&h));
+    let dd = root.join("data");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["rejected"], 0, "{v}");
+    assert_eq!(
+        v["skipped_keys"].as_array().unwrap().len(),
+        0,
+        "DRA keys must not be skipped: {v}"
+    );
+    assert_eq!(v["builtin_objects"], 5, "{v}");
+
+    let store = open_imported(&dd);
+    let (_, m) = entries(&store);
+
+    let rule = <DeviceTaintRule as ApiKind>::decode_from_storage(
+        &m.get("/registry/devicetaintrules/drain-gpu")
+            .expect("DeviceTaintRule must be restored in the checkpoint")
+            .value,
+        &rk_wire::DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rule.metadata.name, "drain-gpu");
+    assert_eq!(rule.metadata.uid, RULE_UID);
+    assert_eq!(rule.spec.taint.effect, "NoExecute");
+    assert_eq!(rule.spec.taint.key, "example.com/unhealthy");
+    assert_eq!(rule.spec.taint.value, "true");
+    let sel = rule.spec.device_selector.as_deref().unwrap();
+    assert_eq!(sel.driver.as_deref(), Some("gpu.example.com"));
+    assert_eq!(sel.pool.as_deref(), Some("node-a"));
+    assert_eq!(sel.device.as_deref(), Some("gpu-0"));
+
+    let class = <DeviceClass as ApiKind>::decode_from_storage(
+        &m["/registry/deviceclasses/gpu.example.com"].value,
+        &rk_wire::DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(class.metadata.uid, CLASS_UID);
+
+    let claim = <ResourceClaim as ApiKind>::decode_from_storage(
+        &m["/registry/resourceclaims/demo/claim-a"].value,
+        &rk_wire::DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(claim.metadata.uid, CLAIM_UID);
+
+    let tmpl = <ResourceClaimTemplate as ApiKind>::decode_from_storage(
+        &m["/registry/resourceclaimtemplates/demo/tmpl-a"].value,
+        &rk_wire::DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(tmpl.metadata.uid, TMPL_UID);
+
+    let slice = <ResourceSlice as ApiKind>::decode_from_storage(
+        &m["/registry/resourceslices/node-a-gpu"].value,
+        &rk_wire::DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(slice.metadata.uid, SLICE_UID);
+    store.shutdown();
+
+    // JSON bundle import must also recognize all 5 DRA kinds.
+    let bundle = json!({
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": [rule_json, class_json, claim_json, tmpl_json, slice_json]
+    });
+    let src =
+        rustkube::migrate::bundle::read_bundle(&serde_json::to_vec(&bundle).unwrap()).unwrap();
+    assert!(src.rejects.is_empty(), "{:?}", src.rejects);
+    let p = plan::plan(&src);
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert!(p.report.skipped.is_empty(), "{:?}", p.report.skipped);
+    assert_eq!(p.report.builtin_objects, 5);
+}
+
+#[test]
+fn etcd_snapshot_imports_v1_hpa_alongside_v2_storage_version() {
+    use rk_apiserver::kind::types::HorizontalPodAutoscaler as HpaV1;
+    use rk_apiserver::kind::types::HorizontalPodAutoscalerV2 as HpaV2;
+
+    const V1_HPA_UID: &str = "d0000000-0000-4000-8000-0000000000b1";
+    let v1_json = serde_json::to_vec(&json!({
+        "apiVersion": "autoscaling/v1",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": {
+            "name": "legacy-v1",
+            "namespace": "demo",
+            "uid": V1_HPA_UID,
+            "creationTimestamp": "2026-01-02T03:04:05Z"
+        },
+        "spec": {
+            "scaleTargetRef": {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "name": "web"
+            },
+            "minReplicas": 2,
+            "maxReplicas": 8,
+            "targetCPUUtilizationPercentage": 75
+        }
+    }))
+    .unwrap();
+
+    let h = vec![put(
+        5,
+        "/registry/horizontalpodautoscalers/demo/legacy-v1",
+        v1_json,
+    )];
+    let root = test_dir("import-hpa-v1");
+    let snap = write_fixture(&root, "etcd-hpa-v1.db", &etcd_snapshot(&h));
+    let dd = root.join("data");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["rejected"], 0, "{v}");
+    assert_eq!(v["builtin_objects"], 1, "{v}");
+
+    let store = open_imported(&dd);
+    let (_, m) = entries(&store);
+    let raw = &m
+        .get("/registry/horizontalpodautoscalers/demo/legacy-v1")
+        .expect("v1 HPA must be restored in checkpoint")
+        .value;
+    let v1 =
+        <HpaV1 as ApiKind>::decode_from_storage(raw, &rk_wire::DecodeOptions::default()).unwrap();
+    assert_eq!(v1.metadata.uid, V1_HPA_UID);
+    assert_eq!(v1.spec.scale_target_ref.name, "web");
+    assert_eq!(v1.spec.min_replicas, Some(2));
+    assert_eq!(v1.spec.max_replicas, 8);
+    assert_eq!(v1.spec.target_cpu_utilization_percentage, Some(75));
+    let v2 =
+        <HpaV2 as ApiKind>::decode_from_storage(raw, &rk_wire::DecodeOptions::default()).unwrap();
+    assert_eq!(v2.metadata.uid, V1_HPA_UID);
+    assert_eq!(v2.spec.max_replicas, 8);
+    store.shutdown();
+}
+
+/// Every built-in resource served by the shipped server
+/// (`registry::served(true, true, true)`) must either be importable through
+/// `plan::plan` (and `bundle::read_bundle`) or explicitly listed here as
+/// intentionally skipped. Adding a new served built-in kind without wiring it
+/// into snapshot import fails here.
+#[test]
+fn every_served_builtin_prefix_is_importable_or_explicitly_skipped() {
+    use rk_apiserver::registry::{self, ResourceId};
+
+    const INTENTIONALLY_SKIPPED_PREFIXES: &[&str] = &[
+        // Events are TTL-bound and not migrated (`static_skip`).
+        "/registry/events/",
+        // APIService registrations are re-created by the server (`static_skip`).
+        "/registry/apiregistration.k8s.io/apiservices/",
+    ];
+
+    let mut seen_prefixes = std::collections::BTreeSet::new();
+    for def in registry::served(true, true, true) {
+        seen_prefixes.insert(def.prefix);
+        let (ns, name) = if def.id == ResourceId::CustomResourceDefinitions {
+            ("", "samples.example.com")
+        } else if def.namespaced {
+            ("demo", "sample")
+        } else {
+            ("", "sample")
+        };
+        let key = def.key(ns, name);
+        let uid = "f0000000-0000-4000-8000-000000000001";
+        let body = if def.id == ResourceId::CustomResourceDefinitions {
+            crd(
+                "example.com",
+                "samples",
+                "Sample",
+                true,
+                &[("v1", true)],
+                uid,
+            )
+        } else {
+            let mut meta = json!({"name": name, "uid": uid});
+            if def.namespaced {
+                meta["namespace"] = json!(ns);
+            }
+            serde_json::to_vec(&json!({
+                "apiVersion": def.api_version(),
+                "kind": def.kind,
+                "metadata": meta,
+            }))
+            .unwrap()
+        };
+
+        let p = plan::plan(&source(vec![skv(key.as_bytes(), 1, body.clone())]));
+        if INTENTIONALLY_SKIPPED_PREFIXES.contains(&def.prefix) {
+            assert!(
+                p.report.rejects.is_empty(),
+                "{} {} should be skipped, not rejected: {:?}",
+                def.api_version(),
+                def.resource,
+                p.report.rejects
+            );
+            assert_eq!(
+                p.report.skipped.len(),
+                1,
+                "{} {} must be skipped: {:?}",
+                def.api_version(),
+                def.resource,
+                p.report.skipped
+            );
+            assert_eq!(p.report.builtin_objects, 0);
+        } else {
+            assert!(
+                p.report.rejects.is_empty(),
+                "{} {} rejected: {:?}",
+                def.api_version(),
+                def.resource,
+                p.report.rejects
+            );
+            assert!(
+                p.report.skipped.is_empty(),
+                "{} {} unexpectedly skipped: {:?}",
+                def.api_version(),
+                def.resource,
+                p.report.skipped
+            );
+            assert_eq!(
+                p.report.builtin_objects,
+                1,
+                "{} {} not imported",
+                def.api_version(),
+                def.resource
+            );
+            assert!(
+                plan_value(&p, key.as_bytes()).is_some(),
+                "{} {} missing from planned entries",
+                def.api_version(),
+                def.resource
+            );
+
+            // JSON bundle import must also accept every importable served kind.
+            let item: Value = serde_json::from_slice(&body).unwrap();
+            let bundle = json!({"apiVersion": "v1", "kind": "List", "items": [item]});
+            let src = rustkube::migrate::bundle::read_bundle(&serde_json::to_vec(&bundle).unwrap())
+                .unwrap();
+            assert!(
+                src.rejects.is_empty(),
+                "bundle rejected {} {}: {:?}",
+                def.api_version(),
+                def.resource,
+                src.rejects
+            );
+        }
+    }
+    for prefix in INTENTIONALLY_SKIPPED_PREFIXES {
+        assert!(
+            seen_prefixes.contains(prefix),
+            "stale INTENTIONALLY_SKIPPED_PREFIXES entry: {prefix}"
+        );
+    }
 }

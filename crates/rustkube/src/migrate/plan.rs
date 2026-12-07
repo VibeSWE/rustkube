@@ -211,13 +211,57 @@ fn static_skip(key: &str) -> Option<&'static str> {
         .map(|&(_, r)| r)
 }
 
-/// The built-in resource of an upstream key (longest prefix).
-fn builtin_def(key: &str) -> Option<&'static ResourceDef> {
-    registry::ALL
-        .iter()
-        .copied()
+/// Reads the `apiVersion` of a stored Kubernetes protobuf envelope or JSON
+/// object, when present, so resources that share one etcd storage prefix (such
+/// as `autoscaling/v1` and `autoscaling/v2` `HorizontalPodAutoscaler`) dispatch
+/// to the matching served [`ResourceDef`].
+fn stored_api_version(raw: &[u8]) -> Option<String> {
+    if raw.starts_with(b"k8s\0") {
+        let u = rk_wire::parse_unknown(raw).ok()?;
+        return (!u.api_version.is_empty()).then(|| u.api_version.to_owned());
+    }
+    if raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+        let doc: Value = serde_json::from_slice(raw).ok()?;
+        return doc
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+    }
+    None
+}
+
+/// The built-in resource of an upstream key (longest prefix across every
+/// built-in kind served by the shipped server, including opt-in
+/// `resource.k8s.io/v1` DRA kinds).
+///
+/// When multiple served versions share one etcd prefix (e.g. `autoscaling/v1`
+/// and `autoscaling/v2` under `/registry/horizontalpodautoscalers/`), matches
+/// the stored object's `apiVersion` so neither version is rejected by the
+/// other's codec.
+fn builtin_def(key: &str, raw: &[u8]) -> Option<&'static ResourceDef> {
+    let max_len = registry::served(true, true, true)
         .filter(|d| key.starts_with(d.prefix))
-        .max_by_key(|d| d.prefix.len())
+        .map(|d| d.prefix.len())
+        .max()?;
+    let mut matches = registry::served(true, true, true)
+        .filter(|d| d.prefix.len() == max_len && key.starts_with(d.prefix));
+    let first = matches.next()?;
+    let Some(second) = matches.next() else {
+        return Some(first);
+    };
+    if let Some(av) = stored_api_version(raw) {
+        if first.api_version() == av {
+            return Some(first);
+        }
+        if second.api_version() == av {
+            return Some(second);
+        }
+        if let Some(found) = matches.find(|d| d.api_version() == av) {
+            return Some(found);
+        }
+    }
+    Some(matches.last().unwrap_or(second))
 }
 
 /// Splits the part of a key after its resource prefix into `(namespace, name)`.
@@ -592,7 +636,7 @@ impl Planner {
     }
 
     fn other(&mut self, kv: &SourceKv, key: &str) {
-        if let Some(def) = builtin_def(key) {
+        if let Some(def) = builtin_def(key, &kv.value) {
             if let Err(e) = self.builtin(kv, key, def) {
                 self.reject(key, e);
             }

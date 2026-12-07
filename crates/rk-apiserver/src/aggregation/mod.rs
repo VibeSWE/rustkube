@@ -1138,13 +1138,7 @@ where
         self.dynamic_resources = true;
         let v = VersionInfo {
             version: registry::RESOURCECLAIMS.version.to_owned(),
-            resources: vec![
-                builtin_resource(&registry::DEVICECLASSES),
-                builtin_resource(&registry::DEVICETAINTRULES),
-                builtin_resource(&registry::RESOURCECLAIMS),
-                builtin_resource(&registry::RESOURCECLAIMTEMPLATES),
-                builtin_resource(&registry::RESOURCESLICES),
-            ],
+            resources: registry::DRA.iter().map(|d| builtin_resource(d)).collect(),
         };
         let group = registry::RESOURCECLAIMS.group;
         self.catalog.install(group, group_priority(group), &v);

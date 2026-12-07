@@ -829,6 +829,39 @@ pub static ALL: [&ResourceDef; 57] = [
     &STORAGEVERSIONMIGRATIONS,
 ];
 
+/// The five opt-in `resource.k8s.io/v1` (DRA) resources served when
+/// [`crate::ApiPipeline::with_dynamic_resources`] is enabled, in discovery
+/// order.
+pub static DRA: [&ResourceDef; 5] = [
+    &DEVICECLASSES,
+    &DEVICETAINTRULES,
+    &RESOURCECLAIMS,
+    &RESOURCECLAIMTEMPLATES,
+    &RESOURCESLICES,
+];
+
+/// Every built-in [`ResourceDef`] served under the given opt-in flags.
+///
+/// Single source of truth shared by [`lookup_served`] (request dispatch),
+/// [`crate::ApiPipeline::with_dynamic_resources`] (discovery catalog), and
+/// offline snapshot / bundle migration (`rustkube::migrate`).
+pub fn served(
+    crds: bool,
+    aggregation: bool,
+    dynamic_resources: bool,
+) -> impl Iterator<Item = &'static ResourceDef> {
+    ALL.into_iter()
+        .chain(crds.then_some(&CUSTOMRESOURCEDEFINITIONS))
+        .chain(aggregation.then_some(&APISERVICES))
+        .chain(
+            dynamic_resources
+                .then_some(DRA.as_slice())
+                .into_iter()
+                .flatten()
+                .copied(),
+        )
+}
+
 /// Served API groups (preferred version first), in discovery order.
 pub static GROUPS: [(&str, &str); 18] = [
     ("apps", "v1"),
@@ -881,20 +914,8 @@ pub fn lookup_served(
     aggregation: bool,
     dynamic_resources: bool,
 ) -> Option<&'static ResourceDef> {
-    lookup_opt(group, version, resource, crds, aggregation).or_else(|| {
-        if !dynamic_resources {
-            return None;
-        }
-        const DRA: [&ResourceDef; 5] = [
-            &DEVICECLASSES,
-            &RESOURCECLAIMS,
-            &RESOURCECLAIMTEMPLATES,
-            &RESOURCESLICES,
-            &DEVICETAINTRULES,
-        ];
-        DRA.into_iter()
-            .find(|d| d.group == group && d.version == version && d.resource == resource)
-    })
+    served(crds, aggregation, dynamic_resources)
+        .find(|d| d.group == group && d.version == version && d.resource == resource)
 }
 
 /// [`lookup`] plus the opt-in [`CUSTOMRESOURCEDEFINITIONS`] when `crds` and
@@ -1296,5 +1317,109 @@ mod tests {
         // Cluster-scoped default kinds still accept `metadata.namespace`.
         assert!(CLUSTERROLES.supports_field("metadata.namespace"));
         assert!(PERSISTENTVOLUMES.supports_field("metadata.namespace"));
+    }
+
+    #[test]
+    fn served_covers_every_resource_id_exhaustively() {
+        // Exhaustive chain over every `ResourceId`: adding a new variant fails
+        // to compile here until it is wired into `served(true, true, true)`.
+        let next = |id: ResourceId| -> Option<ResourceId> {
+            match id {
+                ResourceId::Pods => Some(ResourceId::Services),
+                ResourceId::Services => Some(ResourceId::Endpoints),
+                ResourceId::Endpoints => Some(ResourceId::ConfigMaps),
+                ResourceId::ConfigMaps => Some(ResourceId::Secrets),
+                ResourceId::Secrets => Some(ResourceId::ServiceAccounts),
+                ResourceId::ServiceAccounts => Some(ResourceId::Namespaces),
+                ResourceId::Namespaces => Some(ResourceId::Nodes),
+                ResourceId::Nodes => Some(ResourceId::PersistentVolumes),
+                ResourceId::PersistentVolumes => Some(ResourceId::PersistentVolumeClaims),
+                ResourceId::PersistentVolumeClaims => Some(ResourceId::Events),
+                ResourceId::Events => Some(ResourceId::LimitRanges),
+                ResourceId::LimitRanges => Some(ResourceId::ResourceQuotas),
+                ResourceId::ResourceQuotas => Some(ResourceId::ReplicationControllers),
+                ResourceId::ReplicationControllers => Some(ResourceId::PodTemplates),
+                ResourceId::PodTemplates => Some(ResourceId::Deployments),
+                ResourceId::Deployments => Some(ResourceId::ReplicaSets),
+                ResourceId::ReplicaSets => Some(ResourceId::DaemonSets),
+                ResourceId::DaemonSets => Some(ResourceId::StatefulSets),
+                ResourceId::StatefulSets => Some(ResourceId::ControllerRevisions),
+                ResourceId::ControllerRevisions => Some(ResourceId::Leases),
+                ResourceId::Leases => Some(ResourceId::EndpointSlices),
+                ResourceId::EndpointSlices => Some(ResourceId::EventsV1),
+                ResourceId::EventsV1 => Some(ResourceId::Roles),
+                ResourceId::Roles => Some(ResourceId::RoleBindings),
+                ResourceId::RoleBindings => Some(ResourceId::ClusterRoles),
+                ResourceId::ClusterRoles => Some(ResourceId::ClusterRoleBindings),
+                ResourceId::ClusterRoleBindings => Some(ResourceId::Ingresses),
+                ResourceId::Ingresses => Some(ResourceId::NetworkPolicies),
+                ResourceId::NetworkPolicies => Some(ResourceId::IngressClasses),
+                ResourceId::IngressClasses => Some(ResourceId::IpAddresses),
+                ResourceId::IpAddresses => Some(ResourceId::ServiceCidrs),
+                ResourceId::ServiceCidrs => Some(ResourceId::PodDisruptionBudgets),
+                ResourceId::PodDisruptionBudgets => Some(ResourceId::HorizontalPodAutoscalers),
+                ResourceId::HorizontalPodAutoscalers => Some(ResourceId::PriorityClasses),
+                ResourceId::PriorityClasses => Some(ResourceId::CertificateSigningRequests),
+                ResourceId::CertificateSigningRequests => Some(ResourceId::ClusterTrustBundles),
+                ResourceId::ClusterTrustBundles => Some(ResourceId::PodCertificateRequests),
+                ResourceId::PodCertificateRequests => Some(ResourceId::Jobs),
+                ResourceId::Jobs => Some(ResourceId::StorageClasses),
+                ResourceId::StorageClasses => Some(ResourceId::CsiDrivers),
+                ResourceId::CsiDrivers => Some(ResourceId::CsiNodes),
+                ResourceId::CsiNodes => Some(ResourceId::CsiStorageCapacities),
+                ResourceId::CsiStorageCapacities => Some(ResourceId::VolumeAttachments),
+                ResourceId::VolumeAttachments => Some(ResourceId::VolumeAttributesClasses),
+                ResourceId::VolumeAttributesClasses => Some(ResourceId::RuntimeClasses),
+                ResourceId::RuntimeClasses => Some(ResourceId::MutatingWebhookConfigurations),
+                ResourceId::MutatingWebhookConfigurations => {
+                    Some(ResourceId::ValidatingWebhookConfigurations)
+                }
+                ResourceId::ValidatingWebhookConfigurations => {
+                    Some(ResourceId::ValidatingAdmissionPolicies)
+                }
+                ResourceId::ValidatingAdmissionPolicies => {
+                    Some(ResourceId::ValidatingAdmissionPolicyBindings)
+                }
+                ResourceId::ValidatingAdmissionPolicyBindings => {
+                    Some(ResourceId::MutatingAdmissionPolicies)
+                }
+                ResourceId::MutatingAdmissionPolicies => {
+                    Some(ResourceId::MutatingAdmissionPolicyBindings)
+                }
+                ResourceId::MutatingAdmissionPolicyBindings => Some(ResourceId::FlowSchemas),
+                ResourceId::FlowSchemas => Some(ResourceId::PriorityLevelConfigurations),
+                ResourceId::PriorityLevelConfigurations => Some(ResourceId::CronJobs),
+                ResourceId::CronJobs => Some(ResourceId::HorizontalPodAutoscalersV2),
+                ResourceId::HorizontalPodAutoscalersV2 => {
+                    Some(ResourceId::StorageVersionMigrations)
+                }
+                ResourceId::StorageVersionMigrations => Some(ResourceId::CustomResourceDefinitions),
+                ResourceId::CustomResourceDefinitions => Some(ResourceId::ApiServices),
+                ResourceId::ApiServices => Some(ResourceId::DeviceClasses),
+                ResourceId::DeviceClasses => Some(ResourceId::ResourceClaims),
+                ResourceId::ResourceClaims => Some(ResourceId::ResourceClaimTemplates),
+                ResourceId::ResourceClaimTemplates => Some(ResourceId::ResourceSlices),
+                ResourceId::ResourceSlices => Some(ResourceId::DeviceTaintRules),
+                ResourceId::DeviceTaintRules => None,
+            }
+        };
+        let mut visited = std::collections::BTreeSet::new();
+        let mut cur = Some(ResourceId::Pods);
+        while let Some(id) = cur {
+            assert!(visited.insert(id as u8), "cycle at {id:?}");
+            let def = served(true, true, true)
+                .find(|d| d.id == id)
+                .unwrap_or_else(|| {
+                    panic!("{id:?} missing from registry::served(true, true, true)")
+                });
+            assert!(def.prefix.starts_with("/registry/") && def.prefix.ends_with('/'));
+            assert!(!def.api_version().is_empty(), "{id:?}");
+            assert_eq!(
+                lookup_served(def.group, def.version, def.resource, true, true, true).map(|d| d.id),
+                Some(id)
+            );
+            cur = next(id);
+        }
+        assert_eq!(visited.len(), served(true, true, true).count());
     }
 }
