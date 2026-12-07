@@ -131,14 +131,21 @@ pub struct LocalPathMigration {
 /// `pv.kubernetes.io/provisioned-by: rancher.io/local-path` or use the
 /// `local-path` StorageClass.
 ///
+/// Always requires `spec.persistentVolumeReclaimPolicy == "Retain"` (D-7b /
+/// R1 B3): if the source cluster PV still has `Delete` (or unset / `Recycle`),
+/// releasing the old PVC triggers Rancher's teardown helper against the same
+/// directory RustKube now serves. Patch and verify `Retain` on the source
+/// cluster PV while still bound before cutover.
+///
 /// Deliberately never copies [`OWNERSHIP_HANDOFF_ANNOTATION`] into
 /// `spec.csi.volumeAttributes`: operator consent is live state on the PV's
 /// `metadata.annotations` read by the kubelet on each stage/publish, so
 /// removing the annotation immediately revokes consent for new consumers.
 ///
 /// # Errors
-/// `INVALID_ARGUMENT` for PVs that are not local-path PVs or have no
-/// usable path.
+/// `INVALID_ARGUMENT` for PVs that are not local-path PVs or have no usable
+/// path; `FAILED_PRECONDITION` when `spec.persistentVolumeReclaimPolicy` is
+/// not `"Retain"`.
 pub fn migrate_pv(
     pv: &PersistentVolume,
     driver_name: &str,
@@ -159,6 +166,22 @@ pub fn migrate_pv(
         return Err(error::invalid(format!(
             "PV {name} was not provisioned by {LOCAL_PATH_PROVISIONER}"
         )));
+    }
+    if pv.spec.persistent_volume_reclaim_policy != "Retain" {
+        let policy = if pv.spec.persistent_volume_reclaim_policy.is_empty() {
+            "<unset>"
+        } else {
+            pv.spec.persistent_volume_reclaim_policy.as_str()
+        };
+        return Err(error::status(
+            rk_csi_node::Code::FailedPrecondition,
+            format!(
+                "refusing to adopt local-path PV {name}: persistentVolumeReclaimPolicy is \
+                 {policy:?} (must be \"Retain\" so the source K3s local-path-provisioner cannot \
+                 delete the directory RustKube serves; patch the source PV to Retain while bound \
+                 before cutover)"
+            ),
+        ));
     }
     let src = &pv.spec.persistent_volume_source;
     let raw = src

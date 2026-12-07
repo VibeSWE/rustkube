@@ -576,21 +576,21 @@ pub struct ServerConfig {
     /// `local.csi.rustkube.io` driver (`--adopt-k3s-local-path`, default
     /// `false`).
     ///
-    /// Off by default so running `rustkube-server-single` on a node that also
-    /// runs K3s fails closed whenever the K3s storage root exists and never
-    /// scans or writes `VolumeRecord`s for live K3s storage directories. Kept on
-    /// `ServerConfig` for library and unit-test coverage, but **refused
-    /// fail-fast** by `ServerConfig::validate()` and the shipped
-    /// `rustkube-server-single` server until the D-7b operator preflight
-    /// follow-up lands the two missing safety steps:
-    /// 1. Drain old-driver writable publications before upgrade (with an
-    ///    upgrade preflight that detects live adopted publications and refuses
-    ///    restart until old consumers drain and unpublish).
-    /// 2. Set and verify `persistentVolumeReclaimPolicy: Retain` on the
-    ///    **source cluster PV** while still bound, and quiesce its consumers
-    ///    and any pending teardown before handoff so the source cluster's
-    ///    `local-path-provisioner` cannot later delete the directory RustKube
-    ///    serves.
+    /// Off by default: when unset, `LocalCsi::open` fails closed whenever the
+    /// K3s storage root exists on the host (D-7g) and never scans or writes
+    /// `VolumeRecord`s for live K3s storage directories.
+    ///
+    /// Enabling this flag deliberately lifts the D-7g absence guard ONLY when
+    /// the startup adoption fence passes (`check_startup_csi_preflight`), with:
+    /// 1. `adopted_delete_policy = Retain` (never deletes adopted dirs);
+    /// 2. Per-PV `persistentVolumeReclaimPolicy: Retain` enforcement on both
+    ///    `migrate_pv` and the kubelet claim path (and `rustkube migrate
+    ///    import-snapshot --precheck` reporting every failing PV);
+    /// 3. Per-volume live ownership handoff consent derived from the PV's
+    ///    current `local.csi.rustkube.io/ownership-handoff: "true"` annotation;
+    /// 4. Offline `rustkube-server-single preflight` and
+    ///    `csi-clear-stale-publication` recovery for upgrading nodes with
+    ///    outstanding or stale adopted publications.
     pub adopt_k3s_local_path: bool,
     /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
     pub agent_join: Option<AgentJoin>,
@@ -1224,12 +1224,6 @@ impl ServerConfig {
         if self.disable_agent && self.managed_runtime.is_some() {
             return Err(err_config(
                 "--disable-agent cannot be combined with --spawn-runtime",
-            ));
-        }
-        if self.adopt_k3s_local_path {
-            return Err(err_config(
-                "--adopt-k3s-local-path: adopting K3s local-path storage is not yet supported; \
-                 see the operator preflight follow-up",
             ));
         }
         if let Some(kms) = &self.kms {

@@ -124,6 +124,26 @@ pub struct ConvertedClusterTrustBundle {
     pub from_version: String,
 }
 
+/// One PersistentVolume that fails the D-7b / R1 B3 local-path adoption
+/// precheck guard (e.g. `persistentVolumeReclaimPolicy != Retain`, or a
+/// classless `spec.local`/`spec.hostPath` PV that the adoption path cannot
+/// serve).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PvAdoptionIssue {
+    /// PV name (`metadata.name`).
+    pub name: String,
+    /// `spec.storageClassName`, or `"<none>"` when unset.
+    pub storage_class: String,
+    /// `spec.persistentVolumeReclaimPolicy`, or `"<unset>"` when empty.
+    pub reclaim_policy: String,
+    /// Volume source form (`"hostPath"`, `"local"`, `"csi"`, or `"<none>"`).
+    pub source_form: String,
+    /// Host path (or `"<none>"` if absent).
+    pub path: String,
+    /// Actionable failure reason.
+    pub reason: String,
+}
+
 /// What the planner did, per category.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
@@ -150,6 +170,9 @@ pub struct Report {
     pub skipped: Vec<Item>,
     /// Not importable faithfully (with reasons).
     pub rejects: Vec<Item>,
+    /// PersistentVolumes failing the local-path adoption precheck guard
+    /// (sorted by PV name).
+    pub pv_adoption_issues: Vec<PvAdoptionIssue>,
     /// Added to every source revision.
     pub revision_offset: u64,
     /// The bootstrap marker payload written (`in-progress`, or a RustKube source's
@@ -408,6 +431,195 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
     }
 }
 
+fn valid_clean_abs_pv_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\0') {
+        return false;
+    }
+    let p = std::path::Path::new(raw);
+    p.is_absolute()
+        && p.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        })
+}
+
+const LOCAL_PATH_PROVISIONER: &str = "rancher.io/local-path";
+const PROVISIONED_BY_ANNOTATION: &str = "pv.kubernetes.io/provisioned-by";
+const LOCAL_CSI_DRIVER: &str = "local.csi.rustkube.io";
+const CTX_ORIGIN: &str = "local.csi.rustkube.io/origin";
+const CTX_PATH: &str = "local.csi.rustkube.io/path";
+
+fn check_host_or_local_pv(
+    name: String,
+    storage_class: String,
+    reclaim_policy: String,
+    is_retain: bool,
+    is_local_path: bool,
+    source_form: &str,
+    raw_path: &str,
+) -> Option<PvAdoptionIssue> {
+    if is_local_path {
+        if !valid_clean_abs_pv_path(raw_path) {
+            return Some(PvAdoptionIssue {
+                name,
+                storage_class,
+                reclaim_policy,
+                source_form: source_form.to_owned(),
+                path: if raw_path.is_empty() {
+                    "<none>".to_owned()
+                } else {
+                    raw_path.to_owned()
+                },
+                reason: format!(
+                    "spec.{source_form}.path {raw_path:?} is not a clean absolute path"
+                ),
+            });
+        }
+        if !is_retain {
+            return Some(PvAdoptionIssue {
+                name,
+                storage_class,
+                reclaim_policy: reclaim_policy.clone(),
+                source_form: source_form.to_owned(),
+                path: raw_path.to_owned(),
+                reason: format!(
+                    "reclaimPolicy is {reclaim_policy} (must be Retain before cutover so the \
+                     source K3s local-path-provisioner cannot delete the directory RustKube \
+                     serves; patch the source PV to Retain while bound)"
+                ),
+            });
+        }
+        return None;
+    }
+    let path = if raw_path.is_empty() {
+        "<none>".to_owned()
+    } else {
+        raw_path.to_owned()
+    };
+    let reason = if is_retain {
+        format!(
+            "not adoptable by {LOCAL_CSI_DRIVER}: spec.{source_form} PV has no \
+             storageClassName=local-path and no {PROVISIONED_BY_ANNOTATION}=\
+             {LOCAL_PATH_PROVISIONER} annotation"
+        )
+    } else {
+        format!(
+            "not adoptable by {LOCAL_CSI_DRIVER}: spec.{source_form} PV has no \
+             storageClassName=local-path and no {PROVISIONED_BY_ANNOTATION}=\
+             {LOCAL_PATH_PROVISIONER} annotation, and reclaimPolicy is {reclaim_policy} \
+             (must be Retain)"
+        )
+    };
+    Some(PvAdoptionIssue {
+        name,
+        storage_class,
+        reclaim_policy,
+        source_form: source_form.to_owned(),
+        path,
+        reason,
+    })
+}
+
+/// Evaluates one `PersistentVolume` against the D-7b / R1 B3 local-path
+/// adoption guard:
+///
+/// - A `rancher.io/local-path` (`storageClassName: local-path` or
+///   `pv.kubernetes.io/provisioned-by: rancher.io/local-path`) PV with
+///   `spec.hostPath` or `spec.local` passes only when
+///   `spec.persistentVolumeReclaimPolicy == "Retain"` and its path is a clean
+///   absolute path. Otherwise it fails so a snapshot taken before patching
+///   source K3s PVs to `Retain` is flagged explicitly.
+/// - A `spec.local` or `spec.hostPath` PV WITHOUT `storageClassName: local-path`
+///   and WITHOUT `pv.kubernetes.io/provisioned-by: rancher.io/local-path`
+///   (e.g., a classless `spec.local` PV with `Retain`) is NEVER silently
+///   dropped: it is reported with its own reason because the built-in
+///   `local.csi.rustkube.io` adoption path cannot serve it.
+/// - A migrated `spec.csi` PV for `local.csi.rustkube.io` carrying
+///   `local.csi.rustkube.io/origin = "local-path"` must also have `Retain`.
+#[must_use]
+pub fn check_pv_adoption_guard(pv: &PersistentVolume) -> Option<PvAdoptionIssue> {
+    let name = pv.metadata.name.clone();
+    let storage_class = if pv.spec.storage_class_name.is_empty() {
+        "<none>".to_owned()
+    } else {
+        pv.spec.storage_class_name.clone()
+    };
+    let reclaim_policy = if pv.spec.persistent_volume_reclaim_policy.is_empty() {
+        "<unset>".to_owned()
+    } else {
+        pv.spec.persistent_volume_reclaim_policy.clone()
+    };
+    let is_retain = pv.spec.persistent_volume_reclaim_policy == "Retain";
+    let provisioned_by = pv
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(PROVISIONED_BY_ANNOTATION))
+        .map(String::as_str);
+    let is_local_path = provisioned_by == Some(LOCAL_PATH_PROVISIONER)
+        || pv.spec.storage_class_name == "local-path";
+    let src = &pv.spec.persistent_volume_source;
+
+    if let Some(csi) = src.csi.as_deref() {
+        let is_adopted_csi = csi.driver == LOCAL_CSI_DRIVER
+            && csi
+                .volume_attributes
+                .as_ref()
+                .and_then(|a| a.get(CTX_ORIGIN))
+                .map(String::as_str)
+                == Some("local-path");
+        if is_adopted_csi && !is_retain {
+            let path = csi
+                .volume_attributes
+                .as_ref()
+                .and_then(|a| a.get(CTX_PATH))
+                .cloned()
+                .unwrap_or_else(|| "<none>".to_owned());
+            return Some(PvAdoptionIssue {
+                name,
+                storage_class,
+                reclaim_policy: reclaim_policy.clone(),
+                source_form: "csi".to_owned(),
+                path,
+                reason: format!(
+                    "reclaimPolicy is {reclaim_policy} (must be Retain before cutover so the \
+                     source K3s local-path-provisioner cannot delete the directory RustKube serves)"
+                ),
+            });
+        }
+        return None;
+    }
+
+    let host_or_local = src
+        .host_path
+        .as_deref()
+        .map(|h| ("hostPath", h.path.as_str()))
+        .or_else(|| src.local.as_deref().map(|l| ("local", l.path.as_str())));
+
+    match host_or_local {
+        Some((source_form, raw_path)) => check_host_or_local_pv(
+            name,
+            storage_class,
+            reclaim_policy,
+            is_retain,
+            is_local_path,
+            source_form,
+            raw_path,
+        ),
+        None if is_local_path => Some(PvAdoptionIssue {
+            name,
+            storage_class,
+            reclaim_policy,
+            source_form: "<none>".to_owned(),
+            path: "<none>".to_owned(),
+            reason: "local-path PV has neither spec.hostPath nor spec.local source".to_owned(),
+        }),
+        None => None,
+    }
+}
+
 fn check_meta(meta: &ObjectMeta, ns: &str, name: &str) -> Result<(), String> {
     if meta.name != name || meta.namespace != ns {
         return Err(format!(
@@ -533,8 +745,18 @@ impl Planner {
         let rest = key.get(def.prefix.len()..).unwrap_or_default();
         let (ns, name) = split_rest(rest, def.namespaced)?;
         let (c, m, v) = map_revs(kv, self.offset)?;
-        let d = decode_builtin(def.id, &kv.value)?;
-        check_meta(&d.meta, ns, name)?;
+        let d = if def.id == ResourceId::PersistentVolumes {
+            let (pv, d) = decode_typed::<PersistentVolume>(&kv.value)?;
+            check_meta(&d.meta, ns, name)?;
+            if let Some(issue) = check_pv_adoption_guard(&pv) {
+                self.report.pv_adoption_issues.push(issue);
+            }
+            d
+        } else {
+            let d = decode_builtin(def.id, &kv.value)?;
+            check_meta(&d.meta, ns, name)?;
+            d
+        };
         if def.id == ResourceId::Services {
             self.reserve(&d.value, c, m)?;
         }
@@ -809,6 +1031,9 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
         .sort_by(|a, b| a.key.cmp(&b.key));
     p.report.skipped.sort_by(|a, b| a.key.cmp(&b.key));
     p.report.rejects.sort_by(|a, b| a.key.cmp(&b.key));
+    p.report
+        .pv_adoption_issues
+        .sort_by(|a, b| a.name.cmp(&b.name));
     let compacted = if src.compacted_rev == 0 {
         0
     } else {

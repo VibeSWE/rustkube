@@ -518,5 +518,83 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Preflight(cfg) => run_preflight(&cfg),
+        Command::CsiClearStalePublication {
+            data_dir,
+            volume_id,
+            target,
+            confirm_consumers_stopped,
+        } => match rustkube_server_single::csi::clear_stale_csi_publication(
+            &data_dir,
+            &volume_id,
+            &target,
+            confirm_consumers_stopped,
+        ) {
+            Ok((removed, remaining)) => {
+                let kind = match removed.kind {
+                    rk_csi_local::PublicationKind::Stage => "stage",
+                    rk_csi_local::PublicationKind::Publish => "publish",
+                };
+                write_stdout(&format!(
+                    "rustkube-server-single csi-clear-stale-publication: cleared stale {kind} \
+                     record for volume={} source={} target={} (remaining_publications={remaining}; \
+                     source data untouched)\n",
+                    removed.volume_id,
+                    removed.source.display(),
+                    removed.target.display(),
+                ));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                write_stderr(&format!("error: csi-clear-stale-publication: {e}\n"));
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+/// Read-only offline upgrade preflight (`rustkube-server-single preflight`):
+/// reuses the startup CSI adoption fence, prints every outstanding adopted
+/// publication (with drain and offline stale-clear instructions), and exits
+/// non-zero while any remain.
+fn run_preflight(cfg: &rustkube_server_single::ServerConfig) -> ExitCode {
+    match rustkube_server_single::csi::run_csi_preflight(cfg) {
+        Ok(active) if active.is_empty() => {
+            write_stdout(
+                "rustkube-server-single preflight: OK (no outstanding adopted local-path publications outside enabled roots)\n",
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(active) => {
+            write_stdout(&format!(
+                "rustkube-server-single preflight: BLOCKED ({} adopted volume(s) with outstanding writable publications)\n",
+                active.len()
+            ));
+            for entry in &active {
+                for (kind, target) in &entry.targets {
+                    let kind_str = match kind {
+                        rk_csi_local::PublicationKind::Stage => "stage",
+                        rk_csi_local::PublicationKind::Publish => "publish",
+                    };
+                    write_stdout(&format!(
+                        "  volume={} state={} kind={} source={} disabled_root={} target={}\n",
+                        entry.volume_id,
+                        entry.record_state.as_str(),
+                        kind_str,
+                        entry.source_path.display(),
+                        entry.local_path_root.display(),
+                        target.display(),
+                    ));
+                }
+            }
+            let refusal =
+                rk_csi_local::format_adopted_publications_refusal(&active, Some(&cfg.data_dir));
+            write_stderr(&format!("error: preflight: {refusal}\n"));
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            write_stderr(&format!("error: preflight: {e}\n"));
+            ExitCode::FAILURE
+        }
     }
 }

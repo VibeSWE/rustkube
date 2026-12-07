@@ -95,8 +95,10 @@ pub use driver::{
 };
 pub use publish::{PublishMode, TargetMountState};
 pub use recovery::{
-    AdoptedPublicationOutsideRoot, adopted_publications_outside_enabled_roots,
+    AdoptedPublicationOutsideRoot, AdoptedRecordState, adopted_publications_at_storage_root,
+    adopted_publications_outside_enabled_roots,
     check_no_adopted_publications_outside_enabled_roots, check_upgrade_ready,
+    clear_stale_publication, format_adopted_publications_refusal,
 };
 pub use service::{ControllerClient, RegistrationService, ServedDriver, serve};
 pub use state::{
