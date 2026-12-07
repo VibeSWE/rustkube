@@ -184,6 +184,16 @@ pub struct MountSpec {
     /// [`Self::root_identity`] (`openat2(RESOLVE_NO_MAGICLINKS)` + `fstat`)
     /// at every launch.
     pub host_path: bool,
+    /// `volumeMounts[].mountPropagation` (flags bits 2-3 of the tagged
+    /// mount table, [`mount_flags`]): `None` binds `rprivate`,
+    /// `HostToContainer` `rslave` (the source's peer group as master),
+    /// `Bidirectional` `rshared` (a peer of the source's peer group).
+    /// `Bidirectional` is refused at create unless the container holds every
+    /// capability (`privileged`, [`crate::launch::PRIVILEGED_CAPS`]), the
+    /// mount is writable and the sandbox has no user namespace; the launcher
+    /// re-checks all of it and proves the resulting peer-group relation from
+    /// the trusted `mountinfo` before the payload runs.
+    pub propagation: rk_mount::MountPropagation,
 }
 
 impl MountSpec {
@@ -274,6 +284,12 @@ pub struct ContainerSpec {
     pub pid_target: Option<ContainerId>,
     /// Effective seccomp profile (container-or-pod-inherited).
     pub seccomp_profile: SeccompProfile,
+    /// Explicit `securityContext.privileged: true` authorization from the
+    /// kubelet ([`PRIVILEGED_WIRE_TAG`]): never inferred from
+    /// [`Self::capabilities`]. Required (together with every capability) for
+    /// a `Bidirectional` mount ([`crate::launch::check_mount_propagation`]);
+    /// it grants nothing else.
+    pub privileged: bool,
 }
 
 /// Container lifecycle state.
@@ -829,6 +845,11 @@ pub const SECCOMP_WIRE_TAG: u8 = 0xC2;
 /// Optional trailing extension tag for stdio flags (`stdin`/`stdin_once`/`tty`)
 /// when carried on a [`CONTAINER_EXT_WIRE_V2`] tail.
 pub const STDIO_FLAGS_WIRE_TAG: u8 = 0xC3;
+/// Optional trailing extension tag for [`ContainerSpec::privileged`]
+/// (payload `1`; absent = `false`, so every released layout is unchanged
+/// and an older rt refuses the tag instead of dropping the authorization).
+/// Always the last tag.
+pub const PRIVILEGED_WIRE_TAG: u8 = 0xC4;
 
 fn stdio_flags_of(s: &ContainerSpec) -> u8 {
     let mut flags = 0u8;
@@ -849,12 +870,37 @@ pub fn enc_container_ext_tags(w: &mut Writer<'_>, cpu_shares: u64, seccomp: &Sec
     enc_container_ext_tags_with_stdio(w, cpu_shares, seccomp, 0);
 }
 
+/// `true` when `s` carries any optional extension tag outside a
+/// [`CONTAINER_EXT_WIRE_V2`] / [`SPEC_TAIL_WIRE_V2`] tail (`cpu_shares`,
+/// a non-`Unconfined` seccomp profile, [`ContainerSpec::privileged`]).
+#[must_use]
+pub fn has_container_ext_tags(s: &ContainerSpec) -> bool {
+    s.cpu_shares > 0 || !s.seccomp_profile.is_unconfined() || s.privileged
+}
+
+/// The optional extension tags of `s` (`cpu_shares`, `seccomp_profile`,
+/// [`PRIVILEGED_WIRE_TAG`]) for a [`MOUNTS_WIRE_V1`] / [`SPEC_TAIL_WIRE_V2`]
+/// tail (stdio flags live in the latter's header).
+pub fn enc_container_spec_ext_tags(w: &mut Writer<'_>, s: &ContainerSpec) {
+    enc_ext_tags(w, s.cpu_shares, &s.seccomp_profile, 0, s.privileged);
+}
+
 /// Like [`enc_container_ext_tags`], also encoding non-zero stdio flags.
 pub fn enc_container_ext_tags_with_stdio(
     w: &mut Writer<'_>,
     cpu_shares: u64,
     seccomp: &SeccompProfile,
     stdio_flags: u8,
+) {
+    enc_ext_tags(w, cpu_shares, seccomp, stdio_flags, false);
+}
+
+fn enc_ext_tags(
+    w: &mut Writer<'_>,
+    cpu_shares: u64,
+    seccomp: &SeccompProfile,
+    stdio_flags: u8,
+    privileged: bool,
 ) {
     if cpu_shares > 0 {
         w.u8(CPU_SHARES_WIRE_TAG);
@@ -876,6 +922,10 @@ pub fn enc_container_ext_tags_with_stdio(
         w.u8(STDIO_FLAGS_WIRE_TAG);
         w.u8(stdio_flags);
     }
+    if privileged {
+        w.u8(PRIVILEGED_WIRE_TAG);
+        w.u8(1);
+    }
 }
 
 /// Decodes optional trailing container extension tags (`cpu_shares`, `seccomp_profile`).
@@ -883,23 +933,55 @@ pub fn enc_container_ext_tags_with_stdio(
 /// # Errors
 /// Malformed or duplicated/out-of-order extension tags.
 pub fn dec_container_ext_tags(r: &mut Reader<'_>) -> Result<(u64, SeccompProfile), DecodeError> {
-    let (shares, seccomp, stdio) = dec_container_ext_tags_with_stdio(r, false)?;
-    debug_assert_eq!(stdio, 0);
-    Ok((shares, seccomp))
+    let t = dec_ext_tags(r, false)?;
+    if t.privileged {
+        return Err(DecodeError("privileged ext tag in a legacy tail"));
+    }
+    debug_assert_eq!(t.stdio, 0);
+    Ok((t.cpu_shares, t.seccomp))
 }
 
-fn dec_container_ext_tags_with_stdio(
-    r: &mut Reader<'_>,
-    allow_stdio: bool,
-) -> Result<(u64, SeccompProfile, u8), DecodeError> {
+/// Decoded optional container extension tags.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExtTags {
+    /// [`CPU_SHARES_WIRE_TAG`].
+    pub cpu_shares: u64,
+    /// [`SECCOMP_WIRE_TAG`].
+    pub seccomp: SeccompProfile,
+    /// [`STDIO_FLAGS_WIRE_TAG`] (only on a [`CONTAINER_EXT_WIRE_V2`] tail).
+    pub stdio: u8,
+    /// [`PRIVILEGED_WIRE_TAG`].
+    pub privileged: bool,
+}
+
+/// Decodes the optional extension tags of a [`MOUNTS_WIRE_V1`] /
+/// [`SPEC_TAIL_WIRE_V2`] tail, including [`PRIVILEGED_WIRE_TAG`]
+/// (stdio flags are refused there).
+///
+/// # Errors
+/// Malformed or duplicated/out-of-order extension tags.
+pub fn dec_container_spec_ext_tags(r: &mut Reader<'_>) -> Result<ExtTags, DecodeError> {
+    dec_ext_tags(r, false)
+}
+
+fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, DecodeError> {
     let mut shares = 0u64;
     let mut seccomp = SeccompProfile::Unconfined;
     let mut stdio = 0u8;
+    let mut privileged = false;
     let mut saw_shares = false;
     let mut saw_seccomp = false;
     let mut saw_stdio = false;
     while r.remaining() > 0 {
         match r.u8()? {
+            // Always the last tag; payload exactly `1` (canonical).
+            PRIVILEGED_WIRE_TAG if !privileged => {
+                if r.u8()? != 1 {
+                    return Err(DecodeError("privileged ext"));
+                }
+                privileged = true;
+            }
+            _ if privileged => return Err(DecodeError("container ext tag after privileged")),
             CPU_SHARES_WIRE_TAG if !saw_shares && !saw_seccomp && !saw_stdio => {
                 let s = r.u64()?;
                 if s == 0 {
@@ -927,7 +1009,12 @@ fn dec_container_ext_tags_with_stdio(
             _ => return Err(DecodeError("container ext tag")),
         }
     }
-    Ok((shares, seccomp, stdio))
+    Ok(ExtTags {
+        cpu_shares: shares,
+        seccomp,
+        stdio,
+        privileged,
+    })
 }
 
 fn enc_sandbox_spec_tail(w: &mut Writer<'_>, s: &SandboxSpec) {
@@ -942,26 +1029,23 @@ fn enc_sandbox_spec_tail(w: &mut Writer<'_>, s: &SandboxSpec) {
 /// then the trailing extension/mount table in its most compact released layout.
 pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
     enc_container_spec_fields(w, s);
-    if let Some(target) = s.pid_target {
-        enc_container_ext_v2_with_stdio(
-            w,
-            &s.mounts,
-            Some(target),
-            s.cpu_shares,
-            &s.seccomp_profile,
-            stdio_flags_of(s),
-        );
+    if s.pid_target.is_some() {
+        enc_container_ext_spec(w, s);
     } else if needs_spec_tail_v2(s) {
         enc_spec_tail_v2(w, s);
-        enc_container_ext_tags(w, s.cpu_shares, &s.seccomp_profile);
+        enc_container_spec_ext_tags(w, s);
+    } else if has_container_ext_tags(s) {
+        enc_mounts(w, &s.mounts);
+        enc_container_spec_ext_tags(w, s);
     } else {
-        enc_container_tail_full(w, &s.mounts, None, s.cpu_shares, &s.seccomp_profile);
+        enc_mounts_tail(w, &s.mounts);
     }
 }
 
 /// P1-5: `true` for a **non-empty** mount table made only of path-only
 /// grants exactly as `127db85` encoded them (no `sub_path`, no
-/// `subpath_symlinks_beneath`, no `root_identity`) — i.e. what
+/// `subpath_symlinks_beneath`, no `root_identity`, no `host_path`, no
+/// `mountPropagation`) — i.e. what
 /// [`dec_mounts_legacy`] produces. Such a table is re-encoded in that same
 /// compact layout ([`enc_mounts_legacy`]), never grown into the tagged one.
 #[must_use]
@@ -972,6 +1056,7 @@ pub fn is_legacy_mount_table(mounts: &[MountSpec]) -> bool {
                 && m.sub_path.is_empty()
                 && !m.subpath_symlinks_beneath
                 && !m.host_path
+                && m.propagation == rk_mount::MountPropagation::None
         })
 }
 
@@ -1045,6 +1130,8 @@ pub struct SpecTail {
     pub cpu_shares: u64,
     /// Effective seccomp profile.
     pub seccomp_profile: SeccompProfile,
+    /// [`ContainerSpec::privileged`] ([`PRIVILEGED_WIRE_TAG`]).
+    pub privileged: bool,
 }
 
 /// Encodes the trailing mounts + optional `pid_target` + optional `cpu_shares`
@@ -1127,15 +1214,18 @@ pub fn enc_container_ext_v2_with_stdio(
     enc_container_ext_tags_with_stdio(w, cpu_shares, seccomp, stdio_flags);
 }
 
-/// Encodes [`CONTAINER_EXT_WIRE_V2`] directly from a [`ContainerSpec`].
+/// Encodes [`CONTAINER_EXT_WIRE_V2`] directly from a [`ContainerSpec`]
+/// (including [`PRIVILEGED_WIRE_TAG`]).
 pub fn enc_container_ext_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
-    enc_container_ext_v2_with_stdio(
+    w.u8(CONTAINER_EXT_WIRE_V2);
+    enc_mounts_body(w, &s.mounts);
+    w.opt(s.pid_target.as_ref(), enc_id);
+    enc_ext_tags(
         w,
-        &s.mounts,
-        s.pid_target,
         s.cpu_shares,
         &s.seccomp_profile,
         stdio_flags_of(s),
+        s.privileged,
     );
 }
 
@@ -1200,10 +1290,18 @@ fn enc_mounts_body(w: &mut Writer<'_>, mounts: &[MountSpec]) {
 /// Per-mount flags byte of the tagged mount table: bit 0 =
 /// `subpath_symlinks_beneath` (so `0` / `1` stay byte-identical to the
 /// released bool), bit 1 = [`MountSpec::host_path`] (a strict-bool decoder
-/// of an older runtime refuses it: fail closed).
+/// of an older runtime refuses it: fail closed), bits 2-3 =
+/// [`MountSpec::propagation`] ([`rk_mount::MountPropagation::code`]: `None`
+/// keeps every released byte unchanged; an older runtime refuses any other
+/// value instead of silently binding it `rprivate`).
 fn mount_flags(m: &MountSpec) -> u8 {
-    u8::from(m.subpath_symlinks_beneath) | (u8::from(m.host_path) << 1)
+    u8::from(m.subpath_symlinks_beneath)
+        | (u8::from(m.host_path) << 1)
+        | (m.propagation.code() << 2)
 }
+
+/// Mask of every defined [`mount_flags`] bit.
+const MOUNT_FLAGS_MASK: u8 = 0b1111;
 
 /// Encodes exit info (also used by the journal).
 pub fn enc_exit(w: &mut Writer<'_>, e: &ExitInfo) {
@@ -1652,6 +1750,7 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
     spec.pid_target = tail.pid_target;
     spec.cpu_shares = tail.cpu_shares;
     spec.seccomp_profile = tail.seccomp_profile;
+    spec.privileged = tail.privileged;
     Ok(spec)
 }
 
@@ -1678,11 +1777,12 @@ pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
         Err(v2_err) => {
             let tagged = dec_exact(tail, |r| {
                 let mounts = dec_mounts(r)?;
-                let (cpu_shares, seccomp_profile) = dec_container_ext_tags(r)?;
+                let t = dec_container_spec_ext_tags(r)?;
                 Ok(SpecTail {
                     mounts,
-                    cpu_shares,
-                    seccomp_profile,
+                    cpu_shares: t.cpu_shares,
+                    seccomp_profile: t.seccomp,
+                    privileged: t.privileged,
                     ..SpecTail::default()
                 })
             });
@@ -1720,15 +1820,16 @@ pub fn dec_spec_tail_v2(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
         return Err(DecodeError("spec tail flags"));
     }
     let mounts = dec_mounts_body(r)?;
-    let (cpu_shares, seccomp_profile) = dec_container_ext_tags(r)?;
+    let t = dec_container_spec_ext_tags(r)?;
     Ok(SpecTail {
         mounts,
         stdin: (flags & SPEC_FLAG_STDIN) != 0,
         stdin_once: (flags & SPEC_FLAG_STDIN_ONCE) != 0,
         tty: (flags & SPEC_FLAG_TTY) != 0,
         pid_target: None,
-        cpu_shares,
-        seccomp_profile,
+        cpu_shares: t.cpu_shares,
+        seccomp_profile: t.seccomp,
+        privileged: t.privileged,
     })
 }
 
@@ -1745,15 +1846,17 @@ pub fn dec_container_ext_spec(r: &mut Reader<'_>) -> Result<SpecTail, DecodeErro
     if pid_target.is_none() {
         return Err(DecodeError("container ext v2 requires pid_target"));
     }
-    let (cpu_shares, seccomp_profile, flags) = dec_container_ext_tags_with_stdio(r, true)?;
+    let t = dec_ext_tags(r, true)?;
+    let flags = t.stdio;
     Ok(SpecTail {
         mounts,
         stdin: (flags & SPEC_FLAG_STDIN) != 0,
         stdin_once: (flags & SPEC_FLAG_STDIN_ONCE) != 0,
         tty: (flags & SPEC_FLAG_TTY) != 0,
         pid_target,
-        cpu_shares,
-        seccomp_profile,
+        cpu_shares: t.cpu_shares,
+        seccomp_profile: t.seccomp,
+        privileged: t.privileged,
     })
 }
 
@@ -1844,6 +1947,7 @@ pub fn dec_mounts_legacy(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeErr
             subpath_symlinks_beneath: false,
             root_identity: None,
             host_path: false,
+            propagation: Default::default(),
         });
     }
     Ok(mounts)
@@ -1895,6 +1999,7 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         cpu_shares: 0,
         pid_target: None,
         seccomp_profile: SeccompProfile::Unconfined,
+        privileged: false,
     })
 }
 
@@ -1920,9 +2025,11 @@ fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
         let read_only = r.bool()?;
         // See [`mount_flags`].
         let flags = r.u8()?;
-        if flags > 0b11 {
+        if flags & !MOUNT_FLAGS_MASK != 0 {
             return Err(DecodeError("mount flags"));
         }
+        let propagation = rk_mount::MountPropagation::from_code((flags >> 2) & 0b11)
+            .ok_or(DecodeError("mount propagation"))?;
         mounts.push(MountSpec {
             source_root,
             sub_path,
@@ -1931,6 +2038,7 @@ fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
             subpath_symlinks_beneath: (flags & 1) != 0,
             root_identity: r.opt(|r| Ok((r.u64()?, r.u64()?)))?,
             host_path: (flags & 2) != 0,
+            propagation,
         });
     }
     Ok(mounts)
@@ -2283,6 +2391,7 @@ pub(crate) mod strategies {
                     cpu_shares: 0,
                     pid_target: None,
                     seccomp_profile: SeccompProfile::Unconfined,
+                    privileged: false,
                 },
             )
     }
@@ -2571,6 +2680,7 @@ pub(crate) mod pre_mount_fixtures {
             subpath_symlinks_beneath: false,
             root_identity: None,
             host_path: false,
+            propagation: Default::default(),
         }
     }
 
@@ -2613,6 +2723,7 @@ pub(crate) mod pre_mount_fixtures {
             cpu_shares: 0,
             pid_target: None,
             seccomp_profile: SeccompProfile::Unconfined,
+            privileged: false,
         }
     }
 }
@@ -2760,6 +2871,7 @@ mod tests {
                 subpath_symlinks_beneath: true,
                 root_identity: Some((0x803, 4242)),
                 host_path: false,
+                propagation: Default::default(),
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -3083,6 +3195,7 @@ mod tests {
             subpath_symlinks_beneath: false,
             root_identity: Some((1, 2)),
             host_path: false,
+            propagation: Default::default(),
         });
         let c_req2 = Frame::Request {
             req_id: 4,
@@ -3161,6 +3274,7 @@ mod tests {
                     subpath_symlinks_beneath: false,
                     root_identity: Some((11, 42)),
                     host_path: false,
+                    propagation: Default::default(),
                 }];
             }
             let frame = Frame::Request {
@@ -3362,6 +3476,7 @@ mod tests {
                 subpath_symlinks_beneath: false,
                 root_identity: Some((10, 20)),
                 host_path: true,
+                propagation: Default::default(),
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/p/volumes/v".into(),
@@ -3371,6 +3486,7 @@ mod tests {
                 subpath_symlinks_beneath: false,
                 root_identity: Some((10, 21)),
                 host_path: false,
+                propagation: Default::default(),
             },
         ];
         let req = Frame::Request {
@@ -3406,5 +3522,146 @@ mod tests {
         assert_eq!(new.last(), Some(&0b10));
         let last = [*new.last().unwrap()];
         assert!(Reader::new(&last).bool().is_err());
+    }
+
+    /// `mountPropagation` rides bits 2-3 of the mount flags byte: `None`
+    /// keeps the released bytes, `HostToContainer` / `Bidirectional`
+    /// round-trip through every mount-table layout, and the unused code `3`
+    /// or any higher bit is rejected (never guessed as `rprivate`).
+    #[test]
+    fn mount_propagation_wire_roundtrip_and_strict_decode() {
+        use rk_mount::MountPropagation as P;
+        let mount = |p: P, host_path: bool| MountSpec {
+            source_root: "/var/lib/rk/kubelet/pods/p/volumes/v".into(),
+            sub_path: String::new(),
+            container_path: "/plugins".into(),
+            read_only: false,
+            subpath_symlinks_beneath: true,
+            root_identity: Some((10, 21)),
+            host_path,
+            propagation: p,
+        };
+        let mut spec = ContainerSpec {
+            id: Some(ContainerId::new("c-prop").unwrap()),
+            pod_uid: Some(PodUid::new("p-prop").unwrap()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/r".into(),
+            mounts: vec![
+                mount(P::None, false),
+                mount(P::HostToContainer, true),
+                mount(P::Bidirectional, false),
+                mount(P::Bidirectional, true),
+            ],
+            ..ContainerSpec::default()
+        };
+        let req = Frame::Request {
+            req_id: 7,
+            req: Request::CreateContainer(Box::new(spec.clone())),
+        };
+        assert_eq!(rt(&req), req);
+        spec.stdin = true;
+        let req = Frame::Request {
+            req_id: 8,
+            req: Request::CreateContainer(Box::new(spec.clone())),
+        };
+        assert_eq!(rt(&req), req);
+
+        let flags_of = |p: P, host_path: bool| {
+            let mut buf = Vec::new();
+            enc_mounts(&mut Writer::new(&mut buf), &[mount(p, host_path)]);
+            dec_mounts(&mut Reader::new(&buf)).unwrap();
+            // version, count (u32), 3 length-prefixed strings, read_only,
+            // then the flags byte.
+            let m = mount(p, host_path);
+            let at = 1 + 4 + (4 + m.source_root.len()) + 4 + (4 + m.container_path.len()) + 1;
+            (buf, at)
+        };
+        let (none, at) = flags_of(P::None, false);
+        assert_eq!(none.get(at), Some(&0b01), "None: released byte");
+        let (h2c, _) = flags_of(P::HostToContainer, true);
+        assert_eq!(h2c.get(at), Some(&0b0111));
+        let (bidi, _) = flags_of(P::Bidirectional, false);
+        assert_eq!(bidi.get(at), Some(&0b1001));
+        for bad in [0b1101_u8, 0b1111, 0b1_0000, 0x80] {
+            let mut b = bidi.clone();
+            if let Some(f) = b.get_mut(at) {
+                *f = bad;
+            }
+            assert!(dec_mounts(&mut Reader::new(&b)).is_err(), "{bad:#b}");
+        }
+    }
+
+    /// The explicit `privileged` authorization survives every container-spec
+    /// tail layout (requests, events, compacted journal snapshots), is
+    /// absent from the bytes when `false` (released layouts unchanged), and
+    /// decodes strictly: payload exactly `1`, once, last.
+    #[test]
+    fn privileged_flag_wire_roundtrip_and_strict_decode() {
+        let base = ContainerSpec {
+            id: Some(ContainerId::new("c-priv").unwrap()),
+            pod_uid: Some(PodUid::new("p-priv").unwrap()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/r".into(),
+            ..ContainerSpec::default()
+        };
+        let enc = |s: &ContainerSpec| {
+            let mut buf = Vec::new();
+            enc_container_spec(&mut Writer::new(&mut buf), s);
+            buf
+        };
+        let dec = |b: &[u8]| dec_container_spec(&mut Reader::new(b));
+        let variants: [fn(&mut ContainerSpec); 5] = [
+            |_| {},
+            |s| s.cpu_shares = 512,
+            |s| s.seccomp_profile = SeccompProfile::RuntimeDefault,
+            |s| s.tty = true,
+            |s| s.pid_target = Some(ContainerId::new("target").unwrap()),
+        ];
+        for tweak in variants {
+            let mut off = base.clone();
+            tweak(&mut off);
+            let mut on = off.clone();
+            on.privileged = true;
+            let (b_off, b_on) = (enc(&off), enc(&on));
+            assert_eq!(dec(&b_off).unwrap(), off);
+            assert_eq!(dec(&b_on).unwrap(), on);
+            assert!(
+                !b_off.ends_with(&[PRIVILEGED_WIRE_TAG, 1]),
+                "absent when false"
+            );
+            assert!(b_on.ends_with(&[PRIVILEGED_WIRE_TAG, 1]), "last tag");
+            // Non-canonical payload, duplicate, or a tag after it.
+            for bad in [
+                [&b_off[..], &[PRIVILEGED_WIRE_TAG, 2][..]].concat(),
+                [&b_on[..], &[PRIVILEGED_WIRE_TAG, 1][..]].concat(),
+                [
+                    &b_on[..],
+                    &[CPU_SHARES_WIRE_TAG, 0, 0, 0, 0, 0, 0, 0, 9][..],
+                ]
+                .concat(),
+            ] {
+                assert!(dec(&bad).is_err(), "{on:?}");
+            }
+        }
+        // The legacy decoder never silently drops the authorization.
+        let mut buf = Vec::new();
+        enc_container_spec_ext_tags(
+            &mut Writer::new(&mut buf),
+            &ContainerSpec {
+                privileged: true,
+                ..ContainerSpec::default()
+            },
+        );
+        assert!(dec_container_ext_tags(&mut Reader::new(&buf)).is_err());
+        let mut r = Reader::new(&buf);
+        assert!(dec_container_spec_ext_tags(&mut r).unwrap().privileged);
+        // ... and a `CreateContainer` request frame carries it.
+        let mut on = base.clone();
+        on.privileged = true;
+        let req = Frame::Request {
+            req_id: 9,
+            req: Request::CreateContainer(Box::new(on)),
+        };
+        assert_eq!(rt(&req), req);
     }
 }

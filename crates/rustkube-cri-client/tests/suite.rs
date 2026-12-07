@@ -1002,6 +1002,7 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
             kubelet_managed: true,
             create_missing_sub_path: true,
             is_host_path: false,
+            propagation: Default::default(),
         }],
         security: SecurityConfig {
             uid: 1000,
@@ -2645,6 +2646,150 @@ async fn host_path_volumes_never_take_the_direct_path() {
         volume_dir(logs.path(), "u", "managed")
     );
     // Detach any staged mount before the mock goes (privileged runs).
+    rt.remove_sandbox("u").await.expect("remove sandbox");
+    srv.stop().await;
+}
+
+/// A propagating `hostPath` (a CSI node plugin's `plugins` / `pods` dirs)
+/// can never be staged (a staged clone is `rprivate`): with an authorized
+/// `mountPropagation` (the policy every layer shares) it is handed over
+/// **directly** by its verified host path with the CRI propagation, proven
+/// in the runtime's own view and again before `StartContainer`; an
+/// unauthorized one is refused before `CreateContainer`.
+#[tokio::test]
+async fn propagating_host_paths_are_handed_directly_when_authorized() {
+    use rk_kubelet::runtime::MountPropagation as P;
+    let mut srv = MockServer::start("prophp").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    // The sandbox of a pod with a privileged container is privileged.
+    rt.create_sandbox(&SandboxConfig {
+        privileged: true,
+        ..sandbox("u", rt.handler())
+    })
+    .await
+    .expect("sandbox");
+    let mk = |name: &str, p: P, privileged: bool, ro: bool| {
+        let mut c = container("u", name, logs.path());
+        c.security.privileged = privileged;
+        if let Some(m) = c.mounts.first_mut() {
+            m.kubelet_managed = false;
+            m.is_host_path = true;
+            m.read_only = ro;
+            m.propagation = p;
+        }
+        c
+    };
+    for (name, p, privileged, ro, why) in [
+        ("unpriv", P::Bidirectional, false, false, "privileged"),
+        ("bidiro", P::Bidirectional, true, true, "read-only"),
+        ("h2cro", P::HostToContainer, false, true, "read-only"),
+    ] {
+        let e = rt
+            .create_container(&mk(name, p, privileged, ro))
+            .await
+            .expect_err(name);
+        assert_eq!(e.kind(), ErrorKind::Config, "{name}: {e}");
+        assert!(e.detail().contains(why), "{name}: {e}");
+    }
+    assert_eq!(
+        srv.mock.count("CreateContainer"),
+        0,
+        "refused before create"
+    );
+    for (i, (name, p, privileged)) in [
+        ("bidi", P::Bidirectional, true),
+        ("h2c", P::HostToContainer, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c = mk(name, p, privileged, false);
+        rt.create_container(&c).await.expect(name);
+        let m = srv
+            .mock
+            .st()
+            .create_requests
+            .get(i)
+            .and_then(|r| r.config.as_ref()?.mounts.first().cloned())
+            .expect("mount");
+        assert_eq!(
+            PathBuf::from(&m.host_path),
+            volume_dir(logs.path(), "u", name),
+            "{name}: handed over directly, never staged"
+        );
+        assert_eq!(
+            m.propagation,
+            rustkube_cri_client::runtime::cri_propagation(p) as i32,
+            "{name}"
+        );
+        rt.start_container(&c.id)
+            .await
+            .expect("start re-proves the host path");
+    }
+    rt.remove_sandbox("u").await.expect("remove sandbox");
+    srv.stop().await;
+}
+
+/// A runtime in the kubelet's mount namespace whose own view of every
+/// path is the real one until `swapped`, then another inode.
+#[derive(Debug)]
+struct SwappableView(Arc<std::sync::atomic::AtomicBool>);
+
+impl MountNamespaceProbe for SwappableView {
+    fn mount_ns(&self, _pid: Option<u32>) -> std::io::Result<(u64, u64)> {
+        Ok((9, 1))
+    }
+
+    fn mountinfo(&self, _pid: Option<u32>) -> std::io::Result<String> {
+        Ok("22 1 0:21 / / rw shared:7 - ext4 /dev/sda1 rw\n".to_owned())
+    }
+
+    fn stat_in_root(&self, _pid: u32, path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+        if self.0.load(Ordering::SeqCst) {
+            return Ok((0, 0));
+        }
+        std::fs::symlink_metadata(path).map(|m| (m.dev(), m.ino()))
+    }
+}
+
+/// Astra R2: a directly handed propagating `hostPath` is re-proven in the
+/// runtime's own view right before `StartContainer` — a runtime mount swap
+/// between create and start is refused (`Volume`) and the container is
+/// removed, never started.
+#[tokio::test]
+async fn direct_host_path_runtime_view_is_reproven_at_start() {
+    use rk_kubelet::runtime::MountPropagation as P;
+    let mut srv = MockServer::start("propswap").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
+        .expect("connect")
+        .with_mount_namespace_probe(Arc::new(SwappableView(Arc::clone(&swapped))));
+    rt.create_sandbox(&SandboxConfig {
+        privileged: true,
+        ..sandbox("u", rt.handler())
+    })
+    .await
+    .expect("sandbox");
+    let mut c = container("u", "bidi", logs.path());
+    c.security.privileged = true;
+    if let Some(m) = c.mounts.first_mut() {
+        m.kubelet_managed = false;
+        m.is_host_path = true;
+        m.read_only = false;
+        m.propagation = P::Bidirectional;
+    }
+    rt.create_container(&c).await.expect("create");
+    assert_eq!(srv.mock.count("CreateContainer"), 1);
+    swapped.store(true, Ordering::SeqCst);
+    let e = rt.start_container(&c.id).await.expect_err("swapped view");
+    assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+    assert!(e.detail().contains("another inode"), "{e}");
+    assert_eq!(srv.mock.count("StartContainer"), 0, "never started");
+    assert_eq!(srv.mock.count("RemoveContainer"), 1, "removed");
     rt.remove_sandbox("u").await.expect("remove sandbox");
     srv.stop().await;
 }

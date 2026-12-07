@@ -345,9 +345,11 @@ pub fn launch_spec(
         },
         no_new_privs: spec.no_new_privs,
         caps: full.then_some(spec.capabilities),
+        privileged: spec.privileged && full,
         env: spec.env.iter().map(OsString::from).collect(),
         volume_root: None,
         volume_root_ident: None,
+        allow_host_paths: Vec::new(),
         mounts: if full {
             spec.mounts
                 .iter()
@@ -359,6 +361,7 @@ pub fn launch_spec(
                     subpath_symlinks_beneath: m.subpath_symlinks_beneath,
                     root_identity: m.root_identity,
                     host_path: m.host_path,
+                    propagation: m.propagation,
                 })
                 .collect()
         } else {
@@ -1298,6 +1301,20 @@ impl Rt {
             crate::userns::validate_container_ids(m, spec.uid, spec.gid, &spec.groups)
                 .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
         }
+        // Re-authorized at every start (also for a spec recovered from the
+        // journal): `Bidirectional` only for an explicitly privileged
+        // container; any propagating mode only on a writable bind outside a
+        // user-namespaced sandbox. The launcher checks it again.
+        for m in &spec.mounts {
+            crate::launch::check_mount_propagation(
+                m.propagation,
+                spec.privileged,
+                Some(spec.capabilities),
+                m.read_only,
+                sb_user_ns.is_some(),
+            )
+            .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
+        }
         let target_pid_handoff = match spec.pid_target {
             Some(target_id) => {
                 let target = self
@@ -1337,6 +1354,17 @@ impl Rt {
                     crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION,
                 ));
             }
+            // B3 at every start (also for a spec recovered from the
+            // journal), against this rt's **current** flags: every source
+            // lies strictly below `--volume-root` or, for a `host_path`
+            // grant, below a daemon `--allow-host-path` prefix. The launcher
+            // re-checks both on what it actually opens.
+            crate::handlers::validate_mount_roots(
+                &spec,
+                self.cfg.volume_root.as_deref(),
+                &self.cfg.allow_host_paths,
+            )
+            .map_err(|(_, why)| api_err(ErrorCode::FailedPrecondition, why))?;
             if spec.mounts.iter().any(|m| !m.host_path) {
                 let pin = self.pinned_volume_root()?;
                 let fd = pin.fd().try_clone_to_owned().map_err(|e| {
@@ -1388,6 +1416,9 @@ impl Rt {
         // launches still pending after an rt restart.
         ls.volume_root.clone_from(&self.cfg.volume_root);
         ls.volume_root_ident = vroot.as_ref().map(|(_, ident)| *ident);
+        // The daemon's own `host_path` authorization (never the caller's):
+        // the launcher refuses every `host_path` source outside it.
+        ls.allow_host_paths.clone_from(&self.cfg.allow_host_paths);
         let t0 = Instant::now();
         let (ours, mut child) = match self.spawn_launcher("container", &ls) {
             Ok(x) => x,
@@ -2091,6 +2122,7 @@ mod tests {
                 subpath_symlinks_beneath: true,
                 root_identity: Some((2049, 77)),
                 host_path: false,
+                propagation: Default::default(),
             },
             crate::api::MountSpec {
                 source_root: "/v/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -2100,6 +2132,7 @@ mod tests {
                 subpath_symlinks_beneath: false,
                 root_identity: None,
                 host_path: false,
+                propagation: Default::default(),
             },
         ];
         let mut ls = launch_spec(&with_mounts, id, Isolation::Full, None, None);
@@ -2141,6 +2174,7 @@ mod tests {
                 subpath_symlinks_beneath: false,
                 root_identity: Some((1, 2)),
                 host_path: false,
+                propagation: Default::default(),
             }],
             ..ContainerSpec::default()
         };

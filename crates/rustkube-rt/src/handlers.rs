@@ -5,7 +5,7 @@
 //! Lists and snapshots are split into frames that each fit [`crate::api::MAX_FRAME`].
 
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::api::{
@@ -138,6 +138,20 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
             // never covered by a volume (the launcher re-checks after resolution).
             return bad("mount container_path must not cover /sys/fs/cgroup");
         }
+        // `Bidirectional` (container mounts reach the host) only for an
+        // explicitly privileged container (holding every capability), any
+        // propagating mode only on a writable mount; the sandbox's user
+        // namespace is checked in `create_container` and the launcher
+        // re-checks everything.
+        if let Err(e) = crate::launch::check_mount_propagation(
+            m.propagation,
+            s.privileged,
+            Some(s.capabilities),
+            m.read_only,
+            false,
+        ) {
+            return Err(api_err(ErrorCode::InvalidArgument, e.to_string()));
+        }
     }
     let mut dsts: Vec<&str> = s.mounts.iter().map(|m| m.container_path.as_str()).collect();
     dsts.sort_unstable();
@@ -172,6 +186,26 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
     Ok(())
 }
 
+/// A user-namespaced (`hostUsers: false`) sandbox never gets a
+/// propagating (`HostToContainer` / `Bidirectional`) bind
+/// ([`crate::launch::check_mount_propagation`]).
+///
+/// # Errors
+/// `InvalidArgument`.
+pub fn check_userns_propagation(s: &ContainerSpec) -> Result<(), ApiErr> {
+    for m in &s.mounts {
+        crate::launch::check_mount_propagation(
+            m.propagation,
+            s.privileged,
+            Some(s.capabilities),
+            m.read_only,
+            true,
+        )
+        .map_err(|e| api_err(ErrorCode::InvalidArgument, e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// Error text for a mount without a pinned `root_identity` (a path-only
 /// grant decoded from a pre-confinement `127db85` record).
 pub const LEGACY_MOUNT_NEEDS_AUTHORIZATION: &str = "mount has no pinned root_identity \
@@ -189,27 +223,55 @@ pub fn is_strict_relative(p: &str) -> bool {
                 .all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 255))
 }
 
-/// Non-`host_path` mounts are only accepted when rt has a `--volume-root` and
-/// every such `source_root` lies strictly below it (re-checked by the launcher
-/// on the pinned `--volume-root` fd at every launch, including recovered ones).
-/// Kubelet-validated `host_path` mounts (`m.host_path == true`) may lie outside
-/// `--volume-root` and are verified against their mandatory pinned
-/// `root_identity` at launch time.
+/// B3 source authorization, decided by **this daemon's** flags only (a
+/// caller-supplied bit never widens it):
+/// * a non-`host_path` mount needs rt's `--volume-root` and a `source_root`
+///   strictly below it (re-checked by the launcher on the pinned
+///   `--volume-root` fd at every launch, including recovered ones);
+/// * a kubelet-validated `host_path` mount (`m.host_path == true`) needs an
+///   `--allow-host-path` prefix the `source_root` equals or lies strictly
+///   below ([`host_path_allowed`]); it is verified against its mandatory
+///   pinned `root_identity` at launch time. Without any `--allow-host-path`
+///   every `host_path` mount is refused, so with neither flag **all** mounts
+///   are disabled.
+///
+/// Checked at create and again at every start (against the current flags).
 ///
 /// # Errors
 /// `InvalidArgument` with the reason.
-pub fn validate_mount_roots(s: &ContainerSpec, volume_root: Option<&Path>) -> Result<(), ApiErr> {
-    if !s.mounts.iter().any(|m| !m.host_path) {
-        return Ok(());
-    }
-    let Some(root) = volume_root else {
-        return Err(api_err(
-            ErrorCode::InvalidArgument,
-            "mounts require rt --volume-root (none configured: bind mounts disabled)",
-        ));
-    };
-    for m in s.mounts.iter().filter(|m| !m.host_path) {
-        if !ids::is_strictly_below(Path::new(&m.source_root), root) {
+pub fn validate_mount_roots(
+    s: &ContainerSpec,
+    volume_root: Option<&Path>,
+    allow_host_paths: &[PathBuf],
+) -> Result<(), ApiErr> {
+    for m in &s.mounts {
+        let src = Path::new(&m.source_root);
+        if m.host_path {
+            if !host_path_allowed(src, allow_host_paths) {
+                return Err(api_err(
+                    ErrorCode::InvalidArgument,
+                    if allow_host_paths.is_empty() {
+                        format!(
+                            "hostPath mount source_root {:?} requires rt --allow-host-path (none configured: hostPath mounts disabled)",
+                            m.source_root
+                        )
+                    } else {
+                        format!(
+                            "hostPath mount source_root {:?} is not below any rt --allow-host-path",
+                            m.source_root
+                        )
+                    },
+                ));
+            }
+            continue;
+        }
+        let Some(root) = volume_root else {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                "mounts require rt --volume-root (none configured: bind mounts disabled)",
+            ));
+        };
+        if !ids::is_strictly_below(src, root) {
             return Err(api_err(
                 ErrorCode::InvalidArgument,
                 format!(
@@ -220,6 +282,19 @@ pub fn validate_mount_roots(s: &ContainerSpec, volume_root: Option<&Path>) -> Re
         }
     }
     Ok(())
+}
+
+/// `true` when the (normalized absolute) `source_root` equals or lies
+/// strictly below one of the daemon's `--allow-host-path` prefixes
+/// (lexical, component-wise; the launcher additionally requires the
+/// opened inode's real path below a prefix and checks the pinned identity,
+/// [`crate::launch::open_host_path_mount_source`]).
+#[must_use]
+pub fn host_path_allowed(source_root: &Path, allow_host_paths: &[PathBuf]) -> bool {
+    ids::is_normalized_absolute(source_root)
+        && allow_host_paths
+            .iter()
+            .any(|p| source_root == p.as_path() || ids::is_strictly_below(source_root, p))
 }
 
 /// Validates a sandbox spec (hostname: `[A-Za-z0-9.-]{1,64}`, or empty when
@@ -808,6 +883,7 @@ impl Rt {
         if let Some(m) = sb.spec.user_ns {
             crate::userns::validate_container_ids(m, spec.uid, spec.gid, &spec.groups)
                 .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
+            check_userns_propagation(&spec)?;
         }
         if let Some(target_id) = spec.pid_target {
             let live_ok = self.live(&target_id).is_some_and(|l| {
@@ -827,7 +903,11 @@ impl Rt {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
-        validate_mount_roots(&spec, self.cfg.volume_root.as_deref())?;
+        validate_mount_roots(
+            &spec,
+            self.cfg.volume_root.as_deref(),
+            &self.cfg.allow_host_paths,
+        )?;
         if !ids::is_strictly_below(Path::new(&spec.log_path), &self.cfg.log_root) {
             return Err(api_err(
                 ErrorCode::InvalidArgument,
@@ -1488,6 +1568,7 @@ mod tests {
             subpath_symlinks_beneath: false,
             root_identity: Some((1, 2)),
             host_path: false,
+            propagation: Default::default(),
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -1530,6 +1611,75 @@ mod tests {
         assert!(e.1.contains("/sys/fs/cgroup"), "{}", e.1);
     }
 
+    /// rt refuses an unauthorized propagating bind at create (before
+    /// anything is journaled): `Bidirectional` needs the explicit
+    /// `privileged` flag **and** every capability; any propagating mode
+    /// needs a writable mount and never rides a user-namespaced sandbox;
+    /// `None` is accepted for any container.
+    #[test]
+    fn mount_propagation_is_authorized_at_create() {
+        use crate::api::MountSpec;
+        use rk_mount::MountPropagation as P;
+        let mount = |p: P, ro: bool| MountSpec {
+            source_root: "/v/pods/u/volumes/x/y".into(),
+            sub_path: String::new(),
+            container_path: "/plugins".into(),
+            read_only: ro,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+            host_path: false,
+            propagation: p,
+        };
+        let mut s = spec();
+        s.rootfs = "/rootfs".into();
+        for privileged in [false, true] {
+            s.privileged = privileged;
+            for caps in [0, crate::launch::PRIVILEGED_CAPS] {
+                s.capabilities = caps;
+                for ro in [false, true] {
+                    s.mounts = vec![mount(P::None, ro)];
+                    validate_container_spec(&s, Isolation::Full).unwrap();
+                    check_userns_propagation(&s).unwrap();
+                }
+                s.mounts = vec![mount(P::HostToContainer, false)];
+                validate_container_spec(&s, Isolation::Full).unwrap();
+                // Submounts propagated in later are neither idmapped nor
+                // read-only: refused in a user namespace and on `ro`.
+                let (code, msg) = check_userns_propagation(&s).unwrap_err();
+                assert_eq!(code, ErrorCode::InvalidArgument);
+                assert!(msg.contains("hostUsers: false"), "{msg}");
+                s.mounts = vec![mount(P::HostToContainer, true)];
+                let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
+                assert_eq!(code, ErrorCode::InvalidArgument);
+                assert!(msg.contains("read-only"), "{msg}");
+            }
+        }
+        // `Bidirectional` needs the explicit `privileged` flag **and** every
+        // capability: neither alone authorizes it.
+        s.mounts = vec![mount(P::Bidirectional, false)];
+        for (privileged, caps) in [
+            (false, crate::launch::PRIVILEGED_CAPS),
+            (true, crate::launch::PRIVILEGED_CAPS & !(1 << 21)),
+            (true, 0),
+        ] {
+            s.privileged = privileged;
+            s.capabilities = caps;
+            let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
+            assert_eq!(code, ErrorCode::InvalidArgument);
+            assert!(msg.contains("privileged"), "{privileged} {caps:x}: {msg}");
+        }
+        s.privileged = true;
+        s.capabilities = crate::launch::PRIVILEGED_CAPS;
+        s.mounts = vec![mount(P::Bidirectional, true)];
+        let (_, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
+        assert!(msg.contains("read-only"), "{msg}");
+        s.mounts = vec![mount(P::Bidirectional, false)];
+        validate_container_spec(&s, Isolation::Full).unwrap();
+        let (code, msg) = check_userns_propagation(&s).unwrap_err();
+        assert_eq!(code, ErrorCode::InvalidArgument);
+        assert!(msg.contains("hostUsers: false"), "{msg}");
+    }
+
     #[test]
     fn sandbox_spec_validation() {
         let mut s = SandboxSpec {
@@ -1570,8 +1720,10 @@ mod tests {
         s.hostname.clear();
         assert!(validate_sandbox_spec(&s).is_ok());
 
-        // hostPath mounts are accepted outside --volume-root when pinned, while
-        // regular mounts outside --volume-root remain rejected.
+        // B3: a `host_path` mount is accepted only below a daemon-configured
+        // `--allow-host-path` (never because the caller set the bit), and
+        // regular mounts only strictly below `--volume-root`; with neither
+        // flag every mount is refused.
         let mut cs = spec();
         cs.rootfs = "/rootfs".into();
         cs.mounts = vec![crate::api::MountSpec {
@@ -1582,11 +1734,36 @@ mod tests {
             subpath_symlinks_beneath: false,
             root_identity: Some((1, 2)),
             host_path: true,
+            propagation: Default::default(),
         }];
-        validate_mount_roots(&cs, Some(Path::new("/var/lib/rk/kubelet/pods"))).unwrap();
-        validate_mount_roots(&cs, None).unwrap();
+        let vr = Some(Path::new("/var/lib/rk/kubelet/pods"));
+        let etc = [PathBuf::from("/etc")];
+        let kubelet = [PathBuf::from("/var/lib/rk/kubelet")];
+        validate_mount_roots(&cs, vr, &etc).unwrap();
+        validate_mount_roots(&cs, None, &etc).unwrap();
+        validate_mount_roots(&cs, None, &[PathBuf::from("/etc/hosts")]).unwrap();
+        for (vr, allow) in [(vr, &[][..]), (None, &[][..]), (vr, &kubelet[..])] {
+            let e = validate_mount_roots(&cs, vr, allow).unwrap_err();
+            assert_eq!(e.0, ErrorCode::InvalidArgument);
+            assert!(e.1.contains("--allow-host-path"), "{}", e.1);
+        }
+        // Lexical component prefix only: `/etcetera` is not below `/etc`.
+        cs.mounts[0].source_root = "/etcetera".into();
+        assert!(validate_mount_roots(&cs, vr, &etc).is_err());
+        cs.mounts[0].source_root = "/var/lib/rk/kubelet/pods".into();
+        validate_mount_roots(&cs, vr, &kubelet).unwrap();
+        cs.mounts[0].source_root = "/etc/hosts".into();
         cs.mounts[0].host_path = false;
-        assert!(validate_mount_roots(&cs, Some(Path::new("/var/lib/rk/kubelet/pods"))).is_err());
+        assert!(validate_mount_roots(&cs, vr, &etc).is_err());
+        assert!(validate_mount_roots(&cs, None, &etc).is_err());
+        cs.mounts[0].source_root = "/var/lib/rk/kubelet/pods/p/volumes/v".into();
+        validate_mount_roots(&cs, vr, &[]).unwrap();
+        assert!(validate_mount_roots(&cs, None, &kubelet).is_err());
+        assert!(host_path_allowed(Path::new("/x/y"), &[PathBuf::from("/")]));
+        assert!(!host_path_allowed(
+            Path::new("/x/../y"),
+            &[PathBuf::from("/")]
+        ));
     }
 
     /// B4: a `hostNetwork` sandbox is created (never `Unsupported`), reported

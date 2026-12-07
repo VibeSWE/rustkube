@@ -64,6 +64,123 @@ impl Propagation {
     }
 }
 
+/// Kubernetes `volumeMounts[].mountPropagation` (`core/v1.MountPropagationMode`),
+/// the single mapping shared by the kubelet, its runtime adapters and
+/// `rustkube-rt`. [`Self::propagation`] is the recursive kernel propagation
+/// type each mode is published with:
+///
+/// | Kubernetes | [`Propagation`] | host → container | container → host |
+/// | :--- | :--- | :---: | :---: |
+/// | `None` (default) | [`Propagation::RPrivate`] | no | no |
+/// | `HostToContainer` | [`Propagation::RSlave`] | yes | no |
+/// | `Bidirectional` | [`Propagation::RShared`] | yes | yes |
+///
+/// `Bidirectional` is privileged-only (upstream `validateMountPropagation`);
+/// every layer that publishes it re-checks that itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MountPropagation {
+    /// `None`: private binds, nothing propagates either way.
+    #[default]
+    None,
+    /// `HostToContainer`: host mounts beneath the source propagate into the
+    /// container; mounts made in the container never reach the host.
+    HostToContainer,
+    /// `Bidirectional`: as `HostToContainer`, and mounts made in the
+    /// container beneath the volume propagate back to the host (CSI node
+    /// plugins, FUSE mounters).
+    Bidirectional,
+}
+
+impl MountPropagation {
+    /// Parses the API value; an unset or empty field is `None` (the
+    /// upstream default). Values are case-sensitive, like the API enum.
+    #[must_use]
+    pub fn parse(v: Option<&str>) -> Option<Self> {
+        match v {
+            None | Some("" | "None") => Some(Self::None),
+            Some("HostToContainer") => Some(Self::HostToContainer),
+            Some("Bidirectional") => Some(Self::Bidirectional),
+            Some(_) => None,
+        }
+    }
+
+    /// The API spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::HostToContainer => "HostToContainer",
+            Self::Bidirectional => "Bidirectional",
+        }
+    }
+
+    /// The recursive kernel propagation type of the published bind.
+    #[must_use]
+    pub const fn propagation(self) -> Propagation {
+        match self {
+            Self::None => Propagation::RPrivate,
+            Self::HostToContainer => Propagation::RSlave,
+            Self::Bidirectional => Propagation::RShared,
+        }
+    }
+
+    /// Wire code (`0` / `1` / `2`), the CRI `MountPropagation` numbering.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::HostToContainer => 1,
+            Self::Bidirectional => 2,
+        }
+    }
+
+    /// Inverse of [`Self::code`]; unknown codes are `None` (fail closed).
+    #[must_use]
+    pub const fn from_code(c: u8) -> Option<Self> {
+        match c {
+            0 => Some(Self::None),
+            1 => Some(Self::HostToContainer),
+            2 => Some(Self::Bidirectional),
+            _ => None,
+        }
+    }
+
+    /// The one authorization policy every layer applies (the kubelet's
+    /// validation, `rustkube-kubelet-rt`, the CRI backend and `rustkube-rt`
+    /// at create, start and in the launcher — defense in depth, fail
+    /// closed). `Err` carries the reason, phrased to follow
+    /// `"mountPropagation <mode> "`:
+    /// * `None` is always allowed;
+    /// * `Bidirectional` (`rshared`: container mounts reach the host)
+    ///   requires a `privileged` container;
+    /// * any propagating mode is refused on a `read_only` mount and in a
+    ///   user-namespaced pod (`hostUsers: false`): a submount that arrives
+    ///   **later** through the peer group / master is created by the kernel
+    ///   without the bind's `MOUNT_ATTR_RDONLY` or `MOUNT_ATTR_IDMAP`, so
+    ///   neither guarantee could be kept for it.
+    ///
+    /// # Errors
+    /// The violated rule.
+    pub const fn authorize(
+        self,
+        privileged: bool,
+        read_only: bool,
+        user_namespaced: bool,
+    ) -> Result<(), &'static str> {
+        match self {
+            Self::None => Ok(()),
+            Self::Bidirectional if !privileged => Err("is available only to privileged containers"),
+            _ if read_only => Err(
+                "is not allowed on a read-only mount (submounts propagated in later would not be read-only)",
+            ),
+            _ if user_namespaced => Err(
+                "is not allowed in a pod with hostUsers: false (submounts propagated in later would not be idmapped)",
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Per-mount attributes for a published mount.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MountAttrs {
@@ -792,6 +909,88 @@ mod tests {
             b"5 1 0:9 / /noswap rw,noswap - tmpfs noswap rw\n",
             5
         ));
+    }
+
+    #[test]
+    fn mount_propagation_maps_api_values_onto_kernel_types() {
+        use MountPropagation as M;
+        for (v, want, prop) in [
+            (None, M::None, Propagation::RPrivate),
+            (Some(""), M::None, Propagation::RPrivate),
+            (Some("None"), M::None, Propagation::RPrivate),
+            (
+                Some("HostToContainer"),
+                M::HostToContainer,
+                Propagation::RSlave,
+            ),
+            (
+                Some("Bidirectional"),
+                M::Bidirectional,
+                Propagation::RShared,
+            ),
+        ] {
+            let got = M::parse(v).expect("known value");
+            assert_eq!(got, want);
+            assert_eq!(got.propagation(), prop);
+            assert_eq!(M::from_code(got.code()), Some(got));
+            assert_eq!(M::parse(Some(got.as_str())), Some(got));
+        }
+        for bad in [
+            "none",
+            "bidirectional",
+            "rshared",
+            "rslave",
+            "Private",
+            " None",
+        ] {
+            assert_eq!(M::parse(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(M::from_code(3), None);
+        assert_eq!(M::default(), M::None);
+        // `authorize(privileged, read_only, user_namespaced)`.
+        for (p, privileged, ro, userns, want) in [
+            (M::None, false, true, true, None),
+            (M::HostToContainer, false, false, false, None),
+            (M::HostToContainer, true, false, false, None),
+            (M::HostToContainer, false, true, false, Some("read-only")),
+            (
+                M::HostToContainer,
+                true,
+                false,
+                true,
+                Some("hostUsers: false"),
+            ),
+            (M::Bidirectional, true, false, false, None),
+            (M::Bidirectional, false, false, false, Some("privileged")),
+            (M::Bidirectional, false, true, true, Some("privileged")),
+            (M::Bidirectional, true, true, false, Some("read-only")),
+            (
+                M::Bidirectional,
+                true,
+                false,
+                true,
+                Some("hostUsers: false"),
+            ),
+        ] {
+            match (p.authorize(privileged, ro, userns), want) {
+                (Ok(()), None) => {}
+                (Err(e), Some(w)) => assert!(e.contains(w), "{p:?}: {e}"),
+                (got, want) => panic!("{p:?} {privileged} {ro} {userns}: {got:?} vs {want:?}"),
+            }
+        }
+        // `MS_SHARED` / `MS_SLAVE` / `MS_PRIVATE`, always recursive.
+        assert_eq!(
+            Propagation::RShared.flags(),
+            MountPropagationFlags::SHARED | MountPropagationFlags::REC
+        );
+        assert_eq!(
+            Propagation::RSlave.flags(),
+            MountPropagationFlags::DOWNSTREAM | MountPropagationFlags::REC
+        );
+        assert_eq!(
+            Propagation::RPrivate.flags(),
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC
+        );
     }
 
     #[test]

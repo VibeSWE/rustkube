@@ -294,6 +294,10 @@ impl PartialEq for VolumeHandle {
 
 impl Eq for VolumeHandle {}
 
+/// `volumeMounts[].mountPropagation` of a [`Mount`] (re-exported so runtime
+/// adapters without their own `rk-mount` dependency name the same type).
+pub use rk_mount::MountPropagation;
+
 /// One bind mount into a container.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Mount {
@@ -335,6 +339,14 @@ pub struct Mount {
     /// `true` when backed by a `hostPath` volume (may live outside the
     /// kubelet's `--volume-root`, verified by its pinned `root` identity).
     pub is_host_path: bool,
+    /// `volumeMounts[].mountPropagation`, already validated by
+    /// [`crate::volumes::validate_mount_propagation`]
+    /// ([`MountPropagation::authorize`]: `Bidirectional` only for a
+    /// privileged container; any propagating mode only on a writable mount
+    /// of a pod without `hostUsers: false`).
+    /// A propagating mount is never staged ([`Self::stage_host_path`]
+    /// refuses it): runtimes clone it from the pinned source itself.
+    pub propagation: MountPropagation,
 }
 
 /// Permission bits a created `subPath` component inherits from its volume
@@ -522,10 +534,13 @@ impl Mount {
     /// pinned inode (`open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)` of
     /// [`Self::root`]) is attached on it with `move_mount`. The returned
     /// path then names exactly the verified inode for as long as it stays
-    /// staged ([`PrivateDir::unstage_entries`]).
+    /// staged ([`PrivateDir::unstage_entries`]). The staged clone is always
+    /// `rprivate`, so a mount with a propagating [`Self::propagation`] is
+    /// refused (see there).
     ///
     /// # Errors
-    /// [`ErrorKind::Volume`] without a pinned root, for an invalid `name`,
+    /// [`ErrorKind::Volume`] without a pinned root, for a propagating
+    /// `mountPropagation`, for an invalid `name`,
     /// or when the mount cannot be staged (no `CAP_SYS_ADMIN`, no new mount
     /// API); nothing is left behind on failure.
     pub fn stage_host_path(&self, dir: &PrivateDir, name: &str) -> Result<PathBuf> {
@@ -538,6 +553,21 @@ impl Mount {
                 format!("mount {:?}: volume root is not pinned", self.container_path),
             ));
         };
+        if self.propagation != MountPropagation::None {
+            // A staged clone stays `rprivate`; one that kept the source's
+            // peer group would be a host-visible peer / slave of (typically)
+            // an ancestor of the staging directory itself, so every later
+            // staging would propagate into it again (exponential mount
+            // growth on the host). Never degrade to `rprivate` silently.
+            return Err(err(
+                ErrorKind::Volume,
+                format!(
+                    "mount {:?}: mountPropagation {} cannot be staged; the runtime must clone the pinned source directly",
+                    self.container_path,
+                    self.propagation.as_str()
+                ),
+            ));
+        }
         if !is_component(name) {
             return Err(err(
                 ErrorKind::Volume,

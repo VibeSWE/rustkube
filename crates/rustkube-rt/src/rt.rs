@@ -124,9 +124,17 @@ pub struct RtConfig {
     pub cgroup_parent: PathBuf,
     /// Base for default log paths (`--log-root`).
     pub log_root: PathBuf,
-    /// Authorized pod-volumes root (`--volume-root`): every bind-mount
-    /// `source_root` must lie strictly below it. `None` disables mounts.
+    /// Authorized pod-volumes root (`--volume-root`): every non-`host_path`
+    /// bind-mount `source_root` must lie strictly below it. `None` disables
+    /// those mounts.
     pub volume_root: Option<PathBuf>,
+    /// Daemon-level `hostPath` authorization (`--allow-host-path`,
+    /// repeatable; default none): a `host_path` mount's `source_root` must
+    /// equal or lie strictly below one of these normalized absolute
+    /// prefixes ([`crate::handlers::validate_mount_roots`], re-checked at
+    /// start and by the launcher). Empty disables every `host_path` mount —
+    /// the caller's `host_path` bit alone never bypasses `--volume-root`.
+    pub allow_host_paths: Vec<PathBuf>,
     /// API uid allow-list (`--allow-uid`, repeatable; default: own uid).
     pub allow_uids: Vec<u32>,
     /// CRI log rotation (`--max-log-size`, `--max-log-files`).
@@ -159,6 +167,7 @@ impl RtConfig {
             cgroup_parent: PathBuf::from(DEFAULT_CGROUP_PARENT),
             log_root: PathBuf::from("/var/log/pods"),
             volume_root: None,
+            allow_host_paths: Vec::new(),
             allow_uids: Vec::new(),
             rotation: RotationPolicy {
                 max_size: 10 * 1024 * 1024,
@@ -203,6 +212,13 @@ impl RtConfig {
                     ));
                 }
                 self.volume_root = Some(p);
+            }
+            "--allow-host-path" => {
+                let p = PathBuf::from(v);
+                if !crate::ids::is_normalized_absolute(&p) {
+                    return Err(bad("--allow-host-path must be a normalized absolute path"));
+                }
+                self.allow_host_paths.push(p);
             }
             "--allow-uid" => self
                 .allow_uids
@@ -1452,8 +1468,32 @@ mod tests {
             (Isolation::None, &[7][..], 4096, 2)
         );
         assert_eq!(c.socket_path(), PathBuf::from("/run/rk/rt.sock"));
+        // `hostPath` mounts are off unless the daemon itself allows them.
+        assert!(c.allow_host_paths.is_empty());
         assert!(RtConfig::parse(vec!["--anchor".into(), "a".into()], 1).is_err());
         assert!(RtConfig::parse(vec!["--bogus".into(), "x".into()], 1).is_err());
+        let with = |extra: &[&str]| {
+            let mut a: Vec<OsString> = ["--anchor", "a", "--run-dir", "/run/rk"]
+                .iter()
+                .map(OsString::from)
+                .collect();
+            a.extend(extra.iter().map(OsString::from));
+            RtConfig::parse(a, 1)
+        };
+        let c = with(&[
+            "--allow-host-path",
+            "/var/lib/rk/kubelet",
+            "--allow-host-path",
+            "/srv",
+        ])
+        .unwrap();
+        assert_eq!(
+            c.allow_host_paths,
+            [PathBuf::from("/var/lib/rk/kubelet"), PathBuf::from("/srv")]
+        );
+        for bad in ["rel", "/a/../b", "/a/./b", ""] {
+            assert!(with(&["--allow-host-path", bad]).is_err(), "{bad:?}");
+        }
     }
 
     /// R3 P1-1: an EXISTING `--run-dir` that is not a private `0700`

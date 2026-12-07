@@ -3660,8 +3660,13 @@ impl<E: KubeletEnv> Worker<E> {
         let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let empty = PodVolumes::default();
         let vols = self.st.volumes.as_ref().unwrap_or(&empty);
-        let mut mounts =
-            container_mounts(c, vols, &forced_read_only(pod), &|s| expand(s, &lookup))?;
+        let mut mounts = container_mounts(
+            c,
+            vols,
+            &forced_read_only(pod),
+            pod.spec.host_users == Some(false),
+            &|s| expand(s, &lookup),
+        )?;
         if let Some((host_path, handle)) = &self.st.resolv_conf {
             if !mounts
                 .iter()
@@ -3678,6 +3683,7 @@ impl<E: KubeletEnv> Worker<E> {
                     kubelet_managed: true,
                     create_missing_sub_path: false,
                     is_host_path: false,
+                    propagation: rk_mount::MountPropagation::None,
                 });
             }
         }
@@ -3702,6 +3708,7 @@ impl<E: KubeletEnv> Worker<E> {
                 kubelet_managed: true,
                 create_missing_sub_path: false,
                 is_host_path: false,
+                propagation: rk_mount::MountPropagation::None,
             });
         }
         if let Some((host_path, handle)) = &self.st.etc_hosts {
@@ -3717,6 +3724,7 @@ impl<E: KubeletEnv> Worker<E> {
                     kubelet_managed: true,
                     create_missing_sub_path: false,
                     is_host_path: false,
+                    propagation: rk_mount::MountPropagation::None,
                 });
             }
         }
@@ -4149,11 +4157,18 @@ impl<E: KubeletEnv> Worker<E> {
                 name: rec.volume,
                 sub_path: rec.sub_path,
                 sub_path_expr: String::new(),
+                mount_propagation: None,
                 ..vm.clone()
             }],
             ..v1::Container::default()
         };
-        match container_mounts(&only, pv, &forced_read_only(&self.pod), &|s| s.to_owned()) {
+        match container_mounts(
+            &only,
+            pv,
+            &forced_read_only(&self.pod),
+            self.pod.spec.host_users == Some(false),
+            &|s| s.to_owned(),
+        ) {
             Ok(ms) => match ms.into_iter().next() {
                 Some(mount) => {
                     let v = TermVolume {

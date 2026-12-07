@@ -419,6 +419,7 @@ fn whole_file_host_path_binds_with_an_empty_sub_path() {
         kubelet_managed: false,
         create_missing_sub_path: false,
         is_host_path: true,
+        propagation: Default::default(),
     };
     let fd = mount("").open_source().expect("whole-file bind source");
     let got = std::fs::File::from(fd).metadata().expect("fstat");
@@ -470,6 +471,7 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
         kubelet_managed: false,
         create_missing_sub_path: vols.kubelet_managed.contains("data"),
         is_host_path: false,
+        propagation: Default::default(),
     };
     assert!(
         vols.kubelet_managed.contains("data"),
@@ -607,6 +609,7 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
         &c,
         &vols,
         &std::collections::BTreeSet::new(),
+        false,
         &str::to_owned,
     )
     .expect("mounts");
@@ -637,6 +640,7 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
         kubelet_managed: false,
         create_missing_sub_path: false,
         is_host_path: true,
+        propagation: Default::default(),
     };
     assert_eq!(
         hand.open_source().map_err(|e| e.kind()).err(),
@@ -703,6 +707,7 @@ fn nested_writable_sub_path_creation_preserves_setgid() {
         kubelet_managed: true,
         create_missing_sub_path: true,
         is_host_path: false,
+        propagation: Default::default(),
     };
     m.open_source().expect("nested subPath auto-mkdir");
     for p in ["a", "a/b", "a/b/c"] {
@@ -847,24 +852,221 @@ fn pvc_bound_csi_volumes_are_planned_and_published_through_the_csi_host() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// R1 P2: only `mountPropagation: None` is implemented; the others fail
-/// closed instead of silently running with private propagation.
+/// `mountPropagation` maps `None` / `HostToContainer` / `Bidirectional`
+/// onto `rprivate` / `rslave` / `rshared`; unknown spellings fail closed
+/// instead of silently running with private propagation, `Bidirectional`
+/// (container mounts propagate into the host) is refused for a
+/// non-privileged container, and any propagating mode is refused on a
+/// read-only mount or in a `hostUsers: false` pod (submounts propagated in
+/// later would be neither read-only nor idmapped) — independently of API
+/// admission (defense-in-depth).
 #[test]
-fn unsupported_mount_propagation_is_rejected() {
+fn mount_propagation_is_mapped_and_bidirectional_is_privileged_only() {
+    use rk_kubelet::ErrorKind;
     use rk_kubelet::volumes::validate_mount_propagation;
+    use rk_mount::{MountPropagation as M, Propagation as P};
     let vm = |p: Option<&str>| v1::VolumeMount {
         name: "data".to_owned(),
         mount_path: "/data".to_owned(),
         mount_propagation: p.map(str::to_owned),
         ..v1::VolumeMount::default()
     };
-    for ok in [None, Some(""), Some("None")] {
-        validate_mount_propagation(&vm(ok)).unwrap();
+    // (privileged, read_only, user_namespaced): every combination may use
+    // `None`.
+    let all = [false, true];
+    for (v, want, kernel) in [
+        (None, M::None, P::RPrivate),
+        (Some(""), M::None, P::RPrivate),
+        (Some("None"), M::None, P::RPrivate),
+    ] {
+        for priv_ in all {
+            for ro in all {
+                for userns in all {
+                    let got = validate_mount_propagation(&vm(v), priv_, ro, userns)
+                        .unwrap_or_else(|e| panic!("{v:?} {priv_} {ro} {userns}: {e}"));
+                    assert_eq!(got, want);
+                    assert_eq!(got.propagation(), kernel);
+                }
+            }
+        }
     }
-    for bad in ["HostToContainer", "Bidirectional", "none", "rshared"] {
-        let e = validate_mount_propagation(&vm(Some(bad))).unwrap_err();
-        assert!(e.to_string().contains("not supported"), "{bad}: {e}");
+    // `HostToContainer`: any container, but only writable and without a
+    // user namespace.
+    let h2c = vm(Some("HostToContainer"));
+    for priv_ in all {
+        let got = validate_mount_propagation(&h2c, priv_, false, false).expect("h2c");
+        assert_eq!(got, M::HostToContainer);
+        assert_eq!(got.propagation(), P::RSlave);
+        for (ro, userns, why) in [
+            (true, false, "read-only"),
+            (false, true, "hostUsers: false"),
+            (true, true, "read-only"),
+        ] {
+            let e = validate_mount_propagation(&h2c, priv_, ro, userns).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Config);
+            assert!(
+                e.to_string().contains(why),
+                "h2c {priv_} {ro} {userns}: {e}"
+            );
+        }
     }
+    let bidi = vm(Some("Bidirectional"));
+    let got = validate_mount_propagation(&bidi, true, false, false).expect("privileged rw");
+    assert_eq!(got, M::Bidirectional);
+    assert_eq!(got.propagation(), P::RShared);
+    for (priv_, ro, userns, why) in [
+        (false, false, false, "privileged"),
+        (false, true, true, "privileged"),
+        (true, true, false, "read-only"),
+        (true, false, true, "hostUsers: false"),
+        (true, true, true, "read-only"),
+    ] {
+        let e = validate_mount_propagation(&bidi, priv_, ro, userns).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.to_string().contains(why), "{priv_} {ro} {userns}: {e}");
+    }
+    for bad in [
+        "none",
+        "bidirectional",
+        "rshared",
+        "rslave",
+        "Private",
+        "HostToContainer ",
+    ] {
+        for priv_ in all {
+            let e = validate_mount_propagation(&vm(Some(bad)), priv_, false, false).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Config);
+            assert!(e.to_string().contains("not supported"), "{bad}: {e}");
+        }
+    }
+}
+
+/// `container_mounts` derives the `Bidirectional` gate from the container's
+/// own `securityContext.privileged`, the **effective** read-only mode (a
+/// kubelet-forced read-only volume counts) and the pod's `hostUsers`, and
+/// carries the validated propagation on every runtime [`Mount`].
+#[test]
+fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan, container_mounts};
+
+    let root = scratch("propagation");
+    let plans = vec![
+        VolumePlan {
+            name: "plugins".to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+            },
+        },
+        VolumePlan {
+            name: "host".to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+            },
+        },
+    ];
+    let mgr = HostVolumeManager::new(&root, false);
+    let vols = mgr.setup("pod-propagation-1", &plans).expect("setup");
+    let mk = |privileged: Option<bool>, ro: bool| v1::Container {
+        name: "csi".to_owned(),
+        security_context: privileged.map(|p| {
+            Box::new(v1::SecurityContext {
+                privileged: Some(p),
+                ..v1::SecurityContext::default()
+            })
+        }),
+        volume_mounts: vec![
+            v1::VolumeMount {
+                name: "plugins".to_owned(),
+                mount_path: "/plugins".to_owned(),
+                mount_propagation: Some("Bidirectional".to_owned()),
+                read_only: ro,
+                ..v1::VolumeMount::default()
+            },
+            v1::VolumeMount {
+                name: "host".to_owned(),
+                mount_path: "/host".to_owned(),
+                mount_propagation: Some("HostToContainer".to_owned()),
+                ..v1::VolumeMount::default()
+            },
+        ],
+        ..v1::Container::default()
+    };
+    let none = std::collections::BTreeSet::new();
+    let ok = container_mounts(&mk(Some(true), false), &vols, &none, false, &str::to_owned)
+        .expect("privileged Bidirectional");
+    let by = |p: &str| {
+        ok.iter()
+            .find(|m| m.container_path == p)
+            .map(|m| m.propagation)
+    };
+    assert_eq!(
+        by("/plugins"),
+        Some(rk_mount::MountPropagation::Bidirectional)
+    );
+    assert_eq!(
+        by("/host"),
+        Some(rk_mount::MountPropagation::HostToContainer)
+    );
+    // A non-privileged container keeps `HostToContainer`, but never on a
+    // (forced) read-only mount or in a `hostUsers: false` pod.
+    let h2c_only = |c: v1::Container| v1::Container {
+        volume_mounts: c
+            .volume_mounts
+            .into_iter()
+            .filter(|vm| vm.name == "host")
+            .collect(),
+        ..c
+    };
+    let none_ro = std::collections::BTreeSet::new();
+    let h2c = container_mounts(
+        &h2c_only(mk(None, false)),
+        &vols,
+        &none_ro,
+        false,
+        &str::to_owned,
+    )
+    .expect("unprivileged HostToContainer");
+    assert_eq!(
+        h2c.iter().map(|m| m.propagation).collect::<Vec<_>>(),
+        [rk_mount::MountPropagation::HostToContainer]
+    );
+    let forced: std::collections::BTreeSet<String> = std::iter::once("host".to_owned()).collect();
+    for (ro, userns, why) in [
+        (&forced, false, "read-only"),
+        (&none_ro, true, "hostUsers: false"),
+    ] {
+        let e = container_mounts(
+            &h2c_only(mk(None, false)),
+            &vols,
+            ro,
+            userns,
+            &str::to_owned,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.to_string().contains(why), "h2c {why}: {e}");
+    }
+    for (c, forced, userns, why) in [
+        (mk(None, false), false, false, "privileged"),
+        (mk(Some(false), false), false, false, "privileged"),
+        (mk(Some(true), true), false, false, "read-only"),
+        (mk(Some(true), false), true, false, "read-only"),
+        (mk(Some(true), false), false, true, "hostUsers: false"),
+    ] {
+        let ro: std::collections::BTreeSet<String> = if forced {
+            std::iter::once("plugins".to_owned()).collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let e = container_mounts(&c, &vols, &ro, userns, &str::to_owned).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.to_string().contains(why), "{why}: {e}");
+    }
+    mgr.teardown("pod-propagation-1").expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
 }
 
 /// R1 P2: kubelet pod files are written descriptor-relative with an
@@ -1111,7 +1313,8 @@ fn sonobuoy_systemd_logs_root_host_path_plans_and_pins_slash() {
     assert!(vols.kubelet_managed.contains("results"));
 
     let none = std::collections::BTreeSet::new();
-    let node = container_mounts(&plugin, &vols, &none, &str::to_owned).expect("plugin mounts");
+    let node =
+        container_mounts(&plugin, &vols, &none, false, &str::to_owned).expect("plugin mounts");
     let [node] = node.as_slice() else {
         panic!("one /node mount: {node:?}");
     };
@@ -1124,7 +1327,8 @@ fn sonobuoy_systemd_logs_root_host_path_plans_and_pins_slash() {
     assert_eq!(node.pinned_id(), Some((slash.dev(), slash.ino())));
     drop(node.open_source().expect("whole-volume bind source"));
 
-    let results = container_mounts(&worker, &vols, &none, &str::to_owned).expect("worker mounts");
+    let results =
+        container_mounts(&worker, &vols, &none, false, &str::to_owned).expect("worker mounts");
     let [results] = results.as_slice() else {
         panic!("one results mount: {results:?}");
     };
