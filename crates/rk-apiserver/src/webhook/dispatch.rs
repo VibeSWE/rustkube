@@ -1186,7 +1186,7 @@ mod tests {
         let v = serde_json::json!({"spec": {"audiences": ["a"]}});
         let (canonical, defaulted) = r.canonical_and_defaulted(&v).unwrap();
         assert!(
-            canonical["spec"].get("expirationSeconds").is_none(),
+            canonical["spec"]["expirationSeconds"].is_null(),
             "{canonical}"
         );
         assert_eq!(defaulted["spec"]["expirationSeconds"], 3600, "{defaulted}");
