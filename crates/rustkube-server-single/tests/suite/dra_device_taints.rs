@@ -345,3 +345,140 @@ async fn device_taint_rules_crud_status_no_schedule_and_no_execute_eviction() {
 
     handle.shutdown().await.unwrap();
 }
+
+fn dra_delete_return_cases() -> [(&'static str, &'static str, &'static str, serde_json::Value); 3] {
+    [
+        (
+            "/apis/resource.k8s.io/v1/deviceclasses",
+            "dc-del",
+            "DeviceClass",
+            serde_json::json!({
+                "apiVersion": "resource.k8s.io/v1",
+                "kind": "DeviceClass",
+                "metadata": {"name": "dc-del"},
+                "spec": {}
+            }),
+        ),
+        (
+            "/apis/resource.k8s.io/v1/namespaces/default/resourceclaimtemplates",
+            "rct-del",
+            "ResourceClaimTemplate",
+            serde_json::json!({
+                "apiVersion": "resource.k8s.io/v1",
+                "kind": "ResourceClaimTemplate",
+                "metadata": {"name": "rct-del"},
+                "spec": {"spec": {}}
+            }),
+        ),
+        (
+            "/apis/resource.k8s.io/v1/resourceslices",
+            "rs-del",
+            "ResourceSlice",
+            serde_json::json!({
+                "apiVersion": "resource.k8s.io/v1",
+                "kind": "ResourceSlice",
+                "metadata": {"name": "rs-del"},
+                "spec": {
+                    "driver": "gpu.example.com",
+                    "pool": {"name": "pool-a", "generation": 1, "resourceSliceCount": 1},
+                    "allNodes": true
+                }
+            }),
+        ),
+    ]
+}
+
+/// S-1: upstream `pkg/registry/resource/{deviceclass,resourceclaim,
+/// resourceclaimtemplate,resourceslice}/storage/storage.go` set
+/// `ReturnDeletedObject: true`, so `DELETE` over HTTPS through the shipped
+/// `SingleNodeServer` returns the deleted object itself; `devicetaintrules`
+/// (`NewRESTv1`, `devicetaintrule/storage/storage.go:43`) keeps
+/// `ReturnDeletedObject: false` and returns a `Status`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dra_delete_returns_deleted_object_except_devicetaintrules() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.enable_controllers = false;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let addr = handle.local_addr();
+    let ca = kc.ca_cert_pem.clone();
+    let post = |path: &str, body: serde_json::Value| {
+        let path = path.to_owned();
+        let ca = ca.clone();
+        async move {
+            let (code, text) =
+                raw_https_post_json(addr, &path, &ca, creds, &body.to_string()).await;
+            assert_eq!(code, 201, "POST {path} {body}: {text}");
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        }
+    };
+    let delete_json = |path: String| {
+        let ca = ca.clone();
+        async move {
+            let (code, text) = raw_https_request(addr, "DELETE", &path, &ca, creds, &[])
+                .await
+                .unwrap();
+            let json = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+            (code, json)
+        }
+    };
+
+    // Immediate delete of ResourceClaim returns the final ResourceClaim object.
+    let claim_url = "/apis/resource.k8s.io/v1/namespaces/default/resourceclaims";
+    let created = post(
+        claim_url,
+        serde_json::json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceClaim",
+            "metadata": {"name": "rc-del"},
+            "spec": {}
+        }),
+    )
+    .await;
+    let uid = created["metadata"]["uid"].as_str().unwrap().to_owned();
+    let (c, deleted) = delete_json(format!("{claim_url}/rc-del")).await;
+    assert_eq!(c, 200, "{deleted}");
+    assert_eq!(deleted["kind"], "ResourceClaim", "{deleted}");
+    assert_eq!(deleted["apiVersion"], "resource.k8s.io/v1", "{deleted}");
+    assert_eq!(deleted["metadata"]["name"], "rc-del", "{deleted}");
+    assert_eq!(deleted["metadata"]["uid"], uid, "{deleted}");
+
+    // Finalized ResourceClaim DELETE returns the ResourceClaim with deletionTimestamp.
+    post(
+        claim_url,
+        serde_json::json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceClaim",
+            "metadata": {"name": "rc-fin", "finalizers": ["example.com/hold"]},
+            "spec": {}
+        }),
+    )
+    .await;
+    let (c, deleted) = delete_json(format!("{claim_url}/rc-fin")).await;
+    assert_eq!(c, 200, "{deleted}");
+    assert_eq!(deleted["kind"], "ResourceClaim", "{deleted}");
+    assert!(
+        deleted["metadata"]["deletionTimestamp"].is_string(),
+        "expected deletionTimestamp on finalized ResourceClaim: {deleted}"
+    );
+
+    // DeviceClass, ResourceClaimTemplate and ResourceSlice also return the deleted object.
+    for (base, name, kind, body) in dra_delete_return_cases() {
+        post(base, body).await;
+        let (c, deleted) = delete_json(format!("{base}/{name}")).await;
+        assert_eq!(c, 200, "{kind}: {deleted}");
+        assert_eq!(deleted["kind"], kind, "{kind}: {deleted}");
+        assert_eq!(deleted["metadata"]["name"], name, "{kind}: {deleted}");
+    }
+
+    // DeviceTaintRule stays `ReturnDeletedObject: false` in v1 (`NewRESTv1`) and returns Status.
+    post(RULES, rule_json("dtr-del", "NoSchedule")).await;
+    let (c, deleted) = delete_json(format!("{RULES}/dtr-del")).await;
+    assert_eq!(c, 200, "{deleted}");
+    assert_eq!(deleted["kind"], "Status", "{deleted}");
+
+    handle.shutdown().await.unwrap();
+}

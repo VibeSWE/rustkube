@@ -728,29 +728,32 @@ def!(APISERVICES, ApiServices, "apiregistration.k8s.io", "v1", "apiservices", "a
 // claim and template strategies do not. `resourceslices` select on the
 // field labels of `resourceslice.toSelectableFields` (the upstream
 // ResourceSlice controller lists and watches by `spec.driver`).
+// Upstream `pkg/registry/resource/{deviceclass,resourceclaim,resourceclaimtemplate,resourceslice}/storage/storage.go`:
+// all four set `ReturnDeletedObject: true`.
 def!(DEVICECLASSES, DeviceClasses, "resource.k8s.io", "v1", "deviceclasses",
     "deviceclass", "DeviceClass", "DeviceClassList", ns = false,
-    prefix = "/registry/deviceclasses/", sub = 0, gen = true, ret = false,
+    prefix = "/registry/deviceclasses/", sub = 0, gen = true, ret = true,
     cou = false, uu = true, ttl = 0, short = [], fields = []);
 def!(RESOURCECLAIMS, ResourceClaims, "resource.k8s.io", "v1", "resourceclaims",
     "resourceclaim", "ResourceClaim", "ResourceClaimList", ns = true,
-    prefix = "/registry/resourceclaims/", sub = SUB_STATUS, gen = false, ret = false,
+    prefix = "/registry/resourceclaims/", sub = SUB_STATUS, gen = false, ret = true,
     cou = false, uu = true, ttl = 0, short = [], fields = []);
 def!(RESOURCECLAIMTEMPLATES, ResourceClaimTemplates, "resource.k8s.io", "v1",
     "resourceclaimtemplates", "resourceclaimtemplate", "ResourceClaimTemplate",
     "ResourceClaimTemplateList", ns = true,
-    prefix = "/registry/resourceclaimtemplates/", sub = 0, gen = false, ret = false,
+    prefix = "/registry/resourceclaimtemplates/", sub = 0, gen = false, ret = true,
     cou = false, uu = true, ttl = 0, short = [], fields = []);
 def!(RESOURCESLICES, ResourceSlices, "resource.k8s.io", "v1", "resourceslices",
     "resourceslice", "ResourceSlice", "ResourceSliceList", ns = false,
-    prefix = "/registry/resourceslices/", sub = 0, gen = true, ret = false,
+    prefix = "/registry/resourceslices/", sub = 0, gen = true, ret = true,
     cou = false, uu = true, ttl = 0, short = [],
     fields = ["spec.nodeName", "spec.driver", "spec.pool.name"]);
-// Upstream `pkg/registry/resource/devicetaintrule` (KEP-5055, GA and
-// default-on in v1.37 through `DRADeviceTaintRules`): cluster-scoped, a
-// `/status` subresource (`ResetObjectMetaForStatus`), `metadata.generation`
-// tracks the spec, and `AllowUnconditionalUpdate() == false` for `v1` (a PUT
-// must carry `metadata.resourceVersion`).
+// Upstream `pkg/registry/resource/devicetaintrule/storage/storage.go:42-44`
+// (`NewRESTv1`, KEP-5055, GA and default-on in v1.37 through
+// `DRADeviceTaintRules`): cluster-scoped, a `/status` subresource
+// (`ResetObjectMetaForStatus`), `metadata.generation` tracks the spec,
+// `ReturnDeletedObject: false` for `v1`, and `AllowUnconditionalUpdate() ==
+// false` for `v1` (a PUT must carry `metadata.resourceVersion`).
 def!(DEVICETAINTRULES, DeviceTaintRules, "resource.k8s.io", "v1", "devicetaintrules",
     "devicetaintrule", "DeviceTaintRule", "DeviceTaintRuleList", ns = false,
     prefix = "/registry/devicetaintrules/", sub = SUB_STATUS, gen = true, ret = false,
@@ -1263,12 +1266,11 @@ mod tests {
         ));
     }
 
-    /// DL6: exactly the stores upstream builds with `ReturnDeletedObject:
+    /// DL6 + S-1: exactly the stores upstream builds with `ReturnDeletedObject:
     /// true` return the deleted object from `DELETE`.
     #[test]
     fn return_deleted_matches_upstream_stores() {
-        let mut ret: Vec<&str> = ALL
-            .iter()
+        let mut ret: Vec<&str> = served(true, true, true)
             .filter(|d| d.return_deleted)
             .map(|d| d.resource)
             .collect();
@@ -1278,12 +1280,16 @@ mod tests {
             [
                 "csidrivers",
                 "csinodes",
+                "deviceclasses",
                 "namespaces",
                 "persistentvolumeclaims",
                 "persistentvolumes",
                 "pods",
                 "podtemplates",
+                "resourceclaims",
+                "resourceclaimtemplates",
                 "resourcequotas",
+                "resourceslices",
                 "serviceaccounts",
                 "services",
                 "storageclasses",
@@ -1291,6 +1297,7 @@ mod tests {
                 "volumeattributesclasses",
             ]
         );
+        assert!(!DEVICETAINTRULES.return_deleted);
     }
 
     /// LS7: field-label acceptance follows upstream's per-kind conversion
