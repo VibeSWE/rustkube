@@ -1328,3 +1328,156 @@ async fn migrated_csi_pv_requires_live_handoff_annotation_on_stage_and_publish()
     node_csi.shutdown();
     handle.shutdown().await.unwrap();
 }
+
+/// Astra R2 / R1 B2: a node that previously ran wave5 (adopting a K3s root by
+/// default) with a complete writable publication and live target MUST fail
+/// closed at shipped `SingleNodeServer::start` without mutating state, targets,
+/// or data until the consumer drains and unpublishes/unstages. Once drained,
+/// startup passes, discovery + real client requests succeed, and the sentinel
+/// survives both checks.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shipped_server_refuses_startup_with_live_wave5_adopted_publication_until_drained() {
+    use rk_csi_local::local_path::CTX_OWNERSHIP_HANDOFF;
+    use rk_csi_local::{BackendSelection, LocalDriver, LocalDriverConfig, PublishMode};
+    use rk_csi_node::csi::{
+        AccessModeKind, NodePublishVolumeRequest, NodeStageVolumeRequest,
+        NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest, VolumeCapability,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let fake_k3s = dir.path().join("fake-k3s-storage");
+    let pvc_dir = fake_k3s.join("pvc-wave5-k3s_default_db");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&pvc_dir).unwrap();
+    let sentinel = pvc_dir.join("sentinel.txt");
+    std::fs::write(&sentinel, b"k3s-live-sentinel").unwrap();
+
+    let kubelet_root = data.join("kubelet");
+    let csi_dir = rustkube_server_single::csi::csi_root(&kubelet_root);
+    let stage_path = csi_dir.join("wave5-stage");
+    let pub_path = csi_dir.join("pods/pod-wave5/mount");
+    std::fs::create_dir_all(&stage_path).unwrap();
+    std::fs::create_dir_all(pub_path.parent().unwrap()).unwrap();
+
+    // 1. Seed wave5 state: adopt the stand-in K3s PV dir and record a complete
+    //    writable publication + stage with a live target on disk.
+    let mut wave5_cfg = LocalDriverConfig::new(NODE, data.join("csi-local"));
+    wave5_cfg.storage_base = Some(data.clone());
+    wave5_cfg.allowed_target_roots = vec![csi_dir.clone()];
+    wave5_cfg.local_path_roots = vec![fake_k3s.clone()];
+    wave5_cfg.backend = BackendSelection::Portable;
+    wave5_cfg.publish_mode = PublishMode::Symlink;
+    wave5_cfg.adopt_local_path_on_start = true;
+    let wave5 = LocalDriver::open(wave5_cfg.clone()).unwrap();
+    assert_eq!(wave5.recovery_report().adopted, ["pvc-wave5-k3s"]);
+    let cap = VolumeCapability::mount("", Vec::new(), AccessModeKind::SingleNodeWriter);
+    let ctx = BTreeMap::from([(CTX_OWNERSHIP_HANDOFF.to_owned(), "true".to_owned())]);
+    wave5
+        .node_stage_volume(&NodeStageVolumeRequest {
+            volume_id: "pvc-wave5-k3s".to_owned(),
+            staging_target_path: stage_path.to_string_lossy().into_owned(),
+            volume_capability: Some(cap.clone()),
+            volume_context: ctx.clone(),
+            ..NodeStageVolumeRequest::default()
+        })
+        .unwrap();
+    wave5
+        .node_publish_volume(&NodePublishVolumeRequest {
+            volume_id: "pvc-wave5-k3s".to_owned(),
+            staging_target_path: stage_path.to_string_lossy().into_owned(),
+            target_path: pub_path.to_string_lossy().into_owned(),
+            volume_capability: Some(cap),
+            volume_context: ctx,
+            ..NodePublishVolumeRequest::default()
+        })
+        .unwrap();
+    drop(wave5);
+
+    let state_dir = data.join("csi-local/state");
+    let pubs_before = std::fs::read(state_dir.join("publications.json")).unwrap();
+    let vol_before = std::fs::read(state_dir.join("volumes/pvc-wave5-k3s.json")).unwrap();
+
+    // 2. Start shipped SingleNodeServer with default config (stand-in K3s root
+    //    not enabled): startup MUST fail closed and mutate nothing.
+    let mut cfg = ServerConfig::for_tests(&data);
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    let err = SingleNodeServer::start(cfg.clone())
+        .await
+        .expect_err("shipped server must fail closed while wave5 adopted publication is live")
+        .to_string();
+    assert!(err.contains("pvc-wave5-k3s"), "missing volume id: {err}");
+    assert!(
+        err.contains(&pvc_dir.canonicalize().unwrap().display().to_string()),
+        "missing source path: {err}"
+    );
+    let canon_pub = pub_path
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("mount");
+    let canon_stage = stage_path.canonicalize().unwrap();
+    assert!(
+        err.contains(&canon_pub.display().to_string()),
+        "missing publish target: {err}"
+    );
+    assert!(
+        err.contains(&canon_stage.display().to_string()),
+        "missing stage target: {err}"
+    );
+    assert!(
+        err.contains("drain and unpublish"),
+        "missing remediation: {err}"
+    );
+    // Nothing was mutated: records, live target, and sentinel survive intact.
+    assert_eq!(
+        std::fs::read(state_dir.join("publications.json")).unwrap(),
+        pubs_before
+    );
+    assert_eq!(
+        std::fs::read(state_dir.join("volumes/pvc-wave5-k3s.json")).unwrap(),
+        vol_before
+    );
+    assert!(std::fs::symlink_metadata(&pub_path).is_ok());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"k3s-live-sentinel");
+
+    // 3. Drain old consumer with the previous driver config (unpublish + unstage).
+    let prev = LocalDriver::open(wave5_cfg).unwrap();
+    prev.node_unpublish_volume(&NodeUnpublishVolumeRequest {
+        volume_id: "pvc-wave5-k3s".to_owned(),
+        target_path: pub_path.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    prev.node_unstage_volume(&NodeUnstageVolumeRequest {
+        volume_id: "pvc-wave5-k3s".to_owned(),
+        staging_target_path: stage_path.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    drop(prev);
+
+    // 4. Now shipped SingleNodeServer starts cleanly, serves discovery + real
+    //    client requests, and preserves the sentinel.
+    let handle = SingleNodeServer::start(cfg)
+        .await
+        .expect("shipped server starts once wave5 adopted publication is drained");
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let (_, discovery_body) = remote
+        .get_path(&admin(), "/apis/storage.k8s.io/v1")
+        .await
+        .expect("storage.k8s.io/v1 discovery");
+    assert!(
+        String::from_utf8_lossy(&discovery_body).contains("storageclasses"),
+        "storage.k8s.io/v1 discovery must list storageclasses"
+    );
+    let lp = get::<LcScObj>(&remote, "local-path")
+        .await
+        .expect("local-path StorageClass via real client request");
+    assert_eq!(lp.0.provisioner, "rancher.io/local-path");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"k3s-live-sentinel");
+
+    handle.shutdown().await.unwrap();
+}

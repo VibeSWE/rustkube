@@ -752,3 +752,118 @@ fn legacy_deleting_adopted_record_without_handoff_survives_recovery_and_delete_r
     );
     assert!(d.volume("pvc-del-legacy").is_some());
 }
+
+/// Astra R2 / R1 B2: an adopted `Ready` volume whose local-path root is no
+/// longer enabled and that still has a recorded writable publication or stage
+/// MUST be reported by `adopted_publications_outside_enabled_roots` and MUST
+/// fail closed on `LocalDriver::open` without mutating state, targets, or data.
+/// Once unpublished and unstaged, startup passes and the sentinel survives.
+#[test]
+fn adopted_publications_outside_enabled_roots_blocks_startup_until_drained() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_k3s = tmp.path().join("fake-k3s-storage");
+    std::fs::create_dir_all(&fake_k3s).unwrap();
+    let dir = local_path_dir(&fake_k3s, "pvc-wave5-live", "default", "db");
+    let sentinel = dir.join("sentinel.txt");
+    std::fs::write(&sentinel, b"k3s-live-bytes").unwrap();
+
+    // Wave5 config with the stand-in K3s root enabled: adopt, stage, and
+    // publish a complete writable publication.
+    let mut wave5_cfg = portable_config(tmp.path());
+    wave5_cfg.local_path_roots = vec![fake_k3s.clone()];
+    wave5_cfg.adopt_local_path_on_start = true;
+    let d = LocalDriver::open(wave5_cfg.clone()).unwrap();
+    assert_eq!(d.recovery_report().adopted, ["pvc-wave5-live"]);
+
+    let kubelet = tmp.path().join("kubelet");
+    let staging = kubelet.join("globalmount");
+    let target = kubelet.join("pod/mount");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let ctx = BTreeMap::from([(CTX_OWNERSHIP_HANDOFF.to_owned(), "true".to_owned())]);
+    d.node_stage_volume(&stage_req("pvc-wave5-live", &staging, &ctx))
+        .unwrap();
+    d.node_publish_volume(&publish_req("pvc-wave5-live", &staging, &target, &ctx))
+        .unwrap();
+    drop(d);
+
+    let state_dir = wave5_cfg.storage_root.join("state");
+    let pubs_before = std::fs::read(state_dir.join("publications.json")).unwrap();
+    let vol_before = std::fs::read(state_dir.join("volumes/pvc-wave5-live.json")).unwrap();
+
+    // Upgraded config removes the stand-in K3s root.
+    let mut upgraded_cfg = wave5_cfg.clone();
+    upgraded_cfg.local_path_roots.clear();
+    upgraded_cfg.adopt_local_path_on_start = false;
+
+    // Read-only preflight identifies the volume, source path, and both targets.
+    let found = rk_csi_local::recovery::adopted_publications_outside_enabled_roots(
+        &state_dir,
+        &upgraded_cfg.local_path_roots,
+    )
+    .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let entry = found.first().expect("entry");
+    assert_eq!(entry.volume_id, "pvc-wave5-live");
+    assert_eq!(entry.source_path, dir.canonicalize().unwrap());
+    assert_eq!(entry.targets.len(), 2, "{:?}", entry.targets);
+
+    // LocalDriver::open fails closed without mutating anything.
+    let err = LocalDriver::open(upgraded_cfg.clone()).expect_err(
+        "open must fail closed while adopted publication outside enabled roots is live",
+    );
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+    assert!(err.message().contains("pvc-wave5-live"), "{err}");
+    assert!(
+        err.message()
+            .contains(&dir.canonicalize().unwrap().display().to_string()),
+        "{err}"
+    );
+    let canon_target = target
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("mount");
+    assert!(
+        err.message().contains(&canon_target.display().to_string()),
+        "{err}"
+    );
+    assert!(err.message().contains("drain and unpublish"), "{err}");
+    assert_eq!(
+        std::fs::read(state_dir.join("publications.json")).unwrap(),
+        pubs_before
+    );
+    assert_eq!(
+        std::fs::read(state_dir.join("volumes/pvc-wave5-live.json")).unwrap(),
+        vol_before
+    );
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"k3s-live-bytes");
+
+    // Drain using the previous driver config: unpublish and unstage.
+    let prev = LocalDriver::open(wave5_cfg).unwrap();
+    prev.node_unpublish_volume(&NodeUnpublishVolumeRequest {
+        volume_id: "pvc-wave5-live".into(),
+        target_path: target.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    prev.node_unstage_volume(&NodeUnstageVolumeRequest {
+        volume_id: "pvc-wave5-live".into(),
+        staging_target_path: staging.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    drop(prev);
+
+    // Now the preflight is clear and upgraded startup succeeds.
+    assert!(
+        rk_csi_local::recovery::adopted_publications_outside_enabled_roots(
+            &state_dir,
+            &upgraded_cfg.local_path_roots,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let reopened = LocalDriver::open(upgraded_cfg).unwrap();
+    assert!(reopened.publications().is_empty());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"k3s-live-bytes");
+}
