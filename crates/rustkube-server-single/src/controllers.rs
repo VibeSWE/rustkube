@@ -238,21 +238,25 @@ impl RbacSnapshotPublisher {
     }
 
     /// Certifies — atomically with the revision check every [`Self::publish`] makes —
-    /// that the live snapshot is current through `through`: the caller proved the
-    /// RBAC objects did not change in `(basis, through]` and `basis <=` the published
-    /// revision. The published revision then advances to `through` (no recompile), so
-    /// any snapshot loaded below it is rejected as stale. `false` (nothing changed)
-    /// when nothing at or above `basis` is published.
+    /// that the live snapshot is current through `through`, given the caller proved
+    /// the RBAC objects did not change in `(basis, through]` **relative to the snapshot
+    /// published at exactly `basis`**:
+    ///
+    /// * published `>= through`: already current, `true` (nothing changes);
+    /// * published `== basis`: the published revision advances to `through` (no
+    ///   recompile; any snapshot loaded below it is then rejected as stale), `true`;
+    /// * anything else — in particular `basis < published < through`, a snapshot
+    ///   published concurrently while the proof ran, which the proof says nothing
+    ///   about — `false`: never certified (the caller reloads).
     pub fn certify_current(&self, basis: Revision, through: Revision) -> bool {
         let mut published = self
             .published
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match *published {
-            Some(p) if p >= basis => {
-                if p < through {
-                    *published = Some(through);
-                }
+            Some(p) if p >= through => true,
+            Some(p) if p == basis => {
+                *published = Some(through);
                 true
             }
             _ => false,
@@ -3528,5 +3532,54 @@ mod pressure_taint_tests {
         set(&mut node, "PIDPressure", "Unknown");
         assert!(reconcile_pressure_taints(&mut node));
         assert_eq!(keys(&node), ["example.com/dedicated"]);
+    }
+}
+
+#[cfg(test)]
+mod publisher_certify_tests {
+    //! [`RbacSnapshotPublisher::certify_current`] (Astra R3 of `three-node-ha`).
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn publisher_at(rev: Option<u64>) -> RbacSnapshotPublisher {
+        let p = RbacSnapshotPublisher::new(Arc::new(SnapshotStore::new(
+            RbacObjectCache::new().compile(),
+        )));
+        if let Some(r) = rev {
+            assert!(p.publish(&RbacObjectCache::new(), Revision(r)));
+        }
+        p
+    }
+
+    #[test]
+    fn certifies_only_the_exact_basis_snapshot() {
+        // Exactly the proven basis: advanced, and older loads are stale afterwards.
+        let p = publisher_at(Some(10));
+        assert!(p.certify_current(Revision(10), Revision(20)));
+        assert_eq!(p.published_revision(), Some(Revision(20)));
+        assert!(!p.publish(&RbacObjectCache::new(), Revision(15)));
+        assert_eq!(p.published_revision(), Some(Revision(20)));
+        // Already current through `through`: nothing changes.
+        assert!(p.certify_current(Revision(10), Revision(18)));
+        assert_eq!(p.published_revision(), Some(Revision(20)));
+        // Nothing published: never certified.
+        let empty = publisher_at(None);
+        assert!(!empty.certify_current(Revision(0), Revision(5)));
+        assert_eq!(empty.published_revision(), None);
+    }
+
+    /// The race: while the digest proving `(10, 20]` unchanged ran, the syncer
+    /// published a snapshot loaded at 15. The proof says nothing about that
+    /// snapshot, so it is never certified current through 20.
+    #[test]
+    fn never_certifies_an_intermediate_concurrent_snapshot() {
+        let p = publisher_at(Some(10));
+        assert!(p.publish(&RbacObjectCache::new(), Revision(15)));
+        assert!(!p.certify_current(Revision(10), Revision(20)));
+        assert_eq!(p.published_revision(), Some(Revision(15)));
+        // A snapshot that is newer than the basis but older than the proof: refused.
+        assert!(!p.certify_current(Revision(12), Revision(20)));
+        assert_eq!(p.published_revision(), Some(Revision(15)));
     }
 }

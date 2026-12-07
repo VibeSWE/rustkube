@@ -991,7 +991,7 @@ where
             // as a linearizable read, and only once this voter installed its
             // persisted admission configuration (`RbacFreshness`).
             if let Some(fresh) = &shared.rbac_fresh {
-                if needs_fresh_policy(method, path, req.headers()) {
+                if policy_gate_applies(method, path, req.headers(), &caller, !imp.is_empty()) {
                     if let Err(why) = Box::pin(fresh.ensure_fresh()).await {
                         return rbac_not_fresh(accept, caller, why);
                     }
@@ -1109,6 +1109,26 @@ fn needs_fresh_policy(method: Method, path: &str, headers: &http::HeaderMap) -> 
         Method::Post | Method::Put | Method::Patch | Method::Delete | Method::Other
     ) || headers.contains_key(http::header::UPGRADE)
         || ProxyRoute::parse(path).is_some()
+}
+
+/// Whether an HA voter's [`RbacFreshness`] gate applies to this request: every
+/// [`needs_fresh_policy`] request, except one from an authenticated
+/// `system:masters` caller that impersonates nobody (authorized without RBAC, so
+/// RBAC freshness is moot, and the documented repair path for corrupt persisted RBAC
+/// must stay open while the voter is still bringing up its admission configuration).
+fn policy_gate_applies(
+    method: Method,
+    path: &str,
+    headers: &http::HeaderMap,
+    caller: &Identity,
+    impersonating: bool,
+) -> bool {
+    let master = !impersonating
+        && caller
+            .groups
+            .iter()
+            .any(|g| g == rk_client_api::GROUP_SYSTEM_MASTERS);
+    !master && needs_fresh_policy(method, path, headers)
 }
 
 /// `503 Service Unavailable` + `Retry-After: 1`: the follower RBAC freshness barrier
@@ -1730,6 +1750,62 @@ mod tests {
             assert!(!needs_fresh_policy(m, cm, &none), "{m:?}");
             assert!(!needs_fresh_policy(m, "/readyz", &none), "{m:?}");
         }
+    }
+
+    /// `system:masters` (not impersonating) passes the HA startup admission / RBAC
+    /// freshness gate — the corrupt-RBAC repair `DELETE` works during bringup — while
+    /// every other caller (or a master impersonating one) gets `503` +
+    /// `Retry-After: 1`.
+    #[test]
+    fn masters_pass_the_policy_gate_everyone_else_gets_503() {
+        let none = http::HeaderMap::new();
+        let crb = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/broken";
+        let master = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+        let user = Identity::new("alice").with_group("system:authenticated");
+        assert!(!policy_gate_applies(
+            Method::Delete,
+            crb,
+            &none,
+            &master,
+            false
+        ));
+        assert!(!policy_gate_applies(
+            Method::Get,
+            "/api/v1/namespaces/d/pods/p/exec",
+            &none,
+            &master,
+            false
+        ));
+        assert!(policy_gate_applies(
+            Method::Delete,
+            crb,
+            &none,
+            &master,
+            true
+        ));
+        assert!(policy_gate_applies(
+            Method::Delete,
+            crb,
+            &none,
+            &user,
+            false
+        ));
+        assert!(!policy_gate_applies(Method::Get, crb, &none, &user, false));
+
+        let out = rbac_not_fresh(
+            "application/json",
+            user,
+            "initial admission configuration not installed yet",
+        );
+        assert_eq!(out.status_code, 503);
+        assert_eq!(out.response.status().as_u16(), 503);
+        assert_eq!(
+            out.response
+                .headers()
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
     }
     use rustls::server::danger::ClientCertVerifier as _;
     use rustls_pki_types::{CertificateDer, UnixTime};

@@ -826,9 +826,10 @@ async fn ha_three_voter_control_plane_crds_kms_leases_and_sigkill_failover() {
         "follower must verify leader-issued SA JWT (expect 403 RBAC, not 401): {body}"
     );
 
-    // 4b. RBAC freshness on followers (Astra R1 P1): a grant revoked on the leader
-    //     never writes through a follower, however fresh the revocation, and a grant
-    //     made on the leader is honored by a follower at once.
+    // 4b. RBAC freshness (Astra R1/R3): a grant revoked on the leader — or through a
+    //     follower, forwarded to the leader — never writes through the leader or a
+    //     follower, however fresh the revocation, and a grant made on the leader is
+    //     honored by a follower at once.
     for round in 0..6usize {
         let via = cluster.api_addrs[&followers[round % 2]];
         let role = format!("fwd-writer-{round}");
@@ -890,8 +891,11 @@ async fn ha_three_voter_control_plane_crds_kms_leases_and_sigkill_failover() {
         .await
         .unwrap();
         assert_eq!(code, 201, "round {round}: fresh grant via follower: {body}");
+        // Even rounds revoke on the leader; odd rounds through the follower (a
+        // revocation forwarded to and committed on the leader).
+        let revoke_at = if round % 2 == 0 { leader_addr } else { via };
         let (code, _, body) = https_call(
-            leader_addr,
+            revoke_at,
             "DELETE",
             &format!("/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings/{role}"),
             &kc.ca_cert_pem,
@@ -901,23 +905,26 @@ async fn ha_three_voter_control_plane_crds_kms_leases_and_sigkill_failover() {
         )
         .await
         .unwrap();
-        assert_eq!(code, 200, "round {round}: leader revoke: {body}");
+        assert_eq!(code, 200, "round {round}: revoke via {revoke_at}: {body}");
         let revoked = format!("rbac-revoked-{round}");
-        let (code, _, body) = https_call(
-            via,
-            "POST",
-            "/api/v1/namespaces/default/configmaps",
-            &kc.ca_cert_pem,
-            None,
-            Some(&sa_token),
-            Some(&cm(revoked.clone())),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            code, 403,
-            "round {round}: a revoked grant wrote through a follower: {body}"
-        );
+        // Immediately after: neither the leader nor the follower honors the grant.
+        for (who, addr) in [("leader", leader_addr), ("follower", via)] {
+            let (code, _, body) = https_call(
+                addr,
+                "POST",
+                "/api/v1/namespaces/default/configmaps",
+                &kc.ca_cert_pem,
+                None,
+                Some(&sa_token),
+                Some(&cm(revoked.clone())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                code, 403,
+                "round {round}: a revoked grant wrote through the {who}: {body}"
+            );
+        }
         let (code, _, body) = https_call(
             leader_addr,
             "GET",

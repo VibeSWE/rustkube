@@ -968,10 +968,14 @@ const RBAC_PREFIXES: [&[u8]; 4] = [
 ///   install an older snapshot afterwards;
 /// * else the snapshot is reloaded at a ReadIndex `>= need` and published.
 ///
-/// A Raft leader runs the barrier once per leadership term (a new leader's snapshot
-/// may predate policy committed by its predecessor) and skips it afterwards in that
-/// term. Every request is refused until this voter installed its persisted admission
-/// configuration. Anything else (no quorum, timeout, storage error) fails closed:
+/// A Raft leader runs the full barrier once per leadership term (a new leader's
+/// snapshot may predate policy committed by its predecessor); afterwards in that
+/// term it needs no ReadIndex — every write it acknowledged is applied locally first
+/// — but the snapshot must still cover its local revision (else the same digest /
+/// reload refresh runs). Every request is refused until this voter installed its
+/// persisted admission configuration, except an authenticated, non-impersonating
+/// `system:masters` caller (authorized without RBAC; keeps the corrupt-RBAC repair
+/// path open during bringup). Anything else (no quorum, timeout, storage error) fails closed:
 /// `503` + `Retry-After`.
 pub(crate) struct RbacFreshness {
     ha: Arc<HaRaftStore>,
@@ -1027,7 +1031,17 @@ impl RbacFreshness {
         let term = self.ha.term_hint();
         let leading = self.ha.leader_hint() == self.ha.id();
         if leading && term != 0 && self.leader_term.load(Ordering::Acquire) == term {
-            return Ok(());
+            // Leading a term whose inherited policy was already proven current: every
+            // write acknowledged since (a revocation forwarded by a follower included)
+            // was applied here before it was answered, so the local revision bounds
+            // it — the snapshot must still cover it.
+            let need = self.ha.current_revision();
+            if self.fresh_for(need) {
+                return Ok(());
+            }
+            return tokio::time::timeout(RBAC_FRESH_TIMEOUT, self.refresh(need))
+                .await
+                .unwrap_or(Err("RBAC freshness barrier timed out"));
         }
         tokio::time::timeout(RBAC_FRESH_TIMEOUT, self.barrier())
             .await
@@ -1047,6 +1061,12 @@ impl RbacFreshness {
         if self.fresh_for(need) {
             return Ok(());
         }
+        self.refresh(need).await
+    }
+
+    /// Makes the published snapshot current through `need` (applied locally):
+    /// single-flight digest proof + atomic certification, else a full reload.
+    async fn refresh(&self, need: Revision) -> Result<(), &'static str> {
         let mut counted = self.counted.lock().await;
         if self.fresh_for(need) {
             return Ok(());

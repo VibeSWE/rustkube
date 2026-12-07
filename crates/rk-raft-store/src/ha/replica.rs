@@ -202,6 +202,13 @@ const fn is_remote(id: ReqId) -> bool {
     id & REMOTE_ID_BIT != 0
 }
 
+/// Whether a forwarded write's answer of `reply` encoded bytes may be retained (until
+/// the local apply it waits for) beside `held_bytes` other held bytes
+/// ([`MAX_FWD_PENDING_BYTES`]).
+const fn retained_reply_fits(held_bytes: usize, reply: usize) -> bool {
+    held_bytes.saturating_add(reply) <= MAX_FWD_PENDING_BYTES
+}
+
 /// Whether the forwarding budget admits one more held write of `len` encoded bytes
 /// beside `held` writes of `held_bytes` bytes ([`MAX_FWD_PENDING`],
 /// [`MAX_FWD_PENDING_BYTES`]).
@@ -2164,16 +2171,28 @@ impl Replica {
             // about this attempt: unknown outcome.
             Ok(fwd::Reply::Refused { .. }) | Err(_) => Err(StoreError::UncertainWrite),
         };
+        // The request bytes are no longer needed; the retained answer is charged instead
+        // until the waiter resolves — only within the budget.
+        let charged = self.fwd_inflight.get(&ctx).map_or(0, |w| w.charged);
+        let without = self.fwd_held_bytes.saturating_sub(charged);
+        if !retained_reply_fits(without, data.len()) {
+            // Retaining it would exceed the budget: release the request, keep nothing,
+            // and answer unknown (`504`) — never a retry.
+            if let Some(w) = self.fwd_inflight.remove(&ctx) {
+                self.fwd_held_bytes = without;
+                self.stats.forwards_shed += 1;
+                self.responses.push((
+                    w.item.id,
+                    Response::Proposal(Err(StoreError::UncertainWrite)),
+                ));
+            }
+            return;
+        }
         if let Some(w) = self.fwd_inflight.get_mut(&ctx) {
-            // The request bytes are no longer needed; the retained answer is charged
-            // instead until the waiter resolves.
             drop(core::mem::take(&mut w.item.enc));
-            let before = core::mem::replace(&mut w.charged, data.len());
+            w.charged = data.len();
             w.answer = Some((index, outcome));
-            self.fwd_held_bytes = self
-                .fwd_held_bytes
-                .saturating_sub(before)
-                .saturating_add(data.len());
+            self.fwd_held_bytes = without.saturating_add(data.len());
         }
     }
 
@@ -3708,6 +3727,44 @@ mod forward_budget_tests {
         r.resolve_forwards();
         assert!(r.fwd_inflight.is_empty());
         assert_eq!(r.fwd_held_bytes, 0);
+    }
+
+    #[test]
+    fn a_retained_answer_over_the_budget_is_unknown_and_never_retained() {
+        let (mut r, mut ck) = follower(2);
+        r.submit(1, put(1));
+        let item = r.fwd_queue.pop_front().unwrap();
+        let req_len = item.enc.len();
+        r.fwd_inflight.insert(
+            9,
+            FwdWait {
+                item,
+                to: 1,
+                term: 0,
+                answer: None,
+                charged: req_len,
+            },
+        );
+        let reply = fwd::encode_reply(
+            &Err(StoreError::Transient(fwd::GENERIC_TRANSIENT)),
+            MAX_FORWARD_BYTES,
+        );
+        // Other held bytes leave less room than the answer needs.
+        let others = MAX_FWD_PENDING_BYTES - reply.len() + 1;
+        r.fwd_held_bytes = others + req_len;
+        r.forward_answered(1, 9, u64::MAX, &reply);
+        assert!(r.fwd_inflight.is_empty(), "never retained");
+        assert_eq!(r.fwd_held_bytes, others, "request bytes released");
+        assert!(r.fwd_held_bytes <= MAX_FWD_PENDING_BYTES);
+        let out = answers(&mut r, &mut ck);
+        assert!(
+            out.iter().any(|(id, resp)| *id == 1
+                && *resp == Response::Proposal(Err(StoreError::UncertainWrite))),
+            "{out:?}"
+        );
+        assert!(retained_reply_fits(0, MAX_FWD_PENDING_BYTES));
+        assert!(!retained_reply_fits(1, MAX_FWD_PENDING_BYTES));
+        assert!(!retained_reply_fits(usize::MAX, 1));
     }
 
     #[test]
