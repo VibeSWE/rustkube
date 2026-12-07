@@ -5,11 +5,14 @@
 //!   every live claim; once the claim is being deleted the finalizer is
 //!   removed only when no pod uses it — checked against the informer cache
 //!   AND a live quorum `LIST` of the namespace's pods (a pod created just
-//!   before the deletion must never lose its volume). A pod uses a claim
-//!   when it is not terminal (`Succeeded` / `Failed`: the kubelet has torn
-//!   its volumes down) and references it directly or through a generic
-//!   ephemeral volume it owns — **including a `Pending` pod not scheduled
-//!   yet** (it may bind to a node and mount the claim at any moment).
+//!   before the deletion must never lose its volume). Matching upstream
+//!   v1.37.3 `pvc_protection_controller.go` (`isPodUsingPVC`), a pod uses a
+//!   claim only when it is scheduled (`!spec.nodeName.is_empty()`), not
+//!   terminal (`Succeeded` / `Failed`: the kubelet has torn its volumes down),
+//!   and references the claim directly or through a generic ephemeral volume
+//!   it owns; an unscheduled `Pending` pod can never be scheduled onto a
+//!   deleting claim (`VolumeBinding` rejects it) and therefore never blocks
+//!   deletion.
 //! * [`PvProtectionController`]: adds `kubernetes.io/pv-protection` to
 //!   every live volume and removes it once a deleted volume is no longer
 //!   `Bound`.
@@ -66,10 +69,14 @@ async fn write<S: WriteSink, T: ApiKind>(
     }
 }
 
-/// `podUsesPVC`: every non-terminal pod referencing the claim, scheduled
-/// or not.
+/// `isPodUsingPVC` (upstream v1.37.3 `pvc_protection_controller.go`): only a
+/// non-terminal, scheduled pod (`!spec.nodeName.is_empty()`) holds a deleting
+/// claim.
 fn pod_uses_claim(pod: &Pod, pvc: &PersistentVolumeClaim) -> bool {
-    if pod_is_terminal(pod) || pod.metadata.namespace != pvc.metadata.namespace {
+    if pod_is_terminal(pod)
+        || pod.spec.node_name.is_empty()
+        || pod.metadata.namespace != pvc.metadata.namespace
+    {
         return false;
     }
     pod_claim_names(pod)

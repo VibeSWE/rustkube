@@ -20,7 +20,9 @@ use rk_api_core::{
     NodeSelectorTerm, PersistentVolume, PersistentVolumeSource, PersistentVolumeSpec,
     VolumeNodeAffinity,
 };
-use rk_api_storage::{CSIDriver, CSIDriverSpec, StorageClass, VolumeAttachment};
+use rk_api_storage::{
+    CSIDriver, CSIDriverSpec, CSIStorageCapacity, StorageClass, VolumeAttachment,
+};
 
 test_obj!(
     PvObj,
@@ -57,6 +59,15 @@ test_obj!(
     "volumeattachments",
     "VolumeAttachment",
     false
+);
+test_obj!(
+    CsiCapacityObj,
+    CSIStorageCapacity,
+    "storage.k8s.io",
+    "v1",
+    "csistoragecapacities",
+    "CSIStorageCapacity",
+    true
 );
 
 const NODE: &str = "storage-node";
@@ -171,11 +182,11 @@ fn consumer(name: &str, claim: &str) -> PodObj {
     pod
 }
 
-async fn create<T: ResourceObject>(remote: &RemoteClient, obj: &T) {
+async fn create<T: ResourceObject>(remote: &RemoteClient, obj: &T) -> T {
     remote
         .create_typed(&admin(), obj, &CreateOptions::default())
         .await
-        .unwrap_or_else(|e| panic!("create {}: {e}", obj.metadata().name));
+        .unwrap_or_else(|e| panic!("create {}: {e}", obj.metadata().name))
 }
 
 async fn get<T: ResourceObject>(remote: &RemoteClient, name: &str) -> Option<T> {
@@ -233,18 +244,28 @@ async fn controllers_storage_binder_wffc_protection_and_attach_run_in_the_server
     cfg.storage = StorageMode::Ephemeral;
     cfg.node_name = NODE.to_owned();
     cfg.enable_controllers = true;
+    cfg.local_csi = false;
     let handle = SingleNodeServer::start(cfg).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
     let r = &remote;
 
-    // Immediate: PV + PVC bind on their own; protection finalizers added.
+    // Immediate: PV + PVC carry protection finalizers directly on CREATE
+    // (StorageObjectInUseProtection admission) and bind on their own.
     create(
         r,
         &class("imm", "Immediate", "kubernetes.io/no-provisioner"),
     )
     .await;
-    create(r, &volume("pv-imm", "imm", 1, host_path("/tmp/rk-pv-imm"))).await;
-    create(r, &claim("pvc-imm", "imm")).await;
+    let created_pv = create(r, &volume("pv-imm", "imm", 1, host_path("/tmp/rk-pv-imm"))).await;
+    assert!(
+        has_finalizer(&created_pv.0.metadata, "kubernetes.io/pv-protection"),
+        "PV CREATE response must carry kubernetes.io/pv-protection immediately"
+    );
+    let created_pvc = create(r, &claim("pvc-imm", "imm")).await;
+    assert!(
+        has_finalizer(&created_pvc.0.metadata, "kubernetes.io/pvc-protection"),
+        "PVC CREATE response must carry kubernetes.io/pvc-protection immediately"
+    );
     let c = eventually("pvc-imm Bound with pvc-protection", move || async move {
         get::<PvcObj>(r, "pvc-imm").await.filter(|c| {
             c.0.status.phase == "Bound"
@@ -324,8 +345,14 @@ async fn controllers_storage_binder_wffc_protection_and_attach_run_in_the_server
         "PV pinned to another node bound"
     );
 
-    // PVC protection: held while the pod uses it, released after.
+    // PVC protection: held while the scheduled pod uses it, released after.
     create(r, &consumer("imm-consumer", "pvc-imm")).await;
+    eventually("imm-consumer scheduled", move || async move {
+        get::<PodObj>(r, "imm-consumer")
+            .await
+            .filter(|p| p.0.spec.node_name == NODE)
+    })
+    .await;
     delete::<PvcObj>(r, "pvc-imm").await;
     let held_until = Instant::now() + Duration::from_secs(2);
     while Instant::now() < held_until {
@@ -394,12 +421,223 @@ async fn controllers_storage_binder_wffc_protection_and_attach_run_in_the_server
         attachment.0.spec.source.persistent_volume_name.as_deref(),
         Some("pv-csi")
     );
+
+    // P1-4 + P1-3: external attacher marks attached=true with attachmentMetadata;
+    // kubelet forwards it as publish_context and reports the volume in
+    // Node.status.volumesInUse; delaying unmount keeps it in volumesInUse and
+    // prevents AttachDetach from deleting the VolumeAttachment.
+    let mut attached_va = attachment;
+    attached_va.0.status.attached = true;
+    attached_va.0.status.attachment_metadata = Some(BTreeMap::from([(
+        "devicePath".to_owned(),
+        "/dev/vdb".to_owned(),
+    )]));
+    r.update_status(&admin(), &attached_va, &UpdateOptions::default())
+        .await
+        .expect("patch volumeattachment status");
+
+    let unique = format!("kubernetes.io/csi/{driver}^vol-1");
+    let unique_ref = unique.as_str();
+    let csi_pod = Box::pin(eventually(
+        "csi-consumer Running and volume in Node.status.volumesInUse",
+        move || async move {
+            let pod = get::<PodObj>(r, "csi-consumer").await?;
+            if pod.0.status.phase != "Running" {
+                return None;
+            }
+            let node = get::<NodeObj>(r, NODE).await?;
+            node.0
+                .status
+                .volumes_in_use
+                .iter()
+                .any(|v| v == unique_ref)
+                .then_some(pod)
+        },
+    ))
+    .await;
+    let fake = handle.fake_kubelet().expect("fake kubelet handles");
+    let plans = fake
+        .volumes
+        .plans(&csi_pod.0.metadata.uid)
+        .expect("active CSI volume plans");
+    let csi_plan = plans
+        .iter()
+        .find_map(|p| match &p.kind {
+            rk_kubelet::volumes::VolumeKind::Csi(c) => Some(c),
+            _ => None,
+        })
+        .expect("CSI volume plan");
+    assert_eq!(
+        csi_plan
+            .publish_context
+            .get("devicePath")
+            .map(String::as_str),
+        Some("/dev/vdb"),
+        "kubelet forwarded VolumeAttachment.status.attachmentMetadata into publish_context"
+    );
+
+    // Block unmount: deleting the pod MUST keep the volume in volumesInUse and
+    // prevent AttachDetach from deleting the VolumeAttachment.
+    fake.volumes
+        .fail_teardowns_of(&csi_pod.0.metadata.uid, true);
     delete::<PodObj>(r, "csi-consumer").await;
+    let hold_detach_until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < hold_detach_until {
+        let node = get::<NodeObj>(r, NODE).await.expect("node");
+        assert!(
+            node.0.status.volumes_in_use.iter().any(|v| v == unique_ref),
+            "volume must stay in volumesInUse while unmount is blocked"
+        );
+        assert!(
+            get::<VaObj>(r, va).await.is_some(),
+            "AttachDetach must not detach while volume is still in volumesInUse"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Allow unmount to complete: volumesInUse drops the volume and AttachDetach
+    // deletes the VolumeAttachment.
+    fake.volumes
+        .fail_teardowns_of(&csi_pod.0.metadata.uid, false);
     eventually(
-        "VolumeAttachment deleted after the pod",
-        move || async move { get::<VaObj>(r, va).await.is_none().then_some(()) },
+        "VolumeAttachment deleted and volumesInUse cleared after unmount",
+        move || async move {
+            let va_gone = get::<VaObj>(r, va).await.is_none();
+            let node = get::<NodeObj>(r, NODE).await?;
+            let not_in_use = !node.0.status.volumes_in_use.iter().any(|v| v == unique_ref);
+            (va_gone && not_in_use).then_some(())
+        },
     )
     .await;
+
+    // P1-5: Namespace deletion removes namespaced CSIStorageCapacity so
+    // recreating the same-named namespace never observes stale entries.
+    let cap_ns = "cap-cleanup-ns";
+    create(
+        r,
+        &NsObj(Namespace {
+            type_meta: Namespace::type_meta(),
+            metadata: ObjectMeta {
+                name: cap_ns.to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        }),
+    )
+    .await;
+    create(
+        r,
+        &CsiCapacityObj(CSIStorageCapacity {
+            type_meta: CSIStorageCapacity::type_meta(),
+            metadata: ObjectMeta {
+                name: "stale-cap".to_owned(),
+                namespace: cap_ns.to_owned(),
+                ..ObjectMeta::default()
+            },
+            storage_class_name: "csi".to_owned(),
+            ..CSIStorageCapacity::default()
+        }),
+    )
+    .await;
+    delete::<NsObj>(r, cap_ns).await;
+    eventually("cap-cleanup-ns fully deleted", move || async move {
+        get::<NsObj>(r, cap_ns).await.is_none().then_some(())
+    })
+    .await;
+    create(
+        r,
+        &NsObj(Namespace {
+            type_meta: Namespace::type_meta(),
+            metadata: ObjectMeta {
+                name: cap_ns.to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        }),
+    )
+    .await;
+    let cap_after = r
+        .get_typed::<CsiCapacityObj>(
+            &admin(),
+            NamespaceScope::Namespaced(cap_ns.to_owned()),
+            "stale-cap",
+            &GetOptions::default(),
+        )
+        .await;
+    assert!(
+        cap_after.is_err_and(|e| e.is_not_found()),
+        "old CSIStorageCapacity must be deleted with its namespace"
+    );
+
+    // P1-6: DefaultStorageClass admission (at CREATE) + retroactive default
+    // assignment for omitted storageClassName (None), while explicit Some("")
+    // opt-out is strictly preserved.
+    let mut retro_pvc = claim("pvc-retro", "");
+    retro_pvc.0.spec.storage_class_name = None;
+    let retro_created = create(r, &retro_pvc).await;
+    assert_eq!(
+        retro_created.0.spec.storage_class_name, None,
+        "no default StorageClass exists yet"
+    );
+
+    let mut opt_out_pvc = claim("pvc-opt-out", "");
+    opt_out_pvc.0.spec.storage_class_name = Some(String::new());
+    let opt_out_created = create(r, &opt_out_pvc).await;
+    assert_eq!(
+        opt_out_created.0.spec.storage_class_name.as_deref(),
+        Some("")
+    );
+
+    let mut def_sc = class("default-std", "Immediate", "kubernetes.io/no-provisioner");
+    def_sc.0.metadata.annotations = Some(BTreeMap::from([(
+        "storageclass.kubernetes.io/is-default-class".to_owned(),
+        "true".to_owned(),
+    )]));
+    create(r, &def_sc).await;
+    create(
+        r,
+        &volume("pv-def-1", "default-std", 1, host_path("/tmp/rk-pv-d1")),
+    )
+    .await;
+    create(
+        r,
+        &volume("pv-def-2", "default-std", 1, host_path("/tmp/rk-pv-d2")),
+    )
+    .await;
+
+    // Newly created PVC with omitted storageClassName acquires default-std on CREATE.
+    let mut create_def_pvc = claim("pvc-create-def", "");
+    create_def_pvc.0.spec.storage_class_name = None;
+    let created_def = create(r, &create_def_pvc).await;
+    assert_eq!(
+        created_def.0.spec.storage_class_name.as_deref(),
+        Some("default-std"),
+        "DefaultStorageClass admission must set default class on CREATE"
+    );
+
+    // Both the newly created PVC and the pre-existing omitted PVC bind to default-std PVs.
+    eventually("pvc-create-def Bound", move || async move {
+        get::<PvcObj>(r, "pvc-create-def")
+            .await
+            .filter(|c| c.0.status.phase == "Bound")
+    })
+    .await;
+    let retro_bound = eventually(
+        "pvc-retro retroactively assigned default-std and Bound",
+        move || async move {
+            get::<PvcObj>(r, "pvc-retro").await.filter(|c| {
+                c.0.spec.storage_class_name.as_deref() == Some("default-std")
+                    && c.0.status.phase == "Bound"
+            })
+        },
+    )
+    .await;
+    assert!(!retro_bound.0.spec.volume_name.is_empty());
+
+    // Explicit Some("") opt-out NEVER acquires default-std.
+    let opt_out_now = get::<PvcObj>(r, "pvc-opt-out").await.unwrap();
+    assert_eq!(opt_out_now.0.spec.storage_class_name.as_deref(), Some(""));
+    assert!(opt_out_now.0.spec.volume_name.is_empty());
 
     handle.shutdown().await.unwrap();
 }

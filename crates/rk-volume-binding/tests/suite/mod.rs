@@ -1382,3 +1382,105 @@ fn bound_local_csi_pv_requires_csi_node_even_without_csi_driver_object() {
         "external driver without CSIDriver object must not require CSINode: {bare_ext:?}"
     );
 }
+
+fn csi_driver_obj(name: &str, prevent_if_missing: Option<bool>) -> CSIDriver {
+    CSIDriver {
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: CSIDriverSpec {
+            prevent_pod_scheduling_if_missing: prevent_if_missing,
+            ..CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    }
+}
+
+/// P1-7 (upstream `nodevolumelimits/csi.go:365` + `volumebinding`):
+/// `CSIDriver.spec.preventPodSchedulingIfMissing` is enforced consistently for
+/// both bound CSI claims and dynamic WFFC provisioning when the driver is
+/// absent from `CSINode`, while `false` does not falsely require registration.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn prevent_pod_scheduling_if_missing_controls_bound_and_dynamic_csi_claims() {
+    let drv = "csi.example.com";
+    let l = labels(&[(ZONE, "a")]);
+    let n = NodeView {
+        name: "n1",
+        labels: &l,
+    };
+
+    // --- Bound CSI claim ---
+    let mut b = VolumeBinder::new();
+    let raw_c = pvc("bound-c", "1Gi", "imm");
+    let raw_v = pv("bound-v", "1Gi", "imm", &["ReadWriteOnce"]);
+    let (v, c) = fully_bound(&raw_v, &raw_c);
+    b.upsert_pv(Arc::new(v));
+    b.upsert_pvc(Arc::new(c));
+    let p_bound = named_pod("p-bound", "uid-bound", &["bound-c"]);
+
+    // No CSINode + preventPodSchedulingIfMissing=false -> allowed.
+    b.set_csi_driver(drv, Some(Arc::new(csi_driver_obj(drv, Some(false)))));
+    assert!(
+        b.volume_limits_ok(&p_bound, n, &PodVolumes::default()),
+        "bound CSI claim allowed when preventPodSchedulingIfMissing=false and driver missing"
+    );
+
+    // No CSINode + preventPodSchedulingIfMissing=true -> rejected.
+    b.set_csi_driver(drv, Some(Arc::new(csi_driver_obj(drv, Some(true)))));
+    assert!(
+        !b.volume_limits_ok(&p_bound, n, &PodVolumes::default()),
+        "bound CSI claim rejected when preventPodSchedulingIfMissing=true and CSINode absent"
+    );
+
+    // CSINode exists for another driver only -> still rejected when true.
+    b.set_csi_node("n1", Some(Arc::new(csi_node("n1", "other.csi.io", 5))));
+    assert!(
+        !b.volume_limits_ok(&p_bound, n, &PodVolumes::default()),
+        "bound CSI claim rejected when preventPodSchedulingIfMissing=true and driver absent from CSINode"
+    );
+
+    // Registering the driver on CSINode admits the pod.
+    b.set_csi_node("n1", Some(Arc::new(csi_node("n1", drv, 2))));
+    assert!(
+        b.volume_limits_ok(&p_bound, n, &PodVolumes::default()),
+        "bound CSI claim admitted once driver is present on CSINode"
+    );
+
+    // --- Dynamic WFFC provisioning ---
+    let mut b_dyn = VolumeBinder::new();
+    let mut sc = StorageClass::default();
+    sc.metadata.name = "dyn-wffc".to_owned();
+    sc.provisioner = drv.to_owned();
+    sc.volume_binding_mode = Some("WaitForFirstConsumer".to_owned());
+    b_dyn.set_class("dyn-wffc", Some(Arc::new(sc)));
+    b_dyn.upsert_pvc(Arc::new(pvc("dyn-c", "1Gi", "dyn-wffc")));
+    let p_dyn = named_pod("p-dyn", "uid-dyn", &["dyn-c"]);
+    let claims = b_dyn.pod_claims(&p_dyn).unwrap().unwrap();
+
+    // Missing driver + preventPodSchedulingIfMissing=false -> NOT falsely rejected.
+    b_dyn.set_csi_driver(drv, Some(Arc::new(csi_driver_obj(drv, Some(false)))));
+    let (reasons, vols) = b_dyn.find_pod_volumes(&claims, n);
+    assert!(
+        reasons.is_empty() && vols.dynamic_provisions.len() == 1,
+        "dynamic WFFC allowed when preventPodSchedulingIfMissing=false and driver missing: {reasons:?}"
+    );
+    assert!(b_dyn.volume_limits_ok(&p_dyn, n, &vols));
+
+    // Missing driver + preventPodSchedulingIfMissing=true -> rejected in BOTH
+    // dynamic provisioning and volume_limits_ok.
+    b_dyn.set_csi_driver(drv, Some(Arc::new(csi_driver_obj(drv, Some(true)))));
+    let (reasons, vols) = b_dyn.find_pod_volumes(&claims, n);
+    assert!(
+        reasons.contains(ConflictReasons::BIND_CONFLICT),
+        "dynamic WFFC rejected when preventPodSchedulingIfMissing=true and driver missing"
+    );
+    assert!(!b_dyn.volume_limits_ok(&p_dyn, n, &vols));
+
+    // Driver registered on CSINode -> dynamic WFFC admitted.
+    b_dyn.set_csi_node("n1", Some(Arc::new(csi_node("n1", drv, 2))));
+    let (reasons, vols) = b_dyn.find_pod_volumes(&claims, n);
+    assert!(reasons.is_empty() && vols.dynamic_provisions.len() == 1);
+    assert!(b_dyn.volume_limits_ok(&p_dyn, n, &vols));
+}

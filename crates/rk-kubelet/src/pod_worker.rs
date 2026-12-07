@@ -1368,9 +1368,9 @@ impl<E: KubeletEnv> Worker<E> {
         let plans = plan_volumes(&self.pod, &pending, &self.facts())?;
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
-        let v = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans))
-            .await
-            .map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))??;
+        let v = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans)).await;
+        self.sh.volumes_changed.notify_one();
+        let v = v.map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))??;
         self.st.volumes = Some(v);
         self.st.sources = Some(pending);
         self.st.sources_stale = false;
@@ -1426,9 +1426,11 @@ impl<E: KubeletEnv> Worker<E> {
             };
             Ok::<_, Error>((v, resolv_file))
         })
-        .await
-        .map_err(|e| err(ErrorKind::Volume, format!("volume setup task: {e}")))
-        .and_then(|r| r);
+        .await;
+        self.sh.volumes_changed.notify_one();
+        let res = res
+            .map_err(|e| err(ErrorKind::Volume, format!("volume setup task: {e}")))
+            .and_then(|r| r);
         match res {
             Ok((v, resolv_file)) => {
                 self.st.volumes = Some(v);
@@ -3641,6 +3643,7 @@ impl<E: KubeletEnv> Worker<E> {
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
         let torn = tokio::task::spawn_blocking(move || vols.teardown(&uid)).await;
+        self.sh.volumes_changed.notify_one();
         if !matches!(torn, Ok(Ok(()))) {
             ok = false;
             self.record(
@@ -4264,14 +4267,15 @@ pub(crate) async fn cleanup_orphan<E: KubeletEnv, C: Send + Sync + 'static>(
     let log_root = sh.config.log_root.clone();
     let uid = pod_uid.to_owned();
     let held = hold();
-    tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || {
         let vol_res = vols.teardown(&uid);
         let log_res = remove_orphan_pod_logs(&log_root, &uid);
         drop(held);
         vol_res.and(log_res)
     })
-    .await
-    .map_err(|e| Error::new(ErrorKind::Volume, e.to_string()))?
+    .await;
+    sh.volumes_changed.notify_one();
+    res.map_err(|e| Error::new(ErrorKind::Volume, e.to_string()))?
 }
 
 /// The runtime half of [`cleanup_orphan`]: stops `pod_uid`'s running

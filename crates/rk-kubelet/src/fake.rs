@@ -31,6 +31,7 @@ use rk_api_coordination::Lease;
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::{GroupResource, ListMeta, Status};
 use rk_api_node::RuntimeClass;
+use rk_api_storage::{CSIDriver, VolumeAttachment};
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
     DeleteCollectionOptions, DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody,
@@ -146,8 +147,27 @@ impl FakeKind for v1::Node {
 impl FakeKind for v1::Event {}
 impl FakeKind for v1::ConfigMap {}
 impl FakeKind for v1::Secret {}
+impl FakeKind for v1::PersistentVolumeClaim {
+    fn copy_status_from(&mut self, other: &Self) -> bool {
+        self.status = other.status.clone();
+        true
+    }
+}
+impl FakeKind for v1::PersistentVolume {
+    fn copy_status_from(&mut self, other: &Self) -> bool {
+        self.status = other.status.clone();
+        true
+    }
+}
 impl FakeKind for Lease {}
 impl FakeKind for RuntimeClass {}
+impl FakeKind for CSIDriver {}
+impl FakeKind for VolumeAttachment {
+    fn copy_status_from(&mut self, other: &Self) -> bool {
+        self.status = other.status.clone();
+        true
+    }
+}
 
 type Key = (String, String, String);
 
@@ -525,8 +545,12 @@ macro_rules! dispatch {
             "events" => $f::<v1::Event>($($arg),*),
             "configmaps" => $f::<v1::ConfigMap>($($arg),*),
             "secrets" => $f::<v1::Secret>($($arg),*),
+            "persistentvolumeclaims" => $f::<v1::PersistentVolumeClaim>($($arg),*),
+            "persistentvolumes" => $f::<v1::PersistentVolume>($($arg),*),
             "leases" => $f::<Lease>($($arg),*),
             "runtimeclasses" => $f::<RuntimeClass>($($arg),*),
+            "csidrivers" => $f::<CSIDriver>($($arg),*),
+            "volumeattachments" => $f::<VolumeAttachment>($($arg),*),
             other => Err(unsupported(other, "access")),
         }
     };
@@ -722,6 +746,28 @@ impl FakeApiServer {
         );
         let body = encode_message(&o, ContentFormat::Protobuf)?;
         let raw = op_update::<T>(&mut lock(&self.inner.state), &target, &body, false)?;
+        decode_message(&raw.body)
+    }
+
+    /// Replaces an object's `/status` subresource, ignoring `resourceVersion`
+    /// (out-of-band status writer for tests).
+    ///
+    /// # Errors
+    /// `NotFound` / `Unsupported` / codec failures.
+    pub fn force_update_status<T: FakeKind>(&self, obj: &T) -> Result<T, ClientError> {
+        let mut o = obj.clone();
+        o.meta_mut().resource_version.clear();
+        let target = ObjectRef::new(
+            Typed::<T>::gvr(),
+            if T::NAMESPACED {
+                NamespaceScope::namespaced(o.meta().namespace.clone())
+            } else {
+                NamespaceScope::Cluster
+            },
+            o.meta().name.clone(),
+        );
+        let body = encode_message(&o, ContentFormat::Protobuf)?;
+        let raw = op_update::<T>(&mut lock(&self.inner.state), &target, &body, true)?;
         decode_message(&raw.body)
     }
 
@@ -3175,6 +3221,21 @@ impl VolumeManager for FakeVolumes {
         lock(&self.memory_release_trusted)
             .insert(pod_uid.to_owned(), trusted_memory_empty_dirs.clone());
         Ok(n)
+    }
+
+    fn volumes_in_use(&self) -> Vec<String> {
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        for plans in lock(&self.active).values() {
+            for p in plans {
+                if let VolumeKind::Csi(v) = &p.kind {
+                    out.insert(rk_volume_binding::csi_unique_volume_name(
+                        &v.driver,
+                        &v.volume_handle,
+                    ));
+                }
+            }
+        }
+        out.into_iter().collect()
     }
 
     fn list_pods(&self) -> Result<Vec<String>> {

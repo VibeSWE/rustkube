@@ -985,44 +985,71 @@ async fn admission_adds_protection_finalizers_before_any_reconcile() {
     stop(h).await;
 }
 
-/// R1 P1-14: a `Pending` pod not scheduled yet (fake kubelet off) still
-/// holds the claim it references.
+/// Upstream v1.37.3 `pvc_protection_controller.go` (`isPodUsingPVC`): an
+/// unscheduled `Pending` pod (`spec.nodeName == ""`) never holds a deleting
+/// claim (the scheduler refuses to schedule onto a deleting claim, so holding
+/// would deadlock), while a scheduled pod (`!spec.nodeName.is_empty()`) still
+/// holds it until the pod is deleted or terminal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unscheduled_pending_pod_holds_claim_protection() {
+async fn unscheduled_pending_pod_releases_deleting_pvc_while_scheduled_pod_holds_it() {
     let server = FakeServer::new();
     server.set_kubelet(false);
     make_ns(&server, "pend").await;
-    server.create_now(pvc("pend", "data", "1Gi", "std"));
+    server.create_now(pvc("pend", "unsched", "1Gi", "std"));
+    server.create_now(pvc("pend", "sched", "1Gi", "std"));
     let h = start(&server, storage_config(&[ControllerName::PvcProtection])).await;
-    eventually(&server, "pend", "claim protected", || {
-        pvc_of(&server, "pend", "data").is_some_and(|c| {
-            c.metadata
-                .finalizers
-                .iter()
-                .any(|f| f == PVC_PROTECTION_FINALIZER)
+    eventually(&server, "pend", "both claims protected", || {
+        ["unsched", "sched"].iter().all(|name| {
+            pvc_of(&server, "pend", name).is_some_and(|c| {
+                c.metadata
+                    .finalizers
+                    .iter()
+                    .any(|f| f == PVC_PROTECTION_FINALIZER)
+            })
         })
     })
     .await;
-    server.create_now(pod_with_claims("pend", "waiting", &["data"]));
+
+    // Unscheduled Pending pod (empty spec.nodeName): deleting the claim must
+    // release and remove it while the unscheduled pod still exists.
+    server.create_now(pod_with_claims("pend", "waiting", &["unsched"]));
     assert!(
         server
             .get::<Pod>("pend", "waiting")
             .is_some_and(|p| p.spec.node_name.is_empty()),
         "pod is unscheduled"
     );
-    server.delete_now::<PersistentVolumeClaim>("pend", "data");
-    consistently(
-        "claim of an unscheduled Pending pod is held",
-        Duration::from_millis(600),
-        || pvc_of(&server, "pend", "data").is_some(),
-    )
-    .await;
-    server.delete_now::<Pod>("pend", "waiting");
+    server.delete_now::<PersistentVolumeClaim>("pend", "unsched");
     eventually(
         &server,
         "pend",
-        "claim released once the pod is gone",
-        || pvc_of(&server, "pend", "data").is_none(),
+        "deleting claim released despite unscheduled pod",
+        || pvc_of(&server, "pend", "unsched").is_none(),
+    )
+    .await;
+    assert!(
+        server.get::<Pod>("pend", "waiting").is_some(),
+        "unscheduled pod still exists when claim is released"
+    );
+
+    // Scheduled pod (non-empty spec.nodeName): deleting the claim must stay
+    // held until the pod is deleted.
+    let mut active = pod_with_claims("pend", "running", &["sched"]);
+    FAKE_NODE.clone_into(&mut active.spec.node_name);
+    server.create_now(active);
+    server.delete_now::<PersistentVolumeClaim>("pend", "sched");
+    consistently(
+        "claim of a scheduled pod is held",
+        Duration::from_millis(600),
+        || pvc_of(&server, "pend", "sched").is_some(),
+    )
+    .await;
+    server.delete_now::<Pod>("pend", "running");
+    eventually(
+        &server,
+        "pend",
+        "claim released once the scheduled pod is gone",
+        || pvc_of(&server, "pend", "sched").is_none(),
     )
     .await;
     stop(h).await;
@@ -2448,5 +2475,80 @@ async fn named_pvc_resolves_default_class_and_enforces_selector() {
     )
     .await;
 
+    stop(h).await;
+}
+
+/// Retroactive default StorageClass assignment in `pv_controller`:
+/// an unbound claim with omitted `storageClassName` (`None`) acquires the
+/// default class once one appears and binds, while an explicit `Some("")`
+/// opt-out claim NEVER acquires the default class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retroactive_default_storage_class_assigns_omitted_and_preserves_opt_out() {
+    let server = FakeServer::new();
+    make_ns(&server, "defsc").await;
+
+    let mut omitted = pvc("defsc", "omitted", "1Gi", "");
+    omitted.spec.storage_class_name = None;
+    server.create_now(omitted);
+
+    let mut opt_out = pvc("defsc", "opt-out", "1Gi", "");
+    opt_out.spec.storage_class_name = Some(String::new());
+    server.create_now(opt_out);
+
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+
+    // Before any default StorageClass exists, both claims stay Pending.
+    consistently(
+        "both claims stay pending without a default class",
+        Duration::from_millis(400),
+        || {
+            pvc_of(&server, "defsc", "omitted").is_some_and(|c| {
+                c.spec.storage_class_name.is_none() && c.spec.volume_name.is_empty()
+            }) && pvc_of(&server, "defsc", "opt-out").is_some_and(|c| {
+                c.spec.storage_class_name.as_deref() == Some("") && c.spec.volume_name.is_empty()
+            })
+        },
+    )
+    .await;
+
+    // Now create a default StorageClass + matching PV.
+    let mut def = class("default-sc", "Immediate", "kubernetes.io/no-provisioner");
+    def.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS.to_owned(),
+        "true".to_owned(),
+    )]));
+    server.create_now(def);
+    server.create_now(pv("pv-def", "1Gi", "default-sc", None));
+
+    // Omitted claim retroactively acquires `default-sc` and binds to `pv-def`.
+    eventually(
+        &server,
+        "defsc",
+        "omitted claim retroactively assigned default-sc and bound",
+        || {
+            pvc_of(&server, "defsc", "omitted").is_some_and(|c| {
+                c.spec.storage_class_name.as_deref() == Some("default-sc")
+                    && c.spec.volume_name == "pv-def"
+                    && c.status.phase == "Bound"
+            })
+        },
+    )
+    .await;
+
+    // Explicit `Some("")` opt-out claim MUST remain `Some("")` and unbound.
+    consistently(
+        "opt-out claim keeps empty storageClassName",
+        Duration::from_millis(400),
+        || {
+            pvc_of(&server, "defsc", "opt-out").is_some_and(|c| {
+                c.spec.storage_class_name.as_deref() == Some("") && c.spec.volume_name.is_empty()
+            })
+        },
+    )
+    .await;
     stop(h).await;
 }
