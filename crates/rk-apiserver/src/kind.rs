@@ -7777,8 +7777,13 @@ api_kind!(StorageVersionMigration, rk_api_storagemigration::StorageVersionMigrat
     default_table!();
     status_kind!(reset);
 
-    /// `storageVersionMigrationStatusStrategy`: `spec` is reset.
-    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+    /// `storageVersionMigrationStatusStrategy`
+    /// (`pkg/registry/storagemigration/storagemigration/strategy.go`):
+    /// `GetResetFields` resets `metadata` and `spec`, and `PrepareForUpdate`
+    /// keeps `spec` plus `metav1.ResetObjectMetaForStatus` (labels,
+    /// annotations, finalizers, owner references, ... from the stored object).
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> =
+        Some(&[&["spec"], &["metadata"]]);
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         validate_storage_version_migration_status_update(self, old)

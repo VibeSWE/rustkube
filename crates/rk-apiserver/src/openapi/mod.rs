@@ -2260,7 +2260,10 @@ mod tests {
                 d.v3_hash("apis/apps/v1").unwrap()
             )
         );
-        assert!(d.v3("apis/storagemigration.k8s.io/v1").is_none());
+        // Served GA `storagemigration.k8s.io/v1` renders; its unserved beta
+        // does not.
+        assert!(d.v3("apis/storagemigration.k8s.io/v1").is_some());
+        assert!(d.v3("apis/storagemigration.k8s.io/v1beta1").is_none());
         // Cached per snapshot.
         assert!(Arc::ptr_eq(&d, &docs(&snap).unwrap()));
     }
