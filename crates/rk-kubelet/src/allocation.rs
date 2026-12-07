@@ -732,9 +732,7 @@ fn decode_host_network(raw: &[u8]) -> Option<BTreeSet<String>> {
         let Some("H") = parts.next() else {
             return None;
         };
-        let Some(uid) = parts.next().filter(|u| !u.is_empty()) else {
-            return None;
-        };
+        let uid = parts.next().filter(|u| !u.is_empty())?;
         if parts.next().is_some() {
             return None;
         }
@@ -2586,6 +2584,7 @@ mod tests {
     fn allocated_pods_state_is_byte_compatible_with_3e6dad9f_base_decoder() {
         /// Frozen copy of `3e6dad9f:crates/rk-kubelet/src/allocation.rs:decode`
         /// acceptance rules (only P, C, R, D, DP, K tags under header `v1`).
+        #[allow(clippy::type_complexity)]
         fn decode_base_3e6dad9f(
             raw: &[u8],
         ) -> Option<(BTreeMap<String, (i64, i64)>, BTreeMap<String, PodAlloc>)> {
