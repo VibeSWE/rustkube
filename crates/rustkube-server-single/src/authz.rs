@@ -258,7 +258,7 @@ pub const MIGRATION_V7_STORAGE_PROTECTION: &[u8] = b"v7-storage-protection";
 /// subresources, and `get` on `*/scale`). Administrator deletions and
 /// customisations are preserved, as before.
 pub const MIGRATION_V8_WORKLOAD_CONTROLLERS: &[u8] = b"v8-workload-controllers";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V8_WORKLOAD_CONTROLLERS`], the PV / PVC binder and the CSI
 /// attach-detach controller ([`crate::volume_controllers`]) were granted
 /// their own narrowly scoped, revocable role
@@ -267,6 +267,15 @@ pub const MIGRATION_V8_WORKLOAD_CONTROLLERS: &[u8] = b"v8-workload-controllers";
 /// patched for them. Administrator deletions and customisations are
 /// preserved, as before.
 pub const MIGRATION_V9_VOLUME_CONTROLLERS: &[u8] = b"v9-volume-controllers";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V9_VOLUME_CONTROLLERS`], the DRA device taint eviction
+/// controller ([`rk_controller_manager::devicetainteviction`], KEP-5055,
+/// default-on upstream in v1.37) was granted upstream's
+/// `system:controller:device-taint-eviction-controller` role and binding
+/// ([`device_taint_eviction_controller_cluster_role`]) once — the V7 / V9
+/// pattern: its own identity, never a patch of a shared role.
+/// Administrator deletions and customisations are preserved, as before.
+pub const MIGRATION_V10_DEVICE_TAINT_EVICTION: &[u8] = b"v10-device-taint-eviction";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -499,6 +508,15 @@ pub const USER_RESOURCE_CLAIM_CONTROLLER: &str = "system:controller:resource-cla
 /// ClusterRole / ClusterRoleBinding name for the DRA ResourceClaim lifecycle controller.
 pub const ROLE_RESOURCE_CLAIM_CONTROLLER: &str = "system:controller:resource-claim-controller";
 
+/// Username of the in-process DRA device taint eviction controller
+/// (upstream `system:controller:device-taint-eviction-controller`).
+pub const USER_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
+    "system:controller:device-taint-eviction-controller";
+/// ClusterRole / ClusterRoleBinding name for the DRA device taint eviction
+/// controller.
+pub const ROLE_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
+    "system:controller:device-taint-eviction-controller";
+
 /// Username of the in-process RBAC snapshot syncer.
 pub const USER_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
 /// ClusterRole / ClusterRoleBinding name for the RBAC snapshot syncer.
@@ -594,6 +612,13 @@ pub fn namespace_controller_identity() -> Identity {
 #[must_use]
 pub fn resourceclaim_controller_identity() -> Identity {
     Identity::new(USER_RESOURCE_CLAIM_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process DRA device taint eviction
+/// controller.
+#[must_use]
+pub fn device_taint_eviction_controller_identity() -> Identity {
+    Identity::new(USER_DEVICE_TAINT_EVICTION_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -1443,6 +1468,64 @@ pub fn volume_controllers_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(
         ROLE_VOLUME_CONTROLLERS,
         crate::volume_controllers::VOLUME_CONTROLLERS_USER,
+    )
+}
+
+/// Upstream `system:controller:device-taint-eviction-controller`
+/// (`bootstrappolicy/controller_policy.go`, `DRADeviceTaints` +
+/// `DRADeviceTaintRules`, both default-on in v1.37): evicts pods (`delete`,
+/// `pods/status` for the `DisruptionTarget` condition), reads claims,
+/// slices, classes and rules, writes `devicetaintrules/status` and events.
+#[must_use]
+pub fn device_taint_eviction_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_DEVICE_TAINT_EVICTION_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(&["delete", "get", "list", "watch"], &[""], &["pods"]),
+            wildcard_rule(&["patch", "update"], &[""], &["pods/status"]),
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &["resource.k8s.io"],
+                &["resourceclaims"],
+            ),
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &["resource.k8s.io"],
+                &["resourceslices"],
+            ),
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &["resource.k8s.io"],
+                &["deviceclasses"],
+            ),
+            wildcard_rule(
+                &["create", "patch", "update"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+            wildcard_rule(
+                &["patch", "update"],
+                &["resource.k8s.io"],
+                &["devicetaintrules/status"],
+            ),
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &["resource.k8s.io"],
+                &["devicetaintrules"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`device_taint_eviction_controller_cluster_role`] to
+/// [`USER_DEVICE_TAINT_EVICTION_CONTROLLER`].
+#[must_use]
+pub fn device_taint_eviction_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        ROLE_DEVICE_TAINT_EVICTION_CONTROLLER,
+        USER_DEVICE_TAINT_EVICTION_CONTROLLER,
     )
 }
 

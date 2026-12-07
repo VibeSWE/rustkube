@@ -525,6 +525,33 @@ fn pod_referenced_claim_names(pod: &Pod) -> Vec<String> {
     out
 }
 
+/// Upstream `resourceclaim.PodClaims` as `(claim name, must_check_owner)`:
+/// direct claims (`false`), template-generated claims from
+/// `status.resourceClaimStatuses` (`true`), and the
+/// `status.extendedResourceClaimStatus` claim (`true`); deduplicated.
+#[must_use]
+pub fn pod_claim_refs(pod: &Pod) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut push = |name: &str, owner: bool| {
+        if !name.is_empty() && !out.iter().any(|(n, _)| n == name) {
+            out.push((name.to_owned(), owner));
+        }
+    };
+    for pod_claim in &pod.spec.resource_claims {
+        if let ResolvedPodClaim::Named {
+            name,
+            must_check_owner,
+        } = resolve_pod_claim(pod, pod_claim)
+        {
+            push(name, must_check_owner);
+        }
+    }
+    if let Some(ext) = pod.status.extended_resource_claim_status.as_deref() {
+        push(&ext.resource_claim_name, true);
+    }
+    out
+}
+
 fn truncate_char_boundary(s: &str, max_bytes: usize) -> &str {
     let mut cut = s.len().min(max_bytes);
     while cut > 0 && !s.is_char_boundary(cut) {

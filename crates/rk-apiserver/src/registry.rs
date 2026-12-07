@@ -117,6 +117,9 @@ pub enum ResourceId {
     /// `resource.k8s.io/v1` `resourceslices` (opt-in: served only when dynamic
     /// resource allocation is enabled, never in [`ALL`]).
     ResourceSlices,
+    /// `resource.k8s.io/v1` `devicetaintrules` (KEP-5055; opt-in: served only
+    /// when dynamic resource allocation is enabled, never in [`ALL`]).
+    DeviceTaintRules,
 }
 
 const _: () = assert!(core::mem::size_of::<ResourceId>() == 1);
@@ -614,6 +617,15 @@ def!(RESOURCESLICES, ResourceSlices, "resource.k8s.io", "v1", "resourceslices",
     prefix = "/registry/resourceslices/", sub = 0, gen = true, ret = false,
     cou = false, uu = true, ttl = 0, short = [],
     fields = ["spec.nodeName", "spec.driver", "spec.pool.name"]);
+// Upstream `pkg/registry/resource/devicetaintrule` (KEP-5055, GA and
+// default-on in v1.37 through `DRADeviceTaintRules`): cluster-scoped, a
+// `/status` subresource (`ResetObjectMetaForStatus`), `metadata.generation`
+// tracks the spec, and `AllowUnconditionalUpdate() == false` for `v1` (a PUT
+// must carry `metadata.resourceVersion`).
+def!(DEVICETAINTRULES, DeviceTaintRules, "resource.k8s.io", "v1", "devicetaintrules",
+    "devicetaintrule", "DeviceTaintRule", "DeviceTaintRuleList", ns = false,
+    prefix = "/registry/devicetaintrules/", sub = SUB_STATUS, gen = true, ret = false,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
 
 /// Every registered resource in discovery order.
 pub static ALL: [&ResourceDef; 50] = [
@@ -723,11 +735,12 @@ pub fn lookup_served(
         if !dynamic_resources {
             return None;
         }
-        const DRA: [&ResourceDef; 4] = [
+        const DRA: [&ResourceDef; 5] = [
             &DEVICECLASSES,
             &RESOURCECLAIMS,
             &RESOURCECLAIMTEMPLATES,
             &RESOURCESLICES,
+            &DEVICETAINTRULES,
         ];
         DRA.into_iter()
             .find(|d| d.group == group && d.version == version && d.resource == resource)
@@ -999,6 +1012,10 @@ macro_rules! with_kind {
             }
             __Rid::ResourceSlices => {
                 type $K = $crate::kind::types::ResourceSlice;
+                $body
+            }
+            __Rid::DeviceTaintRules => {
+                type $K = $crate::kind::types::DeviceTaintRule;
                 $body
             }
         }

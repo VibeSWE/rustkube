@@ -3203,6 +3203,7 @@ pub(crate) fn prepare_for_update<K: ApiKind>(
             let generation = old.meta().generation;
             n.meta_mut().generation = generation;
             n.prepare_for_update(old);
+            n.stamp_update_time(old, now);
             if K::DEF.tracks_generation && !n.spec_eq(old) {
                 n.meta_mut().generation = generation + 1;
             }

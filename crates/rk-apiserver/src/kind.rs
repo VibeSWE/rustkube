@@ -57,7 +57,9 @@ pub mod types {
     pub use rk_api_node::RuntimeClass;
     pub use rk_api_policy::PodDisruptionBudget;
     pub use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
-    pub use rk_api_resource::{DeviceClass, ResourceClaim, ResourceClaimTemplate, ResourceSlice};
+    pub use rk_api_resource::{
+        DeviceClass, DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice,
+    };
     pub use rk_api_scheduling::PriorityClass;
     pub use rk_api_storage::{
         CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment,
@@ -169,6 +171,12 @@ pub trait ApiKind:
     /// Main-resource `PrepareForUpdate`: carry fields the main endpoint must
     /// not change (status) over from `old`.
     fn prepare_for_update(&mut self, _old: &Self) {}
+
+    /// The clock-dependent part of main-resource `PrepareForUpdate` (run
+    /// right after [`Self::prepare_for_update`], before the generation
+    /// check, with the request time), e.g. a `DeviceTaintRule`'s
+    /// `spec.taint.timeAdded` bump when the effect changes.
+    fn stamp_update_time(&mut self, _old: &Self, _now: rk_api_meta::Time) {}
 
     /// Normalizes a freshly decoded **stored** object before anything reads
     /// it (GET / LIST / WATCH, the PATCH base and the `old` object of an
@@ -5507,6 +5515,109 @@ pub fn validate_device_class_update(new: &DeviceClass, old: &DeviceClass) -> Err
     errs
 }
 
+/// `resource.DeviceTaintRuleStatusMaxConditions`.
+pub const DEVICE_TAINT_RULE_STATUS_MAX_CONDITIONS: usize = 8;
+
+/// `validateDeviceTaintSelector`: each set criterion must be a valid
+/// driver, pool or device (DNS label) name. A missing selector (which
+/// matches no device) is valid.
+fn dra_device_taint_selector(
+    selector: Option<&rk_api_resource::DeviceTaintSelector>,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let Some(selector) = selector else {
+        return;
+    };
+    if let Some(driver) = selector.driver.as_deref() {
+        dra_driver_name(driver, &path.child("driver"), errs);
+    }
+    if let Some(pool) = selector.pool.as_deref() {
+        dra_pool_name(pool, &path.child("pool"), errs);
+    }
+    if let Some(device) = selector.device.as_deref() {
+        errs.append(validate_dns1123_label(device, &path.child("device")));
+    }
+}
+
+/// `validateDeviceTaintRuleSpec`: the selector, and the taint (its
+/// `effect` only when new or changed, like upstream `validateDeviceTaint`
+/// with an old taint).
+fn dra_device_taint_rule_spec(
+    spec: &rk_api_resource::DeviceTaintRuleSpec,
+    old: Option<&rk_api_resource::DeviceTaintRuleSpec>,
+    errs: &mut ErrorList,
+) {
+    let path = FieldPath::new("spec");
+    dra_device_taint_selector(
+        spec.device_selector.as_deref(),
+        &path.child("deviceSelector"),
+        errs,
+    );
+    let taint_path = path.child("taint");
+    let taint = &spec.taint;
+    if old.is_some_and(|o| o.taint.effect == taint.effect) {
+        // Unchanged effect: only `key` / `value` are validated again.
+        errs.append(validate_label_name(&taint.key, &taint_path.child("key")));
+        let value = taint.value.as_str();
+        if !value.is_empty() {
+            errs.append(invalid_each(
+                &taint_path.child("value"),
+                value,
+                is_valid_label_value(value),
+            ));
+        }
+    } else {
+        dra_device_taint(taint, &taint_path, errs);
+    }
+}
+
+/// `ValidateDeviceTaintRule` (create): DNS-subdomain name, then the spec.
+pub fn validate_device_taint_rule(rule: &DeviceTaintRule) -> ErrorList {
+    let mut errs = validate_object_meta(
+        &rule.metadata,
+        false,
+        name_is_dns_subdomain,
+        &FieldPath::new("metadata"),
+    );
+    dra_device_taint_rule_spec(&rule.spec, None, &mut errs);
+    errs
+}
+
+/// `ValidateDeviceTaintRuleUpdate`: `ValidateObjectMetaUpdate`, then the
+/// (mutable) spec against the stored one.
+pub fn validate_device_taint_rule_update(
+    new: &DeviceTaintRule,
+    old: &DeviceTaintRule,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    dra_device_taint_rule_spec(&new.spec, Some(&old.spec), &mut errs);
+    errs
+}
+
+/// `ValidateDeviceTaintRuleStatusUpdate`: `ValidateObjectMetaUpdate`,
+/// `metav1validation.ValidateConditions` and at most
+/// [`DEVICE_TAINT_RULE_STATUS_MAX_CONDITIONS`] conditions.
+pub fn validate_device_taint_rule_status_update(
+    new: &DeviceTaintRule,
+    old: &DeviceTaintRule,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let conditions_path = FieldPath::new("status").child("conditions");
+    dra_conditions(&new.status.conditions, &conditions_path, &mut errs);
+    let n = new.status.conditions.len();
+    if n > DEVICE_TAINT_RULE_STATUS_MAX_CONDITIONS {
+        errs.push(FieldError::too_many(
+            &conditions_path,
+            dra_len(n),
+            dra_len(DEVICE_TAINT_RULE_STATUS_MAX_CONDITIONS),
+        ));
+    }
+    errs
+}
+
 /// Upstream `semverRe`: the semver.org 2.0.0 grammar (no `v` prefix, no
 /// leading zeros in numeric identifiers).
 fn dra_is_semver(version: &str) -> bool {
@@ -6501,6 +6612,70 @@ api_kind!(DeviceClass, rk_api_resource::DeviceClassList, DEVICECLASSES {
     validators!(validate_device_class, validate_device_class_update);
     default_table!();
     spec_eq!();
+});
+
+// `devicetaintrule` strategy (KEP-5055): `metadata.generation` tracks the
+// spec (`gen = true`), the status is reset on create and kept on main
+// updates, and `/status` only writes the status (`ResetObjectMetaForStatus`).
+api_kind!(DeviceTaintRule, rk_api_resource::DeviceTaintRuleList, DEVICETAINTRULES {
+    validators!(validate_device_taint_rule, validate_device_taint_rule_update);
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::device_taint_rule(items, list, opts)
+    }
+    spec_eq!();
+
+    /// `SetObjectDefaults_DeviceTaintRule`: `spec.taint.timeAdded` defaults
+    /// to the request time (seconds resolution).
+    fn default_incoming(&mut self, now: rk_api_meta::Time) {
+        if self.spec.taint.time_added.is_none() {
+            self.spec.taint.time_added = Some(now.truncate_to_seconds());
+        }
+    }
+
+    /// `deviceTaintRuleStrategy.PrepareForCreate`: the status is reset (the
+    /// registry sets `metadata.generation = 1`).
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+    }
+
+    /// `deviceTaintRuleStrategy.PrepareForUpdate`: the status is kept.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+    }
+
+    /// `deviceTaintRuleStrategy.PrepareForUpdate`: a changed `effect` whose
+    /// `timeAdded` the client left as stored gets the request time, so
+    /// `timeAdded` tracks when the *effect* was added (the basis of
+    /// `tolerationSeconds`).
+    fn stamp_update_time(&mut self, old: &Self, now: rk_api_meta::Time) {
+        let (taint, old_taint) = (&mut self.spec.taint, &old.spec.taint);
+        if taint.effect != old_taint.effect && taint.time_added == old_taint.time_added {
+            taint.time_added = Some(now.truncate_to_seconds());
+        }
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
+
+    /// `deviceTaintRuleStatusStrategy.PrepareForUpdate`: `spec` is kept and
+    /// `metav1.ResetObjectMetaForStatus` keeps labels, annotations,
+    /// finalizers and owner references from the stored object.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[
+        &["spec"],
+        &["metadata", "labels"],
+        &["metadata", "annotations"],
+        &["metadata", "finalizers"],
+        &["metadata", "ownerReferences"],
+    ]);
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        validate_device_taint_rule_status_update(self, old)
+    }
 });
 
 api_kind!(ResourceClaim, rk_api_resource::ResourceClaimList, RESOURCECLAIMS {
