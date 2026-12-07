@@ -527,6 +527,8 @@ pub struct ServerConfig {
     /// Registry `host[:port]` entries pulled over plaintext HTTP
     /// (`--insecure-registry`, e.g. an air-gapped `127.0.0.1:5000`).
     pub insecure_registries: Vec<String>,
+    /// Node-pressure eviction thresholds and timing (`--eviction-*`).
+    pub eviction: rk_kubelet::eviction::EvictionConfig,
     /// `Some` when the server supervises its own `rustkube-anchor` +
     /// `rustkube-rt` (`--spawn-runtime`; [`RuntimeMode::Rt`] only).
     pub managed_runtime: Option<ManagedRuntime>,
@@ -628,6 +630,52 @@ pub struct ServerConfig {
     /// `Some` when running as a voter in a multi-voter HA control-plane cluster
     /// backed by `HaRaftStore` with Lease-fenced controllers and scheduler.
     pub ha: Option<HaClusterConfig>,
+    /// Explicit node capacity / reservation overrides (`--node-cpu`,
+    /// `--node-memory`, `--max-pods`, `--system-reserved-*`). Unset fields are
+    /// derived from the host and its active cgroup v2 hierarchy.
+    pub node_resources: NodeResourceOverrides,
+}
+
+/// Optional explicit node resource capacity and reservation overrides applied
+/// on top of host/cgroup-derived [`rk_kubelet::config::NodeResources`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NodeResourceOverrides {
+    /// Override CPU capacity in millicores (`--node-cpu`).
+    pub cpu_millis: Option<i64>,
+    /// Override memory capacity in bytes (`--node-memory`).
+    pub memory_bytes: Option<i64>,
+    /// Override ephemeral storage capacity in bytes.
+    pub ephemeral_storage_bytes: Option<i64>,
+    /// Override max pods (`--max-pods`).
+    pub pods: Option<u32>,
+    /// Reserved CPU millicores (`--system-reserved-cpu`).
+    pub reserved_cpu_millis: Option<i64>,
+    /// Reserved memory bytes (`--system-reserved-memory`).
+    pub reserved_memory_bytes: Option<i64>,
+}
+
+impl NodeResourceOverrides {
+    /// Applies explicit overrides onto `base`.
+    pub fn apply_to(&self, base: &mut rk_kubelet::config::NodeResources) {
+        if let Some(c) = self.cpu_millis {
+            base.cpu_millis = c;
+        }
+        if let Some(m) = self.memory_bytes {
+            base.memory_bytes = m;
+        }
+        if let Some(e) = self.ephemeral_storage_bytes {
+            base.ephemeral_storage_bytes = e;
+        }
+        if let Some(p) = self.pods {
+            base.pods = p;
+        }
+        if let Some(rc) = self.reserved_cpu_millis {
+            base.reserved_cpu_millis = rc;
+        }
+        if let Some(rm) = self.reserved_memory_bytes {
+            base.reserved_memory_bytes = rm;
+        }
+    }
 }
 
 /// Default lifetime of kubelet client certificates issued to joined agents.
@@ -784,6 +832,7 @@ impl ServerConfig {
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             cni: CniSettings::default(),
             insecure_registries: Vec::new(),
+            eviction: rk_kubelet::eviction::EvictionConfig::default(),
             managed_runtime: None,
             rt_pod_cgroup_parent: None,
             external_rt_cgroup_parent: None,
@@ -804,6 +853,7 @@ impl ServerConfig {
             pki_dir: None,
             kms: None,
             ha: None,
+            node_resources: NodeResourceOverrides::default(),
         }
     }
 

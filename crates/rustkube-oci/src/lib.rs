@@ -92,8 +92,8 @@ pub use registry::{
     DEFAULT_REQUEST_TIMEOUT, FetchedManifest, RegistryClient, RegistryConfig,
 };
 pub use store::{
-    BLOB_DIFF_LINK_VERSION, ImageStore, LayerMeta, MANIFEST_RECORD_VERSION, PulledImage,
-    StoredManifestRecord, TempDirGuard, TempFileGuard, VerifiedLayerDescriptor,
+    BLOB_DIFF_LINK_VERSION, GcLockGuard, ImageStore, LayerMeta, MANIFEST_RECORD_VERSION, PullPin,
+    PulledImage, StoredManifestRecord, TempDirGuard, TempFileGuard, VerifiedLayerDescriptor,
 };
 pub use unpack::{
     DEFAULT_MAX_DEFERRED_DIRS, DEFAULT_MAX_IMAGE_UNPACKED_BYTES, DEFAULT_MAX_UNPACKED_BYTES,

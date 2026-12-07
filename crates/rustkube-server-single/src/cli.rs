@@ -118,6 +118,23 @@ Options:
   --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d)
   --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
+  --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
+                               memory.available<100Mi,nodefs.available<10%,
+                               nodefs.inodesFree<5%,imagefs.available<15%,imagefs.inodesFree<5%)
+  --eviction-soft <EXPR>       Soft eviction thresholds (need a grace period each)
+  --eviction-soft-grace-period <EXPR>
+                               Grace periods of the soft thresholds (memory.available=1m30s)
+  --eviction-minimum-reclaim <EXPR>
+                               Minimum reclaim per signal (memory.available=100Mi)
+  --eviction-pressure-transition-period <DURATION>
+                               How long a pressure condition outlives its threshold (default: 5m)
+  --eviction-max-pod-grace-period <SECS>
+                               Max pod grace period for soft-threshold evictions (default: 0)
+  --eviction-monitoring-period <DURATION>
+                               Eviction housekeeping interval (default: 10s)
+  --eviction-psi-accelerate <EXPR>
+                               PSI some avg10 % accelerating soft eviction (default: memory=20,io=20)
+  --eviction-psi-min <EXPR>    Optional minimum PSI some avg10 % required to evict (default: off)
   --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
   --audit-log <PATH>           Append JSON-lines audit log to PATH
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
@@ -157,6 +174,11 @@ Options:
   --psa-exempt-runtime-classes <A,B>
                                Pod Security Admission: exempt spec.runtimeClassName values
                                (comma-separated, repeatable)
+  --node-cpu <QUANTITY>        Override advertised/enforced node CPU capacity (default: host/cgroup)
+  --node-memory <QUANTITY>     Override advertised/enforced node memory capacity (default: host/cgroup)
+  --max-pods <N>               Override max pods on this node (default: 110)
+  --system-reserved-cpu <QTY>  CPU reserved from node allocatable (default: 0)
+  --system-reserved-memory <Q> Memory reserved from node allocatable (default: 0)
   -h, --help                   Show this help message
 
 HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-cluster`, or `--ha-voter`):
@@ -225,6 +247,7 @@ struct ParseState {
     cri_endpoint: Option<PathBuf>,
     /// `--cri-staging-root`.
     cri_staging_root: Option<PathBuf>,
+    eviction: rk_kubelet::eviction::EvictionFlags,
 }
 
 impl ParseState {
@@ -249,6 +272,7 @@ impl ParseState {
             runtime_socket_set: false,
             cri_endpoint: None,
             cri_staging_root: None,
+            eviction: rk_kubelet::eviction::EvictionFlags::default(),
         }
     }
 }
@@ -405,11 +429,45 @@ fn apply_ha_cluster_flag(
     Ok(true)
 }
 
+fn apply_eviction_flag(
+    eviction: &mut rk_kubelet::eviction::EvictionFlags,
+    flag: &str,
+    value: &str,
+) -> Result<bool, ServerError> {
+    match flag {
+        "--eviction-hard" => eviction.hard = Some(value.to_owned()),
+        "--eviction-soft" => eviction.soft = value.to_owned(),
+        "--eviction-soft-grace-period" => eviction.soft_grace_period = value.to_owned(),
+        "--eviction-minimum-reclaim" => eviction.minimum_reclaim = value.to_owned(),
+        "--eviction-pressure-transition-period" => {
+            eviction.pressure_transition_period = Some(value.to_owned());
+        }
+        "--eviction-max-pod-grace-period" => {
+            let secs = value
+                .parse::<i64>()
+                .ok()
+                .filter(|s| *s >= 0)
+                .ok_or_else(|| {
+                    err_config(format!("invalid --eviction-max-pod-grace-period {value:?}"))
+                })?;
+            eviction.max_pod_grace_period = Some(secs);
+        }
+        "--eviction-monitoring-period" => eviction.monitoring_interval = Some(value.to_owned()),
+        "--eviction-psi-accelerate" => eviction.psi_accelerate = Some(value.to_owned()),
+        "--eviction-psi-min" => eviction.psi_min = Some(value.to_owned()),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), ServerError> {
     if let Some(res) = apply_extra_flag(&mut state.cfg, flag, &value) {
         return res;
     }
-    if apply_ha_cluster_flag(state, flag, &value)? {
+    if apply_ha_cluster_flag(state, flag, &value)?
+        || apply_eviction_flag(&mut state.eviction, flag, &value)?
+        || apply_node_resource_flag(state, flag, &value)?
+    {
         return Ok(());
     }
     match flag {
@@ -572,6 +630,57 @@ fn parse_duration(flag: &str, raw: &str) -> Result<Duration, ServerError> {
         rest = next;
     }
     Ok(total)
+}
+
+fn apply_node_resource_flag(
+    state: &mut ParseState,
+    flag: &str,
+    value: &str,
+) -> Result<bool, ServerError> {
+    match flag {
+        "--node-cpu" => {
+            let m = rk_api_meta::Quantity::parse(value)
+                .ok()
+                .and_then(|q| q.as_milli_i64())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| err_config(format!("invalid --node-cpu {value:?}")))?;
+            state.cfg.node_resources.cpu_millis = Some(m);
+        }
+        "--node-memory" => {
+            let b = rk_api_meta::Quantity::parse(value)
+                .ok()
+                .and_then(|q| q.as_bytes_i64())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| err_config(format!("invalid --node-memory {value:?}")))?;
+            state.cfg.node_resources.memory_bytes = Some(b);
+        }
+        "--max-pods" => {
+            let n = value
+                .parse::<u32>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| err_config(format!("invalid --max-pods {value:?}")))?;
+            state.cfg.node_resources.pods = Some(n);
+        }
+        "--system-reserved-cpu" => {
+            let m = rk_api_meta::Quantity::parse(value)
+                .ok()
+                .and_then(|q| q.as_milli_i64())
+                .filter(|&v| v >= 0)
+                .ok_or_else(|| err_config(format!("invalid --system-reserved-cpu {value:?}")))?;
+            state.cfg.node_resources.reserved_cpu_millis = Some(m);
+        }
+        "--system-reserved-memory" => {
+            let b = rk_api_meta::Quantity::parse(value)
+                .ok()
+                .and_then(|q| q.as_bytes_i64())
+                .filter(|&v| v >= 0)
+                .ok_or_else(|| err_config(format!("invalid --system-reserved-memory {value:?}")))?;
+            state.cfg.node_resources.reserved_memory_bytes = Some(b);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// A boolean switch: bare `--flag` (or `--flag=true`) enables it and
@@ -832,6 +941,10 @@ fn finalize_server_state(
         join.kubelet_cert_ttl = ttl;
     }
     state.cfg.runtime = runtime_mode(&mut state)?;
+    state.cfg.eviction = state
+        .eviction
+        .build()
+        .map_err(|e| err_config(format!("invalid --eviction-* flags: {e}")))?;
     state.cfg.validate()?;
     Ok(Command::RunSingleNode(Box::new(state.cfg)))
 }
@@ -1463,6 +1576,54 @@ mod tests {
         assert!(!parse(&["--no-metrics-api"]));
         assert!(!parse(&["--enable-metrics-api", "--no-metrics-api"]));
         assert!(parse(&["--no-metrics-api", "--enable-metrics-api"]));
+    }
+
+    #[test]
+    fn eviction_flags_are_parsed_in_kubelet_syntax() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunSingleNode(cfg) = parse(&[]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(
+            cfg.eviction,
+            rk_kubelet::eviction::EvictionConfig::default()
+        );
+        let Command::RunSingleNode(cfg) = parse(&[
+            "--eviction-hard=memory.available<1Gi",
+            "--eviction-soft",
+            "memory.available<2Gi",
+            "--eviction-soft-grace-period=memory.available=30s",
+            "--eviction-pressure-transition-period=20s",
+            "--eviction-max-pod-grace-period=5",
+            "--eviction-monitoring-period=2s",
+            "--eviction-psi-accelerate=memory=25,io=off",
+            "--eviction-psi-min=memory=5",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.eviction.thresholds.len(), 2);
+        assert_eq!(
+            cfg.eviction.pressure_transition_period,
+            std::time::Duration::from_secs(20)
+        );
+        assert_eq!(cfg.eviction.max_pod_grace_period, 5);
+        assert_eq!(
+            cfg.eviction.monitoring_interval,
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(cfg.eviction.psi.accelerate_memory_some_avg10, Some(25.0));
+        assert_eq!(cfg.eviction.psi.accelerate_io_some_avg10, None);
+        assert_eq!(cfg.eviction.psi.min_memory_some_avg10, Some(5.0));
+        assert!(parse(&["--eviction-hard=memory.bogus<1Gi"]).is_err());
+        assert!(parse(&["--eviction-soft=memory.available<1Gi"]).is_err());
+        assert!(parse(&["--eviction-max-pod-grace-period=-1"]).is_err());
+        assert!(parse(&["--eviction-psi-accelerate=cpu=10"]).is_err());
+        assert!(parse(&["--eviction-psi-min=memory=150"]).is_err());
     }
 
     #[test]
@@ -2115,5 +2276,43 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn node_resource_override_flags_parse_and_validate() {
+        let parse = |extra: &[&str]| {
+            parse_args(
+                ["server", "--single-node", "--fake-runtime", "--ephemeral"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let Command::RunSingleNode(cfg) = parse(&[
+            "--node-cpu",
+            "4",
+            "--node-memory",
+            "8Gi",
+            "--max-pods",
+            "64",
+            "--system-reserved-cpu",
+            "250m",
+            "--system-reserved-memory",
+            "512Mi",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.node_resources.cpu_millis, Some(4_000));
+        assert_eq!(cfg.node_resources.memory_bytes, Some(8 * (1 << 30)));
+        assert_eq!(cfg.node_resources.pods, Some(64));
+        assert_eq!(cfg.node_resources.reserved_cpu_millis, Some(250));
+        assert_eq!(
+            cfg.node_resources.reserved_memory_bytes,
+            Some(512 * (1 << 20))
+        );
+        assert!(parse(&["--node-cpu", "0"]).is_err());
+        assert!(parse(&["--node-memory", "-1Gi"]).is_err());
+        assert!(parse(&["--max-pods", "0"]).is_err());
+        assert!(parse(&["--system-reserved-cpu", "not-a-qty"]).is_err());
     }
 }

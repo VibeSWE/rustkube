@@ -274,6 +274,10 @@ run_step "csi-local syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python
 run_step "csi-local unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/csi-local/test_unit.py
 run_step "csi-local unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/csi-local/test_unit.py
 run_step "csi-local unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/csi-local/test_unit.py
+run_step "kubelet-advanced run.sh syntax check" bash -n tools/kubelet-advanced/run.sh
+run_step "kubelet-advanced syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubelet-advanced/test_kubelet_advanced.py tools/kubelet-advanced/test_unit.py
+run_step "kubelet-advanced unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubelet-advanced/test_unit.py
+run_step "kubelet-advanced unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubelet-advanced/test_unit.py
 run_step "k3s-corpus-roundtrip run.sh syntax check" bash -n tools/k3s-corpus-roundtrip/run.sh
 run_step "k3s-crd-corpus-offline run.sh syntax check" bash -n tools/k3s-crd-corpus-offline/run.sh
 run_step "etcd-robustness-k8s run.sh syntax check" bash -n tools/etcd-robustness-k8s/run.sh

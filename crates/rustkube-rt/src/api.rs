@@ -89,6 +89,15 @@ impl ErrorCode {
     }
 }
 
+/// One pod's user-namespace ID mapping (`0..length` → `host_start..host_start + length`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct UserNsMapping {
+    /// First host UID/GID of the range.
+    pub host_start: u32,
+    /// Number of mapped IDs (multiple of 65536).
+    pub length: u32,
+}
+
 /// Pod sandbox spec.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxSpec {
@@ -103,6 +112,8 @@ pub struct SandboxSpec {
     /// `spec.shareProcessNamespace`: needs a resident pid-namespace reaper (pause);
     /// rejected with [`ErrorCode::Unsupported`] by this build.
     pub share_pid: bool,
+    /// `spec.hostUsers: false`: per-pod user namespace ID range (`None` = host userns).
+    pub user_ns: Option<UserNsMapping>,
 }
 
 /// Bind mount applied inside a container's mount namespace before `pivot_root`.
@@ -157,6 +168,26 @@ impl MountSpec {
     }
 }
 
+/// Container seccomp profile (`securityContext.seccompProfile`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum SeccompProfile {
+    /// No seccomp filter (`Unconfined` or unset).
+    #[default]
+    Unconfined,
+    /// Built-in runtime default seccomp BPF filter (`RuntimeDefault`).
+    RuntimeDefault,
+    /// Node-local seccomp profile path (`Localhost`).
+    Localhost(String),
+}
+
+impl SeccompProfile {
+    /// `true` when no seccomp profile is requested (`Unconfined`).
+    #[must_use]
+    pub const fn is_unconfined(&self) -> bool {
+        matches!(self, Self::Unconfined)
+    }
+}
+
 /// Container spec (OCI-process subset the launcher applies).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContainerSpec {
@@ -208,6 +239,13 @@ pub struct ContainerSpec {
     /// master as `stdout`, and attach hands out a master dup for input and
     /// `TIOCSWINSZ` resize (upstream `tty: true`).
     pub tty: bool,
+    /// Cgroup v1-scale CPU shares (`2..=262144`, `0` = unset), converted to cgroup v2 `cpu.weight`.
+    pub cpu_shares: u64,
+    /// Target container whose PID namespace this container joins (ephemeral
+    /// `targetContainerName`; `None` = fresh PID namespace).
+    pub pid_target: Option<ContainerId>,
+    /// Effective seccomp profile (container-or-pod-inherited).
+    pub seccomp_profile: SeccompProfile,
 }
 
 /// Container lifecycle state.
@@ -483,6 +521,43 @@ pub enum Request {
         /// Request id of the acknowledged [`Request::ExecOwned`].
         exec_req_id: u32,
     },
+    /// In-place resize: rewrite `memory.max` / `cpu.max` / `cpu.weight` of a **running**
+    /// container's own cgroup leaf without restarting it (`0` = unlimited / unset).
+    /// Nothing outside that leaf is touched and `pids.max` is left alone; see
+    /// [`crate::cgroup::update_limits`].
+    UpdateContainerResources {
+        /// Id.
+        id: ContainerId,
+        /// `memory.max` bytes (0 = unlimited).
+        memory_max: u64,
+        /// `cpu.max` quota µs (0 = unlimited).
+        cpu_quota_us: u32,
+        /// `cpu.max` period µs (0 = 100000).
+        cpu_period_us: u32,
+        /// CPU shares (`2..=262144`, 0 = unset) converted to `cpu.weight`.
+        cpu_shares: u64,
+    },
+    /// In-place resize (or initial setup) of a pod sandbox's parent cgroup (`pod-<uid>`).
+    UpdatePodResources {
+        /// Owning pod.
+        pod_uid: PodUid,
+        /// `memory.max` bytes (0 = unlimited).
+        memory_max: u64,
+        /// `cpu.max` quota µs (0 = unlimited).
+        cpu_quota_us: u32,
+        /// `cpu.max` period µs (0 = 100000).
+        cpu_period_us: u32,
+        /// CPU shares (`2..=262144`, 0 = unset) converted to `cpu.weight`.
+        cpu_shares: u64,
+    },
+    /// Extended sandbox list carrying per-sandbox `user_ns` metadata (answered
+    /// with [`Response::SandboxesV2`]; v1 [`Self::ListSandboxes`] stays wire-identical
+    /// for mixed-version upgrades).
+    ListSandboxesV2,
+    /// Extended snapshot carrying per-sandbox `user_ns` metadata (answered with
+    /// [`Response::SnapshotChunkV2`] + [`Response::SnapshotEnd`]; v1
+    /// [`Self::Snapshot`] stays wire-identical for mixed-version upgrades).
+    SnapshotV2,
 }
 
 /// rt response.
@@ -509,6 +584,8 @@ pub enum Response {
         pid: i32,
         /// Effective exit-info support token.
         exit_info: String,
+        /// Whether this runtime enforces cgroups and supports in-place resource updates.
+        resource_update: bool,
     },
     /// Sandbox list chunk.
     Sandboxes {
@@ -574,6 +651,22 @@ pub enum Response {
         has_stdin: bool,
         /// The container runs on a pty; FD 2 is its master.
         tty: bool,
+    },
+    /// Extended sandbox list chunk carrying per-sandbox `user_ns` metadata
+    /// (reply to [`Request::ListSandboxesV2`]).
+    SandboxesV2 {
+        /// Items.
+        list: Vec<SandboxStatus>,
+        /// More chunks follow.
+        more: bool,
+    },
+    /// Extended snapshot chunk carrying per-sandbox `user_ns` metadata
+    /// (reply to [`Request::SnapshotV2`]).
+    SnapshotChunkV2 {
+        /// Sandboxes in this chunk.
+        sandboxes: Vec<SandboxStatus>,
+        /// Containers in this chunk.
+        containers: Vec<ContainerStatus>,
     },
 }
 
@@ -657,7 +750,18 @@ fn enc_strs(w: &mut Writer<'_>, v: &[String]) {
     }
 }
 
-fn enc_sandbox_spec(w: &mut Writer<'_>, s: &SandboxSpec) {
+/// Tag for a trailing [`UserNsMapping`] on EOF-delimited [`SandboxSpec`] records
+/// (`SandboxCreated` journal events and `CreateSandbox` requests). Absent (`EOF`)
+/// means `user_ns: None`, keeping full backward compatibility with pre-userns
+/// journals.
+pub const SANDBOX_USERNS_TAG_V1: u8 = 1;
+
+fn enc_user_ns(w: &mut Writer<'_>, u: UserNsMapping) {
+    w.u32(u.host_start);
+    w.u32(u.length);
+}
+
+fn enc_sandbox_spec_base(w: &mut Writer<'_>, s: &SandboxSpec) {
     enc_pod(w, &s.pod_uid);
     w.str(&s.name);
     w.str(&s.namespace);
@@ -665,15 +769,140 @@ fn enc_sandbox_spec(w: &mut Writer<'_>, s: &SandboxSpec) {
     w.bool(s.share_pid);
 }
 
+/// Optional trailing extension tag for `ContainerSpec::cpu_shares`.
+pub const CPU_SHARES_WIRE_TAG: u8 = 0xC1;
+/// Optional trailing extension tag for `ContainerSpec::seccomp_profile`.
+pub const SECCOMP_WIRE_TAG: u8 = 0xC2;
+/// Optional trailing extension tag for stdio flags (`stdin`/`stdin_once`/`tty`)
+/// when carried on a [`CONTAINER_EXT_WIRE_V2`] tail.
+pub const STDIO_FLAGS_WIRE_TAG: u8 = 0xC3;
+
+fn stdio_flags_of(s: &ContainerSpec) -> u8 {
+    let mut flags = 0u8;
+    if s.stdin {
+        flags |= SPEC_FLAG_STDIN;
+    }
+    if s.stdin_once {
+        flags |= SPEC_FLAG_STDIN_ONCE;
+    }
+    if s.tty {
+        flags |= SPEC_FLAG_TTY;
+    }
+    flags
+}
+
+/// Encodes optional trailing container extension tags (`cpu_shares`, `seccomp_profile`).
+pub fn enc_container_ext_tags(w: &mut Writer<'_>, cpu_shares: u64, seccomp: &SeccompProfile) {
+    enc_container_ext_tags_with_stdio(w, cpu_shares, seccomp, 0);
+}
+
+/// Like [`enc_container_ext_tags`], also encoding non-zero stdio flags.
+pub fn enc_container_ext_tags_with_stdio(
+    w: &mut Writer<'_>,
+    cpu_shares: u64,
+    seccomp: &SeccompProfile,
+    stdio_flags: u8,
+) {
+    if cpu_shares > 0 {
+        w.u8(CPU_SHARES_WIRE_TAG);
+        w.u64(cpu_shares);
+    }
+    match seccomp {
+        SeccompProfile::Unconfined => {}
+        SeccompProfile::RuntimeDefault => {
+            w.u8(SECCOMP_WIRE_TAG);
+            w.u8(1);
+        }
+        SeccompProfile::Localhost(p) => {
+            w.u8(SECCOMP_WIRE_TAG);
+            w.u8(2);
+            w.str(p);
+        }
+    }
+    if stdio_flags != 0 {
+        w.u8(STDIO_FLAGS_WIRE_TAG);
+        w.u8(stdio_flags);
+    }
+}
+
+/// Decodes optional trailing container extension tags (`cpu_shares`, `seccomp_profile`).
+///
+/// # Errors
+/// Malformed or duplicated/out-of-order extension tags.
+pub fn dec_container_ext_tags(r: &mut Reader<'_>) -> Result<(u64, SeccompProfile), DecodeError> {
+    let (shares, seccomp, stdio) = dec_container_ext_tags_with_stdio(r, false)?;
+    debug_assert_eq!(stdio, 0);
+    Ok((shares, seccomp))
+}
+
+fn dec_container_ext_tags_with_stdio(
+    r: &mut Reader<'_>,
+    allow_stdio: bool,
+) -> Result<(u64, SeccompProfile, u8), DecodeError> {
+    let mut shares = 0u64;
+    let mut seccomp = SeccompProfile::Unconfined;
+    let mut stdio = 0u8;
+    let mut saw_shares = false;
+    let mut saw_seccomp = false;
+    let mut saw_stdio = false;
+    while r.remaining() > 0 {
+        match r.u8()? {
+            CPU_SHARES_WIRE_TAG if !saw_shares && !saw_seccomp && !saw_stdio => {
+                let s = r.u64()?;
+                if s == 0 {
+                    return Err(DecodeError("zero cpu_shares ext"));
+                }
+                shares = s;
+                saw_shares = true;
+            }
+            SECCOMP_WIRE_TAG if !saw_seccomp && !saw_stdio => {
+                seccomp = match r.u8()? {
+                    1 => SeccompProfile::RuntimeDefault,
+                    2 => SeccompProfile::Localhost(r.string()?),
+                    _ => return Err(DecodeError("seccomp profile kind")),
+                };
+                saw_seccomp = true;
+            }
+            STDIO_FLAGS_WIRE_TAG if allow_stdio && !saw_stdio => {
+                let flags = r.u8()?;
+                if flags == 0 || (flags & !SPEC_FLAG_MASK) != 0 {
+                    return Err(DecodeError("spec tail flags"));
+                }
+                stdio = flags;
+                saw_stdio = true;
+            }
+            _ => return Err(DecodeError("container ext tag")),
+        }
+    }
+    Ok((shares, seccomp, stdio))
+}
+
+fn enc_sandbox_spec_tail(w: &mut Writer<'_>, s: &SandboxSpec) {
+    enc_sandbox_spec_base(w, s);
+    if let Some(u) = s.user_ns {
+        w.u8(SANDBOX_USERNS_TAG_V1);
+        enc_user_ns(w, u);
+    }
+}
+
 /// Encodes a container spec (also used by the journal): the base fields,
-/// then the trailing extension in its most compact released layout
-/// ([`enc_mounts_tail`] unless [`needs_spec_tail_v2`], else [`enc_spec_tail_v2`]).
+/// then the trailing extension/mount table in its most compact released layout.
 pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
     enc_container_spec_fields(w, s);
-    if needs_spec_tail_v2(s) {
+    if let Some(target) = s.pid_target {
+        enc_container_ext_v2_with_stdio(
+            w,
+            &s.mounts,
+            Some(target),
+            s.cpu_shares,
+            &s.seccomp_profile,
+            stdio_flags_of(s),
+        );
+    } else if needs_spec_tail_v2(s) {
         enc_spec_tail_v2(w, s);
+        enc_container_ext_tags(w, s.cpu_shares, &s.seccomp_profile);
     } else {
-        enc_mounts_tail(w, &s.mounts);
+        enc_container_tail_full(w, &s.mounts, None, s.cpu_shares, &s.seccomp_profile);
     }
 }
 
@@ -726,6 +955,8 @@ pub fn enc_mounts_tail(w: &mut Writer<'_>, mounts: &[MountSpec]) {
 pub const MOUNTS_WIRE_V1: u8 = 1;
 /// Version tag of the v2 container-spec tail carrying stdin flags + mounts.
 pub const SPEC_TAIL_WIRE_V2: u8 = 2;
+/// Version tag of the trailing container extension table (mounts + `pid_target`).
+pub const CONTAINER_EXT_WIRE_V2: u8 = 3;
 /// [`SPEC_TAIL_WIRE_V2`] flag bit: container has `stdin: true`.
 const SPEC_FLAG_STDIN: u8 = 1 << 0;
 /// [`SPEC_TAIL_WIRE_V2`] flag bit: container has `stdinOnce: true`.
@@ -741,7 +972,7 @@ pub fn needs_spec_tail_v2(s: &ContainerSpec) -> bool {
     s.stdin || s.stdin_once || s.tty
 }
 
-/// Decoded container-spec tail fields (mounts + optional stdin flags).
+/// Decoded container-spec tail fields (mounts + optional stdio / resize / pid_target / seccomp).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SpecTail {
     /// Bind mounts.
@@ -752,6 +983,104 @@ pub struct SpecTail {
     pub stdin_once: bool,
     /// Container `tty`.
     pub tty: bool,
+    /// Ephemeral target container PID namespace.
+    pub pid_target: Option<ContainerId>,
+    /// Cgroup v1-scale CPU shares.
+    pub cpu_shares: u64,
+    /// Effective seccomp profile.
+    pub seccomp_profile: SeccompProfile,
+}
+
+/// Encodes the trailing mounts + optional `pid_target` + optional `cpu_shares`
+/// of a container spec. When both extensions are unset, delegates to
+/// [`enc_mounts_tail`] so existing wire/journal layouts are byte-for-byte
+/// unchanged.
+pub fn enc_container_tail(
+    w: &mut Writer<'_>,
+    mounts: &[MountSpec],
+    pid_target: Option<ContainerId>,
+    cpu_shares: u64,
+) {
+    enc_container_tail_full(
+        w,
+        mounts,
+        pid_target,
+        cpu_shares,
+        &SeccompProfile::Unconfined,
+    );
+}
+
+/// Like [`enc_container_tail`], also encoding a non-default [`SeccompProfile`].
+pub fn enc_container_tail_full(
+    w: &mut Writer<'_>,
+    mounts: &[MountSpec],
+    pid_target: Option<ContainerId>,
+    cpu_shares: u64,
+    seccomp: &SeccompProfile,
+) {
+    if let Some(target) = pid_target {
+        enc_container_ext_v2_full(w, mounts, Some(target), cpu_shares, seccomp);
+    } else if cpu_shares > 0 || !seccomp.is_unconfined() {
+        enc_mounts(w, mounts);
+        enc_container_ext_tags(w, cpu_shares, seccomp);
+    } else {
+        enc_mounts_tail(w, mounts);
+    }
+}
+
+/// Encodes the v2 container extension tail (`CONTAINER_EXT_WIRE_V2`, mounts,
+/// optional `pid_target`, plus optional `CPU_SHARES_WIRE_TAG` + `cpu_shares`).
+pub fn enc_container_ext_v2(
+    w: &mut Writer<'_>,
+    mounts: &[MountSpec],
+    pid_target: Option<ContainerId>,
+    cpu_shares: u64,
+) {
+    enc_container_ext_v2_full(
+        w,
+        mounts,
+        pid_target,
+        cpu_shares,
+        &SeccompProfile::Unconfined,
+    );
+}
+
+/// Like [`enc_container_ext_v2`], also encoding a non-default [`SeccompProfile`].
+pub fn enc_container_ext_v2_full(
+    w: &mut Writer<'_>,
+    mounts: &[MountSpec],
+    pid_target: Option<ContainerId>,
+    cpu_shares: u64,
+    seccomp: &SeccompProfile,
+) {
+    enc_container_ext_v2_with_stdio(w, mounts, pid_target, cpu_shares, seccomp, 0);
+}
+
+/// Like [`enc_container_ext_v2_full`], also encoding non-zero stdio flags.
+pub fn enc_container_ext_v2_with_stdio(
+    w: &mut Writer<'_>,
+    mounts: &[MountSpec],
+    pid_target: Option<ContainerId>,
+    cpu_shares: u64,
+    seccomp: &SeccompProfile,
+    stdio_flags: u8,
+) {
+    w.u8(CONTAINER_EXT_WIRE_V2);
+    enc_mounts_body(w, mounts);
+    w.opt(pid_target.as_ref(), enc_id);
+    enc_container_ext_tags_with_stdio(w, cpu_shares, seccomp, stdio_flags);
+}
+
+/// Encodes [`CONTAINER_EXT_WIRE_V2`] directly from a [`ContainerSpec`].
+pub fn enc_container_ext_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
+    enc_container_ext_v2_with_stdio(
+        w,
+        &s.mounts,
+        s.pid_target,
+        s.cpu_shares,
+        &s.seccomp_profile,
+        stdio_flags_of(s),
+    );
 }
 
 /// Container spec fields up to `log_path` (the pre-mount wire format, still
@@ -787,27 +1116,17 @@ fn enc_container_spec_fields(w: &mut Writer<'_>, s: &ContainerSpec) {
 /// Encodes the versioned mount table (`MOUNTS_WIRE_V1`, count, entries).
 pub fn enc_mounts(w: &mut Writer<'_>, mounts: &[MountSpec]) {
     w.u8(MOUNTS_WIRE_V1);
-    enc_mount_entries(w, mounts);
+    enc_mounts_body(w, mounts);
 }
 
 /// Encodes the v2 container-spec tail (`SPEC_TAIL_WIRE_V2`, stdin flags, mounts).
 pub fn enc_spec_tail_v2(w: &mut Writer<'_>, s: &ContainerSpec) {
-    let mut flags = 0u8;
-    if s.stdin {
-        flags |= SPEC_FLAG_STDIN;
-    }
-    if s.stdin_once {
-        flags |= SPEC_FLAG_STDIN_ONCE;
-    }
-    if s.tty {
-        flags |= SPEC_FLAG_TTY;
-    }
     w.u8(SPEC_TAIL_WIRE_V2);
-    w.u8(flags);
-    enc_mount_entries(w, &s.mounts);
+    w.u8(stdio_flags_of(s));
+    enc_mounts_body(w, &s.mounts);
 }
 
-fn enc_mount_entries(w: &mut Writer<'_>, mounts: &[MountSpec]) {
+fn enc_mounts_body(w: &mut Writer<'_>, mounts: &[MountSpec]) {
     let nm = w.len(mounts.len());
     for m in mounts.iter().take(nm) {
         w.str(&m.source_root);
@@ -860,10 +1179,19 @@ fn enc_status_version(w: &mut Writer<'_>, s: &ContainerStatus, version: u8) {
     }
 }
 
-fn enc_sandbox_status(w: &mut Writer<'_>, s: &SandboxStatus) {
-    enc_sandbox_spec(w, &s.spec);
+/// Pure v1 `SandboxStatus` encoding (no `user_ns` field): preserves wire
+/// compatibility with pre-userns kubelets on `ListSandboxes` / `Snapshot`.
+fn enc_sandbox_status_v1(w: &mut Writer<'_>, s: &SandboxStatus) {
+    enc_sandbox_spec_base(w, &s.spec);
     w.u8(s.state as u8);
     w.u64(s.created_ns);
+}
+
+/// Extended v2 `SandboxStatus` encoding (`ListSandboxesV2` / `SnapshotV2`):
+/// v1 fields followed by optional `user_ns` mapping.
+fn enc_sandbox_status_v2(w: &mut Writer<'_>, s: &SandboxStatus) {
+    enc_sandbox_status_v1(w, s);
+    w.opt(s.spec.user_ns.as_ref(), |w, u| enc_user_ns(w, *u));
 }
 
 /// Encodes an event body (also used by the journal).
@@ -873,7 +1201,7 @@ pub fn enc_event(w: &mut Writer<'_>, ev: &Event) {
     match &ev.kind {
         EventKind::SandboxCreated(s) => {
             w.u8(1);
-            enc_sandbox_spec(w, s);
+            enc_sandbox_spec_tail(w, s);
         }
         EventKind::SandboxStopped(p) => {
             w.u8(2);
@@ -913,7 +1241,7 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
         Request::Version => w.u8(1),
         Request::CreateSandbox(s) => {
             w.u8(2);
-            enc_sandbox_spec(w, s);
+            enc_sandbox_spec_tail(w, s);
         }
         Request::StopSandbox { pod_uid, grace_ms } => {
             w.u8(3);
@@ -981,6 +1309,36 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
             w.u8(19);
             w.u32(*exec_req_id);
         }
+        Request::UpdateContainerResources {
+            id,
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us,
+            cpu_shares,
+        } => {
+            w.u8(20);
+            enc_id(w, id);
+            w.u64(*memory_max);
+            w.u32(*cpu_quota_us);
+            w.u32(*cpu_period_us);
+            w.u64(*cpu_shares);
+        }
+        Request::UpdatePodResources {
+            pod_uid,
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us,
+            cpu_shares,
+        } => {
+            w.u8(21);
+            enc_pod(w, pod_uid);
+            w.u64(*memory_max);
+            w.u32(*cpu_quota_us);
+            w.u32(*cpu_period_us);
+            w.u64(*cpu_shares);
+        }
+        Request::ListSandboxesV2 => w.u8(22),
+        Request::SnapshotV2 => w.u8(23),
     }
 }
 
@@ -998,6 +1356,7 @@ fn enc_response(w: &mut Writer<'_>, r: &Response, version: u8) {
             generation,
             pid,
             exit_info,
+            resource_update,
         } => {
             w.u8(3);
             w.u8(*api);
@@ -1005,12 +1364,13 @@ fn enc_response(w: &mut Writer<'_>, r: &Response, version: u8) {
             w.u32(*generation);
             w.i32(*pid);
             w.str(exit_info);
+            w.bool(*resource_update);
         }
         Response::Sandboxes { list, more } => {
             w.u8(4);
             let n = w.len(list.len());
             for s in list.iter().take(n) {
-                enc_sandbox_status(w, s);
+                enc_sandbox_status_v1(w, s);
             }
             w.bool(*more);
         }
@@ -1051,7 +1411,7 @@ fn enc_response(w: &mut Writer<'_>, r: &Response, version: u8) {
             w.u8(10);
             let n = w.len(sandboxes.len());
             for s in sandboxes.iter().take(n) {
-                enc_sandbox_status(w, s);
+                enc_sandbox_status_v1(w, s);
             }
             let n = w.len(containers.len());
             for s in containers.iter().take(n) {
@@ -1065,6 +1425,28 @@ fn enc_response(w: &mut Writer<'_>, r: &Response, version: u8) {
         Response::Attach { has_stdin, tty } => {
             w.u8(12);
             w.u8(u8::from(*has_stdin) | (u8::from(*tty) << 1));
+        }
+        Response::SandboxesV2 { list, more } => {
+            w.u8(13);
+            let n = w.len(list.len());
+            for s in list.iter().take(n) {
+                enc_sandbox_status_v2(w, s);
+            }
+            w.bool(*more);
+        }
+        Response::SnapshotChunkV2 {
+            sandboxes,
+            containers,
+        } => {
+            w.u8(14);
+            let n = w.len(sandboxes.len());
+            for s in sandboxes.iter().take(n) {
+                enc_sandbox_status_v2(w, s);
+            }
+            let n = w.len(containers.len());
+            for s in containers.iter().take(n) {
+                enc_status_version(w, s, version);
+            }
         }
     }
 }
@@ -1136,14 +1518,33 @@ fn dec_strs(r: &mut Reader<'_>) -> Result<Vec<String>, DecodeError> {
     Ok(v)
 }
 
-fn dec_sandbox_spec(r: &mut Reader<'_>) -> Result<SandboxSpec, DecodeError> {
+fn dec_user_ns(r: &mut Reader<'_>) -> Result<UserNsMapping, DecodeError> {
+    Ok(UserNsMapping {
+        host_start: r.u32()?,
+        length: r.u32()?,
+    })
+}
+
+fn dec_sandbox_spec_base(r: &mut Reader<'_>) -> Result<SandboxSpec, DecodeError> {
     Ok(SandboxSpec {
         pod_uid: dec_pod(r)?,
         name: r.string()?,
         namespace: r.string()?,
         hostname: r.string()?,
         share_pid: r.bool()?,
+        user_ns: None,
     })
+}
+
+fn dec_sandbox_spec_tail(r: &mut Reader<'_>) -> Result<SandboxSpec, DecodeError> {
+    let mut spec = dec_sandbox_spec_base(r)?;
+    if r.remaining() > 0 {
+        if r.u8()? != SANDBOX_USERNS_TAG_V1 {
+            return Err(DecodeError("sandbox user_ns version"));
+        }
+        spec.user_ns = Some(dec_user_ns(r)?);
+    }
+    Ok(spec)
 }
 
 /// Decodes a container spec whose encoding ends the enclosing buffer
@@ -1151,11 +1552,10 @@ fn dec_sandbox_spec(r: &mut Reader<'_>) -> Result<SandboxSpec, DecodeError> {
 ///
 /// **Backward compatible:** payloads written before the mount table existed
 /// end cleanly right after `log_path`; with zero bytes left, `mounts`
-/// defaults to empty instead of failing with `truncated`. Any remaining
-/// bytes must be a well-formed versioned mount table.
+/// defaults to empty and `pid_target` to `None`.
 ///
 /// # Errors
-/// Malformed input or an unknown mount-table version.
+/// Malformed input or an unknown mount/extension version.
 pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeError> {
     let mut spec = dec_container_spec_base(r)?;
     let tail = dec_spec_tail(r.take_rest())?;
@@ -1163,13 +1563,18 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
     spec.stdin = tail.stdin;
     spec.stdin_once = tail.stdin_once;
     spec.tty = tail.tty;
+    spec.pid_target = tail.pid_target;
+    spec.cpu_shares = tail.cpu_shares;
+    spec.seccomp_profile = tail.seccomp_profile;
     Ok(spec)
 }
 
 /// Decodes the trailing extension of a [`ContainerSpec`] in every layout a
-/// released rt ever wrote: empty (`722d2ae`), [`MOUNTS_WIRE_V1`] (`12500f7`+),
-/// [`SPEC_TAIL_WIRE_V2`] (stdin flags + mounts), or untagged `127db85` legacy
-/// mounts.
+/// released rt ever wrote: empty (`722d2ae`), [`MOUNTS_WIRE_V1`] (+ optional
+/// `cpu_shares`/`seccomp`), [`SPEC_TAIL_WIRE_V2`] (stdio flags + mounts +
+/// optional `cpu_shares`/`seccomp`), [`CONTAINER_EXT_WIRE_V2`] (mounts +
+/// `pid_target` + optional `cpu_shares`/`seccomp`/stdio flags), or untagged
+/// `127db85` legacy mounts.
 ///
 /// # Errors
 /// No layout matches exactly.
@@ -1177,31 +1582,45 @@ pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
     if tail.is_empty() {
         return Ok(SpecTail::default());
     }
+    if tail.first() == Some(&CONTAINER_EXT_WIRE_V2) {
+        if let Ok(t) = dec_exact(tail, dec_container_ext_spec) {
+            return Ok(t);
+        }
+    }
     match dec_exact(tail, dec_spec_tail_v2) {
         Ok(t) => Ok(t),
-        Err(v2_err) => match dec_exact(tail, dec_mounts) {
-            Ok(mounts) => Ok(SpecTail {
-                mounts,
-                ..SpecTail::default()
-            }),
-            Err(v1_err) => dec_exact(tail, dec_mounts_legacy)
-                .map(|mounts| SpecTail {
+        Err(v2_err) => {
+            let tagged = dec_exact(tail, |r| {
+                let mounts = dec_mounts(r)?;
+                let (cpu_shares, seccomp_profile) = dec_container_ext_tags(r)?;
+                Ok(SpecTail {
                     mounts,
+                    cpu_shares,
+                    seccomp_profile,
                     ..SpecTail::default()
                 })
-                .map_err(|_| {
-                    if tail.first() == Some(&SPEC_TAIL_WIRE_V2) {
-                        v2_err
-                    } else {
-                        v1_err
-                    }
-                }),
-        },
+            });
+            match tagged {
+                Ok(t) => Ok(t),
+                Err(v1_err) => dec_exact(tail, dec_mounts_legacy)
+                    .map(|mounts| SpecTail {
+                        mounts,
+                        ..SpecTail::default()
+                    })
+                    .map_err(|_| {
+                        if tail.first() == Some(&SPEC_TAIL_WIRE_V2) {
+                            v2_err
+                        } else {
+                            v1_err
+                        }
+                    }),
+            }
+        }
     }
 }
 
 /// Decodes a [`SPEC_TAIL_WIRE_V2`] tail (version byte, non-zero stdio flags,
-/// mounts).
+/// mounts, plus optional `cpu_shares` / `seccomp_profile` tags).
 ///
 /// # Errors
 /// Malformed input, unknown version/flags, or zero flags (canonical V2 is
@@ -1214,13 +1633,85 @@ pub fn dec_spec_tail_v2(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
     if flags == 0 || (flags & !SPEC_FLAG_MASK) != 0 {
         return Err(DecodeError("spec tail flags"));
     }
-    let mounts = dec_mount_entries(r)?;
+    let mounts = dec_mounts_body(r)?;
+    let (cpu_shares, seccomp_profile) = dec_container_ext_tags(r)?;
     Ok(SpecTail {
         mounts,
         stdin: (flags & SPEC_FLAG_STDIN) != 0,
         stdin_once: (flags & SPEC_FLAG_STDIN_ONCE) != 0,
         tty: (flags & SPEC_FLAG_TTY) != 0,
+        pid_target: None,
+        cpu_shares,
+        seccomp_profile,
     })
+}
+
+/// Decodes a [`CONTAINER_EXT_WIRE_V2`] tail into a [`SpecTail`].
+///
+/// # Errors
+/// Malformed input or wrong tag.
+pub fn dec_container_ext_spec(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
+    if r.u8()? != CONTAINER_EXT_WIRE_V2 {
+        return Err(DecodeError("container ext version"));
+    }
+    let mounts = dec_mounts_body(r)?;
+    let pid_target = r.opt(dec_id)?;
+    if pid_target.is_none() {
+        return Err(DecodeError("container ext v2 requires pid_target"));
+    }
+    let (cpu_shares, seccomp_profile, flags) = dec_container_ext_tags_with_stdio(r, true)?;
+    Ok(SpecTail {
+        mounts,
+        stdin: (flags & SPEC_FLAG_STDIN) != 0,
+        stdin_once: (flags & SPEC_FLAG_STDIN_ONCE) != 0,
+        tty: (flags & SPEC_FLAG_TTY) != 0,
+        pid_target,
+        cpu_shares,
+        seccomp_profile,
+    })
+}
+
+/// Decodes a container spec tail: [`CONTAINER_EXT_WIRE_V2`] (mounts +
+/// `pid_target` + optional `cpu_shares`), [`MOUNTS_WIRE_V1`] (+ optional
+/// `cpu_shares`), `127db85` legacy mounts, or empty.
+///
+/// # Errors
+/// No layout matches `tail` exactly.
+pub fn dec_container_tail(
+    tail: &[u8],
+) -> Result<(Vec<MountSpec>, Option<ContainerId>, u64), DecodeError> {
+    dec_spec_tail(tail).map(|t| (t.mounts, t.pid_target, t.cpu_shares))
+}
+
+/// Like [`dec_container_tail`], also returning any trailing [`SeccompProfile`].
+///
+/// # Errors
+/// No layout matches `tail` exactly.
+pub fn dec_container_tail_full(
+    tail: &[u8],
+) -> Result<(Vec<MountSpec>, Option<ContainerId>, u64, SeccompProfile), DecodeError> {
+    dec_spec_tail(tail).map(|t| (t.mounts, t.pid_target, t.cpu_shares, t.seccomp_profile))
+}
+
+/// Decodes a v2 container extension tail (`CONTAINER_EXT_WIRE_V2`, mounts,
+/// `pid_target`, plus optional `CPU_SHARES_WIRE_TAG` + `cpu_shares`).
+///
+/// # Errors
+/// Malformed input or wrong tag.
+pub fn dec_container_ext_v2(
+    r: &mut Reader<'_>,
+) -> Result<(Vec<MountSpec>, Option<ContainerId>, u64), DecodeError> {
+    dec_container_ext_spec(r).map(|t| (t.mounts, t.pid_target, t.cpu_shares))
+}
+
+/// Like [`dec_container_ext_v2`], also returning any trailing [`SeccompProfile`].
+///
+/// # Errors
+/// Malformed input or wrong tag.
+pub fn dec_container_ext_v2_full(
+    r: &mut Reader<'_>,
+) -> Result<(Vec<MountSpec>, Option<ContainerId>, u64, SeccompProfile), DecodeError> {
+    dec_container_ext_spec(r).map(|t| (t.mounts, t.pid_target, t.cpu_shares, t.seccomp_profile))
 }
 
 /// Runs `f` over `tail` and requires it to consume **every** byte.
@@ -1234,33 +1725,13 @@ fn dec_exact<T>(
     Ok(v)
 }
 
-/// Decodes the mount table that ends its enclosing buffer, in every layout
-/// any released rt ever wrote (P1-4 upgrade compatibility):
-///
-/// * **`722d2ae`** (pre-mount): no table at all — `tail` is empty, no mounts.
-/// * **`12500f7`+** (current): [`MOUNTS_WIRE_V1`] tag, `u32` count, entries
-///   ([`enc_mounts`]).
-/// * **`127db85`** (first mount release): an **untagged** `u32` count —
-///   written even for zero mounts — then `(host_path, container_path,
-///   read_only)` entries ([`dec_mounts_legacy`]).
-///
-/// The layout is chosen by exact trial decoding (each candidate must consume
-/// the whole tail). The two non-empty layouts can never both match: a legacy
-/// count byte equal to the tag makes the tagged count read `L << 24` from the
-/// first path length (impossible unless the length is a multiple of 256,
-/// which then leaves bytes unconsumed), and a tagged table read as legacy
-/// yields a count `>= 256` that the remaining bytes cannot hold.
+/// Decodes the trailing mount table only (ignoring any optional trailing
+/// extensions); see [`dec_container_tail`].
 ///
 /// # Errors
-/// No layout matches exactly (the tagged error is reported).
+/// No layout matches exactly.
 pub fn dec_mounts_tail(tail: &[u8]) -> Result<Vec<MountSpec>, DecodeError> {
-    if tail.is_empty() {
-        return Ok(Vec::new());
-    }
-    match dec_exact(tail, dec_mounts) {
-        Ok(m) => Ok(m),
-        Err(tagged) => dec_exact(tail, dec_mounts_legacy).map_err(|_| tagged),
-    }
+    dec_container_tail(tail).map(|(m, _, _)| m)
 }
 
 /// Decodes the exact `127db85` mount table: an untagged `u32` count, then per
@@ -1334,6 +1805,9 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         stdin: false,
         stdin_once: false,
         tty: false,
+        cpu_shares: 0,
+        pid_target: None,
+        seccomp_profile: SeccompProfile::Unconfined,
     })
 }
 
@@ -1345,10 +1819,10 @@ pub fn dec_mounts(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
     if r.u8()? != MOUNTS_WIRE_V1 {
         return Err(DecodeError("mount table version"));
     }
-    dec_mount_entries(r)
+    dec_mounts_body(r)
 }
 
-fn dec_mount_entries(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
+fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
     // Minimum entry: 3 empty strings (4-byte lengths) + 2 bools + opt tag.
     let nm = r.len(15)?;
     let mut mounts = Vec::with_capacity(nm);
@@ -1436,8 +1910,8 @@ pub fn dec_status_v2(r: &mut Reader<'_>) -> Result<ContainerStatus, DecodeError>
     Ok(st)
 }
 
-fn dec_sandbox_status(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeError> {
-    let spec = dec_sandbox_spec(r)?;
+fn dec_sandbox_status_v1(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeError> {
+    let spec = dec_sandbox_spec_base(r)?;
     let state = match r.u8()? {
         1 => SandboxState::Ready,
         2 => SandboxState::NotReady,
@@ -1450,6 +1924,12 @@ fn dec_sandbox_status(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeError> 
     })
 }
 
+fn dec_sandbox_status_v2(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeError> {
+    let mut st = dec_sandbox_status_v1(r)?;
+    st.spec.user_ns = r.opt(dec_user_ns)?;
+    Ok(st)
+}
+
 /// Decodes an event body.
 ///
 /// # Errors
@@ -1458,7 +1938,7 @@ pub fn dec_event(r: &mut Reader<'_>) -> Result<Event, DecodeError> {
     let seq = r.u64()?;
     let ts_ns = r.u64()?;
     let kind = match r.u8()? {
-        1 => EventKind::SandboxCreated(Box::new(dec_sandbox_spec(r)?)),
+        1 => EventKind::SandboxCreated(Box::new(dec_sandbox_spec_tail(r)?)),
         2 => EventKind::SandboxStopped(dec_pod(r)?),
         3 => EventKind::SandboxRemoved(dec_pod(r)?),
         4 => EventKind::ContainerCreated(Box::new(dec_container_spec(r)?)),
@@ -1480,7 +1960,7 @@ pub fn dec_event(r: &mut Reader<'_>) -> Result<Event, DecodeError> {
 fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
     Ok(match r.u8()? {
         1 => Request::Version,
-        2 => Request::CreateSandbox(Box::new(dec_sandbox_spec(r)?)),
+        2 => Request::CreateSandbox(Box::new(dec_sandbox_spec_tail(r)?)),
         3 => Request::StopSandbox {
             pod_uid: dec_pod(r)?,
             grace_ms: r.u32()?,
@@ -1517,6 +1997,22 @@ fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
         19 => Request::ExecAck {
             exec_req_id: r.u32()?,
         },
+        20 => Request::UpdateContainerResources {
+            id: dec_id(r)?,
+            memory_max: r.u64()?,
+            cpu_quota_us: r.u32()?,
+            cpu_period_us: r.u32()?,
+            cpu_shares: if r.remaining() > 0 { r.u64()? } else { 0 },
+        },
+        21 => Request::UpdatePodResources {
+            pod_uid: dec_pod(r)?,
+            memory_max: r.u64()?,
+            cpu_quota_us: r.u32()?,
+            cpu_period_us: r.u32()?,
+            cpu_shares: r.u64()?,
+        },
+        22 => Request::ListSandboxesV2,
+        23 => Request::SnapshotV2,
         _ => return Err(DecodeError("request op")),
     })
 }
@@ -1551,9 +2047,10 @@ fn dec_response(r: &mut Reader<'_>, version: u8) -> Result<Response, DecodeError
             generation: r.u32()?,
             pid: r.i32()?,
             exit_info: r.string()?,
+            resource_update: if r.remaining() > 0 { r.bool()? } else { false },
         },
         4 => Response::Sandboxes {
-            list: dec_list(r, dec_sandbox_status)?,
+            list: dec_list(r, dec_sandbox_status_v1)?,
             more: r.bool()?,
         },
         5 => Response::Containers {
@@ -1574,7 +2071,7 @@ fn dec_response(r: &mut Reader<'_>, version: u8) -> Result<Response, DecodeError
             head_seq: r.u64()?,
         },
         10 => Response::SnapshotChunk {
-            sandboxes: dec_list(r, dec_sandbox_status)?,
+            sandboxes: dec_list(r, dec_sandbox_status_v1)?,
             containers: dec_list(r, dec_st)?,
         },
         11 => Response::SnapshotEnd { head_seq: r.u64()? },
@@ -1588,6 +2085,14 @@ fn dec_response(r: &mut Reader<'_>, version: u8) -> Result<Response, DecodeError
                 tty: flags & 0b10 != 0,
             }
         }
+        13 => Response::SandboxesV2 {
+            list: dec_list(r, dec_sandbox_status_v2)?,
+            more: r.bool()?,
+        },
+        14 => Response::SnapshotChunkV2 {
+            sandboxes: dec_list(r, dec_sandbox_status_v2)?,
+            containers: dec_list(r, dec_st)?,
+        },
         _ => return Err(DecodeError("response op")),
     })
 }
@@ -1672,21 +2177,31 @@ pub(crate) mod strategies {
                     stdin: st.0,
                     stdin_once: st.1,
                     tty: st.2,
+                    cpu_shares: 0,
+                    pid_target: None,
+                    seccomp_profile: SeccompProfile::Unconfined,
                 },
             )
     }
 
     pub(crate) fn event_kind() -> impl Strategy<Value = EventKind> {
         prop_oneof![
-            (pod(), ".{0,8}", any::<bool>()).prop_map(|(p, h, s)| EventKind::SandboxCreated(
-                Box::new(SandboxSpec {
-                    pod_uid: p,
-                    name: "n".into(),
-                    namespace: "ns".into(),
-                    hostname: h,
-                    share_pid: s
-                })
-            )),
+            (
+                pod(),
+                ".{0,8}",
+                any::<bool>(),
+                proptest::option::of((any::<u32>(), any::<u32>()))
+            )
+                .prop_map(|(p, h, s, u)| EventKind::SandboxCreated(Box::new(
+                    SandboxSpec {
+                        pod_uid: p,
+                        name: "n".into(),
+                        namespace: "ns".into(),
+                        hostname: h,
+                        share_pid: s,
+                        user_ns: u.map(|(host_start, length)| UserNsMapping { host_start, length }),
+                    }
+                ))),
             pod().prop_map(EventKind::SandboxStopped),
             pod().prop_map(EventKind::SandboxRemoved),
             spec().prop_map(|s| EventKind::ContainerCreated(Box::new(s))),
@@ -1735,7 +2250,9 @@ pub(crate) mod strategies {
         prop_oneof![
             Just(Request::Version),
             Just(Request::ListSandboxes),
+            Just(Request::ListSandboxesV2),
             Just(Request::Snapshot),
+            Just(Request::SnapshotV2),
             Just(Request::Reexec),
             spec().prop_map(|s| Request::CreateContainer(Box::new(s))),
             id().prop_map(Request::StartContainer),
@@ -1745,6 +2262,29 @@ pub(crate) mod strategies {
             id().prop_map(Request::ContainerStatus),
             id().prop_map(Request::Attach),
             (id(), any::<bool>()).prop_map(|(id, stdin)| Request::AttachStreams { id, stdin }),
+            (id(), any::<u64>(), any::<u32>(), any::<u32>(), any::<u64>()).prop_map(
+                |(id, m, q, p, s)| Request::UpdateContainerResources {
+                    id,
+                    memory_max: m,
+                    cpu_quota_us: q,
+                    cpu_period_us: p,
+                    cpu_shares: s,
+                },
+            ),
+            (
+                pod(),
+                any::<u64>(),
+                any::<u32>(),
+                any::<u32>(),
+                any::<u64>()
+            )
+                .prop_map(|(pod_uid, m, q, p, s)| Request::UpdatePodResources {
+                    pod_uid,
+                    memory_max: m,
+                    cpu_quota_us: q,
+                    cpu_period_us: p,
+                    cpu_shares: s,
+                }),
             (
                 id(),
                 proptest::collection::vec(".{0,6}", 0..3),
@@ -1801,7 +2341,7 @@ pub(crate) mod strategies {
 /// decode after the upgrade.
 #[cfg(test)]
 pub(crate) mod pre_mount_fixtures {
-    use super::ContainerSpec;
+    use super::{ContainerSpec, SeccompProfile};
     use crate::ids::{ContainerId, PodUid};
 
     /// `encode_record(Record::Event(seq 7, ContainerCreated(spec())))`.
@@ -1952,6 +2492,9 @@ pub(crate) mod pre_mount_fixtures {
             stdin: false,
             stdin_once: false,
             tty: false,
+            cpu_shares: 0,
+            pid_target: None,
+            seccomp_profile: SeccompProfile::Unconfined,
         }
     }
 }
@@ -2140,6 +2683,7 @@ mod tests {
                 namespace: "default".into(),
                 hostname: "web".into(),
                 share_pid: false,
+                user_ns: None,
             },
             state: SandboxState::Ready,
             created_ns: 99,
@@ -2304,6 +2848,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn user_ns_and_pid_target_wire_roundtrip_and_compat() {
+        let m = UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        };
+        let sb = SandboxSpec {
+            pod_uid: PodUid::new("pod-userns").unwrap(),
+            name: "p".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            user_ns: Some(m),
+        };
+        let req = Frame::Request {
+            req_id: 1,
+            req: Request::CreateSandbox(Box::new(sb.clone())),
+        };
+        assert_eq!(rt(&req), req);
+        let resp_v2 = Frame::Response {
+            req_id: 2,
+            resp: Response::SandboxesV2 {
+                list: vec![SandboxStatus {
+                    spec: sb.clone(),
+                    state: SandboxState::Ready,
+                    created_ns: 99,
+                }],
+                more: false,
+            },
+        };
+        assert_eq!(rt(&resp_v2), resp_v2);
+
+        let snap_v2 = Frame::Response {
+            req_id: 22,
+            resp: Response::SnapshotChunkV2 {
+                sandboxes: vec![SandboxStatus {
+                    spec: sb,
+                    state: SandboxState::Ready,
+                    created_ns: 99,
+                }],
+                containers: Vec::new(),
+            },
+        };
+        assert_eq!(rt(&snap_v2), snap_v2);
+
+        let mut ctr = pre_mount_fixtures::spec();
+        ctr.pid_target = Some(ContainerId::new("target-0").unwrap());
+        let c_req = Frame::Request {
+            req_id: 3,
+            req: Request::CreateContainer(Box::new(ctr.clone())),
+        };
+        assert_eq!(rt(&c_req), c_req);
+        ctr.mounts.push(MountSpec {
+            source_root: "/v/pods/u/volumes/x/y".into(),
+            sub_path: "sub".into(),
+            container_path: "/data".into(),
+            read_only: true,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+        });
+        let c_req2 = Frame::Request {
+            req_id: 4,
+            req: Request::CreateContainer(Box::new(ctr)),
+        };
+        assert_eq!(rt(&c_req2), c_req2);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -2355,6 +2966,194 @@ mod tests {
             let i = idx % buf.len();
             buf[i] = val;
             let _ = decode_frame(&buf);
+        }
+    }
+
+    #[test]
+    fn container_spec_roundtrips_pid_target_and_cpu_shares_together() {
+        let target = ContainerId::new("target-ctr-0").unwrap();
+        for with_mount in [false, true] {
+            let mut spec = super::pre_mount_fixtures::spec();
+            spec.pid_target = Some(target);
+            spec.cpu_shares = 512;
+            if with_mount {
+                spec.mounts = vec![MountSpec {
+                    source_root: "/var/lib/kubelet/pods/p1/volumes/v1".into(),
+                    sub_path: "sub".into(),
+                    container_path: "/data".into(),
+                    read_only: false,
+                    subpath_symlinks_beneath: false,
+                    root_identity: Some((11, 42)),
+                }];
+            }
+            let frame = Frame::Request {
+                req_id: 99,
+                req: Request::CreateContainer(Box::new(spec.clone())),
+            };
+            assert_eq!(rt(&frame), frame);
+            let ev = Frame::Event(Event {
+                seq: 3,
+                ts_ns: 1234,
+                kind: EventKind::ContainerCreated(Box::new(spec)),
+            });
+            assert_eq!(rt(&ev), ev);
+        }
+    }
+
+    /// Blocker 7 regression: v1 `Response::Sandboxes` and `Response::SnapshotChunk`
+    /// preserve the exact pre-userns v1 wire layout (no userns option byte before
+    /// `state`) so mixed-version kubelet <-> runtime upgrades work in BOTH
+    /// directions (old->new and new->old).
+    #[test]
+    fn mixed_version_v1_sandbox_list_and_snapshot_wire_compat() {
+        let sb_spec = SandboxSpec {
+            pod_uid: PodUid::new("pod-v1-compat").unwrap(),
+            name: "web".into(),
+            namespace: "default".into(),
+            hostname: "web-host".into(),
+            share_pid: true,
+            user_ns: None,
+        };
+        let sb_status = SandboxStatus {
+            spec: sb_spec.clone(),
+            state: SandboxState::Ready,
+            created_ns: 123_456_789,
+        };
+
+        // Hand-construct the EXACT pre-userns v1 wire bytes for Response::Sandboxes
+        // (`op=4`, `len=1`, `pod_uid`, `name`, `namespace`, `hostname`, `share_pid`,
+        // `state=1 (Ready)`, `created_ns`, `more=false`) — NO user_ns byte!
+        let mut old_v1_list = Vec::new();
+        old_v1_list.extend_from_slice(&FRAME_MAGIC);
+        {
+            let mut w = Writer::new(&mut old_v1_list);
+            w.u8(API_VERSION);
+            w.u8(FrameKind::Response as u8);
+            w.u32(7);
+            w.u8(4); // Response::Sandboxes
+            w.u32(1); // 1 sandbox
+            w.str(sb_spec.pod_uid.as_str());
+            w.str(&sb_spec.name);
+            w.str(&sb_spec.namespace);
+            w.str(&sb_spec.hostname);
+            w.bool(sb_spec.share_pid);
+            w.u8(1); // SandboxState::Ready directly after share_pid (no option tag)
+            w.u64(123_456_789);
+            w.bool(false); // more = false
+        }
+        // Old -> New: new decoder accepts exact old v1 Response::Sandboxes bytes.
+        let decoded = decode_frame(&old_v1_list).expect("old v1 Sandboxes must decode");
+        assert_eq!(
+            decoded,
+            Frame::Response {
+                req_id: 7,
+                resp: Response::Sandboxes {
+                    list: vec![sb_status.clone()],
+                    more: false,
+                },
+            }
+        );
+        // New -> Old: new encoder produces byte-for-byte identical v1 bytes
+        // even if the in-memory SandboxStatus carries user_ns metadata.
+        let mut with_userns = sb_status.clone();
+        with_userns.spec.user_ns = Some(UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        });
+        let mut new_v1_list = Vec::new();
+        assert!(encode_frame(
+            &mut new_v1_list,
+            &Frame::Response {
+                req_id: 7,
+                resp: Response::Sandboxes {
+                    list: vec![with_userns.clone()],
+                    more: false,
+                },
+            }
+        ));
+        assert_eq!(
+            new_v1_list, old_v1_list,
+            "v1 Response::Sandboxes must stay byte-identical"
+        );
+
+        // Same bidirectional v1 check for Response::SnapshotChunk (`op=10`).
+        let mut old_v1_snap = Vec::new();
+        old_v1_snap.extend_from_slice(&FRAME_MAGIC);
+        {
+            let mut w = Writer::new(&mut old_v1_snap);
+            w.u8(API_VERSION);
+            w.u8(FrameKind::Response as u8);
+            w.u32(8);
+            w.u8(10); // Response::SnapshotChunk
+            w.u32(1); // 1 sandbox
+            w.str(sb_spec.pod_uid.as_str());
+            w.str(&sb_spec.name);
+            w.str(&sb_spec.namespace);
+            w.str(&sb_spec.hostname);
+            w.bool(sb_spec.share_pid);
+            w.u8(1); // SandboxState::Ready directly after share_pid
+            w.u64(123_456_789);
+            w.u32(0); // 0 containers
+        }
+        let decoded_snap = decode_frame(&old_v1_snap).expect("old v1 SnapshotChunk must decode");
+        assert_eq!(
+            decoded_snap,
+            Frame::Response {
+                req_id: 8,
+                resp: Response::SnapshotChunk {
+                    sandboxes: vec![sb_status],
+                    containers: Vec::new(),
+                },
+            }
+        );
+        let mut new_v1_snap = Vec::new();
+        assert!(encode_frame(
+            &mut new_v1_snap,
+            &Frame::Response {
+                req_id: 8,
+                resp: Response::SnapshotChunk {
+                    sandboxes: vec![with_userns],
+                    containers: Vec::new(),
+                },
+            }
+        ));
+        assert_eq!(
+            new_v1_snap, old_v1_snap,
+            "v1 Response::SnapshotChunk must stay byte-identical"
+        );
+    }
+
+    /// Blocker 4 wire regression: `SeccompProfile` round-trips cleanly across
+    /// `CreateContainer` and `ContainerCreated` alongside `pid_target`,
+    /// `cpu_shares`, and `mounts`, while `Unconfined` emits zero extra bytes.
+    #[test]
+    fn container_spec_roundtrips_seccomp_profile_variants() {
+        let target = ContainerId::new("target-0").unwrap();
+        let profiles = [
+            SeccompProfile::Unconfined,
+            SeccompProfile::RuntimeDefault,
+            SeccompProfile::Localhost("profiles/audit.json".into()),
+        ];
+        for profile in profiles {
+            for with_target in [false, true] {
+                for shares in [0u64, 512u64] {
+                    let mut spec = super::pre_mount_fixtures::spec();
+                    spec.pid_target = with_target.then_some(target);
+                    spec.cpu_shares = shares;
+                    spec.seccomp_profile = profile.clone();
+                    let req = Frame::Request {
+                        req_id: 41,
+                        req: Request::CreateContainer(Box::new(spec.clone())),
+                    };
+                    assert_eq!(rt(&req), req);
+                    let ev = Frame::Event(Event {
+                        seq: 9,
+                        ts_ns: 42,
+                        kind: EventKind::ContainerCreated(Box::new(spec)),
+                    });
+                    assert_eq!(rt(&ev), ev);
+                }
+            }
         }
     }
 }

@@ -172,7 +172,21 @@ fn aggregated_discovery_negotiation_etag_and_304() {
         .collect();
     assert_eq!(
         subs,
-        ["binding", "ephemeralcontainers", "eviction", "status"]
+        [
+            "binding",
+            "ephemeralcontainers",
+            "eviction",
+            "resize",
+            "status"
+        ]
+    );
+    assert_eq!(
+        pods["subresources"][1]["verbs"],
+        json!(["get", "patch", "update"])
+    );
+    assert_eq!(
+        pods["subresources"][3]["verbs"],
+        json!(["get", "patch", "update"])
     );
     assert_eq!(
         pods["subresources"][2]["responseKind"],

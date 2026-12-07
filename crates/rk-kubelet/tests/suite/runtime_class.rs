@@ -339,11 +339,13 @@ async fn native_pods_run_and_reconcile_while_an_alternate_runtime_is_down() {
 
 // ------------------------------------------- CRI backend, Astra R2 (kubelet)
 
-/// P1-2: `hostUsers: false` reaches the sandbox request as a required user
-/// namespace (a backend without a valid mapping must refuse it).
+/// P1-2: `hostUsers: false` reaches a userns-capable runtime as a required user
+/// namespace with an allocated range (and fails closed if the runtime refuses
+/// it, never falling back to the host user namespace).
 #[tokio::test(start_paused = true)]
 async fn host_users_false_requires_a_user_namespace_in_the_sandbox_config() {
     let h = Harness::start().await;
+    h.rt.set_user_namespaces(true);
     let mut p = pod("userns", vec![container("app")]);
     p.spec.host_users = Some(false);
     let uid = h.create_pod(&p).metadata.uid;
@@ -355,18 +357,15 @@ async fn host_users_false_requires_a_user_namespace_in_the_sandbox_config() {
         h.rt.sandbox_request(&uid).is_some() && h.rt.sandbox_config(&plain).is_some()
     })
     .await;
-    // Requested with the requirement; the runtime refuses it without a
-    // mapping (fail closed), so no sandbox exists.
     let cfg = h.rt.sandbox_request(&uid).expect("userns request");
     assert!(cfg.user_namespace_required);
     assert!(
-        h.rt.sandbox_config(&uid).is_none(),
-        "refused, never host userns"
+        cfg.user_namespace
+            .as_ref()
+            .is_some_and(UserNamespaceMapping::is_valid),
+        "allocated valid userns mapping reaches runtime"
     );
-    assert!(
-        cfg.user_namespace.is_none(),
-        "the kubelet allocates no ranges"
-    );
+    assert!(cfg.user_ns.is_some());
     assert!(
         !h.rt
             .sandbox_config(&plain)

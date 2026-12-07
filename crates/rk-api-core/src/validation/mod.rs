@@ -35,6 +35,7 @@ mod drop_disabled;
 mod misc;
 mod persistent_volume;
 mod pod;
+mod pod_subresource;
 mod pv;
 mod service;
 mod template_security;
@@ -53,13 +54,18 @@ pub use self::persistent_volume::validate_inline_persistent_volume_spec;
 pub use self::pod::{
     APPARMOR_BETA_CONTAINER_ANNOTATION_PREFIX, MIRROR_POD_ANNOTATION_KEY, POD_DELETION_COST,
     PodValidationOptions, ValidVolumes, is_valid_sysctl_name, validate_container_ports,
-    validate_containers, validate_env, validate_env_from, validate_node_selector, validate_pod,
-    validate_pod_ephemeral_containers_update, validate_pod_spec, validate_pod_spec_with_options,
-    validate_pod_specific_annotation_updates, validate_pod_specific_annotations,
-    validate_pod_specific_annotations_with_options, validate_pod_template,
-    validate_pod_template_spec, validate_pod_template_spec_with_options,
-    validate_pod_template_update, validate_pod_update, validate_probe,
+    validate_containers, validate_env, validate_env_from, validate_host_users,
+    validate_node_selector, validate_pod, validate_pod_ephemeral_containers_update,
+    validate_pod_spec, validate_pod_spec_with_options, validate_pod_specific_annotation_updates,
+    validate_pod_specific_annotations, validate_pod_specific_annotations_with_options,
+    validate_pod_template, validate_pod_template_spec, validate_pod_template_spec_with_options,
+    validate_pod_template_update, validate_pod_update, validate_probe, validate_resize_policy,
     validate_resource_requirements, validate_volume_devices, validate_volumes,
+};
+pub use self::pod_subresource::{
+    RESIZE_NOT_REQUIRED, RESIZE_RESTART_CONTAINER, compute_pod_qos,
+    drop_non_ephemeral_container_updates, drop_non_resize_updates, ephemeral_as_container,
+    get_pod_qos, validate_pod_resize,
 };
 pub use self::pv::{validate_persistent_volume, validate_persistent_volume_update};
 pub use self::service::{

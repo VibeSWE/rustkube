@@ -165,6 +165,12 @@ pub struct KubeletConfig {
     pub kubernetes_service_host: Option<String>,
     /// `default/kubernetes` Service port injected as `KUBERNETES_SERVICE_PORT` (typically `443`).
     pub kubernetes_service_port: Option<u16>,
+    /// Store of the kubelet checkpoints (resource allocations, user
+    /// namespace ranges). `None` = a private in-memory store: nothing
+    /// survives a restart (tests, `--fake-runtime`).
+    pub checkpoints: Option<std::sync::Arc<crate::checkpoint::CheckpointDir>>,
+    /// Node-pressure eviction thresholds and timing.
+    pub eviction: crate::eviction::EvictionConfig,
 }
 
 impl KubeletConfig {
@@ -208,6 +214,8 @@ impl KubeletConfig {
             resolv_conf_path: PathBuf::from("/etc/resolv.conf"),
             kubernetes_service_host: None,
             kubernetes_service_port: None,
+            checkpoints: None,
+            eviction: crate::eviction::EvictionConfig::default(),
         }
     }
 

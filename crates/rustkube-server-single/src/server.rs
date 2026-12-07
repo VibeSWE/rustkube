@@ -3243,12 +3243,181 @@ fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> Kub
     }
     kcfg.root_dir = config.data_dir.join("kubelet");
     kcfg.log_root = config.data_dir.join("logs");
+    let mut resources = rk_kubelet::allocation::detect_host_resources(
+        &config.data_dir,
+        config.rt_pod_cgroup_parent.as_deref(),
+    );
+    config.node_resources.apply_to(&mut resources);
+    kcfg.resources = resources;
     kcfg.cluster_dns = vec![config.cluster_dns_ip().to_string()];
     kcfg.cluster_domain.clone_from(&config.cluster_domain);
     kcfg.resolv_conf_path.clone_from(&config.resolv_conf);
     kcfg.kubernetes_service_host = Some(config.kubernetes_service_ip().to_string());
     kcfg.kubernetes_service_port = Some(443);
+    kcfg.eviction = config.eviction.clone();
     kcfg
+}
+
+/// Annotation carrying a pod's memory working set (a quantity) for the
+/// **fake** runtime only: it has no cgroups to read, so hermetic gates
+/// state the usage the eviction ranking should see.
+pub const FAKE_MEMORY_USAGE_ANNOTATION: &str = "fake.rustkube.io/memory-working-set";
+
+/// Per-pod usage for the eviction manager.
+fn eviction_pod_usage(
+    cgroup_root: Option<&rustkube_kubelet_rt::PinnedDir>,
+    rt_state_dir: &Path,
+    kubelet_root: &Path,
+    log_root: &Path,
+    fake: bool,
+    pod: &rk_api_core::core_v1::Pod,
+) -> Option<rk_kubelet::eviction::PodUsage> {
+    let names = || {
+        let spec = &pod.spec;
+        spec.containers
+            .iter()
+            .flatten()
+            .chain(&spec.init_containers)
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+    };
+    if !fake {
+        return rustkube_kubelet_rt::pod_eviction_usage(
+            cgroup_root,
+            rt_state_dir,
+            kubelet_root,
+            log_root,
+            &pod.metadata.namespace,
+            &pod.metadata.name,
+            &pod.metadata.uid,
+            &names(),
+        );
+    }
+    let raw = pod
+        .metadata
+        .annotations
+        .as_ref()?
+        .get(FAKE_MEMORY_USAGE_ANNOTATION)?;
+    let used = rk_api_meta::Quantity::parse(raw).ok()?.as_bytes_i64()?;
+    let used = u64::try_from(used).ok()?;
+    Some(rk_kubelet::eviction::PodUsage {
+        memory_working_set: used,
+        containers: names().into_iter().map(|n| (n.to_owned(), used)).collect(),
+        ..rk_kubelet::eviction::PodUsage::default()
+    })
+}
+
+/// Installs the host stats source of the eviction manager: `/proc`, the
+/// kubelet root (`nodefs`) and the image store (`imagefs` — always observed
+/// even on a shared filesystem so `imagefs.*` thresholds stay active); per-pod
+/// memory/PID usage from pod cgroups and disk bytes/inodes from the pod's
+/// runtime/volume/log directories.
+fn install_eviction_provider(
+    config: &ServerConfig,
+    eviction: &rk_kubelet::eviction::EvictionManager,
+    fake: bool,
+) {
+    let node_fs = config.data_dir.join("kubelet");
+    let images = config.data_dir.join("images");
+    // Ensure nodefs/imagefs directories resolve to a live path even in fake
+    // mode before OciImageService creates `images/`: always populate both
+    // `nodefs.*` and `imagefs.*` observations, even on a shared filesystem.
+    let node_fs_stat = if node_fs.exists() {
+        node_fs.clone()
+    } else {
+        config.data_dir.clone()
+    };
+    let image_fs_stat = if images.exists() {
+        images
+    } else {
+        node_fs_stat.clone()
+    };
+    let rt_state_dir = config.data_dir.join("kubelet-rt");
+    let log_root = config.data_dir.join("logs");
+    let root = if fake {
+        None
+    } else {
+        config.rt_pod_cgroup_root.clone()
+    };
+    let provider = rk_kubelet::eviction::HostSummaryProvider::new(
+        node_fs_stat,
+        Some(image_fs_stat),
+        move |pod| eviction_pod_usage(root.as_ref(), &rt_state_dir, &node_fs, &log_root, fake, pod),
+    );
+    eviction.set_provider(Arc::new(provider));
+}
+
+/// Builds the `RuntimeMode::Rt` kubelet and its HTTPS endpoint.
+fn build_rt_kubelet<S>(
+    config: &ServerConfig,
+    socket: &Path,
+    mut kcfg: KubeletConfig,
+    loopback: AuditingLoopback<S>,
+    endpoint: KubeletEndpointSetup,
+    local_csi: &LocalCsi,
+    clock: Arc<SystemClock>,
+) -> Result<(KubeletInstance<S>, KubeletEndpoint), ServerError>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let log_root = kcfg.log_root.clone();
+    // Allocations, actuated resources and user-namespace ranges
+    // survive a kubelet restart (containers keep running under rt).
+    let checkpoints =
+        rk_kubelet::checkpoint::CheckpointDir::open(&kcfg.root_dir.join("checkpoints"))
+            .map_err(|e| err_kubelet(format!("open kubelet checkpoint directory: {e}")))?;
+    kcfg.checkpoints = Some(Arc::new(checkpoints));
+    let run_dir = socket
+        .parent()
+        .map_or_else(|| PathBuf::from(DEFAULT_RUN_DIR), Path::to_path_buf);
+    let rt_cfg = RtRuntimeConfig {
+        socket: socket.to_path_buf(),
+        run_dir,
+        state_dir: config.data_dir.join("kubelet-rt"),
+        event_buffer: 1024,
+        pod_cgroup_parent: config.rt_pod_cgroup_parent.clone(),
+        pod_cgroup_root: config.rt_pod_cgroup_root.clone(),
+        // Managed rt runs `--isolation full` in the instance-owned
+        // cgroup subtree; external rt negotiates capability via Version.
+        resource_update: config.managed_runtime.is_some(),
+        ..RtRuntimeConfig::default()
+    };
+    let runtime = Arc::new(RtPodRuntime::new(rt_cfg));
+    if config.managed_runtime.is_none() {
+        let _ = runtime.probe_capabilities();
+    }
+    let registry = RegistryConfig {
+        insecure_registries: config.insecure_registries.clone(),
+        ..RegistryConfig::default()
+    };
+    let images = Arc::new(
+        OciImageService::new(config.data_dir.join("images"), registry)
+            .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
+    );
+    // Enable memory-backed (`tmpfs`) Secret/token/Memory volumes in production Rt mode.
+    let volumes = Arc::new(build_rt_volume_manager_with(config, local_csi));
+    let cni_cfg = CniRuntimeConfig {
+        conf_dir: config.cni.conf_dir.clone(),
+        bin_dirs: config.cni.bin_dirs.clone(),
+        state_dir: config.data_dir.join("cni"),
+        ..CniRuntimeConfig::default()
+    };
+    let network = Arc::new(CniNetwork::new(CniRuntime::new(cni_cfg)));
+    let deps = Deps::<RtKubeletEnvFor<S>> {
+        client: Arc::new(loopback),
+        runtime: Arc::clone(&runtime),
+        images,
+        volumes,
+        network,
+        clock,
+    };
+    let kubelet =
+        Kubelet::new(deps, kcfg).map_err(|e| err_kubelet(format!("init rt kubelet: {e}")))?;
+    install_eviction_provider(config, kubelet.eviction(), false);
+    let pods = kubelet.pod_lookup();
+    let endpoint = endpoint.start(config, NodeRuntime::Rt(runtime), pods, log_root)?;
+    Ok((KubeletInstance::Rt(kubelet), endpoint))
 }
 
 /// Builds the kubelet and starts its HTTPS endpoint (streams reach the same
@@ -3283,6 +3452,7 @@ where
             };
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init fake kubelet: {e}")))?;
+            install_eviction_provider(config, kubelet.eviction(), true);
             let pods = kubelet.pod_lookup();
             let endpoint = endpoint.start(
                 config,
@@ -3305,49 +3475,7 @@ where
             ))
         }
         RuntimeMode::Rt { socket } => {
-            let run_dir = socket
-                .parent()
-                .map_or_else(|| PathBuf::from(DEFAULT_RUN_DIR), Path::to_path_buf);
-            let rt_cfg = RtRuntimeConfig {
-                socket: socket.clone(),
-                run_dir,
-                state_dir: config.data_dir.join("kubelet-rt"),
-                event_buffer: 1024,
-                pod_cgroup_parent: config.rt_pod_cgroup_parent.clone(),
-                pod_cgroup_root: config.rt_pod_cgroup_root.clone(),
-                ..RtRuntimeConfig::default()
-            };
-            let runtime = Arc::new(RtPodRuntime::new(rt_cfg));
-            let registry = RegistryConfig {
-                insecure_registries: config.insecure_registries.clone(),
-                ..RegistryConfig::default()
-            };
-            let images = Arc::new(
-                OciImageService::new(config.data_dir.join("images"), registry)
-                    .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
-            );
-            // Enable memory-backed (`tmpfs`) Secret/token/Memory volumes in production Rt mode.
-            let volumes = Arc::new(build_rt_volume_manager_with(config, local_csi));
-            let cni_cfg = CniRuntimeConfig {
-                conf_dir: config.cni.conf_dir.clone(),
-                bin_dirs: config.cni.bin_dirs.clone(),
-                state_dir: config.data_dir.join("cni"),
-                ..CniRuntimeConfig::default()
-            };
-            let network = Arc::new(CniNetwork::new(CniRuntime::new(cni_cfg)));
-            let deps = Deps::<RtKubeletEnvFor<S>> {
-                client: Arc::new(loopback),
-                runtime: Arc::clone(&runtime),
-                images,
-                volumes,
-                network,
-                clock,
-            };
-            let kubelet = Kubelet::new(deps, kcfg)
-                .map_err(|e| err_kubelet(format!("init rt kubelet: {e}")))?;
-            let pods = kubelet.pod_lookup();
-            let endpoint = endpoint.start(config, NodeRuntime::Rt(runtime), pods, log_root)?;
-            Ok((KubeletInstance::Rt(kubelet), endpoint))
+            build_rt_kubelet(config, socket, kcfg, loopback, endpoint, local_csi, clock)
         }
         #[cfg(feature = "cri")]
         RuntimeMode::Cri {
@@ -3378,6 +3506,7 @@ where
             };
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init cri kubelet: {e}")))?;
+            install_eviction_provider(config, kubelet.eviction(), false);
             let pods = kubelet.pod_lookup();
             let endpoint = endpoint.start(config, NodeRuntime::Cri(runtime), pods, log_root)?;
             Ok((KubeletInstance::Cri(kubelet), endpoint))
@@ -3526,6 +3655,56 @@ mod component_health_tests {
 }
 
 #[cfg(test)]
+mod node_resource_tests {
+    use super::*;
+
+    #[test]
+    fn build_kubelet_config_uses_host_resources_and_applies_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = ServerConfig::new(dir.path());
+        let detected = rk_kubelet::allocation::detect_host_resources(dir.path(), None);
+        let kcfg_default = build_kubelet_config(&cfg, None);
+        assert_eq!(kcfg_default.resources.cpu_millis, detected.cpu_millis);
+        assert_eq!(kcfg_default.resources.memory_bytes, detected.memory_bytes);
+        assert_eq!(
+            kcfg_default.resources.reserved_cpu_millis,
+            detected.reserved_cpu_millis
+        );
+
+        cfg.node_resources.cpu_millis = Some(4_000);
+        cfg.node_resources.memory_bytes = Some(8 * (1 << 30));
+        cfg.node_resources.reserved_cpu_millis = Some(500);
+        cfg.node_resources.reserved_memory_bytes = Some(1 << 30);
+        let kcfg_over = build_kubelet_config(&cfg, None);
+        assert_eq!(kcfg_over.resources.cpu_millis, 4_000);
+        assert_eq!(kcfg_over.resources.reserved_cpu_millis, 500);
+        assert_eq!(kcfg_over.resources.reserved_memory_bytes, 1 << 30);
+        let alloc = rk_kubelet::allocation::AllocationManager::new(
+            &kcfg_over.resources,
+            Arc::new(rk_kubelet::checkpoint::CheckpointDir::in_memory()),
+        )
+        .unwrap();
+        let make_pod = |uid: &str, cpu: &str| -> Arc<rk_kubelet::api::PodObj> {
+            let mut p = rk_api_core::core_v1::Pod::default();
+            p.metadata.uid = uid.to_owned();
+            p.metadata.name = uid.to_owned();
+            let mut c = rk_api_core::core_v1::Container {
+                name: "app".to_owned(),
+                ..rk_api_core::core_v1::Container::default()
+            };
+            c.resources.requests = Some(std::collections::BTreeMap::from([(
+                "cpu".to_owned(),
+                rk_api_meta::Quantity::parse(cpu).unwrap(),
+            )]));
+            p.spec.containers = Some(vec![c]);
+            Arc::new(rk_kubelet::api::Typed(p))
+        };
+        assert!(alloc.add_pod(&make_pod("fits", "3500m")).is_ok());
+        assert!(alloc.add_pod(&make_pod("too-big", "100m")).is_err());
+    }
+}
+
+#[cfg(test)]
 mod node_lifecycle_config_tests {
     use super::*;
     use crate::config::{AgentJoin, MIN_CONTROLLER_NODE_LEASE_GRACE};
@@ -3555,5 +3734,55 @@ mod node_lifecycle_config_tests {
             node_lifecycle_config(&c).grace_period,
             MIN_CONTROLLER_NODE_LEASE_GRACE
         );
+    }
+}
+
+#[cfg(test)]
+mod eviction_provider_tests {
+    use super::*;
+    use rk_kubelet::eviction::{EvictionConfig, EvictionManager, Signal};
+
+    #[test]
+    fn shared_filesystem_still_reports_imagefs_and_pod_disk_usage() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("rk-srv-evict-prov-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        std::fs::create_dir_all(root.join("kubelet/pods/uid-a/volumes/v")).unwrap();
+        std::fs::create_dir_all(root.join("images")).unwrap();
+        std::fs::write(root.join("kubelet/pods/uid-a/volumes/v/f"), vec![1u8; 8192]).unwrap();
+
+        let cfg = ServerConfig::new(&root);
+        let mgr = EvictionManager::new(EvictionConfig::default());
+        install_eviction_provider(&cfg, &mgr, false);
+        let prov = mgr.provider().expect("provider installed");
+        assert!(!prov.dedicated_image_fs(), "same filesystem");
+        let summary = prov.summary().expect("summary");
+        assert!(
+            summary.observations.contains_key(&Signal::NodeFsAvailable),
+            "nodefs.available missing"
+        );
+        assert!(
+            summary.observations.contains_key(&Signal::ImageFsAvailable),
+            "imagefs.available must still be observed on a shared filesystem"
+        );
+        let mut pod = rk_api_core::core_v1::Pod::default();
+        pod.metadata.uid = "uid-a".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.metadata.name = "p".to_owned();
+        let u = prov.pod_usage(&pod).expect("pod disk usage");
+        assert!(u.disk_bytes.unwrap_or(0) >= 8192);
+        assert!(u.inodes.unwrap_or(0) >= 2);
+        assert!(
+            u.memory_missing,
+            "no cgroup root -> memory stats marked missing"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

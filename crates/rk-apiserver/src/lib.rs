@@ -69,6 +69,7 @@ pub(crate) mod oidc;
 pub mod openapi;
 pub mod patch;
 pub mod pipeline;
+pub mod pod_resize_admission;
 mod quota;
 pub mod rbac;
 pub mod registry;

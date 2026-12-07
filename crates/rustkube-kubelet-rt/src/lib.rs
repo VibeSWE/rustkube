@@ -59,7 +59,6 @@
 use std::collections::HashMap;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -67,21 +66,31 @@ use std::time::{Duration, Instant};
 
 use rk_kubelet::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, DEFAULT_RUN_DIR, ExecResult,
-    LeakedRootfsInventory, PodRuntime, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo,
-    TeardownHold, parse_attempt,
+    LeakedRootfsInventory, PodRuntime, ResourceLimits, RuntimeEvent, RuntimeEventKind,
+    SandboxConfig, SandboxInfo, TeardownHold, parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
     ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, MountSpec, SandboxSpec,
-    SandboxState, SandboxStatus,
+    SandboxState, SandboxStatus, UserNsMapping as RtUserNsMapping,
 };
 pub use rustkube_rt::client::AttachStreams;
 use rustkube_rt::client::Client;
 use rustkube_rt::ids::{ContainerId, PodUid};
 use tokio::sync::mpsc;
 
+pub mod composefs;
+pub use composefs::RootfsBackend;
+
 /// File inside `<state_dir>/containers/<id>/` recording the owning pod UID.
 pub const ROOTFS_POD_MARKER: &str = "pod-uid";
+
+/// Per-pod rootfs owner index: `<state_dir>/rootfs-owners/<pod_uid>/<container_id>`
+/// (empty files), written BEFORE the in-directory [`ROOTFS_POD_MARKER`]. It
+/// attributes a container rootfs to its pod independently of the marker, so
+/// a marker that turns unreadable during teardown can never make
+/// `remove_sandbox` report success while that pod's rootfs survives.
+pub const ROOTFS_OWNER_INDEX: &str = "rootfs-owners";
 
 /// One scan of `<state_dir>/containers/*/`[`ROOTFS_POD_MARKER`].
 #[derive(Debug, Default)]
@@ -90,8 +99,9 @@ struct RootfsScan {
     markers: Vec<(String, String)>,
     /// The containers root (or one of its entries) could not be listed.
     listing_err: Option<Error>,
-    /// Rootfs whose marker exists but could not be read (owner unknown).
-    unreadable: usize,
+    /// Container dir names whose marker exists but could not be read (owner
+    /// unknown unless the [`ROOTFS_OWNER_INDEX`] attributes them).
+    unreadable: Vec<String>,
 }
 
 /// Bound on waiting for a killed pod cgroup to drain (offline teardown).
@@ -175,6 +185,311 @@ fn open_dir_at(parent: BorrowedFd<'_>, name: &str) -> io::Result<Option<OwnedFd>
         Err(rustix::io::Errno::NOENT) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+fn read_at(dir: BorrowedFd<'_>, name: &str) -> Option<String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(dir, name, flags, Mode::empty()).ok()?;
+    let mut s = String::new();
+    std::fs::File::from(fd).read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
+/// cAdvisor's working set of one cgroup: `memory.current` minus
+/// `inactive_file` of `memory.stat` (never below zero).
+fn working_set(dir: BorrowedFd<'_>) -> Option<u64> {
+    let current: u64 = read_at(dir, "memory.current")?.trim().parse().ok()?;
+    let inactive = read_at(dir, "memory.stat")
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("inactive_file "))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    Some(current.saturating_sub(inactive))
+}
+
+/// Memory / process usage of pod `uid` for the kubelet's eviction manager,
+/// read from the pod's own cgroup below the PINNED runtime cgroup root:
+/// `pod-<uid>/memory.current`, `memory.stat`, `pids.current`, and for each
+/// of `containers` (container names) the leaf of its latest attempt.
+///
+/// Every open is `openat(.., O_NOFOLLOW)` relative to the pinned root /
+/// the pod directory fd — no pathname is resolved, nothing is written.
+/// `None` when the pod has no cgroup (not started yet, already removed) or
+/// the memory controller files are unreadable.
+#[must_use]
+pub fn pod_cgroup_usage(
+    root: &PinnedDir,
+    uid: &str,
+    containers: &[&str],
+) -> Option<rk_kubelet::eviction::PodUsage> {
+    let name = pod_cgroup_name(&pod_uid(uid).ok()?).ok()?;
+    let pod = open_dir_at(root.fd(), &name).ok()??;
+    let memory_working_set = working_set(pod.as_fd())?;
+    let processes = read_at(pod.as_fd(), "pids.current")
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let leaves = subdir_names(&pod).unwrap_or_default();
+    let mut per_container = Vec::new();
+    for c in containers {
+        // `ctr-k<hash>-<attempt>`: the newest attempt that still has a leaf.
+        let id0 = rk_kubelet::runtime::container_id(uid, c, 0);
+        let Some(prefix) = id0.strip_suffix('0').map(|p| format!("ctr-{p}")) else {
+            continue;
+        };
+        let newest = leaves
+            .iter()
+            .filter_map(|l| Some((l.strip_prefix(&prefix)?.parse::<u32>().ok()?, l)))
+            .max_by_key(|(attempt, _)| *attempt);
+        let Some((_, leaf)) = newest else { continue };
+        if let Some(used) = open_dir_at(pod.as_fd(), leaf)
+            .ok()
+            .flatten()
+            .and_then(|fd| working_set(fd.as_fd()))
+        {
+            per_container.push(((*c).to_owned(), used));
+        }
+    }
+    Some(rk_kubelet::eviction::PodUsage {
+        memory_working_set,
+        processes,
+        containers: per_container,
+        ..rk_kubelet::eviction::PodUsage::default()
+    })
+}
+
+/// Max recursion depth for per-pod disk accounting.
+const DISK_WALK_MAX_DEPTH: usize = 64;
+
+/// Recursively sums `(disk_bytes, unique_inodes)` beneath pinned directory `dir`
+/// on `expected_dev` using `openat(..., O_NOFOLLOW)` / `statat(..., SYMLINK_NOFOLLOW)`
+/// (no symlink following, no path-swap TOCTOU), deduplicating hardlinks by
+/// `(st_dev, st_ino)`.
+fn walk_fd_same_dev(
+    dir: BorrowedFd<'_>,
+    expected_dev: u64,
+    seen: &mut std::collections::BTreeSet<(u64, u64)>,
+    bytes: &mut u64,
+    inodes: &mut u64,
+    depth: usize,
+) {
+    use rustix::fs::{AtFlags, FileType};
+    if depth > DISK_WALK_MAX_DEPTH {
+        return;
+    }
+    let Ok(dstat) = rustix::fs::fstat(dir) else {
+        return;
+    };
+    if dstat.st_dev != expected_dev {
+        return;
+    }
+    if seen.insert((dstat.st_dev, dstat.st_ino)) {
+        *inodes = inodes.saturating_add(1);
+        let allocated = u64::try_from(dstat.st_blocks)
+            .unwrap_or(0)
+            .saturating_mul(512);
+        let size = u64::try_from(dstat.st_size).unwrap_or(0);
+        *bytes = bytes.saturating_add(if allocated > 0 {
+            allocated
+        } else {
+            size.min(4096)
+        });
+    }
+    let Ok(iter) = rustix::fs::Dir::read_from(dir) else {
+        return;
+    };
+    for ent in iter.flatten() {
+        let name = ent.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let Ok(st) = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if st.st_dev != expected_dev {
+            continue;
+        }
+        if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+            if let Ok(sub) = rustix::fs::openat(
+                dir,
+                name,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC
+                    | rustix::fs::OFlags::NOFOLLOW,
+                rustix::fs::Mode::empty(),
+            ) {
+                walk_fd_same_dev(sub.as_fd(), expected_dev, seen, bytes, inodes, depth + 1);
+            }
+        } else if seen.insert((st.st_dev, st.st_ino)) {
+            *inodes = inodes.saturating_add(1);
+            let allocated = u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512);
+            let size = u64::try_from(st.st_size).unwrap_or(0);
+            *bytes = bytes.saturating_add(if allocated > 0 {
+                allocated
+            } else {
+                size.min(4096)
+            });
+        }
+    }
+}
+
+fn open_dir_nofollow(path: &Path) -> Option<OwnedFd> {
+    rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()
+}
+
+/// Local ephemeral disk bytes and inodes used by pod `uid` across:
+///
+/// 1. container writable layers (`<rt_state_dir>/containers/<cid>/upper` for
+///    every container whose `pod-uid` marker equals `uid`),
+/// 2. disk-backed pod volumes (`<kubelet_root>/pods/<uid>/volumes`, staying on
+///    `<kubelet_root>`'s filesystem device so tmpfs `emptyDir` / CSI mounts are
+///    excluded), and
+/// 3. container logs (`<log_root>/<pod_namespace>_<pod_name>_<uid>`).
+///
+/// Every directory open uses `O_DIRECTORY | O_NOFOLLOW` and `statat(...,
+/// SYMLINK_NOFOLLOW)` (never follows symlinks) and deduplicates hardlinks by
+/// `(st_dev, st_ino)`. Returns `None` when none of the pod's directories exist
+/// on disk yet.
+#[must_use]
+pub fn pod_disk_usage(
+    rt_state_dir: &Path,
+    kubelet_root: &Path,
+    log_root: &Path,
+    pod_namespace: &str,
+    pod_name: &str,
+    uid: &str,
+) -> Option<(u64, u64)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut bytes = 0u64;
+    let mut inodes = 0u64;
+    let mut found_any = false;
+
+    // 1. Container writable layers under `<rt_state_dir>/containers/<cid>/upper`.
+    let containers_dir = rt_state_dir.join("containers");
+    if let Ok(rd) = std::fs::read_dir(&containers_dir) {
+        for ent in rd.flatten() {
+            let dir = ent.path();
+            let Ok(owner) = std::fs::read_to_string(dir.join(ROOTFS_POD_MARKER)) else {
+                continue;
+            };
+            if owner.trim() != uid {
+                continue;
+            }
+            if let Some(upper_fd) = open_dir_nofollow(&dir.join("upper")) {
+                if let Ok(st) = rustix::fs::fstat(upper_fd.as_fd()) {
+                    found_any = true;
+                    walk_fd_same_dev(
+                        upper_fd.as_fd(),
+                        st.st_dev,
+                        &mut seen,
+                        &mut bytes,
+                        &mut inodes,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Pod disk-backed volumes (`<kubelet_root>/pods/<uid>/volumes`).
+    let vol_dir = kubelet_root.join("pods").join(uid).join("volumes");
+    if let (Some(root_fd), Some(vol_fd)) =
+        (open_dir_nofollow(kubelet_root), open_dir_nofollow(&vol_dir))
+    {
+        if let (Ok(root_st), Ok(vol_st)) = (
+            rustix::fs::fstat(root_fd.as_fd()),
+            rustix::fs::fstat(vol_fd.as_fd()),
+        ) {
+            if vol_st.st_dev == root_st.st_dev {
+                found_any = true;
+                walk_fd_same_dev(
+                    vol_fd.as_fd(),
+                    root_st.st_dev,
+                    &mut seen,
+                    &mut bytes,
+                    &mut inodes,
+                    0,
+                );
+            }
+        }
+    }
+
+    // 3. Pod logs (`<log_root>/<ns>_<name>_<uid>`).
+    let pod_log_dir = log_root.join(format!("{pod_namespace}_{pod_name}_{uid}"));
+    if let Some(log_fd) = open_dir_nofollow(&pod_log_dir) {
+        if let Ok(log_st) = rustix::fs::fstat(log_fd.as_fd()) {
+            found_any = true;
+            walk_fd_same_dev(
+                log_fd.as_fd(),
+                log_st.st_dev,
+                &mut seen,
+                &mut bytes,
+                &mut inodes,
+                0,
+            );
+        }
+    }
+
+    found_any.then_some((bytes, inodes))
+}
+
+/// Combined real-runtime per-pod eviction stats: memory/PIDs from the pod's
+/// cgroup (when `cgroup_root` is available) plus local disk bytes/inodes from
+/// [`pod_disk_usage`]. When `cgroup_root` is absent (e.g. external `rt` or
+/// joined agent), disk-only stats are still returned with `memory_missing` and
+/// `processes_missing` set to `true` so memory/PID ranking never substitutes 0.
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit paths keep tests unprivileged"
+)]
+pub fn pod_eviction_usage(
+    cgroup_root: Option<&PinnedDir>,
+    rt_state_dir: &Path,
+    kubelet_root: &Path,
+    log_root: &Path,
+    pod_namespace: &str,
+    pod_name: &str,
+    uid: &str,
+    containers: &[&str],
+) -> Option<rk_kubelet::eviction::PodUsage> {
+    let disk = pod_disk_usage(
+        rt_state_dir,
+        kubelet_root,
+        log_root,
+        pod_namespace,
+        pod_name,
+        uid,
+    );
+    if let Some(root) = cgroup_root {
+        if let Some(mut cg) = pod_cgroup_usage(root, uid, containers) {
+            if let Some((b, i)) = disk {
+                cg.disk_bytes = Some(b);
+                cg.inodes = Some(i);
+            }
+            return Some(cg);
+        }
+    }
+    let (disk_bytes, inodes) = disk?;
+    Some(rk_kubelet::eviction::PodUsage {
+        disk_bytes: Some(disk_bytes),
+        inodes: Some(inodes),
+        memory_missing: true,
+        processes_missing: true,
+        ..rk_kubelet::eviction::PodUsage::default()
+    })
 }
 
 /// Names of the subdirectories of the pinned `dir` (`.` / `..` skipped).
@@ -365,10 +680,15 @@ pub struct RtRuntimeConfig {
     /// killed or removed.
     pub pod_cgroup_root: Option<PinnedDir>,
     /// Reserved for future per-handler runtime dispatch. `rustkube-rt`
-    /// currently implements only the default sandbox handler (`""`), so every
-    /// non-empty runtime handler is unconditionally rejected regardless of
+    /// currently implements only the native sandbox handlers (`""`, `"runc"`),
+    /// so every other runtime handler is unconditionally rejected regardless of
     /// entries in this set.
     pub supported_runtime_handlers: std::collections::BTreeSet<String>,
+    /// `rustkube-rt` runs containers in cgroup leaves it can rewrite
+    /// (`--isolation full`): in-place pod resize is offered to the kubelet
+    /// ([`PodRuntime::supports_resource_update`]). `false` (the default)
+    /// makes every resize `Infeasible` instead of pretending.
+    pub resource_update: bool,
 }
 
 impl Default for RtRuntimeConfig {
@@ -379,6 +699,7 @@ impl Default for RtRuntimeConfig {
             run_dir,
             state_dir: PathBuf::from("/var/lib/rustkube/kubelet-rt"),
             event_buffer: 1024,
+            resource_update: false,
             pod_cgroup_parent: None,
             pod_cgroup_root: None,
             supported_runtime_handlers: std::collections::BTreeSet::new(),
@@ -395,9 +716,15 @@ pub struct RtPodRuntime {
 #[derive(Debug)]
 struct Inner {
     cfg: RtRuntimeConfig,
+    rootfs_backend: RootfsBackend,
     pool: Mutex<Vec<Client>>,
     stop: AtomicBool,
     events_taken: AtomicBool,
+    /// Effective in-place resource-update capability (initialized from
+    /// `cfg.resource_update` and updated by `Request::Version` negotiation).
+    resource_update: AtomicBool,
+    /// Whether `Request::Version` capability negotiation has completed at least once.
+    capabilities_probed: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -538,16 +865,16 @@ pub fn is_native_handler(handler: &str) -> bool {
     NATIVE_RUNTIME_HANDLERS.contains(&handler)
 }
 
-/// Maps a kubelet sandbox request onto the Phase-1 `SandboxSpec`.
+/// Maps a kubelet sandbox request onto `rustkube-rt`'s `SandboxSpec`,
+/// forwarding KEP-127 `user_ns` mappings after range validation.
 ///
 /// # Errors
 /// [`ErrorKind::Config`] for a `RuntimeClass` handler `rustkube-rt` does not
-/// serve (upstream containerd wording, before the runtime is contacted)
-/// and for `hostUsers: false` / a user-namespace mapping (`rustkube-rt`
-/// creates no pod user namespaces, so such a pod must never start in the
-/// host user namespace), [`ErrorKind::Unsupported`] for `hostNetwork`,
-/// [`ErrorKind::Invalid`] for a UID `rustkube-rt` cannot use as a path
-/// component.
+/// serve (upstream containerd wording, before the runtime is contacted) or
+/// for `hostUsers: false` without a valid contiguous mapping,
+/// [`ErrorKind::Unsupported`] for `hostNetwork`, [`ErrorKind::Invalid`] for a
+/// UID `rustkube-rt` cannot use as a path component or an invalid user
+/// namespace range.
 pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
     if !is_native_handler(&cfg.runtime_handler) {
         return Err(Error::new(
@@ -558,15 +885,6 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
             ),
         ));
     }
-    if cfg.user_namespace_required || cfg.user_namespace.is_some() {
-        return Err(Error::new(
-            ErrorKind::Config,
-            format!(
-                "pod {}: hostUsers: false requires a pod user namespace, which the native runtime (rustkube-rt) does not provide; refusing to run it in the host user namespace",
-                cfg.pod_uid
-            ),
-        ));
-    }
     if cfg.host_network {
         return Err(err(
             ErrorKind::Unsupported,
@@ -574,12 +892,52 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
             "rustkube-rt sandboxes always own a network namespace",
         ));
     }
+    let user_ns = match (cfg.user_ns, cfg.user_namespace.as_ref()) {
+        (Some(u), _) => {
+            let mapped = RtUserNsMapping {
+                host_start: u.host_start,
+                length: u.length,
+            };
+            rustkube_rt::userns::validate_mapping(mapped)
+                .map_err(|why| err(ErrorKind::Invalid, "hostUsers: false", why))?;
+            Some(mapped)
+        }
+        (None, Some(m)) => {
+            let Some(u) = m.to_user_ns() else {
+                return Err(Error::new(
+                    ErrorKind::Config,
+                    format!(
+                        "pod {}: hostUsers: false requires a single contiguous non-root UID/GID mapping",
+                        cfg.pod_uid
+                    ),
+                ));
+            };
+            let mapped = RtUserNsMapping {
+                host_start: u.host_start,
+                length: u.length,
+            };
+            rustkube_rt::userns::validate_mapping(mapped)
+                .map_err(|why| err(ErrorKind::Invalid, "hostUsers: false", why))?;
+            Some(mapped)
+        }
+        (None, None) if cfg.user_namespace_required => {
+            return Err(Error::new(
+                ErrorKind::Config,
+                format!(
+                    "pod {}: hostUsers: false requires a pod user-namespace mapping; refusing to run it in the host user namespace",
+                    cfg.pod_uid
+                ),
+            ));
+        }
+        (None, None) => None,
+    };
     Ok(SandboxSpec {
         pod_uid: pod_uid(&cfg.pod_uid)?,
         name: cfg.name.clone(),
         namespace: cfg.namespace.clone(),
         hostname: cfg.hostname.clone(),
         share_pid: cfg.share_pid,
+        user_ns,
     })
 }
 
@@ -645,6 +1003,21 @@ pub fn mount_spec(m: &rk_kubelet::runtime::Mount) -> Result<MountSpec> {
 /// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping mounts,
 /// [`ErrorKind::Invalid`] for unusable ids or non-UTF-8 mount paths.
 pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
+    let id = cid(&cfg.id)?;
+    let pid_target = match cfg.pid_target.as_deref() {
+        Some(target) => {
+            let tid = cid(target)?;
+            if tid == id {
+                return Err(err(
+                    ErrorKind::Invalid,
+                    "targetContainerName",
+                    "pid_target cannot reference the container itself",
+                ));
+            }
+            Some(tid)
+        }
+        None => None,
+    };
     let mut mounts = Vec::with_capacity(cfg.mounts.len());
     for m in &cfg.mounts {
         mounts.push(mount_spec(m)?);
@@ -655,8 +1028,23 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
     } else {
         s.capabilities
     };
+    let seccomp_profile = match &s.seccomp_profile {
+        rk_kubelet::runtime::SeccompProfile::Unconfined => {
+            rustkube_rt::api::SeccompProfile::Unconfined
+        }
+        rk_kubelet::runtime::SeccompProfile::RuntimeDefault => {
+            rustkube_rt::api::SeccompProfile::RuntimeDefault
+        }
+        rk_kubelet::runtime::SeccompProfile::Localhost(p) => {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "seccompProfile",
+                &format!("Localhost seccomp profile {p:?} is not supported by rustkube-rt"),
+            ));
+        }
+    };
     Ok(ContainerSpec {
-        id: Some(cid(&cfg.id)?),
+        id: Some(id),
         pod_uid: Some(pod_uid(&cfg.pod_uid)?),
         name: cfg.name.clone(),
         argv: cfg.argv.clone(),
@@ -680,6 +1068,9 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         // R3 P1-5: a `tty: true` container runs on a real pty (attach gets
         // the master for input + resize), never on pipes.
         tty: cfg.tty,
+        cpu_shares: cfg.resources.cpu_shares,
+        pid_target,
+        seccomp_profile,
     })
 }
 
@@ -727,6 +1118,10 @@ pub fn sandbox_info_with_handler(
     s: &SandboxStatus,
     runtime_handler: Option<String>,
 ) -> SandboxInfo {
+    let user_ns = s.spec.user_ns.map(|u| rk_kubelet::runtime::UserNsMapping {
+        host_start: u.host_start,
+        length: u.length,
+    });
     SandboxInfo {
         pod_uid: s.spec.pod_uid.as_str().to_owned(),
         name: s.spec.name.clone(),
@@ -734,8 +1129,8 @@ pub fn sandbox_info_with_handler(
         ready: s.state == SandboxState::Ready,
         created_ns: s.created_ns,
         runtime_handler,
-        // `rustkube-rt` never creates a pod user namespace.
-        user_namespace: None,
+        user_namespace: user_ns.map(rk_kubelet::runtime::UserNsMapping::to_user_namespace),
+        user_ns,
     }
 }
 
@@ -820,12 +1215,39 @@ pub fn nodev_remount_flags(inherited: rustkube_oci::MountFlags) -> rustkube_oci:
     inherited | rustkube_oci::MountFlags::BIND | rustkube_oci::MountFlags::NODEV
 }
 
+/// Verifies the effective `fstatvfs` flags of a prepared container rootfs
+/// overlay: requires `ST_NODEV` and rejects `ST_RDONLY` (catching Linux
+/// `ovl_fill_super` silent `SB_RDONLY` downgrades when `ovl_make_workdir`
+/// fails).
+///
+/// # Errors
+/// [`ErrorKind::Runtime`] when `ST_NODEV` is absent or `ST_RDONLY` is set.
+pub fn check_rootfs_overlay_flags(flags: rustix::fs::StatVfsMountFlags) -> Result<()> {
+    use rustix::fs::StatVfsMountFlags;
+    if !flags.contains(StatVfsMountFlags::NODEV) {
+        return Err(err(
+            ErrorKind::Runtime,
+            "prepare rootfs",
+            "container rootfs overlay is not ST_NODEV",
+        ));
+    }
+    if flags.contains(StatVfsMountFlags::RDONLY) {
+        return Err(err(
+            ErrorKind::Runtime,
+            "prepare rootfs",
+            "container rootfs overlay mounted read-only unexpectedly (kernel overlayfs downgraded to SB_RDONLY)",
+        ));
+    }
+    Ok(())
+}
+
 /// Makes the mounted rootfs at `merged` `nodev` (remounting it through a
-/// pinned `O_PATH` fd when needed) and verifies `ST_NODEV`. R4 P1-2: the
-/// remount flags come from the pinned fd via [`rk_mount::inherited_mount_flags`]
-/// so `MS_NOSYMFOLLOW` (and every other restriction) is kept.
+/// pinned `O_PATH` fd when needed) and verifies `ST_NODEV` and writability
+/// (not `ST_RDONLY`). R4 P1-2: the remount flags come from the pinned fd via
+/// [`rk_mount::inherited_mount_flags`] so `MS_NOSYMFOLLOW` (and every other
+/// restriction) is kept.
 fn ensure_rootfs_nodev(merged: &Path) -> Result<()> {
-    use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
+    use rustix::fs::{Mode, OFlags};
     let io_err = |what: &str, e: rustix::io::Errno| rt_err(what, &io::Error::from(e));
     let fd = rustix::fs::open(
         merged,
@@ -843,21 +1265,11 @@ fn ensure_rootfs_nodev(merged: &Path) -> Result<()> {
     let now = rustix::fs::fstatvfs(&fd)
         .map_err(|e| io_err("fstatvfs rootfs", e))?
         .f_flag;
-    if !now.contains(StatVfsMountFlags::NODEV) {
-        return Err(err(
-            ErrorKind::Runtime,
-            "prepare rootfs",
-            "container rootfs overlay is not ST_NODEV",
-        ));
-    }
-    Ok(())
+    check_rootfs_overlay_flags(now)
 }
 
 fn is_mount_point(p: &Path) -> bool {
-    match (std::fs::metadata(p), p.parent().map(std::fs::metadata)) {
-        (Ok(m), Some(Ok(parent))) => m.dev() != parent.dev(),
-        _ => false,
-    }
+    composefs::is_mount_point(p)
 }
 
 /// Rejects an image without layers: an empty rootfs would make
@@ -1034,6 +1446,10 @@ impl Inner {
     /// Records the owning pod of a container's rootfs directory (written
     /// before anything is mounted, removed last on release).
     fn track_rootfs(&self, id: &ContainerId, pod: &PodUid) -> Result<()> {
+        let idx = self.owner_index_dir(pod);
+        std::fs::create_dir_all(&idx).map_err(|e| rt_err("create rootfs owner index", &e))?;
+        std::fs::write(idx.join(id.as_str()), b"")
+            .map_err(|e| rt_err("write rootfs owner index", &e))?;
         let dir = self.container_dir(id);
         std::fs::create_dir_all(&dir).map_err(|e| rt_err("create rootfs dir", &e))?;
         std::fs::write(dir.join(ROOTFS_POD_MARKER), pod.as_str())
@@ -1075,7 +1491,9 @@ impl Inner {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => scan.unreadable += 1,
+                Err(_) => scan
+                    .unreadable
+                    .push(entry.file_name().to_string_lossy().into_owned()),
             }
         }
         scan
@@ -1118,35 +1536,181 @@ impl Inner {
             .map(|(_, owner)| owner)
             .filter(|owner| PodUid::new(owner).is_some())
             .collect();
+        // An unreadable marker whose rootfs the owner index attributes is a
+        // known owner (reported, so the sweep releases it); only a truly
+        // unattributed one stays an unknown-owner leftover.
+        let mut unreadable = 0usize;
+        if !scan.unreadable.is_empty() {
+            let owners = self.indexed_owners()?;
+            for name in &scan.unreadable {
+                match owners.get(name) {
+                    Some(owner) => out.push(owner.clone()),
+                    None => unreadable += 1,
+                }
+            }
+        }
         out.sort();
         out.dedup();
         Ok(LeakedRootfsInventory {
             pod_uids: out,
-            unreadable_markers: scan.unreadable,
+            unreadable_markers: unreadable,
         })
     }
 
+    /// `<state_dir>/rootfs-owners/<pod>` ([`ROOTFS_OWNER_INDEX`]).
+    fn owner_index_dir(&self, pod: &PodUid) -> PathBuf {
+        self.cfg
+            .state_dir
+            .join(ROOTFS_OWNER_INDEX)
+            .join(pod.as_str())
+    }
+
+    /// Container ids the owner index attributes to `pod`.
+    ///
+    /// # Errors
+    /// The pod's index directory exists but cannot be listed.
+    fn indexed_rootfs(&self, pod: &PodUid) -> Result<Vec<ContainerId>> {
+        let rd = match std::fs::read_dir(self.owner_index_dir(pod)) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(rt_err("list rootfs owner index", &e)),
+        };
+        let mut out = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| rt_err("list rootfs owner index", &e))?;
+            if let Some(id) = entry.file_name().to_str().and_then(ContainerId::new) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every `container dir name -> owner pod` the owner index records.
+    ///
+    /// # Errors
+    /// The index (or one pod's entry) cannot be listed.
+    fn indexed_owners(&self) -> Result<HashMap<String, String>> {
+        let root = self.cfg.state_dir.join(ROOTFS_OWNER_INDEX);
+        let rd = match std::fs::read_dir(&root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(e) => return Err(rt_err("list rootfs owner index", &e)),
+        };
+        let mut out = HashMap::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| rt_err("list rootfs owner index", &e))?;
+            let Some(pod) = entry.file_name().to_str().and_then(PodUid::new) else {
+                continue;
+            };
+            for id in self.indexed_rootfs(&pod)? {
+                out.insert(id.as_str().to_owned(), pod.as_str().to_owned());
+            }
+        }
+        Ok(out)
+    }
+
     /// Releases the rootfs of every `listed` container plus every on-disk
-    /// rootfs tracked for `pod`; all are attempted, the first error wins
-    /// (an unreadable containers root included; another pod's unreadable
-    /// marker is not this pod's error).
+    /// rootfs tracked for `pod` (by readable marker **or** owner index); all
+    /// are attempted, the first error wins.
+    ///
+    /// Fails closed — never reports a successful teardown — when removal of
+    /// any of the pod's rootfs cannot be confirmed (directory still present)
+    /// or when an unreadable owner marker exists that the owner index does
+    /// not attribute to **another** pod (its owner may be `pod`). Another
+    /// pod's indexed unreadable marker is not this pod's error.
     fn release_pod_rootfs(&self, pod: &PodUid, listed: &[ContainerId]) -> Result<()> {
         let mut ids: Vec<ContainerId> = listed.to_vec();
         let (found, mut first) = self.pod_rootfs_dirs(pod);
-        for id in found {
+        let indexed = self.indexed_rootfs(pod).unwrap_or_else(|e| {
+            first.get_or_insert(e);
+            Vec::new()
+        });
+        for id in found.into_iter().chain(indexed) {
             if !ids.iter().any(|x| x.as_str() == id.as_str()) {
                 ids.push(id);
             }
         }
+        let idx = self.owner_index_dir(pod);
         for id in &ids {
-            if let Err(e) = self.release_rootfs(id) {
-                first.get_or_insert(e);
+            match self.release_rootfs(id) {
+                Ok(()) => match std::fs::remove_file(idx.join(id.as_str())) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        first.get_or_insert(rt_err("remove rootfs owner index entry", &e));
+                    }
+                },
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
             }
+            // Confirm: the rootfs directory itself must be gone.
+            match std::fs::symlink_metadata(self.container_dir(id)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    first.get_or_insert(err(
+                        ErrorKind::Runtime,
+                        "rootfs removal not confirmed",
+                        id.as_str(),
+                    ));
+                }
+                Err(e) => {
+                    first.get_or_insert(rt_err("confirm rootfs removal", &e));
+                }
+            }
+        }
+        // Unknown-owner leftovers: rescan; an unreadable marker not
+        // attributed to another pod by the owner index may be this pod's.
+        let scan = self.rootfs_markers();
+        if let Some(e) = scan.listing_err {
+            first.get_or_insert(e);
+        }
+        if !scan.unreadable.is_empty() {
+            match self.indexed_owners() {
+                Ok(owners) => {
+                    let unknown = scan
+                        .unreadable
+                        .iter()
+                        .filter(|n| owners.get(*n).is_none_or(|o| o == pod.as_str()))
+                        .count();
+                    if unknown > 0 {
+                        first.get_or_insert(err(
+                            ErrorKind::Runtime,
+                            "cannot confirm rootfs teardown",
+                            &format!(
+                                "{unknown} container rootfs with an unreadable owner marker may belong to pod {}",
+                                pod.as_str()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        if first.is_none() {
+            // Best effort: an empty index dir is just clutter.
+            let _empty = std::fs::remove_dir(&idx).is_err();
         }
         first.map_or(Ok(()), Err)
     }
 
-    /// Mounts (idempotently) the overlay rootfs.
+    /// Returns `<run_dir>/sandboxes/<pod>/user` when the pod's sandbox has a
+    /// pinned user namespace (`hostUsers: false`).
+    fn sandbox_userns_pin(&self, pod: Option<&PodUid>) -> Option<PathBuf> {
+        let pod = pod?;
+        let pin = self
+            .cfg
+            .run_dir
+            .join("sandboxes")
+            .join(pod.as_str())
+            .join(rustkube_rt::userns::USERNS_PIN_NAME);
+        pin.exists().then_some(pin)
+    }
+
+    /// Mounts (idempotently) the container rootfs via ComposeFS/EROFS or
+    /// standard overlayfs according to [`Self::rootfs_backend`].
     fn prepare_rootfs(
         &self,
         id: &ContainerId,
@@ -1158,26 +1722,56 @@ impl Inner {
             self.track_rootfs(id, pod)?;
         }
         let dir = self.container_dir(id);
-        let (upper, work, merged) = (dir.join("upper"), dir.join("work"), dir.join("merged"));
-        for d in [&upper, &work, &merged] {
-            std::fs::create_dir_all(d).map_err(|e| rt_err("create rootfs dir", &e))?;
-        }
+        let merged = dir.join("merged");
+        std::fs::create_dir_all(&merged).map_err(|e| rt_err("create rootfs dir", &e))?;
+        let userns_pin = self.sandbox_userns_pin(pod);
         if is_mount_point(&merged) {
             // P0-2: a reused overlay (e.g. mounted by an older kubelet with
             // empty flags) is tightened in place before every create.
             ensure_rootfs_nodev(&merged)?;
         } else {
-            let mounted = rustkube_oci::mount_overlayfs_with_options(
-                layers,
-                &upper,
-                &work,
-                &merged,
-                rustkube_oci::OverlayMountOptions::with_flags(ROOTFS_OVERLAY_FLAGS),
-            )
-            .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
-            // Ownership passes to the container lifetime (released on remove).
-            let _merged = mounted.disarm();
-            ensure_rootfs_nodev(&merged)?;
+            let mut use_overlay = self.rootfs_backend == RootfsBackend::Overlay;
+            if !use_overlay {
+                match composefs::mount_rootfs(
+                    &self.cfg.state_dir,
+                    &dir,
+                    layers,
+                    userns_pin.as_deref(),
+                ) {
+                    Ok(composefs::ComposeFsOutcome::Mounted { .. }) => {
+                        if let Err(e) = ensure_rootfs_nodev(&merged) {
+                            self.release_rootfs(id).ok();
+                            return Err(e);
+                        }
+                    }
+                    Ok(composefs::ComposeFsOutcome::Unavailable(reason)) => {
+                        if self.rootfs_backend == RootfsBackend::ComposeFs {
+                            return Err(err(
+                                ErrorKind::Unsupported,
+                                "mount composefs rootfs",
+                                &reason,
+                            ));
+                        }
+                        use_overlay = true;
+                    }
+                    Err(e) => {
+                        return Err(rt_err("mount composefs rootfs", &e));
+                    }
+                }
+            }
+            if use_overlay {
+                composefs::mount_overlay_rootfs(
+                    &dir,
+                    layers,
+                    userns_pin.as_deref(),
+                    ROOTFS_OVERLAY_FLAGS,
+                )
+                .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
+                if let Err(e) = ensure_rootfs_nodev(&merged) {
+                    self.release_rootfs(id).ok();
+                    return Err(e);
+                }
+            }
         }
         merged.into_os_string().into_string().map_err(|p| {
             err(
@@ -1188,24 +1782,16 @@ impl Inner {
         })
     }
 
-    /// Unmounts and deletes a container's overlay directories (idempotent).
-    /// The pod marker is removed last, so a partially failed release is
-    /// still discovered by [`Self::pod_rootfs_dirs`] and retried.
+    /// Unmounts and deletes a container's rootfs directories (idempotent):
+    /// unmounts `merged` before any ComposeFS `erofs` mount, then removes
+    /// subdirectories and the `pod-uid` marker last so a partially failed
+    /// release is still discovered by [`Self::pod_rootfs_dirs`] and retried.
     fn release_rootfs(&self, id: &ContainerId) -> Result<()> {
         let dir = self.container_dir(id);
-        let merged = dir.join("merged");
-        if is_mount_point(&merged) {
-            rustkube_oci::unmount_overlayfs(&merged)
-                .map_err(|e| err(ErrorKind::Runtime, "unmount overlay rootfs", &e.to_string()))?;
-        }
-        let gone = |r: io::Result<()>| match r {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(rt_err("remove rootfs dir", &e)),
-            _ => Ok(()),
-        };
-        for sub in ["merged", "work", "upper"] {
-            gone(std::fs::remove_dir_all(dir.join(sub)))?;
-        }
-        gone(std::fs::remove_dir_all(&dir))
+        composefs::release_rootfs_with(&dir, &mut composefs::RealMountTable)
+            .map_err(|e| rt_err("release rootfs", &e))?;
+        composefs::gc_unused_artifacts(&self.cfg.state_dir).ok();
+        Ok(())
     }
 
     fn create_container(&self, mut spec: ContainerSpec, layers: &[PathBuf]) -> Result<()> {
@@ -1227,7 +1813,57 @@ impl Inner {
     fn remove_container(&self, id: ContainerId) -> Result<()> {
         let r = self.call(REQUEST_TIMEOUT, |c| c.remove_container(id));
         tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("remove container", &e))?;
-        self.release_rootfs(&id)
+        // Resolve the owner BEFORE releasing (the marker goes with the dir).
+        // An unlistable owner index is an error, never a silent success: the
+        // entry could still be on disk, so kubelet cleanup must retry.
+        let owner = self.rootfs_owner(&id)?;
+        self.release_rootfs(&id)?;
+        self.untrack_rootfs(&id, owner.as_ref())
+    }
+
+    /// Owning pod of a container's rootfs: its readable
+    /// [`ROOTFS_POD_MARKER`], else the [`ROOTFS_OWNER_INDEX`] entry (the
+    /// marker is gone once an earlier release removed the directory).
+    ///
+    /// # Errors
+    /// The marker is unreadable or gone and the owner index cannot be listed.
+    fn rootfs_owner(&self, id: &ContainerId) -> Result<Option<PodUid>> {
+        let marker = self.container_dir(id).join(ROOTFS_POD_MARKER);
+        if let Some(pod) = std::fs::read_to_string(marker)
+            .ok()
+            .and_then(|s| PodUid::new(s.trim()))
+        {
+            return Ok(Some(pod));
+        }
+        let owners = self.indexed_owners()?;
+        Ok(owners
+            .get(id.as_str())
+            .and_then(|p| PodUid::new(p.as_str())))
+    }
+
+    /// Unlinks a released container's [`ROOTFS_OWNER_INDEX`] entry so a
+    /// crash-looping pod does not accumulate one index inode per attempt
+    /// until sandbox teardown. Only once the rootfs directory is confirmed
+    /// gone (the index is the fail-closed attribution of a surviving
+    /// rootfs); an already-missing entry is fine (idempotent).
+    ///
+    /// # Errors
+    /// The index entry exists but cannot be removed.
+    fn untrack_rootfs(&self, id: &ContainerId, owner: Option<&PodUid>) -> Result<()> {
+        let Some(pod) = owner else {
+            return Ok(());
+        };
+        let gone = matches!(
+            std::fs::symlink_metadata(self.container_dir(id)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        );
+        if !gone {
+            // Rootfs still present (or unknowable): keep its attribution.
+            return Ok(());
+        }
+        let r = std::fs::remove_file(self.owner_index_dir(pod).join(id.as_str()));
+        tolerate(r, io::ErrorKind::NotFound)
+            .map_err(|e| rt_err("remove rootfs owner index entry", &e))
     }
 
     fn remove_sandbox(&self, uid: &PodUid) -> Result<()> {
@@ -1532,6 +2168,9 @@ impl Inner {
         reconnect: bool,
     ) -> io::Result<()> {
         let mut c = connect(&self.cfg.socket)?;
+        if let Ok(v) = c.version() {
+            self.record_version_capabilities(&v);
+        }
         let (_, containers, head) = c.snapshot()?;
         owners.clear();
         owners.extend(containers.into_iter().map(|s| (s.id, s.pod_uid)));
@@ -1574,18 +2213,86 @@ impl Inner {
     }
 }
 
+impl Inner {
+    fn record_version_capabilities(&self, v: &rustkube_rt::client::VersionInfo) {
+        self.resource_update
+            .store(v.resource_update, Ordering::Release);
+        self.capabilities_probed.store(true, Ordering::Release);
+    }
+
+    fn probe_capabilities_now(&self) -> bool {
+        if let Ok(mut c) = Client::connect_timeout(&self.cfg.socket, Duration::from_secs(2)) {
+            if let Ok(v) = c.version() {
+                self.record_version_capabilities(&v);
+            }
+        }
+        self.resource_update.load(Ordering::Acquire)
+    }
+}
+
 impl RtPodRuntime {
-    /// Creates the adapter (connections are opened lazily).
+    /// Creates the adapter (connections are opened lazily), reading
+    /// [`composefs::ROOTFS_BACKEND_ENV`] for the container rootfs backend.
     #[must_use]
     pub fn new(cfg: RtRuntimeConfig) -> Self {
+        Self::new_with_rootfs_backend(cfg, RootfsBackend::from_env())
+    }
+
+    /// Creates the adapter with an explicit [`RootfsBackend`] policy.
+    #[must_use]
+    pub fn new_with_rootfs_backend(cfg: RtRuntimeConfig, rootfs_backend: RootfsBackend) -> Self {
+        let initial = cfg.resource_update;
         Self {
             inner: Arc::new(Inner {
                 cfg,
+                rootfs_backend,
                 pool: Mutex::new(Vec::new()),
                 stop: AtomicBool::new(false),
                 events_taken: AtomicBool::new(false),
+                resource_update: AtomicBool::new(initial),
+                capabilities_probed: AtomicBool::new(initial),
             }),
         }
+    }
+
+    /// Probes the runtime's `Version` endpoint once to negotiate in-place
+    /// resource-update capability (non-fatal if the runtime is not up yet;
+    /// the event loop and client calls also negotiate once connected).
+    pub fn probe_capabilities(&self) -> bool {
+        self.inner.probe_capabilities_now()
+    }
+
+    /// Active rootfs backend selection policy.
+    #[must_use]
+    pub fn rootfs_backend(&self) -> RootfsBackend {
+        self.inner.rootfs_backend
+    }
+
+    /// Prepares a container rootfs on disk using the adapter's configured
+    /// [`RootfsBackend`] (for real-host integration tests).
+    ///
+    /// # Errors
+    /// Returns an error if `layers` is empty, `id` is invalid, or mounting
+    /// fails.
+    pub fn prepare_container_rootfs(
+        &self,
+        id: &str,
+        pod_uid_str: Option<&str>,
+        layers: &[PathBuf],
+    ) -> Result<String> {
+        let id = cid(id)?;
+        let pod = pod_uid_str.map(pod_uid).transpose()?;
+        self.inner.prepare_rootfs(&id, pod.as_ref(), layers)
+    }
+
+    /// Releases a container rootfs prepared by [`Self::prepare_container_rootfs`]
+    /// (idempotent; for real-host integration tests).
+    ///
+    /// # Errors
+    /// Returns an error if `id` is invalid or unmounting/removing fails.
+    pub fn release_container_rootfs(&self, id: &str) -> Result<()> {
+        let id = cid(id)?;
+        self.inner.release_rootfs(&id)
     }
 
     /// Configuration.
@@ -1723,11 +2430,21 @@ impl PodRuntime for RtPodRuntime {
         .await
     }
 
-    /// Exactly the isolation checks of [`Self::create_sandbox`]
-    /// ([`sandbox_spec`]): a `hostUsers: false` Pod's existing sandbox is
-    /// never adopted (Astra R3 P1-1).
+    /// Pre-adoption isolation check: rejects unsupported runtime handlers,
+    /// `hostNetwork`, invalid pod UIDs, or any invalid pre-populated user
+    /// namespace mapping. A `hostUsers: false` pod whose mapping has not yet
+    /// been allocated by the kubelet is accepted here because `rustkube-rt`
+    /// supports user namespaces and [`Self::create_sandbox`] still requires a
+    /// valid mapping before launch.
     fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
-        sandbox_spec(cfg).map(drop)
+        let mut check_cfg = cfg.clone();
+        if check_cfg.user_namespace_required
+            && check_cfg.user_ns.is_none()
+            && check_cfg.user_namespace.is_none()
+        {
+            check_cfg.user_namespace_required = false;
+        }
+        sandbox_spec(&check_cfg).map(drop)
     }
 
     async fn stop_sandbox(&self, pod: &str, grace: Duration) -> Result<()> {
@@ -1776,6 +2493,14 @@ impl PodRuntime for RtPodRuntime {
 
     async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
         self.blocking(|i| {
+            if !i.capabilities_probed.load(Ordering::Acquire) {
+                i.call(REQUEST_TIMEOUT, |c| {
+                    let v = c.version()?;
+                    i.record_version_capabilities(&v);
+                    Ok(())
+                })
+                .ok();
+            }
             i.call(REQUEST_TIMEOUT, Client::list_sandboxes)
                 .map(|v| {
                     v.iter()
@@ -1814,6 +2539,83 @@ impl PodRuntime for RtPodRuntime {
     async fn remove_container(&self, id: &str) -> Result<()> {
         let id = cid(id)?;
         self.blocking(move |i| i.remove_container(id)).await
+    }
+
+    fn supports_resource_update(&self) -> bool {
+        self.inner.resource_update.load(Ordering::Acquire)
+    }
+
+    fn supports_user_namespaces(&self) -> bool {
+        true
+    }
+
+    fn supports_runtime_handler(&self, runtime_handler: &str) -> bool {
+        is_native_handler(runtime_handler)
+    }
+
+    fn supports_user_namespaces_for_handler(&self, runtime_handler: &str) -> bool {
+        is_native_handler(runtime_handler)
+    }
+
+    fn supports_pid_target(&self) -> bool {
+        true
+    }
+
+    fn supports_seccomp_profile(&self, profile: &rk_kubelet::runtime::SeccompProfile) -> bool {
+        matches!(
+            profile,
+            rk_kubelet::runtime::SeccompProfile::Unconfined
+                | rk_kubelet::runtime::SeccompProfile::RuntimeDefault
+        )
+    }
+
+    async fn reclaim_rootfs_cache(&self) -> Result<usize> {
+        self.blocking(|i| {
+            composefs::gc_unused_artifacts(&i.cfg.state_dir)
+                .map_err(|e| rt_err("reclaim composefs rootfs cache", &e))
+        })
+        .await
+    }
+
+    /// In-place resize: `memory.max` / `cpu.max` / `cpu.weight` of the
+    /// container's own cgroup leaf, rewritten by `rustkube-rt` (the adapter
+    /// never touches a cgroup path itself). `pids.max` is not part of a resize.
+    async fn update_container_resources(&self, id: &str, limits: &ResourceLimits) -> Result<()> {
+        let id = cid(id)?;
+        let l = *limits;
+        self.blocking(move |i| {
+            i.call(REQUEST_TIMEOUT, |c| {
+                c.update_container_resources(
+                    id,
+                    l.memory_max,
+                    l.cpu_quota_us,
+                    l.cpu_period_us,
+                    l.cpu_shares,
+                )
+            })
+            .map_err(|e| rt_err("update container resources", &e))
+        })
+        .await
+    }
+
+    /// In-place resize (or initial setup) of a pod sandbox's parent cgroup
+    /// (`pod-<uid>`) for pod-level `spec.resources`.
+    async fn update_pod_resources(&self, pod: &str, limits: &ResourceLimits) -> Result<()> {
+        let uid = pod_uid(pod)?;
+        let l = *limits;
+        self.blocking(move |i| {
+            i.call(REQUEST_TIMEOUT, |c| {
+                c.update_pod_resources(
+                    &uid,
+                    l.memory_max,
+                    l.cpu_quota_us,
+                    l.cpu_period_us,
+                    l.cpu_shares,
+                )
+            })
+            .map_err(|e| rt_err("update pod resources", &e))
+        })
+        .await
     }
 
     async fn list_containers(&self, pod: Option<&str>) -> Result<Vec<ContainerInfo>> {
@@ -1931,6 +2733,18 @@ mod tests {
         assert!(!f.contains(M::RDONLY));
     }
 
+    #[test]
+    fn rootfs_overlay_flags_reject_silent_rdonly_downgrade() {
+        use rustix::fs::StatVfsMountFlags as S;
+        check_rootfs_overlay_flags(S::NODEV).expect("rw nodev overlay passes");
+        let e = check_rootfs_overlay_flags(S::NODEV | S::RDONLY).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Runtime);
+        assert!(e.to_string().contains("SB_RDONLY"), "{e}");
+        let e = check_rootfs_overlay_flags(S::empty()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Runtime);
+        assert!(e.to_string().contains("ST_NODEV"), "{e}");
+    }
+
     fn container_cfg() -> ContainerConfig {
         let uid = "0b7c3a1e-6f2d-4c55-9a43-2d8f1e0c9b11";
         ContainerConfig {
@@ -1948,6 +2762,160 @@ mod tests {
             log_path: "/var/log/pods/app/3.log".to_owned(),
             ..ContainerConfig::default()
         }
+    }
+
+    /// User namespaces (`hostUsers: false`) and ephemeral container PID
+    /// targets (`targetContainerName`) are validated and forwarded onto
+    /// `rustkube-rt`, while invalid ranges / self-targets fail closed.
+    #[test]
+    fn user_namespaces_and_pid_targets_forward_and_validate() {
+        let mut sb = SandboxConfig {
+            pod_uid: "0a1b2c3d-0000-4000-8000-000000000001".to_owned(),
+            name: "p".to_owned(),
+            namespace: "default".to_owned(),
+            ..SandboxConfig::default()
+        };
+        assert_eq!(sandbox_spec(&sb).expect("plain sandbox").user_ns, None);
+
+        let mapping = rk_kubelet::runtime::UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        };
+        sb.user_ns = Some(mapping);
+        let mapped = sandbox_spec(&sb).expect("valid userns");
+        assert_eq!(
+            mapped.user_ns,
+            Some(RtUserNsMapping {
+                host_start: 65_536,
+                length: 65_536,
+            })
+        );
+
+        let info = sandbox_info(&SandboxStatus {
+            spec: mapped,
+            state: SandboxState::Ready,
+            created_ns: 99,
+        });
+        assert_eq!(info.user_ns, Some(mapping));
+
+        sb.user_ns = Some(rk_kubelet::runtime::UserNsMapping {
+            host_start: 0,
+            length: 65_536,
+        });
+        assert_eq!(
+            sandbox_spec(&sb).expect_err("host_start=0").kind(),
+            ErrorKind::Invalid
+        );
+
+        let mut cfg = container_cfg();
+        cfg.pid_target = Some("k1-0".to_owned());
+        let spec = container_spec(&cfg).expect("valid pid target");
+        assert_eq!(
+            spec.pid_target.map(|i| i.as_str().to_owned()),
+            Some("k1-0".to_owned())
+        );
+
+        cfg.pid_target = Some(cfg.id.clone());
+        assert_eq!(
+            container_spec(&cfg).expect_err("self pid target").kind(),
+            ErrorKind::Invalid
+        );
+
+        let rt = RtPodRuntime::new(RtRuntimeConfig::default());
+        assert!(rt.supports_user_namespaces() && rt.supports_pid_target());
+        assert!(
+            !rt.supports_resource_update(),
+            "off unless the host said so"
+        );
+    }
+
+    /// Exclusively created temporary directory; removes only what this
+    /// invocation created on drop and never deletes pre-existing paths.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            for attempt in 0..1024u64 {
+                let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("rk-kubelet-rt-{tag}-{pid}-{nanos}-{n}-{attempt}"));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create scratch dir {}: {e}", path.display()),
+                }
+            }
+            panic!("exhausted unique scratch directory names for {tag}");
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    /// `pod_cgroup_usage` over a directory tree standing in for cgroupfs.
+    #[test]
+    fn pod_cgroup_usage_reads_only_below_the_pinned_root() {
+        use rk_kubelet::runtime::container_id;
+        let scratch = ScratchDir::new("cg");
+        let dir = scratch.path();
+        let uid = "0a1b2c3d-0000-4000-8000-000000000001";
+        let pod = dir.join(format!("pod-{uid}"));
+        let write = |d: &Path, cur: &str, inactive: &str| {
+            std::fs::create_dir_all(d).expect("mkdir");
+            std::fs::write(d.join("memory.current"), cur).expect("w");
+            std::fs::write(
+                d.join("memory.stat"),
+                format!("anon 1\ninactive_file {inactive}\n"),
+            )
+            .expect("w");
+        };
+        write(&pod, "5000\n", "1000");
+        std::fs::write(pod.join("pids.current"), "7\n").expect("w");
+        // Two attempts of `app`: the newest leaf is the one reported.
+        write(
+            &pod.join(format!("ctr-{}", container_id(uid, "app", 0))),
+            "100\n",
+            "0",
+        );
+        write(
+            &pod.join(format!("ctr-{}", container_id(uid, "app", 11))),
+            "3000\n",
+            "500",
+        );
+        write(
+            &pod.join(format!("ctr-{}", container_id(uid, "side", 2))),
+            "900\n",
+            "0",
+        );
+        let root = PinnedDir::new(
+            rustix::fs::open(dir, pinned_dir_flags(), rustix::fs::Mode::empty())
+                .expect("open root"),
+        );
+        let u = pod_cgroup_usage(&root, uid, &["app", "side", "never-started"]).expect("usage");
+        assert_eq!((u.memory_working_set, u.processes), (4000, 7));
+        assert_eq!(
+            u.containers,
+            [("app".to_owned(), 2500), ("side".to_owned(), 900)]
+        );
+        // No cgroup, or a UID that is not a single safe component: nothing.
+        assert!(pod_cgroup_usage(&root, "0a1b2c3d-0000-4000-8000-00000000000f", &[]).is_none());
+        assert!(pod_cgroup_usage(&root, "../etc", &[]).is_none());
+        // A symlinked pod directory is never followed.
+        let other = "0a1b2c3d-0000-4000-8000-000000000002";
+        std::os::unix::fs::symlink(&pod, dir.join(format!("pod-{other}"))).expect("ln");
+        assert!(pod_cgroup_usage(&root, other, &[]).is_none());
     }
 
     #[test]
@@ -2074,26 +3042,41 @@ mod tests {
         );
     }
 
-    /// Astra R3 P1-2: `hostUsers: false` (or any mapping) is refused by the
-    /// native runtime before its supervisor is contacted.
+    /// Astra R3 P1-2 + KEP-127: `hostUsers: false` without an allocated mapping
+    /// (or with an invalid / non-contiguous mapping) fails closed with `Config`
+    /// before the supervisor is contacted, while a valid contiguous mapping
+    /// forwards to `SandboxSpec::user_ns`.
     #[test]
     fn sandbox_spec_refuses_pod_user_namespaces() {
-        let mapping = rk_kubelet::runtime::UserNamespaceMapping {
+        let valid_mapping = rk_kubelet::runtime::UserNamespaceMapping {
             uids: vec![rk_kubelet::runtime::IdMapping {
-                host_id: 100_000,
+                host_id: 131_072,
                 container_id: 0,
                 length: 65_536,
             }],
             gids: vec![rk_kubelet::runtime::IdMapping {
-                host_id: 100_000,
+                host_id: 131_072,
                 container_id: 0,
                 length: 65_536,
             }],
         };
+        let invalid_mapping = rk_kubelet::runtime::UserNamespaceMapping {
+            uids: vec![rk_kubelet::runtime::IdMapping {
+                host_id: 0,
+                container_id: 0,
+                length: 65_536,
+            }],
+            gids: vec![rk_kubelet::runtime::IdMapping {
+                host_id: 131_072,
+                container_id: 0,
+                length: 65_536,
+            }],
+        };
+        // Required with no mapping or invalid mapping must fail closed.
         for (required, m) in [
             (true, None),
-            (true, Some(mapping.clone())),
-            (false, Some(mapping)),
+            (true, Some(invalid_mapping.clone())),
+            (false, Some(invalid_mapping)),
         ] {
             let sb = SandboxConfig {
                 pod_uid: "uid-1".to_owned(),
@@ -2101,10 +3084,25 @@ mod tests {
                 user_namespace: m,
                 ..SandboxConfig::default()
             };
-            let e = sandbox_spec(&sb).expect_err("no native user namespaces");
+            let e = sandbox_spec(&sb).expect_err("invalid or missing userns mapping");
             assert_eq!(e.kind(), ErrorKind::Config, "{e}");
             assert!(e.detail().contains("hostUsers: false"), "{e}");
         }
+        // Valid contiguous mapping forwards to `SandboxSpec::user_ns`.
+        let ok = sandbox_spec(&SandboxConfig {
+            pod_uid: "uid-1".to_owned(),
+            user_namespace_required: true,
+            user_namespace: Some(valid_mapping),
+            ..SandboxConfig::default()
+        })
+        .expect("valid contiguous userns mapping");
+        assert_eq!(
+            ok.user_ns,
+            Some(RtUserNsMapping {
+                host_start: 131_072,
+                length: 65_536,
+            })
+        );
         assert!(
             sandbox_spec(&SandboxConfig {
                 pod_uid: "uid-1".to_owned(),
@@ -2672,28 +3670,82 @@ mod tests {
             inv.unreadable_markers, 1,
             "the unreadable one is not forgotten"
         );
-        // The unrelated pod's sandbox removal is not wedged by the foreign
-        // unreadable marker; the readable orphan is released the same way.
+        // R3 P1-2a: an unreadable marker the owner index does not attribute
+        // may belong to ANY pod, so no pod's teardown can be confirmed while
+        // it exists: release fails closed (the pod's own rootfs is still
+        // released — every step is attempted).
+        let e = rt
+            .inner
+            .release_pod_rootfs(&live, &[])
+            .expect_err("unattributed unreadable marker must fail closed");
+        assert!(
+            e.to_string().contains("cannot confirm rootfs teardown"),
+            "{e}"
+        );
+        assert!(!rt.inner.container_dir(&live_id).exists());
+        assert!(
+            bad.exists(),
+            "the unknown-owner rootfs is never guessed away"
+        );
+        // Once the owner index attributes it to another pod, the unrelated
+        // pods' teardown is confirmed and never wedged by it.
+        let other = PodUid::new("pod-other").expect("uid");
+        let other_idx = rt.inner.owner_index_dir(&other);
+        std::fs::create_dir_all(&other_idx).expect("index dir");
+        std::fs::write(other_idx.join("kbad-0"), b"").expect("index entry");
+        let inv = rt.list_leaked_pod_uids().await.expect("inv");
+        assert_eq!(
+            inv.pod_uids,
+            vec!["pod-orphan".to_owned(), "pod-other".to_owned()],
+            "an indexed unreadable marker reports its known owner"
+        );
+        assert_eq!(inv.unreadable_markers, 0);
         rt.inner
             .release_pod_rootfs(&live, &[])
             .expect("unrelated pod terminates cleanly");
-        assert!(!rt.inner.container_dir(&live_id).exists());
         rt.inner
             .release_pod_rootfs(&orphan, &[])
             .expect("readable orphan released");
         assert!(!rt.inner.container_dir(&orphan_id).exists());
-        assert!(
-            bad.exists(),
-            "the unknown-owner rootfs is left for the sweep"
-        );
-        let inv = rt.list_leaked_pod_uids().await.expect("inv");
-        assert!(inv.pod_uids.is_empty());
-        assert_eq!(inv.unreadable_markers, 1, "still pending");
-        std::fs::remove_dir_all(&bad).expect("repair");
+        assert!(bad.exists(), "another pod's rootfs is left alone");
+        // The owner's release finds the rootfs through the index even though
+        // its marker is unreadable, removes it and confirms the teardown.
+        rt.inner
+            .release_pod_rootfs(&other, &[])
+            .expect("indexed rootfs with an unreadable marker is released");
+        assert!(!bad.exists());
+        assert!(!other_idx.exists(), "index entry removed with the rootfs");
         assert_eq!(
             rt.list_leaked_pod_uids().await.expect("inv"),
             LeakedRootfsInventory::default()
         );
+        // A rootfs whose removal cannot be confirmed is never a success.
+        let stuck = PodUid::new("pod-stuck").expect("uid");
+        let stuck_id = ContainerId::new("ks-0").expect("id");
+        rt.inner.track_rootfs(&stuck_id, &stuck).expect("track");
+        let stuck_dir = rt.inner.container_dir(&stuck_id);
+        std::fs::remove_file(stuck_dir.join(ROOTFS_POD_MARKER)).expect("rm marker");
+        std::fs::create_dir_all(stuck_dir.join(ROOTFS_POD_MARKER)).expect("mkdir marker");
+        let mut perms = std::fs::metadata(&stuck_dir).expect("meta").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
+        std::fs::set_permissions(&stuck_dir, perms.clone()).expect("chmod");
+        // Root bypasses DAC: only assert the fail-closed path when the
+        // directory really cannot be removed.
+        if std::fs::create_dir(stuck_dir.join("probe")).is_err() {
+            assert!(
+                rt.inner.release_pod_rootfs(&stuck, &[]).is_err(),
+                "unconfirmed rootfs removal must fail closed"
+            );
+            assert!(stuck_dir.exists());
+        } else {
+            std::fs::remove_dir(stuck_dir.join("probe")).ok();
+        }
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+        std::fs::set_permissions(&stuck_dir, perms).expect("chmod back");
+        rt.inner
+            .release_pod_rootfs(&stuck, &[])
+            .expect("released once removable");
+        assert!(!stuck_dir.exists());
         // An unreadable containers root is still an inventory error.
         std::fs::remove_dir_all(rt.inner.containers_root()).expect("rm");
         std::fs::write(rt.inner.containers_root(), b"").expect("file in place");
@@ -2899,6 +3951,345 @@ mod tests {
         assert_eq!(rt.inner.read_sandbox_handler(&uid), Some(String::new()));
         rt.inner.remove_sandbox_handler(&uid);
         assert_eq!(rt.inner.read_sandbox_handler(&uid), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn probe_capabilities_negotiates_resource_update_from_version() {
+        use rustix::net::{
+            AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
+        };
+        for expected in [false, true] {
+            let scratch = ScratchDir::new(if expected { "probe-t" } else { "probe-f" });
+            let dir = scratch.path();
+            let sock = dir.join("rt.sock");
+            let listener = rustix::net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .expect("socket");
+            rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).expect("addr")).expect("bind");
+            rustix::net::listen(&listener, 4).expect("listen");
+            let server = std::thread::spawn(move || {
+                let conn = rustix::net::accept(&listener).expect("accept");
+                let mut buf = [0u8; 4096];
+                let (n, _) = rustix::net::recv(&conn, &mut buf, RecvFlags::empty()).expect("recv");
+                let rustkube_rt::api::Frame::Request {
+                    req_id,
+                    req: rustkube_rt::api::Request::Version,
+                } = rustkube_rt::api::decode_frame(&buf[..n]).expect("decode")
+                else {
+                    panic!("expected Version request");
+                };
+                let resp = rustkube_rt::api::Frame::Response {
+                    req_id,
+                    resp: rustkube_rt::api::Response::Version {
+                        api: 1,
+                        anchor_proto: 1,
+                        generation: 1,
+                        pid: 42,
+                        exit_info: "v1".to_owned(),
+                        resource_update: expected,
+                    },
+                };
+                let mut out = Vec::new();
+                assert!(rustkube_rt::api::encode_frame(&mut out, &resp));
+                rustix::net::send(&conn, &out, SendFlags::empty()).expect("send");
+            });
+
+            let rt = RtPodRuntime::new(RtRuntimeConfig {
+                socket: sock,
+                run_dir: dir.join("run"),
+                state_dir: dir.join("state"),
+                event_buffer: 64,
+                pod_cgroup_parent: None,
+                pod_cgroup_root: None,
+                supported_runtime_handlers: std::collections::BTreeSet::new(),
+                resource_update: false,
+            });
+            assert!(!rt.supports_resource_update());
+            let negotiated = rt.probe_capabilities();
+            assert_eq!(negotiated, expected);
+            assert_eq!(rt.supports_resource_update(), expected);
+            server.join().expect("server");
+        }
+    }
+
+    #[test]
+    fn pod_eviction_usage_accounts_disk_bytes_and_inodes_without_following_symlinks() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("rk-rt-disk-usage-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        let rt_state = root.join("kubelet-rt");
+        let kubelet_root = root.join("kubelet");
+        let log_root = root.join("logs");
+        let cgroup_dir = root.join("cgroup");
+        std::fs::create_dir_all(&cgroup_dir).unwrap();
+        // Container writable upper layer owned by uid-1.
+        let c1 = rt_state.join("containers/ctr-1");
+        std::fs::create_dir_all(c1.join("upper")).unwrap();
+        std::fs::write(c1.join(ROOTFS_POD_MARKER), "uid-1\n").unwrap();
+        std::fs::write(c1.join("upper/data.bin"), vec![0xAB; 16 * 1024]).unwrap();
+        // Hardlink to the same file must not be double-counted.
+        std::fs::hard_link(c1.join("upper/data.bin"), c1.join("upper/data-link.bin")).unwrap();
+        // Symlink to a large outside file must never be followed.
+        let outside = root.join("outside.bin");
+        std::fs::write(&outside, vec![0xCD; 512 * 1024]).unwrap();
+        std::os::unix::fs::symlink(&outside, c1.join("upper/escape")).unwrap();
+        // Another pod's container must be ignored.
+        let c2 = rt_state.join("containers/ctr-other");
+        std::fs::create_dir_all(c2.join("upper")).unwrap();
+        std::fs::write(c2.join(ROOTFS_POD_MARKER), "uid-2\n").unwrap();
+        std::fs::write(c2.join("upper/huge.bin"), vec![0xEF; 256 * 1024]).unwrap();
+        // Pod volume + log files.
+        let vol = kubelet_root.join("pods/uid-1/volumes/scratch");
+        std::fs::create_dir_all(&vol).unwrap();
+        std::fs::write(vol.join("v.txt"), vec![0x11; 8 * 1024]).unwrap();
+        let logs = log_root.join("default_app_uid-1/c");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("0.log"), vec![0x22; 4 * 1024]).unwrap();
+
+        // Disk-only (no cgroup root): returns disk bytes & inodes with memory/processes marked missing.
+        let disk_only = pod_eviction_usage(
+            None,
+            &rt_state,
+            &kubelet_root,
+            &log_root,
+            "default",
+            "app",
+            "uid-1",
+            &["c"],
+        )
+        .expect("disk-only stats");
+        assert!(disk_only.memory_missing);
+        assert!(disk_only.processes_missing);
+        let bytes = disk_only.disk_bytes.expect("disk_bytes");
+        let inodes = disk_only.inodes.expect("inodes");
+        assert!(
+            (28 * 1024..200 * 1024).contains(&bytes),
+            "expected ~28 KiB (excluding outside symlink & other pod), got {bytes}"
+        );
+        assert!(inodes >= 6, "expected dirs + unique files, got {inodes}");
+
+        // With cgroup root: returns BOTH memory/pids AND disk bytes/inodes.
+        let pod_cg = cgroup_dir.join("pod-uid-1");
+        std::fs::create_dir_all(&pod_cg).unwrap();
+        std::fs::write(pod_cg.join("memory.current"), "10485760\n").unwrap();
+        std::fs::write(pod_cg.join("memory.stat"), "inactive_file 2097152\n").unwrap();
+        std::fs::write(pod_cg.join("pids.current"), "7\n").unwrap();
+        let cg_fd = rustix::fs::open(
+            &cgroup_dir,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .expect("open cgroup dir");
+        let pinned = PinnedDir::new(cg_fd);
+        let full = pod_eviction_usage(
+            Some(&pinned),
+            &rt_state,
+            &kubelet_root,
+            &log_root,
+            "default",
+            "app",
+            "uid-1",
+            &["c"],
+        )
+        .expect("full stats");
+        assert!(!full.memory_missing);
+        assert!(!full.processes_missing);
+        assert_eq!(full.memory_working_set, 8 * 1024 * 1024);
+        assert_eq!(full.processes, 7);
+        assert_eq!(full.disk_bytes, Some(bytes));
+        assert_eq!(full.inodes, Some(inodes));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sandbox_spec_rejects_unsupported_runtime_handler_and_container_spec_maps_seccomp() {
+        let sb_bad = SandboxConfig {
+            pod_uid: "pod-1".to_owned(),
+            name: "p".to_owned(),
+            namespace: "default".to_owned(),
+            hostname: "p".to_owned(),
+            runtime_handler: "kata".to_owned(),
+            ..SandboxConfig::default()
+        };
+        let err = sandbox_spec(&sb_bad).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Config, "{err}");
+
+        let mut ctr = ContainerConfig {
+            id: "ctr-sec-0".to_owned(),
+            pod_uid: "pod-1".to_owned(),
+            name: "dbg".to_owned(),
+            argv: vec!["/bin/sh".to_owned()],
+            ..ContainerConfig::default()
+        };
+        ctr.security.seccomp_profile = rk_kubelet::runtime::SeccompProfile::RuntimeDefault;
+        let mapped = container_spec(&ctr).expect("RuntimeDefault maps");
+        assert_eq!(
+            mapped.seccomp_profile,
+            rustkube_rt::api::SeccompProfile::RuntimeDefault
+        );
+
+        ctr.security.seccomp_profile =
+            rk_kubelet::runtime::SeccompProfile::Localhost("profiles/audit.json".to_owned());
+        let err_local = container_spec(&ctr).unwrap_err();
+        assert_eq!(err_local.kind(), ErrorKind::Unsupported, "{err_local}");
+    }
+
+    /// Minimal rustkube-rt bound at `sock`: acknowledges every
+    /// `RemoveContainer` on the pooled connection; anything else ends the
+    /// session. Joins with the number of removals acknowledged.
+    fn spawn_remove_ack_server(sock: &Path) -> std::thread::JoinHandle<usize> {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        use rustkube_rt::api::{Frame, Request, Response};
+
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socket");
+        rustix::net::bind(&listener, &SocketAddrUnix::new(sock).expect("addr")).expect("bind");
+        rustix::net::listen(&listener, 8).expect("listen");
+        std::thread::spawn(move || {
+            let conn = rustix::net::accept(&listener).expect("accept");
+            let (mut buf, mut out, mut removed) = (Vec::new(), Vec::new(), 0usize);
+            while let Ok(Some((n, _fds))) = rustkube_rt::transport::recv_frame(&conn, &mut buf) {
+                let frame = rustkube_rt::api::decode_frame(buf.get(..n).unwrap_or_default());
+                let Ok(Frame::Request {
+                    req_id,
+                    req: Request::RemoveContainer(_),
+                }) = frame
+                else {
+                    break;
+                };
+                removed += 1;
+                let resp = Frame::Response {
+                    req_id,
+                    resp: Response::Ok,
+                };
+                assert!(rustkube_rt::api::encode_frame(&mut out, &resp));
+                rustkube_rt::transport::send_frame(&conn, &out, &[]).expect("send");
+            }
+            removed
+        })
+    }
+
+    /// R4 P1-2 regression: an ordinary `remove_container` (crash-loop
+    /// restart; the sandbox stays alive) unlinks the container's
+    /// [`ROOTFS_OWNER_INDEX`] entry together with its rootfs, so the index
+    /// never accumulates one inode per attempt until sandbox teardown. A
+    /// retry whose rootfs is already gone (marker lost) still finds and
+    /// unlinks the stale entry through the index; the live sibling's entry
+    /// is untouched.
+    #[tokio::test]
+    async fn remove_container_unlinks_owner_index_entry_while_sandbox_lives() {
+        let dir =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-untrack-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("rt.sock");
+        let server = spawn_remove_ack_server(&sock);
+        let state = dir.join("state");
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: sock,
+            state_dir: state,
+            ..RtRuntimeConfig::default()
+        });
+        let pod = PodUid::new("pod-crashloop").expect("uid");
+        let idx = rt.inner.owner_index_dir(&pod);
+        let live = ContainerId::new("kc-live").expect("id");
+        rt.inner.track_rootfs(&live, &pod).expect("track live");
+        for attempt in 0..3 {
+            let id = ContainerId::new(&format!("kc-{attempt}")).expect("id");
+            rt.inner.track_rootfs(&id, &pod).expect("track");
+            std::fs::create_dir_all(rt.inner.container_dir(&id).join("upper/etc")).expect("mkdir");
+            assert!(idx.join(id.as_str()).is_file());
+            rt.remove_container(id.as_str()).await.expect("remove");
+            assert!(!rt.inner.container_dir(&id).exists(), "rootfs released");
+            assert!(
+                !idx.join(id.as_str()).exists(),
+                "attempt {attempt}: owner index entry must go with the container"
+            );
+        }
+        // A previous release removed the rootfs (and its marker) but not the
+        // index entry: the retry still unlinks it via the index.
+        let stale = ContainerId::new("kc-stale").expect("id");
+        std::fs::write(idx.join(stale.as_str()), b"").expect("stale index entry");
+        rt.remove_container(stale.as_str())
+            .await
+            .expect("idempotent remove");
+        assert!(!idx.join(stale.as_str()).exists());
+        // Only the live sibling remains attributed; its rootfs is untouched.
+        let left: Vec<String> = std::fs::read_dir(&idx)
+            .expect("index dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["kc-live".to_owned()]);
+        assert!(
+            rt.inner
+                .container_dir(&live)
+                .join(ROOTFS_POD_MARKER)
+                .is_file()
+        );
+        drop(rt);
+        assert_eq!(server.join().expect("server"), 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R5 P1-1 regression: once the rootfs marker is gone, an owner index
+    /// that cannot be listed makes `remove_container` fail (so kubelet
+    /// cleanup retries) instead of reporting success with the entry still on
+    /// disk; the retry succeeds and unlinks the entry once it is listable.
+    #[tokio::test]
+    async fn remove_container_fails_while_owner_index_is_unlistable() {
+        let dir =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-untrack-err-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("rt.sock");
+        let server = spawn_remove_ack_server(&sock);
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: sock,
+            state_dir: dir.join("state"),
+            ..RtRuntimeConfig::default()
+        });
+        let pod = PodUid::new("pod-unlistable").expect("uid");
+        let id = ContainerId::new("ku-0").expect("id");
+        let idx = rt.inner.owner_index_dir(&pod);
+        // The rootfs (and its marker) is already gone and the pod's index
+        // cannot be listed: a non-directory in its place fails `read_dir`
+        // even for root (which bypasses DAC permission bits).
+        std::fs::create_dir_all(idx.parent().expect("index root")).expect("mkdir");
+        std::fs::write(&idx, b"").expect("unlistable index");
+        assert!(!rt.inner.container_dir(&id).exists());
+        assert!(
+            rt.remove_container(id.as_str()).await.is_err(),
+            "an unlistable owner index must not report a successful removal"
+        );
+        // Listable again, still holding the entry: the retry unlinks it.
+        std::fs::remove_file(&idx).expect("rm");
+        std::fs::create_dir_all(&idx).expect("mkdir index");
+        std::fs::write(idx.join(id.as_str()), b"").expect("index entry");
+        rt.remove_container(id.as_str())
+            .await
+            .expect("retry succeeds once the index is listable");
+        assert!(!idx.join(id.as_str()).exists(), "entry unlinked on retry");
+        drop(rt);
+        assert_eq!(server.join().expect("server"), 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1001,6 +1001,7 @@ fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>, has_token_issuer: bool) -
         "finalize" => def.has(registry::SUB_FINALIZE),
         "approval" => def.has(registry::SUB_APPROVAL),
         "ephemeralcontainers" => def.has(registry::SUB_EPHEMERAL_CONTAINERS),
+        "resize" => def.has(registry::SUB_RESIZE),
         "token" => def.id == ResourceId::ServiceAccounts && has_token_issuer,
         _ => false,
     };
@@ -1911,7 +1912,7 @@ where
     async fn resource_kind<K: ApiKind>(&self, c: &Call<'_, '_>) -> ApiResult<RestReply> {
         let ns = scope_ns::<K>(c.ns);
         match (c.verb, c.info.subresource) {
-            (Verb::Get, "" | "status" | "approval" | "ephemeralcontainers") => {
+            (Verb::Get, "" | "status" | "approval" | "ephemeralcontainers" | "resize") => {
                 self.get_reply::<K>(c, ns).await
             }
             (Verb::Get, "scale") => self.get_scale_reply::<K>(c, ns).await,
@@ -1922,11 +1923,12 @@ where
             (Verb::Create, "token") if K::DEF.id == ResourceId::ServiceAccounts => {
                 Box::pin(self.sa_token_reply(c, ns)).await
             }
-            (Verb::Update, "" | "status" | "finalize" | "approval" | "ephemeralcontainers") => {
-                Box::pin(self.update_reply::<K>(c, ns)).await
-            }
+            (
+                Verb::Update,
+                "" | "status" | "finalize" | "approval" | "ephemeralcontainers" | "resize",
+            ) => Box::pin(self.update_reply::<K>(c, ns)).await,
             (Verb::Update, "scale") => Box::pin(self.put_scale_reply::<K>(c, ns)).await,
-            (Verb::Patch, "" | "status" | "approval" | "ephemeralcontainers") => {
+            (Verb::Patch, "" | "status" | "approval" | "ephemeralcontainers" | "resize") => {
                 self.patch_reply::<K>(c, ns).await
             }
             (Verb::Patch, "scale") => Box::pin(self.patch_scale_reply::<K>(c, ns)).await,
@@ -2268,6 +2270,7 @@ where
             "finalize" => UpdateMode::Finalize,
             "approval" => UpdateMode::Approval,
             "ephemeralcontainers" => UpdateMode::EphemeralContainers,
+            "resize" => UpdateMode::Resize,
             _ => UpdateMode::Main,
         };
         let (out, created, strategy_warnings) = self
@@ -2286,6 +2289,7 @@ where
             "status" => UpdateMode::Status,
             "approval" => UpdateMode::Approval,
             "ephemeralcontainers" => UpdateMode::EphemeralContainers,
+            "resize" => UpdateMode::Resize,
             _ => UpdateMode::Main,
         };
         match kind {

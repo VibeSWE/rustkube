@@ -33,6 +33,8 @@ pub struct VersionInfo {
     pub pid: i32,
     /// Exit-info support token.
     pub exit_info: String,
+    /// Whether this runtime supports in-place resource updates (`--isolation full`).
+    pub resource_update: bool,
 }
 
 /// An `Attach` answer: the container's streams from now on.
@@ -160,6 +162,7 @@ pub struct Client {
     path: Option<PathBuf>,
     connect_timeout: Duration,
     recv_timeout: Option<Duration>,
+    sandbox_v2: Option<bool>,
     next_id: u32,
     buf: Vec<u8>,
     scratch: Vec<u8>,
@@ -174,6 +177,17 @@ pub struct Client {
     exec_owned_confirmed: bool,
     /// `ResyncRequired{oldest, head}` pushed on the event stream.
     pub resync: Option<(u64, u64)>,
+}
+
+fn is_v2_fallback_err(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::Unsupported
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
 }
 
 impl Client {
@@ -204,6 +218,7 @@ impl Client {
             path: Some(path.to_path_buf()),
             connect_timeout: timeout,
             recv_timeout: None,
+            sandbox_v2: None,
             next_id: 1,
             buf: Vec::new(),
             scratch: Vec::new(),
@@ -246,6 +261,7 @@ impl Client {
         )?;
         self.fd = fd;
         self.buf.clear();
+        self.events.clear();
         // A new connection (possibly to another rt generation) must be probed
         // again before an `ExecOwned` or protocol-v2 frame goes out on it.
         self.proto = api::API_VERSION_V1;
@@ -358,6 +374,7 @@ impl Client {
                 generation,
                 pid,
                 exit_info,
+                resource_update,
             } => {
                 self.proto = api.clamp(api::API_VERSION_V1, api::API_VERSION);
                 self.negotiated = true;
@@ -367,6 +384,7 @@ impl Client {
                     generation,
                     pid,
                     exit_info,
+                    resource_update,
                 })
             }
             other => Err(unexpected(&other)),
@@ -432,6 +450,50 @@ impl Client {
         self.call_ok(Request::RemoveContainer(id))
     }
 
+    /// `UpdateContainerResources` (in-place resize of a running container;
+    /// `0` = unlimited / unset).
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn update_container_resources(
+        &mut self,
+        id: ContainerId,
+        memory_max: u64,
+        cpu_quota_us: u32,
+        cpu_period_us: u32,
+        cpu_shares: u64,
+    ) -> io::Result<()> {
+        self.call_ok(Request::UpdateContainerResources {
+            id,
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us,
+            cpu_shares,
+        })
+    }
+
+    /// `UpdatePodResources` (in-place resize of a pod sandbox's parent cgroup;
+    /// `0` = unlimited / unset).
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn update_pod_resources(
+        &mut self,
+        pod_uid: &PodUid,
+        memory_max: u64,
+        cpu_quota_us: u32,
+        cpu_period_us: u32,
+        cpu_shares: u64,
+    ) -> io::Result<()> {
+        self.call_ok(Request::UpdatePodResources {
+            pod_uid: pod_uid.clone(),
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us,
+            cpu_shares,
+        })
+    }
+
     /// `ContainerStatus`.
     ///
     /// # Errors
@@ -465,11 +527,48 @@ impl Client {
         }
     }
 
-    /// `ListSandboxes` (all chunks).
+    /// `ListSandboxes` (all chunks): negotiates [`Request::ListSandboxesV2`]
+    /// (carrying `user_ns` metadata) with automatic v1 [`Request::ListSandboxes`]
+    /// fallback against older runtimes.
     ///
     /// # Errors
     /// See [`Self::call`].
     pub fn list_sandboxes(&mut self) -> io::Result<Vec<SandboxStatus>> {
+        if self.sandbox_v2 != Some(false) {
+            match self.list_sandboxes_v2_inner() {
+                Ok(all) => {
+                    self.sandbox_v2 = Some(true);
+                    return Ok(all);
+                }
+                Err(e) if self.sandbox_v2.is_none() && is_v2_fallback_err(&e) => {
+                    if e.kind() != io::ErrorKind::Unsupported {
+                        self.reconnect()?;
+                    }
+                    self.sandbox_v2 = Some(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.list_sandboxes_v1()
+    }
+
+    fn list_sandboxes_v2_inner(&mut self) -> io::Result<Vec<SandboxStatus>> {
+        let id = self.send(Request::ListSandboxesV2)?;
+        let mut all = Vec::new();
+        loop {
+            match self.response(id)?.0 {
+                Response::SandboxesV2 { list, more } | Response::Sandboxes { list, more } => {
+                    all.extend(list);
+                    if !more {
+                        return Ok(all);
+                    }
+                }
+                other => return Err(unexpected(&other)),
+            }
+        }
+    }
+
+    fn list_sandboxes_v1(&mut self) -> io::Result<Vec<SandboxStatus>> {
         let id = self.send(Request::ListSandboxes)?;
         let mut all = Vec::new();
         loop {
@@ -485,12 +584,56 @@ impl Client {
         }
     }
 
-    /// `Snapshot`: `(sandboxes, containers, head_seq)`.
+    /// `Snapshot`: `(sandboxes, containers, head_seq)`. Negotiates
+    /// [`Request::SnapshotV2`] (carrying `user_ns` metadata) with automatic v1
+    /// [`Request::Snapshot`] fallback against older runtimes.
     ///
     /// # Errors
     /// See [`Self::call`].
     pub fn snapshot(&mut self) -> io::Result<(Vec<SandboxStatus>, Vec<ContainerStatus>, u64)> {
         self.ensure_negotiated()?;
+        if self.sandbox_v2 != Some(false) {
+            match self.snapshot_v2_inner() {
+                Ok(out) => {
+                    self.sandbox_v2 = Some(true);
+                    return Ok(out);
+                }
+                Err(e) if self.sandbox_v2.is_none() && is_v2_fallback_err(&e) => {
+                    if e.kind() != io::ErrorKind::Unsupported {
+                        self.reconnect()?;
+                        self.ensure_negotiated()?;
+                    }
+                    self.sandbox_v2 = Some(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.snapshot_v1()
+    }
+
+    fn snapshot_v2_inner(&mut self) -> io::Result<(Vec<SandboxStatus>, Vec<ContainerStatus>, u64)> {
+        let id = self.send(Request::SnapshotV2)?;
+        let (mut sb, mut cs) = (Vec::new(), Vec::new());
+        loop {
+            match self.response(id)?.0 {
+                Response::SnapshotChunkV2 {
+                    sandboxes,
+                    containers,
+                }
+                | Response::SnapshotChunk {
+                    sandboxes,
+                    containers,
+                } => {
+                    sb.extend(sandboxes);
+                    cs.extend(containers);
+                }
+                Response::SnapshotEnd { head_seq } => return Ok((sb, cs, head_seq)),
+                other => return Err(unexpected(&other)),
+            }
+        }
+    }
+
+    fn snapshot_v1(&mut self) -> io::Result<(Vec<SandboxStatus>, Vec<ContainerStatus>, u64)> {
         let id = self.send(Request::Snapshot)?;
         let (mut sb, mut cs) = (Vec::new(), Vec::new());
         loop {
@@ -844,7 +987,9 @@ mod tests {
         API_VERSION_V1, API_VERSION_V2, ContainerState, ExitInfo, ExitReason, ExitVia, SandboxState,
     };
     use crate::server::Conn;
-    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+    use rustix::net::{
+        AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, socketpair,
+    };
 
     fn sample_exited_draining() -> ContainerStatus {
         ContainerStatus {
@@ -875,6 +1020,7 @@ mod tests {
             path: None,
             connect_timeout: transport::CONNECT_TIMEOUT,
             recv_timeout: None,
+            sandbox_v2: None,
             next_id: 1,
             buf: Vec::new(),
             scratch: Vec::new(),
@@ -904,6 +1050,7 @@ mod tests {
                     namespace: "default".into(),
                     hostname: "web".into(),
                     share_pid: false,
+                    user_ns: None,
                 },
                 state: SandboxState::Ready,
                 created_ns: 5,
@@ -926,6 +1073,7 @@ mod tests {
                             generation: 1,
                             pid: 1,
                             exit_info: "test".into(),
+                            resource_update: false,
                         };
                         assert!(api::encode_frame_version(
                             &mut out,
@@ -952,6 +1100,37 @@ mod tests {
                             &mut out,
                             ver,
                             &Frame::Response { req_id, resp }
+                        ));
+                        transport::send_frame(&peer_fd, &out, &[]).unwrap();
+                    }
+                    Request::SnapshotV2 if advertised_version < API_VERSION_V2 => {
+                        let resp = Response::Error {
+                            code: ErrorCode::Unsupported,
+                            message: "v1 server".into(),
+                        };
+                        assert!(api::encode_frame_version(
+                            &mut out,
+                            ver,
+                            &Frame::Response { req_id, resp }
+                        ));
+                        transport::send_frame(&peer_fd, &out, &[]).unwrap();
+                    }
+                    Request::SnapshotV2 => {
+                        let c1 = Response::SnapshotChunkV2 {
+                            sandboxes: vec![sb.clone()],
+                            containers: vec![st.clone()],
+                        };
+                        assert!(api::encode_frame_version(
+                            &mut out,
+                            ver,
+                            &Frame::Response { req_id, resp: c1 }
+                        ));
+                        transport::send_frame(&peer_fd, &out, &[]).unwrap();
+                        let end = Response::SnapshotEnd { head_seq: 42 };
+                        assert!(api::encode_frame_version(
+                            &mut out,
+                            ver,
+                            &Frame::Response { req_id, resp: end }
                         ));
                         transport::send_frame(&peer_fd, &out, &[]).unwrap();
                     }
@@ -1148,5 +1327,137 @@ mod tests {
                 assert!(conn.ack_exec(req_id));
             }
         }
+    }
+
+    #[test]
+    fn mixed_version_client_falls_back_to_v1_list_sandboxes_and_snapshot() {
+        let dir =
+            std::env::temp_dir().join(format!("rk-rt-client-v1-compat-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("rt.sock");
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).unwrap()).unwrap();
+        rustix::net::listen(&listener, 8).unwrap();
+
+        let expected_sb = SandboxStatus {
+            spec: SandboxSpec {
+                pod_uid: PodUid::new("pod-legacy").unwrap(),
+                name: "app".into(),
+                namespace: "default".into(),
+                hostname: "app-host".into(),
+                share_pid: false,
+                user_ns: None,
+            },
+            state: SandboxState::Ready,
+            created_ns: 777,
+        };
+        let sb_for_srv = expected_sb.clone();
+
+        // Simulate an OLD pre-userns runtime: closes the connection on any
+        // unknown request op (ListSandboxesV2 / SnapshotV2), and replies with
+        // pure v1 frames for Request::Version / Request::ListSandboxes / Request::Snapshot.
+        let server = std::thread::spawn(move || {
+            let mut served_list = false;
+            let mut served_snap = false;
+            while !(served_list && served_snap) {
+                let conn = rustix::net::accept(&listener).unwrap();
+                let mut buf = [0u8; 4096];
+                while let Ok((n, _)) = rustix::net::recv(&conn, &mut buf, RecvFlags::empty()) {
+                    if n == 0 {
+                        break;
+                    }
+                    match api::decode_frame(buf.get(..n).unwrap_or(&[])) {
+                        Ok(Frame::Request {
+                            req_id,
+                            req: Request::Version,
+                        }) => {
+                            let mut out = Vec::new();
+                            assert!(api::encode_frame(
+                                &mut out,
+                                &Frame::Response {
+                                    req_id,
+                                    resp: Response::Version {
+                                        api: API_VERSION_V1,
+                                        anchor_proto: 1,
+                                        generation: 1,
+                                        pid: 1,
+                                        exit_info: "v1".into(),
+                                        resource_update: false,
+                                    },
+                                }
+                            ));
+                            rustix::net::send(&conn, &out, SendFlags::empty()).unwrap();
+                        }
+                        Ok(Frame::Request {
+                            req_id,
+                            req: Request::ListSandboxes,
+                        }) => {
+                            let mut out = Vec::new();
+                            assert!(api::encode_frame(
+                                &mut out,
+                                &Frame::Response {
+                                    req_id,
+                                    resp: Response::Sandboxes {
+                                        list: vec![sb_for_srv.clone()],
+                                        more: false,
+                                    },
+                                }
+                            ));
+                            rustix::net::send(&conn, &out, SendFlags::empty()).unwrap();
+                            served_list = true;
+                        }
+                        Ok(Frame::Request {
+                            req_id,
+                            req: Request::Snapshot,
+                        }) => {
+                            let mut chunk = Vec::new();
+                            assert!(api::encode_frame(
+                                &mut chunk,
+                                &Frame::Response {
+                                    req_id,
+                                    resp: Response::SnapshotChunk {
+                                        sandboxes: vec![sb_for_srv.clone()],
+                                        containers: Vec::new(),
+                                    },
+                                }
+                            ));
+                            rustix::net::send(&conn, &chunk, SendFlags::empty()).unwrap();
+                            let mut end = Vec::new();
+                            assert!(api::encode_frame(
+                                &mut end,
+                                &Frame::Response {
+                                    req_id,
+                                    resp: Response::SnapshotEnd { head_seq: 9 },
+                                }
+                            ));
+                            rustix::net::send(&conn, &end, SendFlags::empty()).unwrap();
+                            served_snap = true;
+                        }
+                        // Old server drops connection on unknown v2 ops.
+                        _ => break,
+                    }
+                }
+            }
+        });
+
+        let mut client = Client::connect(&sock).unwrap();
+        let listed = client.list_sandboxes().unwrap();
+        assert_eq!(listed, vec![expected_sb.clone()]);
+        assert_eq!(client.sandbox_v2, Some(false));
+        let (snap_sb, snap_cs, head) = client.snapshot().unwrap();
+        assert_eq!(snap_sb, vec![expected_sb]);
+        assert!(snap_cs.is_empty());
+        assert_eq!(head, 9);
+
+        drop(client);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
