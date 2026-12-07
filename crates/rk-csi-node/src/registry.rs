@@ -205,6 +205,41 @@ impl CsiPluginRegistry {
         old
     }
 
+    /// Undoes a [`Self::register_arc`] of `committed` if it is still the
+    /// current entry of its name: restores `prev` (or removes the entry),
+    /// as one compare-and-swap under the registry lock (no window in which
+    /// a concurrent registration could be overwritten). Returns whether it
+    /// rolled back.
+    pub fn rollback(
+        &self,
+        committed: &Arc<RegisteredCsiDriver>,
+        prev: Option<Arc<RegisteredCsiDriver>>,
+    ) -> bool {
+        let name = committed.name.clone();
+        let event = {
+            let mut map = self
+                .inner
+                .drivers
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !map.get(&name).is_some_and(|d| Arc::ptr_eq(d, committed)) {
+                return false;
+            }
+            match prev {
+                Some(prev) => {
+                    map.insert(name.clone(), prev);
+                    RegistryEvent::Registered(name)
+                }
+                None => {
+                    map.remove(&name);
+                    RegistryEvent::Deregistered(name)
+                }
+            }
+        };
+        self.bump(event);
+        true
+    }
+
     /// Removes `name`. When `socket` is given, only removes it if it was
     /// registered through that registration socket (a newer registration from
     /// another socket wins). Returns whether an entry was removed.

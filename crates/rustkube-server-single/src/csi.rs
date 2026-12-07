@@ -308,14 +308,7 @@ impl NodeCsi {
             registry,
             Some(sync.hook()),
         )?;
-        let settled = csi
-            .watcher
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(PluginWatcherHandle::settled)
-            .ok_or("the plugin watcher is not running")?;
-        let task = csi.runtime.spawn(sync.run(settled));
+        let task = csi.runtime.spawn(sync.run());
         *csi.csi_node_sync
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(AbortOnDrop(task));

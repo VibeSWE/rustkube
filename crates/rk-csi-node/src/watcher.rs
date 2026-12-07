@@ -6,7 +6,9 @@
 //! `inotify` is unavailable (or the queue overflows / the directory is
 //! replaced) the watcher falls back to rescanning on an interval. Sockets are
 //! tracked by `(path, inode)` so a plugin that restarts and re-binds its
-//! socket is deregistered and registered again.
+//! socket is registered again; the registration of the previous socket at
+//! that path stays committed until the new one is accepted (it is then
+//! swapped in atomically) and is only dropped once the path is gone.
 //!
 //! For every new `*.sock` the watcher runs the upstream kubelet handshake
 //! (what stock `node-driver-registrar` expects):
@@ -24,7 +26,9 @@
 //!    Any failure is reported with `NotifyRegistrationStatus(false, error)`
 //!    instead; a rejected (or timed-out) candidate is never committed, so a
 //!    working registration of the same driver stays in place, and a failed
-//!    acknowledgement restores the entry the candidate replaced.
+//!    acknowledgement restores the entry the candidate replaced (one
+//!    compare-and-restore under the registry lock,
+//!    [`CsiPluginRegistry::rollback`]).
 //!
 //! Transient handshake failures (and a failed `NotifyRegistrationStatus(true)`,
 //! which rolls the registration back) are retried with capped exponential
@@ -50,7 +54,7 @@ use tokio::time::Instant;
 
 use rustix::fs::inotify;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::client::{CsiNodeClient, RegistrationClient};
@@ -159,6 +163,9 @@ pub enum WatcherEvent {
 struct Tracked {
     ino: u64,
     driver: Option<String>,
+    /// Driver registered through a previous socket at this path, kept
+    /// committed while the current socket is not (yet) accepted.
+    kept: Option<String>,
     /// Last failure was transient (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, ...)
     /// or a rolled-back registration.
     retryable: bool,
@@ -184,8 +191,6 @@ pub struct PluginWatcher {
     registry: CsiPluginRegistry,
     hook: Option<Arc<dyn RegistrationHook>>,
     events: broadcast::Sender<WatcherEvent>,
-    /// See [`PluginWatcher::settled`].
-    settled: watch::Sender<bool>,
     tracked: BTreeMap<PathBuf, Tracked>,
     /// Set while directory enumeration keeps failing: `(failures, next
     /// attempt)`. Existing registrations are preserved meanwhile.
@@ -211,7 +216,6 @@ pub struct PluginWatcherHandle {
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
     events: broadcast::Sender<WatcherEvent>,
-    settled: watch::Receiver<bool>,
 }
 
 impl PluginWatcherHandle {
@@ -219,12 +223,6 @@ impl PluginWatcherHandle {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<WatcherEvent> {
         self.events.subscribe()
-    }
-
-    /// Whether the registry is settled (see [`PluginWatcher::settled`]).
-    #[must_use]
-    pub fn settled(&self) -> watch::Receiver<bool> {
-        self.settled.clone()
     }
 
     /// Stops the watcher and waits for it to exit.
@@ -356,13 +354,11 @@ impl PluginWatcher {
     #[must_use]
     pub fn new(config: PluginWatcherConfig, registry: CsiPluginRegistry) -> Self {
         let (events, _) = broadcast::channel(64);
-        let (settled, _) = watch::channel(false);
         Self {
             config,
             registry,
             hook: None,
             events,
-            settled,
             tracked: BTreeMap::new(),
             rescan_retry: None,
             stale_reconciled: false,
@@ -377,19 +373,6 @@ impl PluginWatcher {
         self
     }
 
-    /// `true` while the registry reflects every plugin socket: the initial
-    /// enumeration succeeded (every socket present at start-up handshaken,
-    /// registrations of vanished sockets dropped), the directory is
-    /// enumerable, and no socket awaits a retry after a transient failure
-    /// (whose driver, possibly not even named yet, may be a live driver
-    /// recovering). Drops back to `false` whenever a socket starts failing
-    /// transiently. Consumers must not treat "not in the registry" as
-    /// "gone" (e.g. prune published state) while it is `false`.
-    #[must_use]
-    pub fn settled(&self) -> watch::Receiver<bool> {
-        self.settled.subscribe()
-    }
-
     /// Subscribes to watcher events (subscribe before [`Self::spawn`] to see
     /// the initial scan).
     #[must_use]
@@ -402,32 +385,16 @@ impl PluginWatcher {
     pub fn spawn(self) -> PluginWatcherHandle {
         let (tx, rx) = oneshot::channel();
         let events = self.events.clone();
-        let settled = self.settled.subscribe();
         let task = tokio::spawn(self.run(rx));
         PluginWatcherHandle {
             shutdown: Some(tx),
             task: Some(task),
             events,
-            settled,
         }
     }
 
     fn emit(&self, event: WatcherEvent) {
         let _receivers = self.events.send(event);
-    }
-
-    /// Recomputes [`Self::settled`].
-    fn update_settled(&self) {
-        let pending = self
-            .tracked
-            .values()
-            .any(|t| t.driver.is_none() && t.retryable);
-        let settled = self.stale_reconciled && self.rescan_retry.is_none() && !pending;
-        self.settled.send_if_modified(|v| {
-            let changed = *v != settled;
-            *v = settled;
-            changed
-        });
     }
 
     /// Watch loop until `shutdown` resolves (or its sender is dropped).
@@ -452,7 +419,6 @@ impl PluginWatcher {
             _ = &mut shutdown => return,
             () = self.startup() => {}
         }
-        self.update_settled();
         let mut poll = tokio::time::interval(self.config.fallback_poll_interval);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -477,7 +443,6 @@ impl PluginWatcher {
                 _ = &mut shutdown => break,
                 () = self.process(batch) => {}
             }
-            self.update_settled();
         }
     }
 
@@ -501,10 +466,10 @@ impl PluginWatcher {
             if socket.parent() != Some(self.config.dir.as_path()) {
                 continue;
             }
-            let live = self
-                .tracked
-                .get(&socket)
-                .is_some_and(|t| t.driver.as_deref() == Some(name.as_str()));
+            let live = self.tracked.get(&socket).is_some_and(|t| {
+                t.driver.as_deref() == Some(name.as_str())
+                    || t.kept.as_deref() == Some(name.as_str())
+            });
             if !live && self.registry.deregister(&name, Some(&socket)) {
                 self.emit(WatcherEvent::Deregistered {
                     driver: name,
@@ -523,12 +488,10 @@ impl PluginWatcher {
             self.rescan().await;
         }
         for path in batch.changed {
-            if batch.removed.contains(&path) {
-                // The tracked socket is gone even if a new one reused
-                // its inode: drop it before looking at the path again.
-                self.remove(&path);
-            }
-            self.reconcile_path(&path).await;
+            // An unlinked socket is replaced even if the new one reused its
+            // inode number.
+            let replaced = batch.removed.contains(&path);
+            self.reconcile_path(&path, replaced).await;
         }
         if batch.retry {
             self.retry_failed().await;
@@ -540,15 +503,15 @@ impl PluginWatcher {
     /// exponential backoff and no attempt limit while the socket exists.
     async fn retry_failed(&mut self) {
         let now = Instant::now();
-        let due: Vec<(PathBuf, u64, u32)> = self
+        let due: Vec<(PathBuf, u64, u32, Option<String>)> = self
             .tracked
             .iter()
             .filter(|(_, t)| t.driver.is_none() && t.retryable && t.next_retry <= now)
-            .map(|(p, t)| (p.clone(), t.ino, t.failures))
+            .map(|(p, t)| (p.clone(), t.ino, t.failures, t.kept.clone()))
             .collect();
-        for (path, ino, failures) in due {
+        for (path, ino, failures, kept) in due {
             self.tracked.remove(&path);
-            self.add(path.clone(), ino).await;
+            self.add(path.clone(), ino, kept).await;
             if let Some(t) = self.tracked.get_mut(&path) {
                 if t.driver.is_none() {
                     t.failures = failures.saturating_add(1);
@@ -588,7 +551,7 @@ impl PluginWatcher {
             self.remove(&path);
         }
         for (path, ino) in current {
-            self.observe(path, Some(ino)).await;
+            self.observe(path, Some(ino), false).await;
         }
         if !self.stale_reconciled {
             self.stale_reconciled = true;
@@ -596,7 +559,7 @@ impl PluginWatcher {
         }
     }
 
-    async fn reconcile_path(&mut self, path: &Path) {
+    async fn reconcile_path(&mut self, path: &Path, replaced: bool) {
         let ino = {
             let path = path.to_owned();
             tokio::task::spawn_blocking(move || socket_inode(&path))
@@ -604,18 +567,21 @@ impl PluginWatcher {
                 .ok()
                 .flatten()
         };
-        self.observe(path.to_owned(), ino).await;
+        self.observe(path.to_owned(), ino, replaced).await;
     }
 
-    /// Converges tracking for `path` given its current socket inode.
-    async fn observe(&mut self, path: PathBuf, ino: Option<u64>) {
+    /// Converges tracking for `path` given its current socket inode
+    /// (`replaced`: the previous socket at `path` was unlinked meanwhile).
+    /// A new socket at a tracked path is handshaken while the registration
+    /// of the previous one stays committed ([`Self::add`] swaps it).
+    async fn observe(&mut self, path: PathBuf, ino: Option<u64>, replaced: bool) {
         match (self.tracked.get(&path).map(|t| t.ino), ino) {
-            (Some(old), Some(new)) if old == new => {}
+            (Some(old), Some(new)) if old == new && !replaced => {}
             (Some(_), Some(new)) => {
-                self.remove(&path);
-                self.add(path, new).await;
+                let prior = self.tracked.remove(&path).and_then(|t| t.driver.or(t.kept));
+                self.add(path, new, prior).await;
             }
-            (None, Some(new)) => self.add(path, new).await,
+            (None, Some(new)) => self.add(path, new, None).await,
             (Some(_), None) => self.remove(&path),
             (None, None) => {}
         }
@@ -625,17 +591,26 @@ impl PluginWatcher {
         let Some(t) = self.tracked.remove(path) else {
             return;
         };
-        if let Some(driver) = t.driver {
-            if self.registry.deregister(&driver, Some(path)) {
-                self.emit(WatcherEvent::Deregistered {
-                    driver,
-                    socket: path.to_owned(),
-                });
-            }
+        for driver in [t.driver, t.kept].into_iter().flatten() {
+            self.deregister_from(driver, path);
         }
     }
 
-    async fn add(&mut self, path: PathBuf, ino: u64) {
+    /// Deregisters `driver` if it is still registered through `path`.
+    fn deregister_from(&self, driver: String, path: &Path) {
+        if self.registry.deregister(&driver, Some(path)) {
+            self.emit(WatcherEvent::Deregistered {
+                driver,
+                socket: path.to_owned(),
+            });
+        }
+    }
+
+    /// Handshakes the socket at `path`; `prior` is the driver registered
+    /// through a previous socket at `path`, kept committed unless the new
+    /// socket is accepted (then it is replaced, or deregistered when the
+    /// new socket serves another driver).
+    async fn add(&mut self, path: PathBuf, ino: u64, prior: Option<String>) {
         let reg = RegistrationClient::new(path.clone(), self.config.rpc_timeout);
         let (driver, retryable) = match self.handshake(&reg, &path).await {
             Ok(driver) => Box::pin(self.publish(&reg, &path, driver)).await,
@@ -650,11 +625,20 @@ impl PluginWatcher {
                 (None, status.is_transient())
             }
         };
+        let kept = match (&driver, prior) {
+            (None, prior) => prior,
+            (Some(name), Some(prior)) if *name != prior => {
+                self.deregister_from(prior, &path);
+                None
+            }
+            (Some(_), _) => None,
+        };
         self.tracked.insert(
             path,
             Tracked {
                 ino,
                 driver,
+                kept,
                 retryable,
                 failures: 1,
                 next_retry: Instant::now() + retry_delay(&self.config, 1),
@@ -695,19 +679,10 @@ impl PluginWatcher {
             }
             Err(e) => {
                 // The plugin never learnt it is registered: undo the commit
-                // (restoring the entry it replaced) and retry with backoff
-                // while the socket exists.
-                let ours = self
-                    .registry
-                    .get(&name)
-                    .is_some_and(|d| Arc::ptr_eq(&d, &candidate));
-                if ours {
-                    if let Some(prev) = replaced {
-                        let _candidate = self.registry.register_arc(prev);
-                    } else {
-                        let _removed = self.registry.deregister(&name, Some(path));
-                    }
-                }
+                // (restoring the entry it replaced, if the candidate is
+                // still current) and retry with backoff while the socket
+                // exists.
+                let _rolled_back = self.registry.rollback(&candidate, replaced);
                 self.emit(WatcherEvent::Rejected {
                     socket: path.to_owned(),
                     error: format!("NotifyRegistrationStatus: {e}"),

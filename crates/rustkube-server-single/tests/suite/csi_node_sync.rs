@@ -7,17 +7,17 @@
 //!
 //! * a stock-registrar registration is acknowledged only once `CSINode`
 //!   lists the driver with its exact `nodeID` / `topologyKeys` /
-//!   `allocatable` (plus `Node` topology labels and the `nodeid`
-//!   annotation), the built-in entry untouched;
+//!   `allocatable`, the built-in entry untouched (and the `Node` object
+//!   untouched by the sync);
 //! * deregistration removes only that driver; a deleted `CSINode` is healed
 //!   (provisioner + sync converge without clobbering each other); a plugin
-//!   claiming the built-in name is refused; stale entries from a previous
-//!   run are pruned after restart while live drivers stay, but only once no
-//!   registration socket awaits a transient retry.
+//!   claiming the built-in name is refused; after a restart live drivers
+//!   re-register and entries of drivers that never registered again are
+//!   left alone (no start-up pruning).
 //!
-//! Conflict / outage / `413` / restore fault injection lives in the crate's
-//! own `csi_node_sync::server_tests` (the sync constructor that accepts an
-//! arbitrary client is crate-internal).
+//! Conflict / outage / `413` / immutable-change fault injection lives in the
+//! crate's own `csi_node_sync::server_tests` (the sync constructor that
+//! accepts an arbitrary client is crate-internal).
 
 use super::*;
 use std::collections::BTreeSet;
@@ -26,11 +26,8 @@ use std::path::Path;
 
 use rk_api_storage::{CSINode, CSINodeDriver};
 use rk_controller_manager::Kube;
-use rk_csi_node::Code;
-use rk_csi_node::csi::NODE_GET_INFO;
 use rk_csi_node::mock::{GrpcServerHandle, MockCsiConfig, MockCsiDriver, MockRegistrar};
 use rustkube_server_single::csi::{NodeCsi, csi_root, plugins_registry_dir};
-use rustkube_server_single::csi_node_sync::ANN_NODE_ID;
 
 const NODE: &str = "csi-sync-node";
 const BUILTIN: &str = "local.csi.rustkube.io";
@@ -97,15 +94,6 @@ fn find(c: &CSINode, name: &str) -> Option<CSINodeDriver> {
     drivers(c).into_iter().find(|d| d.name == name)
 }
 
-fn node_ids(n: &Node) -> BTreeMap<String, String> {
-    n.metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(ANN_NODE_ID))
-        .map(|s| serde_json::from_str(s).expect("nodeid annotation is JSON"))
-        .unwrap_or_default()
-}
-
 fn set(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
 }
@@ -134,7 +122,6 @@ async fn start_server(data: &Path) -> (ServerHandle, RemoteClient, CSINodeDriver
 struct Plugin {
     registrar: MockRegistrar,
     reg: Option<GrpcServerHandle>,
-    driver: MockCsiDriver,
     _csi: GrpcServerHandle,
 }
 
@@ -156,8 +143,7 @@ fn install_plugin(
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect();
-    let driver = MockCsiDriver::new(cfg);
-    let csi = driver.serve(&endpoint).unwrap();
+    let csi = MockCsiDriver::new(cfg).serve(&endpoint).unwrap();
     let registrar = MockRegistrar::csi(name, &endpoint);
     let reg = registrar
         .serve(&reg_dir.join(format!("{name}-reg.sock")))
@@ -165,7 +151,6 @@ fn install_plugin(
     Plugin {
         registrar,
         reg: Some(reg),
-        driver,
         _csi: csi,
     }
 }
@@ -184,7 +169,6 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     const SWFS: &str = "seaweedfs-csi-driver";
     const OTHER: &str = "b.csi.example.com";
     const TOPO_KEY: &str = "topology.seaweedfs.example/dc";
-    const WARMING: &str = "w.csi.example.com";
     let dir = TempDir::new().unwrap();
     let data = dir.path().to_path_buf();
     let (handle, remote, builtin) = start_server(&data).await;
@@ -232,18 +216,12 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     assert_eq!(e.topology_keys.as_deref(), Some(&[TOPO_KEY.to_owned()][..]));
     assert_eq!(e.allocatable.as_ref().and_then(|a| a.count), Some(7));
     let n = node(r).await.unwrap();
-    assert_eq!(
+    assert!(
         n.metadata
             .labels
             .as_ref()
-            .and_then(|l| l.get(TOPO_KEY))
-            .map(String::as_str),
-        Some("dc1"),
-        "topology segment labels the Node"
-    );
-    assert_eq!(
-        node_ids(&n),
-        BTreeMap::from([(SWFS.to_owned(), "swfs-node-1".to_owned())])
+            .is_none_or(|l| !l.contains_key(TOPO_KEY)),
+        "the sync writes CSINode only"
     );
 
     // 2. A second driver (no topology, unlimited volumes).
@@ -267,14 +245,6 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     assert_eq!(names(&c), set(&[BUILTIN, OTHER]));
     assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
     assert_eq!(find(&c, OTHER), Some(b.clone()));
-    let n = eventually("nodeid annotation drops it", move || async move {
-        node(r).await.filter(|n| !node_ids(n).contains_key(SWFS))
-    })
-    .await;
-    assert_eq!(
-        node_ids(&n),
-        BTreeMap::from([(OTHER.to_owned(), "b-1".to_owned())])
-    );
 
     // 4. A deleted CSINode is healed: the provisioner re-adds the built-in
     //    entry, the sync the external one, neither clobbering the other.
@@ -303,14 +273,11 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     assert!(st.error.contains("reserved"), "{}", st.error);
     let c = csi_node(r).await.unwrap();
     assert_eq!(find(&c, BUILTIN).map(|d| d.node_id), Some(NODE.to_owned()));
-    assert!(!node_ids(&node(r).await.unwrap()).contains_key(BUILTIN));
     drop(forged);
 
-    // 6. Restart: a stale external entry left behind while no sync ran is
-    //    pruned only once the new watcher is settled (initial scan done and
-    //    no socket awaiting a transient retry — Astra R1 P1-3: here a
-    //    driver whose `NodeGetInfo` is still warming up); the live driver
-    //    re-registers and stays.
+    // 6. Restart: the live driver re-registers and stays; an entry left
+    //    behind by a driver that never registers again is not pruned
+    //    (removal happens only on an observed deregistration).
     csi.shutdown();
     assert!(!csi.syncs_csi_node());
     drop(csi);
@@ -327,40 +294,19 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
         .update_typed(&admin(), &Kube::new(live), &UpdateOptions::default())
         .await
         .expect("plant stale entry");
-    let warming = install_plugin(&plugins, &reg_dir, WARMING, "w-1", 0, &[]);
-    warming
-        .driver
-        .fail_next(NODE_GET_INFO, Code::Unavailable, "warming up", 100_000);
     let csi = start();
     let rc = &csi;
     eventually("the live driver re-registers", move || async move {
         rc.plugin_registry().get(OTHER).map(drop)
     })
     .await;
-    // Several transient retries of the warming socket later, the stale
-    // entry is still published: no pruning while unsettled.
+    // Past the first convergence passes: still there.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let c = csi_node(r).await.unwrap();
-    assert!(names(&c).contains("stale.csi.example.com"), "{c:?}");
-    assert_eq!(find(&c, OTHER), Some(b.clone()));
-    assert!(rc.plugin_registry().get(WARMING).is_none());
-    warming.driver.clear_faults();
-    eventually("the warmed-up driver registers", move || async move {
-        rc.plugin_registry().get(WARMING).map(drop)
-    })
-    .await;
-    let c = eventually("stale entry pruned once settled", move || async move {
-        csi_node(r)
-            .await
-            .filter(|c| !names(c).contains("stale.csi.example.com"))
-    })
-    .await;
-    assert_eq!(names(&c), set(&[BUILTIN, OTHER, WARMING]));
+    assert_eq!(names(&c), set(&[BUILTIN, OTHER, "stale.csi.example.com"]));
     assert_eq!(find(&c, OTHER), Some(b));
-    assert!(csi.plugin_registry().get(OTHER).is_some());
 
     csi.shutdown();
     drop(other);
-    drop(warming);
     handle.shutdown().await.unwrap();
 }

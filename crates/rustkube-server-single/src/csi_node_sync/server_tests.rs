@@ -1,19 +1,20 @@
 //! [`CsiNodeSync`] against the shipped server (real apiserver validation,
 //! Node authorizer, `NodeRestriction`, `resourceVersion` conflicts) through
 //! a fault-injecting wrapper of the loopback: racing writers (genuine
-//! `409 Conflict`), outages, `413` and failed second steps never drop or
-//! corrupt other drivers' entries, invalid candidates are refused before
-//! anything is written, and the `Node` owner reference is reconciled.
-//! (Crate-internal: [`CsiNodeSync::new`] only accepts arbitrary clients
-//! inside the crate.)
+//! `409 Conflict`), outages and `413` never drop or corrupt other drivers'
+//! entries; invalid candidates and immutable changes are refused before
+//! anything is written; unregistered entries are never pruned; the loop
+//! never re-applies an older registration over a newer publication; the
+//! `Node` owner reference is reconciled. (Crate-internal:
+//! [`CsiNodeSync::new`] only accepts arbitrary clients inside the crate.)
 
 #![allow(clippy::too_many_lines)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rk_api_core::{Namespace, Node};
@@ -27,10 +28,13 @@ use rk_client_api::{
 };
 use rk_client_remote::RemoteClient;
 use rk_controller_manager::Kube;
-use rk_csi_node::{CsiNodeClient, CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver};
+use rk_csi_node::{
+    CsiNodeClient, CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver, RegistrationHook,
+    RegistryEvent,
+};
 use tempfile::TempDir;
 
-use super::{ANN_NODE_ID, CsiNodeSync, WRITE_ATTEMPTS};
+use super::CsiNodeSync;
 use crate::{ServerConfig, ServerHandle, SingleNodeServer, StorageMode};
 
 const NODE: &str = "csi-sync-node";
@@ -97,19 +101,6 @@ fn find(c: &CSINode, name: &str) -> Option<CSINodeDriver> {
     drivers(c).into_iter().find(|d| d.name == name)
 }
 
-fn node_ids(n: &Node) -> BTreeMap<String, String> {
-    n.metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(ANN_NODE_ID))
-        .map(|s| serde_json::from_str(s).expect("nodeid annotation is a string map"))
-        .unwrap_or_default()
-}
-
-fn label(n: &Node, key: &str) -> Option<String> {
-    n.metadata.labels.as_ref().and_then(|l| l.get(key)).cloned()
-}
-
 fn set(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
 }
@@ -159,17 +150,6 @@ fn registered(
 
 // ------------------------------------------------------------ fault injection
 
-/// A scripted outcome of one `csinodes` update.
-#[derive(Clone, Copy, Debug)]
-enum Fault {
-    /// Reaches the apiserver.
-    Pass,
-    /// Transport error (apiserver unreachable): never reaches it.
-    Transport,
-    /// An API `Status` with this HTTP code: never reaches the apiserver.
-    Status(i32),
-}
-
 #[derive(Default)]
 struct Faults {
     /// Racing writes still to inject before `csinodes` updates.
@@ -178,8 +158,8 @@ struct Faults {
     raced: AtomicUsize,
     /// Fail every `csinodes` update with a transport error.
     outage: AtomicBool,
-    /// Outcomes of the next `csinodes` updates (then [`Fault::Pass`]).
-    script: Mutex<VecDeque<Fault>>,
+    /// HTTP status codes failing the next `csinodes` updates.
+    script: Mutex<VecDeque<i32>>,
     /// `csinodes` update attempts that reached the wrapper.
     updates: AtomicUsize,
     /// Create / update / patch attempts of any resource.
@@ -187,30 +167,47 @@ struct Faults {
 }
 
 impl Faults {
-    fn script(&self, faults: impl IntoIterator<Item = Fault>) {
+    fn fail_next_with(&self, code: i32) {
         self.script
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(faults);
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(code);
     }
 
     fn next_scripted(&self) -> Option<ClientError> {
-        let next = self
+        let code = self
             .script
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front();
-        match next? {
-            Fault::Pass => None,
-            Fault::Transport => Some(ClientError::transport("scripted transport failure")),
-            Fault::Status(code) => Some(ClientError::from_status(rk_api_meta::Status {
-                code,
-                reason: "RequestEntityTooLarge".to_owned(),
-                message: format!("scripted HTTP {code}"),
-                ..rk_api_meta::Status::default()
-            })),
-        }
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()?;
+        Some(ClientError::from_status(rk_api_meta::Status {
+            code,
+            reason: "RequestEntityTooLarge".to_owned(),
+            message: format!("scripted HTTP {code}"),
+            ..rk_api_meta::Status::default()
+        }))
     }
+
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    fn updates(&self) -> usize {
+        self.updates.load(Ordering::SeqCst)
+    }
+}
+
+type TestSync = CsiNodeSync<Racing<crate::audit::AuditingLoopback>>;
+
+fn racing_sync(handle: &ServerHandle) -> (Arc<Faults>, CsiPluginRegistry, TestSync) {
+    let faults = Arc::new(Faults::default());
+    let client = Racing {
+        inner: handle.loopback(),
+        faults: Arc::clone(&faults),
+    };
+    let registry = CsiPluginRegistry::new();
+    let sync = CsiNodeSync::new(client, NODE, registry.clone()).unwrap();
+    (faults, registry, sync)
 }
 
 /// Loopback wrapper: before a `csinodes` update it can let a concurrent
@@ -411,13 +408,7 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
     let dir = TempDir::new().unwrap();
     let (handle, remote, builtin) = start_server(dir.path()).await;
     let r = &remote;
-    let faults = Arc::new(Faults::default());
-    let client = Racing {
-        inner: handle.loopback(),
-        faults: Arc::clone(&faults),
-    };
-    let registry = CsiPluginRegistry::new();
-    let sync = CsiNodeSync::new(client, NODE, registry.clone()).unwrap();
+    let (faults, registry, sync) = racing_sync(&handle);
 
     // 1. Two racing writers in a row: each of our PUTs carries a stale
     //    resourceVersion (genuine 409); the retry re-reads and merges.
@@ -435,10 +426,7 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
             .expect("install despite conflicts")
     );
     assert_eq!(faults.raced.load(Ordering::SeqCst), 2);
-    assert!(
-        faults.updates.load(Ordering::SeqCst) >= 3,
-        "retried after 409s"
-    );
+    assert!(faults.updates() >= 3, "retried after 409s");
     let c = csi_node(r).await.unwrap();
     assert_eq!(
         names(&c),
@@ -452,23 +440,43 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
     assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
     assert_eq!(find(&c, "a.csi.example.com"), Some(a.to_csi_node_driver()));
 
-    // 2. Re-registration with a new node id: removed, then re-added (the
-    //    in-place change would fail `ValidateCSINodeUpdate`).
+    // 2. A new attach limit: one in-place write (`allocatable` is mutable).
+    let a5 = registered(
+        "a.csi.example.com",
+        "a-1",
+        Some(5),
+        &[("topology.example.com/rack", "r1")],
+    );
+    registry.register(a5.clone());
+    let updates = faults.updates();
+    assert!(Box::pin(sync.install(&a5)).await.expect("allocatable"));
+    assert_eq!(faults.updates(), updates + 1, "a single write");
+    let c = csi_node(r).await.unwrap();
+    assert_eq!(find(&c, "a.csi.example.com"), Some(a5.to_csi_node_driver()));
+    assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
+
+    // 3. A new node id (immutable): refused, nothing written, the published
+    //    entry stays.
+    let writes = faults.writes();
     let a2 = registered(
         "a.csi.example.com",
         "a-2",
         Some(5),
         &[("topology.example.com/rack", "r1")],
     );
-    registry.register(a2.clone());
-    assert!(Box::pin(sync.install(&a2)).await.expect("node id change"));
-    let c = csi_node(r).await.unwrap();
-    assert_eq!(find(&c, "a.csi.example.com"), Some(a2.to_csi_node_driver()));
-    assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
-    assert!(names(&c).contains("race-1.csi.example.com"));
+    let err = Box::pin(sync.install(&a2))
+        .await
+        .expect_err("immutable change");
+    assert!(!err.is_transient(), "{err}");
+    assert!(err.message().contains("deregister"), "{err}");
+    assert_eq!(faults.writes(), writes, "no write");
+    assert_eq!(
+        find(&csi_node(r).await.unwrap(), "a.csi.example.com"),
+        Some(a5.to_csi_node_driver())
+    );
 
-    // 3. Apiserver outage for CSINode writes: a bounded, transient failure;
-    //    CSINode untouched and the Node change of this install reverted.
+    // 4. Apiserver outage for CSINode writes: a bounded, transient failure;
+    //    CSINode untouched.
     let before = csi_node(r).await.unwrap();
     faults.outage.store(true, Ordering::SeqCst);
     let b = registered("b.csi.example.com", "b-1", None, &[]);
@@ -479,15 +487,11 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
         "{err}"
     );
     assert_eq!(csi_node(r).await.unwrap().spec, before.spec);
-    assert!(
-        !node_ids(&node(r).await.unwrap()).contains_key("b.csi.example.com"),
-        "nodeid entry of the failed install reverted"
-    );
     faults.outage.store(false, Ordering::SeqCst);
 
-    // 4. Definite rejection (an invalid topology label key): refused before
+    // 5. Definite rejection (an invalid topology key): refused before
     //    anything is written, not transient.
-    let writes = faults.writes.load(Ordering::SeqCst);
+    let writes = faults.writes();
     let bad = registered(
         "bad.csi.example.com",
         "x",
@@ -496,14 +500,12 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
     );
     let err = Box::pin(sync.install(&bad))
         .await
-        .expect_err("invalid label");
+        .expect_err("invalid topology key");
     assert!(!err.is_transient(), "{err}");
-    assert_eq!(faults.writes.load(Ordering::SeqCst), writes, "no write");
-    let c = csi_node(r).await.unwrap();
-    assert!(!names(&c).contains("bad.csi.example.com"));
-    assert!(!node_ids(&node(r).await.unwrap()).contains_key("bad.csi.example.com"));
+    assert_eq!(faults.writes(), writes, "no write");
+    assert!(!names(&csi_node(r).await.unwrap()).contains("bad.csi.example.com"));
 
-    // 5. Uninstall removes exactly that driver; others (built-in, racing
+    // 6. Uninstall removes exactly that driver; others (built-in, racing
     //    writers' entries, other externals) stay.
     registry.register(b.clone());
     assert!(
@@ -518,117 +520,104 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
             .expect("uninstall")
     );
     let c = csi_node(r).await.unwrap();
-    assert_eq!(
-        names(&c),
-        set(&[
-            BUILTIN,
-            "race-0.csi.example.com",
-            "race-1.csi.example.com",
-            "b.csi.example.com"
-        ])
-    );
+    let expected = set(&[
+        BUILTIN,
+        "race-0.csi.example.com",
+        "race-1.csi.example.com",
+        "b.csi.example.com",
+    ]);
+    assert_eq!(names(&c), expected);
     assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
     // A registered driver is never uninstalled; the built-in never.
     assert!(!Box::pin(sync.uninstall("b.csi.example.com")).await.unwrap());
     assert!(!Box::pin(sync.uninstall(BUILTIN)).await.unwrap());
-    assert_eq!(names(&csi_node(r).await.unwrap()), names(&c));
 
-    // 6. A full pass with pruning removes every unregistered external entry
-    //    (the racing writers' too) but never the built-in one.
+    // 7. A full pass re-applies registered drivers and removes only the
+    //    drivers seen deregistering: entries of drivers that never
+    //    registered here (the racing writers') are left alone.
     let mut removals = BTreeSet::new();
-    let errors = Box::pin(sync.pass(true, &mut removals)).await;
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert_eq!(names(&csi_node(r).await.unwrap()), expected);
+    let mut removals = BTreeSet::from(["race-0.csi.example.com".to_owned()]);
+    let errors = Box::pin(sync.pass(&mut removals)).await;
     assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
     assert!(removals.is_empty());
     let c = csi_node(r).await.unwrap();
-    assert_eq!(names(&c), set(&[BUILTIN, "b.csi.example.com"]));
-    assert_eq!(find(&c, BUILTIN), Some(builtin));
     assert_eq!(
-        node_ids(&node(r).await.unwrap()),
-        BTreeMap::from([("b.csi.example.com".to_owned(), "b-1".to_owned())])
+        names(&c),
+        set(&[BUILTIN, "race-1.csi.example.com", "b.csi.example.com"])
     );
+    assert_eq!(find(&c, BUILTIN), Some(builtin));
 
     handle.shutdown().await.unwrap();
 }
 
-/// Astra R1 P1-2: an invalid candidate (`nodeID` over 256 bytes) replacing
-/// a working driver is refused before the `Node` labels / annotation or
-/// the existing `CSINode` entry are touched; a re-add that fails after the
-/// old entry was removed restores it (and reverts the `Node` changes).
+/// Astra R1 P1-2 / R2 P1-4: an invalid candidate (`nodeID` over 256 bytes)
+/// is refused before anything is written; while a candidate the hook
+/// published awaits its commit, the loop never re-applies the registry's
+/// older entry over it, and afterwards it re-applies what is registered
+/// (read under the operation lock).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn invalid_or_failed_replacements_keep_the_published_driver() {
-    const TOPO: &str = "topology.example.com/zone";
-    const NEW_TOPO: &str = "topology.example.com/rack";
+async fn the_loop_never_republishes_an_older_registration() {
     let dir = TempDir::new().unwrap();
     let (handle, remote, builtin) = start_server(dir.path()).await;
     let r = &remote;
-    let faults = Arc::new(Faults::default());
-    let client = Racing {
-        inner: handle.loopback(),
-        faults: Arc::clone(&faults),
-    };
-    let registry = CsiPluginRegistry::new();
-    let sync = CsiNodeSync::new(client, NODE, registry.clone()).unwrap();
-    let a = registered("a.csi.example.com", "a-1", Some(3), &[(TOPO, "z1")]);
-    registry.register(a.clone());
-    assert!(Box::pin(sync.install(&a)).await.expect("install a"));
-    let published = csi_node(r).await.unwrap();
-    let node_before = node(r).await.unwrap();
-    assert_eq!(label(&node_before, TOPO).as_deref(), Some("z1"));
+    let (faults, registry, sync) = racing_sync(&handle);
+    let a3 = registered("a.csi.example.com", "a-1", Some(3), &[]);
+    registry.register(a3.clone());
+    assert!(Box::pin(sync.install(&a3)).await.expect("install a"));
 
-    // Oversized nodeID with a new topology segment: nothing written.
-    let writes = faults.writes.load(Ordering::SeqCst);
-    let long_id = "x".repeat(300);
-    let huge = registered(
-        "a.csi.example.com",
-        &long_id,
-        Some(3),
-        &[(TOPO, "z1"), (NEW_TOPO, "r9")],
-    );
-    let err = Box::pin(sync.install(&huge))
+    // Oversized nodeID through the hook: refused, nothing written, not
+    // left pending.
+    let writes = faults.writes();
+    let huge = registered("a.csi.example.com", &"x".repeat(300), Some(3), &[]);
+    let st = sync
+        .before_commit(Arc::new(huge))
         .await
         .expect_err("nodeID over 256 bytes");
-    assert!(!err.is_transient(), "{err}");
-    assert_eq!(faults.writes.load(Ordering::SeqCst), writes, "no write");
-    let n = node(r).await.unwrap();
-    assert_eq!(n.metadata.labels, node_before.metadata.labels);
-    assert_eq!(n.metadata.annotations, node_before.metadata.annotations);
+    assert!(!st.is_transient(), "{st:?}");
+    assert_eq!(faults.writes(), writes, "no write");
+    assert!(!sync.inner.is_pending("a.csi.example.com"));
     assert_eq!(
         find(&csi_node(r).await.unwrap(), "a.csi.example.com"),
-        Some(a.to_csi_node_driver())
+        Some(a3.to_csi_node_driver())
     );
 
-    // A valid immutable change whose re-add keeps failing: the first PUT
-    // (removal) passes, every re-add attempt fails, then the restore passes.
-    let a3 = registered(
-        "a.csi.example.com",
-        "a-3",
-        Some(3),
-        &[(TOPO, "z1"), (NEW_TOPO, "r9")],
-    );
-    let attempts = usize::try_from(WRITE_ATTEMPTS).unwrap();
-    faults.script(
-        std::iter::once(Fault::Pass).chain(std::iter::repeat_n(Fault::Transport, attempts)),
-    );
-    let err = Box::pin(sync.install(&a3))
+    // A re-registration with a new attach limit: published by the hook,
+    // not committed yet (the registry still holds the limit-3 entry).
+    let a9 = Arc::new(registered("a.csi.example.com", "a-1", Some(9), &[]));
+    sync.before_commit(Arc::clone(&a9))
         .await
-        .expect_err("re-add keeps failing");
-    assert!(err.is_transient(), "{err}");
+        .expect("published");
+    let want = a9.to_csi_node_driver();
+    assert_eq!(
+        find(&csi_node(r).await.unwrap(), "a.csi.example.com"),
+        Some(want.clone())
+    );
+    // A background pass meanwhile leaves it alone.
+    let mut removals = BTreeSet::new();
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert_eq!(
+        find(&csi_node(r).await.unwrap(), "a.csi.example.com"),
+        Some(want.clone()),
+        "not overwritten by the older registration"
+    );
+    // Committed: the loop sees the event and re-applies the new entry.
+    registry.register_arc(Arc::clone(&a9));
+    sync.observe(
+        RegistryEvent::Registered("a.csi.example.com".to_owned()),
+        &mut removals,
+    );
+    assert!(!sync.inner.is_pending("a.csi.example.com"));
+    let updates = faults.updates();
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert_eq!(faults.updates(), updates, "already converged");
     let c = csi_node(r).await.unwrap();
-    assert_eq!(
-        find(&c, "a.csi.example.com"),
-        Some(a.to_csi_node_driver()),
-        "previous entry restored"
-    );
-    assert_eq!(names(&c), names(&published));
+    assert_eq!(find(&c, "a.csi.example.com"), Some(want));
     assert_eq!(find(&c, BUILTIN), Some(builtin));
-    let n = node(r).await.unwrap();
-    assert_eq!(
-        node_ids(&n).get("a.csi.example.com").map(String::as_str),
-        Some("a-1"),
-        "nodeid entry reverted"
-    );
-    assert_eq!(label(&n, NEW_TOPO), None, "added topology label reverted");
-    assert_eq!(label(&n, TOPO).as_deref(), Some("z1"), "kept label stays");
 
     handle.shutdown().await.unwrap();
 }
@@ -641,13 +630,7 @@ async fn owner_reference_is_reconciled_and_413_is_permanent() {
     let dir = TempDir::new().unwrap();
     let (handle, remote, _) = start_server(dir.path()).await;
     let r = &remote;
-    let faults = Arc::new(Faults::default());
-    let client = Racing {
-        inner: handle.loopback(),
-        faults: Arc::clone(&faults),
-    };
-    let registry = CsiPluginRegistry::new();
-    let sync = CsiNodeSync::new(client, NODE, registry.clone()).unwrap();
+    let (faults, registry, sync) = racing_sync(&handle);
     let a = registered("a.csi.example.com", "a-1", None, &[]);
     registry.register(a.clone());
     assert!(Box::pin(sync.install(&a)).await.expect("install a"));
@@ -693,16 +676,15 @@ async fn owner_reference_is_reconciled_and_413_is_permanent() {
         "converged: no further write"
     );
 
-    // 413 on the CSINode write: one attempt, definite; the Node change of
-    // this install is reverted.
-    let updates = faults.updates.load(Ordering::SeqCst);
-    faults.script([Fault::Status(413)]);
+    // 413 on the CSINode write: one attempt, definite, nothing else written.
+    let (writes, updates) = (faults.writes(), faults.updates());
+    faults.fail_next_with(413);
     let big = registered("big.csi.example.com", "big-1", None, &[]);
     let err = Box::pin(sync.install(&big)).await.expect_err("413");
     assert!(!err.is_transient(), "{err}");
-    assert_eq!(faults.updates.load(Ordering::SeqCst), updates + 1);
+    assert_eq!(faults.updates(), updates + 1);
+    assert_eq!(faults.writes(), writes + 1);
     assert!(!names(&csi_node(r).await.unwrap()).contains("big.csi.example.com"));
-    assert!(!node_ids(&node(r).await.unwrap()).contains_key("big.csi.example.com"));
 
     handle.shutdown().await.unwrap();
 }
