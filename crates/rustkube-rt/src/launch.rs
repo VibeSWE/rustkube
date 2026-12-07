@@ -998,8 +998,7 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
         return Err(bad("--isolation none cannot use rootfs/cgroup/sandbox"));
     }
     // P1-1: the pinned `--volume-root` fd comes from rt, never from a path walk.
-    let needs_vroot = spec.mounts.iter().any(|m| !m.host_path);
-    let vroot = if !needs_vroot {
+    let vroot = if spec.mounts.is_empty() {
         None
     } else {
         Some(receive_volume_root(sock, spec, id)?)
@@ -1878,64 +1877,14 @@ fn path_str<'a>(p: &'a Path, what: &str) -> io::Result<&'a str> {
         .ok_or_else(|| bad(&format!("{what} is not UTF-8")))
 }
 
-/// Opens a kubelet-validated `hostPath` bind source (`m.host_path == true`):
-/// requires normalized absolute `source_root` and mandatory `root_identity`,
-/// opens with `openat2(CWD, source_root, O_PATH|O_CLOEXEC, RESOLVE_NO_MAGICLINKS)`,
-/// verifies `(st_dev, st_ino) == root_identity`, and resolves any `sub_path`
-/// strictly beneath that pinned fd (`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`).
-///
-/// # Errors
-/// Any contract violation or syscall failure; nothing is mounted.
-pub fn open_host_path_mount_source(m: &LaunchMount) -> io::Result<OwnedFd> {
-    use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags};
-    let (dev, ino) = m
-        .root_identity
-        .ok_or_else(|| bad(crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION))?;
-    if !crate::ids::is_normalized_absolute(&m.source_root) {
-        return Err(bad("hostPath source_root must be normalized absolute"));
-    }
-    let root = rustix::fs::openat2(
-        CWD,
-        &m.source_root,
-        OFlags::PATH | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_MAGICLINKS,
-    )
-    .map_err(|e| {
-        io::Error::new(
-            io::Error::from(e).kind(),
-            format!("open hostPath source_root: {e}"),
-        )
-    })?;
-    if fd_ident(root.as_fd())? != (dev, ino) {
-        return Err(bad(
-            "hostPath source_root identity changed since the kubelet pinned it",
-        ));
-    }
-    if m.sub_path.is_empty() {
-        return Ok(root);
-    }
-    if !crate::handlers::is_strict_relative(&m.sub_path) {
-        return Err(bad("mount sub_path must be strictly relative without '..'"));
-    }
-    let src = rk_mount::resolve_subpath_beneath_strict(&root, &m.sub_path)
-        .map(rk_mount::Resolved::into_fd)
-        .map_err(rk_err(
-            "open hostPath sub_path (RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)",
-        ))?;
-    let st = rustix::fs::fstat(&src)?;
-    if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
-        return Err(bad("mount source must not be a symlink"));
-    }
-    Ok(src)
-}
-
 /// Opens the bind source of `m` strictly descriptor-relative (P0 host
 /// isolation; see [`crate::api::MountSpec`]):
 ///
 /// 1. `source_root` must be strictly below the pinned `--volume-root`
-///    (lexically); it is opened from the **pinned fd** ([`PinnedVolumeRoot`],
-///    never the pathname) with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`.
+///    (lexically), with no `host_path` exemption — `hostPath` volumes outside
+///    `--volume-root` must be staged beneath it by the kubelet (B3 staging).
+///    It is opened from the **pinned fd** ([`PinnedVolumeRoot`], never the
+///    pathname) with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`.
 /// 2. Its `(st_dev, st_ino)` must equal `root_identity`, which is
 ///    **mandatory**: a mount without one is a legacy path-only grant that
 ///    needs fresh kubelet authorization.
@@ -1951,9 +1900,6 @@ pub fn open_host_path_mount_source(m: &LaunchMount) -> io::Result<OwnedFd> {
 /// Any violation of the contract; nothing is mounted.
 pub fn open_mount_source(vroot: &PinnedVolumeRoot, m: &LaunchMount) -> io::Result<OwnedFd> {
     use rustix::fs::{FileType, OFlags};
-    if m.host_path {
-        return open_host_path_mount_source(m);
-    }
     let (dev, ino) = m
         .root_identity
         .ok_or_else(|| bad(crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION))?;
@@ -2492,18 +2438,10 @@ fn prepare_bind_mounts(
     if mounts.is_empty() {
         return Ok(Vec::new());
     }
-    let needs_vroot = mounts.iter().any(|m| !m.host_path);
-    if needs_vroot && vroot.is_none() {
-        return Err(bad("bind mounts require the pinned --volume-root fd"));
-    }
+    let vroot = vroot.ok_or_else(|| bad("bind mounts require the pinned --volume-root fd"))?;
     let mut staged = Vec::with_capacity(mounts.len());
     for m in mounts {
-        let fd = if m.host_path {
-            step("open hostPath mount source", open_host_path_mount_source(m))?
-        } else {
-            let vr = vroot.ok_or_else(|| bad("bind mounts require the pinned --volume-root fd"))?;
-            step("open mount source", open_mount_source(vr, m))?
-        };
+        let fd = step("open mount source", open_mount_source(vroot, m))?;
         let is_dir =
             FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) == FileType::Directory;
         let tree = match userns_fd {
@@ -4326,7 +4264,7 @@ fn prepare_init(
     if spec.iso() == Isolation::Full {
         // P1-1: the launcher hands over rt's pinned `--volume-root` fd
         // (`SCM_RIGHTS`, `CLOEXEC`: it never reaches the payload).
-        let vroot = if !spec.mounts.iter().any(|m| !m.host_path) {
+        let vroot = if spec.mounts.is_empty() {
             None
         } else {
             let id = spec.id.ok_or_else(|| bad("missing --id"))?;
@@ -6253,28 +6191,50 @@ mod tests {
         let e = build_mounts(&spec, None, None, None).unwrap_err();
         assert!(e.to_string().contains("mounts require a rootfs"), "{e}");
 
-        // hostPath mount opens outside --volume-root when root_identity matches,
-        // and rejects mismatched identity or symlink escapes in sub_path.
+        // No `host_path` exemption in the launcher either: a `host_path: true`
+        // mount still requires `--volume-root`, is rejected if its source sits
+        // outside `vroot`, and opens normally once staged beneath `vroot`
+        // (while still rejecting symlink escapes and mismatched identity).
         let base = scratch("hostpath-open");
-        let dir = base.join("hp");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("ok.txt"), b"hi").unwrap();
-        std::os::unix::fs::symlink("/etc", dir.join("escape")).unwrap();
-        let mut hm = LaunchMount {
-            source_root: dir.clone(),
+        let vroot = base.join("pods");
+        let sibling = base.join("hp-outside");
+        let staged = vroot.join("u1/rustkube-rt-staging/c1/0");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(sibling.join("ok.txt"), b"outside").unwrap();
+        std::fs::write(staged.join("ok.txt"), b"hi").unwrap();
+        std::os::unix::fs::symlink("/etc", staged.join("escape")).unwrap();
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+
+        let outside = LaunchMount {
+            source_root: sibling.clone(),
             sub_path: "ok.txt".to_owned(),
             container_path: PathBuf::from("/mnt/ok.txt"),
             read_only: true,
             subpath_symlinks_beneath: false,
-            root_identity: Some(ident(&dir)),
+            root_identity: Some(ident(&sibling)),
             host_path: true,
         };
-        open_host_path_mount_source(&hm).expect("valid hostPath sub_path");
+        let e = prepare_bind_mounts(None, std::slice::from_ref(&outside), None).unwrap_err();
+        assert!(e.to_string().contains("--volume-root"), "{e}");
+        let e = open_mount_source(&pin, &outside).unwrap_err();
+        assert!(e.to_string().contains("not strictly below"), "{e}");
+
+        let mut hm = LaunchMount {
+            source_root: staged.clone(),
+            sub_path: "ok.txt".to_owned(),
+            container_path: PathBuf::from("/mnt/ok.txt"),
+            read_only: true,
+            subpath_symlinks_beneath: false,
+            root_identity: Some(ident(&staged)),
+            host_path: true,
+        };
+        open_mount_source(&pin, &hm).expect("confined hostPath under --volume-root");
         hm.sub_path = "escape/hosts".to_owned();
-        assert!(open_host_path_mount_source(&hm).is_err());
+        assert!(open_mount_source(&pin, &hm).is_err());
         hm.sub_path.clear();
         hm.root_identity = Some((0, 0));
-        assert!(open_host_path_mount_source(&hm).is_err());
+        assert!(open_mount_source(&pin, &hm).is_err());
         // LaunchSpec CLI roundtrip preserves --host-network and host-path mount flag.
         let round = LaunchSpec {
             host_network: true,
@@ -6501,11 +6461,10 @@ mod tests {
         assert!(check_proc_sys_readonly(F::RDONLY | F::NOSUID).is_ok());
     }
 
-    /// Audit2 P0 pure unit test: kernel pseudo-fs classification, volume
-    /// submount hardening decisions, and post-pivot mountinfo verification
-    /// across every procfs/sysfs/pseudo-fs mount (not only canonical `/proc`).
+    /// Audit2 P0 pure unit test: kernel pseudo-fs classification and volume
+    /// submount hardening decisions.
     #[test]
-    fn kernel_pseudo_fs_volume_hardening_and_post_pivot_check() {
+    fn kernel_pseudo_fs_volume_hardening_policy() {
         for magic in [
             PROC_SUPER_MAGIC,
             SYSFS_MAGIC,
@@ -6576,13 +6535,15 @@ mod tests {
         );
         assert!(!non_priv_tmpfs.contains(MountFlags::RDONLY));
         assert!(!non_priv_tmpfs.contains(MountFlags::NOEXEC));
-        // Privileged containers keep writable procfs/sysfs submounts when requested rw.
         let priv_proc = volume_remount_flags_for(inherited, false, false, PROC_SUPER_MAGIC);
         assert!(!priv_proc.contains(MountFlags::RDONLY));
         assert!(!priv_proc.contains(MountFlags::NOEXEC));
+    }
 
-        // `volume_mount_hardened_for` rejects writable kernel pseudo-fs submounts
-        // in non-privileged containers even when the volume itself is writable.
+    /// Audit2 P0 pure unit test: `volume_mount_hardened_for` and post-pivot
+    /// `writable_kernel_fs_mounts` across every procfs/sysfs/pseudo-fs mount.
+    #[test]
+    fn post_pivot_writable_kernel_fs_mounts_catches_aliases() {
         let vol_mi = "\
 50 1 0:40 / /r/node rw,nosuid,nodev - ext4 /dev/vda1 rw
 51 50 0:41 / /r/node/var/log rw,nosuid,nodev - tmpfs tmpfs rw
@@ -6595,23 +6556,13 @@ mod tests {
         let vt = mounts_under(vol_mi, Path::new("/r/node"));
         assert!(volume_mount_hardened_for(&vt[0], false, true));
         assert!(volume_mount_hardened_for(&vt[1], false, true));
-        assert!(
-            !volume_mount_hardened_for(&vt[2], false, true),
-            "writable proc submount must be rejected for non-privileged"
-        );
-        assert!(
-            volume_mount_hardened_for(&vt[2], false, false),
-            "privileged container keeps writable proc submount"
-        );
+        assert!(!volume_mount_hardened_for(&vt[2], false, true));
+        assert!(volume_mount_hardened_for(&vt[2], false, false));
         assert!(volume_mount_hardened_for(&vt[3], false, true));
-        assert!(
-            !volume_mount_hardened_for(&vt[4], false, true),
-            "proc submount missing noexec must be rejected"
-        );
+        assert!(!volume_mount_hardened_for(&vt[4], false, true));
         assert!(!volume_mount_hardened_for(&vt[5], false, true));
         assert!(volume_mount_hardened_for(&vt[6], false, true));
 
-        // Post-pivot verification across EVERY procfs/kernel pseudo-fs mount.
         let clean_mi = "\
 40 1 0:20 / / rw,nodev,relatime - overlay o rw
 42 40 0:21 / /proc rw,nosuid,nodev,noexec - proc proc rw
@@ -6623,14 +6574,8 @@ mod tests {
 53 52 0:25 / /node/sys/fs/cgroup ro,nosuid,nodev,noexec - cgroup2 cgroup2 rw
 54 50 0:26 / /node/var/log rw,nosuid,nodev - tmpfs tmpfs rw
 ";
-        assert!(
-            writable_kernel_fs_mounts(clean_mi, Path::new("/"), 42).is_empty(),
-            "hardened container has zero writable kernel pseudo-fs aliases"
-        );
+        assert!(writable_kernel_fs_mounts(clean_mi, Path::new("/"), 42).is_empty());
 
-        // Any writable procfs/pseudo-fs alias (volume submount, direct sys/net
-        // bind, stacked /proc/sys/net, debugfs, binfmt_misc, or wrong canonical
-        // proc id) is caught.
         let leaky_mi = "\
 40 1 0:20 / / rw,nodev,relatime - overlay o rw
 42 40 0:21 / /proc rw,nosuid,nodev,noexec - proc proc rw
@@ -6648,7 +6593,6 @@ mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(bad_ids, [44, 51, 52, 53, 54, 55]);
-        // Wrong canonical_proc_id catches `/proc` itself too.
         let wrong_id: Vec<u64> = writable_kernel_fs_mounts(clean_mi, Path::new("/"), 999)
             .into_iter()
             .map(|t| t.id)
@@ -6711,7 +6655,12 @@ mod tests {
 
         // Writable recursive hostPath volume (like `hostPath: /` mounted at `/node`)
         // containing a procfs submount and an ordinary writable tmpfs submount.
-        let vroot = base.0.join("pods");
+        proc_sys_readonly_volume_check(&base.0, &rootfs, &proc, &v);
+        drop((sys_net, sys, proc));
+    }
+
+    fn proc_sys_readonly_volume_check(base: &Path, rootfs: &Path, proc: &OwnedFd, v: &[u8]) {
+        let vroot = base.join("pods");
         let vol = vroot.join("u1/rustkube-rt-staging/c1/0");
         let vol_proc = vol.join("proc");
         let vol_log = vol.join("var/log");
@@ -6727,7 +6676,7 @@ mod tests {
         .unwrap();
         rustix::mount::mount("tmpfs", &vol_log, "tmpfs", MountFlags::empty(), None).unwrap();
         let host_vol_knob = vol_proc.join("sys/net/ipv4/ip_forward");
-        std::fs::write(&host_vol_knob, &v).expect("host-side vol/proc/sys/net starts writable");
+        std::fs::write(&host_vol_knob, v).expect("host-side vol/proc/sys/net starts writable");
 
         std::fs::create_dir_all(rootfs.join("node")).unwrap();
         let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
@@ -6738,7 +6687,7 @@ mod tests {
         }];
         let mi = open_trusted_mountinfo().unwrap();
         let mut staged = prepare_bind_mounts(Some(&pin), &mounts, None).unwrap();
-        let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        let rootfd = rustix::fs::open(rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
         let _applied = apply_bind_mounts(
             rootfd.as_fd(),
             &mounts,
@@ -6755,7 +6704,7 @@ mod tests {
             rustix::fs::open(&vol_net_dir, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
         check_proc_sys_readonly(rustix::fs::fstatvfs(&vol_net_fd).unwrap().f_flag).unwrap();
         let vol_knob = vol_net_dir.join("ipv4/ip_forward");
-        let ve = std::fs::write(&vol_knob, &v)
+        let ve = std::fs::write(&vol_knob, v)
             .expect_err("volume <vol>/proc/sys/net must be read-only in non-privileged container");
         assert_eq!(
             ve.raw_os_error(),
@@ -6767,16 +6716,12 @@ mod tests {
             v,
             "volume proc still readable"
         );
-        // Ordinary submounts of the writable volume remain writable.
         std::fs::write(rootfs.join("node/var/log/ok"), b"ok").expect("ordinary submount stays rw");
-        // The host-side source procfs mount was not mutated.
-        std::fs::write(&host_vol_knob, &v).expect("host-side procfs mount unaffected");
+        std::fs::write(&host_vol_knob, v).expect("host-side procfs mount unaffected");
 
-        // Post-pivot verifier accepts the hardened tree (every procfs mount checked).
-        let canonical_proc_id = rk_mount::mount_id(&proc).unwrap();
+        let canonical_proc_id = rk_mount::mount_id(proc).unwrap();
         let post_mi = read_trusted_mountinfo(&mi).unwrap();
-        verify_kernel_fs_mounts_under(rootfd.as_fd(), &rootfs, &post_mi, canonical_proc_id)
-            .unwrap();
+        verify_kernel_fs_mounts_under(rootfd.as_fd(), rootfs, &post_mi, canonical_proc_id).unwrap();
 
         // Privileged containers keep writable volume procfs submounts, and the
         // non-privileged verifier rejects a tree containing one.
@@ -6796,15 +6741,14 @@ mod tests {
             proc_sys_read_only(Some(PRIVILEGED_CAPS)),
         )
         .unwrap();
-        std::fs::write(rootfs.join("node-priv/proc/sys/net/ipv4/ip_forward"), &v)
+        std::fs::write(rootfs.join("node-priv/proc/sys/net/ipv4/ip_forward"), v)
             .expect("privileged container keeps writable volume procfs submount");
         let leaky_mi = read_trusted_mountinfo(&mi).unwrap();
         let err =
-            verify_kernel_fs_mounts_under(rootfd.as_fd(), &rootfs, &leaky_mi, canonical_proc_id)
+            verify_kernel_fs_mounts_under(rootfd.as_fd(), rootfs, &leaky_mi, canonical_proc_id)
                 .expect_err("non-privileged verifier must reject writable /node-priv/proc");
         assert!(err.to_string().contains("/node-priv/proc"), "{err}");
-
-        drop((vol_net_fd, rootfd, sys_net, sys, proc));
+        drop((vol_net_fd, rootfd));
     }
 
     /// Astra R1 BLOCKER #1 (real kernel): [`make_proc_sys_readonly`] — what

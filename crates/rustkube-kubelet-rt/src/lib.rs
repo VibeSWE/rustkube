@@ -3344,6 +3344,7 @@ mod tests {
         assert_eq!(raw, spec.mounts);
         let raw_root = raw.first().expect("root mount");
         assert_eq!(Path::new(&raw_root.source_root), host);
+        assert_unstaged_host_path_rejected_by_rt(&spec, &vroot);
 
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(&host).expect("stat host");
@@ -3356,6 +3357,7 @@ mod tests {
                 let staged = staging.join(id.as_str()).join("0");
                 assert_eq!(Path::new(&node.source_root), staged);
                 assert!(Path::new(&node.source_root).strip_prefix(&vroot).is_ok());
+                assert!(!node.host_path, "staged hostPath is confined under vroot");
                 assert_eq!(node.container_path, "/node");
                 assert!(!node.read_only && node.sub_path.is_empty());
                 assert_eq!(node.root_identity, Some((meta.dev(), meta.ino())));
@@ -3368,6 +3370,7 @@ mod tests {
                 assert!(staged.join("var/log/journal").is_dir());
                 assert_eq!(Path::new(&res.source_root), results);
                 assert_eq!(res, raw.get(1).expect("results"));
+                assert_staged_host_path_accepted_by_rt(spec, specs, &vroot);
 
                 // A retried create re-stages over the earlier staging.
                 stage_mounts(Some(vroot.as_path()), &pod, &id, &cfg.mounts).expect("restage");
@@ -3390,6 +3393,30 @@ mod tests {
         }
         unstage_mounts(&vroot, &pod, None).expect("idempotent");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn assert_unstaged_host_path_rejected_by_rt(
+        spec: &rustkube_rt::api::ContainerSpec,
+        vroot: &Path,
+    ) {
+        assert!(
+            rustkube_rt::handlers::validate_mount_roots(spec, Some(vroot)).is_err(),
+            "unstaged hostPath outside --volume-root must be rejected by rt"
+        );
+        assert!(
+            rustkube_rt::handlers::validate_mount_roots(spec, None).is_err(),
+            "unstaged hostPath with mounts disabled must be rejected by rt"
+        );
+    }
+
+    fn assert_staged_host_path_accepted_by_rt(
+        mut spec: rustkube_rt::api::ContainerSpec,
+        mounts: Vec<MountSpec>,
+        vroot: &Path,
+    ) {
+        spec.mounts = mounts;
+        rustkube_rt::handlers::validate_mount_roots(&spec, Some(vroot))
+            .expect("B3-staged hostPath passes rt volume_root validation");
     }
 
     #[test]
