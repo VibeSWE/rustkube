@@ -1044,7 +1044,7 @@ impl RbacFreshness {
             .ha
             .read_index()
             .await
-            .map_err(|_| "RBAC freshness barrier: no linearizable read (raft quorum)")?;
+            .map_err(|_err| "RBAC freshness barrier: no linearizable read (raft quorum)")?;
         if self.fresh_for(need) {
             return Ok(());
         }
@@ -1074,7 +1074,7 @@ impl RbacFreshness {
         }
         let (cache, rev) = load_rbac_snapshot_from_store(&*self.ha)
             .await
-            .map_err(|_| "RBAC freshness barrier: snapshot reload failed")?;
+            .map_err(|_err| "RBAC freshness barrier: snapshot reload failed")?;
         self.publisher.publish(&cache, rev);
         if self.fresh_for(need) {
             Ok(())

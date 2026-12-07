@@ -1295,7 +1295,7 @@ async fn break_glass_repair_body<S: KvStore>(
     let (entry, _) = store
         .get(key.as_bytes(), None)
         .await
-        .map_err(|_| NOT_A_REPAIR)?;
+        .map_err(|_err| NOT_A_REPAIR)?;
     let entry = entry.ok_or(NOT_A_REPAIR)?;
     if target.decodes(&entry.value) {
         return Err(NOT_A_REPAIR);
@@ -1319,7 +1319,7 @@ async fn break_glass_repair_body<S: KvStore>(
     }
     serde_json::to_vec(&opts)
         .map(Bytes::from)
-        .map_err(|_| NOT_A_REPAIR)
+        .map_err(|_err| NOT_A_REPAIR)
 }
 
 /// An authenticated `system:masters` caller acting as itself (no impersonation).
@@ -3186,6 +3186,7 @@ mod tests {
     /// (break-glass flag or not) and an RBAC collection delete get `503` +
     /// `Retry-After: 1`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
     async fn corrupt_rbac_repair_delete_passes_the_ha_gates_during_bringup() {
         use rk_store_api::{KvStore as _, TxnRequest};
 

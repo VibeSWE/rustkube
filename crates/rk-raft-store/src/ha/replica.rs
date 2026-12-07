@@ -1709,7 +1709,7 @@ impl Replica {
         match req {
             Request::Read => self.read_barrier(id, None, (0, 0)),
             Request::Transfer(target) => self.transfer(id, target),
-            Request::Propose(p) if !self.node.is_leader() => self.route_write(id, p, 0, false),
+            Request::Propose(p) if !self.node.is_leader() => self.route_write(id, &p, 0, false),
             req @ (Request::Propose(_) | Request::Conf { .. }) => {
                 if !self.node.is_leader() {
                     self.respond_err(id, &req, NOT_LEADER);
@@ -1928,7 +1928,7 @@ impl Replica {
     fn reroute_waiting(&mut self) {
         for (id, req, age) in core::mem::take(&mut self.waiting) {
             match req {
-                Request::Propose(p) => self.route_write(id, p, age, true),
+                Request::Propose(p) => self.route_write(id, &p, age, true),
                 other => self.respond_err(id, &other, NOT_LEADER),
             }
         }
@@ -1948,7 +1948,7 @@ impl Replica {
     /// [`HaConfig::forward_writes`] allows it (this replica a voter, the write within
     /// the forwarding budget), else `503`. A forwarded write is never forwarded again:
     /// its origin re-routes it.
-    fn route_write(&mut self, id: ReqId, p: Proposal, age: u32, parked: bool) {
+    fn route_write(&mut self, id: ReqId, p: &Proposal, age: u32, parked: bool) {
         if !self.cfg.forward_writes
             || is_remote(id)
             || !self.node.membership().is_voter(self.node.id())
@@ -1958,7 +1958,7 @@ impl Replica {
             return;
         }
         let mut buf = Vec::new();
-        if fwd::encode_proposal(&p, &mut buf).is_err() || buf.len() > MAX_FORWARD_BYTES {
+        if fwd::encode_proposal(p, &mut buf).is_err() || buf.len() > MAX_FORWARD_BYTES {
             let e = StoreError::Transient("forwarded proposal too large");
             self.responses.push((id, Response::Proposal(Err(e))));
             return;

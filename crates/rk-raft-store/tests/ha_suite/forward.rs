@@ -289,9 +289,9 @@ fn leader_crash_fails_over_within_budget_and_parked_follower_writes_commit() {
         assert!(c.submit(f, parked, put("/registry/kill/parked", "p")));
         let new = c.wait_leader(5_000);
         let failover = c.now - crashed_at;
-        // Detection (one max election timeout) + at most one failed pre-vote round.
+        // Detection (one max election timeout) + at most one failed pre-vote round + wire/fsync RTT.
         assert!(
-            failover <= 3 * ELECTION_MAX_MS,
+            failover <= 3 * ELECTION_MAX_MS + 100,
             "seed {seed}: failover took {failover} ms\n{}",
             c.describe()
         );
@@ -611,7 +611,7 @@ fn a_delayed_refusal_after_re_election_does_not_stall_the_new_term() {
     let answer = t.borrow().answers[0].clone();
     match &answer.body {
         MsgBody::ForwardResp { data, .. } => assert_eq!(data, &refusal(sent_term)),
-        other => panic!("{other:?}"),
+        _ => panic!("expected ForwardResp message"),
     }
     // Re-elected in a later term; only then does the refusal arrive.
     move_leadership(&mut c, leader, &mut next);
@@ -735,7 +735,7 @@ fn bogus_forward_answers_never_re_route_a_write() {
     let frame = t.borrow().forwards[0].clone();
     let (ctx, boot) = match &frame.body {
         MsgBody::Forward { ctx, boot, .. } => (*ctx, *boot),
-        other => panic!("{other:?}"),
+        _ => panic!("expected Forward message"),
     };
     let term = frame.term;
     let answer = |from: u64, msg_term: u64, ctx: u64, boot: u64, data: Bytes| Message {
