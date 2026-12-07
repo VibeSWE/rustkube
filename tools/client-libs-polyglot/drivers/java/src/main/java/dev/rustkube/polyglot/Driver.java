@@ -572,7 +572,9 @@ public final class Driver {
       throw new Skipped("--skip-pod-io");
     }
     requireOwnedNamespace();
-    V1Pod pod = new V1Pod().metadata(meta("io")).spec(new V1PodSpec().restartPolicy("Never").terminationGracePeriodSeconds(0L)
+    // client-java 28 initialises `overhead` to `{}`; a non-null map is sent and
+    // rejected ("Pod Overhead set without corresponding RuntimeClass").
+    V1Pod pod = new V1Pod().metadata(meta("io")).spec(new V1PodSpec().overhead(null).restartPolicy("Never").terminationGracePeriodSeconds(0L)
         .containers(List.of(new V1Container().name("c").image(args.get("--pod-image"))
             .command(List.of("sh", "-c", "echo " + logMarker + "; exec sleep 3600")))));
     core.createNamespacedPod(ns, pod).execute();

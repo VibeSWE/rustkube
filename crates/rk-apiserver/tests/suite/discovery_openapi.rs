@@ -251,6 +251,73 @@ fn discovery_quality_weights_fallback_and_406() {
     assert_eq!(body_json(&r)["versions"], json!(["v1"]));
 }
 
+/// Every legacy discovery document serializes its OpenAPI array fields as
+/// JSON arrays, never `null`: the generated Python (Pydantic) and Java
+/// (`client-java`) models reject `"serverAddressByClientCIDRs": null` on
+/// `/api` with a validation error before any request is made.
+#[test]
+fn legacy_discovery_array_fields_are_never_null() {
+    fn assert_no_null(v: &Value, path: &str) {
+        match v {
+            Value::Null => panic!("{path} is null"),
+            Value::Array(xs) => {
+                for (i, x) in xs.iter().enumerate() {
+                    assert_no_null(x, &format!("{path}[{i}]"));
+                }
+            }
+            Value::Object(m) => {
+                for (k, x) in m {
+                    assert_no_null(x, &format!("{path}.{k}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let api = api();
+    let root = body_json(&get(&api, "/api", "application/json", ""));
+    assert_eq!(root["kind"], "APIVersions");
+    assert!(
+        root["serverAddressByClientCIDRs"].is_array(),
+        "/api serverAddressByClientCIDRs must be an array: {root}"
+    );
+    assert!(root["versions"].is_array(), "{root}");
+    assert_no_null(&root, "/api");
+
+    let groups = body_json(&get(&api, "/apis", "application/json", ""));
+    assert_no_null(&groups, "/apis");
+    let mut docs = vec!["/api/v1".to_owned()];
+    for g in groups["groups"].as_array().unwrap() {
+        assert!(g["versions"].is_array(), "{g}");
+        // `omitempty` on APIGroup: absent or an array, never null.
+        let cidrs = g.get("serverAddressByClientCIDRs");
+        assert!(cidrs.is_none_or(Value::is_array), "{g}");
+        let name = g["name"].as_str().unwrap();
+        docs.push(format!("/apis/{name}"));
+        for v in g["versions"].as_array().unwrap() {
+            docs.push(format!("/apis/{}", v["groupVersion"].as_str().unwrap()));
+        }
+    }
+    for target in &docs {
+        let r = get(&api, target, "application/json", "");
+        assert_eq!(r.code, 200, "{target}");
+        let doc = body_json(&r);
+        assert_no_null(&doc, target);
+        if doc["kind"] == "APIGroup" {
+            assert!(doc["versions"].is_array(), "{target}");
+            let cidrs = doc.get("serverAddressByClientCIDRs");
+            assert!(cidrs.is_none_or(Value::is_array), "{target}");
+        } else {
+            assert_eq!(doc["kind"], "APIResourceList", "{target}");
+            for res in doc["resources"].as_array().unwrap() {
+                assert!(res["verbs"].is_array(), "{target}: {res}");
+                for k in ["shortNames", "categories"] {
+                    assert!(res.get(k).is_none_or(Value::is_array), "{target}: {res}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn legacy_discovery_documents_match_upstream() {
     let api = api();

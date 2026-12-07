@@ -160,7 +160,11 @@ pub fn group(name: &str) -> ApiResult<APIGroup> {
 #[must_use]
 pub fn api_versions_of(snap: &CatalogSnapshot) -> APIVersions {
     // Upstream `LegacyRootAPIHandler` sets `kind: "APIVersions"` with empty
-    // `apiVersion` (omitted in JSON).
+    // `apiVersion` (omitted in JSON). `serverAddressByClientCIDRs` has no
+    // `omitempty` and is required by the OpenAPI schema, so it must always be
+    // a JSON array: `null` fails the generated Python (Pydantic) and Java
+    // (`client-java`) models. Upstream fills it from `--advertise-address`;
+    // an empty list is the schema-valid form without one.
     APIVersions {
         type_meta: TypeMeta::new("", "APIVersions"),
         versions: Some(
@@ -168,7 +172,7 @@ pub fn api_versions_of(snap: &CatalogSnapshot) -> APIVersions {
                 .map(|g| g.versions.iter().map(|v| v.version.clone()).collect())
                 .unwrap_or_default(),
         ),
-        server_address_by_client_cidrs: None,
+        server_address_by_client_cidrs: Some(Vec::new()),
     }
 }
 
