@@ -320,7 +320,7 @@ impl NodeProxy {
     pub fn new(cfg: NodeProxyConfig) -> ApiResult<Self> {
         let preferred_address_types = cfg.kubelet.preferred_address_types.clone();
         let default_kubelet_port = cfg.kubelet.default_port;
-        let kubelet = TlsConnector::from(tls::kubelet_client(cfg.kubelet)?);
+        let kubelet = tls::kubelet_client(cfg.kubelet)?;
         let backend = tls::backend_client(cfg.backend_ca)?.map(TlsConnector::from);
         let endpoint = match cfg.endpoint_tls {
             EndpointTls::Unverified => Some(TlsConnector::from(tls::endpoint_client()?)),

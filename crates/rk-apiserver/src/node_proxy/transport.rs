@@ -284,7 +284,7 @@ impl Drop for TunnelGuard {
 
 /// Dials and talks HTTP/1.1 to kubelets and proxy backends.
 pub(crate) struct Dialer {
-    pub(crate) kubelet: TlsConnector,
+    pub(crate) kubelet: super::tls::KubeletTls,
     pub(crate) backend: Option<TlsConnector>,
     /// `https:` pod / service endpoints (`None`: refused).
     pub(crate) endpoint: Option<TlsConnector>,
@@ -320,12 +320,12 @@ impl Dialer {
     /// TCP connect + (verified) TLS handshake, bounded by the dial timeout.
     pub(crate) async fn dial(&self, up: &Upstream) -> ApiResult<Conn> {
         let tls = match &up.via {
-            Via::Kubelet { .. } => Some(&self.kubelet),
+            Via::Kubelet { node } => Some(self.kubelet.connector_for(node)?),
             Via::Backend { https: false } | Via::Endpoint { https: false } => None,
-            Via::Backend { https: true } => Some(self.backend.as_ref().ok_or_else(|| {
+            Via::Backend { https: true } => Some(self.backend.clone().ok_or_else(|| {
                 bad_gateway("https backends require a configured backend CA bundle")
             })?),
-            Via::Endpoint { https: true } => Some(self.endpoint.as_ref().ok_or_else(|| {
+            Via::Endpoint { https: true } => Some(self.endpoint.clone().ok_or_else(|| {
                 bad_gateway("https pod / service backends require a configured backend CA bundle")
             })?),
         };
@@ -1018,15 +1018,21 @@ mod tests {
     }
 
     fn test_dialer(upload_idle: Duration, header: Duration) -> Dialer {
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let kubelet =
+            crate::node_proxy::tls::kubelet_client(crate::node_proxy::tls::KubeletClientConfig {
+                ca: vec![rustls_pki_types::CertificateDer::from(
+                    ca.cert_der().to_vec(),
+                )],
+                ..crate::node_proxy::tls::KubeletClientConfig::default()
+            })
+            .unwrap();
         Dialer {
-            kubelet: TlsConnector::from(Arc::new(tls)),
+            kubelet,
             backend: None,
             endpoint: None,
             dial_timeout: Duration::from_secs(5),

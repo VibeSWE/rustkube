@@ -2983,7 +2983,8 @@ async fn kubelet_serving_cert_is_verified_and_client_cert_presented() {
 
     // (c) Trusted CA and the node address, but the genuine kubelet
     // certificate of ANOTHER node (node A publishes node B's address and
-    // port): refused right after the handshake, before any request byte.
+    // port): refused DURING the TLS handshake (before client cert / Finished
+    // or any request byte).
     // (d) Neither a `system:node:` subject nor the node's exact DNS name
     // (only a wildcard): refused likewise.
     // (e) Two Subject CNs (both naming this node, plus its DNS SAN): an
@@ -3034,9 +3035,10 @@ async fn kubelet_serving_cert_is_verified_and_client_cert_presented() {
             );
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            handshakes.load(Ordering::SeqCst) > 0,
-            "{node}: chain is trusted"
+        assert_eq!(
+            handshakes.load(Ordering::SeqCst),
+            0,
+            "{node}: impostor/ambiguous kubelet leaf must be rejected during TLS handshake"
         );
         assert_eq!(
             bytes.load(Ordering::SeqCst),
