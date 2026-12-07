@@ -85,6 +85,9 @@
 //! * [`dra_r4`] — regression tests for the `rk-scheduler-preemption-dra` R4
 //!   review findings on `resource.k8s.io/v1` (create / update / `/status`
 //!   validation, generation tracking, `ResourceSlice` field selectors).
+//! * [`dra_taint_rules`] — `resource.k8s.io/v1` `devicetaintrules` and
+//!   `devicetaintrules/status` (KEP-5055): discovery, CRUD, generation and
+//!   `timeAdded` tracking, status-only `/status` writes and validation.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -118,6 +121,7 @@ mod csr_signer;
 mod discovery_openapi;
 mod dra_r4;
 mod dra_r5;
+mod dra_taint_rules;
 mod http;
 mod loopback;
 mod node_proxy;

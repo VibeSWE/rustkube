@@ -14,7 +14,9 @@ use rk_api_core::{Binding, Event, Namespace, Node, PersistentVolume, PersistentV
 use rk_api_meta::ObjectMeta;
 use rk_api_meta::schema::Message;
 use rk_api_policy::PodDisruptionBudget;
-use rk_api_resource::{DeviceClass, ResourceClaim, ResourceClaimTemplate, ResourceSlice};
+use rk_api_resource::{
+    DeviceClass, DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice,
+};
 use rk_api_scheduling::PriorityClass;
 use rk_api_storage::{CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment};
 use rk_client_api::{
@@ -276,6 +278,16 @@ typed_object!(
     "v1",
     "deviceclasses",
     "DeviceClass",
+    false
+);
+typed_object!(
+    /// `resource.k8s.io/v1` `DeviceTaintRule` (`devicetaintrules`, KEP-5055):
+    /// taints applied to the selected published devices.
+    DeviceTaintRuleObject(DeviceTaintRule),
+    "resource.k8s.io",
+    "v1",
+    "devicetaintrules",
+    "DeviceTaintRule",
     false
 );
 typed_object!(

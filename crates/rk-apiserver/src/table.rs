@@ -13,7 +13,7 @@ use rk_api_meta::{ListMeta, Table};
 use rk_api_networking::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR};
 use rk_api_node::RuntimeClass;
 use rk_api_policy::PodDisruptionBudget;
-use rk_api_resource::ResourceClaim;
+use rk_api_resource::{DeviceTaintRule, ResourceClaim};
 use rk_api_scheduling::PriorityClass;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_wire::table::{
@@ -1173,6 +1173,61 @@ pub(crate) fn resource_claim(
         row.push_str(&resource_claim_state(c));
         row.push_str(&since(&c.metadata.creation_timestamp, now));
     })
+}
+
+/// Upstream `deviceTaintColumnDefinitions` (the selector is not printed,
+/// the taint is).
+const DEVICE_TAINT_RULE_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "Key",
+        "string",
+        "The taint key to be applied to a device. Must be a label name.",
+    ),
+    col(
+        "Value",
+        "string",
+        "The taint value corresponding to the taint key. Must be a label value.",
+    ),
+    col(
+        "Effect",
+        "string",
+        "The effect of the taint on claims that do not tolerate the taint and through such claims on the pods using them.\n\nValid effects are None, NoSchedule and NoExecute. PreferNoSchedule as used for nodes is not valid here. More effects may get added in the future. Consumers must treat unknown effects like None.",
+    ),
+    col(
+        "TimeAdded",
+        "string",
+        "TimeAdded represents the time at which the taint was added or (only in a DeviceTaintRule) the effect was modified. Added automatically during create or update if not set.\n\nIn addition, in a DeviceTaintRule a value provided during an update gets replaced with the current time if the provided value is the same as the old one and the new effect is different. Changing the key and/or value while keeping the effect unchanged is possible and does not update the time stamp because the eviction which uses it is either already started (NoExecute) or not started yet (NoEffect, NoSchedule).",
+    ),
+    AGE,
+];
+
+/// Upstream `printDeviceTaint` / `printDeviceTaintRuleList`.
+pub(crate) fn device_taint_rule(
+    items: &[DeviceTaintRule],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(
+        items,
+        list,
+        DEVICE_TAINT_RULE_COLUMNS,
+        opts,
+        |r, now, row| {
+            let taint = &r.spec.taint;
+            row.push_str(&r.metadata.name);
+            row.push_str(&taint.key);
+            row.push_str(&taint.value);
+            row.push_str(&taint.effect);
+            row.push_str(
+                &taint
+                    .time_added
+                    .as_ref()
+                    .map_or_else(String::new, |t| since(t, now)),
+            );
+            row.push_str(&since(&r.metadata.creation_timestamp, now));
+        },
+    )
 }
 
 #[cfg(test)]

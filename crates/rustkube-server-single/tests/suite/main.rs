@@ -201,6 +201,8 @@ test_obj!(
 mod controllers_storage;
 // Uses `test_obj!` (above) and the helpers below.
 mod csi_local;
+// DeviceTaintRules (KEP-5055) over HTTPS; uses the helpers below.
+mod dra_device_taints;
 
 fn node_is_ready(n: &Node) -> bool {
     n.status
@@ -16757,8 +16759,8 @@ async fn conformance_e2_controller_startup_shutdown_and_failure_logs() {
 /// ([`SingleNodeServer::start`], the embedded scheduler running as
 /// `system:kube-scheduler` under the bootstrap RBAC):
 ///
-/// * discovery lists `resource.k8s.io/v1` with its four resources and
-///   `resourceclaims/status`;
+/// * discovery lists `resource.k8s.io/v1` with its five resources and
+///   the `resourceclaims/status` and `devicetaintrules/status` subresources;
 /// * a pod using a standalone `ResourceClaim` is bound, and the claim's
 ///   allocation and reservation are persisted;
 /// * a pod of a higher priority that does not fit preempts: the one victim
@@ -16822,6 +16824,8 @@ async fn r5_p1_1_entry_point_serves_dra_and_runs_dra_and_preemption_plugins() {
         names,
         [
             ("deviceclasses", false),
+            ("devicetaintrules", false),
+            ("devicetaintrules/status", false),
             ("resourceclaims", true),
             ("resourceclaims/status", true),
             ("resourceclaimtemplates", true),

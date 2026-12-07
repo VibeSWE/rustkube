@@ -5493,15 +5493,16 @@ mod preemption_dra_integration {
     use rk_api_resource::{
         AllocationResult, CELDeviceSelector, Device, DeviceAllocationResult, DeviceAttribute,
         DeviceCapacity, DeviceClaim, DeviceClass, DeviceClassSpec, DeviceRequest,
-        DeviceRequestAllocationResult, DeviceSelector, ExactDeviceRequest, ResourceClaim,
-        ResourceClaimConsumerReference, ResourceClaimSpec, ResourceClaimStatus, ResourcePool,
-        ResourceSlice, ResourceSliceSpec,
+        DeviceRequestAllocationResult, DeviceSelector, DeviceTaint, DeviceTaintRule,
+        DeviceTaintRuleSpec, DeviceTaintSelector, DeviceToleration, ExactDeviceRequest,
+        ResourceClaim, ResourceClaimConsumerReference, ResourceClaimSpec, ResourceClaimStatus,
+        ResourcePool, ResourceSlice, ResourceSliceSpec,
     };
     use rk_api_scheduling::PriorityClass;
     use rk_scheduler::{
-        DeviceClassObject, DraEvent, DraOptions, PdbObject, PreemptionOptions, PriorityClassObject,
-        REASON_PREEMPTED, ResourceClaimObject, ResourceSliceObject, bind_pod_dra,
-        prebind_and_bind_with_dra, rollback_dra_claims,
+        DeviceClassObject, DeviceTaintRuleObject, DraEvent, DraOptions, PdbObject,
+        PreemptionOptions, PriorityClassObject, REASON_PREEMPTED, ResourceClaimObject,
+        ResourceSliceObject, bind_pod_dra, prebind_and_bind_with_dra, rollback_dra_claims,
     };
 
     fn added<T>(o: T) -> InformerEvent<T> {
@@ -5846,6 +5847,210 @@ mod preemption_dra_integration {
         assert_eq!(req.nominated_node, "b");
         assert_eq!(req.victims.len(), 1);
         assert_eq!(req.victims[0].name, "victim");
+    }
+
+    fn mk_taint_rule(
+        name: &str,
+        pool: &str,
+        device: Option<&str>,
+        effect: &str,
+    ) -> DeviceTaintRule {
+        DeviceTaintRule {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                uid: format!("uid-dtr-{name}"),
+                resource_version: next_rv(),
+                ..ObjectMeta::default()
+            },
+            spec: DeviceTaintRuleSpec {
+                device_selector: Some(Box::new(DeviceTaintSelector {
+                    driver: Some("gpu.example.com".to_owned()),
+                    pool: Some(pool.to_owned()),
+                    device: device.map(str::to_owned),
+                })),
+                taint: DeviceTaint {
+                    key: "example.com/broken".to_owned(),
+                    value: "yes".to_owned(),
+                    effect: effect.to_owned(),
+                    time_added: None,
+                },
+            },
+            ..DeviceTaintRule::default()
+        }
+    }
+
+    fn tolerate(mut c: ResourceClaim, effect: &str) -> ResourceClaim {
+        c.metadata.resource_version = next_rv();
+        for r in c.spec.devices.requests.iter_mut().flatten() {
+            if let Some(e) = r.exactly.as_deref_mut() {
+                e.tolerations.push(DeviceToleration {
+                    key: "example.com/broken".to_owned(),
+                    operator: "Exists".to_owned(),
+                    effect: effect.to_owned(),
+                    ..DeviceToleration::default()
+                });
+            }
+        }
+        c
+    }
+
+    /// KEP-5055 `DeviceTaintRule`s through the scheduler's DRA state (the
+    /// upstream ResourceSlice tracker semantics): a rule's taint is applied
+    /// to the devices it selects, so an untolerated `NoSchedule` or
+    /// `NoExecute` taint keeps the device unallocatable, a matching
+    /// toleration allows it, and a rule update (effect `None`) or deletion
+    /// re-patches the slices it selected.
+    #[test]
+    fn dra_device_taint_rules_block_untolerated_and_allow_tolerated_allocation() {
+        let clock = FakeClock::new();
+        let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+        core.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
+        core.on_node_event(&added(NodeObject(node("n2", "4", "8Gi"))));
+        core.on_dra_event(&DraEvent::DeviceClass(added(DeviceClassObject(
+            mk_device_class("gpu", &["device.driver == \"gpu.example.com\""]),
+        ))));
+        // Rules may arrive before the slices they select.
+        let rule_n2 = mk_taint_rule("n2-broken", "n2", Some("gpu-a100"), "NoSchedule");
+        core.on_dra_event(&DraEvent::DeviceTaintRule(added(DeviceTaintRuleObject(
+            rule_n2.clone(),
+        ))));
+        // A rule without a selector selects nothing.
+        let mut no_selector = mk_taint_rule("no-selector", "n1", None, "NoSchedule");
+        no_selector.spec.device_selector = None;
+        core.on_dra_event(&DraEvent::DeviceTaintRule(added(DeviceTaintRuleObject(
+            no_selector,
+        ))));
+        core.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
+            mk_slice(
+                "slice-n1",
+                "gpu.example.com",
+                "n1",
+                1,
+                Some("n1"),
+                None,
+                vec![mk_gpu_device("gpu-0", "V100", "8Gi", false)],
+            ),
+        ))));
+        let slice_n2 = mk_slice(
+            "slice-n2",
+            "gpu.example.com",
+            "n2",
+            1,
+            Some("n2"),
+            None,
+            vec![
+                mk_gpu_device("gpu-a100", "A100", "40Gi", true),
+                mk_gpu_device("gpu-other", "H100", "80Gi", true),
+            ],
+        );
+        core.on_dra_event(&DraEvent::ResourceSlice(added(ResourceSliceObject(
+            slice_n2.clone(),
+        ))));
+
+        // The pure patch: only the selected device gains the taint.
+        let patched = rk_scheduler::apply_device_taint_rules(&slice_n2, [&rule_n2]);
+        assert_eq!(patched.spec.devices[0].taints.len(), 1);
+        assert_eq!(patched.spec.devices[0].taints[0].effect, "NoSchedule");
+        assert!(patched.spec.devices[1].taints.is_empty());
+        assert!(rk_scheduler::device_taint_rule_matches(
+            &rule_n2,
+            "gpu.example.com",
+            "n2",
+            "gpu-a100"
+        ));
+        assert!(!rk_scheduler::device_taint_rule_matches(
+            &rule_n2,
+            "gpu.example.com",
+            "n2",
+            "gpu-other"
+        ));
+
+        // (1) NoSchedule, untolerated: the only A100 is unallocatable.
+        let a100 = mk_claim(
+            "ns",
+            "c-a100",
+            "gpu",
+            &["device.attributes[\"gpu.example.com\"].model == \"A100\""],
+            1,
+            "ExactCount",
+        );
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+            a100.clone(),
+        ))));
+        core.on_pod_event(&added(PodObject(with_dra_claim(
+            pod("ns", "p-a100", "100m", "64Mi"),
+            "gpu",
+            "c-a100",
+        ))));
+        let CycleOutcome::Unschedulable(rep) = core.schedule_one().unwrap() else {
+            panic!("an untolerated NoSchedule DeviceTaintRule must block allocation");
+        };
+        assert!(rep.plugins.contains(Plugin::DynamicResources));
+
+        // (2) The claim tolerates the taint: allocated on n2.
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+            tolerate(a100, "NoSchedule"),
+        ))));
+        clock.advance(Duration::from_secs(60));
+        core.queue_mut().flush_backoff_completed();
+        let CycleOutcome::Bind(req) = core.schedule_one().unwrap() else {
+            panic!("a tolerated DeviceTaintRule taint must not block allocation");
+        };
+        assert_eq!(req.node, "n2");
+        let alloc = req.dra.as_ref().unwrap().updates[0]
+            .set_allocation
+            .as_ref()
+            .unwrap();
+        assert_eq!(alloc.results[0].device, "gpu-a100");
+
+        // (3) NoExecute on the whole n1 pool, untolerated: blocked too.
+        let rule_n1 = mk_taint_rule("n1-evict", "n1", None, "NoExecute");
+        core.on_dra_event(&DraEvent::DeviceTaintRule(added(DeviceTaintRuleObject(
+            rule_n1.clone(),
+        ))));
+        let v100 = mk_claim(
+            "ns",
+            "c-v100",
+            "gpu",
+            &["device.attributes[\"gpu.example.com\"].model == \"V100\""],
+            1,
+            "ExactCount",
+        );
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+            v100.clone(),
+        ))));
+        core.on_pod_event(&added(PodObject(with_dra_claim(
+            pod("ns", "p-v100", "100m", "64Mi"),
+            "gpu",
+            "c-v100",
+        ))));
+        let CycleOutcome::Unschedulable(_) = core.schedule_one().unwrap() else {
+            panic!("an untolerated NoExecute DeviceTaintRule must block allocation");
+        };
+        // A NoSchedule-only toleration does not tolerate NoExecute.
+        core.on_dra_event(&DraEvent::ResourceClaim(added(ResourceClaimObject(
+            tolerate(v100, "NoSchedule"),
+        ))));
+        clock.advance(Duration::from_secs(120));
+        core.queue_mut().flush_backoff_completed();
+        let CycleOutcome::Unschedulable(_) = core.schedule_one().unwrap() else {
+            panic!("a NoSchedule toleration must not tolerate a NoExecute taint");
+        };
+
+        // (4) The rule's effect becomes `None`: the slice is re-patched and
+        // the device is allocatable again.
+        let mut rule_none = rule_n1;
+        rule_none.metadata.resource_version = next_rv();
+        rule_none.spec.taint.effect = "None".to_owned();
+        core.on_dra_event(&DraEvent::DeviceTaintRule(added(DeviceTaintRuleObject(
+            rule_none,
+        ))));
+        clock.advance(Duration::from_secs(240));
+        core.queue_mut().flush_backoff_completed();
+        let CycleOutcome::Bind(req) = core.schedule_one().unwrap() else {
+            panic!("an effect-None DeviceTaintRule must not block allocation");
+        };
+        assert_eq!(req.node, "n1");
     }
 
     #[test]

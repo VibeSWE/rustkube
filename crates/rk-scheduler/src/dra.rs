@@ -43,9 +43,9 @@ use rk_api_meta::{ObjectMeta, OwnerReference, Preconditions, Quantity, Time, wri
 use rk_api_resource::{
     AllocationResult, CapacityRequestPolicy, Device, DeviceAllocationConfiguration,
     DeviceAllocationResult, DeviceAttribute, DeviceClaim, DeviceClass, DeviceConstraint,
-    DeviceRequest, DeviceRequestAllocationResult, DeviceSubRequest, DeviceToleration,
-    ExactDeviceRequest, ResourceClaim, ResourceClaimConsumerReference, ResourceClaimSpec,
-    ResourceClaimTemplate, ResourceSlice,
+    DeviceRequest, DeviceRequestAllocationResult, DeviceSubRequest, DeviceTaintRule,
+    DeviceToleration, ExactDeviceRequest, ResourceClaim, ResourceClaimConsumerReference,
+    ResourceClaimSpec, ResourceClaimTemplate, ResourceSlice,
 };
 use rk_cel::{
     CelType, CompileConfig, CompileEnv, EvalContext, EvalScratch, EvalValue, ExtraVar,
@@ -73,8 +73,8 @@ use rk_scheduler_core::{
 use tokio::sync::watch;
 
 use crate::objects::{
-    DeviceClassObject, PodObject, ResourceClaimObject, ResourceClaimTemplateObject,
-    ResourceSliceObject,
+    DeviceClassObject, DeviceTaintRuleObject, PodObject, ResourceClaimObject,
+    ResourceClaimTemplateObject, ResourceSliceObject,
 };
 use crate::queue::ClusterEvent;
 use crate::report::{
@@ -188,6 +188,8 @@ pub enum DraEvent {
     ResourceClaim(InformerEvent<ResourceClaimObject>),
     /// `ResourceClaimTemplate`.
     ResourceClaimTemplate(InformerEvent<ResourceClaimTemplateObject>),
+    /// `DeviceTaintRule` (KEP-5055).
+    DeviceTaintRule(InformerEvent<DeviceTaintRuleObject>),
 }
 
 /// Watched DRA kind (one `resourceVersion` floor each).
@@ -201,6 +203,8 @@ pub enum DraKind {
     ResourceClaim,
     /// `ResourceClaimTemplate`.
     ResourceClaimTemplate,
+    /// `DeviceTaintRule`.
+    DeviceTaintRule,
 }
 
 fn split_event<T>(ev: &InformerEvent<T>) -> (&Arc<T>, bool) {
@@ -225,6 +229,7 @@ impl DraEvent {
             Self::ResourceClaimTemplate(e) => {
                 (DraKind::ResourceClaimTemplate, p(e, |o| &o.0.metadata))
             }
+            Self::DeviceTaintRule(e) => (DraKind::DeviceTaintRule, p(e, |o| &o.0.metadata)),
         };
         (kind, meta, del)
     }
@@ -236,6 +241,7 @@ struct DraRv {
     slice: RvTracker,
     claim: RvTracker,
     template: RvTracker,
+    taint_rule: RvTracker,
 }
 
 impl DraRv {
@@ -245,6 +251,7 @@ impl DraRv {
             DraKind::ResourceSlice => &mut self.slice,
             DraKind::ResourceClaim => &mut self.claim,
             DraKind::ResourceClaimTemplate => &mut self.template,
+            DraKind::DeviceTaintRule => &mut self.taint_rule,
         }
     }
 }
@@ -612,6 +619,12 @@ pub struct DraControllerState {
     raw_classes: HashMap<String, Arc<DeviceClass>>,
     raw_claims: HashMap<String, Arc<ResourceClaim>>,
     templates: HashMap<String, Arc<ResourceClaimTemplate>>,
+    /// Published (unpatched) `ResourceSlice`s by name: re-translated with
+    /// the current [`Self::taint_rules`] whenever a rule selecting them
+    /// changes.
+    raw_slices: HashMap<String, Arc<ResourceSlice>>,
+    /// `DeviceTaintRule`s by name (ordered, so patched taints are stable).
+    taint_rules: BTreeMap<String, Arc<DeviceTaintRule>>,
     rv: DraRv,
     /// Claim writes failed attempts left unsettled or not rolled back, and
     /// settle-only probes of in-flight writes of **adopted** attempts
@@ -646,6 +659,8 @@ impl DraControllerState {
             raw_classes: HashMap::new(),
             raw_claims: HashMap::new(),
             templates: HashMap::new(),
+            raw_slices: HashMap::new(),
+            taint_rules: BTreeMap::new(),
             rv: DraRv::default(),
             recoveries: Vec::new(),
             next_recovery: 0,
@@ -708,19 +723,38 @@ impl DraControllerState {
             }
             DraEvent::ResourceSlice(e) => {
                 let (o, del) = split_event(e);
-                if del || slice_uses_compatibility_groups(&o.0) {
-                    // Upstream ignores a slice that uses compatibility
-                    // groups while `DRADeviceCompatibilityGroups` is off
-                    // (the v1.37.3 default): its pool is then incomplete.
+                if del {
+                    self.raw_slices.remove(&o.0.metadata.name);
                     self.core.remove_resource_slice(&o.0.metadata.name);
-                } else if o.0.spec.shared_counters.is_empty() {
-                    self.core
-                        .upsert_resource_slice(resource_slice_to_input(&o.0));
                 } else {
-                    self.core.upsert_counter_slice(
-                        resource_slice_to_input(&o.0),
-                        counter_sets_to_input(&o.0),
-                    );
+                    let slice = Arc::new(o.0.clone());
+                    self.raw_slices
+                        .insert(slice.metadata.name.clone(), Arc::clone(&slice));
+                    self.upsert_slice(&slice);
+                }
+                ClusterEvent::RESOURCE_SLICE_CHANGE
+            }
+            DraEvent::DeviceTaintRule(e) => {
+                let (o, del) = split_event(e);
+                let name = &o.0.metadata.name;
+                let old = if del {
+                    self.taint_rules.remove(name)
+                } else {
+                    self.taint_rules.insert(name.clone(), Arc::new(o.0.clone()))
+                };
+                // Upstream's ResourceSlice tracker re-publishes every slice
+                // the old or the new rule selects (as slice updates).
+                let affected: Vec<Arc<ResourceSlice>> = self
+                    .raw_slices
+                    .values()
+                    .filter(|s| {
+                        taint_rule_may_select(&o.0, s)
+                            || old.as_deref().is_some_and(|r| taint_rule_may_select(r, s))
+                    })
+                    .cloned()
+                    .collect();
+                for slice in &affected {
+                    self.upsert_slice(slice);
                 }
                 ClusterEvent::RESOURCE_SLICE_CHANGE
             }
@@ -761,6 +795,32 @@ impl DraControllerState {
                 ClusterEvent::RESOURCE_CLAIM_TEMPLATE_CHANGE
             }
         }
+    }
+
+    /// Translates `slice` with the matching `DeviceTaintRule` taints applied
+    /// into the kernel state.
+    fn upsert_slice(&mut self, slice: &ResourceSlice) {
+        if slice_uses_compatibility_groups(slice) {
+            // Upstream ignores a slice that uses compatibility groups while
+            // `DRADeviceCompatibilityGroups` is off (the v1.37.3 default):
+            // its pool is then incomplete.
+            self.core.remove_resource_slice(&slice.metadata.name);
+            return;
+        }
+        let patched = apply_device_taint_rules(slice, self.taint_rules.values().map(|r| &**r));
+        let slice = patched.as_ref();
+        if slice.spec.shared_counters.is_empty() {
+            self.core
+                .upsert_resource_slice(resource_slice_to_input(slice));
+        } else {
+            self.core
+                .upsert_counter_slice(resource_slice_to_input(slice), counter_sets_to_input(slice));
+        }
+    }
+
+    /// The `DeviceTaintRule`s currently known, by name.
+    pub fn device_taint_rules(&self) -> impl Iterator<Item = &DeviceTaintRule> {
+        self.taint_rules.values().map(|r| &**r)
     }
 
     /// Resolves `pod.spec.resourceClaims` into concrete `ResourceClaim` keys.
@@ -5498,6 +5558,71 @@ pub fn device_class_to_input(dc: &DeviceClass) -> DeviceClassInput {
         extended_resource_name: dc.spec.extended_resource_name.clone(),
         creation_timestamp_nanos,
     }
+}
+
+/// Whether `rule` selects some device of `slice` by driver and pool (the
+/// device name is not considered). A rule without a selector selects
+/// nothing.
+fn taint_rule_may_select(rule: &DeviceTaintRule, slice: &ResourceSlice) -> bool {
+    rule.spec.device_selector.as_deref().is_some_and(|sel| {
+        sel.driver.as_deref().is_none_or(|d| d == slice.spec.driver)
+            && sel
+                .pool
+                .as_deref()
+                .is_none_or(|p| p == slice.spec.pool.name)
+    })
+}
+
+/// Whether `rule` selects device `device` of pool `pool` of driver
+/// `driver` (upstream `ruleMatchesDevice`): every set criterion must match,
+/// and a rule without a selector selects no device.
+#[must_use]
+pub fn device_taint_rule_matches(
+    rule: &DeviceTaintRule,
+    driver: &str,
+    pool: &str,
+    device: &str,
+) -> bool {
+    rule.spec.device_selector.as_deref().is_some_and(|sel| {
+        sel.driver.as_deref().is_none_or(|d| d == driver)
+            && sel.pool.as_deref().is_none_or(|p| p == pool)
+            && sel.device.as_deref().is_none_or(|n| n == device)
+    })
+}
+
+/// Upstream `resourceslice/tracker.applyPatches` (KEP-5055): every
+/// selected device of `slice` gets the taint of each matching
+/// `DeviceTaintRule` appended (rules in iteration order); the slice is only
+/// copied when some rule applies.
+///
+/// The allocator then treats these taints exactly like taints published in
+/// the slice: an untolerated `NoSchedule` or `NoExecute` taint makes the
+/// device unallocatable, `None` has no effect on scheduling.
+#[must_use]
+pub fn apply_device_taint_rules<'a>(
+    slice: &'a ResourceSlice,
+    rules: impl IntoIterator<Item = &'a DeviceTaintRule>,
+) -> std::borrow::Cow<'a, ResourceSlice> {
+    let mut patched = std::borrow::Cow::Borrowed(slice);
+    for rule in rules {
+        if !taint_rule_may_select(rule, slice) {
+            continue;
+        }
+        let device = rule
+            .spec
+            .device_selector
+            .as_deref()
+            .and_then(|sel| sel.device.as_deref());
+        for (i, d) in slice.spec.devices.iter().enumerate() {
+            if device.is_some_and(|n| n != d.name) {
+                continue;
+            }
+            if let Some(dev) = patched.to_mut().spec.devices.get_mut(i) {
+                dev.taints.push(rule.spec.taint.clone());
+            }
+        }
+    }
+    patched
 }
 
 /// Translates a `resource.k8s.io/v1` `ResourceSlice` into [`ResourceSliceInput`].

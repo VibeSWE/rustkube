@@ -80,10 +80,11 @@ use crate::dra::{
     rollback_dra_claims,
 };
 use crate::objects::{
-    CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject, NamespaceObject,
-    NodeObject, PdbObject, PodObject, PriorityClassObject, PvObject, PvcObject, ReplicaSetObject,
-    ReplicationControllerObject, ResourceClaimObject, ResourceSliceObject, ServiceObject,
-    StatefulSetObject, StorageClassObject, VolumeAttachmentObject,
+    CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject,
+    DeviceTaintRuleObject, NamespaceObject, NodeObject, PdbObject, PodObject, PriorityClassObject,
+    PvObject, PvcObject, ReplicaSetObject, ReplicationControllerObject, ResourceClaimObject,
+    ResourceSliceObject, ServiceObject, StatefulSetObject, StorageClassObject,
+    VolumeAttachmentObject,
 };
 use crate::queue::{BackoffPolicy, Clock, ClusterEvent, SchedulingQueue, TokioClock};
 use crate::report::{
@@ -3915,10 +3916,15 @@ async fn recv_preemption(subs: &mut Option<Box<PreemptionSubs>>) -> Option<Preem
 /// bootstrap `system:kube-scheduler` role grants nothing on
 /// `resourceclaimtemplates`, so a mandatory template informer would keep the
 /// scheduler from starting under RBAC.
+///
+/// `DeviceTaintRule`s are watched like upstream's ResourceSlice tracker does
+/// with `DRADeviceTaintRules` (GA, default-on in v1.37): their taints are
+/// applied to the selected devices before allocation.
 struct DraInformers {
     classes: SharedIndexInformer<DeviceClassObject>,
     slices: SharedIndexInformer<ResourceSliceObject>,
     claims: SharedIndexInformer<ResourceClaimObject>,
+    taint_rules: SharedIndexInformer<DeviceTaintRuleObject>,
 }
 
 /// DRA informer subscriptions.
@@ -3926,6 +3932,7 @@ struct DraSubs {
     classes: EventSubscription<DeviceClassObject>,
     slices: EventSubscription<ResourceSliceObject>,
     claims: EventSubscription<ResourceClaimObject>,
+    taint_rules: EventSubscription<DeviceTaintRuleObject>,
 }
 
 impl DraInformers {
@@ -3937,11 +3944,13 @@ impl DraInformers {
             classes: factory.informer::<DeviceClassObject>()?,
             slices: factory.informer::<ResourceSliceObject>()?,
             claims: factory.informer::<ResourceClaimObject>()?,
+            taint_rules: factory.informer::<DeviceTaintRuleObject>()?,
         };
         let subs = DraSubs {
             classes: i.classes.subscribe(sub)?,
             slices: i.slices.subscribe(sub)?,
             claims: i.claims.subscribe(sub)?,
+            taint_rules: i.taint_rules.subscribe(sub)?,
         };
         Ok((i, subs))
     }
@@ -3968,6 +3977,13 @@ impl DraInformers {
             &self.classes.lister(),
             DraEvent::DeviceClass,
         );
+        // Rules first, so every seeded slice is translated with its taints.
+        seed_kind(
+            core,
+            DraKind::DeviceTaintRule,
+            &self.taint_rules.lister(),
+            DraEvent::DeviceTaintRule,
+        );
         seed_kind(
             core,
             DraKind::ResourceSlice,
@@ -3989,6 +4005,7 @@ impl DraSubs {
             Some(e) = self.classes.recv() => Some(DraEvent::DeviceClass(e)),
             Some(e) = self.slices.recv() => Some(DraEvent::ResourceSlice(e)),
             Some(e) = self.claims.recv() => Some(DraEvent::ResourceClaim(e)),
+            Some(e) = self.taint_rules.recv() => Some(DraEvent::DeviceTaintRule(e)),
             else => None,
         }
     }

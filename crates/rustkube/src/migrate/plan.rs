@@ -48,14 +48,15 @@ use rk_apiserver::alloc::{owner_token, reservation_keys};
 use rk_apiserver::kind::types::{
     APIService, CSIDriver, CSINode, CSIStorageCapacity, CertificateSigningRequest, ClusterRole,
     ClusterRoleBinding, ConfigMap, ControllerRevision, CustomResourceDefinition, DaemonSet,
-    Deployment, DeviceClass, EndpointSlice, Endpoints, Event, EventV1, HorizontalPodAutoscaler,
-    IPAddress, Ingress, IngressClass, Job, Lease, LimitRange, MutatingAdmissionPolicy,
-    MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration, Namespace, NetworkPolicy, Node,
-    PersistentVolume, PersistentVolumeClaim, Pod, PodDisruptionBudget, PodTemplate, PriorityClass,
-    ReplicaSet, ReplicationController, ResourceClaim, ResourceClaimTemplate, ResourceQuota,
-    ResourceSlice, Role, RoleBinding, RuntimeClass, Secret, Service, ServiceAccount, ServiceCIDR,
-    StatefulSet, StorageClass, ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
-    ValidatingWebhookConfiguration, VolumeAttachment, VolumeAttributesClass,
+    Deployment, DeviceClass, DeviceTaintRule, EndpointSlice, Endpoints, Event, EventV1,
+    HorizontalPodAutoscaler, IPAddress, Ingress, IngressClass, Job, Lease, LimitRange,
+    MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
+    Namespace, NetworkPolicy, Node, PersistentVolume, PersistentVolumeClaim, Pod,
+    PodDisruptionBudget, PodTemplate, PriorityClass, ReplicaSet, ReplicationController,
+    ResourceClaim, ResourceClaimTemplate, ResourceQuota, ResourceSlice, Role, RoleBinding,
+    RuntimeClass, Secret, Service, ServiceAccount, ServiceCIDR, StatefulSet, StorageClass,
+    ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding, ValidatingWebhookConfiguration,
+    VolumeAttachment, VolumeAttributesClass,
 };
 use rk_apiserver::registry::{self, ResourceDef, ResourceId};
 use rk_crd::compile::{CompiledCrd, compile_crd};
@@ -365,6 +366,7 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         ResourceId::ResourceClaims => go!(ResourceClaim),
         ResourceId::ResourceClaimTemplates => go!(ResourceClaimTemplate),
         ResourceId::ResourceSlices => go!(ResourceSlice),
+        ResourceId::DeviceTaintRules => go!(DeviceTaintRule),
     }
 }
 

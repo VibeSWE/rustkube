@@ -52,16 +52,17 @@ pub use dra::{
     DraCycleResources, DraDeallocation, DraEvent, DraFilter, DraInFlightWrite, DraKind,
     DraLogEntry, DraOptions, DraPreBindPlan, DraRecoveryJob, DraRecoveryOutcome, DraUnavailable,
     DraWriteLog, POD_CLAIM_NAME_ANNOTATION, REASON_BINDING_CONDITIONS_PENDING, STARTUP_FENCE_OWNER,
-    allocation_from_api, allocation_to_api, bind_pod_dra, bind_pod_dra_at, device_class_to_input,
-    nanos_quantity, quantity_nanos, recover_claim, resource_claim_to_input,
-    resource_slice_to_input, rollback_dra_claims,
+    allocation_from_api, allocation_to_api, apply_device_taint_rules, bind_pod_dra,
+    bind_pod_dra_at, device_class_to_input, device_taint_rule_matches, nanos_quantity,
+    quantity_nanos, recover_claim, resource_claim_to_input, resource_slice_to_input,
+    rollback_dra_claims,
 };
 pub use objects::{
     BindingObject, CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject,
-    EventObject, NamespaceObject, NodeObject, PdbObject, PodObject, PriorityClassObject, PvObject,
-    PvcObject, ReplicaSetObject, ReplicationControllerObject, ResourceClaimObject,
-    ResourceClaimTemplateObject, ResourceSliceObject, ServiceObject, StatefulSetObject,
-    StorageClassObject, VolumeAttachmentObject,
+    DeviceTaintRuleObject, EventObject, NamespaceObject, NodeObject, PdbObject, PodObject,
+    PriorityClassObject, PvObject, PvcObject, ReplicaSetObject, ReplicationControllerObject,
+    ResourceClaimObject, ResourceClaimTemplateObject, ResourceSliceObject, ServiceObject,
+    StatefulSetObject, StorageClassObject, VolumeAttachmentObject,
 };
 pub use queue::{
     BackoffPolicy, Clock, ClusterEvent, FakeClock, PoppedPod, QueueLocation, QueueStats,

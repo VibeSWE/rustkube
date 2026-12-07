@@ -57,7 +57,8 @@ use crate::bootstrap::{
 use crate::config::{HaClusterConfig, ServerConfig};
 use crate::controllers::{
     NodeHealthOwner, RbacSnapshotPublisher, run_default_sa_controller,
-    run_node_controller_with_join, run_rbac_syncer_with_source, run_resourceclaim_controller,
+    run_device_taint_eviction_controller, run_node_controller_with_join,
+    run_rbac_syncer_with_source, run_resourceclaim_controller,
 };
 use crate::error::{ServerError, err_cancelled, err_config, err_storage};
 use crate::lease_fence::LeaseFencedClient;
@@ -670,6 +671,12 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
 
     // DRA ResourceClaim lifecycle controller.
     term_tasks.spawn(run_resourceclaim_controller(
+        fenced.clone(),
+        term_sig.clone(),
+    ));
+
+    // DRA device taint eviction controller (KEP-5055, default-on upstream).
+    term_tasks.spawn(run_device_taint_eviction_controller(
         fenced.clone(),
         term_sig.clone(),
     ));

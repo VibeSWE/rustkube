@@ -1129,8 +1129,8 @@ where
         self
     }
 
-    /// Serves `resource.k8s.io/v1` `deviceclasses`, `resourceclaims`,
-    /// `resourceclaimtemplates` and `resourceslices` (off by default: the
+    /// Serves `resource.k8s.io/v1` `deviceclasses`, `devicetaintrules`,
+    /// `resourceclaims`, `resourceclaimtemplates` and `resourceslices` (off by default: the
     /// built-in Phase-1 catalog is unchanged unless enabled), enabling a full
     /// DRA-configured `Scheduler::run` against the server.
     #[must_use]
@@ -1140,6 +1140,7 @@ where
             version: registry::RESOURCECLAIMS.version.to_owned(),
             resources: vec![
                 builtin_resource(&registry::DEVICECLASSES),
+                builtin_resource(&registry::DEVICETAINTRULES),
                 builtin_resource(&registry::RESOURCECLAIMS),
                 builtin_resource(&registry::RESOURCECLAIMTEMPLATES),
                 builtin_resource(&registry::RESOURCESLICES),

@@ -71,6 +71,7 @@
 
 pub mod csr;
 pub mod deployment;
+pub mod devicetainteviction;
 pub mod discovery;
 pub mod endpointslice;
 pub mod gc;
@@ -90,6 +91,9 @@ pub mod util;
 pub mod workloads;
 
 pub use deployment::DeploymentController;
+pub use devicetainteviction::{
+    DeviceTaintEvictionController, DeviceTaintEvictionInformers, DeviceTaintEvictionKey,
+};
 pub use endpointslice::EndpointSliceController;
 pub use gc::{DependencyGraph, GarbageCollector, GcKey, GcState, GcStats};
 pub use manager::{

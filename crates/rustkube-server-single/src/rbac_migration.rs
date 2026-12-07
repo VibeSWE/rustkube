@@ -63,13 +63,15 @@ use crate::authz::{
     MIGRATION_V3_CONTROLLER_MANAGER, MIGRATION_V4_CONTROLLER_MANAGER,
     MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_IDENTITIES,
     MIGRATION_V7_STORAGE_PROTECTION, MIGRATION_V8_WORKLOAD_CONTROLLERS,
-    MIGRATION_V9_VOLUME_CONTROLLERS, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
-    controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
-    garbage_collector_cluster_role, garbage_collector_cluster_role_binding,
-    namespace_controller_cluster_role, namespace_controller_cluster_role_binding,
-    read_rbac_migration_marker, storage_protection_cluster_role,
-    storage_protection_cluster_role_binding, volume_controllers_cluster_role,
-    volume_controllers_cluster_role_binding, write_rbac_migration_marker,
+    MIGRATION_V9_VOLUME_CONTROLLERS, MIGRATION_V10_DEVICE_TAINT_EVICTION, ROLE_CONTROLLER_MANAGER,
+    controller_manager_cluster_role, controller_manager_cluster_role_binding,
+    controller_manager_cluster_role_r1, device_taint_eviction_controller_cluster_role,
+    device_taint_eviction_controller_cluster_role_binding, garbage_collector_cluster_role,
+    garbage_collector_cluster_role_binding, namespace_controller_cluster_role,
+    namespace_controller_cluster_role_binding, read_rbac_migration_marker,
+    storage_protection_cluster_role, storage_protection_cluster_role_binding,
+    volume_controllers_cluster_role, volume_controllers_cluster_role_binding,
+    write_rbac_migration_marker,
 };
 use crate::bootstrap::{ClusterRoleBindingObj, ClusterRoleObj};
 use crate::error::{ServerError, err_bootstrap};
@@ -191,6 +193,17 @@ pub const MIGRATIONS: &[Row] = &[
         steps: &[Step::Grant {
             role: volume_controllers_cluster_role,
             binding: volume_controllers_cluster_role_binding,
+        }],
+    },
+    // The DRA device taint eviction controller (KEP-5055, default-on
+    // upstream in v1.37) runs in the server under upstream's own
+    // `system:controller:device-taint-eviction-controller` identity: a
+    // separate, revocable grant (the V7 / V9 pattern).
+    Row {
+        marker: MIGRATION_V10_DEVICE_TAINT_EVICTION,
+        steps: &[Step::Grant {
+            role: device_taint_eviction_controller_cluster_role,
+            binding: device_taint_eviction_controller_cluster_role_binding,
         }],
     },
 ];
@@ -676,12 +689,17 @@ mod tests {
                 b"v7-storage-protection",
                 b"v8-workload-controllers",
                 b"v9-volume-controllers",
+                b"v10-device-taint-eviction",
             ]
         );
-        assert_eq!(latest_marker(), b"v9-volume-controllers");
+        assert_eq!(latest_marker(), b"v10-device-taint-eviction");
+        assert_eq!(
+            position(Some(b"v9-volume-controllers")),
+            Position::Next(MIGRATIONS.len() - 1)
+        );
         assert_eq!(
             position(Some(b"v8-workload-controllers")),
-            Position::Next(MIGRATIONS.len() - 1)
+            Position::Next(MIGRATIONS.len() - 2)
         );
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
@@ -732,8 +750,10 @@ mod tests {
             ROLE_VOLUME_CONTROLLERS, storage_protection_cluster_role,
             volume_controllers_cluster_role,
         };
-        let row = MIGRATIONS.last().unwrap();
-        assert_eq!(row.marker, MIGRATION_V9_VOLUME_CONTROLLERS);
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V9_VOLUME_CONTROLLERS)
+            .unwrap();
         assert_eq!(row.steps.len(), 1);
         let Some(Step::Grant { role, binding }) = row.steps.first().copied() else {
             panic!("V9 must be a single Grant step");
@@ -816,6 +836,72 @@ mod tests {
                 .all(|r| !r.resources.iter().any(|x| x == "volumeattachments"))
         );
         // The controller-manager default is untouched by V9.
+        assert_eq!(
+            controller_manager_cluster_role().rules,
+            Some(controller_manager_rules_v8())
+        );
+    }
+
+    /// V10 is a pure `Grant` of upstream's
+    /// `system:controller:device-taint-eviction-controller` role (KEP-5055):
+    /// pod eviction, read-only DRA objects, `devicetaintrules/status` and
+    /// events; nothing else, and no other role is touched.
+    #[test]
+    fn v10_grants_only_upstreams_device_taint_eviction_role() {
+        use crate::authz::{
+            ROLE_DEVICE_TAINT_EVICTION_CONTROLLER, USER_DEVICE_TAINT_EVICTION_CONTROLLER,
+        };
+        let row = MIGRATIONS.last().unwrap();
+        assert_eq!(row.marker, MIGRATION_V10_DEVICE_TAINT_EVICTION);
+        assert_eq!(row.steps.len(), 1);
+        let Some(Step::Grant { role, binding }) = row.steps.first().copied() else {
+            panic!("V10 must be a single Grant step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_DEVICE_TAINT_EVICTION_CONTROLLER);
+        assert_eq!(binding.role_ref.name, ROLE_DEVICE_TAINT_EVICTION_CONTROLLER);
+        assert_eq!(
+            binding.subjects.first().map(|s| s.name.as_str()),
+            Some(USER_DEVICE_TAINT_EVICTION_CONTROLLER)
+        );
+        let rules = role.rules.unwrap();
+        let allows = |verb: &str, group: &str, res: &str| {
+            rules.iter().any(|r| {
+                r.verbs.iter().flatten().any(|v| v == verb)
+                    && r.api_groups.iter().any(|g| g == group)
+                    && r.resources.iter().any(|x| x == res)
+            })
+        };
+        assert!(allows("delete", "", "pods"));
+        assert!(allows("update", "", "pods/status"));
+        assert!(allows(
+            "update",
+            "resource.k8s.io",
+            "devicetaintrules/status"
+        ));
+        for res in [
+            "resourceclaims",
+            "resourceslices",
+            "deviceclasses",
+            "devicetaintrules",
+        ] {
+            for verb in ["get", "list", "watch"] {
+                assert!(allows(verb, "resource.k8s.io", res), "{verb} {res}");
+            }
+            for verb in ["create", "update", "patch", "delete"] {
+                assert!(
+                    !allows(verb, "resource.k8s.io", res),
+                    "unexpected {verb} {res}"
+                );
+            }
+        }
+        assert!(!allows("create", "", "pods"));
+        assert!(!allows("update", "", "pods"));
+        for rule in &rules {
+            for v in rule.verbs.iter().flatten() {
+                assert!(!matches!(v.as_str(), "*" | "escalate" | "bind"), "{rule:?}");
+            }
+        }
         assert_eq!(
             controller_manager_cluster_role().rules,
             Some(controller_manager_rules_v8())
