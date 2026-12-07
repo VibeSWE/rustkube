@@ -1284,6 +1284,21 @@ const MAX_LEGACY_STAGING_CONTAINERS: usize = 256;
 /// per pass (bounded while enumerating; retries make forward progress).
 const MAX_LEGACY_STAGING_SLOTS: usize = 256;
 
+/// Upper bound on bounded passes [`drain_legacy_staging_mounts`] runs for one
+/// pod before reporting the tree as still incomplete. Every incomplete pass
+/// removes at least one entry (a slot that cannot be removed is a permanent
+/// error instead), so this only caps pathological trees.
+const MAX_LEGACY_STAGING_DRAIN_PASSES: usize = 4096;
+
+/// Outcome of one bounded [`LEGACY_STAGING_DIR`] cleanup pass.
+enum LegacyStagingPass {
+    /// Nothing left: the requested subtree (or the whole staging dir) is gone.
+    Done,
+    /// The pass hit its enumeration bound; entries remain. Carries the
+    /// retryable diagnostic.
+    More(String),
+}
+
 /// Legacy-only upgrade cleanup: detaches and removes pre-upgrade
 /// `<volume_root>/<pod_uid>/`[`LEGACY_STAGING_DIR`]`/<id>/<index>` host bind
 /// mounts created by earlier `rustkube-kubelet-rt` versions so deleting a
@@ -1336,9 +1351,65 @@ fn cleanup_legacy_staging_mounts_bounded(
     max_containers: usize,
     max_slots: usize,
 ) -> Result<()> {
+    match legacy_staging_pass(volume_root, pod, id, max_containers, max_slots)? {
+        LegacyStagingPass::Done => Ok(()),
+        LegacyStagingPass::More(detail) => Err(err(
+            ErrorKind::Volume,
+            "legacy staging cleanup incomplete",
+            &detail,
+        )),
+    }
+}
+
+/// Drains a pod's whole [`LEGACY_STAGING_DIR`] by repeating bounded passes
+/// until it is gone, for callers (the shutdown sweep) that must finish before
+/// proceeding rather than rely on a later retry. Permanent errors (symlinks,
+/// mount boundaries, an entry that cannot be detached) still fail at once.
+///
+/// # Errors
+/// As [`cleanup_legacy_staging_mounts`]; additionally [`ErrorKind::Volume`]
+/// if entries remain after [`MAX_LEGACY_STAGING_DRAIN_PASSES`] passes.
+pub fn drain_legacy_staging_mounts(volume_root: &Path, pod: &PodUid) -> Result<()> {
+    drain_legacy_staging_mounts_bounded(
+        volume_root,
+        pod,
+        MAX_LEGACY_STAGING_CONTAINERS,
+        MAX_LEGACY_STAGING_SLOTS,
+        MAX_LEGACY_STAGING_DRAIN_PASSES,
+    )
+}
+
+fn drain_legacy_staging_mounts_bounded(
+    volume_root: &Path,
+    pod: &PodUid,
+    max_containers: usize,
+    max_slots: usize,
+    max_passes: usize,
+) -> Result<()> {
+    let mut last = String::new();
+    for _ in 0..max_passes {
+        match legacy_staging_pass(volume_root, pod, None, max_containers, max_slots)? {
+            LegacyStagingPass::Done => return Ok(()),
+            LegacyStagingPass::More(detail) => last = detail,
+        }
+    }
+    Err(err(
+        ErrorKind::Volume,
+        "legacy staging cleanup incomplete",
+        &format!("{last} (after {max_passes} passes)"),
+    ))
+}
+
+fn legacy_staging_pass(
+    volume_root: &Path,
+    pod: &PodUid,
+    id: Option<&ContainerId>,
+    max_containers: usize,
+    max_slots: usize,
+) -> Result<LegacyStagingPass> {
     let path = volume_root.join(pod.as_str()).join(LEGACY_STAGING_DIR);
     match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LegacyStagingPass::Done),
         Err(e) => {
             return Err(err(
                 ErrorKind::Volume,
@@ -1361,22 +1432,18 @@ fn cleanup_legacy_staging_mounts_bounded(
         LEGACY_STAGING_DIR,
     )?
     else {
-        return Ok(());
+        return Ok(LegacyStagingPass::Done);
     };
     if let Some(id) = id {
         let has_more = dir.remove_staging_child_bounded(id.as_str(), max_slots)?;
         if has_more {
-            return Err(err(
-                ErrorKind::Volume,
-                "legacy staging cleanup incomplete",
-                &format!(
-                    "{}/{}: processed {max_slots} slots; retry to finish remaining entries",
-                    path.display(),
-                    id.as_str()
-                ),
-            ));
+            return Ok(LegacyStagingPass::More(format!(
+                "{}/{}: processed {max_slots} slots; retry to finish remaining entries",
+                path.display(),
+                id.as_str()
+            )));
         }
-        return Ok(());
+        return Ok(LegacyStagingPass::Done);
     }
     let (batch, more_containers) = dir.entries_bounded(max_containers)?;
     let mut any_child_more = false;
@@ -1393,14 +1460,10 @@ fn cleanup_legacy_staging_mounts_bounded(
         }
     }
     if more_containers || any_child_more {
-        return Err(err(
-            ErrorKind::Volume,
-            "legacy staging cleanup incomplete",
-            &format!(
-                "{}: processed up to {max_containers} containers ({max_slots} slots each); retry to finish remaining entries",
-                path.display()
-            ),
-        ));
+        return Ok(LegacyStagingPass::More(format!(
+            "{}: processed up to {max_containers} containers ({max_slots} slots each); retry to finish remaining entries",
+            path.display()
+        )));
     }
     drop(dir);
     match rk_mount::rustix::fs::unlinkat(
@@ -1408,7 +1471,7 @@ fn cleanup_legacy_staging_mounts_bounded(
         &leaf_name,
         rk_mount::rustix::fs::AtFlags::REMOVEDIR,
     ) {
-        Ok(()) | Err(rk_mount::rustix::io::Errno::NOENT) => Ok(()),
+        Ok(()) | Err(rk_mount::rustix::io::Errno::NOENT) => Ok(LegacyStagingPass::Done),
         Err(e) => Err(err(
             ErrorKind::Volume,
             "remove emptied legacy staging dir",
@@ -2470,7 +2533,7 @@ impl Inner {
             let Ok(uid) = pod_uid(&name) else {
                 continue;
             };
-            if let Err(e) = cleanup_legacy_staging_mounts(vroot, &uid, None) {
+            if let Err(e) = drain_legacy_staging_mounts(vroot, &uid) {
                 first_err.get_or_insert(e);
             }
         }
@@ -4449,6 +4512,127 @@ mod tests {
         }
         assert!(!staging_path.exists(), "converged and removed staging dir");
 
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Astra P07-REBASE2 P1: the shutdown sweep
+    /// ([`PodRuntime::unstage_all_staging_mounts`]) must drain every legacy
+    /// staging tree in ONE call, not just the first bounded batch per pod.
+    /// Staging-only orphans (no sandbox, no rootfs marker) are in neither
+    /// shutdown inventory, so nothing would retry them. Pod A has one
+    /// container with `MAX_LEGACY_STAGING_SLOTS + 1` slots; pod B has
+    /// `MAX_LEGACY_STAGING_CONTAINERS + 1` containers. A host source outside
+    /// the volume root keeps its sentinel.
+    #[tokio::test]
+    async fn shutdown_sweep_drains_legacy_staging_beyond_one_bounded_batch() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-drain-unit-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let vroot = base.join("pods");
+        let source = base.join("host-source");
+        std::fs::create_dir_all(&vroot).expect("vroot");
+        std::fs::create_dir_all(&source).expect("source");
+        std::fs::write(source.join("keep.txt"), b"keep\n").expect("sentinel");
+        let private = |p: &Path| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        };
+        private(&base);
+        private(&vroot);
+        let seed = |pod: &str, containers: usize, slots: usize| -> PathBuf {
+            let pod_dir = vroot.join(pod);
+            std::fs::create_dir_all(&pod_dir).expect("pod dir");
+            private(&pod_dir);
+            let staging = pod_dir.join(LEGACY_STAGING_DIR);
+            let stage = PrivateDir::open_root(&staging, true)
+                .expect("open_root")
+                .expect("created");
+            for c in 0..containers {
+                let cdir = stage
+                    .child(&format!("c-{c}"), true)
+                    .expect("child")
+                    .expect("created");
+                for slot in 0..slots {
+                    let sp = cdir.path().join(slot.to_string());
+                    std::fs::create_dir(&sp).expect("slot");
+                    private(&sp);
+                }
+            }
+            staging
+        };
+        let staging_a = seed("pod-drain-a", 1, MAX_LEGACY_STAGING_SLOTS + 1);
+        let staging_b = seed("pod-drain-b", MAX_LEGACY_STAGING_CONTAINERS + 1, 1);
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: base.join("absent.sock"),
+            state_dir: base.clone(),
+            volume_root: Some(vroot.clone()),
+            ..RtRuntimeConfig::default()
+        });
+        rt.unstage_all_staging_mounts()
+            .await
+            .expect("one shutdown sweep drains every legacy staging tree");
+        assert!(
+            !staging_a.exists(),
+            "pod A staging (257 slots) fully drained"
+        );
+        assert!(
+            !staging_b.exists(),
+            "pod B staging (257 containers) fully drained"
+        );
+        assert!(
+            vroot.join("pod-drain-a").is_dir(),
+            "pod dir itself is left alone"
+        );
+        assert_eq!(
+            std::fs::read(source.join("keep.txt")).expect("sentinel"),
+            b"keep\n",
+            "host source untouched"
+        );
+        rt.unstage_all_staging_mounts()
+            .await
+            .expect("idempotent repeat");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The drain's pass cap reports a still-incomplete tree as a retryable
+    /// `ErrorKind::Volume` (never loops forever) and a later drain finishes it.
+    #[test]
+    fn drain_legacy_staging_pass_cap_is_retryable_and_converges() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-drain-cap-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let vroot = base.join("pods");
+        let pod = PodUid::new("pod-drain-cap").expect("uid");
+        let pod_dir = vroot.join(pod.as_str());
+        std::fs::create_dir_all(&pod_dir).expect("pod dir");
+        for d in [&base, &vroot, &pod_dir] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        let staging = pod_dir.join(LEGACY_STAGING_DIR);
+        let stage = PrivateDir::open_root(&staging, true)
+            .expect("open_root")
+            .expect("created");
+        for c in 0..3 {
+            let cdir = stage
+                .child(&format!("c-{c}"), true)
+                .expect("child")
+                .expect("created");
+            for slot in 0..3 {
+                std::fs::create_dir(cdir.path().join(slot.to_string())).expect("slot");
+            }
+        }
+        drop(stage);
+        // 9 slots, 1 container x 1 slot per pass: 2 passes cannot finish.
+        let e = drain_legacy_staging_mounts_bounded(&vroot, &pod, 1, 1, 2)
+            .expect_err("capped drain incomplete");
+        assert_eq!(e.kind(), ErrorKind::Volume);
+        assert!(e.detail().contains("after 2 passes"), "{}", e.detail());
+        assert!(staging.exists());
+        drain_legacy_staging_mounts_bounded(&vroot, &pod, 1, 1, 64).expect("converges");
+        assert!(!staging.exists());
         std::fs::remove_dir_all(&base).ok();
     }
 
