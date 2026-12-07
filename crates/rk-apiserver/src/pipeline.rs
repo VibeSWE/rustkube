@@ -2811,7 +2811,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 Ok(obj) => obj,
                 Err(_) if unsafe_ignore_read_errors => {
                     match self
-                        .unsafe_delete_corrupt::<K>(ns, name, &key, &entry, w)
+                        .unsafe_delete_corrupt::<K>(ns, name, &key, &entry, opts, w)
                         .await?
                     {
                         Some(out) => return Ok(out),
@@ -2854,13 +2854,18 @@ impl<S: KvStore> ApiPipeline<S> {
     /// bytes), skipping admission, finalizers and graceful deletion. Requires
     /// the extra verb `unsafe-delete-ignore-read-errors` on the target in
     /// addition to `delete` (so only explicitly privileged callers, e.g.
-    /// `system:masters`, can break-glass delete). `Ok(None)` = CAS race.
+    /// `system:masters`, can break-glass delete). A pinned
+    /// `preconditions.resourceVersion` must name exactly this (re-fetched on every
+    /// retry) corrupt entry's revision, else `409 Conflict` and the entry stays (an
+    /// undecodable entry has no uid to check). `Ok(None)` = CAS race.
+    #[allow(clippy::too_many_arguments)]
     async fn unsafe_delete_corrupt<K: ApiKind>(
         &self,
         ns: &str,
         name: &str,
         key: &str,
         entry: &KvEntry,
+        opts: &DeleteOptions,
         w: &WriteOpts<'_>,
     ) -> ApiResult<Option<DeleteOutcome<K>>> {
         self.ensure_rbac_fresh().await?;
@@ -2878,6 +2883,22 @@ impl<S: KvStore> ApiPipeline<S> {
                 path: "",
             },
         )?;
+        if let Some(want) = opts
+            .preconditions
+            .as_deref()
+            .and_then(|p| p.resource_version.as_deref())
+        {
+            let have = rv_string(entry.mod_rev);
+            if want != have {
+                return Err(ApiError::precondition_rv(
+                    K::DEF.group,
+                    K::DEF.kind,
+                    name,
+                    want,
+                    &have,
+                ));
+            }
+        }
         if !w.dry_run {
             let side = delete_side_ops::<K>(ns, name, key, &[]);
             if self

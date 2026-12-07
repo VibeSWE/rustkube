@@ -2435,6 +2435,54 @@ fn unsafe_delete_of_corrupt_object_requires_extra_verb() {
     assert_eq!(c, 200, "{body}");
 }
 
+/// A break-glass DELETE honors a pinned `preconditions.resourceVersion`: a mismatch
+/// against the corrupt entry's revision is `409 Conflict` and the entry stays; the
+/// matching revision removes it.
+#[test]
+fn unsafe_delete_of_corrupt_object_honors_pinned_resource_version() {
+    use rk_store_api::{KvStore as _, TxnRequest};
+
+    let a = api().with_authorizer(Rules(vec![("admin", "*", "*", "*")]));
+    let key = b"/registry/configmaps/ns/bad-pinned";
+    block_on(a.store().txn(TxnRequest::put(
+        key.as_slice(),
+        b"\xff\xff\xff\xff\x00corrupt".as_slice(),
+    )))
+    .unwrap();
+    let entry = block_on(a.store().get(key.as_slice(), None))
+        .unwrap()
+        .0
+        .expect("corrupt entry stored");
+    let rv = rk_apiserver::pipeline::rv_string(entry.mod_rev);
+    let stale = rk_apiserver::pipeline::rv_string(entry.mod_rev.next().expect("next revision"));
+    assert_ne!(rv, stale);
+    let path = format!("{CMS}/bad-pinned");
+    let admin = Identity::new("admin");
+    let pinned = |rv: &str| {
+        json!({"apiVersion": "v1", "kind": "DeleteOptions",
+            "ignoreStoreReadErrorWithClusterBreakingPotential": true,
+            "preconditions": {"resourceVersion": rv}})
+    };
+
+    let (c, body) = req_as(&a, &admin, Method::Delete, &path, &pinned(&stale), JSON);
+    assert_eq!(c, 409, "{body}");
+    assert!(
+        block_on(a.store().get(key.as_slice(), None))
+            .unwrap()
+            .0
+            .is_some(),
+        "a mismatched pinned RV must preserve the corrupt entry"
+    );
+    let (c, body) = req_as(&a, &admin, Method::Delete, &path, &pinned(&rv), JSON);
+    assert_eq!(c, 200, "{body}");
+    assert!(
+        block_on(a.store().get(key.as_slice(), None))
+            .unwrap()
+            .0
+            .is_none()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Upstream Audit Batch 4: S2 (RV "0"), S3 (WatchList without bookmarks),
 // W3 (future-RV watch)

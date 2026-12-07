@@ -1453,11 +1453,19 @@ where
     // `pods/portforward`, `*/proxy`) to the node/backend or proxy a remote
     // `APIService`'s group-version to its extension API server, both before any
     // request body is read and before pre-body `authorize_request`.
-    let (identity, req) =
-        match Box::pin(try_proxy_request(shared, path, accept, identity, req)).await {
-            ProxyDispatch::Handled(outcome) => return outcome,
-            ProxyDispatch::PassThrough(identity, req) => (identity, req),
-        };
+    let (identity, req) = match Box::pin(try_proxy_request(
+        shared,
+        path,
+        accept,
+        identity,
+        req,
+        repair_only,
+    ))
+    .await
+    {
+        ProxyDispatch::Handled(outcome) => return outcome,
+        ProxyDispatch::PassThrough(identity, req) => (identity, req),
+    };
 
     // Authorize the route and verb BEFORE reading/buffering the request body
     // using the URL router's percent-decoded classification so unauthorized
@@ -1586,6 +1594,7 @@ async fn try_proxy_request<S>(
     accept: &str,
     identity: Identity,
     req: Request<Incoming>,
+    repair_only: bool,
 ) -> ProxyDispatch
 where
     S: KvStore + 'static,
@@ -1597,6 +1606,9 @@ where
     // dials anything; the request body, if any, is the proxy's to stream.
     if let Some(node_proxy) = &shared.node_proxy {
         if let Some(route) = ProxyRoute::parse(path) {
+            if repair_only {
+                return ProxyDispatch::Handled(rbac_not_fresh(accept, identity, NOT_A_REPAIR));
+            }
             let stop = shared.stop.clone();
             let served =
                 Box::pin(node_proxy.serve(&shared.pipeline, &identity, route, req, stop)).await;
@@ -1618,6 +1630,12 @@ where
     if !shared.metrics_only {
         match shared.pipeline.aggregated_route(path).await {
             Ok(None) => {}
+            // Before admission is installed a repair candidate is served only as a
+            // LOCAL corrupt-entry delete verified by `break_glass_repair_body`;
+            // never forwarded to an extension API server.
+            Ok(Some(_)) if repair_only => {
+                return ProxyDispatch::Handled(rbac_not_fresh(accept, identity, NOT_A_REPAIR));
+            }
             Ok(Some(route)) => {
                 let stop = shared.stop.clone();
                 let proxied = shared
@@ -3173,13 +3191,6 @@ mod tests {
 
         let store = open_ephemeral_store();
         let corrupt_key = b"/registry/clusterroles/corrupt-rbac-entry";
-        store
-            .txn(TxnRequest::put(
-                corrupt_key.as_slice(),
-                b"\xff\xff\xff\xff\x00corrupt-protobuf".as_slice(),
-            ))
-            .await
-            .expect("seed corrupt RBAC object");
         let apf = Arc::new(ApfController::with_bootstrap(rk_apf::ApfConfig::default()));
         let pipeline = Arc::new(ApiPipeline::new(store.clone()).with_flowcontrol(Arc::clone(&apf)));
         assert!(!pipeline.flowcontrol_loaded());
@@ -3197,6 +3208,15 @@ mod tests {
                 .await
                 .expect("seed healthy RBAC object");
         }
+        // Seeded AFTER the healthy fixture: a create would otherwise trip over the
+        // undecodable ClusterRole entry.
+        store
+            .txn(TxnRequest::put(
+                corrupt_key.as_slice(),
+                b"\xff\xff\xff\xff\x00corrupt-protobuf".as_slice(),
+            ))
+            .await
+            .expect("seed corrupt RBAC object");
         assert!(
             store
                 .get(healthy_key.as_slice(), None)
