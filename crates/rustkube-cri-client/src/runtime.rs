@@ -1997,9 +1997,9 @@ impl CriPodRuntime {
         let Some(owner) = root.child(owner_key, false)? else {
             return Ok(());
         };
-        let mut first_err: Option<Error> = None;
+        let mut first_err = None;
         for entry in owner.entries()? {
-            let Some(pod_uid) = entry.to_str() else {
+            let Ok(pod_uid) = entry.to_str() else {
                 continue;
             };
             if !is_component(pod_uid) {
@@ -2661,7 +2661,7 @@ impl PodRuntime for CriPodRuntime {
                 Self::unstage_all_owned(&staging_root, &owner_key)
             })
             .await
-            .map_err(|e| Error::new(ErrorKind::Volume, format!("cri unstage all: {e}")))?;
+            .map_err(|e| kerr(ErrorKind::Volume, format!("cri unstage all: {e}")))?;
             if res.is_ok() {
                 lock(&self.unstage_pending).clear();
             }

@@ -559,48 +559,80 @@ async fn termination_message_from_volume_mounted_at_the_path() {
     std::fs::remove_dir_all(&host).ok();
 }
 
-/// Astra R1 P1-2: a transient `list_containers` failure during teardown must
-/// NOT drop cached volume handles or tear down the pod's volumes before
-/// `write_terminating_status` reads the volume-backed termination message;
-/// once published on retry, volume teardown completes cleanly.
+/// Astra R1 P1-2: a transient `list_containers` failure inside
+/// `write_terminating_status` during teardown must NOT drop cached volume
+/// handles or tear down the pod's volumes before the volume-backed
+/// termination message is read; once published on retry, cached handles drop
+/// before `vols.teardown`.
 #[tokio::test(start_paused = true)]
 async fn termination_message_from_volume_survives_list_containers_failure_during_teardown() {
     let host = term_volume_host("teardown-retry");
     let h = Harness::start().await;
     h.vols.with_termination_log_mounts();
     h.vols.with_pinned_host_paths();
-    h.rt.script(
-        "app",
-        ContainerScript::exits_after(Duration::from_secs(5), 0),
-    );
-    let created = h.create_pod(&term_volume_pod(
+    let mut p = term_volume_pod(
         "term-vol-retry",
         &host,
         v1::VolumeMount {
             sub_path: "msg".to_owned(),
             ..v1::VolumeMount::default()
         },
-    ));
-    let uid = created.metadata.uid.clone();
+    );
+    // Keep the API Pod around after deletion so we can inspect the published
+    // terminating status once retry succeeds.
+    p.metadata.finalizers.push("example.com/hold".to_owned());
+    let uid = h.create_pod(&p).metadata.uid;
     wait_until("pod Running", Duration::from_secs(30), || {
         h.pod("term-vol-retry")
             .is_some_and(|pod| pod.status.phase == "Running")
     })
     .await;
 
-    // Fail `list_containers` when the container exits and teardown runs so
-    // `write_terminating_status` fails (`messages_final == false`) on pass 1
-    // and must keep volumes/handles intact until retry reads the message.
-    h.rt.fail_list_containers(3);
-    assert_eq!(
-        terminated_message(&h, "term-vol-retry", "app", "Succeeded").await,
-        "from-volume",
-        "volume-backed termination message must survive teardown retry"
-    );
-    wait_until("volumes torn down after terminal status", Duration::from_secs(60), || {
-        h.vols.teardowns().contains(&uid)
+    // Force `list_containers` to fail continuously and delete the pod:
+    // deletion enters `teardown()` directly, stops the container, and then
+    // fails inside `write_terminating_status` (`messages_final == false`).
+    // Without the `if !messages_final` guard, teardown would drop volume
+    // handles and run `vols.teardown(&uid)` on this pass.
+    h.rt.fail_list_containers(u32::MAX);
+    h.api
+        .delete::<v1::Pod>(NS, "term-vol-retry", Some(0))
+        .expect("delete");
+    wait_until("sandbox stopped during teardown", Duration::from_secs(30), || {
+        h.rt.op_names()
+            .iter()
+            .any(|o| o == &format!("stop_sandbox {uid}"))
     })
     .await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !h.vols.teardowns().contains(&uid),
+        "volumes must NOT be torn down while terminating status is not final"
+    );
+
+    // Allow `list_containers` to succeed again: retry reads the volume-backed
+    // termination message, publishes it, drops all handles, and tears down.
+    h.rt.fail_list_containers(0);
+    wait_until(
+        "volumes torn down after terminal status",
+        Duration::from_secs(60),
+        || h.vols.teardowns().contains(&uid),
+    )
+    .await;
+    let pod_after = h.pod("term-vol-retry").expect("pod kept by finalizer");
+    let msg = status_of(&pod_after, "app")
+        .and_then(|s| s.state.terminated.clone())
+        .expect("terminated")
+        .message;
+    assert_eq!(
+        msg, "from-volume",
+        "volume-backed termination message must survive teardown retry"
+    );
+    assert_eq!(
+        h.vols.live_handles_at_teardown(&uid),
+        Some(0),
+        "cached handles must be dropped before vols.teardown"
+    );
     h.kubelet.shutdown().await;
     std::fs::remove_dir_all(&host).ok();
 }

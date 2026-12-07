@@ -753,14 +753,6 @@ struct Inner {
     resource_update: AtomicBool,
     /// Whether `Request::Version` capability negotiation has completed at least once.
     capabilities_probed: AtomicBool,
-    /// Containers confirmed launched whose post-start staging detach failed
-    /// and must be retried (before any later `hostPath` staging and on syncs).
-    pending_unstage: Mutex<std::collections::BTreeSet<ContainerId>>,
-    /// Containers whose `start_container` RPC returned an error (e.g. lost
-    /// reply / timeout) and whose live state has not yet been observed:
-    /// staging is preserved while `Created`, and detached as soon as the
-    /// container is observed `Running`, `Exited`, or `NotFound`.
-    ambiguous_starts: Mutex<std::collections::BTreeSet<ContainerId>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2277,87 +2269,13 @@ impl Inner {
         };
         let marker = match std::fs::read_to_string(self.container_dir(id).join(ROOTFS_POD_MARKER)) {
             Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                lock(&self.pending_unstage).remove(id);
-                lock(&self.ambiguous_starts).remove(id);
-                return Ok(());
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(rt_err("read rootfs owner", &e)),
         };
         let Ok(pod) = pod_uid(marker.trim()) else {
             return Ok(());
         };
-        unstage_mounts(vroot, &pod, Some(id))?;
-        lock(&self.pending_unstage).remove(id);
-        lock(&self.ambiguous_starts).remove(id);
-        Ok(())
-    }
-
-    /// Best-effort post-launch detach for a container already confirmed
-    /// started (`Running`/`Exited`): keeps the confirmed start successful,
-    /// while recording any detach failure in [`Self::pending_unstage`] for
-    /// bounded retry before future stagings and on container listings.
-    fn try_unstage_after_launch(&self, id: &ContainerId) {
-        lock(&self.ambiguous_starts).remove(id);
-        if let Err(e) = self.unstage_container(id) {
-            eprintln!(
-                "rustkube-kubelet-rt: post-start unstage failed for {}: {e} (queued for retry)",
-                id.as_str()
-            );
-            lock(&self.pending_unstage).insert(*id);
-        }
-    }
-
-    /// Retries every container queued in [`Self::pending_unstage`]. Returns
-    /// the first remaining failure (leaving failed entries queued).
-    fn drain_pending_unstages(&self) -> Result<()> {
-        let ids: Vec<ContainerId> = lock(&self.pending_unstage).iter().copied().collect();
-        let mut first_err: Option<Error> = None;
-        for id in ids {
-            if let Err(e) = self.unstage_container(&id) {
-                first_err.get_or_insert(e);
-            }
-        }
-        first_err.map_or(Ok(()), Err)
-    }
-
-    /// Reconciles an ambiguous `start_container` error against the runtime's
-    /// live container state: if the launch actually committed (`Running` or
-    /// `Exited`) or the container vanished, detaches staging (queuing retry on
-    /// error); if still `Created`, preserves staging for a retry; if the
-    /// status check itself fails, queues [`Self::ambiguous_starts`] for later
-    /// reconciliation.
-    fn reconcile_ambiguous_start(&self, id: ContainerId) {
-        match self.call(REQUEST_TIMEOUT, |c| c.container_status(id)) {
-            Ok(st) if st.state == rustkube_rt::ContainerState::Created => {
-                lock(&self.ambiguous_starts).remove(&id);
-            }
-            Ok(_) => self.try_unstage_after_launch(&id),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.try_unstage_after_launch(&id),
-            Err(_) => {
-                lock(&self.ambiguous_starts).insert(id);
-            }
-        }
-    }
-
-    /// Reconciles any queued [`Self::ambiguous_starts`] against a fresh
-    /// container listing and retries [`Self::pending_unstage`].
-    fn reconcile_observed_containers(&self, observed: &[ContainerStatus], full_list: bool) {
-        let amb: Vec<ContainerId> = lock(&self.ambiguous_starts).iter().copied().collect();
-        for id in amb {
-            if let Some(st) = observed.iter().find(|s| s.id == id) {
-                if st.state == rustkube_rt::ContainerState::Created {
-                    lock(&self.ambiguous_starts).remove(&id);
-                } else {
-                    self.try_unstage_after_launch(&id);
-                }
-            } else if full_list {
-                self.try_unstage_after_launch(&id);
-            }
-        }
-        if !lock(&self.pending_unstage).is_empty() {
-            let _ = self.drain_pending_unstages();
-        }
+        unstage_mounts(vroot, &pod, Some(id))
     }
 
     /// Pure filesystem scan of `self.cfg.volume_root`: detaches every pod's
@@ -2393,10 +2311,6 @@ impl Inner {
                 first_err.get_or_insert(e);
             }
         }
-        if first_err.is_none() {
-            lock(&self.pending_unstage).clear();
-            lock(&self.ambiguous_starts).clear();
-        }
         first_err.map_or(Ok(()), Err)
     }
 
@@ -2421,29 +2335,6 @@ impl Inner {
         };
         spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
         if let Some(pod) = &pod {
-            let will_stage = self.cfg.volume_root.as_deref().is_some_and(|vr| {
-                mounts
-                    .iter()
-                    .any(|m| needs_staging(m, vr) && m.propagation == rk_mount::MountPropagation::None)
-            });
-            if will_stage {
-                let amb: Vec<ContainerId> = lock(&self.ambiguous_starts).iter().copied().collect();
-                for aid in amb {
-                    self.reconcile_ambiguous_start(aid);
-                }
-                if !lock(&self.ambiguous_starts).is_empty() {
-                    self.release_rootfs(&id).ok();
-                    return Err(err(
-                        ErrorKind::Runtime,
-                        "stage mounts",
-                        "prior ambiguous container start not yet reconciled",
-                    ));
-                }
-                if let Err(e) = self.drain_pending_unstages() {
-                    self.release_rootfs(&id).ok();
-                    return Err(e);
-                }
-            }
             // After `prepare_rootfs` wrote the pod marker, so a failed
             // create's `release_rootfs` also unstages.
             let staged = stage_mounts(self.cfg.volume_root.as_deref(), pod, &id, mounts).and_then(
@@ -2920,8 +2811,6 @@ impl RtPodRuntime {
                 events_taken: AtomicBool::new(false),
                 resource_update: AtomicBool::new(initial),
                 capabilities_probed: AtomicBool::new(initial),
-                pending_unstage: Mutex::new(std::collections::BTreeSet::new()),
-                ambiguous_starts: Mutex::new(std::collections::BTreeSet::new()),
             }),
         }
     }
@@ -3281,24 +3170,8 @@ impl PodRuntime for RtPodRuntime {
     async fn start_container(&self, id: &str) -> Result<()> {
         let id = cid(id)?;
         self.blocking(move |i| {
-            let _ = i.drain_pending_unstages();
-            match i.call(LAUNCH_REQUEST_TIMEOUT, |c| c.start_container(id)) {
-                Ok(()) => {
-                    // The launcher already bind-mounted staged `hostPath` volumes
-                    // into the container's private mount namespace before
-                    // `start_container` returned, and a started container can
-                    // never be started again. Detach the host-visible staging
-                    // clone now (tracking any error for retry).
-                    i.try_unstage_after_launch(&id);
-                    Ok(())
-                }
-                Err(e) => {
-                    // If the launch actually committed before the reply was
-                    // lost, detach staging; if still `Created`, preserve it.
-                    i.reconcile_ambiguous_start(id);
-                    Err(rt_err("start container", &e))
-                }
-            }
+            i.call(LAUNCH_REQUEST_TIMEOUT, |c| c.start_container(id))
+                .map_err(|e| rt_err("start container", &e))
         })
         .await
     }
@@ -3391,13 +3264,10 @@ impl PodRuntime for RtPodRuntime {
 
     async fn list_containers(&self, pod: Option<&str>) -> Result<Vec<ContainerInfo>> {
         let pod = pod.map(pod_uid).transpose()?;
-        let full_list = pod.is_none();
         self.blocking(move |i| {
-            let v = i
-                .call(REQUEST_TIMEOUT, |c| c.list_containers(pod))
-                .map_err(|e| rt_err("list containers", &e))?;
-            i.reconcile_observed_containers(&v, full_list);
-            Ok(v.iter().map(container_info).collect())
+            i.call(REQUEST_TIMEOUT, |c| c.list_containers(pod))
+                .map(|v| v.iter().map(container_info).collect())
+                .map_err(|e| rt_err("list containers", &e))
         })
         .await
     }

@@ -901,7 +901,7 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
             // Pure filesystem cleanup across every backend — never invokes
             // `on_pod_owner_or_all` / runtime inventory probes, so a wedged
             // backend cannot stall offline shutdown.
-            let mut first_err: Option<Error> = None;
+            let mut first_err = None;
             if let Err(e) = Box::pin(self.default.unstage_all_staging_mounts()).await {
                 first_err.get_or_insert(e);
             }

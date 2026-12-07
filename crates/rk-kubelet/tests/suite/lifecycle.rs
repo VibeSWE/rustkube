@@ -788,12 +788,16 @@ async fn shutdown_teardown_unstages_all_pods_before_stopping_any_sandbox() {
         .iter()
         .position(|o| o == "unstage_all_staging_mounts")
         .expect("unstage_all_staging_mounts");
-    let first_stop_sandbox = ops
+    let stop_a = ops
         .iter()
-        .position(|o| o.starts_with("stop_sandbox "))
-        .expect("stop_sandbox");
+        .position(|o| o == &format!("stop_sandbox {uid_a}"))
+        .expect("stop_sandbox pod-a");
+    let stop_b = ops
+        .iter()
+        .position(|o| o == &format!("stop_sandbox {uid_b}"))
+        .expect("stop_sandbox pod-b");
     assert!(
-        unstage_all < first_stop_sandbox,
+        unstage_all < stop_a && unstage_all < stop_b,
         "staging mounts must be unstaged before any sandbox stops: {ops:?}"
     );
 }
