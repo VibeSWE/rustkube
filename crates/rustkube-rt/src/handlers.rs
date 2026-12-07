@@ -25,6 +25,16 @@ const LIST_CHUNK: usize = 64;
 /// refusing with a retryable `FailedPrecondition`.
 const REMOVE_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Bound on awaiting the pod PID-namespace reaper's exit after its leaf's
+/// `cgroup.kill` ([`Rt::teardown_pidns_init`]; a `SIGKILL`ed single process
+/// exits in well under this).
+const REAPER_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `CreatePodSandbox` / container start refusal of `shareProcessNamespace`
+/// without a pod PID namespace (Astra R1 P1-6).
+pub(crate) const SHARE_PID_NEEDS_FULL_ISOLATION: &str =
+    "shareProcessNamespace requires --isolation full (never the host PID namespace)";
+
 /// P1-2: the first isolation field of `s` the active mode `iso` cannot
 /// enforce, or `None`. `--isolation none` launches plain host processes: it
 /// never applies a rootfs (or its read-only remount), bind mounts, a
@@ -864,6 +874,22 @@ impl Rt {
         self.reply_raw(i, frames);
     }
 
+    /// Astra R1 P1-2: a journaled-Ready `shareProcessNamespace` sandbox is
+    /// reported `Ready` only while its pod PID namespace is provably intact
+    /// ([`launch::verify_pod_pid_ns`]: pins, procfs, live reaper alone in its
+    /// leaf) — a dead or broken one is `NotReady`, so the kubelet recreates
+    /// it instead of adopting it.
+    fn shared_pid_alive(&self, pod: &PodUid) -> bool {
+        if self.cfg.isolation != Isolation::Full {
+            return false;
+        }
+        let Ok(leaf) = ids::pidns_init_leaf(&self.cfg.cgroup_parent, pod) else {
+            return false;
+        };
+        self.sandbox_path(pod)
+            .is_some_and(|dir| launch::verify_pod_pid_ns(&dir, Some(&leaf)).is_ok())
+    }
+
     fn sandbox_statuses(&self) -> Vec<SandboxStatus> {
         self.journal
             .state()
@@ -881,12 +907,14 @@ impl Rt {
                         }
                     }
                 }
+                let ready =
+                    !s.stopped && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
                 SandboxStatus {
                     spec,
-                    state: if s.stopped {
-                        SandboxState::NotReady
-                    } else {
+                    state: if ready {
                         SandboxState::Ready
+                    } else {
+                        SandboxState::NotReady
                     },
                     created_ns: s.created_ns,
                 }
@@ -1161,6 +1189,15 @@ impl Rt {
                 "user namespaces require --isolation full",
             ));
         }
+        // Astra R1 P1-6: fail closed — without `--isolation full` there is no
+        // pod PID namespace, and the containers must never silently share the
+        // host's instead.
+        if spec.share_pid && self.cfg.isolation != Isolation::Full {
+            return Err(api_err(
+                ErrorCode::Unsupported,
+                SHARE_PID_NEEDS_FULL_ISOLATION,
+            ));
+        }
         let pod = &spec.pod_uid;
         if self.journal.state().sandboxes.contains_key(pod) {
             return Err(api_err(ErrorCode::AlreadyExists, "sandbox exists"));
@@ -1209,10 +1246,10 @@ impl Rt {
         if let Err(e) = res {
             // A reaper the launcher left running (journal append failed after
             // a successful pin) dies first: its PID namespace goes with it.
-            let reaper = self.kill_pidns_init(pod);
+            let reaper = self.teardown_pidns_init(pod);
             launch::unpin_sandbox(&dir);
             let _ = std::fs::remove_dir(&dir);
-            emit!("RK rt sandbox_create_rollback pod={pod} pidns_init={reaper}");
+            emit!("RK rt sandbox_create_rollback pod={pod} pidns_init={reaper:?}");
             if let Some(cg) = pod_cg {
                 let r = self.remove_pod_cgroup(pod.clone(), cg);
                 emit!("RK rt sandbox_create_rolled_back pod={pod} pod_cgroup={r}");
@@ -1228,25 +1265,6 @@ impl Rt {
             spec.share_pid
         );
         Ok(())
-    }
-
-    /// `cgroup.kill`s a `shareProcessNamespace` sandbox's reaper leaf
-    /// ([`ids::pidns_init_leaf`]): its PID 1 dying tears the whole pod PID
-    /// namespace down (every process left in it is `SIGKILL`ed by the
-    /// kernel). Path-only, never a pid: survives rt restarts and pid reuse.
-    /// No leaf (no shared PID namespace) is a no-op. Returns a log token.
-    pub(crate) fn kill_pidns_init(&self, pod: &PodUid) -> &'static str {
-        if self.cfg.isolation != Isolation::Full {
-            return "none";
-        }
-        let Ok(leaf) = ids::pidns_init_leaf(&self.cfg.cgroup_parent, pod) else {
-            return "none";
-        };
-        match crate::cgroup::kill_all(&leaf) {
-            Ok(()) => "killed",
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "none",
-            Err(_) => "error",
-        }
     }
 
     /// Runs `rustkube-launch sandbox` (fresh net/ipc/uts, plus user when
@@ -1315,29 +1333,98 @@ impl Rt {
         self.wake_waiters();
     }
 
-    /// All pod containers exited: journal `SandboxStopped`, then unpin the namespaces
-    /// (a failed append leaves the sandbox Ready *and* pinned: never half-stopped).
+    /// All pod containers exited: journal `SandboxStopped`, then tear the
+    /// pod PID-namespace reaper down and unpin the namespaces (a failed
+    /// append leaves the sandbox Ready *and* pinned: never half-stopped).
+    ///
+    /// Astra R1 P1-3: the teardown is **not** skipped once `SandboxStopped`
+    /// is journaled — a stop that crashed (or whose reaper kill failed) after
+    /// the append is completed by the retried `StopPodSandbox` (and by
+    /// `RemovePodSandbox`): the reaper is killed again, its exit awaited and
+    /// its leaf removed ([`Self::teardown_pidns_init`]) and the pins
+    /// detached (idempotent) before success is answered.
     ///
     /// # Errors
-    /// The journal append failed.
+    /// The journal append failed, or the reaper is not provably gone.
     pub(crate) fn finish_stop_sandbox(&mut self, pod: &PodUid) -> Result<(), ApiErr> {
-        let stopped = self
-            .journal
-            .state()
-            .sandboxes
-            .get(pod)
-            .is_none_or(|s| s.stopped);
-        if stopped {
+        let Some(already) = self.journal.state().sandboxes.get(pod).map(|s| s.stopped) else {
             return Ok(());
+        };
+        if !already {
+            self.append(EventKind::SandboxStopped(pod.clone()))
+                .map_err(|e| journal_err(&e))?;
         }
-        self.append(EventKind::SandboxStopped(pod.clone()))
-            .map_err(|e| journal_err(&e))?;
-        let reaper = self.kill_pidns_init(pod);
+        let reaper = self.teardown_pidns_init(pod);
         let unpinned = self
             .sandbox_path(pod)
             .map_or(0, |d| launch::unpin_sandbox(&d));
-        emit!("RK rt sandbox_stopped pod={pod} ns_unpinned={unpinned} pidns_init={reaper}");
-        Ok(())
+        if !already || reaper != Ok("absent") || unpinned > 0 {
+            emit!(
+                "RK rt sandbox_stopped pod={pod} ns_unpinned={unpinned} pidns_init={} retry={}",
+                match &reaper {
+                    Ok(r) => (*r).to_owned(),
+                    Err(e) => format!("error({e})"),
+                },
+                u8::from(already)
+            );
+        }
+        reaper.map(drop).map_err(|why| {
+            api_err(
+                ErrorCode::Unavailable,
+                format!("pod PID-namespace reaper teardown incomplete: {why}"),
+            )
+        })
+    }
+
+    /// Astra R1 P1-3: idempotent, **verified** teardown of the pod's
+    /// PID-namespace reaper leaf ([`ids::pidns_init_leaf`]): pidfds of every
+    /// process still in it are taken first (a later pid reuse can never be
+    /// waited on), `cgroup.kill`, each exit awaited (bounded by
+    /// [`REAPER_TEARDOWN_TIMEOUT`]), then the leaf is removed. `Ok("absent")`
+    /// when there is no leaf (not a shared-PID pod, or already torn down);
+    /// `Err` unless the leaf is provably gone.
+    pub(crate) fn teardown_pidns_init(&self, pod: &PodUid) -> Result<&'static str, String> {
+        if self.cfg.isolation != Isolation::Full {
+            return Ok("absent");
+        }
+        let Ok(leaf) = ids::pidns_init_leaf(&self.cfg.cgroup_parent, pod) else {
+            return Ok("absent");
+        };
+        let dir = match crate::cgroup::open_cgroup_dir(&leaf) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok("absent"),
+            Err(e) => return Err(format!("open {}: {e}", leaf.display())),
+        };
+        let pidfds: Vec<std::os::fd::OwnedFd> = crate::cgroup::procs_at(&dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|pid| {
+                let pid = rustix::process::Pid::from_raw(pid)?;
+                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
+            })
+            .collect();
+        let killed = crate::cgroup::kill_all_at(&dir);
+        let deadline = std::time::Instant::now() + REAPER_TEARDOWN_TIMEOUT;
+        for fd in &pidfds {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let mut p = [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
+            let ts = crate::util::timespec(left);
+            let _ = rustix::event::poll(&mut p, Some(&ts));
+        }
+        // Fd-anchored removal: the leaf must still be the pinned directory
+        // beneath a `cgroup2` parent.
+        match crate::cgroup::try_remove_pinned(&leaf, &dir) {
+            Ok(crate::cgroup::Removal::Removed) => Ok("removed"),
+            Ok(crate::cgroup::Removal::Absent) => Ok("absent"),
+            Ok(crate::cgroup::Removal::Busy) => Err(format!(
+                "reaper leaf {} still populated (cgroup.kill: {killed:?})",
+                leaf.display()
+            )),
+            Err(e) => Err(format!(
+                "remove reaper leaf {}: {e} (cgroup.kill: {killed:?})",
+                leaf.display()
+            )),
+        }
     }
 
     fn remove_sandbox(&mut self, pod: &PodUid) -> Result<(), ApiErr> {
@@ -2020,6 +2107,72 @@ mod tests {
             .0;
         assert_eq!(journal.state().sandboxes[&kept].spec, spec(&kept));
         drop(journal);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Astra R1 P1-6: `shareProcessNamespace` is refused (nothing
+    /// journaled) without `--isolation full`. P1-2: a journaled-Ready
+    /// shared-PID sandbox without provably live pins / reaper is
+    /// `NotReady` (a plain sandbox stays `Ready`). P1-3: once
+    /// `SandboxStopped` is journaled, every retried stop still verifies the
+    /// reaper leaf is gone — a leaf that cannot be proven removed fails the
+    /// stop (retryable `Unavailable`) instead of short-circuiting, and the
+    /// stop succeeds once it is gone.
+    #[test]
+    fn shared_pid_readiness_stop_retry_and_isolation() {
+        let spec = |pod: &PodUid, share_pid: bool| SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        };
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("sharepid");
+        let sp = PodUid::new("sp").unwrap();
+        let (code, msg) = rt.create_sandbox(&spec(&sp, true)).unwrap_err();
+        assert_eq!(code, ErrorCode::Unsupported);
+        assert!(msg.contains("--isolation full"), "{msg}");
+        assert!(!rt.journal.state().sandboxes.contains_key(&sp));
+
+        // Full isolation, journal-only records (no launcher in unit tests).
+        rt.cfg.isolation = Isolation::Full;
+        let plain = PodUid::new("plain").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(spec(&sp, true))))
+            .unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(spec(&plain, false))))
+            .unwrap();
+        let st = rt.sandbox_statuses();
+        let state = |p: &PodUid| {
+            st.iter()
+                .find(|s| &s.spec.pod_uid == p)
+                .map(|s| s.state)
+                .unwrap()
+        };
+        assert_eq!(
+            state(&sp),
+            SandboxState::NotReady,
+            "dead shared-PID sandbox"
+        );
+        assert_eq!(state(&plain), SandboxState::Ready);
+
+        let leaf = ids::pidns_init_leaf(&rt.cfg.cgroup_parent, &sp).unwrap();
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(leaf.join("cgroup.procs"), b"").unwrap();
+        rt.append(EventKind::SandboxStopped(sp.clone())).unwrap();
+        for _ in 0..2 {
+            let (code, msg) = rt.finish_stop_sandbox(&sp).unwrap_err();
+            assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+            assert!(msg.contains("reaper"), "{msg}");
+        }
+        std::fs::remove_file(leaf.join("cgroup.procs")).unwrap();
+        std::fs::remove_dir(&leaf).unwrap();
+        rt.finish_stop_sandbox(&sp).unwrap();
+        assert_eq!(rt.teardown_pidns_init(&sp), Ok("absent"));
+        drop(rt);
         drop(std::fs::remove_dir_all(&dir));
     }
 

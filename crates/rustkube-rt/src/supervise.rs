@@ -573,6 +573,14 @@ impl Rt {
             let _ = epoll::delete(ep, &l.pidfd);
             l.phase = Phase::Done;
             l.stdin = None;
+            let leftovers = kill_leaf_leftovers(l.leaf.as_deref());
+            if leftovers != "none" {
+                emit!(
+                    "RK rt exit_leftovers id={} pid={} leaf={leftovers}",
+                    l.id,
+                    l.pid
+                );
+            }
         }
     }
 
@@ -655,13 +663,15 @@ impl Rt {
                 return false;
             }
         }
+        let mut leftovers = "none";
         if let Some(l) = self.slot_mut(i) {
             l.phase = Phase::Done;
             l.stop_deadline = None;
             l.stdin = None;
+            leftovers = kill_leaf_leftovers(l.leaf.as_deref());
         }
         emit!(
-            "RK rt exited id={id} pid={pid} {status} code={} reason={} via={} oom_kills={} ioctl={outcome:?} anchor_status={anchor_status:?} waited_us={}",
+            "RK rt exited id={id} pid={pid} {status} code={} reason={} via={} oom_kills={} ioctl={outcome:?} anchor_status={anchor_status:?} leaf_leftovers={leftovers} waited_us={}",
             exit.code,
             exit.reason.as_str(),
             via.as_str(),
@@ -1335,7 +1345,16 @@ impl Rt {
                 )
             })?;
         }
-        let target_pid_handoff = match spec.pid_target {
+        // Astra R1 P1-6 / P2-8: one effective PID mode, decided up front from
+        // the journaled sandbox record (`POD` / `NODE` win over `--target`).
+        let pid_mode = effective_pid_mode(
+            self.cfg.isolation == Isolation::Full,
+            self.sandbox_path(&pod).is_some(),
+            &sb_spec,
+            spec.pid_target.is_some(),
+        )
+        .map_err(|why| api_err(ErrorCode::FailedPrecondition, why))?;
+        let target_pid_handoff = match spec.pid_target.filter(|_| pid_mode == PidMode::Target) {
             Some(target_id) => {
                 let target = self
                     .live(&target_id)
@@ -1431,15 +1450,15 @@ impl Rt {
         // come from the journaled sandbox record (also for launches pending
         // across an rt restart): a host-network / host-IPC sandbox has no
         // `net` / `ipc` pin, so the container stays in the host's namespace.
-        // A `pid_target` (ephemeral `targetContainerName`) wins over the
-        // pod-level PID mode — the target already lives in the pod's (or
-        // host's) PID namespace — so the launcher gets exactly one mode.
+        // The PID mode is `pid_mode` exactly (upstream precedence: the
+        // sandbox's `POD` / `NODE` over an ephemeral `--target`), so the
+        // launcher gets exactly one mode.
         let in_sandbox = ls.sandbox.is_some();
         ls.host_network = in_sandbox && sb_spec.host_network;
         ls.host_ipc = in_sandbox && sb_spec.host_ipc;
-        let pod_pid_mode = in_sandbox && !ls.pid_target;
-        ls.share_pid = pod_pid_mode && sb_spec.share_pid;
-        ls.host_pid = pod_pid_mode && sb_spec.host_pid;
+        ls.pid_target = pid_mode == PidMode::Target;
+        ls.share_pid = pid_mode == PidMode::Pod;
+        ls.host_pid = pid_mode == PidMode::Node;
         ls.check_pid_mode()
             .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
         // The launcher re-opens every mount source beneath this root (pinned fd,
@@ -1803,6 +1822,81 @@ impl Rt {
             .flatten()
             .any(|l| l.pod.as_ref() == Some(pod) && l.phase != Phase::Done)
     }
+}
+
+/// Astra R1 P1-1: once a container's entrypoint exit is resolved (natural
+/// exit, or `StopContainer`'s `SIGTERM` honoured by the entrypoint alone),
+/// every process still in **that container's own leaf** is `cgroup.kill`ed.
+/// With a private PID namespace the kernel already did so (the entrypoint
+/// was its PID 1); in a shared-PID (`shareProcessNamespace`), host-PID or
+/// `--target` container the entrypoint is NOT PID 1 of its namespace, so
+/// workers it forked would otherwise outlive it — keeping the old leaf
+/// populated (and running beside a replacement container). Upstream runc
+/// does the same for containers without their own PID namespace. Sibling
+/// containers and the pod reaper live in other leaves and are untouched;
+/// the leaf itself is removed (or parked until `populated 0`) when the
+/// slot is finalized. Returns a log token.
+fn kill_leaf_leftovers(leaf: Option<&std::path::Path>) -> &'static str {
+    let Some(leaf) = leaf else {
+        return "none";
+    };
+    match cgroup::kill_all(leaf) {
+        Ok(()) => "killed",
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "gone",
+        Err(_) => "error",
+    }
+}
+
+/// Effective PID-namespace mode of one container launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PidMode {
+    /// A private PID namespace (`CLONE_NEWPID`), the entrypoint is its PID 1.
+    Container,
+    /// `--target` (ephemeral `targetContainerName`): the target container's.
+    Target,
+    /// `shareProcessNamespace`: the sandbox's pod PID namespace.
+    Pod,
+    /// `hostPID`: the host's.
+    Node,
+}
+
+/// Astra R1 P1-6 / P2-8: the container's effective PID mode, as upstream
+/// kubelet computes it — the sandbox's `POD` (`share_pid`) or `NODE`
+/// (`host_pid`) mode always wins; only a `CONTAINER`-mode sandbox lets an
+/// ephemeral container's `target` select `TARGET` (which then needs a live
+/// target; `POD` / `NODE` never do). `share_pid` without `--isolation full`
+/// (or without a sandbox dir) is refused — never a silent fallback to the
+/// host PID namespace, also for a record recovered from the journal by an rt
+/// now running with weaker isolation.
+///
+/// # Errors
+/// The refusal reason.
+pub(crate) fn effective_pid_mode(
+    full: bool,
+    in_sandbox: bool,
+    sb: &crate::api::SandboxSpec,
+    has_target: bool,
+) -> Result<PidMode, &'static str> {
+    if sb.share_pid && sb.host_pid {
+        return Err("shareProcessNamespace and hostPID cannot both be enabled");
+    }
+    if sb.share_pid {
+        if !full {
+            return Err(crate::handlers::SHARE_PID_NEEDS_FULL_ISOLATION);
+        }
+        if !in_sandbox {
+            return Err("shareProcessNamespace requires the sandbox's pinned pod PID namespace");
+        }
+        return Ok(PidMode::Pod);
+    }
+    if sb.host_pid {
+        return Ok(PidMode::Node);
+    }
+    Ok(if has_target && full {
+        PidMode::Target
+    } else {
+        PidMode::Container
+    })
 }
 
 /// The error for a `StoreRejected{aux: why, aux2: capacity}` answer.
@@ -2531,5 +2625,95 @@ mod tests {
             live.logs_drained(),
             "exited container with both pipes at EOF IS drained"
         );
+    }
+
+    /// Astra R1 P1-6 / P2-8: upstream PID-mode precedence — the sandbox's
+    /// `POD` (`share_pid`) / `NODE` (`host_pid`) always win over an ephemeral
+    /// `--target`, `TARGET` only from a `CONTAINER`-mode sandbox under full
+    /// isolation, and `share_pid` never degrades to the host PID namespace.
+    #[test]
+    fn effective_pid_mode_precedence_and_fail_closed() {
+        let sb = |share_pid: bool, host_pid: bool| crate::api::SandboxSpec {
+            pod_uid: PodUid::new("p").unwrap(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid,
+            host_network: false,
+            host_pid,
+            host_ipc: false,
+            user_ns: None,
+        };
+        for target in [false, true] {
+            assert_eq!(
+                effective_pid_mode(true, true, &sb(true, false), target),
+                Ok(PidMode::Pod),
+                "POD wins over --target={target}"
+            );
+            assert_eq!(
+                effective_pid_mode(true, true, &sb(false, true), target),
+                Ok(PidMode::Node),
+                "NODE wins over --target={target}"
+            );
+            assert_eq!(
+                effective_pid_mode(false, false, &sb(false, true), target),
+                Ok(PidMode::Node)
+            );
+            // `--isolation none` (or no sandbox dir): refused, never host.
+            let e = effective_pid_mode(false, true, &sb(true, false), target).unwrap_err();
+            assert!(e.contains("--isolation full"), "{e}");
+            assert!(effective_pid_mode(true, false, &sb(true, false), target).is_err());
+            assert!(effective_pid_mode(true, true, &sb(true, true), target).is_err());
+        }
+        assert_eq!(
+            effective_pid_mode(true, true, &sb(false, false), true),
+            Ok(PidMode::Target)
+        );
+        assert_eq!(
+            effective_pid_mode(true, true, &sb(false, false), false),
+            Ok(PidMode::Container)
+        );
+        assert_eq!(
+            effective_pid_mode(false, true, &sb(false, false), true),
+            Ok(PidMode::Container),
+            "no --target handoff without full isolation (unchanged)"
+        );
+        // The start path launches with exactly that mode (searched in the
+        // non-test source only).
+        let src = include_str!("supervise.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap();
+        for needle in [
+            "ls.pid_target = pid_mode == PidMode::Target;",
+            "ls.share_pid = pid_mode == PidMode::Pod;",
+            "ls.host_pid = pid_mode == PidMode::Node;",
+            "spec.pid_target.filter(|_| pid_mode == PidMode::Target)",
+        ] {
+            assert!(src.contains(needle), "{needle}");
+        }
+    }
+
+    /// Astra R1 P1-1: every path that marks an entrypoint exit `Done`
+    /// (`try_resolve`, and `mark_exit_done` for exits journaled before an rt
+    /// restart) `cgroup.kill`s that container's own leaf; a leaf that is
+    /// gone / absent is a no-op.
+    #[test]
+    fn entrypoint_exit_kills_its_leaf_leftovers() {
+        assert_eq!(kill_leaf_leftovers(None), "none");
+        let gone = tmpdir("leftovers").join("ctr-x");
+        assert_eq!(kill_leaf_leftovers(Some(&gone)), "gone");
+        let src = include_str!("supervise.rs");
+        for f in [
+            "pub(crate) fn try_resolve(",
+            "pub(crate) fn mark_exit_done(",
+        ] {
+            let start = src.find(f).unwrap();
+            let body = src.get(start..).unwrap();
+            let body = body.get(..body.find("\n    }\n").unwrap()).unwrap();
+            let done = body.find("l.phase = Phase::Done;").expect(f);
+            let kill = body
+                .find("kill_leaf_leftovers(l.leaf.as_deref())")
+                .expect("kills leftovers");
+            assert!(done < kill, "{f}: leftovers killed once Done");
+        }
     }
 }

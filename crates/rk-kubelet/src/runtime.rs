@@ -197,6 +197,17 @@ pub struct SandboxInfo {
     /// Verified active contiguous KEP-127 user-namespace ID mapping of this
     /// sandbox (`None` = host user namespace or unverified pin).
     pub user_ns: Option<UserNsMapping>,
+    /// Observed PID / IPC namespace modes the backend recorded for this
+    /// sandbox (`false` for a sandbox created before they were recorded).
+    /// Astra R1 P1-5: a pod is never adopted into (nor kept in) a sandbox
+    /// whose modes differ from its spec — e.g. a private sandbox for a
+    /// `hostPID` / `hostIPC` node-debug pod
+    /// (`pod_worker::sandbox_namespace_modes_match`).
+    pub host_pid: bool,
+    /// See [`Self::host_pid`]: the sandbox uses the node's IPC namespace.
+    pub host_ipc: bool,
+    /// See [`Self::host_pid`]: `shareProcessNamespace` (one pod PID namespace).
+    pub share_pid: bool,
 }
 
 /// Runtime container state.

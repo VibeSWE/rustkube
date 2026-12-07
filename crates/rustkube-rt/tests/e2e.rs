@@ -2616,6 +2616,20 @@ fn read_until(fd: std::os::fd::OwnedFd, needle: &str, timeout: Duration) -> Stri
 }
 
 /// `field:` of `/proc/<pid>/status`, whitespace-normalized.
+/// The reaper's mount namespace is its own and holds exactly one mount
+/// (its empty tmpfs root): nothing of the host is reachable through
+/// `/proc/1/ns/mnt`.
+fn assert_reaper_mount_ns_is_empty(rp: i32) {
+    assert_ne!(
+        std::fs::read_link(format!("/proc/{rp}/ns/mnt")).unwrap(),
+        std::fs::read_link("/proc/self/ns/mnt").unwrap(),
+        "reaper shares the host mount namespace"
+    );
+    let mi = std::fs::read_to_string(format!("/proc/{rp}/mountinfo")).unwrap();
+    assert_eq!(mi.lines().count(), 1, "reaper mount namespace: {mi}");
+    assert!(mi.contains(" - tmpfs "), "{mi}");
+}
+
 fn status_field(pid: i32, key: &str) -> String {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     status
@@ -2635,12 +2649,42 @@ const PID_PROBE: &str = "echo \"SELF_PID=$$\"; \
     [ -d \"/proc/$HOST_MARK\" ] && echo HOST_PIDS_VISIBLE || echo HOST_PIDS_HIDDEN; \
     [ -s /proc/kcore ] && echo KCORE_VISIBLE || echo KCORE_MASKED; \
     [ -w /proc/sys/kernel/sysrq ] && echo PROC_SYS_RW || echo PROC_SYS_RO; \
+    [ -e \"/dev/shm/$SHM_MARK\" ] && echo HOST_SHM_SEEN || echo HOST_SHM_PRIVATE; \
+    grep ' /dev/shm ' /proc/self/mountinfo | grep -q 'nosuid,nodev,noexec' && echo SHM_HARDENED; \
     sh -c 'sleep 0.2 & exit 0'; sleep 1; z=0; \
     for st in /proc/[0-9]*/stat; do set -- $(cat \"$st\" 2>/dev/null); [ \"$3\" = Z ] && z=$((z+1)); done; \
     echo \"ZOMBIES=$z\"; echo probe-end";
 
-/// Runs [`PID_PROBE`] in `pod` (rootfs, non-privileged, no capabilities) and
-/// returns its log once complete.
+/// `/dev/shm` entry the host-IPC case plants on the node.
+fn shm_mark() -> String {
+    format!("rk-e2e-shm-{}", std::process::id())
+}
+
+/// Host processes whose command line contains `needle`.
+fn host_procs_with(needle: &str) -> usize {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        })
+        .filter(|e| {
+            std::fs::read(e.path().join("cmdline")).is_ok_and(|c| {
+                String::from_utf8_lossy(&c)
+                    .replace('\0', " ")
+                    .contains(needle)
+            })
+        })
+        .count()
+}
+
+/// Runs [`PID_PROBE`] in `pod` (rootfs, non-privileged, no capabilities;
+/// `target`: as an ephemeral `--target` container) and returns its log
+/// once complete.
+#[allow(clippy::too_many_arguments)]
 fn run_pid_probe(
     s: &mut Stack,
     c: &mut Client,
@@ -2649,6 +2693,7 @@ fn run_pid_probe(
     id: &str,
     root: &Path,
     peer_mark: &str,
+    target: Option<ContainerId>,
 ) -> String {
     let rootfs = root.to_string_lossy().into_owned();
     let cid = s.run_sh(c, pod, id, PID_PROBE, |sp| {
@@ -2656,6 +2701,8 @@ fn run_pid_probe(
         sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
         sp.env.push(format!("PEER_MARK={peer_mark}"));
         sp.env.push(format!("HOST_MARK={}", std::process::id()));
+        sp.env.push(format!("SHM_MARK={}", shm_mark()));
+        sp.pid_target = target;
     });
     let ex = wait_exit(ev, cid, Duration::from_secs(20));
     assert_eq!(exit_of(&ex).code, 0, "{id} exited {ex:?}");
@@ -2737,6 +2784,7 @@ fn shared_pid_namespace_sandbox() {
         status_field(rp, "NSpid:").ends_with(" 1"),
         "reaper is PID 1 of the pod namespace"
     );
+    assert_reaper_mount_ns_is_empty(rp);
     let pod_pid_ns = std::fs::read_link(format!("/proc/{rp}/ns/pid")).unwrap();
     assert_ne!(pod_pid_ns, host_pid, "never the host PID namespace");
 
@@ -2757,7 +2805,7 @@ fn shared_pid_namespace_sandbox() {
         pod_pid_ns,
         "container A joined the pod PID namespace"
     );
-    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "sp-b", &root, "91829");
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "sp-b", &root, "91829", None);
     let pidns_want = format!("PIDNS={}", pod_pid_ns.display());
     for want in [
         "PEER_SEEN",
@@ -2776,17 +2824,130 @@ fn shared_pid_namespace_sandbox() {
         "no container is PID 1: {log}"
     );
 
+    // Astra R1 P1-1: the entrypoint is not PID 1 here, so workers it forks
+    // (detached from the log pipes) must die with it — on a natural exit
+    // and on `StopContainer` alike — while sibling container A runs on.
+    let sh_spec = |sp: &mut rustkube_rt::api::ContainerSpec| {
+        sp.rootfs = rootfs.clone();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+    };
+    let w = s.run_sh(
+        &mut c,
+        &pod,
+        "sp-w",
+        "sleep 91833 >/dev/null 2>&1 & exit 0",
+        sh_spec,
+    );
+    let ex = wait_exit(&mut ev, w, Duration::from_secs(10));
+    assert_eq!(exit_of(&ex).code, 0, "{ex:?}");
+    assert!(
+        wait_until(Duration::from_secs(5), || host_procs_with("sleep 91833")
+            == 0),
+        "a worker outlived its (non-PID-1) entrypoint's exit"
+    );
+    let t = s.run_sh(
+        &mut c,
+        &pod,
+        "sp-t",
+        "trap 'exit 0' TERM; sleep 91834 >/dev/null 2>&1 & sleep 91835 & wait",
+        sh_spec,
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || host_procs_with("sleep 91834")
+            == 1),
+        "worker started"
+    );
+    c.stop_container(t, 30_000).unwrap();
+    let ex = wait_exit(&mut ev, t, Duration::from_secs(10));
+    assert_eq!(exit_of(&ex).code, 0, "entrypoint honoured SIGTERM: {ex:?}");
+    assert!(
+        wait_until(Duration::from_secs(5), || host_procs_with("sleep 91834")
+            == 0
+            && host_procs_with("sleep 91835") == 0),
+        "workers outlived StopContainer of their (non-PID-1) entrypoint"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || !leaf(&s, "sp", "sp-t").exists()),
+        "stopped container's leaf emptied and removed"
+    );
+    assert_eq!(
+        c.container_status(a).unwrap().state,
+        ContainerState::Running
+    );
+    assert_eq!(host_procs_with("sleep 91829"), 1, "sibling untouched");
+
+    // Astra R1 P2-8: the sandbox's POD mode wins over `--target` — an
+    // ephemeral container targeting an EXITED container still starts, in
+    // the pod PID namespace (no live target needed, no target procfs).
+    let log = run_pid_probe(
+        &mut s,
+        &mut c,
+        &mut ev,
+        &pod,
+        "sp-e",
+        &root,
+        "91829",
+        Some(w),
+    );
+    assert!(
+        log.contains(&pidns_want) && log.contains("PID1_REAPER"),
+        "{log}"
+    );
+
+    // Astra R1 P1-2: a shared-PID sandbox whose reaper died is NotReady.
+    let dead = PodUid::new("sp-dead").unwrap();
+    c.create_sandbox(spec("sp-dead")).unwrap();
+    let dead_leaf = s
+        .cgroup
+        .as_ref()
+        .unwrap()
+        .join("pod-sp-dead")
+        .join(rustkube_rt::ids::PIDNS_INIT_LEAF);
+    let dead_rp: i32 = std::fs::read_to_string(dead_leaf.join("cgroup.procs"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let ready = |c: &mut Client| {
+        c.list_sandboxes()
+            .unwrap()
+            .iter()
+            .find(|x| x.spec.pod_uid == dead)
+            .map(|x| x.state)
+    };
+    assert_eq!(ready(&mut c), Some(rustkube_rt::api::SandboxState::Ready));
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(dead_rp).unwrap(),
+        rustix::process::Signal::KILL,
+    )
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || ready(&mut c)
+            == Some(rustkube_rt::api::SandboxState::NotReady)),
+        "dead shared-PID sandbox still reported Ready"
+    );
+    c.stop_sandbox(&dead, 0).unwrap();
+    c.remove_sandbox(&dead).unwrap();
+    assert!(!dead_leaf.exists());
+
     // Restart: `share_pid` comes back from the journal.
     s.kill_rt(&mut c);
     let mut c = s.client();
     let mut ev = s.client();
     ev.subscribe(0).unwrap();
-    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "sp-c", &root, "91829");
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "sp-c", &root, "91829", None);
     assert!(
         log.contains("PEER_SEEN") && log.contains("PID1_REAPER"),
         "{log}"
     );
 
+    c.stop_sandbox(&pod, 0).unwrap();
+    // Astra R1 P1-3: the stop answered only once the reaper leaf is gone;
+    // a retried stop re-verifies it (idempotent, still success).
+    assert!(
+        !reaper_leaf.exists(),
+        "reaper leaf removed by StopPodSandbox"
+    );
     c.stop_sandbox(&pod, 0).unwrap();
     assert!(
         wait_until(Duration::from_secs(10), || !Path::new(&format!(
@@ -2863,22 +3024,64 @@ fn host_pid_and_ipc_sandbox() {
         "host_pid / host_ipc journaled: {sb:?}"
     );
     let want_ns = format!("PIDNS={} IPCNS={}", host_pid.display(), host_ipc.display());
-    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "hp-a", &root, "none");
+    // Astra R1 P2-7: under hostIPC `/dev/shm` is the node's (POSIX shm is
+    // shared like SysV IPC), still `nosuid,nodev,noexec`.
+    let host_shm = Path::new("/dev/shm").join(shm_mark());
+    std::fs::write(&host_shm, b"node").unwrap();
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "hp-a", &root, "none", None);
     for want in [
         want_ns.as_str(),
         "HOST_PIDS_VISIBLE",
         "PID1_OTHER",
         "KCORE_MASKED",
         "PROC_SYS_RO",
+        "HOST_SHM_SEEN",
+        "SHM_HARDENED",
     ] {
         assert!(log.contains(want), "missing {want}: {log}");
     }
     assert!(!log.contains("SELF_PID=1\n"), "{log}");
 
+    // Astra R1 P1-1: a hostPID entrypoint is not PID 1 either — its
+    // detached worker dies with it.
+    let rootfs = root.to_string_lossy().into_owned();
+    let w = s.run_sh(
+        &mut c,
+        &pod,
+        "hp-w",
+        "sleep 91837 >/dev/null 2>&1 & exit 0",
+        |sp| {
+            sp.rootfs = rootfs.clone();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    let ex = wait_exit(&mut ev, w, Duration::from_secs(10));
+    assert_eq!(exit_of(&ex).code, 0, "{ex:?}");
+    assert!(
+        wait_until(Duration::from_secs(5), || host_procs_with("sleep 91837")
+            == 0),
+        "a hostPID worker outlived its entrypoint's exit"
+    );
+    // Astra R1 P2-8: NODE mode wins over `--target` (an exited target).
+    let log = run_pid_probe(
+        &mut s,
+        &mut c,
+        &mut ev,
+        &pod,
+        "hp-e",
+        &root,
+        "none",
+        Some(w),
+    );
+    assert!(
+        log.contains(&want_ns) && log.contains("HOST_PIDS_VISIBLE"),
+        "{log}"
+    );
+
     // Control: a regular sandbox keeps its own pid / ipc namespaces.
     let reg = PodUid::new("hp-reg").unwrap();
     c.create_sandbox(spec("hp-reg", false)).unwrap();
-    let log = run_pid_probe(&mut s, &mut c, &mut ev, &reg, "hp-r", &root, "none");
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &reg, "hp-r", &root, "none", None);
     assert!(
         !log.contains(&format!("PIDNS={} ", host_pid.display())),
         "{log}"
@@ -2888,13 +3091,17 @@ fn host_pid_and_ipc_sandbox() {
         "{log}"
     );
     assert!(log.contains("HOST_PIDS_HIDDEN"), "{log}");
+    assert!(
+        log.contains("HOST_SHM_PRIVATE") && log.contains("SHM_HARDENED"),
+        "{log}"
+    );
 
     // Restart: `host_pid` / `host_ipc` come back from the journal.
     s.kill_rt(&mut c);
     let mut c = s.client();
     let mut ev = s.client();
     ev.subscribe(0).unwrap();
-    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "hp-b", &root, "none");
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "hp-b", &root, "none", None);
     assert!(log.contains(&want_ns), "{log}");
 
     for p in [&pod, &reg] {
@@ -2903,7 +3110,102 @@ fn host_pid_and_ipc_sandbox() {
     }
     assert!(!dir.exists());
     assert_eq!(std::fs::read_link("/proc/self/ns/ipc").unwrap(), host_ipc);
+    assert!(host_shm.exists(), "the node's /dev/shm entry survives");
+    std::fs::remove_file(&host_shm).unwrap();
     println!("RK e2e host_pid_and_ipc_sandbox ok");
+}
+
+/// Astra R1 P1-4 (`hostUsers: false` + `shareProcessNamespace`): the pod
+/// PID namespace is created inside — and owned by (`NS_GET_USERNS`) — the
+/// pod's user namespace pinned at `<sandbox>/user`, never the host's; its
+/// reaper runs as the pod's mapped 65535 (host `host_start + 65535`) with no
+/// capabilities, and user-namespaced containers share it with each other.
+fn userns_shared_pid_namespace() {
+    use std::os::unix::fs::MetadataExt;
+    let mut s = stack("usernspid", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let mapping = rustkube_rt::api::UserNsMapping {
+        host_start: 131_072,
+        length: 65_536,
+    };
+    let pod = PodUid::new("usp").unwrap();
+    c.create_sandbox(SandboxSpec {
+        pod_uid: pod.clone(),
+        name: "usp".into(),
+        namespace: "default".into(),
+        hostname: "usp-host".into(),
+        share_pid: true,
+        host_network: false,
+        host_pid: false,
+        host_ipc: false,
+        user_ns: Some(mapping),
+    })
+    .unwrap();
+    let dir = s.run_dir.join("sandboxes").join("usp");
+    let reaper_leaf = s
+        .cgroup
+        .as_ref()
+        .unwrap()
+        .join("pod-usp")
+        .join(rustkube_rt::ids::PIDNS_INIT_LEAF);
+    let rp: i32 = std::fs::read_to_string(reaper_leaf.join("cgroup.procs"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let id = format!("{0} {0} {0} {0}", 131_072 + 65_535);
+    assert_eq!(status_field(rp, "Uid:"), id);
+    assert_eq!(status_field(rp, "Gid:"), id);
+    for cap in ["CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"] {
+        assert_eq!(status_field(rp, cap), "0000000000000000", "{cap}");
+    }
+    assert!(status_field(rp, "NSpid:").ends_with(" 1"));
+    assert_reaper_mount_ns_is_empty(rp);
+    let pid_ns = std::fs::File::open(format!("/proc/{rp}/ns/pid")).unwrap();
+    let owner = rustkube_rt::sys::ns_get_userns(&pid_ns).unwrap();
+    let owner = rustix::fs::fstat(&owner).unwrap();
+    let pin = std::fs::metadata(dir.join("user")).unwrap();
+    assert_eq!(
+        (owner.st_dev, owner.st_ino),
+        (pin.dev(), pin.ino()),
+        "the pod PID namespace is owned by the pod user namespace"
+    );
+    let host_user = std::fs::metadata("/proc/self/ns/user").unwrap();
+    assert_ne!(
+        owner.st_ino,
+        host_user.ino(),
+        "never the host user namespace"
+    );
+
+    let rootfs = root.to_string_lossy().into_owned();
+    let a = s.run_sh(
+        &mut c,
+        &pod,
+        "usp-a",
+        "trap 'exit 0' TERM; sleep 91836 & wait",
+        |sp| {
+            sp.rootfs = rootfs.clone();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    let a_pid = c.container_status(a).unwrap().pid;
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{a_pid}/ns/pid")).unwrap(),
+        std::fs::read_link(format!("/proc/{rp}/ns/pid")).unwrap(),
+        "user-namespaced container joined the pod PID namespace"
+    );
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "usp-b", &root, "91836", None);
+    for want in ["PEER_SEEN", "PID1_REAPER", "PID1_ROOT_DENIED", "ZOMBIES=0"] {
+        assert!(log.contains(want), "missing {want}: {log}");
+    }
+    c.stop_sandbox(&pod, 0).unwrap();
+    assert!(!reaper_leaf.exists());
+    c.remove_sandbox(&pod).unwrap();
+    assert!(!dir.exists());
+    println!("RK e2e userns_shared_pid_namespace ok");
 }
 
 /// Bug 3 (`kubectl debug -it --target=app`: exit 129 with empty attach
@@ -3027,6 +3329,7 @@ fn main() -> ExitCode {
         ("host_network_sandbox", host_network_sandbox),
         ("shared_pid_namespace_sandbox", shared_pid_namespace_sandbox),
         ("host_pid_and_ipc_sandbox", host_pid_and_ipc_sandbox),
+        ("userns_shared_pid_namespace", userns_shared_pid_namespace),
         (
             "ephemeral_target_tty_attach_and_logs",
             ephemeral_target_tty_attach_and_logs,

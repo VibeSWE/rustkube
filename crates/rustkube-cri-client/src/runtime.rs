@@ -1249,6 +1249,7 @@ impl CriPodRuntime {
 
     fn sandbox_info(&self, pod_uid: String, sb: &PodSandbox) -> SandboxInfo {
         let meta = sb.metadata.clone().unwrap_or_default();
+        let ann = |k: &str| sb.annotations.get(k).map(String::as_str) == Some("true");
         SandboxInfo {
             pod_uid,
             name: meta.name,
@@ -1262,6 +1263,12 @@ impl CriPodRuntime {
             // Proven only on demand ([`Self::pod_sandbox_impl`]).
             user_namespace: None,
             user_ns: None,
+            // Recorded at creation ([`Self::sandbox_config`]); a sandbox
+            // without the annotations (older adapter) reports `false`, so a
+            // hostPID / hostIPC / shared-PID pod recreates it.
+            host_pid: ann(ANNOTATION_HOST_PID),
+            host_ipc: ann(ANNOTATION_HOST_IPC),
+            share_pid: ann(ANNOTATION_SHARE_PID),
         }
     }
 

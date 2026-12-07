@@ -2477,6 +2477,9 @@ impl PodRuntime for FakeRuntime {
                                         .and_then(crate::runtime::UserNamespaceMapping::to_user_ns)
                                 })
                             },
+                            host_pid: cfg.host_pid,
+                            host_ipc: cfg.host_ipc,
+                            share_pid: cfg.share_pid,
                         })
                         .collect()))
                 }
@@ -2521,6 +2524,9 @@ impl PodRuntime for FakeRuntime {
                             .as_ref()
                             .and_then(crate::runtime::UserNamespaceMapping::to_user_ns)
                     }),
+                    host_pid: cfg.host_pid,
+                    host_ipc: cfg.host_ipc,
+                    share_pid: cfg.share_pid,
                 },
             )))
         };

@@ -1450,6 +1450,9 @@ pub fn sandbox_info_with_handler(
         runtime_handler,
         user_namespace: user_ns.map(rk_kubelet::runtime::UserNsMapping::to_user_namespace),
         user_ns,
+        host_pid: s.spec.host_pid,
+        host_ipc: s.spec.host_ipc,
+        share_pid: s.spec.share_pid,
     }
 }
 
@@ -3368,6 +3371,26 @@ mod tests {
             created_ns: 99,
         });
         assert_eq!(info.user_ns, Some(mapping));
+        // Astra R1 P1-5: the journaled namespace modes are the observed ones.
+        assert!(!info.host_pid && !info.host_ipc && !info.share_pid);
+        for (hp, hi, sp) in [(true, true, false), (false, false, true)] {
+            let info = sandbox_info(&SandboxStatus {
+                spec: rustkube_rt::api::SandboxSpec {
+                    pod_uid: rustkube_rt::ids::PodUid::new("modes").expect("uid"),
+                    name: "m".to_owned(),
+                    namespace: "ns".to_owned(),
+                    hostname: "m".to_owned(),
+                    share_pid: sp,
+                    host_network: hp,
+                    host_pid: hp,
+                    host_ipc: hi,
+                    user_ns: None,
+                },
+                state: SandboxState::Ready,
+                created_ns: 1,
+            });
+            assert_eq!((info.host_pid, info.host_ipc, info.share_pid), (hp, hi, sp));
+        }
 
         sb.user_ns = Some(rk_kubelet::runtime::UserNsMapping {
             host_start: 0,

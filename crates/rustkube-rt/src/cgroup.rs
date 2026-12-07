@@ -259,6 +259,18 @@ pub fn join_pid_at(dir: &std::fs::File, pid: i32) -> io::Result<()> {
     write_at(dir, "cgroup.procs", &pid.to_string())
 }
 
+/// The pids in `cgroup.procs` of the cgroup pinned by `dir` (raw pids of
+/// the caller's PID namespace; unparsable lines are skipped).
+///
+/// # Errors
+/// Read failure.
+pub fn procs_at(dir: &std::fs::File) -> io::Result<Vec<i32>> {
+    Ok(read_at(dir, "cgroup.procs")?
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect())
+}
+
 /// Writes `1` to `cgroup.kill` of the cgroup pinned by `dir`.
 ///
 /// # Errors

@@ -693,6 +693,23 @@ impl Rt {
         }
         let orphan_sandboxes = self.sweep_orphan_sandboxes(run_dir_fd);
         let orphan_pod_cgroups = self.sweep_orphan_pod_cgroups();
+        // Astra R1 P1-3: a `StopPodSandbox` that crashed after journaling
+        // `SandboxStopped` may have left its pod PID-namespace reaper alive:
+        // finish (and verify) that teardown now, not only on the retry.
+        let stopped: Vec<PodUid> = self
+            .journal
+            .state()
+            .sandboxes
+            .iter()
+            .filter(|(_, s)| s.stopped)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for pod in stopped {
+            let r = self.teardown_pidns_init(&pod);
+            if r != Ok("absent") {
+                emit!("RK rt recovery_stopped_sandbox_reaper pod={pod} result={r:?}");
+            }
+        }
         // Crash-window exits resolve now (bounded by the pending deadline).
         let pending: Vec<usize> = (0..self.slots.len()).collect();
         let mut crash_window_exits = 0u32;
@@ -758,8 +775,11 @@ impl Rt {
             };
             let _ = rustix::fs::unlinkat(&sandboxes, pod.as_str(), AtFlags::REMOVEDIR);
             // An orphaned shared-PID reaper keeps its leaf (and the pod
-            // cgroup) populated: kill it so the pod cgroup can go.
-            let _ = self.kill_pidns_init(&pod);
+            // cgroup) populated: kill it (verified) so the pod cgroup can go.
+            let reaper = self.teardown_pidns_init(&pod);
+            if reaper != Ok("absent") {
+                emit!("RK rt orphan_sandbox_reaper pod={pod} result={reaper:?}");
+            }
             if self.cfg.isolation == Isolation::Full {
                 if let Ok(cg) = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, &pod) {
                     self.remove_pod_cgroup(pod.clone(), cg);
@@ -812,6 +832,9 @@ impl Rt {
     /// Empty child cgroups (leftover leaves nothing tracks any more) are `rmdir`ed
     /// first; populated ones just keep the pod `Busy`.
     pub(crate) fn remove_pod_cgroup(&mut self, pod: PodUid, path: PathBuf) -> &'static str {
+        // Astra R1 P1-3: a shared-PID reaper still alive in its leaf is
+        // `cgroup.kill`ed first on every attempt (also every busy retry).
+        let _ = crate::cgroup::kill_all(&path.join(crate::ids::PIDNS_INIT_LEAF));
         if let Ok(rd) = std::fs::read_dir(&path) {
             for e in rd.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_dir()) {

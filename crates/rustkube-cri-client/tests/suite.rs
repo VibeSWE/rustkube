@@ -3590,3 +3590,38 @@ async fn runtime_ready_follows_the_runtime_ready_condition() {
     assert!(rt.runtime_ready().await);
     srv.stop().await;
 }
+
+/// Astra R1 P1-5: the PID / IPC namespace modes recorded at
+/// `RunPodSandbox` (annotations) come back as the observed modes of
+/// `SandboxInfo`, which the kubelet compares with the pod before adopting
+/// or keeping a sandbox; a sandbox without them reports `false`.
+#[tokio::test]
+async fn sandbox_info_reports_recorded_namespace_modes() {
+    let srv = MockServer::start("nsmodes").await;
+    let logs = TempDir::new("logs");
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    rt.create_sandbox(&SandboxConfig {
+        host_pid: true,
+        host_ipc: true,
+        ..sandbox("hp", rt.handler())
+    })
+    .await
+    .expect("host-namespace sandbox");
+    rt.create_sandbox(&SandboxConfig {
+        share_pid: true,
+        ..sandbox("sp", rt.handler())
+    })
+    .await
+    .expect("shared-pid sandbox");
+    rt.create_sandbox(&sandbox("pl", rt.handler()))
+        .await
+        .expect("plain sandbox");
+    let list = rt.list_sandboxes().await.expect("list");
+    let modes = |uid: &str| {
+        let s = list.iter().find(|s| s.pod_uid == uid).expect(uid);
+        (s.host_pid, s.host_ipc, s.share_pid)
+    };
+    assert_eq!(modes("hp"), (true, true, false));
+    assert_eq!(modes("sp"), (false, false, true));
+    assert_eq!(modes("pl"), (false, false, false));
+}

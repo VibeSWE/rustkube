@@ -1342,6 +1342,12 @@ impl<E: KubeletEnv> Worker<E> {
     /// sandbox's active mapping matches that range; host-users pod ⇒ sandbox
     /// has no userns).
     fn sandbox_user_ns_matches(&self, s: &SandboxInfo, runtime_handler: &str) -> bool {
+        // Astra R1 P1-5: PID / IPC namespace modes first (every caller —
+        // adoption, post-create verification, reconcile — recreates on
+        // `false`).
+        if !sandbox_namespace_modes_match(&self.pod, s) {
+            return false;
+        }
         if !self
             .sh
             .deps
@@ -2028,6 +2034,8 @@ impl<E: KubeletEnv> Worker<E> {
                     "sandbox runtime handler {:?} does not serve the requested handler {runtime_handler:?}",
                     s.runtime_handler
                 ))
+            } else if !sandbox_namespace_modes_match(&self.pod, s) {
+                Some(namespace_modes_mismatch(&self.pod, s))
             } else if !self.sandbox_user_ns_matches(s, &runtime_handler) {
                 Some("sandbox user namespace does not match requested isolation".to_owned())
             } else {
@@ -2291,6 +2299,8 @@ impl<E: KubeletEnv> Worker<E> {
                         "sandbox runtime handler {:?} does not serve the requested handler {:?}",
                         s.runtime_handler, cfg.runtime_handler
                     )
+                } else if !sandbox_namespace_modes_match(&pod, &s) {
+                    namespace_modes_mismatch(&pod, &s)
                 } else {
                     "sandbox user namespace does not match requested isolation".to_owned()
                 };
@@ -5340,10 +5350,6 @@ pub(crate) async fn teardown_pod_offline<E: KubeletEnv, C: Send + Sync + 'static
     first.map_or(Ok(()), Err)
 }
 
-/// The sandbox request of `pod` (uid `uid`), carrying every isolation
-/// requirement the runtime must honour or refuse (`hostNetwork`, `hostPID`,
-/// `hostIPC`, `shareProcessNamespace`, `runtimeClassName`, `privileged`,
-/// `hostUsers: false`).
 /// Whether `pod` declares any KEP-4639 `image` volume.
 fn has_image_volumes(pod: &v1::Pod) -> bool {
     pod.spec
@@ -5352,6 +5358,37 @@ fn has_image_volumes(pod: &v1::Pod) -> bool {
         .any(|v| v.volume_source.image.is_some())
 }
 
+/// Astra R1 P1-5: the observed PID / IPC namespace modes of sandbox `s`
+/// (`hostPID`, `hostIPC`, `shareProcessNamespace`, as recorded by its
+/// backend) are exactly what `pod` requests. Checked on restart adoption,
+/// after (idempotent) creation and on every reconcile, so a pod is never
+/// adopted into — or kept in — a pre-upgrade or mismatched sandbox (e.g. a
+/// private-PID sandbox for a `hostPID` node-debug pod, or a host-PID one
+/// for a regular pod); a mismatch is recreated.
+pub(crate) fn sandbox_namespace_modes_match(pod: &v1::Pod, s: &SandboxInfo) -> bool {
+    s.host_pid == pod.spec.host_pid
+        && s.host_ipc == pod.spec.host_ipc
+        && s.share_pid == pod.spec.share_process_namespace.unwrap_or(false)
+}
+
+/// Event text for a [`sandbox_namespace_modes_match`] mismatch.
+fn namespace_modes_mismatch(pod: &v1::Pod, s: &SandboxInfo) -> String {
+    format!(
+        "sandbox namespace modes (hostPID={}, hostIPC={}, shareProcessNamespace={}) do not match \
+         the pod (hostPID={}, hostIPC={}, shareProcessNamespace={})",
+        s.host_pid,
+        s.host_ipc,
+        s.share_pid,
+        pod.spec.host_pid,
+        pod.spec.host_ipc,
+        pod.spec.share_process_namespace.unwrap_or(false)
+    )
+}
+
+/// The sandbox request of `pod` (uid `uid`), carrying every isolation
+/// requirement the runtime must honour or refuse (`hostNetwork`, `hostPID`,
+/// `hostIPC`, `shareProcessNamespace`, `runtimeClassName`, `privileged`,
+/// `hostUsers: false`).
 fn sandbox_config(uid: &str, pod: &v1::Pod, runtime_handler: String) -> SandboxConfig {
     SandboxConfig {
         pod_uid: uid.to_owned(),
@@ -5462,6 +5499,72 @@ mod tests {
         assert!(cfg.share_pid && !cfg.host_pid && !cfg.host_ipc);
     }
 
+    /// Astra R1 P1-5: the observed namespace modes must equal the pod's,
+    /// field by field; a pre-upgrade sandbox (all `false`) only matches a
+    /// pod that requests none of them.
+    #[test]
+    fn sandbox_namespace_modes_match_field_by_field() {
+        let info = |host_pid: bool, host_ipc: bool, share_pid: bool| SandboxInfo {
+            pod_uid: "u".to_owned(),
+            name: "p".to_owned(),
+            namespace: "ns".to_owned(),
+            ready: true,
+            created_ns: 0,
+            runtime_handler: Some(String::new()),
+            user_namespace: None,
+            user_ns: None,
+            host_pid,
+            host_ipc,
+            share_pid,
+        };
+        let mut pod = v1::Pod::default();
+        assert!(sandbox_namespace_modes_match(
+            &pod,
+            &info(false, false, false)
+        ));
+        for m in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(
+                !sandbox_namespace_modes_match(&pod, &info(m.0, m.1, m.2)),
+                "{m:?}"
+            );
+        }
+        pod.spec.host_pid = true;
+        pod.spec.host_ipc = true;
+        assert!(!sandbox_namespace_modes_match(
+            &pod,
+            &info(false, false, false)
+        ));
+        assert!(!sandbox_namespace_modes_match(
+            &pod,
+            &info(true, false, false)
+        ));
+        assert!(sandbox_namespace_modes_match(
+            &pod,
+            &info(true, true, false)
+        ));
+        pod.spec.host_pid = false;
+        pod.spec.host_ipc = false;
+        pod.spec.share_process_namespace = Some(true);
+        assert!(sandbox_namespace_modes_match(
+            &pod,
+            &info(false, false, true)
+        ));
+        assert!(!sandbox_namespace_modes_match(
+            &pod,
+            &info(false, false, false)
+        ));
+        let why = namespace_modes_mismatch(&pod, &info(false, false, false));
+        assert!(
+            why.contains("shareProcessNamespace=false")
+                && why.contains("shareProcessNamespace=true"),
+            "{why}"
+        );
+    }
+
     fn info(name: &str, attempt: u32) -> ContainerInfo {
         ContainerInfo {
             id: format!("{name}-{attempt}"),
@@ -5489,6 +5592,9 @@ mod tests {
             runtime_handler: h.map(str::to_owned),
             user_namespace: None,
             user_ns: None,
+            host_pid: false,
+            host_ipc: false,
+            share_pid: false,
         };
         assert!(sandbox_matches_required_handler(&sb(Some("")), ""));
         assert!(sandbox_matches_required_handler(&sb(None), ""));
@@ -5519,6 +5625,9 @@ mod tests {
             runtime_handler: h.map(str::to_owned),
             user_namespace: None,
             user_ns: None,
+            host_pid: false,
+            host_ipc: false,
+            share_pid: false,
         };
         assert!(!post_create_sandbox_confirmed_stale(&Ok(None), "runsc"));
         assert!(!post_create_sandbox_confirmed_stale(

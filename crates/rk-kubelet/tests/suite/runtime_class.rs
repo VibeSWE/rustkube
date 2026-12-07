@@ -657,3 +657,57 @@ async fn runtime_pull_errors_never_publish_the_pod_credential() {
     }
     h.kubelet.shutdown().await;
 }
+
+/// Astra R1 P1-5: restart adoption (and post-create verification) compares
+/// the sandbox's observed PID / IPC namespace modes with the pod. A Ready
+/// leftover sandbox with matching handler and IPs but private PID / IPC
+/// namespaces (a pre-upgrade sandbox) is never adopted for a `hostPID` +
+/// `hostIPC` node-debug pod: it is torn down and re-created with the host
+/// modes; a leftover whose modes match is adopted as before.
+#[tokio::test(start_paused = true)]
+async fn host_pid_ipc_pod_never_adopts_a_mismatched_sandbox() {
+    let h = Harness::start().await;
+    h.rt.manage_network(Some(vec!["10.244.0.8".to_owned()]));
+    let mut p = pod("node-debug", vec![container("app")]);
+    p.spec.host_pid = true;
+    p.spec.host_ipc = true;
+    let uid = h.create_pod(&p).metadata.uid;
+    // No await before this: the leftover exists before the first sync.
+    h.rt.create_sandbox(&leftover_sandbox(&uid, "node-debug", None))
+        .await
+        .expect("leftover private-namespace sandbox");
+    wait_until("recreated with host modes", Duration::from_secs(60), || {
+        h.rt.sandbox_config(&uid)
+            .is_some_and(|c| c.host_pid && c.host_ipc && !c.share_pid)
+            && running(&h, "node-debug")
+    })
+    .await;
+    assert!(h.has_event("SandboxChanged", "namespace modes"));
+    assert!(
+        h.ops_matching(&format!("create_sandbox {uid}")).len() >= 2,
+        "torn down and re-created, not adopted"
+    );
+
+    // Matching modes: adopted, never re-created.
+    let mut q = pod("node-debug-ok", vec![container("app")]);
+    q.spec.host_pid = true;
+    q.spec.host_ipc = true;
+    let ok = h.create_pod(&q).metadata.uid;
+    h.rt.create_sandbox(&SandboxConfig {
+        host_pid: true,
+        host_ipc: true,
+        ..leftover_sandbox(&ok, "node-debug-ok", None)
+    })
+    .await
+    .expect("leftover host-namespace sandbox");
+    wait_until("adopted and running", Duration::from_secs(30), || {
+        running(&h, "node-debug-ok")
+    })
+    .await;
+    assert_eq!(
+        h.ops_matching(&format!("create_sandbox {ok}")).len(),
+        1,
+        "adopted, never re-created"
+    );
+    h.kubelet.shutdown().await;
+}
