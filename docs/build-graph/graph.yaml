@@ -2509,8 +2509,7 @@
   title: kubebuilder/controller-runtime operator and dynamic client
   phase: 2
   track: test
-  status: todo
-  reopened: "Reopened 2026-12-05: depends on reopened rk-admission-policy-webhooks (shipped-server definition of done)."
+  status: done
   depends_on:
   - rk-crd
   - rk-admission-policy-webhooks
@@ -2529,6 +2528,8 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-06: tools/controller-runtime-operator go test -race PASS against shipped release rustkube-server-single at ea993274 (strict full mode, 0 partial skips: ShippedServerDiscovery, AdmissionDefaultingAndValidatingWebhooks, CRDMultiVersionConversionScaleAndTable, ConversionPreservesExplicitZeroReplicas, ReconcilerFinalizerStatusAndSSA, OwnerRefGarbageCollectionOfCRChildren, DynamicClientAndRESTMapper, MetadataOnlyInformers, LeaderElectionFailover, plus all harness/signal tests PASS)."
 - id: test-client-libs-polyglot
   kind: test-gate
   title: Official kubernetes-client libraries (python, java, javascript, csharp) smoke
