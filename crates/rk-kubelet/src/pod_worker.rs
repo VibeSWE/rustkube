@@ -1631,6 +1631,13 @@ impl<E: KubeletEnv> Worker<E> {
     /// succeeded, so a failed write keeps the old, due deadline and the
     /// refresh is retried with the short back-off.
     async fn refresh_volumes(&mut self) -> Result<()> {
+        // A refresh may (re)publish an image volume: shared image-GC gate.
+        let sh = Arc::clone(&self.sh);
+        let _publication = if has_image_volumes(&self.pod) {
+            Some(sh.image_gc_gate.read().await)
+        } else {
+            None
+        };
         let pending = self.fetch_sources(true).await?;
         let plans = plan_volumes(&self.pod, &pending, &self.facts())?;
         let vols = Arc::clone(&self.sh.deps.volumes);
@@ -1656,6 +1663,15 @@ impl<E: KubeletEnv> Worker<E> {
         if self.st.volumes.is_some() {
             return Ok(true);
         }
+        // The image-GC gate is held SHARED from the image-volume pull until
+        // the setup below persisted the ownership records (the GC roots):
+        // image GC never sweeps a layer pulled for a volume in between.
+        let sh = Arc::clone(&self.sh);
+        let _publication = if has_image_volumes(&self.pod) {
+            Some(sh.image_gc_gate.read().await)
+        } else {
+            None
+        };
         // KEP-4639 image volumes are pulled before anything is materialised.
         let Some(images) = Box::pin(self.resolve_image_volumes()).await? else {
             return Ok(false);
@@ -5327,6 +5343,14 @@ pub(crate) async fn teardown_pod_offline<E: KubeletEnv, C: Send + Sync + 'static
 /// The sandbox request of `pod` (uid `uid`), carrying every isolation
 /// requirement the runtime must honour or refuse (`hostNetwork`,
 /// `shareProcessNamespace`, `runtimeClassName`, `privileged`, `hostUsers: false`).
+/// Whether `pod` declares any KEP-4639 `image` volume.
+fn has_image_volumes(pod: &v1::Pod) -> bool {
+    pod.spec
+        .volumes
+        .iter()
+        .any(|v| v.volume_source.image.is_some())
+}
+
 fn sandbox_config(uid: &str, pod: &v1::Pod, runtime_handler: String) -> SandboxConfig {
     SandboxConfig {
         pod_uid: uid.to_owned(),

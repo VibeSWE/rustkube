@@ -259,15 +259,48 @@ async fn reclaim_node_disk<E: KubeletEnv>(
     //    kubelet restart and the pod object's deletion until orphan teardown
     //    has detached the overlay. If they cannot be read, image GC is
     //    skipped (fail closed: never reclaim a layer under a live mount).
-    let mut in_use = active_image_refs(sh, active);
-    let vols = Arc::clone(&sh.deps.volumes);
-    if let Ok(Ok(roots)) = tokio::task::spawn_blocking(move || vols.image_volume_gc_roots()).await {
-        in_use.extend(roots);
-        let _gc = sh.deps.images.reclaim_unused(&in_use).await.is_err();
-    }
+    //    Roots are collected and the sweep runs under the EXCLUSIVE image-GC
+    //    gate, so no image volume is between its pull and its persisted
+    //    record meanwhile (pod workers hold the gate shared across both).
+    let _ran = gated_image_gc(
+        &sh.image_gc_gate,
+        async {
+            let mut in_use = active_image_refs(sh, active);
+            let vols = Arc::clone(&sh.deps.volumes);
+            let roots = tokio::task::spawn_blocking(move || vols.image_volume_gc_roots()).await;
+            let Ok(Ok(roots)) = roots else {
+                return None;
+            };
+            in_use.extend(roots);
+            Some(in_use)
+        },
+        |in_use| async move {
+            let _gc = sh.deps.images.reclaim_unused(&in_use).await.is_err();
+        },
+    )
+    .await;
     // 3. Reclaim runtime-side rootfs cache artifacts (ComposeFS EROFS images
     //    and blobs) no longer referenced by any live container.
     let _cfs_gc = sh.deps.runtime.reclaim_rootfs_cache().await.is_err();
+    true
+}
+
+/// Image GC under the node-wide image-GC gate held EXCLUSIVELY: the roots
+/// are collected (`collect`, `None`: skip GC — fail closed) and swept
+/// (`sweep`) with no image-volume publication in flight, so no layer can be
+/// pulled-but-not-yet-recorded between the root snapshot and the sweep.
+/// Returns whether the sweep ran.
+async fn gated_image_gc<C, S, F>(gate: &tokio::sync::RwLock<()>, collect: C, sweep: S) -> bool
+where
+    C: core::future::Future<Output = Option<HashSet<String>>>,
+    S: FnOnce(HashSet<String>) -> F,
+    F: core::future::Future<Output = ()>,
+{
+    let _exclusive = gate.write().await;
+    let Some(roots) = collect.await else {
+        return false;
+    };
+    sweep(roots).await;
     true
 }
 
@@ -447,6 +480,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             reaped: tokio::sync::Notify::new(),
             volumes_changed: tokio::sync::Notify::new(),
             sweep_lock: tokio::sync::Mutex::new(()),
+            image_gc_gate: tokio::sync::RwLock::new(()),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             deps,
             config,
@@ -1565,5 +1599,60 @@ async fn node_status_loop<E: KubeletEnv>(
             () = sh.volumes_changed.notified() => {}
             _ = stop.changed() => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::gated_image_gc;
+
+    /// Regression (image-GC root snapshot vs. image-volume publication):
+    /// while a pod worker holds the gate shared — its image volume pulled,
+    /// the ownership record (GC root) not persisted yet — image GC neither
+    /// snapshots its roots nor sweeps; once the record is persisted and the
+    /// gate released, the snapshot includes it. A failed root collection
+    /// never sweeps (fail closed).
+    #[tokio::test]
+    async fn image_gc_waits_for_in_flight_image_volume_publication() {
+        let root = format!("sha256:{}", "a".repeat(64));
+        let gate = tokio::sync::RwLock::new(());
+        let records = Mutex::new(Vec::<String>::new());
+        let swept: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+        let publication = gate.read().await;
+        let gc = gated_image_gc(
+            &gate,
+            async { Some(records.lock().expect("records").iter().cloned().collect()) },
+            |roots| {
+                *swept.lock().expect("swept") = Some(roots);
+                async {}
+            },
+        );
+        let publish = async {
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                swept.lock().expect("swept").is_none(),
+                "image GC ran during an image-volume publication"
+            );
+            records.lock().expect("records").push(root.clone());
+            drop(publication);
+        };
+        let ((), ran) = tokio::join!(publish, gc);
+        assert!(ran);
+        let roots = swept.lock().expect("swept").clone().expect("swept once");
+        assert!(roots.contains(&root), "{roots:?}");
+
+        let sweep_ran = AtomicBool::new(false);
+        let skipped = gated_image_gc(&gate, async { None }, |_| {
+            sweep_ran.store(true, Ordering::SeqCst);
+            async {}
+        })
+        .await;
+        assert!(!skipped && !sweep_ran.load(Ordering::SeqCst));
     }
 }

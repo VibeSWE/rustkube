@@ -267,6 +267,11 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// Held for the whole of every orphan sweep: sweeps never overlap, so a
     /// pass can never clear the `pending` flag a failed sibling just set.
     pub(crate) sweep_lock: tokio::sync::Mutex<()>,
+    /// Image GC vs. `image`-volume publication: pod workers hold it SHARED
+    /// from resolving (pulling) their image volumes until the volume setup
+    /// has persisted the ownership records (the GC roots); image GC holds
+    /// it EXCLUSIVELY across collecting its roots and sweeping the store.
+    pub(crate) image_gc_gate: tokio::sync::RwLock<()>,
     /// Persisted eviction decisions (survive kubelet restarts).
     pub(crate) eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint,
 }

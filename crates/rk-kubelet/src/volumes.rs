@@ -2371,36 +2371,6 @@ fn image_record_of(
     crate::image_volume::read_record(records, name)
 }
 
-/// Teardown decision for a volume entry the kubelet recorded as an image
-/// volume: only the exact recorded overlay is ever detached (pod deletion)
-/// or kept for adoption (shutdown release: no Secret bytes, and the next
-/// setup adopts the same generation). Any other mount on it is foreign:
-/// kept, never detached, and the pass fails (recorded in `failed`).
-fn image_detach_decision<M: MountTable>(
-    mounts: &M,
-    mode: TeardownMode,
-    mounted: Option<&std::os::fd::OwnedFd>,
-    rec: &crate::image_volume::ImageVolumeRecord,
-    name: &str,
-    failed: &mut Option<Error>,
-) -> bool {
-    let Some(vol) = mounted else {
-        return false;
-    };
-    if mounts.owns_image_mount(vol, rec) {
-        return mode == TeardownMode::PodDeletion;
-    }
-    if failed.is_none() {
-        *failed = Some(err(
-            ErrorKind::Volume,
-            format!(
-                "image volume {name:?}: the mount does not match the kubelet's record (refusing to detach a foreign mount)"
-            ),
-        ));
-    }
-    false
-}
-
 /// The configured pods root (the trust anchor every pod directory is
 /// resolved beneath): created when `create`, `Ok(None)` when absent.
 fn open_pods_root(pods_dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
@@ -2499,16 +2469,6 @@ trait MountTable {
         vol: &std::os::fd::OwnedFd,
         path: &Path,
     ) -> core::result::Result<(), rk_mount::rustix::io::Errno>;
-    /// Whether `vol` pins exactly the kubelet-owned image-volume overlay
-    /// `rec` records ([`crate::image_volume::record_matches_mount`]).
-    fn owns_image_mount(
-        &self,
-        vol: &std::os::fd::OwnedFd,
-        rec: &crate::image_volume::ImageVolumeRecord,
-    ) -> bool {
-        use std::os::fd::AsFd as _;
-        crate::image_volume::record_matches_mount(vol.as_fd(), rec)
-    }
 }
 
 /// [`MountTable`] over the kernel (mount-root check, `umount2(2)`).
@@ -2835,15 +2795,24 @@ impl HostVolumeManager {
                     // following it must still reach the very generation
                     // directory the payload was written into (a dangling
                     // `..data` — generation directory removed — is a miss).
-                    let current = state.written.get(&key).is_some_and(|w| {
-                        w.fingerprint == fingerprint
-                            && existing.as_ref().is_some_and(|fd| {
-                                dev_ino(fd) == Some((w.dev, w.ino))
-                                    && same_inode(parent, &plan.name, fd)
-                                    && (payload.is_none()
-                                        || (has_data_link(fd) && data_target(fd) == Some(w.data)))
-                            })
-                    });
+                    // An `image` volume is never a cache hit: every setup
+                    // re-pins its layers and re-verifies the on-disk
+                    // ownership record against the current top mount
+                    // exactly like a restart adoption
+                    // ([`crate::image_volume::mount_image_volume`]) — a
+                    // same-inode bind or an unreadable record is refused.
+                    let reusable = !matches!(plan.kind, VolumeKind::Image(_));
+                    let current = reusable
+                        && state.written.get(&key).is_some_and(|w| {
+                            w.fingerprint == fingerprint
+                                && existing.as_ref().is_some_and(|fd| {
+                                    dev_ino(fd) == Some((w.dev, w.ino))
+                                        && same_inode(parent, &plan.name, fd)
+                                        && (payload.is_none()
+                                            || (has_data_link(fd)
+                                                && data_target(fd) == Some(w.data)))
+                                })
+                        });
                     match existing {
                         Some(fd) if current => fd,
                         _ => {
@@ -2956,14 +2925,27 @@ impl HostVolumeManager {
                         name,
                         &mut lookup_failed,
                     ),
-                    Ok(Some(rec)) => image_detach_decision(
-                        mounts,
-                        mode,
-                        vol.as_ref().filter(|_| is_mount),
-                        &rec,
-                        name,
-                        &mut lookup_failed,
-                    ),
+                    // A recorded (claimed) image volume: only its exact
+                    // recorded overlay / shield is ever detached, each
+                    // re-verified as the current top mount; any other
+                    // mount — even on a name the kubelet never mounted — is
+                    // refused (never a generic unmount) and fails the pass.
+                    Ok(Some(rec)) => {
+                        match crate::image_volume::release_image_volume(
+                            parent,
+                            name,
+                            &rec,
+                            mode == TeardownMode::PodDeletion,
+                        ) {
+                            Ok(n) => detached = detached.saturating_add(n),
+                            Err(e) => {
+                                if lookup_failed.is_none() {
+                                    lookup_failed = Some(e);
+                                }
+                            }
+                        }
+                        false
+                    }
                     // An unreadable record keeps that mount and fails the pass.
                     Err(e) => {
                         if is_mount && lookup_failed.is_none() {
@@ -3301,9 +3283,12 @@ impl VolumeManager for HostVolumeManager {
     }
 
     fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {
+        // Only generations actually mounted (a bare claim / shield is
+        // re-resolved, its record is overwritten by the next mount).
         Ok(self
             .image_records_of(pod_uid)?
             .into_iter()
+            .filter(|(_, rec)| rec.has_overlay())
             .map(|(name, rec)| (name, rec.volume))
             .collect())
     }
@@ -3316,7 +3301,10 @@ impl VolumeManager for HostVolumeManager {
                 continue;
             }
             for rec in self.image_records_of(&uid)?.values() {
-                out.extend(crate::image_volume::gc_roots(&rec.volume));
+                out.extend(crate::image_volume::gc_roots(
+                    &rec.volume,
+                    Some(&self.image_store_root),
+                )?);
             }
         }
         Ok(out)

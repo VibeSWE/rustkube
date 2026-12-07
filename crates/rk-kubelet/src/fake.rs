@@ -2966,7 +2966,10 @@ impl FakeImages {
             working_dir: "/".to_owned(),
             user: String::new(),
             access: ImageAccess::Public,
-            layers: vec![PathBuf::from(format!("/fake/layers/{h:016x}"))],
+            // Shaped like a real store layer (`layers/sha256/<diff_id>/rootfs`).
+            layers: vec![PathBuf::from(format!(
+                "/fake/images/layers/sha256/{h:016x}{h:016x}{h:016x}{h:016x}/rootfs"
+            ))],
         }
     }
 
@@ -3374,11 +3377,13 @@ impl VolumeManager for FakeVolumes {
     }
 
     fn image_volume_gc_roots(&self) -> Result<Vec<String>> {
-        Ok(lock(&self.image_records)
-            .values()
-            .flat_map(BTreeMap::values)
-            .flat_map(crate::image_volume::gc_roots)
-            .collect())
+        let records = lock(&self.image_records);
+        let mut out = Vec::new();
+        for iv in records.values().flat_map(BTreeMap::values) {
+            out.extend(crate::image_volume::gc_roots(iv, None)?);
+        }
+        drop(records);
+        Ok(out)
     }
 
     fn release_memory_volumes(
