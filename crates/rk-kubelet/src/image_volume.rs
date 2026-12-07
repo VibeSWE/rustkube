@@ -313,6 +313,10 @@ pub struct MountInfo<'a> {
     pub id: u64,
     /// Parent mount ID (field 2).
     pub parent: u64,
+    /// `major:minor` of the filesystem (field 3).
+    pub dev: &'a str,
+    /// Root of the mount within its filesystem (field 4), octal-escaped.
+    pub root: &'a str,
     /// Mount point (field 5), octal-escaped as the kernel prints it
     /// ([`escape_mountinfo_path`]).
     pub mountpoint: &'a str,
@@ -332,7 +336,8 @@ impl<'a> MountInfo<'a> {
         let mut fields = head.split(' ');
         let id = fields.next()?.parse().ok()?;
         let parent = fields.next()?.parse().ok()?;
-        let mut fields = fields.skip(2);
+        let dev = fields.next().filter(|d| d.contains(':'))?;
+        let root = fields.next().filter(|r| r.starts_with('/'))?;
         let mountpoint = fields.next().filter(|m| m.starts_with('/'))?;
         let mount_opts = fields.next()?;
         let shared = fields.any(|f| f.starts_with("shared:"));
@@ -340,6 +345,8 @@ impl<'a> MountInfo<'a> {
         Some(Self {
             id,
             parent,
+            dev,
+            root,
             mountpoint,
             mount_opts,
             shared,
@@ -1179,6 +1186,81 @@ pub fn open_trusted_image_root(pods: &std::fs::File) -> Result<Option<OwnedFd>> 
     Ok(Some(dir))
 }
 
+/// Verifies that the mount `dir` — pinned at `pods/`[`IMAGE_VOLUME_ROOT_DIR`]
+/// and the root of a mount — is exactly the kubelet's own self-bind of that
+/// directory, BEFORE anything about it (mode, propagation) is changed or
+/// used. In `/proc/self/mountinfo` it must:
+/// * be mounted directly on the mount `pods` lives on (parent mount ID),
+///   at exactly `<pods>/`[`IMAGE_VOLUME_ROOT_DIR`];
+/// * be on the same filesystem (`st_dev`, `major:minor`, filesystem type);
+/// * have as its root exactly that directory of that filesystem (the
+///   `pods` mount's root plus `pods`' path below its mount point, plus
+///   [`IMAGE_VOLUME_ROOT_DIR`]): a mount of anything else — another
+///   filesystem, or another directory of the same one — is foreign.
+///
+/// Returns `(mount ID, whether it is in a shared peer group)`.
+fn verify_root_bind(pods: &std::fs::File, dir: BorrowedFd<'_>) -> Result<(u64, bool)> {
+    let foreign = |why: &str| {
+        root_err(
+            "existing mount",
+            &format!(
+                "{why}: not the kubelet's self-bind of the root (refusing to change or use it)"
+            ),
+        )
+    };
+    let pods_id = rk_mount::mount_id(pods).map_err(|e| root_err("pods mount id", &e))?;
+    let id = rk_mount::mount_id(dir).map_err(|e| root_err("mount id", &e))?;
+    let pods_dev = fstat(pods).map_err(|e| root_err("stat pods", &e))?.st_dev;
+    if fstat(dir).map_err(|e| root_err("stat", &e))?.st_dev != pods_dev {
+        return Err(foreign("another filesystem device"));
+    }
+    let pods_path =
+        std::fs::read_link(proc_fd(pods.as_fd())).map_err(|e| root_err("readlink pods", &e))?;
+    let pods_at = escape_mountinfo_path(
+        pods_path
+            .to_str()
+            .ok_or_else(|| root_err("pods path", &"not UTF-8"))?,
+    );
+    let table = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| root_err("read mountinfo", &e))?;
+    let (mut parent, mut me) = (None, None);
+    for line in table.lines() {
+        let m = MountInfo::parse(line).ok_or_else(|| root_err("mountinfo", &"malformed line"))?;
+        if m.id == pods_id {
+            parent = Some(m);
+        }
+        if m.id == id {
+            me = Some(m);
+        }
+    }
+    let (Some(parent), Some(me)) = (parent, me) else {
+        return Err(foreign("not in mountinfo"));
+    };
+    // `pods`' path below its mount point, as a path of that filesystem.
+    let below = if parent.mountpoint == "/" {
+        Some(pods_at.as_str())
+    } else {
+        pods_at
+            .strip_prefix(parent.mountpoint)
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+    };
+    let Some(below) = below else {
+        return Err(foreign("the pods root is not below its own mount point"));
+    };
+    let base = if parent.root == "/" { "" } else { parent.root };
+    let want_root = format!("{base}{below}/{IMAGE_VOLUME_ROOT_DIR}");
+    let want_point = format!("{pods_at}/{IMAGE_VOLUME_ROOT_DIR}");
+    if me.parent != parent.id
+        || me.mountpoint != want_point
+        || me.root != want_root
+        || me.dev != parent.dev
+        || me.fs_type != parent.fs_type
+    {
+        return Err(foreign("another mount"));
+    }
+    Ok((id, me.shared))
+}
+
 /// Opens (creating it `0700`) the kubelet's image-volume root beneath the
 /// pinned pods root `pods` ([`open_trusted_image_root`]) and makes it the
 /// ONE persistent kubelet-level mount every image volume is attached below:
@@ -1186,9 +1268,20 @@ pub fn open_trusted_image_root(pods: &std::fs::File) -> Result<Option<OwnedFd>> 
 /// and verified non-shared in `/proc/self/mountinfo`. It is created once
 /// per boot (before the first overlay is ever attached), never per pod and
 /// never detached, so no per-pod mount ever touches a shared peer group.
-/// Before that initial (non-recursive) self-bind, ANY mount already at or
-/// beneath the root fails closed: the bind could otherwise cover — hide —
-/// a pre-existing foreign mount. Callers serialise it.
+/// Callers serialise it. Fail-closed rules:
+/// * before the initial (non-recursive) self-bind, ANY mount already at or
+///   beneath the root fails closed: the bind could otherwise cover — hide
+///   — a pre-existing foreign mount;
+/// * a mount already AT the root is first verified to be exactly the
+///   kubelet's self-bind (`verify_root_bind`) — any other mount is
+///   refused without changing its mode or propagation. Normally it is
+///   already private (a restarted kubelet); a still-shared one (a kubelet
+///   that died between the bind and `MS_PRIVATE`) is only accepted while
+///   NOTHING is mounted beneath it (no `mountinfo` entry has it as parent),
+///   so no propagated mount is ever adopted;
+/// * mode (`0700`) and `MS_PRIVATE` are only ever applied to the verified
+///   self-bind (or, before the bind, to the plain kubelet directory), and
+///   the result is re-verified (self-bind, mount root, not shared).
 ///
 /// # Errors
 /// [`ErrorKind::Volume`].
@@ -1201,14 +1294,18 @@ pub fn ensure_private_image_root(pods: &std::fs::File) -> Result<std::fs::File> 
     }
     let missing = || root_err("open", &"vanished");
     let mut dir = open_trusted_image_root(pods)?.ok_or_else(missing)?;
-    let st = fstat(&dir).map_err(|e| root_err("stat", &e))?;
-    if st.st_mode & 0o077 != 0 {
-        rustix::fs::fchmod(&dir, Mode::from_raw_mode(0o700))
-            .map_err(|e| root_err("chmod 0700", &e))?;
-    }
     let mounted =
         rk_mount::is_mount_root(pods, &dir).map_err(|e| root_err("mount-root check", &e))?;
-    if !mounted {
+    if mounted {
+        // Verified BEFORE its mode or propagation is touched.
+        let (id, shared) = verify_root_bind(pods, dir.as_fd())?;
+        if shared && any_mountinfo(|m| m.parent == id) != Some(false) {
+            return Err(root_err(
+                "existing mount",
+                &"shared with mounts beneath it (refusing to adopt propagated mounts)",
+            ));
+        }
+    } else {
         // Where the root really is (as `mountinfo` prints mount points).
         let real =
             std::fs::read_link(proc_fd(dir.as_fd())).map_err(|e| root_err("readlink", &e))?;
@@ -1242,16 +1339,91 @@ pub fn ensure_private_image_root(pods: &std::fs::File) -> Result<std::fs::File> 
         )
         .map_err(|e| root_err("move_mount", &e))?;
         dir = open_trusted_image_root(pods)?.ok_or_else(missing)?;
+        if !rk_mount::is_mount_root(pods, &dir).map_err(|e| root_err("mount-root check", &e))? {
+            return Err(root_err(
+                "initial self-bind",
+                &"not a mount root after binding",
+            ));
+        }
+        verify_root_bind(pods, dir.as_fd())?;
+    }
+    // Only the verified kubelet self-bind is ever changed.
+    let st = fstat(&dir).map_err(|e| root_err("stat", &e))?;
+    if st.st_mode & 0o077 != 0 {
+        rustix::fs::fchmod(&dir, Mode::from_raw_mode(0o700))
+            .map_err(|e| root_err("chmod 0700", &e))?;
     }
     rustix::mount::mount_change(proc_fd(dir.as_fd()), MountPropagationFlags::PRIVATE)
         .map_err(|e| root_err("make private", &e))?;
-    let id = rk_mount::mount_id(&dir).map_err(|e| root_err("mount id", &e))?;
     if !rk_mount::is_mount_root(pods, &dir).map_err(|e| root_err("mount-root check", &e))?
-        || with_mountinfo(id, |m| m.shared) != Some(false)
+        || verify_root_bind(pods, dir.as_fd())?.1
     {
         return Err(root_err("propagation", &"not a private kubelet mount"));
     }
     Ok(std::fs::File::from(dir))
+}
+
+/// Opens (with `create`: creating it `0700`) the pod's image-volume
+/// directory `<image-volume root>/<pod_uid>` beneath the pinned root
+/// `root` — `RESOLVE_BENEATH | RESOLVE_NO_XDEV`, `O_NOFOLLOW`: a symlink,
+/// or ANY mount covering it (even an empty bind of the same filesystem),
+/// fails closed — and re-checks that it lives on `root`'s mount (same mount
+/// ID) and is a kubelet-owned directory no group / other may write.
+/// Setup, teardown and the pre-CSI verify-only pass all use exactly this;
+/// `Ok(None)` when it does not exist and `create` is false.
+///
+/// # Errors
+/// [`ErrorKind::Volume`].
+pub fn open_pod_image_dir(
+    root: &std::fs::File,
+    pod_uid: &str,
+    create: bool,
+) -> Result<Option<std::fs::File>> {
+    let fail = |what: &str, e: &dyn core::fmt::Display| {
+        err(
+            ErrorKind::Volume,
+            format!("image volumes of pod {pod_uid:?}: {what}: {e}"),
+        )
+    };
+    rk_projected::validate_volume_name(pod_uid).map_err(|e| fail("pod uid", &e))?;
+    if pod_uid.starts_with('.') {
+        return Err(fail("pod uid", &"a dot entry is never a pod"));
+    }
+    if create {
+        match mkdirat(root, pod_uid, Mode::from_raw_mode(0o700)) {
+            Ok(()) => {}
+            Err(e) if e == Errno::EXIST => {}
+            Err(e) => return Err(fail("mkdir", &e)),
+        }
+    }
+    let dir = match rk_mount::open_beneath_no_xdev(
+        root,
+        pod_uid,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+    ) {
+        Ok(fd) => fd,
+        Err(e) if !create && e.errno() == Some(Errno::NOENT) => return Ok(None),
+        Err(e) if e.is_escape() => {
+            return Err(fail(
+                "open (RESOLVE_NO_XDEV)",
+                &"a mount covers the directory (refusing to use or remove it)",
+            ));
+        }
+        Err(e) => return Err(fail("open (RESOLVE_NO_XDEV)", &e)),
+    };
+    let same_mount = rk_mount::mount_id(&dir).map_err(|e| fail("mount id", &e))?
+        == rk_mount::mount_id(root).map_err(|e| fail("root mount id", &e))?;
+    if !same_mount {
+        return Err(fail("mount", &"not on the image-volume root mount"));
+    }
+    let st = fstat(&dir).map_err(|e| fail("stat", &e))?;
+    if st.st_uid != rustix::process::geteuid().as_raw() || st.st_mode & 0o022 != 0 {
+        return Err(fail("owner / mode", &"not a kubelet-private directory"));
+    }
+    if create && st.st_mode & 0o077 != 0 {
+        rustix::fs::fchmod(&dir, Mode::from_raw_mode(0o700)).map_err(|e| fail("chmod 0700", &e))?;
+    }
+    Ok(Some(std::fs::File::from(dir)))
 }
 
 /// Fails closed unless the mount `target` lives on (the destination parent
@@ -1297,7 +1469,8 @@ pub struct ImageVolumeDirs<'a> {
 /// pinned `O_PATH` handle on its root. See the module documentation for the
 /// invariants. The name is claimed (recorded) first. The recorded overlay
 /// of the same image generation is adopted (after re-pinning and
-/// re-checking every layer, exactly like a fresh mount); the recorded
+/// re-checking every layer, exactly like a fresh mount, and only with no
+/// mount nested beneath it — `no_nested_mounts`); the recorded
 /// overlay of another generation is unmounted ([`unmount_verified`]); any
 /// other mount is refused. Everything about the new overlay is verified on
 /// the still-detached `fsmount` fd (a failure just drops it); only a
@@ -1336,7 +1509,13 @@ pub fn mount_image_volume(
     }
     let mut top = pin_target(dirs.mounts, name)?;
     match classify(dirs.mounts, &top, Some(&rec), name)? {
-        Top::Overlay if rec.volume == *iv => return Ok(top),
+        Top::Overlay if rec.volume == *iv => {
+            // Adopted only with NOTHING mounted inside it: the runtime's
+            // recursive bind of the volume would otherwise hand a nested
+            // (foreign) mount to a new container.
+            no_nested_mounts(&rec, name)?;
+            return Ok(top);
+        }
         Top::Overlay => {
             // The kubelet's own overlay of another generation.
             unmount_verified(dirs.mounts, name, &rec)?;
@@ -1674,6 +1853,7 @@ mod tests {
         );
         assert!(shared.shared && !shared.read_only());
         assert_eq!(shared.fs_type, "ext3");
+        assert_eq!((shared.dev, shared.root), ("98:0", "/mnt1"));
         let ovl = MountInfo::parse(
             "512 40 0:77 / /var/lib/k/image-volumes-root/u/v ro,nosuid,nodev,relatime - overlay overlay ro,lowerdir+=x",
         )
@@ -1689,6 +1869,8 @@ mod tests {
             "x 1 0:5 / /x rw - tmpfs t rw",
             "7 1 0:5 / /x rw tmpfs t rw",
             "7 1 0:5 / /x rw - ",
+            "7 1 0:5 x /x rw - tmpfs t rw",
+            "7 1 05 / /x rw - tmpfs t rw",
         ] {
             assert_eq!(MountInfo::parse(bad), None, "{bad:?}");
         }
@@ -1900,6 +2082,86 @@ mod privileged_tests {
             .count()
     }
 
+    /// Whether any mount at `path` is in a shared peer group.
+    fn shared_at(path: &Path) -> bool {
+        let info = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+        let want = path.to_str().expect("utf-8 scratch path");
+        info.lines()
+            .filter_map(MountInfo::parse)
+            .any(|m| m.mountpoint == want && m.shared)
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fstat(std::fs::File::open(path).expect("open"))
+            .expect("st")
+            .st_mode
+            & 0o777
+    }
+
+    fn tmpfs(path: &Path, data: Option<&std::ffi::CStr>) {
+        rustix::mount::mount(
+            "tmpfs",
+            path,
+            "tmpfs",
+            rustix::mount::MountFlags::empty(),
+            data,
+        )
+        .expect("tmpfs");
+    }
+
+    /// A non-recursive bind of `source` onto `target`.
+    fn bind(source: &Path, target: &Path) {
+        use rustix::mount::{MoveMountFlags as M, OpenTreeFlags as T};
+        let tree = rustix::mount::open_tree(
+            rustix::fs::CWD,
+            source,
+            T::OPEN_TREE_CLONE | T::OPEN_TREE_CLOEXEC,
+        )
+        .expect("clone");
+        rustix::mount::move_mount(
+            &tree,
+            "",
+            rustix::fs::CWD,
+            target,
+            M::MOVE_MOUNT_F_EMPTY_PATH,
+        )
+        .expect("bind");
+    }
+
+    /// A foreign mount directly AT the not-yet-initialised image-volume
+    /// root — another filesystem (shared or private), or a bind of another
+    /// directory of the very same filesystem — is refused, and neither its
+    /// mode nor its propagation is ever changed.
+    fn foreign_mount_at_the_root_is_refused(
+        mgr: &HostVolumeManager,
+        uid: &str,
+        plans: &[VolumePlan],
+        image_root: &Path,
+    ) {
+        std::fs::create_dir_all(image_root).expect("mkdir root");
+        tmpfs(image_root, Some(c"mode=0750"));
+        rustix::mount::mount_change(image_root, MountPropagationFlags::SHARED).expect("shared");
+        assert!(mgr.setup(uid, plans).is_err(), "shared foreign root mount");
+        assert_eq!(mode_of(image_root), 0o750, "mode untouched");
+        assert!(shared_at(image_root), "propagation untouched");
+        rustix::mount::mount_change(image_root, MountPropagationFlags::PRIVATE).expect("private");
+        assert!(mgr.setup(uid, plans).is_err(), "private foreign root mount");
+        assert_eq!(mode_of(image_root), 0o750, "mode untouched");
+        assert_eq!(mounts_at(image_root), 1, "nothing bound over it");
+        rustix::mount::unmount(image_root, UnmountFlags::empty()).expect("drop foreign");
+        // Same filesystem, same parent mount, but another directory.
+        let other = image_root.with_file_name("other-dir");
+        std::fs::create_dir_all(&other).expect("mkdir other");
+        std::fs::set_permissions(&other, std::os::unix::fs::PermissionsExt::from_mode(0o750))
+            .expect("chmod");
+        bind(&other, image_root);
+        assert!(mgr.setup(uid, plans).is_err(), "bind of another directory");
+        assert_eq!(mode_of(&other), 0o750, "mode untouched");
+        assert_eq!(mounts_at(image_root), 1, "nothing bound over it");
+        rustix::mount::unmount(image_root, UnmountFlags::empty()).expect("drop bind");
+        std::fs::remove_dir(&other).expect("rmdir other");
+    }
+
     fn write(path: &Path, data: &str) {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(path, data).expect("write");
@@ -1975,6 +2237,7 @@ mod privileged_tests {
         let (vol, one) = (pod_mounts.join("volume"), pod_mounts.join("single"));
 
         let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
+        foreign_mount_at_the_root_is_refused(&mgr, uid, &plans, &image_root);
         // A foreign mount below the NOT-yet-initialised image-volume root:
         // the initial (non-recursive) self-bind would hide it — refused.
         let planted = image_root.join("planted");
@@ -2145,6 +2408,15 @@ mod privileged_tests {
         assert!(mgr.teardown(uid).is_err(), "nested mount refused");
         assert_eq!((mounts_at(&vol), mounts_at(&nested)), (1, 1));
         assert!(pod_dir.exists(), "the pod directory is kept");
+        // ... and never adopted: a re-setup (warm or restarted) would hand
+        // the nested mount to a new container through the recursive bind.
+        assert!(mgr.setup(uid, &plans).is_err(), "nested mount not adopted");
+        let cold = HostVolumeManager::new(&root.join("kubelet"), false);
+        assert!(
+            cold.setup(uid, &plans).is_err(),
+            "nested mount not adopted after a restart"
+        );
+        assert_eq!((mounts_at(&vol), mounts_at(&nested)), (1, 1));
         rustix::mount::unmount(&nested, UnmountFlags::empty()).expect("drop nested");
         // The node-shutdown release keeps the recorded overlays, and a
         // restarted kubelet (no cache) ADOPTS them: same generation, same
@@ -2219,6 +2491,46 @@ mod privileged_tests {
         mgr.teardown(uid).expect("teardown after refusal");
         assert_eq!(mounts_at(&vol), 0, "nothing left mounted");
         first_setup_foreign_mount_is_never_detached(root, &plans);
+        pod_image_dir_covered_by_a_mount_is_refused(root);
+    }
+
+    /// A mount directly on `<image-volume root>/<uid>` — an empty tmpfs, or
+    /// a self-bind of the same filesystem — hides the pod's overlays: setup
+    /// and teardown (including the pre-CSI verify-only pass) refuse it
+    /// (`RESOLVE_NO_XDEV`) before enumerating, unmounting or removing
+    /// anything.
+    fn pod_image_dir_covered_by_a_mount_is_refused(root: &Path) {
+        let uid = "pod-covered";
+        let pod_dir = root.join("kubelet/pods").join(uid);
+        let pod_mounts = root
+            .join("kubelet/pods")
+            .join(IMAGE_VOLUME_ROOT_DIR)
+            .join(uid);
+        let vol = pod_mounts.join("volume");
+        let plans = vec![plan(
+            "volume",
+            vec![layer(&root.join("images"), 'f', false)],
+        )];
+        let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
+        let v = mgr.setup(uid, &plans).expect("setup");
+        drop(v);
+        assert_eq!(mounts_at(&vol), 1);
+        for cover in ["tmpfs", "self-bind"] {
+            if cover == "tmpfs" {
+                tmpfs(&pod_mounts, None);
+            } else {
+                bind(&pod_mounts, &pod_mounts);
+            }
+            assert!(mgr.setup(uid, &plans).is_err(), "{cover}: setup refused");
+            assert!(mgr.teardown(uid).is_err(), "{cover}: teardown refused");
+            assert_eq!(mounts_at(&pod_mounts), 1, "{cover}: the cover is kept");
+            assert!(pod_dir.exists(), "{cover}: the pod directory is kept");
+            rustix::mount::unmount(&pod_mounts, UnmountFlags::empty()).expect("drop cover");
+            assert_eq!(mounts_at(&vol), 1, "{cover}: the overlay is untouched");
+        }
+        mgr.teardown(uid).expect("teardown once uncovered");
+        assert_eq!(mounts_at(&vol), 0);
+        assert!(!pod_dir.exists() && !pod_mounts.exists());
     }
 
     /// Volume 1 fails setup, so setup never reaches (never claims) image

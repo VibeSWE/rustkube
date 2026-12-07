@@ -3183,7 +3183,10 @@ impl HostVolumeManager {
             return Ok(0);
         };
         let root = std::fs::File::from(root);
-        let Some(pod) = child_dir(&root, pod_uid, None)? else {
+        // `RESOLVE_NO_XDEV`: a mount covering `<root>/<uid>` (even an empty
+        // one) fails the pass — and so the pre-CSI verify-only pass —
+        // before anything is enumerated, unmounted or removed.
+        let Some(pod) = crate::image_volume::open_pod_image_dir(&root, pod_uid, false)? else {
             return Ok(0);
         };
         let mut names = Vec::new();
@@ -3302,12 +3305,17 @@ impl HostVolumeManager {
                     )?),
                     Some(self.open_image_store()?),
                     // `<image-volume root>/<uid>` (0700) on the private
-                    // kubelet-level root mount.
-                    Some(ensure_child_dir(
-                        &self.private_image_root(&root)?,
-                        pod_uid,
-                        0o700,
-                    )?),
+                    // kubelet-level root mount, never across a mount.
+                    Some(
+                        crate::image_volume::open_pod_image_dir(
+                            &self.private_image_root(&root)?,
+                            pod_uid,
+                            true,
+                        )?
+                        .ok_or_else(|| {
+                            err(ErrorKind::Volume, "image volumes: pod directory missing")
+                        })?,
+                    ),
                 )
             } else {
                 (None, None, None, None)
