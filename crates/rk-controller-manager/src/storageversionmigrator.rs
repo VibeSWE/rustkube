@@ -162,8 +162,30 @@ fn not_migratable(err: &ClientError) -> bool {
     err.is_not_found() || err.is_method_not_allowed()
 }
 
-/// [`not_migratable`] for a rewrite (only the verb can be missing: a
-/// `404` there is an object deleted since the list).
+/// `true` when `err` is an object-level `404 NotFound` for `name` (the object
+/// was deleted since the `LIST`), as opposed to a route/version `404` where
+/// `Status.details` is absent (e.g. a CRD stopped serving the chosen version).
+fn is_object_not_found(err: &ControllerError, name: &str) -> bool {
+    err.client_error().is_some_and(|ce| {
+        ce.is_not_found()
+            && ce
+                .status()
+                .and_then(|s| s.details.as_ref())
+                .is_some_and(|d| !d.name.is_empty() && d.name == name)
+    })
+}
+
+/// Replacement continuation cursor returned by a `410 Expired` `LIST` status
+/// (`Status.metadata.continue`), so large migrations resume in place instead
+/// of restarting at page 1.
+fn expired_continue(err: &ClientError) -> Option<&str> {
+    err.status()
+        .filter(|s| s.code == 410 && !s.metadata.continue_.is_empty())
+        .map(|s| s.metadata.continue_.as_str())
+}
+
+/// [`not_migratable`] for a rewrite (only `405 MethodNotAllowed` means the
+/// resource itself rejects `patch`; a route `404` triggers discovery refresh).
 fn patch_not_allowed(err: &ControllerError) -> bool {
     err.client_error()
         .is_some_and(ClientError::is_method_not_allowed)
@@ -174,6 +196,8 @@ fn patch_not_allowed(err: &ControllerError) -> bool {
 enum Rewrite {
     /// Every listed object was rewritten (or deleted meanwhile).
     Done,
+    /// The chosen served version endpoint disappeared; refresh discovery and retry.
+    Retry,
     /// The resource is not served any more, or cannot be listed / patched.
     NotMigratable,
 }
@@ -297,6 +321,23 @@ where
                 .await
             {
                 Ok(page) => page,
+                Err(e) if expired_continue(&e).is_some() => {
+                    let next = expired_continue(&e).unwrap_or("");
+                    if next == opts.continue_ {
+                        return Err(ControllerError::from(e));
+                    }
+                    next.clone_into(&mut opts.continue_);
+                    continue;
+                }
+                Err(e) if e.is_not_found() => {
+                    if self.registry.has_discovery_source() {
+                        self.registry.refresh().await.map_err(|err| {
+                            ControllerError::reconcile(format!("discovery: {err}"))
+                        })?;
+                        return Ok(Rewrite::Retry);
+                    }
+                    return Ok(Rewrite::NotMigratable);
+                }
                 Err(e) if not_migratable(&e) => return Ok(Rewrite::NotMigratable),
                 Err(e) => return Err(ControllerError::from(e)),
             };
@@ -324,7 +365,19 @@ where
                     .await
                 {
                     Ok(_) => {}
-                    Err(e) if is_not_found(&e) => {}
+                    Err(e) if is_object_not_found(&e, &object.name) => {}
+                    Err(e) if is_not_found(&e) => {
+                        // A `404` without `Status.details.name` is a missing
+                        // resource/version endpoint (e.g. a CRD retired this
+                        // version after the last LIST): never certify success.
+                        if self.registry.has_discovery_source() {
+                            self.registry.refresh().await.map_err(|err| {
+                                ControllerError::reconcile(format!("discovery: {err}"))
+                            })?;
+                            return Ok(Rewrite::Retry);
+                        }
+                        return Ok(Rewrite::NotMigratable);
+                    }
                     Err(e) if patch_not_allowed(&e) => return Ok(Rewrite::NotMigratable),
                     Err(e) => return Err(e),
                 }
@@ -388,7 +441,10 @@ where
         let Some(mut fresh) = self.fetch(&svm.metadata.name).await? else {
             return Ok(ReconcileAction::Done);
         };
-        if phase(&fresh) == Phase::Finished || fresh.status.resource_version != stamped {
+        if fresh.metadata.uid != svm.metadata.uid
+            || phase(&fresh) == Phase::Finished
+            || fresh.status.resource_version != stamped
+        {
             return Ok(ReconcileAction::Requeue);
         }
         set_condition(&mut fresh, type_, reason, message, self.ctx.now());
@@ -460,6 +516,7 @@ where
                 )
                 .await
             }
+            Rewrite::Retry => Ok(ReconcileAction::Requeue),
             Rewrite::NotMigratable => {
                 self.finish(svm, CONDITION_FAILED, REASON_FAILED, MESSAGE_NOT_MIGRATABLE)
                     .await
@@ -578,5 +635,40 @@ mod tests {
         assert!(resolve(&reg, "apps", "deployments").is_some());
         assert!(resolve(&reg, "", "deployments").is_none());
         assert!(resolve(&reg, "surface.invalid", "widgets").is_none());
+    }
+
+    #[test]
+    fn object_not_found_distinguishes_missing_object_from_missing_route() {
+        let obj_err =
+            ControllerError::from(ClientError::from_status(rk_api_meta::Status::not_found(
+                rk_api_meta::GroupResource::new("", "configmaps"),
+                "cm-1",
+            )));
+        assert!(is_object_not_found(&obj_err, "cm-1"));
+        assert!(!is_object_not_found(&obj_err, "cm-2"));
+
+        let route_err =
+            ControllerError::from(ClientError::from_status(rk_api_meta::Status::failure(
+                404,
+                "NotFound",
+                "the server could not find the requested resource",
+            )));
+        assert!(!is_object_not_found(&route_err, "cm-1"));
+        assert!(is_not_found(&route_err));
+    }
+
+    #[test]
+    fn expired_continue_extracts_replacement_cursor_only_for_410() {
+        let mut s = rk_api_meta::Status::expired("too old");
+        s.metadata.continue_ = "inconsistent-cursor-2".to_owned();
+        let err = ClientError::from_status(s);
+        assert_eq!(expired_continue(&err), Some("inconsistent-cursor-2"));
+
+        let empty = ClientError::from_status(rk_api_meta::Status::expired("too old"));
+        assert_eq!(expired_continue(&empty), None);
+
+        let not_410 =
+            ClientError::from_status(rk_api_meta::Status::failure(500, "InternalError", "x"));
+        assert_eq!(expired_continue(&not_410), None);
     }
 }
