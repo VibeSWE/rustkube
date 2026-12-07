@@ -986,13 +986,19 @@ def detect_host_ipv4() -> str:
     raise VerificationError("could not detect a non-loopback IPv4 address on the node")
 
 
-def ensure_cni_plugins(work_dir: pathlib.Path, cni_bin_override: pathlib.Path | None) -> pathlib.Path:
+def ensure_cni_plugins(
+    work_dir: pathlib.Path,
+    cni_bin_override: pathlib.Path | None,
+    *,
+    require_portmap: bool = False,
+) -> pathlib.Path:
+    required = ("ptp", "host-local", "portmap") if require_portmap else ("ptp", "host-local")
     if cni_bin_override is not None:
-        for plugin in ("ptp", "host-local"):
+        for plugin in required:
             check((cni_bin_override / plugin).is_file(), f"missing CNI plugin {cni_bin_override / plugin}")
         return cni_bin_override
     cni_dir = work_dir / "cni-bin"
-    if (cni_dir / "ptp").is_file() and (cni_dir / "host-local").is_file():
+    if all((cni_dir / plugin).is_file() for plugin in required):
         return cni_dir
     arch = os.uname().machine
     check(arch == "x86_64", f"unsupported arch {arch!r} without --cni-bin-dir")
@@ -1017,7 +1023,7 @@ def ensure_cni_plugins(work_dir: pathlib.Path, cni_bin_override: pathlib.Path | 
     with tarfile.open(tgz, "r:gz") as tf:
         for member in tf.getmembers():
             base = pathlib.Path(member.name).name
-            if base in ("ptp", "bridge", "host-local", "loopback") and member.isfile():
+            if base in ("ptp", "bridge", "host-local", "loopback", "portmap") and member.isfile():
                 src = tf.extractfile(member)
                 check(src is not None, f"could not extract {base} from CNI archive")
                 dest = cni_dir / base
@@ -1027,7 +1033,10 @@ def ensure_cni_plugins(work_dir: pathlib.Path, cni_bin_override: pathlib.Path | 
 
 
 def write_cni_config(
-    work_dir: pathlib.Path, bridge: str = DEFAULT_CNI_BRIDGE, ip_masq: bool = False
+    work_dir: pathlib.Path,
+    bridge: str = DEFAULT_CNI_BRIDGE,
+    ip_masq: bool = False,
+    portmap: bool = False,
 ) -> tuple[pathlib.Path, pathlib.Path]:
     """Write the single-node ptp CNI config.
 
@@ -1035,27 +1044,34 @@ def write_cni_config(
     Without it pods reach Services and other pods but nothing off-node, so
     CoreDNS cannot forward a non-cluster name to the node's upstream resolver
     and such a lookup stalls until the client's resolver gives up.
+
+    `portmap` chains the CNI `portmap` plugin (`capabilities.portMappings=true`,
+    `snat=true`) so `hostPort` forwards work (required for CNCF conformance;
+    off by default to keep the minimal/K3s-safe profile unchanged).
     """
     del bridge  # ptp routes every pod veth through host L3 + conntrack (no L2 bridge bypass)
     conf_dir = work_dir / "cni" / "net.d"
     ipam_dir = work_dir / "cni" / "ipam"
     conf_dir.mkdir(parents=True, exist_ok=True)
     ipam_dir.mkdir(parents=True, exist_ok=True)
+    plugins: list[dict[str, Any]] = [
+        {
+            "type": "ptp",
+            "ipMasq": ip_masq,
+            "ipam": {
+                "type": "host-local",
+                "dataDir": str(ipam_dir),
+                "ranges": [[{"subnet": DEFAULT_CNI_SUBNET, "gateway": DEFAULT_CNI_GATEWAY}]],
+                "routes": [{"dst": "0.0.0.0/0"}],
+            },
+        }
+    ]
+    if portmap:
+        plugins.append({"type": "portmap", "capabilities": {"portMappings": True}, "snat": True})
     conf = {
         "cniVersion": "1.0.0",
         "name": DEFAULT_CNI_NET,
-        "plugins": [
-            {
-                "type": "ptp",
-                "ipMasq": ip_masq,
-                "ipam": {
-                    "type": "host-local",
-                    "dataDir": str(ipam_dir),
-                    "ranges": [[{"subnet": DEFAULT_CNI_SUBNET, "gateway": DEFAULT_CNI_GATEWAY}]],
-                    "routes": [{"dst": "0.0.0.0/0"}],
-                },
-            }
-        ],
+        "plugins": plugins,
     }
     (conf_dir / "10-rk-coredns.conflist").write_text(json.dumps(conf, indent=2), encoding="utf-8")
     return conf_dir, ipam_dir
