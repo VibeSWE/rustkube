@@ -72,7 +72,9 @@ use crate::error::{
     ServerError, err_bootstrap, err_cancelled, err_config, err_kubelet, err_scheduler, err_server,
     err_storage,
 };
-use crate::ha_server::{HaBringupArgs, admit_encryption_marker, build_ha_electors, run_ha_bringup};
+use crate::ha_server::{
+    HaBringupArgs, RbacFreshness, admit_encryption_marker, build_ha_electors, run_ha_bringup,
+};
 use crate::ha_voter::open_ha_replica_store;
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
 use crate::log;
@@ -1001,6 +1003,7 @@ where
         Arc::clone(&rbac_authoritative),
         Arc::clone(&rbac_syncer_healthy),
         store.ha_store().cloned(),
+        None,
         Arc::clone(&admission_syncer_healthy),
         false,
         Some(node_proxy),
@@ -1033,6 +1036,7 @@ where
             Arc::clone(&rbac_authoritative),
             Arc::clone(&rbac_syncer_healthy),
             store.ha_store().cloned(),
+            None,
             Arc::clone(&admission_syncer_healthy),
             true,
             None,
@@ -2132,6 +2136,13 @@ async fn start_ha_control_plane(
     // `bootstrap_reconciled = false`) until Raft quorum + bootstrap + RBAC sync
     // complete asynchronously.
     let rbac_authoritative = Arc::new(AtomicBool::new(true));
+    let rbac_publisher = Arc::new(RbacSnapshotPublisher::new(snapshot_store));
+    // Followers authorize mutations only against an RBAC snapshot at least as new as
+    // a linearizable read (`RbacFreshness`).
+    let rbac_fresh = Arc::new(RbacFreshness::new(
+        Arc::clone(&ha_store),
+        Arc::clone(&rbac_publisher),
+    ));
     let api_https = match serve_https(
         api_listener,
         actual_addr,
@@ -2143,6 +2154,7 @@ async fn start_ha_control_plane(
         Arc::clone(&rbac_authoritative),
         Arc::clone(&rbac_syncer_healthy),
         Some(Arc::clone(&ha_store)),
+        Some(rbac_fresh),
         Arc::clone(&admission_syncer_healthy),
         false,
         Some(node_proxy),
@@ -2166,6 +2178,7 @@ async fn start_ha_control_plane(
             Arc::clone(&rbac_authoritative),
             Arc::clone(&rbac_syncer_healthy),
             Some(Arc::clone(&ha_store)),
+            None,
             Arc::clone(&admission_syncer_healthy),
             true,
             None,
@@ -2194,7 +2207,6 @@ async fn start_ha_control_plane(
     let compaction_metrics = Arc::new(CompactionMetrics::new());
     let controllers_leading = Arc::new(AtomicBool::new(false));
     let scheduler_leading = Arc::new(AtomicBool::new(false));
-    let rbac_publisher = Arc::new(RbacSnapshotPublisher::new(snapshot_store));
 
     let mut bg_tasks = vec![tokio::spawn(run_node_graph_feeder(
         store.clone(),

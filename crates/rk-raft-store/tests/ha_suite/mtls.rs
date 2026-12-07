@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
 use rk_raft_store::ha::tls::{
-    ALPN_RAFT, TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name,
+    ALPN_RAFT, ALPN_RAFT_FWD, TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name,
 };
 use rk_raft_store::ha::{
     HaConfig, HaRaftStore, HaStoreConfig, Message, MsgBody, RaftTransport, ReadConsistency, Role,
@@ -640,5 +640,165 @@ fn mtls_strict_alpn_rejects_mismatched_and_missing_alpn() {
     });
     assert_eq!(t2.stats().connects, 1);
     t2.shutdown();
+    t1.shutdown();
+}
+
+fn fwd_frame(from: u64, to: u64) -> Message {
+    Message {
+        cluster_id: CLUSTER,
+        from,
+        to,
+        term: 1,
+        lineage_id: 0,
+        body: MsgBody::Forward {
+            ctx: 1,
+            boot: 2,
+            data: Bytes::from_static(b"\x01\x00payload"),
+        },
+    }
+}
+
+fn fwd_resp_frame(from: u64, to: u64) -> Message {
+    Message {
+        cluster_id: CLUSTER,
+        from,
+        to,
+        term: 1,
+        lineage_id: 0,
+        body: MsgBody::ForwardResp {
+            ctx: 1,
+            boot: 2,
+            index: 0,
+            data: Bytes::new(),
+        },
+    }
+}
+
+fn framed(m: &Message) -> Vec<u8> {
+    let frame = m.encode().unwrap();
+    let mut out = u32::try_from(frame.len()).unwrap().to_le_bytes().to_vec();
+    out.extend_from_slice(&frame);
+    out
+}
+
+/// Backward-compatible capability negotiation (Astra R1 P1 of `three-node-ha`): the
+/// write-forwarding frames (tags 12 / 13, unknown to an `a0a78db3` decoder) only ever
+/// travel on a stream that negotiated [`ALPN_RAFT_FWD`]. Against a peer that speaks
+/// only [`ALPN_RAFT`]:
+///
+/// * as the dialer, they are withheld (counted dropped) — the old peer's decoder sees
+///   only frames it knows, on one connection that is never torn down;
+/// * as the acceptor, a forwarding frame on such a stream is ignored without closing
+///   it (the frames after it still arrive).
+#[test]
+fn mtls_forwarding_frames_never_reach_a_peer_without_the_fwd_alpn() {
+    use std::io::{Read, Write};
+
+    assert_ne!(ALPN_RAFT_FWD, ALPN_RAFT);
+    let pki = Pki::new();
+
+    // 1. Dialer → legacy (v1-only) acceptor.
+    let id1 = pki.identity(1);
+    let srv_cfg = custom_tls_server(&id1, vec![ALPN_RAFT.to_vec()]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let legacy = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_millis(1_500)))
+            .unwrap();
+        let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+        let mut s = rustls::StreamOwned::new(conn, tcp);
+        while s.conn.is_handshaking() {
+            s.conn.complete_io(&mut s.sock).unwrap();
+        }
+        assert_eq!(s.conn.alpn_protocol(), Some(ALPN_RAFT));
+        // What an old decoder would do: every frame must be one it knows.
+        let mut tags = Vec::new();
+        loop {
+            let mut len = [0u8; 4];
+            if s.read_exact(&mut len).is_err() {
+                break;
+            }
+            let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+            s.read_exact(&mut buf).unwrap();
+            let m = Message::decode(&buf).unwrap();
+            tags.push(m.body.name());
+        }
+        tags
+    });
+    let peers: BTreeMap<u64, SocketAddr> = [(1, srv_addr)].into_iter().collect();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_, nothing) = sink();
+    let dialer =
+        TlsTransport::start(transport_cfg(2, pki.identity(2), &peers), l2, nothing).unwrap();
+    dialer.send(hb(CLUSTER, 2, 1));
+    wait_for("legacy connect", Duration::from_secs(5), || {
+        (dialer.stats().frames_sent >= 1).then_some(())
+    });
+    dialer.send(fwd_frame(2, 1));
+    dialer.send(fwd_resp_frame(2, 1));
+    dialer.send(hb(CLUSTER, 2, 1));
+    wait_for("second heartbeat", Duration::from_secs(5), || {
+        (dialer.stats().frames_sent >= 2).then_some(())
+    });
+    let tags = legacy.join().unwrap();
+    assert!(
+        tags.iter().all(|t| *t == hb(CLUSTER, 2, 1).body.name()),
+        "a legacy peer received {tags:?}"
+    );
+    assert_eq!(tags.len(), 2, "{tags:?}");
+    let st = dialer.stats();
+    assert_eq!(st.connects, 1, "{st:?}");
+    assert_eq!(st.frames_sent, 2, "{st:?}");
+    assert!(st.frames_dropped >= 2, "{st:?}");
+    dialer.shutdown();
+
+    // 2. Legacy (v1-only) dialer → acceptor: a forwarding frame on its stream is ignored
+    // and the stream stays up.
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let (got1, in1) = sink();
+    let t1 =
+        TlsTransport::start(transport_cfg(1, pki.identity(1), &BTreeMap::new()), l1, in1).unwrap();
+    let cfg = custom_tls_client(&pki.identity(2), vec![ALPN_RAFT.to_vec()]);
+    let server_name = rustls::pki_types::ServerName::try_from(peer_dns_name(1, SUFFIX)).unwrap();
+    let tcp = TcpStream::connect_timeout(&a1, Duration::from_secs(2)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let conn = rustls::ClientConnection::new(cfg, server_name).unwrap();
+    let mut s = rustls::StreamOwned::new(conn, tcp);
+    while s.conn.is_handshaking() {
+        s.conn.complete_io(&mut s.sock).unwrap();
+    }
+    assert_eq!(s.conn.alpn_protocol(), Some(ALPN_RAFT));
+    for m in [
+        hb(CLUSTER, 2, 1),
+        fwd_frame(2, 1),
+        fwd_resp_frame(2, 1),
+        hb(CLUSTER, 2, 1),
+    ] {
+        s.write_all(&framed(&m)).unwrap();
+    }
+    s.flush().unwrap();
+    wait_for("both heartbeats", Duration::from_secs(5), || {
+        (got1.lock().unwrap().len() >= 2).then_some(())
+    });
+    thread::sleep(Duration::from_millis(100));
+    {
+        let got = got1.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(
+            got.iter()
+                .all(|m| matches!(m.body, MsgBody::HeartbeatResp { .. }))
+        );
+    }
+    assert_eq!(t1.stats().rejected, 0);
+    // Still open: another frame on the same stream is delivered.
+    s.write_all(&framed(&hb(CLUSTER, 2, 1))).unwrap();
+    s.flush().unwrap();
+    wait_for("third heartbeat", Duration::from_secs(5), || {
+        (got1.lock().unwrap().len() == 3).then_some(())
+    });
+    drop(s);
     t1.shutdown();
 }

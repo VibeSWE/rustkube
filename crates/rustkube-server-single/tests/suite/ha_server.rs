@@ -7,7 +7,8 @@
 //! 3. 3-voter HA control plane (`3` real `rustkube-server-single` processes with
 //!    `--ha-cluster --disable-agent --pki-dir ... --kms-key-file ...`):
 //!    shared cluster PKI + SA signing key, Raft leader election, follower writes
-//!    forwarded to the Raft leader (`201`, read-your-writes), leader CRUD + CRD/CR + encrypted Secret creation, linearizable
+//!    forwarded to the Raft leader (`201`, read-your-writes; a grant revoked on the
+//!    leader never writes through a follower), leader CRUD + CRD/CR + encrypted Secret creation, linearizable
 //!    reads from followers, single active `kube-controller-manager` and
 //!    `kube-scheduler` `Lease` holders, and leader `SIGKILL` failover (`< 5s`) with
 //!    zero lost committed K8s objects and clean post-failover writes & Lease takeover.
@@ -824,6 +825,112 @@ async fn ha_three_voter_control_plane_crds_kms_leases_and_sigkill_failover() {
         code, 403,
         "follower must verify leader-issued SA JWT (expect 403 RBAC, not 401): {body}"
     );
+
+    // 4b. RBAC freshness on followers (Astra R1 P1): a grant revoked on the leader
+    //     never writes through a follower, however fresh the revocation, and a grant
+    //     made on the leader is honored by a follower at once.
+    for round in 0..6usize {
+        let via = cluster.api_addrs[&followers[round % 2]];
+        let role = format!("fwd-writer-{round}");
+        let role_bytes = serde_json::to_vec(&json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": { "name": role, "namespace": "default" },
+            "rules": [{ "apiGroups": [""], "resources": ["configmaps"], "verbs": ["create"] }]
+        }))
+        .unwrap();
+        let rb_bytes = serde_json::to_vec(&json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": { "name": role, "namespace": "default" },
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": role },
+            "subjects": [{ "kind": "ServiceAccount", "name": "default", "namespace": "default" }]
+        }))
+        .unwrap();
+        for (path, bytes) in [
+            (
+                "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
+                &role_bytes,
+            ),
+            (
+                "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings",
+                &rb_bytes,
+            ),
+        ] {
+            let (code, _, body) = https_call(
+                leader_addr,
+                "POST",
+                path,
+                &kc.ca_cert_pem,
+                creds,
+                None,
+                Some(bytes),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 201, "round {round}: leader grant {path}: {body}");
+        }
+        let cm = |name: String| {
+            serde_json::to_vec(&json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": name, "namespace": "default" }
+            }))
+            .unwrap()
+        };
+        let (code, _, body) = https_call(
+            via,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &kc.ca_cert_pem,
+            None,
+            Some(&sa_token),
+            Some(&cm(format!("rbac-granted-{round}"))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 201, "round {round}: fresh grant via follower: {body}");
+        let (code, _, body) = https_call(
+            leader_addr,
+            "DELETE",
+            &format!("/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings/{role}"),
+            &kc.ca_cert_pem,
+            creds,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 200, "round {round}: leader revoke: {body}");
+        let revoked = format!("rbac-revoked-{round}");
+        let (code, _, body) = https_call(
+            via,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &kc.ca_cert_pem,
+            None,
+            Some(&sa_token),
+            Some(&cm(revoked.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            code, 403,
+            "round {round}: a revoked grant wrote through a follower: {body}"
+        );
+        let (code, _, body) = https_call(
+            leader_addr,
+            "GET",
+            &format!("/api/v1/namespaces/default/configmaps/{revoked}"),
+            &kc.ca_cert_pem,
+            creds,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 404, "round {round}: revoked write committed: {body}");
+    }
 
     // 5. Linearizable reads on BOTH followers immediately see ConfigMap, Secret, and Widget CR!
     for &fid in &followers {

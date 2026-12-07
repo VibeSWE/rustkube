@@ -2,7 +2,8 @@
 """Offline unit tests for the `three-node-ha` release gate harness
 (`test_three_node_ha.py`): argv construction, Lease timing validation,
 bootstrap kubeconfig rendering, rolling order, availability / split-brain /
-integrity verdicts and the op-log windows.
+integrity verdicts (every phase), raft-sample coverage, upgrade-mode join and
+hand-off rules, the `Cluster.kubectl` runner and the op-log windows.
 
 Run (also under `python3 -O`; the harness never relies on `assert`):
     python3 -m unittest -v tools/three-node-ha/test_unit.py
@@ -185,6 +186,97 @@ class Verdicts(unittest.TestCase):
         self.assertTrue(g.node_ready({"status": {"conditions": [{"type": "Ready", "status": "True"}]}}))
         self.assertFalse(g.node_ready({"status": {"conditions": [{"type": "Ready", "status": "Unknown"}]}}))
         self.assertFalse(g.node_ready({}))
+
+    def test_integrity_violations_fail_every_phase(self) -> None:
+        stale = {"t": 1.0, "kind": f"api-{g.STALE_READ}", "detail": "x 404"}
+        avail = {"t": 1.0, "kind": "api-write", "detail": "503"}
+        api = {"ok": 40, "failed": 2, "failures": [avail, stale], "max_gap_s": 0.5}
+        # Tolerated availability failures (SIGKILL) never hide a stale read.
+        probs = g.assess_window("sigkill", api, None, require_zero_failures=False)
+        self.assertEqual(len(probs), 1)
+        self.assertIn("integrity", probs[0])
+        kstale = {"t": 1.0, "kind": f"kubectl-{g.STALE_READ}", "detail": "NotFound"}
+        kube = {"ok": 3, "failed": 1, "failures": [kstale], "max_gap_s": 0.5}
+        good = {"ok": 40, "failed": 0, "failures": [], "max_gap_s": 0.5}
+        probs = g.assess_window("sigkill", good, kube, require_zero_failures=False)
+        self.assertEqual(len(probs), 1)
+        self.assertIn("kubectl integrity", probs[0])
+        self.assertEqual(g.integrity_violations(None), [])
+        self.assertEqual(g.integrity_violations(api), [stale])
+
+    def test_oplog_window_keeps_every_integrity_violation(self) -> None:
+        log = g.OpLog()
+        for i in range(30):
+            log.fail(float(i), "api-write", "503")
+        log.fail(31.0, f"api-{g.STALE_READ}", "missing")
+        w = log.window(0.0, 40.0)
+        self.assertEqual(w["failed"], 31)
+        self.assertLessEqual(len(w["failures"]), 20)
+        self.assertEqual(len(g.integrity_violations(w)), 1)
+
+    def test_roll_requires_kubectl_successes(self) -> None:
+        good = {"ok": 40, "failed": 0, "failures": [], "max_gap_s": 0.5}
+        idle = {"ok": 0, "failed": 0, "failures": [], "max_gap_s": 9.0}
+        probs = g.assess_window("rolling", good, idle, require_zero_failures=True, require_kubectl_ok=True)
+        self.assertEqual(len(probs), 1)
+        self.assertIn("kubectl", probs[0])
+        self.assertEqual(len(g.assess_window("rolling", good, None, True, require_kubectl_ok=True)), 1)
+        self.assertEqual(g.assess_window("rolling", good, dict(good), True, require_kubectl_ok=True), [])
+
+    def test_raft_samples_must_cover_every_phase(self) -> None:
+        self.assertEqual(len(g.raft_sample_problems([], {"rolling": (0.0, 1.0)})), 1)
+        samples = [(0.5, 1, 2, "leader"), (2.5, 2, 3, "leader")]
+        self.assertEqual(g.raft_sample_problems(samples, {"rolling": (0.0, 1.0), "sigkill": (2.0, 3.0)}), [])
+        probs = g.raft_sample_problems(samples, {"rolling": (0.0, 1.0), "sigkill": (4.0, 5.0)})
+        self.assertEqual(len(probs), 1)
+        self.assertIn("sigkill", probs[0])
+
+
+class UpgradeMode(unittest.TestCase):
+    def test_agent_joins_via_follower_or_base_leader(self) -> None:
+        self.assertEqual(g.agent_join_target((1, 2, 3), 2, None), 1)
+        self.assertEqual(g.agent_join_target((1, 2, 3), 1, None), 2)
+        self.assertEqual(g.agent_join_target((1, 2, 3), 2, Path("/new/rustkube-server-single")), 2)
+
+    def test_transfer_expected_only_for_the_binary_under_test(self) -> None:
+        base, new = Path("/base/rustkube-server-single"), Path("/new/rustkube-server-single")
+        # Plain roll: the base binary is the one under test.
+        self.assertTrue(g.transfer_expected(str(base), base, None))
+        self.assertFalse(g.transfer_expected("/other", base, None))
+        # Upgrade: a leader still on the base binary may predate the hand-off.
+        self.assertFalse(g.transfer_expected(str(base), base, new))
+        self.assertTrue(g.transfer_expected(str(new), base, new))
+
+
+class KubectlRunner(unittest.TestCase):
+    def test_cluster_kubectl_method_runs_the_kubectl_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = root / "kubectl"
+            fake.write_text('#!/bin/sh\nfor a in "$@"; do echo "$a"; done\ncat\n')
+            fake.chmod(0o755)
+            c = g.Cluster(root, root / "server", fake, None)
+            self.assertEqual(c.kubectl_bin, fake)
+            c.kcs[1] = root / "voter-1.kubeconfig"
+            res = c.kubectl(1, ["get", "configmap", "x"], stdin_text="manifest")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            lines = res.stdout.split("\n")
+            self.assertEqual(lines[0], f"--kubeconfig={c.kcs[1]}")
+            self.assertTrue(lines[1].startswith("--request-timeout="))
+            self.assertEqual(lines[2:5], ["get", "configmap", "x"])
+            self.assertIn("manifest", res.stdout)
+
+    def test_cluster_kubectl_timeout_is_rc_124(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slow = root / "kubectl"
+            slow.write_text("#!/bin/sh\nexec sleep 5\n")
+            slow.chmod(0o755)
+            c = g.Cluster(root, root / "server", slow, None)
+            c.kcs[2] = root / "voter-2.kubeconfig"
+            res = c.kubectl(2, ["version"], timeout=0.3)
+            self.assertEqual(res.returncode, 124)
+            self.assertIn("timeout", res.stderr)
 
     def test_self_test_and_args(self) -> None:
         g.run_self_test()

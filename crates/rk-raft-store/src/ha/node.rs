@@ -23,6 +23,10 @@
 //!   follower's forwarded request is named by `(boot_nonce, ctx)`: a delayed answer to a
 //!   previous incarnation of the follower (whose `ctx` counter restarted) never
 //!   satisfies a read of the current one.
+//! * **Write-forwarding frames never touch consensus state:** `Forward` /
+//!   `ForwardResp` are screened (voter sender, this incarnation's nonce) and handed to
+//!   the state-machine layer *before* any term comparison: they never step the term,
+//!   change the known leader, reset an election timer or answer on Raft's behalf.
 //! * **Bounded WAL jobs:** [`RaftNode::take_ready`] splits pending entries into jobs of
 //!   at most [`NodeConfig::max_persist_bytes`] so no group commit can outgrow the WAL ring;
 //!   a reply that must wait for durability waits for the *last* job of the split, but a
@@ -266,12 +270,15 @@ pub enum NodeEvent {
         /// Term.
         term: u64,
     },
-    /// A member forwarded a client write to this replica (an empty `data` is a
-    /// capability probe). Only the state-machine layer decides whether it is the leader
-    /// that may stage it; the answer leaves through `RaftNode::send_forward_resp`.
+    /// A voter forwarded a client write to this replica (an empty `data` is a
+    /// capability probe), addressed to the leader of `term`. Only the state-machine
+    /// layer decides whether it may stage it; the answer leaves through
+    /// `RaftNode::send_forward_resp`.
     Forwarded {
-        /// Origin replica (a member of the active membership).
+        /// Origin replica (a voter of the active membership).
         from: NodeId,
+        /// The term whose leader the origin addressed (the frame's term).
+        term: u64,
         /// Origin-local request id.
         ctx: u64,
         /// Origin per-boot nonce (echoed).
@@ -326,6 +333,9 @@ pub struct NodeStats {
     pub foreign_lineage: u64,
     /// ReadIndex rounds confirmed.
     pub reads_confirmed: u64,
+    /// Write-forwarding frames dropped before reaching the state machine (sender not a
+    /// voter of the active membership, or an answer to another incarnation).
+    pub forwards_dropped: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1241,6 +1251,13 @@ impl RaftNode {
             self.stats.foreign_lineage += 1;
             return;
         }
+        if matches!(
+            m.body,
+            MsgBody::Forward { .. } | MsgBody::ForwardResp { .. }
+        ) {
+            self.step_forwarding(m);
+            return;
+        }
         if m.term > self.term {
             if !self.step_higher_term(&m) {
                 return;
@@ -1290,17 +1307,6 @@ impl RaftNode {
                 let body = MsgBody::VoteResp {
                     pre: true,
                     granted: false,
-                };
-                self.send(m.from, self.term, body);
-            }
-            MsgBody::Forward { ctx, boot, .. } if self.membership.contains(m.from) => {
-                // Addressed to the leader of an older term: never staged here, so the
-                // origin may hand it to the current leader (our term makes it follow).
-                let body = MsgBody::ForwardResp {
-                    ctx,
-                    boot,
-                    index: 0,
-                    data: crate::ha::fwd::not_leader_reply(),
                 };
                 self.send(m.from, self.term, body);
             }
@@ -1374,18 +1380,30 @@ impl RaftNode {
                     self.campaign(false, true);
                 }
             }
-            MsgBody::Forward { ctx, boot, data } => {
-                // Only members may forward writes (the transport already bound `from`
-                // to its mTLS identity and the lineage fence ran in `step`).
-                if self.membership.contains(from) {
-                    self.events.push(NodeEvent::Forwarded {
-                        from,
-                        ctx,
-                        boot,
-                        data,
-                    });
-                }
-            }
+            // Screened in `step_forwarding` before any term logic; never dispatched.
+            MsgBody::Forward { .. } | MsgBody::ForwardResp { .. } => {}
+        }
+    }
+
+    /// Write-forwarding frames, screened before any term comparison so they can never
+    /// step the term, change the known leader or reset an election timer: a `Forward`
+    /// only from a **voter** of the active membership (never a learner or a removed
+    /// member), a `ForwardResp` only from a voter and only for this incarnation's boot
+    /// nonce. The state-machine layer then checks the request it answers is outstanding.
+    fn step_forwarding(&mut self, m: Message) {
+        let from = m.from;
+        if !self.membership.is_voter(from) {
+            self.stats.forwards_dropped += 1;
+            return;
+        }
+        match m.body {
+            MsgBody::Forward { ctx, boot, data } => self.events.push(NodeEvent::Forwarded {
+                from,
+                term: m.term,
+                ctx,
+                boot,
+                data,
+            }),
             MsgBody::ForwardResp {
                 ctx,
                 boot,
@@ -1401,8 +1419,11 @@ impl RaftNode {
                         index,
                         data,
                     });
+                } else {
+                    self.stats.forwards_dropped += 1;
                 }
             }
+            _ => {}
         }
     }
 
@@ -2236,11 +2257,13 @@ impl RaftNode {
             .max_by_key(|&v| (self.match_index(v).unwrap_or(0), core::cmp::Reverse(v)))
     }
 
-    /// Sends a forwarded client write (`data` empty: a capability probe) to `to` in the
-    /// current term, named by `(ctx, boot_nonce)`.
-    pub(crate) fn send_forward(&mut self, to: NodeId, ctx: u64, data: Bytes) {
+    /// Sends a forwarded client write (`data` empty: a capability probe) to `to`,
+    /// addressed to the leader of the current term (returned), named by
+    /// `(ctx, boot_nonce)`.
+    pub(crate) fn send_forward(&mut self, to: NodeId, ctx: u64, data: Bytes) -> u64 {
         let boot = self.cfg.boot_nonce;
         self.send(to, self.term, MsgBody::Forward { ctx, boot, data });
+        self.term
     }
 
     /// Answers a forwarded write of `to`'s incarnation `boot`.

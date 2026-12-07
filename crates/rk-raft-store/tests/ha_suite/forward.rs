@@ -8,9 +8,12 @@
 //! was never applied, or is `504` (unknown) — a forwarded write is never retried after
 //! an answer that could hide a commit.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use bytes::Bytes;
 use rk_raft_store::ha::replica::{NOT_LEADER, ReqId, Response};
-use rk_raft_store::ha::{HaConfig, Request, TRANSFER_TO_BEST};
+use rk_raft_store::ha::{ConfChange, HaConfig, Message, MsgBody, Request, TRANSFER_TO_BEST};
 use rk_raft_store::{Proposal, ProposalResult};
 use rk_store_api::{BatchOp, BatchTxnRequest, ExpectRev, StoreError, TxnOutcome, TxnRequest};
 
@@ -403,5 +406,373 @@ fn a_lost_forward_is_unknown_never_retried() {
     c.run(1_000);
     // Never re-sent behind the client's back.
     assert!(!c.history.contains_value(b"lost"));
+    assert_clean(&mut c);
+}
+
+// ---------------------------------------------------------------------- Astra R1
+
+/// Forward frames between one origin and one leader seen on delivery; `hold_*` drops
+/// them (they stay captured for a replay).
+#[derive(Default)]
+struct Tap {
+    origin: u64,
+    leader: u64,
+    hold_forwards: bool,
+    hold_answers: bool,
+    forwards: Vec<Message>,
+    answers: Vec<Message>,
+}
+
+fn tap(c: &mut Cluster, origin: u64, leader: u64) -> Rc<RefCell<Tap>> {
+    let t = Rc::new(RefCell::new(Tap {
+        origin,
+        leader,
+        ..Tap::default()
+    }));
+    let h = Rc::clone(&t);
+    c.intercept = Some(Box::new(move |m: &Message| {
+        let mut t = h.borrow_mut();
+        match &m.body {
+            MsgBody::Forward { data, .. }
+                if m.from == t.origin && m.to == t.leader && !data.is_empty() =>
+            {
+                t.forwards.push(m.clone());
+                !t.hold_forwards
+            }
+            MsgBody::ForwardResp { data, .. }
+                if m.from == t.leader && m.to == t.origin && !data.is_empty() =>
+            {
+                t.answers.push(m.clone());
+                !t.hold_answers
+            }
+            _ => true,
+        }
+    }));
+    t
+}
+
+/// The wire form of a refusal certificate of `term` (`fwd::refused_reply`: version 1,
+/// tag 15, little-endian term).
+fn refusal(term: u64) -> Bytes {
+    let mut v = vec![1u8, 15];
+    v.extend_from_slice(&term.to_le_bytes());
+    Bytes::from(v)
+}
+
+fn has_value(c: &Cluster, node: u64, key: &str, value: &[u8]) -> bool {
+    c.replica(node).is_some_and(|r| {
+        r.mvcc()
+            .get_sync(key.as_bytes(), None)
+            .ok()
+            .and_then(|(e, _)| e)
+            .is_some_and(|e| e.value.as_ref() == value)
+    })
+}
+
+/// Hands leadership to `to` (retrying a transfer that raced another election).
+fn move_leadership(c: &mut Cluster, to: u64, next: &mut ReqId) {
+    for _ in 0..8 {
+        if c.leader() == Some(to) {
+            return;
+        }
+        let from = c.wait_leader(5_000);
+        if from == to {
+            return;
+        }
+        let _ = call(c, from, Request::Transfer(to), next, 3_000);
+        c.run_until(1_000, |c| c.leader() == Some(to));
+    }
+    panic!("leadership never moved to {to}\n{}", c.describe());
+}
+
+fn warm(c: &mut Cluster, origin: u64, next: &mut ReqId) {
+    let resp = call(c, origin, put("/registry/warm/x", "warm"), next, 2_000);
+    assert!(resp.as_ref().and_then(committed_rev).is_some(), "{resp:?}");
+}
+
+/// Delivers copies of `frames` to every live replica (as if each were addressed to it).
+fn replay_everywhere(c: &mut Cluster, frames: &[Message]) {
+    for id in c.alive() {
+        for f in frames {
+            let mut m = f.clone();
+            m.to = id;
+            if m.from != id {
+                c.inject(m);
+            }
+        }
+    }
+}
+
+/// P0: a stale duplicate of a forward the leader of term `T` already committed,
+/// delivered after the term advanced (the old leader deposed — or restarted, losing
+/// every volatile record — and later leading again), is never staged again and is
+/// never answered with anything the origin could take as a re-route proof: the write
+/// applies exactly once.
+#[test]
+fn a_stale_duplicate_forward_after_a_term_advance_applies_at_most_once() {
+    for restart in [false, true] {
+        for seed in 0..4u64 {
+            let mut c = cluster(0xF0_70 + seed + u64::from(restart) * 0x100, true);
+            let leader = c.wait_leader(2_000);
+            let f = follower_of(&c, leader);
+            let mut next: ReqId = 0;
+            warm(&mut c, f, &mut next);
+            let t = tap(&mut c, f, leader);
+            t.borrow_mut().hold_answers = true;
+            next += 1;
+            let w = next;
+            assert!(c.submit(f, w, put("/registry/stale/w", "once")));
+            // Committed on the leader; its answer never reaches the origin.
+            assert!(c.run_until(2_000, |c| {
+                has_value(c, leader, "/registry/stale/w", b"once")
+            }));
+            c.run(20);
+            let frames = t.borrow().forwards.clone();
+            assert_eq!(frames.len(), 1, "seed {seed}");
+            c.intercept = None;
+            if restart {
+                c.crash(leader);
+                c.start(leader);
+                c.wait_leader(5_000);
+            } else {
+                let other = c
+                    .alive()
+                    .into_iter()
+                    .find(|&id| id != leader && id != f)
+                    .unwrap();
+                move_leadership(&mut c, other, &mut next);
+            }
+            // The term advanced: every replica sees the stale duplicate.
+            replay_everywhere(&mut c, &frames);
+            c.run(300);
+            // The old leader leads again (a higher term): still a stale duplicate.
+            move_leadership(&mut c, leader, &mut next);
+            replay_everywhere(&mut c, &frames);
+            c.run(300);
+            let resp = c.await_response(w, 5_000).unwrap();
+            assert!(
+                committed_rev(&resp).is_some()
+                    || resp == Response::Proposal(Err(StoreError::UncertainWrite)),
+                "seed {seed} restart {restart}: {resp:?}"
+            );
+            c.run(500);
+            assert_clean(&mut c);
+            assert_eq!(
+                times_applied(&c, b"once"),
+                1,
+                "seed {seed} restart {restart}: a stale duplicate was staged again"
+            );
+        }
+    }
+}
+
+fn slow_expiry(c: &mut HaConfig) {
+    c.forward_writes = true;
+    c.node.election_ticks = 40;
+    c.proposal_timeout_ticks = 400;
+}
+
+/// P1: a refusal certificate scopes to the `(leader, term)` the attempt addressed: a
+/// refusal of term `T1` delivered late, after the same replica was re-elected in a
+/// later term, re-routes that write (it is certified never staged) without parking
+/// the queue for the new term — the write and every later one commit, once.
+#[test]
+fn a_delayed_refusal_after_re_election_does_not_stall_the_new_term() {
+    let mut spec = ClusterSpec::new(&[1, 2, 3], 0xF0_80);
+    spec.tune = slow_expiry;
+    let mut c = Cluster::new(&spec);
+    let leader = c.wait_leader(10_000);
+    let f = follower_of(&c, leader);
+    let other = c
+        .alive()
+        .into_iter()
+        .find(|&id| id != leader && id != f)
+        .unwrap();
+    let mut next: ReqId = 0;
+    warm(&mut c, f, &mut next);
+    let t = tap(&mut c, f, leader);
+    {
+        let mut t = t.borrow_mut();
+        t.hold_forwards = true;
+        t.hold_answers = true;
+    }
+    next += 1;
+    let w = next;
+    assert!(c.submit(f, w, put("/registry/refuse/w", "w1")));
+    assert!(c.run_until(500, |_| !t.borrow().forwards.is_empty()));
+    let frames = t.borrow().forwards.clone();
+    let sent_term = frames[0].term;
+    // Deposed (still alive), it is handed the frame: certified refusal of `sent_term`.
+    move_leadership(&mut c, other, &mut next);
+    for m in &frames {
+        c.inject(m.clone());
+    }
+    assert!(c.run_until(500, |_| !t.borrow().answers.is_empty()));
+    let answer = t.borrow().answers[0].clone();
+    match &answer.body {
+        MsgBody::ForwardResp { data, .. } => assert_eq!(data, &refusal(sent_term)),
+        other => panic!("{other:?}"),
+    }
+    // Re-elected in a later term; only then does the refusal arrive.
+    move_leadership(&mut c, leader, &mut next);
+    assert!(c.replica(leader).unwrap().node().term() > sent_term);
+    c.intercept = None;
+    c.inject(answer);
+    let resp = c.await_response(w, 3_000).unwrap();
+    assert!(committed_rev(&resp).is_some(), "{resp:?}\n{}", c.describe());
+    let resp = call(
+        &mut c,
+        f,
+        put("/registry/refuse/after", "a1"),
+        &mut next,
+        2_000,
+    );
+    assert!(resp.as_ref().and_then(committed_rev).is_some(), "{resp:?}");
+    c.run(500);
+    assert_clean(&mut c);
+    assert_eq!(times_applied(&c, b"w1"), 1);
+    assert_eq!(times_applied(&c, b"a1"), 1);
+}
+
+/// P1: forwarding frames are validated before any consensus transition: from a
+/// learner or a removed member (even claiming a far higher term) they are dropped
+/// without moving the receiver's term or leader, and never staged.
+#[test]
+fn forwards_from_a_learner_or_a_removed_member_never_touch_consensus() {
+    let mut spec = ClusterSpec::new(&[1, 2, 3], 0xF0_90);
+    spec.joiners = vec![4];
+    spec.tune = forwarding;
+    let mut c = Cluster::new(&spec);
+    let leader = c.wait_leader(5_000);
+    let f = follower_of(&c, leader);
+    let mut next: ReqId = 0;
+    warm(&mut c, f, &mut next);
+    // A genuine frame's payload, held back from the leader.
+    let t = tap(&mut c, f, leader);
+    t.borrow_mut().hold_forwards = true;
+    next += 1;
+    assert!(c.submit(f, next, put("/registry/forged/x", "forged")));
+    assert!(c.run_until(500, |_| !t.borrow().forwards.is_empty()));
+    let genuine = t.borrow().forwards[0].clone();
+    c.intercept = None;
+    let resp = call(
+        &mut c,
+        leader,
+        Request::Conf {
+            change: ConfChange::AddLearner(4),
+            force: false,
+        },
+        &mut next,
+        3_000,
+    );
+    assert!(matches!(resp, Some(Response::Conf(Ok(_)))), "{resp:?}");
+
+    let forge = |c: &mut Cluster, from: u64, ctx: u64| {
+        let (term, before) = {
+            let r = c.replica(leader).unwrap();
+            (r.node().term(), r.node().stats().forwards_dropped)
+        };
+        for claimed in [term, term + 7] {
+            let mut m = genuine.clone();
+            m.from = from;
+            m.to = leader;
+            m.term = claimed;
+            if let MsgBody::Forward { ctx: c0, boot, .. } = &mut m.body {
+                *c0 = ctx;
+                *boot = 0xB00 + from;
+            }
+            assert!(c.inject(m));
+        }
+        c.run(100);
+        let r = c.replica(leader).unwrap();
+        assert_eq!(r.node().term(), term, "a forged frame moved the term");
+        assert_eq!(c.leader(), Some(leader));
+        assert!(r.node().stats().forwards_dropped >= before + 2);
+    };
+    forge(&mut c, 4, 1); // learner
+    let resp = call(
+        &mut c,
+        leader,
+        Request::Conf {
+            change: ConfChange::RemoveMember(4),
+            force: false,
+        },
+        &mut next,
+        3_000,
+    );
+    assert!(matches!(resp, Some(Response::Conf(Ok(_)))), "{resp:?}");
+    // Down, so its own (refused) campaigns never move the term under the check.
+    c.crash(4);
+    forge(&mut c, 4, 2); // removed
+    forge(&mut c, 9, 3); // never a member
+    c.run(1_500);
+    assert!(!c.history.contains_value(b"forged"));
+    assert_clean(&mut c);
+}
+
+/// P1: a `ForwardResp` is only an answer to an outstanding forward of this origin
+/// incarnation from the replica it was sent to: a wrong boot nonce, an unknown `ctx`,
+/// another sender or a refusal of another term never re-routes it (and never moves
+/// the term).
+#[test]
+fn bogus_forward_answers_never_re_route_a_write() {
+    let mut c = cluster(0xF0_A0, true);
+    let leader = c.wait_leader(2_000);
+    let f = follower_of(&c, leader);
+    let other = c
+        .alive()
+        .into_iter()
+        .find(|&id| id != leader && id != f)
+        .unwrap();
+    let mut next: ReqId = 0;
+    warm(&mut c, f, &mut next);
+    let t = tap(&mut c, f, leader);
+    t.borrow_mut().hold_forwards = true;
+    next += 1;
+    let w = next;
+    assert!(c.submit(f, w, put("/registry/bogus/w", "bogus")));
+    assert!(c.run_until(500, |_| !t.borrow().forwards.is_empty()));
+    let frame = t.borrow().forwards[0].clone();
+    let (ctx, boot) = match &frame.body {
+        MsgBody::Forward { ctx, boot, .. } => (*ctx, *boot),
+        other => panic!("{other:?}"),
+    };
+    let term = frame.term;
+    let answer = |from: u64, msg_term: u64, ctx: u64, boot: u64, data: Bytes| Message {
+        cluster_id: frame.cluster_id,
+        from,
+        to: f,
+        term: msg_term,
+        lineage_id: frame.lineage_id,
+        body: MsgBody::ForwardResp {
+            ctx,
+            boot,
+            index: 0,
+            data,
+        },
+    };
+    let f_term = c.replica(f).unwrap().node().term();
+    for m in [
+        answer(leader, term, ctx, boot ^ 1, refusal(term)), // another incarnation
+        answer(leader, term + 9, ctx + 1_000, boot, refusal(term)), // unknown ctx
+        answer(other, term, ctx, boot, refusal(term)),      // not the addressee
+    ] {
+        assert!(c.inject(m));
+    }
+    c.run(50);
+    assert!(
+        !c.responses.iter().any(|(_, id, _)| *id == w),
+        "a bogus answer resolved the write"
+    );
+    assert_eq!(c.replica(f).unwrap().node().term(), f_term);
+    assert_eq!(c.replica(f).unwrap().stats().forwards_rerouted, 0);
+    // From the addressee, but certifying another term: unknown outcome, never a retry.
+    assert!(c.inject(answer(leader, term, ctx, boot, refusal(term + 1))));
+    let resp = c.await_response(w, 500).unwrap();
+    assert_eq!(resp, Response::Proposal(Err(StoreError::UncertainWrite)));
+    c.intercept = None;
+    c.run(1_000);
+    assert_eq!(c.replica(f).unwrap().stats().forwards_rerouted, 0);
+    assert!(!c.history.contains_value(b"bogus"));
     assert_clean(&mut c);
 }

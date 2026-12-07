@@ -55,6 +55,7 @@ use tokio::time::Instant;
 
 use crate::audit::{AuditCompletion, AuditDecision, AuditSink, scope_audit_capture};
 use crate::error::{ServerError, err_server};
+use crate::ha_server::RbacFreshness;
 
 const WATCH_BUFFER: usize = 64;
 const IMPERSONATE_PREFIX: &str = "impersonate-";
@@ -111,6 +112,9 @@ struct Shared<S: KvStore> {
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     ha_store: Option<Arc<HaRaftStore>>,
+    /// `Some` on an HA voter's API listener: the follower RBAC freshness barrier of
+    /// mutating requests ([`RbacFreshness`]).
+    rbac_fresh: Option<Arc<RbacFreshness>>,
     admission_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
     /// `Some` on the API listener: where the connect subresources
@@ -348,6 +352,7 @@ pub(crate) fn serve_https<S>(
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     ha_store: Option<Arc<HaRaftStore>>,
+    rbac_fresh: Option<Arc<RbacFreshness>>,
     admission_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
     node_proxy: Option<Arc<NodeProxy>>,
@@ -368,6 +373,7 @@ where
         rbac_authoritative,
         rbac_syncer_healthy,
         ha_store,
+        rbac_fresh,
         admission_syncer_healthy,
         metrics_only,
         node_proxy,
@@ -1082,6 +1088,26 @@ fn apf_rejected(err: &ApfError, identity: Identity) -> HandleOutcome {
     }
 }
 
+/// `503 Service Unavailable` + `Retry-After: 1`: the follower RBAC freshness barrier
+/// could not be established ([`RbacFreshness`]).
+#[cold]
+#[inline(never)]
+fn rbac_not_fresh(accept: &str, identity: Identity, why: &'static str) -> HandleOutcome {
+    let err = ApiError::unavailable(why);
+    let code = err.code();
+    let reason = err.status().message.clone();
+    let mut response = full(error_response(accept, &err));
+    response
+        .headers_mut()
+        .insert(http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    HandleOutcome {
+        response,
+        identity: Some(identity),
+        status_code: code,
+        reason,
+    }
+}
+
 /// Everything after APF admission. A watch takes `permit` (its seats are
 /// held until the initial events are sent); otherwise the caller stamps
 /// the PF headers and releases it.
@@ -1175,6 +1201,20 @@ where
                 status_code,
                 reason,
             };
+        }
+    }
+
+    // A Raft follower authorizes a mutation only against an RBAC snapshot at least
+    // as new as a linearizable read (a grant revoked on the leader never writes
+    // through a lagging follower).
+    if let Some(fresh) = &shared.rbac_fresh {
+        if matches!(
+            method,
+            Method::Post | Method::Put | Method::Patch | Method::Delete
+        ) {
+            if let Err(why) = Box::pin(fresh.ensure_fresh()).await {
+                return rbac_not_fresh(accept, identity, why);
+            }
         }
     }
 
@@ -2352,6 +2392,7 @@ mod tests {
             rbac_authoritative: Arc::new(AtomicBool::new(true)),
             rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
             ha_store: None,
+            rbac_fresh: None,
             admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
             metrics_only: false,
             node_proxy: None,

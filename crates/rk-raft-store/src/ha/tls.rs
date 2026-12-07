@@ -15,9 +15,17 @@
 //!   backoff, explicit thread stacks; [`TlsTransport::shutdown`] stops and joins every
 //!   thread — the acceptor first, then every sender and every accepted worker (workers
 //!   are spawned and registered under the same lock shutdown takes, so none is missed).
-//! * **Strict ALPN:** both dialer and acceptor advertise only [`ALPN_RAFT`]
-//!   (`"rk-raft/1"`) and reject any peer that fails to negotiate it (missing or
-//!   mismatched ALPN).
+//! * **Strict ALPN:** a connection must negotiate [`ALPN_RAFT_FWD`]
+//!   (`"rk-raft/1+fwd"`) or the canonical [`ALPN_RAFT`] (`"rk-raft/1"`); any peer that
+//!   negotiates neither (missing or mismatched ALPN) is rejected. Both sides prefer
+//!   [`ALPN_RAFT_FWD`]; a release that predates write forwarding advertises only
+//!   [`ALPN_RAFT`], so TLS negotiates that one with it and nothing else changes.
+//! * **Forwarding frames only on a negotiated stream:** `Forward` / `ForwardResp`
+//!   (tags a release without write forwarding refuses as a corrupt frame, closing the
+//!   connection) are written only on a connection that negotiated [`ALPN_RAFT_FWD`];
+//!   on any other they are dropped before the wire (the prober then sees no
+//!   acknowledgement and keeps the plain `503`), and an acceptor ignores them on a
+//!   stream that did not negotiate it.
 //! * **Re-addressing:** [`TlsTransport::set_peer`] with a new address drops the open
 //!   connection to the old one at once and reconnects to the new one.
 
@@ -38,10 +46,34 @@ use rustls::{
 use crate::error::{ErrorKind, Result, err};
 use crate::ha::conf::NodeId;
 use crate::ha::driver::RaftTransport;
-use crate::ha::msg::{MAX_MESSAGE_BYTES, Message};
+use crate::ha::msg::{MAX_MESSAGE_BYTES, Message, MsgBody};
 
 /// Canonical TLS 1.3 ALPN protocol for `rk-raft-store-ha`.
 pub const ALPN_RAFT: &[u8] = b"rk-raft/1";
+
+/// [`ALPN_RAFT`] framing plus the write-forwarding frames (`Forward` /
+/// `ForwardResp`). Preferred by both sides; never selected by a release that predates
+/// write forwarding (it only knows [`ALPN_RAFT`]).
+pub const ALPN_RAFT_FWD: &[u8] = b"rk-raft/1+fwd";
+
+/// Protocols this transport offers and accepts, most preferred first.
+fn alpn_protocols() -> Vec<Vec<u8>> {
+    vec![ALPN_RAFT_FWD.to_vec(), ALPN_RAFT.to_vec()]
+}
+
+/// `Some(forwarding allowed)` for a negotiated protocol this transport speaks.
+fn negotiated(alpn: Option<&[u8]>) -> Option<bool> {
+    match alpn {
+        Some(p) if p == ALPN_RAFT_FWD => Some(true),
+        Some(p) if p == ALPN_RAFT => Some(false),
+        _ => None,
+    }
+}
+
+/// `true` for a write-forwarding frame (only on an [`ALPN_RAFT_FWD`] stream).
+fn is_forwarding(body: &MsgBody) -> bool {
+    matches!(body, MsgBody::Forward { .. } | MsgBody::ForwardResp { .. })
+}
 
 /// SAN DNS name of replica `id` (`node-<id>.<suffix>`).
 #[must_use]
@@ -127,7 +159,8 @@ pub struct TransportStats {
     pub frames_sent: u64,
     /// Frames received and delivered.
     pub frames_received: u64,
-    /// Frames dropped (queue full / peer unreachable / unknown peer).
+    /// Frames dropped (queue full / peer unreachable / unknown peer, or a
+    /// write-forwarding frame for a peer that did not negotiate [`ALPN_RAFT_FWD`]).
     pub frames_dropped: u64,
     /// Successful outbound connections (handshakes).
     pub connects: u64,
@@ -150,7 +183,8 @@ struct Counters {
 struct PeerQueue {
     /// Address and its generation (bumped on every change).
     addr: Mutex<(SocketAddr, u64)>,
-    frames: Mutex<VecDeque<Vec<u8>>>,
+    /// Encoded frames and whether each is a write-forwarding frame.
+    frames: Mutex<VecDeque<(Vec<u8>, bool)>>,
     ready: Condvar,
     removed: AtomicBool,
     /// Generation of `addr` (read lock-free by the sender between batches).
@@ -230,8 +264,8 @@ fn build_configs(id: &TlsIdentity) -> Result<(Arc<ClientConfig>, Arc<ServerConfi
         .with_root_certificates(roots)
         .with_client_auth_cert(chain, key)
         .map_err(tls_err)?;
-    client.alpn_protocols = vec![ALPN_RAFT.to_vec()];
-    server.alpn_protocols = vec![ALPN_RAFT.to_vec()];
+    client.alpn_protocols = alpn_protocols();
+    server.alpn_protocols = alpn_protocols();
     Ok((Arc::new(client), Arc::new(server)))
 }
 
@@ -418,6 +452,7 @@ impl RaftTransport for TlsTransport {
             c.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let fwd = is_forwarding(&msg.body);
         let Ok(body) = msg.encode() else {
             c.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -427,7 +462,7 @@ impl RaftTransport for TlsTransport {
             frames.pop_front();
             c.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        frames.push_back(body);
+        frames.push_back((body, fwd));
         drop(frames);
         q.ready.notify_one();
     }
@@ -435,7 +470,10 @@ impl RaftTransport for TlsTransport {
 
 type ClientStream = StreamOwned<ClientConnection, TcpStream>;
 
-fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<ClientStream> {
+/// A dialed connection and whether it negotiated [`ALPN_RAFT_FWD`].
+type Dialed = (ClientStream, bool);
+
+fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<Dialed> {
     let cfg = &inner.cfg;
     let tcp = TcpStream::connect_timeout(&addr, cfg.connect_timeout)?;
     tcp.set_nodelay(true)?;
@@ -449,11 +487,11 @@ fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<ClientStre
     while s.conn.is_handshaking() {
         s.conn.complete_io(&mut s.sock)?;
     }
-    if s.conn.alpn_protocol() != Some(ALPN_RAFT) {
+    let Some(fwd) = negotiated(s.conn.alpn_protocol()) else {
         close(s);
         return Err(invalid("peer did not negotiate canonical Raft ALPN"));
-    }
-    Ok(s)
+    };
+    Ok((s, fwd))
 }
 
 fn close(mut s: ClientStream) {
@@ -464,13 +502,13 @@ fn close(mut s: ClientStream) {
 
 fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
     let cfg = &inner.cfg;
-    let mut conn: Option<ClientStream> = None;
+    let mut conn: Option<Dialed> = None;
     let mut conn_gen = q.addr_gen.load(Ordering::Acquire);
     let mut backoff = cfg.backoff_min;
     let mut retry_at = Instant::now();
     let mut out = Vec::new();
     loop {
-        let batch: Vec<Vec<u8>> = {
+        let batch: Vec<(Vec<u8>, bool)> = {
             let mut frames = lock(&q.frames);
             while frames.is_empty()
                 && !inner.stop.load(Ordering::Acquire)
@@ -491,7 +529,7 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
         if generation != conn_gen {
             // Re-addressed: never keep talking to (or backing off from) the old address.
             conn_gen = generation;
-            if let Some(c) = conn.take() {
+            if let Some((c, _)) = conn.take() {
                 close(c);
             }
             backoff = cfg.backoff_min;
@@ -527,24 +565,31 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
                 }
             }
         }
+        // Forwarding frames never reach a peer that did not negotiate them.
+        let fwd_ok = conn.as_ref().is_some_and(|(_, fwd)| *fwd);
         out.clear();
-        for f in &batch {
+        let mut written = 0u64;
+        let mut withheld = 0u64;
+        for (f, is_fwd) in &batch {
+            if *is_fwd && !fwd_ok {
+                withheld += 1;
+                continue;
+            }
             out.extend_from_slice(&u32::try_from(f.len()).unwrap_or(u32::MAX).to_le_bytes());
             out.extend_from_slice(f);
+            written += 1;
         }
+        inner
+            .counters
+            .dropped
+            .fetch_add(withheld, Ordering::Relaxed);
         let ok = conn
             .as_mut()
-            .is_some_and(|s| s.write_all(&out).and_then(|()| s.flush()).is_ok());
+            .is_some_and(|(s, _)| s.write_all(&out).and_then(|()| s.flush()).is_ok());
         if ok {
-            inner
-                .counters
-                .sent
-                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+            inner.counters.sent.fetch_add(written, Ordering::Relaxed);
         } else {
-            inner
-                .counters
-                .dropped
-                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+            inner.counters.dropped.fetch_add(written, Ordering::Relaxed);
             conn = None;
             retry_at = Instant::now() + cfg.backoff_min;
         }
@@ -552,7 +597,7 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
             out = Vec::new();
         }
     }
-    if let Some(c) = conn {
+    if let Some((c, _)) = conn {
         close(c);
     }
 }
@@ -626,11 +671,11 @@ fn serve(inner: &Inner, sock: TcpStream) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    if s.conn.alpn_protocol() != Some(ALPN_RAFT) {
+    let Some(fwd) = negotiated(s.conn.alpn_protocol()) else {
         s.conn.send_close_notify();
         drop(s.flush());
         return Err(invalid("peer did not negotiate canonical Raft ALPN"));
-    }
+    };
     let peer_cert = s
         .conn
         .peer_certificates()
@@ -647,7 +692,7 @@ fn serve(inner: &Inner, sock: TcpStream) -> io::Result<()> {
             Err(e) if timed_out(&e) => continue,
             Err(e) => return Err(e),
         }
-        let consumed = deliver_frames(inner, &buf, &peer_cert, &mut authed)?;
+        let consumed = deliver_frames(inner, &buf, &peer_cert, &mut authed, fwd)?;
         buf.drain(..consumed);
         if buf.capacity() > 2 * MAX_MESSAGE_BYTES {
             buf.shrink_to(MAX_MESSAGE_BYTES);
@@ -664,6 +709,7 @@ fn deliver_frames(
     buf: &[u8],
     peer_cert: &CertificateDer<'_>,
     authed: &mut Option<NodeId>,
+    fwd: bool,
 ) -> io::Result<usize> {
     let mut at = 0usize;
     loop {
@@ -694,8 +740,13 @@ fn deliver_frames(
                 *authed = Some(m.from);
             }
         }
-        inner.counters.received.fetch_add(1, Ordering::Relaxed);
-        (inner.inbound)(m);
+        if !fwd && is_forwarding(&m.body) {
+            // Never negotiated on this stream: ignored (the connection stays up).
+            inner.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            inner.counters.received.fetch_add(1, Ordering::Relaxed);
+            (inner.inbound)(m);
+        }
         at += 4 + len;
     }
 }

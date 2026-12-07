@@ -985,6 +985,27 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
         self.driver.replica().mvcc_internal().close_watches();
     }
 
+    /// A write queued for forwarding whose client went away (its future dropped: this
+    /// loop holds the only reference to its one-shot) is dropped before it is ever
+    /// sent, releasing its forwarding budget. A write already sent is never cancelled
+    /// (the leader may commit it).
+    fn cancel_abandoned_forwards(&mut self) {
+        let pending = &self.pending;
+        let abandoned: Vec<ReqId> = self
+            .driver
+            .replica()
+            .queued_forwards()
+            .filter(|id| {
+                pending
+                    .get(id)
+                    .is_some_and(|(shot, _)| Arc::strong_count(shot) == 1)
+            })
+            .collect();
+        for id in abandoned {
+            self.driver.replica_mut().cancel_queued_forward(id);
+        }
+    }
+
     /// `true` to stop.
     fn handle(&mut self, cmd: Cmd) -> bool {
         match cmd {
@@ -1038,6 +1059,7 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
     }
 
     fn poll(&mut self) {
+        self.cancel_abandoned_forwards();
         let out = {
             let mut ck = lock(&self.ckpts);
             self.driver.poll(&mut *ck)

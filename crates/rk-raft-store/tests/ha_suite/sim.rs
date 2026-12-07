@@ -358,7 +358,13 @@ impl ClusterSpec {
     }
 }
 
+/// Delivery hook: sees every message about to be delivered (after partitions);
+/// returning `false` drops it.
+pub type Intercept = Box<dyn FnMut(&Message) -> bool>;
+
 pub struct Cluster {
+    /// Test hook on delivery ([`Intercept`]).
+    pub intercept: Option<Intercept>,
     pub clock: SimClock,
     pub net: SimNetwork<Message>,
     pub faults: Arc<Mutex<NetFaults>>,
@@ -399,6 +405,7 @@ impl Cluster {
         }));
         let clock = SimClock::new(1_000_000_000, 1_700_000_000_000_000_000);
         let mut c = Cluster {
+            intercept: None,
             clock,
             net,
             faults,
@@ -535,6 +542,19 @@ impl Cluster {
         }
     }
 
+    /// Delivers `m` to `m.to` now (a replayed or forged frame), bypassing the network
+    /// and the [`Intercept`]; `false` when that replica is down.
+    pub fn inject(&mut self, m: Message) -> bool {
+        let to = m.to;
+        match self.nodes.get_mut(&to).and_then(|n| n.driver.as_mut()) {
+            Some(d) => {
+                d.on_message(m);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn set_net_faults(&self, enabled: bool, drop_pm: u64, dup_pm: u64) {
         let mut f = self.faults.lock().unwrap();
         f.enabled = enabled;
@@ -620,6 +640,11 @@ impl Cluster {
         while let Some((_, m)) = self.net.recv(idx) {
             if n.cut_from.contains(&m.from) {
                 continue;
+            }
+            if let Some(hook) = self.intercept.as_mut() {
+                if !hook(&m) {
+                    continue;
+                }
             }
             d.on_message(m);
         }

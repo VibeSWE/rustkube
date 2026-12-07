@@ -12,7 +12,8 @@ Topology (all from the SHIPPED release binaries):
     3000/2000/500 ms;
   * one worker `rustkube agent --fake-runtime --bootstrap-kubeconfig ...`
     joined through a FOLLOWER (its CSR, Node and Lease writes are forwarded
-    to the Raft leader).
+    to the Raft leader) — through the base leader in upgrade mode, whose base
+    binary may predate write forwarding.
 
 Load, running for the whole gate:
 
@@ -36,16 +37,20 @@ Exit criteria (every one an explicit `check()`, identical under `python3 -O`):
   1. Discovery + kubectl on all 3 voters, the agent Node `Ready`, a single
      Raft leader.
   2. Rolling restart (or upgrade with `--upgrade-bin-dir`) of every voter,
-     followers first and the leader last, each by SIGTERM: exit 0, the
-     leader hands leadership off BEFORE its listeners close (a new leader in
-     a higher term within `FAILOVER_BUDGET_S`), the restarted voter's
-     `/readyz` gates its return until it rejoined and caught up; ZERO failed
-     API or kubectl operations and a maximum gap between successful API
-     operations below `FAILOVER_BUDGET_S` during the whole roll.
+     followers first and the leader last, each by SIGTERM: exit 0, a new
+     leader in a higher term within `FAILOVER_BUDGET_S` (a leader running the
+     binary under test logs its graceful hand-off BEFORE its listeners
+     close), the restarted voter's `/readyz` gates its return until it
+     rejoined and caught up; ZERO failed API or kubectl operations, at least
+     one successful kubectl operation and a maximum gap between successful
+     API operations below `FAILOVER_BUDGET_S` during the whole roll.
   3. Leader SIGKILL: a new leader within `FAILOVER_BUDGET_S` and client
      recovery (max gap between successful API operations) within
      `FAILOVER_BUDGET_S`; the killed voter restarts and rejoins.
-  4. No split brain: no two voters ever reported `leader` for the same term.
+  4. No split brain: no two voters ever reported `leader` for the same term,
+     with `/raft/status` samples in both the roll and the SIGKILL windows.
+     Integrity violations (an acknowledged write read back missing or with
+     another value) fail the gate in EVERY phase, SIGKILL included.
   5. Object integrity on EVERY voter: each acknowledged ConfigMap exists with
      its acknowledged value, nothing unacknowledged appears except writes the
      gate recorded as ambiguous, and all voters return identical sets; the
@@ -260,6 +265,11 @@ def split_brain_terms(samples: list[tuple[float, int, int, str]]) -> dict[int, l
     return {term: sorted(v) for term, v in sorted(leaders.items()) if len(v) > 1}
 
 
+#: Failure kind suffix of an integrity violation (acknowledged write read back
+#: missing or different).
+STALE_READ = "stale-read"
+
+
 @dataclass
 class OpLog:
     """Thread-safe record of client operations."""
@@ -285,19 +295,43 @@ class OpLog:
         with self.lock:
             succ = list(self.successes)
             fails = [f for f in self.failures if start <= f["t"] <= end]
+        # Integrity violations are always kept (the rest is a sample).
+        stale = [f for f in fails if str(f["kind"]).endswith(STALE_READ)]
+        other = [f for f in fails if not str(f["kind"]).endswith(STALE_READ)]
         return {
             "ok": sum(1 for t in succ if start <= t <= end),
             "failed": len(fails),
-            "failures": fails[:20],
+            "failures": stale + other[: max(0, 20 - len(stale))],
             "max_gap_s": round(max_gap(succ, start, end), 3),
         }
 
 
-def assess_window(name: str, api: dict[str, Any], kubectl: dict[str, Any] | None, require_zero_failures: bool) -> list[str]:
-    """Verdict for one phase window."""
+def integrity_violations(window: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Failures of a window that are integrity violations (an acknowledged write read
+    back missing or with another value): never tolerated, in any phase."""
+    if window is None:
+        return []
+    return [f for f in window["failures"] if str(f.get("kind", "")).endswith(STALE_READ)]
+
+
+def assess_window(
+    name: str,
+    api: dict[str, Any],
+    kubectl: dict[str, Any] | None,
+    require_zero_failures: bool,
+    require_kubectl_ok: bool = False,
+) -> list[str]:
+    """Verdict for one phase window. Integrity violations always fail it (even where
+    availability failures are tolerated, e.g. across a SIGKILL)."""
     problems: list[str] = []
+    for label, w in (("API", api), ("kubectl", kubectl)):
+        bad = integrity_violations(w)
+        if bad:
+            problems.append(f"{name}: {len(bad)} {label} integrity violations: {bad[:3]}")
     if api["ok"] == 0:
         problems.append(f"{name}: no successful API operation at all")
+    if require_kubectl_ok and (kubectl is None or kubectl["ok"] == 0):
+        problems.append(f"{name}: no successful kubectl operation at all")
     if api["max_gap_s"] >= FAILOVER_BUDGET_S:
         problems.append(f"{name}: API unavailable for {api['max_gap_s']}s (budget {FAILOVER_BUDGET_S}s)")
     if require_zero_failures and api["failed"]:
@@ -305,6 +339,36 @@ def assess_window(name: str, api: dict[str, Any], kubectl: dict[str, Any] | None
     if require_zero_failures and kubectl is not None and kubectl["failed"]:
         problems.append(f"{name}: {kubectl['failed']} failed kubectl operations: {kubectl['failures'][:3]}")
     return problems
+
+
+def raft_sample_problems(samples: list[tuple[float, int, int, str]], windows: dict[str, tuple[float, float]]) -> list[str]:
+    """The split-brain verdict is only as good as its samples: none at all, or none in
+    a phase window, fails the gate."""
+    if not samples:
+        return ["raft monitor collected no samples (split-brain check blind)"]
+    problems = []
+    for name, (start, end) in windows.items():
+        if not any(start <= t <= end for t, *_ in samples):
+            problems.append(f"raft monitor collected no samples during {name}")
+    return problems
+
+
+def agent_join_target(voters: tuple[int, ...] | list[int], leader: int, upgrade: Path | None) -> int:
+    """Where the agent joins: through a follower (its CSR / Node / Lease writes are
+    forwarded) — except in upgrade mode, where the base binary may predate write
+    forwarding, so it joins through the base leader."""
+    if upgrade is not None:
+        return leader
+    return rolling_order(voters, leader)[0]
+
+
+def transfer_expected(stopping_binary: str, base: Path, upgrade: Path | None) -> bool:
+    """Whether a stopping leader must log a graceful leadership transfer: only when it
+    runs the binary under test (the upgraded one in upgrade mode; a base binary may
+    predate the hand-off)."""
+    if upgrade is None:
+        return stopping_binary == str(base)
+    return stopping_binary == str(upgrade)
 
 
 def ring_from(voters: list[int], start: int) -> list[int]:
@@ -323,11 +387,11 @@ def ring_from(voters: list[int], start: int) -> list[int]:
 class Cluster:
     """Voters, the gate's load-balancer view (`up`) and the probers."""
 
-    def __init__(self, root: Path, binary: Path, kubectl: Path, upgrade_binary: Path | None) -> None:
+    def __init__(self, root: Path, binary: Path, kubectl_bin: Path, upgrade_binary: Path | None) -> None:
         self.root = root
         self.binary = binary
         self.upgrade_binary = upgrade_binary
-        self.kubectl = kubectl
+        self.kubectl_bin = kubectl_bin
         self.pki_dir = root / "pki"
         self.kms_key = root / "kms.key"
         self.token_file = root / "bootstrap-tokens"
@@ -503,7 +567,7 @@ class Cluster:
             if code in (200, 404):
                 # An acknowledged write that is missing or different is a
                 # linearizability violation: never retried away.
-                self.api_log.fail(time.monotonic(), "api-stale-read", f"{name} on voter {vid}: {code} {got!r}")
+                self.api_log.fail(time.monotonic(), f"api-{STALE_READ}", f"{name} on voter {vid}: {code} {got!r}")
                 return False
             last = f"voter {vid}: {code} {got!r}"
             self.api_log.retried()
@@ -530,7 +594,7 @@ class Cluster:
             time.sleep(0.03)
 
     def kubectl(self, vid: int, args: list[str], stdin_text: str | None = None, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
-        cmd = [str(self.kubectl), f"--kubeconfig={self.kcs[vid]}", f"--request-timeout={int(REQUEST_TIMEOUT_S)}s", *args]
+        cmd = [str(self.kubectl_bin), f"--kubeconfig={self.kcs[vid]}", f"--request-timeout={int(REQUEST_TIMEOUT_S)}s", *args]
         try:
             return subprocess.run(cmd, input=stdin_text, text=True, capture_output=True, timeout=timeout, check=False)
         except subprocess.TimeoutExpired as e:
@@ -557,7 +621,7 @@ class Cluster:
                     got = None
                 if got == value:
                     return True
-                self.kubectl_log.fail(time.monotonic(), "kubectl-stale-read", f"{name} on voter {vid}: {got!r}")
+                self.kubectl_log.fail(time.monotonic(), f"kubectl-{STALE_READ}", f"{name} on voter {vid}: {got!r}")
                 return False
             err = res.stderr.strip()
             if kind == "write" and "AlreadyExists" in err:
@@ -571,7 +635,7 @@ class Cluster:
                 last = f"AlreadyExists with value {got!r}"
                 break
             if kind == "read" and "NotFound" in err:
-                self.kubectl_log.fail(time.monotonic(), "kubectl-stale-read", f"{name} on voter {vid}: NotFound")
+                self.kubectl_log.fail(time.monotonic(), f"kubectl-{STALE_READ}", f"{name} on voter {vid}: NotFound")
                 return False
             last = f"voter {vid}: rc={res.returncode} {err[:200]}"
             self.kubectl_log.retried()
@@ -655,7 +719,7 @@ def count_log_marker(path: Path, marker: str) -> int:
 
 def restart_voter(c: Cluster, vid: int, binary: Path) -> dict[str, Any]:
     """Graceful SIGTERM restart of one voter behind the gate's load balancer."""
-    rec: dict[str, Any] = {"voter": vid, "binary": str(binary)}
+    rec: dict[str, Any] = {"voter": vid, "binary_before": c.spawned_with.get(vid), "binary": str(binary)}
     others = [v for v in VOTER_IDS if v != vid]
     st = c.raft_status(vid) or {}
     was_leader = st.get("role") == "leader"
@@ -685,6 +749,7 @@ def restart_voter(c: Cluster, vid: int, binary: Path) -> dict[str, Any]:
         # after an election timeout.
         transfers = count_log_marker(c.root / f"node-{vid}.log", TRANSFER_MARKER) - transfers_before
         rec["handoff"]["graceful_transfer_logged"] = transfers == 1
+        rec["handoff"]["graceful_transfer_expected"] = transfer_expected(rec["binary_before"] or "", c.binary, c.upgrade_binary)
     c.spawn_voter(vid, binary)
     rec["ready_s"] = c.wait_ready(vid)
     st2 = c.raft_status(vid) or {}
@@ -796,8 +861,9 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
             for vid in VOTER_IDS:
                 c.set_up(vid, True)
 
-            # Agent joins through a FOLLOWER: CSR, Node and Lease writes are forwarded.
-            via = rolling_order(VOTER_IDS, leader)[0]
+            # Agent joins through a FOLLOWER (CSR, Node and Lease writes are
+            # forwarded), or through the base leader in upgrade mode.
+            via = agent_join_target(VOTER_IDS, leader, upgrade)
             c.spawn_agent(agent_bin, via)
             node_deadline = time.monotonic() + 60.0
             while True:
@@ -807,7 +873,7 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
                 check(c.agent is not None and c.agent.poll() is None, "agent exited before its Node became Ready")
                 check(time.monotonic() < node_deadline, f"agent Node {WORKER_NODE} not Ready within 60s: {r.stderr}")
                 time.sleep(0.5)
-            report["checks"]["agent_joined_via_follower"] = via
+            report["checks"]["agent_joined_via"] = {"voter": via, "follower": via != leader}
 
             c.start_load()
             time.sleep(3.0)
@@ -827,8 +893,9 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
             handoffs = [r["handoff"] for r in roll if "handoff" in r]
             check(len(handoffs) == 1, f"expected exactly one leader hand-off in the roll, got {handoffs}")
             check(handoffs[0]["seconds"] < FAILOVER_BUDGET_S, f"graceful hand-off took {handoffs[0]['seconds']}s")
-            check(handoffs[0]["graceful_transfer_logged"], f"the stopping leader did not log `{TRANSFER_MARKER}` exactly once")
-            problems = assess_window("rolling", api_roll, kubectl_roll, require_zero_failures=True)
+            if handoffs[0]["graceful_transfer_expected"]:
+                check(handoffs[0]["graceful_transfer_logged"], f"the stopping leader did not log `{TRANSFER_MARKER}` exactly once")
+            problems = assess_window("rolling", api_roll, kubectl_roll, require_zero_failures=True, require_kubectl_ok=True)
             check(not problems, "; ".join(problems))
 
             # 3. Leader SIGKILL failover + client recovery.
@@ -842,12 +909,13 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
             time.sleep(FAILOVER_BUDGET_S)
             t_kill_end = time.monotonic()
             api_kill = c.api_log.window(t_kill, t_kill_end)
+            kubectl_kill = c.kubectl_log.window(t_kill, t_kill_end)
             report["checks"]["sigkill"] = {
                 "killed": killed, "new_leader": new_leader, "term": new_term, "failover_s": failover_s,
-                "api": api_kill, "kubectl": c.kubectl_log.window(t_kill, t_kill_end),
+                "api": api_kill, "kubectl": kubectl_kill,
             }
             check(failover_s < FAILOVER_BUDGET_S, f"SIGKILL failover took {failover_s}s")
-            problems = assess_window("sigkill", api_kill, None, require_zero_failures=False)
+            problems = assess_window("sigkill", api_kill, kubectl_kill, require_zero_failures=False)
             check(not problems, "; ".join(problems))
             c.spawn_voter(killed, upgrade or binary)
             report["checks"]["sigkill"]["rejoin_ready_s"] = c.wait_ready(killed)
@@ -855,9 +923,17 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
             time.sleep(SETTLE_S)
 
             c.stop_load()
-            # 4. Split brain.
-            sb = split_brain_terms(c.samples)
+            t_end = time.monotonic()
+            # Integrity over the WHOLE run (baseline, settles and rejoins included).
+            whole = {"api": c.api_log.window(0.0, t_end), "kubectl": c.kubectl_log.window(0.0, t_end)}
+            for label, w in whole.items():
+                bad = integrity_violations(w)
+                check(not bad, f"{len(bad)} {label} integrity violations during the gate: {bad[:5]}")
+            # 4. Split brain (never vacuous: samples in every phase).
             report["checks"]["raft_samples"] = len(c.samples)
+            sample_problems = raft_sample_problems(c.samples, {"rolling": (t_roll, t_roll_end), "sigkill": (t_kill, t_kill_end)})
+            check(not sample_problems, "; ".join(sample_problems))
+            sb = split_brain_terms(c.samples)
             check(not sb, f"SPLIT BRAIN: several leaders in one term: {sb}")
             # 5. Integrity, discovery, agent, Leases on every voter.
             final_integrity(c, report)

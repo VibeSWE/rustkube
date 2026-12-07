@@ -49,14 +49,15 @@ use rk_raft_store::ha::HaRaftStore;
 use rk_scheduler::{
     DraOptions, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
 };
-use rk_store_api::KvStore as _;
+use rk_store_api::{KvStore as _, Revision};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::admission_sync::run_admission_config_sync;
 use crate::audit::{AuditSink, AuditingLoopback};
 use crate::authz::{
-    BootstrapPhaseGate, BootstrapPlan, StartupRbac, load_rbac_for_startup,
+    BootstrapPhaseGate, BootstrapPlan, PREFIX_CLUSTERROLEBINDINGS, PREFIX_CLUSTERROLES,
+    PREFIX_ROLEBINDINGS, PREFIX_ROLES, StartupRbac, load_rbac_for_startup,
     load_rbac_snapshot_from_store, read_rbac_migration_marker,
 };
 use crate::bootstrap::{
@@ -927,6 +928,151 @@ impl TermControllers {
             let _report = Box::pin(mgr.shutdown()).await;
         }
     }
+}
+
+/// Upper bound of one follower RBAC freshness barrier ([`RbacFreshness`]); past it the
+/// write answers a retryable `503`.
+const RBAC_FRESH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The RBAC object prefixes the authorizer snapshot is compiled from.
+const RBAC_PREFIXES: [&[u8]; 4] = [
+    PREFIX_CLUSTERROLES,
+    PREFIX_CLUSTERROLEBINDINGS,
+    PREFIX_ROLES,
+    PREFIX_ROLEBINDINGS,
+];
+
+/// Linearizable RBAC freshness barrier for mutating requests served by a Raft
+/// follower (Astra R1 P1 of `three-node-ha`).
+///
+/// A follower's RBAC snapshot follows its own (possibly lagging) apply stream, and a
+/// write it forwards is staged by the leader without re-authorization: authorizing it
+/// against that snapshot could let a grant already revoked on the leader still
+/// write. Before authorizing, the follower therefore takes a ReadIndex `need`
+/// (linearizable: every write acknowledged before this request is applied locally
+/// once it returns) and requires the published RBAC snapshot to reflect at least
+/// `need`:
+///
+/// * published at `>= need`: fresh;
+/// * else (single-flight) the RBAC objects live at `need` are compared with those of
+///   the published revision `p` — none modified after `p` and the same count means the
+///   identical set (a key alive at `need` with `mod_rev <= p` is unchanged since `p`),
+///   so the snapshot is fresh through `need` without a reload;
+/// * else the snapshot is reloaded at a ReadIndex `>= need` and published.
+///
+/// Anything else (no quorum, timeout, storage error) fails closed: `503` + `Retry-After`.
+/// The Raft leader is exempt (its own writes are the newest RBAC state it stages).
+pub(crate) struct RbacFreshness {
+    ha: Arc<HaRaftStore>,
+    publisher: Arc<RbacSnapshotPublisher>,
+    /// A revision through which the published snapshot is verified current.
+    fresh_through: std::sync::atomic::AtomicU64,
+    /// Single-flight slot: `(revision, RBAC object count at it)` of the last published
+    /// revision counted.
+    counted: tokio::sync::Mutex<Option<(Revision, u64)>>,
+}
+
+impl std::fmt::Debug for RbacFreshness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RbacFreshness")
+            .field("fresh_through", &self.fresh_through)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RbacFreshness {
+    pub(crate) fn new(ha: Arc<HaRaftStore>, publisher: Arc<RbacSnapshotPublisher>) -> Self {
+        Self {
+            ha,
+            publisher,
+            fresh_through: std::sync::atomic::AtomicU64::new(0),
+            counted: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn fresh_for(&self, need: Revision) -> bool {
+        self.publisher
+            .published_revision()
+            .is_some_and(|p| p >= need)
+            || self.fresh_through.load(Ordering::Acquire) >= need.get()
+    }
+
+    /// `Ok` once the RBAC snapshot this replica authorizes with is at least as new as
+    /// a linearizable read issued now (immediately on the Raft leader); `Err` (a
+    /// reason, answer `503`) when that cannot be established in time.
+    pub(crate) async fn ensure_fresh(&self) -> Result<(), &'static str> {
+        if self.ha.leader_hint() == self.ha.id() {
+            return Ok(());
+        }
+        tokio::time::timeout(RBAC_FRESH_TIMEOUT, self.barrier())
+            .await
+            .unwrap_or(Err("RBAC freshness barrier timed out"))
+    }
+
+    async fn barrier(&self) -> Result<(), &'static str> {
+        let need = self
+            .ha
+            .read_index()
+            .await
+            .map_err(|_| "RBAC freshness barrier: no linearizable read (raft quorum)")?;
+        if self.fresh_for(need) {
+            return Ok(());
+        }
+        let mut counted = self.counted.lock().await;
+        if self.fresh_for(need) {
+            return Ok(());
+        }
+        if let Some(p) = self.publisher.published_revision() {
+            let base = match *counted {
+                Some((r, n)) if r == p => Some(n),
+                _ => rbac_digest(&*self.ha, p).await.ok().map(|(n, _)| n),
+            };
+            if let Some(base) = base {
+                *counted = Some((p, base));
+                if let Ok((n, newest)) = rbac_digest(&*self.ha, need).await {
+                    if n == base && newest <= p {
+                        self.fresh_through.fetch_max(need.get(), Ordering::AcqRel);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let (cache, rev) = load_rbac_snapshot_from_store(&*self.ha)
+            .await
+            .map_err(|_| "RBAC freshness barrier: snapshot reload failed")?;
+        self.publisher.publish(&cache, rev);
+        if rev >= need {
+            Ok(())
+        } else {
+            Err("RBAC freshness barrier: reload behind the read index")
+        }
+    }
+}
+
+/// `(live RBAC objects, newest mod revision among them)` at `at`.
+async fn rbac_digest<S: rk_store_api::KvStore>(
+    store: &S,
+    at: Revision,
+) -> Result<(u64, Revision), rk_store_api::StoreError> {
+    let mut count = 0u64;
+    let mut newest = Revision(0);
+    for prefix in RBAC_PREFIXES {
+        let mut start_after: Option<bytes::Bytes> = None;
+        loop {
+            let page = store
+                .list_page(prefix, start_after.as_deref(), 256, Some(at))
+                .await?;
+            for e in &page.entries {
+                count += 1;
+                newest = newest.max(e.mod_rev);
+            }
+            match page.continue_after {
+                Some(next) => start_after = Some(next),
+                None => break,
+            }
+        }
+    }
+    Ok((count, newest))
 }
 
 async fn drain_join_set(tasks: &mut JoinSet<()>) {

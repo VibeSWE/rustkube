@@ -19,6 +19,15 @@
 //!   [`GENERIC_TRANSIENT`] — never as a message that would make the follower retry.
 //! * A probe (an empty `Forward` payload) asks whether the leader speaks this protocol;
 //!   its empty `ForwardResp` is the capability acknowledgement.
+//!
+//! ## Exactly-once (the only re-route proof)
+//! A forwarded write is named by `(origin, boot nonce, ctx)` and addressed to the
+//! leader of one term (the `Forward` frame's term). The origin hands it to another
+//! leader **only** on a [`Reply::Refused`] certificate for exactly that term from
+//! exactly that leader, which the leader issues only from its own record of the frames
+//! it accepted while leading that term: the frame was never staged and every later copy
+//! of it is refused too. No text of a transient error is ever a re-route proof, and any
+//! other answer (or none) leaves the outcome definite or unknown (`504`).
 
 use bytes::Bytes;
 use rk_store_api::{
@@ -38,12 +47,17 @@ pub(crate) const FWD_VERSION: u8 = 1;
 pub(crate) const GENERIC_TRANSIENT: &str = "forwarded write failed on the raft leader";
 /// The follower could not decode the leader's answer (outcome unknown: `504`).
 pub(crate) const MALFORMED: &str = "malformed forwarded write";
-/// Leader-side "not leader" (definitely not applied: the follower re-routes).
+/// Leader-side "not leader". Served for a forwarded write, it becomes a
+/// [`Reply::Refused`] certificate (see the module docs); as a plain transient error it
+/// is never a re-route proof.
 pub(crate) const NOT_LEADER_MSG: &str = "not the raft leader";
-/// Leader-side "entry overwritten by another term" (definitely not committed: the
-/// follower re-routes).
+/// Leader-side "entry overwritten by another term" (the proposal never committed);
+/// certified like [`NOT_LEADER_MSG`].
 pub(crate) const LEADERSHIP_CHANGED_MSG: &str =
     "leadership changed; the proposal was not committed";
+/// The leader already tracks the most origin incarnations it remembers for this term:
+/// the frame is refused (never staged, every later copy refused too) without a re-route.
+pub(crate) const ORIGIN_LIMIT_MSG: &str = "too many origin restarts this raft term";
 
 /// [`StoreError::Transient`] messages with a stable wire code (their index). Append
 /// only: a code never changes meaning.
@@ -65,12 +79,25 @@ const TRANSIENT: &[&str] = &[
     "raft replica queue full",
     MALFORMED,
     "forwarded proposal too large",
+    ORIGIN_LIMIT_MSG,
 ];
 
-/// `true` for an answer that proves the forwarded proposal was **not** applied and can
-/// never commit later, so the follower may hand it to the next leader.
-pub(crate) fn is_reroutable(e: &StoreError) -> bool {
+/// Leader side: `true` for the local answer to a served forward that the leader
+/// certifies as never staged in the frame's term (turned into [`Reply::Refused`]).
+pub(crate) fn is_refusal(e: &StoreError) -> bool {
     matches!(e, StoreError::Transient(m) if *m == NOT_LEADER_MSG || *m == LEADERSHIP_CHANGED_MSG)
+}
+
+/// A decoded `ForwardResp` payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Reply {
+    /// The leader's answer (definite, or `UncertainWrite`).
+    Outcome(ProposalOutcome),
+    /// Certificate: the leader of `term` never staged the frame and never will.
+    Refused {
+        /// The term the refused frame was addressed to.
+        term: u64,
+    },
 }
 
 const P_TXN: u8 = 1;
@@ -86,6 +113,7 @@ const E_COMPACTED: u8 = 11;
 const E_NOT_FOUND: u8 = 12;
 const E_TRANSIENT: u8 = 13;
 const E_UNCERTAIN: u8 = 14;
+const E_REFUSED: u8 = 15;
 
 /// Smallest encoding of one batch op (key length + op tag + expect tag): bounds the
 /// pre-allocation of a decoded batch by the bytes actually present.
@@ -462,17 +490,67 @@ fn error_reply(e: &StoreError) -> Bytes {
     Bytes::from(out)
 }
 
-/// The encoded "not the raft leader" answer (a stale-term or non-leader receiver).
-pub(crate) fn not_leader_reply() -> Bytes {
-    error_reply(&StoreError::Transient(NOT_LEADER_MSG))
+/// The encoded [`Reply::Refused`] certificate for a frame addressed to `term`.
+pub(crate) fn refused_reply(term: u64) -> Bytes {
+    let mut out = Vec::with_capacity(10);
+    put_u8(&mut out, FWD_VERSION);
+    put_u8(&mut out, E_REFUSED);
+    put_u64(&mut out, term);
+    Bytes::from(out)
+}
+
+/// Decodes one `ForwardResp` payload (the whole buffer).
+pub(crate) fn decode_reply(buf: &[u8]) -> Result<Reply, CodecError> {
+    if buf.get(1) == Some(&E_REFUSED) {
+        let mut r = Rd::new(buf);
+        version(&mut r)?;
+        let _tag = r.u8()?;
+        let term = r.u64()?;
+        r.finish()?;
+        return Ok(Reply::Refused { term });
+    }
+    decode_outcome(buf).map(Reply::Outcome)
+}
+
+fn kv_len(kv: Option<&KvEntry>) -> usize {
+    kv.map_or(1, |kv| 1 + 4 + kv.key.len() + 4 + kv.value.len() + 24)
+}
+
+/// Exact encoded length of `o` (computed without allocating the encoding).
+pub(crate) fn outcome_len(o: &ProposalOutcome) -> usize {
+    2 + match o {
+        Ok(ProposalResult::Txn(TxnOutcome::Committed { prev, current, .. })) => {
+            8 + kv_len(prev.as_ref()) + kv_len(current.as_ref())
+        }
+        Ok(ProposalResult::Txn(TxnOutcome::Conflict { current, .. })) => {
+            8 + kv_len(current.as_ref())
+        }
+        Ok(ProposalResult::Batch(b)) => {
+            8 + 1
+                + 4
+                + b.results
+                    .iter()
+                    .map(|r| 1 + kv_len(r.prev.as_ref()) + kv_len(r.current.as_ref()))
+                    .sum::<usize>()
+        }
+        Ok(ProposalResult::Compact(_)) => 8,
+        Err(StoreError::Conflict { current }) => 1 + current.map_or(0, |_| 8),
+        Err(StoreError::Compacted { .. }) => 16,
+        Err(StoreError::NotFound | StoreError::UncertainWrite) => 0,
+        Err(StoreError::Transient(_)) => 2,
+    }
 }
 
 /// The encoded answer `o`, or "unknown outcome" when it cannot travel (over `max`
-/// bytes): a committed result too large to return is never reported as not applied.
+/// bytes, checked before the encoding is allocated): a committed result too large to
+/// return is never reported as not applied.
 pub(crate) fn encode_reply(o: &ProposalOutcome, max: usize) -> Bytes {
-    let mut out = Vec::new();
-    if encode_outcome(o, &mut out).is_ok() && out.len() <= max {
-        return Bytes::from(out);
+    let len = outcome_len(o);
+    if len <= max {
+        let mut out = Vec::with_capacity(len);
+        if encode_outcome(o, &mut out).is_ok() && out.len() <= max {
+            return Bytes::from(out);
+        }
     }
     error_reply(&StoreError::UncertainWrite)
 }
@@ -628,7 +706,7 @@ mod tests {
         .unwrap();
         let got = decode_outcome(&buf).unwrap().unwrap_err();
         assert_eq!(got, StoreError::Transient(GENERIC_TRANSIENT));
-        assert!(!is_reroutable(&got));
+        assert_eq!(decode_reply(&buf).unwrap(), Reply::Outcome(Err(got)));
         // An out-of-table code (a newer peer) is generic too.
         let mut future = vec![FWD_VERSION, E_TRANSIENT];
         future.extend_from_slice(&999u16.to_le_bytes());
@@ -639,25 +717,53 @@ mod tests {
     }
 
     #[test]
-    fn only_definitive_not_applied_answers_are_reroutable() {
-        assert!(is_reroutable(&StoreError::Transient(NOT_LEADER_MSG)));
-        assert!(is_reroutable(&StoreError::Transient(
-            LEADERSHIP_CHANGED_MSG
-        )));
-        assert!(is_reroutable(&crate::ha::replica::NOT_LEADER));
+    fn only_a_refusal_certificate_is_a_reroute_proof() {
+        // Leader side: only these local answers become certificates.
+        assert!(is_refusal(&StoreError::Transient(NOT_LEADER_MSG)));
+        assert!(is_refusal(&StoreError::Transient(LEADERSHIP_CHANGED_MSG)));
+        assert!(is_refusal(&crate::ha::replica::NOT_LEADER));
         for e in [
             StoreError::UncertainWrite,
             StoreError::NotFound,
             StoreError::Conflict { current: None },
             StoreError::Transient(GENERIC_TRANSIENT),
+            StoreError::Transient(ORIGIN_LIMIT_MSG),
             StoreError::Transient("leader not ready (timeout)"),
         ] {
-            assert!(!is_reroutable(&e), "{e:?}");
+            assert!(!is_refusal(&e), "{e:?}");
         }
+        // On the wire, a "not the leader" transient error is just an outcome (a plain
+        // `503` for the client), never a certificate.
+        let mut plain = Vec::new();
+        encode_outcome(&Err(StoreError::Transient(NOT_LEADER_MSG)), &mut plain).unwrap();
         assert_eq!(
-            decode_outcome(&not_leader_reply()).unwrap(),
-            Err(StoreError::Transient(NOT_LEADER_MSG))
+            decode_reply(&plain).unwrap(),
+            Reply::Outcome(Err(StoreError::Transient(NOT_LEADER_MSG)))
         );
+        // The certificate names its term, exactly, and nothing else.
+        let cert = refused_reply(42);
+        assert_eq!(decode_reply(&cert).unwrap(), Reply::Refused { term: 42 });
+        assert_eq!(cert.len(), 10);
+        for cut in 0..cert.len() {
+            assert!(decode_reply(&cert[..cut]).is_err(), "cut {cut}");
+        }
+        let mut tail = cert.to_vec();
+        tail.push(0);
+        assert_eq!(decode_reply(&tail).unwrap_err(), CodecError::TrailingBytes);
+        let mut bad_version = cert.to_vec();
+        bad_version[0] = 9;
+        assert!(decode_reply(&bad_version).is_err());
+        // An outcome decoder never accepts a certificate as an outcome.
+        assert!(decode_outcome(&cert).is_err());
+    }
+
+    #[test]
+    fn outcome_len_is_exact() {
+        for o in outcomes() {
+            let mut buf = Vec::new();
+            encode_outcome(&o, &mut buf).unwrap();
+            assert_eq!(outcome_len(&o), buf.len(), "{o:?}");
+        }
     }
 
     #[test]
@@ -667,11 +773,30 @@ mod tests {
             prev: Some(kv(b"k", &[7; 64])),
             current: None,
         }));
+        let len = outcome_len(&big);
         assert_eq!(
-            decode_outcome(&encode_reply(&big, 32)).unwrap(),
+            decode_outcome(&encode_reply(&big, len - 1)).unwrap(),
             Err(StoreError::UncertainWrite)
         );
-        assert_eq!(decode_outcome(&encode_reply(&big, 1 << 20)).unwrap(), big);
+        assert_eq!(decode_outcome(&encode_reply(&big, len)).unwrap(), big);
+        // A huge committed value is refused by its computed length, before any buffer
+        // of that size is allocated.
+        let huge = Ok(ProposalResult::Txn(TxnOutcome::Committed {
+            rev: Revision(1_000_000_000_010),
+            prev: None,
+            current: Some(KvEntry {
+                key: Bytes::from_static(b"k"),
+                value: Bytes::from(vec![0u8; 4 << 20]),
+                create_rev: Revision(1),
+                mod_rev: Revision(1),
+                version: 1,
+            }),
+        }));
+        assert!(outcome_len(&huge) > 4 << 20);
+        assert_eq!(
+            decode_outcome(&encode_reply(&huge, 1 << 20)).unwrap(),
+            Err(StoreError::UncertainWrite)
+        );
     }
 
     #[test]
@@ -715,6 +840,9 @@ mod tests {
                 let mut re = Vec::new();
                 encode_proposal(&p, &mut re).unwrap();
                 prop_assert_eq!(re, bytes.clone());
+            }
+            if let Ok(Reply::Refused { term }) = decode_reply(&bytes) {
+                prop_assert_eq!(refused_reply(term).to_vec(), bytes.clone());
             }
             if let Ok(o) = decode_outcome(&bytes) {
                 let mut re = Vec::new();
