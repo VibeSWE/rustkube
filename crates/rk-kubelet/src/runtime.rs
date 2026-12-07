@@ -331,6 +331,13 @@ impl VolumeHandle {
     pub fn new(fd: OwnedFd) -> Self {
         Self(Arc::new(fd))
     }
+
+    /// Weak reference to the underlying fd, used by test doubles to verify
+    /// every cached handle was dropped before volume teardown (`umount`).
+    #[must_use]
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<OwnedFd> {
+        Arc::downgrade(&self.0)
+    }
 }
 
 impl AsFd for VolumeHandle {
@@ -1566,6 +1573,16 @@ pub trait PodRuntime: Send + Sync + 'static {
         &self,
         _pod_uid: &str,
     ) -> impl Future<Output = Result<()>> + Send {
+        core::future::ready(Ok(()))
+    }
+    /// Detaches every host-visible bind-mount staging directory owned by this
+    /// backend using filesystem inspection only (never contacts the runtime
+    /// socket/gRPC endpoint; no-op for runtimes that do not stage mounts on
+    /// the host). Called once at the start of shutdown teardown before
+    /// stopping any sandbox so a staged recursive `hostPath: /` clone (even
+    /// from an orphan or late-discovered pod) never pins another pod's
+    /// sandbox namespace mountpoints (`EBUSY` on `stop_sandbox`).
+    fn unstage_all_staging_mounts(&self) -> impl Future<Output = Result<()>> + Send {
         core::future::ready(Ok(()))
     }
     /// [`Self::stop_sandbox`] keeping `hold` alive until the stop has

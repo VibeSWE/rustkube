@@ -896,6 +896,24 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
+    fn unstage_all_staging_mounts(&self) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            // Pure filesystem cleanup across every backend — never invokes
+            // `on_pod_owner_or_all` / runtime inventory probes, so a wedged
+            // backend cannot stall offline shutdown.
+            let mut first_err = None;
+            if let Err(e) = Box::pin(self.default.unstage_all_staging_mounts()).await {
+                first_err.get_or_insert(e);
+            }
+            for (_, alt) in &self.alternates {
+                if let Err(e) = Box::pin(alt.unstage_all_staging_mounts()).await {
+                    first_err.get_or_insert(e);
+                }
+            }
+            first_err.map_or(Ok(()), Err)
+        }
+    }
+
     fn stop_sandbox_held(
         &self,
         pod_uid: &str,

@@ -2324,6 +2324,42 @@ impl Inner {
         unstage_mounts(vroot, &pod, Some(id))
     }
 
+    /// Pure filesystem scan of `self.cfg.volume_root`: detaches every pod's
+    /// `rustkube-rt-staging` tree without contacting the runtime socket.
+    fn unstage_all_host_stagings(&self) -> Result<()> {
+        let Some(vroot) = self.cfg.volume_root.as_deref() else {
+            return Ok(());
+        };
+        let rd = match std::fs::read_dir(vroot) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(rt_err("list volume root for staging cleanup", &e)),
+        };
+        let mut first_err: Option<Error> = None;
+        for entry in rd {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| rt_err("read volume root entry", &e));
+                    continue;
+                }
+            };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(uid) = pod_uid(&name) else {
+                continue;
+            };
+            if let Err(e) = unstage_mounts(vroot, &uid, None) {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
     fn create_container(
         &self,
         mut spec: ContainerSpec,
@@ -3118,6 +3154,10 @@ impl PodRuntime for RtPodRuntime {
     async fn release_container_filesystems(&self, pod: &str) -> Result<()> {
         let uid = pod_uid(pod)?;
         self.blocking(move |i| i.release_exited_rootfs(&uid)).await
+    }
+
+    async fn unstage_all_staging_mounts(&self) -> Result<()> {
+        self.blocking(Inner::unstage_all_host_stagings).await
     }
 
     async fn remove_sandbox_held(&self, pod: &str, hold: TeardownHold) -> Result<()> {

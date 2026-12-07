@@ -839,6 +839,15 @@ impl<E: KubeletEnv> Kubelet<E> {
                 .await;
         }
         let started_offline = offline;
+        // Detach every host-visible bind-mount staging on disk across all
+        // backends BEFORE stopping any sandbox — independently of runtime
+        // reachability or pod inventories — so a recursive `hostPath: /`
+        // staging (including an orphan or late-discovered pod) cannot keep
+        // another pod's sandbox nsfs mountpoints pinned (`EBUSY` on
+        // `stop_sandbox`). Kept separate from `uids` / `done`.
+        if let Err(e) = rt.unstage_all_staging_mounts().await {
+            first_err.get_or_insert(e);
+        }
         let mut done = 0usize;
         for uid in &uids {
             match self.teardown_one_for_shutdown(uid, &mut offline).await {
