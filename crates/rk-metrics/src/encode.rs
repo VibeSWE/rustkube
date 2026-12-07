@@ -25,6 +25,22 @@ pub const DEFAULT_BUFFER_CAPACITY: usize = 16 * 1024;
 /// Minimum streaming buffer capacity enforced by [`MetricsEncoder::with_capacity`].
 const MIN_BUFFER_CAPACITY: usize = 64;
 
+/// Two ASCII digits for every value in `0..100`, indexed by `value * 2`.
+///
+/// Lets the integer formatter consume two decimal digits per divide/remainder.
+// BCE: `const` table init with `value < 100` and fixed `[u8; 200]` bounds.
+#[allow(clippy::indexing_slicing)]
+const DIGIT_PAIRS: [u8; 200] = {
+    let mut pairs = [0u8; 200];
+    let mut value = 0usize;
+    while value < 100 {
+        pairs[value * 2] = b'0' + (value / 10) as u8;
+        pairs[value * 2 + 1] = b'0' + (value % 10) as u8;
+        value += 1;
+    }
+    pairs
+};
+
 /// Exposition wire format emitted by [`MetricsEncoder`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub enum Format {
@@ -513,19 +529,40 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
     }
 
     /// Formats `u64` directly into a 20-byte stack buffer (zero allocations).
+    ///
+    /// Emits two decimal digits per division using [`DIGIT_PAIRS`], halving the
+    /// expensive `u64` divide/remainder count versus a digit-at-a-time loop.
     fn write_u64(&mut self, mut v: u64) -> Result<(), S::Error> {
         if v == 0 {
             return self.push_ascii(b'0');
         }
         let mut digits = [0u8; 20];
         let mut pos = digits.len();
-        for slot in digits.iter_mut().rev() {
-            if v == 0 {
-                break;
+        while v >= 100 {
+            let pair = (v % 100) as usize * 2;
+            v /= 100;
+            pos -= 2;
+            if let (Some(dst), Some(src)) = (
+                digits.get_mut(pos..pos + 2),
+                DIGIT_PAIRS.get(pair..pair + 2),
+            ) {
+                dst.copy_from_slice(src);
             }
+        }
+        if v < 10 {
             pos -= 1;
-            *slot = b'0' + (v % 10) as u8;
-            v /= 10;
+            if let Some(slot) = digits.get_mut(pos) {
+                *slot = b'0' + (v as u8);
+            }
+        } else {
+            let pair = v as usize * 2;
+            pos -= 2;
+            if let (Some(dst), Some(src)) = (
+                digits.get_mut(pos..pos + 2),
+                DIGIT_PAIRS.get(pair..pair + 2),
+            ) {
+                dst.copy_from_slice(src);
+            }
         }
         let slice = digits.get(pos..).unwrap_or(&[]);
         let s = core::str::from_utf8(slice).expect("ASCII digits are valid UTF-8");
@@ -743,5 +780,39 @@ impl MetricsEncoder {
         let mut mw = MetricWriter::new(&mut self.buf, FmtSink(writer), self.format);
         emit(&mut mw)?;
         mw.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_samples_render_every_digit_boundary() {
+        let mut encoder = MetricsEncoder::new();
+        let mut out = String::new();
+        for value in [
+            0u64,
+            1,
+            9,
+            10,
+            11,
+            99,
+            100,
+            101,
+            999,
+            1_000,
+            12_345,
+            9_999_999,
+            u64::MAX,
+        ] {
+            out.clear();
+            encoder
+                .encode_custom_to_fmt(&mut out, |w| {
+                    w.write_counter_sample("probe_total", &[], value)
+                })
+                .expect("String sink is infallible");
+            assert_eq!(out, format!("probe_total {value}\n"));
+        }
     }
 }
