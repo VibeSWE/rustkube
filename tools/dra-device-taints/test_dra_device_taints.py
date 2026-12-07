@@ -127,7 +127,7 @@ def api_resource_rows(wide: str) -> dict[str, list[str]]:
             seg = ln[s:end] if s >= 0 else ""
             fields.append(seg.strip())
         name, _short, _gv, namespaced, kind, verbs = fields[:6]
-        out[name] = [namespaced, kind, *verbs.strip("[]").split()]
+        out[name] = [namespaced, kind, *verbs.strip("[]").replace(",", " ").split()]
     return out
 
 
@@ -159,6 +159,10 @@ def self_test() -> int:
     expect(rows["devicetaintrules"][:2] == ["false", "DeviceTaintRule"], rows)
     expect(set(rows["devicetaintrules"][2:]) == RULE_VERBS, rows)
     expect(rows["resourceclaims"] == ["true", "ResourceClaim", "get"], rows)
+    # kubectl v1.37 prints the verbs comma-separated.
+    rows = api_resource_rows(wide.replace("[create delete deletecollection get list patch update watch]",
+                                          "create,delete,deletecollection,get,list,patch,update,watch"))
+    expect(set(rows["devicetaintrules"][2:]) == RULE_VERBS, rows)
     log("self-test OK")
     return 0
 
@@ -232,9 +236,9 @@ class Suite:
         r = self.k.run("create", "-f", "-", "-v=6", stdin=rule("dtr-bad", "PreferNoSchedule"))
         expect(r.returncode != 0, f"unsupported effect accepted: {r.stdout}")
         expect(422 in H.response_codes(r.stderr), H.response_codes(r.stderr))
-        err = H.server_error(r.stderr)
-        expect(err is not None and err[0] == "Invalid" and "spec.taint.effect" in err[1]
-               and "Unsupported value" in err[1], err)
+        # kubectl renders a `422` as `The <Kind> "<name>" is invalid: …`.
+        err = [ln for ln in r.stderr.splitlines() if 'The DeviceTaintRule "dtr-bad" is invalid: ' in ln]
+        expect(err and 'spec.taint.effect: Unsupported value: "PreferNoSchedule"' in err[0], r.stderr[-2000:])
         self.k.ok("delete", "devicetaintrule", "dtr-crud")
         H.wait_until("dtr-crud gone", 30, lambda: self.try_get("devicetaintrule", "dtr-crud") is None)
 
