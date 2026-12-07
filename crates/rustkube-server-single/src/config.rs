@@ -562,6 +562,11 @@ pub struct ServerConfig {
     /// state lives under `<data-dir>/csi-local`, CSI targets under
     /// `<data-dir>/kubelet/csi`.
     pub local_csi: bool,
+    /// K3s local-path storage root guarded by [`crate::csi::LocalCsi::open`];
+    /// defaults to [`crate::csi::K3S_LOCAL_PATH_STORAGE_ROOT`] in production
+    /// and is overridden only by tests.
+    #[doc(hidden)]
+    pub k3s_storage_root: PathBuf,
     /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
     pub agent_join: Option<AgentJoin>,
     /// Enables anonymous requests to the secure API server port
@@ -878,6 +883,7 @@ impl ServerConfig {
             external_rt_cgroup_parent: None,
             rt_pod_cgroup_root: None,
             local_csi: true,
+            k3s_storage_root: PathBuf::from(crate::csi::K3S_LOCAL_PATH_STORAGE_ROOT),
             agent_join: None,
             anonymous_auth: true,
             kubelet_port: 0,

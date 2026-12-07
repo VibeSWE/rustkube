@@ -40,6 +40,16 @@ use rk_volume_manager::{
 /// How long one publish / unpublish waits before the kubelet retries.
 pub const CSI_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Default K3s `local-path-provisioner` storage root guarded by [`LocalCsi::open`].
+///
+/// Adopting an existing K3s local-path storage tree is not supported yet:
+/// opening the built-in local CSI driver alongside an unmigrated K3s storage
+/// directory risks publishing or deleting volume data that a K3s installation
+/// on the same host still owns. Until a dedicated opt-in migration design
+/// replaces this guard, [`LocalCsi::open`] fails closed whenever this path
+/// exists in any form.
+pub const K3S_LOCAL_PATH_STORAGE_ROOT: &str = "/var/lib/rancher/k3s/storage";
+
 /// The CSI root beneath the kubelet root (`<kubelet-root>/csi`).
 #[must_use]
 pub fn csi_root(kubelet_root: &Path) -> PathBuf {
@@ -55,29 +65,54 @@ pub fn plugins_registry_dir(kubelet_root: &Path) -> PathBuf {
 
 /// Driver configuration of the node: storage under `<data-dir>/csi-local`
 /// (confined to `data_dir` without following symlinks), targets confined to
-/// `csi_root`, existing local-path roots adopted.
+/// `csi_root`, existing per-data-dir local-path roots adopted.
 #[must_use]
 pub fn local_driver_config(data_dir: &Path, node_name: &str, csi_root: &Path) -> LocalDriverConfig {
     let mut c = LocalDriverConfig::new(node_name, data_dir.join("csi-local"));
     c.storage_base = Some(data_dir.to_path_buf());
     c.allowed_target_roots = vec![csi_root.to_path_buf()];
-    // Standard Rancher/K3s local-path roots plus a per-data-dir root for
-    // unprivileged installations/tests; only real (non-symlink), readable
-    // directories (a root-owned `/var/lib/rancher/k3s/storage` on the host
-    // must not break unprivileged startup).
-    for extra in [
-        PathBuf::from("/var/lib/rancher/k3s/storage"),
-        data_dir.join("local-path-provisioner"),
-    ] {
-        if !c.local_path_roots.contains(&extra) {
-            c.local_path_roots.push(extra);
-        }
+    // Per-data-dir local-path root for unprivileged installations/tests; only
+    // real (non-symlink), readable directories are kept. K3s's
+    // `K3S_LOCAL_PATH_STORAGE_ROOT` is intentionally not added here: adopting an
+    // existing K3s storage tree is not supported yet and is refused fail-closed
+    // in `LocalCsi::open` until a later opt-in replaces the guard.
+    let extra = data_dir.join("local-path-provisioner");
+    if !c.local_path_roots.contains(&extra) {
+        c.local_path_roots.push(extra);
     }
     c.local_path_roots.retain(|p| {
         std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
             && std::fs::read_dir(p).is_ok()
     });
     c
+}
+
+/// Fail-closed pre-flight guard for [`LocalCsi::open`]: refuses to start the
+/// built-in local CSI driver when an existing K3s local-path storage root is
+/// present on the host in any form (directory, symlink, or file) or cannot be
+/// verified absent.
+///
+/// Uses [`std::fs::symlink_metadata`] so symlinks (including dangling ones)
+/// are detected without following them and nothing under `k3s_root`, the
+/// server data directory, or `<data-dir>/csi-local` is read, created,
+/// chmodded, or modified. A later opt-in migration design will replace this
+/// guard.
+fn check_k3s_storage_root_absent(k3s_root: &Path) -> Result<(), Arc<str>> {
+    match std::fs::symlink_metadata(k3s_root) {
+        Ok(_) => Err(Arc::from(format!(
+            "refusing to start local CSI: K3s local-path storage exists at {}; \
+             adopting it is not supported yet. Run this host with --no-local-csi, \
+             or remove the K3s storage after migrating it.",
+            k3s_root.display()
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Arc::from(format!(
+            "refusing to start local CSI: could not verify K3s local-path storage at {} ({e}); \
+             adopting it is not supported yet. Run this host with --no-local-csi, \
+             or remove the K3s storage after migrating it.",
+            k3s_root.display()
+        ))),
+    }
 }
 
 /// The node's built-in driver, opened **once** per server process and
@@ -108,10 +143,21 @@ impl core::fmt::Debug for LocalCsi {
 impl LocalCsi {
     /// Opens the driver of `config` (crash recovery included) under
     /// `<data-dir>/csi-local`, targets confined to `<kubelet-root>/csi`.
+    ///
+    /// Before opening [`LocalDriver`], checks `config.k3s_storage_root`
+    /// ([`K3S_LOCAL_PATH_STORAGE_ROOT`] in production) with
+    /// [`std::fs::symlink_metadata`]. If that path exists in any form
+    /// (directory, symlink, or file) or cannot be verified absent, returns
+    /// [`Self::Failed`] without running crash recovery or touching driver
+    /// state. `--no-local-csi` and `--disable-agent` return [`Self::Disabled`]
+    /// without checking the path.
     #[must_use]
     pub fn open(config: &crate::ServerConfig) -> Self {
         if !config.local_csi || config.disable_agent {
             return Self::Disabled;
+        }
+        if let Err(why) = check_k3s_storage_root_absent(&config.k3s_storage_root) {
+            return Self::Failed(why);
         }
         let kubelet_root = config.data_dir.join("kubelet");
         let root = csi_root(&kubelet_root);
@@ -131,6 +177,15 @@ impl LocalCsi {
         match self {
             Self::Ready(d) => Some(d),
             Self::Disabled | Self::Failed(_) => None,
+        }
+    }
+
+    /// The startup refusal or open failure reason when [`Self::Failed`].
+    #[must_use]
+    pub fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Failed(why) => Some(why),
+            Self::Disabled | Self::Ready(_) => None,
         }
     }
 }
@@ -933,5 +988,110 @@ mod tests {
             "volume leaves volumes_in_use once unpublish + unstage complete"
         );
         csi.shutdown();
+    }
+
+    #[test]
+    fn local_csi_open_refuses_k3s_storage_root_in_any_form() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let default_cfg = crate::ServerConfig::new(tmp.path().join("default-check"));
+        assert_eq!(
+            default_cfg.k3s_storage_root,
+            Path::new(K3S_LOCAL_PATH_STORAGE_ROOT),
+            "production config must default to the K3s storage root constant"
+        );
+
+        // `local_driver_config` keeps `<data-dir>/local-path-provisioner` and
+        // never adds `K3S_LOCAL_PATH_STORAGE_ROOT`.
+        let lp_data = tmp.path().join("lp-data");
+        let per_data_lp = lp_data.join("local-path-provisioner");
+        std::fs::create_dir_all(&per_data_lp).expect("mkdir local-path-provisioner");
+        let dcfg = local_driver_config(&lp_data, "node-a", &csi_root(&lp_data.join("kubelet")));
+        assert!(dcfg.local_path_roots.contains(&per_data_lp));
+        assert!(
+            !dcfg
+                .local_path_roots
+                .contains(&PathBuf::from(K3S_LOCAL_PATH_STORAGE_ROOT))
+        );
+
+        // 1. Existing directory (with sentinel), 2. regular file, 3. symlink
+        // to an existing dir, 4. dangling symlink.
+        let k3s_dir = tmp.path().join("k3s-dir");
+        std::fs::create_dir_all(&k3s_dir).expect("mkdir k3s-dir");
+        let sentinel = k3s_dir.join("sentinel");
+        std::fs::write(&sentinel, b"keep-me").expect("write sentinel");
+
+        let k3s_file = tmp.path().join("k3s-file");
+        std::fs::write(&k3s_file, b"file-marker").expect("write k3s-file");
+
+        let link_target = tmp.path().join("link-target");
+        std::fs::create_dir_all(&link_target).expect("mkdir link-target");
+        let k3s_link = tmp.path().join("k3s-link");
+        std::os::unix::fs::symlink(&link_target, &k3s_link).expect("symlink");
+
+        let k3s_dangling = tmp.path().join("k3s-dangling");
+        std::os::unix::fs::symlink(tmp.path().join("does-not-exist"), &k3s_dangling)
+            .expect("dangling symlink");
+
+        for (label, path) in [
+            ("dir", &k3s_dir),
+            ("file", &k3s_file),
+            ("symlink", &k3s_link),
+            ("dangling-symlink", &k3s_dangling),
+        ] {
+            let data = tmp.path().join(format!("data-{label}"));
+            let mut cfg = crate::ServerConfig::new(&data);
+            cfg.k3s_storage_root = path.clone();
+
+            let opened = LocalCsi::open(&cfg);
+            let expected = format!(
+                "refusing to start local CSI: K3s local-path storage exists at {}; \
+                 adopting it is not supported yet. Run this host with --no-local-csi, \
+                 or remove the K3s storage after migrating it.",
+                path.display()
+            );
+            assert_eq!(
+                opened.failure_reason(),
+                Some(expected.as_str()),
+                "{label}: expected Failed with actionable message, got {opened:?}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&data).is_err(),
+                "{label}: guard must not create data_dir or csi-local state"
+            );
+
+            // `--no-local-csi` and `--disable-agent` return `Disabled` with no
+            // check even when the K3s path is present.
+            let mut no_csi = cfg.clone();
+            no_csi.local_csi = false;
+            assert!(
+                matches!(LocalCsi::open(&no_csi), LocalCsi::Disabled),
+                "{label}: --no-local-csi must return Disabled"
+            );
+
+            let mut no_agent = cfg;
+            no_agent.disable_agent = true;
+            assert!(
+                matches!(LocalCsi::open(&no_agent), LocalCsi::Disabled),
+                "{label}: --disable-agent must return Disabled"
+            );
+        }
+
+        // Sentinel and directory listing in `k3s_dir` remain untouched.
+        assert_eq!(std::fs::read(&sentinel).expect("read sentinel"), b"keep-me");
+        let entries: Vec<String> = std::fs::read_dir(&k3s_dir)
+            .expect("read_dir k3s_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["sentinel".to_owned()]);
+
+        // Absent K3s root opens `Ready` as before.
+        let ok_data = tmp.path().join("data-absent");
+        let mut ok_cfg = crate::ServerConfig::new(&ok_data);
+        ok_cfg.k3s_storage_root = tmp.path().join("absent-k3s-storage");
+        let opened = LocalCsi::open(&ok_cfg);
+        assert!(
+            matches!(opened, LocalCsi::Ready(_)),
+            "absent K3s storage root must open Ready, got {opened:?}"
+        );
     }
 }

@@ -995,3 +995,202 @@ async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubele
     node_csi.shutdown();
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn k3s_storage_root_present_refuses_local_csi_without_touching_k3s_or_state() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let k3s_root = dir.path().join("k3s-storage");
+    std::fs::create_dir_all(&k3s_root).unwrap();
+    let sentinel = k3s_root.join("pvc-sentinel_default_db");
+    let sentinel_bytes = b"owned-by-k3s-do-not-touch";
+    std::fs::write(&sentinel, sentinel_bytes).unwrap();
+
+    let mut cfg = ServerConfig::for_tests(&data);
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    cfg.k3s_storage_root = k3s_root.clone();
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+
+    // Shipped server check: authenticated discovery + one real client request.
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let (disc_code, disc_body) = raw_https_get(
+        handle.local_addr(),
+        "/apis/storage.k8s.io/v1",
+        &kc.ca_cert_pem,
+        creds,
+    )
+    .await;
+    assert_eq!(disc_code, 200, "GET /apis/storage.k8s.io/v1: {disc_body}");
+    let disc_json: serde_json::Value = serde_json::from_str(&disc_body).unwrap();
+    assert_eq!(disc_json["kind"], "APIResourceList");
+    assert_eq!(disc_json["groupVersion"], "storage.k8s.io/v1");
+
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let sc = get::<LcScObj>(&remote, "local-path")
+        .await
+        .expect("GET StorageClass/local-path over authenticated HTTPS");
+    assert_eq!(sc.0.metadata.name, "local-path");
+
+    // Local CSI refused fail-closed with the actionable message; no driver opened
+    // and no `<data-dir>/csi-local` state created.
+    assert!(
+        handle.local_csi_driver().is_none(),
+        "local CSI driver must not open when K3s storage root exists"
+    );
+    let expected_msg = format!(
+        "refusing to start local CSI: K3s local-path storage exists at {}; \
+         adopting it is not supported yet. Run this host with --no-local-csi, \
+         or remove the K3s storage after migrating it.",
+        k3s_root.display()
+    );
+    assert_eq!(
+        handle.local_csi().failure_reason(),
+        Some(expected_msg.as_str()),
+        "expected LocalCsi::Failed with actionable message, got {:?}",
+        handle.local_csi()
+    );
+    assert!(
+        std::fs::symlink_metadata(data.join("csi-local")).is_err(),
+        "driver must not create <data-dir>/csi-local state when refused"
+    );
+
+    // K3s sentinel file and directory listing are unchanged.
+    assert_eq!(std::fs::read(&sentinel).unwrap(), sentinel_bytes);
+    let mut entries: Vec<String> = std::fs::read_dir(&k3s_root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["pvc-sentinel_default_db".to_owned()]);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn k3s_storage_root_absent_starts_local_csi_ready() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let k3s_root = dir.path().join("absent-k3s-storage");
+
+    let mut cfg = ServerConfig::for_tests(&data);
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    cfg.k3s_storage_root = k3s_root;
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+
+    // Shipped server check: authenticated discovery + one real client request.
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let (disc_code, disc_body) = raw_https_get(
+        handle.local_addr(),
+        "/apis/storage.k8s.io/v1",
+        &kc.ca_cert_pem,
+        creds,
+    )
+    .await;
+    assert_eq!(disc_code, 200, "GET /apis/storage.k8s.io/v1: {disc_body}");
+    let disc_json: serde_json::Value = serde_json::from_str(&disc_body).unwrap();
+    assert_eq!(disc_json["kind"], "APIResourceList");
+    assert_eq!(disc_json["groupVersion"], "storage.k8s.io/v1");
+
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let sc = get::<LcScObj>(&remote, "local-path")
+        .await
+        .expect("GET StorageClass/local-path over authenticated HTTPS");
+    assert_eq!(sc.0.metadata.name, "local-path");
+
+    assert!(
+        matches!(handle.local_csi(), LocalCsi::Ready(_)),
+        "expected LocalCsi::Ready when K3s root is absent, got {:?}",
+        handle.local_csi()
+    );
+    let driver = handle
+        .local_csi_driver()
+        .expect("local CSI driver open when K3s root is absent");
+    assert!(
+        !driver.config().local_path_roots.iter().any(|p| {
+            p.as_path()
+                == std::path::Path::new(rustkube_server_single::csi::K3S_LOCAL_PATH_STORAGE_ROOT)
+        }),
+        "default local_path_roots must not include K3s storage root"
+    );
+    assert!(data.join("csi-local").is_dir());
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_local_csi_with_k3s_storage_root_present_starts_disabled() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let k3s_root = dir.path().join("k3s-storage");
+    std::fs::create_dir_all(&k3s_root).unwrap();
+    let sentinel = k3s_root.join("pvc-sentinel_default_db");
+    let sentinel_bytes = b"owned-by-k3s-do-not-touch";
+    std::fs::write(&sentinel, sentinel_bytes).unwrap();
+
+    let mut cfg = ServerConfig::for_tests(&data);
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    cfg.local_csi = false;
+    cfg.k3s_storage_root = k3s_root.clone();
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+
+    // Shipped server check: authenticated discovery + one real client request.
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let (disc_code, disc_body) = raw_https_get(
+        handle.local_addr(),
+        "/apis/storage.k8s.io/v1",
+        &kc.ca_cert_pem,
+        creds,
+    )
+    .await;
+    assert_eq!(disc_code, 200, "GET /apis/storage.k8s.io/v1: {disc_body}");
+    let disc_json: serde_json::Value = serde_json::from_str(&disc_body).unwrap();
+    assert_eq!(disc_json["kind"], "APIResourceList");
+    assert_eq!(disc_json["groupVersion"], "storage.k8s.io/v1");
+
+    let (pv_code, pv_body) = raw_https_get(
+        handle.local_addr(),
+        "/api/v1/persistentvolumes",
+        &kc.ca_cert_pem,
+        creds,
+    )
+    .await;
+    assert_eq!(pv_code, 200, "GET /api/v1/persistentvolumes: {pv_body}");
+    let pv_json: serde_json::Value = serde_json::from_str(&pv_body).unwrap();
+    assert_eq!(pv_json["kind"], "PersistentVolumeList");
+
+    assert!(
+        matches!(handle.local_csi(), LocalCsi::Disabled),
+        "expected LocalCsi::Disabled with --no-local-csi, got {:?}",
+        handle.local_csi()
+    );
+    assert!(handle.local_csi_driver().is_none());
+    assert!(
+        std::fs::symlink_metadata(data.join("csi-local")).is_err(),
+        "no csi-local state should be created with --no-local-csi"
+    );
+
+    assert_eq!(std::fs::read(&sentinel).unwrap(), sentinel_bytes);
+    let mut entries: Vec<String> = std::fs::read_dir(&k3s_root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["pvc-sentinel_default_db".to_owned()]);
+
+    handle.shutdown().await.unwrap();
+}
