@@ -691,7 +691,8 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
         let om = defs.reference_msg(rk_api_meta::ObjectMeta::MSG);
         let lm = defs.reference_msg(rk_api_meta::ListMeta::MSG);
         let kind_ref = defs.flavor().reference(&kind_name);
-        let mut k = crd_kind_schema(schema, defs.flavor(), &om);
+        let flavor = defs.flavor();
+        let mut k = crd_kind_schema(schema, flavor, &om);
         if let Value::Object(obj) = &mut k {
             obj.insert(
                 "x-kubernetes-group-version-kind".to_owned(),
@@ -699,21 +700,27 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
             );
         }
         defs.insert(kind_name, k);
+        // Upstream `builder.buildListSchema`.
         defs.insert(
             list_name.clone(),
             json!({
+                "description": format!("{} is a list of {}", r.list_kind, r.kind),
                 "properties": {
-                    "apiVersion": { "type": "string" },
-                    "items": { "items": kind_ref, "type": "array" },
-                    "kind": { "type": "string" },
-                    "metadata": lm
+                    "apiVersion": type_meta_api_version(),
+                    "items": {
+                        "description": format!("List of {}. {LIST_ITEMS_MORE_INFO}", r.resource),
+                        "items": kind_ref,
+                        "type": "array"
+                    },
+                    "kind": type_meta_kind(),
+                    "metadata": described_ref(&lm, LIST_META_DESCRIPTION, flavor)
                 },
                 "required": ["items"],
                 "type": "object",
                 "x-kubernetes-group-version-kind": [ctx.gvk(&r.list_kind)]
             }),
         );
-        let list_ref = defs.flavor().reference(&list_name);
+        let list_ref = flavor.reference(&list_name);
         return (kind_ref, list_ref);
     }
     let resolve = |defs: &mut Definitions, kind: &str| {
@@ -723,11 +730,59 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
     (resolve(defs, &r.kind), resolve(defs, &r.list_kind))
 }
 
+/// `metav1.TypeMeta` `apiVersion` doc (`openapi-gen` / `SwaggerDoc`).
+pub(crate) const TYPE_META_API_VERSION_DESCRIPTION: &str = "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
+/// `metav1.TypeMeta` `kind` doc.
+pub(crate) const TYPE_META_KIND_DESCRIPTION: &str = "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+/// `metav1beta1.PartialObjectMetadata{}.SwaggerDoc()["metadata"]`.
+pub(crate) const OBJECT_META_DESCRIPTION: &str = "Standard object's metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata";
+/// `metav1beta1.PartialObjectMetadataList{}.SwaggerDoc()["metadata"]`.
+pub(crate) const LIST_META_DESCRIPTION: &str = "Standard list metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+/// Suffix of a custom resource list's `items` doc (`List of <plural>. …`).
+const LIST_ITEMS_MORE_INFO: &str = "More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md";
+/// `addEmbeddedProperties` `apiVersion` doc of an embedded resource.
+pub(crate) const EMBEDDED_API_VERSION_DESCRIPTION: &str = "apiVersion defines the versioned schema of this representation of an object. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
+/// `addEmbeddedProperties` `kind` doc of an embedded resource.
+pub(crate) const EMBEDDED_KIND_DESCRIPTION: &str = "kind is a string value representing the type of this object. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+
+/// `getDefinition(typeMetaType).Properties["apiVersion"]`.
+fn type_meta_api_version() -> Value {
+    json!({ "description": TYPE_META_API_VERSION_DESCRIPTION, "type": "string" })
+}
+
+/// `getDefinition(typeMetaType).Properties["kind"]`.
+fn type_meta_kind() -> Value {
+    json!({ "description": TYPE_META_KIND_DESCRIPTION, "type": "string" })
+}
+
+/// `spec.RefSchema(r).WithDescription(desc)` as `kube-openapi` serializes
+/// it: `{"$ref", "description"}` in Swagger 2.0, the `$ref` wrapped in a
+/// one-element `allOf` next to the description in OpenAPI 3.0.
+fn described_ref(reference: &Value, desc: &str, flavor: Flavor) -> Value {
+    let mut m = reference.as_object().cloned().unwrap_or_default();
+    if flavor == Flavor::V3 {
+        if let Some(r) = m.remove("$ref") {
+            let mut one = Map::new();
+            one.insert("$ref".to_owned(), r);
+            m.insert("allOf".to_owned(), Value::Array(vec![Value::Object(one)]));
+        }
+    }
+    m.insert("description".to_owned(), Value::from(desc));
+    Value::Object(m)
+}
+
 /// The definition of a CRD-style kind from its structural schema
 /// (upstream `apiextensions-apiserver` `builder.buildKubeNative`): Swagger
 /// 2.0 gets [`structural_to_v2`] and, when the root preserves unknown
 /// fields, a bare `{"type": "object"}` (fixed `properties` would make
 /// `kubectl`'s v2 validation reject every custom field).
+///
+/// The root `apiVersion` / `kind` are ALWAYS replaced by the `TypeMeta`
+/// definitions (with their upstream descriptions, so `kubectl explain`
+/// never prints `<no description>`) and `metadata` by the `ObjectMeta`
+/// reference described as `PartialObjectMetadata.metadata`: upstream
+/// `SetProperty` overwrites whatever the CRD's `openAPIV3Schema` declared
+/// for these three. Every other property (and its description) is kept.
 fn crd_kind_schema(schema: &Value, flavor: Flavor, object_meta: &Value) -> Value {
     let preserve = schema
         .get("x-kubernetes-preserve-unknown-fields")
@@ -745,9 +800,12 @@ fn crd_kind_schema(schema: &Value, flavor: Flavor, object_meta: &Value) -> Value
             .entry("properties")
             .or_insert_with(|| Value::Object(Map::new()));
         if let Value::Object(props) = props {
-            props.insert("apiVersion".to_owned(), json!({ "type": "string" }));
-            props.insert("kind".to_owned(), json!({ "type": "string" }));
-            props.insert("metadata".to_owned(), object_meta.clone());
+            props.insert(
+                "metadata".to_owned(),
+                described_ref(object_meta, OBJECT_META_DESCRIPTION, flavor),
+            );
+            props.insert("apiVersion".to_owned(), type_meta_api_version());
+            props.insert("kind".to_owned(), type_meta_kind());
         }
     }
     add_embedded_properties(&mut k, flavor, object_meta);
@@ -756,8 +814,9 @@ fn crd_kind_schema(schema: &Value, flavor: Flavor, object_meta: &Value) -> Value
 
 /// Upstream `builder.addEmbeddedProperties`: every node (root included)
 /// marked `x-kubernetes-embedded-resource: true` (`spec.template`, …) gets
-/// `apiVersion` / `kind` (strings, both `required`) and `metadata`
-/// (`ObjectMeta`) properties, so `kubectl` validation accepts the embedded
+/// `apiVersion` / `kind` (described strings, both `required`) and
+/// `metadata` (described `ObjectMeta`) properties, so `kubectl` validation
+/// accepts the embedded
 /// object's type and object meta — except, in Swagger 2.0, a node that
 /// also preserves unknown fields (fixed properties would make `kubectl`
 /// reject its unknown fields).
@@ -791,9 +850,18 @@ fn add_embedded_properties(s: &mut Value, flavor: Flavor, object_meta: &Value) {
         .entry("properties")
         .or_insert_with(|| Value::Object(Map::new()));
     if let Value::Object(props) = props {
-        props.insert("apiVersion".to_owned(), json!({ "type": "string" }));
-        props.insert("kind".to_owned(), json!({ "type": "string" }));
-        props.insert("metadata".to_owned(), object_meta.clone());
+        props.insert(
+            "apiVersion".to_owned(),
+            json!({ "description": EMBEDDED_API_VERSION_DESCRIPTION, "type": "string" }),
+        );
+        props.insert(
+            "kind".to_owned(),
+            json!({ "description": EMBEDDED_KIND_DESCRIPTION, "type": "string" }),
+        );
+        props.insert(
+            "metadata".to_owned(),
+            described_ref(object_meta, OBJECT_META_DESCRIPTION, flavor),
+        );
     }
     let req = m
         .entry("required")

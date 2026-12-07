@@ -5,7 +5,10 @@
 //!   one `limit` / `continue` page) BEFORE `Succeeded=True`;
 //! * a resumed migration (`status.resourceVersion` already stamped) still
 //!   resolves and lists its resource: a resource gone meanwhile ends
-//!   `Failed=True`, never `Succeeded=True`.
+//!   `Failed=True`, never `Succeeded=True`;
+//! * a migration of a resource missing from discovery is left untouched for
+//!   upstream's one-minute grace after `metadata.creationTimestamp` (a
+//!   client may write its own conditions meanwhile) and only then fails.
 
 use rk_api_core::ConfigMap;
 use rk_api_meta::meta_v1::GroupResource;
@@ -13,12 +16,12 @@ use rk_api_meta::{Condition, ObjectMeta, Time};
 use rk_api_storagemigration::StorageVersionMigration;
 use rk_controller_manager::ControllerName;
 use rk_controller_manager::storageversionmigrator::{
-    CONDITION_FAILED, CONDITION_RUNNING, CONDITION_SUCCEEDED, REASON_RUNNING, REASON_SUCCEEDED,
-    REWRITE_PAGE,
+    CONDITION_FAILED, CONDITION_RUNNING, CONDITION_SUCCEEDED, DISCOVERY_GRACE_SECS, REASON_RUNNING,
+    REASON_SUCCEEDED, REWRITE_PAGE,
 };
 
 use crate::fake::FakeServer;
-use crate::{base_config, eventually, make_ns, start, stop};
+use crate::{base_config, consistently, eventually, make_ns, start, stop};
 
 const NS: &str = "svm";
 
@@ -125,6 +128,12 @@ async fn resumed_migration_of_a_vanished_resource_fails() {
         ..Condition::default()
     });
     server.create_obj(resumed).await;
+    // Created long ago: past the discovery grace.
+    server.set_creation_timestamp::<StorageVersionMigration>(
+        "",
+        "gone",
+        Time::from_unix_seconds(1),
+    );
 
     let h = start(
         &server,
@@ -142,5 +151,70 @@ async fn resumed_migration_of_a_vanished_resource_fails() {
         Some("False")
     );
     assert_eq!(failed.status.resource_version, "7");
+    stop(h).await;
+}
+
+/// Upstream `SVMController.sync` / `ResourceVersionController.sync`: a
+/// resource missing from the REST mapper is requeued while
+/// `CreationTimestamp.Add(time.Minute).After(time.Now())`, and only then
+/// failed. The v1.37 CRUD conformance test (a migration of the unserved core
+/// `foo` resource whose `status.conditions` it replaces by a lone
+/// `TestCondition`) relies on that grace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unserved_resource_fails_only_after_the_discovery_grace() {
+    assert_eq!(DISCOVERY_GRACE_SECS, 60);
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    let h = start(
+        &server,
+        base_config(&[ControllerName::StorageVersionMigrator]),
+    )
+    .await;
+    server.create_obj(svm("fresh", "", "foo")).await;
+    consistently(
+        "a fresh migration of an unserved resource is left untouched",
+        std::time::Duration::from_secs(2),
+        || {
+            let s = stored(&server, "fresh");
+            s.status.conditions.is_empty() && s.status.resource_version.is_empty()
+        },
+    )
+    .await;
+    // The conformance status write: conditions replaced wholesale.
+    let mut fresh = stored(&server, "fresh");
+    fresh.status.conditions = vec![Condition {
+        type_: "TestCondition".to_owned(),
+        status: "True".to_owned(),
+        reason: "TestReason".to_owned(),
+        message: "TestMessage".to_owned(),
+        last_transition_time: Time::from_unix_seconds(1_767_225_600),
+        ..Condition::default()
+    }];
+    server.update_status_now(fresh);
+    consistently(
+        "the client-written condition stands within the grace",
+        std::time::Duration::from_secs(1),
+        || {
+            let s = stored(&server, "fresh");
+            condition(&s, CONDITION_FAILED).is_none() && condition(&s, "TestCondition").is_some()
+        },
+    )
+    .await;
+
+    // Past the grace: Failed=True, client conditions kept, no Running/RV.
+    server.set_creation_timestamp::<StorageVersionMigration>(
+        "",
+        "fresh",
+        Time::from_unix_seconds(1),
+    );
+    eventually(&server, NS, "the migration to fail after the grace", || {
+        condition(&stored(&server, "fresh"), CONDITION_FAILED).as_deref() == Some("True")
+    })
+    .await;
+    let failed = stored(&server, "fresh");
+    assert_eq!(condition(&failed, CONDITION_SUCCEEDED), None, "{failed:?}");
+    assert_eq!(condition(&failed, CONDITION_RUNNING), None, "{failed:?}");
+    assert_eq!(condition(&failed, "TestCondition").as_deref(), Some("True"));
+    assert!(failed.status.resource_version.is_empty(), "{failed:?}");
     stop(h).await;
 }

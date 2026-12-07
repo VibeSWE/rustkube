@@ -8,7 +8,15 @@
 //!    (refreshed once from the server's discovery when the resource is
 //!    unknown) on EVERY pass, resumed migrations included. A resource that
 //!    is not served (or cannot be listed or patched) gets `Failed=True`
-//!    ([`REASON_FAILED`]).
+//!    ([`REASON_FAILED`]) -- but a resource missing from discovery is only
+//!    failed once the migration is [`DISCOVERY_GRACE_SECS`] old (upstream
+//!    `CreationTimestamp.Add(time.Minute).After(time.Now())` requeue: the
+//!    discovery / GC cache may trail a freshly created CRD). Until then the
+//!    migration is requeued untouched, so a client may still write its own
+//!    status conditions (the v1.37 `StorageVersionMigration` CRUD
+//!    conformance test patches `status.conditions` of a migration of the
+//!    unserved `foo` resource and must not hit `Failed condition cannot be
+//!    set to false once it is true`).
 //! 3. Without `status.resourceVersion`, the collection's current list
 //!    `resourceVersion` (one `limit=1` list, as upstream) is stamped with
 //!    `Running=True` ([`REASON_RUNNING`]).
@@ -28,6 +36,8 @@
 //! Every status write is a compare-and-swap on the `resourceVersion` just
 //! read; a `409` re-reads the migration and finishes it at most once more,
 //! so the controller is idempotent and never reverts a terminal condition.
+
+use core::time::Duration;
 
 use rk_api_meta::{Condition, ListOptions, Time};
 use rk_api_storagemigration::StorageVersionMigration;
@@ -66,6 +76,15 @@ pub const MESSAGE_NOT_MIGRATABLE: &str =
 pub const MESSAGE_RUNNING: &str = "The migration is running";
 /// `Succeeded` message.
 pub const MESSAGE_SUCCEEDED: &str = "The migration has succeeded";
+
+/// Seconds after `metadata.creationTimestamp` during which a resource
+/// missing from discovery is retried rather than failed (upstream
+/// `time.Minute` in both `ResourceVersionController.sync` and
+/// `SVMController.sync`).
+pub const DISCOVERY_GRACE_SECS: i64 = 60;
+/// Retry period inside the [`DISCOVERY_GRACE_SECS`] window (discovery is
+/// refreshed on every retry, so a fresh CRD is picked up promptly).
+pub const DISCOVERY_RETRY_SECS: u64 = 5;
 
 /// Objects listed per page of the rewrite pass.
 pub const REWRITE_PAGE: i64 = 500;
@@ -142,6 +161,22 @@ pub fn set_condition(
         Some(c) => *c = want,
         None => conditions.push(want),
     }
+}
+
+/// Seconds left of the [`DISCOVERY_GRACE_SECS`] window of `svm` at `now`
+/// (`None` once the window is over: the migration may be failed). A zero
+/// creation timestamp (never stamped by the server) has no grace.
+#[must_use]
+pub fn discovery_grace_left(svm: &StorageVersionMigration, now: Time) -> Option<u64> {
+    let created = svm.metadata.creation_timestamp;
+    if created.is_zero() {
+        return None;
+    }
+    let left = created
+        .unix_seconds()
+        .saturating_add(DISCOVERY_GRACE_SECS)
+        .saturating_sub(now.unix_seconds());
+    u64::try_from(left).ok().filter(|&s| s > 0)
 }
 
 /// The served resource of `group` / `resource` in `registry` (any served
@@ -473,6 +508,13 @@ where
         // Resolved on every pass: a resumed migration whose resource went
         // away fails instead of succeeding.
         let Some(target) = self.served_resource(&svm).await? else {
+            // Upstream: not in the REST mapper within a minute of creation
+            // -> requeue (discovery may trail a fresh CRD); only then fail.
+            if let Some(left) = discovery_grace_left(&svm, self.ctx.now()) {
+                return Ok(ReconcileAction::RequeueAfter(Duration::from_secs(
+                    left.min(DISCOVERY_RETRY_SECS),
+                )));
+            }
             return self
                 .finish(svm, CONDITION_FAILED, REASON_FAILED, MESSAGE_NOT_MIGRATABLE)
                 .await;
@@ -624,6 +666,22 @@ mod tests {
                 .iter()
                 .any(|c| c.type_ == CONDITION_RUNNING)
         );
+    }
+
+    #[test]
+    fn discovery_grace_is_one_minute_from_creation() {
+        let mut s = svm("", "foo");
+        // Never stamped by a server: no grace.
+        assert_eq!(discovery_grace_left(&s, Time::from_unix_seconds(100)), None);
+        s.metadata.creation_timestamp = Time::from_unix_seconds(1_000);
+        let at = |t: i64| discovery_grace_left(&s, Time::from_unix_seconds(t));
+        assert_eq!(at(1_000), Some(60));
+        assert_eq!(at(1_059), Some(1));
+        // `CreationTimestamp.Add(time.Minute).After(now)` is false at +60s.
+        assert_eq!(at(1_060), None);
+        assert_eq!(at(5_000), None);
+        // A clock behind the creation timestamp: the full window plus skew.
+        assert_eq!(at(990), Some(70));
     }
 
     #[test]

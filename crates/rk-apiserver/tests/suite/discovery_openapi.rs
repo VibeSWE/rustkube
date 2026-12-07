@@ -2415,6 +2415,127 @@ fn version_rejects_writes_after_authorization() {
     assert_eq!(call(&api, &admin(), Method::Head, "/version", "").code, 200);
 }
 
+const TYPE_META_API_VERSION_DOC: &str = "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
+const TYPE_META_KIND_DOC: &str = "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+const OBJECT_META_DOC: &str = "Standard object's metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata";
+const LIST_META_DOC: &str = "Standard list metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+const EMBEDDED_API_VERSION_DOC: &str = "apiVersion defines the versioned schema of this representation of an object. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
+const EMBEDDED_KIND_DOC: &str = "kind is a string value representing the type of this object. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+
+/// Conformance (`kubectl explain` of a published CRD): upstream
+/// `builder.buildKubeNative` always sets the root `apiVersion` / `kind` to
+/// the `TypeMeta` definitions (with their descriptions) and `metadata` to
+/// the described `ObjectMeta` reference -- overwriting whatever the CRD's
+/// `openAPIV3Schema` declared for those three -- while every other field
+/// keeps its own description; `buildListSchema` describes the list kind.
+/// Both OpenAPI v2 and v3, so `kubectl explain <cr>` never prints
+/// `<no description>` for `apiVersion` / `kind`.
+#[test]
+fn crd_root_type_meta_and_object_meta_are_described_like_upstream() {
+    let api = api();
+    let mut things = example_resource("things", "Thing");
+    things.schema = Some(Arc::new(json!({
+        "type": "object",
+        "description": "Thing is a test custom resource.",
+        "properties": {
+            "apiVersion": { "type": "string", "description": "user apiVersion doc" },
+            "kind": { "type": "string" },
+            "metadata": { "type": "object" },
+            "spec": {
+                "type": "object",
+                "description": "Specification of the Thing.",
+                "properties": { "size": { "type": "integer", "description": "How big." } }
+            }
+        }
+    })));
+    let mut bare = example_resource("bares", "Bare");
+    bare.schema = Some(Arc::new(json!({ "type": "object" })));
+    api.catalog().install(
+        "example.com",
+        group_priority("example.com"),
+        &VersionInfo {
+            version: "v1".to_owned(),
+            resources: vec![things, bare],
+        },
+    );
+    let v2 = body_json(&get(&api, "/openapi/v2", "application/json", ""));
+    let v3 = body_json(&get(
+        &api,
+        "/openapi/v3/apis/example.com/v1",
+        "application/json",
+        "",
+    ));
+    let om = "io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta";
+    let lm = "io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta";
+    for (defs, v3_flavor) in [
+        (&v2["definitions"], false),
+        (&v3["components"]["schemas"], true),
+    ] {
+        let prefix = if v3_flavor {
+            "#/components/schemas/"
+        } else {
+            "#/definitions/"
+        };
+        let described_ref = |name: &str, doc: &str| {
+            if v3_flavor {
+                json!({ "allOf": [{ "$ref": format!("{prefix}{name}") }], "description": doc })
+            } else {
+                json!({ "$ref": format!("{prefix}{name}"), "description": doc })
+            }
+        };
+        for kind in ["com.example.v1.Thing", "com.example.v1.Bare"] {
+            let props = &defs[kind]["properties"];
+            assert_eq!(
+                props["apiVersion"],
+                json!({ "type": "string", "description": TYPE_META_API_VERSION_DOC }),
+                "{kind} v3={v3_flavor}"
+            );
+            assert_eq!(
+                props["kind"],
+                json!({ "type": "string", "description": TYPE_META_KIND_DOC }),
+                "{kind} v3={v3_flavor}"
+            );
+            assert_eq!(
+                props["metadata"],
+                described_ref(om, OBJECT_META_DOC),
+                "{kind}"
+            );
+        }
+        // Everything else keeps the CRD's own descriptions.
+        let thing = &defs["com.example.v1.Thing"];
+        assert_eq!(thing["description"], "Thing is a test custom resource.");
+        let spec = &thing["properties"]["spec"];
+        assert_eq!(spec["description"], "Specification of the Thing.");
+        assert_eq!(spec["properties"]["size"]["description"], "How big.");
+        // `buildListSchema`.
+        let list = &defs["com.example.v1.ThingList"];
+        assert_eq!(list["description"], "ThingList is a list of Thing");
+        assert_eq!(
+            list["properties"]["apiVersion"]["description"],
+            TYPE_META_API_VERSION_DOC
+        );
+        assert_eq!(
+            list["properties"]["kind"]["description"],
+            TYPE_META_KIND_DOC
+        );
+        assert_eq!(
+            list["properties"]["metadata"],
+            described_ref(lm, LIST_META_DOC)
+        );
+        assert_eq!(
+            list["properties"]["items"],
+            json!({
+                "description": "List of things. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md",
+                "items": { "$ref": format!("{prefix}com.example.v1.Thing") },
+                "type": "array"
+            })
+        );
+        assert_eq!(list["required"], json!(["items"]));
+    }
+    // The described documents still encode as protobuf.
+    assert_eq!(get(&api, "/openapi/v2", MIME_V2_PB, "").code, 200);
+}
+
 /// R2 P2-8: nested `x-kubernetes-embedded-resource` objects get
 /// `apiVersion` / `kind` / `metadata` (v2 and v3), like upstream
 /// `addEmbeddedProperties`.
@@ -2472,11 +2593,15 @@ fn embedded_resources_get_type_and_object_meta() {
     let root_meta3 = &v3["components"]["schemas"]["com.example.v1.Thing"]["properties"]["metadata"];
     for (d, meta) in [(d2, om2), (d3, root_meta3)] {
         for node in [&d["template"], &d["bare"], &d["list"]["items"]] {
+            // Upstream `addEmbeddedProperties` (lower-case) descriptions.
             assert_eq!(
                 node["properties"]["apiVersion"],
-                json!({ "type": "string" })
+                json!({ "type": "string", "description": EMBEDDED_API_VERSION_DOC })
             );
-            assert_eq!(node["properties"]["kind"], json!({ "type": "string" }));
+            assert_eq!(
+                node["properties"]["kind"],
+                json!({ "type": "string", "description": EMBEDDED_KIND_DOC })
+            );
             assert_eq!(&node["properties"]["metadata"], meta);
             let req = node["required"].as_array().unwrap();
             assert!(req.contains(&json!("apiVersion")) && req.contains(&json!("kind")));

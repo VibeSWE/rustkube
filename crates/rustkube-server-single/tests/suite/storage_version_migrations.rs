@@ -10,8 +10,14 @@
 //!   a served resource to `Succeeded=True` (`Running=False`) only after
 //!   rewriting every existing object of it (a pre-existing ConfigMap's
 //!   `resourceVersion` moves past the stamped one), then leaves it alone;
-//! * a migration of a resource the server does not serve ends `Failed=True`
-//!   without a resource version.
+//! * a migration of a resource the server does not serve is NOT failed
+//!   within upstream's one-minute discovery grace (`SVMController.sync`
+//!   requeues while `CreationTimestamp.Add(time.Minute).After(now)`), so the
+//!   v1.37 `StorageVersionMigration` CRUD conformance test -- a migration of
+//!   the unserved core `foo` resource whose `status.conditions` it replaces
+//!   by `PUT` / merge / strategic / JSON / apply patches of `/status` --
+//!   never hits `Failed condition cannot be set to false once it is true`.
+//!   (Failing it after the grace is covered by the controller-manager suite.)
 
 use super::*;
 
@@ -158,21 +164,91 @@ async fn storage_version_migrations_are_served_and_migrated() {
     let (_, again) = get(svm_path("svm-configmaps")).await;
     assert_eq!(again["metadata"]["resourceVersion"], before, "{again}");
 
-    // --- a resource the server does not serve: Failed=True ---------------
-    post(svm_json("svm-unknown", "surface.invalid", "widgets")).await;
-    wait_until("svm-unknown to fail", || async {
-        let (code, o) = get(svm_path("svm-unknown")).await;
-        code == 200 && condition_is(&o, "Failed", "True")
+    // --- a resource the server does not serve: the conformance scenario --
+    // `e2econformance.TestResource` for storagemigration.k8s.io/v1 (core
+    // group, resource `foo`): within a minute of creation the migrator only
+    // requeues, so every status write replacing `status.conditions` with a
+    // lone `TestCondition` is accepted.
+    post(svm_json("svm-unknown", "", "foo")).await;
+    // Several controller passes (initial sync + discovery refresh).
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (code, pending) = get(svm_path("svm-unknown")).await;
+    assert_eq!(code, 200, "{pending}");
+    assert!(condition(&pending, "Failed").is_none(), "{pending}");
+    assert!(condition(&pending, "Succeeded").is_none(), "{pending}");
+    let status_path = format!("{}/status", svm_path("svm-unknown"));
+    let cond = serde_json::json!({
+        "type": "TestCondition", "status": "True", "reason": "TestReason",
+        "message": "TestMessage", "lastTransitionTime": "2026-01-01T00:00:00Z"
+    });
+    let merge_body = serde_json::json!({"status": {"conditions": [cond]}}).to_string();
+    let json_patch =
+        serde_json::json!([{"op": "add", "path": "/status/conditions", "value": [cond]}])
+            .to_string();
+    // `createPatchObject`: apiVersion / kind / name copied from the object.
+    let apply_body = serde_json::json!({
+        "apiVersion": "storagemigration.k8s.io/v1", "kind": "StorageVersionMigration",
+        "metadata": {"name": "svm-unknown"},
+        "status": {"conditions": [cond]}
     })
-    .await;
-    let (_, failed) = get(svm_path("svm-unknown")).await;
-    assert!(condition(&failed, "Succeeded").is_none(), "{failed}");
-    assert!(
-        failed["status"]["resourceVersion"]
-            .as_str()
-            .is_none_or(str::is_empty),
-        "{failed}"
-    );
+    .to_string();
+    let apply_path = format!("{status_path}?fieldManager=test-apply&force=true");
+    for (path, content_type, body) in [
+        (&status_path, "application/merge-patch+json", &merge_body),
+        (
+            &status_path,
+            "application/strategic-merge-patch+json",
+            &merge_body,
+        ),
+        (&status_path, "application/json-patch+json", &json_patch),
+        (&apply_path, "application/apply-patch+yaml", &apply_body),
+    ] {
+        let (code, text) = raw_https_request_body(
+            addr,
+            "PATCH",
+            path,
+            &ca,
+            creds,
+            &[
+                ("accept", "application/json"),
+                ("content-type", content_type),
+            ],
+            Bytes::from(body.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 200, "PATCH {path} ({content_type}) {body}: {text}");
+        let patched: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            condition_is(&patched, "TestCondition", "True"),
+            "{content_type}: {patched}"
+        );
+        assert!(condition(&patched, "Failed").is_none(), "{patched}");
+    }
+    // `UpdateStatus` appending to the stored conditions.
+    let (_, mut latest) = get(svm_path("svm-unknown")).await;
+    latest["status"]["conditions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "type": "TestCondition2", "status": "True", "reason": "TestReason",
+            "message": "TestMessage", "lastTransitionTime": "2026-01-01T00:00:00Z"
+        }));
+    let (code, text) = raw_https_request_body(
+        addr,
+        "PUT",
+        &status_path,
+        &ca,
+        creds,
+        &[
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(latest.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "PUT {status_path}: {text}");
 
     // --- delete -------------------------------------------------------------
     for name in ["svm-configmaps", "svm-unknown"] {
