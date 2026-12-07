@@ -298,13 +298,8 @@ where
 /// built-in `local.csi.rustkube.io` driver ([`crate::csi`]).
 #[must_use]
 pub fn build_rt_volume_manager(config: &ServerConfig) -> HostVolumeManager {
-    let kcfg = build_kubelet_config(config, None);
-    let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
-    if !config.local_csi {
-        return volumes;
-    }
-    let (host, _) = crate::csi::node_csi_host(&config.data_dir, &kcfg.root_dir, &config.node_name);
-    volumes.with_csi(host)
+    let local = LocalCsi::open(config);
+    build_rt_volume_manager_with(config, &local)
 }
 
 /// [`build_rt_volume_manager`] over the server's shared built-in driver
@@ -1097,6 +1092,13 @@ where
     // The built-in CSI driver, opened once (crash recovery included) and
     // shared by the kubelet's CSI host and the in-process provisioner.
     let local_csi = LocalCsi::open(&config);
+    if let LocalCsi::Failed(why) = &local_csi {
+        log::warn(
+            "csi-local",
+            "startup_refused",
+            format!("reason={}", log::quote_value(why)),
+        );
+    }
     let sched_opts = SchedulerOptions {
         allowed_node: (!agent_join && !disable_agent).then(|| config.node_name.clone()),
         volume_binding: Some(VolumeBindingOptions::default()),
@@ -1623,6 +1625,13 @@ impl<S: ControlPlaneStore> ServerHandle<S>
 where
     S::Watch: 'static,
 {
+    /// State of the built-in `local.csi.rustkube.io` driver (`Disabled`,
+    /// `Ready`, or `Failed` with the startup refusal reason).
+    #[must_use]
+    pub const fn local_csi(&self) -> &LocalCsi {
+        &self.local_csi
+    }
+
     /// The built-in `local.csi.rustkube.io` driver (`None` with
     /// `--no-local-csi`, `--disable-agent`, or when it could not be opened).
     #[must_use]
