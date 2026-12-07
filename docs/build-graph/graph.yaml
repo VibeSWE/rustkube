@@ -2543,7 +2543,7 @@
   title: Official kubernetes-client libraries (python, java, javascript, csharp) smoke
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - kubectl-core-green
   - tool-kubectl-skew-harness
@@ -2563,6 +2563,9 @@
   - neon
   - astra
   notes: The OpenAPI-generated clients are stricter than Go about null vs absent required fields; that is the real value of this gate.
+  evidence:
+  - "2026-12-07: tools/client-libs-polyglot/run.sh K3s control (--allow-control, v1.37.2+k3s1) PASS 4/4 languages (60/60 steps in 18s: python 37.0.3, js 2.0.2, java 28.0.0, csharp 21.0.41; pending_ledger=[], cleanup.ok=true; report /var/tmp/rk-logs/polyglot-k3s-control-3e6dad9f.json)."
+  - "2026-12-07: tools/client-libs-polyglot/run.sh against shipped release rustkube-server-single at 9296be49 (sha256 958c9e3e2a6194d72c5f5698d0cc2085070ebc4335372e06b450604cc916e6ad, --single-node --no-local-csi --spawn-runtime, Linux 6.19.10 real container runtime, v1.37.3-rustkube) PASS 4/4 languages (60/60 steps incl. real container pod_logs and pod_exec for all 4 clients in 10s; preflight.rbac.ok=true, pending_ledger=[], errors=[], cleanup.ok=true; report /var/tmp/rk-logs/polyglot-realrt-4lang-9296be49.json)."
 - id: test-kubectl-krew-plugins
   kind: test-gate
   title: kubectl plugins via krew
