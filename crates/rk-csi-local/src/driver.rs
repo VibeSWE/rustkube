@@ -1479,6 +1479,20 @@ pub(crate) fn delete_volume_data(inner: &Inner, rec: &VolumeRecord) -> Result<()
                 Ok(())
             }
             AdoptedDeletePolicy::Delete => {
+                // Never delete an adopted directory during startup replay or a
+                // `DeleteVolume` retry unless durable ownership handoff was
+                // recorded on the volume record (`ownership_handed_off == true`).
+                if !rec.ownership_handed_off {
+                    return Err(error::status(
+                        Code::FailedPrecondition,
+                        format!(
+                            "adopted local-path volume {} ({}) has no recorded ownership handoff; \
+                             refusing to delete adopted directory even under AdoptedDeletePolicy::Delete",
+                            rec.id,
+                            rec.path.display(),
+                        ),
+                    ));
+                }
                 let Some(r) = inner.local_path_root(root) else {
                     // The root is no longer configured: forget, never delete.
                     return Ok(());
