@@ -117,7 +117,23 @@
 //! deleted [`CsrControllerConfig::completed_ttl`] (1 h) after creation,
 //! still-pending ones after [`CsrControllerConfig::pending_ttl`] (24 h), so
 //! rotations never accumulate requests without bound.
-//! Serving (`kubelet-serving`) and third-party requests are left pending.
+//! Third-party requests are left pending, and so are `kubelet-serving`
+//! requests unless [`CsrControllerConfig::approve_node_serving`] is set.
+//!
+//! # Node serving certificates ([`node_serving_requester`])
+//!
+//! With [`CsrControllerConfig::approve_node_serving`] (agent-join control
+//! planes), a `kubernetes.io/kubelet-serving` request is auto-approved
+//! ONLY when it passes upstream `IsKubeletServingCSR`, its requester (the
+//! server-stamped `spec.username` / `spec.groups`) is the node named by its
+//! `CN` itself (`system:node:<node>` in `system:nodes`), and every SAN
+//! belongs to that node and to no other ([`node_serving_san_verdict`]):
+//! each IP SAN is an `InternalIP` / `ExternalIP` of the node's own `Node`
+//! and an address of no other `Node`; each DNS SAN is the node's name or
+//! one of its own `Hostname` addresses and names no other `Node`. A request
+//! failing the SAN checks is `Denied` (`NodeServingSANMismatch`), so one
+//! node can never obtain a serving certificate for another node's name or
+//! address; any other requester leaves the request pending for an operator.
 //!
 //! # Signing ([`sign_request`])
 //!
@@ -137,7 +153,7 @@ use rk_api_core::{ConfigMap, Node};
 use rk_api_meta::Time;
 use rk_authn::csr::{NODE_CN_PREFIX, NODES_GROUP};
 use rk_authn::{
-    ClusterCa, LeafCertSpec, LeafKeyUsage, SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+    ClusterCa, LeafCertSpec, LeafKeyUsage, ParsedCsr, SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
     SIGNER_KUBELET_SERVING, SystemClock,
 };
 use rk_client_api::{
@@ -247,6 +263,15 @@ const MSG_AUTO_APPROVE_NODE_CLIENT: &str =
 /// `Approved` reason of a bootstrap request that re-publishes the
 /// still-valid certificate already issued for its exact PKCS#10 request.
 pub const REASON_RECOVERED: &str = "AutoApprovedRecoveredCertificate";
+/// `Approved` reason of a node's own kubelet serving request
+/// ([`CsrControllerConfig::approve_node_serving`]).
+pub const REASON_NODE_SERVING_AUTO_APPROVED: &str = "NodeServingAutoApprove";
+/// `Denied` reason of a node serving request naming a SAN that is not the
+/// requesting node's own ([`node_serving_san_verdict`]).
+pub const REASON_NODE_SERVING_SAN_MISMATCH: &str = "NodeServingSANMismatch";
+/// `Approved` message of [`REASON_NODE_SERVING_AUTO_APPROVED`].
+const MSG_AUTO_APPROVE_NODE_SERVING: &str = "Auto approving the node's own kubelet serving certificate: every SAN is an address of \
+     this node and of no other.";
 /// Extra lifetime of a fresh claim beyond the requested certificate
 /// validity (covers signing latency until `expiresAt` is set to the exact
 /// `notAfter`).
@@ -269,6 +294,11 @@ pub struct CsrControllerConfig {
     /// Node names a bootstrap token may NEVER claim (e.g. the control
     /// plane's own node), whether or not their `Node` exists yet.
     pub reserved_node_names: Vec<String>,
+    /// Auto-approve a node's OWN `kubernetes.io/kubelet-serving` request
+    /// whose SANs are addresses of that node only (see the module docs;
+    /// upstream leaves serving requests to an operator / external approver,
+    /// the default here too).
+    pub approve_node_serving: bool,
 }
 
 impl Default for CsrControllerConfig {
@@ -280,6 +310,7 @@ impl Default for CsrControllerConfig {
             pending_ttl: DEFAULT_PENDING_TTL,
             gc_interval: DEFAULT_GC_INTERVAL,
             reserved_node_names: Vec::new(),
+            approve_node_serving: false,
         }
     }
 }
@@ -1840,6 +1871,104 @@ pub fn approval_decision(
     approval_path(csr, cfg).map(|(path, _)| approval_message(path))
 }
 
+/// The node whose OWN kubelet serving request `csr` is: a pending (not
+/// approved, denied, failed or issued) `kubernetes.io/kubelet-serving`
+/// request that passes upstream `IsKubeletServingCSR` (exactly one
+/// signature-verified PEM block) and whose server-stamped requester is
+/// `system:node:<node>` in `system:nodes`, `<node>` being the request's own
+/// `CN`. `None` for anything else (left to an operator). Its SANs are
+/// checked separately ([`node_serving_san_verdict`]).
+#[must_use]
+pub fn node_serving_requester(csr: &CertificateSigningRequest) -> Option<(String, ParsedCsr)> {
+    if csr.spec.signer_name != SIGNER_KUBELET_SERVING || is_finished(csr) || is_approved(csr) {
+        return None;
+    }
+    let parsed = rk_authn::parse_csr_pem(csr.spec.request.as_deref()?).ok()?;
+    let node = rk_authn::validate_kubelet_serving_csr(&parsed, &csr.spec.usages)
+        .ok()?
+        .to_owned();
+    let self_request = csr.spec.username.strip_prefix(NODE_CN_PREFIX) == Some(node.as_str())
+        && csr.spec.groups.iter().any(|g| g == NODES_GROUP);
+    self_request.then_some((node, parsed))
+}
+
+/// The addresses of `n` of the given `types` (`status.addresses`).
+fn node_addresses<'n>(
+    n: &'n Node,
+    types: &'static [&'static str],
+) -> impl Iterator<Item = &'n str> + 'n {
+    n.status
+        .addresses
+        .iter()
+        .filter(move |a| types.contains(&a.type_.as_str()))
+        .map(|a| a.address.as_str())
+}
+
+/// Whether the SANs of `node`'s serving request `parsed` belong to `node`
+/// and to no other `Node` of `nodes` (the live `Node` list):
+/// * `node`'s own `Node` must exist;
+/// * every IP SAN must be one of its `InternalIP` / `ExternalIP` addresses
+///   and no address of any other `Node`;
+/// * every DNS SAN must be `node` itself or one of its `Hostname`
+///   addresses, and neither another `Node`'s name nor one of its addresses.
+///
+/// # Errors
+/// The reason the request must be denied.
+pub fn node_serving_san_verdict(
+    node: &str,
+    parsed: &ParsedCsr,
+    nodes: &[Node],
+) -> Result<(), String> {
+    const IP_TYPES: [&str; 2] = ["InternalIP", "ExternalIP"];
+    const ALL_TYPES: [&str; 5] = [
+        "InternalIP",
+        "ExternalIP",
+        "Hostname",
+        "InternalDNS",
+        "ExternalDNS",
+    ];
+    let own = nodes
+        .iter()
+        .find(|n| n.metadata.name == node)
+        .ok_or_else(|| format!("Node {node:?} is not registered"))?;
+    let others: Vec<&Node> = nodes.iter().filter(|n| n.metadata.name != node).collect();
+    for ip in &parsed.ip_addresses {
+        let is = |a: &str| a.parse::<std::net::IpAddr>().is_ok_and(|x| x == *ip);
+        if !node_addresses(own, &IP_TYPES).any(is) {
+            return Err(format!(
+                "IP SAN {ip} is not an InternalIP/ExternalIP of Node {node:?}"
+            ));
+        }
+        if let Some(other) = others
+            .iter()
+            .find(|o| node_addresses(o, &ALL_TYPES).any(is))
+        {
+            return Err(format!(
+                "IP SAN {ip} is an address of another Node {:?}",
+                other.metadata.name
+            ));
+        }
+    }
+    for dns in &parsed.dns_names {
+        let is = |a: &str| a.eq_ignore_ascii_case(dns);
+        if !(is(node) || node_addresses(own, &["Hostname"]).any(is)) {
+            return Err(format!(
+                "DNS SAN {dns:?} is neither the name nor a Hostname of Node {node:?}"
+            ));
+        }
+        if let Some(other) = others
+            .iter()
+            .find(|o| is(&o.metadata.name) || node_addresses(o, &ALL_TYPES).any(is))
+        {
+            return Err(format!(
+                "DNS SAN {dns:?} names another Node {:?}",
+                other.metadata.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `true` when `other` (a CSR other than `name`) carries an issued kubelet
 /// client certificate for `system:node:<node>`.
 fn issued_for_node(other: &CertificateSigningRequest, name: &str, node: &str) -> bool {
@@ -2499,6 +2628,56 @@ async fn approve_pending_step<C: RkClient>(
     Ok((path, node))
 }
 
+/// Approves (or, on a SAN mismatch, denies) a node's own kubelet serving
+/// request ([`node_serving_requester`]) against the LIVE `Node` list
+/// ([`node_serving_san_verdict`]). `Proceed` once approved (it is signed
+/// next).
+async fn approve_node_serving_step<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    target: &ObjectRef,
+    csr: &mut CsrObj,
+    node: &str,
+    parsed: &ParsedCsr,
+) -> Step {
+    let nodes = match client
+        .list_typed::<Kube<Node>>(ctx, NamespaceScope::Cluster, &ListOptions::default())
+        .await
+    {
+        Ok(list) => list.items.into_iter().map(|n| n.0).collect::<Vec<_>>(),
+        Err(_) => return Step::Return(false),
+    };
+    let verdict = node_serving_san_verdict(node, parsed, &nodes);
+    let denied = verdict.is_err();
+    csr.0.status.conditions.push(match verdict {
+        Ok(()) => condition(
+            "Approved",
+            REASON_NODE_SERVING_AUTO_APPROVED,
+            MSG_AUTO_APPROVE_NODE_SERVING,
+        ),
+        Err(why) => condition("Denied", REASON_NODE_SERVING_SAN_MISMATCH, &why),
+    });
+    match client
+        .update_subresource_typed(
+            ctx,
+            target,
+            &Subresource::Custom("approval".to_owned()),
+            &*csr,
+            &UpdateOptions::default(),
+        )
+        .await
+    {
+        Ok(updated) => *csr = updated,
+        Err(e) if e.is_conflict() => return Step::Retry,
+        Err(_) => return Step::Return(false),
+    }
+    if denied {
+        Step::Return(true)
+    } else {
+        Step::Proceed
+    }
+}
+
 /// [`reconcile_csr`] with an explicit unix `now` for claim expiry.
 pub async fn reconcile_csr_at<C: RkClient>(
     client: &C,
@@ -2534,6 +2713,17 @@ pub async fn reconcile_csr_at<C: RkClient>(
             Step::Return(done) => return done,
             Step::Retry => continue,
             Step::Proceed => {}
+        }
+        if cfg.approve_node_serving {
+            if let Some((node, parsed)) = node_serving_requester(&csr.0) {
+                match approve_node_serving_step(client, ctx, &target, &mut csr, &node, &parsed)
+                    .await
+                {
+                    Step::Return(done) => return done,
+                    Step::Retry => continue,
+                    Step::Proceed => {}
+                }
+            }
         }
         let mut effective_requester = requester;
         if !is_approved(&csr.0) {
@@ -2704,6 +2894,125 @@ mod tests {
     use rk_authn::{CaBootstrapConfig, csr::usages};
 
     use super::*;
+
+    /// A pending serving request of `cn_node` (SANs `dns` / `ips`) by `user`.
+    fn serving_csr(
+        cn_node: &str,
+        dns: &[&str],
+        ips: &[&str],
+        user: &str,
+        groups: &[&str],
+    ) -> CertificateSigningRequest {
+        let dns: Vec<String> = dns.iter().map(|d| (*d).to_owned()).collect();
+        let ips: Vec<std::net::IpAddr> = ips.iter().map(|i| i.parse().unwrap()).collect();
+        let g = rk_authn::generate_node_serving_csr(cn_node, &dns, &ips).unwrap();
+        CertificateSigningRequest {
+            spec: CertificateSigningRequestSpec {
+                request: Some(g.csr_pem.into_bytes()),
+                signer_name: SIGNER_KUBELET_SERVING.to_owned(),
+                usages: vec![
+                    usages::DIGITAL_SIGNATURE.to_owned(),
+                    usages::SERVER_AUTH.to_owned(),
+                ],
+                username: user.to_owned(),
+                groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+                ..CertificateSigningRequestSpec::default()
+            },
+            ..CertificateSigningRequest::default()
+        }
+    }
+
+    fn node_with(name: &str, addrs: &[(&str, &str)]) -> Node {
+        let mut n = Node::default();
+        n.metadata.name = name.to_owned();
+        n.status.addresses = addrs
+            .iter()
+            .map(|(t, a)| rk_api_core::core_v1::NodeAddress {
+                type_: (*t).to_owned(),
+                address: (*a).to_owned(),
+            })
+            .collect();
+        n
+    }
+
+    /// Only a node's OWN pending, valid serving request is a candidate; its
+    /// SANs must be that node's addresses and no other node's.
+    #[test]
+    fn node_serving_approval_is_self_only_with_own_sans() {
+        let nodes = [
+            node_with("a", &[("InternalIP", "10.0.0.1"), ("Hostname", "a")]),
+            node_with(
+                "b",
+                &[
+                    ("InternalIP", "10.0.0.2"),
+                    ("ExternalIP", "203.0.113.2"),
+                    ("Hostname", "b-host"),
+                ],
+            ),
+        ];
+        let node_a = "system:node:a";
+        let verdict = |c: &CertificateSigningRequest| {
+            let (node, parsed) = node_serving_requester(c).unwrap();
+            node_serving_san_verdict(&node, &parsed, &nodes)
+        };
+        // Own name + own InternalIP: approved.
+        let ok = serving_csr("a", &["a"], &["10.0.0.1"], node_a, &[NODES_GROUP]);
+        assert_eq!(
+            node_serving_requester(&ok).map(|(n, _)| n).as_deref(),
+            Some("a")
+        );
+        assert_eq!(verdict(&ok), Ok(()));
+        // Another node's IP / ExternalIP / name / Hostname, or an address the
+        // node does not own: denied.
+        for (dns, ips) in [
+            (&["a"][..], &["10.0.0.2"][..]),
+            (&["a"][..], &["203.0.113.2"][..]),
+            (&["a"][..], &["10.0.0.9"][..]),
+            (&["b"][..], &["10.0.0.1"][..]),
+            (&["b-host"][..], &["10.0.0.1"][..]),
+            (&["evil.example.com"][..], &[][..]),
+        ] {
+            let c = serving_csr("a", dns, ips, node_a, &[NODES_GROUP]);
+            assert!(verdict(&c).is_err(), "{dns:?} {ips:?} must be denied");
+        }
+        // A node whose own address is also claimed by another node: denied.
+        let shared = [
+            node_with("a", &[("InternalIP", "10.0.0.1")]),
+            node_with("c", &[("InternalIP", "10.0.0.1")]),
+        ];
+        let (node, parsed) = node_serving_requester(&ok).unwrap();
+        assert!(node_serving_san_verdict(&node, &parsed, &shared).is_err());
+        // Its Node is not registered (yet): denied.
+        assert!(node_serving_san_verdict(&node, &parsed, &nodes[1..]).is_err());
+        // Not the node itself (other node, not in system:nodes, a user, a
+        // bootstrapper): never a candidate (left to an operator).
+        for (user, groups) in [
+            ("system:node:b", &[NODES_GROUP][..]),
+            (node_a, &["system:authenticated"][..]),
+            ("alice", &[NODES_GROUP][..]),
+            ("system:bootstrap:abcdef", &[GROUP_BOOTSTRAPPERS][..]),
+        ] {
+            let c = serving_csr("a", &["a"], &["10.0.0.1"], user, groups);
+            assert!(node_serving_requester(&c).is_none(), "{user} {groups:?}");
+        }
+        // Not a serving request / wrong usages / already decided: not a candidate.
+        let client = csr("a", node_a, &[NODES_GROUP], SIGNER_KUBELET_SERVING);
+        assert!(node_serving_requester(&client).is_none());
+        let mut bad_usage = ok.clone();
+        bad_usage.spec.usages.push(usages::CLIENT_AUTH.to_owned());
+        assert!(node_serving_requester(&bad_usage).is_none());
+        let mut other_signer = ok.clone();
+        other_signer.spec.signer_name = SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned();
+        assert!(node_serving_requester(&other_signer).is_none());
+        let mut denied = ok.clone();
+        denied
+            .status
+            .conditions
+            .push(condition("Denied", "Operator", "no"));
+        assert!(node_serving_requester(&denied).is_none());
+        // Off by default (upstream: serving requests wait for an operator).
+        assert!(!CsrControllerConfig::default().approve_node_serving);
+    }
 
     fn csr(cn_node: &str, user: &str, groups: &[&str], signer: &str) -> CertificateSigningRequest {
         let g = rk_authn::generate_node_client_csr(cn_node).unwrap();

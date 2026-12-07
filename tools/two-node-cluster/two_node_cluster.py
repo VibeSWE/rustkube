@@ -26,10 +26,9 @@ static route per node (`proto 247`, peer /24 via the peer's interface IP,
 L2-adjacent peers only), removed on teardown.
 
 Coexistence with K3s on node B is documented as code in `COEXISTENCE`
-(the one known gap: `rustkube agent` serves no kubelet API and advertises
-the hardcoded kubelet port 10250, which on node B is K3s's kubelet; the
-API server's TLS verification against the RustKube CA refuses it, so logs /
-exec / port-forward of node-B pods are unavailable but K3s is untouched).
+(no known gaps: `rustkube agent --kubelet-port` serves its own kubelet API
+on a private port, so logs / exec / port-forward of node-B pods never reach
+K3s's kubelet on 10250).
 
 Teardown (always, also on SIGINT/SIGTERM/SIGHUP and via `teardown`) runs
 agent before server; per node: stop units, `cgroup.kill` the run's cgroup,
@@ -90,6 +89,9 @@ DEFAULT_IMAGE = "docker.io/library/alpine:3.21"
 DEFAULT_API_PORT = 16443
 DEFAULT_METRICS_PORT = 16260
 DEFAULT_KUBELET_PORT = 20250
+# `rustkube agent --kubelet-port` on node B (its own kubelet API, published
+# in the Node's status.daemonEndpoints; never K3s's 10250).
+DEFAULT_AGENT_KUBELET_PORT = 20251
 DEFAULT_CLUSTER_CIDR = "10.247.0.0/16"
 DEFAULT_SERVER_POD_CIDR = "10.247.0.0/24"
 DEFAULT_AGENT_POD_CIDR = "10.247.1.0/24"
@@ -105,9 +107,6 @@ K3S_DEFAULT_NODE_PORT_RANGE = "30000-32767"
 # controller-manager, scheduler, embedded registry, metrics-server.
 K3S_TCP_PORTS = (6443, 6444, 2379, 2380, 10250, 10248, 10249, 10256, 10257, 10259, 10010, 5001)
 K3S_UDP_PORTS = (8472, 51820, 51821)  # flannel vxlan / wireguard
-# The kubelet port `rustkube agent` advertises (rk-kubelet `KUBELET_PORT`;
-# the agent has no `--kubelet-port` and serves no kubelet API).
-AGENT_ADVERTISED_KUBELET_PORT = 10250
 # Defaults of other RustKube instances (nightly conformance, gates): never reuse.
 RUSTKUBE_DEFAULT_CIDRS = ("10.244.0.0/16", "10.96.0.0/12")
 RUSTKUBE_DEFAULT_TCP_PORTS = (6443, 10260)
@@ -139,12 +138,11 @@ COEXISTENCE: tuple[tuple[str, str, str, str], ...] = (
     (
         "kubelet-port",
         "K3s kubelet :10250 (+ healthz :10248)",
-        "`rustkube agent` serves no kubelet API and advertises the hardcoded rk-kubelet default 10250 in "
-        "status.daemonEndpoints (no agent --kubelet-port flag)",
-        "gap: the RustKube API server dials K3s's kubelet for logs/exec/attach/port-forward of node-B pods; "
-        "kubelet serving certs are always verified against the RustKube CA, so the TLS handshake fails before "
-        "any client credential is sent: K3s is untouched, the feature is unavailable on node B (a third VM "
-        "would not fix it: the agent needs a kubelet serving endpoint + --kubelet-port)",
+        "`rustkube agent --kubelet-port` (20251) on node B's IP, published in status.daemonEndpoints; its serving "
+        "cert comes from a kubelet-serving CSR (SANs: the agent node's own name + IP), persisted 0600 under "
+        "<agent-data>/pki; node A kubelet on --kubelet-port (20250)",
+        "isolated (the API server dials only the published port and verifies the RustKube CA + node IP; "
+        "the agent authenticates only RustKube-CA client certs, authorizes by SubjectAccessReview)",
     ),
     ("metrics-healthz", "kube-proxy :10249/:10256, controller-manager :10257, scheduler :10259", "agent: none; node A metrics 127.0.0.1:--metrics-port", "isolated"),
     (
@@ -226,6 +224,7 @@ class Plan:
     api_port: int = DEFAULT_API_PORT
     metrics_port: int = DEFAULT_METRICS_PORT
     kubelet_port: int = DEFAULT_KUBELET_PORT
+    agent_kubelet_port: int = DEFAULT_AGENT_KUBELET_PORT
     cluster_cidr: str = DEFAULT_CLUSTER_CIDR
     server_pod_cidr: str = DEFAULT_SERVER_POD_CIDR
     agent_pod_cidr: str = DEFAULT_AGENT_POD_CIDR
@@ -405,7 +404,7 @@ def plan_violations(p: Plan) -> list[str]:
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", p.iface):
         v.append(f"invalid --iface {p.iface!r}")
     # ---- ports ----
-    ports = {"api": p.api_port, "metrics": p.metrics_port, "kubelet": p.kubelet_port}
+    ports = {"api": p.api_port, "metrics": p.metrics_port, "kubelet": p.kubelet_port, "agent kubelet": p.agent_kubelet_port}
     if len(set(ports.values())) != len(ports):
         v.append(f"ports must be distinct: {ports}")
     try:
@@ -423,8 +422,6 @@ def plan_violations(p: Plan) -> list[str]:
             v.append(f"{name} port {port} collides with a K3s port")
         if port in RUSTKUBE_DEFAULT_TCP_PORTS:
             v.append(f"{name} port {port} collides with a default RustKube port (other instances)")
-        if port == AGENT_ADVERTISED_KUBELET_PORT:
-            v.append(f"{name} port {port} is the kubelet port K3s uses")
         for rng, what in ((npr, "--node-port-range"), (k3s_npr, "K3s NodePort range")):
             if rng and rng[0] <= port <= rng[1]:
                 v.append(f"{name} port {port} lies inside {what}")
@@ -629,6 +626,8 @@ def agent_argv(p: Plan) -> list[str]:
         p.node_name("agent"),
         "--node-ip",
         str(p.agent_ip),
+        "--kubelet-port",
+        str(p.agent_kubelet_port),
         "--data-dir",
         paths["data"],
         "--pod-cidr",
@@ -1076,7 +1075,8 @@ def node_preflight(plan: Plan, role: str) -> dict:
         for name, port in (("api", plan.api_port), ("metrics", plan.metrics_port), ("kubelet", plan.kubelet_port)):
             if port in tcp:
                 viol.append(f"{name} port {port} is already listening")
-    facts["advertised_kubelet_port_owner"] = "k3s-kubelet" if (role == "agent" and AGENT_ADVERTISED_KUBELET_PORT in tcp) else "none"
+    if role == "agent" and plan.agent_kubelet_port in tcp:
+        viol.append(f"agent kubelet port {plan.agent_kubelet_port} is already listening")
     rc, out, err = sh(["nft", "list", "tables"])
     if rc != 0:
         viol.append(f"nft list tables failed: {err.strip()[:200]}")
@@ -1640,8 +1640,8 @@ class Cluster:
             return "logs + exec ok"
 
         self.check("logs-exec-server-node", lambda: streaming("sleep-a"))
-        # Known gap: `rustkube agent` serves no kubelet API (see COEXISTENCE).
-        self.check("logs-exec-agent-node", lambda: streaming("sleep-b"), required=False)
+        # Through the API server to `rustkube agent --kubelet-port` on node B.
+        self.check("logs-exec-agent-node", lambda: streaming("sleep-b"))
 
     def run_hooks(self, run_cmd: str | None, focus: str | None) -> None:
         p = self.plan
@@ -1871,6 +1871,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--api-port", type=int, default=DEFAULT_API_PORT)
         sp.add_argument("--metrics-port", type=int, default=DEFAULT_METRICS_PORT)
         sp.add_argument("--kubelet-port", type=int, default=DEFAULT_KUBELET_PORT, help="node A kubelet API port")
+        sp.add_argument(
+            "--agent-kubelet-port",
+            type=int,
+            default=DEFAULT_AGENT_KUBELET_PORT,
+            help=f"node B `rustkube agent --kubelet-port` (default {DEFAULT_AGENT_KUBELET_PORT})",
+        )
         sp.add_argument("--cluster-cidr", default=DEFAULT_CLUSTER_CIDR)
         sp.add_argument("--server-pod-cidr", default=DEFAULT_SERVER_POD_CIDR)
         sp.add_argument("--agent-pod-cidr", default=DEFAULT_AGENT_POD_CIDR)
@@ -1915,6 +1921,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         api_port=a.api_port,
         metrics_port=a.metrics_port,
         kubelet_port=a.kubelet_port,
+        agent_kubelet_port=a.agent_kubelet_port,
         cluster_cidr=a.cluster_cidr,
         server_pod_cidr=a.server_pod_cidr,
         agent_pod_cidr=a.agent_pod_cidr,

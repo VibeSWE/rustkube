@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 bytes.workspace = true
 ring = "0.17"
+rk-api-authorization.workspace = true
 rk-api-autoscaling.workspace = true
 rk-api-certificates.workspace = true
 rk-api-meta.workspace = true
@@ -31,6 +32,9 @@ rk-controller-manager.workspace = true
 rk-crd.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
+# `rustkube agent`'s kubelet endpoint (`--kubelet-port`): the streaming server,
+# hot-swappable serving certificate and async (SubjectAccessReview) authorizer.
+rk-kubelet-streaming.workspace = true
 rk-proxy.workspace = true
 rk-raft-store.workspace = true
 rk-raft-store-snapshot.workspace = true
@@ -44,8 +48,13 @@ rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
 # `ctl pods|ps|logs|exec`: the rt API client + CRI log parser (no protocol copy).
 rustkube-rt.workspace = true
+# `rustkube agent`'s kubelet endpoint handlers are the embedded node's own
+# (`node_kubelet_server`: runtime streaming seam, `/metrics/resource`,
+# `/stats/summary`), not a copy.
+rustkube-server-single.workspace = true
+rustls-pki-types = "1"
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 zeroize = "1"
 
 [dev-dependencies]
@@ -55,8 +64,11 @@ rk-api-discovery.workspace = true
 rk-wal.workspace = true
 # `pty`: the fake rt runs `ctl exec -t` commands on a real pseudo-terminal.
 rustix = { workspace = true, features = ["pty"] }
-rustkube-server-single.workspace = true
+# The kubelet endpoint e2e (`agent_join::endpoint`) speaks raw verified TLS
+# (handshake / peer-certificate checks, client certificates of other CAs).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { workspace = true, features = ["io-util", "net"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]
 workspace = true

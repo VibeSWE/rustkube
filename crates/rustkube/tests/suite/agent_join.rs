@@ -13,9 +13,12 @@
 //! its own Pod netns behind a veth, joined by an inter-worker veth link
 //! with static routes) and sends HTTP Pod -> Pod IP and Pod -> ClusterIP
 //! across the workers through the kernel `nf_tables` DNAT rules each
-//! worker's `rk-proxy` programs in its own netns.
+//! worker's `rk-proxy` programs in its own netns. The agent's kubelet
+//! endpoint (`--kubelet-port`): [`endpoint`].
 
 #![allow(clippy::print_stderr)] // netns test progress / skip diagnostics
+
+mod endpoint;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -1391,7 +1394,13 @@ async fn csrs_by(admin: &RemoteClient, user: &str) -> usize {
         .unwrap()
         .items
         .iter()
-        .filter(|c| c.0.spec.username == user && c.0.status.certificate.is_some())
+        .filter(|c| {
+            // Client certificates only (the kubelet endpoint's serving
+            // CSRs are requested as the node too).
+            c.0.spec.username == user
+                && c.0.spec.signer_name == SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                && c.0.status.certificate.is_some()
+        })
         .count()
 }
 
@@ -2431,7 +2440,7 @@ async fn concurrent_enrollments_sharing_a_data_dir_serialize_on_the_enroll_lock(
     server.shutdown().await.unwrap();
 }
 
-/// Every CSR whose PKCS#10 subject is `system:node:<node>`.
+/// Every client-certificate CSR whose PKCS#10 subject is `system:node:<node>`.
 async fn csrs_for_node(admin: &RemoteClient, node: &str) -> Vec<CertificateSigningRequest> {
     let cn = format!("system:node:{node}");
     admin
@@ -2446,12 +2455,13 @@ async fn csrs_for_node(admin: &RemoteClient, node: &str) -> Vec<CertificateSigni
         .into_iter()
         .map(|c| c.0)
         .filter(|c| {
-            c.spec
-                .request
-                .as_deref()
-                .and_then(|r| rk_authn::parse_csr_pem(r).ok())
-                .and_then(|p| p.subject_cn)
-                .is_some_and(|got| got == cn)
+            c.spec.signer_name == SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                && c.spec
+                    .request
+                    .as_deref()
+                    .and_then(|r| rk_authn::parse_csr_pem(r).ok())
+                    .and_then(|p| p.subject_cn)
+                    .is_some_and(|got| got == cn)
         })
         .collect()
 }
@@ -4670,10 +4680,18 @@ async fn node_kubeconfig_joins_a_tainted_labelled_worker_without_enrollment() {
     cfg.labels = BTreeMap::from([("rustkube.io/pool".to_owned(), "interop".to_owned())]);
     let agent = Box::pin(start_agent(cfg)).await.unwrap();
     assert_eq!(agent.cert_path(), kubeconfig.as_path());
-    assert!(
-        !dir.join(node).join("pki").exists(),
-        "a static credential writes no enrollment state"
-    );
+    // (`pki/` may hold the kubelet endpoint's serving pair.)
+    let pki = dir.join(node).join("pki");
+    for enrollment in [
+        rustkube::agent::CLIENT_CERT_FILE,
+        PENDING_ENROLLMENT_FILE,
+        ENROLL_LOCK_FILE,
+    ] {
+        assert!(
+            !pki.join(enrollment).exists(),
+            "a static credential writes no enrollment state ({enrollment})"
+        );
+    }
 
     // Node Ready (and no longer not-ready-tainted), with the registration
     // taint and labels.

@@ -6,7 +6,7 @@
 
 The end-to-end driver tests run the real `main()` against a fake runner that
 decodes each node-side program (`python3 -I -` on stdin) and answers like the
-two nodes would, so check ordering, known-gap handling and teardown ordering
+two nodes would, so check ordering, required-check failures and teardown ordering
 are observed exactly as the harness performs them.
 """
 
@@ -124,10 +124,14 @@ class CliValidation(unittest.TestCase):
 
     def test_port_collisions_rejected(self):
         for flag, port in (("--api-port", "6443"), ("--api-port", "10250"), ("--kubelet-port", "10250"), ("--metrics-port", "10260"),
-                           ("--api-port", "29500"), ("--api-port", "31000"), ("--metrics-port", "40000"), ("--api-port", "80")):
+                           ("--api-port", "29500"), ("--api-port", "31000"), ("--metrics-port", "40000"), ("--api-port", "80"),
+                           ("--agent-kubelet-port", "10250"), ("--agent-kubelet-port", "10248"), ("--agent-kubelet-port", "6443"),
+                           ("--agent-kubelet-port", "29100"), ("--agent-kubelet-port", "45000"), ("--agent-kubelet-port", "0")):
             with self.subTest(flag=flag, port=port):
                 self.assertTrue(errors(args("run", flag, port)), f"{flag} {port} accepted")
         self.assertTrue(any("distinct" in e for e in errors(args("run", "--api-port", "17000", "--metrics-port", "17000"))))
+        self.assertTrue(any("distinct" in e for e in errors(args("run", "--agent-kubelet-port", "20250"))))
+        self.assertEqual(errors(args("run", "--agent-kubelet-port", "21000")), [])
 
     def test_node_port_range(self):
         self.assertTrue(any("overlaps K3s" in e for e in errors(args("run", "--node-port-range", "30000-30100"))))
@@ -212,7 +216,7 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
         for proxy in (True, False):
             used = set(flags_of(t.agent_argv(plan(agent_proxy=proxy))))
             self.assertEqual(used - known, set())
-        self.assertNotIn("--kubelet-port", known, "agent grew --kubelet-port: wire it in and drop the known gap")
+            self.assertIn("--kubelet-port", used)
         self.assertNotIn("--spawn-runtime", flags_of(t.agent_argv(plan())))
 
     def test_runtime_flags(self):
@@ -229,12 +233,16 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
         self.assertNotIn('"agent" =>', main_rs, "rustkube-server-single grew `agent`: the harness uses `rustkube agent`")
         self.assertEqual(t.agent_argv(plan())[:2], ["/opt/rk/bin/rustkube", "agent"])
 
-    def test_agent_advertised_kubelet_port_is_the_k3s_one(self):
+    def test_agent_kubelet_port_is_private(self):
+        # rk-kubelet's default (what a plain agent would otherwise publish) is K3s's kubelet port: the
+        # harness always passes its own.
         cfg = (REPO / "crates/rk-kubelet/src/config.rs").read_text(encoding="utf-8")
         m = re.search(r"pub const KUBELET_PORT: i32 = (\d+);", cfg)
         self.assertIsNotNone(m)
-        self.assertEqual(int(m.group(1)), t.AGENT_ADVERTISED_KUBELET_PORT)
-        self.assertIn(t.AGENT_ADVERTISED_KUBELET_PORT, t.K3S_TCP_PORTS)
+        self.assertIn(int(m.group(1)), t.K3S_TCP_PORTS)
+        self.assertEqual(t.DEFAULT_AGENT_KUBELET_PORT, 20251)
+        self.assertNotIn(t.DEFAULT_AGENT_KUBELET_PORT, t.K3S_TCP_PORTS)
+        self.assertNotEqual(t.DEFAULT_AGENT_KUBELET_PORT, t.DEFAULT_KUBELET_PORT)
 
     def test_proxy_table_name_matches_rk_proxy(self):
         src = (REPO / "crates/rk-proxy-nft/src/transaction.rs").read_text(encoding="utf-8")
@@ -266,6 +274,9 @@ class Rendering(unittest.TestCase):
         argv = t.agent_argv(self.p)
         kv = dict(zip(argv[2:], argv[3:]))
         self.assertEqual(kv["--node-ip"], "192.0.2.11")
+        self.assertEqual(kv["--kubelet-port"], "20251")
+        other = t.agent_argv(plan(agent_kubelet_port=21000))
+        self.assertEqual(dict(zip(other[2:], other[3:]))["--kubelet-port"], "21000")
         self.assertEqual(kv["--pod-cidr"], "10.247.1.0/24")
         self.assertNotIn("--bootstrap-token", argv)
         for f in ("--bootstrap-kubeconfig", "--data-dir", "--runtime-socket", "--cni-conf-dir"):
@@ -480,7 +491,7 @@ class Invariants(unittest.TestCase):
 
     def test_defaults_avoid_k3s_and_rustkube(self):
         p = plan()
-        for port in (p.api_port, p.metrics_port, p.kubelet_port):
+        for port in (p.api_port, p.metrics_port, p.kubelet_port, p.agent_kubelet_port):
             self.assertNotIn(port, t.K3S_TCP_PORTS)
             self.assertNotIn(port, t.RUSTKUBE_DEFAULT_TCP_PORTS)
         mine = [ipaddress.ip_network(c) for c in (p.cluster_cidr, p.service_cidr)]
@@ -495,7 +506,9 @@ class Invariants(unittest.TestCase):
                      "pod-cidr", "routes", "runtime", "kubelet-state", "cgroups", "sysctls", "node-ports", "mounts", "netns"):
             self.assertIn(need, rows)
         gaps = [r for r in t.COEXISTENCE if r[3].startswith("gap")]
-        self.assertEqual([g[0] for g in gaps], ["kubelet-port"])
+        self.assertEqual(gaps, [], "no known coexistence gaps")
+        self.assertTrue(rows["kubelet-port"][3].startswith("isolated"))
+        self.assertIn("--kubelet-port", rows["kubelet-port"][2])
         for r in t.COEXISTENCE:
             self.assertEqual(len(r), 4)
             self.assertTrue(all(isinstance(x, str) and x for x in r))
@@ -808,7 +821,7 @@ TRAILER = re.compile(r"raise SystemExit\(_node_entry\((.*)\)\)\n?$", re.S)
 class FakeNodes(t.Runner):
     """Answers node-side programs like nodes A and B would."""
 
-    def __init__(self, *, fail_op: tuple[str, str] | None = None, agent_streaming: bool = False, interrupt_on_sleep: bool = False):
+    def __init__(self, *, fail_op: tuple[str, str] | None = None, agent_streaming: bool = True, interrupt_on_sleep: bool = False):
         self.calls: list[tuple[str, str]] = []
         self.kubectl_calls: list[list[str]] = []
         self.applied: dict[str, dict] = {}
@@ -921,9 +934,10 @@ class DriverEndToEnd(unittest.TestCase):
         st = {c["name"]: c["status"] for c in rep["checks"]}
         for need in ("plan-invariants", "preflight-server", "preflight-agent", "server-ready", "agent-started", "discovery", "nodes-ready",
                      "schedule-nodeselector", "schedule-nodename", "pod-to-api-direct-a", "pod-to-api-direct-b", "pod-to-api-service-a",
-                     "pod-to-api-service-b", "pod-network-a-to-b", "pod-network-b-to-a", "logs-exec-server-node", "run-cmd", "conformance"):
+                     "pod-to-api-service-b", "pod-network-a-to-b", "pod-network-b-to-a", "logs-exec-server-node",
+                     "logs-exec-agent-node", "run-cmd", "conformance"):
             self.assertEqual(st.get(need), "pass", need)
-        self.assertEqual(st["logs-exec-agent-node"], "known-gap")
+        self.assertNotIn("known-gap", st.values())
         ops = fr.calls
         self.assertLess(ops.index(("server", "up-server")), ops.index(("agent", "up-agent")))
         td = [c for c in ops if c[1] == "teardown"]
@@ -942,10 +956,13 @@ class DriverEndToEnd(unittest.TestCase):
         self.assertNotIn(A, json.dumps(rep))
         self.assertEqual(rep["teardown_ok"], True)
 
-    def test_agent_streaming_passes_when_it_works(self):
-        rc, rep, _ = self.go(FakeNodes(agent_streaming=True))
-        self.assertEqual(rc, 0)
-        self.assertEqual({c["name"]: c["status"] for c in rep["checks"]}["logs-exec-agent-node"], "pass")
+    def test_agent_streaming_is_required(self):
+        fr = FakeNodes(agent_streaming=False)
+        rc, rep, _ = self.go(fr)
+        self.assertEqual(rc, 1)
+        self.assertEqual(rep["verdict"], "fail")
+        self.assertEqual({c["name"]: c["status"] for c in rep["checks"]}["logs-exec-agent-node"], "fail")
+        self.assertEqual([c for c in fr.calls if c[1] == "teardown"], [("agent", "teardown"), ("server", "teardown")])
 
     def test_no_agent_proxy_skips_service_probe_on_b(self):
         fr = FakeNodes()

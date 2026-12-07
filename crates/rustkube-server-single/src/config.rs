@@ -797,6 +797,10 @@ impl ServerConfig {
             } else {
                 vec![self.node_name.clone()]
             },
+            // Joined `rustkube agent`s request their kubelet serving
+            // certificate as themselves; only their own name / addresses are
+            // ever approved (`rk_controller_manager::csr` module docs).
+            approve_node_serving: join.is_some(),
             ..rk_controller_manager::csr::CsrControllerConfig::default()
         })
     }
