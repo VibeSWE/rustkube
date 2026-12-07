@@ -4895,3 +4895,40 @@ fn b4_fixfwd_1_compaction_during_filtered_refill_resumes_from_last_returned() {
         srv.shutdown().await;
     });
 }
+
+#[test]
+fn head_classified_methods_suppress_body_on_h1_and_h2() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let addr = srv.local_addr();
+
+        // Seed at least one healthcheck SLI sample.
+        let h1 = Client { addr, h2: false };
+        let (code, _, body) = h1.req("GET", "/healthz", &[], Vec::new()).await;
+        assert_eq!(code, 200);
+        assert_eq!(body.as_ref(), b"ok");
+        let (code, _, sli_body) = h1.req("GET", "/metrics/slis", &[], Vec::new()).await;
+        assert_eq!(code, 200);
+        assert!(
+            !sli_body.is_empty(),
+            "expected non-empty /metrics/slis body"
+        );
+
+        for h2 in [false, true] {
+            let c = Client { addr, h2 };
+            for path in ["/healthz", "/metrics/slis"] {
+                for method in ["HEAD", "head", "Head", "hEaD"] {
+                    let (code, _, body) = c.req(method, path, &[], Vec::new()).await;
+                    assert_eq!(code, 200, "h2={h2} {method} {path}");
+                    assert!(
+                        body.is_empty(),
+                        "h2={h2} {method} {path} must emit 0 body bytes, got {} bytes",
+                        body.len()
+                    );
+                }
+            }
+        }
+
+        srv.shutdown().await;
+    });
+}
