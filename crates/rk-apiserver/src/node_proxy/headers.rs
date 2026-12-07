@@ -102,13 +102,13 @@ fn is_identity_header(name: &str) -> bool {
 /// matching upstream `pkg/endpoints/filters/authentication.go:90-99` and
 /// `pkg/endpoints/filters/impersonation/impersonation.go:173-180`.
 pub fn strip_credentials(h: &mut HeaderMap) {
-    strip_credentials_with(h, None);
+    strip_credentials_with(h, &[]);
 }
 
-/// Like [`strip_credentials`], and also removes any custom configured
-/// front-proxy request-header names / extra prefixes
+/// Like [`strip_credentials`], and also removes the union of all custom
+/// configured front-proxy request-header names / extra prefixes
 /// (`pkg/endpoints/filters/authentication.go:102-110`).
-pub fn strip_credentials_with(h: &mut HeaderMap, extra_identity: Option<&IdentityHeaders>) {
+pub fn strip_credentials_with(h: &mut HeaderMap, extra_identities: &[&IdentityHeaders]) {
     h.remove(header::AUTHORIZATION);
     let identity: Vec<HeaderName> = h
         .keys()
@@ -118,7 +118,7 @@ pub fn strip_credentials_with(h: &mut HeaderMap, extra_identity: Option<&Identit
     for k in identity {
         h.remove(k);
     }
-    if let Some(custom) = extra_identity {
+    for custom in extra_identities {
         custom.strip(h);
     }
 }
@@ -202,8 +202,11 @@ pub fn tokens(h: &HeaderMap, name: &HeaderName) -> Vec<String> {
 
 /// Cleans the raw proxied path suffix (`""` or `/…`) into an absolute
 /// origin-form path: `.` / `..` segments (also `%2e`-encoded) are resolved
-/// without ever climbing above `/`, empty segments collapse, a trailing
-/// slash is preserved (upstream `JoinPreservingTrailingSlash`).
+/// without ever climbing above `/`, RFC 3986 unreserved percent-escapes
+/// (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) are decoded and remaining valid
+/// escapes are canonicalized to uppercase `%XX` so path-based admission sees
+/// the same canonical path as the backend, empty segments collapse, and a
+/// trailing slash is preserved (upstream `JoinPreservingTrailingSlash`).
 ///
 /// # Errors
 /// `400` for control bytes, backslashes, encoded `/` / `\`, or malformed
@@ -215,14 +218,14 @@ pub fn clean_path(raw: &str) -> ApiResult<String> {
     {
         return Err(ApiError::bad_request("invalid characters in proxy path"));
     }
-    let mut segs: Vec<&str> = Vec::new();
+    let mut segs: Vec<String> = Vec::new();
     for seg in raw.split('/') {
-        match decoded_dots(seg)? {
-            Dots::Empty | Dots::One => {}
-            Dots::Two => {
+        match normalize_segment(seg)? {
+            Segment::Empty | Segment::One => {}
+            Segment::Two => {
                 segs.pop();
             }
-            Dots::Other => segs.push(seg),
+            Segment::Other(norm) => segs.push(norm),
         }
     }
     let mut out = String::with_capacity(raw.len() + 1);
@@ -237,23 +240,34 @@ pub fn clean_path(raw: &str) -> ApiResult<String> {
     Ok(out)
 }
 
-enum Dots {
+enum Segment {
     Empty,
     One,
     Two,
-    Other,
+    Other(String),
 }
 
-fn decoded_dots(seg: &str) -> ApiResult<Dots> {
+fn is_unreserved_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn upper_hex_digit(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'A' + (nibble - 10)
+    }
+}
+
+fn normalize_segment(seg: &str) -> ApiResult<Segment> {
     if seg.is_empty() {
-        return Ok(Dots::Empty);
+        return Ok(Segment::Empty);
     }
     let b = seg.as_bytes();
-    let mut dots = 0_usize;
-    let mut other = false;
+    let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while let Some(&c) = b.get(i) {
-        let byte = if c == b'%' {
+        if c == b'%' {
             let v = b
                 .get(i + 1)
                 .and_then(|&h| hex(h))
@@ -270,22 +284,27 @@ fn decoded_dots(seg: &str) -> ApiResult<Dots> {
                     "encoded path separators are not allowed in proxy paths",
                 ));
             }
-            d
+            if is_unreserved_byte(d) {
+                out.push(d);
+            } else {
+                out.push(b'%');
+                out.push(upper_hex_digit(hi));
+                out.push(upper_hex_digit(lo));
+            }
         } else {
             i += 1;
-            c
-        };
-        if byte == b'.' {
-            dots += 1;
-        } else {
-            other = true;
+            out.push(c);
         }
     }
-    Ok(match (other, dots) {
-        (false, 1) => Dots::One,
-        (false, 2) => Dots::Two,
-        _ => Dots::Other,
-    })
+    if out.as_slice() == b"." {
+        return Ok(Segment::One);
+    }
+    if out.as_slice() == b".." {
+        return Ok(Segment::Two);
+    }
+    let norm = String::from_utf8(out)
+        .map_err(|e| ApiError::bad_request(format!("invalid utf-8 in proxy path: {e}")))?;
+    Ok(Segment::Other(norm))
 }
 
 /// Parameters for upstream `proxy.Transport.rewriteURL`
@@ -498,19 +517,29 @@ pub fn is_html_content_type(h: &HeaderMap) -> bool {
     media.eq_ignore_ascii_case("text/html")
 }
 
+/// Default maximum decoded HTML body size (16 MiB) for [`rewrite_html_encoded`].
+pub const MAX_HTML_DECODED_BYTES: usize = 16 * 1024 * 1024;
+
 /// Rewrites URL-valued attributes in UTF-8 HTML bytes per upstream
 /// `apimachinery/pkg/util/proxy/transport.go:179-214`.
 #[must_use]
 pub fn rewrite_html(input: &[u8], rewriter: &UrlRewriter<'_>) -> Vec<u8> {
+    rewrite_html_counted(input, rewriter).0
+}
+
+fn rewrite_html_counted(input: &[u8], rewriter: &UrlRewriter<'_>) -> (Vec<u8>, usize) {
     let Ok(s) = core::str::from_utf8(input) else {
-        return input.to_vec();
+        return (input.to_vec(), 0);
     };
     let b = s.as_bytes();
     let len = b.len();
     let mut out = String::with_capacity(len + 64);
     let mut i = 0;
+    let mut iters = 0_usize;
 
     while i < len {
+        iters += 1;
+        let iter_start = i;
         let Some(rel_lt) = b.get(i..).and_then(|sl| sl.iter().position(|&c| c == b'<')) else {
             if let Some(rest) = s.get(i..) {
                 out.push_str(rest);
@@ -563,36 +592,55 @@ pub fn rewrite_html(input: &[u8], rewriter: &UrlRewriter<'_>) -> Vec<u8> {
         if let Some(tag_prefix) = s.get(lt..p) {
             out.push_str(tag_prefix);
         }
-        rewrite_tag_attrs(s, b, p, tag_end, &tag_lower, rewriter, &mut out);
+        iters += rewrite_tag_attrs(s, b, p, tag_end, &tag_lower, rewriter, &mut out);
         out.push('>');
         i = tag_end + 1;
 
-        // Raw text elements (`<script>`, `<style>`): skip body until matching
-        // closing tag so URLs inside inline JS/CSS strings are not rewritten.
-        if (tag_lower == "script" || tag_lower == "style")
-            && !s
-                .get(p..tag_end)
-                .is_some_and(|inner| inner.trim_end().ends_with('/'))
+        // Raw-text and RCDATA elements (`<script>`, `<style>`, `<textarea>`,
+        // `<title>`, `<xmp>`): skip body until matching closing tag so
+        // markup-like text inside them is never parsed or rewritten.
+        if !s
+            .get(p..tag_end)
+            .is_some_and(|inner| inner.trim_end().ends_with('/'))
         {
-            let close_pat = if tag_lower == "script" {
-                "</script"
-            } else {
-                "</style"
-            };
-            if let Some(end_idx) = find_ascii_case_insensitive(s, i, close_pat) {
-                if let Some(raw_body) = s.get(i..end_idx) {
-                    out.push_str(raw_body);
-                }
-                i = end_idx;
-            } else {
-                if let Some(rest) = s.get(i..) {
-                    out.push_str(rest);
-                }
+            let Some(next_i) = skip_raw_or_rcdata_body(s, i, &tag_lower, &mut out) else {
                 break;
-            }
+            };
+            i = next_i;
+        }
+        if i <= iter_start {
+            break;
         }
     }
-    out.into_bytes()
+    (out.into_bytes(), iters)
+}
+
+fn skip_raw_or_rcdata_body(s: &str, i: usize, tag_lower: &str, out: &mut String) -> Option<usize> {
+    let Some(close_pat) = raw_or_rcdata_close_tag(tag_lower) else {
+        return Some(i);
+    };
+    if let Some(end_idx) = find_closing_tag_ascii_case_insensitive(s, i, close_pat) {
+        if let Some(raw_body) = s.get(i..end_idx) {
+            out.push_str(raw_body);
+        }
+        Some(end_idx)
+    } else {
+        if let Some(rest) = s.get(i..) {
+            out.push_str(rest);
+        }
+        None
+    }
+}
+
+fn raw_or_rcdata_close_tag(tag_lower: &str) -> Option<&'static str> {
+    match tag_lower {
+        "script" => Some("</script"),
+        "style" => Some("</style"),
+        "textarea" => Some("</textarea"),
+        "title" => Some("</title"),
+        "xmp" => Some("</xmp"),
+        _ => None,
+    }
 }
 
 fn find_tag_end(b: &[u8], mut p: usize) -> Option<usize> {
@@ -609,7 +657,11 @@ fn find_tag_end(b: &[u8], mut p: usize) -> Option<usize> {
     None
 }
 
-fn find_ascii_case_insensitive(hay: &str, start: usize, needle_lower: &str) -> Option<usize> {
+fn find_closing_tag_ascii_case_insensitive(
+    hay: &str,
+    start: usize,
+    needle_lower: &str,
+) -> Option<usize> {
     let h = hay.as_bytes();
     let n = needle_lower.as_bytes();
     if n.is_empty() || h.len() < start + n.len() {
@@ -620,10 +672,37 @@ fn find_ascii_case_insensitive(hay: &str, start: usize, needle_lower: &str) -> O
             break;
         };
         if slice.eq_ignore_ascii_case(n) {
-            return Some(pos);
+            let boundary_ok = h
+                .get(pos + n.len())
+                .is_none_or(|&next| next.is_ascii_whitespace() || next == b'>' || next == b'/');
+            if boundary_ok {
+                return Some(pos);
+            }
         }
     }
     None
+}
+
+fn parse_attr_value(b: &[u8], p: usize, end: usize) -> (Option<char>, usize, usize, usize) {
+    match b.get(p).copied() {
+        Some(q @ (b'"' | b'\'')) => {
+            let vs = p + 1;
+            let mut ve = vs;
+            while ve < end && b.get(ve) != Some(&q) {
+                ve += 1;
+            }
+            let np = if ve < end { ve + 1 } else { ve };
+            (Some(char::from(q)), vs, ve, np)
+        }
+        _ => {
+            let vs = p;
+            let mut ve = vs;
+            while ve < end && b.get(ve).is_some_and(|&c| !c.is_ascii_whitespace()) {
+                ve += 1;
+            }
+            (None, vs, ve, ve)
+        }
+    }
 }
 
 fn rewrite_tag_attrs(
@@ -634,8 +713,11 @@ fn rewrite_tag_attrs(
     tag_lower: &str,
     rewriter: &UrlRewriter<'_>,
     out: &mut String,
-) {
+) -> usize {
+    let mut iters = 0_usize;
     while p < end {
+        iters += 1;
+        let iter_start = p;
         // Copy leading whitespace or `/`
         let ws_start = p;
         while p < end
@@ -658,6 +740,17 @@ fn rewrite_tag_attrs(
         {
             p += 1;
         }
+        if p == name_start {
+            // Unexpected delimiter (e.g. `>` inside a stray quote from
+            // `find_tag_end`, or a bare `=`): emit one UTF-8 scalar so the
+            // cursor strictly advances on every iteration.
+            let Some(ch) = s.get(p..end).and_then(|rest| rest.chars().next()) else {
+                break;
+            };
+            out.push(ch);
+            p += ch.len_utf8();
+            continue;
+        }
         let attr_name = s.get(name_start..p).unwrap_or("");
         out.push_str(attr_name);
         let attr_lower = attr_name.to_ascii_lowercase();
@@ -670,6 +763,9 @@ fn rewrite_tag_attrs(
         if b.get(p) != Some(&b'=') {
             if let Some(ws) = s.get(pre_eq..p) {
                 out.push_str(ws);
+            }
+            if p <= iter_start {
+                break;
             }
             continue;
         }
@@ -684,52 +780,62 @@ fn rewrite_tag_attrs(
             break;
         }
         // Attribute value (quoted or unquoted)
-        let (quote_ch, val_start, val_end, next_p) = match b.get(p).copied() {
-            Some(q @ (b'"' | b'\'')) => {
-                let vs = p + 1;
-                let mut ve = vs;
-                while ve < end && b.get(ve) != Some(&q) {
-                    ve += 1;
-                }
-                let np = if ve < end { ve + 1 } else { ve };
-                (Some(char::from(q)), vs, ve, np)
-            }
-            _ => {
-                let vs = p;
-                let mut ve = vs;
-                while ve < end && b.get(ve).is_some_and(|&c| !c.is_ascii_whitespace()) {
-                    ve += 1;
-                }
-                (None, vs, ve, ve)
-            }
-        };
+        let (quote_ch, val_start, val_end, next_p) = parse_attr_value(b, p, end);
         let raw_val = s.get(val_start..val_end).unwrap_or("");
-        if is_rewritable_html_attr(tag_lower, &attr_lower) {
-            let unescaped = raw_val.replace("&amp;", "&");
-            if let Some(rewritten) = rewriter.rewrite_str(&unescaped) {
-                let escaped = rewritten.replace('&', "&amp;");
-                if let Some(q) = quote_ch {
-                    out.push(q);
-                    out.push_str(&escaped);
-                    out.push(q);
-                } else {
-                    out.push_str(&escaped);
-                }
-                p = next_p;
-                continue;
+        let rewritten = is_rewritable_html_attr(tag_lower, &attr_lower)
+            .then(|| rewriter.rewrite_str(&raw_val.replace("&amp;", "&")))
+            .flatten();
+        if let Some(rewritten) = rewritten {
+            let escaped = rewritten.replace('&', "&amp;");
+            if let Some(q) = quote_ch {
+                out.push(q);
+                out.push_str(&escaped);
+                out.push(q);
+            } else {
+                out.push_str(&escaped);
             }
-        }
-        if let Some(orig) = s.get(p..next_p) {
+        } else if let Some(orig) = s.get(p..next_p) {
             out.push_str(orig);
         }
         p = next_p;
+        if p <= iter_start {
+            break;
+        }
+    }
+    iters
+}
+
+enum BoundedRead {
+    WithinLimit(Vec<u8>),
+    Exceeded,
+}
+
+fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> std::io::Result<BoundedRead> {
+    let cap = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut limited = reader.take(cap);
+    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let n = limited.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(BoundedRead::WithinLimit(out));
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Ok(BoundedRead::Exceeded);
+        }
+        if let Some(slice) = chunk.get(..n) {
+            out.extend_from_slice(slice);
+        }
     }
 }
 
 /// Decompresses (when `encoding` is `"gzip"` or `"deflate"`), rewrites HTML
 /// links via [`rewrite_html`], and re-compresses into the same content coding
 /// (upstream `apimachinery/pkg/util/proxy/transport.go:218-272`). Unknown
-/// encodings pass through untouched.
+/// encodings and payloads whose decoded size exceeds [`MAX_HTML_DECODED_BYTES`]
+/// pass through untouched.
 ///
 /// # Errors
 /// Malformed gzip / deflate payload.
@@ -738,21 +844,46 @@ pub fn rewrite_html_encoded(
     encoding: &str,
     rewriter: &UrlRewriter<'_>,
 ) -> std::io::Result<Vec<u8>> {
+    rewrite_html_encoded_with_limit(raw, encoding, rewriter, MAX_HTML_DECODED_BYTES)
+}
+
+/// Like [`rewrite_html_encoded`], stopping decompression as soon as decoded
+/// bytes would exceed `max_decoded_bytes` and passing `raw` through untouched
+/// on overflow (preventing OOM on compressed bombs).
+///
+/// # Errors
+/// Malformed gzip / deflate payload.
+pub fn rewrite_html_encoded_with_limit(
+    raw: &[u8],
+    encoding: &str,
+    rewriter: &UrlRewriter<'_>,
+    max_decoded_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
     match encoding {
-        "" => Ok(rewrite_html(raw, rewriter)),
+        "" => {
+            if raw.len() > max_decoded_bytes {
+                Ok(raw.to_vec())
+            } else {
+                Ok(rewrite_html(raw, rewriter))
+            }
+        }
         "gzip" => {
-            let mut dec = GzDecoder::new(raw);
-            let mut plain = Vec::new();
-            dec.read_to_end(&mut plain)?;
+            let BoundedRead::WithinLimit(plain) =
+                read_bounded(GzDecoder::new(raw), max_decoded_bytes)?
+            else {
+                return Ok(raw.to_vec());
+            };
             let rewritten = rewrite_html(&plain, rewriter);
             let mut enc = GzEncoder::new(Vec::new(), Compression::default());
             enc.write_all(&rewritten)?;
             enc.finish()
         }
         "deflate" => {
-            let mut dec = DeflateDecoder::new(raw);
-            let mut plain = Vec::new();
-            dec.read_to_end(&mut plain)?;
+            let BoundedRead::WithinLimit(plain) =
+                read_bounded(DeflateDecoder::new(raw), max_decoded_bytes)?
+            else {
+                return Ok(raw.to_vec());
+            };
             let rewritten = rewrite_html(&plain, rewriter);
             let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
             enc.write_all(&rewritten)?;
@@ -923,6 +1054,203 @@ mod tests {
         assert!(
             out.contains(r#"const x = '<a href="/not-touched">';"#),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn strip_credentials_with_strips_union_of_multiple_identity_configs() {
+        let agg = IdentityHeaders::new(
+            &["X-Agg-User".to_owned()],
+            &["X-Agg-Group".to_owned()],
+            &["X-Agg-Uid".to_owned()],
+            &["X-Agg-Extra-".to_owned()],
+        );
+        let node_proxy = IdentityHeaders::new(
+            &["X-Proxy-User".to_owned()],
+            &["X-Proxy-Group".to_owned()],
+            &["X-Proxy-Uid".to_owned()],
+            &["X-Proxy-Extra-".to_owned()],
+        );
+        let mut h = HeaderMap::new();
+        for (k, v) in [
+            ("x-agg-user", "agg-alice"),
+            ("x-agg-group", "agg-admins"),
+            ("x-agg-uid", "agg-uid"),
+            ("x-agg-extra-role", "cluster-admin"),
+            ("x-proxy-user", "proxy-bob"),
+            ("x-proxy-group", "proxy-admins"),
+            ("x-proxy-uid", "proxy-uid"),
+            ("x-proxy-extra-scope", "write"),
+            ("x-remote-user", "default-user"),
+            ("x-keep", "ok"),
+        ] {
+            h.append(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        strip_credentials_with(&mut h, &[&agg, &node_proxy]);
+        let left: Vec<_> = h.keys().map(HeaderName::as_str).collect();
+        assert_eq!(left, ["x-keep"]);
+    }
+
+    #[test]
+    fn clean_path_normalizes_percent_encoded_unreserved_chars() {
+        assert_eq!(
+            clean_path("/%61dmin").unwrap(),
+            clean_path("/admin").unwrap()
+        );
+        assert_eq!(clean_path("/%61dmin").unwrap(), "/admin");
+        assert_eq!(
+            clean_path("/foo%2dbar%5fbaz%7e1%2e0").unwrap(),
+            "/foo-bar_baz~1.0"
+        );
+        assert_eq!(clean_path("/a%3ab/%3f%20x").unwrap(), "/a%3Ab/%3F%20x");
+        assert_eq!(clean_path("/%41%5a%30%39/%2e%2e/%62").unwrap(), "/b");
+        // Normalization is idempotent.
+        let once = clean_path("/%61dmin/a%3ab/").unwrap();
+        assert_eq!(clean_path(&once).unwrap(), once);
+    }
+
+    #[test]
+    fn rewrite_html_terminates_with_bounded_iterations_on_adversarial_markup() {
+        let p = "/api/v1/namespaces/default/services/web/proxy";
+        let rw = UrlRewriter {
+            scheme: "",
+            host: "",
+            path_prepend: p,
+            source_url_host: "10.0.0.1:8080",
+            source_request_host: "api.example",
+        };
+        let cases: &[&[u8]] = &[
+            br#"<a "x>y">"#,
+            br#"<a 'x>y'>"#,
+            br#"<a =">">"#,
+            br#"<a href="/ok" "stray>quote">"#,
+            br#"<textarea><a "x>y" href="/inside"><b></textarea><a href="/outside">go</a>"#,
+            br#"<title><a "x>y" href="/in-title"></title><a href="/after-title">go</a>"#,
+            br#"<xmp><a "x>y" href="/in-xmp"></xmp><a href="/after-xmp">go</a>"#,
+        ];
+        for &input in cases {
+            let (out, iters) = rewrite_html_counted(input, &rw);
+            assert!(
+                iters <= input.len(),
+                "iteration count {iters} exceeded input len {} for {:?}",
+                input.len(),
+                String::from_utf8_lossy(input)
+            );
+            assert!(!out.is_empty());
+        }
+        // Markup-like text inside `<textarea>` is untouched while links after it are rewritten.
+        let textarea_html =
+            br#"<textarea><a "x>y" href="/inside"><b></textarea><a href="/outside">go</a>"#;
+        let out = String::from_utf8(rewrite_html(textarea_html, &rw)).unwrap();
+        assert!(out.contains(r#"<a "x>y" href="/inside">"#), "{out}");
+        assert!(out.contains(&format!(r#"href="{p}/outside""#)), "{out}");
+    }
+
+    #[test]
+    fn rewrite_html_encoded_stops_at_decoded_size_budget_for_gzip_and_deflate() {
+        struct CountingReader<R> {
+            inner: R,
+            bytes_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl<R: Read> Read for CountingReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read
+                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+
+        let p = "/api/v1/namespaces/default/services/web/proxy";
+        let rw = UrlRewriter {
+            scheme: "",
+            host: "",
+            path_prepend: p,
+            source_url_host: "10.0.0.1:8080",
+            source_request_host: "api.example",
+        };
+        let limit = 1024_usize;
+        // Highly compressible 256 KiB payload (~500 bytes compressed, 256x over budget).
+        let mut bomb = Vec::from(br#"<a href="/big">"#.as_slice());
+        bomb.resize(256 * 1024, b'A');
+
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::best());
+        gz_enc.write_all(&bomb).unwrap();
+        let gz_bomb = gz_enc.finish().unwrap();
+        assert!(gz_bomb.len() < limit, "compressed bomb should be tiny");
+
+        let mut def_enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        def_enc.write_all(&bomb).unwrap();
+        let def_bomb = def_enc.finish().unwrap();
+        assert!(def_bomb.len() < limit, "compressed bomb should be tiny");
+
+        // Verify `read_bounded` stops decoding right at `limit + 1` bytes for both codecs.
+        let gz_read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gz_res = read_bounded(
+            CountingReader {
+                inner: GzDecoder::new(gz_bomb.as_slice()),
+                bytes_read: gz_read.clone(),
+            },
+            limit,
+        )
+        .unwrap();
+        assert!(matches!(gz_res, BoundedRead::Exceeded));
+        assert!(
+            gz_read.load(std::sync::atomic::Ordering::Relaxed) <= limit + 1,
+            "gzip decoded more than limit+1 bytes"
+        );
+
+        let def_read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let def_res = read_bounded(
+            CountingReader {
+                inner: DeflateDecoder::new(def_bomb.as_slice()),
+                bytes_read: def_read.clone(),
+            },
+            limit,
+        )
+        .unwrap();
+        assert!(matches!(def_res, BoundedRead::Exceeded));
+        assert!(
+            def_read.load(std::sync::atomic::Ordering::Relaxed) <= limit + 1,
+            "deflate decoded more than limit+1 bytes"
+        );
+
+        // Over-budget gzip & deflate pass original bytes through untouched.
+        assert_eq!(
+            rewrite_html_encoded_with_limit(&gz_bomb, "gzip", &rw, limit).unwrap(),
+            gz_bomb
+        );
+        assert_eq!(
+            rewrite_html_encoded_with_limit(&def_bomb, "deflate", &rw, limit).unwrap(),
+            def_bomb
+        );
+
+        // Under-budget gzip & deflate are still rewritten normally.
+        let small = br#"<a href="/ok">ok</a>"#;
+        let mut gz_small = GzEncoder::new(Vec::new(), Compression::default());
+        gz_small.write_all(small).unwrap();
+        let gz_small = gz_small.finish().unwrap();
+        let gz_out = rewrite_html_encoded_with_limit(&gz_small, "gzip", &rw, limit).unwrap();
+        let mut gz_plain = String::new();
+        GzDecoder::new(gz_out.as_slice())
+            .read_to_string(&mut gz_plain)
+            .unwrap();
+        assert!(
+            gz_plain.contains(&format!(r#"href="{p}/ok""#)),
+            "{gz_plain}"
+        );
+
+        let mut def_small = DeflateEncoder::new(Vec::new(), Compression::default());
+        def_small.write_all(small).unwrap();
+        let def_small = def_small.finish().unwrap();
+        let def_out = rewrite_html_encoded_with_limit(&def_small, "deflate", &rw, limit).unwrap();
+        let mut def_plain = String::new();
+        DeflateDecoder::new(def_out.as_slice())
+            .read_to_string(&mut def_plain)
+            .unwrap();
+        assert!(
+            def_plain.contains(&format!(r#"href="{p}/ok""#)),
+            "{def_plain}"
         );
     }
 }

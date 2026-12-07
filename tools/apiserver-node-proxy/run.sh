@@ -149,7 +149,15 @@ server_bin="${RK_SERVER_BIN:-}"
 if [[ -z "$server_bin" ]]; then
     log "cargo build --locked --release -p rustkube-server-single -p rustkube-anchor -p rustkube-rt"
     (cd "$repo_root" && cargo build --locked --release -p rustkube-server-single -p rustkube-anchor -p rustkube-rt)
-    server_bin="$repo_root/target/release/rustkube-server-single"
+    target_dir="${CARGO_TARGET_DIR:-}"
+    if [[ -n "$target_dir" ]]; then
+        [[ "$target_dir" == /* ]] || target_dir="$repo_root/$target_dir"
+    else
+        target_dir=$(cd "$repo_root" && cargo metadata --no-deps --format-version 1 2>/dev/null \
+            | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | head -n1 || true)
+        [[ -n "$target_dir" ]] || target_dir="$repo_root/target"
+    fi
+    server_bin="$target_dir/release/rustkube-server-single"
 fi
 [[ -x "$server_bin" ]] || die "server binary not found or not executable: $server_bin"
 rt_bin_dir="${RK_RT_BIN_DIR:-$(dirname "$server_bin")}"

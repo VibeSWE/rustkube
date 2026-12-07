@@ -494,15 +494,26 @@ impl NodeProxy {
             );
             return Ok(r);
         }
-        let extra_identity = p
-            .aggregation
-            .as_ref()
-            .map(|a| &a.headers)
-            .or(self.request_header_identity.as_ref());
+        let (two, one);
+        let extra_identities: &[&IdentityHeaders] = match (
+            p.aggregation.as_ref().map(|a| &a.headers),
+            self.request_header_identity.as_ref(),
+        ) {
+            (Some(a), Some(b)) => {
+                two = [a, b];
+                &two
+            }
+            (Some(a), None) | (None, Some(a)) => {
+                one = [a];
+                &one
+            }
+            (None, None) => &[],
+        };
         match (upgrade, opts) {
             (Some(Upgrade::WebSocket { key, protocols }), Decoded::Log(_)) => {
                 let framing = LogFraming::negotiate(&protocols)?;
-                Box::pin(self.ws_logs(&route, &loc, &key, framing, extra_identity, req, stop)).await
+                Box::pin(self.ws_logs(&route, &loc, &key, framing, extra_identities, req, stop))
+                    .await
             }
             (Some(Upgrade::WebSocket { key, protocols }), Decoded::Stream(o))
                 if !loc.kubelet_websockets =>
@@ -524,10 +535,11 @@ impl NodeProxy {
             }
             // `pods/log` ignores a SPDY upgrade (a plain `GET`).
             (_, Decoded::Log(_)) => {
-                Box::pin(self.forward(&route, &method, &loc, None, extra_identity, req, stop)).await
+                Box::pin(self.forward(&route, &method, &loc, None, extra_identities, req, stop))
+                    .await
             }
             (upgrade, _) => {
-                Box::pin(self.forward(&route, &method, &loc, upgrade, extra_identity, req, stop))
+                Box::pin(self.forward(&route, &method, &loc, upgrade, extra_identities, req, stop))
                     .await
             }
         }
@@ -571,7 +583,7 @@ impl NodeProxy {
         method: &Method,
         loc: &Located,
         upgrade: Option<Upgrade>,
-        extra_identity: Option<&IdentityHeaders>,
+        extra_identities: &[&IdentityHeaders],
         mut req: Request<Incoming>,
         stop: watch::Receiver<Option<Instant>>,
     ) -> ApiResult<Response<ResBody>> {
@@ -584,7 +596,7 @@ impl NodeProxy {
             method,
             loc,
             upgrade.as_ref(),
-            extra_identity,
+            extra_identities,
             &source_request_host,
             &transport_scheme,
             &transport_host,
@@ -792,7 +804,7 @@ impl NodeProxy {
         loc: &Located,
         key: &str,
         framing: LogFraming,
-        extra_identity: Option<&IdentityHeaders>,
+        extra_identities: &[&IdentityHeaders],
         mut req: Request<Incoming>,
         stop: watch::Receiver<Option<Instant>>,
     ) -> ApiResult<Response<ResBody>> {
@@ -802,7 +814,7 @@ impl NodeProxy {
             &Method::GET,
             loc,
             None,
-            extra_identity,
+            extra_identities,
             "",
             "",
             "",
@@ -1147,7 +1159,7 @@ fn build_request(
     method: &Method,
     loc: &Located,
     upgrade: Option<&Upgrade>,
-    extra_identity: Option<&IdentityHeaders>,
+    extra_identities: &[&IdentityHeaders],
     source_request_host: &str,
     transport_scheme: &str,
     transport_host: &str,
@@ -1161,7 +1173,7 @@ fn build_request(
     let mut h = if route.kind.is_proxy() {
         let mut h = parts.headers;
         headers::strip_hop_by_hop(&mut h);
-        headers::strip_credentials_with(&mut h, extra_identity);
+        headers::strip_credentials_with(&mut h, extra_identities);
         if let Some(ip) = client_ip {
             headers::append_forwarded_for(&mut h, ip);
         }
@@ -1458,10 +1470,12 @@ async fn relay_proxy(
         parts.headers.remove(header::CONTENT_LENGTH);
         return Response::from_parts(parts, ResBody::Full(Some(Bytes::from(raw))));
     }
-    let rewritten = match headers::rewrite_html_encoded(&raw, &encoding, rw) {
-        Ok(b) => b,
-        Err(_) => raw,
-    };
+    let rewritten =
+        match headers::rewrite_html_encoded_with_limit(&raw, &encoding, rw, MAX_HTML_REWRITE_BYTES)
+        {
+            Ok(b) => b,
+            Err(_) => raw,
+        };
     parts.headers.remove(header::CONTENT_LENGTH);
     if let Ok(v) = HeaderValue::from_str(&rewritten.len().to_string()) {
         parts.headers.insert(header::CONTENT_LENGTH, v);
