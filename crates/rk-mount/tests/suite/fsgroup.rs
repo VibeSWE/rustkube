@@ -425,10 +425,30 @@ impl Drop for DetachOnDrop {
 /// and chowned — while a same-filesystem bind mount *of the same overlay*
 /// (equal `st_dev` on directories, distinct mount ID) is still skipped and
 /// never chowned or descended into.
+fn overlayfs_prereqs_required(req_privileged: bool, req_overlayfs: bool) -> bool {
+    req_privileged || req_overlayfs
+}
+
+#[test]
+fn overlayfs_prereq_flags_require_both_root_and_mount() {
+    assert!(!overlayfs_prereqs_required(false, false));
+    assert!(overlayfs_prereqs_required(true, false));
+    assert!(overlayfs_prereqs_required(false, true));
+    assert!(overlayfs_prereqs_required(true, true));
+}
+
 #[test]
 #[allow(clippy::print_stderr, clippy::cognitive_complexity)]
 fn overlayfs_walk_keys_mounts_by_mount_id_not_st_dev() {
+    let require_both = overlayfs_prereqs_required(
+        std::env::var_os("RK_REQUIRE_PRIVILEGED").is_some(),
+        std::env::var_os("RK_REQUIRE_OVERLAYFS").is_some(),
+    );
     if !privileged("overlayfs_walk_keys_mounts_by_mount_id_not_st_dev") {
+        assert!(
+            !require_both,
+            "overlayfs_walk_keys_mounts_by_mount_id_not_st_dev: RK_REQUIRE_PRIVILEGED or RK_REQUIRE_OVERLAYFS is set but not running as root"
+        );
         return;
     }
     let t = TempDir::new("fsgroup-ovl");
@@ -470,8 +490,8 @@ fn overlayfs_walk_keys_mounts_by_mount_id_not_st_dev() {
         Some(data.as_c_str()),
     ) {
         assert!(
-            std::env::var_os("RK_REQUIRE_OVERLAYFS").is_none(),
-            "RK_REQUIRE_OVERLAYFS is set but overlayfs mount failed: {errno}"
+            !require_both,
+            "RK_REQUIRE_PRIVILEGED or RK_REQUIRE_OVERLAYFS is set but overlayfs mount failed: {errno}"
         );
         eprintln!("SKIP overlayfs regression: overlay mount failed: {errno}");
         return;
