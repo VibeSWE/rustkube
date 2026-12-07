@@ -1542,8 +1542,8 @@ async fn cpu_request_only_resize_updates_cpu_shares_without_quota_change() {
 }
 
 fn runtime_id(h: &Harness, pod_name: &str, c: &str) -> String {
-    let raw = status_of(&h.pod(pod_name).unwrap(), c)
-        .unwrap()
+    let raw = status_of(&h.pod(pod_name).expect("pod"), c)
+        .expect("container status")
         .container_id
         .clone();
     raw.strip_prefix("rustkube://").unwrap_or(&raw).to_owned()

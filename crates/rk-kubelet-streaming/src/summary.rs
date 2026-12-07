@@ -1739,6 +1739,7 @@ impl SummaryCollector {
     ///
     /// # Errors
     /// [`SummaryError::DeadlineExceeded`].
+    #[allow(clippy::too_many_lines)]
     pub fn collect_at(
         &self,
         node_name: &str,
@@ -2648,6 +2649,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn collector_reads_node_pods_containers_and_rates() {
         let fx = fixture();
         let c = SummaryCollector::new(fx.paths.clone());

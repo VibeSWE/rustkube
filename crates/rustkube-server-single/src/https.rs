@@ -1514,6 +1514,7 @@ enum Step {
 /// soon as the initial events are done (handling both hidden and visible
 /// `k8s.io/initial-events-end` bookmarks even when live events are already
 /// buffered), or when the stream ends.
+#[allow(clippy::cognitive_complexity)]
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,

@@ -836,9 +836,15 @@ async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubele
 
     // Resolve and mount through shipped `rk-kubelet` volume pipeline + `NodeCsi`.
     let pod = consumer("legacy-reader", "legacy-claim").0;
-    let sources = fetch_volume_sources(&remote, &admin(), &pod, None, std::time::SystemTime::now())
-        .await
-        .expect("fetch_volume_sources");
+    let sources = Box::pin(fetch_volume_sources(
+        &remote,
+        &admin(),
+        &pod,
+        None,
+        std::time::SystemTime::now(),
+    ))
+    .await
+    .expect("fetch_volume_sources");
     let plans = plan_volumes(&pod, &sources, &PodRuntimeFacts::default()).expect("plan_volumes");
 
     let kubelet_root = data.join("kubelet");

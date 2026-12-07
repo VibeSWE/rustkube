@@ -727,69 +727,74 @@ impl<S: KvStore> ApiPipeline<S> {
     /// backend. Every call failure reads `failed to call webhook: <reason>`;
     /// a transport failure (deadline included) is Go's `*url.Error` form
     /// `Post "<url>": <reason>`, the URL carrying that `?timeout=` query.
-    async fn post_review(
-        &self,
-        w: &CompiledWebhook,
+    fn post_review<'a>(
+        &'a self,
+        w: &'a CompiledWebhook,
         body: Vec<u8>,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<Vec<u8>, CallError> {
-        // A stored path the upstream rule refuses is never sent (and never
-        // echoed): a call failure under this webhook's `failurePolicy`.
-        w.target.checked_service_path().map_err(CallError::Trust)?;
-        let port = super::target_port(&w.target);
-        let fallback_name = w.target.server_name();
-        let post_failed = |server_name: &str, left: Duration, reason: &str| {
-            let path = timeout_path(w.target.path(), left);
-            failed_to_call(CallError::Call(format!(
-                "Post {:?}: {reason}",
-                super::client::request_url(server_name, port, &path)
-            )))
-        };
-        // The caller's ONE absolute deadline (taken before the TLS setup)
-        // for lookup, destination checks, dial, handshake and the exchange;
-        // an already passed one never dials.
-        let Some(deadline) = deadline.filter(|dl| *dl > tokio::time::Instant::now()) else {
-            return Err(post_failed(
-                &fallback_name,
-                w.timeout,
-                "context deadline exceeded",
-            ));
-        };
-        let resolved = tokio::time::timeout_at(deadline, self.webhook_address(&w.target)).await;
-        let (addrs, server_name) = match resolved {
-            Err(_elapsed) => {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, CallError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            // A stored path the upstream rule refuses is never sent (and never
+            // echoed): a call failure under this webhook's `failurePolicy`.
+            w.target.checked_service_path().map_err(CallError::Trust)?;
+            let port = super::target_port(&w.target);
+            let fallback_name = w.target.server_name();
+            let post_failed = |server_name: &str, left: Duration, reason: &str| {
+                let path = timeout_path(w.target.path(), left);
+                failed_to_call(CallError::Call(format!(
+                    "Post {:?}: {reason}",
+                    super::client::request_url(server_name, port, &path)
+                )))
+            };
+            // The caller's ONE absolute deadline (taken before the TLS setup)
+            // for lookup, destination checks, dial, handshake and the exchange;
+            // an already passed one never dials.
+            let Some(deadline) = deadline.filter(|dl| *dl > tokio::time::Instant::now()) else {
                 return Err(post_failed(
                     &fallback_name,
                     w.timeout,
                     "context deadline exceeded",
                 ));
+            };
+            let resolved = tokio::time::timeout_at(deadline, self.webhook_address(&w.target)).await;
+            let (addrs, server_name) = match resolved {
+                Err(_elapsed) => {
+                    return Err(post_failed(
+                        &fallback_name,
+                        w.timeout,
+                        "context deadline exceeded",
+                    ));
+                }
+                Ok(Err(CallError::Call(m))) => {
+                    return Err(post_failed(&fallback_name, w.timeout, &m));
+                }
+                Ok(Err(trust @ CallError::Trust(_))) => return Err(trust),
+                Ok(Ok(r)) => r,
+            };
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(post_failed(
+                    &server_name,
+                    w.timeout,
+                    "context deadline exceeded",
+                ));
             }
-            Ok(Err(CallError::Call(m))) => return Err(post_failed(&fallback_name, w.timeout, &m)),
-            Ok(Err(trust @ CallError::Trust(_))) => return Err(trust),
-            Ok(Ok(r)) => r,
-        };
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            return Err(post_failed(
-                &server_name,
-                w.timeout,
-                "context deadline exceeded",
-            ));
-        }
-        // Informs the backend of the time left (upstream `r.Timeout`).
-        let path = timeout_path(w.target.path(), left);
-        let ep = Endpoint {
-            addrs: &addrs,
-            port,
-            server_name: &server_name,
-            path: &path,
-            ca_bundle: &w.ca_bundle,
-        };
-        self.hooks
-            .client
-            .post_until(&ep, body, deadline)
-            .await
-            .map_err(failed_to_call)
+            // Informs the backend of the time left (upstream `r.Timeout`).
+            let path = timeout_path(w.target.path(), left);
+            let ep = Endpoint {
+                addrs: &addrs,
+                port,
+                server_name: &server_name,
+                path: &path,
+                ca_bundle: &w.ca_bundle,
+            };
+            self.hooks
+                .client
+                .post_until(&ep, body, deadline)
+                .await
+                .map_err(failed_to_call)
+        })
     }
 
     /// Validating policies, then validating webhooks.

@@ -1833,6 +1833,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// on a runtime without user namespaces, left over from a kubelet that
     /// did not check) is torn down — never adopted — and no container is
     /// (re)started.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     async fn ensure_sandbox(&mut self) -> Result<bool> {
         if let Some(at) = self.st.sandbox_retry_at {
             let now = Instant::now();

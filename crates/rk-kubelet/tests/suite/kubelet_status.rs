@@ -501,8 +501,8 @@ fn term_volume_host(tag: &str) -> std::path::PathBuf {
         std::process::id()
     ));
     std::fs::remove_dir_all(&host).ok();
-    std::fs::create_dir_all(&host).unwrap();
-    std::fs::write(host.join("msg"), b"from-volume").unwrap();
+    std::fs::create_dir_all(&host).expect("create_dir_all");
+    std::fs::write(host.join("msg"), b"from-volume").expect("write msg");
     host
 }
 
@@ -588,19 +588,19 @@ async fn swapped_termination_file_message(name: &str, restart: bool) -> String {
             .expect("config");
     let ident = |f: &std::fs::File| {
         use std::os::unix::fs::MetadataExt as _;
-        let md = f.metadata().unwrap();
+        let md = f.metadata().expect("metadata");
         (md.dev(), md.ino())
     };
     // The original stays open, so its inode number cannot be reused.
-    let orig = std::fs::File::open(host.join("msg")).unwrap();
+    let orig = std::fs::File::open(host.join("msg")).expect("open msg");
     assert!(
         cfg.mounts
             .iter()
             .any(|m| m.container_path == "/dev/termination-log"
                 && m.pinned_id() == Some(ident(&orig)))
     );
-    std::fs::remove_file(host.join("msg")).unwrap();
-    std::fs::write(host.join("msg"), b"planted").unwrap();
+    std::fs::remove_file(host.join("msg")).expect("remove msg");
+    std::fs::write(host.join("msg"), b"planted").expect("write planted");
     if restart {
         h.restart_kubelet().await;
     }

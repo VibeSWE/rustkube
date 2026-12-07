@@ -502,6 +502,7 @@ pub fn qos_class(pod: &v1::Pod) -> &'static str {
 }
 
 /// Kubelet-owned conditions (stable `lastTransitionTime`) plus foreign ones.
+#[allow(clippy::too_many_lines)]
 fn pod_conditions(
     pod: &v1::Pod,
     input: &PodStatusInput,

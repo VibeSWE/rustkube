@@ -783,12 +783,14 @@ mod tests {
             ..v1::ContainerState::default()
         };
         let long = "é".repeat(3000); // 6000 bytes
-        let mut st = v1::PodStatus::default();
-        st.container_statuses = vec![v1::ContainerStatus {
-            state: term(&long),
-            last_state: term("short"),
-            ..v1::ContainerStatus::default()
-        }];
+        let mut st = v1::PodStatus {
+            container_statuses: vec![v1::ContainerStatus {
+                state: term(&long),
+                last_state: term("short"),
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        };
         truncate_messages(&pod, &mut st);
         let cs = st.container_statuses.first().unwrap();
         let m = &cs.state.terminated.as_ref().unwrap().message;

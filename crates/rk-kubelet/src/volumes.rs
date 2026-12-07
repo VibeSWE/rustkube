@@ -3943,8 +3943,7 @@ mod managed_tests {
         assert_eq!(mode(&path), 0o666);
         assert_eq!(
             crate::termination::ident_of(&handle).expect("ident"),
-            crate::termination::ident_of(&std::fs::File::open(&path).expect("open"))
-                .expect("ident")
+            crate::termination::ident_of(std::fs::File::open(&path).expect("open")).expect("ident")
         );
         assert_eq!(
             mgr.read_termination_log("pod-t", "app.0", max)

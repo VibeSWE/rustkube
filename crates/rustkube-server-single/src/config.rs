@@ -1909,6 +1909,7 @@ mod tests {
     /// must be the pod-reachable `kubernetes` endpoint, never loopback, while
     /// the admin kubeconfig keeps the loopback host.
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn loopback_advertise_host_is_kubeconfig_only_on_cluster_listeners() {
         let mut c = ServerConfig::new("/x");
         c.bind_addr = "0.0.0.0:6443".parse().unwrap();

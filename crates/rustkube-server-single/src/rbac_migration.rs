@@ -839,6 +839,7 @@ mod tests {
     /// so a role created today and a role migrated from any earlier default
     /// are the same role. Changing a default without a new row fails here.
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn table_is_ordered_and_replace_chains_end_at_the_current_default() {
         let markers: Vec<&[u8]> = MIGRATIONS.iter().map(|r| r.marker).collect();
         assert_eq!(

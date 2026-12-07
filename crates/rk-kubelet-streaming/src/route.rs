@@ -432,6 +432,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn routes_and_validation() {
         let r = parse_route("/containerLogs/default/web-0/nginx").unwrap();
         assert!(matches!(&r, Route::ContainerLogs(c) if c.container == "nginx"));
