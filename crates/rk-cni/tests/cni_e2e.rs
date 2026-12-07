@@ -142,6 +142,19 @@ fn write_executable(path: &Path, script: &str) {
     fs::set_permissions(path, perms).unwrap();
 }
 
+/// An unprivileged stand-in for a LIVE pinned netns at `path` (inside the
+/// test's own workspace): a symlink to `/proc/self/ns/net`, which `statfs`
+/// follows to `nsfs`, so `DEL` passes `path` verbatim as `CNI_NETNS`
+/// ([`rk_cni::DelNetns::Namespace`]). A plain empty file would be a
+/// DETACHED pin and be omitted.
+fn live_netns_standin(path: &Path) {
+    std::os::unix::fs::symlink("/proc/self/ns/net", path).unwrap();
+    assert_eq!(
+        rk_cni::classify_del_netns(path),
+        rk_cni::DelNetns::Namespace
+    );
+}
+
 #[test]
 fn real_cni_1_1_bridge_host_local_portmap_lifecycle() {
     if !require_privileged_cni(
@@ -1241,9 +1254,9 @@ exit 0
     )
     .unwrap();
 
-    // Create a real file as the fake netns so `exists()` is true during DEL.
+    // A live-namespace stand-in so DEL passes it as `CNI_NETNS`.
     let netns_file = ws.root.join("pinned-ns");
-    fs::write(&netns_file, b"").unwrap();
+    live_netns_standin(&netns_file);
 
     let cid = derive_sandbox_container_id("pod-replay-rc", 0);
     let add_att = Attachment::new(&cid, &netns_file)
@@ -1993,7 +2006,7 @@ exit 0
     .unwrap();
 
     let netns_file = ws.root.join("pinned-empty-ns");
-    fs::write(&netns_file, b"").unwrap();
+    live_netns_standin(&netns_file);
     let cid = derive_sandbox_container_id("pod-empty-replay", 0);
 
     // ADD with empty pod_args and empty runtime_config!
@@ -2762,8 +2775,8 @@ fn r10_del_never_replays_another_sandboxs_record_stored_under_its_name() {
     .unwrap();
     let netns = ws.subdir("pinned");
     let (ns_a, ns_b) = (netns.join("ns-a"), netns.join("ns-b"));
-    fs::write(&ns_a, b"").unwrap();
-    fs::write(&ns_b, b"").unwrap();
+    live_netns_standin(&ns_a);
+    live_netns_standin(&ns_b);
     let cid_a = derive_sandbox_container_id("pod-a", 0);
     let cid_b = derive_sandbox_container_id("pod-b", 0);
     let att_a = Attachment::new(&cid_a, &ns_a);
@@ -2859,4 +2872,384 @@ fn r10_non_utf8_config_file_name_add_status_del() {
     assert!(j.scan_committed().unwrap().entries.is_empty());
     assert!(j.list_pending().unwrap().is_empty());
     assert!(j.list_deleting().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Detached netns pin on DEL (sonobuoy-quick teardown blocker): a sandbox netns
+// pin whose `nsfs` bind mount was already detached leaves an empty mountpoint
+// FILE (on `tmpfs`: `0x01021994`). Passed as `CNI_NETNS`, every stock plugin
+// (`ns.GetNS`) answers "unknown FS magic" forever; it is classified ONCE, up
+// front, and omitted.
+// ---------------------------------------------------------------------------
+
+/// A `ptp`-faithful plugin: `ADD` takes a lease; `DEL` releases the lease
+/// FIRST (like `ptp`'s `ipam.ExecDel`), then — when `CNI_NETNS` is set —
+/// requires the path to be `nsfs` / `procfs` (`stat -f %t` follows links,
+/// like `ns.GetNS`'s `statfs`) or missing, else code 999 "unknown FS
+/// magic". `fail_del` instead fails every `DEL` with code 11. Every call is
+/// traced as `NAME:COMMAND|CNI_NETNS` (`<unset>` when absent).
+fn ptp_like_plugin(name: &str, trace: &Path, lease: &Path, fail_del: bool) -> String {
+    let del = if fail_del {
+        r#"echo '{"cniVersion":"1.1.0","code":11,"msg":"injected DEL failure"}'
+  exit 1"#
+            .to_owned()
+    } else {
+        format!(
+            r#"rm -f "{lease}"
+  if [ -n "$CNI_NETNS" ]; then
+    magic=$(stat -L -f -c %t "$CNI_NETNS" 2>/dev/null) || magic=missing
+    case "$magic" in
+      6e736673|9fa0|missing) ;;
+      *) echo "{{\"cniVersion\":\"1.1.0\",\"code\":999,\"msg\":\"unknown FS magic on $CNI_NETNS: $magic\"}}"; exit 1 ;;
+    esac
+  fi"#,
+            lease = lease.display()
+        )
+    };
+    format!(
+        r#"#!/bin/sh
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}}'
+  exit 0
+fi
+cat >/dev/null
+echo "{name}:$CNI_COMMAND|${{CNI_NETNS-<unset>}}" >> "{trace}"
+case "$CNI_COMMAND" in
+ADD)
+  : > "{lease}"
+  echo '{{"cniVersion":"1.1.0","ips":[{{"address":"10.242.0.5/24"}}]}}'
+  ;;
+DEL)
+  {del}
+  ;;
+esac
+exit 0
+"#,
+        trace = trace.display(),
+        lease = lease.display(),
+    )
+}
+
+/// A runtime over the `(name, fail_del)` plugin chain ([`ptp_like_plugin`],
+/// one lease file per plugin: `lease-<name>`).
+fn ptp_like_runtime(ws: &TempWorkspace, chain: &[(&str, bool)]) -> (CniRuntime, NetworkConfigList) {
+    let bin_dir = ws.subdir("bin");
+    for &(name, fail_del) in chain {
+        write_executable(
+            &bin_dir.join(name),
+            &ptp_like_plugin(
+                name,
+                &ws.root.join("trace.log"),
+                &ws.root.join(format!("lease-{name}")),
+                fail_del,
+            ),
+        );
+    }
+    let rt = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin_dir],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::Disabled,
+        sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
+    });
+    let plugins = chain
+        .iter()
+        .map(|(name, _)| format!(r#"{{"type":"{name}"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let cfg = NetworkConfigList::from_json_str(
+        &format!(r#"{{"cniVersion":"1.1.0","name":"dead-pin-net","plugins":[{plugins}]}}"#),
+        true,
+    )
+    .unwrap();
+    (rt, cfg)
+}
+
+fn trace_lines(ws: &TempWorkspace) -> Vec<String> {
+    fs::read_to_string(ws.root.join("trace.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A detached pin: the empty mountpoint FILE an `nsfs` bind mount leaves
+/// behind once detached (exclusively created inside the test workspace).
+fn detached_pin(ws: &TempWorkspace) -> PathBuf {
+    let pin = ws.subdir("sandboxes").join("net");
+    drop(
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pin)
+            .unwrap(),
+    );
+    assert_eq!(rk_cni::classify_del_netns(&pin), rk_cni::DelNetns::Detached);
+    pin
+}
+
+/// `DEL` against a detached pin omits `CNI_NETNS` UP FRONT: the plugin runs
+/// exactly once (never with the dead path), its IPAM lease is released,
+/// the committed journal record retired, and a repeated `DEL` stays
+/// idempotent — the sandbox can never wedge in teardown on it.
+#[test]
+fn del_with_detached_netns_pin_omits_cni_netns_up_front_and_releases_ipam() {
+    let ws = TempWorkspace::new("dead-pin");
+    let (rt, cfg) = ptp_like_runtime(&ws, &[("ptp-like", false)]);
+    let pin = detached_pin(&ws);
+    let cid = derive_sandbox_container_id("pod-dead-pin", 0);
+    let att = Attachment::new(&cid, &pin);
+    rt.add(&cfg, &att).expect("ADD (stand-in pin)");
+    let lease = ws.root.join("lease-ptp-like");
+    assert!(lease.exists(), "IPAM lease held after ADD");
+    let committed = rt.journal().committed_path("dead-pin-net", &cid, "eth0");
+    assert!(committed.exists(), "committed record after ADD");
+
+    rt.del(&cfg, &att)
+        .expect("DEL must succeed against a detached netns pin");
+    assert_eq!(
+        trace_lines(&ws),
+        vec![
+            format!("ptp-like:ADD|{}", pin.display()),
+            "ptp-like:DEL|<unset>".to_owned(),
+        ],
+        "one DEL, never with the detached pin"
+    );
+    assert!(!lease.exists(), "IPAM lease released");
+    assert!(!committed.exists(), "committed record retired");
+    assert!(pin.exists(), "rk-cni never removes the caller's pin path");
+
+    rt.del(&cfg, &att).expect("repeated DEL stays idempotent");
+    let j = rt.journal();
+    assert!(j.list_pending().unwrap().is_empty());
+    assert!(j.list_deleting().unwrap().is_empty());
+}
+
+/// CNI single-attempt semantics with a detached pin: a reverse chain whose
+/// LAST plugin fails `DEL` for an unrelated reason halts on that first
+/// error — every plugin runs at most once, the earlier plugin is never
+/// reached, nothing is retried, and the journal keeps the attachment.
+#[test]
+fn detached_pin_del_halts_the_reverse_chain_on_the_first_error_without_retry() {
+    let ws = TempWorkspace::new("dead-pin-halt");
+    let (rt, cfg) = ptp_like_runtime(&ws, &[("first", false), ("last", true)]);
+    let pin = detached_pin(&ws);
+    let cid = derive_sandbox_container_id("pod-dead-pin-halt", 0);
+    let att = Attachment::new(&cid, &pin);
+    rt.add(&cfg, &att).expect("ADD");
+    fs::write(ws.root.join("trace.log"), "").unwrap();
+
+    let err = rt.del(&cfg, &att).unwrap_err();
+    assert_eq!(err.plugin_error().expect("plugin error").code, 11, "{err}");
+    assert_eq!(
+        trace_lines(&ws),
+        vec!["last:DEL|<unset>".to_owned()],
+        "exactly one invocation; the chain halts before `first`"
+    );
+    assert!(
+        ws.root.join("lease-first").exists(),
+        "`first` never ran its DEL"
+    );
+    let j = rt.journal();
+    assert!(
+        j.committed_path("dead-pin-net", &cid, "eth0").exists()
+            || !j.list_deleting().unwrap().is_empty(),
+        "a failed DEL keeps the attachment's journal state for the retry"
+    );
+}
+
+/// A LIVE namespace always keeps `CNI_NETNS` (here `/proc/self/ns/net`,
+/// which `statfs` follows to `nsfs`): a failing `DEL` surfaces after
+/// exactly one invocation, with the namespace passed.
+#[test]
+fn del_against_a_live_namespace_always_passes_cni_netns_once() {
+    let ws = TempWorkspace::new("live-ns-fail");
+    let (rt, cfg) = ptp_like_runtime(&ws, &[("ptp-like", true)]);
+    let live = PathBuf::from("/proc/self/ns/net");
+    assert_eq!(
+        rk_cni::classify_del_netns(&live),
+        rk_cni::DelNetns::Namespace
+    );
+    let cid = derive_sandbox_container_id("pod-live-ns", 0);
+    let att = Attachment::new(&cid, &live);
+    rt.add(&cfg, &att).expect("ADD");
+
+    let err = rt.del(&cfg, &att).unwrap_err();
+    assert_eq!(err.plugin_error().expect("plugin error").code, 11, "{err}");
+    assert_eq!(
+        trace_lines(&ws),
+        vec![
+            "ptp-like:ADD|/proc/self/ns/net".to_owned(),
+            "ptp-like:DEL|/proc/self/ns/net".to_owned(),
+        ],
+        "exactly one DEL, always with CNI_NETNS"
+    );
+}
+
+/// An unprovable netns lookup (`EACCES` on a parent directory) is never
+/// mistaken for a gone namespace: `DEL` passes the path, leaving the
+/// verdict to the plugin. Skipped where `CAP_DAC_OVERRIDE` bypasses the mode.
+#[test]
+fn del_passes_cni_netns_when_the_lookup_is_denied() {
+    let ws = TempWorkspace::new("eacces-ns");
+    let (rt, cfg) = ptp_like_runtime(&ws, &[("ptp-like", false)]);
+    let locked = ws.subdir("locked");
+    let path = locked.join("net");
+    let cid = derive_sandbox_container_id("pod-eacces", 0);
+    let att = Attachment::new(&cid, &path);
+    rt.add(&cfg, &att).expect("ADD");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::read_dir(&locked).is_err();
+    if denied {
+        assert_eq!(
+            rk_cni::classify_del_netns(&path),
+            rk_cni::DelNetns::Unprovable
+        );
+        rt.del(&cfg, &att).expect("DEL");
+        assert_eq!(
+            trace_lines(&ws).last().cloned(),
+            Some(format!("ptp-like:DEL|{}", path.display())),
+            "the denied path is passed, never omitted"
+        );
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    if !denied {
+        eprintln!(
+            "SKIP del_passes_cni_netns_when_the_lookup_is_denied: running with CAP_DAC_OVERRIDE"
+        );
+    }
+}
+
+/// ADD never drops `CNI_NETNS` for a detached pin: the plugin's rejection
+/// is the ADD error (only the rollback `DEL` omits it).
+#[test]
+fn add_against_a_detached_pin_never_drops_cni_netns() {
+    let ws = TempWorkspace::new("dead-pin-add");
+    let bin_dir = ws.subdir("bin");
+    let trace = ws.root.join("trace.log");
+    write_executable(
+        &bin_dir.join("strict-ns"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}}'
+  exit 0
+fi
+cat >/dev/null
+echo "$CNI_COMMAND|${{CNI_NETNS-<unset>}}" >> "{trace}"
+if [ "$CNI_COMMAND" = "DEL" ] && [ -z "$CNI_NETNS" ]; then exit 0; fi
+magic=$(stat -L -f -c %t "$CNI_NETNS" 2>/dev/null) || magic=missing
+case "$magic" in
+  6e736673|9fa0) ;;
+  *) echo '{{"cniVersion":"1.1.0","code":999,"msg":"unknown FS magic"}}'; exit 1 ;;
+esac
+echo '{{"cniVersion":"1.1.0","ips":[{{"address":"10.242.0.6/24"}}]}}'
+exit 0
+"#,
+            trace = trace.display()
+        ),
+    );
+    let rt = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin_dir],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::Disabled,
+        sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
+    });
+    let cfg = NetworkConfigList::from_json_str(
+        r#"{"cniVersion":"1.1.0","name":"strict-net","plugins":[{"type":"strict-ns"}]}"#,
+        true,
+    )
+    .unwrap();
+    let pin = detached_pin(&ws);
+    let cid = derive_sandbox_container_id("pod-dead-pin-add", 0);
+    let err = rt.add(&cfg, &Attachment::new(&cid, &pin)).unwrap_err();
+    assert_eq!(err.plugin_error().expect("plugin error").code, 999, "{err}");
+    assert_eq!(
+        trace_lines(&ws),
+        vec![format!("ADD|{}", pin.display()), "DEL|<unset>".to_owned()],
+        "exactly one ADD (with CNI_NETNS); only the rollback DEL omits it"
+    );
+    assert!(rt.journal().list_pending().unwrap().is_empty());
+}
+
+/// The exact sonobuoy-quick state with stock plugins: a real `nsfs` pin is
+/// ADDed through `ptp` + `host-local`, then its bind mount is detached
+/// WITHOUT unlinking the mountpoint file. `DEL` still succeeds and
+/// `host-local` releases the IP.
+#[test]
+fn real_ptp_del_succeeds_after_the_netns_pin_was_unmounted_but_not_unlinked() {
+    if !require_privileged_cni(
+        "real_ptp_del_succeeds_after_the_netns_pin_was_unmounted_but_not_unlinked",
+        &["ptp", "host-local"],
+    ) {
+        return;
+    }
+    let ws = TempWorkspace::new("ptp-dead-pin");
+    let ipam_dir = ws.subdir("ipam");
+    let empty_sysfs = ws.subdir("sysfs");
+    let rt = make_runtime(&ws, MtuPolicy::Disabled, empty_sysfs);
+    let cfg = NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{
+                "cniVersion": "1.0.0",
+                "name": "rk-ptp-dead-pin",
+                "plugins": [{{
+                    "type": "ptp",
+                    "ipam": {{
+                        "type": "host-local",
+                        "dataDir": "{ipam}",
+                        "ranges": [[{{
+                            "subnet": "10.243.7.0/24",
+                            "rangeStart": "10.243.7.5",
+                            "rangeEnd": "10.243.7.10"
+                        }}]]
+                    }}
+                }}]
+            }}"#,
+            ipam = ipam_dir.display()
+        ),
+        true,
+    )
+    .unwrap();
+    let ns = rt.netns().create("rk-e2e-ptp-dead-pin").unwrap();
+    let cid = derive_sandbox_container_id("pod-uid-ptp-dead-pin", 0);
+    let att = Attachment::new(&cid, &ns.path).with_ifname("eth0");
+    let res = rt.add(&cfg, &att).expect("ptp ADD");
+    assert_eq!(
+        res.pod_ips("eth0", false),
+        vec!["10.243.7.5".parse::<IpAddr>().unwrap()]
+    );
+    let ip_file = ipam_dir.join("rk-ptp-dead-pin").join("10.243.7.5");
+    assert!(ip_file.exists(), "host-local lease after ADD");
+    assert_eq!(
+        rk_cni::classify_del_netns(&ns.path),
+        rk_cni::DelNetns::Namespace
+    );
+
+    // Detach the nsfs bind mount but KEEP the mountpoint file.
+    rustix::mount::unmount(&ns.path, rustix::mount::UnmountFlags::DETACH).unwrap();
+    assert!(ns.path.exists(), "the detached pin file is still on disk");
+    assert_eq!(
+        rk_cni::classify_del_netns(&ns.path),
+        rk_cni::DelNetns::Detached
+    );
+
+    rt.del(&cfg, &att)
+        .expect("ptp DEL must succeed against a detached pin");
+    assert!(!ip_file.exists(), "host-local released the IP");
+    assert!(
+        !rt.journal()
+            .committed_path("rk-ptp-dead-pin", &cid, "eth0")
+            .exists(),
+        "committed record retired"
+    );
+    rt.del(&cfg, &att).expect("repeated DEL stays idempotent");
+    rt.netns().delete(&ns.path).unwrap();
 }

@@ -40,12 +40,14 @@ exit 0
     CniNetwork::new(CniRuntime::new(fx.cni_cfg()))
 }
 
-/// A pinned-netns stand-in (a regular file, so `CNI_NETNS` is passed).
+/// A LIVE pinned-netns stand-in: a symlink to `/proc/self/ns/net`, which
+/// `statfs` follows to `nsfs`, so `DEL` passes it as `CNI_NETNS` (a plain
+/// empty file would be a DETACHED pin, which `DEL` omits).
 fn attachment(fx: &CniFixture, uid: &str, name: &str) -> NetworkAttachment {
     let netns_dir = fx.dir.join("pinned");
     std::fs::create_dir_all(&netns_dir).expect("mkdir");
     let netns = netns_dir.join(uid);
-    std::fs::write(&netns, b"").expect("netns");
+    std::os::unix::fs::symlink("/proc/self/ns/net", &netns).expect("netns");
     NetworkAttachment {
         pod_uid: uid.to_owned(),
         name: name.to_owned(),

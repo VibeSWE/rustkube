@@ -13,6 +13,7 @@
 mod harness;
 
 mod advanced;
+mod cni_dead_netns;
 
 mod containers;
 mod kubelet_status;

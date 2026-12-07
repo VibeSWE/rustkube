@@ -1355,6 +1355,9 @@ struct RtState {
     rootfs_cache_reclaims: u64,
     /// One-shot barrier `(entered, release)` held inside `list_leaked_pod_uids`.
     list_leaked_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// `Some(root)`: sandboxes get netns pin files `<root>/<uid>/net`
+    /// ([`FakeRuntime::pin_netns_under`]).
+    netns_root: Option<PathBuf>,
 }
 
 /// Side effect of another actor run when a `create_races` sandbox appears.
@@ -1503,6 +1506,7 @@ impl FakeRuntime {
                     seccomp_localhost: false,
                     rootfs_cache_reclaims: 0,
                     list_leaked_barrier: None,
+                    netns_root: None,
                 }),
                 clock,
                 race_hooks: Mutex::new(HashMap::new()),
@@ -1614,6 +1618,119 @@ impl FakeRuntime {
     /// Scripts every container named `name`.
     pub fn script(&self, name: &str, s: ContainerScript) {
         lock(&self.inner.state).scripts.insert(name.to_owned(), s);
+    }
+
+    /// Models `rustkube-rt`'s netns pins under `root`:
+    /// [`PodRuntime::sandbox_netns`] is `<root>/<uid>/net`, a (non-
+    /// `hostNetwork`) `create_sandbox` creates that pin as an empty regular
+    /// file BEFORE the sandbox is published — exactly what a DETACHED pin
+    /// (its `nsfs` bind mount gone) looks like; unprivileged tests cannot
+    /// mount `nsfs` — and `stop_sandbox` /
+    /// `remove_sandbox` / `release_pod_offline` unpin it (unlink), like
+    /// `rustkube-rt`'s `unpin_sandbox`.
+    pub fn pin_netns_under(&self, root: PathBuf) {
+        lock(&self.inner.state).netns_root = Some(root);
+    }
+
+    /// The pin of `pod_uid` under [`Self::pin_netns_under`]'s root (`Ok(None)`
+    /// without one). `Err` unless `pod_uid` is exactly ONE normal path
+    /// component (no `/`, `.`, `..`, NUL or empty): no filesystem operation
+    /// ever reaches outside `<root>/<uid>/`.
+    fn netns_pin(st: &RtState, pod_uid: &str) -> Result<Option<PathBuf>> {
+        let Some(root) = &st.netns_root else {
+            return Ok(None);
+        };
+        let mut comps = std::path::Path::new(pod_uid).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(c)), None)
+                if c == std::ffi::OsStr::new(pod_uid) && !pod_uid.contains('\0') =>
+            {
+                Ok(Some(root.join(pod_uid).join("net")))
+            }
+            _ => Err(err(
+                ErrorKind::Invalid,
+                format!("pod uid {pod_uid:?} is not a single path component"),
+            )),
+        }
+    }
+
+    /// Opens `<root>/<uid>` fd-anchored: `<root>` with `O_DIRECTORY`, then
+    /// (`create`: `mkdirat`, `EEXIST` tolerated) `openat(root, uid,
+    /// O_DIRECTORY | O_NOFOLLOW)` — a `<uid>` that is a symlink (or anything
+    /// but a directory) is refused, so no pin is ever created or removed
+    /// outside the root. `uid` must already be validated ([`Self::netns_pin`]).
+    fn open_pin_dir(
+        root: &std::path::Path,
+        uid: &str,
+        create: bool,
+    ) -> std::io::Result<std::os::fd::OwnedFd> {
+        use rk_mount::rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+        let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        if create {
+            std::fs::create_dir_all(root)?;
+        }
+        let root_fd = openat(CWD, root, dir, Mode::empty())?;
+        if create {
+            match mkdirat(&root_fd, uid, Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(rk_mount::rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(openat(
+            &root_fd,
+            uid,
+            dir | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?)
+    }
+
+    /// Creates the (non-`hostNetwork`) sandbox's pin, anchored on the
+    /// verified `<root>/<uid>` dirfd ([`Self::open_pin_dir`]):
+    /// `openat(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)`; an already
+    /// existing `net` (a sandbox re-created over its pin) is kept only when
+    /// `fstatat(AT_SYMLINK_NOFOLLOW)` shows a REGULAR file — a planted
+    /// symlink or anything else fails.
+    fn pin_netns(st: &RtState, cfg: &SandboxConfig) -> Result<()> {
+        use rk_mount::rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+        if cfg.host_network {
+            return Ok(());
+        }
+        let (Some(root), Some(pin)) = (&st.netns_root, Self::netns_pin(st, &cfg.pod_uid)?) else {
+            return Ok(());
+        };
+        let made = Self::open_pin_dir(root, &cfg.pod_uid, true).and_then(|dir| {
+            match openat(
+                &dir,
+                "net",
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(_) => Ok(()),
+                Err(rk_mount::rustix::io::Errno::EXIST) => {
+                    let meta = statat(&dir, "net", AtFlags::SYMLINK_NOFOLLOW)?;
+                    if FileType::from_raw_mode(meta.st_mode) == FileType::RegularFile {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("existing pin is not a regular file"))
+                    }
+                }
+                Err(e) => Err(e.into()),
+            }
+        });
+        made.map_err(|e| rt_err(format!("pin netns {}: {e}", pin.display())))
+    }
+
+    /// Unpins (`unlinkat(<root>/<uid> dirfd, "net")`) through the verified
+    /// `O_NOFOLLOW` dirfd ([`Self::open_pin_dir`]); never follows a link.
+    fn unpin_netns(st: &RtState, pod_uid: &str) {
+        let (Some(root), Ok(Some(_))) = (&st.netns_root, Self::netns_pin(st, pod_uid)) else {
+            return;
+        };
+        if let Ok(dir) = Self::open_pin_dir(root, pod_uid, false) {
+            let _gone =
+                rk_mount::rustix::fs::unlinkat(&dir, "net", rk_mount::rustix::fs::AtFlags::empty())
+                    .is_err();
+        }
     }
 
     /// `reject = true`: the runtime cannot establish user namespaces (like
@@ -1813,6 +1930,7 @@ impl FakeRuntime {
             )));
         }
         st.sandboxes.remove(pod_uid);
+        Self::unpin_netns(&st, pod_uid);
         // Like `rustkube-rt`: removing the sandbox removes its pod parent
         // cgroup, so a replacement sandbox starts with default limits.
         st.pod_resources.remove(pod_uid);
@@ -2185,6 +2303,9 @@ impl PodRuntime for FakeRuntime {
                     cfg.pod_uid
                 ),
             ))
+        } else if let Err(e) = Self::pin_netns(&st, cfg) {
+            // Never published: no sandbox without its pin.
+            Err(e)
         } else {
             st.sandboxes
                 .entry(cfg.pod_uid.clone())
@@ -2216,6 +2337,7 @@ impl PodRuntime for FakeRuntime {
             if let Some(s) = st.sandboxes.get_mut(pod_uid) {
                 s.1 = false;
             }
+            Self::unpin_netns(&st, pod_uid);
             st.containers
                 .values()
                 .filter(|c| c.info.pod_uid == pod_uid && c.info.is_running())
@@ -2875,6 +2997,7 @@ impl PodRuntime for FakeRuntime {
             ))));
         }
         st.sandboxes.remove(pod_uid);
+        Self::unpin_netns(&st, pod_uid);
         st.leaked.remove(pod_uid);
         let ids: Vec<String> = st
             .containers
@@ -2925,6 +3048,20 @@ impl PodRuntime for FakeRuntime {
         let (tx, rx) = mpsc::channel(1024);
         lock(&self.inner.state).events = Some(tx);
         Some(rx)
+    }
+
+    /// `<root>/<uid>/net` under [`FakeRuntime::pin_netns_under`] (empty —
+    /// refused by `ADD` — for a uid that is not one path component); else
+    /// the `rustkube-rt` default layout.
+    fn sandbox_netns(&self, pod_uid: &str) -> PathBuf {
+        match Self::netns_pin(&lock(&self.inner.state), pod_uid) {
+            Ok(Some(pin)) => pin,
+            Ok(None) => PathBuf::from(crate::runtime::DEFAULT_RUN_DIR)
+                .join("sandboxes")
+                .join(pod_uid)
+                .join("net"),
+            Err(_) => PathBuf::new(),
+        }
     }
 }
 

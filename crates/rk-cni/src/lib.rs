@@ -81,8 +81,9 @@ pub mod netlink_wire {
     };
 }
 pub use netns::{
-    DEFAULT_NETNS_DIR, NetnsHandle, NetnsManager, clamp_routes_mtu_in_netns, delete_netns_path,
-    get_link_info_in_netns, list_routes_in_netns, run_in_netns,
+    DEFAULT_NETNS_DIR, DelNetns, NSFS_MAGIC, NetnsHandle, NetnsManager, PROC_SUPER_MAGIC,
+    clamp_routes_mtu_in_netns, classify_del_netns, delete_netns_path, get_link_info_in_netns,
+    list_routes_in_netns, run_in_netns,
 };
 pub use runtime::{CniRuntime, CniRuntimeConfig, DEFAULT_CONF_DIR, FailPoint, RecoveryReport};
 pub use types::{
