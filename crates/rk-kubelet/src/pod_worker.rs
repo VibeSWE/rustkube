@@ -108,22 +108,46 @@ struct TermVolume {
 /// (`rustkube-rt` `root_identity`, CRI staging of the pinned fd) instead of
 /// re-resolving the `subPath` after the kubelet identified it.
 ///
-/// Only for non-atomic-writer mounts, whose `subPath` resolved strictly
-/// (`RESOLVE_NO_SYMLINKS`), so the folded path stays symlink-free; an
-/// atomic-writer (ConfigMap / Secret / projected) mount is read-only and
-/// written only by the kubelet, and is returned unchanged — as is a mount
-/// without `subPath`, whose pinned root already is the target.
-fn pin_bind_target(m: &Mount, fd: std::os::fd::OwnedFd) -> Mount {
-    if m.atomic_writer || m.sub_path.is_empty() {
-        return m.clone();
+/// For atomic-writer (ConfigMap / Secret / projected) mounts with a non-empty
+/// `subPath`, the concrete symlink-free target path beneath `m.host_path` is
+/// recovered from `fd` so `root_identity` pins that exact file too. A mount
+/// without `subPath` already pins the target via its root handle.
+fn pin_bind_target(m: &Mount, fd: std::os::fd::OwnedFd) -> Result<Mount> {
+    if m.sub_path.is_empty() {
+        return Ok(m.clone());
     }
-    Mount {
-        host_path: m.host_path.join(&m.sub_path),
+    let host_path = if m.atomic_writer {
+        use std::os::fd::AsRawFd as _;
+        let link =
+            std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!("resolve pinned atomic-writer mount path: {e}"),
+                )
+            })?;
+        let canon_root =
+            std::fs::canonicalize(&m.host_path).unwrap_or_else(|_| m.host_path.clone());
+        let rel = link
+            .strip_prefix(&canon_root)
+            .or_else(|_| link.strip_prefix(&m.host_path))
+            .map_err(|_err| {
+                err(
+                    ErrorKind::Volume,
+                    "pinned atomic-writer termination-message target escapes volume root",
+                )
+            })?;
+        m.host_path.join(rel)
+    } else {
+        m.host_path.join(&m.sub_path)
+    };
+    Ok(Mount {
+        host_path,
         root: Some(VolumeHandle::new(fd)),
         sub_path: String::new(),
+        atomic_writer: false,
         create_missing_sub_path: false,
         ..m.clone()
-    }
+    })
 }
 
 /// Where an exited incarnation's termination message is read from.
@@ -3549,7 +3573,8 @@ impl<E: KubeletEnv> Worker<E> {
                 };
                 vols.write_termination_source(&uid, &f, rec.encode().as_bytes())?;
             }
-            Ok::<_, Error>((pin_bind_target(&mount, fd), ident))
+            let pinned = pin_bind_target(&mount, fd)?;
+            Ok::<_, Error>((pinned, ident))
         })
         .await
         .map_err(|e| {

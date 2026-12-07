@@ -311,7 +311,7 @@ fn pin_sandbox(sandbox: &Path, names: &[&str], user: bool) {
 
 fn unpin_sandbox(sandbox: &Path) {
     for ns in ["ipc", "net", "uts", "user"] {
-        rustix::mount::unmount(&sandbox.join(ns), rustix::mount::UnmountFlags::DETACH).ok();
+        rustix::mount::unmount(sandbox.join(ns), rustix::mount::UnmountFlags::DETACH).ok();
     }
 }
 
@@ -386,7 +386,7 @@ fn sysctls_land_in_pinned_sandbox_namespaces_only() {
     // 2. A pin of the node's own namespace is refused before any write.
     std::fs::create_dir_all(sb("pod-hostpin")).unwrap();
     std::fs::write(sb("pod-hostpin").join("ipc"), b"").unwrap();
-    rustix::mount::mount_bind("/proc/self/ns/ipc", &sb("pod-hostpin").join("ipc"))
+    rustix::mount::mount_bind("/proc/self/ns/ipc", sb("pod-hostpin").join("ipc"))
         .expect("bind host ipc namespace");
     let e = apply(&run, "pod-hostpin", false, shm_only()).expect_err("host pin");
     assert!(e.detail().contains("host's own namespace"), "{e}");
