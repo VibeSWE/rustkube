@@ -75,8 +75,10 @@ impl Propagation {
 /// | `HostToContainer` | [`Propagation::RSlave`] | yes | no |
 /// | `Bidirectional` | [`Propagation::RShared`] | yes | yes |
 ///
-/// `Bidirectional` is privileged-only (upstream `validateMountPropagation`);
-/// every layer that publishes it re-checks that itself.
+/// Both `HostToContainer` (`rslave`) and `Bidirectional` (`rshared`) are
+/// privileged-only in RustKube (deliberate security divergence from upstream
+/// Kubernetes `pkg/kubelet/kubelet_pods.go:468`); every layer that publishes
+/// them re-checks that itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MountPropagation {
     /// `None`: private binds, nothing propagates either way.
@@ -150,14 +152,30 @@ impl MountPropagation {
     /// at create, start and in the launcher — defense in depth, fail
     /// closed). `Err` carries the reason, phrased to follow
     /// `"mountPropagation <mode> "`:
-    /// * `None` is always allowed;
-    /// * `Bidirectional` (`rshared`: container mounts reach the host)
-    ///   requires a `privileged` container;
+    /// * `None` (`rprivate`) is always allowed and isolates the bind from
+    ///   incoming or outgoing mounts;
+    /// * **any** propagating mode (`HostToContainer` or `Bidirectional`, for
+    ///   any volume type: `hostPath`, passed-fd, CSI publish, `emptyDir` on a
+    ///   shared source, `local`, etc.) requires a `privileged` container (and
+    ///   in `rustkube-rt`, explicit `privileged: true` + `PRIVILEGED_CAPS`):
+    ///   Linux `MS_SLAVE` / `MS_SHARED` delivers mounts created after startup
+    ///   verbatim with raw host flags, so there is no kernel mechanism to
+    ///   enforce `nodev,nosuid` or kernel-filesystem `ro,noexec` on late
+    ///   arrivals;
     /// * any propagating mode is refused on a `read_only` mount and in a
     ///   user-namespaced pod (`hostUsers: false`): a submount that arrives
     ///   **later** through the peer group / master is created by the kernel
     ///   without the bind's `MOUNT_ATTR_RDONLY` or `MOUNT_ATTR_IDMAP`, so
     ///   neither guarantee could be kept for it.
+    ///
+    /// **Deliberate security divergence from upstream Kubernetes
+    /// (`pkg/kubelet/kubelet_pods.go:468`):** upstream permits non-privileged
+    /// `HostToContainer` pods (accepting unhardened late submounts). In
+    /// RustKube, non-privileged `HostToContainer` pods — such as
+    /// `node-exporter` mounting host paths with `HostToContainer` — fail
+    /// before payload startup with `CreateContainerConfigError` /
+    /// `CreateContainerError` and must either use `mountPropagation: None` or
+    /// run with `securityContext.privileged: true`.
     ///
     /// # Errors
     /// The violated rule.
@@ -169,7 +187,9 @@ impl MountPropagation {
     ) -> Result<(), &'static str> {
         match self {
             Self::None => Ok(()),
-            Self::Bidirectional if !privileged => Err("is available only to privileged containers"),
+            Self::HostToContainer | Self::Bidirectional if !privileged => Err(
+                "is available only to privileged containers (late host submounts cannot be hardened with nodev,nosuid/ro,noexec)",
+            ),
             _ if read_only => Err(
                 "is not allowed on a read-only mount (submounts propagated in later would not be read-only)",
             ),
@@ -950,9 +970,11 @@ mod tests {
         // `authorize(privileged, read_only, user_namespaced)`.
         for (p, privileged, ro, userns, want) in [
             (M::None, false, true, true, None),
-            (M::HostToContainer, false, false, false, None),
+            (M::HostToContainer, false, false, false, Some("privileged")),
+            (M::HostToContainer, false, true, false, Some("privileged")),
+            (M::HostToContainer, false, false, true, Some("privileged")),
             (M::HostToContainer, true, false, false, None),
-            (M::HostToContainer, false, true, false, Some("read-only")),
+            (M::HostToContainer, true, true, false, Some("read-only")),
             (
                 M::HostToContainer,
                 true,
