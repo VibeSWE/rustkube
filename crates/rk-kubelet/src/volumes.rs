@@ -148,6 +148,54 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     fn volumes_in_use(&self) -> Vec<String> {
         Vec::new()
     }
+    /// CSI `NodeExpandVolume` of the published volume `volume_name` of
+    /// `pod_uid` to `required_bytes` (see
+    /// [`crate::volume_expansion`]); hosts that cannot expand answer
+    /// [`CsiExpandOutcome::NotSupported`] (the default).
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] for retryable failures (transport, non-final
+    /// gRPC codes, volume not published yet).
+    fn expand(
+        &self,
+        _pod_uid: &str,
+        _volume_name: &str,
+        _required_bytes: i64,
+    ) -> Result<CsiExpandOutcome> {
+        Ok(CsiExpandOutcome::NotSupported)
+    }
+}
+
+/// Non-retryable `NodeExpandVolume` failure classes (upstream
+/// `csiDriverClient.NodeExpandVolume` / `isFinalError`: every gRPC code but
+/// `CANCELLED`, `DEADLINE_EXCEEDED`, `UNAVAILABLE`, `RESOURCE_EXHAUSTED` and
+/// `ABORTED` is final; those five are retryable `Err`s instead).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinalExpandError {
+    /// `FAILED_PRECONDITION`: the driver cannot expand the volume while it is
+    /// in use on this node (upstream `inUseError`); never blocks the mount.
+    FailedPrecondition,
+    /// `INVALID_ARGUMENT` / `OUT_OF_RANGE` / `NOT_FOUND` (upstream
+    /// `isInfeasibleError`).
+    Infeasible,
+    /// Any other final code.
+    Other,
+}
+
+/// Result of [`CsiVolumeHost::expand`] / [`VolumeManager::expand_csi`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CsiExpandOutcome {
+    /// `NodeExpandVolume` succeeded.
+    Expanded,
+    /// The driver lacks the node `EXPAND_VOLUME` capability (no RPC made).
+    NotSupported,
+    /// `NodeExpandVolume` failed with a final gRPC code.
+    Failed {
+        /// Failure class.
+        class: FinalExpandError,
+        /// Driver message.
+        message: String,
+    },
 }
 
 /// One planned volume.
@@ -346,6 +394,20 @@ pub trait VolumeManager: Send + Sync + 'static {
     /// [`ErrorKind::Volume`]: the caller must then skip image GC.
     fn image_volume_gc_roots(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
+    }
+    /// CSI node expansion of the published `persistentVolumeClaim` volume
+    /// `volume_name` of `pod_uid` ([`CsiVolumeHost::expand`]); managers
+    /// without a CSI host answer [`CsiExpandOutcome::NotSupported`].
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] (retryable).
+    fn expand_csi(
+        &self,
+        _pod_uid: &str,
+        _volume_name: &str,
+        _required_bytes: i64,
+    ) -> Result<CsiExpandOutcome> {
+        Ok(CsiExpandOutcome::NotSupported)
     }
 }
 
@@ -3416,6 +3478,21 @@ impl VolumeManager for HostVolumeManager {
         self.csi
             .as_ref()
             .map_or_else(Vec::new, |CsiHost(host)| host.volumes_in_use())
+    }
+
+    fn expand_csi(
+        &self,
+        pod_uid: &str,
+        volume_name: &str,
+        required_bytes: i64,
+    ) -> Result<CsiExpandOutcome> {
+        // Like `publish`, never under a lock stripe (a CSI RPC may take
+        // minutes): the pod's own worker is the only caller and runs its
+        // setup / refresh / expansion sequentially.
+        let Some(CsiHost(host)) = &self.csi else {
+            return Ok(CsiExpandOutcome::NotSupported);
+        };
+        host.expand(pod_uid, volume_name, required_bytes)
     }
 
     fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {

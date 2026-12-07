@@ -34,14 +34,16 @@ use std::time::Duration;
 use rk_csi_local::{HybridBackend, LocalDriver, LocalDriverConfig, PublicationKind, PublishMode};
 use rk_csi_node::csi::{AccessModeKind, NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest};
 use rk_csi_node::{
-    CsiPluginRegistry, PluginWatcher, PluginWatcherConfig, PluginWatcherHandle, RegistrationHook,
+    Code, CsiPluginRegistry, PluginWatcher, PluginWatcherConfig, PluginWatcherHandle,
+    RegistrationHook,
 };
 use rk_kubelet::error::{Error, ErrorKind};
-use rk_kubelet::volumes::{CsiVolume, CsiVolumeHost};
+use rk_kubelet::volumes::{CsiExpandOutcome, CsiVolume, CsiVolumeHost, FinalExpandError};
 use rk_store_api::KvStore;
 use rk_volume_manager::{
-    CsiRegistryBackend, CsiVolumeSpec, MountInfoSource, MountTable, PodUid, PodVolumes,
-    ProcSelfMountInfo, UniqueVolumeName, VolumeManager, VolumeManagerConfig, VolumeSpec,
+    CsiRegistryBackend, CsiVolumeSpec, MountInfoSource, MountTable, NodeExpansion, PodUid,
+    PodVolumes, ProcSelfMountInfo, UniqueVolumeName, VolumeManager, VolumeManagerConfig,
+    VolumeSpec,
 };
 use tokio::task::JoinHandle;
 
@@ -272,6 +274,42 @@ fn access_mode(modes: &[String], read_only: bool) -> AccessModeKind {
         _ if read_only => AccessModeKind::SingleNodeReaderOnly,
         _ => AccessModeKind::SingleNodeWriter,
     }
+}
+
+/// Maps a `NodeExpandVolume` result onto the kubelet's
+/// [`CsiExpandOutcome`] (upstream `csiDriverClient.NodeExpandVolume`
+/// `isFinalError`, `inUseError`, `isInfeasibleError`): `CANCELLED`,
+/// `DEADLINE_EXCEEDED`, `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `ABORTED` and
+/// non-RPC failures (volume not published yet, start-up) are retryable
+/// `Err`s; every other gRPC code is final.
+///
+/// # Errors
+/// [`ErrorKind::Volume`] for the retryable failures.
+pub fn expand_outcome(
+    result: rk_volume_manager::Result<NodeExpansion>,
+) -> Result<CsiExpandOutcome, Error> {
+    let e = match result {
+        Ok(NodeExpansion::Expanded { .. }) => return Ok(CsiExpandOutcome::Expanded),
+        Ok(NodeExpansion::NotSupported) => return Ok(CsiExpandOutcome::NotSupported),
+        Err(e) => e,
+    };
+    let Some(code) = e.grpc_status().map(rk_csi_node::Status::code) else {
+        return Err(vol_err("NodeExpandVolume", e));
+    };
+    let class = match code {
+        Code::Cancelled
+        | Code::DeadlineExceeded
+        | Code::Unavailable
+        | Code::ResourceExhausted
+        | Code::Aborted => return Err(vol_err("NodeExpandVolume", e)),
+        Code::FailedPrecondition => FinalExpandError::FailedPrecondition,
+        Code::InvalidArgument | Code::OutOfRange | Code::NotFound => FinalExpandError::Infeasible,
+        _ => FinalExpandError::Other,
+    };
+    Ok(CsiExpandOutcome::Failed {
+        class,
+        message: e.detail().to_owned(),
+    })
 }
 
 /// The `rk-volume-manager` spec of a kubelet [`CsiVolume`].
@@ -604,6 +642,32 @@ impl CsiVolumeHost for NodeCsi {
             self.known().remove(pod_uid);
         }
         self.sweep(pod_uid)
+    }
+
+    fn expand(
+        &self,
+        pod_uid: &str,
+        volume_name: &str,
+        required_bytes: i64,
+    ) -> Result<CsiExpandOutcome, Error> {
+        let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
+        // Upstream `csiTimeout` bounds the RPC (the driver keeps its own
+        // per-RPC deadline underneath).
+        let expanded = self.runtime.block_on(tokio::time::timeout(
+            self.timeout,
+            self.manager
+                .expand_pod_volume(&uid, volume_name, required_bytes),
+        ));
+        match expanded {
+            Ok(result) => expand_outcome(result),
+            Err(_elapsed) => Err(vol_err(
+                "NodeExpandVolume",
+                format!(
+                    "volume {volume_name:?} of pod {pod_uid} did not expand within {:?}",
+                    self.timeout
+                ),
+            )),
+        }
     }
 
     fn volumes_in_use(&self) -> Vec<String> {
@@ -1123,6 +1187,184 @@ mod tests {
             "volume leaves volumes_in_use once unpublish + unstage complete"
         );
         csi.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)]
+    async fn external_csi_node_expand_volume_uses_publish_and_staging_paths() {
+        use rk_csi_node::csi::NODE_EXPAND_VOLUME;
+        use rk_csi_node::mock::{Fault, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent};
+        const EXT: &str = "expand.csi.example.com";
+        const GI2: i64 = 2 * 1024 * 1024 * 1024;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
+        let csi = csi.expect("the node CSI stack starts");
+        let ext_dir = tmp.path().join("plugins").join(EXT);
+        std::fs::create_dir_all(&ext_dir).expect("plugin dir");
+        let endpoint = ext_dir.join("csi.sock");
+        // Stock capabilities: STAGE_UNSTAGE_VOLUME + GET_VOLUME_STATS +
+        // EXPAND_VOLUME (like seaweedfs-csi-driver v1.4.40).
+        let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
+        driver.set_mount_hook(|ev| match ev {
+            MountEvent::Published { path, .. } => {
+                std::fs::create_dir_all(path).expect("create target");
+            }
+            MountEvent::Unpublished { path, .. } => drop(std::fs::remove_dir(path)),
+            MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
+        });
+        let _csi_srv = driver.serve(&endpoint).expect("serve CSI");
+        let registrar = MockRegistrar::csi(EXT, &endpoint);
+        let _reg_srv = registrar
+            .serve(&plugins_registry_dir(&kubelet).join(format!("{EXT}-reg.sock")))
+            .expect("serve registration");
+        assert!(
+            csi.plugin_registry()
+                .wait_for_driver(EXT, Duration::from_secs(20))
+                .await
+                .is_some()
+        );
+        let plan = vec![VolumePlan {
+            name: "data".to_owned(),
+            kind: VolumeKind::Csi(Box::new(CsiVolume {
+                pv_name: "pv-grow".to_owned(),
+                driver: EXT.to_owned(),
+                volume_handle: "grow-vol-1".to_owned(),
+                fs_type: "ext4".to_owned(),
+                access_modes: vec!["ReadWriteMany".to_owned()],
+                mount_options: vec!["noatime".to_owned()],
+                ..CsiVolume::default()
+            })),
+        }];
+        let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+
+        // Not published yet: retryable, no RPC.
+        let m = Arc::clone(&mgr);
+        let early = blocking(move || m.expand_csi("uid-grow", "data", GI2)).await;
+        assert!(early.is_err(), "unpublished volume: {early:?}");
+        assert!(driver.expand_requests().is_empty());
+
+        let m = Arc::clone(&mgr);
+        blocking(move || m.setup("uid-grow", &plan))
+            .await
+            .expect("setup");
+        let m = Arc::clone(&mgr);
+        let out = blocking(move || m.expand_csi("uid-grow", "data", GI2)).await;
+        assert_eq!(out.expect("expand"), CsiExpandOutcome::Expanded);
+        let stage = driver.stage_requests().pop().expect("stage request");
+        let publish = driver.publish_requests().pop().expect("publish request");
+        let reqs = driver.expand_requests();
+        let [req] = reqs.as_slice() else {
+            panic!("exactly one NodeExpandVolume: {reqs:?}");
+        };
+        assert_eq!(req.volume_id, "grow-vol-1");
+        assert_eq!(
+            req.volume_path, publish.target_path,
+            "volume_path is the pod publish target (upstream DeviceMountPath)"
+        );
+        assert!(req.volume_path.ends_with("/pv-grow/mount"), "{}", req.volume_path);
+        assert_eq!(
+            req.staging_target_path, stage.staging_target_path,
+            "staging_target_path is set for a STAGE_UNSTAGE_VOLUME driver"
+        );
+        assert!(!req.staging_target_path.is_empty());
+        assert_eq!(
+            req.capacity_range,
+            Some(CapacityRange {
+                required_bytes: GI2,
+                limit_bytes: 0
+            })
+        );
+        assert_eq!(
+            req.volume_capability, publish.volume_capability,
+            "same access mode / fsType / mount flags as the publication"
+        );
+        assert!(req.secrets.is_empty());
+
+        // Final vs retryable gRPC codes (upstream isFinalError / inUseError /
+        // isInfeasibleError).
+        for (code, want) in [
+            (
+                Code::FailedPrecondition,
+                Some(FinalExpandError::FailedPrecondition),
+            ),
+            (Code::OutOfRange, Some(FinalExpandError::Infeasible)),
+            (Code::Internal, Some(FinalExpandError::Other)),
+            (Code::Unavailable, None),
+        ] {
+            driver.inject(NODE_EXPAND_VOLUME, Fault::Fail(code, "boom".to_owned()));
+            let m = Arc::clone(&mgr);
+            let got = blocking(move || m.expand_csi("uid-grow", "data", GI2)).await;
+            match (want, &got) {
+                (Some(class), Ok(CsiExpandOutcome::Failed { class: c, message })) => {
+                    assert_eq!(*c, class, "{code:?}");
+                    assert!(message.contains("boom"), "{message}");
+                }
+                (None, Err(_)) => {}
+                _ => panic!("{code:?}: unexpected {got:?}"),
+            }
+        }
+
+        let m = Arc::clone(&mgr);
+        blocking(move || m.teardown("uid-grow"))
+            .await
+            .expect("teardown");
+        let m = Arc::clone(&mgr);
+        let gone = blocking(move || m.expand_csi("uid-grow", "data", GI2)).await;
+        assert!(gone.is_err(), "torn-down volume: {gone:?}");
+        assert_eq!(driver.expand_requests().len(), 5);
+        csi.shutdown();
+    }
+
+    #[test]
+    fn expand_outcome_maps_volume_manager_results() {
+        assert_eq!(
+            expand_outcome(Ok(NodeExpansion::Expanded {
+                capacity_bytes: None
+            }))
+            .expect("expanded"),
+            CsiExpandOutcome::Expanded
+        );
+        assert_eq!(
+            expand_outcome(Ok(NodeExpansion::NotSupported)).expect("unsupported"),
+            CsiExpandOutcome::NotSupported
+        );
+        let not_published = rk_volume_manager::Error::new(
+            rk_volume_manager::ErrorKind::NotPublished,
+            "not yet",
+        );
+        assert!(expand_outcome(Err(not_published)).is_err());
+        for code in [
+            Code::Cancelled,
+            Code::DeadlineExceeded,
+            Code::Unavailable,
+            Code::ResourceExhausted,
+            Code::Aborted,
+        ] {
+            let e = rk_volume_manager::Error::csi(
+                "NodeExpandVolume",
+                rk_csi_node::Status::new(code, "x"),
+            );
+            assert!(expand_outcome(Err(e)).is_err(), "{code:?} is retryable");
+        }
+        for (code, class) in [
+            (Code::FailedPrecondition, FinalExpandError::FailedPrecondition),
+            (Code::InvalidArgument, FinalExpandError::Infeasible),
+            (Code::OutOfRange, FinalExpandError::Infeasible),
+            (Code::NotFound, FinalExpandError::Infeasible),
+            (Code::Internal, FinalExpandError::Other),
+            (Code::Unimplemented, FinalExpandError::Other),
+        ] {
+            let e = rk_volume_manager::Error::csi(
+                "NodeExpandVolume",
+                rk_csi_node::Status::new(code, "x"),
+            );
+            match expand_outcome(Err(e)) {
+                Ok(CsiExpandOutcome::Failed { class: c, .. }) => assert_eq!(c, class, "{code:?}"),
+                other => panic!("{code:?}: {other:?}"),
+            }
+        }
     }
 
     #[test]

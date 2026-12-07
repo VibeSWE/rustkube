@@ -74,6 +74,7 @@ pub mod sysctl;
 pub mod termination;
 pub(crate) mod termination_order;
 pub mod userns;
+pub mod volume_expansion;
 pub mod volumes;
 
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, TokioClock};

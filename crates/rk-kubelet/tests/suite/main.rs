@@ -39,4 +39,5 @@ mod regressions_r9;
 mod restart;
 mod runtime_class;
 mod termination;
+mod volume_expansion;
 mod volumes;

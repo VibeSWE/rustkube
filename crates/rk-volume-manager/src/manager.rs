@@ -40,8 +40,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rk_csi_node::csi::{
-    NodePublishVolumeRequest, NodeStageVolumeRequest, NodeUnpublishVolumeRequest,
-    NodeUnstageVolumeRequest,
+    CapacityRange, NodeExpandVolumeRequest, NodePublishVolumeRequest, NodeStageVolumeRequest,
+    NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
 };
 use rk_csi_node::{Code, NodeCapabilities};
 use tokio::sync::{Notify, watch};
@@ -59,7 +59,8 @@ use crate::state::{
     DesiredStateOfWorld, GlobalMountState, PodMountState, VolumeStatus,
 };
 use crate::types::{
-    CsiVolumeSpec, MountState, PodUid, PodVolumes, UniqueVolumeName, VolumePlugin, VolumeSpec,
+    CsiVolumeSpec, MountState, NodeExpansion, PodUid, PodVolumes, UniqueVolumeName, VolumePlugin,
+    VolumeSpec,
 };
 
 /// Volume manager configuration.
@@ -1714,6 +1715,144 @@ impl<B: VolumeBackend> VolumeManager<B> {
                 ))
             }
         }
+    }
+
+    /// Online / on-mount CSI node expansion of `pod`'s published volume
+    /// `spec_name` to `required_bytes` (upstream kubelet
+    /// `csiPlugin.nodeExpandWithClient`):
+    ///
+    /// * only PV-backed (never inline ephemeral) CSI volumes whose
+    ///   publication for `pod` is `Published` are expanded
+    ///   ([`ErrorKind::NotPublished`] otherwise, retried by the caller);
+    /// * a driver without the node `EXPAND_VOLUME` capability gets no RPC
+    ///   ([`NodeExpansion::NotSupported`]);
+    /// * `NodeExpandVolumeRequest`: `volume_id` = volume handle,
+    ///   `volume_path` = this pod's publish target
+    ///   (`pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount`, upstream
+    ///   `DeviceMountPath`), `staging_target_path` = the global staging
+    ///   path only when the volume is staged (`STAGE_UNSTAGE_VOLUME`; empty
+    ///   otherwise, as upstream `csiDriverClient.NodeExpandVolume`),
+    ///   `capacity_range.required_bytes` = `required_bytes` (no limit), and
+    ///   the same `volume_capability` (access mode, `fsType`, mount flags)
+    ///   the volume was published with, minus `volume_mount_group`.
+    ///   `nodeExpandSecretRef` secrets are not resolved (empty `secrets`).
+    ///
+    /// Runs beside the volume's actor (not through it): the caller (the
+    /// pod's own worker) only expands while the pod is desired, so its
+    /// publication cannot be torn down concurrently, and `NodeExpandVolume`
+    /// is idempotent per the CSI spec.
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidSpec`] (`required_bytes <= 0`, unknown pod or
+    /// volume), [`ErrorKind::Unsupported`] (not a PV-backed CSI volume),
+    /// [`ErrorKind::NotPublished`], or [`ErrorKind::Csi`] carrying the
+    /// driver's gRPC status ([`Error::grpc_status`]).
+    pub async fn expand_pod_volume(
+        &self,
+        pod: &PodUid,
+        spec_name: &str,
+        required_bytes: i64,
+    ) -> Result<NodeExpansion> {
+        if required_bytes <= 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidSpec,
+                format!(
+                    "NodeExpandVolume of {pod}/{spec_name}: required bytes {required_bytes} \
+                     must be > 0"
+                ),
+            ));
+        }
+        let (spec, dir_name, stage_required) = self.expandable(pod, spec_name)?;
+        let caps = self
+            .shared
+            .backend
+            .node_capabilities(&spec.driver)
+            .await
+            .map_err(|s| Error::csi("NodeGetCapabilities", s))?;
+        if !caps.contains(NodeCapabilities::EXPAND_VOLUME) {
+            return Ok(NodeExpansion::NotSupported);
+        }
+        let staged =
+            stage_required.unwrap_or(caps.contains(NodeCapabilities::STAGE_UNSTAGE_VOLUME));
+        let paths = &self.shared.paths;
+        let req = NodeExpandVolumeRequest {
+            volume_id: spec.volume_handle.clone(),
+            volume_path: paths
+                .csi_publish_target(pod, &dir_name)
+                .to_string_lossy()
+                .into_owned(),
+            capacity_range: Some(CapacityRange {
+                required_bytes,
+                limit_bytes: 0,
+            }),
+            staging_target_path: if staged {
+                paths
+                    .csi_staging_path(&spec.driver, &spec.volume_handle)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                String::new()
+            },
+            volume_capability: Some(spec.capability(None)),
+            secrets: BTreeMap::new(),
+        };
+        let reported = self
+            .shared
+            .backend
+            .node_expand_volume(&spec.driver, req)
+            .await
+            .map_err(|s| Error::csi("NodeExpandVolume", s))?;
+        Ok(NodeExpansion::Expanded {
+            capacity_bytes: u64::try_from(reported).ok().filter(|&b| b > 0),
+        })
+    }
+
+    /// The desired CSI spec, durable directory name and cached
+    /// `STAGE_UNSTAGE_VOLUME` of `pod`'s published PV-backed volume
+    /// `spec_name` ([`Self::expand_pod_volume`] preconditions).
+    fn expandable(
+        &self,
+        pod: &PodUid,
+        spec_name: &str,
+    ) -> Result<(CsiVolumeSpec, String, Option<bool>)> {
+        let st = self.shared.lock();
+        let found = st.dsw.pod_volumes(pod).iter().find_map(|k| {
+            st.dsw
+                .volume(k)
+                .and_then(|d| d.pods.get(pod))
+                .filter(|m| m.spec_name == spec_name)
+                .map(|m| (k, m))
+        });
+        let Some((key, mount)) = found else {
+            return Err(Error::new(
+                ErrorKind::InvalidSpec,
+                format!("NodeExpandVolume: pod {pod} has no desired volume {spec_name:?}"),
+            ));
+        };
+        let spec = match &*mount.spec {
+            VolumeSpec::Csi(c) if !c.ephemeral && c.pv_name.is_some() => c.clone(),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "NodeExpandVolume: volume {spec_name:?} of pod {pod} is not a \
+                         PersistentVolume-backed CSI volume"
+                    ),
+                ));
+            }
+        };
+        let state = st.asw.mount_state(key, pod, true);
+        if state != MountState::Published {
+            return Err(Error::new(
+                ErrorKind::NotPublished,
+                format!(
+                    "NodeExpandVolume: volume {spec_name:?} of pod {pod} is {state:?}, not \
+                     Published yet"
+                ),
+            ));
+        }
+        let stage_required = st.asw.volume(key).and_then(|v| v.stage_required);
+        Ok((spec, mount.dir_name.clone(), stage_required))
     }
 
     /// Lifecycle state of `pod`'s volume `spec_name`.

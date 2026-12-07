@@ -73,6 +73,7 @@ use crate::status::{
     regular_containers_done, rejected_pod_status, restart_policy,
 };
 use crate::termination_order::TerminationOrdering;
+use crate::volume_expansion::{ClaimVolume, ExpansionReport, claim_volumes, expand_claim_volume};
 use crate::volumes::{
     ImageVolume, PodVolumes, VolumeManager, VolumeSources, container_mounts,
     fetch_volume_sources_with, forced_read_only, plan_volumes,
@@ -579,6 +580,17 @@ struct PodState {
     next_wake: Option<Duration>,
     /// Next periodic rematerialisation of mutable volumes.
     volumes_refresh_at: Option<Instant>,
+    /// Mount-time CSI node expansion ([`crate::volume_expansion`]) still
+    /// owed after the last fresh volume setup: the sandbox (and so every
+    /// container) waits for it, like upstream's uncertain mount.
+    mount_expansion_pending: bool,
+    /// Per pod volume: target size of a terminal node-expansion outcome
+    /// (read-only, unsupported, `FAILED_PRECONDITION`) not retried while
+    /// the target is unchanged.
+    expansion_settled: HashMap<String, i64>,
+    /// Per pod volume: last online node-expansion error reported (an
+    /// unchanged error is not re-recorded on every refresh).
+    expansion_error: HashMap<String, String>,
     /// Back-off after a failed bound-token refresh (`None` = no failure).
     token_retry: Option<(Instant, Duration)>,
     /// Containers killed by a failed liveness / startup probe (restarted
@@ -1630,6 +1642,11 @@ impl<E: KubeletEnv> Worker<E> {
             }
             if periodic_due {
                 self.st.volumes_refresh_at = Some(now + self.sh.config.volume_refresh_interval);
+                if !self.st.mount_expansion_pending {
+                    // Online expansion of the running pod's CSI claims
+                    // (errors are recorded per volume, never fatal here).
+                    Box::pin(self.expand_claim_volumes(true)).await.ok();
+                }
             }
         }
         if let Some(at) = self.st.volumes_refresh_at {
@@ -1693,7 +1710,7 @@ impl<E: KubeletEnv> Worker<E> {
 
     async fn setup_volumes(&mut self) -> Result<bool> {
         if self.st.volumes.is_some() {
-            return Ok(true);
+            return Ok(Box::pin(self.expand_on_mount()).await);
         }
         // The image-GC gate is held SHARED from the image-volume pull until
         // the setup below persisted the ownership records (the GC roots):
@@ -1775,7 +1792,8 @@ impl<E: KubeletEnv> Worker<E> {
                 self.st.sources_stale = false;
                 self.st.volumes_refresh_at =
                     Some(Instant::now() + self.sh.config.volume_refresh_interval);
-                Ok(true)
+                self.st.mount_expansion_pending = true;
+                Ok(Box::pin(self.expand_on_mount()).await)
             }
             Err(e) => {
                 let msg = format!("MountVolume.SetUp failed: {}", e.detail());
@@ -1785,6 +1803,130 @@ impl<E: KubeletEnv> Worker<E> {
                 Ok(false)
             }
         }
+    }
+
+    /// Upstream mount-time node expansion (`expandVolumeDuringMount`), owed
+    /// once after every fresh volume setup: `false` (sandbox retried with
+    /// back-off, `FailedMount` recorded) while it fails, so no container
+    /// starts on a volume whose node expansion is still pending.
+    async fn expand_on_mount(&mut self) -> bool {
+        if !self.st.mount_expansion_pending {
+            return true;
+        }
+        match Box::pin(self.expand_claim_volumes(false)).await {
+            Ok(()) => {
+                self.st.mount_expansion_pending = false;
+                true
+            }
+            Err(e) => {
+                let msg = format!(
+                    "MountVolume.Setup failed while expanding volume: {}",
+                    e.detail()
+                );
+                self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                    .await;
+                self.retry_sandbox();
+                false
+            }
+        }
+    }
+
+    /// CSI node expansion + `pvc/status` reconciliation of every CSI-bound
+    /// `persistentVolumeClaim` volume of the pod
+    /// ([`crate::volume_expansion::expand_claim_volume`]); `online`: the pod
+    /// is running (failures are recorded as `VolumeResizeFailed`).
+    ///
+    /// # Errors
+    /// The first volume's retryable failure (every volume is attempted).
+    async fn expand_claim_volumes(&mut self, online: bool) -> Result<()> {
+        let Some(sources) = self.st.sources.clone() else {
+            return Ok(());
+        };
+        let mut first: Option<Error> = None;
+        for vol in claim_volumes(&self.pod, &sources) {
+            let settled = self.st.expansion_settled.get(&vol.volume).copied();
+            let (vols, uid, name) = (
+                Arc::clone(&self.sh.deps.volumes),
+                self.uid.clone(),
+                vol.volume.clone(),
+            );
+            let expand = move |bytes: i64| {
+                let (vols, uid, name) = (Arc::clone(&vols), uid.clone(), name.clone());
+                async move {
+                    tokio::task::spawn_blocking(move || vols.expand_csi(&uid, &name, bytes))
+                        .await
+                        .map_err(|e| err(ErrorKind::Volume, format!("volume expansion task: {e}")))
+                        .and_then(|r| r)
+                }
+            };
+            let now = self.sh.deps.clock.now();
+            let client = &*self.sh.deps.client;
+            let res =
+                Box::pin(expand_claim_volume(client, &self.sh.ctx, &vol, settled, now, expand))
+                    .await;
+            match res {
+                Ok(report) => {
+                    self.st.expansion_error.remove(&vol.volume);
+                    self.report_expansion(&vol, &report).await;
+                }
+                Err(e) => {
+                    let repeated = self
+                        .st
+                        .expansion_error
+                        .get(&vol.volume)
+                        .is_some_and(|last| last == e.detail());
+                    if online && !repeated {
+                        let msg = format!(
+                            "NodeExpandVolume.NodeExpandVolume failed for volume {:?}: {}",
+                            vol.csi.pv_name,
+                            e.detail()
+                        );
+                        self.record("", EventType::Warning, reason::VOLUME_RESIZE_FAILED, &msg)
+                            .await;
+                    }
+                    self.st
+                        .expansion_error
+                        .insert(vol.volume.clone(), e.detail().to_owned());
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Events + memo for one [`ExpansionReport`] (upstream
+    /// `FileSystemResizeSuccessful` / `FileSystemResizeFailed`).
+    async fn report_expansion(&mut self, vol: &ClaimVolume, report: &ExpansionReport) {
+        match report.settled_target() {
+            Some(t) => self.st.expansion_settled.insert(vol.volume.clone(), t),
+            None => self.st.expansion_settled.remove(&vol.volume),
+        };
+        let pv = &vol.csi.pv_name;
+        let (ty, why, msg) = match report {
+            ExpansionReport::Expanded { .. } => (
+                EventType::Normal,
+                reason::FILE_SYSTEM_RESIZE_SUCCESSFUL,
+                format!(
+                    "MountVolume.NodeExpandVolume succeeded for volume {pv:?} {}",
+                    self.sh.config.node_name
+                ),
+            ),
+            ExpansionReport::ReadOnly { .. } => (
+                EventType::Warning,
+                reason::FILE_SYSTEM_RESIZE_FAILED,
+                format!(
+                    "MountVolume.NodeExpandVolume failed for volume {pv:?} requested read-only \
+                     file system"
+                ),
+            ),
+            ExpansionReport::FailedPrecondition { message, .. } => (
+                EventType::Warning,
+                reason::VOLUME_RESIZE_FAILED,
+                format!("MountVolume.NodeExpandVolume failed for volume {pv:?}: {message}"),
+            ),
+            _ => return,
+        };
+        self.record("", ty, why, &msg).await;
     }
 
     /// KEP-4639 (`image` volumes, GA in 1.35): resolves the image of every
