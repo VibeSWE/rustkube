@@ -1997,7 +1997,7 @@ mod tests {
                 container_port: 8080,
                 ..v1::ContainerPort::default()
             }];
-            (*pod("p", vec![c])).0.clone()
+            pod("p", vec![c]).0.clone()
         };
         assert_eq!(
             pod_port_mappings(&one("127.0.0.1", "TCP")),
@@ -2053,7 +2053,7 @@ mod tests {
                 container_port: 8080,
                 ..v1::ContainerPort::default()
             }];
-            (*pod("p", vec![c])).0.clone()
+            pod("p", vec![c]).0.clone()
         };
         let ips =
             |ip: &str| -> Vec<String> { host_ports(&one(ip)).into_iter().map(|h| h.ip).collect() };
@@ -2097,7 +2097,7 @@ mod tests {
             port("", "TCP", -1, 80),            // negative
             port("10.0.0.1", "SCTP", 8084, 84), // forwarded
         ];
-        let mut p = (*pod("p", vec![c])).0.clone();
+        let mut p = pod("p", vec![c]).0.clone();
         let mut init = container("init", "1m", "1Mi");
         init.ports = vec![port("", "TCP", 7000, 7000)];
         let mut side = container("side", "1m", "1Mi");

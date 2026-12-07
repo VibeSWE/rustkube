@@ -1729,6 +1729,7 @@ fn plan_projected(
 /// # Errors
 /// [`ErrorKind::Volume`] for missing non-optional sources / bad items, and
 /// [`ErrorKind::Unsupported`] for volume types outside Phase 1.
+#[allow(clippy::too_many_lines)]
 pub fn plan_volumes(
     pod: &v1::Pod,
     sources: &VolumeSources,
@@ -3207,7 +3208,7 @@ impl HostVolumeManager {
                 }
                 // The kubelet never creates anything else: fail closed.
                 let name = core::str::from_utf8(raw)
-                    .map_err(|_| err(ErrorKind::Volume, "image volumes: a non-UTF-8 entry"))?;
+                    .map_err(|_utf8| err(ErrorKind::Volume, "image volumes: a non-UTF-8 entry"))?;
                 names.push(name.to_owned());
             }
         }

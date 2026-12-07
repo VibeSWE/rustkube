@@ -2365,7 +2365,7 @@ mod privileged_tests {
         dev_ino(v.handles.get(name).expect("handle").as_fd()).expect("id")
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     fn in_namespace(root: &Path) {
         // `kitten:1.8`-like two-layer image + a single-layer image, in the
         // image store `<root>/images` next to the kubelet root.
