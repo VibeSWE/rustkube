@@ -7,6 +7,7 @@
     clippy::large_futures
 )]
 
+mod alloc;
 mod proptest_oracle;
 mod reflector;
 mod support;
