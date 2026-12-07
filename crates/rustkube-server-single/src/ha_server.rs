@@ -968,11 +968,9 @@ const RBAC_PREFIXES: [&[u8]; 4] = [
 ///   install an older snapshot afterwards;
 /// * else the snapshot is reloaded at a ReadIndex `>= need` and published.
 ///
-/// A Raft leader runs the full barrier once per leadership term (a new leader's
-/// snapshot may predate policy committed by its predecessor); afterwards in that
-/// term it needs no ReadIndex — every write it acknowledged is applied locally first
-/// — but the snapshot must still cover its local revision (else the same digest /
-/// reload refresh runs). Every request is refused until this voter installed its
+/// The Raft leader runs the same quorum-backed barrier as a follower (no shortcut on
+/// a local leadership hint: a partitioned ex-leader must never admit stale policy
+/// after a failover). Every request is refused until this voter installed its
 /// persisted admission configuration, except an authenticated, non-impersonating
 /// `system:masters` caller (authorized without RBAC; keeps the corrupt-RBAC repair
 /// path open during bringup). Anything else (no quorum, timeout, storage error) fails closed:
@@ -982,9 +980,6 @@ pub(crate) struct RbacFreshness {
     publisher: Arc<RbacSnapshotPublisher>,
     /// Set once this voter installed its initial persisted admission configuration.
     admission_installed: Arc<AtomicBool>,
-    /// The Raft term in which this voter, as the leader, completed a barrier (`0`:
-    /// none).
-    leader_term: std::sync::atomic::AtomicU64,
     /// Single-flight slot: `(revision, RBAC object count at it)` of the last published
     /// revision counted.
     counted: tokio::sync::Mutex<Option<(Revision, u64)>>,
@@ -994,7 +989,6 @@ impl std::fmt::Debug for RbacFreshness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RbacFreshness")
             .field("admission_installed", &self.admission_installed)
-            .field("leader_term", &self.leader_term)
             .finish_non_exhaustive()
     }
 }
@@ -1009,7 +1003,6 @@ impl RbacFreshness {
             ha,
             publisher,
             admission_installed,
-            leader_term: std::sync::atomic::AtomicU64::new(0),
             counted: tokio::sync::Mutex::new(None),
         }
     }
@@ -1022,34 +1015,17 @@ impl RbacFreshness {
 
     /// `Ok` once this voter installed its admission configuration and the RBAC
     /// snapshot it authorizes with is at least as new as a linearizable read issued
-    /// now (on the leader: once per leadership term); `Err` (a reason, answer `503`)
-    /// when that cannot be established in time.
+    /// now (leader or follower); `Err` (a reason, answer `503`) when that cannot be
+    /// established in time.
     pub(crate) async fn ensure_fresh(&self) -> Result<(), &'static str> {
         if !self.admission_installed.load(Ordering::Acquire) {
             return Err("initial admission configuration not installed yet");
         }
-        let term = self.ha.term_hint();
-        let leading = self.ha.leader_hint() == self.ha.id();
-        if leading && term != 0 && self.leader_term.load(Ordering::Acquire) == term {
-            // Leading a term whose inherited policy was already proven current: every
-            // write acknowledged since (a revocation forwarded by a follower included)
-            // was applied here before it was answered, so the local revision bounds
-            // it — the snapshot must still cover it.
-            let need = self.ha.current_revision();
-            if self.fresh_for(need) {
-                return Ok(());
-            }
-            return tokio::time::timeout(RBAC_FRESH_TIMEOUT, self.refresh(need))
-                .await
-                .unwrap_or(Err("RBAC freshness barrier timed out"));
-        }
+        // Leader and follower alike: a quorum-backed ReadIndex, never an unverified
+        // local leadership hint (a partitioned ex-leader must not admit stale policy).
         tokio::time::timeout(RBAC_FRESH_TIMEOUT, self.barrier())
             .await
-            .unwrap_or(Err("RBAC freshness barrier timed out"))?;
-        if leading && self.ha.leader_hint() == self.ha.id() && self.ha.term_hint() == term {
-            self.leader_term.store(term, Ordering::Release);
-        }
-        Ok(())
+            .unwrap_or(Err("RBAC freshness barrier timed out"))
     }
 
     async fn barrier(&self) -> Result<(), &'static str> {

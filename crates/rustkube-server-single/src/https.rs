@@ -1041,9 +1041,14 @@ where
             &identity,
         ) {
             // Defense-in-depth: never admit tracked traffic under bootstrap
-            // placeholder UIDs/policy before persisted APF policy is loaded.
-            if shared.pipeline.flowcontrol_apf().is_some() && !shared.pipeline.flowcontrol_loaded()
-            {
+            // placeholder UIDs/policy before persisted APF policy is loaded — except a
+            // non-impersonating `system:masters` caller (upstream's mandatory `exempt`
+            // flow schema), served untracked so the corrupt-RBAC repair path stays
+            // open while an HA voter is still bringing up.
+            let not_loaded = shared.pipeline.flowcontrol_apf().is_some()
+                && !shared.pipeline.flowcontrol_loaded();
+            let exempt = not_loaded && unimpersonated_master(&identity, !imp.is_empty());
+            if not_loaded && !exempt {
                 let msg = "server APF policy not yet loaded".to_owned();
                 let resp = full(error_response(
                     accept,
@@ -1060,9 +1065,12 @@ where
                     reason: msg,
                 };
             }
-            match apf.acquire(&info, WorkEstimate::single()).await {
-                Ok(p) => permit = Some(p),
-                Err(err) => return apf_rejected(&err, identity),
+            // An exempt master is served untracked (no placeholder PF UIDs stamped).
+            if !exempt {
+                match apf.acquire(&info, WorkEstimate::single()).await {
+                    Ok(p) => permit = Some(p),
+                    Err(err) => return apf_rejected(&err, identity),
+                }
             }
         }
     }
@@ -1123,12 +1131,16 @@ fn policy_gate_applies(
     caller: &Identity,
     impersonating: bool,
 ) -> bool {
-    let master = !impersonating
+    !unimpersonated_master(caller, impersonating) && needs_fresh_policy(method, path, headers)
+}
+
+/// An authenticated `system:masters` caller acting as itself (no impersonation).
+fn unimpersonated_master(caller: &Identity, impersonating: bool) -> bool {
+    !impersonating
         && caller
             .groups
             .iter()
-            .any(|g| g == rk_client_api::GROUP_SYSTEM_MASTERS);
-    !master && needs_fresh_policy(method, path, headers)
+            .any(|g| g == rk_client_api::GROUP_SYSTEM_MASTERS)
 }
 
 /// `503 Service Unavailable` + `Retry-After: 1`: the follower RBAC freshness barrier
@@ -2497,6 +2509,20 @@ mod tests {
         watch::Sender<Option<Instant>>,
         JoinHandle<()>,
     ) {
+        spawn_test_conn_server_with(pipeline, apf, body_read_timeout, None).await
+    }
+
+    async fn spawn_test_conn_server_with(
+        pipeline: Arc<ApiPipeline<rk_raft_store::RaftStore>>,
+        apf: Arc<ApfController>,
+        body_read_timeout: Duration,
+        rbac_fresh: Option<Arc<RbacFreshness>>,
+    ) -> (
+        SocketAddr,
+        oneshot::Sender<()>,
+        watch::Sender<Option<Instant>>,
+        JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
             .expect("bind test listener");
@@ -2511,7 +2537,7 @@ mod tests {
             rbac_authoritative: Arc::new(AtomicBool::new(true)),
             rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
             ha_store: None,
-            rbac_fresh: None,
+            rbac_fresh,
             admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
             metrics_only: false,
             node_proxy: None,
@@ -2800,9 +2826,20 @@ mod tests {
 
         // Before persisted APF policy is loaded, tracked requests MUST be
         // refused with 503 instead of admitting under bootstrap placeholder UIDs.
-        let before = open_h2_small_window(addr, "/api/v1/namespaces", "Bearer admin").await;
+        let before = open_h2_small_window(addr, "/api/v1/namespaces", "Bearer bob-token").await;
         assert_eq!(before.status().as_u16(), 503);
         drop(before.into_body().collect().await);
+        // A non-impersonating `system:masters` caller is exempt (served untracked,
+        // never under placeholder UIDs).
+        let master = open_h2_small_window(addr, "/api/v1/namespaces", "Bearer admin").await;
+        assert_eq!(master.status().as_u16(), 200);
+        assert!(
+            master
+                .headers()
+                .get(rk_apf::HEADER_FLOW_SCHEMA_UID)
+                .is_none()
+        );
+        drop(master.into_body().collect().await);
 
         // Once initial persisted policy load completes, requests succeed with stored UIDs.
         pipeline
@@ -2833,5 +2870,166 @@ mod tests {
         tokio::task::spawn_blocking(move || store.shutdown())
             .await
             .expect("shutdown store");
+    }
+
+    /// No peers: a 3-voter replica that never elects a leader (bringup waiting).
+    struct NoNet;
+
+    impl rk_raft_store::ha::RaftTransport for NoNet {
+        fn send(&self, _msg: rk_raft_store::ha::Message) {}
+    }
+
+    async fn send_h2(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, http::HeaderMap, String) {
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake(TokioIo::new(tcp))
+            .await
+            .expect("h2 handshake");
+        tokio::spawn(conn);
+        let mut b = Request::builder()
+            .method(method)
+            .uri(format!("http://{addr}{path}"))
+            .header("host", addr.to_string())
+            .header("accept", "application/json")
+            .header("content-type", "application/json");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let req = b
+            .body(http_body_util::Full::new(Bytes::copy_from_slice(body)))
+            .expect("build request");
+        let resp = tokio::time::timeout(Duration::from_secs(10), sender.send_request(req))
+            .await
+            .expect("send request timeout")
+            .expect("send request");
+        let status = resp.status().as_u16();
+        let hdrs = resp.headers().clone();
+        let raw = resp.into_body().collect().await.expect("body").to_bytes();
+        (status, hdrs, String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    /// Astra R4: the documented corrupt-RBAC repair works through the HA HTTPS
+    /// handler while bringup is still waiting — no Raft leader, no installed
+    /// admission configuration, persisted APF policy not loaded — for a
+    /// non-impersonating `system:masters` caller (break-glass `DELETE`), while
+    /// everyone else (and a master impersonating someone) gets `503` +
+    /// `Retry-After: 1`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn corrupt_rbac_repair_delete_passes_the_ha_gates_during_bringup() {
+        use rk_store_api::{KvStore as _, TxnRequest};
+
+        let store = open_ephemeral_store();
+        let corrupt_key = b"/registry/clusterroles/corrupt-rbac-entry";
+        store
+            .txn(TxnRequest::put(
+                corrupt_key.as_slice(),
+                b"\xff\xff\xff\xff\x00corrupt-protobuf".as_slice(),
+            ))
+            .await
+            .expect("seed corrupt RBAC object");
+        let apf = Arc::new(ApfController::with_bootstrap(rk_apf::ApfConfig::default()));
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()).with_flowcontrol(Arc::clone(&apf)));
+        assert!(!pipeline.flowcontrol_loaded());
+
+        let mut ha = rk_raft_store::ha::HaConfig::new(0x7e57, 1, &[1, 2, 3]);
+        ha.max_entry_bytes = 64 << 10;
+        let ha_cfg = rk_raft_store::ha::HaStoreConfig::new(ha);
+        let wal = rk_wal::MemStore::new(rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 8,
+        })
+        .expect("wal");
+        let ha = Arc::new(
+            HaRaftStore::open(
+                ha_cfg,
+                wal,
+                rk_raft_store::MemCheckpointStore::default(),
+                |_inbound| Ok(NoNet),
+            )
+            .expect("open HA replica"),
+        );
+        let publisher = Arc::new(crate::controllers::RbacSnapshotPublisher::new(Arc::new(
+            rk_authz::SnapshotStore::new(rk_authz::RbacObjectCache::new().compile()),
+        )));
+        let admission_installed = Arc::new(AtomicBool::new(false));
+        let fresh = Arc::new(RbacFreshness::new(
+            Arc::clone(&ha),
+            publisher,
+            Arc::clone(&admission_installed),
+        ));
+        let (addr, shutdown_tx, stop_tx, task) = spawn_test_conn_server_with(
+            Arc::clone(&pipeline),
+            Arc::clone(&apf),
+            DEFAULT_BODY_READ_TIMEOUT,
+            Some(fresh),
+        )
+        .await;
+
+        let path = "/apis/rbac.authorization.k8s.io/v1/clusterroles/corrupt-rbac-entry";
+        let break_glass = br#"{"kind":"DeleteOptions","apiVersion":"v1","ignoreStoreReadErrorWithClusterBreakingPotential":true}"#;
+        // Not a master: gated.
+        let (code, hdrs, body) = send_h2(
+            addr,
+            "DELETE",
+            path,
+            &[("authorization", "Bearer bob-token")],
+            break_glass,
+        )
+        .await;
+        assert_eq!(code, 503, "{body}");
+        assert_eq!(
+            hdrs.get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        // A master impersonating someone: gated too.
+        let (code, _, body) = send_h2(
+            addr,
+            "DELETE",
+            path,
+            &[
+                ("authorization", "Bearer admin"),
+                ("impersonate-user", "bob"),
+            ],
+            break_glass,
+        )
+        .await;
+        assert_eq!(code, 503, "{body}");
+        // The master's own break-glass repair goes through.
+        let (code, _, body) = send_h2(
+            addr,
+            "DELETE",
+            path,
+            &[("authorization", "Bearer admin")],
+            break_glass,
+        )
+        .await;
+        assert_eq!(code, 200, "repair DELETE: {body}");
+        assert!(
+            store
+                .get(corrupt_key.as_slice(), None)
+                .await
+                .expect("get")
+                .0
+                .is_none(),
+            "corrupt entry must be gone"
+        );
+        assert!(!admission_installed.load(Ordering::Acquire));
+
+        stop_tx.send_replace(Some(Instant::now()));
+        let _ignored = shutdown_tx.send(());
+        let _joined = task.await;
+        tokio::task::spawn_blocking(move || {
+            ha.shutdown();
+            store.shutdown();
+        })
+        .await
+        .expect("shutdown stores");
     }
 }
