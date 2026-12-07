@@ -1547,6 +1547,14 @@ pub trait PodRuntime: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         core::future::ready(Ok(()))
     }
+    /// Detaches any host-visible bind-mount staging directory created for
+    /// `pod_uid` (no-op for runtimes that do not stage mounts on the host).
+    /// Called across every pod before stopping any sandbox during shutdown
+    /// teardown so a staged recursive `hostPath: /` clone never pins another
+    /// pod's sandbox namespace mountpoints (`EBUSY` on `stop_sandbox`).
+    fn unstage_pod_mounts(&self, _pod_uid: &str) -> impl Future<Output = Result<()>> + Send {
+        core::future::ready(Ok(()))
+    }
     /// [`Self::stop_sandbox`] keeping `hold` alive until the stop has
     /// completely finished — even when this future is dropped first
     /// ([`TeardownHold`]).

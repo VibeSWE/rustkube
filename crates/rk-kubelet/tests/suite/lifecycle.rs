@@ -758,3 +758,46 @@ async fn pod_status_observed_generation_converges_across_updates() {
     }
     h.kubelet.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_teardown_unstages_all_pods_before_stopping_any_sandbox() {
+    let h = Harness::start().await;
+    let uid_a = h
+        .create_pod(&pod("pod-a", vec![container("app")]))
+        .metadata
+        .uid;
+    let uid_b = h
+        .create_pod(&pod("pod-b", vec![container("app")]))
+        .metadata
+        .uid;
+    wait_until("both pods Ready", Duration::from_secs(30), || {
+        h.pod("pod-a")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+            && h.pod("pod-b")
+                .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+
+    h.kubelet.shutdown().await;
+    let ops_before = h.rt.op_names().len();
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 2);
+
+    let op_names = h.rt.op_names();
+    let ops = op_names.get(ops_before..).unwrap_or_default();
+    let unstage_a = ops
+        .iter()
+        .position(|o| o == &format!("unstage_pod_mounts {uid_a}"))
+        .expect("unstage_pod_mounts pod-a");
+    let unstage_b = ops
+        .iter()
+        .position(|o| o == &format!("unstage_pod_mounts {uid_b}"))
+        .expect("unstage_pod_mounts pod-b");
+    let first_stop_sandbox = ops
+        .iter()
+        .position(|o| o.starts_with("stop_sandbox "))
+        .expect("stop_sandbox");
+    assert!(
+        unstage_a < first_stop_sandbox && unstage_b < first_stop_sandbox,
+        "all pods must be unstaged before any sandbox stops: {ops:?}"
+    );
+}

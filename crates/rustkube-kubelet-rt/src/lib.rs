@@ -3072,6 +3072,15 @@ impl PodRuntime for RtPodRuntime {
         self.blocking(move |i| i.release_exited_rootfs(&uid)).await
     }
 
+    async fn unstage_pod_mounts(&self, pod: &str) -> Result<()> {
+        let uid = pod_uid(pod)?;
+        self.blocking(move |i| match i.cfg.volume_root.as_deref() {
+            Some(vroot) => unstage_mounts(vroot, &uid, None),
+            None => Ok(()),
+        })
+        .await
+    }
+
     async fn remove_sandbox_held(&self, pod: &str, hold: TeardownHold) -> Result<()> {
         let uid = pod_uid(pod)?;
         self.blocking_held(hold, move |i| i.remove_sandbox(&uid))
@@ -3131,7 +3140,15 @@ impl PodRuntime for RtPodRuntime {
         let id = cid(id)?;
         self.blocking(move |i| {
             i.call(LAUNCH_REQUEST_TIMEOUT, |c| c.start_container(id))
-                .map_err(|e| rt_err("start container", &e))
+                .map_err(|e| rt_err("start container", &e))?;
+            // The launcher already bind-mounted staged `hostPath` volumes into
+            // the container's private mount namespace before `start_container`
+            // returned, and a started container can never be started again.
+            // Detach the host-visible staging clone now so subsequent
+            // `hostPath: /` stagings (e.g. `kubectl debug node/`) never clone
+            // earlier stagings or pin other pods' sandbox nsfs mountpoints.
+            let _ = i.unstage_container(&id);
+            Ok(())
         })
         .await
     }

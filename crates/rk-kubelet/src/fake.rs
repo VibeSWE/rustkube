@@ -2401,6 +2401,13 @@ impl PodRuntime for FakeRuntime {
         ready(Ok(()))
     }
 
+    fn unstage_pod_mounts(&self, pod_uid: &str) -> impl Future<Output = Result<()>> + Send {
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, format!("unstage_pod_mounts {pod_uid}"));
+        drop(st);
+        ready(Ok(()))
+    }
+
     fn remove_sandbox_held(
         &self,
         pod_uid: &str,

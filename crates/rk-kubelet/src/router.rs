@@ -896,6 +896,20 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
+    fn unstage_pod_mounts(&self, pod_uid: &str) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            self.on_pod_owner_or_all(pod_uid, |b| async move {
+                match b {
+                    Backend::Default => Box::pin(self.default.unstage_pod_mounts(pod_uid)).await,
+                    Backend::Alternate(i) => {
+                        Box::pin(self.alt(i)?.unstage_pod_mounts(pod_uid)).await
+                    }
+                }
+            })
+            .await
+        }
+    }
+
     fn stop_sandbox_held(
         &self,
         pod_uid: &str,
