@@ -4630,6 +4630,15 @@ impl<E: KubeletEnv> Worker<E> {
         } else if !Box::pin(self.release_container_filesystems()).await {
             ok = false;
         }
+        // Release every cached `O_PATH` `VolumeHandle` this worker holds on
+        // the pod's volume / CSI mounts BEFORE `vols.teardown(&uid)`, so CSI
+        // `NodeUnpublishVolume` (`umount`) is never blocked with `EBUSY` by
+        // the kubelet process itself.
+        self.st.volumes = None;
+        self.st.resolv_conf = None;
+        self.st.etc_hosts = None;
+        self.st.etc_hosts_ips = None;
+        self.st.term_sources.clear();
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
         let torn = tokio::task::spawn_blocking(move || vols.teardown(&uid)).await;

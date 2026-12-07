@@ -3353,6 +3353,12 @@ pub struct FakeVolumes {
     /// records: written by setup, kept across a simulated kubelet restart,
     /// dropped by teardown).
     image_records: Mutex<BTreeMap<String, BTreeMap<String, crate::volumes::ImageVolume>>>,
+    /// Weak refs to `VolumeHandle`s returned by [`VolumeManager::setup`] per
+    /// pod UID, inspected when [`VolumeManager::teardown`] runs.
+    issued_handles: Mutex<BTreeMap<String, Vec<std::sync::Weak<std::os::fd::OwnedFd>>>>,
+    /// Number of issued `VolumeHandle`s still alive when
+    /// [`VolumeManager::teardown`] ran for each pod UID.
+    live_handles_at_teardown: Mutex<BTreeMap<String, usize>>,
 }
 
 impl FakeVolumes {
@@ -3450,6 +3456,13 @@ impl FakeVolumes {
     pub fn setup_count(&self, pod_uid: &str) -> u32 {
         lock(&self.setups).get(pod_uid).copied().unwrap_or(0)
     }
+
+    /// Number of `VolumeHandle`s issued by [`VolumeManager::setup`] that were
+    /// still alive when [`VolumeManager::teardown`] ran for `pod_uid`.
+    #[must_use]
+    pub fn live_handles_at_teardown(&self, pod_uid: &str) -> Option<usize> {
+        lock(&self.live_handles_at_teardown).get(pod_uid).copied()
+    }
 }
 
 impl VolumeManager for FakeVolumes {
@@ -3482,7 +3495,12 @@ impl VolumeManager for FakeVolumes {
                         OFlags::PATH | OFlags::CLOEXEC,
                         Mode::empty(),
                     ) {
-                        handles.insert(p.name.clone(), VolumeHandle::new(fd));
+                        let handle = VolumeHandle::new(fd);
+                        lock(&self.issued_handles)
+                            .entry(pod_uid.to_owned())
+                            .or_default()
+                            .push(handle.downgrade());
+                        handles.insert(p.name.clone(), handle);
                     }
                 }
             }
@@ -3546,6 +3564,10 @@ impl VolumeManager for FakeVolumes {
                 return Err(err(ErrorKind::Volume, "injected volume teardown failure"));
             }
         }
+        let live = lock(&self.issued_handles)
+            .get(pod_uid)
+            .map_or(0, |ws| ws.iter().filter(|w| w.upgrade().is_some()).count());
+        lock(&self.live_handles_at_teardown).insert(pod_uid.to_owned(), live);
         lock(&self.active).remove(pod_uid);
         lock(&self.image_records).remove(pod_uid);
         lock(&self.teardowns).push(pod_uid.to_owned());

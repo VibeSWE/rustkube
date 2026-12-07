@@ -310,6 +310,13 @@ impl VolumeHandle {
     pub fn new(fd: OwnedFd) -> Self {
         Self(Arc::new(fd))
     }
+
+    /// Weak reference to the underlying fd, used by test doubles to verify
+    /// every cached handle was dropped before volume teardown (`umount`).
+    #[must_use]
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<OwnedFd> {
+        Arc::downgrade(&self.0)
+    }
 }
 
 impl AsFd for VolumeHandle {
