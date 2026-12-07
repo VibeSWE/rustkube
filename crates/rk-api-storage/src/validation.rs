@@ -196,13 +196,13 @@ fn validate_allowed_topologies(terms: &[TopologySelectorTerm], path: &FieldPath)
                 errs.push(e);
             }
         }
-        if expr_map.is_empty() || !seen.insert(expr_map) {
-            if errs.len() < MAX_TOPOLOGY_VALIDATION_ERRORS {
-                errs.push(FieldError::duplicate(
-                    &ip.child("matchLabelExpressions"),
-                    "",
-                ));
-            }
+        if (expr_map.is_empty() || !seen.insert(expr_map))
+            && errs.len() < MAX_TOPOLOGY_VALIDATION_ERRORS
+        {
+            errs.push(FieldError::duplicate(
+                &ip.child("matchLabelExpressions"),
+                "",
+            ));
         }
         if errs.len() >= MAX_TOPOLOGY_VALIDATION_ERRORS {
             break;
