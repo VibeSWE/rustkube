@@ -1248,9 +1248,10 @@ async fn v9_volume_controllers_binding_revocation_stops_binding_until_restored()
         .max()
         .unwrap_or(0);
 
-    // A new claim matching the Available PV: the binder's own `update` on
-    // `persistentvolumes/rm-v9-pv-b` (writing `spec.claimRef`) is RBAC-denied
-    // and the claim is not bound while revoked.
+    // A new claim matching the Available PV: the binder's own `bind()` path
+    // (`get persistentvolumeclaims/rm-v9-claim-b` live-claim re-check, or
+    // `update persistentvolumes/rm-v9-pv-b` writing `spec.claimRef`) is
+    // RBAC-denied and the claim is not bound while revoked.
     admin
         .post(
             "/api/v1/namespaces/default/persistentvolumeclaims",
@@ -1264,17 +1265,18 @@ async fn v9_volume_controllers_binding_revocation_stops_binding_until_restored()
             r.seq > revoked_at
                 && r.username == VOLUME_CONTROLLERS_USER
                 && r.decision == AuditDecision::Deny
-                && r.verb == "update"
-                && r.resource == "persistentvolumes"
-                && r.name == VOLUME
                 && r.subresource.is_empty()
+                && ((r.verb == "get" && r.resource == "persistentvolumeclaims" && r.name == CLAIM)
+                    || (r.verb == "update"
+                        && r.resource == "persistentvolumes"
+                        && r.name == VOLUME))
         });
         if denied {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "no RBAC-denied volume-controller update on persistentvolumes/{VOLUME} after revoking the V9 binding"
+            "no RBAC-denied volume-controller bind call on {CLAIM}/{VOLUME} after revoking the V9 binding"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

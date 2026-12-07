@@ -3327,9 +3327,9 @@ mod tests {
 
     fn role_allows(role: &ClusterRole, group: &str, resource: &str, verb: &str) -> bool {
         role.rules.iter().flatten().any(|r| {
-            r.api_groups.iter().any(|g| g == group)
-                && r.resources.iter().any(|x| x == resource)
-                && r.verbs.iter().flatten().any(|v| v == verb)
+            r.api_groups.iter().any(|g| g == "*" || g == group)
+                && r.resources.iter().any(|x| x == "*" || x == resource)
+                && r.verbs.iter().flatten().any(|v| v == "*" || v == verb)
         })
     }
 

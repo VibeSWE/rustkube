@@ -40,9 +40,9 @@ fn svm_json(name: &str, group: &str, resource: &str) -> serde_json::Value {
 #[allow(clippy::too_many_lines)]
 async fn storage_version_migrations_are_served_and_migrated() {
     let dir = TempDir::new().unwrap();
-    let handle = SingleNodeServer::start(ServerConfig::for_tests(dir.path()))
-        .await
-        .unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
     let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
     let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
     let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
