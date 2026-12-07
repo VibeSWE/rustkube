@@ -777,6 +777,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub: route.subresource(),
+            ns_pin: None,
         };
         if self.static_admits() {
             let mut obj = AdmissionObject::binding(b);
@@ -818,6 +819,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub: route.subresource(),
+            ns_pin: None,
         };
         if self.static_admits() {
             let obj = AdmissionObject::binding(b.clone());
