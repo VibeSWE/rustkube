@@ -5,7 +5,7 @@
 //! Lists and snapshots are split into frames that each fit [`crate::api::MAX_FRAME`].
 
 use std::os::fd::OwnedFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 
 use crate::api::{
@@ -140,10 +140,11 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
             // never covered by a volume (the launcher re-checks after resolution).
             return bad("mount container_path must not cover /sys/fs/cgroup");
         }
-        // `Bidirectional` (container mounts reach the host) only for an
-        // explicitly privileged container (holding every capability), any
-        // propagating mode only on a writable mount; the sandbox's user
-        // namespace is checked in `create_container` and the launcher
+        // Any propagating mode (`HostToContainer` or `Bidirectional`, across
+        // every volume type: `hostPath`, passed-fd, CSI publish, `emptyDir`,
+        // etc.) requires an explicitly privileged container holding every
+        // capability (`PRIVILEGED_CAPS`) and a writable mount; the sandbox's
+        // user namespace is checked in `create_container` and the launcher
         // re-checks everything.
         if let Err(e) = crate::launch::check_mount_propagation(
             m.propagation,
@@ -225,47 +226,48 @@ pub fn is_strict_relative(p: &str) -> bool {
                 .all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 255))
 }
 
-/// B3 source authorization, decided by **this daemon's** flags only (a
-/// caller-supplied bit never widens it):
-/// * a non-`host_path` mount needs rt's `--volume-root` and a `source_root`
-///   strictly below it (re-checked by the launcher on the pinned
-///   `--volume-root` fd at every launch, including recovered ones);
-/// * a kubelet-validated `host_path` mount (`m.host_path == true`) needs an
-///   `--allow-host-path` prefix the `source_root` equals or lies strictly
-///   below ([`host_path_allowed`]); it is verified against its mandatory
-///   pinned `root_identity` at launch time. Without any `--allow-host-path`
-///   every `host_path` mount is refused, so with neither flag **all** mounts
-///   are disabled.
+/// Strict `--volume-root` confinement with NO `host_path` exemption:
+/// * every path-based mount (`!m.source_fd`) requires rt's `--volume-root`,
+///   must NOT have `m.host_path` set (path-based `hostPath` requests are
+///   rejected, never exempted), and its `source_root` must lie strictly below
+///   `--volume-root` (re-opened from the pinned `--volume-root` fd at every
+///   launch);
+/// * every fd-passed mount (`m.source_fd == true`) is authorized by the
+///   kubelet-supplied `SCM_RIGHTS` file descriptor (never opened by pathname
+///   in rt or the launcher); `passed_fds` must match the exact count of
+///   `source_fd == true` mounts.
 ///
-/// Checked at create and again at every start (against the current flags).
+/// Checked at create and again at every start (against the current flags and
+/// live passed fds).
 ///
 /// # Errors
 /// `InvalidArgument` with the reason.
 pub fn validate_mount_roots(
     s: &ContainerSpec,
     volume_root: Option<&Path>,
-    allow_host_paths: &[PathBuf],
+    passed_fds: usize,
 ) -> Result<(), ApiErr> {
+    let expected_fds = s.mounts.iter().filter(|m| m.source_fd).count();
+    if passed_fds != expected_fds {
+        return Err(api_err(
+            ErrorCode::InvalidArgument,
+            format!(
+                "mount source_fd count mismatch: spec requires {expected_fds} passed fd(s), got {passed_fds}"
+            ),
+        ));
+    }
     for m in &s.mounts {
-        let src = Path::new(&m.source_root);
-        if m.host_path {
-            if !host_path_allowed(src, allow_host_paths) {
-                return Err(api_err(
-                    ErrorCode::InvalidArgument,
-                    if allow_host_paths.is_empty() {
-                        format!(
-                            "hostPath mount source_root {:?} requires rt --allow-host-path (none configured: hostPath mounts disabled)",
-                            m.source_root
-                        )
-                    } else {
-                        format!(
-                            "hostPath mount source_root {:?} is not below any rt --allow-host-path",
-                            m.source_root
-                        )
-                    },
-                ));
-            }
+        if m.source_fd {
             continue;
+        }
+        if m.host_path {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "hostPath mount source_root {:?} requires a passed source fd (source_fd=true); path-based hostPath mounts are not exempted from --volume-root",
+                    m.source_root
+                ),
+            ));
         }
         let Some(root) = volume_root else {
             return Err(api_err(
@@ -273,6 +275,7 @@ pub fn validate_mount_roots(
                 "mounts require rt --volume-root (none configured: bind mounts disabled)",
             ));
         };
+        let src = Path::new(&m.source_root);
         if !ids::is_strictly_below(src, root) {
             return Err(api_err(
                 ErrorCode::InvalidArgument,
@@ -284,19 +287,6 @@ pub fn validate_mount_roots(
         }
     }
     Ok(())
-}
-
-/// `true` when the (normalized absolute) `source_root` equals or lies
-/// strictly below one of the daemon's `--allow-host-path` prefixes
-/// (lexical, component-wise; the launcher additionally requires the
-/// opened inode's real path below a prefix and checks the pinned identity,
-/// [`crate::launch::open_host_path_mount_source`]).
-#[must_use]
-pub fn host_path_allowed(source_root: &Path, allow_host_paths: &[PathBuf]) -> bool {
-    ids::is_normalized_absolute(source_root)
-        && allow_host_paths
-            .iter()
-            .any(|p| source_root == p.as_path() || ids::is_strictly_below(source_root, p))
 }
 
 /// Validates a sandbox spec (hostname: `[A-Za-z0-9.-]{1,64}`, or empty when
@@ -501,8 +491,20 @@ impl Rt {
         self.reply(i, req_id, resp, Vec::new());
     }
 
-    /// Dispatches one request.
-    pub(crate) fn handle(&mut self, i: usize, req_id: u32, req: Request) {
+    /// Dispatches one request (plus any `SCM_RIGHTS` fds attached to it).
+    pub(crate) fn handle(&mut self, i: usize, req_id: u32, req: Request, fds: Vec<OwnedFd>) {
+        if !matches!(req, Request::CreateContainer(_)) && !fds.is_empty() {
+            drop(fds);
+            self.reply_result(
+                i,
+                req_id,
+                Err(api_err(
+                    ErrorCode::InvalidArgument,
+                    "unexpected file descriptors attached to request",
+                )),
+            );
+            return;
+        }
         match req {
             Request::Version => {
                 let resp = Response::Version {
@@ -551,7 +553,10 @@ impl Rt {
                 self.reply_raw(i, frames);
             }
             Request::CreateContainer(spec) => {
-                let r = self.create_container(*spec).map(|()| Response::Ok);
+                let ver = self.conn_proto(i);
+                let r = self
+                    .create_container(*spec, fds, ver)
+                    .map(|()| Response::Ok);
                 self.reply_result(i, req_id, r);
             }
             Request::StartContainer(id) => {
@@ -859,7 +864,21 @@ impl Rt {
             .collect()
     }
 
-    fn create_container(&mut self, spec: ContainerSpec) -> Result<(), ApiErr> {
+    fn create_container(
+        &mut self,
+        spec: ContainerSpec,
+        fds: Vec<OwnedFd>,
+        proto: u8,
+    ) -> Result<(), ApiErr> {
+        use std::os::fd::AsFd as _;
+        if (!fds.is_empty() || spec.mounts.iter().any(|m| m.source_fd))
+            && proto < api::API_VERSION_V3
+        {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                "fd-passed mounts require RT API version 3",
+            ));
+        }
         validate_container_spec(&spec, self.cfg.isolation)?;
         let (Some(id), Some(pod)) = (spec.id, spec.pod_uid.clone()) else {
             return Err(api_err(
@@ -905,11 +924,27 @@ impl Rt {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
-        validate_mount_roots(
-            &spec,
-            self.cfg.volume_root.as_deref(),
-            &self.cfg.allow_host_paths,
-        )?;
+        validate_mount_roots(&spec, self.cfg.volume_root.as_deref(), fds.len())?;
+        let mut fd_iter = fds.into_iter();
+        let mut mount_fds: Vec<Option<OwnedFd>> = Vec::with_capacity(spec.mounts.len());
+        for m in &spec.mounts {
+            if m.source_fd {
+                let fd = fd_iter.next().ok_or_else(|| {
+                    api_err(ErrorCode::InvalidArgument, "missing passed mount source fd")
+                })?;
+                crate::launch::validate_passed_mount_fd(fd.as_fd(), m.root_identity)
+                    .map_err(|e| api_err(ErrorCode::InvalidArgument, e.to_string()))?;
+                mount_fds.push(Some(fd));
+            } else {
+                mount_fds.push(None);
+            }
+        }
+        if fd_iter.next().is_some() {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                "extra passed mount source fds",
+            ));
+        }
         if !ids::is_strictly_below(Path::new(&spec.log_path), &self.cfg.log_root) {
             return Err(api_err(
                 ErrorCode::InvalidArgument,
@@ -939,6 +974,9 @@ impl Rt {
             })?;
         self.append_at(EventKind::ContainerCreated(Box::new(spec)), created_ns)
             .map_err(|e| journal_err(&e))?;
+        if mount_fds.iter().any(Option::is_some) {
+            self.pending_mount_fds.insert(id, mount_fds);
+        }
         Ok(())
     }
 
@@ -1092,6 +1130,7 @@ impl Rt {
         let leaf = pod.as_ref().and_then(|p| self.existing_leaf_for(p, id));
         self.append(EventKind::ContainerRemoved(*id))
             .map_err(|e| journal_err(&e))?;
+        self.pending_mount_fds.remove(id);
         self.iso_ledger.forget(id);
         if let Some(leaf) = leaf {
             let _ = self.remove_leaf(*id, leaf);
@@ -1311,12 +1350,16 @@ mod tests {
             user_ns: None,
         })
         .unwrap();
-        rt.create_container(ContainerSpec {
-            id: Some(id),
-            pod_uid: Some(pod),
-            argv: vec!["/bin/true".into()],
-            ..ContainerSpec::default()
-        })
+        rt.create_container(
+            ContainerSpec {
+                id: Some(id),
+                pod_uid: Some(pod),
+                argv: vec!["/bin/true".into()],
+                ..ContainerSpec::default()
+            },
+            Vec::new(),
+            api::API_VERSION,
+        )
         .unwrap();
         let created_ns = rt.journal.state().containers[&id].created_ns;
         assert_eq!(
@@ -1460,7 +1503,7 @@ mod tests {
             .expire_exec_acks(std::time::Instant::now() + std::time::Duration::from_millis(1));
         assert_eq!(expired, 1);
         assert_eq!(late.wait().unwrap().signal(), Some(9));
-        rt.handle(i, 6, Request::ExecAck { exec_req_id: 5 });
+        rt.handle(i, 6, Request::ExecAck { exec_req_id: 5 }, Vec::new());
         assert!(
             matches!(
                 answer(6),
@@ -1473,7 +1516,7 @@ mod tests {
         );
 
         // 2. Unknown token (the client's side-effect-free capability probe).
-        rt.handle(i, 7, Request::ExecAck { exec_req_id: 0 });
+        rt.handle(i, 7, Request::ExecAck { exec_req_id: 0 }, Vec::new());
         assert!(matches!(
             answer(7),
             Response::Error {
@@ -1484,10 +1527,10 @@ mod tests {
 
         // 3. A timely ack transfers ownership: `Ok`, and the process survives.
         let mut kept = send_exec(&mut rt, 8, EXEC_ACK_TIMEOUT);
-        rt.handle(i, 9, Request::ExecAck { exec_req_id: 8 });
+        rt.handle(i, 9, Request::ExecAck { exec_req_id: 8 }, Vec::new());
         assert_eq!(answer(9), Response::Ok);
         // A second ack for the same exec is no longer pending.
-        rt.handle(i, 10, Request::ExecAck { exec_req_id: 8 });
+        rt.handle(i, 10, Request::ExecAck { exec_req_id: 8 }, Vec::new());
         assert!(matches!(
             answer(10),
             Response::Error {
@@ -1571,6 +1614,7 @@ mod tests {
             root_identity: Some((1, 2)),
             host_path: false,
             propagation: Default::default(),
+            source_fd: false,
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -1631,6 +1675,7 @@ mod tests {
             root_identity: Some((1, 2)),
             host_path: false,
             propagation: p,
+            source_fd: false,
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -1643,43 +1688,52 @@ mod tests {
                     validate_container_spec(&s, Isolation::Full).unwrap();
                     check_userns_propagation(&s).unwrap();
                 }
-                s.mounts = vec![mount(P::HostToContainer, false)];
+            }
+        }
+        // B1 (Astra R2 P0): BOTH `HostToContainer` and `Bidirectional` need
+        // the explicit `privileged` flag **and** every capability across EVERY
+        // volume type (CSI publish / in-root `!host_path && !source_fd`,
+        // `hostPath`, and passed-fd): neither flag alone authorizes it, and
+        // submounts propagated in later are neither read-only nor idmapped.
+        for p in [P::HostToContainer, P::Bidirectional] {
+            for (host_path, source_fd) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let mut m = mount(p, false);
+                m.host_path = host_path;
+                m.source_fd = source_fd;
+                s.mounts = vec![m];
+                for (privileged, caps) in [
+                    (false, 0),
+                    (false, crate::launch::PRIVILEGED_CAPS),
+                    (true, crate::launch::PRIVILEGED_CAPS & !(1 << 21)),
+                    (true, 0),
+                ] {
+                    s.privileged = privileged;
+                    s.capabilities = caps;
+                    let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
+                    assert_eq!(code, ErrorCode::InvalidArgument);
+                    assert!(
+                        msg.contains("privileged"),
+                        "{p:?} hp={host_path} fd={source_fd} {privileged} {caps:x}: {msg}"
+                    );
+                }
+                s.privileged = true;
+                s.capabilities = crate::launch::PRIVILEGED_CAPS;
                 validate_container_spec(&s, Isolation::Full).unwrap();
-                // Submounts propagated in later are neither idmapped nor
-                // read-only: refused in a user namespace and on `ro`.
                 let (code, msg) = check_userns_propagation(&s).unwrap_err();
                 assert_eq!(code, ErrorCode::InvalidArgument);
                 assert!(msg.contains("hostUsers: false"), "{msg}");
-                s.mounts = vec![mount(P::HostToContainer, true)];
+
+                let mut m_ro = mount(p, true);
+                m_ro.host_path = host_path;
+                m_ro.source_fd = source_fd;
+                s.mounts = vec![m_ro];
                 let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
                 assert_eq!(code, ErrorCode::InvalidArgument);
                 assert!(msg.contains("read-only"), "{msg}");
             }
         }
-        // `Bidirectional` needs the explicit `privileged` flag **and** every
-        // capability: neither alone authorizes it.
-        s.mounts = vec![mount(P::Bidirectional, false)];
-        for (privileged, caps) in [
-            (false, crate::launch::PRIVILEGED_CAPS),
-            (true, crate::launch::PRIVILEGED_CAPS & !(1 << 21)),
-            (true, 0),
-        ] {
-            s.privileged = privileged;
-            s.capabilities = caps;
-            let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
-            assert_eq!(code, ErrorCode::InvalidArgument);
-            assert!(msg.contains("privileged"), "{privileged} {caps:x}: {msg}");
-        }
-        s.privileged = true;
-        s.capabilities = crate::launch::PRIVILEGED_CAPS;
-        s.mounts = vec![mount(P::Bidirectional, true)];
-        let (_, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
-        assert!(msg.contains("read-only"), "{msg}");
-        s.mounts = vec![mount(P::Bidirectional, false)];
-        validate_container_spec(&s, Isolation::Full).unwrap();
-        let (code, msg) = check_userns_propagation(&s).unwrap_err();
-        assert_eq!(code, ErrorCode::InvalidArgument);
-        assert!(msg.contains("hostUsers: false"), "{msg}");
     }
 
     #[test]
@@ -1722,10 +1776,10 @@ mod tests {
         s.hostname.clear();
         assert!(validate_sandbox_spec(&s).is_ok());
 
-        // B3: a `host_path` mount is accepted only below a daemon-configured
-        // `--allow-host-path` (never because the caller set the bit), and
-        // regular mounts only strictly below `--volume-root`; with neither
-        // flag every mount is refused.
+        // Strict --volume-root confinement with NO host_path exemption:
+        // a hostPath mount outside --volume-root is accepted ONLY when
+        // `source_fd: true` AND the matching SCM_RIGHTS fd count is present;
+        // any path-based hostPath or out-of-root mount is rejected.
         let mut cs = spec();
         cs.rootfs = "/rootfs".into();
         cs.mounts = vec![crate::api::MountSpec {
@@ -1737,35 +1791,35 @@ mod tests {
             root_identity: Some((1, 2)),
             host_path: true,
             propagation: Default::default(),
+            source_fd: false,
         }];
         let vr = Some(Path::new("/var/lib/rk/kubelet/pods"));
-        let etc = [PathBuf::from("/etc")];
-        let kubelet = [PathBuf::from("/var/lib/rk/kubelet")];
-        validate_mount_roots(&cs, vr, &etc).unwrap();
-        validate_mount_roots(&cs, None, &etc).unwrap();
-        validate_mount_roots(&cs, None, &[PathBuf::from("/etc/hosts")]).unwrap();
-        for (vr, allow) in [(vr, &[][..]), (None, &[][..]), (vr, &kubelet[..])] {
-            let e = validate_mount_roots(&cs, vr, allow).unwrap_err();
+        // Path-based hostPath without a passed fd is ALWAYS rejected (no exemption).
+        for root in [vr, None] {
+            let e = validate_mount_roots(&cs, root, 0).unwrap_err();
             assert_eq!(e.0, ErrorCode::InvalidArgument);
-            assert!(e.1.contains("--allow-host-path"), "{}", e.1);
+            assert!(e.1.contains("passed source fd"), "{}", e.1);
         }
-        // Lexical component prefix only: `/etcetera` is not below `/etc`.
-        cs.mounts[0].source_root = "/etcetera".into();
-        assert!(validate_mount_roots(&cs, vr, &etc).is_err());
-        cs.mounts[0].source_root = "/var/lib/rk/kubelet/pods".into();
-        validate_mount_roots(&cs, vr, &kubelet).unwrap();
-        cs.mounts[0].source_root = "/etc/hosts".into();
+        // Even with `source_fd: true`, failing to pass the fd is rejected.
+        cs.mounts[0].source_fd = true;
+        let e = validate_mount_roots(&cs, vr, 0).unwrap_err();
+        assert_eq!(e.0, ErrorCode::InvalidArgument);
+        assert!(e.1.contains("source_fd count mismatch"), "{}", e.1);
+        // With `source_fd: true` and matching passed fd count: accepted (even without --volume-root).
+        validate_mount_roots(&cs, vr, 1).unwrap();
+        validate_mount_roots(&cs, None, 1).unwrap();
+        // Extra fds are rejected.
+        assert!(validate_mount_roots(&cs, vr, 2).is_err());
+
+        // Path-based non-hostPath mounts strictly require --volume-root.
         cs.mounts[0].host_path = false;
-        assert!(validate_mount_roots(&cs, vr, &etc).is_err());
-        assert!(validate_mount_roots(&cs, None, &etc).is_err());
+        cs.mounts[0].source_fd = false;
+        assert!(validate_mount_roots(&cs, vr, 0).is_err());
+        assert!(validate_mount_roots(&cs, None, 0).is_err());
         cs.mounts[0].source_root = "/var/lib/rk/kubelet/pods/p/volumes/v".into();
-        validate_mount_roots(&cs, vr, &[]).unwrap();
-        assert!(validate_mount_roots(&cs, None, &kubelet).is_err());
-        assert!(host_path_allowed(Path::new("/x/y"), &[PathBuf::from("/")]));
-        assert!(!host_path_allowed(
-            Path::new("/x/../y"),
-            &[PathBuf::from("/")]
-        ));
+        validate_mount_roots(&cs, vr, 0).unwrap();
+        assert!(validate_mount_roots(&cs, None, 0).is_err());
+        assert!(validate_mount_roots(&cs, vr, 1).is_err());
     }
 
     /// B4: a `hostNetwork` sandbox is created (never `Unsupported`), reported
@@ -1795,12 +1849,16 @@ mod tests {
                 .any(|s| s.spec == spec(&pod) && s.state == SandboxState::Ready)
         );
         let id = ContainerId::new("c1").unwrap();
-        rt.create_container(ContainerSpec {
-            id: Some(id),
-            pod_uid: Some(pod.clone()),
-            argv: vec!["/bin/true".into()],
-            ..ContainerSpec::default()
-        })
+        rt.create_container(
+            ContainerSpec {
+                id: Some(id),
+                pod_uid: Some(pod.clone()),
+                argv: vec!["/bin/true".into()],
+                ..ContainerSpec::default()
+            },
+            Vec::new(),
+            api::API_VERSION,
+        )
         .unwrap();
         rt.finish_stop_sandbox(&pod).unwrap();
         assert!(
@@ -1920,6 +1978,208 @@ mod tests {
             rt.create_sandbox(&sb_valid).unwrap_err().0,
             ErrorCode::Unsupported
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Seam test (P0 #7, upstream runc model):
+    /// * a `hostPath` outside `--volume-root` works ONLY through a passed
+    ///   `SCM_RIGHTS` fd (`source_fd: true`, API v3);
+    /// * RT rejects path-based out-of-root mounts (`host_path: false`),
+    ///   path-based `hostPath` mounts (`host_path: true, source_fd: false` —
+    ///   no exemption), fd-less `source_fd: true` requests, and bad fds;
+    /// * a `hostPath` traversed through a symlink works with upstream
+    ///   semantics (`openat2(O_PATH, RESOLVE_NO_MAGICLINKS)`);
+    /// * after an `rt` restart (journal recovered, `pending_mount_fds` empty),
+    ///   `StartContainer` fails closed rather than opening by pathname;
+    /// * `RemoveContainer` drops `pending_mount_fds` cleanly.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn host_path_requires_passed_fd_over_uds_and_rejects_path_only_or_missing_fd() {
+        use crate::api::{API_VERSION_V2, API_VERSION_V3, MountSpec};
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (mut rt, _anchor, dir) = crate::rt::testkit::rt("hp-fd-seam");
+        let vroot = dir.join("pods");
+        let outside = dir.join("outside-host");
+        let real_target = dir.join("real-target");
+        let sym_link = dir.join("sym-host");
+        let rootfs = dir.join("rootfs");
+        for d in [&vroot, &outside, &real_target, &rootfs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&real_target, &sym_link).unwrap();
+
+        rt.cfg.isolation = Isolation::Full;
+        rt.cfg.volume_root = Some(vroot.clone());
+        let pod = PodUid::new("p-hp-seam").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            user_ns: None,
+        })))
+        .unwrap();
+
+        let open_hp = |p: &Path| {
+            rustix::fs::openat2(
+                rustix::fs::CWD,
+                p,
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+                rustix::fs::ResolveFlags::NO_MAGICLINKS,
+            )
+            .unwrap()
+        };
+        let stat_id = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+        let make_spec = |id: &str, m: MountSpec| ContainerSpec {
+            id: Some(ContainerId::new(id).unwrap()),
+            pod_uid: Some(pod.clone()),
+            name: id.into(),
+            argv: vec!["/bin/true".into()],
+            rootfs: rootfs.to_string_lossy().into_owned(),
+            mounts: vec![m],
+            ..ContainerSpec::default()
+        };
+
+        // 1. Out-of-root path-based mount (host_path: false): rejected.
+        let path_out = MountSpec {
+            source_root: outside.to_string_lossy().into_owned(),
+            container_path: "/mnt".into(),
+            root_identity: Some(stat_id(&outside)),
+            host_path: false,
+            source_fd: false,
+            ..MountSpec::default()
+        };
+        assert_eq!(
+            rt.create_container(make_spec("c-out", path_out), Vec::new(), API_VERSION_V3)
+                .unwrap_err()
+                .0,
+            ErrorCode::InvalidArgument
+        );
+
+        // 2. Path-based hostPath without passed fd (host_path: true, source_fd: false):
+        //    REJECTED, not exempted — even when `RtConfig::parse` accepted the
+        //    deprecated `--allow-host-path <outside>` rolling-upgrade flag!
+        let parsed_legacy = crate::rt::RtConfig::parse(
+            [
+                "--anchor",
+                "a",
+                "--run-dir",
+                "/run/rk",
+                "--volume-root",
+                &vroot.to_string_lossy(),
+                "--allow-host-path",
+                &outside.to_string_lossy(),
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(parsed_legacy.volume_root.as_deref(), Some(vroot.as_path()));
+        let path_hp = MountSpec {
+            source_root: outside.to_string_lossy().into_owned(),
+            container_path: "/mnt".into(),
+            root_identity: Some(stat_id(&outside)),
+            host_path: true,
+            source_fd: false,
+            ..MountSpec::default()
+        };
+        let (code, msg) = rt
+            .create_container(make_spec("c-hp-nofd", path_hp), Vec::new(), API_VERSION_V3)
+            .unwrap_err();
+        assert_eq!(code, ErrorCode::InvalidArgument);
+        assert!(msg.contains("passed source fd"), "{msg}");
+
+        // 3. source_fd: true with 0 fds attached: REJECTED.
+        let fd_hp = MountSpec {
+            source_root: outside.to_string_lossy().into_owned(),
+            container_path: "/mnt".into(),
+            root_identity: Some(stat_id(&outside)),
+            host_path: true,
+            source_fd: true,
+            ..MountSpec::default()
+        };
+        assert_eq!(
+            rt.create_container(
+                make_spec("c-fd-missing", fd_hp.clone()),
+                Vec::new(),
+                API_VERSION_V3
+            )
+            .unwrap_err()
+            .0,
+            ErrorCode::InvalidArgument
+        );
+
+        // 4. source_fd: true on pre-v3 connection: REJECTED.
+        assert_eq!(
+            rt.create_container(
+                make_spec("c-fd-v2", fd_hp.clone()),
+                vec![open_hp(&outside)],
+                API_VERSION_V2
+            )
+            .unwrap_err()
+            .0,
+            ErrorCode::InvalidArgument
+        );
+
+        // 5. source_fd: true with wrong inode fd: REJECTED.
+        assert_eq!(
+            rt.create_container(
+                make_spec("c-fd-wrong", fd_hp.clone()),
+                vec![open_hp(&real_target)],
+                API_VERSION_V3
+            )
+            .unwrap_err()
+            .0,
+            ErrorCode::InvalidArgument
+        );
+
+        // 6. source_fd: true with valid pinned O_PATH fd (outside --volume-root): ACCEPTED.
+        let ok_id = ContainerId::new("c-fd-ok").unwrap();
+        rt.create_container(
+            make_spec("c-fd-ok", fd_hp),
+            vec![open_hp(&outside)],
+            API_VERSION_V3,
+        )
+        .unwrap();
+        assert!(rt.pending_mount_fds.contains_key(&ok_id));
+
+        // 7. hostPath through a symlink resolved by kubelet: ACCEPTED, identity = target inode.
+        let sym_id = ContainerId::new("c-fd-sym").unwrap();
+        let sym_fd = open_hp(&sym_link);
+        let sym_st = rustix::fs::fstat(sym_fd.as_fd()).unwrap();
+        assert_eq!((sym_st.st_dev, sym_st.st_ino), stat_id(&real_target));
+        let sym_m = MountSpec {
+            source_root: sym_link.to_string_lossy().into_owned(),
+            container_path: "/mnt-sym".into(),
+            root_identity: Some((sym_st.st_dev, sym_st.st_ino)),
+            host_path: true,
+            source_fd: true,
+            ..MountSpec::default()
+        };
+        rt.create_container(make_spec("c-fd-sym", sym_m), vec![sym_fd], API_VERSION_V3)
+            .unwrap();
+        assert!(rt.pending_mount_fds.contains_key(&sym_id));
+
+        // 8. Simulate rt restart losing pending_mount_fds: StartContainer fails closed.
+        rt.pending_mount_fds.remove(&ok_id);
+        let (code, msg) = rt.start_container(ok_id).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition);
+        assert!(msg.contains("recreate container"), "{msg}");
+
+        // 9. RemoveContainer drops pending_mount_fds cleanly.
+        rt.remove_container(&sym_id).unwrap();
+        assert!(!rt.pending_mount_fds.contains_key(&sym_id));
+
         drop(std::fs::remove_dir_all(&dir));
     }
 }

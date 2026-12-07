@@ -124,17 +124,10 @@ pub struct RtConfig {
     pub cgroup_parent: PathBuf,
     /// Base for default log paths (`--log-root`).
     pub log_root: PathBuf,
-    /// Authorized pod-volumes root (`--volume-root`): every non-`host_path`
+    /// Authorized pod-volumes root (`--volume-root`): every non-`source_fd`
     /// bind-mount `source_root` must lie strictly below it. `None` disables
-    /// those mounts.
+    /// path-based mounts (passed-fd mounts via `SCM_RIGHTS` still work).
     pub volume_root: Option<PathBuf>,
-    /// Daemon-level `hostPath` authorization (`--allow-host-path`,
-    /// repeatable; default none): a `host_path` mount's `source_root` must
-    /// equal or lie strictly below one of these normalized absolute
-    /// prefixes ([`crate::handlers::validate_mount_roots`], re-checked at
-    /// start and by the launcher). Empty disables every `host_path` mount —
-    /// the caller's `host_path` bit alone never bypasses `--volume-root`.
-    pub allow_host_paths: Vec<PathBuf>,
     /// API uid allow-list (`--allow-uid`, repeatable; default: own uid).
     pub allow_uids: Vec<u32>,
     /// CRI log rotation (`--max-log-size`, `--max-log-files`).
@@ -167,7 +160,6 @@ impl RtConfig {
             cgroup_parent: PathBuf::from(DEFAULT_CGROUP_PARENT),
             log_root: PathBuf::from("/var/log/pods"),
             volume_root: None,
-            allow_host_paths: Vec::new(),
             allow_uids: Vec::new(),
             rotation: RotationPolicy {
                 max_size: 10 * 1024 * 1024,
@@ -213,12 +205,21 @@ impl RtConfig {
                 }
                 self.volume_root = Some(p);
             }
+            // B3 (rolling-upgrade compatibility): pre-P0#7 `managed_rt`
+            // passes `--allow-host-path <kubelet-dir>` and surviving
+            // `rustkube-anchor` processes reuse that argv on every respawn.
+            // Accept and ignore it as a deprecated no-op (still validating the
+            // argument shape so malformed argv cannot misalign flags), never
+            // re-enabling path-only `hostPath` grants.
             "--allow-host-path" => {
                 let p = PathBuf::from(v);
                 if !crate::ids::is_normalized_absolute(&p) {
                     return Err(bad("--allow-host-path must be a normalized absolute path"));
                 }
-                self.allow_host_paths.push(p);
+                emit!(
+                    "RK rt deprecated_flag flag=--allow-host-path value={} action=ignored",
+                    p.display()
+                );
             }
             "--allow-uid" => self
                 .allow_uids
@@ -300,6 +301,12 @@ pub struct Rt {
     /// startup, or at first use when the kubelet creates it lazily) and
     /// retained for the life of this rt (P1-1).
     pub(crate) volume_root_pin: Option<crate::launch::PinnedVolumeRoot>,
+    /// Pinned bind-mount source fds received over `SCM_RIGHTS` in
+    /// `CreateContainer`, keyed by `ContainerId` (parallel to `spec.mounts`,
+    /// `Some(fd)` iff `spec.mounts[idx].source_fd`). Dropped when the
+    /// container starts, rolls back, or is removed; never persists across an
+    /// rt restart/reexec (fail closed at `StartContainer`).
+    pub(crate) pending_mount_fds: BTreeMap<ContainerId, Vec<Option<OwnedFd>>>,
     /// R4 P1-1: the `--isolation` mode each container was created under
     /// (durable, next to the journal); start / exec refuse a weaker mode.
     pub(crate) iso_ledger: crate::isoledger::IsolationLedger,
@@ -517,6 +524,7 @@ impl Rt {
                 .volume_root
                 .as_deref()
                 .and_then(|p| crate::launch::PinnedVolumeRoot::pin(p).ok()),
+            pending_mount_fds: BTreeMap::new(),
             cfg,
         };
         epoll::add(
@@ -1249,16 +1257,16 @@ impl Rt {
             };
             match transport::recv_frame(&c.fd, &mut self.buf) {
                 Ok(Some((n, fds))) => {
-                    drop(fds); // requests never carry fds
                     let frame = self.buf.get(..n).map(crate::api::decode_frame_version);
                     match frame {
                         Some(Ok((ver, Frame::Request { req_id, req }))) => {
                             if let Some(c) = self.conns.get_mut(i) {
                                 c.proto = ver;
                             }
-                            self.handle(i, req_id, req);
+                            self.handle(i, req_id, req, fds);
                         }
                         _ => {
+                            drop(fds);
                             emit!("RK rt api_protocol_error conn={i}");
                             return self.drop_conn(i);
                         }
@@ -1468,31 +1476,54 @@ mod tests {
             (Isolation::None, &[7][..], 4096, 2)
         );
         assert_eq!(c.socket_path(), PathBuf::from("/run/rk/rt.sock"));
-        // `hostPath` mounts are off unless the daemon itself allows them.
-        assert!(c.allow_host_paths.is_empty());
         assert!(RtConfig::parse(vec!["--anchor".into(), "a".into()], 1).is_err());
         assert!(RtConfig::parse(vec!["--bogus".into(), "x".into()], 1).is_err());
-        let with = |extra: &[&str]| {
-            let mut a: Vec<OsString> = ["--anchor", "a", "--run-dir", "/run/rk"]
-                .iter()
+        // B3: legacy `--allow-host-path` is accepted as a deprecated no-op so
+        // a surviving pre-upgrade anchor can respawn the upgraded rt without
+        // crash-looping, while malformed/relative values are still rejected so
+        // argv cannot misalign.
+        for ok_path in ["/var/lib/kubelet", "/"] {
+            let cfg = RtConfig::parse(
+                [
+                    "--anchor",
+                    "a",
+                    "--run-dir",
+                    "/run/rk",
+                    "--volume-root",
+                    "/var/lib/kubelet/pods",
+                    "--allow-host-path",
+                    ok_path,
+                ]
+                .into_iter()
                 .map(OsString::from)
-                .collect();
-            a.extend(extra.iter().map(OsString::from));
-            RtConfig::parse(a, 1)
-        };
-        let c = with(&[
-            "--allow-host-path",
-            "/var/lib/rk/kubelet",
-            "--allow-host-path",
-            "/srv",
-        ])
-        .unwrap();
-        assert_eq!(
-            c.allow_host_paths,
-            [PathBuf::from("/var/lib/rk/kubelet"), PathBuf::from("/srv")]
-        );
-        for bad in ["rel", "/a/../b", "/a/./b", ""] {
-            assert!(with(&["--allow-host-path", bad]).is_err(), "{bad:?}");
+                .collect(),
+                1,
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.volume_root.as_deref(),
+                Some(Path::new("/var/lib/kubelet/pods"))
+            );
+        }
+        for bad_path in ["relative/path", "/a/../b", "--isolation"] {
+            assert!(
+                RtConfig::parse(
+                    [
+                        "--anchor",
+                        "a",
+                        "--run-dir",
+                        "/run/rk",
+                        "--allow-host-path",
+                        bad_path,
+                    ]
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect(),
+                    1,
+                )
+                .is_err(),
+                "malformed --allow-host-path {bad_path:?} must be rejected"
+            );
         }
     }
 

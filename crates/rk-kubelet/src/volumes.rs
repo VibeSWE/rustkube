@@ -1828,9 +1828,16 @@ pub fn validate_sub_path(sub: &str) -> Result<()> {
 /// The kubelet never trusts the API server's admission alone
 /// (defense-in-depth, fail closed) and applies the one policy every layer
 /// shares ([`rk_mount::MountPropagation::authorize`]):
-/// * `Bidirectional` lets mounts made inside the container propagate into
-///   the **host** mount namespace: only for a `securityContext.privileged:
-///   true` container (upstream `validateMountPropagation`);
+/// * **any** propagating mode (`HostToContainer` or `Bidirectional`, across
+///   every volume type: `hostPath`, CSI publish, `emptyDir`, `local`, etc.)
+///   requires a `securityContext.privileged: true` container — deliberate
+///   security divergence from upstream Kubernetes
+///   (`pkg/kubelet/kubelet_pods.go:468`): Linux `MS_SLAVE` / `MS_SHARED`
+///   propagates late host submounts with raw host flags that bypass startup
+///   `nodev,nosuid` and kernel-filesystem `ro,noexec` hardening. Operator
+///   effect: non-privileged `HostToContainer` pods (such as `node-exporter`)
+///   fail before payload startup with `CreateContainerConfigError` /
+///   `CreateContainerError` unless switched to `None` or `privileged: true`;
 /// * any propagating mode is refused when the effective mount is read-only
 ///   (`read_only`: `volumeMounts[].readOnly` or a kubelet-forced read-only
 ///   volume) or the pod runs in a user namespace (`hostUsers: false`): a

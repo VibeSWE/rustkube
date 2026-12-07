@@ -1254,6 +1254,91 @@ fn update_resources_preconditions() {
     println!("RK lifecycle update_resources_preconditions ok");
 }
 
+/// B3 (Astra R1 P1): runtime-first rolling upgrade compatibility when a
+/// surviving pre-upgrade `rustkube-anchor` launches/respawns the new
+/// `rustkube-rt` binary with the legacy `--allow-host-path <kubelet-dir>`
+/// argument from base `managed_rt`:
+/// * `rustkube-rt` starts cleanly (never crash-loops with `unknown rt argument`),
+///   emits a `deprecated_flag` notice, and serves `Version` (API v3);
+/// * after killing `rt` so the surviving anchor respawns it with the exact same
+///   legacy argv, `Version` (gen 2) and an ordinary container start/exit succeed;
+/// * path-only `hostPath` (`host_path: true, source_fd: false`) inside that
+///   legacy `--allow-host-path` directory remains denied.
+fn runtime_upgrade_accepts_legacy_allow_host_path_flag_as_noop() {
+    use rustkube_rt::api::MountSpec;
+
+    let tmp = common::private_tempdir("legacy-ahp-roots");
+    let vroot = tmp.join("pods");
+    let legacy_host = tmp.join("kubelet");
+    std::fs::create_dir_all(&vroot).unwrap();
+    std::fs::create_dir_all(&legacy_host).unwrap();
+    let vr = vroot.to_string_lossy().into_owned();
+    let lh = legacy_host.to_string_lossy().into_owned();
+
+    let mut s = stack(
+        "legacy-ahp",
+        &["--volume-root", &vr, "--allow-host-path", &lh],
+    );
+    let _ = s.lines.mark();
+    assert!(
+        s.lines
+            .all
+            .iter()
+            .any(|l| l.contains("deprecated_flag") && l.contains("--allow-host-path")),
+        "expected deprecated_flag log line in:\n{}",
+        s.lines.all.join("\n")
+    );
+
+    let mut c = s.client();
+    let v1 = c.version().unwrap();
+    assert_eq!((v1.api, v1.generation), (rustkube_rt::api::API_VERSION, 1));
+
+    // Surviving anchor respawns rt with the same legacy `--allow-host-path` argv.
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+    let v2 = c.version().unwrap();
+    assert_eq!((v2.api, v2.generation), (rustkube_rt::api::API_VERSION, 2));
+
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let pod = Stack::sandbox(&mut c, "p-legacy-ahp", "legacy-ahp");
+    let cid = s.run_sh(&mut c, &pod, "ok-c", "echo upgrade-ok; exit 0", |_| {});
+    let e = wait_exit(&mut ev, cid, Duration::from_secs(5));
+    let EventKind::ContainerExited { exit, .. } = e.kind else {
+        panic!("expected ContainerExited: {e:?}");
+    };
+    assert_eq!((exit.code, exit.reason), (0, ExitReason::Completed));
+    Stack::wait_log(&mut c, cid, "upgrade-ok");
+
+    // Path-only hostPath inside the ignored `--allow-host-path` dir is STILL denied.
+    let path_only_spec = ContainerSpec {
+        id: Some(ContainerId::new("hp-denied").unwrap()),
+        pod_uid: Some(pod),
+        name: "hp-denied".into(),
+        argv: vec!["/bin/true".into()],
+        rootfs: "/rootfs".into(),
+        mounts: vec![MountSpec {
+            source_root: lh,
+            sub_path: String::new(),
+            container_path: "/host".into(),
+            read_only: false,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+            host_path: true,
+            propagation: rk_mount::MountPropagation::None,
+            source_fd: false,
+        }],
+        ..ContainerSpec::default()
+    };
+    let (code, msg) =
+        rustkube_rt::handlers::validate_mount_roots(&path_only_spec, Some(&vroot), 0).unwrap_err();
+    assert_eq!(code, ErrorCode::InvalidArgument);
+    assert!(msg.contains("passed source fd"), "{msg}");
+
+    std::fs::remove_dir_all(&tmp).ok();
+    println!("RK lifecycle runtime_upgrade_accepts_legacy_allow_host_path_flag_as_noop ok");
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -1303,6 +1388,10 @@ fn main() -> ExitCode {
         (
             "update_resources_preconditions",
             update_resources_preconditions,
+        ),
+        (
+            "runtime_upgrade_accepts_legacy_allow_host_path_flag_as_noop",
+            runtime_upgrade_accepts_legacy_allow_host_path_flag_as_noop,
         ),
     ])
 }
