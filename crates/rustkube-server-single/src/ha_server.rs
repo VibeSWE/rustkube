@@ -18,6 +18,16 @@
 //! On every controller-manager term (bootstrap or takeover) the holder
 //! re-publishes `default/kubernetes` Service / Endpoints / EndpointSlice for
 //! its own apiserver listener.
+//!
+//! Both electors campaign ONLY while this voter is the Raft leader
+//! (`campaign_while_raft_leader`): voters forward follower writes to the
+//! leader, so without this gate a follower could win a Lease and run every
+//! controller write through an extra forwarding hop. When Raft leadership moves
+//! (graceful hand-off on SIGTERM, check-quorum step-down) the old holder ends
+//! its term and releases the Lease at once, so the new leader takes over after
+//! one retry period instead of a full Lease duration. Correctness never depends
+//! on this placement: every fenced write is still checked against the Lease
+//! term on the Raft leader.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -589,51 +599,102 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         leading_flag: Arc::clone(&controllers_leading),
     });
     let cm_sig = bg_signal.clone();
+    let cm_raft = Arc::clone(&ha_store);
     tasks.spawn(async move {
-        let _res = cm_elector
-            .run_loop(cm_sig, move |term| {
-                let args = Arc::clone(&cm_args);
-                async move {
-                    Box::pin(run_controller_manager_term(term, args)).await;
-                }
-            })
-            .await;
-        let _released = cm_elector.release().await;
+        campaign_while_raft_leader(&cm_elector, &cm_raft, cm_sig, move |term| {
+            let args = Arc::clone(&cm_args);
+            async move {
+                Box::pin(run_controller_manager_term(term, args)).await;
+            }
+        })
+        .await;
     });
 
     let sched_sig = bg_signal.clone();
+    let sched_raft = Arc::clone(&ha_store);
     tasks.spawn(async move {
-        let _res = sched_elector
-            .run_loop(sched_sig, move |term| {
-                let fenced = LeaseFencedClient::new(
-                    loopback.clone(),
-                    term.clone(),
-                    LEASE_NAMESPACE,
-                    SCHEDULER_LEASE_NAME,
-                );
-                let opts = scheduler_options.clone();
-                let leading_flag = Arc::clone(&scheduler_leading);
-                let health = Arc::clone(&component_health);
-                async move {
-                    let _guard = LeadingGuard::enter(leading_flag);
-                    let sched_alive = health.start_scheduler();
-                    let _health_guard = ComponentTaskGuard(sched_alive);
-                    match Scheduler::new(fenced, opts) {
-                        Ok(scheduler) => {
-                            let _stats = scheduler.run(term.shutdown_signal()).await;
-                        }
-                        // Options were validated before startup; never hold the
-                        // Lease without scheduling.
-                        Err(_invalid) => term.revoke(),
+        campaign_while_raft_leader(&sched_elector, &sched_raft, sched_sig, move |term| {
+            let fenced = LeaseFencedClient::new(
+                loopback.clone(),
+                term.clone(),
+                LEASE_NAMESPACE,
+                SCHEDULER_LEASE_NAME,
+            );
+            let opts = scheduler_options.clone();
+            let leading_flag = Arc::clone(&scheduler_leading);
+            let health = Arc::clone(&component_health);
+            async move {
+                let _guard = LeadingGuard::enter(leading_flag);
+                let sched_alive = health.start_scheduler();
+                let _health_guard = ComponentTaskGuard(sched_alive);
+                match Scheduler::new(fenced, opts) {
+                    Ok(scheduler) => {
+                        let _stats = scheduler.run(term.shutdown_signal()).await;
                     }
+                    // Options were validated before startup; never hold the
+                    // Lease without scheduling.
+                    Err(_invalid) => term.revoke(),
                 }
-            })
-            .await;
-        let _released = sched_elector.release().await;
+            }
+        })
+        .await;
     });
 
     bg_signal.cancelled().await;
     drain_join_set(&mut tasks).await;
+}
+
+/// How often [`campaign_while_raft_leader`] re-checks Raft leadership.
+const RAFT_LEADER_POLL: Duration = Duration::from_millis(50);
+
+/// Bound on one Lease release by [`campaign_while_raft_leader`] (without a
+/// reachable Raft leader the release cannot commit; the Lease then simply
+/// expires).
+const LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Runs `elector` (campaign, then lead terms via `on_leading`) only while this
+/// voter is the Raft leader, until `shutdown` triggers.
+///
+/// Losing Raft leadership ends the elector's run (revoking and draining the
+/// active term, so no controller write of that term is issued afterwards) and
+/// releases the Lease (a compare-and-swap update forwarded to the new Raft
+/// leader, bounded by [`LEASE_RELEASE_TIMEOUT`]), which the new leader's elector
+/// then acquires within one retry period. The elector re-campaigns when this
+/// voter becomes leader again. On shutdown the Lease is released last, after
+/// the term drained.
+async fn campaign_while_raft_leader<F, Fut>(
+    elector: &LeaseElector<AuditingLoopback<ServerStore>>,
+    ha: &HaRaftStore,
+    mut shutdown: ShutdownSignal,
+    mut on_leading: F,
+) where
+    F: FnMut(LeaseTerm) -> Fut + Send,
+    Fut: Future<Output = ()> + Send,
+{
+    loop {
+        while ha.leader_hint() != ha.id() {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(RAFT_LEADER_POLL) => {}
+            }
+        }
+        let gate = ShutdownController::new();
+        let run = elector.run_loop(gate.signal(), &mut on_leading);
+        let watch = async {
+            while ha.leader_hint() == ha.id() {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    () = tokio::time::sleep(RAFT_LEADER_POLL) => {}
+                }
+            }
+            gate.shutdown();
+        };
+        let (_res, ()) = tokio::join!(run, watch);
+        let _released = tokio::time::timeout(LEASE_RELEASE_TIMEOUT, elector.release()).await;
+        if shutdown.is_triggered() {
+            return;
+        }
+    }
 }
 
 struct ControllerTermArgs {

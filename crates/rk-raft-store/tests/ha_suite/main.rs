@@ -5,6 +5,11 @@
 //!   agreement and convergence checked per seed;
 //! * [`catchup`] — exit criteria 2 and 3: learner catch-up from a chunked zstd snapshot
 //!   after compaction + promotion, and a 12 s stalled follower fsync;
+//! * [`forward`] — `three-node-ha`: follower → leader write forwarding (exactly-once
+//!   staging under duplication / reordering, CAS + Lease-fence on the leader, `503`
+//!   fallback for a leader that never acknowledges the capability probe, `504` for a
+//!   lost forward, never a hidden retry), graceful step-down within one election
+//!   timeout with zero dropped writes, and crash failover within budget;
 //! * [`mtls`] — real TCP + rustls TLS 1.3 mutual auth, three `HaRaftStore`s on
 //!   loopback, failover, learner catch-up, clean shutdown, impostor rejection;
 //! * [`regress`] — one regression test per Phase-2 review finding;
@@ -73,6 +78,7 @@
 
 mod catchup;
 mod dst;
+mod forward;
 mod mtls;
 mod regress;
 mod regress_check_align;

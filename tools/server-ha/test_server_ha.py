@@ -7,7 +7,9 @@ key file, then drives pinned `kubectl v1.37.3` (from
 `tools/kubectl-skew-harness/versions.json`) through:
 
   1. Shared cluster PKI + `/readyz` == 200 across all 3 voters and single Raft leader.
-  2. Follower write rejection (`503 ServiceUnavailable` + `Retry-After`).
+  2. Follower write forwarding: a write sent to a follower is forwarded to the
+     Raft leader over the peer channel (`201`), is readable on that follower
+     and the leader, and a duplicate create via the other follower is `409`.
   3. Leader CRUD (`ConfigMap`), encrypted `Secret` (`rk-crypto-kms`), CRD +
      Custom Resource (`with_crds()`), and zero local `Node` registration (`--disable-agent`).
   4. Linearizable follower reads via pinned `kubectl v1.37.3` on both followers.
@@ -1031,23 +1033,40 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
             check(len(nodes_obj.get("items", [])) == 0, f"expected 0 nodes with --disable-agent, got {nodes_obj}")
             report["checks"]["disable_agent_zero_nodes"] = True
 
-            # 3. Verify follower write returns retryable 503 + Retry-After.
+            # 3. Verify a follower write is forwarded to the Raft leader (201),
+            #    visible on the follower + leader, and a duplicate is a 409.
             cm_payload = json.dumps({
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
                 "metadata": {"name": "follower-probe", "namespace": "default"},
-                "data": {"k": "v"},
+                "data": {"k": "via-follower"},
             }).encode()
-            fcode, fhdrs, fbody = https_request(
+            fcode, _fhdrs, fbody = https_request(
                 api_ports[followers[0]],
                 "POST",
                 "/api/v1/namespaces/default/configmaps",
                 ssl_ctx,
                 body=cm_payload,
             )
-            check(fcode == 503, f"expected 503 on follower write, got {fcode}: {fbody!r}")
-            check("retry-after" in fhdrs, f"expected Retry-After header on follower 503: {fhdrs}")
-            report["checks"]["follower_write_503_retry_after"] = True
+            check(fcode == 201, f"expected forwarded follower write 201, got {fcode}: {fbody!r}")
+            for vid in (followers[0], leader_id):
+                gcode, _ghdrs, gbody = https_request(
+                    api_ports[vid],
+                    "GET",
+                    "/api/v1/namespaces/default/configmaps/follower-probe",
+                    ssl_ctx,
+                )
+                check(gcode == 200, f"forwarded ConfigMap not readable on voter {vid}: {gcode} {gbody!r}")
+                check(b"via-follower" in gbody, f"forwarded ConfigMap data mismatch on voter {vid}: {gbody!r}")
+            dcode, _dhdrs, dbody = https_request(
+                api_ports[followers[1]],
+                "POST",
+                "/api/v1/namespaces/default/configmaps",
+                ssl_ctx,
+                body=cm_payload,
+            )
+            check(dcode == 409, f"expected 409 on duplicate forwarded create, got {dcode}: {dbody!r}")
+            report["checks"]["follower_write_forwarded"] = True
 
             # 4. Leader CRUD + KMS-encrypted Secret + CRD + Custom Resource via pinned kubectl v1.37.3.
             cm_res = run_kubectl(

@@ -14,6 +14,27 @@
 //! leader answers a retryable `503` (it can never commit), a proposal whose fate is
 //! unknown at timeout answers `504`.
 //!
+//! ## Write forwarding ([`HaConfig::forward_writes`])
+//! A non-leader hands a write to the leader of its current term over the peer
+//! transport ([`crate::ha::MsgBody::Forward`]) instead of answering `503`, once that
+//! leader acknowledged a capability probe (a leader that never answers — e.g. an older
+//! binary during a rolling upgrade — keeps the plain `503`). The leader stages it like
+//! any local proposal; the follower answers only once its own state machine applied the
+//! index the leader's answer covers. Fail-closed rules:
+//!
+//! * a write is re-routed to another leader **only** on an answer proving it was never
+//!   staged or can never commit (`not the raft leader`, `leadership changed; …`); a
+//!   lost or late answer is `504` (unknown outcome), never a retry;
+//! * a leader stages each `(origin, boot nonce, ctx)` at most once (a duplicated
+//!   delivery is dropped), answers only members of its membership, and never forwards a
+//!   forwarded write again;
+//! * a forward whose leader lost leadership before answering is `504` after two
+//!   election timeouts (not the whole proposal timeout) unless that leader answers;
+//! * a write never sent (no leader, or one that refused it in the current term) is a
+//!   retryable `503` at timeout; the leader's own writes waiting out a leadership
+//!   transfer follow the new leader the same way, so a graceful stop
+//!   ([`HaConfig::forward_writes`] + [`TRANSFER_TO_BEST`]) drops no write.
+//!
 //! ## Reads and non-mutating outcomes
 //! `Read` requests and every outcome that *reads* tentative state (CAS `Conflict`,
 //! `NotFound`, no-op batch / compaction) are linearizable: they wait for a ReadIndex
@@ -87,7 +108,7 @@
 //! the periodic entry count). Neither ever suppresses an explicit
 //! [`Replica::request_snapshot`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -104,9 +125,10 @@ use crate::checkpoint::{CheckpointStore, is_ambiguous_publish};
 use crate::codec::EntryKind;
 use crate::error::{ErrorKind, Result, codec_err, err, io_err};
 use crate::ha::conf::{ConfChange, Membership, NodeId};
+use crate::ha::fwd;
 use crate::ha::lineage;
 use crate::ha::log::{HaEntry, HaPayload};
-use crate::ha::msg::Message;
+use crate::ha::msg::{MAX_MESSAGE_BYTES, Message};
 use crate::ha::node::{
     DEFAULT_MAX_SNAPSHOT_BYTES, NodeConfig, NodeEvent, NodeState, PersistJob, RaftNode,
 };
@@ -126,7 +148,35 @@ use crate::raft::{
 use crate::{Proposal, ProposalOutcome, ProposalResult};
 
 /// `503` answered by a replica that is not the leader.
-pub const NOT_LEADER: StoreError = StoreError::Transient("not the raft leader");
+pub const NOT_LEADER: StoreError = StoreError::Transient(fwd::NOT_LEADER_MSG);
+
+/// [`Request::Transfer`] target meaning "the best caught-up reachable voter"
+/// ([`RaftNode::best_transfer_target`]): a graceful stop of the leader.
+pub const TRANSFER_TO_BEST: NodeId = 0;
+
+/// `503` of a forwarded write no leader accepted before the proposal timeout (never
+/// sent, so definitely not applied).
+const NO_LEADER_TIMEOUT: StoreError =
+    StoreError::Transient("no raft leader accepted the forwarded write (timeout)");
+/// Ticks a capability probe waits for its acknowledgement before the leader of that
+/// term is treated as not forwarding-capable (plain `503`).
+const FWD_PROBE_TICKS: u32 = 10;
+/// Ticks before a leader that never acknowledged a probe is probed again.
+const FWD_REPROBE_TICKS: u32 = 50;
+/// Request ids of forwarded writes a leader serves: disjoint from driver ids (which
+/// count up from 1 and never reach the top bit).
+const REMOTE_ID_BIT: ReqId = 1 << 63;
+/// Largest forwarded payload (leaves headroom for the frame header in one message).
+const MAX_FORWARD_BYTES: usize = MAX_MESSAGE_BYTES - 4096;
+
+/// Forward `ctx`s remembered per origin incarnation (reordering tolerance).
+const SEEN_WINDOW: usize = 1024;
+/// Origin incarnations (boot nonces) remembered per member.
+const SEEN_BOOTS: usize = 2;
+
+const fn is_remote(id: ReqId) -> bool {
+    id & REMOTE_ID_BIT != 0
+}
 
 /// Largest snapshot file [`Replica::open`] reads back, whatever
 /// [`HaConfig::max_snapshot_file_bytes`] says: the cap of earlier releases, so a snapshot
@@ -172,6 +222,10 @@ pub struct HaConfig {
     pub max_snapshot_raw_bytes: u64,
     /// `rk-wal` chain-break policy at open (HA: keep the valid prefix).
     pub chain_break: ChainBreakPolicy,
+    /// A non-leader forwards client writes to the leader of its term instead of
+    /// answering `503` (see the module docs). Serving forwarded writes as the leader is
+    /// always on; this only controls originating them.
+    pub forward_writes: bool,
 }
 
 impl HaConfig {
@@ -192,6 +246,7 @@ impl HaConfig {
             max_snapshot_file_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             max_snapshot_raw_bytes: 8 << 30,
             chain_break: ChainBreakPolicy::TruncateToPrefix,
+            forward_writes: false,
         }
     }
 
@@ -275,6 +330,10 @@ pub struct ReplicaStats {
     pub proposal_timeouts: u64,
     /// Snapshot tasks that failed (e.g. over the size limits: nothing published).
     pub snapshot_failures: u64,
+    /// Client writes this replica forwarded to a leader.
+    pub writes_forwarded: u64,
+    /// Forwarded writes this replica staged as the leader.
+    pub forwards_served: u64,
 }
 
 #[derive(Debug)]
@@ -320,6 +379,70 @@ struct Pending {
     term: u64,
     kind: PendingKind,
     age: u32,
+}
+
+/// A write forwarded to `to`, waiting for its answer and then for the local apply of
+/// the index that answer covers.
+#[derive(Debug)]
+struct FwdWait {
+    id: ReqId,
+    proposal: Proposal,
+    to: NodeId,
+    age: u32,
+    answer: Option<(u64, ProposalOutcome)>,
+}
+
+/// A forwarded write this leader serves under a remote-tagged id.
+#[derive(Clone, Copy, Debug)]
+struct RemoteReq {
+    from: NodeId,
+    ctx: u64,
+    boot: u64,
+}
+
+/// Leader side: the forward `ctx`s already accepted from one origin incarnation, as a
+/// sliding window — a duplicated delivery is never staged twice, a reordered one still
+/// is (anything at or below `floor` is refused: possibly seen, evicted since).
+#[derive(Debug)]
+struct SeenCtx {
+    boot: u64,
+    floor: u64,
+    recent: BTreeSet<u64>,
+}
+
+impl SeenCtx {
+    fn accept(&mut self, ctx: u64) -> bool {
+        if ctx <= self.floor || !self.recent.insert(ctx) {
+            return false;
+        }
+        if self.recent.len() > SEEN_WINDOW {
+            if let Some(oldest) = self.recent.pop_first() {
+                self.floor = self.floor.max(oldest);
+            }
+        }
+        true
+    }
+}
+
+/// Forwarding capability of one `(leader, term)` (anything else is `Unknown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FwdCap {
+    Unknown,
+    Probing {
+        leader: NodeId,
+        term: u64,
+        ctx: u64,
+        age: u32,
+    },
+    Capable {
+        leader: NodeId,
+        term: u64,
+    },
+    Incapable {
+        leader: NodeId,
+        term: u64,
+        age: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -454,6 +577,22 @@ pub struct Replica {
     reads: BTreeMap<u64, ReadWait>,
     next_ctx: u64,
     transfers: Vec<(ReqId, NodeId, u32)>,
+    /// Writes to forward once a capable leader is known: `(id, proposal, age)`.
+    fwd_queue: VecDeque<(ReqId, Proposal, u32)>,
+    /// Forwarded writes by forward `ctx`.
+    fwd_inflight: BTreeMap<u64, FwdWait>,
+    /// Last forward / probe `ctx` (strictly increasing for this boot nonce).
+    fwd_ctx: u64,
+    /// Forwarding capability of the current leader.
+    fwd_cap: FwdCap,
+    /// `(leader, term)` that refused a forwarded write as not the leader: nothing more
+    /// is sent to it until the leader or term changes (no ping-pong).
+    fwd_refused: Option<(NodeId, u64)>,
+    /// Leader side: forwarded writes being served, by remote-tagged id.
+    remote: BTreeMap<ReqId, RemoteReq>,
+    /// Leader side: accepted forward `ctx`s per origin, newest incarnation first.
+    remote_seen: BTreeMap<NodeId, VecDeque<SeenCtx>>,
+    next_remote: u64,
     latest: Option<Arc<SnapshotBlob>>,
     retained: BTreeMap<u64, u64>,
     snap_in_flight: bool,
@@ -1125,6 +1264,14 @@ impl Replica {
             reads: BTreeMap::new(),
             next_ctx: 0,
             transfers: Vec::new(),
+            fwd_queue: VecDeque::new(),
+            fwd_inflight: BTreeMap::new(),
+            fwd_ctx: 0,
+            fwd_cap: FwdCap::Unknown,
+            fwd_refused: None,
+            remote: BTreeMap::new(),
+            remote_seen: BTreeMap::new(),
+            next_remote: 0,
             latest: None,
             retained: base.retained,
             snap_in_flight: false,
@@ -1265,6 +1412,7 @@ impl Replica {
         self.node.tick();
         self.snap_retry_wait = self.snap_retry_wait.saturating_sub(1);
         self.age_requests();
+        self.age_forwards();
     }
 
     /// One peer message.
@@ -1473,15 +1621,8 @@ impl Replica {
         }
         match req {
             Request::Read => self.read_barrier(id, None, (0, 0)),
-            Request::Transfer(target) => match self.node.transfer_leader(target) {
-                Err(why) => self
-                    .responses
-                    .push((id, Response::Transfer(Err(StoreError::Transient(why))))),
-                Ok(()) if target == self.node.id() => {
-                    self.responses.push((id, Response::Transfer(Ok(target))));
-                }
-                Ok(()) => self.transfers.push((id, target, 0)),
-            },
+            Request::Transfer(target) => self.transfer(id, target),
+            Request::Propose(p) if !self.node.is_leader() => self.route_write(id, p, 0),
             req @ (Request::Propose(_) | Request::Conf { .. }) => {
                 if !self.node.is_leader() {
                     self.respond_err(id, &req, NOT_LEADER);
@@ -1491,6 +1632,35 @@ impl Replica {
                     self.waiting.push_back((id, req, 0));
                 }
             }
+        }
+    }
+
+    fn transfer(&mut self, id: ReqId, target: NodeId) {
+        let target = if target == TRANSFER_TO_BEST {
+            match self.node.best_transfer_target() {
+                Some(t) => t,
+                None => {
+                    let why = if self.node.is_leader() {
+                        "no reachable voter to hand leadership to"
+                    } else {
+                        "not the raft leader"
+                    };
+                    let resp = Response::Transfer(Err(StoreError::Transient(why)));
+                    self.responses.push((id, resp));
+                    return;
+                }
+            }
+        } else {
+            target
+        };
+        match self.node.transfer_leader(target) {
+            Err(why) => self
+                .responses
+                .push((id, Response::Transfer(Err(StoreError::Transient(why))))),
+            Ok(()) if target == self.node.id() => {
+                self.responses.push((id, Response::Transfer(Ok(target))));
+            }
+            Ok(()) => self.transfers.push((id, target, 0)),
         }
     }
 
@@ -1516,14 +1686,19 @@ impl Replica {
                     break;
                 }
             }
+            self.pump_forwards();
             self.process_waiting();
             self.resolve_reads();
+            self.resolve_forwards();
         }
         let snapshot = if self.poisoned {
             None
         } else {
             self.maybe_snapshot(ckpts)
         };
+        if !self.poisoned {
+            self.answer_remote();
+        }
         let (messages, persist) = if self.poisoned {
             (Vec::new(), Vec::new())
         } else {
@@ -1565,6 +1740,15 @@ impl Replica {
         for (id, _, _) in core::mem::take(&mut self.transfers) {
             self.responses
                 .push((id, Response::Transfer(Err(e.clone()))));
+        }
+        for (id, _, _) in core::mem::take(&mut self.fwd_queue) {
+            self.responses
+                .push((id, Response::Proposal(Err(e.clone()))));
+        }
+        // Sent: the leader may still commit them.
+        for (_, w) in core::mem::take(&mut self.fwd_inflight) {
+            self.responses
+                .push((w.id, Response::Proposal(Err(StoreError::UncertainWrite))));
         }
     }
 
@@ -1633,7 +1817,7 @@ impl Replica {
             return;
         }
         if !self.node.is_leader() {
-            self.fail_waiting(&NOT_LEADER);
+            self.reroute_waiting();
             return;
         }
         if !self.leader_ready() {
@@ -1644,9 +1828,14 @@ impl Replica {
         }
     }
 
-    fn fail_waiting(&mut self, e: &StoreError) {
-        for (id, req, _) in core::mem::take(&mut self.waiting) {
-            self.respond_err(id, &req, e.clone());
+    /// Leadership is gone: writes queued for it follow the new leader
+    /// ([`Self::route_write`]); membership changes answer `503`.
+    fn reroute_waiting(&mut self) {
+        for (id, req, age) in core::mem::take(&mut self.waiting) {
+            match req {
+                Request::Propose(p) => self.route_write(id, p, age),
+                other => self.respond_err(id, &other, NOT_LEADER),
+            }
         }
     }
 
@@ -1656,6 +1845,303 @@ impl Replica {
             Request::Conf { change, force } => self.propose_conf(id, change, force),
             other => self.respond_err(id, &other, StoreError::Transient("not a write")),
         }
+    }
+
+    // ------------------------------------------------------------------ forwarding
+
+    /// A write this replica cannot stage (not the leader): queued for the leader when
+    /// [`HaConfig::forward_writes`] allows it, else `503`. A forwarded write is never
+    /// forwarded again: its origin re-routes it.
+    fn route_write(&mut self, id: ReqId, p: Proposal, age: u32) {
+        if !self.cfg.forward_writes || is_remote(id) {
+            self.responses
+                .push((id, Response::Proposal(Err(NOT_LEADER))));
+            return;
+        }
+        self.fwd_queue.push_back((id, p, age));
+    }
+
+    /// The capability known for `(leader, term)` (`Unknown` for any other pair).
+    fn cap(&self, leader: NodeId, term: u64) -> FwdCap {
+        match self.fwd_cap {
+            FwdCap::Probing {
+                leader: l, term: t, ..
+            }
+            | FwdCap::Capable { leader: l, term: t }
+            | FwdCap::Incapable {
+                leader: l, term: t, ..
+            } if l == leader && t == term => self.fwd_cap,
+            _ => FwdCap::Unknown,
+        }
+    }
+
+    /// Probes the current leader once per term (an empty `Forward`).
+    fn maybe_probe(&mut self) {
+        let (leader, term) = (self.node.leader(), self.node.term());
+        if !self.cfg.forward_writes
+            || self.node.is_leader()
+            || leader == 0
+            || leader == self.node.id()
+            || self.cap(leader, term) != FwdCap::Unknown
+        {
+            return;
+        }
+        self.fwd_ctx += 1;
+        let ctx = self.fwd_ctx;
+        self.node.send_forward(leader, ctx, Bytes::new());
+        self.fwd_cap = FwdCap::Probing {
+            leader,
+            term,
+            ctx,
+            age: 0,
+        };
+    }
+
+    fn pump_forwards(&mut self) {
+        if self.fwd_queue.is_empty() {
+            return;
+        }
+        if self.node.is_leader() {
+            // Became the leader meanwhile: stage locally, in arrival order.
+            for (id, p, age) in core::mem::take(&mut self.fwd_queue) {
+                self.waiting.push_back((id, Request::Propose(p), age));
+            }
+            return;
+        }
+        let (leader, term) = (self.node.leader(), self.node.term());
+        if leader == 0 || leader == self.node.id() || self.fwd_refused == Some((leader, term)) {
+            return;
+        }
+        self.maybe_probe();
+        match self.cap(leader, term) {
+            FwdCap::Capable { .. } => {
+                for (id, p, age) in core::mem::take(&mut self.fwd_queue) {
+                    self.send_forward_write(leader, id, p, age);
+                }
+            }
+            FwdCap::Incapable { .. } => {
+                for (id, _, _) in core::mem::take(&mut self.fwd_queue) {
+                    self.responses
+                        .push((id, Response::Proposal(Err(NOT_LEADER))));
+                }
+            }
+            FwdCap::Unknown | FwdCap::Probing { .. } => {}
+        }
+    }
+
+    fn send_forward_write(&mut self, leader: NodeId, id: ReqId, p: Proposal, age: u32) {
+        let mut buf = Vec::new();
+        if fwd::encode_proposal(&p, &mut buf).is_err() || buf.len() > MAX_FORWARD_BYTES {
+            let e = StoreError::Transient("forwarded proposal too large");
+            self.responses.push((id, Response::Proposal(Err(e))));
+            return;
+        }
+        self.fwd_ctx += 1;
+        let ctx = self.fwd_ctx;
+        self.node.send_forward(leader, ctx, Bytes::from(buf));
+        self.stats.writes_forwarded += 1;
+        self.fwd_inflight.insert(
+            ctx,
+            FwdWait {
+                id,
+                proposal: p,
+                to: leader,
+                age,
+                answer: None,
+            },
+        );
+    }
+
+    /// Origin side: the leader answered `ctx`.
+    fn forward_answered(&mut self, from: NodeId, ctx: u64, index: u64, data: &[u8]) {
+        if let FwdCap::Probing {
+            leader,
+            term,
+            ctx: probe,
+            ..
+        } = self.fwd_cap
+        {
+            if probe == ctx && leader == from {
+                self.fwd_cap = FwdCap::Capable { leader, term };
+                return;
+            }
+        }
+        let Some(w) = self.fwd_inflight.get(&ctx) else {
+            return;
+        };
+        if w.to != from || w.answer.is_some() {
+            return;
+        }
+        // An undecodable answer says nothing about the write: unknown outcome.
+        let outcome = fwd::decode_outcome(data).unwrap_or(Err(StoreError::UncertainWrite));
+        if outcome.as_ref().is_err_and(fwd::is_reroutable) {
+            // Proven never staged / never committable: hand it to the current leader,
+            // but never back to the replica that just refused it in this term.
+            if self.node.leader() == from {
+                self.fwd_refused = Some((from, self.node.term()));
+            }
+            if let Some(w) = self.fwd_inflight.remove(&ctx) {
+                self.route_write(w.id, w.proposal, w.age);
+            }
+            return;
+        }
+        if let Some(w) = self.fwd_inflight.get_mut(&ctx) {
+            w.answer = Some((index, outcome));
+        }
+    }
+
+    /// Origin side: answers every forwarded write whose covering index is applied here.
+    fn resolve_forwards(&mut self) {
+        let applied = self.applied;
+        let done: Vec<u64> = self
+            .fwd_inflight
+            .iter()
+            .filter(|(_, w)| w.answer.as_ref().is_some_and(|(i, _)| *i <= applied))
+            .map(|(&c, _)| c)
+            .collect();
+        for ctx in done {
+            if let Some(FwdWait {
+                id,
+                answer: Some((_, o)),
+                ..
+            }) = self.fwd_inflight.remove(&ctx)
+            {
+                self.responses.push((id, Response::Proposal(o)));
+            }
+        }
+    }
+
+    /// Leader side: stages a member's forwarded write under a remote-tagged id (or
+    /// acknowledges a capability probe).
+    fn serve_forward(&mut self, from: NodeId, (ctx, boot): (u64, u64), data: &[u8]) {
+        // Each `(origin, boot, ctx)` is staged at most once.
+        let incarnations = self.remote_seen.entry(from).or_default();
+        let seen = match incarnations.iter().position(|s| s.boot == boot) {
+            Some(i) => incarnations.get_mut(i),
+            None => {
+                incarnations.push_front(SeenCtx {
+                    boot,
+                    floor: 0,
+                    recent: BTreeSet::new(),
+                });
+                incarnations.truncate(SEEN_BOOTS);
+                incarnations.front_mut()
+            }
+        };
+        if !seen.is_some_and(|s| s.accept(ctx)) {
+            return;
+        }
+        if data.is_empty() {
+            self.node
+                .send_forward_resp(from, (ctx, boot), 0, Bytes::new());
+            return;
+        }
+        self.next_remote += 1;
+        let id = REMOTE_ID_BIT | self.next_remote;
+        self.remote.insert(id, RemoteReq { from, ctx, boot });
+        match fwd::decode_proposal(data) {
+            Ok(p) => {
+                self.stats.forwards_served += 1;
+                self.submit(id, Request::Propose(p));
+            }
+            Err(_malformed) => {
+                let e = StoreError::Transient(fwd::MALFORMED);
+                self.responses.push((id, Response::Proposal(Err(e))));
+            }
+        }
+    }
+
+    /// Leader side: turns every answer to a forwarded write into its `ForwardResp`
+    /// (covering the current applied index); local answers stay for the driver.
+    fn answer_remote(&mut self) {
+        if self.remote.is_empty() {
+            return;
+        }
+        let applied = self.applied;
+        let mut local = Vec::with_capacity(self.responses.len());
+        for (id, resp) in core::mem::take(&mut self.responses) {
+            let Some(r) = self.remote.remove(&id) else {
+                local.push((id, resp));
+                continue;
+            };
+            let outcome = match resp {
+                Response::Proposal(o) => o,
+                _ => Err(StoreError::Transient(fwd::GENERIC_TRANSIENT)),
+            };
+            let data = fwd::encode_reply(&outcome, MAX_FORWARD_BYTES);
+            self.node
+                .send_forward_resp(r.from, (r.ctx, r.boot), applied, data);
+        }
+        self.responses = local;
+    }
+
+    /// The leader a forward went to is no longer the leader: a deposed but live one
+    /// still answers promptly (often a re-routable "not the leader"), but a forward to a
+    /// crashed one turns into `504` after two election timeouts instead of the whole
+    /// proposal timeout.
+    fn expedite_orphaned_forwards(&mut self, leader: NodeId) {
+        let grace = self.cfg.node.election_ticks.saturating_mul(2);
+        let floor = self.cfg.proposal_timeout_ticks.saturating_sub(grace);
+        for w in self.fwd_inflight.values_mut() {
+            if w.to != leader && w.answer.is_none() {
+                w.age = w.age.max(floor);
+            }
+        }
+    }
+
+    fn age_forwards(&mut self) {
+        let limit = self.cfg.proposal_timeout_ticks;
+        let mut keep = VecDeque::new();
+        for (id, p, age) in core::mem::take(&mut self.fwd_queue) {
+            if age + 1 >= limit {
+                self.responses
+                    .push((id, Response::Proposal(Err(NO_LEADER_TIMEOUT))));
+            } else {
+                keep.push_back((id, p, age + 1));
+            }
+        }
+        self.fwd_queue = keep;
+        let mut expired = Vec::new();
+        for (&ctx, w) in &mut self.fwd_inflight {
+            w.age += 1;
+            if w.age >= limit {
+                expired.push(ctx);
+            }
+        }
+        for ctx in expired {
+            if let Some(w) = self.fwd_inflight.remove(&ctx) {
+                self.stats.proposal_timeouts += 1;
+                self.responses
+                    .push((w.id, Response::Proposal(Err(StoreError::UncertainWrite))));
+            }
+        }
+        self.fwd_cap = match self.fwd_cap {
+            FwdCap::Probing {
+                leader, term, age, ..
+            } if age + 1 >= FWD_PROBE_TICKS => FwdCap::Incapable {
+                leader,
+                term,
+                age: 0,
+            },
+            FwdCap::Probing {
+                leader,
+                term,
+                ctx,
+                age,
+            } => FwdCap::Probing {
+                leader,
+                term,
+                ctx,
+                age: age + 1,
+            },
+            FwdCap::Incapable { age, .. } if age + 1 >= FWD_REPROBE_TICKS => FwdCap::Unknown,
+            FwdCap::Incapable { leader, term, age } => FwdCap::Incapable {
+                leader,
+                term,
+                age: age + 1,
+            },
+            c @ (FwdCap::Unknown | FwdCap::Capable { .. }) => c,
+        };
     }
 
     // ------------------------------------------------------------------ events
@@ -1674,13 +2160,15 @@ impl Replica {
                 );
             }
             NodeEvent::LeaderChanged { leader, .. } => {
+                self.expedite_orphaned_forwards(leader);
                 if leader != self.node.id() {
                     self.tent = None;
                     // Events are drained late: a stale "leader unknown" event (e.g. the boot
                     // campaign of a sole voter, leader before `open` returned) never fails
                     // writes queued to the leader this replica is now.
                     if !self.node.is_leader() {
-                        self.fail_waiting(&NOT_LEADER);
+                        self.reroute_waiting();
+                        self.maybe_probe();
                     }
                 }
                 let (done, rest): (Vec<_>, Vec<_>) = core::mem::take(&mut self.transfers)
@@ -1699,6 +2187,18 @@ impl Replica {
             NodeEvent::SnapshotReceived { index, term, data } => {
                 self.install(index, term, &data, ckpts);
             }
+            NodeEvent::Forwarded {
+                from,
+                ctx,
+                boot,
+                data,
+            } => self.serve_forward(from, (ctx, boot), &data),
+            NodeEvent::ForwardAnswered {
+                from,
+                ctx,
+                index,
+                data,
+            } => self.forward_answered(from, ctx, index, &data),
         }
     }
 
@@ -1783,7 +2283,7 @@ impl Replica {
             let resp = if p.term == term {
                 result.unwrap_or(Response::Proposal(Err(StoreError::UncertainWrite)))
             } else {
-                let e = StoreError::Transient("leadership changed; the proposal was not committed");
+                let e = StoreError::Transient(fwd::LEADERSHIP_CHANGED_MSG);
                 match p.kind {
                     PendingKind::Write(..) => Response::Proposal(Err(e)),
                     PendingKind::Conf => Response::Conf(Err(e)),

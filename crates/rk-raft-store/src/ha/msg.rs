@@ -137,6 +137,28 @@ pub enum MsgBody {
     },
     /// Leadership transfer: campaign now.
     TimeoutNow,
+    /// Follower → leader forwarded client write ([`crate::ha::HaConfig::forward_writes`]).
+    /// An empty `data` is a capability probe.
+    Forward {
+        /// Follower-local request id (strictly increasing per `boot`).
+        ctx: u64,
+        /// The follower's per-boot nonce: with `ctx` it names the request uniquely.
+        boot: u64,
+        /// Encoded proposal (`crate::ha::fwd`), or empty for a probe.
+        data: Bytes,
+    },
+    /// Leader → follower answer to [`MsgBody::Forward`].
+    ForwardResp {
+        /// Echoed request id.
+        ctx: u64,
+        /// Echoed per-boot nonce (a reply to a previous incarnation is ignored).
+        boot: u64,
+        /// Leader applied index the outcome covers (the follower answers once its own
+        /// state machine applied it).
+        index: u64,
+        /// Encoded outcome (`crate::ha::fwd`), or empty for a probe acknowledgement.
+        data: Bytes,
+    },
 }
 
 /// One peer message.
@@ -173,6 +195,8 @@ impl MsgBody {
             Self::ReadIndex { .. } => 9,
             Self::ReadIndexResp { .. } => 10,
             Self::TimeoutNow => 11,
+            Self::Forward { .. } => 12,
+            Self::ForwardResp { .. } => 13,
         }
     }
 
@@ -191,6 +215,8 @@ impl MsgBody {
             Self::ReadIndex { .. } => "read-index",
             Self::ReadIndexResp { .. } => "read-index-resp",
             Self::TimeoutNow => "timeout-now",
+            Self::Forward { .. } => "forward",
+            Self::ForwardResp { .. } => "forward-resp",
         }
     }
 }
@@ -230,6 +256,10 @@ impl fmt::Debug for Message {
                 reject,
             } => write!(f, "(i{index} next {next_offset} rej {reject})"),
             MsgBody::Vote { pre, .. } | MsgBody::VoteResp { pre, .. } => write!(f, "(pre {pre})"),
+            MsgBody::Forward { ctx, data, .. } => write!(f, "(ctx {ctx} n{})", data.len()),
+            MsgBody::ForwardResp {
+                ctx, index, data, ..
+            } => write!(f, "(ctx {ctx} i{index} n{})", data.len()),
             _ => Ok(()),
         }
     }
@@ -401,6 +431,22 @@ fn encode_body(body: &MsgBody, out: &mut Vec<u8>) -> Result<(), CodecError> {
             put_bool(out, *ok);
         }
         MsgBody::TimeoutNow => {}
+        MsgBody::Forward { ctx, boot, data } => {
+            put_u64(out, *ctx);
+            put_u64(out, *boot);
+            put_bytes(out, data)?;
+        }
+        MsgBody::ForwardResp {
+            ctx,
+            boot,
+            index,
+            data,
+        } => {
+            put_u64(out, *ctx);
+            put_u64(out, *boot);
+            put_u64(out, *index);
+            put_bytes(out, data)?;
+        }
     }
     Ok(())
 }
@@ -484,6 +530,17 @@ fn decode_body(tag: u8, r: &mut Rd<'_>) -> Result<MsgBody, CodecError> {
             ok: get_bool(r)?,
         },
         11 => MsgBody::TimeoutNow,
+        12 => MsgBody::Forward {
+            ctx: r.u64()?,
+            boot: r.u64()?,
+            data: Bytes::copy_from_slice(r.bytes()?),
+        },
+        13 => MsgBody::ForwardResp {
+            ctx: r.u64()?,
+            boot: r.u64()?,
+            index: r.u64()?,
+            data: Bytes::copy_from_slice(r.bytes()?),
+        },
         t => return Err(CodecError::BadTag(t)),
     })
 }
@@ -561,6 +618,22 @@ mod tests {
                 ok: true,
             },
             MsgBody::TimeoutNow,
+            MsgBody::Forward {
+                ctx: 7,
+                boot: 0xB007,
+                data: Bytes::from_static(b"\x01\x03proposal"),
+            },
+            MsgBody::Forward {
+                ctx: 8,
+                boot: 0xB007,
+                data: Bytes::new(),
+            },
+            MsgBody::ForwardResp {
+                ctx: 7,
+                boot: 0xB007,
+                index: 12,
+                data: Bytes::from_static(b"\x01\x0eoutcome"),
+            },
         ];
         bodies
             .into_iter()

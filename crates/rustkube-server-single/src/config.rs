@@ -346,6 +346,8 @@ impl HaClusterConfig {
             wal,
             tick: self.tick,
             fault_wal_stall_file: self.fault_wal_stall_file.clone(),
+            // Every control-plane voter accepts writes (forwarded to the leader).
+            forward_writes: true,
             ..HaVoterConfig::default()
         }
     }

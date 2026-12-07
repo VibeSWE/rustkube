@@ -6,7 +6,7 @@
 //!
 //! | layer | where | I/O |
 //! | :--- | :--- | :--- |
-//! | election (pre-vote, check-quorum), replication, commit, ReadIndex, chunked snapshot transfer, single-step membership, leadership transfer | [`node::RaftNode`] | none |
+//! | election (pre-vote, check-quorum), replication, commit, ReadIndex, chunked snapshot transfer, single-step membership, leadership transfer, write forwarding | [`node::RaftNode`] | none |
 //! | pre-evaluation (CAS / txn / batch / compact against a pipelined overlay), apply, client replies, snapshot scheduling, WAL floor | [`replica::Replica`] | none |
 //! | the event loop shared by simulation and production | [`driver::HaDriver`] over [`RaftTransport`] + [`RaftClock`] | via traits |
 //! | HA log over `rk-wal` (overwrite semantics, reset markers, hard state) | [`persist::WalWriter`] | WAL |
@@ -28,12 +28,16 @@
 //!   Followers forward ReadIndex to the leader. `Serializable` reads the local state.
 //! * **Durable-before-visible on every replica:** followers ack `Append` only after their
 //!   WAL job is durable; entries apply only once committed (quorum-durable).
+//! * **Write forwarding (opt-in):** a non-leader may hand a write to the leader of its
+//!   term ([`replica`] module docs); the leader stages it like its own, so CAS, batch and
+//!   Lease-fence semantics are evaluated once, on the leader, at commit order.
 //! * **Membership:** one change at a time, effective at apply, only after the leader
 //!   applied its term-start entry; removing a voter that would leave fewer voters than
 //!   the healthy-quorum requirement needs explicit `force`.
 
 pub mod conf;
 pub mod driver;
+pub(crate) mod fwd;
 pub mod lineage;
 pub mod log;
 pub mod msg;
@@ -49,7 +53,7 @@ pub use crate::ha::conf::{ConfChange, Membership, NodeId};
 pub use crate::ha::driver::{DriverOutput, HaDriver, MonotonicClock, RaftClock, RaftTransport};
 pub use crate::ha::msg::{Message, MsgBody};
 pub use crate::ha::node::{NodeConfig, Role};
-pub use crate::ha::replica::{HaConfig, Replica, Request, Response};
+pub use crate::ha::replica::{HaConfig, Replica, Request, Response, TRANSFER_TO_BEST};
 pub use crate::ha::store::{
     HaFuture, HaRaftStore, HaReadFuture, HaStatus, HaStoreConfig, ReadConsistency,
 };

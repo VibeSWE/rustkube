@@ -120,6 +120,12 @@ pub struct HaVoterConfig {
     pub write_timeout: Duration,
     /// `--fault-wal-stall-file`: see the module docs.
     pub fault_wal_stall_file: Option<PathBuf>,
+    /// A follower forwards writes to the Raft leader instead of answering `503`
+    /// ([`rk_raft_store::ha::HaConfig::forward_writes`]). Off for `--ha-voter` (its
+    /// client API documents the follower `503` the chaos gate relies on); on for
+    /// every `server --ha-cluster` control-plane voter, so any voter serves the
+    /// full Kubernetes API through a rolling restart.
+    pub forward_writes: bool,
 }
 
 impl Default for HaVoterConfig {
@@ -140,6 +146,7 @@ impl Default for HaVoterConfig {
             tick: Duration::from_millis(100),
             write_timeout: Duration::from_secs(5),
             fault_wal_stall_file: None,
+            forward_writes: false,
         }
     }
 }
@@ -638,6 +645,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     let cluster_id = cfg.cluster_id();
     let mut ha = HaConfig::new(cluster_id, cfg.node_id, &cfg.voters());
     ha.node.seed = election_seed(cluster_id, cfg.node_id);
+    ha.forward_writes = cfg.forward_writes;
     let mut store_cfg = HaStoreConfig::new(ha);
     store_cfg.tick = cfg.tick;
     store_cfg.read_consistency = ReadConsistency::Linearizable;

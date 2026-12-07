@@ -641,6 +641,21 @@ impl HaRaftStore {
         self.submit(Request::Transfer(to), map_transfer)
     }
 
+    /// Graceful stop of the leader: hands leadership to the reachable voter with the
+    /// highest match index ([`crate::ha::node::RaftNode::best_transfer_target`]) and
+    /// resolves to the new leader once it took over. Proposals pause for the (bounded)
+    /// duration of the transfer; with [`crate::ha::HaConfig::forward_writes`] the
+    /// writes queued meanwhile follow the new leader instead of failing. Fails with a
+    /// retryable [`StoreError::Transient`] on a non-leader, without a reachable voter,
+    /// or when the target did not take over in time (the transfer is then abandoned and
+    /// this replica keeps leading).
+    pub fn step_down(&self) -> HaFuture<NodeId> {
+        self.submit(
+            Request::Transfer(crate::ha::replica::TRANSFER_TO_BEST),
+            map_transfer,
+        )
+    }
+
     /// Linearizable read barrier (independent of [`HaStoreConfig::read_consistency`]).
     pub fn read_barrier(&self) -> HaFuture<Revision> {
         self.submit(Request::Read, map_read)

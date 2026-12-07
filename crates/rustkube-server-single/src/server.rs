@@ -1774,7 +1774,10 @@ where
 
     /// Coordinated graceful shutdown: enters the TERMINAL `SHUTTING_DOWN`
     /// readiness state FIRST (`/readyz` `503` forever: a degraded bringup that
-    /// finishes concurrently can no longer flip it back to `200`), then ends
+    /// finishes concurrently can no longer flip it back to `200`), hands Raft
+    /// leadership of an HA leader to the most caught-up reachable voter (bounded
+    /// by `HA_STEP_DOWN_TIMEOUT`; writes still arriving on this voter follow the
+    /// new leader through write forwarding until its listeners close), then ends
     /// every kubelet-endpoint stream (exec'd processes are killed), drains
     /// kubelet, scheduler, and controllers (releasing HA Leases), closes HTTPS
     /// listeners, and flushes/closes the backing Raft store (releasing the WAL lock).
@@ -1787,6 +1790,13 @@ where
 
     async fn shutdown_inner(mut self) -> Result<(), ServerError> {
         self.pipeline.begin_shutdown();
+
+        // HA: hand Raft leadership over BEFORE anything else stops, so the
+        // quorum never waits out an election timeout for this voter and the
+        // Lease releases below commit through the new leader.
+        if let Some(ha) = self.store.ha_store() {
+            step_down_ha_leader(ha).await;
+        }
 
         // 0. Cancel any degraded-boot bringup and adopt the tasks it spawned.
         if let Some((ctl, task)) = self.bringup.take() {
@@ -3374,6 +3384,47 @@ where
     shutdown.cancelled().await;
     stop_tx.send_replace(Some(tokio::time::Instant::now()));
     let _joined = ctl.await;
+}
+
+/// Bound on the graceful Raft leadership handoff of a stopping HA leader (a
+/// caught-up target takes over in about one round trip; a transfer the target
+/// never completes is abandoned by the leader after two election timeouts).
+pub(crate) const HA_STEP_DOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Graceful stop of an HA voter: if it is the Raft leader, transfers leadership
+/// to the reachable voter with the highest match index and waits (bounded) for
+/// it to take over. A follower, a closed replica, or a failed / timed-out
+/// transfer only logs: shutdown always proceeds (the remaining voters then elect
+/// a leader after one election timeout, exactly as on a crash).
+pub(crate) async fn step_down_ha_leader(ha: &HaRaftStore) {
+    if ha.is_closed() || ha.leader_hint() != ha.id() {
+        return;
+    }
+    let started = Instant::now();
+    let from = ha.id();
+    match tokio::time::timeout(HA_STEP_DOWN_TIMEOUT, ha.step_down()).await {
+        Ok(Ok(to)) => log::info(
+            "raft-ha",
+            "leadership_transferred",
+            format!(
+                "from={from} to={to} elapsed_ms={}",
+                started.elapsed().as_millis()
+            ),
+        ),
+        Ok(Err(e)) => log::warn(
+            "raft-ha",
+            "leadership_transfer_failed",
+            format!("from={from} error={}", log::quote_value(&e.to_string())),
+        ),
+        Err(_elapsed) => log::warn(
+            "raft-ha",
+            "leadership_transfer_timeout",
+            format!(
+                "from={from} timeout_ms={}",
+                HA_STEP_DOWN_TIMEOUT.as_millis()
+            ),
+        ),
+    }
 }
 
 pub(crate) async fn shutdown_store<S>(store: S)

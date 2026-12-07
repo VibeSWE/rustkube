@@ -266,6 +266,30 @@ pub enum NodeEvent {
         /// Term.
         term: u64,
     },
+    /// A member forwarded a client write to this replica (an empty `data` is a
+    /// capability probe). Only the state-machine layer decides whether it is the leader
+    /// that may stage it; the answer leaves through `RaftNode::send_forward_resp`.
+    Forwarded {
+        /// Origin replica (a member of the active membership).
+        from: NodeId,
+        /// Origin-local request id.
+        ctx: u64,
+        /// Origin per-boot nonce (echoed).
+        boot: u64,
+        /// Encoded proposal.
+        data: Bytes,
+    },
+    /// A forwarded write of THIS incarnation was answered.
+    ForwardAnswered {
+        /// Answering replica.
+        from: NodeId,
+        /// Request id given to `RaftNode::send_forward`.
+        ctx: u64,
+        /// Applied index the outcome covers.
+        index: u64,
+        /// Encoded outcome (empty: probe acknowledgement).
+        data: Bytes,
+    },
 }
 
 /// Leader view of one peer's replication ([`RaftNode::progress`]).
@@ -1269,6 +1293,17 @@ impl RaftNode {
                 };
                 self.send(m.from, self.term, body);
             }
+            MsgBody::Forward { ctx, boot, .. } if self.membership.contains(m.from) => {
+                // Addressed to the leader of an older term: never staged here, so the
+                // origin may hand it to the current leader (our term makes it follow).
+                let body = MsgBody::ForwardResp {
+                    ctx,
+                    boot,
+                    index: 0,
+                    data: crate::ha::fwd::not_leader_reply(),
+                };
+                self.send(m.from, self.term, body);
+            }
             _ => {}
         }
     }
@@ -1337,6 +1372,35 @@ impl RaftNode {
             MsgBody::TimeoutNow => {
                 if self.promotable() && !self.is_leader() {
                     self.campaign(false, true);
+                }
+            }
+            MsgBody::Forward { ctx, boot, data } => {
+                // Only members may forward writes (the transport already bound `from`
+                // to its mTLS identity and the lineage fence ran in `step`).
+                if self.membership.contains(from) {
+                    self.events.push(NodeEvent::Forwarded {
+                        from,
+                        ctx,
+                        boot,
+                        data,
+                    });
+                }
+            }
+            MsgBody::ForwardResp {
+                ctx,
+                boot,
+                index,
+                data,
+            } => {
+                // `boot` names this incarnation: an answer to a previous one (same
+                // `ctx`, counter restarted) never resolves a fresh request.
+                if boot == self.cfg.boot_nonce {
+                    self.events.push(NodeEvent::ForwardAnswered {
+                        from,
+                        ctx,
+                        index,
+                        data,
+                    });
                 }
             }
         }
@@ -2153,6 +2217,47 @@ impl RaftNode {
     #[must_use]
     pub fn transferring(&self) -> Option<NodeId> {
         self.transfer.map(|(t, _)| t)
+    }
+
+    /// Leader: the best voter to hand leadership to for a graceful stop — a reachable
+    /// voter (heard from within the last two check-quorum windows) with the highest
+    /// match index, ties broken by the lowest id. `None` when not the leader or no
+    /// other voter is reachable.
+    #[must_use]
+    pub fn best_transfer_target(&self) -> Option<NodeId> {
+        if !self.is_leader() {
+            return None;
+        }
+        self.membership
+            .voters()
+            .iter()
+            .copied()
+            .filter(|&v| v != self.cfg.id && self.reachable(v))
+            .max_by_key(|&v| (self.match_index(v).unwrap_or(0), core::cmp::Reverse(v)))
+    }
+
+    /// Sends a forwarded client write (`data` empty: a capability probe) to `to` in the
+    /// current term, named by `(ctx, boot_nonce)`.
+    pub(crate) fn send_forward(&mut self, to: NodeId, ctx: u64, data: Bytes) {
+        let boot = self.cfg.boot_nonce;
+        self.send(to, self.term, MsgBody::Forward { ctx, boot, data });
+    }
+
+    /// Answers a forwarded write of `to`'s incarnation `boot`.
+    pub(crate) fn send_forward_resp(
+        &mut self,
+        to: NodeId,
+        (ctx, boot): (u64, u64),
+        index: u64,
+        data: Bytes,
+    ) {
+        let body = MsgBody::ForwardResp {
+            ctx,
+            boot,
+            index,
+            data,
+        };
+        self.send(to, self.term, body);
     }
 
     // ------------------------------------------------------------------ snapshots

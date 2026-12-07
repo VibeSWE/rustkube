@@ -823,8 +823,25 @@ fn readyz_degraded_reason<S: KvStore>(shared: &Shared<S>) -> Option<&'static str
     } else if shared.ha_store.as_ref().is_some_and(|h| h.is_closed()) {
         Some("raft-ha failed: replica closed or poisoned")
     } else {
-        None
+        shared.ha_store.as_deref().and_then(raft_unready_reason)
     }
+}
+
+/// Committed-but-unapplied Raft entries beyond which an HA voter reports
+/// `/readyz` `503` while it catches up (e.g. right after a rolling restart).
+pub(crate) const READYZ_MAX_APPLY_LAG: u64 = 1024;
+
+/// `/readyz` gate of a live HA voter: `503` while it knows no Raft leader
+/// (quorum lost, election in progress, or not yet rejoined after a restart) or
+/// while its state machine trails its commit index by more than
+/// [`READYZ_MAX_APPLY_LAG`] entries; a load balancer then routes around it.
+pub(crate) fn raft_unready_reason(ha: &HaRaftStore) -> Option<&'static str> {
+    if ha.leader_hint() == 0 {
+        return Some("raft-ha failed: no raft leader (quorum lost or election in progress)");
+    }
+    let (commit, applied) = ha.raft_indices();
+    (commit.saturating_sub(applied) > READYZ_MAX_APPLY_LAG)
+        .then_some("raft-ha failed: replica catching up with the raft log")
 }
 
 fn handle_readyz_not_ready(

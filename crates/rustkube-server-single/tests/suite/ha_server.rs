@@ -6,8 +6,8 @@
 //!    plaintext secret bytes.
 //! 3. 3-voter HA control plane (`3` real `rustkube-server-single` processes with
 //!    `--ha-cluster --disable-agent --pki-dir ... --kms-key-file ...`):
-//!    shared cluster PKI + SA signing key, Raft leader election, follower `503` +
-//!    `Retry-After`, leader CRUD + CRD/CR + encrypted Secret creation, linearizable
+//!    shared cluster PKI + SA signing key, Raft leader election, follower writes
+//!    forwarded to the Raft leader (`201`, read-your-writes), leader CRUD + CRD/CR + encrypted Secret creation, linearizable
 //!    reads from followers, single active `kube-controller-manager` and
 //!    `kube-scheduler` `Lease` holders, and leader `SIGKILL` failover (`< 5s`) with
 //!    zero lost committed K8s objects and clean post-failover writes & Lease takeover.
@@ -645,7 +645,67 @@ async fn ha_three_voter_control_plane_crds_kms_leases_and_sigkill_failover() {
     let leader_addr = cluster.api_addrs[&leader_id];
     let follower_addr = cluster.api_addrs[&followers[0]];
 
-    // 2. Follower write MUST return retryable `503 ServiceUnavailable` with `Retry-After`.
+    // 2. A follower write is forwarded to the Raft leader over the peer channel:
+    //    the client sees `201` from the follower it talked to, and the object is
+    //    immediately readable on that follower (read-your-writes) and the leader.
+    let fwd_bytes = serde_json::to_vec(&json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "ha-cm-forwarded", "namespace": "default" },
+        "data": { "k": "via-follower" }
+    }))
+    .unwrap();
+    let (code, _, body) = https_call(
+        follower_addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(&fwd_bytes),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 201,
+        "follower write must be forwarded to the leader: {body}"
+    );
+    for addr in [follower_addr, leader_addr] {
+        let (code, _, body) = https_call(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps/ha-cm-forwarded",
+            &kc.ca_cert_pem,
+            creds,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 200, "forwarded ConfigMap readable on {addr}: {body}");
+        assert!(
+            body.contains("via-follower"),
+            "forwarded data intact: {body}"
+        );
+    }
+    // A duplicate create through the other follower is a definitive `409`
+    // (the forwarded CAS is evaluated once, on the leader).
+    let (code, _, body) = https_call(
+        cluster.api_addrs[&followers[1]],
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(&fwd_bytes),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 409,
+        "duplicate forwarded create must conflict: {body}"
+    );
+
     let cm_bytes = serde_json::to_vec(&json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
@@ -653,22 +713,6 @@ async fn ha_three_voter_control_plane_crds_kms_leases_and_sigkill_failover() {
         "data": { "k": "v1" }
     }))
     .unwrap();
-    let (code, headers, body) = https_call(
-        follower_addr,
-        "POST",
-        "/api/v1/namespaces/default/configmaps",
-        &kc.ca_cert_pem,
-        creds,
-        None,
-        Some(&cm_bytes),
-    )
-    .await
-    .unwrap();
-    assert_eq!(code, 503, "follower write must return 503: {body}");
-    assert!(
-        headers.contains_key("retry-after"),
-        "follower 503 must include Retry-After header: {headers:?}"
-    );
 
     // 3. Leader CRUD + encrypted Secret + CRD + Custom Resource.
     let (code, _, body) = https_call(
