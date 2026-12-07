@@ -843,7 +843,7 @@
   title: K3s schedules a pod onto a RustKube kubelet
   phase: 1
   track: '07'
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-core
   - rk-client-remote
@@ -865,6 +865,8 @@
   - astra
   notes: Extra milestone. Reaches a real running pod without rk-apiserver, storage, scheduler or CNI, and validates kubelet status reporting against
     the reference API server's validation.
+  evidence:
+  - "2026-12-07: tools/first-pod-on-k3s-node/run.sh --target kubeconfig --runtime gate-owned PASS (13 passed, 0 failed, milestone_verdict=PASS, counts_for_gate=True, runtime_survival=pass in 28s against isolated test K3s v1.37.2+k3s1 on root cgroup v2 test node; t3/wave5-batch @ fa608841 with release binaries at 3e6dad9f: rustkube sha256 0b3651ea98eb093bd313c893860abc8df47ae6c2f588ada4db0ad842ffa4cf74, rustkube-rt sha256 b5f6999fdc9e0e32940bee1f3af753237e0b89d0901b409b3b39c10b3cd90400, log /var/tmp/rk-logs/first-pod-on-k3s-node-qualify-fa608841-20261207-085334.log)."
 - id: rk-stream
   kind: crate
   title: SPDY/3.1 and WebSocket v5 channel streaming
