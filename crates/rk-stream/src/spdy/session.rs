@@ -69,6 +69,10 @@ use crate::error::{Error, Result};
 /// Largest SPDY/3.1 flow-control window (2³¹ − 1).
 const MAX_WINDOW: i64 = 0x7FFF_FFFF;
 
+/// Reused buffers above this capacity are dropped rather than pinned for the session's
+/// life (see `recycle_out` and `drop_reused_if_large`).
+const MAX_RETAINED: usize = 64 * 1024;
+
 /// Trailing `HEADERS` frames accepted per stream; one more resets it (`FRAME_TOO_LARGE`).
 pub const MAX_TRAILING_HEADER_FRAMES: u8 = 4;
 
@@ -259,6 +263,8 @@ struct Inner {
     accept_queue: VecDeque<u32>,
     accept_waker: Option<Waker>,
     out: BytesMut,
+    /// Reused compressed header block: one allocation per session, not per frame.
+    header_block: BytesMut,
     encoder: HeaderEncoder,
     writer_waker: Option<Waker>,
     out_waiters: Vec<Waker>,
@@ -316,13 +322,20 @@ impl Inner {
         if !self.can_emit() {
             return;
         }
-        let mut block = BytesMut::new();
-        self.encoder.encode(headers, &mut block);
+        self.header_block.clear();
+        self.encoder.encode(headers, &mut self.header_block);
         if kind == frame::kind::SYN_STREAM {
-            frame::encode_syn_stream(&mut self.out, flags, stream_id, 0, &block);
+            frame::encode_syn_stream(&mut self.out, flags, stream_id, 0, &self.header_block);
         } else {
-            frame::encode_reply_or_headers(&mut self.out, kind, flags, stream_id, &block);
+            frame::encode_reply_or_headers(
+                &mut self.out,
+                kind,
+                flags,
+                stream_id,
+                &self.header_block,
+            );
         }
+        drop_reused_if_large(&mut self.header_block);
         self.wake_writer();
     }
 
@@ -552,6 +565,7 @@ impl Session {
             accept_queue: VecDeque::new(),
             accept_waker: None,
             out,
+            header_block: BytesMut::new(),
             encoder: HeaderEncoder::default(),
             writer_waker: None,
             out_waiters: Vec::new(),
@@ -1158,11 +1172,28 @@ async fn write_loop<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut wr: W) -> Re
         };
         wr.write_all(&chunk).await?;
         wr.flush().await?;
-        drop(chunk);
         let mut guard = shared.lock();
         let inner = &mut *guard;
+        recycle_out(&mut inner.out, chunk);
         inner.wakes.append(&mut inner.out_waiters);
         inner.wake_reader();
+    }
+}
+
+/// Hand a drained write buffer back to `out` when no producer wrote meanwhile, so the
+/// next write reuses its capacity instead of allocating a fresh buffer. Oversized buffers
+/// are not recycled: keeping one would pin its capacity for the session's life.
+fn recycle_out(out: &mut BytesMut, mut drained: BytesMut) {
+    if out.is_empty() && drained.capacity() <= MAX_RETAINED {
+        drained.clear();
+        *out = drained;
+    }
+}
+
+/// A reused buffer above the retention cap is replaced by a fresh empty one.
+fn drop_reused_if_large(buf: &mut BytesMut) {
+    if buf.capacity() > MAX_RETAINED {
+        *buf = BytesMut::new();
     }
 }
 
@@ -1553,5 +1584,45 @@ fn handle_goaway(shared: &Shared, last_good_stream_id: u32) {
             slot.reset = Some(rst::REFUSED_STREAM);
             slot.wake_all(&mut inner.wakes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A drained write buffer is recycled when no producer wrote meanwhile, so the next
+    /// write reuses its capacity; a buffer with pending bytes is left untouched.
+    #[test]
+    fn drained_write_buffer_capacity_is_recycled() {
+        let mut out = BytesMut::new();
+        let mut drained = BytesMut::with_capacity(4096);
+        drained.extend_from_slice(b"sent");
+        recycle_out(&mut out, drained);
+        assert!(out.is_empty());
+        assert!(out.capacity() >= 4096);
+
+        let mut busy = BytesMut::from(&b"pending"[..]);
+        let cap = busy.capacity();
+        recycle_out(&mut busy, BytesMut::with_capacity(8192));
+        assert_eq!(&busy[..], b"pending");
+        assert_eq!(busy.capacity(), cap);
+
+        // Oversized drained buffers are dropped, not pinned for the session's life.
+        let mut out = BytesMut::new();
+        recycle_out(&mut out, BytesMut::with_capacity(MAX_RETAINED + 1));
+        assert!(out.is_empty());
+        assert_eq!(out.capacity(), 0);
+    }
+
+    #[test]
+    fn oversized_reused_buffers_are_dropped() {
+        let mut large = BytesMut::with_capacity(MAX_RETAINED + 1);
+        drop_reused_if_large(&mut large);
+        assert_eq!(large.capacity(), 0);
+
+        let mut small = BytesMut::with_capacity(1024);
+        drop_reused_if_large(&mut small);
+        assert!(small.capacity() >= 1024);
     }
 }
