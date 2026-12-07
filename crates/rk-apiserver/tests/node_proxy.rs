@@ -2736,7 +2736,8 @@ async fn pod_proxy_rewrites_html_and_dials_unverifiable_https_pods() {
         format!("porter:{http_port}"),
         "porter".to_owned(),
         format!("https:porter:{https_port}"),
-        "https:porter:tls".to_owned(),
+        // Upstream `pod/strategy.go:598` + `test/e2e/network/proxy.go:258` only
+        // resolve omitted pod ports, never explicit named container ports.
     ] {
         let prefix = format!("{ns}/{target}/proxy");
         let (path, code, h, body) = get(format!("{prefix}/")).await;
