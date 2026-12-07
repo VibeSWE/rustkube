@@ -62,6 +62,9 @@ fn find_matching_in<'v>(
     excluded: &dyn Fn(&str) -> bool,
     delay_binding: bool,
 ) -> Option<&'v PersistentVolume> {
+    if claim.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
     let requested = claim_request_nanos(claim);
     let class = claim_class(claim);
     // An invalid selector matches nothing (upstream returns an error).

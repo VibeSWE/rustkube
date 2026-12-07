@@ -74,23 +74,24 @@ pub fn is_default_storage_class(sc: &StorageClass) -> bool {
         || annotation(&sc.metadata, ANN_BETA_DEFAULT_STORAGE_CLASS) == Some("true")
 }
 
-/// Returns the unique default `StorageClass` in `classes` (`None` when zero
-/// or more than one class is marked default).
+/// Returns the effective default `StorageClass` in `classes` (upstream
+/// `pkg/volume/util/storageclass.go` `GetDefaultClass`): among classes marked
+/// default, the most recently created one (`creationTimestamp` descending),
+/// breaking ties by lexicographically smallest `metadata.name`.
 #[must_use]
 pub fn default_storage_class<'a, I>(classes: I) -> Option<&'a StorageClass>
 where
     I: IntoIterator<Item = &'a StorageClass>,
 {
-    let mut found: Option<&'a StorageClass> = None;
-    for sc in classes {
-        if is_default_storage_class(sc) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(sc);
-        }
-    }
-    found
+    classes
+        .into_iter()
+        .filter(|sc| is_default_storage_class(sc))
+        .min_by(|a, b| {
+            b.metadata
+                .creation_timestamp
+                .cmp(&a.metadata.creation_timestamp)
+                .then_with(|| a.metadata.name.cmp(&b.metadata.name))
+        })
 }
 
 /// `GetPersistentVolumeClass`: the beta annotation wins, then
