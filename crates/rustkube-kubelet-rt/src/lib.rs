@@ -1040,6 +1040,7 @@ pub fn mount_spec(m: &Mount) -> Result<MountSpec> {
         root_identity: Some((st.st_dev, st.st_ino)),
         host_path: m.is_host_path,
         propagation: m.propagation,
+        devices: false,
     })
 }
 
@@ -1053,7 +1054,7 @@ pub fn mount_spec(m: &Mount) -> Result<MountSpec> {
 /// (`user_namespaced`: `hostUsers: false`). [`container_spec`] has no
 /// sandbox and passes `false`; the adapter's create re-checks every mount
 /// against the sandbox `rustkube-rt` itself recorded
-/// (`check_sandbox_propagation`), and rt applies the full policy again at
+/// (`check_sandbox_mount_policy`), and rt applies the full policy again at
 /// create, at start and in the launcher (the explicit
 /// [`ContainerSpec::privileged`] flag carries the authorization there).
 ///
@@ -1171,6 +1172,54 @@ pub fn stage_mounts(
         out.push(mount_spec(&staged)?);
     }
     Ok(out)
+}
+
+/// `true` when bind `m` of a container may keep device nodes usable
+/// ([`MountSpec::devices`]: the runtime binds it `nosuid` but **not**
+/// `nodev`): only a `hostPath` volume ([`Mount::is_host_path`] of the
+/// kubelet's own mount — [`stage_mounts`] rewrites a staged copy to
+/// `is_host_path: false`, so this is decided on the original) of a
+/// `privileged: true` container (which `rustkube-rt` runs with every
+/// capability, [`CAP_ALL`]) in a pod without its own user namespace
+/// (`user_namespaced`: `hostUsers: false`). This is what upstream gives a
+/// privileged container (every host device; e.g. the SeaweedFS CSI node
+/// plugin's `hostPath: /dev` → `/dev` for `/dev/fuse`); every other bind —
+/// `emptyDir`, projected, CSI, any mount of a non-privileged or
+/// user-namespaced container — stays `nodev,nosuid`. `rustkube-rt`
+/// re-authorizes the request at create, at start and in the launcher
+/// (`rustkube_rt::launch::check_mount_devices`).
+#[must_use]
+pub fn mount_host_devices(m: &Mount, privileged: bool, user_namespaced: bool) -> bool {
+    privileged && !user_namespaced && m.is_host_path
+}
+
+/// Sets [`MountSpec::devices`] on every runtime mount `specs[i]` built from
+/// the kubelet mount `mounts[i]` ([`stage_mounts`] keeps one entry per mount,
+/// in order) per [`mount_host_devices`], clearing it everywhere else.
+///
+/// # Errors
+/// [`ErrorKind::Invalid`] when the two tables do not line up.
+pub fn grant_host_devices(
+    specs: &mut [MountSpec],
+    mounts: &[Mount],
+    privileged: bool,
+    user_namespaced: bool,
+) -> Result<()> {
+    if specs.len() != mounts.len() {
+        return Err(err(
+            ErrorKind::Invalid,
+            "mount devices",
+            &format!(
+                "{} runtime mounts for {} kubelet mounts",
+                specs.len(),
+                mounts.len()
+            ),
+        ));
+    }
+    for (spec, m) in specs.iter_mut().zip(mounts) {
+        spec.devices = mount_host_devices(m, privileged, user_namespaced);
+    }
+    Ok(())
 }
 
 /// A `HostToContainer` / `Bidirectional` mount outside the runtime's
@@ -2022,40 +2071,63 @@ impl Inner {
         first.map_or(Ok(()), Err)
     }
 
-    /// The `hostUsers: false` half of [`check_mount_propagation`]: with any
-    /// propagating mount, `pod`'s sandbox is looked up in rustkube-rt (its
-    /// own record, never the request) and every mount is re-authorized with
-    /// its real user-namespace state. A missing or unreadable sandbox fails
-    /// closed; without a propagating mount nothing is asked.
-    fn check_sandbox_propagation(
+    /// The `hostUsers: false` half of both sandbox-dependent mount policies,
+    /// from **one** lookup of `pod`'s sandbox in rustkube-rt (its own record,
+    /// never the request), made only when either policy needs it:
+    /// * with any propagating mount, every mount is re-authorized with the
+    ///   real user-namespace state ([`check_mount_propagation`]);
+    /// * a `privileged` container with a `hostPath` mount needs it for
+    ///   [`mount_host_devices`] / [`grant_host_devices`].
+    ///
+    /// Returns the sandbox's user-namespace state (`false` when neither
+    /// policy applies: then no mount can be granted devices anyway). A
+    /// missing or unreadable sandbox fails closed.
+    fn check_sandbox_mount_policy(
         &self,
         pod: &PodUid,
         privileged: bool,
         mounts: &[Mount],
-    ) -> Result<()> {
-        if mounts
+    ) -> Result<bool> {
+        let propagating = mounts
             .iter()
-            .all(|m| m.propagation == rk_mount::MountPropagation::None)
-        {
-            return Ok(());
+            .any(|m| m.propagation != rk_mount::MountPropagation::None);
+        let devices = privileged && mounts.iter().any(|m| m.is_host_path);
+        if !propagating && !devices {
+            return Ok(false);
         }
+        let (what, purpose) = if propagating {
+            ("mountPropagation", "a propagating mount")
+        } else {
+            ("hostPath devices", "device access")
+        };
+        let user_namespaced = self.sandbox_user_namespaced(pod, what, purpose)?;
+        if propagating {
+            mounts
+                .iter()
+                .try_for_each(|m| check_mount_propagation(m, privileged, user_namespaced))?;
+        }
+        Ok(user_namespaced)
+    }
+
+    /// `true` when `pod`'s sandbox has a user namespace (`hostUsers:
+    /// false`), from rustkube-rt's own sandbox record (never the request).
+    /// A missing or unreadable sandbox fails closed (`what` / `purpose`
+    /// name the decision in the error).
+    fn sandbox_user_namespaced(&self, pod: &PodUid, what: &str, purpose: &str) -> Result<bool> {
         let sandboxes = self
             .call(REQUEST_TIMEOUT, Client::list_sandboxes)
             .map_err(|e| rt_err("list sandboxes", &e))?;
         let Some(sb) = sandboxes.iter().find(|s| s.spec.pod_uid == *pod) else {
             return Err(err(
                 ErrorKind::Config,
-                "mountPropagation",
+                what,
                 &format!(
-                    "pod {} has no sandbox to authorize a propagating mount against",
+                    "pod {} has no sandbox to authorize {purpose} against",
                     pod.as_str()
                 ),
             ));
         };
-        let user_namespaced = sb.spec.user_ns.is_some();
-        mounts
-            .iter()
-            .try_for_each(|m| check_mount_propagation(m, privileged, user_namespaced))
+        Ok(sb.spec.user_ns.is_some())
     }
 
     /// Returns `<run_dir>/sandboxes/<pod>/user` when the pod's sandbox has a
@@ -2185,14 +2257,26 @@ impl Inner {
             return Err(err(ErrorKind::Invalid, "create container", "missing id"));
         };
         let pod = spec.pod_uid.clone();
-        if let Some(pod) = &pod {
-            self.check_sandbox_propagation(pod, spec.privileged, mounts)?;
-        }
+        let privileged = spec.privileged;
+        // Device nodes ([`mount_host_devices`]) only for a `hostPath` of a
+        // privileged container outside a user namespace: the sandbox is
+        // asked once, only when a propagating mount or such a candidate
+        // exists (fail closed). Without a pod nothing is staged or granted.
+        let user_namespaced = match &pod {
+            Some(pod) => self.check_sandbox_mount_policy(pod, privileged, mounts)?,
+            None => false,
+        };
         spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
         if let Some(pod) = &pod {
             // After `prepare_rootfs` wrote the pod marker, so a failed
             // create's `release_rootfs` also unstages.
-            match stage_mounts(self.cfg.volume_root.as_deref(), pod, &id, mounts) {
+            let staged = stage_mounts(self.cfg.volume_root.as_deref(), pod, &id, mounts).and_then(
+                |mut staged| {
+                    grant_host_devices(&mut staged, mounts, privileged, user_namespaced)
+                        .map(|()| staged)
+                },
+            );
+            match staged {
                 Ok(staged) => spec.mounts = staged,
                 Err(e) => {
                     self.release_rootfs(&id).ok();
@@ -3675,6 +3759,83 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
+    /// Device access ([`MountSpec::devices`]: no `nodev` in the runtime) is
+    /// granted only to a `hostPath` mount of a `privileged: true` container
+    /// outside a user namespace — e.g. the SeaweedFS CSI `hostPath: /dev`
+    /// at `/dev` — decided on the kubelet's own mount (staging rewrites
+    /// `is_host_path` to `false`); every other mount, and every mount of a
+    /// non-privileged or `hostUsers: false` container, stays `nodev`.
+    #[test]
+    fn host_path_devices_only_for_privileged_non_userns() {
+        // Exclusively created (`mkdir` fails on an existing path; nothing is
+        // ever pre-deleted), removed with `remove_dir` once empty.
+        let base = (0_u32..)
+            .map(|n| {
+                std::env::temp_dir().join(format!(
+                    "rk-kubelet-rt-hp-dev-{}-{}-{n}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos())
+                ))
+            })
+            .find(|p| match std::fs::create_dir(p) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("create temp dir {}: {e}", p.display()),
+            })
+            .expect("exclusive temp dir");
+        let mount = |dst: &str, is_host_path: bool| Mount {
+            host_path: base.clone(),
+            root: Some(pin_dir(&base)),
+            sub_path: String::new(),
+            container_path: dst.to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: !is_host_path,
+            create_missing_sub_path: false,
+            is_host_path,
+            propagation: Default::default(),
+        };
+        let dev = mount("/dev", true);
+        let cache = mount("/var/cache/seaweedfs", false);
+        assert!(mount_host_devices(&dev, true, false));
+        for (privileged, userns) in [(false, false), (true, true), (false, true)] {
+            assert!(!mount_host_devices(&dev, privileged, userns));
+        }
+        for (privileged, userns) in [(false, false), (true, false), (true, true)] {
+            assert!(!mount_host_devices(&cache, privileged, userns));
+        }
+        // A staged copy (`is_host_path: false`) never qualifies by itself.
+        let staged = Mount {
+            is_host_path: false,
+            ..mount("/dev", true)
+        };
+        assert!(!mount_host_devices(&staged, true, false));
+
+        let mounts = [dev, cache];
+        let mut specs: Vec<MountSpec> = mounts
+            .iter()
+            .map(|m| mount_spec(m).expect("spec"))
+            .collect();
+        assert!(specs.iter().all(|s| !s.devices), "mount_spec never grants");
+        grant_host_devices(&mut specs, &mounts, true, false).expect("grant");
+        assert_eq!(
+            specs.iter().map(|s| s.devices).collect::<Vec<_>>(),
+            [true, false]
+        );
+        // Re-granting clears a stale bit.
+        grant_host_devices(&mut specs, &mounts, false, false).expect("grant");
+        assert!(specs.iter().all(|s| !s.devices));
+        grant_host_devices(&mut specs, &mounts, true, true).expect("grant");
+        assert!(specs.iter().all(|s| !s.devices));
+        let one = specs.get_mut(..1).expect("one spec");
+        let e = grant_host_devices(one, &mounts, true, false).expect_err("length");
+        assert_eq!(e.kind(), ErrorKind::Invalid);
+        drop(mounts);
+        std::fs::remove_dir(&base).expect("remove temp dir");
+    }
+
     /// `Ok(())` iff a `stage_mounts` error is exclusively an unprivileged
     /// `EPERM` when neither root nor `RK_REQUIRE_USERNS` / `RK_REQUIRE_PRIVILEGED`
     /// is active. Any injected/generic bind failure (e.g. `EINVAL`, `ENOENT`)
@@ -3853,6 +4014,25 @@ mod tests {
                 assert!(staged.join("var/log/journal").is_dir());
                 assert_eq!(Path::new(&res.source_root), results);
                 assert_eq!(res, raw.get(1).expect("results"));
+                // Staging never adds `nodev` (nor drops it): the staged
+                // clone keeps the host mount's own flags, so only the
+                // runtime decides `nodev` per bind (`MountSpec::devices`).
+                let nodev = |p: &Path| rustix::fs::statvfs(p).expect("statvfs").f_flag;
+                assert_eq!(
+                    nodev(&staged) & rustix::fs::StatVfsMountFlags::NODEV,
+                    nodev(&host) & rustix::fs::StatVfsMountFlags::NODEV,
+                    "staging keeps nodev as is"
+                );
+                // The staged copy is `host_path: false` on the wire and
+                // never `devices` by itself: `grant_host_devices` decides on
+                // the kubelet's original mount (see its own test).
+                let mut granted = specs.clone();
+                assert!(!node.host_path && !node.devices && !res.devices);
+                grant_host_devices(&mut granted, &cfg.mounts, true, false).expect("grant");
+                assert_eq!(
+                    granted.iter().map(|m| m.devices).collect::<Vec<_>>(),
+                    [true, false]
+                );
 
                 // A retried create re-stages over the earlier staging.
                 stage_mounts(Some(vroot.as_path()), &pod, &id, &cfg.mounts).expect("restage");

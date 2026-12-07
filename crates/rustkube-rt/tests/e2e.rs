@@ -27,6 +27,10 @@
 //! * `mountPropagation`: a privileged `Bidirectional` bind returns a mount made
 //!   in the container to the host, `HostToContainer` only receives host mounts,
 //!   `None` neither; unauthorized / private-source `Bidirectional` fails closed.
+//! * Device access (SeaweedFS CSI `hostPath: /dev` → `/dev`): only an explicitly
+//!   privileged, fully capable bind with `devices` keeps device nodes usable
+//!   (`nosuid`, no `nodev`); without it start fails on `/dev/null` (`EACCES`),
+//!   and an unauthorized request is refused at create.
 
 #![allow(
     clippy::unwrap_used,
@@ -473,6 +477,7 @@ fn vol_mount(src: &Path, sub: &str, dst: &str, ro: bool) -> rustkube_rt::api::Mo
         root_identity: Some((m.dev(), m.ino())),
         host_path: false,
         propagation: Default::default(),
+        devices: false,
     }
 }
 
@@ -1022,6 +1027,124 @@ fn volume_mount_propagation() {
     drop(mounts);
     common::remove_tree_unless_mounted(&scratch).unwrap();
     println!("RK e2e volume_mount_propagation ok");
+}
+
+/// SeaweedFS CSI regression end to end (privileged, real launches): the
+/// host's `/dev`, staged beneath `--volume-root` the way
+/// `rustkube-kubelet-rt` forwards a non-propagating `hostPath: /dev`
+/// (`host_path: false`), bound over the container's `/dev`:
+/// * rt refuses `devices` at create for `privileged: false` (even with every
+///   capability) and for a privileged container missing `CAP_MKNOD`;
+/// * without `devices` (the verifier failure) start fails on the launcher's
+///   own `open /dev/null` with `EACCES`: the bind is `nodev`;
+/// * with `devices` (explicitly privileged, every capability, no user
+///   namespace) the container starts, writes `/dev/null`, and its `/dev`
+///   bind is `nosuid` but not `nodev`.
+fn privileged_host_dev_volume() {
+    use rustix::mount::MountPropagationFlags as Mp;
+    let scratch = std::fs::canonicalize(common::private_tempdir("hostdev")).unwrap();
+    let mut mounts = Detach(Vec::new());
+    rustix::mount::mount_bind(&scratch, &scratch).unwrap();
+    mounts.0.push(scratch.clone());
+    rustix::mount::mount_change(&scratch, Mp::PRIVATE | Mp::REC).unwrap();
+    let vroot = scratch.join("pods");
+    let vol = vroot.join("u1/rustkube-rt-staging/c1/0");
+    std::fs::create_dir_all(&vol).unwrap();
+    rustix::mount::mount_bind_recursive("/dev", &vol).unwrap();
+    mounts.0.push(vol.clone());
+    rustix::mount::mount_change(&vol, Mp::PRIVATE | Mp::REC).unwrap();
+
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("hostdev", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "phostdev", "hostdev-host");
+    let all = rustkube_rt::launch::PRIVILEGED_CAPS;
+    let dev = |devices: bool| rustkube_rt::api::MountSpec {
+        devices,
+        ..vol_mount(&vol, "", "/dev", false)
+    };
+    let spec_for =
+        |id: &str, privileged: bool, caps: u64, devices: bool| rustkube_rt::api::ContainerSpec {
+            id: Some(ContainerId::new(id).unwrap()),
+            pod_uid: Some(pod.clone()),
+            name: id.into(),
+            argv: vec!["/bin/true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            capabilities: caps,
+            privileged,
+            mounts: vec![dev(devices)],
+            ..rustkube_rt::api::ContainerSpec::default()
+        };
+    for (id, privileged, caps) in [
+        ("dev-unpriv", false, all),
+        ("dev-nomknod", true, all & !(1 << 27)),
+    ] {
+        let e = c
+            .create_container(spec_for(id, privileged, caps, true))
+            .unwrap_err()
+            .to_string();
+        println!("RK e2e hostdev refused {id}: {e}");
+        assert!(e.contains("privileged"), "{id}: {e}");
+    }
+    let nd = ContainerId::new("dev-nodev").unwrap();
+    c.create_container(spec_for("dev-nodev", true, all, false))
+        .unwrap();
+    let e = c.start_container(nd).unwrap_err().to_string();
+    println!("RK e2e hostdev without devices: {e}");
+    assert!(
+        e.contains("/dev/null") && e.contains("Permission denied"),
+        "{e}"
+    );
+
+    let script = "echo x > /dev/null && echo null-ok || echo NULL_FAILED; \
+        awk '$5==\"/dev\" {l=$0} END {print \"MI:\" l}' /proc/self/mountinfo; echo done";
+    let cid = s.run_sh(&mut c, &pod, "dev-priv", script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.capabilities = all;
+        sp.privileged = true;
+        sp.mounts = vec![dev(true)];
+    });
+    let exit = exit_of(&wait_exit(&mut ev, cid, Duration::from_secs(10)));
+    // `ContainerExited` may precede the final CRI log flush: read only once
+    // rt reports the log drained.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            c.container_status(cid).unwrap().logs_drained == Some(true)
+        }),
+        "dev-priv log never drained"
+    );
+    let text = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+    println!("RK e2e hostdev dev-priv log:\n{text}");
+    assert_eq!(exit.code, 0, "{text}");
+    assert!(text.contains("null-ok"), "{text}");
+    // Each CRI log line is `<timestamp> <stream> <F|P> <payload>`.
+    let mi = text
+        .lines()
+        .filter_map(|l| l.splitn(4, ' ').nth(3))
+        .find_map(|l| l.strip_prefix("MI:"))
+        .map(str::trim)
+        .filter(|l| l.split(' ').nth(4) == Some("/dev"))
+        .unwrap_or_else(|| panic!("no /dev mountinfo line: {text}"));
+    let opts: Vec<&str> = mi
+        .split(' ')
+        .nth(5)
+        .unwrap_or_default()
+        .split(',')
+        .collect();
+    assert!(opts.contains(&"nosuid"), "{mi}");
+    assert!(!opts.contains(&"nodev"), "{mi}");
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    drop(mounts);
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    println!("RK e2e privileged_host_dev_volume ok");
 }
 
 fn is_mount_point(p: &Path) -> bool {
@@ -2486,6 +2609,7 @@ fn main() -> ExitCode {
         ("ec2_rootfs_identity_exec", ec2_rootfs_identity_exec),
         ("volume_bind_mounts", volume_bind_mounts),
         ("volume_mount_propagation", volume_mount_propagation),
+        ("privileged_host_dev_volume", privileged_host_dev_volume),
         ("ec1_crash_recovery", ec1_crash_recovery),
         ("ec3_journal_replay", ec3_journal_replay),
         ("cri_rotation", cri_rotation),

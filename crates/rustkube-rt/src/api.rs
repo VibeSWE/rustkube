@@ -158,7 +158,8 @@ const SANDBOX_FLAG_MASK: u8 = SANDBOX_FLAG_SHARE_PID | SANDBOX_FLAG_HOST_NETWORK
 ///    staged `hostPath: /` — stays visible instead of the directory it
 ///    covers) + `move_mount` onto a destination fd resolved with
 ///    `RESOLVE_IN_ROOT` under the container rootfs fd; the root and every
-///    nested submount are then remounted `nodev,nosuid` (plus `ro`).
+///    nested submount are then remounted `nodev,nosuid` (plus `ro`; only
+///    `nosuid` for an authorized [`MountSpec::devices`] bind).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MountSpec {
     /// Absolute volume root on the host, strictly below rt's `--volume-root`.
@@ -194,6 +195,26 @@ pub struct MountSpec {
     /// re-checks all of it and proves the resulting peer-group relation from
     /// the trusted `mountinfo` before the payload runs.
     pub propagation: rk_mount::MountPropagation,
+    /// Keep device nodes usable on this bind: the bind (and every submount
+    /// it carries) is remounted `nosuid` but **not** `nodev` (flags bit 4 of
+    /// the tagged mount table, [`mount_flags`]). Set by the kubelet adapter
+    /// only for a `hostPath` volume (e.g. `/dev`, so a CSI node plugin can
+    /// open `/dev/fuse` and `/dev/null`) of a `privileged: true` container
+    /// outside a user namespace. rt refuses it at create and at start
+    /// unless the container is explicitly
+    /// [`ContainerSpec::privileged`] **and** holds every capability
+    /// ([`crate::launch::PRIVILEGED_CAPS`]) **and** its sandbox has no user
+    /// namespace ([`crate::launch::check_mount_devices`]); the launcher
+    /// re-checks it and verifies `ST_NOSUID` on the attached bind. Every
+    /// other bind stays `nodev,nosuid`.
+    ///
+    /// Trust boundary: rt enforces the `privileged` / capability / user
+    /// namespace rules above and source confinement (`--volume-root`,
+    /// `--allow-host-path`), but trusts its privileged CRI client
+    /// (`rustkube-kubelet-rt`) for the volume **kind** — a staged `hostPath`
+    /// is forwarded as `host_path: false` beneath `--volume-root`, so only
+    /// the client can (and does) restrict this bit to `hostPath` volumes.
+    pub devices: bool,
 }
 
 impl MountSpec {
@@ -1080,7 +1101,7 @@ pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
 /// P1-5: `true` for a **non-empty** mount table made only of path-only
 /// grants exactly as `127db85` encoded them (no `sub_path`, no
 /// `subpath_symlinks_beneath`, no `root_identity`, no `host_path`, no
-/// `mountPropagation`) — i.e. what
+/// `mountPropagation`, no `devices`) — i.e. what
 /// [`dec_mounts_legacy`] produces. Such a table is re-encoded in that same
 /// compact layout ([`enc_mounts_legacy`]), never grown into the tagged one.
 #[must_use]
@@ -1092,6 +1113,7 @@ pub fn is_legacy_mount_table(mounts: &[MountSpec]) -> bool {
                 && !m.subpath_symlinks_beneath
                 && !m.host_path
                 && m.propagation == rk_mount::MountPropagation::None
+                && !m.devices
         })
 }
 
@@ -1331,15 +1353,18 @@ fn enc_mounts_body(w: &mut Writer<'_>, mounts: &[MountSpec]) {
 /// of an older runtime refuses it: fail closed), bits 2-3 =
 /// [`MountSpec::propagation`] ([`rk_mount::MountPropagation::code`]: `None`
 /// keeps every released byte unchanged; an older runtime refuses any other
-/// value instead of silently binding it `rprivate`).
+/// value instead of silently binding it `rprivate`), bit 4 =
+/// [`MountSpec::devices`] (`false` keeps every released byte unchanged; an
+/// older runtime refuses the bit instead of silently binding `nodev`).
 fn mount_flags(m: &MountSpec) -> u8 {
     u8::from(m.subpath_symlinks_beneath)
         | (u8::from(m.host_path) << 1)
         | (m.propagation.code() << 2)
+        | (u8::from(m.devices) << 4)
 }
 
 /// Mask of every defined [`mount_flags`] bit.
-const MOUNT_FLAGS_MASK: u8 = 0b1111;
+const MOUNT_FLAGS_MASK: u8 = 0b1_1111;
 
 /// Encodes exit info (also used by the journal).
 pub fn enc_exit(w: &mut Writer<'_>, e: &ExitInfo) {
@@ -1990,6 +2015,7 @@ pub fn dec_mounts_legacy(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeErr
             root_identity: None,
             host_path: false,
             propagation: Default::default(),
+            devices: false,
         });
     }
     Ok(mounts)
@@ -2082,6 +2108,7 @@ fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
             root_identity: r.opt(|r| Ok((r.u64()?, r.u64()?)))?,
             host_path: (flags & 2) != 0,
             propagation,
+            devices: (flags & 0b1_0000) != 0,
         });
     }
     Ok(mounts)
@@ -2725,6 +2752,7 @@ pub(crate) mod pre_mount_fixtures {
             root_identity: None,
             host_path: false,
             propagation: Default::default(),
+            devices: false,
         }
     }
 
@@ -2917,6 +2945,7 @@ mod tests {
                 root_identity: Some((0x803, 4242)),
                 host_path: false,
                 propagation: Default::default(),
+                devices: false,
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -3241,6 +3270,7 @@ mod tests {
             root_identity: Some((1, 2)),
             host_path: false,
             propagation: Default::default(),
+            devices: false,
         });
         let c_req2 = Frame::Request {
             req_id: 4,
@@ -3320,6 +3350,7 @@ mod tests {
                     root_identity: Some((11, 42)),
                     host_path: false,
                     propagation: Default::default(),
+                    devices: false,
                 }];
             }
             let frame = Frame::Request {
@@ -3522,6 +3553,7 @@ mod tests {
                 root_identity: Some((10, 20)),
                 host_path: true,
                 propagation: Default::default(),
+                devices: false,
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/p/volumes/v".into(),
@@ -3532,6 +3564,7 @@ mod tests {
                 root_identity: Some((10, 21)),
                 host_path: false,
                 propagation: Default::default(),
+                devices: false,
             },
         ];
         let req = Frame::Request {
@@ -3585,6 +3618,7 @@ mod tests {
             root_identity: Some((10, 21)),
             host_path,
             propagation: p,
+            devices: false,
         };
         let mut spec = ContainerSpec {
             id: Some(ContainerId::new("c-prop").unwrap()),
@@ -3627,13 +3661,72 @@ mod tests {
         assert_eq!(h2c.get(at), Some(&0b0111));
         let (bidi, _) = flags_of(P::Bidirectional, false);
         assert_eq!(bidi.get(at), Some(&0b1001));
-        for bad in [0b1101_u8, 0b1111, 0b1_0000, 0x80] {
+        for bad in [0b1101_u8, 0b1111, 0b1_1101, 0b10_0000, 0x80] {
             let mut b = bidi.clone();
             if let Some(f) = b.get_mut(at) {
                 *f = bad;
             }
             assert!(dec_mounts(&mut Reader::new(&b)).is_err(), "{bad:#b}");
         }
+    }
+
+    /// `devices` rides bit 4 of the mount flags byte: `false` keeps every
+    /// released byte, `true` round-trips through requests and every
+    /// mount-table layout (never collapsed into the legacy `127db85` table),
+    /// and a higher bit is still rejected.
+    #[test]
+    fn mount_devices_wire_roundtrip_and_strict_decode() {
+        let mount = |devices: bool| MountSpec {
+            source_root: "/var/lib/rk/kubelet/pods/p/rustkube-rt-staging/c/3".into(),
+            sub_path: String::new(),
+            container_path: "/dev".into(),
+            read_only: false,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((5, 6)),
+            host_path: false,
+            propagation: rk_mount::MountPropagation::None,
+            devices,
+        };
+        let spec = ContainerSpec {
+            id: Some(ContainerId::new("c-dev").unwrap()),
+            pod_uid: Some(PodUid::new("p-dev").unwrap()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/r".into(),
+            privileged: true,
+            capabilities: crate::launch::PRIVILEGED_CAPS,
+            mounts: vec![mount(false), mount(true)],
+            ..ContainerSpec::default()
+        };
+        let req = Frame::Request {
+            req_id: 9,
+            req: Request::CreateContainer(Box::new(spec)),
+        };
+        assert_eq!(rt(&req), req);
+        let byte = |devices: bool| {
+            let m = mount(devices);
+            let mut buf = Vec::new();
+            enc_mounts(&mut Writer::new(&mut buf), std::slice::from_ref(&m));
+            assert_eq!(dec_mounts(&mut Reader::new(&buf)).unwrap(), vec![m.clone()]);
+            let at = 1 + 4 + (4 + m.source_root.len()) + 4 + (4 + m.container_path.len()) + 1;
+            (buf.get(at).copied(), buf, at)
+        };
+        assert_eq!(byte(false).0, Some(0), "devices=false: released byte");
+        let (flag, buf, at) = byte(true);
+        assert_eq!(flag, Some(0b1_0000));
+        let mut b = buf.clone();
+        if let Some(f) = b.get_mut(at) {
+            *f = 0b11_0000;
+        }
+        assert!(dec_mounts(&mut Reader::new(&b)).is_err());
+        let legacy = MountSpec {
+            root_identity: None,
+            ..mount(true)
+        };
+        assert!(!is_legacy_mount_table(std::slice::from_ref(&legacy)));
+        assert!(is_legacy_mount_table(&[MountSpec {
+            devices: false,
+            ..legacy
+        }]));
     }
 
     /// The explicit `privileged` authorization survives every container-spec

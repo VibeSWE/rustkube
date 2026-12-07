@@ -154,6 +154,24 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
         ) {
             return Err(api_err(ErrorCode::InvalidArgument, e.to_string()));
         }
+        // Device nodes (a bind without `nodev`) only for an explicitly
+        // privileged container holding every capability; the sandbox's
+        // user namespace is checked in `create_container`, and start and the
+        // launcher re-check everything. Trust boundary: rt itself enforces
+        // explicit `privileged`, full `PRIVILEGED_CAPS`, a non-userns sandbox
+        // and source confinement (`validate_mount_roots`), but trusts its
+        // privileged CRI client (`rustkube-kubelet-rt`) for the volume kind:
+        // a staged `hostPath` arrives as `host_path: false` beneath
+        // `--volume-root`, so only the client can (and does) restrict
+        // `devices` to `hostPath` volumes.
+        if let Err(e) =
+            crate::launch::check_mount_devices(m.devices, s.privileged, Some(s.capabilities), false)
+        {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                format!("mount {}: {e}", m.container_path),
+            ));
+        }
     }
     let mut dsts: Vec<&str> = s.mounts.iter().map(|m| m.container_path.as_str()).collect();
     dsts.sort_unstable();
@@ -190,7 +208,8 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
 
 /// A user-namespaced (`hostUsers: false`) sandbox never gets a
 /// propagating (`HostToContainer` / `Bidirectional`) bind
-/// ([`crate::launch::check_mount_propagation`]).
+/// ([`crate::launch::check_mount_propagation`]) nor a bind with device
+/// nodes ([`crate::launch::check_mount_devices`]).
 ///
 /// # Errors
 /// `InvalidArgument`.
@@ -204,6 +223,13 @@ pub fn check_userns_propagation(s: &ContainerSpec) -> Result<(), ApiErr> {
             true,
         )
         .map_err(|e| api_err(ErrorCode::InvalidArgument, e.to_string()))?;
+        crate::launch::check_mount_devices(m.devices, s.privileged, Some(s.capabilities), true)
+            .map_err(|e| {
+                api_err(
+                    ErrorCode::InvalidArgument,
+                    format!("mount {}: {e}", m.container_path),
+                )
+            })?;
     }
     Ok(())
 }
@@ -238,6 +264,14 @@ pub fn is_strict_relative(p: &str) -> bool {
 ///   are disabled.
 ///
 /// Checked at create and again at every start (against the current flags).
+///
+/// This confines **where** a bind comes from, never what kind of volume it
+/// is: [`crate::api::MountSpec::devices`] (no `nodev`) is authorized by rt
+/// on explicit `privileged`, full [`crate::launch::PRIVILEGED_CAPS`] and a
+/// non-user-namespaced sandbox ([`crate::launch::check_mount_devices`]),
+/// while rt trusts its privileged CRI client (`rustkube-kubelet-rt`) to set
+/// it only for `hostPath` volumes (a staged one is indistinguishable here
+/// from any other source below `--volume-root`).
 ///
 /// # Errors
 /// `InvalidArgument` with the reason.
@@ -1571,6 +1605,7 @@ mod tests {
             root_identity: Some((1, 2)),
             host_path: false,
             propagation: Default::default(),
+            devices: false,
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -1631,6 +1666,7 @@ mod tests {
             root_identity: Some((1, 2)),
             host_path: false,
             propagation: p,
+            devices: false,
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -1680,6 +1716,65 @@ mod tests {
         let (code, msg) = check_userns_propagation(&s).unwrap_err();
         assert_eq!(code, ErrorCode::InvalidArgument);
         assert!(msg.contains("hostUsers: false"), "{msg}");
+    }
+
+    /// rt refuses a bind with device nodes (`devices`: no `nodev`) at create
+    /// unless the container is explicitly `privileged` **and** holds every
+    /// capability **and** its sandbox has no user namespace; `devices:
+    /// false` is accepted for any container.
+    #[test]
+    fn mount_devices_are_authorized_at_create() {
+        use crate::api::MountSpec;
+        let mount = |devices: bool, ro: bool| MountSpec {
+            source_root: "/v/pods/u/rustkube-rt-staging/c/0".into(),
+            sub_path: String::new(),
+            container_path: "/dev".into(),
+            read_only: ro,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+            host_path: false,
+            propagation: rk_mount::MountPropagation::None,
+            devices,
+        };
+        let all = crate::launch::PRIVILEGED_CAPS;
+        let mut s = spec();
+        s.rootfs = "/rootfs".into();
+        for (privileged, caps) in [
+            (false, 0),
+            (false, all),
+            (true, 0),
+            (true, all & !(1 << 27)),
+        ] {
+            s.privileged = privileged;
+            s.capabilities = caps;
+            for ro in [false, true] {
+                s.mounts = vec![mount(false, ro)];
+                validate_container_spec(&s, Isolation::Full).unwrap();
+                check_userns_propagation(&s).unwrap();
+                s.mounts = vec![mount(true, ro)];
+                let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
+                assert_eq!(code, ErrorCode::InvalidArgument);
+                assert!(msg.contains("privileged") && msg.contains("/dev"), "{msg}");
+            }
+        }
+        s.privileged = true;
+        s.capabilities = all;
+        for ro in [false, true] {
+            s.mounts = vec![
+                mount(false, ro),
+                MountSpec {
+                    container_path: "/host-dev".into(),
+                    ..mount(true, ro)
+                },
+            ];
+            validate_container_spec(&s, Isolation::Full).unwrap();
+            let (code, msg) = check_userns_propagation(&s).unwrap_err();
+            assert_eq!(code, ErrorCode::InvalidArgument);
+            assert!(
+                msg.contains("hostUsers: false") && msg.contains("/host-dev"),
+                "{msg}"
+            );
+        }
     }
 
     #[test]
@@ -1737,6 +1832,7 @@ mod tests {
             root_identity: Some((1, 2)),
             host_path: true,
             propagation: Default::default(),
+            devices: false,
         }];
         let vr = Some(Path::new("/var/lib/rk/kubelet/pods"));
         let etc = [PathBuf::from("/etc")];
