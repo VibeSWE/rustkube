@@ -891,7 +891,7 @@ async fn shipped_binary_zero_ttl_event_survives_reopen_with_positive_ttl() {
     assert_eq!(status, 201, "POST zero-TTL event failed: {resp}");
     server.stop().await;
 
-    // 2. Persist a flags == 0 checkpoint containing the epoch marker and zero-TTL Event.
+    // 2. Persist a flags == 0 checkpoint containing the zero-TTL Event.
     let (store, _) = open_raft(&store_dir);
     let ckpt_idx = store.checkpoint().await.unwrap();
     close_raft(store).await;
@@ -900,14 +900,6 @@ async fn shipped_binary_zero_ttl_event_survives_reopen_with_positive_ttl() {
         .join(format!("checkpoint-{ckpt_idx:020}.chk"));
     let raw = std::fs::read(&ckpt_path).unwrap();
     assert_eq!(u16::from_le_bytes([raw[6], raw[7]]), 0);
-    let decoded = rk_raft_store::decode_checkpoint(&raw).unwrap();
-    assert!(
-        decoded
-            .entries
-            .iter()
-            .any(|e| e.key.as_ref() == rk_raft_store::EVENT_TTL_EPOCH_KEY),
-        "checkpoint must carry EVENT_TTL_EPOCH_KEY"
-    );
 
     // 3. Reopen the SAME data-dir with --event-ttl=2s, post a fresh 2s-leased
     //    Event as a positive control, wait > 3s, and verify the zero-TTL Event

@@ -68,6 +68,5 @@ pub use crate::raft::{
     ProposalOutcome, ProposalResult, RaftConfig, RaftCore, ReadOnlyMvcc, Round, Slot,
 };
 pub use crate::store::{CheckpointFuture, RaftStore, RaftStoreStats, StoreCapture, WriteFuture};
-pub use crate::ttl::EVENT_TTL_EPOCH_KEY;
 /// Re-exported so watch consumers can hand a lag probe to other threads.
 pub use rk_mvcc_cacher::WatchProbe;

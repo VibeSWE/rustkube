@@ -2417,7 +2417,7 @@ mod tests {
     }
 
     #[test]
-    fn old_v2_checkpoint_without_ttl_flag_seeds_legacy_events_and_sweeps() {
+    fn pre_existing_lease_less_events_stay_after_reopen_without_ttl_table() {
         use bytes::Bytes;
 
         let wal = SharedWal(Arc::new(Mutex::new(
@@ -2462,78 +2462,19 @@ mod tests {
             store.shutdown();
         }
 
-        // 2. Reopen with legacy_event_ttl_secs = 0 (--event-ttl=0): legacy Events
-        //    must NOT be seeded or swept.
+        // 2. Reopen: pre-existing lease-less Events are NEVER retroactively
+        //    leased or swept; checkpoint continues to have flags == 0.
         {
             let clock = AtomicClock::default();
-            let (store, _) = RaftStore::open_with_clock(
-                wal.clone(),
-                ck.clone(),
-                RaftConfig::default(),
-                clock.clone(),
-            )
-            .unwrap();
+            clock.advance_ms(50_000);
+            let (store, _) =
+                RaftStore::open_with_clock(wal, ck.clone(), RaftConfig::default(), clock.clone())
+                    .unwrap();
             clock.advance_ms(4_000_000);
             store.wake_ttl_sweep();
             std::thread::sleep(Duration::from_millis(50));
             assert!(block(store.get(&ev_core, None)).unwrap().0.is_some());
             assert!(block(store.get(&ev_alias, None)).unwrap().0.is_some());
-            store.shutdown();
-        }
-
-        // 3. Upgrade: reopen with legacy_event_ttl_secs = 60 and a non-zero initial
-        //    clock (50_000 ms). Events receive a 60s TTL starting from open time,
-        //    survive at +30s, and are persisted in the upgraded checkpoint with
-        //    CHECKPOINT_FLAG_TTLS (flags == 1).
-        let upgraded_cfg = RaftConfig {
-            legacy_event_ttl_secs: 60,
-            ..RaftConfig::default()
-        };
-        {
-            let clock = AtomicClock::default();
-            clock.advance_ms(50_000);
-            let (store, _) =
-                RaftStore::open_with_clock(wal.clone(), ck.clone(), upgraded_cfg, clock.clone())
-                    .unwrap();
-            clock.advance_ms(30_000);
-            store.wake_ttl_sweep();
-            std::thread::sleep(Duration::from_millis(50));
-            assert!(block(store.get(&ev_core, None)).unwrap().0.is_some());
-            assert!(block(store.get(&ev_alias, None)).unwrap().0.is_some());
-
-            let ckpt_idx = block(store.checkpoint()).unwrap();
-            let raw = lock(&ck.0).read(ckpt_idx, u64::MAX).unwrap();
-            assert_eq!(
-                u16::from_le_bytes([raw[6], raw[7]]),
-                crate::CHECKPOINT_FLAG_TTLS
-            );
-            let decoded = crate::checkpoint::decode_checkpoint(&raw).unwrap();
-            assert!(decoded.has_ttl_table());
-            assert_eq!(decoded.ttls().len(), 2);
-            assert!(decoded.ttls().iter().all(|&(_, ttl)| ttl == 60));
-            store.shutdown();
-        }
-
-        // 4. Restart again after upgrade: restored TTLs start from restart time and
-        //    are swept once 60s elapses; ConfigMap stays and post-sweep checkpoint
-        //    returns to flags == 0.
-        {
-            let clock = AtomicClock::default();
-            clock.advance_ms(10_000);
-            let (store, _) =
-                RaftStore::open_with_clock(wal, ck.clone(), upgraded_cfg, clock.clone()).unwrap();
-            clock.advance_ms(61_000);
-            store.wake_ttl_sweep();
-
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while (block(store.get(&ev_core, None)).unwrap().0.is_some()
-                || block(store.get(&ev_alias, None)).unwrap().0.is_some())
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(block(store.get(&ev_core, None)).unwrap().0.is_none());
-            assert!(block(store.get(&ev_alias, None)).unwrap().0.is_none());
             assert!(block(store.get(&cm_keep, None)).unwrap().0.is_some());
 
             let ckpt_idx = block(store.checkpoint()).unwrap();
@@ -2541,20 +2482,20 @@ mod tests {
             assert_eq!(u16::from_le_bytes([raw[6], raw[7]]), 0);
             let decoded = crate::checkpoint::decode_checkpoint(&raw).unwrap();
             assert!(!decoded.has_ttl_table());
-            assert_eq!(decoded.entries.len(), 1);
-            assert_eq!(decoded.entries[0].key, cm_keep);
+            assert_eq!(decoded.entries.len(), 3);
             store.shutdown();
         }
     }
 
     #[test]
-    fn zero_ttl_event_after_epoch_marker_survives_checkpoint_and_wal_reopen() {
+    fn lease_less_event_survives_checkpoint_and_wal_reopen_while_leased_event_expires() {
         use bytes::Bytes;
+        use rk_store_api::{ExpectRev, TxnReturnFlags, WriteOp};
 
-        let ev_pre = Bytes::from_static(b"/registry/events/default/pre-upgrade-ev");
-        let ev_post_zero = Bytes::from_static(b"/registry/events/default/post-epoch-zero-ev");
+        let ev_zero = Bytes::from_static(b"/registry/events/default/zero-ttl-ev");
+        let ev_leased = Bytes::from_static(b"/registry/events/default/leased-2s-ev");
 
-        // Sub-case A: checkpointed recovery (flags == 0 checkpoint with epoch marker).
+        // Sub-case A: checkpointed recovery.
         {
             let wal = SharedWal(Arc::new(Mutex::new(
                 MemStore::new(Geometry {
@@ -2564,10 +2505,6 @@ mod tests {
                 .unwrap(),
             )));
             let ck = SharedMemCkpt::default();
-
-            // Pre-upgrade write before epoch marker, then TTL-aware open writes
-            // EVENT_TTL_EPOCH_KEY, then an Event is written with ttl_secs=None
-            // (--event-ttl=0) and checkpointed (flags == 0).
             {
                 let (store, _) = RaftStore::open_with_clock(
                     wal.clone(),
@@ -2577,50 +2514,47 @@ mod tests {
                 )
                 .unwrap();
                 store
-                    .txn_blocking(TxnRequest::put(ev_pre.clone(), b"pre".as_slice()))
+                    .txn_blocking(TxnRequest::put(ev_zero.clone(), b"zero".as_slice()))
                     .unwrap();
                 store
-                    .txn_blocking(TxnRequest::put(
-                        crate::EVENT_TTL_EPOCH_KEY,
-                        b"v1".as_slice(),
-                    ))
-                    .unwrap();
-                store
-                    .txn_blocking(TxnRequest::put(ev_post_zero.clone(), b"zero".as_slice()))
+                    .txn_blocking(TxnRequest {
+                        key: ev_leased.clone(),
+                        expect: ExpectRev::Absent,
+                        op: WriteOp::Put {
+                            value: Bytes::from_static(b"leased"),
+                            ttl_secs: Some(2),
+                            rv_offset: None,
+                        },
+                        return_flags: TxnReturnFlags::default(),
+                    })
                     .unwrap();
                 let ckpt_idx = block(store.checkpoint()).unwrap();
                 let raw = lock(&ck.0).read(ckpt_idx, u64::MAX).unwrap();
-                assert_eq!(u16::from_le_bytes([raw[6], raw[7]]), 0);
+                assert_eq!(
+                    u16::from_le_bytes([raw[6], raw[7]]),
+                    crate::CHECKPOINT_FLAG_TTLS
+                );
                 store.shutdown();
             }
 
-            // Reopen with legacy_event_ttl_secs = 2 (--event-ttl=2s): pre-epoch
-            // Event expires, post-epoch zero-TTL Event MUST survive!
             let clock = AtomicClock::default();
-            let (store, _) = RaftStore::open_with_clock(
-                wal,
-                ck,
-                RaftConfig {
-                    legacy_event_ttl_secs: 2,
-                    ..RaftConfig::default()
-                },
-                clock.clone(),
-            )
-            .unwrap();
+            let (store, _) =
+                RaftStore::open_with_clock(wal, ck, RaftConfig::default(), clock.clone()).unwrap();
             clock.advance_ms(4_000);
             store.wake_ttl_sweep();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while block(store.get(&ev_pre, None)).unwrap().0.is_some() && Instant::now() < deadline
+            while block(store.get(&ev_leased, None)).unwrap().0.is_some()
+                && Instant::now() < deadline
             {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert!(
-                block(store.get(&ev_pre, None)).unwrap().0.is_none(),
-                "pre-epoch legacy event must be swept"
+                block(store.get(&ev_leased, None)).unwrap().0.is_none(),
+                "leased 2s event must expire after checkpoint reopen"
             );
             assert!(
-                block(store.get(&ev_post_zero, None)).unwrap().0.is_some(),
-                "post-epoch zero-TTL event must survive checkpoint reopen with positive --event-ttl"
+                block(store.get(&ev_zero, None)).unwrap().0.is_some(),
+                "lease-less zero-TTL event must survive checkpoint reopen"
             );
             store.shutdown();
         }
@@ -2647,16 +2581,19 @@ mod tests {
                 )
                 .unwrap();
                 store
-                    .txn_blocking(TxnRequest::put(ev_pre.clone(), b"pre".as_slice()))
+                    .txn_blocking(TxnRequest::put(ev_zero.clone(), b"zero".as_slice()))
                     .unwrap();
                 store
-                    .txn_blocking(TxnRequest::put(
-                        crate::EVENT_TTL_EPOCH_KEY,
-                        b"v1".as_slice(),
-                    ))
-                    .unwrap();
-                store
-                    .txn_blocking(TxnRequest::put(ev_post_zero.clone(), b"zero".as_slice()))
+                    .txn_blocking(TxnRequest {
+                        key: ev_leased.clone(),
+                        expect: ExpectRev::Absent,
+                        op: WriteOp::Put {
+                            value: Bytes::from_static(b"leased"),
+                            ttl_secs: Some(2),
+                            rv_offset: None,
+                        },
+                        return_flags: TxnReturnFlags::default(),
+                    })
                     .unwrap();
                 store.shutdown();
             }
@@ -2671,7 +2608,6 @@ mod tests {
                 ck,
                 RaftConfig {
                     checkpoint_every_entries: 0,
-                    legacy_event_ttl_secs: 2,
                     ..RaftConfig::default()
                 },
                 clock.clone(),
@@ -2680,17 +2616,18 @@ mod tests {
             clock.advance_ms(4_000);
             store.wake_ttl_sweep();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while block(store.get(&ev_pre, None)).unwrap().0.is_some() && Instant::now() < deadline
+            while block(store.get(&ev_leased, None)).unwrap().0.is_some()
+                && Instant::now() < deadline
             {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert!(
-                block(store.get(&ev_pre, None)).unwrap().0.is_none(),
-                "WAL-only pre-epoch legacy event must be swept"
+                block(store.get(&ev_leased, None)).unwrap().0.is_none(),
+                "WAL-only leased 2s event must expire"
             );
             assert!(
-                block(store.get(&ev_post_zero, None)).unwrap().0.is_some(),
-                "WAL-only post-epoch zero-TTL event must survive reopen with positive --event-ttl"
+                block(store.get(&ev_zero, None)).unwrap().0.is_some(),
+                "WAL-only lease-less zero-TTL event must survive reopen"
             );
             store.shutdown();
         }

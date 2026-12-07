@@ -285,15 +285,11 @@ fn ttl_event_survives_save_from_checkpoint_live_cold_and_expires_after_restore()
         cold_loaded.ttls
     );
 
-    // 4. Restore the --from-checkpoint archive and open with legacy_event_ttl_secs == 0
-    //    (legacy seeding disabled). The 2s Event must re-anchor at open and expire
-    //    while the 300s Event and permanent ConfigMap survive.
+    // 4. Restore the --from-checkpoint archive. The 2s Event must re-anchor at
+    //    open and expire while the 300s Event and permanent ConfigMap survive.
     let restored_dir = one_voter(&root, &ckpt_snap);
-    let cfg = RaftConfig {
-        legacy_event_ttl_secs: 0,
-        ..RaftConfig::default()
-    };
-    let (_, restored, _) = open_restored_single_voter(&restored_dir, wal_cfg(), cfg).unwrap();
+    let (_, restored, _) =
+        open_restored_single_voter(&restored_dir, wal_cfg(), RaftConfig::default()).unwrap();
     assert!(
         block_on(restored.get(&ev_short, None)).unwrap().0.is_some(),
         "restored 2s Event must be present immediately after open"
@@ -306,7 +302,7 @@ fn ttl_event_survives_save_from_checkpoint_live_cold_and_expires_after_restore()
     }
     assert!(
         block_on(restored.get(&ev_short, None)).unwrap().0.is_none(),
-        "restored Event with explicit 2s TTL must expire even with legacy seeding disabled"
+        "restored Event with explicit 2s TTL must expire after restore"
     );
     assert!(
         block_on(restored.get(&ev_long, None)).unwrap().0.is_some(),
@@ -320,11 +316,11 @@ fn ttl_event_survives_save_from_checkpoint_live_cold_and_expires_after_restore()
 }
 
 #[test]
-fn mvcc_snapshot_save_preserves_post_epoch_event_ttl_and_expires_after_restore() {
+fn mvcc_snapshot_save_preserves_event_ttl_and_expires_after_restore() {
     use std::time::{Duration, Instant};
 
     use bytes::Bytes;
-    use rk_raft_store::{EVENT_TTL_EPOCH_KEY, RaftConfig};
+    use rk_raft_store::RaftConfig;
     use rk_raft_store_snapshot::{load_verified, open_restored_single_voter, save_mvcc_snapshot};
     use rk_store_api::{ExpectRev, KvStore, TxnRequest, TxnReturnFlags, WriteOp};
 
@@ -334,12 +330,7 @@ fn mvcc_snapshot_save_preserves_post_epoch_event_ttl_and_expires_after_restore()
     let src = root.join("src");
     let (store, _) = open(&src);
 
-    // 1. Admit EVENT_TTL_EPOCH_KEY first (matching server startup), then write
-    //    a 2s-leased Event and a permanent ConfigMap. Because the Event's
-    //    mod_rev > epoch_rev, fallback legacy seeding cannot repair a dropped TTL.
-    store
-        .txn_blocking(TxnRequest::put(EVENT_TTL_EPOCH_KEY, b"v1".as_slice()))
-        .unwrap();
+    // 1. Write a permanent ConfigMap and a 2s-leased Event.
     let cm_key = Bytes::from_static(b"/registry/configmaps/default/mvcc-keep-cm");
     let ev_key = Bytes::from_static(b"/registry/events/default/mvcc-2s-ev");
     store
@@ -363,20 +354,16 @@ fn mvcc_snapshot_save_preserves_post_epoch_event_ttl_and_expires_after_restore()
     let snap_path = root.join("mvcc.rksnap");
     save_mvcc_snapshot(&cap, &snap_path, &SaveOptions::default()).unwrap();
     let loaded = load_verified(&snap_path).unwrap();
-    assert_eq!(loaded.entries.len(), 3);
+    assert_eq!(loaded.entries.len(), 2);
     assert_eq!(loaded.ttls, vec![(1, 2)]);
     store.shutdown();
     drop(store);
 
-    // 3. Restore and open (even with legacy_event_ttl_secs = 2, the epoch marker
-    //    forbids legacy seeding of post-epoch keys, so only the archive's
-    //    preserved TTL can expire `ev_key`).
+    // 3. Restore and open: the archive's preserved TTL must expire `ev_key`
+    //    while `cm_key` survives.
     let restored_dir = one_voter(&root, &snap_path);
-    let cfg = RaftConfig {
-        legacy_event_ttl_secs: 2,
-        ..RaftConfig::default()
-    };
-    let (_, restored, _) = open_restored_single_voter(&restored_dir, wal_cfg(), cfg).unwrap();
+    let (_, restored, _) =
+        open_restored_single_voter(&restored_dir, wal_cfg(), RaftConfig::default()).unwrap();
     assert!(
         block_on(restored.get(&ev_key, None)).unwrap().0.is_some(),
         "restored 2s Event must exist immediately after open"
@@ -388,7 +375,7 @@ fn mvcc_snapshot_save_preserves_post_epoch_event_ttl_and_expires_after_restore()
     }
     assert!(
         block_on(restored.get(&ev_key, None)).unwrap().0.is_none(),
-        "post-epoch 2s Event saved via save_mvcc_snapshot must expire after restore"
+        "2s Event saved via save_mvcc_snapshot must expire after restore"
     );
     assert!(
         block_on(restored.get(&cm_key, None)).unwrap().0.is_some(),

@@ -247,7 +247,7 @@ fn ha_three_voter_ttl_survives_leader_failover_and_bounded_batch_sweep() {
 }
 
 #[test]
-fn ha_old_v2_snapshot_without_ttl_flag_seeds_legacy_events_and_sweeps() {
+fn ha_pre_existing_lease_less_events_stay_after_snapshot_restart() {
     let mut c = Cluster::new(&ClusterSpec::new(&[1, 2, 3], 0x1ea1_0003));
     let leader = c.wait_leader(2_000);
     let mut next_id = 0u64;
@@ -256,22 +256,27 @@ fn ha_old_v2_snapshot_without_ttl_flag_seeds_legacy_events_and_sweeps() {
     let ev_alias = Bytes::from_static(b"/registry/events.k8s.io/events/default/legacy-ha-v1");
     let cm_key = Bytes::from_static(b"/registry/configmaps/default/legacy-ha-cm");
 
-    // Pre-upgrade cluster writes Events without ttl_secs (legacy_event_ttl_secs == 0).
+    // Pre-upgrade cluster writes Events without ttl_secs.
     for (k, v) in [
         (&ev_core, b"ev1".as_slice()),
         (&ev_alias, b"ev2".as_slice()),
         (&cm_key, b"cm".as_slice()),
     ] {
+        let resp = call(
+            &mut c,
+            leader,
+            Request::Propose(Proposal::Txn(TxnRequest::put(k.clone(), v))),
+            &mut next_id,
+            1_000,
+        );
         assert!(
-            call(
-                &mut c,
-                leader,
-                Request::Propose(Proposal::Txn(TxnRequest::put(k.clone(), v))),
-                &mut next_id,
-                1_000,
-            )
-            .is_some(),
-            "pre-upgrade put must commit"
+            matches!(
+                resp,
+                Some(Response::Proposal(Ok(ProposalResult::Txn(
+                    TxnOutcome::Committed { .. }
+                ))))
+            ),
+            "pre-upgrade put must commit, got {resp:?}"
         );
     }
     assert!(c.run_until(1_000, Cluster::converged));
@@ -299,29 +304,17 @@ fn ha_old_v2_snapshot_without_ttl_flag_seeds_legacy_events_and_sweeps() {
         assert!(ck.ttls().is_empty());
     }
 
-    // Upgrade all 3 voters to legacy_event_ttl_secs = 5 and restart them from disk.
+    // Restart all 3 voters from disk: lease-less Events must NEVER be leased or swept.
     for id in [1u64, 2, 3] {
         c.crash(id);
-        c.nodes.get_mut(&id).unwrap().cfg.legacy_event_ttl_secs = 5;
     }
     for id in [1u64, 2, 3] {
         c.start(id);
     }
-    let _upgraded_leader = c.wait_leader(3_000);
+    let _reopened_leader = c.wait_leader(3_000);
     assert!(c.run_until(2_000, Cluster::converged));
 
-    // Before 5s elapses, legacy Events are still present.
-    for _ in 0..2_000 {
-        c.step();
-    }
-    for id in [1u64, 2, 3] {
-        let mvcc = c.replica(id).unwrap().mvcc();
-        assert!(mvcc.get_sync(&ev_core, None).unwrap().0.is_some());
-        assert!(mvcc.get_sync(&ev_alias, None).unwrap().0.is_some());
-    }
-
-    // Past 5s, the upgraded leader sweeps both legacy Event prefixes across all voters.
-    for _ in 0..4_500 {
+    for _ in 0..6_500 {
         c.step();
     }
     assert!(c.run_until(2_000, Cluster::converged));
@@ -337,12 +330,12 @@ fn ha_old_v2_snapshot_without_ttl_flag_seeds_legacy_events_and_sweeps() {
     for id in [1u64, 2, 3] {
         let mvcc = c.replica(id).unwrap().mvcc();
         assert!(
-            mvcc.get_sync(&ev_core, None).unwrap().0.is_none(),
-            "voter {id}: legacy /registry/events/ key must be swept"
+            mvcc.get_sync(&ev_core, None).unwrap().0.is_some(),
+            "voter {id}: pre-existing lease-less /registry/events/ key must stay"
         );
         assert!(
-            mvcc.get_sync(&ev_alias, None).unwrap().0.is_none(),
-            "voter {id}: legacy /registry/events.k8s.io/events/ key must be swept"
+            mvcc.get_sync(&ev_alias, None).unwrap().0.is_some(),
+            "voter {id}: pre-existing lease-less /registry/events.k8s.io/events/ key must stay"
         );
         assert!(
             mvcc.get_sync(&cm_key, None).unwrap().0.is_some(),
@@ -717,39 +710,12 @@ fn ha_leader_crash_mid_sweep_neither_loses_nor_double_applies_deletes() {
 }
 
 #[test]
-fn ha_zero_ttl_event_after_epoch_survives_failover_to_positive_ttl_voter() {
-    // Mixed --event-ttl rollout: voter 1 runs with legacy_event_ttl_secs = 0
-    // (--event-ttl=0) while voters 2 & 3 run with legacy_event_ttl_secs = 2
-    // (--event-ttl=2s).
-    let mut spec = ClusterSpec::new(&[1, 2, 3], 0x1ea1_0006);
-    spec.tune = |cfg| {
-        cfg.legacy_event_ttl_secs = if cfg.node.id == 1 { 0 } else { 2 };
-    };
-    let mut c = Cluster::new(&spec);
+fn ha_zero_ttl_event_survives_reopen_and_failover() {
+    let mut c = Cluster::new(&ClusterSpec::new(&[1, 2, 3], 0x1ea1_0006));
     let leader = c.wait_leader(2_000);
     let mut next_id = 0u64;
 
-    // Commit EVENT_TTL_EPOCH_KEY once (as rustkube-server-single does before
-    // serving writes), then write an Event with ttl_secs=None (--event-ttl=0).
-    let epoch_resp = call(
-        &mut c,
-        leader,
-        Request::Propose(Proposal::Txn(TxnRequest::put(
-            rk_raft_store::EVENT_TTL_EPOCH_KEY,
-            b"v1".as_slice(),
-        ))),
-        &mut next_id,
-        1_000,
-    );
-    assert!(
-        matches!(
-            epoch_resp,
-            Some(Response::Proposal(Ok(ProposalResult::Txn(
-                TxnOutcome::Committed { .. }
-            ))))
-        ),
-        "epoch marker must commit, got {epoch_resp:?}"
-    );
+    // Write an Event with ttl_secs=None (--event-ttl=0).
     let zero_ev = Bytes::from_static(b"/registry/events/default/ha-zero-ttl-ev");
     let zero_resp = call(
         &mut c,
@@ -772,9 +738,13 @@ fn ha_zero_ttl_event_after_epoch_survives_failover_to_positive_ttl_voter() {
     );
     assert!(c.run_until(1_000, Cluster::converged));
 
-    // Transfer leadership to a voter with legacy_event_ttl_secs == 2 (if the
-    // initial leader was already 2 or 3, transfer to the other 2s voter).
+    // Crash and reopen a follower from disk before leadership transfer.
     let target = if leader == 2 { 3 } else { 2 };
+    c.crash(target);
+    c.start(target);
+    assert!(c.run_until(2_000, Cluster::converged));
+
+    // Transfer leadership to the reopened voter.
     let transfer_resp = call(
         &mut c,
         leader,
@@ -826,7 +796,7 @@ fn ha_zero_ttl_event_after_epoch_survives_failover_to_positive_ttl_voter() {
     }
 
     // Advance 4s (well past 2s): the explicitly leased Event must expire, while
-    // the post-epoch zero-TTL Event MUST survive on all 3 voters.
+    // the zero-TTL Event MUST survive on all 3 voters.
     for _ in 0..4_000 {
         c.step();
     }
@@ -839,7 +809,7 @@ fn ha_zero_ttl_event_after_epoch_survives_failover_to_positive_ttl_voter() {
         let mvcc = c.replica(id).unwrap().mvcc();
         assert!(
             mvcc.get_sync(&zero_ev, None).unwrap().0.is_some(),
-            "voter {id}: post-epoch zero-TTL event must survive leadership transfer to positive-TTL voter"
+            "voter {id}: zero-TTL event must survive leadership transfer"
         );
         assert!(
             mvcc.get_sync(&leased_ev, None).unwrap().0.is_none(),

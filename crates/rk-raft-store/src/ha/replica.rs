@@ -265,12 +265,6 @@ pub struct HaConfig {
     /// answering `503` (see the module docs). Serving forwarded writes as the leader is
     /// always on; this only controls originating them.
     pub forward_writes: bool,
-    /// Fallback TTL in seconds seeded onto existing Kubernetes Event keys
-    /// (`/registry/events/` and `/registry/events.k8s.io/events/`) when loading
-    /// a legacy v2 checkpoint/snapshot without `CHECKPOINT_FLAG_TTLS` or
-    /// applying an older leader's `Put` without `lease_ttl_secs`. `0` disables
-    /// fallback seeding (default for generic KV stores and `--event-ttl=0`).
-    pub legacy_event_ttl_secs: u32,
 }
 
 impl HaConfig {
@@ -292,7 +286,6 @@ impl HaConfig {
             max_snapshot_raw_bytes: 8 << 30,
             chain_break: ChainBreakPolicy::TruncateToPrefix,
             forward_writes: false,
-            legacy_event_ttl_secs: 0,
         }
     }
 
@@ -941,7 +934,7 @@ impl Replica {
                     ));
                 };
                 let mut ttls = TtlIndex::new();
-                ttls.restore_from_checkpoint(&ck, 0, cfg.legacy_event_ttl_secs);
+                ttls.restore_from_checkpoint(&ck, 0);
                 Base {
                     at: (meta.index, meta.term),
                     requires_reset: meta.requires_reset,
@@ -1143,7 +1136,7 @@ impl Replica {
             match e.payload() {
                 Ok(HaPayload::Store(kind)) => match apply_entry(&base.mvcc, &kind, flags) {
                     Ok(Applied::Result(_)) => {
-                        base.ttls.apply_kind(&kind, 0, cfg.legacy_event_ttl_secs);
+                        base.ttls.apply_kind(&kind, 0);
                         if let EntryKind::Compact { compacted_rev } = kind {
                             base.compacted_rev = base.compacted_rev.max(compacted_rev);
                         }
@@ -2531,11 +2524,7 @@ impl Replica {
                     };
                     match apply_entry(&self.mvcc, &kind, flags) {
                         Ok(Applied::Result(r)) => {
-                            self.ttls.apply_kind(
-                                &kind,
-                                self.now_ms,
-                                self.cfg.legacy_event_ttl_secs,
-                            );
+                            self.ttls.apply_kind(&kind, self.now_ms);
                             if let EntryKind::Compact { compacted_rev } = kind {
                                 self.compacted_rev = self.compacted_rev.max(compacted_rev);
                             }
@@ -3274,7 +3263,7 @@ impl Replica {
             return;
         };
         let mut restored_ttls = TtlIndex::new();
-        restored_ttls.restore_from_checkpoint(&ck, self.now_ms, self.cfg.legacy_event_ttl_secs);
+        restored_ttls.restore_from_checkpoint(&ck, self.now_ms);
         let Ok(mvcc) = MvccCacher::builder()
             .config(self.cfg.mvcc)
             .restore(ck.meta.current_rev, ck.entries)

@@ -118,13 +118,6 @@ pub struct RaftConfig {
     /// the WAL or writing a term-start `Noop` — never falling back to an older checkpoint
     /// that also verifies (Astra 6.2 R5 P1-1).
     pub required_checkpoint_index: Option<u64>,
-    /// Fallback TTL in seconds seeded onto existing Kubernetes Event keys
-    /// (`/registry/events/` and `/registry/events.k8s.io/events/`) when loading
-    /// a legacy v2 checkpoint that lacks `CHECKPOINT_FLAG_TTLS` (or replaying
-    /// pre-upgrade WAL `Put` entries with `lease_ttl_secs == None`). `0`
-    /// disables fallback seeding (default for generic KV stores and
-    /// `--event-ttl=0`).
-    pub legacy_event_ttl_secs: u32,
 }
 
 impl Default for RaftConfig {
@@ -141,7 +134,6 @@ impl Default for RaftConfig {
             max_checkpoint_waiters: 64,
             strict_checkpoint_recovery: false,
             required_checkpoint_index: None,
-            legacy_event_ttl_secs: 0,
         }
     }
 }
@@ -711,7 +703,7 @@ impl<S: BlockStore> RaftCore<S> {
             .chain(&loaded.stale)
             .copied()
             .fold(base_index, u64::min);
-        let base = restore_base(cfg.mvcc, cfg.legacy_event_ttl_secs, loaded.latest)?;
+        let base = restore_base(cfg.mvcc, loaded.latest)?;
         let opts = EngineOptions {
             chain_break: cfg.chain_break,
             compacted_index: floor,
@@ -805,7 +797,6 @@ impl<S: BlockStore> RaftCore<S> {
             compacted: self.replicated_compacted_rev,
             ttls: &mut self.ttls,
             now_ms: self.now_ms,
-            legacy_event_ttl_secs: self.cfg.legacy_event_ttl_secs,
             failure: None,
         };
         let mvcc = &self.mvcc;
@@ -1229,11 +1220,7 @@ impl<S: BlockStore> RaftCore<S> {
                     count += 1;
                     match apply_entry(&self.mvcc, &kind, flags) {
                         Ok(Applied::Result(r)) => {
-                            self.ttls.apply_kind(
-                                &kind,
-                                self.now_ms,
-                                self.cfg.legacy_event_ttl_secs,
-                            );
+                            self.ttls.apply_kind(&kind, self.now_ms);
                             if let EntryKind::Compact { compacted_rev } = kind {
                                 self.set_replicated_compacted(
                                     self.replicated_compacted_rev.max(compacted_rev),
@@ -1558,11 +1545,7 @@ struct Base {
     compacted_rev: Revision,
 }
 
-fn restore_base(
-    cfg: MvccConfig,
-    legacy_event_ttl_secs: u32,
-    latest: Option<Checkpoint>,
-) -> Result<Base> {
+fn restore_base(cfg: MvccConfig, latest: Option<Checkpoint>) -> Result<Base> {
     let Some(c) = latest else {
         let mvcc = MvccCacher::with_config(cfg);
         return Ok(Base {
@@ -1574,7 +1557,7 @@ fn restore_base(
         });
     };
     let mut ttls = TtlIndex::new();
-    ttls.restore_from_checkpoint(&c, 0, legacy_event_ttl_secs);
+    ttls.restore_from_checkpoint(&c, 0);
     let mvcc = MvccCacher::builder()
         .config(cfg)
         .restore(c.meta.current_rev, c.entries)
@@ -1599,7 +1582,6 @@ struct ReplayState<'a> {
     compacted: Revision,
     ttls: &'a mut TtlIndex,
     now_ms: u64,
-    legacy_event_ttl_secs: u32,
     failure: Option<Error>,
 }
 
@@ -1662,8 +1644,7 @@ fn replay_record(mvcc: &MvccCacher, st: &mut ReplayState<'_>, rec: RecordRef<'_>
         return_current: false,
     };
     apply_entry(mvcc, &entry.kind, flags)?;
-    st.ttls
-        .apply_kind(&entry.kind, st.now_ms, st.legacy_event_ttl_secs);
+    st.ttls.apply_kind(&entry.kind, st.now_ms);
     if let EntryKind::Compact { compacted_rev } = entry.kind {
         st.compacted = st.compacted.max(compacted_rev);
     }

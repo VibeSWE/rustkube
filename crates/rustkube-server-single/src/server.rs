@@ -73,8 +73,7 @@ use crate::error::{
     err_storage,
 };
 use crate::ha_server::{
-    HaBringupArgs, RbacFreshness, admit_encryption_marker, build_ha_electors,
-    run_event_ttl_epoch_marker_admitter, run_ha_bringup, try_admit_event_ttl_epoch_marker_once,
+    HaBringupArgs, RbacFreshness, admit_encryption_marker, build_ha_electors, run_ha_bringup,
 };
 use crate::ha_voter::open_ha_replica_store;
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
@@ -754,14 +753,6 @@ where
     bootstrap_pipeline.mark_not_ready();
     let bootstrap_loopback =
         AuditingLoopback::new(LoopbackClient::new(bootstrap_pipeline), Arc::clone(&audit));
-
-    // 3b. Record the replicated Event TTL epoch marker BEFORE any HTTPS accept
-    //     so post-epoch `--event-ttl=0` Events are never misclassified as
-    //     pre-upgrade legacy Events on a later `--event-ttl > 0` reopen.
-    if let Err(e) = Box::pin(ensure_event_ttl_epoch_marker(&store)).await {
-        shutdown_store(store).await;
-        return Err(e);
-    }
 
     // 4. Load persisted RBAC + private bootstrap marker (-> `BootstrapPlan`) from
     //    storage at ONE consistent revision BEFORE any HTTPS accept. An
@@ -1931,9 +1922,8 @@ async fn start_ha_control_plane(
             .as_ref()
             .map(build_encryption_config)
             .transpose()?;
-        let mut voter_cfg =
+        let voter_cfg =
             ha_open.to_voter_config(&cfg_open.data_dir, &cfg_open.pki_dir(), cfg_open.wal);
-        voter_cfg.legacy_event_ttl_secs = event_ttl_secs(cfg_open.event_ttl);
         let (ha_store, raft_addr) = open_ha_replica_store(&voter_cfg, &stalls)?;
         let store = ServerStore::ha(ha_store, encryption);
         Ok::<_, ServerError>((pki, store, raft_addr))
@@ -1962,28 +1952,6 @@ async fn start_ha_control_plane(
         shutdown_store(store).await;
         return Err(e);
     }
-    // 1c. Best-effort bounded check/create of `EVENT_TTL_EPOCH_KEY`: succeeds
-    //     immediately on a leader or when forwarding to a forwarding-capable
-    //     leader, and NEVER blocks HTTPS bind under an older leader (falling
-    //     back to `run_event_ttl_epoch_marker_admitter` in `bg_tasks`).
-    let epoch_marker_ready = if ha_cfg.admit_event_ttl_epoch {
-        match Box::pin(try_admit_event_ttl_epoch_marker_once(
-            &store,
-            &ha_store,
-            ha_cfg.forward_writes,
-            &mut shutdown,
-        ))
-        .await
-        {
-            Ok(ready) => ready,
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        }
-    } else {
-        true
-    };
 
     // 2. Build fail-closed authorizers, audit sink, and `ApiPipeline<ServerStore>`
     //    with `with_auth_apis()` + `with_crds()` + shared SA token issuer.
@@ -2296,14 +2264,6 @@ async fn start_ha_control_plane(
             bg_shutdown.signal(),
         ));
     }
-    if !epoch_marker_ready {
-        bg_tasks.push(tokio::spawn(Box::pin(run_event_ttl_epoch_marker_admitter(
-            store.clone(),
-            Arc::clone(&ha_store),
-            ha_cfg.forward_writes,
-            bg_shutdown.signal(),
-        ))));
-    }
     bg_tasks.push(tokio::spawn(Box::pin(run_ha_bringup(Box::new(
         HaBringupArgs {
             config: ha_config,
@@ -2432,50 +2392,10 @@ async fn prepare_pki_and_storage(
     }
 }
 
-fn event_ttl_secs(ttl: Duration) -> u32 {
-    if ttl.is_zero() {
-        0
-    } else {
-        u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX)
-    }
-}
-
-async fn ensure_event_ttl_epoch_marker<S: KvStore>(store: &S) -> Result<(), ServerError> {
-    let (existing, _) = store
-        .get(rk_raft_store::EVENT_TTL_EPOCH_KEY, None)
-        .await
-        .map_err(|e| err_storage(format!("read event TTL epoch marker: {e}")))?;
-    if existing.is_some() {
-        return Ok(());
-    }
-    let req = rk_store_api::TxnRequest {
-        key: bytes::Bytes::from_static(rk_raft_store::EVENT_TTL_EPOCH_KEY),
-        expect: rk_store_api::ExpectRev::Absent,
-        op: rk_store_api::WriteOp::Put {
-            value: bytes::Bytes::from_static(b"v1"),
-            ttl_secs: None,
-            rv_offset: None,
-        },
-        return_flags: rk_store_api::TxnReturnFlags::default(),
-    };
-    match store
-        .txn(req)
-        .await
-        .map_err(|e| err_storage(format!("write event TTL epoch marker: {e}")))?
-    {
-        rk_store_api::TxnOutcome::Committed { .. } | rk_store_api::TxnOutcome::Conflict { .. } => {
-            Ok(())
-        }
-    }
-}
-
 pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError> {
     let store_dir = config.store_dir();
     let wal_tuning = config.wal;
-    let raft_cfg = RaftConfig {
-        legacy_event_ttl_secs: event_ttl_secs(config.event_ttl),
-        ..RaftConfig::default()
-    };
+    let raft_cfg = RaftConfig::default();
     match config.storage {
         StorageMode::Durable => {
             let wal_dir = store_dir.join("wal");
