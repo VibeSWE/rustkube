@@ -2462,8 +2462,7 @@
   title: kubectl top node/pod
   phase: 2
   track: test
-  status: todo
-  reopened: "Reopened 2026-12-05: depends on reopened rk-metrics-api and kubectl-core-green (shipped-server definition of done)."
+  status: done
   depends_on:
   - rk-metrics-api
   - kubectl-core-green
@@ -2479,6 +2478,8 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-06: tools/kubectl-top/run.sh all 3 stages PASS at ea993274 (unit normal/-O/-OO; fixture 43/43 in 8.58s; release real-runtime --enable-metrics-api 19/19 in 134.5s across pinned kubectl v1.36.7, v1.37.3, v1.38.0-beta.0 with cgroup v2 cross-checks and APIService takeover/handback)."
 - id: test-kubectl-drain-cordon
   kind: test-gate
   title: kubectl cordon, uncordon, drain
@@ -2558,7 +2559,7 @@
   title: kubectl plugins via krew
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - kubectl-core-green
   - test-kubectl-exec-attach-cp
@@ -2576,6 +2577,8 @@
   - neon
   - astra
   notes: Split out of Fable's combined smoke gate (Neon and Astra both listed plugins separately).
+  evidence:
+  - "2026-12-06: tools/kubectl-krew-plugins/run.sh PASS (9/9 in 82.07s with pinned krew v0.5.0, ctx, ns, tree, neat, who-can, view-secret, stern on kubectl v1.37.3) + tools/kubectl-krew-plugins/run-release.sh PASS (2/2 in 11.2s against shipped release rustkube-server-single at ea993274)."
 - id: test-kube-state-metrics
   kind: test-gate
   title: Stock kube-state-metrics (list/watch every resource)
@@ -2929,7 +2932,7 @@
   title: Ephemeral containers, native sidecars, in-place resize, eviction, userns, ComposeFS
   phase: 3
   track: '07'
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-streaming
   - rk-volume-manager
@@ -2945,6 +2948,9 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-06: landed rk-kubelet-advanced R4 at fb5b07b4 (10 crates + --features cri + MSRV 1.85.0 green) + hermetic busybox probe fix at 3d8aa67e (22/22 test_unit.py PASS)."
+  - "2026-12-06: live real-runtime gate tools/kubelet-advanced/run.sh (RK_KUBELET_ADVANCED_MODE=real, RK_REQUIRE_PRIVILEGED=1) at ea993274 PASS (release_pass=true, 13/13 passed, 0 failed, 0 skipped; native sidecar process termination order, in-place resize + cgroup rewrite, kubectl debug/exec + target PID namespace, hostUsers:false id-mapped pod, ComposeFS/EROFS image mounts, node-allocatable admission, memory-pressure QoS eviction; clean server_a/server_b exit 0, teardown ok)."
 - id: test-kubectl-debug
   kind: test-gate
   title: kubectl debug (ephemeral container, copy-to, node)
