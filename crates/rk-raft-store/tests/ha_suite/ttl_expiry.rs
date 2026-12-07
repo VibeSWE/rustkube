@@ -715,3 +715,112 @@ fn ha_leader_crash_mid_sweep_neither_loses_nor_double_applies_deletes() {
         );
     }
 }
+
+#[test]
+fn ha_zero_ttl_event_after_epoch_survives_failover_to_positive_ttl_voter() {
+    // Mixed --event-ttl rollout: voter 1 runs with legacy_event_ttl_secs = 0
+    // (--event-ttl=0) while voters 2 & 3 run with legacy_event_ttl_secs = 2
+    // (--event-ttl=2s).
+    let mut spec = ClusterSpec::new(&[1, 2, 3], 0x1ea1_0006);
+    spec.tune = |cfg| {
+        cfg.legacy_event_ttl_secs = if cfg.node.id == 1 { 0 } else { 2 };
+    };
+    let mut c = Cluster::new(&spec);
+    let leader = c.wait_leader(2_000);
+    let mut next_id = 0u64;
+
+    // Commit EVENT_TTL_EPOCH_KEY once (as rustkube-server-single does before
+    // serving writes), then write an Event with ttl_secs=None (--event-ttl=0).
+    assert!(
+        call(
+            &mut c,
+            leader,
+            Request::Propose(Proposal::Txn(TxnRequest::put(
+                rk_raft_store::EVENT_TTL_EPOCH_KEY,
+                b"v1".as_slice(),
+            ))),
+            &mut next_id,
+            1_000,
+        )
+        .is_some(),
+        "epoch marker must commit"
+    );
+    let zero_ev = Bytes::from_static(b"/registry/events/default/ha-zero-ttl-ev");
+    assert!(
+        call(
+            &mut c,
+            leader,
+            Request::Propose(Proposal::Txn(TxnRequest::put(
+                zero_ev.clone(),
+                b"permanent-event".as_slice(),
+            ))),
+            &mut next_id,
+            1_000,
+        )
+        .is_some(),
+        "zero-TTL event must commit"
+    );
+    assert!(c.run_until(1_000, Cluster::converged));
+
+    // Transfer leadership to a voter with legacy_event_ttl_secs == 2 (if the
+    // initial leader was already 2 or 3, transfer to the other 2s voter).
+    let target = if leader == 2 { 3 } else { 2 };
+    assert!(
+        call(
+            &mut c,
+            leader,
+            Request::Transfer(target),
+            &mut next_id,
+            2_000,
+        )
+        .is_some(),
+        "leadership transfer to voter {target} must succeed"
+    );
+    let new_leader = c.wait_leader(2_000);
+    assert_eq!(new_leader, target);
+
+    // Also write an explicitly 2s-leased Event on the new leader as a positive control.
+    let leased_ev = Bytes::from_static(b"/registry/events/default/ha-leased-2s-ev");
+    assert!(
+        call(
+            &mut c,
+            new_leader,
+            Request::Propose(Proposal::Txn(TxnRequest {
+                key: leased_ev.clone(),
+                expect: ExpectRev::Absent,
+                op: WriteOp::Put {
+                    value: Bytes::from_static(b"leased"),
+                    ttl_secs: Some(2),
+                    rv_offset: None,
+                },
+                return_flags: TxnReturnFlags::default(),
+            })),
+            &mut next_id,
+            1_000,
+        )
+        .is_some()
+    );
+    assert!(c.run_until(1_000, Cluster::converged));
+
+    // Advance 4s (well past 2s): the explicitly leased Event must expire, while
+    // the post-epoch zero-TTL Event MUST survive on all 3 voters.
+    for _ in 0..4_000 {
+        c.step();
+    }
+    assert!(c.run_until(1_000, Cluster::converged));
+    c.flush_history();
+    assert!(c.history.disagreements.is_empty());
+    assert!(c.violations.is_empty());
+
+    for id in [1u64, 2, 3] {
+        let mvcc = c.replica(id).unwrap().mvcc();
+        assert!(
+            mvcc.get_sync(&zero_ev, None).unwrap().0.is_some(),
+            "voter {id}: post-epoch zero-TTL event must survive leadership transfer to positive-TTL voter"
+        );
+        assert!(
+            mvcc.get_sync(&leased_ev, None).unwrap().0.is_none(),
+            "voter {id}: explicitly leased event must still expire"
+        );
+    }
+}

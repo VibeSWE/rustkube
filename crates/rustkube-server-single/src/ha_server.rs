@@ -156,6 +156,70 @@ pub(crate) async fn admit_encryption_marker(
     }
 }
 
+/// Blocks HA startup (cancellably) until [`rk_raft_store::EVENT_TTL_EPOCH_KEY`]
+/// exists in the replicated store so all voters agree on the exact revision
+/// separating pre-upgrade Events from Events written by TTL-aware binaries
+/// (including `--event-ttl=0`).
+pub(crate) async fn admit_event_ttl_epoch_marker(
+    store: &ServerStore,
+    ha_store: &HaRaftStore,
+    shutdown: &mut ShutdownSignal,
+) -> Result<(), ServerError> {
+    let mut backoff = HA_BOOTSTRAP_POLL;
+    loop {
+        if shutdown.is_triggered() {
+            return Err(err_cancelled(
+                "startup cancelled while verifying the cluster event TTL epoch marker",
+            ));
+        }
+        let is_leader = ha_store.leader_hint() == ha_store.id();
+        let ready = tokio::select! {
+            () = shutdown.cancelled() => {
+                return Err(err_cancelled(
+                    "startup cancelled while verifying the cluster event TTL epoch marker",
+                ));
+            }
+            r = tokio::time::timeout(Duration::from_secs(5), async {
+                if let Ok((Some(_), _)) = store.get(rk_raft_store::EVENT_TTL_EPOCH_KEY, None).await {
+                    return true;
+                }
+                if !is_leader {
+                    return false;
+                }
+                let req = rk_store_api::TxnRequest {
+                    key: bytes::Bytes::from_static(rk_raft_store::EVENT_TTL_EPOCH_KEY),
+                    expect: rk_store_api::ExpectRev::Absent,
+                    op: rk_store_api::WriteOp::Put {
+                        value: bytes::Bytes::from_static(b"v1"),
+                        ttl_secs: None,
+                        rv_offset: None,
+                    },
+                    return_flags: rk_store_api::TxnReturnFlags::default(),
+                };
+                matches!(
+                    store.txn(req).await,
+                    Ok(
+                        rk_store_api::TxnOutcome::Committed { .. }
+                            | rk_store_api::TxnOutcome::Conflict { .. }
+                    )
+                )
+            }) => r.unwrap_or(false),
+        };
+        if ready {
+            return Ok(());
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => {
+                return Err(err_cancelled(
+                    "startup cancelled while verifying the cluster event TTL epoch marker",
+                ));
+            }
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(HA_BOOTSTRAP_RETRY_MAX);
+    }
+}
+
 /// Both HA Lease electors plus validated scheduler options, constructed BEFORE
 /// startup returns so construction errors fail startup.
 pub(crate) struct HaElectors {

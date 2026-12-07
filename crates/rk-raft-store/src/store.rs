@@ -38,7 +38,7 @@
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,7 +47,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-use rk_mvcc_cacher::{MvccCacher, MvccWatch};
+use bytes::Bytes;
+use rk_mvcc_cacher::{MvccCacher, MvccWatch, Snapshot};
 use rk_store_api::{
     BatchTxnRequest, BatchTxnResponse, KvStore, ListPage, ListPageOpts, Revision, StoreError,
     TxnOutcome, TxnRequest,
@@ -167,6 +168,22 @@ fn ckpt_lost() -> core::result::Result<u64, StoreError> {
     Err(StoreError::Transient("checkpoint abandoned"))
 }
 
+/// Point-in-time consistent capture of applied state, replicated compaction
+/// floor, and live TTL leases (taken atomically on the writer thread).
+#[derive(Clone, Debug)]
+pub struct StoreCapture {
+    /// Applied MVCC snapshot.
+    pub snapshot: Arc<Snapshot>,
+    /// Replicated compaction floor at the exact applied revision of `snapshot`.
+    pub compacted_rev: Revision,
+    /// Active `key -> ttl_secs` map at that exact state (`None` when empty).
+    pub ttls: Option<Arc<BTreeMap<Bytes, u32>>>,
+}
+
+fn capture_lost() -> core::result::Result<StoreCapture, StoreError> {
+    Err(StoreError::Transient("snapshot capture abandoned"))
+}
+
 // ---------------------------------------------------------------------- futures
 
 #[derive(Debug)]
@@ -263,6 +280,7 @@ fn as_compact(r: ProposalResult) -> Option<Revision> {
 enum Cmd {
     Write(Proposal, Reply<ProposalOutcome>),
     Checkpoint(Reply<core::result::Result<u64, StoreError>>),
+    Capture(Reply<core::result::Result<StoreCapture, StoreError>>),
 }
 
 impl Cmd {
@@ -272,6 +290,7 @@ impl Cmd {
         match self {
             Cmd::Write(_, r) => r.disarm(),
             Cmd::Checkpoint(r) => r.disarm(),
+            Cmd::Capture(r) => r.disarm(),
         }
     }
 
@@ -280,6 +299,7 @@ impl Cmd {
         match self {
             Cmd::Write(_, r) => r.send(Err(e)),
             Cmd::Checkpoint(r) => r.send(Err(e)),
+            Cmd::Capture(r) => r.send(Err(e)),
         }
     }
 }
@@ -289,6 +309,7 @@ impl core::fmt::Debug for Cmd {
         f.write_str(match self {
             Cmd::Write(..) => "Write",
             Cmd::Checkpoint(_) => "Checkpoint",
+            Cmd::Capture(_) => "Capture",
         })
     }
 }
@@ -793,6 +814,20 @@ impl RaftStore {
         as_compact(r).ok_or(StoreError::UncertainWrite)
     }
 
+    /// Captures a point-in-time consistent `(snapshot, compacted_rev, ttls)` on
+    /// the writer thread without pausing writes.
+    pub fn capture_blocking(&self) -> core::result::Result<StoreCapture, StoreError> {
+        let shot = OneShot::new();
+        let reply = Reply {
+            shot: Some(Arc::clone(&shot)),
+            fallback: capture_lost,
+        };
+        if !self.shared.queue.push_blocking(Cmd::Capture(reply)) {
+            return Err(SHUT_DOWN);
+        }
+        shot.wait()
+    }
+
     /// Requests a checkpoint of the state applied by now; resolves once it is durable
     /// (or a newer checkpoint covering it is). Refused with `503` when the queue is full,
     /// the store is shut down, or [`RaftConfig::max_checkpoint_waiters`] are pending.
@@ -1063,6 +1098,7 @@ struct Writer<S: BlockStore, C, K> {
     expiry_backoff_until_ms: u64,
     in_flight: bool,
     ckpt_waiters: Vec<Reply<core::result::Result<u64, StoreError>>>,
+    capture_waiters: Vec<Reply<core::result::Result<StoreCapture, StoreError>>>,
     cmds: Vec<Cmd>,
     done: Vec<Result<CheckpointRun>>,
     slots: Vec<Slot>,
@@ -1092,6 +1128,7 @@ impl<S: BlockStore, C: CheckpointStore, K: RaftClock> Writer<S, C, K> {
             expiry_backoff_until_ms: 0,
             in_flight: false,
             ckpt_waiters: Vec::new(),
+            capture_waiters: Vec::new(),
             cmds: Vec::with_capacity(max),
             done: Vec::new(),
             slots: Vec::with_capacity(max + 1),
@@ -1146,6 +1183,7 @@ impl<S: BlockStore, C: CheckpointStore, K: RaftClock> Writer<S, C, K> {
             }
             self.cmds = cmds;
             self.round(expiry_slot);
+            self.flush_captures();
             self.maybe_checkpoint();
             if exit {
                 break;
@@ -1177,6 +1215,29 @@ impl<S: BlockStore, C: CheckpointStore, K: RaftClock> Writer<S, C, K> {
                     self.ckpt_waiters.push(reply);
                 }
             }
+            Cmd::Capture(reply) => {
+                self.capture_waiters.push(reply);
+            }
+        }
+    }
+
+    fn flush_captures(&mut self) {
+        if self.capture_waiters.is_empty() {
+            return;
+        }
+        if self.core.is_poisoned() {
+            for r in self.capture_waiters.drain(..) {
+                r.send(Err(StoreError::Transient("store is poisoned")));
+            }
+            return;
+        }
+        let cap = StoreCapture {
+            snapshot: self.mvcc.snapshot(),
+            compacted_rev: self.core.compacted_rev(),
+            ttls: self.core.snapshot_ttls(),
+        };
+        for r in self.capture_waiters.drain(..) {
+            r.send(Ok(cap.clone()));
         }
     }
 
@@ -1281,6 +1342,9 @@ impl<S: BlockStore, C: CheckpointStore, K: RaftClock> Writer<S, C, K> {
 
     fn stop(mut self) {
         for r in self.ckpt_waiters.drain(..) {
+            r.send(Err(SHUT_DOWN));
+        }
+        for r in self.capture_waiters.drain(..) {
             r.send(Err(SHUT_DOWN));
         }
         // `Drop` joins the checkpointer, then the core (WAL lock) goes; `ExitGuard`
@@ -2479,6 +2543,155 @@ mod tests {
             assert!(!decoded.has_ttl_table());
             assert_eq!(decoded.entries.len(), 1);
             assert_eq!(decoded.entries[0].key, cm_keep);
+            store.shutdown();
+        }
+    }
+
+    #[test]
+    fn zero_ttl_event_after_epoch_marker_survives_checkpoint_and_wal_reopen() {
+        use bytes::Bytes;
+
+        let ev_pre = Bytes::from_static(b"/registry/events/default/pre-upgrade-ev");
+        let ev_post_zero = Bytes::from_static(b"/registry/events/default/post-epoch-zero-ev");
+
+        // Sub-case A: checkpointed recovery (flags == 0 checkpoint with epoch marker).
+        {
+            let wal = SharedWal(Arc::new(Mutex::new(
+                MemStore::new(Geometry {
+                    segment_len: 256 * 1024,
+                    slots: 4,
+                })
+                .unwrap(),
+            )));
+            let ck = SharedMemCkpt::default();
+
+            // Pre-upgrade write before epoch marker, then TTL-aware open writes
+            // EVENT_TTL_EPOCH_KEY, then an Event is written with ttl_secs=None
+            // (--event-ttl=0) and checkpointed (flags == 0).
+            {
+                let (store, _) = RaftStore::open_with_clock(
+                    wal.clone(),
+                    ck.clone(),
+                    RaftConfig::default(),
+                    AtomicClock::default(),
+                )
+                .unwrap();
+                store
+                    .txn_blocking(TxnRequest::put(ev_pre.clone(), b"pre".as_slice()))
+                    .unwrap();
+                store
+                    .txn_blocking(TxnRequest::put(
+                        crate::EVENT_TTL_EPOCH_KEY,
+                        b"v1".as_slice(),
+                    ))
+                    .unwrap();
+                store
+                    .txn_blocking(TxnRequest::put(ev_post_zero.clone(), b"zero".as_slice()))
+                    .unwrap();
+                let ckpt_idx = block(store.checkpoint()).unwrap();
+                let raw = lock(&ck.0).read(ckpt_idx, u64::MAX).unwrap();
+                assert_eq!(u16::from_le_bytes([raw[6], raw[7]]), 0);
+                store.shutdown();
+            }
+
+            // Reopen with legacy_event_ttl_secs = 2 (--event-ttl=2s): pre-epoch
+            // Event expires, post-epoch zero-TTL Event MUST survive!
+            let clock = AtomicClock::default();
+            let (store, _) = RaftStore::open_with_clock(
+                wal,
+                ck,
+                RaftConfig {
+                    legacy_event_ttl_secs: 2,
+                    ..RaftConfig::default()
+                },
+                clock.clone(),
+            )
+            .unwrap();
+            clock.advance_ms(4_000);
+            store.wake_ttl_sweep();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while block(store.get(&ev_pre, None)).unwrap().0.is_some() && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                block(store.get(&ev_pre, None)).unwrap().0.is_none(),
+                "pre-epoch legacy event must be swept"
+            );
+            assert!(
+                block(store.get(&ev_post_zero, None)).unwrap().0.is_some(),
+                "post-epoch zero-TTL event must survive checkpoint reopen with positive --event-ttl"
+            );
+            store.shutdown();
+        }
+
+        // Sub-case B: WAL-only recovery (no checkpoint at all).
+        {
+            let wal = SharedWal(Arc::new(Mutex::new(
+                MemStore::new(Geometry {
+                    segment_len: 256 * 1024,
+                    slots: 4,
+                })
+                .unwrap(),
+            )));
+            let ck = SharedMemCkpt::default();
+            {
+                let (store, _) = RaftStore::open_with_clock(
+                    wal.clone(),
+                    ck.clone(),
+                    RaftConfig {
+                        checkpoint_every_entries: 0,
+                        ..RaftConfig::default()
+                    },
+                    AtomicClock::default(),
+                )
+                .unwrap();
+                store
+                    .txn_blocking(TxnRequest::put(ev_pre.clone(), b"pre".as_slice()))
+                    .unwrap();
+                store
+                    .txn_blocking(TxnRequest::put(
+                        crate::EVENT_TTL_EPOCH_KEY,
+                        b"v1".as_slice(),
+                    ))
+                    .unwrap();
+                store
+                    .txn_blocking(TxnRequest::put(ev_post_zero.clone(), b"zero".as_slice()))
+                    .unwrap();
+                store.shutdown();
+            }
+            assert!(
+                lock(&ck.0).list().unwrap().is_empty(),
+                "WAL-only: no checkpoints"
+            );
+
+            let clock = AtomicClock::default();
+            let (store, _) = RaftStore::open_with_clock(
+                wal,
+                ck,
+                RaftConfig {
+                    checkpoint_every_entries: 0,
+                    legacy_event_ttl_secs: 2,
+                    ..RaftConfig::default()
+                },
+                clock.clone(),
+            )
+            .unwrap();
+            clock.advance_ms(4_000);
+            store.wake_ttl_sweep();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while block(store.get(&ev_pre, None)).unwrap().0.is_some() && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                block(store.get(&ev_pre, None)).unwrap().0.is_none(),
+                "WAL-only pre-epoch legacy event must be swept"
+            );
+            assert!(
+                block(store.get(&ev_post_zero, None)).unwrap().0.is_some(),
+                "WAL-only post-epoch zero-TTL event must survive reopen with positive --event-ttl"
+            );
             store.shutdown();
         }
     }

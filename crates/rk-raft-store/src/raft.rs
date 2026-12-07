@@ -1363,6 +1363,12 @@ impl<S: BlockStore> RaftCore<S> {
         self.now_ms = self.now_ms.max(now_ms);
     }
 
+    /// Captures the live `key -> ttl_secs` map (`None` when empty) for consistent snapshots.
+    #[must_use]
+    pub(crate) fn snapshot_ttls(&self) -> Option<Arc<std::collections::BTreeMap<Bytes, u32>>> {
+        self.ttls.snapshot_ttls()
+    }
+
     /// Earliest TTL expiry deadline in monotonic milliseconds (`None` if poisoned or empty).
     #[must_use]
     pub(crate) fn next_ttl_deadline_ms(&self) -> Option<u64> {

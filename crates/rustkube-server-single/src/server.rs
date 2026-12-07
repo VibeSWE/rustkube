@@ -72,7 +72,10 @@ use crate::error::{
     ServerError, err_bootstrap, err_cancelled, err_config, err_kubelet, err_scheduler, err_server,
     err_storage,
 };
-use crate::ha_server::{HaBringupArgs, admit_encryption_marker, build_ha_electors, run_ha_bringup};
+use crate::ha_server::{
+    HaBringupArgs, admit_encryption_marker, admit_event_ttl_epoch_marker, build_ha_electors,
+    run_ha_bringup,
+};
 use crate::ha_voter::open_ha_replica_store;
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
 use crate::log;
@@ -728,6 +731,14 @@ where
     bootstrap_pipeline.mark_not_ready();
     let bootstrap_loopback =
         AuditingLoopback::new(LoopbackClient::new(bootstrap_pipeline), Arc::clone(&audit));
+
+    // 3b. Record the replicated Event TTL epoch marker BEFORE any HTTPS accept
+    //     so post-epoch `--event-ttl=0` Events are never misclassified as
+    //     pre-upgrade legacy Events on a later `--event-ttl > 0` reopen.
+    if let Err(e) = Box::pin(ensure_event_ttl_epoch_marker(&store)).await {
+        shutdown_store(store).await;
+        return Err(e);
+    }
 
     // 4. Load persisted RBAC + private bootstrap marker (-> `BootstrapPlan`) from
     //    storage at ONE consistent revision BEFORE any HTTPS accept. An
@@ -1916,6 +1927,16 @@ async fn start_ha_control_plane(
         shutdown_store(store).await;
         return Err(e);
     }
+    if let Err(e) = Box::pin(admit_event_ttl_epoch_marker(
+        &store,
+        &ha_store,
+        &mut shutdown,
+    ))
+    .await
+    {
+        shutdown_store(store).await;
+        return Err(e);
+    }
 
     // 2. Build fail-closed authorizers, audit sink, and `ApiPipeline<ServerStore>`
     //    with `with_auth_apis()` + `with_crds()` + shared SA token issuer.
@@ -2350,6 +2371,35 @@ fn event_ttl_secs(ttl: Duration) -> u32 {
         0
     } else {
         u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX)
+    }
+}
+
+async fn ensure_event_ttl_epoch_marker<S: KvStore>(store: &S) -> Result<(), ServerError> {
+    let (existing, _) = store
+        .get(rk_raft_store::EVENT_TTL_EPOCH_KEY, None)
+        .await
+        .map_err(|e| err_storage(format!("read event TTL epoch marker: {e}")))?;
+    if existing.is_some() {
+        return Ok(());
+    }
+    let req = rk_store_api::TxnRequest {
+        key: bytes::Bytes::from_static(rk_raft_store::EVENT_TTL_EPOCH_KEY),
+        expect: rk_store_api::ExpectRev::Absent,
+        op: rk_store_api::WriteOp::Put {
+            value: bytes::Bytes::from_static(b"v1"),
+            ttl_secs: None,
+            rv_offset: None,
+        },
+        return_flags: rk_store_api::TxnReturnFlags::default(),
+    };
+    match store
+        .txn(req)
+        .await
+        .map_err(|e| err_storage(format!("write event TTL epoch marker: {e}")))?
+    {
+        rk_store_api::TxnOutcome::Committed { .. } | rk_store_api::TxnOutcome::Conflict { .. } => {
+            Ok(())
+        }
     }
 }
 

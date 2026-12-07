@@ -224,6 +224,48 @@ def read_checkpoint(path: pathlib.Path) -> Checkpoint:
         raise FormatError(f"{path.name}: applied_index {applied} != file index {index}")
     if compacted > cur:
         raise FormatError(f"{path.name}: compacted_rev {compacted} > current_rev {cur}")
+    pos = CHECKPOINT_HEADER_LEN
+    end = len(raw) - 4
+    prev_key: bytes | None = None
+    for _ in range(count):
+        if pos + 4 > end:
+            raise FormatError(f"{path.name}: truncated entry key length")
+        (klen,) = struct.unpack_from("<I", raw, pos)
+        pos += 4
+        if pos + klen > end:
+            raise FormatError(f"{path.name}: truncated entry key")
+        key = raw[pos : pos + klen]
+        pos += klen
+        if prev_key is not None and prev_key >= key:
+            raise FormatError(f"{path.name}: checkpoint keys not strictly ascending")
+        prev_key = key
+        if pos + 4 > end:
+            raise FormatError(f"{path.name}: truncated entry value length")
+        (vlen,) = struct.unpack_from("<I", raw, pos)
+        pos += 4
+        if pos + vlen + 24 > end:
+            raise FormatError(f"{path.name}: truncated entry value or revisions")
+        pos += vlen + 24
+    if flags == 1:
+        if pos + 8 > end:
+            raise FormatError(f"{path.name}: truncated checkpoint TTL table count")
+        (ttl_count,) = struct.unpack_from("<Q", raw, pos)
+        pos += 8
+        if ttl_count == 0 or ttl_count > count:
+            raise FormatError(f"{path.name}: invalid checkpoint TTL count {ttl_count}")
+        prev_idx: int | None = None
+        for _ in range(ttl_count):
+            if pos + 12 > end:
+                raise FormatError(f"{path.name}: truncated checkpoint TTL entry")
+            idx, ttl_secs = struct.unpack_from("<QI", raw, pos)
+            pos += 12
+            if idx >= count or ttl_secs == 0:
+                raise FormatError(f"{path.name}: invalid checkpoint TTL entry ({idx}, {ttl_secs})")
+            if prev_idx is not None and prev_idx >= idx:
+                raise FormatError(f"{path.name}: checkpoint TTL indices not strictly ascending")
+            prev_idx = idx
+    if pos != end:
+        raise FormatError(f"{path.name}: trailing checkpoint bytes ({end - pos})")
     return Checkpoint(path.name, index, version, flags, term, applied, cur, compacted, count, len(raw))
 
 

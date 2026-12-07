@@ -207,3 +207,114 @@ fn save_refuses_a_directory_that_is_not_a_store() {
     assert!(!root.join("rk-wal").exists());
     assert!(!root.join("rk-checkpoints").exists());
 }
+
+#[test]
+fn ttl_event_survives_save_from_checkpoint_live_cold_and_expires_after_restore() {
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+    use rk_raft_store::RaftConfig;
+    use rk_raft_store_snapshot::{load_verified, open_restored_single_voter};
+    use rk_store_api::{ExpectRev, KvStore, TxnRequest, TxnReturnFlags, WriteOp};
+
+    use crate::common::wal_cfg;
+
+    let root = test_dir("ttl-backup-roundtrip");
+    let src = root.join("src");
+    let (store, _) = open(&src);
+
+    let cm_key = Bytes::from_static(b"/registry/configmaps/default/ttl-backup-cm");
+    let ev_long = Bytes::from_static(b"/registry/events/default/ttl-backup-ev-long");
+    let ev_short = Bytes::from_static(b"/registry/events/default/ttl-backup-ev-short");
+    store
+        .txn_blocking(TxnRequest::put(cm_key.clone(), b"permanent".as_slice()))
+        .unwrap();
+    store
+        .txn_blocking(TxnRequest {
+            key: ev_long.clone(),
+            expect: ExpectRev::Absent,
+            op: WriteOp::Put {
+                value: Bytes::from_static(b"long-event"),
+                ttl_secs: Some(300),
+                rv_offset: None,
+            },
+            return_flags: TxnReturnFlags::default(),
+        })
+        .unwrap();
+    store
+        .txn_blocking(TxnRequest {
+            key: ev_short.clone(),
+            expect: ExpectRev::Absent,
+            op: WriteOp::Put {
+                value: Bytes::from_static(b"ephemeral-event"),
+                ttl_secs: Some(2),
+                rv_offset: None,
+            },
+            return_flags: TxnReturnFlags::default(),
+        })
+        .unwrap();
+
+    // 1. Checkpoint-only save (--from-checkpoint) preserves both TTLs.
+    block_on(store.checkpoint()).unwrap();
+    let ckpt_snap = root.join("ckpt.rksnap");
+    save_checkpoint_only(&src, &ckpt_snap, 1 << 30, &SaveOptions::default()).unwrap();
+    let ckpt_loaded = load_verified(&ckpt_snap).unwrap();
+    assert_eq!(ckpt_loaded.entries.len(), 3);
+    assert_eq!(ckpt_loaded.ttls, vec![(1, 300), (2, 2)]);
+
+    // 2. Live save preserves TTLs.
+    let live_snap = root.join("live.rksnap");
+    save_live(&store, &live_snap, &SaveOptions::default()).unwrap();
+    let live_loaded = load_verified(&live_snap).unwrap();
+    assert!(
+        live_loaded.ttls.contains(&(1, 300)),
+        "live save must preserve TTL: {:?}",
+        live_loaded.ttls
+    );
+
+    store.shutdown();
+    drop(store);
+
+    // 3. Cold save (save_data_dir) preserves TTLs.
+    let cold_snap = root.join("cold.rksnap");
+    save_data_dir(&src, &cold_snap, &dopts(), &SaveOptions::default()).unwrap();
+    let cold_loaded = load_verified(&cold_snap).unwrap();
+    assert!(
+        cold_loaded.ttls.contains(&(1, 300)),
+        "cold save must preserve TTL: {:?}",
+        cold_loaded.ttls
+    );
+
+    // 4. Restore the --from-checkpoint archive and open with legacy_event_ttl_secs == 0
+    //    (legacy seeding disabled). The 2s Event must re-anchor at open and expire
+    //    while the 300s Event and permanent ConfigMap survive.
+    let restored_dir = one_voter(&root, &ckpt_snap);
+    let cfg = RaftConfig {
+        legacy_event_ttl_secs: 0,
+        ..RaftConfig::default()
+    };
+    let (_, restored, _) = open_restored_single_voter(&restored_dir, wal_cfg(), cfg).unwrap();
+    assert!(
+        block_on(restored.get(&ev_short, None)).unwrap().0.is_some(),
+        "restored 2s Event must be present immediately after open"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while block_on(restored.get(&ev_short, None)).unwrap().0.is_some() && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        block_on(restored.get(&ev_short, None)).unwrap().0.is_none(),
+        "restored Event with explicit 2s TTL must expire even with legacy seeding disabled"
+    );
+    assert!(
+        block_on(restored.get(&ev_long, None)).unwrap().0.is_some(),
+        "restored 300s Event must remain before its TTL"
+    );
+    assert!(
+        block_on(restored.get(&cm_key, None)).unwrap().0.is_some(),
+        "permanent ConfigMap must survive"
+    );
+    restored.shutdown();
+}
