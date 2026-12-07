@@ -329,7 +329,7 @@ const CURRENT_AUDIT_ARCH: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
 /// `execve`, `clone`/`fork`, `pidfd_open`, `sendmsg`/`recvmsg`, `setuid`,
 /// `setgid`, `setgroups`, `capset`, `prctl`, and `ptrace` (subject to caps).
 #[cfg(target_arch = "x86_64")]
-const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 25] = [
+const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 33] = [
     155, // pivot_root
     159, // adjtimex
     163, // acct
@@ -355,10 +355,18 @@ const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 25] = [
     320, // kexec_file_load
     321, // bpf
     323, // userfaultfd
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    431, // fsconfig
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
+    467, // open_tree_attr
 ];
 
 #[cfg(target_arch = "aarch64")]
-const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 25] = [
+const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 33] = [
     39,  // umount2
     40,  // mount
     41,  // pivot_root
@@ -384,6 +392,14 @@ const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 25] = [
     280, // bpf
     282, // userfaultfd
     294, // kexec_file_load
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    431, // fsconfig
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
+    467, // open_tree_attr
 ];
 
 /// `__X32_SYSCALL_BIT` (`arch/x86/include/uapi/asm/unistd.h`): x32-ABI
@@ -662,6 +678,19 @@ pub fn mount_setattr_attrs<M: AsFd>(
         AT_EMPTY_PATH
     };
     mount_setattr_raw(mount_fd.as_fd(), &attr, flags)
+}
+
+/// Test-only helper: attempts `mount_setattr(mount_fd, "", AT_EMPTY_PATH, attr_clr=MOUNT_ATTR_RDONLY)`
+/// to verify that a non-privileged container cannot clear read-only hardening via the new mount API.
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn mount_setattr_try_clear_rdonly<M: AsFd>(mount_fd: M) -> io::Result<()> {
+    let attr = MountAttrRaw {
+        attr_set: 0,
+        attr_clr: MOUNT_ATTR_RDONLY,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    mount_setattr_raw(mount_fd.as_fd(), &attr, AT_EMPTY_PATH)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

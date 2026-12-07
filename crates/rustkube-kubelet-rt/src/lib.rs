@@ -670,8 +670,8 @@ const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 const THREAD_STACK: usize = 256 * 1024;
 /// Every capability up to `CAP_CHECKPOINT_RESTORE` (40) for privileged containers.
 pub const CAP_ALL: u64 = (1 << 41) - 1;
-// Astra R1 BLOCKER #1: the launcher keeps `/proc/sys` writable only for
-// exactly this capability set (`proc_sys_read_only`).
+// `CAP_ALL` matches `rustkube_rt::launch::PRIVILEGED_CAPS`; note that
+// hardening keys strictly on `ContainerSpec::privileged`, never on `capabilities`.
 const _: () = assert!(CAP_ALL == rustkube_rt::launch::PRIVILEGED_CAPS);
 
 /// Adapter configuration.
@@ -1317,8 +1317,10 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         seccomp_profile,
         // Explicit privilege authorization (`securityContext.privileged`),
         // never inferred from the capability mask: `rustkube-rt` requires
-        // it for a `Bidirectional` mount.
+        // it for a `Bidirectional` mount and to disable `/proc` + volume
+        // kernel-fs hardening.
         privileged: s.privileged,
+        unmasked_proc_mount: s.unmasked_proc_mount,
     })
 }
 
@@ -3409,10 +3411,23 @@ mod tests {
         cfg.security.privileged = true;
         let spec = container_spec(&cfg).expect("spec");
         assert_eq!(spec.capabilities, CAP_ALL);
+        assert!(spec.privileged, "privileged flag reaches ContainerSpec");
+        assert!(!spec.unmasked_proc_mount);
         assert!(
             !spec.no_new_privs,
             "privileged containers may gain privileges"
         );
+
+        // `capabilities: CAP_ALL` without `privileged: true` never sets
+        // `privileged`, while `unmasked_proc_mount` forwards independently.
+        let mut all_caps = container_cfg();
+        all_caps.security.capabilities = CAP_ALL;
+        all_caps.security.privileged = false;
+        all_caps.security.unmasked_proc_mount = true;
+        let spec = container_spec(&all_caps).expect("all-caps non-privileged spec");
+        assert_eq!(spec.capabilities, CAP_ALL);
+        assert!(!spec.privileged);
+        assert!(spec.unmasked_proc_mount);
     }
 
     /// Astra R1 P1 (rule 2): mapping a writable `hostPath` mount whose
@@ -3613,6 +3628,77 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
+    /// `Ok(())` iff a `stage_mounts` error is exclusively an unprivileged
+    /// `EPERM` when neither root nor `RK_REQUIRE_USERNS` / `RK_REQUIRE_PRIVILEGED`
+    /// is active. Any injected/generic bind failure (e.g. `EINVAL`, `ENOENT`)
+    /// or any failure on a capable worker returns `Err`.
+    fn check_stage_err_allowed(
+        err: &Error,
+        is_root: bool,
+        require_capable: bool,
+    ) -> std::result::Result<(), String> {
+        if is_root || require_capable {
+            return Err(format!(
+                "staging must succeed on capable worker (root={is_root}, require={require_capable}): {}",
+                err.detail()
+            ));
+        }
+        if err.kind() != ErrorKind::Volume {
+            return Err(format!(
+                "unexpected error kind {:?}: {}",
+                err.kind(),
+                err.detail()
+            ));
+        }
+        let d = err.detail();
+        if !d.contains("cannot stage the pinned volume root")
+            || (!d.contains("Operation not permitted") && !d.contains("EPERM"))
+        {
+            return Err(format!("non-EPERM bind failure must not be swallowed: {d}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage_error_guard_rejects_injected_bind_failure() {
+        let generic = err(
+            ErrorKind::Volume,
+            "mount \"/node\": cannot stage the pinned volume root of \"/\" at /p/0: bind: Invalid argument",
+            "/node",
+        );
+        assert!(
+            check_stage_err_allowed(&generic, false, false).is_err(),
+            "generic non-EPERM bind failure must fail even unprivileged"
+        );
+        let eperm = err(
+            ErrorKind::Volume,
+            "mount \"/node\": cannot stage the pinned volume root of \"/\" at /p/0: bind: Operation not permitted",
+            "/node",
+        );
+        assert!(check_stage_err_allowed(&eperm, false, false).is_ok());
+        assert!(
+            check_stage_err_allowed(&eperm, true, false).is_err(),
+            "root must never swallow EPERM"
+        );
+        assert!(
+            check_stage_err_allowed(&eperm, false, true).is_err(),
+            "RK_REQUIRE_* must never swallow EPERM"
+        );
+        // Verify the systemd-logs staging test itself enforces `check_stage_err_allowed`
+        // rather than accepting any generic `cannot stage the pinned volume root` error.
+        let src = include_str!("lib.rs");
+        let start = src
+            .find("\n    fn systemd_logs_host_root_mount_is_staged_beneath_the_volume_root() {")
+            .expect("systemd-logs staging test");
+        let rest = src.get(start..).unwrap_or_default();
+        let end = rest.find("\n    }\n").map_or(rest.len(), |e| e + 6);
+        let body = rest.get(..end).unwrap_or_default();
+        assert!(
+            body.contains("check_stage_err_allowed("),
+            "systemd-logs staging test must guard Err with check_stage_err_allowed"
+        );
+    }
+
     /// B3 (`test-sonobuoy-quick`: `systemd-logs` stuck in
     /// `ContainerCreating`): Sonobuoy's privileged `systemd-logs`
     /// DaemonSet mounts `hostPath: /` read-write at `/node`, but
@@ -3731,12 +3817,10 @@ mod tests {
             Err(e) => {
                 // Only the privileged step may fail here: staging the
                 // pinned root needs `CAP_SYS_ADMIN` (new mount API).
-                assert_eq!(e.kind(), ErrorKind::Volume, "{}", e.detail());
-                assert!(
-                    e.detail().contains("cannot stage the pinned volume root"),
-                    "{}",
-                    e.detail()
-                );
+                let require = std::env::var_os("RK_REQUIRE_USERNS").is_some()
+                    || std::env::var_os("RK_REQUIRE_PRIVILEGED").is_some();
+                check_stage_err_allowed(&e, rustix::process::geteuid().is_root(), require)
+                    .unwrap_or_else(|why| panic!("{why}"));
                 assert!(!staging.join(id.as_str()).join("0").exists());
             }
         }

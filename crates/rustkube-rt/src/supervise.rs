@@ -346,6 +346,7 @@ pub fn launch_spec(
         no_new_privs: spec.no_new_privs,
         caps: full.then_some(spec.capabilities),
         privileged: spec.privileged && full,
+        unmasked_proc_mount: spec.unmasked_proc_mount && full,
         env: spec.env.iter().map(OsString::from).collect(),
         volume_root: None,
         volume_root_ident: None,

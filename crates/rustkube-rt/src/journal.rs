@@ -784,6 +784,7 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
                 cpu_shares: t.cpu_shares,
                 seccomp_profile: t.seccomp,
                 privileged: t.privileged,
+                unmasked_proc_mount: t.unmasked_proc_mount,
                 ..api::SpecTail::default()
             }
         };
@@ -890,6 +891,7 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             spec.cpu_shares = tail.cpu_shares;
             spec.seccomp_profile = tail.seccomp_profile;
             spec.privileged = tail.privileged;
+            spec.unmasked_proc_mount = tail.unmasked_proc_mount;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -2231,8 +2233,8 @@ mod tests {
             assert!(cur.starts_with(&body));
             assert_eq!(decode_record(&cur).unwrap(), Record::Container(Box::new(c)));
         }
-        // The explicit `privileged` authorization survives compaction in
-        // every snapshot tail layout (and is absent when `false`).
+        // The explicit `privileged` and `unmasked_proc_mount` flags survive
+        // compaction in every snapshot tail layout (and are absent when `false`).
         for tweak in [
             (|_: &mut ContainerSpec| {}) as fn(&mut ContainerSpec),
             |s| s.cpu_shares = 512,
@@ -2240,15 +2242,18 @@ mod tests {
             |s| s.pid_target = Some(ContainerId::new("t").unwrap()),
         ] {
             for privileged in [false, true] {
-                let mut c = rec.clone();
-                tweak(&mut c.spec);
-                c.spec.privileged = privileged;
-                let mut b = Vec::new();
-                assert!(encode_record(
-                    &mut b,
-                    &Record::Container(Box::new(c.clone()))
-                ));
-                assert_eq!(decode_record(&b).unwrap(), Record::Container(Box::new(c)));
+                for unmasked_proc_mount in [false, true] {
+                    let mut c = rec.clone();
+                    tweak(&mut c.spec);
+                    c.spec.privileged = privileged;
+                    c.spec.unmasked_proc_mount = unmasked_proc_mount;
+                    let mut b = Vec::new();
+                    assert!(encode_record(
+                        &mut b,
+                        &Record::Container(Box::new(c.clone()))
+                    ));
+                    assert_eq!(decode_record(&b).unwrap(), Record::Container(Box::new(c)));
+                }
             }
         }
         // Trailing garbage after the flag is still rejected.
