@@ -35,7 +35,7 @@ use rk_admission::policy::jsonpatch::{
 };
 use rk_admission::policy::matching::MatchInputs;
 use rk_admission::policy::mutating::{
-    MutateInputs, MutatingPolicyHook, MutationDefaulter, ReinvocationTracker,
+    MutateInputs, Mutated, MutatingPolicyHook, MutationDefaulter, ReinvocationTracker,
 };
 use rk_admission::policy::params::{ParamSnapshot, ParamSource};
 use rk_admission::policy::validating::{EvalInputs, VersionView};
@@ -57,6 +57,7 @@ use super::{AuditRecord, HookSet};
 use crate::admission::{Admit, Gvr};
 use crate::auth::{Authorizer, AuthzAttributes};
 use crate::crd::convert_ctx::with_conversions;
+use crate::crd::object::CrRetype;
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::pipeline::{ApiPipeline, WriteOpts};
@@ -251,6 +252,10 @@ enum Outcome {
     Unchanged,
     /// Produced a different object.
     Changed(Value),
+    /// A `MutatingAdmissionPolicy` that changed the object (already decided
+    /// per mutation, [`Mutated::changed`]): re-defaulted at the request
+    /// version and recorded as a change even when the bytes match.
+    Retyped(Value),
 }
 
 struct Ns<'a> {
@@ -427,6 +432,18 @@ impl<S: KvStore> ApiPipeline<S> {
                 match outcome {
                     Outcome::Skipped => {}
                     Outcome::Unchanged => tracker.record(i, false),
+                    // Untyped objects keep the plain byte comparison.
+                    Outcome::Retyped(next) if retype.is_none() && next == *object => {
+                        tracker.record(i, false);
+                    }
+                    Outcome::Retyped(mut next) => {
+                        if let Some(r) = retype {
+                            r.defaulted(&mut next).map_err(|e| mutated_invalid(&e))?;
+                        }
+                        *object = next;
+                        changed = true;
+                        tracker.record(i, true);
+                    }
                     Outcome::Changed(next) => match retyped(retype, next, object)? {
                         Some(next) => {
                             *object = next;
@@ -503,15 +520,30 @@ impl<S: KvStore> ApiPipeline<S> {
             };
             let authz = self.cel_authz(req);
             // Upstream `dispatchOne`: every single mutation of the policy is
-            // followed by decode + `Default`, so the policy's NEXT mutation
-            // sees defaulted fields. Only at the request version: a
-            // converted view is re-typed once converted back.
-            let default_one = |v: &mut Value| match retype {
-                Some(r) => r.defaulted(v),
-                None => Ok(()),
+            // followed by decode + `Default` AT THE VERSION THE POLICY SEES,
+            // so its NEXT mutation sees defaulted fields: a custom resource
+            // viewed at another served version uses that version's schema;
+            // a built-in view only relabels the request (same payload).
+            let view_cr = versions
+                .filter(|_| retype.is_some() && view.is_some())
+                .and_then(|cv| cv.crd.served_version(&vreq.version))
+                .map(|v| CrRetype { ver: v });
+            let per_mutation: Option<&dyn Retype> = match (&view_cr, view.is_some()) {
+                (Some(cr), _) => Some(cr as &dyn Retype),
+                (None, false) => retype,
+                (None, true) if versions.is_none() => retype,
+                (None, true) => None,
             };
-            let default_ref: &MutationDefaulter = &default_one;
-            let defaulter = (view.is_none() && retype.is_some()).then_some(default_ref);
+            let retype_one = |before: &Value, after: &mut Value| -> Result<bool, String> {
+                let Some(r) = per_mutation else {
+                    return Ok(*after != *before);
+                };
+                let (canonical, defaulted) = r.canonical_and_defaulted(after)?;
+                *after = defaulted;
+                Ok(canonical != *before)
+            };
+            let retype_ref: &MutationDefaulter<'_> = &retype_one;
+            let defaulter = per_mutation.is_some().then_some(retype_ref);
             let m = MutateInputs {
                 inp,
                 request: &request,
@@ -521,9 +553,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 defaulter,
             };
             let src: &dyn ParamSource = params;
-            h.invoke_matched(vobj, &m, src).map_err(|e| rejected(&e))?
+            h.invoke_matched_tracked(vobj, &m, src)
+                .map_err(|e| rejected(&e))?
         };
-        let Some(next) = next else {
+        let Some(Mutated {
+            object: next,
+            changed: mutated,
+        }) = next
+        else {
             return Ok(Outcome::Skipped);
         };
         check_immutable_metadata(vobj, &next).map_err(|e| {
@@ -532,18 +569,17 @@ impl<S: KvStore> ApiPipeline<S> {
                 h.policy.name, h.binding.name
             ))
         })?;
-        if next == *vobj {
+        // The policy's own per-mutation verdict (decoded, pre-default): a
+        // mutation removing a defaulted field is a change even though
+        // defaulting restored the bytes.
+        if !mutated {
             return Ok(Outcome::Unchanged);
         }
         let next = match (view.is_some(), versions) {
             (true, Some(cv)) => cv.to(&next, &req.version).await?,
             _ => next,
         };
-        Ok(if next == *object {
-            Outcome::Unchanged
-        } else {
-            Outcome::Changed(next)
-        })
+        Ok(Outcome::Retyped(next))
     }
 
     /// The version a webhook matches the request at (`None`: no match);
@@ -661,13 +697,17 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &CompiledWebhook,
         mut request: Value,
     ) -> ApiResult<Option<ReviewResponse>> {
+        // ONE absolute deadline (upstream `context.WithTimeout`), taken
+        // BEFORE the TLS setup: TLS setup, lookup, dial, handshake and the
+        // exchange all share the same budget.
+        let deadline = tokio::time::Instant::now().checked_add(w.timeout);
         let uid = self.hooks.next_uid();
         if let Some(o) = request.as_object_mut() {
             o.insert("uid".to_owned(), Value::from(uid.as_str()));
         }
         let r = match self.hooks.client.tls_config(&w.ca_bundle) {
             Err(e) => Err(e),
-            Ok(_cached) => self.post_review(w, w.review_body(&request)).await,
+            Ok(_cached) => self.post_review(w, w.review_body(&request), deadline).await,
         };
         let parsed = r.and_then(|body| w.parse_response(&body, &uid).map_err(CallError::Call));
         match parsed {
@@ -687,7 +727,12 @@ impl<S: KvStore> ApiPipeline<S> {
     /// backend. Every call failure reads `failed to call webhook: <reason>`;
     /// a transport failure (deadline included) is Go's `*url.Error` form
     /// `Post "<url>": <reason>`, the URL carrying that `?timeout=` query.
-    async fn post_review(&self, w: &CompiledWebhook, body: Vec<u8>) -> Result<Vec<u8>, CallError> {
+    async fn post_review(
+        &self,
+        w: &CompiledWebhook,
+        body: Vec<u8>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Vec<u8>, CallError> {
         // A stored path the upstream rule refuses is never sent (and never
         // echoed): a call failure under this webhook's `failurePolicy`.
         w.target.checked_service_path().map_err(CallError::Trust)?;
@@ -700,9 +745,10 @@ impl<S: KvStore> ApiPipeline<S> {
                 super::client::request_url(server_name, port, &path)
             )))
         };
-        // ONE absolute deadline for lookup, destination checks, TLS setup,
-        // dial, handshake and the exchange (upstream `context.WithTimeout`).
-        let Some(deadline) = tokio::time::Instant::now().checked_add(w.timeout) else {
+        // The caller's ONE absolute deadline (taken before the TLS setup)
+        // for lookup, destination checks, dial, handshake and the exchange;
+        // an already passed one never dials.
+        let Some(deadline) = deadline.filter(|dl| *dl > tokio::time::Instant::now()) else {
             return Err(post_failed(
                 &fallback_name,
                 w.timeout,

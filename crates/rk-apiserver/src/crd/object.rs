@@ -195,12 +195,14 @@ pub(crate) fn set_rv(obj: &mut Value, rv: &str) {
     }
 }
 
-/// [`Retype`] of a custom resource at the request version `ver`, between
-/// mutating hooks: the object is kept as is (no typed decode drops fields)
-/// and defaulted by `ver`'s structural schema (upstream's CR
-/// `unstructuredDefaulter`; pruning still happens once, after admission).
+/// [`Retype`] of a custom resource at version `ver`, between mutating hooks:
+/// `metadata` must decode as `ObjectMeta`, the object is otherwise kept as
+/// is (no typed decode drops fields) and defaulted by `ver`'s structural
+/// schema (upstream's CR `unstructuredDefaulter`; pruning still happens
+/// once, after admission).
 pub(crate) struct CrRetype<'a> {
-    /// The request version (the version the hooks' result is in).
+    /// The version the object is in (the request version, or the version
+    /// a `MutatingAdmissionPolicy` matched at).
     pub(crate) ver: &'a CompiledVersion,
 }
 
@@ -212,6 +214,10 @@ impl Retype for CrRetype<'_> {
     }
 
     fn defaulted(&self, v: &mut Value) -> Result<(), String> {
+        // `metadata` must still decode as `ObjectMeta` (e.g. a mutation
+        // turning `metadata.labels` into a list fails closed HERE, before
+        // the next hook ever sees it).
+        stored_meta(v).map_err(|e| e.message().to_owned())?;
         let mut doc = value_doc(v).map_err(|e| e.message().to_owned())?;
         self.ver
             .schema

@@ -842,21 +842,26 @@ pub fn first_webhook_service_path_error(path: &str) -> Option<&'static str> {
 }
 
 /// `path` as echoed in a `service.path` field error: at most
-/// [`WEBHOOK_SERVICE_PATH_ECHO_MAX`] bytes (cut on a character boundary,
-/// then `...`), so every reported error is bounded.
+/// [`WEBHOOK_SERVICE_PATH_ECHO_MAX`] bytes IN TOTAL (a longer path is cut on
+/// a character boundary and marked with a trailing `...`), so every
+/// reported error is bounded.
 #[must_use]
 pub fn webhook_service_path_echo(path: &str) -> String {
     if path.len() <= WEBHOOK_SERVICE_PATH_ECHO_MAX {
         return path.to_owned();
     }
-    let mut end = WEBHOOK_SERVICE_PATH_ECHO_MAX;
+    // Room for the `...` marker: the echo is at most the cap in total.
+    let mut end = WEBHOOK_SERVICE_PATH_ECHO_MAX.saturating_sub(ELLIPSIS.len());
     while !path.is_char_boundary(end) {
         end = end.saturating_sub(1);
     }
     let mut out = path.get(..end).unwrap_or_default().to_owned();
-    out.push_str("...");
+    out.push_str(ELLIPSIS);
     out
 }
+
+/// The truncation marker of [`webhook_service_path_echo`].
+const ELLIPSIS: &str = "...";
 
 #[cfg(test)]
 mod tests {
@@ -998,10 +1003,19 @@ mod tests {
         assert_eq!(errs.len(), WEBHOOK_SERVICE_PATH_MAX_ERRORS);
         assert!(errs.iter().all(|e| e.len() < 512), "{errs:?}");
         let echo = webhook_service_path_echo(&huge);
-        assert_eq!(echo.len(), WEBHOOK_SERVICE_PATH_ECHO_MAX + 3);
+        assert_eq!(echo.len(), WEBHOOK_SERVICE_PATH_ECHO_MAX);
         assert!(echo.ends_with("..."));
-        let multibyte = "/".to_owned() + &"é".repeat(400);
-        assert!(webhook_service_path_echo(&multibyte).len() <= WEBHOOK_SERVICE_PATH_ECHO_MAX + 3);
+        let multibyte = format!("/{}", "é".repeat(400));
+        let echoed = webhook_service_path_echo(&multibyte);
+        assert!(
+            echoed.len() <= WEBHOOK_SERVICE_PATH_ECHO_MAX,
+            "{}",
+            echoed.len()
+        );
+        assert!(echoed.ends_with("..."));
+        // Exactly at the cap: echoed verbatim.
+        let at_cap = format!("/{}", "a".repeat(WEBHOOK_SERVICE_PATH_ECHO_MAX - 1));
+        assert_eq!(webhook_service_path_echo(&at_cap), at_cap);
         assert_eq!(webhook_service_path_echo("/short"), "/short");
         assert_eq!(
             first_webhook_service_path_error("/x?token=secret"),
