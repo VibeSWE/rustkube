@@ -153,13 +153,52 @@ pub struct SelectStats {
     pub matched: usize,
 }
 
+/// Interned value symbols of a compiled requirement (only known symbols;
+/// uninterned values can never match).
+///
+/// The overwhelmingly common single-value case (`key=value`) lives inline, so a
+/// typical selector compiles with **zero heap allocations**.
+#[derive(Clone, Debug)]
+enum ReqValues {
+    /// Existence operators carry no value list.
+    None,
+    /// Inline single value (`=`, single-value `in`/`notin`).
+    One(SymId),
+    /// Two or more values (`in (a,b,...)`).
+    Many(Vec<SymId>),
+}
+
+impl ReqValues {
+    #[inline]
+    fn push(&mut self, v: SymId) {
+        match self {
+            Self::None => *self = Self::One(v),
+            Self::One(first) => *self = Self::Many(vec![*first, v]),
+            Self::Many(vs) => vs.push(v),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    fn contains(&self, v: SymId) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(only) => *only == v,
+            Self::Many(vs) => vs.contains(&v),
+        }
+    }
+}
+
 /// A selector requirement compiled to symbol ids.
 #[derive(Clone, Debug)]
 struct CompiledReq {
     key: Option<SymId>,
     op: Op,
-    /// Interned value symbols (only known symbols; uninterned values can never match).
-    values: Vec<SymId>,
+    values: ReqValues,
     /// Parsed `i64` threshold for [`Op::Gt`] / [`Op::Lt`].
     threshold: i64,
 }
@@ -168,8 +207,53 @@ struct CompiledReq {
 enum CompiledSelector {
     /// Proven unsatisfiable (e.g., `Eq`/`In`/`Exists` on an uninterned key/value).
     Unsatisfiable,
+    /// Exactly one non-tautological requirement, stored inline (no heap allocation).
+    One(CompiledReq),
     /// Zero or more non-tautological requirements.
     Active(Vec<CompiledReq>),
+}
+
+impl CompiledSelector {
+    /// Borrowed requirement slice for evaluation (`None` when unsatisfiable).
+    #[inline]
+    fn reqs(&self) -> Option<&[CompiledReq]> {
+        match self {
+            Self::Unsatisfiable => None,
+            Self::One(req) => Some(core::slice::from_ref(req)),
+            Self::Active(reqs) => Some(reqs),
+        }
+    }
+}
+
+/// Accumulates compiled requirements while keeping a lone requirement inline.
+#[derive(Default)]
+struct ReqBuilder {
+    single: Option<CompiledReq>,
+    many: Vec<CompiledReq>,
+}
+
+impl ReqBuilder {
+    fn push(&mut self, req: CompiledReq) {
+        if let Some(first) = self.single.take() {
+            self.many.reserve(2);
+            self.many.push(first);
+            self.many.push(req);
+        } else if self.many.is_empty() {
+            self.single = Some(req);
+        } else {
+            self.many.push(req);
+        }
+    }
+
+    fn finish(self) -> CompiledSelector {
+        if !self.many.is_empty() {
+            CompiledSelector::Active(self.many)
+        } else if let Some(req) = self.single {
+            CompiledSelector::One(req)
+        } else {
+            CompiledSelector::Active(Vec::new())
+        }
+    }
 }
 
 /// Refcounted deduplicated label set entry.
@@ -592,7 +676,7 @@ impl HotMetaTable {
     }
 
     fn compile(syms: &SymbolTable, sel: &LabelSelector) -> CompiledSelector {
-        let mut out = Vec::with_capacity(sel.requirements.len());
+        let mut out = ReqBuilder::default();
         for r in &sel.requirements {
             let key = syms.lookup(&r.key);
             match r.op {
@@ -603,8 +687,7 @@ impl HotMetaTable {
                     out.push(CompiledReq {
                         key,
                         op: Op::Exists,
-                        // PERF-ALLOW(hot-loop-alloc): Vec::new() is zero-capacity (0 heap allocs) for existence ops
-                        values: Vec::new(),
+                        values: ReqValues::None,
                         threshold: 0,
                     });
                 }
@@ -614,8 +697,7 @@ impl HotMetaTable {
                         out.push(CompiledReq {
                             key,
                             op: Op::DoesNotExist,
-                            // PERF-ALLOW(hot-loop-alloc): Vec::new() is zero-capacity (0 heap allocs) for non-existence ops
-                            values: Vec::new(),
+                            values: ReqValues::None,
                             threshold: 0,
                         });
                     }
@@ -624,7 +706,12 @@ impl HotMetaTable {
                     if key.is_none() {
                         return CompiledSelector::Unsatisfiable;
                     }
-                    let vals: Vec<SymId> = r.values.iter().filter_map(|v| syms.lookup(v)).collect();
+                    let mut vals = ReqValues::None;
+                    for v in &r.values {
+                        if let Some(sym) = syms.lookup(v) {
+                            vals.push(sym);
+                        }
+                    }
                     if vals.is_empty() {
                         return CompiledSelector::Unsatisfiable;
                     }
@@ -640,7 +727,12 @@ impl HotMetaTable {
                     if key.is_none() {
                         continue;
                     }
-                    let vals: Vec<SymId> = r.values.iter().filter_map(|v| syms.lookup(v)).collect();
+                    let mut vals = ReqValues::None;
+                    for v in &r.values {
+                        if let Some(sym) = syms.lookup(v) {
+                            vals.push(sym);
+                        }
+                    }
                     if vals.is_empty() {
                         continue;
                     }
@@ -664,14 +756,13 @@ impl HotMetaTable {
                     out.push(CompiledReq {
                         key,
                         op: r.op,
-                        // PERF-ALLOW(hot-loop-alloc): Vec::new() is zero-capacity (0 heap allocs) for numeric ops
-                        values: Vec::new(),
+                        values: ReqValues::None,
                         threshold,
                     });
                 }
             }
         }
-        CompiledSelector::Active(out)
+        out.finish()
     }
 
     #[inline]
@@ -692,7 +783,7 @@ impl HotMetaTable {
                         .map(|&(_, lv)| lv)
                 }
             });
-            let in_set = |v: SymId| r.values.contains(&v);
+            let in_set = |v: SymId| r.values.contains(v);
             match r.op {
                 Op::Eq | Op::In => value.is_some_and(in_set),
                 Op::NotEq | Op::NotIn => value.is_none_or(|v| !in_set(v)),
@@ -733,9 +824,9 @@ impl HotMetaTable {
             },
             None => None,
         };
-        let reqs = match Self::compile(syms, sel) {
-            CompiledSelector::Unsatisfiable => return stats,
-            CompiledSelector::Active(r) => r,
+        let compiled = Self::compile(syms, sel);
+        let Some(reqs) = compiled.reqs() else {
+            return stats;
         };
         let required = sel.required_bloom();
         // Scan compact SoA columns (`col_gvk`, `col_flags`, `col_ns`, `col_bloom`) via
@@ -761,7 +852,7 @@ impl HotMetaTable {
                 continue;
             }
             stats.bloom_candidates += 1;
-            if reqs.is_empty() || self.eval_row(syms, &reqs, row) {
+            if reqs.is_empty() || self.eval_row(syms, reqs, row) {
                 stats.matched += 1;
                 out.push(i);
             }
@@ -798,9 +889,9 @@ impl HotMetaTable {
             },
             None => None,
         };
-        let reqs = match Self::compile(syms, sel) {
-            CompiledSelector::Unsatisfiable => return Vec::new(),
-            CompiledSelector::Active(r) => r,
+        let compiled = Self::compile(syms, sel);
+        let Some(reqs) = compiled.reqs() else {
+            return Vec::new();
         };
         self.rows
             .iter()
@@ -809,7 +900,7 @@ impl HotMetaTable {
                 (row.flags & FLAG_DELETED) == 0
                     && gvk.is_none_or(|g| g == row.gvk)
                     && ns.is_none_or(|n| n == row.ns)
-                    && self.eval_row(syms, &reqs, row)
+                    && self.eval_row(syms, reqs, row)
             })
             .map(|(i, _)| i)
             .collect()
@@ -869,6 +960,43 @@ impl HotMetaTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seeded_table() -> (SymbolTable, HotMetaTable) {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        for i in 0..16 {
+            let name = format!("pod-{i}");
+            let app = if i % 2 == 0 { "web" } else { "db" };
+            t.upsert(
+                &mut syms,
+                &ObjectMeta {
+                    gvk: 1,
+                    namespace: "default",
+                    name: &name,
+                    labels: &[("app", app), ("env", "prod")],
+                    mod_rev: i as u64,
+                    ..Default::default()
+                },
+            );
+        }
+        (syms, t)
+    }
+
+    /// Profiling workload (run under `heaptrack`): a typical one-requirement
+    /// selector must compile without heap allocation, so the loop's allocation
+    /// count is independent of the iteration count.
+    #[test]
+    #[ignore = "profiling workload; run under heaptrack"]
+    fn select_allocation_workload() {
+        let (syms, t) = seeded_table();
+        let sel = LabelSelector::parse("app=web").unwrap();
+        let mut out = Vec::with_capacity(64);
+        for _ in 0..10_000 {
+            let stats = t.select_into(&syms, Some(1), None, &sel, &mut out);
+            assert_eq!(stats.matched, 8);
+        }
+        assert_eq!(out.len(), 8);
+    }
 
     #[test]
     fn upsert_select_remove() {
