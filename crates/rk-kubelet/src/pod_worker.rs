@@ -3015,15 +3015,34 @@ pub(crate) async fn teardown_pod_runtime<E: KubeletEnv, C: Send + Sync + 'static
             .await?;
         sh.probes.stop(&c.id);
     }
+    release_api_less_pod_network(sh, pod_uid, hold()).await?;
+    rt.stop_sandbox_held(pod_uid, Duration::ZERO, hold())
+        .await?;
+    rt.remove_sandbox_held(pod_uid, hold()).await
+}
+
+/// CNI `DEL` of a pod known only to the runtime / host (orphan sweep,
+/// owned-runtime shutdown — online and offline), skipped for a sandbox its
+/// backend records as `hostNetwork` ([`PodRuntime::sandbox_host_network`]):
+/// such a pod never had a CNI attachment, and a `DEL` without one would run
+/// the node's default plugin chain (Astra R1 BLOCKER #2). An unreadable
+/// record fails the step (retried), never guesses either way.
+async fn release_api_less_pod_network<E: KubeletEnv>(
+    sh: &Shared<E>,
+    pod_uid: &str,
+    hold: TeardownHold,
+) -> Result<()> {
+    let rt = &sh.deps.runtime;
+    if rt.sandbox_host_network(pod_uid).await? {
+        drop(hold);
+        return Ok(());
+    }
     let att = NetworkAttachment {
         pod_uid: pod_uid.to_owned(),
         netns: rt.sandbox_netns(pod_uid),
         ..NetworkAttachment::default()
     };
-    sh.deps.network.teardown_held(&att, hold()).await?;
-    rt.stop_sandbox_held(pod_uid, Duration::ZERO, hold())
-        .await?;
-    rt.remove_sandbox_held(pod_uid, hold()).await
+    sh.deps.network.teardown_held(&att, hold).await
 }
 
 /// [`teardown_pod_runtime`] for a runtime that is **unreachable** (a
@@ -3047,12 +3066,7 @@ pub(crate) async fn teardown_pod_offline<E: KubeletEnv, C: Send + Sync + 'static
     if let Err(e) = rt.kill_pod_offline(pod_uid, hold()).await {
         first.get_or_insert(e);
     }
-    let att = NetworkAttachment {
-        pod_uid: pod_uid.to_owned(),
-        netns: rt.sandbox_netns(pod_uid),
-        ..NetworkAttachment::default()
-    };
-    if let Err(e) = sh.deps.network.teardown_held(&att, hold()).await {
+    if let Err(e) = release_api_less_pod_network(sh, pod_uid, hold()).await {
         // CNI retry contract: a failed `DEL` must be retried against the
         // SAME netns, so its pin (and the rest of the sandbox state) is
         // RETAINED — `release_pod_offline` (which unpins it) is skipped and

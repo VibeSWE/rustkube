@@ -341,6 +341,9 @@ const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 const THREAD_STACK: usize = 256 * 1024;
 /// Every capability up to `CAP_CHECKPOINT_RESTORE` (40) for privileged containers.
 pub const CAP_ALL: u64 = (1 << 41) - 1;
+// Astra R1 BLOCKER #1: the launcher keeps `/proc/sys` writable only for
+// exactly this capability set (`proc_sys_read_only`).
+const _: () = assert!(CAP_ALL == rustkube_rt::launch::PRIVILEGED_CAPS);
 
 /// Adapter configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1026,6 +1029,32 @@ impl Inner {
         std::fs::read_to_string(self.sandbox_handler_path(uid)).ok()
     }
 
+    fn sandbox_host_network_path(&self, uid: &PodUid) -> PathBuf {
+        self.sandbox_meta_dir(uid).join("host-network")
+    }
+
+    /// Astra R1 BLOCKER #2: durably records that `uid`'s sandbox runs in the
+    /// host network namespace, **before** the sandbox is requested (a crash
+    /// in between never leaves a hostNetwork sandbox unrecorded). Lives with
+    /// the handler provenance and is removed with it.
+    fn write_sandbox_host_network(&self, uid: &PodUid) -> Result<()> {
+        let dir = self.sandbox_meta_dir(uid);
+        std::fs::create_dir_all(&dir).map_err(|e| rt_err("create sandbox metadata dir", &e))?;
+        std::fs::write(self.sandbox_host_network_path(uid), b"1\n")
+            .map_err(|e| rt_err("write sandbox host-network marker", &e))
+    }
+
+    /// Whether the host-network marker of `uid` exists (on-host state only:
+    /// answers with the runtime down). An unreadable marker is an error,
+    /// never a guess.
+    fn read_sandbox_host_network(&self, uid: &PodUid) -> Result<bool> {
+        match std::fs::symlink_metadata(self.sandbox_host_network_path(uid)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(rt_err("read sandbox host-network marker", &e)),
+        }
+    }
+
     /// Removes persisted handler metadata for `uid` (best-effort idempotent).
     fn remove_sandbox_handler(&self, uid: &PodUid) {
         drop(std::fs::remove_dir_all(self.sandbox_meta_dir(uid)));
@@ -1240,11 +1269,14 @@ impl Inner {
             .collect();
         let r = self.call(REQUEST_TIMEOUT, |c| c.remove_sandbox(uid));
         tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("remove sandbox", &e))?;
-        self.remove_sandbox_handler(uid);
         // Listed containers *and* every rootfs still tracked on disk for the
         // pod: a release that failed on an earlier attempt (when the runtime
         // record was already gone) is retried until it succeeds.
-        self.release_pod_rootfs(uid, &ids)
+        self.release_pod_rootfs(uid, &ids)?;
+        // Last: a retried teardown still finds the host-network marker
+        // (Astra R1 BLOCKER #2: never a CNI `DEL` on the retry).
+        self.remove_sandbox_handler(uid);
+        Ok(())
     }
 
     /// Releases (unmounts + deletes) the writable overlay rootfs — upper
@@ -1469,7 +1501,6 @@ impl Inner {
         if let Err(e) = self.release_pod_rootfs(uid, &[]) {
             first.get_or_insert(e);
         }
-        self.remove_sandbox_handler(uid);
         if let Some(root) = &self.cfg.pod_cgroup_root {
             // Relative to the PINNED root fd only: never the pathname.
             match pod_cgroup_name(uid) {
@@ -1494,7 +1525,14 @@ impl Inner {
                 }
             }
         }
-        first.map_or(Ok(()), Err)
+        if let Some(e) = first {
+            return Err(e);
+        }
+        // Last, and only once everything else is released: a retried offline
+        // teardown still finds the host-network marker (Astra R1 BLOCKER #2:
+        // never a CNI `DEL` on the retry).
+        self.remove_sandbox_handler(uid);
+        Ok(())
     }
 
     fn exec(&self, id: ContainerId, cmd: Vec<String>, timeout: Duration) -> Result<ExecResult> {
@@ -1712,6 +1750,9 @@ impl PodRuntime for RtPodRuntime {
         let handler = cfg.runtime_handler.clone();
         self.blocking(move |i| {
             let uid = spec.pod_uid.clone();
+            if spec.host_network {
+                i.write_sandbox_host_network(&uid)?;
+            }
             match i.call(REQUEST_TIMEOUT, |c| c.create_sandbox(spec)) {
                 Ok(()) => i.write_sandbox_handler(&uid, &handler),
                 // Do NOT overwrite provenance for an already-existing sandbox
@@ -1850,6 +1891,14 @@ impl PodRuntime for RtPodRuntime {
     async fn kill_pod_offline(&self, pod: &str, hold: TeardownHold) -> Result<()> {
         let uid = pod_uid(pod)?;
         self.blocking_held(hold, move |i| i.kill_pod_offline(&uid))
+            .await
+    }
+
+    /// The adapter's on-host host-network marker (written before the
+    /// sandbox was requested): never contacts `rustkube-rt`.
+    async fn sandbox_host_network(&self, pod: &str) -> Result<bool> {
+        let uid = pod_uid(pod)?;
+        self.blocking(move |i| i.read_sandbox_host_network(&uid))
             .await
     }
 
@@ -2888,6 +2937,39 @@ mod tests {
             ..cfg
         };
         assert!(sandbox_spec(&default_cfg).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Astra R1 BLOCKER #2: a hostNetwork sandbox request durably records
+    /// the host-network marker BEFORE contacting `rustkube-rt` (here: an
+    /// absent socket, the create fails), [`PodRuntime::sandbox_host_network`]
+    /// reads it with the runtime down, a regular sandbox has none, and the
+    /// offline release clears it.
+    #[tokio::test]
+    async fn host_network_marker_survives_a_dead_runtime_and_is_released() {
+        let dir = std::env::temp_dir().join(format!("rk-rt-hostnet-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            run_dir: dir.join("run"),
+            state_dir: dir.join("state"),
+            ..RtRuntimeConfig::default()
+        });
+        let cfg = |uid: &str, host_network: bool| SandboxConfig {
+            pod_uid: uid.to_owned(),
+            name: uid.to_owned(),
+            namespace: "default".to_owned(),
+            host_network,
+            ..SandboxConfig::default()
+        };
+        assert!(rt.create_sandbox(&cfg("pod-hn", true)).await.is_err());
+        assert!(rt.create_sandbox(&cfg("pod-cni", false)).await.is_err());
+        assert!(rt.sandbox_host_network("pod-hn").await.expect("read"));
+        assert!(!rt.sandbox_host_network("pod-cni").await.expect("read"));
+        assert!(!rt.sandbox_host_network("pod-none").await.expect("read"));
+        let hold: TeardownHold = Arc::new(());
+        rt.release_pod_offline("pod-hn", hold).await.expect("release");
+        assert!(!rt.sandbox_host_network("pod-hn").await.expect("read"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

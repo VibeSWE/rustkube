@@ -1183,6 +1183,21 @@ fn probe_line(c: &mut Client, id: ContainerId) -> String {
     line.split_once("probe ").unwrap().1.to_owned()
 }
 
+/// Astra R1 BLOCKER #1: rewrites the node's `net.ipv4.ip_forward` with its
+/// **current** value (a no-op on the host) and reports whether it could.
+const SYSCTL_PROBE: &str = "k=/proc/sys/net/ipv4/ip_forward; v=$(cat $k); \
+     if (echo \"$v\" > $k) 2>/dev/null; then r=rw; else r=ro; fi; \
+     echo \"sysctl=$r end\"; while :; do sleep 0.2; done";
+
+/// The `sysctl=rw|ro` verdict a [`SYSCTL_PROBE`] container logged.
+fn sysctl_verdict(c: &mut Client, id: ContainerId) -> String {
+    Stack::wait_log(c, id, " end");
+    let path = c.container_status(id).unwrap().log_path;
+    let log = std::fs::read_to_string(path).unwrap();
+    let line = log.lines().find(|l| l.contains("sysctl=")).unwrap();
+    line.split_once("sysctl=").unwrap().1.to_owned()
+}
+
 /// B4: a `hostNetwork` sandbox never creates, joins or unpins a network
 /// namespace (its containers share the host's, also after an rt restart),
 /// while ipc stays private and a regular sandbox still gets its own netns.
@@ -1232,6 +1247,16 @@ fn host_network_sandbox() {
     );
     assert!(got.ends_with(&format!(" uts={node} end")), "{got}");
     assert_ne!(got, want, "ipc stays private: {got}");
+
+    // Astra R1 BLOCKER #1: a default (euid 0, non-privileged) hostNetwork
+    // container sees the node's `/proc/sys/net` read-only; a privileged one
+    // (every capability) keeps it writable like upstream (kube-proxy, CNI).
+    let ro = s.run_sh(&mut c, &pod, "hn-sysctl", SYSCTL_PROBE, |_| {});
+    assert_eq!(sysctl_verdict(&mut c, ro), "ro end");
+    let rw = s.run_sh(&mut c, &pod, "hn-sysctl-priv", SYSCTL_PROBE, |sp| {
+        sp.capabilities = rustkube_rt::launch::PRIVILEGED_CAPS;
+    });
+    assert_eq!(sysctl_verdict(&mut c, rw), "rw end");
 
     // Control: a regular sandbox still owns a fresh network namespace.
     let reg = Stack::sandbox(&mut c, "hn-reg", "hn-reg");

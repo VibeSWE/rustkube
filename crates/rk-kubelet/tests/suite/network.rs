@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
+use rk_kubelet::runtime::{PodRuntime, SandboxConfig};
 
 use crate::harness::{HOST_IP, Harness, config, container, pod, wait_until};
 
@@ -171,4 +172,91 @@ async fn sandbox_and_volume_failures_are_retried() {
         "injected sandbox creation failure"
     ));
     h.kubelet.shutdown().await;
+}
+
+/// Astra R1 BLOCKER #2 (a) + (c): the orphan sweep (no Pod object to
+/// consult) releases an API-less **hostNetwork** sandbox with ZERO CNI
+/// `DEL` calls — a `DEL` without an attachment record would run the node's
+/// default plugin chain — while a regular orphan sandbox next to it still
+/// gets its `DEL`.
+#[tokio::test(start_paused = true)]
+async fn orphan_host_network_sandbox_cleanup_never_calls_cni_del() {
+    let h = Harness::start().await;
+    for (uid, host_network) in [("orphan-hn", true), ("orphan-cni", false)] {
+        h.rt.create_sandbox(&SandboxConfig {
+            pod_uid: uid.to_owned(),
+            name: uid.to_owned(),
+            namespace: "default".to_owned(),
+            host_network,
+            ..SandboxConfig::default()
+        })
+        .await
+        .expect("sandbox");
+    }
+    assert_eq!(h.kubelet.recover_existing_pods().await.expect("sweep"), 2);
+    let dels = h.net.teardowns();
+    assert!(
+        !dels.iter().any(|u| u == "orphan-hn"),
+        "no CNI DEL for a hostNetwork orphan: {dels:?}"
+    );
+    assert!(
+        dels.iter().any(|u| u == "orphan-cni"),
+        "a regular orphan still gets its CNI DEL: {dels:?}"
+    );
+    assert!(h.rt.sandbox_uids().is_empty(), "both sandboxes released");
+    h.kubelet.shutdown().await;
+}
+
+/// Runs a hostNetwork and a regular pod, stops the kubelet, then runs the
+/// owned-runtime shutdown teardown — with the runtime alive or (offline
+/// path) dead — and returns `(hostNetwork uid, regular uid, DEL calls)`.
+async fn shutdown_teardown_dels(dead_runtime: bool) -> (String, String, Vec<String>) {
+    let h = Harness::start().await;
+    let mut hn = pod("hostnet", vec![container("app")]);
+    hn.spec.host_network = true;
+    let hn_uid = h.create_pod(&hn).metadata.uid;
+    let cni_uid = h
+        .create_pod(&pod("cni", vec![container("app")]))
+        .metadata
+        .uid;
+    let running = |name: &str| h.pod(name).is_some_and(|p| p.status.phase == "Running");
+    wait_until("both running", Duration::from_secs(10), || {
+        running("hostnet") && running("cni")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    assert!(h.net.attached().contains(&cni_uid));
+    if dead_runtime {
+        h.rt.set_healthy(false);
+    }
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 2);
+    assert!(h.rt.sandbox_uids().is_empty(), "both sandboxes released");
+    if dead_runtime {
+        let ops = h.rt.op_names();
+        assert!(
+            ops.contains(&format!("release_pod_offline {hn_uid}")),
+            "offline path: {ops:?}"
+        );
+    }
+    (hn_uid, cni_uid, h.net.teardowns())
+}
+
+/// Astra R1 BLOCKER #2 (b) + (c), runtime alive: the owned-runtime shutdown
+/// teardown never calls CNI `DEL` for a hostNetwork sandbox, but still does
+/// for a regular one.
+#[tokio::test(start_paused = true)]
+async fn shutdown_teardown_skips_cni_del_for_host_network_pods() {
+    let (hn, cni, dels) = shutdown_teardown_dels(false).await;
+    assert!(!dels.contains(&hn), "no CNI DEL for hostNetwork: {dels:?}");
+    assert!(dels.contains(&cni), "regular pod still DELs: {dels:?}");
+}
+
+/// Astra R1 BLOCKER #2 (b) + (c), runtime dead: the OFFLINE shutdown
+/// teardown keeps the sandbox's network mode (on-host record, no runtime
+/// call) and skips CNI `DEL` for the hostNetwork pod only.
+#[tokio::test(start_paused = true)]
+async fn offline_shutdown_teardown_skips_cni_del_for_host_network_pods() {
+    let (hn, cni, dels) = shutdown_teardown_dels(true).await;
+    assert!(!dels.contains(&hn), "no CNI DEL for hostNetwork: {dels:?}");
+    assert!(dels.contains(&cni), "regular pod still DELs: {dels:?}");
 }

@@ -1557,6 +1557,20 @@ pub trait PodRuntime: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<Vec<String>>>> + Send {
         core::future::ready(Ok(None))
     }
+    /// `true` when `pod_uid`'s sandbox runs in the **host** network
+    /// namespace (`spec.hostNetwork`), as recorded by its backend in on-host
+    /// state that survives a kubelet restart AND the runtime's death.
+    ///
+    /// Astra R1 BLOCKER #2: the orphan sweep and the owned-runtime shutdown
+    /// teardown (online or offline) have no Pod object to consult; they skip
+    /// CNI `DEL` for such a sandbox (upstream never calls CNI for a
+    /// hostNetwork pod — with no attachment record a `DEL` would run the
+    /// node's default plugin chain). `Ok(false)` when nothing records it:
+    /// the caller runs `DEL` as for any pod network. Never contacts the
+    /// runtime (the offline teardown uses it). Default: `Ok(false)`.
+    fn sandbox_host_network(&self, _pod_uid: &str) -> impl Future<Output = Result<bool>> + Send {
+        core::future::ready(Ok(false))
+    }
     /// Takes the (single) lifecycle event receiver. `None` once taken or when
     /// the runtime has no event stream (the kubelet then relies on resyncs).
     fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>>;

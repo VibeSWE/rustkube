@@ -2317,6 +2317,16 @@ impl PodRuntime for FakeRuntime {
         }))
     }
 
+    /// The recorded `hostNetwork` flag of a held sandbox — on-host state,
+    /// so it answers while the runtime is unhealthy too.
+    fn sandbox_host_network(&self, pod_uid: &str) -> impl Future<Output = Result<bool>> + Send {
+        let host_network = lock(&self.inner.state)
+            .sandboxes
+            .get(pod_uid)
+            .is_some_and(|(cfg, ..)| cfg.host_network);
+        ready(Ok(host_network))
+    }
+
     /// The on-host inventory of a dead runtime: every sandbox still held.
     fn list_offline_pod_uids(&self) -> impl Future<Output = Result<Vec<String>>> + Send {
         ready(Ok(self.sandbox_uids()))
