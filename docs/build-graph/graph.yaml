@@ -2764,7 +2764,7 @@
   title: Kubelet /stats/summary endpoint (stats/v1alpha1) with nodes/stats SAR authz
   phase: 2
   track: '07'
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-core
   soft_after: []
@@ -2779,6 +2779,8 @@
   - supervisor
   owner: audit2
   notes: Homelab OpenTelemetry collector reads `/stats/summary` via the `kubeletstats` receiver; owned by audit2.
+  evidence:
+  - "2026-12-07: tools/kubelet-stats-summary/run.sh PASS (unit default/-O/-OO + release 10/10 passed in 20.0s across kubectl v1.36.7, v1.37.3, v1.38.0-beta.0 on real-runtime root cgroup v2 test VM, t3/wave5-batch @ 3e6dad9f, rustkube-server-single sha256 f54ecd5492d1813d15ffbffc7e316677de6cc8f4e3d658bb30ea5e7e77d404e9, Astra R4 APPROVED @ 671cfd62, log /var/tmp/rk-logs/kubelet-stats-summary-3e6dad9f-20261207-075104.log)."
 - id: rk-proxy-nft-getgen-e1
   kind: crate
   title: Confirm nftables netlink batch commit via NFT_MSG_GETGEN (kernels < 6.10)
