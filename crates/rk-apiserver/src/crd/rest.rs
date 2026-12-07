@@ -163,6 +163,20 @@ impl CrRef {
         k
     }
 
+    /// The etcd key upstream reports for this object in storage error text
+    /// (`customresource/etcd.go` `NewStorage`: prefix `/<group>/<plural>`
+    /// under the `/registry` storage root, so
+    /// `/registry/<group>/<plural>[/<ns>]/<name>`). RustKube isolates CRs
+    /// under [`rk_crd::CR_STORAGE_ROOT`] internally; that layout must not
+    /// leak into client-visible messages.
+    fn upstream_key(&self, ns: &str, name: &str) -> String {
+        let key = self.key(ns, name);
+        match key.strip_prefix(rk_crd::CR_STORAGE_ROOT) {
+            Some(rest) => format!("/registry/{rest}"),
+            None => key,
+        }
+    }
+
     fn collection(&self, ns: &str) -> String {
         let mut k = self.crd.prefix();
         if self.crd.namespaced && !ns.is_empty() {
@@ -2020,7 +2034,7 @@ where
             return Err(ApiError::update_precondition_uid(
                 r.gr(),
                 name,
-                &key,
+                &r.upstream_key(ns, name),
                 u,
                 &ometa.uid,
             ));
@@ -2489,7 +2503,7 @@ where
                 return Err(ApiError::update_precondition_uid(
                     r.gr(),
                     c.name(),
-                    &r.key(c.ns, c.name()),
+                    &r.upstream_key(c.ns, c.name()),
                     &scale.metadata.uid,
                     &ometa.uid,
                 ));

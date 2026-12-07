@@ -465,7 +465,7 @@ fn cr_put_uid_mismatch_is_a_uid_precondition_conflict() {
     let uid = live["metadata"]["uid"].as_str().unwrap().to_owned();
     let want = |pre: &str, have: &str| {
         format!(
-            "Operation cannot be fulfilled on widgets.example.com \"w1\": StorageError: invalid object, Code: 4, Key: /registry/crds/example.com/widgets/default/w1, ResourceVersion: 0, AdditionalErrorMsg: Precondition failed: UID in precondition: {pre}, UID in object meta: {have}"
+            "Operation cannot be fulfilled on widgets.example.com \"w1\": StorageError: invalid object, Code: 4, Key: /registry/example.com/widgets/default/w1, ResourceVersion: 0, AdditionalErrorMsg: Precondition failed: UID in precondition: {pre}, UID in object meta: {have}"
         )
     };
 
