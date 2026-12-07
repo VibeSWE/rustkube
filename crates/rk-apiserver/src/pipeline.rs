@@ -118,7 +118,10 @@ pub enum StorageCommit {
     Update,
     /// Single-key delete.
     Delete,
-    /// Multi-key atomic conditional `batch_txn` (object + side ops).
+    /// Multi-key atomic conditional `batch_txn` with no single primary
+    /// object write. An object write committed with companion keys (quota
+    /// charge, lease fence, CRD check, side ops) keeps its primary
+    /// `create`/`update`/`delete`.
     Txn,
 }
 
@@ -1182,6 +1185,10 @@ impl<S: KvStore> ApiPipeline<S> {
         side: &[BatchOp],
         fence: Option<crate::fence::StorageFence>,
     ) -> ApiResult<Option<Revision>> {
+        // Labelled by its PRIMARY object write (upstream etcd3 records a
+        // guarded create/update as `create`/`update`, not `txn`): companion
+        // quota-charge / fence / side keys do not change the operation.
+        let kind = StorageCommit::of_txn(expect, &op);
         let mut ops = Vec::with_capacity(side.len() + 2);
         ops.push(BatchOp {
             key: Bytes::copy_from_slice(key.as_bytes()),
@@ -1195,7 +1202,7 @@ impl<S: KvStore> ApiPipeline<S> {
             // before this (and every retried) batch is proposed.
             f.ensure_live(qr::<K>(), name)?;
         }
-        let res = self.commit_batch::<K>(name, ops).await?;
+        let res = self.commit_batch::<K>(name, kind, ops).await?;
         if res.is_none() {
             if let Some(f) = &fence {
                 f.ensure_live(qr::<K>(), name)?;
@@ -1212,6 +1219,7 @@ impl<S: KvStore> ApiPipeline<S> {
     async fn commit_batch<K: ApiKind>(
         &self,
         name: &str,
+        kind: StorageCommit,
         ops: Vec<BatchOp>,
     ) -> ApiResult<Option<Revision>> {
         let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
@@ -1231,7 +1239,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .map_err(|e| ApiError::internal(format!("RBAC batch write task failed: {e}")))?;
             return match res {
                 Ok(r) => {
-                    self.observe_commit(StorageCommit::Txn, qr::<K>(), started);
+                    self.observe_commit(kind, qr::<K>(), started);
                     self.refresh_rbac_snapshot().await?;
                     Ok(Some(r.rev))
                 }
@@ -1245,7 +1253,7 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         match res {
             Ok(r) => {
-                self.observe_commit(StorageCommit::Txn, qr::<K>(), started);
+                self.observe_commit(kind, qr::<K>(), started);
                 Ok(Some(r.rev))
             }
             Err(StoreError::Conflict { .. }) => Ok(None),

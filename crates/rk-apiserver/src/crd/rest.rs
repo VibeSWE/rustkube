@@ -918,6 +918,9 @@ where
                 }
                 None => QuotaCharge::none(),
             };
+            // the primary custom-resource write labels the commit (the CRD
+            // check / fence / quota keys are companions)
+            let kind = crate::pipeline::StorageCommit::of_txn(expect, &op);
             let mut ops = Vec::with_capacity(
                 2 + usize::from(lease_fence.is_some()) + side.len() + charge.ops.len(),
             );
@@ -945,7 +948,7 @@ where
             drop(charge);
             match committed {
                 Ok(resp) => {
-                    self.observe_commit(crate::pipeline::StorageCommit::Txn, r.gr(), started);
+                    self.observe_commit(kind, r.gr(), started);
                     return Ok(PutOutcome::Committed(Put {
                         rev: resp.rev,
                         obj: redone.map(|d| d.obj),
