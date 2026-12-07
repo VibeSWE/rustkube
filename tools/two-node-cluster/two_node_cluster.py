@@ -85,7 +85,7 @@ AGENT_BINS = ("rustkube", "rustkube-anchor", "rustkube-rt", "rustkube-launch")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 PROC = Path("/proc")
 DEFAULT_REMOTE_BASE = "/var/lib/rk-two-node"
-DEFAULT_IMAGE = "busybox:1.36"
+DEFAULT_IMAGE = "busybox:1.37"
 
 DEFAULT_API_PORT = 16443
 DEFAULT_METRICS_PORT = 16260
