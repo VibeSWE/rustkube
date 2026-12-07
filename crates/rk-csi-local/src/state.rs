@@ -185,6 +185,22 @@ pub struct VolumeRecord {
     /// no meaning.
     #[serde(default = "legacy_publish_attempted")]
     pub publish_attempted: bool,
+    /// Whether an operator has explicitly recorded ownership handoff of an
+    /// adopted `rancher.io/local-path` directory to this driver (via
+    /// [`crate::LocalDriver::handoff_adopted_volume`]).
+    ///
+    /// Always `false` when a directory is discovered/adopted by start-up scan,
+    /// `CreateVolume`, `adopt_local_path`, or lazy `resolve_volume`: an adopted
+    /// directory is never staged or published until either this flag is `true`
+    /// or the CSI request carries
+    /// `local.csi.rustkube.io/ownership-handoff = "true"` from an
+    /// operator-annotated cluster-scoped `PersistentVolume`.
+    ///
+    /// Ignored for [`Origin::Provisioned`] volumes (created and exclusively
+    /// owned by this driver). Decodes as `false` for legacy records (fail
+    /// closed).
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub ownership_handed_off: bool,
 }
 
 /// Decoded value of an absent [`VolumeRecord::publish_attempted`]: a legacy
@@ -1104,6 +1120,7 @@ mod tests {
             pv_uid: None,
             uncommitted: false,
             publish_attempted: false,
+            ownership_handed_off: false,
         }
     }
 
