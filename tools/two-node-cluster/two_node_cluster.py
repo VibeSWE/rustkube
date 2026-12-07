@@ -546,6 +546,7 @@ def server_argv(p: Plan) -> list[str]:
         f"{p.server_bin_dir}/rustkube-server-single",
         "server",
         "--single-node",
+        "--no-local-csi",
         "--spawn-runtime",
         "--enable-agent-join",
         "--bootstrap-token-file",

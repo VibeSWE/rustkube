@@ -204,7 +204,7 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
         used = set(flags_of(t.server_argv(plan(resolv_conf="/etc/resolv.conf"))))
         self.assertTrue(used, "no flags rendered")
         self.assertEqual(used - known, set())
-        for f in ("--enable-agent-join", "--bootstrap-token-file", "--advertise-host", "--kubelet-port", "--cni-conf-dir", "--pod-cidr", "--spawn-runtime"):
+        for f in ("--no-local-csi", "--enable-agent-join", "--bootstrap-token-file", "--advertise-host", "--kubelet-port", "--cni-conf-dir", "--pod-cidr", "--spawn-runtime"):
             self.assertIn(f, used)
 
     def test_agent_flags(self):
@@ -248,7 +248,7 @@ class Rendering(unittest.TestCase):
     def test_server_argv_values(self):
         argv = t.server_argv(self.p)
         kv = dict(zip(argv[2:], argv[3:]))
-        self.assertEqual(argv[:4], ["/opt/rk/bin/rustkube-server-single", "server", "--single-node", "--spawn-runtime"])
+        self.assertEqual(argv[:5], ["/opt/rk/bin/rustkube-server-single", "server", "--single-node", "--no-local-csi", "--spawn-runtime"])
         self.assertEqual(kv["--bind-addr"], "192.0.2.10:16443")
         self.assertEqual(kv["--advertise-host"], "192.0.2.10")
         self.assertEqual(kv["--metrics-bind-addr"], "127.0.0.1:16260")
