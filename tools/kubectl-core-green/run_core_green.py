@@ -244,7 +244,6 @@ DISCOVERY_PROJECTED_PASS_STEP_IDS: frozenset[str] = frozenset(
         "raw-api-v1-resources",
         "openapi-v3-index",
         "aggregated-apis",
-        "explain-field",
     }
 )
 
