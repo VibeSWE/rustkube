@@ -11516,12 +11516,19 @@ mod tests {
         };
         let e = run_container(a.as_fd(), &spec).unwrap_err();
         assert!(e.to_string().contains("--isolation full"), "{e}");
+        // Astra R5 P2-4: the `sandbox` mode (`run_sandbox_mode`) refuses it
+        // too — exercised directly, on a scratch sandbox directory.
+        let dir = scratch("sharepidnone");
+        let e = run_sandbox_mode(&dir, &spec).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("shareProcessNamespace requires --isolation full"),
+            "{e}"
+        );
         let src = include_str!("launch.rs");
         let main = fn_body(src, "pub fn main_with_args(");
-        assert!(
-            main.contains("return Err(bad(\"shareProcessNamespace requires --isolation full\"));"),
-            "sandbox mode refuses share_pid outside full isolation"
-        );
+        assert!(main.contains("Some(d) => run_sandbox_mode(d, &spec),"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Bug 3 (`kubectl debug -it --target`: exit 129, empty attach + logs):

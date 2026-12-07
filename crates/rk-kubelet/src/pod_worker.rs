@@ -1402,11 +1402,10 @@ impl<E: KubeletEnv> Worker<E> {
             && observed
                 .as_ref()
                 .is_some_and(|s| !sandbox_has_user_namespace(s));
-        // Astra R4 P2-2: the stale sandbox's OBSERVED `hostNetwork` decides
-        // its CNI `DEL` (`None` = unknown keeps it), never the Pod's.
-        let observed_hn = observed
-            .as_ref()
-            .map_or(Some(self.pod.spec.host_network), |s| s.host_network);
+        // Astra R4 P2-2 / R5 P2-3: the stale sandbox's OBSERVED `hostNetwork`
+        // decides its CNI `DEL`; unknown or unobserved is `None`, which keeps
+        // the (idempotent) `DEL` — never the Pod's own spec.
+        let observed_hn = observed.as_ref().and_then(|s| s.host_network);
         if let Some(s) = observed.as_ref().filter(|s| s.ready) {
             if userns_missing {
                 let msg = "Failed to create pod sandbox: running sandbox has no pod user namespace \
@@ -2083,9 +2082,7 @@ impl<E: KubeletEnv> Worker<E> {
             } else {
                 KillMode::graceful(&pod)
             };
-            let hn = observed
-                .as_ref()
-                .map_or(Some(pod.spec.host_network), |s| s.host_network);
+            let hn = observed.as_ref().and_then(|s| s.host_network);
             if (observed.is_some() || stale_net)
                 && !Box::pin(self.release_stale_sandbox(kill_mode, hn)).await
             {
@@ -2160,8 +2157,7 @@ impl<E: KubeletEnv> Worker<E> {
                     };
                     let hn = match &follow_up {
                         Ok(Some(s)) => s.host_network,
-                        Ok(None) => Some(pod.spec.host_network),
-                        Err(_) => None,
+                        Ok(None) | Err(_) => None,
                     };
                     let _released = Box::pin(self.release_stale_sandbox(mode, hn)).await;
                 }
@@ -2438,9 +2434,7 @@ impl<E: KubeletEnv> Worker<E> {
             // namespace while `hostUsers: false` is required) is killed at
             // once — never left running for the Pod-selected
             // `terminationGracePeriodSeconds`, and no `preStop` runs in it.
-            let hn = observed
-                .as_ref()
-                .map_or(Some(self.pod.spec.host_network), |s| s.host_network);
+            let hn = observed.as_ref().and_then(|s| s.host_network);
             let _released = Box::pin(self.release_stale_sandbox(KillMode::Forced, hn)).await;
         }
         let msg = format!("Failed to create pod sandbox: {e}");
@@ -5619,6 +5613,14 @@ mod tests {
             .unwrap_or_default();
         assert!(body.contains("release_stale_sandbox(mode, sandbox_host_network)"));
         assert!(!body.contains("self.pod.spec.host_network"));
+        // Astra R5 P2-3: a missing observation stays `None` (DEL kept).
+        for spec_fallback in [
+            "map_or(Some(self.pod.spec.host_network)",
+            "map_or(Some(pod.spec.host_network)",
+            "Ok(None) => Some(pod.spec.host_network)",
+        ] {
+            assert!(!src.contains(spec_fallback), "{spec_fallback}");
+        }
         for needle in [
             "self.invalidate_sandbox_with(mode, s.host_network)",
             "self.invalidate_sandbox(old.host_network)",

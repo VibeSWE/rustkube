@@ -1029,6 +1029,38 @@ impl Rt {
             let r = self.remove_leaf(*id, leaf);
             emit!("RK rt leaf_retry id={id} result={r}");
         }
+        if let Some(alt) = self.busy_leaf_alts.get(id).cloned() {
+            let r = self.park_alt_leaf(*id, alt);
+            emit!("RK rt leaf_alt_retry id={id} result={r}");
+        }
+    }
+
+    /// Astra R5 P1-2: one kill + removal attempt of an unresolved OTHER
+    /// candidate leaf ([`Rt::busy_leaf_alts`]); it stays parked until it is
+    /// provably gone (`rmdir` succeeded, or `ENOENT`).
+    pub(crate) fn park_alt_leaf(&mut self, id: ContainerId, alt: PathBuf) -> &'static str {
+        let _ = cgroup::kill_all(&alt);
+        match cgroup::try_remove(&alt) {
+            Ok(Removal::Removed) => {
+                self.busy_leaf_alts.remove(&id);
+                "removed"
+            }
+            Ok(Removal::Absent) => {
+                self.busy_leaf_alts.remove(&id);
+                "absent"
+            }
+            Ok(Removal::Busy) | Err(_) => {
+                self.busy_leaf_alts.insert(id, alt);
+                "busy(retry)"
+            }
+        }
+    }
+
+    /// Astra R4 P1-3 / R5 P1-1 / P1-2: a leaf cleanup of `id` is still
+    /// parked (its leaf, or an unresolved other candidate): the id stays
+    /// reserved — `StartContainer` and `RemoveContainer` refuse.
+    pub(crate) fn leaf_cleanup_parked(&self, id: &ContainerId) -> bool {
+        self.busy_leaves.contains_key(id) || self.busy_leaf_alts.contains_key(id)
     }
 
     pub(crate) fn refresh_oom(&mut self, id: &ContainerId) {
@@ -1322,6 +1354,18 @@ impl Rt {
             ));
         }
         let spec = rec.spec.clone();
+        // Astra R5 P1-1: never start into a leaf whose cleanup is still
+        // parked (a background retry is about to `cgroup.kill` it): one
+        // synchronous retry, then a retryable refusal.
+        if self.leaf_cleanup_parked(&id) {
+            self.retry_busy_leaf(&id);
+            if self.leaf_cleanup_parked(&id) {
+                return Err(api_err(
+                    ErrorCode::Unavailable,
+                    "container cgroup cleanup still in progress; retry",
+                ));
+            }
+        }
         refuse_weaker_isolation(&spec, self.cfg.isolation, "launch")?;
         self.refuse_isolation_downgrade(&id, "launch")?;
         let pod = spec
@@ -1386,7 +1430,7 @@ impl Rt {
         // the journaled sandbox record (`POD` / `NODE` win over `--target`).
         let pid_mode = effective_pid_mode(
             self.cfg.isolation == Isolation::Full,
-            self.sandbox_path(&pod).is_some(),
+            self.retained_sandbox_path(&pod).is_some(),
             &sb_spec,
             spec.pid_target.is_some(),
         )
@@ -1469,7 +1513,9 @@ impl Rt {
                 ));
             }
         }
-        let sandbox = self.sandbox_path(&pod);
+        // Astra R5 P1-3: `--sandbox` resolves through rt's RETAINED sandbox
+        // directory descriptor (`/proc/<rt>/fd/<n>/.`), never `cfg.run_dir`.
+        let sandbox = self.retained_sandbox_path(&pod);
         if let Some(m) = sb_user_ns {
             if !sandbox
                 .as_deref()
@@ -1865,14 +1911,18 @@ impl Rt {
         let pod_cg = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, pod).ok();
         self.slots.iter().flatten().any(|l| {
             l.pod.as_ref() == Some(pod) && (l.phase != Phase::Done || l.leaf_cleanup_pending)
-        }) || self.busy_leaves.values().any(|leaf| {
-            // Astra R3 P1-4: a parked leaf of this pod (e.g. a container
-            // recovered without a live slot) that still holds workers.
-            pod_cg
-                .as_deref()
-                .is_some_and(|pc| leaf.parent() == Some(pc))
-                && leaf_populated(leaf)
-        })
+        }) || self
+            .busy_leaves
+            .values()
+            .chain(self.busy_leaf_alts.values())
+            .any(|leaf| {
+                // Astra R3 P1-4: a parked leaf of this pod (e.g. a container
+                // recovered without a live slot) that still holds workers.
+                pod_cg
+                    .as_deref()
+                    .is_some_and(|pc| leaf.parent() == Some(pc))
+                    && leaf_populated(leaf)
+            })
     }
 
     /// Astra R3 P1-4: container `id`'s leaf is parked in `busy_leaves` (a
@@ -1882,6 +1932,10 @@ impl Rt {
         self.busy_leaves
             .get(id)
             .is_some_and(|leaf| leaf_populated(leaf))
+            || self
+                .busy_leaf_alts
+                .get(id)
+                .is_some_and(|leaf| leaf_populated(leaf))
     }
 }
 

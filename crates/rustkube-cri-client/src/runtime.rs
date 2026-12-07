@@ -2005,7 +2005,17 @@ impl CriPodRuntime {
     ) -> Result<CreateContainerRequest> {
         let sandbox_cfg = self.sandbox_config_of(sb);
         let attempt = sb.metadata.as_ref().map_or(0, |m| m.attempt);
-        let sandbox_config = self.sandbox_config(&sandbox_cfg, attempt);
+        let mut sandbox_config = self.sandbox_config(&sandbox_cfg, attempt);
+        // Astra R5 P2-1: the request's sandbox namespace options are the
+        // same VERIFIED ones the container gets (checked against the Pod's
+        // requested modes), never rebuilt from the creation annotations.
+        if let Some(sc) = sandbox_config
+            .linux
+            .as_mut()
+            .and_then(|l| l.security_context.as_mut())
+        {
+            sc.namespace_options = Some(namespaces.clone());
+        }
         let log_path = if cfg.log_path.is_empty() {
             String::new()
         } else {

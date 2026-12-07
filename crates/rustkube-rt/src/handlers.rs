@@ -878,7 +878,8 @@ impl Rt {
     /// reported `Ready` only while its pod PID namespace is provably intact
     /// ([`launch::verify_pod_pid_ns`]: pins, procfs, live reaper alone in its
     /// leaf) — a dead or broken one is `NotReady`, so the kubelet recreates
-    /// it instead of adopting it.
+    /// it instead of adopting it. Astra R5 P1-3: checked through the
+    /// RETAINED sandbox directory ([`Rt::retained_sandbox_path`]).
     fn shared_pid_alive(&self, pod: &PodUid) -> bool {
         if self.cfg.isolation != Isolation::Full {
             return false;
@@ -886,7 +887,7 @@ impl Rt {
         let Ok(leaf) = ids::pidns_init_leaf(&self.cfg.cgroup_parent, pod) else {
             return false;
         };
-        self.sandbox_path(pod)
+        self.retained_sandbox_path(pod)
             .is_some_and(|dir| launch::verify_pod_pid_ns(&dir, Some(&leaf)).is_ok())
     }
 
@@ -900,7 +901,7 @@ impl Rt {
                 if self.cfg.isolation == Isolation::Full {
                     if let Some(m) = spec.user_ns {
                         let verified = self
-                            .sandbox_path(&spec.pod_uid)
+                            .retained_sandbox_path(&spec.pod_uid)
                             .is_some_and(|dir| crate::userns::verify_sandbox_userns_pin(&dir, m));
                         if !verified {
                             spec.user_ns = None;
@@ -1190,21 +1191,17 @@ impl Rt {
         // retryable refusal that keeps the id reserved, so a replacement with
         // the same pod + container id can never join the old leaf (and be
         // killed by its background retry).
-        let leaf = self
-            .busy_leaves
-            .get(id)
-            .cloned()
-            .or_else(|| pod.as_ref().and_then(|p| self.existing_leaf_for(p, id)));
-        if let Some(leaf) = leaf {
-            let _ = crate::cgroup::kill_all(&leaf);
-            let r = self.remove_leaf(*id, leaf);
-            if self.busy_leaves.contains_key(id) {
-                emit!("RK rt remove_container_leaf_pending id={id} result={r}");
-                return Err(api_err(
-                    ErrorCode::Unavailable,
-                    "container cgroup cleanup still in progress; retry",
-                ));
-            }
+        if self.leaf_cleanup_parked(id) {
+            self.retry_busy_leaf(id);
+        } else if let Some(p) = pod.as_ref() {
+            let _ = self.reclaim_existing_leaf(p, id);
+        }
+        if self.leaf_cleanup_parked(id) {
+            emit!("RK rt remove_container_leaf_pending id={id}");
+            return Err(api_err(
+                ErrorCode::Unavailable,
+                "container cgroup cleanup still in progress; retry",
+            ));
         }
         self.append(EventKind::ContainerRemoved(*id))
             .map_err(|e| journal_err(&e))?;
@@ -2380,8 +2377,30 @@ mod tests {
         std::fs::rename(&sb, &moved).unwrap();
         std::fs::create_dir(&sb).unwrap();
         std::fs::write(sb.join("uts"), b"").unwrap();
+        // Astra R5 P1-3: container launches (`--sandbox`) and readiness checks
+        // resolve through the retained descriptor — the created directory,
+        // not whatever is now at `<run_dir>/sandboxes/<pod>`.
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let retained = rt.retained_sandbox_path(&pod).unwrap();
+            assert_eq!(
+                std::fs::metadata(&retained).unwrap().ino(),
+                std::fs::metadata(&moved).unwrap().ino()
+            );
+            assert!(!retained.join("uts").exists());
+            for (file, src) in [
+                ("supervise.rs", include_str!("supervise.rs")),
+                ("handlers.rs", include_str!("handlers.rs")),
+            ] {
+                let src = src.split("#[cfg(test)]").next().unwrap_or_default();
+                let uses = src.matches(".sandbox_path(").count();
+                let allowed = usize::from(file == "handlers.rs"); // create's log line
+                assert_eq!(uses, allowed, "{file}: pathname sandbox lookups");
+            }
+        }
         rt.remove_sandbox(&pod).unwrap();
         assert!(!rt.sandbox_dirs.contains_key(&pod));
+        assert_eq!(rt.retained_sandbox_path(&pod), None);
         assert!(
             sb.join("uts").exists(),
             "the swapped-in directory is untouched"
@@ -2445,12 +2464,46 @@ mod tests {
             rt.journal.state().containers.contains_key(&id),
             "id reserved"
         );
+        // Astra R5 P1-1: nor can it be started into the parked leaf.
+        let (code, msg) = rt.start_container(id).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
         // Drained: the kernel drops the leaf's files with its last process.
         std::fs::remove_file(leaf.join("cgroup.events")).unwrap();
         std::fs::remove_file(leaf.join("cgroup.kill")).unwrap();
         rt.remove_container(&id).unwrap();
         assert!(!rt.journal.state().containers.contains_key(&id));
         assert!(!rt.busy_leaves.contains_key(&id) && !leaf.exists());
+
+        // Astra R5 P1-2: BOTH candidate leaves are cleaned up — an empty
+        // `ctr-<id>` going away never clears a still-populated pre-R2 `<id>`.
+        let id2 = ContainerId::new("pd").unwrap();
+        rt.create_container(ContainerSpec {
+            id: Some(id2),
+            pod_uid: Some(pod.clone()),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        })
+        .unwrap();
+        let cur = ids::container_leaf(&rt.cfg.cgroup_parent, &pod, &id2).unwrap();
+        let legacy = ids::legacy_container_leaf(&rt.cfg.cgroup_parent, &pod, &id2).unwrap();
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        assert_eq!(
+            rt.reclaim_slotless_leaves(&std::collections::BTreeSet::new()),
+            1
+        );
+        assert!(!cur.exists(), "the empty current leaf went");
+        assert!(!rt.busy_leaves.contains_key(&id2));
+        assert_eq!(rt.busy_leaf_alts.get(&id2), Some(&legacy));
+        assert!(rt.leaf_still_populated(&id2) && rt.pod_has_running(&pod));
+        let (code, msg) = rt.start_container(id2).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        let (code, msg) = rt.remove_container(&id2).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        std::fs::remove_file(legacy.join("cgroup.events")).unwrap();
+        rt.remove_container(&id2).unwrap();
+        assert!(!rt.leaf_cleanup_parked(&id2) && !legacy.exists());
         drop(rt);
         drop(std::fs::remove_dir_all(&dir));
     }

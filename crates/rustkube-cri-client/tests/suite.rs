@@ -3700,17 +3700,32 @@ async fn sandbox_info_reports_status_namespace_modes() {
     })
     .await
     .expect("consistent sandbox");
-    let cns = srv
+    let last = srv
         .mock
         .st()
         .create_requests
         .last()
         .cloned()
-        .and_then(|c| c.config)
+        .expect("create");
+    // Astra R5 P2-1: the request's sandbox_config carries the very same
+    // verified namespace options as the container.
+    let sns = last
+        .sandbox_config
+        .clone()
+        .and_then(|c| c.linux)
+        .and_then(|l| l.security_context)
+        .and_then(|s| s.namespace_options)
+        .expect("sandbox ns");
+    let cns = last
+        .config
         .and_then(|c| c.linux)
         .and_then(|l| l.security_context)
         .and_then(|s| s.namespace_options)
         .expect("container ns");
+    assert_eq!(
+        (sns.network, sns.pid, sns.ipc),
+        (cns.network, cns.pid, cns.ipc)
+    );
     assert_eq!(
         (cns.network, cns.pid, cns.ipc),
         (
