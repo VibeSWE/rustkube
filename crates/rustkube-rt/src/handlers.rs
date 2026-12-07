@@ -50,6 +50,8 @@ pub fn isolation_violation(s: &ContainerSpec, iso: Isolation) -> Option<&'static
         (s.capabilities != 0, "capability set"),
         (s.pid_target.is_some(), "pid_target"),
         (!s.seccomp_profile.is_unconfined(), "seccompProfile"),
+        (s.privileged, "privileged"),
+        (s.unmasked_proc_mount, "procMount"),
     ]
     .into_iter()
     .find_map(|(set, field)| set.then_some(field))
@@ -184,17 +186,17 @@ pub fn is_strict_relative(p: &str) -> bool {
                 .all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 255))
 }
 
-/// Non-`host_path` mounts are only accepted when rt has a `--volume-root` and
-/// every such `source_root` lies strictly below it (re-checked by the launcher
-/// on the pinned `--volume-root` fd at every launch, including recovered ones).
-/// Kubelet-validated `host_path` mounts (`m.host_path == true`) may lie outside
-/// `--volume-root` and are verified against their mandatory pinned
-/// `root_identity` at launch time.
+/// Every bind mount — including `host_path` mounts, which the kubelet stages
+/// beneath `--volume-root` (B3 staging) — is only accepted when rt has a
+/// `--volume-root` and every `source_root` lies strictly below it (re-checked
+/// by the launcher on the pinned `--volume-root` fd at every launch, including
+/// recovered ones). There is no `host_path` exemption: a client cannot bypass
+/// `--volume-root` confinement by setting `MountSpec::host_path = true`.
 ///
 /// # Errors
 /// `InvalidArgument` with the reason.
 pub fn validate_mount_roots(s: &ContainerSpec, volume_root: Option<&Path>) -> Result<(), ApiErr> {
-    if !s.mounts.iter().any(|m| !m.host_path) {
+    if s.mounts.is_empty() {
         return Ok(());
     }
     let Some(root) = volume_root else {
@@ -203,7 +205,7 @@ pub fn validate_mount_roots(s: &ContainerSpec, volume_root: Option<&Path>) -> Re
             "mounts require rt --volume-root (none configured: bind mounts disabled)",
         ));
     };
-    for m in s.mounts.iter().filter(|m| !m.host_path) {
+    for m in &s.mounts {
         if !ids::is_strictly_below(Path::new(&m.source_root), root) {
             return Err(api_err(
                 ErrorCode::InvalidArgument,
@@ -1548,8 +1550,9 @@ mod tests {
         s.hostname.clear();
         assert!(validate_sandbox_spec(&s).is_ok());
 
-        // hostPath mounts are accepted outside --volume-root when pinned, while
-        // regular mounts outside --volume-root remain rejected.
+        // No `host_path` exemption: every mount (whether `host_path: true` or
+        // `false`) must lie strictly below `--volume-root`, and fails closed
+        // when `--volume-root` is unset.
         let mut cs = spec();
         cs.rootfs = "/rootfs".into();
         cs.mounts = vec![crate::api::MountSpec {
@@ -1561,10 +1564,62 @@ mod tests {
             root_identity: Some((1, 2)),
             host_path: true,
         }];
-        validate_mount_roots(&cs, Some(Path::new("/var/lib/rk/kubelet/pods"))).unwrap();
-        validate_mount_roots(&cs, None).unwrap();
+        let err_outside =
+            validate_mount_roots(&cs, Some(Path::new("/var/lib/rk/kubelet/pods"))).unwrap_err();
+        assert_eq!(err_outside.0, ErrorCode::InvalidArgument);
+        let err_disabled = validate_mount_roots(&cs, None).unwrap_err();
+        assert_eq!(err_disabled.0, ErrorCode::InvalidArgument);
         cs.mounts[0].host_path = false;
-        assert!(validate_mount_roots(&cs, Some(Path::new("/var/lib/rk/kubelet/pods"))).is_err());
+        assert_eq!(
+            validate_mount_roots(&cs, Some(Path::new("/var/lib/rk/kubelet/pods")))
+                .unwrap_err()
+                .0,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    /// Audit2 P0 (post-merge Astra on bb6af61b): `validate_mount_roots` must
+    /// never exempt `host_path: true` mounts from `--volume-root` confinement.
+    /// A sibling directory outside `volume_root` must return `InvalidArgument`
+    /// both (a) with a configured `volume_root` and (b) with mounts disabled,
+    /// while a staged/confined source strictly inside `volume_root` passes.
+    #[test]
+    fn host_path_mounts_are_not_exempt_from_volume_root_confinement() {
+        let base =
+            std::env::temp_dir().join(format!("rk-rt-hostpath-confine-{}", std::process::id()));
+        let vroot = base.join("pods");
+        let sibling = base.join("host-sibling");
+        let staged = vroot.join("pod-1/rustkube-rt-staging/c1/0");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+
+        let mut cs = spec();
+        cs.rootfs = "/rootfs".into();
+        cs.mounts = vec![crate::api::MountSpec {
+            source_root: sibling.to_string_lossy().into_owned(),
+            sub_path: String::new(),
+            container_path: "/node".into(),
+            read_only: false,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+            host_path: true,
+        }];
+        // (a) Configured volume_root: sibling outside root is rejected.
+        let err_a = validate_mount_roots(&cs, Some(&vroot))
+            .expect_err("host_path sibling outside volume_root must be rejected");
+        assert_eq!(err_a.0, ErrorCode::InvalidArgument);
+        // (b) Mounts disabled (volume_root = None): host_path mount is rejected.
+        let err_b = validate_mount_roots(&cs, None)
+            .expect_err("host_path mount with mounts disabled must be rejected");
+        assert_eq!(err_b.0, ErrorCode::InvalidArgument);
+
+        // Positive: staged path strictly beneath volume_root is accepted (even
+        // if the client sets host_path: true or false).
+        cs.mounts[0].source_root = staged.to_string_lossy().into_owned();
+        validate_mount_roots(&cs, Some(&vroot)).expect("confined host_path under vroot");
+        cs.mounts[0].host_path = false;
+        validate_mount_roots(&cs, Some(&vroot)).expect("staged B3 mount under vroot");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// B4: a `hostNetwork` sandbox is created (never `Unsupported`), reported
